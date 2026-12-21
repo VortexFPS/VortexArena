@@ -83,6 +83,7 @@ public static class GameTypes
 public static class GameRegistries
 {
     private static bool _done;
+    public static int ResetGeneration { get; private set; }
 
     public static void Bootstrap(params Assembly[] extraAssemblies)
     {
@@ -149,6 +150,7 @@ public static class GameRegistries
     public static void Reset()
     {
         _done = false;
+        ResetGeneration++;
         // Unsubscribe any active mutator hooks before dropping the instances, so the global hook chains don't
         // retain handlers bound to about-to-be-discarded mutators (QC: a progs reload tears down the chains too).
         MutatorActivation.DeactivateAll();

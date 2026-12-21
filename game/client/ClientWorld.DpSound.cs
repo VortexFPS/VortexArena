@@ -171,6 +171,9 @@ public partial class ClientWorld
 
     private DpListener _dpLastListener = DpListener.Identity;
 
+    private int _dpMuteCvarVer = int.MinValue;
+    private int _dpMuteIdle = 1;
+
     // S_Update, once a frame.
     private void DpFrame(float delta)
     {
@@ -181,7 +184,13 @@ public partial class ClientWorld
         DpNative.ReadSettings();
         _dpWorld!.Local = DpLocalNetId();
         // snd_mutewhenidle: 1 = silent while the window is not the active one, 2 = only while minimised.
-        int idle = (int)CvarF("snd_mutewhenidle", 1f);
+        int mver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (mver == 0 || mver != _dpMuteCvarVer)
+        {
+            _dpMuteCvarVer = mver;
+            _dpMuteIdle = (int)CvarF("snd_mutewhenidle", 1f);
+        }
+        int idle = _dpMuteIdle;
         Window? window = GetWindow();
         audio.Blocked = !s_dpNoIdleMute && window is not null
             && ((idle == 1 && !window.HasFocus()) || (idle == 2 && window.Mode == Window.ModeEnum.Minimized));

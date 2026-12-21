@@ -242,6 +242,10 @@ public static class ClientSettings
         // perf-session pin (`--cvar`/console `set`) must never persist into config.cfg. A user who wants one
         // sticky can still `seta` it in the console (DP's allocated-cvar escape keeps it).
         c.Register("r_pvs_cull", "1");
+        c.Register("r_bsp_pvs_index", "1", CvarFlags.None,
+            "consolidate opaque world surfaces per material/megabatch and stream per-leaf PVS + frustum-culled front-to-back index buffers (0 = legacy 1024-unit cell grid; takes effect at next map load)");
+        c.Register("r_hud_cache", "-1", CvarFlags.None,
+            "cache unchanged 2D HUD panels/layers in a dirty-driven transparent SubViewport (-1 = auto: software GPUs only, 0 = off, 1 = force on)");
         // (§12.8 A/B) Godot-native occlusion culling — orthogonal to r_pvs_cull, OFF by default (PVS is the
         // shipping path). Eager idempotent register (matches WorldOcclusion's own) so it's a declared cvar.
         c.Register("r_occlusion_cull", "0");
@@ -272,12 +276,14 @@ public static class ClientSettings
         c.Register("cl_portal_update_interval", "1");
         c.Register("cl_portal_msaa", "1");
         c.Register("cl_portal_min_px", "0");
+        c.Register("cl_warpzone_fade", "1", CvarFlags.None,
+            "honor authored warpzone_fadestart/warpzone_fadeend distances on warpzone portals, fading distant windows out and skipping their SubViewport render pass once beyond fadeend (0 = always render at full opacity)");
         // (§12.5) Adaptive world-mesh cell size — scales the spatial split to map size to bound draw calls.
         // adaptive 0 = fixed r_world_cell_size (1024 = today). div ~= cells along the longest axis; min/max clamp.
         c.Register("r_world_cell_adaptive", "0");
         c.Register("r_world_cell_size", "1024");
         // (perf 2026-11-19) MapLoader.CoalesceSmallSurfaces. Applied at the next map load.
-        c.Register("r_world_cell_merge", "96", CvarFlags.None,
+        c.Register("r_world_cell_merge", "256", CvarFlags.None,
             "a world surface with fewer triangles than this inside one world cell is drawn as part of a larger cell instead, saving its draw call; 0 gives every material a surface in every cell it touches (takes effect at the next map load)");
         c.Register("r_world_cell_div", "8");
         c.Register("r_world_cell_min", "256");
@@ -653,6 +659,12 @@ public static class ClientSettings
         // player has to see THROUGH to navigate, not an ornament. (r_water itself gates the reflective and
         // refractive water of dp_water shaders: game/client/WaterRenderer.cs.)
         c.Register("r_warpzone", "1");
+        // r_debug_frustum_probe: a diagnostic for Godot's "Condition \"!res\" is true" error from
+        // RenderingLightCuller::prepare_camera, which names no camera. While on, game/client/FrustumProbe.cs
+        // runs the same corner test against every current camera each frame and logs the ones that fail. Not
+        // saved, so it cannot be left on by accident.
+        c.Register("r_debug_frustum_probe", "0", CvarFlags.None,
+            "1 = log every camera whose view frustum Godot's light culler cannot use (the prepare_camera \"!res\" error), with its projection and viewport; 0 = off");
         // vid_restart_resetrenderer: does vid_restart also reset the renderer (reload the map)? DP recreates
         // the GL context on vid_restart, which re-uploads every texture, so gl_picmip and
         // gl_texturecompression really are applied by it there. Default 1 keeps that expectation; 0 leaves

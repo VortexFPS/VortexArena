@@ -27,10 +27,9 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public sealed class NotificationChoiceState
 {
-    /// <summary>QC <c>NOTIF_CHOICE_MAX</c> (notifications/all.qh:715): the per-client choice-array size. Upstream
-    /// is 50; the port keeps that value because — unlike QC's MULTITEAM_CHOICE families that share ONE index —
-    /// this port flattens each team-color choice into its own registered notification with its own index, so the
-    /// distinct-choice count (currently 33) needs the full upstream headroom rather than QC's compressed total.</summary>
+    /// <summary>QC <c>NOTIF_CHOICE_MAX</c> (notifications/all.qh:715): the per-client choice-array size.
+    /// Upstream is 20 (with 18 distinct choice indices across 5 MULTITEAM_CHOICE families + 13 non-team choices);
+    /// the port keeps 50 for extra headroom.</summary>
     public const int NotifChoiceMax = 50;
 
     /// <summary>QC choice value: send option A (the terse/default phrasing). Matches the <c>case 1</c> branch.</summary>
@@ -67,13 +66,10 @@ public sealed class NotificationChoiceState
     }
 
     /// <summary>
-    /// Seed every choice slot with <paramref name="value"/> (default <see cref="OptionA"/>, the terse phrasing).
-    /// The SERVER uses this to initialize a fresh per-client state so a choice the client never replicated takes
-    /// the QC cfg default (the <c>notification_CHOICE_*</c> cvars ship 1) rather than the zero-init
-    /// <see cref="Suppress"/>: QC's client always replicates the cfg-seeded default, but this port's client skips
-    /// pushing unset/unchanged choice cvars (ClientNet.PushReplicatedSet drops a "" read), so the server must
-    /// supply the default QC would have sent. A later explicit <see cref="Set"/> overrides it — including an
-    /// explicit 0 (the user disabling that centerprint).
+    /// Seed every choice slot with a uniform <paramref name="value"/> (default <see cref="OptionA"/>).
+    /// Prefer <see cref="FillDefaultsFromCatalog"/> when initializing a client's defaults so choices whose
+    /// Xonotic default is <see cref="OptionB"/> (the 12 <c>CTF_CAPTURE_{BROKEN,TIME,UNBROKEN}_*</c> entries)
+    /// start at their catalog <see cref="Notification.ChoiceDefault"/> rather than a flat value.
     /// </summary>
     public void FillDefault(int value = OptionA)
     {
@@ -82,14 +78,36 @@ public sealed class NotificationChoiceState
     }
 
     /// <summary>
+    /// Seed every registered <see cref="MsgType.Choice"/> slot from its catalog
+    /// <see cref="Notification.ChoiceDefault"/> (QC <c>all.inc</c> <c>MSG_CHOICE_NOTIF</c> default:
+    /// <see cref="OptionA"/> for most choices, <see cref="OptionB"/> for the 12
+    /// <c>CTF_CAPTURE_{BROKEN,TIME,UNBROKEN}_*</c> choices). Unused slots default to <see cref="OptionA"/>.
+    /// The SERVER uses this to initialize a fresh per-client state because this port's client skips pushing
+    /// unset/unchanged choice cvars (ClientNet.PushReplicatedSet drops a "" read), so the server must supply
+    /// the per-choice QC default rather than zero-init <see cref="Suppress"/> or a flat <see cref="OptionA"/>.
+    /// A later explicit <see cref="Set"/> overrides it — including an explicit <see cref="Suppress"/> (0).
+    /// </summary>
+    public void FillDefaultsFromCatalog()
+    {
+        FillDefault(OptionA);
+        foreach (var n in Notifications.All)
+        {
+            if (n.Type != MsgType.Choice)
+                continue;
+            Set(n.ChoiceIdx, n.ChoiceDefault);
+        }
+    }
+
+    /// <summary>
     /// QC <c>ReplicateVars</c> (notifications/all.qh:884): for every MSG_CHOICE notification (one per
     /// <see cref="Notification.ChoiceIdx"/> — team variants share an idx), read the client's
     /// <c>notification_CHOICE_&lt;cvarname&gt;</c> cvar and store it in the per-index array. The supplied
     /// <paramref name="cvar"/> resolves a cvar name to its current int value for this client (e.g. the
     /// per-client cvar table on the server, or the local cvars on the client). Unset cvars take
-    /// <paramref name="defaultValue"/> (QC ACVNN default — terse / option A).
+    /// <paramref name="defaultValue"/> when explicitly specified, or each choice's catalog
+    /// <see cref="Notification.ChoiceDefault"/> when omitted/null.
     /// </summary>
-    public void ReplicateFromCvars(System.Func<string, int?> cvar, int defaultValue = OptionA)
+    public void ReplicateFromCvars(System.Func<string, int?> cvar, int? defaultValue = null)
     {
         foreach (var n in Notifications.All)
         {
@@ -101,8 +119,9 @@ public sealed class NotificationChoiceState
             if (n.TeamNum != 0 && n.TeamNum != Teams.Red)
                 continue;
 
-            string cvarName = "notification_" + ChoiceCvarName(n);
-            int value = cvar(cvarName) ?? defaultValue;
+            // QC all.qh:889: strcat("notification_", Get_Notif_CvarName(it)) -> "notification_CHOICE_<NAME>"
+            // (with team suffixes stripped for MULTITEAM_CHOICE families via Notification.CvarName).
+            int value = cvar(n.CvarName) ?? defaultValue ?? n.ChoiceDefault;
             Set(n.ChoiceIdx, value);
         }
     }
@@ -145,8 +164,8 @@ public sealed class NotificationChoiceState
 /// Assigns the stable per-choice index (QC <c>nent_choice_idx</c> / <c>nent_choice_count</c>) to every
 /// MSG_CHOICE notification — the C# successor to the counting done inside the QC <c>MSG_CHOICE_NOTIF_</c>
 /// macro (notifications/all.qh:851-864). A non-team choice consumes one index; a four-team choice family
-/// (the MULTITEAM_CHOICE expansion) shares ONE index across its RED/BLUE/YELLOW/PINK rows, advancing the
-/// counter only on the PINK (NUM_TEAM_4) row — exactly as QC does.
+/// (the MULTITEAM_CHOICE expansion) shares ONE index across its RED/BLUE/YELLOW/PINK rows, keyed by their
+/// shared <see cref="Notification.CvarName"/> so assignment is independent of registry sort order.
 /// </summary>
 public static class NotificationChoiceIndexer
 {
@@ -157,17 +176,19 @@ public static class NotificationChoiceIndexer
     /// </summary>
     public static int AssignChoiceIndices()
     {
-        int count = 0;
+        var byCvar = new Dictionary<string, int>(System.StringComparer.Ordinal);
         foreach (var n in Notifications.All)
         {
             if (n.Type != MsgType.Choice)
                 continue;
-            // QC: this.nent_choice_idx = nent_choice_count; then ++nent_choice_count only when the row is the
-            // canonical (non-team) or the LAST team (NUM_TEAM_4) variant. Non-team -> teamnum 0 -> advance.
-            n.ChoiceIdx = count;
-            if (n.TeamNum == 0 || n.TeamNum == Teams.Pink)
-                ++count;
+            string key = n.CvarName;
+            if (!byCvar.TryGetValue(key, out int idx))
+            {
+                idx = byCvar.Count;
+                byCvar[key] = idx;
+            }
+            n.ChoiceIdx = idx;
         }
-        return count;
+        return byCvar.Count;
     }
 }

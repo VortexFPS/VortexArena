@@ -68,6 +68,7 @@ public partial class Entity
 
     public EntFlags Flags;
     public Entity? GroundEntity;
+    public bool TossSuspended; // last toss landing was on a brush mover
     public int WaterLevel;
     public int WaterType;
     public float Gravity = 1f;

@@ -152,7 +152,31 @@ public partial class ChatPanel : HudPanel
             QueueRedraw();
     }
 
-    public override void _Process(double delta)
+    public override bool HasVisibleContent => _lines.Count > 0;
+
+    private float _nrFgA = -1f, _nrBgA = -1f;
+    private Vector2 _nrSize;
+
+    public override bool NeedsRedraw()
+    {
+        if (_lines.Count == 0) return false;
+        if (LiveFgAlpha != _nrFgA || LiveBgAlpha != _nrBgA || Size2 != _nrSize)
+        {
+            _nrFgA = LiveFgAlpha;
+            _nrBgA = LiveBgAlpha;
+            _nrSize = Size2;
+            return true;
+        }
+        float life = ChatTime;
+        if (life > 0f)
+        {
+            for (int i = 0; i < _lines.Count; i++)
+                if (_lines.Now - _lines[i].Time >= life) return true;
+        }
+        return false;
+    }
+
+    public override void DriveFrame(double delta)
     {
         _lines.Advance(delta);
 

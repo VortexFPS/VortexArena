@@ -70,9 +70,6 @@ public sealed class Hagar : Weapon
     /// <summary>g_balance_hagar_secondary_load — whether the secondary is the loadable burst (vs a single bouncing rocket).</summary>
     public bool SecondaryLoad = true;
 
-    /// <summary>QC <c>IT_UNLIMITED_AMMO</c> = BIT(0) (common/items/item.qh).</summary>
-    private const int ItUnlimitedAmmo = 1 << 0;
-
 
     public Hagar()
     {
@@ -173,7 +170,7 @@ public sealed class Hagar : Weapon
     // W_Hagar_Attack — a single straight rapid rocket that bursts on impact. hagar.qc
     private void Attack(Entity actor, WeaponSlot slot)
     {
-        actor.TakeResource(AmmoType, Primary.Ammo);
+        TakeReserveAmmo(actor, Primary.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out Vector3 up);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, recoil: 2f);
@@ -208,7 +205,7 @@ public sealed class Hagar : Weapon
     // W_Hagar_Attack2 — a single bouncing rocket (the non-loaded secondary). hagar.qc
     private void AttackBounce(Entity actor, WeaponSlot slot)
     {
-        actor.TakeResource(AmmoType, Secondary.Ammo);
+        TakeReserveAmmo(actor, Secondary.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out Vector3 up);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, recoil: 2f);
@@ -282,7 +279,7 @@ public sealed class Hagar : Weapon
         bool atck2 = st.ButtonAttack2;
         bool atck = st.ButtonAttack;
 
-        bool unlimited = actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0;
+        bool unlimited = HasUnlimitedAmmo(actor);
         bool loaded = st.HagarLoad >= (int)Secondary.LoadMax;
         // stock g_balance_hagar_reload_ammo=0 → check the live ammo pool (the reload-clip branch is latent here).
         bool enoughAmmo = unlimited || actor.GetResource(AmmoType) >= Secondary.Ammo;
@@ -313,8 +310,7 @@ public sealed class Hagar : Weapon
                 // can we load another rocket this tick?
                 if (!stopped && !st.HagarLoadBlock && st.HagarLoadStep < now)
                 {
-                    if (!unlimited)
-                        actor.TakeResource(AmmoType, Secondary.Ammo); // W_DecreaseAmmo
+                    TakeReserveAmmo(actor, Secondary.Ammo); // W_DecreaseAmmo
                     st.State = WeaponFireState.InUse;
                     ++st.HagarLoad;
                     // SND_HAGAR_LOAD per-rocket tick (VOL_BASE*0.8 — "too loud according to most"), CH_WEAPON_B.

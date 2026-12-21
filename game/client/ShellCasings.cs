@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using Godot;
@@ -88,6 +89,32 @@ public sealed partial class ShellCasings : Node3D
     private static readonly Regex FragmentTokens = new(
         @"//[^\r\n]*|/\*[\s\S]*?\*/|\bvoid\s+fragment\s*\(\s*\)\s*\{|\bALPHA\b|[{}]",
         RegexOptions.CultureInvariant);
+    private static readonly Regex UniformDecl = new(
+        @"^\s*uniform\s+(?:(?:lowp|mediump|highp)\s+)?\w+\s+(\w+)\b",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly ConcurrentDictionary<string, (Shader Variant, StringName[] Uniforms)?> FadeShaderCache =
+        new(StringComparer.Ordinal);
+    private sealed class FadeShaderEntry { public readonly (Shader Variant, StringName[] Uniforms)? Value; public FadeShaderEntry((Shader Variant, StringName[] Uniforms)? v) => Value = v; }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Shader, FadeShaderEntry> FadeShaderBySource = new();
+
+    /// <summary>Off-thread safe: pre-compile the alpha-fade variant of <paramref name="source"/> and prime its
+    /// uniform table so <see cref="BuildWarmupInstances"/> avoids compiling a new Shader, parsing its uniforms,
+    /// or reading <c>Shader.Code</c> on the main thread.</summary>
+    internal static void PrimeFadeShader(Shader source, string? sourceCode = null)
+    {
+        if (source is null)
+            return;
+        if (FadeShaderBySource.TryGetValue(source, out _))
+            return;
+        var entry = GetOrCreateFadeShader(sourceCode ?? source.Code);
+        if (entry is { Variant: var variant, Uniforms: var uniforms })
+        {
+            using var prime = new ShaderMaterial { Shader = variant };
+            if (uniforms.Length > 0)
+                prime.SetShaderParameter(uniforms[0], default);
+        }
+        FadeShaderBySource.AddOrUpdate(source, new FadeShaderEntry(entry));
+    }
 
     /// <summary>One simulated casing (pure data — no node, no allocation).</summary>
     private struct Casing
@@ -150,7 +177,9 @@ public sealed partial class ShellCasings : Node3D
         return Cvars?.Has(name) == true ? Cvars.GetFloat(name) : shell ? ShellTime : BulletTime;
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         double dt = delta * ClientRenderTime.Scale;
         if (dt <= 0.0)
@@ -256,6 +285,8 @@ public sealed partial class ShellCasings : Node3D
         {
             if (material is not null)
                 material = FadeMaterial(material);
+            else if (mesh.GetSurfaceCount() == 1)
+                material = FadeMaterial(mesh.SurfaceGetMaterial(0));
             else
             {
                 mesh = (Mesh)mesh.Duplicate();
@@ -301,13 +332,21 @@ public sealed partial class ShellCasings : Node3D
 
     private Material CreateFadeMaterial(Material material)
     {
-        if (material is ShaderMaterial { Shader: { } shader } source && FadeShader(shader) is { } variant)
+        if (material is ShaderMaterial { Shader: { } shader } source
+            && ResolveFadeShader(shader) is { } cached)
         {
-            var copy = (ShaderMaterial)source.Duplicate();
-            copy.Shader = variant;
-            foreach (var uniform in shader.GetShaderUniformList())
+            if (VortexArena.Game.Loaders.AssetSystem.TryGetSkinParams(source) is not null)
             {
-                StringName name = uniform.AsGodotDictionary()["name"].AsStringName();
+                ShaderMaterial fastCopy = VortexArena.Game.Loaders.AssetSystem.CloneShaderMaterialFast(source, cached.Variant);
+                fastCopy.NextPass = source.NextPass is { } nextFast ? FadeMaterial(nextFast) : null;
+                return fastCopy;
+            }
+            var copy = (ShaderMaterial)source.Duplicate();
+            copy.Shader = cached.Variant;
+            StringName[] uniforms = cached.Uniforms;
+            for (int i = 0; i < uniforms.Length; i++)
+            {
+                StringName name = uniforms[i];
                 Variant value = source.GetShaderParameter(name);
                 if (value.VariantType != Variant.Type.Nil)
                     copy.SetShaderParameter(name, value);
@@ -326,28 +365,48 @@ public sealed partial class ShellCasings : Node3D
         return standard;
     }
 
-    private static Shader? FadeShader(Shader source)
+    private static (Shader Variant, StringName[] Uniforms)? ResolveFadeShader(Shader shader)
     {
-        string code = source.Code;
-        int depth = 0;
-        bool writesAlpha = false;
-        foreach (Match token in FragmentTokens.Matches(code))
+        if (FadeShaderBySource.TryGetValue(shader, out FadeShaderEntry? hit))
+            return hit.Value;
+        string code = ReferenceEquals(shader, VortexArena.Game.Loaders.PlayerSkinShader.Shader)
+            ? VortexArena.Game.Loaders.PlayerSkinShader.ActiveCode
+            : shader.Code;
+        var entry = GetOrCreateFadeShader(code);
+        FadeShaderBySource.AddOrUpdate(shader, new FadeShaderEntry(entry));
+        return entry;
+    }
+
+    private static (Shader Variant, StringName[] Uniforms)? GetOrCreateFadeShader(string code)
+    {
+        if (string.IsNullOrEmpty(code))
+            return null;
+        return FadeShaderCache.GetOrAdd(code, static src =>
         {
-            if (token.Value[0] == '/') continue;
-            if (depth == 0)
+            int depth = 0;
+            bool writesAlpha = false;
+            foreach (Match token in FragmentTokens.Matches(src))
             {
-                if (token.Value.StartsWith("void", StringComparison.Ordinal))
-                    depth = 1;
+                if (token.Value[0] == '/') continue;
+                if (depth == 0)
+                {
+                    if (token.Value.StartsWith("void", StringComparison.Ordinal))
+                        depth = 1;
+                }
+                else if (token.Value == "{") depth++;
+                else if (token.Value == "ALPHA") writesAlpha = true;
+                else if (token.Value == "}" && --depth == 0)
+                {
+                    string fade = writesAlpha ? "\nALPHA *= COLOR.a;\n" : "\nALPHA = COLOR.a;\n";
+                    var variant = new Shader { Code = src.Insert(token.Index, fade) };
+                    var uniformList = new List<StringName>();
+                    foreach (Match u in UniformDecl.Matches(src))
+                        uniformList.Add(new StringName(u.Groups[1].Value));
+                    return (variant, uniformList.ToArray());
+                }
             }
-            else if (token.Value == "{") depth++;
-            else if (token.Value == "ALPHA") writesAlpha = true;
-            else if (token.Value == "}" && --depth == 0)
-            {
-                string fade = writesAlpha ? "\nALPHA *= COLOR.a;\n" : "\nALPHA = COLOR.a;\n";
-                return new Shader { Code = code.Insert(token.Index, fade) };
-            }
-        }
-        return null;
+            return null;
+        });
     }
 
     /// <summary>The casing mesh + material + the source node's own transform (folded into every instance).

@@ -400,8 +400,16 @@ public sealed class PhysicsContext
 
         Solid savesolid = pusher.Solid;
 
-        // gather + move riders.
-        var all = Entities();
+        // Players are linked into the area grid but live outside EntityTable.All.
+        // Take a snapshot of candidates before moving anyone (touches can relink them).
+        IReadOnlyList<Entity> all;
+        if (EntitiesInBox is { } query)
+        {
+            query(sweptMin, sweptMax, _pushCandidates);
+            all = _pushCandidates;
+        }
+        else
+            all = Entities();
         var moved = _movedScratch;
         moved.Clear();
 
@@ -424,7 +432,7 @@ public sealed class PhysicsContext
             // don't push the pusher's owner or things the pusher owns.
             if (check.Owner == pusher || pusher.Owner == check) continue;
 
-            // a rider standing on the pusher always moves; otherwise only if it sits inside the final box.
+            // a rider standing on the pusher always moves; otherwise only if it sits inside the pusher's final solid volume.
             bool standingOnPusher = (check.Flags & EntFlags.OnGround) != 0 && check.GroundEntity == pusher;
             if (!standingOnPusher)
             {
@@ -433,6 +441,11 @@ public sealed class PhysicsContext
                     continue;
                 // and not actually overlapping the pusher's final box → skip.
                 if (!CollisionWorld.BoxesOverlap(check.AbsMin, check.AbsMax, pusher.AbsMin, pusher.AbsMax))
+                    continue;
+                // DarkPlaces SV_PushMove (sv_phys.c): a SOLID_BSP pusher only carries/pushes riders actually
+                // intersecting its collision brushes (not empty space inside its AABB, and never a non-solid
+                // brush model like a decorative func_rotating healpod or nodraw brush).
+                if (pusher.Solid == Solid.Bsp && !Trace.BoxTouchesBrushModel(pusher, check, check.Mins, check.Maxs, quake3Compat: false))
                     continue;
             }
 
@@ -563,11 +576,12 @@ public sealed class PhysicsContext
                 v.X * vr.X + v.Y * vr.Y + v.Z * vr.Z + e.Origin.Y,
                 v.X * vu.X + v.Y * vu.Y + v.Z * vu.Z + e.Origin.Z);
         }
-        ent.Angles = e.Angles + ent.Angles; // DP adds v_angle; we fold it into the entity angles
+        ent.Angles = e.Angles + ent.VAngle; // DP SV_Physics_Follow uses the authored offset on every tick.
         LinkEdict(ent);
     }
 
     // --- scratch for PushMove riders (per-instance; PushMove is not re-entrant within one context) ---
+    private readonly List<Entity> _pushCandidates = new();
     private readonly List<(Entity ent, Vector3 from, Vector3 fromAng)> _movedScratch = new();
 
     private static float Comp(Vector3 v, int i) => i == 0 ? v.X : (i == 1 ? v.Y : v.Z);

@@ -6,23 +6,24 @@ Vortex Arena includes a separate **legacy compatibility stack** (`src/VortexAren
 
 ## Joining a Stock Xonotic Server
 
-Legacy mode requires a stock Xonotic `data` directory (so it can mount Xonotic's assets and default configs):
+Legacy compatibility mode is **enabled by default**: clicking any stock Xonotic server in the multiplayer server browser (or running `legacy_connect <host[:port]>`) connects automatically.
+
+When `legacy_xonotic_data` is empty (the default), Vortex Arena first auto-detects an installed Xonotic `data` directory in conventional locations and otherwise links its own bundled `data/` directory (downloading the server's `csprogs.dat` and any missing maps on demand into `~/XonData/legacy/dlcache/`). You can still override the data directory explicitly:
 
 ```bash
 # Command line
+./vx run -- --legacy-connect <host[:port]>
 ./vx run -- --legacy-data /path/to/xonotic/data --legacy-connect <host[:port]>
 
 # Or inside the Vortex Arena console
-legacy_xonotic_data "/path/to/xonotic/data"
 legacy_connect <host[:port]>
+legacy_xonotic_data "/path/to/xonotic/data"   # optional override (also used for legacy_menu / legacy_map)
 ```
-
-Once `legacy_xonotic_data` is set, the multiplayer server browser automatically routes stock Xonotic servers through legacy mode instead of showing the incompatible-server dialog.
 
 Other legacy launch flags and commands:
 
-- `--legacy-menu` — launch directly into Xonotic's `menu.dat` front-end
-- `--legacy-map <map>` / console `legacy_map <map>` — host a local `progs.dat` listen server inside the game process
+- `--legacy-menu` — launch directly into Xonotic's `menu.dat` front-end (requires a Xonotic `data` folder containing `menu.dat`)
+- `--legacy-map <map>` / console `legacy_map <map>` — host a local `progs.dat` listen server inside the game process (requires a Xonotic `data` folder containing `progs.dat`)
 - `legacy_status 1` — print a one-second status line in the console
 
 ### Configuration isolation & HTTP map downloads

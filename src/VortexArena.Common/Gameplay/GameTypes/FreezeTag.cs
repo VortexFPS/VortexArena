@@ -895,7 +895,7 @@ public sealed class FreezeTag : GameType
             {
                 // QC WaypointSprite_Spawn(WP_Frozen, ..., '0 0 64', NULL, targ.team, targ, ...): owner = the frozen
                 // player so it follows them; offset 64 qu above the origin; radar tinted by the sprite color.
-                SpriteName = reviving ? "Reviving" : "Frozen",
+                Hideable = true, SpriteName = reviving ? "Reviving" : "Frozen",
                 Owner = p,
                 Offset = new Vector3(0f, 0f, 64f),
                 Team = team,

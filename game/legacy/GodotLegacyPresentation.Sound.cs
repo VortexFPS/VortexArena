@@ -239,7 +239,7 @@ public sealed partial class GodotLegacyPresentation
     // The whole sample through a playback of its own, at the mixer's rate: what the mixer would have been given.
     private static AudioStreamWav? DecodeToPcm(AudioStreamOggVorbis source, float mixRate, double length)
     {
-        AudioStreamPlayback? playback = source.InstantiatePlayback();
+        using AudioStreamPlayback? playback = source.InstantiatePlayback();
         if (playback is null) return null;
         int expected = (int)Math.Ceiling(length * mixRate) + 64, limit = (int)(MaxDecodedSeconds * mixRate) + 4096;
         List<Vector2[]> blocks = new();

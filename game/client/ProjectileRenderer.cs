@@ -38,6 +38,8 @@ public partial class ProjectileRenderer : Node3D
         public Node3D? Body;                  // the mesh/sprite that spins/tumbles (child of Root)
         public List<GpuParticles3D> Trails = new(); // continuous exhaust/glow layers (empty for trailless kinds)
         public OmniLight3D? Light;            // dynamic point light (rockets/plasma/fireball)
+        public VortexArena.Game.Audio.DpLoopEmitter? DpLoop; // pooled DarkPlaces looping fly sound (null when none)
+        public bool Poolable;                 // true when safe to recycle on OnRemove (no legacy GpuParticles3D trails)
         public PType Type;
         public Vector3 SpinDegPerSec;         // local tumble/roll rate (QC avelocity / Projectile_Draw rot)
         public Vector3 LastPos;               // for velocity-from-motion when Entity.Velocity is unset
@@ -45,22 +47,13 @@ public partial class ProjectileRenderer : Node3D
         public string? SegmentTrail;          // faithful per-segment trail effect (DP CL_ParticleTrail); null = legacy emitters
         public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
-
-        /// <summary>
-        /// Client clock time the entity is expected to expire (QC <c>death_time</c>) — the anchor for the electro
-        /// orb's <c>(ltime-time)</c> shrink pulse. The orb's <c>death_time</c> isn't networked, so it's cached at
-        /// spawn as <c>now + g_balance_electro_secondary_lifetime</c> (the orb's <c>NextThink = now + lifetime</c>
-        /// in <see cref="VortexArena.Common.Gameplay.Weapons.Electro"/>). 0 = no scale pulse for this visual.
-        /// </summary>
-        public float DeathTime;
     }
 
-    /// <summary>The electro secondary orb's lifetime (QC <c>g_balance_electro_secondary_lifetime</c>, default 4s) —
-    /// the orb's <c>NextThink = now + lifetime</c>, used to seed <see cref="Visual.DeathTime"/> for the shrink pulse
-    /// when the entity carries no networked death time.</summary>
-    private const float ElectroOrbLifetime = 4f;
-
     private readonly Dictionary<int, Visual> _visuals = new();
+    private readonly Dictionary<PType, Stack<Visual>> _pool = new();
+    private readonly List<(GpuParticles3D Trail, float Remaining)> _tails = new();
+    private float _trailScale = 1f;
+    private const int MaxPooledPerType = 16;
 
     /// <summary>Reused per-frame iteration buffer so <see cref="Process"/> never allocates a snapshot list.</summary>
     private readonly List<Visual> _iterBuffer = new();
@@ -127,6 +120,50 @@ public partial class ProjectileRenderer : Node3D
 
         PType type = ProjectileCatalog.Classify(entity);
         ProjectileCatalog.Desc desc = ProjectileCatalog.DescOf(type);
+        Vector3 startPos = Coords.ToGodot(entity.Origin);
+
+        // Fast-path: recycle a pooled Visual of the same projectile type (0 Node3D/Model/OmniLight3D/QueueFree
+        // churn during combat bursts!).
+        if (type != PType.RocketMinstaLaser && _pool.TryGetValue(type, out Stack<Visual>? stack) && stack.Count > 0)
+        {
+            Visual? recycled = null;
+            while (stack.Count > 0)
+            {
+                Visual cand = stack.Pop();
+                if (GodotObject.IsInstanceValid(cand.Root))
+                {
+                    recycled = cand;
+                    break;
+                }
+            }
+            if (recycled is not null)
+            {
+                recycled.Entity = entity;
+                recycled.Type = type;
+                recycled.SpinDegPerSec = desc.SpinDegPerSec;
+                recycled.LastPos = startPos;
+                recycled.TrailPos = entity.Origin;
+                recycled.Predictor.Spawn(entity.Origin, entity.Velocity);
+                recycled.Root.Position = startPos;
+                if (recycled.Body is not null && GodotObject.IsInstanceValid(recycled.Body))
+                {
+                    recycled.Body.Rotation = Vector3.Zero;
+                    recycled.Body.Scale = desc.ModelScale is > 0f and not 1f ? Vector3.One * desc.ModelScale : Vector3.One;
+                }
+                ApplyCrylinkAlpha(recycled, 1f);
+                recycled.Root.Visible = true;
+                OrientToVelocity(recycled.Root, entity, null, type);
+                // The pool is per type. Preserve the trail light's effectinfo hue from BuildLight.
+                if (recycled.Light is not null && GodotObject.IsInstanceValid(recycled.Light))
+                    LightBudget.SetOwnerVisible(recycled.Light, true);
+                if (recycled.DpLoop is not null && GodotObject.IsInstanceValid(recycled.DpLoop))
+                    recycled.DpLoop.StartLoop();
+                _visuals[entity.Index] = recycled;
+                entity.Presence ??= new ProjectilePresence(recycled.Root);
+                return recycled;
+            }
+        }
+
         var root = new Node3D { Name = $"proj#{entity.Index}_{type}" };
 
         // The real model (rocket.md3 / grenademodel.md3) when the host wired a factory and the content is
@@ -160,7 +197,11 @@ public partial class ProjectileRenderer : Node3D
         else
         {
             trails = BuildTrails(desc, Coords.ToGodot(entity.Velocity));
-            foreach (GpuParticles3D tr in trails) root.AddChild(tr);
+            foreach (GpuParticles3D tr in trails)
+            {
+                tr.SpeedScale = _trailScale;
+                root.AddChild(tr);
+            }
         }
 
         OmniLight3D? light = (DynamicLights && desc.HasLight) ? BuildLight(desc) : null;
@@ -169,8 +210,8 @@ public partial class ProjectileRenderer : Node3D
         LightBudget.Register(light, LightBudget.Role.Dynamic);
         if (light is not null) root.AddChild(light);
 
-        Vector3 startPos = Coords.ToGodot(entity.Origin);
-        root.Position = startPos;
+        Vector3 startPos2 = startPos;
+        root.Position = startPos2;
 
         AddChild(root);
 
@@ -182,8 +223,10 @@ public partial class ProjectileRenderer : Node3D
         OrientToVelocity(root, entity, null, type);
 
         // Looping fly sound (QC loopsound): rocket/electro/fireball/seeker/vehicle rockets.
+        VortexArena.Game.Audio.DpLoopEmitter? dpLoop = null;
+        bool nonDpAudioAttached = false;
         if (LoopSounds && !string.IsNullOrEmpty(desc.LoopSound))
-            AttachLoopSound(root, desc.LoopSound!);
+            dpLoop = AttachLoopSound(root, desc.LoopSound!, out nonDpAudioAttached);
 
         var visual = new Visual
         {
@@ -192,15 +235,14 @@ public partial class ProjectileRenderer : Node3D
             Body = body,
             Trails = trails,
             Light = light,
+            DpLoop = dpLoop,
+            Poolable = trails.Count == 0 && !nonDpAudioAttached && type != PType.RocketMinstaLaser,
             Type = type,
             SpinDegPerSec = desc.SpinDegPerSec,
-            LastPos = startPos,
+            LastPos = startPos2,
             Predictor = predictor,
             SegmentTrail = segmentTrail,
             TrailPos = entity.Origin,
-            // Electro orb only: anchor the (ltime-time) shrink pulse. The orb's death_time isn't networked, so
-            // cache spawn-time + g_balance_electro_secondary_lifetime (the orb's NextThink). Other types: 0 (no pulse).
-            DeathTime = type == PType.Electro ? Now() + ElectroOrbLifetime : 0f,
         };
         _visuals[entity.Index] = visual;
 
@@ -292,10 +334,22 @@ public partial class ProjectileRenderer : Node3D
                 continue;
             trail.Emitting = false;
             trail.Reparent(this, keepGlobalTransform: true);
-            float linger = (float)trail.Lifetime + 0.2f;
-            SceneTreeTimer t = GetTree().CreateTimer(linger);
-            GpuParticles3D trailRef = trail;
-            t.Timeout += () => { if (GodotObject.IsInstanceValid(trailRef)) trailRef.QueueFree(); };
+            _tails.Add((trail, (float)trail.Lifetime + 0.2f));
+        }
+
+        if (v.Poolable && GodotObject.IsInstanceValid(v.Root))
+        {
+            if (!_pool.TryGetValue(v.Type, out Stack<Visual>? stack))
+                _pool[v.Type] = stack = new Stack<Visual>(MaxPooledPerType);
+            if (stack.Count < MaxPooledPerType)
+            {
+                v.DpLoop?.StopLoop();
+                if (v.Light is not null && GodotObject.IsInstanceValid(v.Light))
+                    LightBudget.SetOwnerVisible(v.Light, false);
+                v.Root.Visible = false;
+                stack.Push(v);
+                return;
+            }
         }
 
         if (GodotObject.IsInstanceValid(v.Root))
@@ -312,15 +366,35 @@ public partial class ProjectileRenderer : Node3D
     //  Per-frame follow / interpolation
     // =================================================================================================
 
-    public override void _Process(double delta)
-    {
-        Process((float)delta);
-    }
+    public override void _ExitTree() => _pool.Clear();
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta) => Process((float)delta);
 
     /// <summary>Advance every visual toward its entity's current Quake origin (call once per frame).</summary>
     public void Process(float delta)
     {
         using var _projScope = VortexArena.Game.Client.FrameProfiler.Scope("proj"); // [profiling] projectile interp/spin
+        // Flight, trail segments and body roll share the same game-time step.
+        delta = ClientRenderTime.ScaleDelta(delta);
+
+        // GPU exhaust keeps simulating after impact. Scale both the emitter and its
+        // cleanup delay, even when the last projectile has left the scene.
+        bool scaleChanged = _trailScale != ClientRenderTime.Scale;
+        _trailScale = ClientRenderTime.Scale;
+        for (int i = _tails.Count - 1; i >= 0; i--)
+        {
+            var (trail, remaining) = _tails[i];
+            if (!GodotObject.IsInstanceValid(trail) || remaining <= delta)
+            {
+                if (GodotObject.IsInstanceValid(trail)) trail.QueueFree();
+                _tails.RemoveAt(i);
+                continue;
+            }
+            if (scaleChanged) trail.SpeedScale = _trailScale;
+            _tails[i] = (trail, remaining - delta);
+        }
         if (_visuals.Count == 0)
             return;
 
@@ -329,6 +403,8 @@ public partial class ProjectileRenderer : Node3D
         _iterBuffer.Clear();
         foreach (Visual v in _visuals.Values)
             _iterBuffer.Add(v);
+        float? orbGravity = null;
+        float orbBounce = 0.3f, orbStop = 0.05f;
         foreach (Visual v in _iterBuffer)
         {
             if (v.Entity.IsFreed)
@@ -339,7 +415,17 @@ public partial class ProjectileRenderer : Node3D
             if (!GodotObject.IsInstanceValid(v.Root))
                 continue;
 
+            if (scaleChanged)
+                foreach (GpuParticles3D trail in v.Trails)
+                    trail.SpeedScale = _trailScale;
+
+            // Even a zero-length prediction step can snap to a received snapshot.
+            if (delta == 0f)
+                continue;
+
             var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
+            Vector3 curPosG;
+            NVec3 curPosQ;
             if (Predict)
             {
                 // Client-side prediction (CSQC Projectile_Draw): snap to the latest authoritative origin and
@@ -349,37 +435,65 @@ public partial class ProjectileRenderer : Node3D
                 // interpolation delay or ease-in. Per the catalog, a detonate-on-impact flier stops at a wall and
                 // a gravity-free BOUNCEMISSILE reflects off it (world-only sweep) so the bolt doesn't overrun.
                 ProjectileCatalog.CollisionMode mode = ProjectileCatalog.CollisionFor(v.Type);
-                NVec3 predicted = mode == ProjectileCatalog.CollisionMode.None
-                    ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
-                    : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
-                        bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
-                v.Root.Position = Coords.ToGodot(predicted);
+                if (mode == ProjectileCatalog.CollisionMode.ElectroOrb)
+                {
+                    if (orbGravity is null)
+                    {
+                        var cvars = VortexArena.Common.Services.Api.Services?.Cvars;
+                        orbGravity = cvars?.Has("sv_gravity") == true ? cvars.GetFloat("sv_gravity") : 800f;
+                        if (Weapons.ByName("electro") is Electro electro)
+                        {
+                            // A configured zero selects the engine default in MoveTypePhysics.
+                            orbBounce = electro.Secondary.BounceFactor == 0f ? 0.5f : electro.Secondary.BounceFactor;
+                            orbStop = electro.Secondary.BounceStop == 0f ? 60f / 800f : electro.Secondary.BounceStop;
+                        }
+                    }
+                    curPosQ = v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceOrbDelegate,
+                        bounce: true, bounceFactor: orbBounce, zones: zones,
+                        gravity: orbGravity.Value, bounceStop: orbStop);
+                }
+                else
+                {
+                    curPosQ = mode == ProjectileCatalog.CollisionMode.None
+                        ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
+                        : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
+                            bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
+                }
+                curPosG = Coords.ToGodot(curPosQ);
+                v.Root.Position = curPosG;
             }
             else
             {
                 // Fallback (cl_projectile_prediction 0): the old exponential ease toward the networked origin,
                 // kept for A/B feel-testing. Smooths jitter but trails the true position and eases in at spawn.
+                Vector3 prevPos = v.LastPos;
                 Vector3 target = Coords.ToGodot(v.Entity.Origin);
-                float dist2 = v.Root.Position.DistanceSquaredTo(target);
-                if (dist2 > 256f * 256f || WarpzoneView.TryUnfold(zones, Coords.ToQuake(v.Root.Position), v.Entity.Origin, out _))
-                    v.Root.Position = target;
+                float dist2 = prevPos.DistanceSquaredTo(target);
+                if (dist2 > 256f * 256f || WarpzoneView.TryUnfold(zones, Coords.ToQuake(prevPos), v.Entity.Origin, out _))
+                    curPosG = target;
                 else
-                    v.Root.Position = v.Root.Position.Lerp(target, Mathf.Clamp(delta * 30f, 0f, 1f));
+                    curPosG = prevPos.Lerp(target, Mathf.Clamp(delta * 30f, 0f, 1f));
+                v.Root.Position = curPosG;
+                curPosQ = Coords.ToQuake(curPosG);
             }
 
+            v.DpLoop?.UpdateOriginQuake(curPosQ);
+
             var velocity = Predict ? v.Predictor.Velocity : v.Entity.Velocity;
-            OrientToVelocity(v.Root, v.Entity, v.Root.Position - v.LastPos, v.Type, velocity);
-            v.LastPos = v.Root.Position;
+            OrientToVelocity(v.Root, v.Entity, curPosG - v.LastPos, v.Type, velocity);
+            v.LastPos = curPosG;
 
             if (v.Type is PType.Crylink or PType.CrylinkBouncing)
                 ApplyCrylinkAlpha(v, Mathf.Clamp(v.Entity.Alpha, 0f, 1f));
+
+            Effects?.WeaponsFx?.Projectile(v.Type, curPosG, velocity, v.FadeAlpha);
 
             // Faithful trail segment (DP CL_ParticleTrail): feed this frame's flight segment to the sim —
             // its trailspacing stepping + shared accumulator make the per-frame calls compose into the
             // exact DP trail density regardless of frame rate or projectile speed.
             if (v.SegmentTrail is not null)
             {
-                NVec3 cur = Coords.ToQuake(v.Root.Position);
+                NVec3 cur = curPosQ;
                 if (Predict && v.Predictor.EntryPoint is { } entry && v.Predictor.ExitPoint is { } exit)
                 {
                     Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, entry, v.Entity.Velocity, v.FadeAlpha);
@@ -394,7 +508,7 @@ public partial class ProjectileRenderer : Node3D
                     Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, hit, t.Inverse().Rotate(velocity), v.FadeAlpha);
                     v.TrailPos = t.TransformOrigin(hit);
                 }
-                else if (NVec3.DistanceSquared(cur, v.TrailPos) > 256f * 256f
+                else if (ProjectilePredictor.TrailDiscontinuity(cur - v.TrailPos, v.Entity.Velocity, delta)
                     || WarpzoneView.TryUnfold(zones, cur, v.TrailPos, out _))
                     v.TrailPos = cur;
                 NVec3 seg = cur - v.TrailPos;
@@ -403,20 +517,6 @@ public partial class ProjectileRenderer : Node3D
                     Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, cur, velocity, v.FadeAlpha);
                     v.TrailPos = cur;
                 }
-            }
-
-            // Electro orb expiry shrink (QC electro_orb_draw, electro.qc:32: ...*bound(0,(ltime-time)*4,1)).
-            // As the orb's remaining lifetime drops below 0.25s the body scales toward 0; outside that window the
-            // factor stays 1 so the static scale is unchanged. Guarded on PType.Electro so no other projectile's
-            // scale animates. Applied BEFORE the spin so the local roll keeps composing on the freshly-set scale.
-            if (v.Type == PType.Electro && v.Body is not null && v.DeathTime > 0f
-                && GodotObject.IsInstanceValid(v.Body))
-            {
-                float remaining = v.DeathTime - Now();
-                float scaleFactor = Mathf.Clamp(remaining * 4f, 0f, 1f);
-                float baseScale = ProjectileCatalog.DescOf(v.Type).ModelScale;
-                if (baseScale is <= 0f or 1f) baseScale = 1f;
-                v.Body.Scale = Vector3.One * (baseScale * scaleFactor);
             }
 
             // Spin/tumble the body locally on top of the velocity-aligned root (QC Projectile_Draw rot /
@@ -430,24 +530,19 @@ public partial class ProjectileRenderer : Node3D
     /// predicted projectiles collide with the map. World-only (CSQC <c>move_nomonsters = MOVE_WORLDONLY</c>):
     /// a point sweep against map geometry, ignoring entities. On a listen server this is the real BSP; on a
     /// pure client (flat-floor stub / headless) <c>Api.Services</c> is null and it reports no hit (fly straight).</summary>
-    private static readonly VortexArena.Net.ProjectileWorldTrace TraceWorldDelegate = TraceWorld;
+    private static readonly ProjectileWorldTrace TraceWorldDelegate = static (start, end) => TraceWorld(start, end, NVec3.Zero);
+    private static readonly ProjectileWorldTrace TraceOrbDelegate = static (start, end) => TraceWorld(start, end, new NVec3(4f));
 
-    private static VortexArena.Net.ProjectileTraceHit TraceWorld(NVec3 start, NVec3 end)
+    private static VortexArena.Net.ProjectileTraceHit TraceWorld(NVec3 start, NVec3 end, NVec3 halfSize)
     {
         if (VortexArena.Common.Services.Api.Services is null)
             return new VortexArena.Net.ProjectileTraceHit(false, end, default);
         VortexArena.Common.Services.TraceResult tr = VortexArena.Common.Services.Api.Trace.Trace(
-            start, NVec3.Zero, NVec3.Zero, end, MoveFilter.WorldOnly, null);
+            start, -halfSize, halfSize, end, MoveFilter.WorldOnly, null);
         return tr.Fraction < 1f
             ? new VortexArena.Net.ProjectileTraceHit(true, tr.EndPos, tr.PlaneNormal)
             : new VortexArena.Net.ProjectileTraceHit(false, end, default);
     }
-
-    /// <summary>Current client clock time (mirrors <c>ClientWorld.Now</c>): the simulation clock the electro orb's
-    /// cached <see cref="Visual.DeathTime"/> is measured against. 0 in a headless/clockless harness — there the
-    /// orb's <see cref="Visual.DeathTime"/> is also seeded from this same 0, so the shrink stays inert (factor 1).</summary>
-    private static float Now()
-        => VortexArena.Common.Services.Api.Services?.Clock?.Time ?? 0f;
 
     private static void ApplySpin(Node3D body, Vector3 spinDegPerSec, float delta)
     {
@@ -488,22 +583,79 @@ public partial class ProjectileRenderer : Node3D
     // _trailResCache / _glowTexture pattern; removes the CapsuleMesh/SphereMesh + StandardMaterial3D allocs per
     // spawn (and the first-of-a-color pipeline compile churn) in a firefight.
     private static readonly Dictionary<(BodyFamily, int), (Mesh Mesh, StandardMaterial3D Mat)> _bodyResCache = new();
+    private static readonly object _bodyResGate = new();
+    private static (ParticleProcessMaterial Proc, Mesh Mesh)? _sharedGenericTrailRes;
+
+    /// <summary>Off-thread safe: pre-build the shared procedural projectile body meshes/materials, glow sprite
+    /// texture, and Generic fallback trail resources so <see cref="BuildWarmupInstances"/> hits cache on main.</summary>
+    internal static void PrimeSharedResources()
+    {
+        _glowTexture ??= MakeGlowTexture();
+        var grenade = BodyMeshRes(BodyFamily.GrenadeMesh, ProjectileCatalog.DescOf(PType.Hookbomb).GlowColor);
+        _ = grenade.Mesh.GetRid();
+        _ = grenade.Mat.GetRid();
+        var rocket = BodyMeshRes(BodyFamily.RocketMesh, ProjectileCatalog.DescOf(PType.Hagar).GlowColor);
+        _ = rocket.Mesh.GetRid();
+        _ = rocket.Mat.GetRid();
+        if (_sharedGenericTrailRes is null)
+        {
+            ProjectileCatalog.Desc generic = ProjectileCatalog.DescOf(PType.Generic);
+            if (generic.Trail is { } c)
+            {
+                var tr = CreateTrailResources(c, sprite: null);
+                _ = tr.Proc.GetRid();
+                _ = tr.Mesh.GetRid();
+                if (tr.Mesh is PrimitiveMesh pm && pm.Material is { } mm)
+                    _ = mm.GetRid();
+                _sharedGenericTrailRes = tr;
+            }
+        }
+    }
+
+    private static (ParticleProcessMaterial Proc, Mesh Mesh) CreateTrailResources(
+        ProjectileCatalog.TrailParams c, Texture2D? sprite)
+    {
+        var mat = new ParticleProcessMaterial
+        {
+            Direction = Vector3.Up,
+            Spread = 25f,
+            InitialVelocityMin = 2f,
+            InitialVelocityMax = 10f,
+            Gravity = new Vector3(0f, c.Gravity, 0f),
+            ScaleMin = c.Scale * 0.5f,
+            ScaleMax = c.Scale,
+            Color = Colors.White,
+            EmissionShape = ParticleProcessMaterial.EmissionShapeEnum.Point,
+        };
+        var ramp = new Gradient();
+        ramp.SetColor(0, c.Color);
+        ramp.SetColor(1, new Color(c.Color.R, c.Color.G, c.Color.B, 0f));
+        mat.ColorRamp = new GradientTexture1D { Gradient = ramp };
+
+        var quad = new QuadMesh { Size = new Vector2(1f, 1f) };
+        quad.Material = Particles.ParticleSprite.Create(
+            c.Additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix, sprite);
+        return (mat, quad);
+    }
 
     /// <summary>Shared solid-body Mesh + material for a (family, color) — built once, reused across instances.</summary>
     private static (Mesh Mesh, StandardMaterial3D Mat) BodyMeshRes(BodyFamily family, Color color)
     {
         var key = (family, ColorKey5(color));
-        if (_bodyResCache.TryGetValue(key, out (Mesh Mesh, StandardMaterial3D Mat) res))
+        lock (_bodyResGate)
+        {
+            if (_bodyResCache.TryGetValue(key, out (Mesh Mesh, StandardMaterial3D Mat) res))
+                return res;
+            // Rocket = elongated capsule along forward (Godot -Z); grenade = sphere.
+            bool rocket = family == BodyFamily.RocketMesh;
+            Mesh mesh = rocket
+                ? new CapsuleMesh { Radius = 2.0f, Height = 12f }
+                : new SphereMesh { Radius = 3f, Height = 6f };
+            var mat = new StandardMaterial3D { AlbedoColor = color, Metallic = 0.4f, Roughness = 0.6f };
+            res = (mesh, mat);
+            _bodyResCache[key] = res;
             return res;
-        // Rocket = elongated capsule along forward (Godot -Z); grenade = sphere.
-        bool rocket = family == BodyFamily.RocketMesh;
-        Mesh mesh = rocket
-            ? new CapsuleMesh { Radius = 2.0f, Height = 12f }
-            : new SphereMesh { Radius = 3f, Height = 6f };
-        var mat = new StandardMaterial3D { AlbedoColor = color, Metallic = 0.4f, Roughness = 0.6f };
-        res = (mesh, mat);
-        _bodyResCache[key] = res;
-        return res;
+        }
     }
 
     /// <summary>Quantise a color to a 5-bit-per-channel cache key (matches <c>Decals.SolidTexture</c>) so a
@@ -646,56 +798,21 @@ public partial class ProjectileRenderer : Node3D
 
         if (!_trailResCache.TryGetValue(desc.Type, out (ParticleProcessMaterial Proc, Mesh Mesh) res))
         {
-            var mat = new ParticleProcessMaterial
+            if (desc.Type == PType.Generic && string.IsNullOrEmpty(desc.TrailEffect) && _sharedGenericTrailRes is { } prebuilt)
             {
-                // A non-zero direction is required for the spread cone to produce any spawn velocity — Direction
-                // Zero leaves the puffs pinned at the emit point. Drift them gently upward like real exhaust smoke.
-                Direction = Vector3.Up,
-                Spread = 25f,
-                InitialVelocityMin = 2f,
-                InitialVelocityMax = 10f,
-                Gravity = new Vector3(0f, c.Gravity, 0f),
-                ScaleMin = c.Scale * 0.5f,
-                ScaleMax = c.Scale,
-                // T2: the tint lives ONLY in the color ramp here; the base Color stays White so it isn't
-                // multiplied a second time (and the mesh AlbedoColor below is White too).
-                Color = Colors.White,
-                EmissionShape = ParticleProcessMaterial.EmissionShapeEnum.Point,
-            };
-            var ramp = new Gradient();
-            ramp.SetColor(0, c.Color);
-            ramp.SetColor(1, new Color(c.Color.R, c.Color.G, c.Color.B, 0f));
-            mat.ColorRamp = new GradientTexture1D { Gradient = ramp };
-
-            // Apply the real particlefont atlas sprite when the effectinfo catalog is mounted.
-            // The sprite defines the particle SHAPE (smoke wisps for TR_ROCKET, sparkle dots for TR_NEXUIZPLASMA,
-            // fire blobs for fireball trails, etc.) while c.Color continues to tint it — matching the
-            // StandardMaterial3D formula: albedo_texture × albedo_color × vertex_color_from_ramp.
-            Texture2D? sprite = !string.IsNullOrEmpty(desc.TrailEffect)
-                ? Effects?.QueryTrailSprite(desc.TrailEffect)
-                : null;
-
-            var quad = new QuadMesh { Size = new Vector2(1f, 1f) };
-            var meshMat = new StandardMaterial3D
-            {
-                ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-                Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-                BlendMode = c.Additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix,
-                BillboardMode = BaseMaterial3D.BillboardModeEnum.Particles,
-                // Particle billboarding discards per-particle scale unless this is set (godot#74897) — without it
-                // the trail puffs collapsed to a 1×1 dot and the rocket/grenade flew with no visible smoke.
-                BillboardKeepScale = true,
-                VertexColorUseAsAlbedo = true,
-                AlbedoColor = Colors.White, // T2: tint via the ramp/vertex color only (de-compounded)
-            };
-            if (sprite is not null)
-            {
-                meshMat.AlbedoTexture = DisplayFramebuffer.ForEngine(sprite);   // stored values on a display-value buffer
-                meshMat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
+                res = prebuilt;
             }
-            quad.Material = meshMat;
-
-            res = (mat, quad);
+            else
+            {
+                // Apply the real particlefont atlas sprite when the effectinfo catalog is mounted.
+                // The sprite defines the particle SHAPE (smoke wisps for TR_ROCKET, sparkle dots for TR_NEXUIZPLASMA,
+                // fire blobs for fireball trails, etc.) while c.Color continues to tint it — matching the
+                // sprite shader: texture × tint × vertex color from the ramp.
+                Texture2D? sprite = !string.IsNullOrEmpty(desc.TrailEffect)
+                    ? Effects?.QueryTrailSprite(desc.TrailEffect)
+                    : null;
+                res = CreateTrailResources(c, sprite);
+            }
             _trailResCache[desc.Type] = res;
         }
 
@@ -735,17 +852,37 @@ public partial class ProjectileRenderer : Node3D
         Vector3 nominal = new(0f, 0f, -1200f);
         var list = new List<Node3D>();
         var warmedModels = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        var warmedProcedural = new HashSet<BodyFamily>();
         foreach (PType t in System.Enum.GetValues<PType>())
         {
             ProjectileCatalog.Desc d = ProjectileCatalog.DescOf(t);
-            list.Add(BuildBody(d));
-            // The real model body, deduped by path (elaser.mdl serves two types). Null-safe: headless /
-            // asset-less runs have no ModelFactory and skip straight past.
-            if (!string.IsNullOrEmpty(d.ModelPath) && warmedModels.Add(d.ModelPath!)
-                && BuildModelBody(d) is { } model)
-                list.Add(model);
-            foreach (GpuParticles3D e in BuildTrails(d, nominal))
-                list.Add(e);
+            // Match OnSpawn: when a real model body exists, it replaces the procedural stand-in. Dedupe
+            // procedural bodies by BodyFamily (color is a material/modulate uniform, not a shader variant).
+            bool hasModel = false;
+            if (!string.IsNullOrEmpty(d.ModelPath))
+            {
+                if (warmedModels.Add(d.ModelPath!))
+                {
+                    if (BuildModelBody(d) is { } model)
+                    {
+                        list.Add(model);
+                        hasModel = true;
+                    }
+                }
+                else
+                {
+                    hasModel = true;
+                }
+            }
+            if (!hasModel && warmedProcedural.Add(d.Body))
+                list.Add(BuildBody(d));
+            // Match OnSpawn: when faithful segment trails handle this projectile's trail, no GpuParticles3D
+            // trail emitters are ever instantiated at runtime (the faithful MultiMesh backend warms its own).
+            if (string.IsNullOrEmpty(d.TrailEffect) || Effects?.UseFaithfulTrails != true)
+            {
+                foreach (GpuParticles3D e in BuildTrails(d, nominal))
+                    list.Add(e);
+            }
         }
         return list;
     }
@@ -780,16 +917,28 @@ public partial class ProjectileRenderer : Node3D
     }
 
     /// <summary>Attach a looping spatial fly sound to the projectile root (QC <c>loopsound</c>). Graceful miss.</summary>
-    private void AttachLoopSound(Node3D root, string sample)
+    private VortexArena.Game.Audio.DpLoopEmitter? AttachLoopSound(Node3D root, string sample, out bool nonDpAudioAttached)
     {
+        nonDpAudioAttached = false;
         // snd_darkplaces 1: QC loopsound(proj, CH_SHOTS_SINGLE, sample, VOL_BASE, ATTEN_NORM) as a looping channel
         // of DarkPlaces' mixer that rides the projectile (game/audio/DpLoopEmitter.cs).
         if (VortexArena.Game.Audio.DpNative.Active && VortexArena.Game.Audio.DpNative.Bank(DpAudioLoader ?? AudioLoader) is { } bank)
         {
             if (bank.Get(sample, forPlay: true) is { Failed: false } sfx)
-                root.AddChild(new VortexArena.Game.Audio.DpLoopEmitter { Name = "FlySound", Sfx = sfx, Volume = 0.7f, Attenuation = 0.5f });
-            return;
+            {
+                var emitter = new VortexArena.Game.Audio.DpLoopEmitter { Name = "FlySound", Sfx = sfx, Volume = 0.7f, Attenuation = 0.5f, ExternallyDriven = true };
+                root.AddChild(emitter);
+                return emitter;
+            }
+            return null;
         }
+        nonDpAudioAttached = true;
+        AttachLegacyLoopSound(root, sample);
+        return null;
+    }
+
+    private void AttachLegacyLoopSound(Node3D root, string sample)
+    {
         AudioStream? stream = LoadLoopStream(sample);
         if (stream is null)
             return;
@@ -826,17 +975,22 @@ public partial class ProjectileRenderer : Node3D
     private static ImageTexture MakeGlowTexture()
     {
         const int size = 32;
-        var img = Image.CreateEmpty(size, size, false, Image.Format.Rgba8);
+        var bytes = new byte[size * size * 4];
         float c = (size - 1) * 0.5f;
+        int o = 0;
         for (int y = 0; y < size; y++)
         for (int x = 0; x < size; x++)
         {
             float dx = (x - c) / c, dy = (y - c) / c;
-            float d = Mathf.Sqrt(dx * dx + dy * dy);
-            float a = Mathf.Clamp(1f - d, 0f, 1f);
+            float d = MathF.Sqrt(dx * dx + dy * dy);
+            float a = Math.Clamp(1f - d, 0f, 1f);
             a *= a; // sharpen the core
-            img.SetPixel(x, y, new Color(1f, 1f, 1f, a));
+            bytes[o++] = 255;
+            bytes[o++] = 255;
+            bytes[o++] = 255;
+            bytes[o++] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
         }
+        var img = Image.CreateFromData(size, size, false, Image.Format.Rgba8, bytes);
         return ImageTexture.CreateFromImage(img);
     }
 

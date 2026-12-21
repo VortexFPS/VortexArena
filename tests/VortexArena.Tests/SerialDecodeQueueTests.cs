@@ -45,6 +45,7 @@ public class SerialDecodeQueueTests
         foreach (Thread poster in posters) poster.Join();
 
         Assert.True(all.Wait(Wait), $"only {Volatile.Read(ref done)} of {Posters * PerPoster} jobs ran");
+        Assert.True(queue.StopAndJoin());
         Assert.Equal(0, overlaps);
         Assert.Single(threads);
         Assert.DoesNotContain(Environment.CurrentManagedThreadId, threads.Keys);
@@ -69,6 +70,7 @@ public class SerialDecodeQueueTests
         gate.Set();
 
         Assert.True(all.Wait(Wait));
+        Assert.True(queue.StopAndJoin());
         Assert.Equal(new[] { "now1", "now2", "bg1", "bg2" }, order.ToArray());
     }
 
@@ -83,7 +85,54 @@ public class SerialDecodeQueueTests
         queue.Post(after.Set, urgent: false);
 
         Assert.True(after.Wait(Wait));
+        Assert.True(queue.StopAndJoin());
         Exception failure = Assert.Single(failures);
         Assert.Equal("bad file", failure.Message);
+    }
+
+    [Fact]
+    public void Shutdown_before_first_decode_does_not_start_a_worker()
+    {
+        var queue = new SerialDecodeQueue("test-decode");
+        Assert.False(queue.StopAndJoin());
+        Assert.False(queue.Post(() => { }, urgent: true));
+        Assert.False(queue.StopAndJoin());
+    }
+
+    [Fact]
+    public void Shutdown_waits_for_the_active_decode_and_discards_both_backlogs()
+    {
+        var queue = new SerialDecodeQueue("test-decode");
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int completed = 0, unexpected = 0;
+        void Pending() => Interlocked.Increment(ref unexpected);
+
+        queue.Post(() =>
+        {
+            started.Set();
+            release.Wait();
+            Interlocked.Increment(ref completed);
+        }, urgent: false);
+        Assert.True(started.Wait(Wait));
+        queue.Post(Pending, urgent: true);
+        queue.Post(Pending, urgent: false);
+        var shutdown = new Thread(() => queue.StopAndJoin()) { IsBackground = true };
+        shutdown.Start();
+        try
+        {
+            // Once Post is refused the stop request has acquired the queue lock.
+            Assert.True(SpinWait.SpinUntil(() => !queue.Post(Pending, urgent: true), Wait));
+            Assert.True(shutdown.IsAlive);
+        }
+        finally
+        {
+            release.Set();
+        }
+        Assert.True(shutdown.Join(Wait));
+        Assert.Equal(1, completed);
+        Assert.Equal(0, unexpected);
+        Assert.False(queue.Post(Pending, urgent: false));
+        Assert.True(queue.StopAndJoin());
     }
 }

@@ -333,6 +333,8 @@ public partial class ModLayer : Control, IModHost
             _promptLayer.AddChild(_prompt);
         }
         _promptFor = request;
+        if (_promptLayer is not null)
+            VortexArena.Game.Client.CanvasLayerDetach.SetActive(_promptLayer, true);
         _prompt.Open(request);
         _print($"this server offers the mod '{HudText.Strip(request.Manifest.ModId)}' - answer the prompt, or use mod_allow / mod_deny");
     }
@@ -341,6 +343,8 @@ public partial class ModLayer : Control, IModHost
     {
         _promptFor = null;
         _prompt?.Close();
+        if (_promptLayer is not null)
+            VortexArena.Game.Client.CanvasLayerDetach.SetActive(_promptLayer, false);
     }
 
     private void Answer(string scope, bool allow)
@@ -579,6 +583,8 @@ public partial class ModLayer : Control, IModHost
             start = i + 1;
         }
         for (int i = used; i < _segments.Count; i++) _segments[i].Release();
+        if (GetParent() is CanvasLayer modCanvas)
+            VortexArena.Game.Client.CanvasLayerDetach.SetActive(modCanvas, used > 0);
 
         foreach ((int assetId, int channel, float volume, float pitch) in _pendingSounds) StartSound(assetId, channel, volume, pitch);
         _pendingSounds.Clear();

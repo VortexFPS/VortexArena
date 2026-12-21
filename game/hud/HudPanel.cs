@@ -94,8 +94,16 @@ public abstract partial class HudPanel : Control
     // call — and ResolveVisible calls it every frame for every CanBeOff panel (~25 panels x fps ≈ 4.5k string
     // allocations/s at 180 fps, all immediately garbage). Built once, lazily (PanelId is set after ctor).
     private string? _showCvarName;
+    private int _showCvarVer = int.MinValue;
+    private int _showCvarCached;
     protected int ShowModeCvar()
-        => Mathf.RoundToInt(GlobalF(_showCvarName ??= "hud_panel_" + PanelId, 0f));
+    {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _showCvarVer)
+            return _showCvarCached;
+        _showCvarVer = ver;
+        return _showCvarCached = Mathf.RoundToInt(GlobalF(_showCvarName ??= "hud_panel_" + PanelId, 0f));
+    }
 
     /// <summary>
     /// QC per-panel show gate — does <c>hud_panel_&lt;id&gt;</c> (plus any multi-value show-mode) permit this panel
@@ -142,8 +150,35 @@ public abstract partial class HudPanel : Control
     public virtual string DefaultBgBorder => HudLayoutDefaults.For(PanelId).Border;
     public virtual string DefaultEnable => HudLayoutDefaults.For(PanelId).Enable;
 
+    /// <summary>Monotonic dirty counter bumped whenever any <see cref="HudPanel"/> or <see cref="HudDock"/>
+    /// schedules a redraw, so <see cref="Hud"/>'s cached HUD SubViewport re-renders only on frames whose HUD
+    /// contents actually changed.</summary>
+    internal static ulong HudDirtyVersion { get; private set; }
+
+    internal static void NotifyHudDirty() => HudDirtyVersion++;
+
+    internal SubViewport? CacheViewport;
+
+    internal static string? LastDirtyPanelName { get; private set; }
+
+    /// <summary>Schedule a canvas redraw and mark the shared HUD cache dirty (only when visible and hosted inside the cache).</summary>
+    public new void QueueRedraw()
+    {
+        base.QueueRedraw();
+        if (Visible && CacheViewport is { } vp && GodotObject.IsInstanceValid(vp))
+        {
+            HudDirtyVersion++;
+            LastDirtyPanelName = PanelId;
+            vp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+        }
+    }
+
     /// <summary>Whether contents change every frame (health/ammo/timer/crosshair/killfeed). Unchanged.</summary>
     public virtual bool IsDynamic => true;
+
+    /// <summary>True when this panel currently has pixels to draw (used by <see cref="Hud"/>'s cached HUD blit
+    /// to skip blitting transparent rectangles for self-blanking panels when they are empty).</summary>
+    public virtual bool HasVisibleContent => true;
 
     /// <summary>(R8) This panel renders with its OWN alpha (e.g. the crosshair's <c>crosshair_alpha</c>) rather
     /// than the scoreboard panel-fade, so the manager must NOT stop re-recording it when the scoreboard is up.
@@ -213,6 +248,9 @@ public abstract partial class HudPanel : Control
     /// <summary>Post-fade foreground alpha for this frame (<c>Cfg.FgAlpha × hud_fade × panel_fade</c>).</summary>
     protected float LiveFgAlpha { get; private set; } = 0.9f;
 
+    internal float LastBgAlpha => LiveBgAlpha;
+    internal float LastFgAlpha => LiveFgAlpha;
+
     /// <summary>The panel's screen rectangle in absolute pixels. Mirrors QC <c>panel_pos</c>/<c>panel_size</c>.</summary>
     public Rect2 PanelRect { get; private set; }
 
@@ -225,6 +263,10 @@ public abstract partial class HudPanel : Control
 
     public override void _EnterTree()
     {
+        // All HudPanel per-frame updates run via DriveFrame(delta) from HudManager / EngineOverlay — remove
+        // every panel from Godot's C++ SceneTree process group (~25 fewer native->managed callbacks/frame).
+        SetProcess(false);
+
         // A HUD panel NEVER eats mouse input (QC hud_cursormode is off outside configure mode). This has to live
         // on the base, not on whoever adds the panel: a panel is laid out in viewport coordinates and the
         // screen-global ones (FpsPanel) are sized to the WHOLE viewport, so a panel left at Godot's default
@@ -378,8 +420,38 @@ public abstract partial class HudPanel : Control
     //  Live cvar accessors (MenuState.Cvars — same store the console + menu dialogs write)
     // -------------------------------------------------------------------------------------------------
 
+    // Per-panel cached cvar names & ChangeVersion-keyed float/string caches: avoids allocating
+    // $"hud_panel_{PanelId}_{suffix}" twice per CvarF call across every panel's NeedsRedraw/DrawPanel.
+    private System.Collections.Generic.Dictionary<string, string>? _cvarNames;
+    private System.Collections.Generic.Dictionary<string, (int Ver, float Val, float Fallback)>? _cvarFloats;
+    private System.Collections.Generic.Dictionary<string, (int Ver, string Val)>? _cvarStrs;
+
+    private string PanelCvarName(string suffix)
+    {
+        _cvarNames ??= new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.Ordinal);
+        if (!_cvarNames.TryGetValue(suffix, out string? full))
+        {
+            full = $"hud_panel_{PanelId}_{suffix}";
+            _cvarNames[suffix] = full;
+        }
+        return full;
+    }
+
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a raw string ("" when unset).</summary>
-    protected string CvarStr(string suffix) => MenuState.Cvars.GetString($"hud_panel_{PanelId}_{suffix}");
+    protected string CvarStr(string suffix)
+    {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0)
+        {
+            _cvarStrs ??= new System.Collections.Generic.Dictionary<string, (int, string)>(System.StringComparer.Ordinal);
+            if (_cvarStrs.TryGetValue(suffix, out var entry) && entry.Ver == ver)
+                return entry.Val;
+            string v = MenuState.Cvars.GetString(PanelCvarName(suffix));
+            _cvarStrs[suffix] = (ver, v);
+            return v;
+        }
+        return MenuState.Cvars.GetString(PanelCvarName(suffix));
+    }
 
     /// <summary>
     /// The mode of a DP-style <c>show*</c> visibility toggle: the menu-bound alias (<c>showfps</c>) when set,
@@ -412,8 +484,21 @@ public abstract partial class HudPanel : Control
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a float (unset → <paramref name="fallback"/>).</summary>
     protected float CvarF(string suffix, float fallback)
     {
-        string s = MenuState.Cvars.GetString($"hud_panel_{PanelId}_{suffix}");
-        return string.IsNullOrWhiteSpace(s) ? fallback : MenuState.Cvars.GetFloat($"hud_panel_{PanelId}_{suffix}");
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0)
+        {
+            _cvarFloats ??= new System.Collections.Generic.Dictionary<string, (int, float, float)>(System.StringComparer.Ordinal);
+            if (_cvarFloats.TryGetValue(suffix, out var entry) && entry.Ver == ver && entry.Fallback == fallback)
+                return entry.Val;
+            string name = PanelCvarName(suffix);
+            string s = MenuState.Cvars.GetString(name);
+            float val = string.IsNullOrWhiteSpace(s) ? fallback : MenuState.Cvars.GetFloat(name);
+            _cvarFloats[suffix] = (ver, val, fallback);
+            return val;
+        }
+        string rawName = PanelCvarName(suffix);
+        string raw = MenuState.Cvars.GetString(rawName);
+        return string.IsNullOrWhiteSpace(raw) ? fallback : MenuState.Cvars.GetFloat(rawName);
     }
 
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a bool (non-zero).</summary>
@@ -524,6 +609,16 @@ public abstract partial class HudPanel : Control
         DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), LiveBgAlpha, null, target);
     }
 
+    /// <summary>Paint the panel chrome scaled by an extra per-panel alpha factor (e.g. NotifyPanel's
+    /// scoreboard-overlap dimming in <c>notify.qc:79</c>). Respects the configure-mode pre-pass guard.</summary>
+    protected void DrawBackgroundScaled(float alphaScale, CanvasItem? target = null)
+    {
+        if (_configureBgDrawn) return;
+        float a = LiveBgAlpha * Mathf.Clamp(alphaScale, 0f, 1f);
+        if (a <= 0f) return;
+        DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), a, null, target);
+    }
+
     /// <summary>Paint the skin 9-slice border frame (QC <c>HUD_Panel_DrawBg</c>) around an explicit panel-local
     /// <paramref name="panelRect"/> at <paramref name="bgAlpha"/>. The full-panel <see cref="DrawBackground()"/>
     /// passes <c>(0,0,Size2)</c>; the weapons panel passes the shrunk owned-weapon grid rect so the frame
@@ -533,9 +628,9 @@ public abstract partial class HudPanel : Control
     /// <summary>As <see cref="DrawBackgroundRect(Rect2,float)"/>, but with an explicit frame colour — QC's
     /// <c>panel_bg_color</c> override (the scoreboard reassigns it to the TEAM colour around each team's table,
     /// scoreboard.qc:2688-2693, and restores it afterwards). Null keeps the resolved <c>Cfg.BgColor</c>.</summary>
-    protected void DrawBackgroundRect(Rect2 panelRect, float bgAlpha, Color? colorOverride, CanvasItem? target = null)
+    protected void DrawBackgroundRect(Rect2 panelRect, float bgAlpha, Color? colorOverride, CanvasItem? target = null, string? background = null)
     {
-        string bg = Cfg.Bg;
+        string bg = background ?? Cfg.Bg;
         if (string.IsNullOrEmpty(bg) || bg == "0") return; // luma: no frame for this panel
         Color src = colorOverride ?? Cfg.BgColor;
         var col = new Color(src.R, src.G, src.B);

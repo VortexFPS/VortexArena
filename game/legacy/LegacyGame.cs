@@ -137,7 +137,6 @@ public partial class LegacyGame : Node
     // The engine commands of this session ("+attack", "impulse", "+showscores", ...). Through a relay: on the
     // Xonotic menu's console the interpreter outlives the session and must not hold it (LegacySessionCommands).
     private readonly LegacySessionCommands _commands = new();
-    private Action<string, IReadOnlyList<string>>? _unknownCommandBefore;
     private bool _shutDown, _failed, _inGame, _loadingDismissed;
     private double _startedAt, _inGameAt = -1, _nextStatus, _autoJoinAfter;
     private double _timedemoStartedAt = -1;
@@ -223,12 +222,10 @@ public partial class LegacyGame : Node
         }
         else
         {
-            // Native menu demos use a fresh mount of the installed content and user packages.
-            // The browser's VFS is only used to read the recording itself.
+            // MountContentRoot mounts <DataDirectory>/maps/*.pk3 (Vortex Arena's bundled map/shared packs)
+            // beneath <DataDirectory> itself; on a stock Xonotic data directory it is identical to MountGameDir.
             _vfs = new VirtualFileSystem();
-            bool mounted = DemoFiles is null
-                ? _vfs.MountGameDir(DataDirectory)
-                : _vfs.MountContentRoot(DataDirectory);
+            bool mounted = _vfs.MountContentRoot(DataDirectory);
             if (DemoFiles is not null)
                 mounted |= _vfs.MountContentRoot(UserPaths.GameDir);
             if (!mounted)

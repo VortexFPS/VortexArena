@@ -50,7 +50,9 @@ public partial class WeatherSystem : Node3D
     private float _rescanIn;
     private bool _cvarsRegistered;
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _scope = FrameProfiler.Scope("weather"); // [profiling] §18: out of proc:other
         if (Api.Services is null)
@@ -217,16 +219,8 @@ public partial class WeatherSystem : Node3D
         return quad;
     }
 
-    private static StandardMaterial3D WeatherMaterial(BaseMaterial3D.BillboardModeEnum billboard) => new()
-    {
-        ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-        Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-        BlendMode = BaseMaterial3D.BlendModeEnum.Add,
-        BillboardMode = billboard,
-        BillboardKeepScale = true,
-        VertexColorUseAsAlbedo = true,
-        DisableReceiveShadows = true,
-    };
+    private static ShaderMaterial WeatherMaterial(BaseMaterial3D.BillboardModeEnum billboard)
+        => Particles.ParticleSprite.Create(BaseMaterial3D.BlendModeEnum.Add, billboard: billboard);
 
     private static Color PaletteGray(int index)
     {

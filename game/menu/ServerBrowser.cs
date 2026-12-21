@@ -116,15 +116,7 @@ public sealed class ServerEntry
     /// <summary>Humans/slots, the QC players column (SLIST_FIELD_NUMHUMANS / maxclients).</summary>
     public string PlayersText => MaxPlayers > 0 ? $"{Humans}/{MaxPlayers}" : Humans.ToString();
 
-    /// <summary>
-    /// The ping as the browser reads it. <see cref="Ping"/> is -1 while no reply has come back, but the QC
-    /// has no such state: an entry the engine has not measured reads 0 out of the host cache, and every
-    /// consumer — the column text, the row colour, the sort — treats that as a real zero. Keeping the -1
-    /// internally means "unmeasured" is still distinguishable in code; this is what the UI uses.
-    /// </summary>
-    public int PingOrZero => System.Math.Max(0, Ping);
-
-    public string PingText => PingOrZero.ToString();
+    public string PingText => Ping < 0 ? "-" : Ping.ToString();
 }
 
 
@@ -177,7 +169,7 @@ public sealed class MatchConfig
 /// Networking is intentionally decoupled: this model never opens a game connection itself. It exposes
 /// <see cref="ConnectRequested"/> (an "ip:port" string) which the host's net layer subscribes to and turns
 /// into a real connect. Same idea for Create Game via <see cref="MatchConfig"/> and the screen's StartGame
-/// callback. Owns a <see cref="MasterServerLink"/> UDP socket, hence <see cref="IDisposable"/>.
+/// callback. Owns a <see cref="ServerBrowserLink"/> UDP socket, hence <see cref="IDisposable"/>.
 /// </summary>
 public sealed class ServerBrowser : IDisposable
 {
@@ -205,9 +197,6 @@ public sealed class ServerBrowser : IDisposable
 
     private const int Protocol = GameIdentity.DpProtocol;
 
-    /// <summary>The challenge token echoed in getinfo probes (matches replies to our request / ping).</summary>
-    private const string InfoChallenge = "rebirth";
-
     /// <summary>
     /// The masters a stock Xonotic client asks: <c>sv_master1</c>-<c>4</c> from xonotic-common.cfg, then
     /// DarkPlaces' own <c>sv_masterextra1</c>-<c>2</c> (Xonotic blanks <c>sv_masterextra3</c>). Mutable so a
@@ -227,26 +216,14 @@ public sealed class ServerBrowser : IDisposable
     private readonly List<ServerEntry> _servers = new();
     private readonly List<string> _favoriteAddresses = new();
 
-    /// <summary>getinfo send time per "ip:port" target, for the ping column (reply time − send time).</summary>
-    private readonly Dictionary<string, long> _probeSent = new();
-
-    /// <summary>
-    /// The clock the ping column is measured against. A Stopwatch rather than <c>Environment.TickCount64</c>,
-    /// whose ~15.6 ms granularity on Windows is coarser than the difference between a good server and a great
-    /// one — it quantised most of the list onto the same handful of numbers.
-    /// </summary>
-    private static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
-    private static long NowMs => Clock.ElapsedMilliseconds;
-
     /// <summary>The shared UDP socket for master queries + per-server info probes. Lazily created on refresh.</summary>
-    private MasterServerLink? _link;
+    private ServerBrowserLink? _link;
 
     /// <summary>
     /// The IPv6 twin of <see cref="_link"/>, for the masters that publish only an IPv6 address (an IPv4 socket
-    /// cannot send to them). Null when the OS has no IPv6 stack; tried once per process.
+    /// cannot send to them). Null when the OS has no IPv6 stack.
     /// </summary>
-    private MasterServerLink? _link6;
-    private bool _link6Tried;
+    private ServerBrowserLink? _link6;
 
     /// <summary>The current server rows (read-only view for the UI).</summary>
     public IReadOnlyList<ServerEntry> Servers => _servers;
@@ -328,25 +305,27 @@ public sealed class ServerBrowser : IDisposable
     /// <summary>
     /// Ask each configured master for the Xonotic server list. Resolves every <c>host:port</c> in
     /// <see cref="Masters"/> (skipping any that fail to resolve) and sends a <c>getservers</c> query.
-    /// Results arrive asynchronously: <see cref="MasterServerLink.ServerListReceived"/> adds placeholder
-    /// rows and probes each server, and <see cref="MasterServerLink.InfoReceived"/> fills the details —
+    /// Results arrive asynchronously: <see cref="ServerBrowserLink.ServerListReceived"/> adds placeholder
+    /// rows and probes each server, and <see cref="ServerBrowserLink.InfoReceived"/> fills the details —
     /// both driven by <see cref="Poll"/>. Never throws.
     /// </summary>
     public void RefreshInternet()
     {
-        MasterServerLink? link = EnsureLink();
-        if (link is null)
-            return; // socket unavailable (e.g. no network) — already logged
-        MasterServerLink? link6 = EnsureLink6();
+        // Use new reply ports so a late packet cannot be timed against the next refresh.
+        CloseLinks();
+        _link = TryCreateLink(System.Net.Sockets.AddressFamily.InterNetwork);
+        if (_link is null) return;
+        if (System.Net.Sockets.Socket.OSSupportsIPv6)
+            _link6 = TryCreateLink(System.Net.Sockets.AddressFamily.InterNetworkV6);
 
         foreach (string master in Masters)
         {
-            if (!MasterAddress.TryResolve(master, allowIPv6: link6 is not null, out IPEndPoint? ep, out string? problem))
+            if (!MasterAddress.TryResolve(master, allowIPv6: _link6 is not null, out IPEndPoint? ep, out string? problem))
             {
                 GD.Print($"[Menu] skipping master '{master}': {problem}");
                 continue;
             }
-            MasterServerLink target = ep!.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? link6! : link;
+            ServerBrowserLink target = ep!.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? _link6! : _link;
             // One line per master, not per game: both queries fail together when the route is missing (an
             // IPv6-only master on a machine whose IPv6 has no route out says "network is unreachable" here).
             try
@@ -378,92 +357,43 @@ public sealed class ServerBrowser : IDisposable
         }
     }
 
-    /// <summary>
-    /// Lazily create the shared <see cref="MasterServerLink"/> and wire its events to populate the list.
-    /// Returns null if the socket can't be opened (the internet path is then simply skipped). The handlers
-    /// are attached exactly once, on first creation, so repeated <see cref="Refresh"/> calls don't stack
-    /// duplicate subscriptions.
-    /// </summary>
-    private MasterServerLink? EnsureLink()
+    private ServerBrowserLink? TryCreateLink(System.Net.Sockets.AddressFamily family)
     {
-        if (_link is not null)
-            return _link;
+        ServerBrowserLink link;
         try
         {
-            _link = CreateLink(System.Net.Sockets.AddressFamily.InterNetwork);
-            return _link;
+            link = new ServerBrowserLink(family);
         }
         catch (Exception e)
         {
-            GD.Print($"[Menu] internet server query unavailable: {e.Message}");
+            GD.Print($"[Menu] {family} server query unavailable: {e.Message}");
             return null;
         }
-    }
-
-    /// <summary>
-    /// The IPv6 link, created on first use; null (logged once) when the OS has no IPv6 stack. Opening it says
-    /// nothing about whether IPv6 has a route out — that shows up as a failed send in <see cref="RefreshInternet"/>.
-    /// </summary>
-    private MasterServerLink? EnsureLink6()
-    {
-        if (_link6 is not null || _link6Tried)
-            return _link6;
-        _link6Tried = true;
-        if (!System.Net.Sockets.Socket.OSSupportsIPv6)
-        {
-            GD.Print("[Menu] no IPv6 on this machine: IPv6-only masters are skipped.");
-            return null;
-        }
-        try
-        {
-            _link6 = CreateLink(System.Net.Sockets.AddressFamily.InterNetworkV6);
-        }
-        catch (Exception e)
-        {
-            GD.Print($"[Menu] no IPv6 socket ({e.Message}): IPv6-only masters are skipped.");
-        }
-        return _link6;
-    }
-
-    /// <summary>
-    /// A link of <paramref name="family"/> with the list-populating handlers attached. Each link is created
-    /// once, so repeated <see cref="Refresh"/> calls don't stack duplicate subscriptions.
-    /// </summary>
-    private MasterServerLink CreateLink(System.Net.Sockets.AddressFamily family)
-    {
-        // The master hands back on the order of a thousand servers and we probe them all at once, so the
-        // replies arrive in a burst. Draining only the stock 64 per frame would make the ping column read
-        // "how deep in the queue this reply was" instead of "how far away this server is" — every row
-        // landing on the same handful of values. See MaxPacketsPerPoll.
-        var link = new MasterServerLink(0, family) { MaxPacketsPerPoll = 4096 };
 
         // A master answered: add a placeholder row per server and probe each for its details/ping. A getservers
         // list holds IPv4 servers only (even from an IPv6 master), so the probes go out on the IPv4 link.
         link.ServerListReceived += servers =>
         {
-            MasterServerLink probe = _link ?? link;
+            ServerBrowserLink probe = _link ?? link;
             foreach ((IPAddress ip, int port) in servers)
             {
                 string address = $"{ip}:{port}";
-                if (!_servers.Exists(s => s.Address == address))
-                    AddAndReturn(new ServerEntry { Name = address, Address = address });
                 try
                 {
-                    _probeSent[address] = NowMs;
-                    probe.RequestInfo(new IPEndPoint(ip, port), InfoChallenge);
+                    if (probe.Probe(new IPEndPoint(ip, port)) && !_servers.Exists(s => s.Address == address))
+                        AddAndReturn(new ServerEntry { Name = address, Address = address });
                 }
                 catch (Exception e) { GD.Print($"[Menu] info probe to {address} failed: {e.Message}"); }
             }
         };
 
         // A server answered our probe: find/create its row and populate it from the infostring.
-        link.InfoReceived += (from, info) =>
+        link.InfoReceived += (from, info, ping) =>
         {
             string address = $"{from.Address}:{from.Port}";
             ServerEntry entry = _servers.Find(s => s.Address == address)
                                 ?? AddAndReturn(new ServerEntry { Address = address });
-            if (_probeSent.TryGetValue(address, out long sent))
-                entry.Ping = (int)Math.Min(int.MaxValue, NowMs - sent);
+            entry.Ping = ping;
             PopulateFromInfo(entry, info);
         };
 
@@ -653,86 +583,34 @@ public sealed class ServerBrowser : IDisposable
     /// <summary>The heading a category draws (the CTX'd SLCAT^ strings of serverlist.qh:150).</summary>
     public static string CategoryTitle(ServerCategory cat) => Localization.Tr(ServerListInfo.CategoryTitle(cat));
 
-    /// <summary>
-    /// Best-effort LAN discovery: broadcast the real DP <c>getinfo</c> probe and collect immediate replies.
-    /// Returns whatever answered within a short, non-blocking poll window. The probe is the exact wire
-    /// format a VortexArena server's getinfo handler answers — a 4×<c>0xFF</c> marker + <c>"getinfo rebirth"</c>
-    /// (via <see cref="MasterServerProtocol.EncodeGetInfo"/>) — and replies are decoded with
-    /// <see cref="MasterServerProtocol.ParseInfoResponse"/>, so a server only has to answer the standard
-    /// getinfo to show up. Any networking error is swallowed (discovery is strictly best-effort).
-    /// </summary>
+    // Preserve the short LAN discovery window. Each port has its own send time and the 10 ms
+    // sleep between polls no longer gets counted as network latency.
     private IReadOnlyList<ServerEntry> QueryLan()
     {
         var found = new List<ServerEntry>();
-        var udp = new PacketPeerUdp();
         try
         {
-            udp.SetBroadcastEnabled(true);
-            // Bind to an ephemeral port so replies have somewhere to land.
-            if (udp.Bind(0) != Error.Ok)
-                return found;
-
-            // The standard DP connectionless info probe: 4×0xFF + "getinfo rebirth" — broadcast across the
-            // small discovery range (a host answers on gamePort+1..+8, since ENet owns the game port itself).
-            byte[] probe = MasterServerProtocol.EncodeGetInfo(InfoChallenge);
-            long sentAt = NowMs;
+            using var lan = new ServerBrowserLink();
+            lan.InfoReceived += (from, info, ping) =>
+            {
+                var entry = new ServerEntry { Address = from.ToString(), IsLan = true, Ping = ping };
+                PopulateFromInfo(entry, info);
+                found.Add(entry);
+            };
             for (int port = LanDiscoveryPort; port < LanDiscoveryPort + LanSweepRange; port++)
-            {
-                udp.SetDestAddress("255.255.255.255", port);
-                udp.PutPacket(probe);
-            }
+                lan.Probe(new IPEndPoint(IPAddress.Broadcast, port));
 
-            // Check a handful of times with a tiny sleep between — total well under one frame's worth of
-            // stall, and only when the user explicitly hit Refresh. (UDP packets are available immediately;
-            // PacketPeerUdp surfaces them through GetAvailablePacketCount without an explicit poll step.)
-            for (int attempt = 0; attempt < 5; attempt++)
+            for (int attempt = 0; attempt < 5 && found.Count == 0; attempt++)
             {
-                while (udp.GetAvailablePacketCount() > 0)
-                {
-                    byte[] packet = udp.GetPacket();
-                    string fromIp = udp.GetPacketIP();
-                    int fromPort = udp.GetPacketPort();
-                    if (TryParseLanInfo(packet, fromIp, fromPort, out ServerEntry entry))
-                    {
-                        entry.Ping = (int)Math.Min(int.MaxValue, NowMs - sentAt);
-                        found.Add(entry);
-                    }
-                }
-                if (found.Count > 0)
-                    break;
                 OS.DelayMsec(10);
+                lan.Poll();
             }
         }
         catch (Exception e)
         {
             GD.Print($"[Menu] LAN discovery unavailable: {e.Message}");
         }
-        finally
-        {
-            udp.Close();
-        }
         return found;
-    }
-
-    /// <summary>
-    /// Decode a LAN server's reply using the shared DP codec: confirm the 4×<c>0xFF</c> OOB marker and an
-    /// <c>infoResponse</c>, then map the infostring onto a row. Returns false for any datagram that isn't a
-    /// well-formed infoResponse (e.g. an in-band packet or unrelated traffic).
-    /// </summary>
-    private bool TryParseLanInfo(byte[] packet, string ip, int port, out ServerEntry entry)
-    {
-        entry = new ServerEntry { Address = $"{ip}:{port}", IsLan = true };
-
-        // Gate on the connectionless marker so non-OOB traffic on the port is ignored.
-        if (!MasterServerProtocol.TryStripOob(packet, out _))
-            return false;
-
-        IReadOnlyDictionary<string, string> info = MasterServerProtocol.ParseInfoResponse(packet);
-        if (info.Count == 0)
-            return false; // not an infoResponse (or empty) — nothing to show
-
-        PopulateFromInfo(entry, info);
-        return true;
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -873,12 +751,13 @@ public sealed class ServerBrowser : IDisposable
     // -------------------------------------------------------------------------------------------------
 
     /// <summary>Release the master-server UDP socket. Idempotent; safe to call when no query ever ran.</summary>
-    public void Dispose()
+    public void Dispose() => CloseLinks();
+
+    private void CloseLinks()
     {
         _link?.Dispose();
         _link = null;
         _link6?.Dispose();
         _link6 = null;
-        _link6Tried = false;
     }
 }

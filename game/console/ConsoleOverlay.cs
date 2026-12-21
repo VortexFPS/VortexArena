@@ -41,11 +41,11 @@ namespace VortexArena.Game.Console;
 /// </list>
 ///
 /// <h3>Input model</h3>
-/// <para><see cref="_Input"/> grabs backtick (toggle), Escape (close) and the modified mouse wheel; everything
+/// <para><see cref="_Input"/> handles toggle, Escape, copy, paste and the modified mouse wheel. Everything
 /// else arrives at the focused input line and is routed through <see cref="HandleKey"/> — one place holding the
 /// whole <c>Key_Console</c> + <c>Key_Parse_CommonKeys</c> key map (history, history search, scrollback paging,
 /// completion, text zoom, line editing). Keys DP has that Godot's <see cref="LineEdit"/> already implements
-/// natively (word-wise caret motion, Home/End, clipboard, undo) are left to it.</para>
+/// natively (word-wise caret motion, Home/End, cut, undo) are left to it.</para>
 /// <para>The play path (<c>NetGame</c>) independently freezes gameplay input on
 /// <see cref="ConsoleState.IsOpen"/> (its polled WASD is not stopped by event consumption). The mouse is freed
 /// while open and restored via the host's <c>shouldCaptureOnClose</c> on close.</para>
@@ -749,6 +749,7 @@ public partial class ConsoleOverlay : CanvasLayer
         // The drop-down itself. ClipContents is what lets the background layers be drawn full-screen-sized with
         // their bottom edge at the console's bottom (DP's `lines - vid_conheight` origin) and simply be cut off.
         _panel = new Control { Name = "ConsolePanel", Visible = false, ClipContents = true };
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, false);
         _panel.AnchorLeft = 0f; _panel.AnchorTop = 0f; _panel.AnchorRight = 1f; _panel.AnchorBottom = 0f;
         // Stop, not Pass: while the drop-down is showing it must absorb clicks that land on it rather than
         // letting them through to the menu behind. Children (the scrollback's text selection, the input line)
@@ -808,6 +809,18 @@ public partial class ConsoleOverlay : CanvasLayer
         _input.AddThemeStyleboxOverride("normal", new StyleBoxEmpty());
         _input.AddThemeStyleboxOverride("focus", new StyleBoxEmpty());
         _input.HandleKey = HandleKey;
+        // Only one selection owns Copy. The scrollback is selectable without taking keyboard
+        // focus, so Godot won't clear the other control's selection for us.
+        _output.GuiInput += ev =>
+        {
+            if (ev is InputEventMouseButton { Pressed: true, ButtonIndex: MouseButton.Left })
+                _input.Deselect();
+        };
+        _input.GuiInput += ev =>
+        {
+            if (ev is InputEventMouseButton { Pressed: true, ButtonIndex: MouseButton.Left })
+                _output.Deselect();
+        };
         inputRow.AddChild(_input);
 
         // DP draws `engineversion` in red on the console's LAST line, below the input (Con_DrawConsole).
@@ -979,6 +992,29 @@ public partial class ConsoleOverlay : CanvasLayer
             return;
         }
 
+        // The scrollback never receives keyboard focus. Route Copy to the selected control
+        // here and let LineEdit handle its usual editing shortcuts (including Cut).
+        if (@event is InputEventKey { Pressed: true, AltPressed: false } key)
+        {
+            bool command = key.IsCommandOrControlPressed();
+            if (command && key.Keycode is Key.C or Key.Insert)
+            {
+                string selected = _input.HasSelection() ? _input.GetSelectedText() : _output.GetSelectedText();
+                if (selected.Length > 0)
+                    DisplayServer.ClipboardSet(selected);
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+            if ((command && key.Keycode == Key.V) || (key.ShiftPressed && key.Keycode == Key.Insert))
+            {
+                PasteText(DisplayServer.ClipboardGet());
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+            if (key.Keycode is not (Key.Ctrl or Key.Meta or Key.Shift or Key.Pageup or Key.Pagedown))
+                _output.Deselect();
+        }
+
         // DP Key_Console's wheel rules. The UNMODIFIED wheel is deliberately left to the scrollback widget's own
         // smooth scrolling — it already does the right thing, and fighting it would only make it worse. Ctrl
         // (one line) and Shift (a quarter page) are the DP-specific steps the widget has no equivalent for.
@@ -1009,6 +1045,7 @@ public partial class ConsoleOverlay : CanvasLayer
     {
         if (IsOpen)
             return;
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, true);
         _panel.Visible = true;
         ConsoleState.IsOpen = true;               // freezes the play path's polled input + fires release-all
         MouseCapture.SetWantCapture(false);        // free the cursor for typing (focus-gated in MouseCapture)
@@ -1023,7 +1060,9 @@ public partial class ConsoleOverlay : CanvasLayer
         if (!IsOpen)
             return;
         _panel.Visible = false;
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, false);
         ConsoleState.IsOpen = false;
+        _output.Deselect();
         _input.ReleaseFocus();
         // Want the cursor recaptured only if a match is live and not paused; otherwise leave it free (menu).
         // MouseCapture only actually grabs while the window is focused.
@@ -1280,9 +1319,6 @@ public partial class ConsoleOverlay : CanvasLayer
             case Key.H when ctrl:                       // readline ^h: backspace
                 Backspace();
                 return true;
-            case Key.V when ctrl:                       // DP's paste, which folds newlines into `; ` separators
-                PasteClipboard();
-                return true;
 
             // ---- scrollback ----
             case Key.Pageup when ctrl:
@@ -1398,15 +1434,21 @@ public partial class ConsoleOverlay : CanvasLayer
     /// copied out of a config pastes as one runnable line instead of being silently truncated at the first
     /// break, which is what a plain single-line paste would do.
     /// </summary>
-    private void PasteClipboard()
+    private void PasteText(string clip)
     {
-        string clip = DisplayServer.ClipboardGet() ?? "";
-        if (clip.Length == 0)
+        if (string.IsNullOrEmpty(clip))
             return;
-        string flat = clip.Replace("\r\n", "; ").Replace('\n', ';').Replace('\r', ';').Replace('\t', ' ');
-        int caret = Math.Clamp(_input.CaretColumn, 0, _input.Text.Length);
-        _input.Text = _input.Text.Insert(caret, flat);
-        _input.CaretColumn = caret + flat.Length;
+        string flat = clip.ReplaceLineEndings("; ").Replace('\t', ' ');
+        // Godot columns count Unicode code points, unlike C# string offsets.
+        if (_input.HasSelection())
+        {
+            int from = _input.GetSelectionFromColumn();
+            _input.DeleteText(from, _input.GetSelectionToColumn());
+            _input.Deselect();
+            _input.CaretColumn = from;
+        }
+        _input.InsertTextAtCaret(flat);
+        _output.Deselect();
     }
 
     /// <summary>DP Ctrl+= / Ctrl+-: step <c>con_textsize</c> within its 1..128 bounds.</summary>

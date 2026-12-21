@@ -112,6 +112,8 @@ public partial class ScreenshotService : Node
     /// </summary>
     public override void _Input(InputEvent @event)
     {
+        if (@event is InputEventMouseMotion)
+            return;
         if (_interp is null || KeyCaptureButton.Capturing || QcKeyBinder.AnyGrabbing)
             return;
         string? cmd = BindInput.ResolvePress(@event);
@@ -208,9 +210,12 @@ public partial class ScreenshotService : Node
 
     /// <summary>Build the toast: a top-centered, outlined label on its own high CanvasLayer (above HUD/menu), so a
     /// screenshot confirmation is readable over any frame. Always-process so it shows while the menu pauses the tree.</summary>
+    private CanvasLayer? _toastLayer;
+
     private void BuildToast()
     {
         var layer = new CanvasLayer { Name = "ScreenshotToast", Layer = 200, ProcessMode = ProcessModeEnum.Always };
+        _toastLayer = layer;
         _toast = new Label
         {
             Visible = false,
@@ -227,6 +232,7 @@ public partial class ScreenshotService : Node
         _toast.AddThemeFontSizeOverride("font_size", 18);
         layer.AddChild(_toast);
         AddChild(layer);
+        CanvasLayerDetach.SetActive(layer, false);
     }
 
     /// <summary>Flash <paramref name="msg"/> on screen for a couple of seconds. The newest toast wins (the token
@@ -237,12 +243,16 @@ public partial class ScreenshotService : Node
             return;
         _toast.Text = msg;
         _toast.Visible = true;
+        CanvasLayerDetach.SetActive(_toastLayer, true);
         int token = ++_toastToken;
         // processAlways so the hide still fires while the menu has the tree paused.
         GetTree().CreateTimer(2.5, processAlways: true).Timeout += () =>
         {
             if (token == _toastToken && _toast is not null && GodotObject.IsInstanceValid(_toast))
+            {
                 _toast.Visible = false;
+                CanvasLayerDetach.SetActive(_toastLayer, false);
+            }
         };
     }
 

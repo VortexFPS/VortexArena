@@ -85,42 +85,47 @@ public sealed partial class CsqcBuiltins
         string? model = _host.ModelNameOf(edict);
         if (model is null) return false;
         QcVm vm = _vm;
+        int renderFlags = Int(vm.PeekFieldFloat(edict, _f.RenderFlags));
+        float lerpFrac = vm.PeekFieldFloat(edict, _f.LerpFrac);
+        float lerpFrac3 = vm.PeekFieldFloat(edict, _f.LerpFrac3);
+        float lerpFrac4 = vm.PeekFieldFloat(edict, _f.LerpFrac4);
+        const int RfUseAxis = 16;
         LegacyRenderEntity entity = new()
         {
             Edict = renderNumber,
             Model = model,
-            Origin = vm.FieldVector(edict, _f.Origin),
-            Angles = vm.FieldVector(edict, _f.Angles),
+            Origin = vm.PeekFieldVector(edict, _f.Origin),
+            Angles = vm.PeekFieldVector(edict, _f.Angles),
             // "for RF_USEAXIS entities, Predraw sets v_forward/v_right/v_up globals that are read by CSQC_AddRenderEdict"
-            AxisForward = _host.GetVector(_g.VForward),
-            AxisRight = _host.GetVector(_g.VRight),
-            AxisUp = _host.GetVector(_g.VUp),
-            Skin = Int(vm.FieldFloat(edict, _f.Skin)),
-            RenderFlags = Int(vm.FieldFloat(edict, _f.RenderFlags)),
-            Effects = Int(vm.FieldFloat(edict, _f.Effects)),
-            ColorMap = Int(vm.FieldFloat(edict, _f.ColorMap)),
-            Alpha = vm.FieldFloat(edict, _f.Alpha),
-            Scale = vm.FieldFloat(edict, _f.Scale),
-            ColorMod = vm.FieldVector(edict, _f.ColorMod),
-            GlowMod = vm.FieldVector(edict, _f.GlowMod),
-            Frame = vm.FieldFloat(edict, _f.Frame),
-            Frame2 = vm.FieldFloat(edict, _f.Frame2),
-            Frame3 = vm.FieldFloat(edict, _f.Frame3),
-            Frame4 = vm.FieldFloat(edict, _f.Frame4),
-            LerpFrac = vm.FieldFloat(edict, _f.LerpFrac),
-            LerpFrac3 = vm.FieldFloat(edict, _f.LerpFrac3),
-            LerpFrac4 = vm.FieldFloat(edict, _f.LerpFrac4),
-            Frame1Time = vm.FieldFloat(edict, _f.Frame1Time),
-            Frame2Time = vm.FieldFloat(edict, _f.Frame2Time),
-            Frame3Time = vm.FieldFloat(edict, _f.Frame3Time),
-            Frame4Time = vm.FieldFloat(edict, _f.Frame4Time),
-            SkeletonIndex = Int(vm.FieldFloat(edict, _f.SkeletonIndex)),
-            TagEntity = vm.FieldInt(edict, _f.TagEntity),
-            TagIndex = Int(vm.FieldFloat(edict, _f.TagIndex)),
-            ShaderTime = vm.FieldFloat(edict, _f.ShaderTime),
-            ModelLightAmbient = vm.FieldVector(edict, _f.ModelLightAmbient),
-            ModelLightDiffuse = vm.FieldVector(edict, _f.ModelLightDiffuse),
-            ModelLightDir = vm.FieldVector(edict, _f.ModelLightDir),
+            AxisForward = (renderFlags & RfUseAxis) != 0 ? _host.GetVector(_g.VForward) : default,
+            AxisRight = (renderFlags & RfUseAxis) != 0 ? _host.GetVector(_g.VRight) : default,
+            AxisUp = (renderFlags & RfUseAxis) != 0 ? _host.GetVector(_g.VUp) : default,
+            Skin = Int(vm.PeekFieldFloat(edict, _f.Skin)),
+            RenderFlags = renderFlags,
+            Effects = Int(vm.PeekFieldFloat(edict, _f.Effects)),
+            ColorMap = Int(vm.PeekFieldFloat(edict, _f.ColorMap)),
+            Alpha = vm.PeekFieldFloat(edict, _f.Alpha),
+            Scale = vm.PeekFieldFloat(edict, _f.Scale),
+            ColorMod = vm.PeekFieldVector(edict, _f.ColorMod),
+            GlowMod = vm.PeekFieldVector(edict, _f.GlowMod),
+            Frame = vm.PeekFieldFloat(edict, _f.Frame),
+            Frame2 = lerpFrac != 0f ? vm.PeekFieldFloat(edict, _f.Frame2) : 0f,
+            Frame3 = lerpFrac3 != 0f ? vm.PeekFieldFloat(edict, _f.Frame3) : 0f,
+            Frame4 = lerpFrac4 != 0f ? vm.PeekFieldFloat(edict, _f.Frame4) : 0f,
+            LerpFrac = lerpFrac,
+            LerpFrac3 = lerpFrac3,
+            LerpFrac4 = lerpFrac4,
+            Frame1Time = vm.PeekFieldFloat(edict, _f.Frame1Time),
+            Frame2Time = lerpFrac != 0f ? vm.PeekFieldFloat(edict, _f.Frame2Time) : 0f,
+            Frame3Time = lerpFrac3 != 0f ? vm.PeekFieldFloat(edict, _f.Frame3Time) : 0f,
+            Frame4Time = lerpFrac4 != 0f ? vm.PeekFieldFloat(edict, _f.Frame4Time) : 0f,
+            SkeletonIndex = Int(vm.PeekFieldFloat(edict, _f.SkeletonIndex)),
+            TagEntity = vm.PeekFieldInt(edict, _f.TagEntity),
+            TagIndex = Int(vm.PeekFieldFloat(edict, _f.TagIndex)),
+            ShaderTime = vm.PeekFieldFloat(edict, _f.ShaderTime),
+            ModelLightAmbient = vm.PeekFieldVector(edict, _f.ModelLightAmbient),
+            ModelLightDiffuse = vm.PeekFieldVector(edict, _f.ModelLightDiffuse),
+            ModelLightDir = vm.PeekFieldVector(edict, _f.ModelLightDir),
         };
         return _presentation.Scene.AddEntity(entity);
     }
@@ -158,7 +163,7 @@ public sealed partial class CsqcBuiltins
         if (vm.IsFree(i)) return;
         _host.Predraw(i);
         if (vm.IsFree(i)) return;
-        if ((Int(vm.FieldFloat(i, _f.DrawMask)) & drawMask) == 0)
+        if ((Int(vm.PeekFieldFloat(i, _f.DrawMask)) & drawMask) == 0)
         {
             // Nothing left for this pass to act on (the common case is an entity whose fields were
             // written once with zeroes, or one that has stopped drawing): out of the index until the

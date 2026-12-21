@@ -72,6 +72,8 @@ public static class WorldTint
 
     private static bool _registered;
     private static bool _unlitMap;
+    private static volatile bool _cvarsDirty = true;
+    private static VortexArena.Engine.Simulation.CvarService? _hookedCvars;
     private static readonly StringName DebugLightingUniform = "native_debug_lighting";
     private static Vector2 _debugLighting;
 
@@ -126,8 +128,11 @@ public static class WorldTint
         // every global the skin shader declares is added in ONE place, before the first shader compiles —
         // a global a shader declares but nothing registered is a compile error, not a silent default.
         Client.ModelLighting.EnsureRegistered();
+        Client.Particles.ParticleFog.Register();
         // (F4) the realtime-world lightmap dimmer, registered here for the same reason.
         Client.WorldLightRenderer.EnsureRegistered();
+        // Packed dynamic-light buffer for the unshaded world/model fast path (DpDynamicLightBuffer).
+        Client.DpDynamicLightBuffer.EnsureRegistered();
         // (F9 wiring) the two world-shader toggles the Effects tab always bound: r_glsl_deluxemapping and
         // mod_q3bsp_nolightmaps. Globals so one call repaints the world, polled below like the tints.
         RenderingServer.GlobalShaderParameterAdd(
@@ -164,8 +169,10 @@ public static class WorldTint
     public static void SetLegacyModelLight(bool legacy, bool fullbright = false)
     {
         EnsureRegistered();
+        _legacyModelFullbright = legacy && fullbright;
         RenderingServer.GlobalShaderParameterSet(
             Loaders.PlayerSkinShader.ModelLightGammaUniform, legacy ? (fullbright ? 3f : 2f) : _gammaApplied);
+        SyncFastShaderDebugOverride();
     }
 
     /// <summary>
@@ -227,6 +234,7 @@ public static class WorldTint
     public static void ApplyWorldspawn(BspData? bsp)
     {
         EnsureRegistered();
+        _cvarsDirty = true;
         // DP marks Q3 maps lit from assigned lightmaps (including external pages) or non-white vertex RGB.
         _unlitMap = bsp is not null
             && !System.Array.Exists(bsp.Faces, face => face.LightmapIndex >= 0)
@@ -250,6 +258,7 @@ public static class WorldTint
     public static void ApplyWorldspawn(VmapDocument? doc)
     {
         EnsureRegistered();
+        _cvarsDirty = true;
         _unlitMap = false;
         if (doc is null || doc.Entities.Count == 0)
         {
@@ -292,9 +301,30 @@ public static class WorldTint
     /// strength returns to 0 the baseline is restored. Cheap: reads four cvars and only touches RenderingServer
     /// when the resulting multiplier actually changes.
     /// </summary>
+    private static void EnsureCvarHook()
+    {
+        var cvars = MenuState.Cvars;
+        if (ReferenceEquals(cvars, _hookedCvars))
+            return;
+        if (_hookedCvars is not null) _hookedCvars.Changed -= OnCvarChanged;
+        _hookedCvars = cvars;
+        cvars.Changed += OnCvarChanged;
+        _cvarsDirty = true;
+    }
+
+    private static void OnCvarChanged(string name)
+    {
+        if (name.StartsWith("r_", System.StringComparison.Ordinal) || name == "mod_q3bsp_nolightmaps")
+            _cvarsDirty = true;
+    }
+
     public static void PollCvars()
     {
         EnsureRegistered();
+        EnsureCvarHook();
+        if (!_cvarsDirty)
+            return;
+        _cvarsDirty = false;
 
         float mapStrength = CvarF(MapTintStrengthCvar, 0f);
         if (mapStrength > 0f)
@@ -370,9 +400,29 @@ public static class WorldTint
             _gammaApplied = gamma;
             RenderingServer.GlobalShaderParameterSet(Loaders.PlayerSkinShader.ModelLightGammaUniform, gamma);
         }
+        SyncFastShaderDebugOverride();
     }
 
     internal static void ResetDebugLighting() => SetDebugLighting(Vector2.Zero);
+
+    internal static void SetExternalDebugOverride(bool active)
+    {
+        if (active == _externalDebugOverride)
+            return;
+        _externalDebugOverride = active;
+        SyncFastShaderDebugOverride();
+    }
+
+    private static void SyncFastShaderDebugOverride()
+    {
+        bool overrideActive = _externalDebugOverride
+            || _legacyModelFullbright
+            || _deluxeApplied < 0.5f
+            || _nolmApplied > 0.5f
+            || _debugLighting.X > 0.5f
+            || _glossApplied != 1f;
+        Client.DpDynamicLightBuffer.SetDebugOverrides(overrideActive);
+    }
 
     private static void SetDebugLighting(Vector2 state)
     {
@@ -380,6 +430,7 @@ public static class WorldTint
             return;
         _debugLighting = state;
         RenderingServer.GlobalShaderParameterSet(DebugLightingUniform, state);
+        SyncFastShaderDebugOverride();
     }
 
     private static float _gammaApplied;
@@ -387,6 +438,8 @@ public static class WorldTint
     private static float _useNormalApplied = 1f;
     private static float _deluxeApplied = 1f;
     private static float _nolmApplied;
+    private static bool _legacyModelFullbright;
+    private static bool _externalDebugOverride;
 
     // ---- internals ----------------------------------------------------------------------------------------
 

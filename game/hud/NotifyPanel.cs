@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 
 namespace VortexArena.Game.Hud;
@@ -57,6 +58,41 @@ public partial class NotifyPanel : HudPanel
 
     private readonly List<Entry> _entries = new();
     private double _now;
+    private bool _intermission;
+    private double _intermissionStartTime;
+
+    /// <summary>
+    /// True while the HUD editor is open (QC <c>autocvar__hud_configure</c>). Combined with
+    /// <see cref="HudPanel.IsConfiguring"/> so both live <c>_hud_configure 1</c> and programmatic previews draw
+    /// the sample rows (<c>Player N [weapon icon] Player N+1</c>, <c>notify.qc:144-150</c>).
+    /// </summary>
+    public bool Configuring { get; set; }
+
+    /// <summary>Live scoreboard cross-fade alpha (0..1, QC <c>scoreboard_fade_alpha</c>). Fed by <see cref="Hud"/>.</summary>
+    public float ScoreboardFade { get; set; }
+
+    /// <summary>Live screen-space bounds of the scoreboard (QC <c>scoreboard_left/top/right/bottom</c>). Fed by <see cref="Hud"/>.</summary>
+    public Rect2 ScoreboardRect { get; set; }
+
+    /// <summary>True while in match intermission (QC <c>intermission</c>).</summary>
+    public bool Intermission => _intermission;
+
+    /// <summary>
+    /// Update match intermission state (QC <c>intermission</c> / <c>intermission_time</c>, <c>notify.qc:102-103</c>).
+    /// Records the panel-clock instant when intermission starts so entries fade at 2× speed.
+    /// </summary>
+    public void SetIntermission(bool active)
+    {
+        if (active == _intermission) return;
+        _intermission = active;
+        _intermissionStartTime = active ? _now : 0.0;
+        QueueRedraw();
+    }
+
+    private bool EffectiveConfiguring => Configuring || IsConfiguring;
+
+    private float IntermissionElapsed()
+        => _intermission ? (float)System.Math.Max(0.0, _now - _intermissionStartTime) : 0f;
 
     /// <summary>Register the panel's behaviour-cvar defaults (luma values from hud_luma.cfg). Auto-invoked by
     /// reflection from <c>HudConfig.RegisterDefaults</c>.</summary>
@@ -111,16 +147,61 @@ public partial class NotifyPanel : HudPanel
         QueueRedraw();
     }
 
-    public override void _Process(double delta)
+    public override bool HasVisibleContent
+        => EffectiveConfiguring || _entries.Count > 0 || (Cfg.Bg != "0" && LiveBgAlpha > 0f && ScoreboardFade < 1f);
+
+    private float _nrFgA = -1f;
+    private float _nrBgA = -1f;
+    private float _nrSbFade = -1f;
+    private Rect2 _nrSbRect;
+    private Vector2 _nrSize;
+    private bool _nrConfiguring;
+    private bool _nrIntermission;
+    private int _nrCount = -1;
+
+    public override bool NeedsRedraw()
+    {
+        bool configuring = EffectiveConfiguring;
+        bool changed = configuring != _nrConfiguring
+            || _entries.Count != _nrCount
+            || LiveFgAlpha != _nrFgA
+            || LiveBgAlpha != _nrBgA
+            || ScoreboardFade != _nrSbFade
+            || ScoreboardRect != _nrSbRect
+            || Size2 != _nrSize
+            || _intermission != _nrIntermission;
+        if (changed)
+        {
+            _nrConfiguring = configuring;
+            _nrCount = _entries.Count;
+            _nrFgA = LiveFgAlpha;
+            _nrBgA = LiveBgAlpha;
+            _nrSbFade = ScoreboardFade;
+            _nrSbRect = ScoreboardRect;
+            _nrSize = Size2;
+            _nrIntermission = _intermission;
+            return true;
+        }
+        if (configuring || _entries.Count == 0)
+            return false;
+        float fadeStart = NotifyPanelLayout.ComputeEffectiveHoldTime(LiveHoldTime(), _intermission, IntermissionElapsed());
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            if (_now - _entries[i].Time >= fadeStart)
+                return true;
+        }
+        return false;
+    }
+
+    public override void DriveFrame(double delta)
     {
         // delta can be NaN/Inf on a stalled frame; never poison the clock (would freeze fades / wedge expiry).
         if (double.IsFinite(delta) && delta > 0d) _now += delta;
         if (_entries.Count == 0) return;
 
-        // Expire fully-faded lines (QC drops them off the ring once alpha hits 0).
-        // total is always finite here (LiveHoldTime/LiveFadeTime sanitize cvar input); a NaN would make the
-        // `>=` always false and leak un-expiring lines.
-        float total = LiveHoldTime() + LiveFadeTime();
+        // Expire fully-faded lines (QC drops them off the ring once alpha hits 0), honouring intermission 2× speed.
+        float fadeStart = NotifyPanelLayout.ComputeEffectiveHoldTime(LiveHoldTime(), _intermission, IntermissionElapsed());
+        float total = fadeStart + LiveFadeTime();
         int before = _entries.Count;
         _entries.RemoveAll(e => _now - e.Time >= total);
         if (_entries.Count != before) QueueRedraw();
@@ -140,16 +221,41 @@ public partial class NotifyPanel : HudPanel
 
     protected override void DrawPanel()
     {
-        // Self-blank: nothing queued → draw nothing (QC `notify_count == 0` early-out).
-        if (_entries.Count == 0) return;
+        bool configuring = EffectiveConfiguring;
+        float holdTime = LiveHoldTime();
+        float fadeTime = LiveFadeTime();
+        float intermissionElapsed = IntermissionElapsed();
 
-        float w = Size2.X;
-        float h = Size2.Y;
+        bool hasEntries = _entries.Count > 0
+            && NotifyPanelLayout.ComputeEntryAlpha((float)(_now - _entries[0].Time), holdTime, fadeTime,
+                _intermission, intermissionElapsed) > 0f;
+
+        // QC notify.qc:66-81 — scoreboard overlap dimming: hide when empty (minalpha 0), dim to 0.5 when
+        // overlapping scoreboard, keep 1.0 when clear, blended with (1 - scoreboard_fade_alpha).
+        float sbScale = NotifyPanelLayout.ComputeScoreboardAlphaScale(
+            ScoreboardFade,
+            hasEntries,
+            configuring,
+            new NotifyPanelLayout.RectF(PanelRect.Position.X, PanelRect.Position.Y, PanelRect.Size.X, PanelRect.Size.Y),
+            new NotifyPanelLayout.RectF(ScoreboardRect.Position.X, ScoreboardRect.Position.Y, ScoreboardRect.Size.X, ScoreboardRect.Size.Y));
+        if (sbScale <= 0f) return;
+
+        // QC notify.qc:87 — panel background chrome (no-op in luma where hud_panel_notify_bg is "0"; respects
+        // configure-mode pre-pass guard and scoreboard dimming when a skin enables a notify border).
+        DrawBackgroundScaled(sbScale);
+
+        // QC notify.qc:89-90 — self-blank when empty outside configure mode.
+        if (!configuring && !hasEntries) return;
+
+        // QC notify.qc:92-99 — inset drawing rect by panel_bg_padding.
+        NotifyPanelLayout.RectF inner = NotifyPanelLayout.ComputeInsetRect(Size2.X, Size2.Y, Cfg.Padding);
+        float posX = inner.X;
+        float posY = inner.Y;
+        float w = inner.W;
+        float h = inner.H;
         // Self-blank on a degenerate / non-finite panel rect (Size2 comes from the cvar layout resolver).
         if (!(w > 0f) || !(h > 0f) || !float.IsFinite(w) || !float.IsFinite(h)) return;
 
-        float fadeStart = LiveHoldTime();
-        float fadeTime = LiveFadeTime();
         // Sanitize cvar-driven geometry: a NaN/Inf/negative icon_aspect or fontsize would propagate into every
         // coordinate below (icon size, name widths, font px) and draw garbage or off-panel. QC: max(1, aspect).
         float iconAspect = Mathf.Max(1f, Finite(CvarF("icon_aspect", 1f), 1f));
@@ -175,11 +281,28 @@ public partial class NotifyPanel : HudPanel
 
         // QC icon_size = vec2(icon_aspect, 1) * entry_height
         var iconSize = new Vector2(iconAspect * entryHeight, entryHeight);
-        float iconLeftX = panelWidthHalf - iconWidthHalf;     // icon box left edge
-        float attackerRightX = nameMaxWidth;                  // attacker name ends here
-        float victimLeftX = w - nameMaxWidth;                 // victim name begins here
+        float iconLeftX = posX + panelWidthHalf - iconWidthHalf; // icon box left edge
+        float attackerRightX = posX + nameMaxWidth;              // attacker name ends here
+        float victimLeftX = posX + w - nameMaxWidth;             // victim name begins here
 
-        float fgAlpha = LiveFgAlpha;
+        float fgAlpha = LiveFgAlpha * sbScale;
+
+        // QC notify.qc:144-150 — HUD editor configure preview: sample rows with decaying alpha.
+        if (configuring)
+        {
+            for (int count = 0; count < entryCount; count++)
+            {
+                float alpha = NotifyPanelLayout.ComputeConfigureAlpha(count, entryCount);
+                if (alpha <= 0.003f) continue;
+
+                int slot = flip ? count : (entryCount - 1 - count);
+                float rowTop = posY + slot * entryHeight;
+                DrawObituaryLine($"Player {count + 1}", $"Player {count + 2}", ConfigurePreviewIcon(count),
+                    rowTop, entryHeight, fontPx, alpha * fgAlpha,
+                    iconSize, iconLeftX, attackerRightX, victimLeftX, nameMaxWidth);
+            }
+            return;
+        }
 
         // QC ordering: flip → top-down from the newest (i=0..entry_count); else bottom-up (i=entry_count-1..0).
         // _entries[0] is the newest. We iterate the newest `entryCount` lines and place each at row `slot`.
@@ -188,39 +311,37 @@ public partial class NotifyPanel : HudPanel
             Entry e = _entries[idx];
 
             float age = (float)(_now - e.Time);
-            if (!float.IsFinite(age) || age < 0f) age = 0f; // never feed NaN/negative into the fade math
-            float alpha;
-            if (age <= fadeStart)
-            {
-                alpha = 1f;
-            }
-            else if (fadeTime > 0f)
-            {
-                // QC: bound(0, (times + fade_start + fade_time - time) / fade_time, 1)
-                alpha = Mathf.Clamp((fadeStart + fadeTime - age) / fadeTime, 0f, 1f);
-                if (alpha <= 0f) break; // older lines are even more faded
-            }
-            else
-            {
-                break; // no fade time → line vanishes the instant the hold ends
-            }
+            float alpha = NotifyPanelLayout.ComputeEntryAlpha(age, holdTime, fadeTime, _intermission, intermissionElapsed);
+            if (alpha <= 0f) break; // older lines are even more faded
             if (alpha <= 0.003f) continue;
 
             // Row slot: newest at top when flipped, newest at bottom otherwise.
             int slot = flip ? idx : (entryCount - 1 - idx);
-            float rowTop = slot * entryHeight;
-            DrawObituaryLine(e, rowTop, entryHeight, fontPx, alpha * fgAlpha,
+            float rowTop = posY + slot * entryHeight;
+            DrawObituaryLine(e.Attacker, e.Victim, e.Icon, rowTop, entryHeight, fontPx, alpha * fgAlpha,
                 iconSize, iconLeftX, attackerRightX, victimLeftX, nameMaxWidth);
         }
     }
 
+    /// <summary>QC notify.qc:148 — sample weapon icon for HUD configure preview row <paramref name="count"/>.</summary>
+    private static string ConfigurePreviewIcon(int count)
+    {
+        int wepCount = Registry<Weapon>.Count;
+        if (wepCount <= 0) return "notify_death";
+        int idx = System.Math.Min(count * 2, wepCount - 1);
+        Weapon w = Registry<Weapon>.ById(idx);
+        return "weapon" + WeaponHud.IconName(w.NetName);
+    }
+
     /// <summary>
     /// Draw one obituary line at <paramref name="rowTop"/>: the attacker name right-aligned into the left half,
-    /// the weapon/death icon centered, the victim name left-aligned into the right half. The icon is the
-    /// kill-notify texture (QC <c>drawpic_aspect_skin</c>); when the art is missing we substitute a "»" glyph.
-    /// Names render with their ^N/^xRGB color codes, shortened to the half width like the QC.
+    /// the weapon/death icon centered with preserved aspect ratio (QC <c>drawpic_aspect_skin</c>,
+    /// <c>draw.qh:57-85</c>), and the victim name left-aligned into the right half. When the art is missing we
+    /// substitute a "»" glyph for two-player lines. Names render with their ^N/^xRGB color codes, shortened to
+    /// the half width like the QC.
     /// </summary>
-    private void DrawObituaryLine(Entry e, float rowTop, float entryHeight, int fontPx, float alpha,
+    private void DrawObituaryLine(string attackerName, string victimName, string iconName, float rowTop,
+        float entryHeight, int fontPx, float alpha,
         Vector2 iconSize, float iconLeftX, float attackerRightX, float victimLeftX, float nameMaxWidth)
     {
         var baseColor = new Color(1f, 1f, 1f, alpha);
@@ -229,15 +350,18 @@ public partial class NotifyPanel : HudPanel
         // DrawText draws a baseline `size` px below the supplied top, so feed it the text-box top.
         float textTopY = rowTop + 0.5f * (entryHeight - fontPx);
 
-        Texture2D? icon = TextureCache.GetFirst(IconPaths(e.Icon));
+        Texture2D? icon = TextureCache.GetFirst(IconPaths(iconName));
 
-        // Icon between the two names (QC draws it whenever icon != "" && victim != "").
+        // Icon between the two names (QC drawpic_aspect_skin: aspect-fit centered inside iconSize).
         if (icon is not null)
         {
-            var iconPos = new Vector2(iconLeftX, rowTop + 0.5f * (entryHeight - iconSize.Y));
-            DrawTextureRect(icon, new Rect2(iconPos, iconSize), tile: false, new Color(1f, 1f, 1f, alpha));
+            Vector2 imgSize = icon.GetSize();
+            NotifyPanelLayout.RectF fit = NotifyPanelLayout.FitAspect(
+                iconLeftX, rowTop, iconSize.X, iconSize.Y, imgSize.X, imgSize.Y);
+            if (fit.W > 0f && fit.H > 0f)
+                DrawTextureRect(icon, new Rect2(fit.X, fit.Y, fit.W, fit.H), tile: false, new Color(1f, 1f, 1f, alpha));
         }
-        else if (!string.IsNullOrEmpty(e.Attacker))
+        else if (!string.IsNullOrEmpty(attackerName))
         {
             // Fallback separator glyph centered in the icon box (only meaningful when there are two names).
             float sepW = MeasureText("»", fontPx);
@@ -246,13 +370,13 @@ public partial class NotifyPanel : HudPanel
         }
 
         // Victim: left-aligned at victimLeftX, shortened to the half width (QC textShortenToWidth).
-        List<HudText.Run> victim = ShortenRuns(HudText.Parse(e.Victim, baseColor), nameMaxWidth, fontPx);
+        List<HudText.Run> victim = ShortenRuns(HudText.Parse(victimName, baseColor), nameMaxWidth, fontPx);
         DrawRuns(victim, victimLeftX, textTopY, fontPx, alpha);
 
         // Attacker: right-aligned to attackerRightX, shortened to the half width. Omitted for lone deaths.
-        if (!string.IsNullOrEmpty(e.Attacker))
+        if (!string.IsNullOrEmpty(attackerName))
         {
-            List<HudText.Run> attacker = ShortenRuns(HudText.Parse(e.Attacker, baseColor), nameMaxWidth, fontPx);
+            List<HudText.Run> attacker = ShortenRuns(HudText.Parse(attackerName, baseColor), nameMaxWidth, fontPx);
             float attW = RunsWidth(attacker, fontPx);
             DrawRuns(attacker, attackerRightX - attW, textTopY, fontPx, alpha);
         }

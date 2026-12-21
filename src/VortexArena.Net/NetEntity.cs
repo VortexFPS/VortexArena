@@ -19,7 +19,7 @@ public enum NetEntityKind : byte
     Nameplate = 7,   // ent_cs lightweight: position+team+health only (radar/nameplate, no model)
     NadeOrb = 8,     // a nade_orb effect entity (heal/ammo/entrap/veil orb — model + color-flash containment field)
     Body = 9,        // CopyBody clone (frozen player pose, no nameplate or carried weapon)
-    BrushCollider = 10, // a solid inline BSP pose consumed by client presentation traces
+    BrushCollider = 10, // inline BSP pose for presentation and, unless NonSolidBrush, client traces
 }
 
 /// <summary>
@@ -46,6 +46,8 @@ public enum NetEntityFlags : ushort
     // here so the client can re-derive MF_ROCKET per player (ComposeForcedAppearance) instead of networking MF_*.
     UsingJetpack = 1 << 8,
     SpawnParity = 1 << 9, // persistent across the life, including when the first spawn snapshot is lost
+    NonSolidBrush = 1 << 10, // visual-only inline model, e.g. a rotating healpod ring
+    RadarHidden = 1 << 11, // model visible, but the recipient lacks private ent_cs data
 }
 
 /// <summary>
@@ -183,6 +185,29 @@ public struct NetEntityState
     /// <summary>Network entity id (QC <c>entnum</c>) — the dictionary key; written at the snapshot level, not in the delta.</summary>
     public int EntNum;
 
+    public readonly bool IsRadarContact => Kind is NetEntityKind.Player or NetEntityKind.Nameplate
+        && (Flags & NetEntityFlags.RadarHidden) == 0;
+
+    // ent_cs is independent of world-model culling. Outside the potentially visible set
+    // send just the permitted pose, never a full player or an enemy location.
+    public bool ApplyPlayerVisibility(bool modelVisible, bool privateData)
+    {
+        if (!privateData)
+        {
+            Flags |= NetEntityFlags.RadarHidden;
+            Health = Armor = 0;
+            return modelVisible;
+        }
+        if (!modelVisible)
+            this = new NetEntityState
+            {
+                EntNum = EntNum, Kind = NetEntityKind.Nameplate, Origin = Origin, Angles = Angles,
+                Colormap = Colormap, Health = Health, Armor = Armor,
+                Flags = Flags & (NetEntityFlags.Dead | NetEntityFlags.Teleported),
+            };
+        return true;
+    }
+
     public NetEntityKind Kind;
     public int ModelIndex;
     public int Frame;
@@ -271,10 +296,7 @@ public struct NetEntityState
     /// </summary>
     public byte[]? StatusEffects;
 
-    // [W14a-anim] QC csqcmodel upper-body action overlay (the animdecide getupperanim result). RESERVED this wave —
-    // the server producer (LI1) lands later; defaults (UpperAction 0 = idle) keep the EntityField.AnimAction bit clear.
-    /// <summary>QC animdecide upper-body action id (0 = idle/no-overlay; SHOOT/MELEE/PAIN1/PAIN2/DRAW/TAUNT/DEAD).
-    /// The client plays this as a torso overlay on top of the velocity-derived legs (LI3).</summary>
+    /// <summary>Latched player action. Clients expire it using their displayed model's clip length.</summary>
     public byte UpperAction;
     /// <summary>QC the action's start time (server time the upper-body action began) — a raw float, the same
     /// client-observed-time intended divergence as the csqcmodel death_time channel; the client derives the action's

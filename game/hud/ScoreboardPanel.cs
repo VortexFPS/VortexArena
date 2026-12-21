@@ -276,6 +276,13 @@ public partial class ScoreboardPanel : HudPanel
     /// non-scoreboard panel cross-fade if it wants. Read-only.</summary>
     public float FadeAlpha => _fadeAlpha;
 
+    /// <summary>
+    /// Live screen-space bounding box of the rendered scoreboard (QC <c>scoreboard_left/top/right/bottom</c>,
+    /// <c>scoreboard.qc:2481-2496, 2799-2800</c>), updated each draw. Consumed by <see cref="NotifyPanel"/> to
+    /// dim to 0.5 alpha when overlapping the scoreboard.
+    /// </summary>
+    public Rect2 DrawnRect { get; private set; }
+
     // =================================================================================================
     //  Interactive scoreboard UI — QC scoreboard_ui_enabled / Scoreboard_UI_Enable /
     //  HUD_Scoreboard_InputEvent (scoreboard.qc:182-505). Two modes:
@@ -1268,7 +1275,7 @@ public partial class ScoreboardPanel : HudPanel
     /// <summary>QC <c>scoreboard_fade_alpha</c> step: ramp the fade toward <see cref="Active"/> using the
     /// fadein/fadeout speeds (per second), self-driving via <see cref="_Process"/> so the cross-fade animates
     /// even though the panel is not <see cref="IsDynamic"/>. Hides the panel once fully faded out.</summary>
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // QC: fade in at fadeinspeed when active, out at fadeoutspeed when not (0 speed => instant).
         float target = _active ? 1f : 0f;
@@ -1281,7 +1288,11 @@ public partial class ScoreboardPanel : HudPanel
             else if (_active) _fadeAlpha = Mathf.Min(1f, _fadeAlpha + dt * speed);
             else _fadeAlpha = Mathf.Max(0f, _fadeAlpha - dt * speed);
 
-            if (_fadeAlpha <= 0f && !_active) Visible = false;
+            if (_fadeAlpha <= 0f && !_active)
+            {
+                Visible = false;
+                DrawnRect = default;
+            }
             QueueRedraw();
         }
         else if (_active)
@@ -1452,7 +1463,11 @@ public partial class ScoreboardPanel : HudPanel
         _rowRects.Clear();
         if (_active) _everActive = true;
         float fade = PanelFade();
-        if (fade <= 0f) return; // QC: scoreboard_fade_alpha <= 0 → draw nothing
+        if (fade <= 0f)
+        {
+            DrawnRect = default;
+            return; // QC: scoreboard_fade_alpha <= 0 → draw nothing
+        }
 
         _waitingForStatDelay = false;
         EnsureColumns();
@@ -1506,7 +1521,9 @@ public partial class ScoreboardPanel : HudPanel
         if (specPos == 2) y = DrawSpectators(x, w, y, fade);
         y = DrawMapStats(x, w, y, fade);
         if (specPos == 3) y = DrawSpectators(x, w, y, fade);
-        DrawRespawn(x, w, y, fade);
+        y = DrawRespawn(x, w, y, fade);
+        float drawnH = fade < 1f ? y * fade : y;
+        DrawnRect = new Rect2(PanelRect.Position.X, PanelRect.Position.Y, w, Mathf.Max(0f, drawnH));
     }
 
     /// <summary>QC the Game Info Section (scoreboard.qc:2502-2581): "Next map: …", the big gametype banner

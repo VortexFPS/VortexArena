@@ -471,7 +471,10 @@ public sealed partial class FaithfulParticleRenderer : Node3D
                 "shader_type spatial;\n" +
                 // Depth TEST on (walls occlude), depth WRITE off for transparency (matches the growth
                 // shader, EffectSystem.cs:1455-1458). Unshaded emissive sprites, two-sided.
-                "render_mode " + blendMode + ", unshaded, cull_disabled, shadows_disabled, depth_draw_opaque;\n" +
+                // Fog mixes color into RGB even at zero alpha. Premultiplied and multiply blends
+                // would accumulate that tint across overlapping sprites, including transparent edges.
+                "render_mode " + blendMode + ", unshaded, cull_disabled, shadows_disabled, fog_disabled, depth_draw_opaque;\n" +
+                ParticleFog.Shader +
                 // A legacy session on display values (DisplayFramebuffer) composes the stored texel and the
                 // stored colour, as DarkPlaces does; otherwise the atlas is decoded to linear light.
                 (DisplayFramebuffer.Active
@@ -481,6 +484,7 @@ public sealed partial class FaithfulParticleRenderer : Node3D
                 "uniform int cell_count = 0;\n" +
                 "varying flat int v_slot;\n" +
                 "void vertex() {\n" +
+                (invmod ? ParticleFog.Fade : ParticleFog.Premultiplied) +
                 "    int slot = int(INSTANCE_CUSTOM.x + 0.5);\n" +
                 "    v_slot = clamp(slot, 0, max(cell_count - 1, 0));\n" +
                 "    float angle = INSTANCE_CUSTOM.y;\n" +
@@ -523,29 +527,71 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     /// QUAKE space; <paramref name="time"/> is the SIM clock (drives draw-time spin + the delayed gate).
     /// </summary>
     public void Sync(Particle[] pool, int highWater, NVec3 viewOrigin, NVec3 viewForward, float time,
-        ReadOnlySpan<ParticleView> extraViews = default)
+        ReadOnlySpan<ParticleView> extraViews = default, Camera3D? cam = null)
     {
-        Pack(pool, highWater, viewOrigin, viewForward, time, ReadSyncSettings(), extraViews);
+        Pack(pool, highWater, viewOrigin, viewForward, time, ReadSyncSettings(cam), extraViews);
         Upload();
     }
 
-    /// <summary>What one <see cref="Pack"/> reads from outside the pool: the draw cvars and the colour space.</summary>
+    public readonly struct FrustumPlane
+    {
+        public readonly NVec3 Normal;
+        public readonly float D;
+        public FrustumPlane(NVec3 normal, float d) { Normal = normal; D = d; }
+    }
+
+    /// <summary>What one <see cref="Pack"/> reads from outside the pool: the draw cvars, colour space, and optional 6-plane frustum.</summary>
     public readonly struct SyncSettings
     {
         public readonly float SizeScale, AlphaScale, NearMin, NearMax, DrawDistance;
         public readonly bool Display;
+        public readonly int FrustumCount;
+        public readonly FrustumPlane P0, P1, P2, P3, P4, P5;
 
-        public SyncSettings(float sizeScale, float alphaScale, float nearMin, float nearMax, float drawDistance, bool display)
+        public SyncSettings(float sizeScale, float alphaScale, float nearMin, float nearMax, float drawDistance, bool display,
+            int frustumCount = 0, FrustumPlane p0 = default, FrustumPlane p1 = default, FrustumPlane p2 = default,
+            FrustumPlane p3 = default, FrustumPlane p4 = default, FrustumPlane p5 = default)
         {
             SizeScale = sizeScale; AlphaScale = alphaScale; NearMin = nearMin; NearMax = nearMax; DrawDistance = drawDistance; Display = display;
+            FrustumCount = frustumCount; P0 = p0; P1 = p1; P2 = p2; P3 = p3; P4 = p4; P5 = p5;
         }
     }
 
-    /// <summary>Reads the cvars a pack needs. Main thread (the cvar store's owner).</summary>
-    public SyncSettings ReadSyncSettings() => new(
-        ReadCvar(ParticleCvars.Size, 1f), ReadCvar(ParticleCvars.Alpha, 1f),
-        ReadCvar(ParticleCvars.NearClipMin, 4f), ReadCvar(ParticleCvars.NearClipMax, 4f),
-        ReadCvar(ParticleCvars.DrawDistance, 2000f), DisplayFramebuffer.Active);
+    private int _syncCvarVer = int.MinValue;
+    private float _cvSize = 1f, _cvAlpha = 1f, _cvNearMin = 4f, _cvNearMax = 4f, _cvDrawDist = 2000f;
+
+    /// <summary>Reads the cvars (and optional camera frustum planes) a pack needs. Main thread only.</summary>
+    public SyncSettings ReadSyncSettings(Camera3D? cam = null)
+    {
+        ICvarService? c = Cvars ?? (Api.Services is not null ? Api.Cvars : null);
+        int ver = c?.ChangeVersion ?? 0;
+        if (ver == 0 || ver != _syncCvarVer)
+        {
+            _syncCvarVer = ver;
+            _cvSize = ReadCvar(ParticleCvars.Size, 1f);
+            _cvAlpha = ReadCvar(ParticleCvars.Alpha, 1f);
+            _cvNearMin = ReadCvar(ParticleCvars.NearClipMin, 4f);
+            _cvNearMax = ReadCvar(ParticleCvars.NearClipMax, 4f);
+            _cvDrawDist = ReadCvar(ParticleCvars.DrawDistance, 2000f);
+        }
+
+        int fc = 0;
+        FrustumPlane p0 = default, p1 = default, p2 = default, p3 = default, p4 = default, p5 = default;
+        if (cam is not null && PortalRenderer.ActiveExitViewsQuake.Count == 0 && WaterRenderer.ActiveRenderedPlanes == 0
+            && CameraFrustumCache.Ensure(cam))
+        {
+            CameraFrustumCache.GetQuakePlane(0, out NVec3 n0, out float d0); p0 = new FrustumPlane(n0, d0);
+            CameraFrustumCache.GetQuakePlane(1, out NVec3 n1, out float d1); p1 = new FrustumPlane(n1, d1);
+            CameraFrustumCache.GetQuakePlane(2, out NVec3 n2, out float d2); p2 = new FrustumPlane(n2, d2);
+            CameraFrustumCache.GetQuakePlane(3, out NVec3 n3, out float d3); p3 = new FrustumPlane(n3, d3);
+            CameraFrustumCache.GetQuakePlane(4, out NVec3 n4, out float d4); p4 = new FrustumPlane(n4, d4);
+            CameraFrustumCache.GetQuakePlane(5, out NVec3 n5, out float d5); p5 = new FrustumPlane(n5, d5);
+            fc = 6;
+        }
+        return new SyncSettings(
+            _cvSize, _cvAlpha, _cvNearMin, _cvNearMax, _cvDrawDist, DisplayFramebuffer.Active,
+            fc, p0, p1, p2, p3, p4, p5);
+    }
 
     /// <summary>
     /// The first half of <see cref="Sync"/>: cull, sort and write the instances into this renderer's own
@@ -600,6 +646,20 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             if (!ParticleGeometry.IsVisible(p.Org, scaledSize, viewOrigin, fwd, planeStart, drawDistSq,
                     extraViews, nearMin))
                 continue;
+            if (extraViews.IsEmpty && settings.FrustumCount >= 6)
+            {
+                float rad = MathF.Max(p.Size * sizeScale * 2f, 32f);
+                if (p.Orientation == ParticleOrientation.Spark)
+                    rad += p.Vel.Length() * 0.1f + 32f;
+                NVec3 org = p.Org;
+                if (NVec3.Dot(settings.P0.Normal, org) - settings.P0.D > rad
+                    || NVec3.Dot(settings.P1.Normal, org) - settings.P1.D > rad
+                    || NVec3.Dot(settings.P2.Normal, org) - settings.P2.D > rad
+                    || NVec3.Dot(settings.P3.Normal, org) - settings.P3.D > rad
+                    || NVec3.Dot(settings.P4.Normal, org) - settings.P4.D > rad
+                    || NVec3.Dot(settings.P5.Normal, org) - settings.P5.D > rad)
+                    continue;
+            }
 
             if (p.BlendMode == ParticleBlend.InvMod)
                 invmod.Add(i);
@@ -607,10 +667,11 @@ public sealed partial class FaithfulParticleRenderer : Node3D
                 premul.Add(i);
         }
 
-        // 2) Sort both streams the way DP's transparent queue does: farthest SortOrg (the effect center)
-        //    first, ties in pool order — a burst composites in its spawn/block order.
+        // 2) Sort premultiplied stream farthest SortOrg first (smoke over fire). InvMod multiply is commutative,
+        //    so sorting is only needed when clamping to MaxInstances so the nearest instances survive.
         SortDepth(premul.Indices, premul.IndexCount, pool, viewOrigin);
-        SortDepth(invmod.Indices, invmod.IndexCount, pool, viewOrigin);
+        if (invmod.IndexCount > MaxInstances)
+            SortDepth(invmod.Indices, invmod.IndexCount, pool, viewOrigin);
 
         // 3) Pack.
         PackBatch(premul, pool, sizeScale, alphaScale, viewOrigin, fwd, time, planeStart, planeEnd, drawDistSq,

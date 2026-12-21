@@ -56,6 +56,10 @@ public static class CsqcModelEffects
         public ulong CachedMeshesRootId;
         /// <summary>The model node <see cref="CachedMeshes"/> was collected under (the cache key).</summary>
         public Node3D? CachedMeshesRoot;
+        /// <summary>Process frame on which CachedMeshes validity was last checked (avoids 3× per-frame scans).</summary>
+        public ulong CachedMeshesCheckedFrame;
+        /// <summary>EntityNode.ModelGeneration when CachedMeshes was populated (pure-C# zero-interop validity check).</summary>
+        public int CachedModelGeneration;
 
         // (§11 R8) Last tint pushed by the per-frame appearance pass — ModelTint.ApplyAppearance skips the
         // 4×meshes SetInstanceShaderParameter interop when neither the colors nor the mesh list changed.
@@ -243,7 +247,8 @@ public static class CsqcModelEffects
             return;
         var glow = new Color(forced.ForcedGlowmod.r, forced.ForcedGlowmod.g, forced.ForcedGlowmod.b);
         for (int i = 0; i < meshes.Count; i++)
-            meshes[i].SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glow);
+            if (GodotObject.IsInstanceValid(meshes[i]))
+                meshes[i].SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glow);
     }
 
     /// <summary>Return the model's cached mesh list, rebuilding it when the model node changed (a swap, by
@@ -259,14 +264,43 @@ public static class CsqcModelEffects
         // key their own caches on it.
         bool stale = !ReferenceEquals(st.CachedMeshesRoot, root);
         if (!stale)
-            for (int i = 0; i < st.CachedMeshes.Count; i++)
-                if (!GodotObject.IsInstanceValid(st.CachedMeshes[i])) { stale = true; break; }
+        {
+            if (root is EntityNode en)
+            {
+                if (st.CachedModelGeneration == en.ModelGeneration)
+                {
+                    // Pure-C# IntPtr check (0 native interop) catches any disposed grandchild MeshInstance3D
+                    // (e.g. PlayerModel placeholder swap or ViewEntityRenderer weapon teardown) before callers touch it.
+                    List<MeshInstance3D> list = st.CachedMeshes;
+                    for (int i = 0; i < list.Count; i++)
+                        if (list[i].NativeInstance == System.IntPtr.Zero) { stale = true; break; }
+                    if (!stale)
+                        return list;
+                }
+                else
+                {
+                    stale = true;
+                }
+            }
+            else
+            {
+                ulong frame = Godot.Engine.GetProcessFrames();
+                if (st.CachedMeshesCheckedFrame != frame)
+                {
+                    st.CachedMeshesCheckedFrame = frame;
+                    for (int i = 0; i < st.CachedMeshes.Count; i++)
+                        if (!GodotObject.IsInstanceValid(st.CachedMeshes[i])) { stale = true; break; }
+                }
+            }
+        }
         if (stale)
         {
             st.CachedMeshes.Clear();
             CollectMeshes(root, st.CachedMeshes);
             st.CachedMeshesRoot = root;
             st.CachedMeshesRootId = root.GetInstanceId();
+            st.CachedModelGeneration = root is EntityNode en2 ? en2.ModelGeneration : 0;
+            st.CachedMeshesCheckedFrame = Godot.Engine.GetProcessFrames();
         }
         return st.CachedMeshes;
     }

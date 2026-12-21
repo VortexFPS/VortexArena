@@ -51,6 +51,25 @@ public static class SceneLightingSettings
     private static float _fogDensity, _fogShafts, _giEnergy;
     private static int _giCascades, _giBounces;
     private static bool _seeded;
+    private static volatile bool _cvarsDirty = true;
+    private static VortexArena.Engine.Simulation.CvarService? _hookedCvars;
+
+    private static void EnsureCvarHook()
+    {
+        var cvars = MenuState.Cvars;
+        if (ReferenceEquals(cvars, _hookedCvars))
+            return;
+        if (_hookedCvars is not null) _hookedCvars.Changed -= OnCvarChanged;
+        _hookedCvars = cvars;
+        cvars.Changed += OnCvarChanged;
+        _cvarsDirty = true;
+    }
+
+    private static void OnCvarChanged(string name)
+    {
+        if (name.StartsWith("r_", StringComparison.Ordinal) || name.StartsWith("cl_map_visual", StringComparison.Ordinal))
+            _cvarsDirty = true;
+    }
 
     /// <summary>Bind the live scene environment and push the current cvar values. Call once per map.</summary>
     public static void Attach(Godot.Environment? env, MapClientVisualSettings mapSettings)
@@ -79,6 +98,7 @@ public static class SceneLightingSettings
     public static void NoteMapSettingsChanged(MapClientVisualSettings settings)
     {
         _mapSettings = settings;
+        _cvarsDirty = true;
         Poll();
     }
 
@@ -86,6 +106,7 @@ public static class SceneLightingSettings
     {
         _serverMapSuggestions = suggestions;
         _serverMapSuggestionsAcl = null;
+        _cvarsDirty = true;
         Poll();
     }
 
@@ -121,6 +142,7 @@ public static class SceneLightingSettings
             _env.FogLightColor = DisplayFramebuffer.ForEngine(_env.FogLightColor);
         // The renderer has just written FogEnabled, so re-assert the preference even when it did not change.
         _env.FogEnabled = _depthFogOn = _hasMapFog && MapSwitch("r_drawfog", ResolveVisualDefaults().Fog);
+        Particles.ParticleFog.Apply(_env);
     }
 
     /// <summary>Drop the binding (map teardown).</summary>
@@ -129,6 +151,7 @@ public static class SceneLightingSettings
         if (_env != env)
             return;
         _env = null;
+        Particles.ParticleFog.Apply(_env);
         _sky = null;
         _hasMapFog = false;
         _mapSettings = default;
@@ -144,6 +167,10 @@ public static class SceneLightingSettings
     {
         if (_env is null || !GodotObject.IsInstanceValid(_env))
             return;
+        EnsureCvarHook();
+        if (_seeded && !_cvarsDirty)
+            return;
+        _cvarsDirty = false;
 
         bool fogOn = Cvar("r_volumetricfog", 0f) != 0f;
         float fogDensity = MathF.Max(0f, Cvar("r_volumetricfog_density", 0.015f));
@@ -181,6 +208,7 @@ public static class SceneLightingSettings
         // ---- r_bloom / r_sky (the two Environment toggles the Effects tab always bound) --------------
         _env.GlowEnabled = bloomOn;
         _env.FogEnabled = depthFogOn;
+        Particles.ParticleFog.Apply(_env);
         ApplySky(skyOn);
 
         // ---- N3: volumetric fog + light shafts ----------------------------------------------------

@@ -171,9 +171,10 @@ public static class RenderDevCommands
                 case ShaderMaterial shaded:
                     Shader? shader = shaded.Shader;
                     if (shader is null) return "ShaderMaterial(no shader)";
+                    if (WorldMegaBatch.IsMegaBatchShader(shader)) return "WorldMegaBatch";
                     if (LightmapShader.IsLightmapShader(shader))
                         return "LightmapShader" + (shaded.GetShaderParameter("use_reflect").AsBool() ? "+reflect" : "") + (shaded.GetShaderParameter("use_gloss").AsBool() ? "+gloss" : "");
-                    if (shader == PlayerSkinShader.Shader) return "PlayerSkinShader";
+                    if (PlayerSkinShader.IsPlayerSkinShader(shader)) return "PlayerSkinShader";
                     if (shader == Md3MorphShader.Shader) return "Md3MorphShader";
                     string code = shader.Code;
                     int end = code.IndexOf('\n');

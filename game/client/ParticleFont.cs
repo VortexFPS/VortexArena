@@ -27,6 +27,8 @@ public sealed class ParticleFont
     private readonly Dictionary<int, Rect2I> _cells = new();
     private Image? _atlas;
     private ImageTexture? _atlasTex;
+    private readonly Dictionary<int, Image> _precroppedCells = new();
+    private readonly Dictionary<int, Image> _precroppedDecals = new();
     private readonly Dictionary<int, ImageTexture> _cellTex = new();
     private readonly Dictionary<int, ImageTexture> _decalTex = new();
     private readonly Dictionary<int, ImageTexture?> _stripTex = new();
@@ -89,6 +91,99 @@ public sealed class ParticleFont
     /// (e.g. <c>VirtualFileSystem.ReadText</c>). Returns a loaded font, or a font with <see cref="Loaded"/>
     /// false if either source is missing/unreadable (never throws — the caller falls back to solid quads).
     /// </summary>
+    /// <summary>
+    /// OFF-THREAD-SAFE: load the particlefont table + CPU atlas <see cref="Image"/> directly without uploading
+    /// to GPU and stalling on a <c>Texture2D.GetImage()</c> readback, and optionally pre-crop the warmup cell
+    /// &amp; decal CPU images so <see cref="Cell"/>/<see cref="DecalCell"/> on the main thread only upload.
+    /// </summary>
+    public static ParticleFont LoadFromImage(Func<string, Image?>? imageLoader, Func<string, string?>? textLoader,
+        string vpathPrefix = "", bool precropWarmupCells = false)
+    {
+        var font = new ParticleFont();
+        if (imageLoader is null || textLoader is null)
+            return font;
+
+        try
+        {
+            string? table = textLoader(vpathPrefix + TableVPath);
+            if (!string.IsNullOrEmpty(table))
+                font.ParseTable(table);
+        }
+        catch { /* leave _cells empty -> not Loaded */ }
+
+        if (font._cells.Count == 0)
+            return font;
+
+        try
+        {
+            Image? img = imageLoader(vpathPrefix + AtlasVPath);
+            if (img is not null)
+            {
+                if (img.IsCompressed())
+                    img.Decompress();
+                if (img.GetFormat() != Image.Format.Rgba8)
+                    img.Convert(Image.Format.Rgba8);
+                font._atlas = img;
+                font.ResolveCellPixels(img.GetWidth(), img.GetHeight());
+                // Upload the atlas ImageTexture off-thread so fx.warmup doesn't stall uploading a 16 MB
+                // 2048x2048 RGBA8 texture on the main thread.
+                try { font._atlasTex = ImageTexture.CreateFromImage(img); }
+                catch { font._atlasTex = null; }
+                if (precropWarmupCells)
+                    font.PrecropWarmupImages();
+                else
+                    font.PrecropFallbackBurstCells();
+            }
+        }
+        catch { font._atlas = null; }
+
+        return font;
+    }
+
+    /// <summary>Pre-crop and upload the two representative heuristic fallback cells (0=smoke, 48=fire)
+    /// off-thread so <c>EffectSystem.BuildWarmupInstances</c> never crops/uploads or stalls on
+    /// <c>DisplayFramebuffer.ForEngine</c> GPU readbacks on the main thread.</summary>
+    private void PrecropFallbackBurstCells()
+    {
+        if (_atlas is null) return;
+        foreach (int idx in new[] { 0, 48 })
+        {
+            if (!_cells.TryGetValue(idx, out Rect2I rect) || rect.Size.X <= 0)
+                continue;
+            try
+            {
+                using Image region = _atlas.GetRegion(rect);
+                ImageTexture tex = ImageTexture.CreateFromImage(region);
+                _cellTex[idx] = tex;
+                DisplayFramebuffer.PreEncode(tex, region);
+            }
+            catch { }
+        }
+    }
+
+    private void PrecropWarmupImages()
+    {
+        if (_atlas is null) return;
+        for (int i = 0; i <= 74; i++)
+        {
+            if (!_cells.TryGetValue(i, out Rect2I rect) || rect.Size.X <= 0)
+                continue;
+            try
+            {
+                using Image region = _atlas.GetRegion(rect);
+                ImageTexture tex = ImageTexture.CreateFromImage(region);
+                _cellTex[i] = tex;
+                DisplayFramebuffer.PreEncode(tex, region);
+                if (i <= 23)
+                {
+                    using Image decal = BuildDecalImage(region);
+                    _decalTex[i] = ImageTexture.CreateFromImage(decal);
+                }
+            }
+            catch { }
+        }
+    }
+
     public static ParticleFont Load(Func<string, Texture2D?>? texLoader, Func<string, string?>? textLoader,
         string vpathPrefix = "")
     {
@@ -200,8 +295,10 @@ public sealed class ParticleFont
         ImageTexture? tex = null;
         try
         {
-            Image region = _atlas.GetRegion(rect);
+            Image region = _precroppedCells.Remove(index, out Image? pre) ? pre : _atlas.GetRegion(rect);
             tex = ImageTexture.CreateFromImage(region);
+            DisplayFramebuffer.PreEncode(tex, region);
+            region.Dispose();
         }
         catch { tex = null; }
 
@@ -227,24 +324,53 @@ public sealed class ParticleFont
         ImageTexture? tex = null;
         try
         {
-            Image region = _atlas.GetRegion(rect);
-            if (region.GetFormat() != Image.Format.Rgba8)
-                region.Convert(Image.Format.Rgba8);
-            int w = region.GetWidth(), h = region.GetHeight();
-            for (int y = 0; y < h; y++)
-                for (int x = 0; x < w; x++)
-                {
-                    Color p = region.GetPixel(x, y);
-                    float lum = p.R * 0.299f + p.G * 0.587f + p.B * 0.114f;
-                    // Coverage = mark luminance gated by any native alpha. White RGB lets modulate tint it.
-                    region.SetPixel(x, y, new Color(1f, 1f, 1f, Mathf.Clamp(lum * p.A, 0f, 1f)));
-                }
-            tex = ImageTexture.CreateFromImage(region);
+            Image decalImg;
+            if (_precroppedDecals.Remove(index, out Image? pre))
+            {
+                decalImg = pre;
+            }
+            else
+            {
+                Image region = _atlas.GetRegion(rect);
+                decalImg = BuildDecalImage(region);
+                region.Dispose();
+            }
+            tex = ImageTexture.CreateFromImage(decalImg);
+            decalImg.Dispose();
         }
         catch { tex = null; }
 
         _decalTex[index] = tex!;
         return tex;
+    }
+
+    private static Image BuildDecalImage(Image region)
+    {
+        Image src = region;
+        bool ownSrc = false;
+        if (src.GetFormat() != Image.Format.Rgba8)
+        {
+            src = (Image)region.Duplicate();
+            src.Convert(Image.Format.Rgba8);
+            ownSrc = true;
+        }
+        int w = src.GetWidth(), h = src.GetHeight();
+        byte[] bytes = src.GetData();
+        if (ownSrc) src.Dispose();
+
+        // Bulk byte transform: replaces ~16k GetPixel/SetPixel P/Invokes per cell with one managed loop.
+        // Matches: lum = R*0.299 + G*0.587 + B*0.114; alpha = clamp(lum * A, 0, 1); RGB = white.
+        for (int i = 0; i + 3 < bytes.Length; i += 4)
+        {
+            float lum = (bytes[i] * 0.299f + bytes[i + 1] * 0.587f + bytes[i + 2] * 0.114f) * (1f / 255f);
+            float a = lum * (bytes[i + 3] * (1f / 255f));
+            int ab = (int)MathF.Round(Math.Clamp(a, 0f, 1f) * 255f);
+            bytes[i] = 255;
+            bytes[i + 1] = 255;
+            bytes[i + 2] = 255;
+            bytes[i + 3] = (byte)ab;
+        }
+        return Image.CreateFromData(w, h, false, Image.Format.Rgba8, bytes);
     }
 
     /// <summary>
@@ -278,6 +404,8 @@ public sealed class ParticleFont
                     new Vector2I(i * cellW, 0));
             }
             result = ImageTexture.CreateFromImage(strip);
+            DisplayFramebuffer.PreEncode(result, strip);
+            strip.Dispose();
         }
         catch { result = null; }
         _stripTex[key] = result;

@@ -124,6 +124,10 @@ internal static class ViewModelRenderFx
             return false;
 
         Material? current = mi.GetSurfaceOverrideMaterial(surface);
+        // A muzzle flash deliberately replaces the MD3 shader with an additive material.
+        // Clearing it as a stale opacity override makes the first (largest) frame opaque.
+        if (current is BaseMaterial3D { BlendMode: BaseMaterial3D.BlendModeEnum.Add })
+            return false;
         if (current is not null && current.HasMeta(DepthMaterialMeta))
             return true;    // already carrying a gun-owned depth material from an earlier walk
 
@@ -158,6 +162,8 @@ internal static class ViewModelRenderFx
                     dup.ResourceName = sm.ResourceName + "/vm-depth";
                     dup.SetShaderParameter(PlayerSkinShader.ViewmodelDepthRangeUniform, ShortDepthRange);
                     dup.SetMeta(DepthMaterialMeta, true);
+                    if (PlayerSkinShader.IsPlayerSkinShader(dup.Shader))
+                        PlayerSkinShader.RegisterDynamicLightSwap(dup);
                     DepthDuplicates[key] = dup;
                 }
                 mi.SetSurfaceOverrideMaterial(surface, dup);
@@ -204,7 +210,7 @@ internal static class ViewModelRenderFx
         if (ConvertedSkin.TryGetValue(key, out ShaderMaterial? cached))
             return cached;
 
-        var mat = new ShaderMaterial { Shader = PlayerSkinShader.Shader, ResourceName = source.ResourceName + "/vm-skin" };
+        var mat = PlayerSkinShader.CreateMaterial(source.ResourceName + "/vm-skin");
         mat.SetShaderParameter(PlayerSkinShader.AlbedoUniform, source.AlbedoTexture);
         mat.SetShaderParameter(PlayerSkinShader.ViewmodelDepthRangeUniform, ShortDepthRange);
         if (source.NormalEnabled && source.NormalTexture is not null)
@@ -236,6 +242,7 @@ internal static class ViewModelRenderFx
         }
 
         mat.SetMeta(DepthMaterialMeta, true);
+        PlayerSkinShader.FinalizeMaterial(mat);
         ConvertedSkin[key] = mat;
         return mat;
     }

@@ -15,6 +15,8 @@ Always capture performance measurements on a **release export** (`./vx export` +
 ```powershell
 tools\perf-run.ps1 -Label repro                            # 35s catharsis + 6 bots, auto-report
 tools\perf-run.ps1 -Label repro -Map stormkeep -Secs 90
+tools\perf-run.ps1 -Label se  -Preset space-elevator -Secs 40   # heavy CTF map: 10 bots, warpzone portals on
+tools\perf-run.ps1 -Label sol -Preset solarium       -Secs 40   # heavy water map: 10 bots, water reflections on
 tools\perf-run.ps1 -Label floor -Scenario idle             # stationary spawn camera (floor readings)
 python tools\perf-report.py                                # re-print summary for the latest session
 ```
@@ -26,9 +28,23 @@ python tools\perf-report.py                                # re-print summary fo
 ./vx engine --editor                 # needed for macos-client stock templates only
 ./vx export --preset linux-client    # or macos-client
 PERF_MAP=stormkeep PERF_BOTS=2 tools/perf-run.sh baseline 35
+PERF_PRESET=space-elevator tools/perf-run.sh se 40
+PERF_PRESET=solarium       tools/perf-run.sh sol 40
+./vx perf-smoke --heavy              # headless bench + 40s 10-bot captures on space-elevator & solarium
 ```
 
-Environment variables (`PERF_MAP`, `PERF_BOTS`, `PERF_SCENARIO=idle`, `PERF_USERDIR`, `PERF_DEBUG=1`) mirror the PowerShell flags.
+Environment variables (`PERF_PRESET`, `PERF_MAP`, `PERF_GAMETYPE`, `PERF_BOTS`, `PERF_RES`, `PERF_SCENARIO=idle`, `PERF_USERDIR`, `PERF_DEBUG=1`) mirror the PowerShell flags. On display-less Linux hosts (`DISPLAY` unset), `perf-run.sh` wraps the launch in `xvfb-run` automatically when available.
+
+### Heavy-map benchmark presets
+
+Both `perf-run.*`, `perf-smoke.* --heavy` (`-Heavy`), and `ab-run.ps1 -Preset` recognize four named presets so heavy real-world maps are exercised with their real rendering features enabled:
+
+| Preset | Map / Gametype | Bots | Enabled feature cvars | What it stresses |
+|---|---|---:|---|---|
+| `catharsis` | `catharsis` / `dm` | 6 | *(default pin)* | Standard arena baseline |
+| `stormkeep` | `stormkeep` / `dm` | 6 | *(default pin)* | Large multi-room PVS / lightmap arena |
+| `space-elevator` | `space-elevator` / `ctf` | 10 | `cl_portal_render 1`, `cl_warpzone_fade 1` | 4 warpzone portals, 22 jump pads, CTF flags/HUD, additive world surfaces |
+| `solarium` | `solarium` / `dm` | 10 | `r_water 1` | Multi-height reflective/rippled water pools, breakable barrel debris, 30-frame Strength powerup, dense prop instancing |
 
 ### A/B comparisons
 
@@ -107,7 +123,7 @@ Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `c
 | `tools/perf-run.ps1` / `.sh` | One-command release capture + report (`_scratch/perf_<label>.json`); fails loudly if map is missing or degraded |
 | `tools/ab-run.ps1` | Interleaved multi-cell A/B capture driver across two checkouts |
 | `tools/perf-report.py` | Computes percentiles, 1%/0.1% lows, post-load (`pl`) summary, hitch census, and `--diff` |
-| `./vx perf-smoke` (`tools/perf-smoke.*`) | Pre-merge perf gate: headless `ServerTickPerfBench` budgets + optional `--live` capture |
+| `./vx perf-smoke` (`tools/perf-smoke.*`) | Pre-merge perf gate: headless `ServerTickPerfBench` budgets + optional `--live` (`catharsis`) and `--heavy` (`space-elevator` + `solarium`, 10 bots) captures |
 | `dotnet test --filter PerfBench` | Headless micro-benchmarks (`NetSnapshotPerfBench`, `TracePerfBench`, `ServerTickPerfBench`, `BotPerfBench`) |
 | `dotnet-counters` | Live managed allocation rate & GC monitoring on a running Godot PID |
 
@@ -123,6 +139,20 @@ DOTNET_EventPipeConfig='Microsoft-DotNETCore-SampleProfiler:0:5,Microsoft-Window
 ```
 
 Open `_scratch/trace.nettrace` in PerfView or `TraceEvent`. Samples inside `Godot.NativeCalls.godot_icall_*` attribute engine call cost directly to their managed caller. Always take frame-time numbers from an unsampled run.
+
+### Light-culler `prepare_camera` errors (`r_debug_frustum_probe`)
+
+`ERROR: Condition "!res" is true. Returning: false` at `RenderingLightCuller::prepare_camera` (rendering_light_culler.cpp:544) means Godot could not compute a corner of some camera's view frustum, because two of its planes are close to parallel. Godot then skips light culling for that render: lights are culled less tightly, but the picture is not wrong. The message does not name the camera.
+
+To find the camera, run with `--cvar r_debug_frustum_probe 1` (or type `r_debug_frustum_probe 1` in the console during a match). `game/client/FrustumProbe.cs` then runs Godot's own corner test (`FrustumCornerCheck`) every frame against each camera that is current in its viewport. For every failing camera it prints a `[frustumprobe]` line with the camera's scene path, projection, near/far, viewport size, origin and planes: the first 10 failures in full, then a count every 300 failures. Setting it back to 0 prints a one-line total. It is inert at the default 0. While on, it shows in the profiler as `frustumprobe`.
+
+The probe only checks cameras that are *current*, and it runs its own copy of the test, so it can miss a camera Godot renders some other way. To cover that gap, the windowed client always runs a second, passive watch, `game/client/LightCullerErrorWatch.cs` (pure logic in `src/VortexArena.Common/Diagnostics/LightCullerErrorWatch.cs`). It registers a Godot `Logger` with `OS.AddLogger`, so it sees the real `prepare_camera` error the moment Godot logs it, from whichever thread logs it (usually the render thread). On the next frame it prints a `[lightculler]` report:
+
+- a header with the number of new errors, the session total, `report k of 5`, the first error's function, file, line and message, and the managed thread it came from (with the main thread's number for comparison);
+- every `Camera3D` in the tree at that frame (the first 32, then a count of the rest): scene path, `CURRENT` or `-`, its viewport's path and size, projection, FOV, near and far, and `frustum=ok` or `frustum=NO <corner> CORNER`;
+- for each camera whose frustum fails the corner test, the same plane dump the probe prints, tagged `[lightculler]`.
+
+The report comes one frame after the error, so a camera that existed only for that one frame may already be gone. A report that lists only `frustum=ok` cameras points at exactly that kind of short-lived camera. After 5 full reports it prints a one-line count each time the total passes a multiple of 500, and at exit it prints the session total. Nothing runs headless (`--dedicated`, CI), and in the profiler it shows as `lightcullerwatch` (one atomic read per frame while no errors arrive). To find the reports in a log: `grep '\[lightculler\]' _scratch/<log>`.
 
 ---
 

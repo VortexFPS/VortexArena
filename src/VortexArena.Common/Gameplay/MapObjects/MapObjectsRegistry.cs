@@ -335,12 +335,14 @@ public static class MapObjectsRegistry
         SpawnFuncs.Register("target_checkpoint", GametypeObjectiveSpawns.TargetCheckpoint);
     }
 
-    /// <summary>Spawn the map lump with start-open placement deferred until target lookup.</summary>
+    internal static bool SpawningMapLump { get; private set; }
+
+    /// <summary>Defer train and start-open door placement until the target index is populated.</summary>
     public static void SpawnMapLump(Action spawn)
     {
-        Doors.DeferStartOpen = true;
+        SpawningMapLump = true;
         try { spawn(); }
-        finally { Doors.DeferStartOpen = false; }
+        finally { SpawningMapLump = false; }
     }
 
     /// <summary>
@@ -353,6 +355,7 @@ public static class MapObjectsRegistry
         DynamicLight.RunDeferredInit();
         ViewLocation.RunDeferredInit();
         Follow.RunDeferredInit();
+        MovingBrushes.PlaceTrains(); // bind followers before a train snaps to its first corner
         AdvancedMovers.RunDeferredInit();
         Teleporters.RunDeferredInit(); // target_teleporter_checktarget disambiguation + teleport_findtarget (dest cache + touch)
         InfoAutoScreenshot.RunDeferredInit(); // aim each info_autoscreenshot at its .target (QC findtarget pass)

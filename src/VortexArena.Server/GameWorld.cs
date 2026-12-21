@@ -42,6 +42,46 @@ public sealed class EntityDict
     }
 
     /// <summary>
+    /// Convert the BSP entity lump (a list of key/value dicts) into the <see cref="EntityDict"/> list the
+    /// <see cref="GameWorld"/> constructor takes, so the server's spawn loop (QC the entity-lump →
+    /// spawnfunc_CLASSNAME) mints the map's spawn points, jump-pads, items, doors, etc. Origin/angles are
+    /// parsed into the struct's first-class fields (the world reads them there); every key (incl. origin/angles)
+    /// is also kept in <see cref="EntityDict.Fields"/> for the generic spawnfunc field reads.
+    /// </summary>
+    public static List<EntityDict> FromBsp(VortexArena.Formats.Bsp.BspData bsp)
+    {
+        var list = new List<EntityDict>(bsp.Entities.Count);
+        foreach (IReadOnlyDictionary<string, string> dict in bsp.Entities)
+        {
+            if (!dict.TryGetValue("classname", out string? cls) || string.IsNullOrEmpty(cls))
+                continue;
+            var ed = new EntityDict
+            {
+                ClassName = cls,
+                Origin = ParseVec(dict, "origin"),
+                Angles = ParseVec(dict, "angles"),
+            };
+            foreach (KeyValuePair<string, string> kv in dict)
+                ed.Fields[kv.Key] = kv.Value;
+            list.Add(ed);
+        }
+        return list;
+    }
+
+    private static Vector3 ParseVec(IReadOnlyDictionary<string, string> f, string key)
+    {
+        if (!f.TryGetValue(key, out string? s) || string.IsNullOrWhiteSpace(s))
+            return Vector3.Zero;
+        string[] p = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (p.Length < 3) return Vector3.Zero;
+        return new Vector3(ParseF(p[0]), ParseF(p[1]), ParseF(p[2]));
+    }
+
+    private static float ParseF(string s)
+        => float.TryParse(s, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
+
+    /// <summary>
     /// Convert a <see cref="VmapDocument"/>'s entities into the spawn dictionaries <see cref="GameWorld"/>
     /// feeds to <c>SpawnFuncs</c> — identical contract to the BSP entity lump and editor playtest reconcile.
     /// </summary>
@@ -531,6 +571,15 @@ public sealed class GameWorld
         catch (VortexArena.Formats.AssetParseException) { return null; }
     }
 
+    /// <summary>Optional pre-parsed server config snapshot (built off-thread during map load or cached across
+    /// matches for the same VFS mounts) so <see cref="Boot"/> replays cvars/aliases in ~1 ms instead of
+    /// re-reading and re-parsing 32 <c>.cfg</c> files.</summary>
+    public VortexArena.Common.Config.ConfigLoader.ServerConfigSnapshot? PreloadedServerConfig { get; set; }
+
+    /// <summary>Optional prebuilt per-model <see cref="ModelSurface"/> lists from
+    /// <see cref="BspSurfaceBuilder.BuildAll"/> (computed off-thread during map load).</summary>
+    public List<VortexArena.Engine.Simulation.ModelSurface>[]? PreloadedBspSurfaces { get; set; }
+
     /// <summary>Diagnostics from the last config load (null until <see cref="Boot"/> runs with a <see cref="ConfigReader"/>).</summary>
     public VortexArena.Common.Config.ConfigInterpreter? LoadedConfig { get; private set; }
 
@@ -731,7 +780,9 @@ public sealed class GameWorld
         bool loadedTree = false;
         if (ConfigReader is not null && !_usingSharedStore)
         {
-            LoadedConfig = ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
+            LoadedConfig = PreloadedServerConfig is not null
+                ? PreloadedServerConfig.ApplyTo(Api.Cvars, ConfigReader)
+                : ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
             loadedTree = true;
         }
 
@@ -769,7 +820,12 @@ public sealed class GameWorld
             BspCollisionBuilder.RegisterSubmodels(BrushModels, Services.ModelsImpl);
         // Attach inline-model render surfaces for the getsurface* builtins (warpzone brush auto-plane, decals).
         if (MapBsp is not null)
-            BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        {
+            if (PreloadedBspSurfaces is not null)
+                BspSurfaceBuilder.AttachPrebuilt(MapBsp, Services.ModelsImpl, PreloadedBspSurfaces);
+            else
+                BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        }
         if (Pvs is not null)
             Services.Pvs = Pvs;
 
@@ -1269,10 +1325,12 @@ public sealed class GameWorld
     {
         Commands = new Commands(this);
 
-        // [A5 #8] Resolve each frag/typefrag centerprint's MSG_CHOICE option (terse A / verbose B) from the
+        // [A5 #8] Resolve each frag/typefrag/CTF MSG_CHOICE option (terse A / verbose B / suppress) from the
         // RECIPIENT's own replicated notification_CHOICE_* preference (QC CS(recipient).msg_choice_choices). The
-        // per-client selections land in Commands via the sentcvar receive leg; point the obituary dispatch at them.
+        // per-client selections land in Commands via the sentcvar receive leg; point Scores and CTF at them.
         Scores.ChoiceStateProvider = Commands.GetChoiceState;
+        if (GameType is Ctf ctfChoice)
+            ctfChoice.ChoiceStateProvider = Commands.GetChoiceState;
 
         // QC LogDeath (server/damage.qc:100) → GameLogEcho: wire the kill event-log sink so Scores.Obituary emits
         // the :kill:...:items= line (with the powerups S/I item codes). Gated on sv_eventlog at the call site (QC's
@@ -1485,7 +1543,7 @@ public sealed class GameWorld
         }
 
         // Voting: a passed vote runs its command back through the command bus; voter count = connected humans.
-        Voting.SetVoterCountSource(() => Clients.PlayerCount);
+        Voting.SetVoterCountSource(() => Clients.HumanCount);
         Voting.VotePassed = cmd => Commands.Execute(cmd, isServerConsole: true);
         Voting.Roster = () => Clients.Players;
         Voting.FindPlayer = FindPlayerByNameOrIndex;
@@ -1854,9 +1912,8 @@ public sealed class GameWorld
         }
 
         // QC ClientConnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_JOIN_CONNECT, this.netname) — the
-        // "<name> connected" kill-feed line (server/client.qc:1153). The port's registered analogue is CHAT_CONNECT
-        // (s1 = name); the NotificationSystem NET sink broadcasts it (it was registered but never emitted).
-        NotificationSystem.Info("CHAT_CONNECT", p.NetName);
+        // "<name> connected" notification line (server/client.qc:1153; N_CHATCON).
+        NotificationSystem.Info("JOIN_CONNECT", p.NetName);
 
         // Native sign-on delivers the per-player Welcome. Non-network GameWorld hosts retain their text sink.
         if (!JoinWelcomeInSignon && !p.IsBot && Cvars.Bool("g_campaign"))
@@ -2108,9 +2165,8 @@ public sealed class GameWorld
             GameLog.Part(p);
 
         // QC ClientDisconnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_QUIT_DISCONNECT, this.netname) —
-        // the "<name> disconnected" kill-feed line (server/client.qc:1297); CHAT_DISCONNECT (s1 = name) is the
-        // registered port analogue, broadcast by the NotificationSystem NET sink (registered but never emitted).
-        NotificationSystem.Info("CHAT_DISCONNECT", p.NetName);
+        // the "<name> disconnected" notification line (server/client.qc:1297; N_CHATCON).
+        NotificationSystem.Info("QUIT_DISCONNECT", p.NetName);
         MatchEvents.Raise(MatchEventKind.PlayerLeave, p, objectTeam: (int)p.Team, detail: p.NetName);
 
         // QC MUTATOR_HOOKFUNCTION(lms, ClientDisconnect) → lms_RemovePlayer: rank the leaver + reshuffle the other
@@ -2972,7 +3028,7 @@ public sealed class GameWorld
         using (Prof.Sample("move.pre"))
             MutatorHooks.PlayerPreThink.Call(ref pre);
 
-        // Dead players don't move (QC: PlayerThink bails for IS_DEAD); they await the respawn driver. The
+        // Dead players skip command-driven movement. Their toss physics runs below. The
         // pre-match countdown freezes players (QC: time < game_starttime) — but WARMUP is freely playable, so
         // movement is allowed during warmup even though scoring/creature-damage are off.
         bool qualifyingUntilDeferredReset = GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
@@ -3056,15 +3112,25 @@ public sealed class GameWorld
             Intermission.RequestExit();
 
         // ---- dead-player respawn state machine (QC PlayerThink dead branch) ----
-        // A dead (non-observer) player doesn't move; it runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
+        // A dead (non-observer) player runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
         // each tick off this tick's fire/jump buttons, so the player respawns by pressing fire after the delay
         // (or is force-respawned with g_forced_respawn). The input was already dequeued/acked above.
         if (p.IsDead && !p.IsObserver)
         {
             if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandbox)
                 sandbox.DriveDrag(p, held: false, Simulation.FrameTime);
+            // SimulationLoop excludes clients from its MOVETYPE pass. Advance the corpse here
+            // even when round rules deny respawn, without applying movement commands or tossing
+            // a newly respawned player. Noclip deaths deliberately stay where they died.
+            if (p.MoveType == MoveType.Toss && !GameStopped && !preMatchFreeze)
+                MoveTypePhysics.PhysicsToss(Simulation.Physics, p);
+            if (p.CorpseFadeStart > 0f && Time >= p.CorpseFadeStart && p.Alpha >= 0f)
+            {
+                p.Alpha -= Simulation.FrameTime; // SUB_SetFade over one second
+                if (p.Alpha < 0.01f) p.Alpha = -1f;
+            }
             DeadPlayerThink(p, input);
-            return; // dead players don't run movement/PostThink (PostThink is a no-op while dead anyway)
+            return;
         }
 
         // QC: apply the usercmd view angles to the player entity every frame. Without this the entity keeps its
@@ -3423,7 +3489,7 @@ public sealed class GameWorld
                 _gametypeTitleShown = false;
                 _duelTitleLeft = _duelTitleRight = "";
             }
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN");
+            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN");
             return;
         }
 
@@ -3451,7 +3517,7 @@ public sealed class GameWorld
 
     private void BroadcastRoundStartCountdown(int round, int secondsLeft)
     {
-        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN"); return; }
+        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN"); return; }
         AnnceIfEnabled("NUM_ROUNDSTART_" + secondsLeft);
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Center, "COUNTDOWN_ROUNDSTART", round + 1, secondsLeft);
     }
@@ -3659,6 +3725,7 @@ public sealed class GameWorld
             // ---- the remaining team / objective modes ----
             case Ctf ctf:
                 ctf.Activate();
+                ctf.ChoiceStateProvider = Commands is not null ? Commands.GetChoiceState : null;
                 Scores.TeamScoreSource = ctf.GetTeamCaps;     // capture count is the team score
                 break;
             case Domination dom:
@@ -4014,18 +4081,13 @@ public sealed class GameWorld
                 if (e.ClassName != "tdm_team" || e.Cnt == 0)
                     RetirePlaceholder(e);
             }),
-            Ctf ctf => (Action<Entity>?)(e =>
+            Ctf => (Action<Entity>?)(e =>
             {
-                switch (e.ClassName)
-                {
-                    case "item_flag_neutral":
-                        ctf.SpawnNeutralFlag(e.Origin, e.Angles);
-                        break;
-                    case "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4":
-                        ctf.SpawnFlag((int)e.Team, e.Origin, e.Angles);
-                        break;
-                }
-                RetirePlaceholder(e);
+                // QC INITPRIO_DROPTOFLOOR runs after all potential platforms have spawned.
+                if (e.ClassName is "item_flag_neutral" or "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4")
+                    _pendingFlags.Add(e);
+                else
+                    RetirePlaceholder(e);
             }),
             Domination dom => e =>
             {
@@ -5007,10 +5069,11 @@ public sealed class GameWorld
 
             // QC MapVote_Think → GameTypeVote_Start: when sv_vote_gametype is set, run a pre-map gametype
             // ballot before starting the map vote. (sv_vote_gametype defaults to 0, so this is opt-in.)
-            if (Cvars.Bool("sv_vote_gametype") && Clients.PlayerCount > 0 && !_gametypeVoteApplied)
+            // Only real (non-bot) clients can vote (QC FOREACH_CLIENT(IS_REAL_CLIENT(it))).
+            if (Cvars.Bool("sv_vote_gametype") && Clients.HumanCount > 0 && !_gametypeVoteApplied)
             {
                 string currentGt = GameType?.NetName ?? DefaultGameType;
-                MapVote.StartGametype(Clients.PlayerCount, currentGt);
+                MapVote.StartGametype(Clients.HumanCount, currentGt);
                 if (MapVote.Finished)
                 {
                     // Degenerate: 0 or 1 available gametypes — apply immediately and fall through to map vote.
@@ -5029,7 +5092,7 @@ public sealed class GameWorld
         // ---- a vote is running: tick it and apply when it finishes ----
         if (MapVote.Running)
         {
-            MapVote.Tick();
+            MapVote.Tick(Clients.HumanCount);
             return;
         }
         if (MapVote.Finished && !_mapChangeApplied)
@@ -5119,7 +5182,7 @@ public sealed class GameWorld
     private void StartMapVoteOrRotation()
     {
         int requestedMaps = Cvars.Int("g_maplist_votable");
-        if (requestedMaps > 0 && Clients.PlayerCount > 0)
+        if (requestedMaps > 0 && Clients.HumanCount > 0)
         {
             Rotation.Init(MapName);
             var ballot = Rotation.BuildBallot(MapVoting.MapSlotLimit(requestedMaps, Cvars.Bool("g_maplist_votable_abstain")));
@@ -5131,7 +5194,7 @@ public sealed class GameWorld
                 var suggestions = Commands.MapSuggestions
                     .Select(s => (s.Map, s.Suggester))
                     .ToList();
-                MapVote.Start(ballot, Clients.PlayerCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
+                MapVote.Start(ballot, Clients.HumanCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
                 return; // the vote runs; Tick resolves it on the next frame
             }
             // a degenerate ballot (0/1 candidate) — fall through to the rotation pick.
@@ -5252,8 +5315,13 @@ public sealed class GameWorld
     /// <summary>Map weapon pickups after gametype filtering and spawn-function processing.</summary>
     public ulong MapWeaponBits { get; private set; }
 
+    private readonly List<Entity> _pendingFlags = new();
+
     private void SpawnMapEntities()
     {
+        // The linked list belongs to this map, including after an editor respawn.
+        LogicGates.MagicEars = null;
+        _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
@@ -5302,6 +5370,14 @@ public sealed class GameWorld
 
             if (SpawnFuncs.TrySpawn(cls, e))
             {
+                // A decorative rotator can have render patches but no clip geometry. The generic
+                // BSP box fallback would block the pickup inside it and push nearby players.
+                if (cls == "func_rotating" && e.Solid == Solid.Bsp
+                    && BrushModels.Any(model => model.Name == e.Model && model.Brushes.Length == 0))
+                {
+                    e.Solid = Solid.Not;
+                    Api.Entities.SetOrigin(e, e.Origin);
+                }
                 SpawnedEntityCount++;
             }
             else
@@ -5317,6 +5393,20 @@ public sealed class GameWorld
                 if (!_unhandledClasses.Contains(cls))
                     _unhandledClasses.Add(cls);
             }
+        }
+        if (GameType is Ctf ctf)
+        {
+            foreach (Entity flag in _pendingFlags)
+            {
+                ctf.SpawnFlag((int)flag.Team, flag.Origin, flag.Angles, flag.ScaleFactor,
+                    flag.NoAlign || (flag.SpawnFlags & 1) != 0);
+                RetirePlaceholder(flag);
+            }
+            _pendingFlags.Clear();
+            ctf.DelayedInit();
+            // Editor playtest rebuilds must retire the actual triggers along with the map placeholders.
+            _spawnedMapEntities.AddRange(ctf.FlagEntities);
+            _spawnedMapEntities.AddRange(Api.Entities.FindByClass("ctf_captureshield"));
         }
         MapWeaponBits = 0;
         foreach (Entity entity in _spawnedMapEntities)
@@ -5389,6 +5479,7 @@ public sealed class GameWorld
                     before.Add(e);
 
         _mapEntities = entities;
+        (GameType as Ctf)?.ClearMapFlags();
         SpawnMapEntities();
         if (GameType is Race raceMap)
             raceMap.ValidateMapSpawns(MapName);
@@ -5462,7 +5553,9 @@ public sealed class GameWorld
         if (f.TryGetValue("target", out var tg)) e.Target = tg;
         if (f.TryGetValue("target2", out var tg2)) e.Target2 = tg2; // QC .target2 (onslaught_link's second node ref)
         if (f.TryGetValue("killtarget", out var kt)) e.KillTarget = kt;
-        if (f.TryGetValue("message", out var msg)) e.Message = msg;
+        // The BSP tokenizer preserves backslashes. Decode mapper-authored breaks here, before
+        // triggers, doors and target_print send their text through the raw centerprint channel.
+        if (f.TryGetValue("message", out var msg)) e.Message = msg.Replace("\\n", "\n");
         if (f.TryGetValue("model", out var mdl)) e.Model = mdl;
         if (f.TryGetValue("spawnflags", out var sf) && int.TryParse(sf, out int sfi)) e.SpawnFlags = sfi;
         // QC .new_toys (new_toys/sv_new_toys.qc:109): a weapon_* entity's map-authored New-Toys replacement list

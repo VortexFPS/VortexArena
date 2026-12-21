@@ -212,7 +212,10 @@ public sealed partial class Decals : Node3D
 
         // A small radial disc gives a rounder mark than a flat square; bake a 16x16 alpha falloff.
         const int N = 16;
-        var img = Image.CreateEmpty(N, N, false, Image.Format.Rgba8);
+        var rgba = new byte[N * N * 4];
+        byte cr = (byte)Math.Clamp((int)MathF.Round(color.R * 255f), 0, 255);
+        byte cg = (byte)Math.Clamp((int)MathF.Round(color.G * 255f), 0, 255);
+        byte cb = (byte)Math.Clamp((int)MathF.Round(color.B * 255f), 0, 255);
         float cx = (N - 1) * 0.5f, cy = (N - 1) * 0.5f, r = N * 0.5f;
         for (int y = 0; y < N; y++)
             for (int x = 0; x < N; x++)
@@ -220,8 +223,13 @@ public sealed partial class Decals : Node3D
                 float d = MathF.Sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy)) / r;
                 float a = Math.Clamp(1f - d, 0f, 1f);
                 a = a * a; // soften the edge
-                img.SetPixel(x, y, new Color(color.R, color.G, color.B, a));
+                int idx = (y * N + x) * 4;
+                rgba[idx] = cr;
+                rgba[idx + 1] = cg;
+                rgba[idx + 2] = cb;
+                rgba[idx + 3] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
             }
+        var img = Image.CreateFromData(N, N, false, Image.Format.Rgba8, rgba);
         var tex = ImageTexture.CreateFromImage(img);
         _texCache[key] = tex;
         return tex;

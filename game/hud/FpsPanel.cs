@@ -44,7 +44,11 @@ public partial class FpsPanel : HudPanel
     /// <summary>Always animating — the counter advances and the held value can change each second.</summary>
     public override bool IsDynamic => true;
 
-    public override void _Process(double delta)
+    private bool _showing;
+    /// <summary>Pure-C# mirror of whether the FPS readout is currently shown (zero interop for EngineOverlay).</summary>
+    public bool IsShowing => _showing;
+
+    public override void DriveFrame(double delta)
     {
         // --- DP Sbar_ShowFPS_Update: count frames, recompute the rate at each 1-second boundary ---
         _clock += delta;
@@ -69,8 +73,11 @@ public partial class FpsPanel : HudPanel
         // frame (3.2-3): re-recording the canvas + re-formatting the string 160×/s for a number that ticks
         // once a second is the wasteful pattern the report flags.
         bool show = ShowMode() != 0;
-        if (show != Visible)
+        if (show != _showing)
+        {
+            _showing = show;
             Visible = show;
+        }
         if (show && NeedsRedraw())
             QueueRedraw();
     }
@@ -103,19 +110,25 @@ public partial class FpsPanel : HudPanel
     /// (the menu-bound name) then DP's <c>cl_showfps</c>; in a debug build it defaults to 1 unless the player has
     /// changed the cvar from its default (so devs always see it, releases stay opt-in).
     /// </summary>
+    private static int s_showModeVer = int.MinValue;
+    private static int s_showModeCached;
+    private static bool s_showModeCapture;
+    private static readonly bool s_isDebugBuild = OS.IsDebugBuild();
+
     private static int ShowMode()
     {
+        int ver = Menu.MenuState.Cvars.ChangeVersion;
+        bool capture = VideoCaptureHook.Active;
+        if (ver != 0 && ver == s_showModeVer && capture == s_showModeCapture)
+            return s_showModeCached;
         int mode = ShowToggleMode("showfps", "cl_showfps");
-        if (mode != 0)
-            return mode;
-
-        // Debug default-on, but never override an explicit player choice. IsModified is false when the cvar is
-        // absent OR still at its default, so a fresh/default store enables it in debug while a player who turned
-        // it on (mode != 0 above) or to a non-default value gets their setting honoured.
         // [T65] Not in a capture render child: the counter is wall-clock speed and would differ in every render.
-        if (OS.IsDebugBuild() && !VideoCaptureHook.Active && ShowToggleUntouched("showfps", "cl_showfps"))
-            return 1;
-        return 0;
+        if (mode == 0 && s_isDebugBuild && !capture && ShowToggleUntouched("showfps", "cl_showfps"))
+            mode = 1;
+        s_showModeVer = ver;
+        s_showModeCapture = capture;
+        s_showModeCached = mode;
+        return mode;
     }
 
     protected override void DrawPanel()

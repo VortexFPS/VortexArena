@@ -369,6 +369,7 @@ public sealed class WeaponSlotState
     public Vector3 BeamDir;
     /// <summary>Whether <see cref="BeamDir"/> has been seeded yet (QC beam_initialized).</summary>
     public bool BeamInitialized;
+    internal ArcMotion? ArcMotion;
     /// <summary>QC <c>actor.arc_smoke_sound</c> — whether the overheat-fire loop (SND_ARC_LOOP_OVERHEAT) is playing.</summary>
     public bool ArcSmokeSound;
 

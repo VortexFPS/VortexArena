@@ -884,18 +884,16 @@ public sealed class DamageSystem : IDamageSystem
         if (victim is Player player)
             player.CorpseHullPending = true;
 
-        // [W14b Stage 4] animdecide DIE set-site (QC player.qc:571-575): on death, select DIE1 vs DIE2 by
-        // random()<0.5 — the SAME roll QC uses (animdecide_setstate ANIMSTATE_DEAD1/DEAD2). These are NEVER windowed:
-        // GetUpperAnim returns DIE with ANIMPRIO_DEAD unconditionally, so the death overlay holds (and outranks any
-        // late pain/shoot) until the player respawns and re-latches a live action. The start time is the death time
-        // (QC death_time = time), networked as AnimActionTime so the client plays the death torso from its start.
+        // QC player.qc:571-575. Both body layers play the same clip from this timestamp.
         var dieAct = Prandom.Float() < 0.5f
             ? AnimDecide.AnimUpperAction.Die1
             : AnimDecide.AnimUpperAction.Die2;
         victim.AnimUpperAction = dieAct;
         victim.AnimActionStart = Now();
 
-        // players have no think; corpse fade-out is host-side (SUB_SetFade) — left to the host.
+        // Clients bypass the entity think pass, so GameWorld drives SUB_SetFade while dead.
+        if (victim is Player corpse)
+            corpse.CorpseFadeStart = Now() + 6f + Prandom.Float();
         victim.Think = null;
         victim.NextThink = 0f;
 

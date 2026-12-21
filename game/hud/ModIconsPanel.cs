@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Services;
@@ -181,13 +182,106 @@ public partial class ModIconsPanel : HudPanel
 
     /// <summary>This panel changes only when objective status is pushed, but carrying-blink animates.</summary>
     public override bool IsDynamic => true;
+    public override bool HasVisibleContent => Mode != ModIconsMode.None;
+
+    private bool _nrWasActive;
+    private int _nrStateHash;
+    private float _nrBgA, _nrFgA;
+    private Vector2 _nrSize;
+
+    public override bool NeedsRedraw()
+    {
+        bool active = Mode != ModIconsMode.None;
+        if (!active)
+        {
+            if (!_nrWasActive) return false;
+            _nrWasActive = false;
+            return true;
+        }
+
+        // Exact visual state hash across every input any mode's Draw* reads.
+        int hash = HashCode.Combine(
+            (int)Mode, ObjectiveStatus, MyTeam, TeamCount,
+            SurvivalStatus, AssaultStatus, KeepawayCarrying, NexBallCarrying);
+        hash = HashCode.Combine(
+            hash, NexBallMeterPhase, TkaBallStatus,
+            LmsLeaderCount, LmsLivesDiff, LmsLeadersVisible,
+            RaceModIconStatus, RaceModIconStatusRankIsMine);
+        hash = HashCode.Combine(
+            hash, _alive[0], _alive[1], _alive[2], _alive[3],
+            _domPps[0], _domPps[1], _domPps[2]);
+        hash = HashCode.Combine(
+            hash, _domPps[3], _domTotalPps, RaceModIconPb, RaceModIconServerRecord,
+            RaceModIconStatusName ?? string.Empty);
+
+        // Animate only while a carry-blink or status-change expand/fade is actually running.
+        bool animating = false;
+        double now = CurrentTime();
+        switch (Mode)
+        {
+            case ModIconsMode.Ctf:
+            {
+                int s = ObjectiveStatus;
+                int f0 = (s / CtfRedBase) & 3;
+                int f1 = (s / CtfBlueBase) & 3;
+                int f2 = (s / CtfYellowBase) & 3;
+                int f3 = (s / CtfPinkBase) & 3;
+                int f4 = (s / CtfNeutralBase) & 3;
+                if (f0 == 3 || f1 == 3 || f2 == 3 || f3 == 3 || f4 == 3)
+                {
+                    animating = true; // carrying blink
+                }
+                else
+                {
+                    for (int i = 0; i < 5; i++)
+                    {
+                        if (_ctfFlagChangeTime[i] > 0.0 && now - _ctfFlagChangeTime[i] < 0.55)
+                        {
+                            animating = true;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case ModIconsMode.Keepaway:
+                animating = KeepawayCarrying || (_kaStatusChangeTime > 0.0 && now - _kaStatusChangeTime < 0.55);
+                break;
+            case ModIconsMode.TeamKeepaway:
+                animating = (TkaBallStatus & TkaCarrying) != 0 || (_tkaStatusChangeTime > 0.0 && now - _tkaStatusChangeTime < 0.55);
+                break;
+            case ModIconsMode.NexBall:
+                animating = NexBallCarrying || (_nbStatusChangeTime > 0.0 && now - _nbStatusChangeTime < 0.55);
+                break;
+            case ModIconsMode.Race:
+                animating = RaceModIconStatusRemaining > -0.05 && RaceModIconStatus >= 0 // [T78] the medal is still fading
+                    || (_racePbChangeTime > 0.0 && now - _racePbChangeTime < 0.55)
+                    || (_raceServerRecordChangeTime > 0.0 && now - _raceServerRecordChangeTime < 0.55);
+                break;
+            case ModIconsMode.Keyhunt:
+                // Keyhunt flashes icons when a key state is active.
+                animating = ObjectiveStatus != 0;
+                break;
+        }
+
+        if (!_nrWasActive || animating || hash != _nrStateHash
+            || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        {
+            _nrWasActive = true;
+            _nrStateHash = hash;
+            _nrBgA = LiveBgAlpha;
+            _nrFgA = LiveFgAlpha;
+            _nrSize = Size2;
+            return true;
+        }
+        return false;
+    }
 
     private double _localClock;
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta)
     {
         _localClock += delta;
-        QueueRedraw();
     }
 
     private double CurrentTime()
@@ -209,6 +303,8 @@ public partial class ModIconsPanel : HudPanel
     /// <summary>Set the Domination point-per-second readout (QC STAT(DOM_PPS_*) + DOM_TOTAL_PPS).</summary>
     public void SetDominationPps(float red, float blue, float yellow, float pink, float total)
     {
+        if (_domPps[0] == red && _domPps[1] == blue && _domPps[2] == yellow && _domPps[3] == pink && _domTotalPps == total)
+            return;
         _domPps[0] = red; _domPps[1] = blue; _domPps[2] = yellow; _domPps[3] = pink;
         _domTotalPps = total;
         QueueRedraw();

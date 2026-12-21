@@ -44,10 +44,19 @@ public readonly struct EffectRequest
     /// <summary>Owner of an ejected casing whose visibility depends on the recipient.</summary>
     public readonly Entity? CasingOwner;
 
+    // For native Arc beam lines, carry the traced points between Origin and Velocity.
+    public readonly ArcPath? ArcPath;
+
+    // For model flashes Except is also the shooter. Capture the actual attack at emission:
+    // the actor may already have changed weapons when the bundle is flushed.
+    public readonly Weapon? FlashWeapon;
+    public readonly FireMode FlashMode;
+
     public bool IsTrail => Effect is { IsTrail: true };
 
     public EffectRequest(Effect? effect, string effectName, Vector3 origin, Vector3 velocity, int count,
-        Vector3 colorMin, Vector3 colorMax, Entity? except, Entity? casingOwner = null)
+        Vector3 colorMin, Vector3 colorMax, Entity? except, Entity? casingOwner = null,
+        Weapon? flashWeapon = null, FireMode flashMode = FireMode.Primary, ArcPath? arcPath = null)
     {
         Effect = effect;
         EffectName = effectName;
@@ -58,6 +67,9 @@ public readonly struct EffectRequest
         ColorMax = colorMax;
         Except = except;
         CasingOwner = casingOwner;
+        FlashWeapon = flashWeapon;
+        FlashMode = flashMode;
+        ArcPath = arcPath;
     }
 
     public override string ToString()
@@ -127,15 +139,37 @@ public static class EffectNetProtocol
     /// Returns null for a non-networkable request (no effect, or a count-0 point effect — the same guards
     /// Send_Effect_Except applies before it ever builds the net entity).
     /// </summary>
+    /// <summary>Maximum encoded EFF_NET body length in bytes (origin 12 + flags 1 + velocity 12 + colorMin 3 + colorMax 3 + count 1 = 32).</summary>
+    public const int MaxBodyBytes = 32;
+
+    /// <summary>Zero-allocation encode into a caller-provided span (at least <see cref="MaxBodyBytes"/> bytes).</summary>
+    public static bool TryEncode(Span<byte> dst, in EffectRequest r, out int written, bool firstPersonCasing = false)
+    {
+        written = 0;
+        if (r.Effect is null) return false;
+        bool trail = r.Effect.IsTrail;
+        if (!trail && r.Count == 0) return false;
+        written = WriteBody(dst, r, trail, firstPersonCasing);
+        return true;
+    }
+
+    /// <summary>Zero-allocation by-name encode into a caller-provided span (at least <see cref="MaxBodyBytes"/> bytes).</summary>
+    public static bool TryEncodeByName(Span<byte> dst, in EffectRequest r, out int written)
+    {
+        written = 0;
+        if (r.Effect is not null) return false;
+        if (string.IsNullOrEmpty(r.EffectName)) return false;
+        if (r.Count == 0) return false;
+        written = WriteBody(dst, r, trail: false, firstPersonCasing: false);
+        return true;
+    }
+
     public static byte[]? Encode(in EffectRequest r, bool firstPersonCasing = false)
     {
-        if (r.Effect is null) return null;
-        bool trail = r.Effect.IsTrail;
-        if (!trail && r.Count == 0) return null;
-
-        var bytes = new List<byte>(20);
-        EncodeBody(bytes, r, trail, firstPersonCasing);
-        return bytes.ToArray();
+        Span<byte> buf = stackalloc byte[MaxBodyBytes];
+        if (!TryEncode(buf, r, out int n, firstPersonCasing))
+            return null;
+        return buf.Slice(0, n).ToArray();
     }
 
     /// <summary>
@@ -148,48 +182,48 @@ public static class EffectNetProtocol
     /// </summary>
     public static byte[]? EncodeByName(in EffectRequest r)
     {
-        if (r.Effect is not null) return null;          // not the by-name path
-        if (string.IsNullOrEmpty(r.EffectName)) return null;
-        if (r.Count == 0) return null;                  // point effect with no count → drop (Send_Effect_Except guard)
-
-        var bytes = new List<byte>(20);
-        EncodeBody(bytes, r, trail: false);             // __pointparticles is always a point effect
-        return bytes.ToArray();
+        Span<byte> buf = stackalloc byte[MaxBodyBytes];
+        if (!TryEncodeByName(buf, r, out int n))
+            return null;
+        return buf.Slice(0, n).ToArray();
     }
 
-    private static void EncodeBody(List<byte> bytes, in EffectRequest r, bool trail, bool firstPersonCasing = false)
+    private static int WriteBody(Span<byte> dst, in EffectRequest r, bool trail, bool firstPersonCasing)
     {
-        WriteVector(bytes, r.Origin);
+        int pos = 0;
+        WriteVector(dst, ref pos, r.Origin);
 
         int flags = ExtraFlags(r) | (firstPersonCasing ? NetFirstPersonCasing : 0);
-        bytes.Add((byte)flags);
+        dst[pos++] = (byte)flags;
 
         if ((flags & NetVelocity) != 0)
-            WriteVector(bytes, r.Velocity);
+            WriteVector(dst, ref pos, r.Velocity);
 
         if ((flags & NetColorMin) != 0)
         {
-            bytes.Add(QuantizeColor(r.ColorMin.X));
-            bytes.Add(QuantizeColor(r.ColorMin.Y));
-            bytes.Add(QuantizeColor(r.ColorMin.Z));
+            dst[pos++] = QuantizeColor(r.ColorMin.X);
+            dst[pos++] = QuantizeColor(r.ColorMin.Y);
+            dst[pos++] = QuantizeColor(r.ColorMin.Z);
         }
         if ((flags & NetColorMax) != 0)
         {
-            bytes.Add(QuantizeColor(r.ColorMax.X));
-            bytes.Add(QuantizeColor(r.ColorMax.Y));
-            bytes.Add(QuantizeColor(r.ColorMax.Z));
+            dst[pos++] = QuantizeColor(r.ColorMax.X);
+            dst[pos++] = QuantizeColor(r.ColorMax.Y);
+            dst[pos++] = QuantizeColor(r.ColorMax.Z);
         }
 
         if (!trail)
-            bytes.Add((byte)(r.Count & 0xFF)); // WriteByte(channel, eent_net_count)
+            dst[pos++] = (byte)(r.Count & 0xFF); // WriteByte(channel, eent_net_count)
+        return pos;
     }
 
     // DarkPlaces WriteVector sends 3 little-endian 32-bit floats (the engine coord precision).
-    private static void WriteVector(List<byte> dst, Vector3 v)
+    private static void WriteVector(Span<byte> dst, ref int pos, Vector3 v)
     {
-        dst.AddRange(BitConverter.GetBytes(v.X));
-        dst.AddRange(BitConverter.GetBytes(v.Y));
-        dst.AddRange(BitConverter.GetBytes(v.Z));
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(dst.Slice(pos, 4), v.X);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(dst.Slice(pos + 4, 4), v.Y);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(dst.Slice(pos + 8, 4), v.Z);
+        pos += 12;
     }
 }
 
@@ -256,14 +290,27 @@ public static class EffectEmitter
 
     /// <summary>Emit a registered effect with an explicit tint range (QC color_min/color_max).</summary>
     public static void Emit(Effect? effect, Vector3 origin, Vector3 velocity, int count,
-        Vector3 colorMin, Vector3 colorMax, Entity? except = null)
+        Vector3 colorMin, Vector3 colorMax, Entity? except = null, ArcPath? arcPath = null)
     {
         if (effect is null) return;                          // QC: if (!eff) return;
         if (!effect.IsTrail && count == 0) return;           // QC: point effect has no count -> drop
         // (perf 2.1) fx.emit: the listen host's in-process effect mirror runs INSIDE the sink — a cold
         // per-effect first-use build here lands in the emitting gameplay scope (the mp.weapon melt hunt).
         using (VortexArena.Common.Diagnostics.Prof.Sample("fx.emit"))
-            Sink.Emit(new EffectRequest(effect, effect.NetName, origin, velocity, count, colorMin, colorMax, except));
+            Sink.Emit(new EffectRequest(effect, effect.NetName, origin, velocity, count, colorMin, colorMax, except, arcPath: arcPath));
+    }
+
+    /// <summary>W_MuzzleFlash for attacks with an exterior model. The off-hand has no exterior weapon.</summary>
+    public static void EmitWeaponFlash(Weapon weapon, Entity actor, WeaponSlot slot, in ShotInfo shot,
+        FireMode mode = FireMode.Primary)
+    {
+        if (slot.Index != 0) return;
+        WeaponFlash flash = WeaponFlash.For(weapon, mode);
+        if (flash.Effect.Length == 0) return;
+        Effect? effect = Effects.ByName(flash.Effect);
+        using (VortexArena.Common.Diagnostics.Prof.Sample("fx.emit"))
+            Sink.Emit(new EffectRequest(effect, effect?.NetName ?? flash.Effect, shot.Origin, shot.Dir * 1000f,
+                1, default, default, actor, flashWeapon: weapon, flashMode: mode));
     }
 
     public static void EmitCasing(Entity owner, bool shell, Vector3 origin, Vector3 velocity)

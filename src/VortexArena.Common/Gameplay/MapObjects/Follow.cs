@@ -7,15 +7,6 @@
 // edict itself is deleted afterward (so it is useless to CSQC, as the QC header notes), UNLESS .jointtype is
 // set (then it persists carrying the src/dst it joined).
 //
-// Port notes:
-//  * follow_sameorigin (util.qc:2110) is the MOVETYPE_FOLLOW + relative origin/angle setup — ported faithfully
-//    (it is exactly dynlight_find_aiment's setup, the gameplay-meaningful half).
-//  * attach_sameorigin (util.qc:2057) additionally bakes a tag-relative transform from gettaginfo/gettagindex
-//    + AnglesTransform; that math is a RENDER-attachment detail (tag-space basis change). The server-meaningful
-//    effect is the parent link, so the port issues SetAttachment(dst, src, tag) and documents the tag-transform
-//    bake as a follow-up. setattachment(dst, src, message) (FOLLOW_LOCAL) is the same SetAttachment call.
-//  * The dst.solid = SOLID_NOT line (attachment can't be solid) is mirrored exactly.
-
 using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Math;
@@ -35,6 +26,10 @@ namespace VortexArena.Common.Framework
         /// <summary>QC <c>.jointtype</c> — misc_follow joint kind; when set the misc_follow edict persists
         /// (carrying its src in .aiment and dst in .enemy) instead of deleting itself.</summary>
         public float JointType;
+
+        // FOLLOW_ATTACH is a render transform. Unlike MOVETYPE_FOLLOW it does not move the edict.
+        public sealed record Attachment(string Tag, BoneMatrix Local);
+        public Attachment? MapAttachment;
     }
 }
 
@@ -102,11 +97,18 @@ namespace VortexArena.Common.Gameplay
 
             if ((this_.SpawnFlags & Attach) != 0)
             {
-                // attach (follow.qc:32-46)
-                if ((this_.SpawnFlags & Local) != 0)
-                    SetAttachment(dst, src, this_.Message);      // QC: setattachment(dst, src, this.message);
-                else
-                    AttachSameOrigin(dst, src, this_.Message);   // QC: attach_sameorigin(dst, src, this.message);
+                string tag = this_.Message ?? "";
+                var local = ModelMatrix(dst);
+                if ((this_.SpawnFlags & Local) == 0)
+                {
+                    // attach_sameorigin preserves the authored WORLD pose at bind time.
+                    var parent = ParentMatrix(src, tag);
+                    local = BoneMatrix.Concat(parent.InverseOrthonormal(), local);
+                }
+                dst.MapAttachment = new Entity.Attachment(tag, local);
+                dst.Aiment = src;
+                if (Api.Services is not null)
+                    Api.Models.SetAttachment(dst, src, tag);
 
                 dst.Solid = Solid.Not; // QC: dst.solid = SOLID_NOT; // solid doesn't work with attachment
                 MapMover.RemoveEntity(this_); // QC: delete(this);
@@ -143,64 +145,31 @@ namespace VortexArena.Common.Gameplay
             e.VAngle = e.Angles - to.Angles;     // QC: e.v_angle = e.angles - to.angles;
         }
 
-        /// <summary>
-        /// Port of <c>attach_sameorigin</c> (util.qc:2057-2095): bake the entity's origin/angles into the parent
-        /// tag's local space so that, once attached, it keeps its authored world pose. Needs the tag world-pose
-        /// from the model service (QC's gettaginfo/gettagindex); when no model service is present (headless tests)
-        /// or the tag can't be resolved, fall back to the bare parent link — the server-meaningful contract.
-        /// </summary>
-        private static void AttachSameOrigin(Entity e, Entity to, string tag)
+        private static BoneMatrix ModelMatrix(Entity e)
         {
-            tag ??= "";
-
-            // QC: org = e.origin - gettaginfo(to, gettagindex(to, tag));  — v_forward/right/up = the tag basis.
-            if (Api.Services is null ||
-                !Api.Models.TryGetTag(to, tag, out Vector3 tagOrigin, out Vector3 vForward, out Vector3 vRight, out Vector3 vUp))
-            {
-                SetAttachment(e, to, tag);
-                return;
-            }
-
-            Vector3 org = e.Origin - tagOrigin;
-
-            // QC: tagscale = vlen(v_forward) ** -2;  t_forward = v_forward*tagscale; t_left = v_right*-tagscale; t_up = v_up*tagscale;
-            float flen = vForward.Length();
-            float tagscale = flen != 0f ? 1f / (flen * flen) : 0f; // undo a scale on the tag
-            Vector3 tForward = vForward * tagscale;
-            Vector3 tLeft = vRight * -tagscale;
-            Vector3 tUp = vUp * tagscale;
-
-            // QC: e.origin = (org·t_forward, org·t_left, org·t_up)  — tag-local origin.
-            e.Origin = new Vector3(
-                QMath.Dot(org, tForward),
-                QMath.Dot(org, tLeft),
-                QMath.Dot(org, tUp));
-
-            // QC: e.angles = AnglesTransform_FromAngles(e.angles); fixedmakevectors(e.angles);
-            // fixedmakevectors == makevectors with pitch negated (POSITIVE_PITCH_IS_DOWN); the matching pitch flip
-            // is undone by FixedVecToAngles2 below, so the From/To*Angles round trip stays the identity convention.
-            Vector3 fixedAngles = new Vector3(-e.Angles.X, e.Angles.Y, e.Angles.Z);
-            QMath.AngleVectors(fixedAngles, out Vector3 eFwd, out _, out Vector3 eUp);
-
-            Vector3 eForward = new Vector3(
-                QMath.Dot(eFwd, tForward),
-                QMath.Dot(eFwd, tLeft),
-                QMath.Dot(eFwd, tUp));
-            Vector3 eUpOut = new Vector3(
-                QMath.Dot(eUp, tForward),
-                QMath.Dot(eUp, tLeft),
-                QMath.Dot(eUp, tUp));
-
-            e.Angles = QMath.FixedVecToAngles2(eForward, eUpOut); // QC: e.angles = fixedvectoangles2(e_forward, e_up);
-
-            SetAttachment(e, to, tag);  // QC: setattachment(e, to, tag); setorigin(e, e.origin);
+            EntityRenderAxes.Axes(e.Angles, EntityRenderAxes.ReversesPitch(e.Model), out var f, out var l, out var u);
+            return new BoneMatrix(f, l, u, e.Origin);
         }
 
-        /// <summary>setattachment through the model facade when present (headless tests have no model service).</summary>
-        private static void SetAttachment(Entity e, Entity to, string tag)
+        private static BoneMatrix ParentMatrix(Entity parent, string tag)
         {
-            if (Api.Services is not null)
-                Api.Models.SetAttachment(e, to, tag ?? "");
+            if (tag.Length != 0 && Api.Services is not null
+                && Api.Models.TryGetTag(parent, tag, out var origin, out var f, out var r, out var u))
+                return new BoneMatrix(f, -r, u, origin);
+            return ModelMatrix(parent);
+        }
+
+        /// <summary>Sample attachments after all movers advance, including parents later in the BSP lump.
+        /// Compose axes before converting back to wire angles. Darkzone mounts a yawed gear on a pitch axis.</summary>
+        public static (Vector3 Origin, Vector3 Angles) RenderPose(Entity e)
+        {
+            if (e.MapAttachment is not { } attachment || e.Aiment is not { IsFreed: false } parent)
+                return (e.Origin, e.Angles);
+            var world = BoneMatrix.Concat(ParentMatrix(parent, attachment.Tag), attachment.Local);
+            var angles = world.ToAngles();
+            if (EntityRenderAxes.ReversesPitch(e.Model))
+                angles.X = -angles.X;
+            return (world.Origin, angles);
         }
     }
 }

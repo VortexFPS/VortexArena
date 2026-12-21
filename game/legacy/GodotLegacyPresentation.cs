@@ -359,6 +359,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
             if (Map.Collision is { } collision) _effects.SetCollisionWorld(collision);
             _effects.SetDecalGeometry(bsp);
             ModelLighting.ApplyMap(bsp.LightGrid);
+            ShadowSettings.ResetLevel();
             ApplyEnvironment(bsp);
             // Every door and platform now, under the loading screen, instead of each on the frame it is first seen.
             long submodelsBegan = LegacyPerfLog.Stamp();
@@ -388,7 +389,12 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
             _sun = new DirectionalLight3D { Name = "Sun", RotationDegrees = new Vector3(-50f, -30f, 0f), ShadowEnabled = false };
             _sceneRoot.AddChild(_sun);
         }
-        Sky sky = SkyboxLoader.TryBuild(bsp, _assets.Assets) ?? new Sky { SkyMaterial = new ProceduralSkyMaterial() };
+        Sky sky = SkyboxLoader.TryBuild(bsp, _assets.Assets) ?? new Sky
+        {
+            SkyMaterial = new ProceduralSkyMaterial(),
+            ProcessMode = Sky.ProcessModeEnum.Quality,
+            RadianceSize = DisplayFramebuffer.Active ? Sky.RadianceSizeEnum.Size32 : Sky.RadianceSizeEnum.Size256,
+        };
         Godot.Environment env = new()
         {
             BackgroundMode = Godot.Environment.BGMode.Sky,
@@ -399,6 +405,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         };
         MapLoader.ApplyFog(env, bsp);
         ApplyDisplayBuffer(env, bsp.LightGrid is not null);
+        Client.Particles.ParticleFog.Apply(env);
         _environment.Environment = env;
     }
 

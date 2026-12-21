@@ -139,6 +139,8 @@ public partial class ShowNamesLayer : Control
         public int Health;           // entcs HEALTH slice (for the status bar)
         public int Armor;            // entcs ARMOR slice (for the status bar)
         public int TeamId;           // entcs team (s.Colormap & 0xFF) — drives the QC playername() team tint
+        public float LosCheckedAt = float.NegativeInfinity;
+        public bool LosVisible;
     }
 
     private readonly record struct ProjectedTag(int Id, NetEntityState State, NVec3 Origin,
@@ -148,27 +150,49 @@ public partial class ShowNamesLayer : Control
     private int _generation;
 
     // Scratch reused each frame to avoid per-frame allocs in the draw loop.
+    private readonly List<int> _idScratch = new();
     private readonly List<int> _drawIds = new();
     private readonly List<ProjectedTag> _projectedTags = new();
-
-    internal RemoteShowNamesCollision? RemoteCollision { get; set; }
+    private bool _hadContent;
 
     public override void _Ready() => MouseFilter = MouseFilterEnum.Ignore; // QC hud_cursormode off
 
-    public override void _Process(double delta) => QueueRedraw();
+    public override void _Process(double delta) => TickFrame(delta);
 
-    public override void _Draw()
+    private bool _pass1Ready;
+
+    public void TickFrame(double delta)
     {
-        // QC Draw_ShowNames_All: `if (!autocvar_hud_shownames) return;`
+        using var _scope = FrameProfiler.Scope("shownames");
         if (Camera is null || Net is null || !CvarBool("hud_shownames"))
+        {
+            _drawIds.Clear();
+            _pass1Ready = false;
+            if (_hadContent)
+            {
+                _hadContent = false;
+                QueueRedraw();
+            }
             return;
+        }
 
+        UpdateTags((float)delta);
+        _pass1Ready = true;
+        bool hasContent = _drawIds.Count > 0;
+        if (hasContent || _hadContent)
+        {
+            _hadContent = hasContent;
+            QueueRedraw();
+        }
+    }
+
+    private void UpdateTags(float frametime)
+    {
         Vector2 vp = GetViewportRect().Size;
         _pixelsPerUnit = PixelsPerVirtualUnit(vp.Y, CvarF("vid_conheight", 600f));
-        float frametime = (float)GetProcessDeltaTime();
         // The client-only trace facade has no simulation loop to advance its clock.
-        float now = Net.RenderNow;
-        NVec3 viewOrigin = Coords.ToQuake(Camera.GlobalPosition);
+        float now = Net!.RenderNow;
+        NVec3 viewOrigin = Coords.ToQuake(Camera!.GlobalPosition);
 
         float offset = CvarF("hud_shownames_offset", 52f);
         // [#55] THE authoritative teamplay flag (GameScores.Teamplay via the feed) — NOT `LocalTeam != None`:
@@ -182,13 +206,15 @@ public partial class ShowNamesLayer : Control
         _projectedTags.Clear();
         _generation++;
 
-        // Snapshot the remote-id set (RemoteIds is a live view over the net dict; a snapshot arriving mid-draw
-        // would otherwise throw out of this every-frame path). Same defensive copy the radar takes.
-        int[] ids = System.Linq.Enumerable.ToArray(Net.RemoteIds);
-        ITraceService? trace = RemoteCollision?.Sync(Net.BrushColliders) ?? Api.Services?.Trace;
+        // Snapshot the remote-id set into a reusable list (zero per-frame array allocation).
+        _idScratch.Clear();
+        foreach (int rid in Net.RemoteIds)
+            _idScratch.Add(rid);
+        ITraceService? trace = Api.Services?.Trace;
 
-        foreach (int netId in ids)
+        for (int ii = 0; ii < _idScratch.Count; ii++)
         {
+            int netId = _idScratch[ii];
             if (!Net.TryGetRemoteState(netId, out NetEntityState s))
                 continue;
             // QC: shownames only tracks PLAYERS (the entcs slice). Skip projectiles/items/gibs/nameplates.
@@ -261,7 +287,13 @@ public partial class ShowNamesLayer : Control
             }
             else
             {
-                hit = TraceVisible(trace, viewOrigin, origin);
+                // Throttle LOS traces to 20 Hz per tag (imperceptible vs 4/s fade speed; saves 5-10x raycasts).
+                if (now - tag.LosCheckedAt >= 0.05f || now < tag.LosCheckedAt)
+                {
+                    tag.LosVisible = TraceVisible(trace, viewOrigin, origin);
+                    tag.LosCheckedAt = now;
+                }
+                hit = tag.LosVisible;
             }
 
             // ---- crosshair-distance gate + overlap pre-state (QC the autocvar_hud_shownames_crosshairdistance block) ----
@@ -418,7 +450,19 @@ public partial class ShowNamesLayer : Control
         // 1s spectatee-switch grace window is active), synthesise the local player's tag from the predicted
         // origin and live Health/Armor stats, mirroring QC's self entry with `sameteam = true` (the server
         // always gives the local player its own private entcs slice).
-        TryDrawSelfTag(ids, now, frametime, offset, vp, teamplay, viewOrigin);
+        TryDrawSelfTag(_idScratch, now, frametime, offset, vp, teamplay, viewOrigin);
+        PruneStaleTags();
+    }
+
+    public override void _Draw()
+    {
+        if (Camera is null || Net is null || !CvarBool("hud_shownames"))
+            return;
+        if (!_pass1Ready)
+            UpdateTags((float)GetProcessDeltaTime());
+        _pass1Ready = false;
+        if (_drawIds.Count == 0)
+            return;
 
         // ---- pass 2: draw (QC the per-tag drawing after the alpha math) — reads the pass-1 draw params ----
         Font font = HudPanel.HudFont ?? ThemeDB.FallbackFont;
@@ -466,8 +510,6 @@ public partial class ShowNamesLayer : Control
             // QC namewidth = mySize.x: the (resized) tag box width; textShortenToWidth clamps the name to it.
             DrawName(font, o, name, fontsizeCv * resize, a, tag.DrawDecolor, mySize.X, tag.TeamId);
         }
-
-        PruneStaleTags();
     }
 
     // =====================================================================================================
@@ -612,7 +654,7 @@ public partial class ShowNamesLayer : Control
     /// pass injects it using <see cref="ClientNet.PredictedOrigin"/> and live <c>Health</c>/<c>Armor</c>, matching
     /// QC's <c>Draw_ShowNames</c>:42 self entry with <c>sameteam = true</c> (the server always gives the local
     /// player its own private entcs slice). Modifies <see cref="_drawIds"/> + <see cref="_tags"/> in place.</summary>
-    private void TryDrawSelfTag(int[] remoteIds, float now, float frametime, float offset,
+    private void TryDrawSelfTag(List<int> remoteIds, float now, float frametime, float offset,
                                 Vector2 vp, bool teamplay, NVec3 viewOrigin)
     {
         if (!ChaseActive || LocalNetId == 0 || Net is null)
@@ -788,12 +830,32 @@ public partial class ShowNamesLayer : Control
                 _tags.Remove(id);
     }
 
-    // ---- cvar accessors (the shared menu/console store, like HudPanel) ----
+    // ---- cvar accessors (ChangeVersion-cached against MenuState.Cvars so 0 dictionary lookups steady-state) ----
+
+    private static readonly Dictionary<string, float> _cvarFloatCache = new(StringComparer.Ordinal);
+    private static int _snCvarVer = int.MinValue;
 
     private static float CvarF(string name, float fallback)
     {
-        string s = VortexArena.Game.Menu.MenuState.Cvars.GetString(name);
-        return string.IsNullOrWhiteSpace(s) ? fallback : VortexArena.Game.Menu.MenuState.Cvars.GetFloat(name);
+        var cvars = VortexArena.Game.Menu.MenuState.Cvars;
+        int ver = cvars.ChangeVersion;
+        if (ver != 0)
+        {
+            if (ver != _snCvarVer)
+            {
+                _cvarFloatCache.Clear();
+                _snCvarVer = ver;
+            }
+            else if (_cvarFloatCache.TryGetValue(name, out float cached))
+            {
+                return cached;
+            }
+        }
+        string s = cvars.GetString(name);
+        float val = string.IsNullOrWhiteSpace(s) ? fallback : cvars.GetFloat(name);
+        if (ver != 0)
+            _cvarFloatCache[name] = val;
+        return val;
     }
 
     private static bool CvarBool(string name) => CvarF(name, 0f) != 0f;

@@ -1,3 +1,6 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Godot;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Materials;
@@ -32,6 +35,58 @@ public static class SkyboxLoader
     // (SkyboxPaths) so this loader and MapTextureAudit's skybox check probe the same files — see that
     // class for why they cannot be allowed to diverge.
     private static readonly string[] Uniforms = { "face_px", "face_nx", "face_py", "face_ny", "face_pz", "face_nz" };
+    private static readonly object s_shaderGate = new();
+    private static Shader? s_shaderSrgb;
+    private static Shader? s_shaderRaw;
+
+    /// <summary>Pre-decoded, oriented, GPU-uploaded skybox faces + pre-bound material, safe to build off-thread.</summary>
+    public sealed class PreparedFaces
+    {
+        internal readonly string Name;
+        internal readonly ImageTexture[] Textures;
+        internal readonly ShaderMaterial Material;
+        internal readonly bool RawMode;
+        internal PreparedFaces(string name, ImageTexture[] textures, ShaderMaterial material, bool rawMode)
+        {
+            Name = name;
+            Textures = textures;
+            Material = material;
+            RawMode = rawMode;
+        }
+    }
+
+    /// <summary>
+    /// Pre-decode, reorient, GPU-upload all 6 skybox faces, and bind their <see cref="ShaderMaterial"/> off-thread.
+    /// Returns null when the map has no skybox or faces are missing.
+    /// </summary>
+    public static PreparedFaces? PreloadFaces(BspData? bsp, AssetSystem? assets, int maxDop = 2)
+    {
+        if (bsp is null || assets is null)
+            return null;
+        string name = ResolveSkyName(bsp, assets);
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+        Image[]? faces = LoadFaces(name, assets, maxDop);
+        if (faces is null)
+            return null;
+        var textures = new ImageTexture[SkyboxPaths.Sides];
+        for (int i = 0; i < SkyboxPaths.Sides; i++)
+            textures[i] = ImageTexture.CreateFromImage(faces[i]);
+        bool rawMode = VortexArena.Game.Client.DisplayFramebuffer.Active;
+        ShaderMaterial mat = BuildMaterial(textures, rawMode);
+        return new PreparedFaces(name, textures, mat, rawMode);
+    }
+
+    /// <summary>Bind pre-uploaded skybox face textures into a Godot <see cref="Sky"/> (main thread).</summary>
+    public static Sky BuildFromPrepared(PreparedFaces prepared)
+    {
+        bool rawMode = VortexArena.Game.Client.DisplayFramebuffer.Active;
+        ShaderMaterial mat = prepared.RawMode == rawMode
+            ? prepared.Material
+            : BuildMaterial(prepared.Textures, rawMode);
+        GD.Print($"[Skybox] loaded '{prepared.Name}'.");
+        return new Sky { SkyMaterial = mat, RadianceSize = Sky.RadianceSizeEnum.Size256 };
+    }
 
     /// <summary>
     /// Resolve the map's skybox and build a ready-to-use <see cref="Sky"/>, or null when the map declares no
@@ -97,49 +152,112 @@ public static class SkyboxLoader
             GD.PrintErr($"[Skybox] '{name}': could not load all 6 faces; using fallback sky.");
             return null;
         }
-
-        // A legacy session on display values (DisplayFramebuffer) writes the faces' stored texels, as
-        // DarkPlaces' R_SkyBox does; otherwise they are decoded to linear light.
-        string code = VortexArena.Game.Client.DisplayFramebuffer.Active ? ShaderCode.Replace(" : source_color, filter_linear,", " : filter_linear,") : ShaderCode;
-        var mat = new ShaderMaterial { Shader = new Shader { Code = code } };
-        // No mipmaps, as in DP: r_sky.c loads the six sides TEXF_CLAMP only (no TEXF_MIPMAP). See the shader note.
-        for (int i = 0; i < 6; i++)
-            mat.SetShaderParameter(Uniforms[i], ImageTexture.CreateFromImage(faces[i]));
-
-        GD.Print($"[Skybox] loaded '{name}'.");
-        return new Sky { SkyMaterial = mat, RadianceSize = Sky.RadianceSizeEnum.Size256 };
+        return BuildFromFaces(name, faces);
     }
 
-    // Try each suffix convention in DP's order; use the first whose six faces all load. Each face is
-    // reoriented to the canonical box layout the shader samples.
-    private static Image[]? LoadFaces(string name, AssetSystem assets)
+    private static Sky BuildFromFaces(string name, Image[] faces)
+    {
+        var textures = new ImageTexture[SkyboxPaths.Sides];
+        for (int i = 0; i < SkyboxPaths.Sides; i++)
+            textures[i] = ImageTexture.CreateFromImage(faces[i]);
+        return BuildFromTextures(name, textures);
+    }
+
+    private static ShaderMaterial BuildMaterial(ImageTexture[] textures, bool rawMode)
+    {
+        // A legacy session on display values (DisplayFramebuffer) writes the faces' stored texels, as
+        // DarkPlaces' R_SkyBox does; otherwise they are decoded to linear light. Cache the compiled Shader
+        // across maps instead of recompiling identical sky GLSL every load.
+        Shader shader;
+        lock (s_shaderGate)
+        {
+            if (rawMode)
+                shader = s_shaderRaw ??= new Shader { Code = ShaderCode.Replace(" : source_color, filter_linear,", " : filter_linear,") };
+            else
+                shader = s_shaderSrgb ??= new Shader { Code = ShaderCode };
+        }
+        var mat = new ShaderMaterial { Shader = shader };
+        // No mipmaps, as in DP: r_sky.c loads the six sides TEXF_CLAMP only (no TEXF_MIPMAP). See the shader note.
+        for (int i = 0; i < 6; i++)
+            mat.SetShaderParameter(Uniforms[i], textures[i]);
+        return mat;
+    }
+
+    private static Sky BuildFromTextures(string name, ImageTexture[] textures)
+    {
+        ShaderMaterial mat = BuildMaterial(textures, VortexArena.Game.Client.DisplayFramebuffer.Active);
+        GD.Print($"[Skybox] loaded '{name}'.");
+        // ProcessMode.Quality bakes the radiance cubemap once at load instead of re-baking a 256x256x6
+        // cubemap every frame (Automatic treats custom ShaderMaterial skies as real-time). When
+        // DisplayFramebuffer is active, AmbientLightSource is Disabled so nothing samples sky radiance;
+        // Size32 makes the one-time load bake instant with zero visual change.
+        return new Sky
+        {
+            SkyMaterial = mat,
+            ProcessMode = Sky.ProcessModeEnum.Quality,
+            RadianceSize = VortexArena.Game.Client.DisplayFramebuffer.Active
+                ? Sky.RadianceSizeEnum.Size32
+                : Sky.RadianceSizeEnum.Size256,
+        };
+    }
+
+    // Try each suffix convention in DP's order; use the first whose six faces all load. Probe side 0 first
+    // (cheap existence check via VFS) so non-matching conventions fail fast, then decode+mux all 6 faces in
+    // parallel across CPU cores.
+    private static Image[]? LoadFaces(string name, AssetSystem assets, int maxDop = -1)
     {
         for (int conv = 0; conv < SkyboxPaths.Suffixes.Count; conv++)
         {
-            var faces = new Image[SkyboxPaths.Sides];
-            bool all = true;
+            // Fast probe: find all 6 resolved paths before decoding any pixels.
+            var resolved = new string?[SkyboxPaths.Sides];
+            bool allFound = true;
             for (int side = 0; side < SkyboxPaths.Sides; side++)
             {
-                Image? img = LoadFace(name, SkyboxPaths.Suffixes[conv][side], assets);
-                if (img is null) { all = false; break; }
-                var (fx, fy, diag) = SkyboxPaths.Flips[conv][side];
-                Image? oriented = ApplyMux(img, fx, fy, diag);
-                if (oriented is null) { all = false; break; }
-                faces[side] = oriented;
+                string? found = FindFacePath(name, SkyboxPaths.Suffixes[conv][side], assets);
+                if (found is null) { allFound = false; break; }
+                resolved[side] = found;
             }
-            if (all)
-                return faces;
+            if (!allFound)
+                continue;
+
+            var faces = new Image?[SkyboxPaths.Sides];
+            int c = conv;
+            if (assets.LoadImageCache is null && maxDop != 1)
+            {
+                var opts = maxDop > 0 ? new ParallelOptions { MaxDegreeOfParallelism = maxDop } : new ParallelOptions();
+                Parallel.For(0, SkyboxPaths.Sides, opts, side =>
+                {
+                    Image? img = assets.LoadImage(resolved[side]!);
+                    if (img is null) return;
+                    var (fx, fy, diag) = SkyboxPaths.Flips[c][side];
+                    faces[side] = ApplyMux(img, fx, fy, diag);
+                });
+            }
+            else
+            {
+                for (int side = 0; side < SkyboxPaths.Sides; side++)
+                {
+                    Image? img = assets.LoadImage(resolved[side]!);
+                    if (img is null) break;
+                    var (fx, fy, diag) = SkyboxPaths.Flips[c][side];
+                    faces[side] = ApplyMux(img, fx, fy, diag);
+                }
+            }
+
+            bool allOk = true;
+            for (int side = 0; side < SkyboxPaths.Sides; side++)
+                if (faces[side] is null) { allOk = false; break; }
+            if (allOk)
+                return faces!;
         }
         return null;
     }
 
-    // The candidate path forms are SkyboxPaths.FaceCandidates (DP R_LoadSkyBox); the extension search is
-    // handled by VirtualFileSystem.ResolveImage inside LoadImage.
-    private static Image? LoadFace(string name, string suffix, AssetSystem assets)
+    private static string? FindFacePath(string name, string suffix, AssetSystem assets)
     {
         foreach (string candidate in SkyboxPaths.FaceCandidates(name, suffix))
-            if (assets.LoadImage(candidate) is { } img)
-                return img;
+            if (assets.Vfs.ResolveImage(candidate) is not null)
+                return candidate;
         return null;
     }
 
@@ -169,28 +287,39 @@ public static class SkyboxLoader
         int ow = diag ? h : w;
         int oh = diag ? w : h;
         var outb = new byte[ow * oh * 4];
+        ReadOnlySpan<uint> srcPx = MemoryMarshal.Cast<byte, uint>(inb);
+        Span<uint> dstPx = MemoryMarshal.Cast<byte, uint>(outb);
 
-        for (int oy = 0; oy < oh; oy++)
-        for (int ox = 0; ox < ow; ox++)
+        if (!diag)
         {
-            int ix, iy;
-            if (!diag)
+            for (int oy = 0; oy < oh; oy++)
             {
-                ix = fx ? w - 1 - ox : ox;
-                iy = fy ? h - 1 - oy : oy;
+                int iy = fy ? h - 1 - oy : oy;
+                int sRow = iy * w;
+                int dRow = oy * ow;
+                if (!fx)
+                {
+                    srcPx.Slice(sRow, w).CopyTo(dstPx.Slice(dRow, w));
+                }
+                else
+                {
+                    for (int ox = 0; ox < ow; ox++)
+                        dstPx[dRow + ox] = srcPx[sRow + (w - 1 - ox)];
+                }
             }
-            else
+        }
+        else
+        {
+            for (int oy = 0; oy < oh; oy++)
             {
-                // Image_CopyMux diagonal case: out[oy][ox] = in[fy(ox)][fx(oy)] (out dims are h x w).
-                ix = fx ? w - 1 - oy : oy;
-                iy = fy ? h - 1 - ox : ox;
+                int ix = fx ? w - 1 - oy : oy;
+                int dRow = oy * ow;
+                for (int ox = 0; ox < ow; ox++)
+                {
+                    int iy = fy ? h - 1 - ox : ox;
+                    dstPx[dRow + ox] = srcPx[iy * w + ix];
+                }
             }
-            int si = (iy * w + ix) * 4;
-            int di = (oy * ow + ox) * 4;
-            outb[di]     = inb[si];
-            outb[di + 1] = inb[si + 1];
-            outb[di + 2] = inb[si + 2];
-            outb[di + 3] = inb[si + 3];
         }
 
         return Image.CreateFromData(ow, oh, false, Image.Format.Rgba8, outb);
@@ -207,6 +336,27 @@ public static class SkyboxLoader
     // straddles two faces, so the UV jumps from ~1 to ~0 (or onto another axis) between neighbouring pixels;
     // that derivative picks the smallest mip, the face's average colour, and drew a thin line down every edge.
     // DP draws real box geometry with continuous UVs per face, and no mips to pick from either way.
+    private static readonly StringName SkyCubeUniform = "sky_cube";
+    private static Shader? s_cubeSrgb, s_cubeRaw, s_sixSrgb, s_sixRaw;
+
+    private static Shader GetCubeShader(bool displayFb) => displayFb
+        ? (s_cubeRaw ??= new Shader { Code = CubeShaderCode.Replace(" : source_color, filter_linear;", " : filter_linear;") })
+        : (s_cubeSrgb ??= new Shader { Code = CubeShaderCode });
+
+    private static Shader GetSixFaceShader(bool displayFb) => displayFb
+        ? (s_sixRaw ??= new Shader { Code = ShaderCode.Replace(" : source_color, filter_linear,", " : filter_linear,") })
+        : (s_sixSrgb ??= new Shader { Code = ShaderCode });
+
+    private const string CubeShaderCode = @"
+shader_type sky;
+
+uniform samplerCube sky_cube : source_color, filter_linear;
+
+void sky() {
+    COLOR = texture(sky_cube, vec3(EYEDIR.x, -EYEDIR.z, EYEDIR.y)).rgb;
+}
+";
+
     private const string ShaderCode = @"
 shader_type sky;
 

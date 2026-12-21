@@ -13,6 +13,38 @@
     "_init": "Dropped from the set (32 packs -> 31). It is a DarkPlaces boot stub -- a valid world for -listen/-dedicated before a real map loads. Vortex boots through Godot via --host <map>; the only reference left was an inherited startmap_dm alias that nothing invokes."
   },
   "note": "Compiled maps are build output and are not committed (restructure D7). Run tools/data/fetch-maps.py to install them into data/maps/. Packs are .pk3 and are installed as-is, not extracted: MountGameDir mounts a .pk3 natively, so the packed shipping form stays packed (section 9.3). 'shared' carries the art no single map owns; the rest are one per map. truthHash is reserved for the .vmap era, where a bake is content-addressed by the hash of the map's truth sections rather than by a release tag (section 9.4). Rebuilding from source is `python tools/data/fetch-maps.py --rebuild`, which needs the maps-src submodule (`git submodule update --init maps-src`). A rebuild does NOT reproduce the sha256s below and is not meant to: see provenance.evidence -- these packs came from a different producer, and q3map2 output is not byte-reproducible across toolchain versions anyway. --rebuild exists so the map set can be regenerated from sources we control if the release ever goes away, which is the durability guarantee; byte-identity is not part of it.",
+  "runtime_models": {
+    "darkzone": {
+      "models/industrial/bigbolt.obj": {
+        "size": 6108,
+        "sha256": "860e40a105c40a413a61af590e23bf9a5e20a0e2dc8881e71781a5fc41024459",
+        "urls": [
+          "https://raw.githubusercontent.com/VortexFPS/VortexMaps/3a362282e906b723f5cb4e8c264b19a4eb6eefc9/sources/models/industrial/bigbolt.obj"
+        ]
+      },
+      "models/industrial/cogwheel1.obj": {
+        "size": 38657,
+        "sha256": "cc33d77d2baaa685a5e20b107e6b2c98493ce18a1d347c18f63b0e8e0782c901",
+        "urls": [
+          "https://raw.githubusercontent.com/VortexFPS/VortexMaps/3a362282e906b723f5cb4e8c264b19a4eb6eefc9/sources/models/industrial/cogwheel1.obj"
+        ]
+      },
+      "models/industrial/cogwheel2.obj": {
+        "size": 34959,
+        "sha256": "478abeccd65e5f02031ffe0f6df638cfb38c12cc0e8f2a0dbe6aea83a997eaad",
+        "urls": [
+          "https://raw.githubusercontent.com/VortexFPS/VortexMaps/3a362282e906b723f5cb4e8c264b19a4eb6eefc9/sources/models/industrial/cogwheel2.obj"
+        ]
+      },
+      "models/industrial/gizmo1.obj": {
+        "size": 40414,
+        "sha256": "30b966551f7b6e3ff8c5d97a05537155d989ff9858e47ef46e1b1d6ec77d1109",
+        "urls": [
+          "https://raw.githubusercontent.com/VortexFPS/VortexMaps/3a362282e906b723f5cb4e8c264b19a4eb6eefc9/sources/models/industrial/gizmo1.obj"
+        ]
+      }
+    }
+  },
   "packs": {
     "_hudsetup": {
       "size": 716626,

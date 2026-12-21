@@ -84,6 +84,15 @@ public partial class ScreenshotHook : Node
         while (Hold)
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
 
+        // A fixed observer needs a decoded world. A loading frame at the budget limit would look
+        // like a successful regression capture to automation. Menu captures still use the fallback.
+        if (Net.ObserverCamera.Active && !CaptureGate.Ready)
+        {
+            GD.PrintErr("[Screenshot] observer world not ready. Increase --screenshot-frames or check the connection.");
+            VortexArena.Main.Quit(GetTree(), 1);
+            return;
+        }
+
         // Capture only AFTER the GPU has drawn the frame, or the viewport image is stale/blank.
         await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
 
@@ -91,7 +100,7 @@ public partial class ScreenshotHook : Node
         if (img is null)
         {
             GD.PrintErr("[Screenshot] viewport image unavailable (running headless?).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
@@ -109,6 +118,6 @@ public partial class ScreenshotHook : Node
         else
             GD.PrintErr($"[Screenshot] SavePng('{path}') failed: {err}");
 
-        GetTree().Quit(err == Error.Ok ? 0 : 1);
+        VortexArena.Main.Quit(GetTree(), err == Error.Ok ? 0 : 1);
     }
 }

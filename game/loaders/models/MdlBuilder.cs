@@ -31,12 +31,17 @@ public static class MdlBuilder
     /// <summary>Shared, immutable render resources for one MDL model + frame: reuse across every instance.</summary>
     public sealed record Prepared(ArrayMesh Mesh, Material? SkinMaterial, string Name);
 
-    /// <summary>Build the shared mesh + skin material for <paramref name="frame"/> (default 0). Do this once.</summary>
-    public static Prepared Prepare(MdlData mdl, int frame = 0)
+    /// <summary>OFF-THREAD-SAFE precomputed vertex/normal/UV buffers + pre-uploaded skin material for one
+    /// static single-frame MDL, finalized into an <see cref="ArrayMesh"/> on first main-thread build.</summary>
+    public sealed record PreparedCpu(Vector3[] Positions, Vector3[] Normals, Vector2[] Uvs, Material? SkinMaterial, string Name);
+
+    /// <summary>OFF-THREAD-SAFE: convert frame vertices/normals/UVs and upload the skin texture off-thread.</summary>
+    public static PreparedCpu PrepareCpu(MdlData mdl, int frame = 0)
     {
         ArgumentNullException.ThrowIfNull(mdl);
+        string name = string.IsNullOrEmpty(mdl.Name) ? "MdlModel" : Sanitize(mdl.Name);
         if (mdl.Frames.Length == 0 || mdl.Corners.Length == 0)
-            return new Prepared(new ArrayMesh(), null, "MdlModel");
+            return new PreparedCpu(Array.Empty<Vector3>(), Array.Empty<Vector3>(), Array.Empty<Vector2>(), null, name);
 
         int f = Math.Clamp(frame, 0, mdl.Frames.Length - 1);
         MdlVertex[] verts = mdl.Frames[f].Vertices;
@@ -55,18 +60,29 @@ public static class MdlBuilder
             uvs[i] = new Vector2(c.Uv.X, c.Uv.Y);
         }
 
-        var arrays = new Godot.Collections.Array();
-        arrays.Resize((int)Mesh.ArrayType.Max);
-        arrays[(int)Mesh.ArrayType.Vertex] = positions;
-        arrays[(int)Mesh.ArrayType.Normal] = normals;
-        arrays[(int)Mesh.ArrayType.TexUV] = uvs;
-
-        var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-
-        string name = string.IsNullOrEmpty(mdl.Name) ? "MdlModel" : Sanitize(mdl.Name);
-        return new Prepared(mesh, BuildSkinMaterial(mdl), name);
+        return new PreparedCpu(positions, normals, uvs, BuildSkinMaterial(mdl), name);
     }
+
+    /// <summary>Finalize a <see cref="PreparedCpu"/> into a GPU <see cref="ArrayMesh"/> on the main thread.</summary>
+    public static Prepared PrepareFromCpu(PreparedCpu cpu)
+    {
+        var mesh = new ArrayMesh();
+        if (cpu.Positions.Length > 0)
+        {
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = cpu.Positions;
+            arrays[(int)Mesh.ArrayType.Normal] = cpu.Normals;
+            arrays[(int)Mesh.ArrayType.TexUV] = cpu.Uvs;
+            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            GC.KeepAlive(arrays);
+        }
+        return new Prepared(mesh, cpu.SkinMaterial, cpu.Name);
+    }
+
+    /// <summary>Build the shared mesh + skin material for <paramref name="frame"/> (default 0). Do this once.</summary>
+    public static Prepared Prepare(MdlData mdl, int frame = 0)
+        => PrepareFromCpu(PrepareCpu(mdl, frame));
 
     /// <summary>A fresh <see cref="MeshInstance3D"/> sharing <paramref name="prepared"/>'s mesh + material.</summary>
     public static Node3D Instantiate(Prepared prepared) => new MeshInstance3D
@@ -103,8 +119,10 @@ public static class MdlBuilder
         {
             // A legacy session: lit from the level's light grid by the skin shader, as DarkPlaces lights every
             // model, instead of by the engine's sun (which such a session does not have).
-            var skin = new ShaderMaterial { Shader = PlayerSkinShader.Shader };
+            var skin = PlayerSkinShader.CreateMaterial();
             skin.SetShaderParameter(PlayerSkinShader.AlbedoUniform, tex);
+            AssetSystem.RecordShaderParams(skin, new[] { (PlayerSkinShader.AlbedoUniform, Variant.From(tex)) });
+            PlayerSkinShader.FinalizeMaterial(skin);
             return skin;
         }
         return new StandardMaterial3D

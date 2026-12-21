@@ -210,6 +210,9 @@ public partial class CenterPrintPanel : HudPanel
 
     private bool HasTitle => _title.Length > 0 || _titleLeft.Length > 0;
 
+    public override bool IsDynamic => false;
+    public override bool HasVisibleContent => _messages.Count > 0 || HasTitle;
+
     // =====================================================================================
     //  HUD-config live preview (QC HUD_CenterPrint autocvar__hud_configure block, centerprint.qc:179-217)
     // =====================================================================================
@@ -338,7 +341,7 @@ public partial class CenterPrintPanel : HudPanel
     //  Per-frame update (QC: the expire/countdown bookkeeping done inside the draw loop)
     // =====================================================================================
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _now += delta;
 

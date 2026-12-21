@@ -19,7 +19,7 @@ namespace VortexArena.Game.Menu;
 /// panel draws a proper Xonotic frame: a border whose thickness is the title-bar height, the title centred in the
 /// top border, and a close (X) button in the top-right corner.
 /// </summary>
-public partial class MainMenu : MenuScreen
+public partial class MainMenu : MenuScreen, INexposeeDialog
 {
     /// <summary>Dev/CI: a panel title (e.g. "Settings") to open instantly on boot for a screenshot of the
     /// expanded state. Consumed once. Set by <see cref="Shell"/> from <c>--menu-screen nexposee:&lt;Title&gt;</c>.</summary>
@@ -107,7 +107,7 @@ public partial class MainMenu : MenuScreen
         AddChild(_brand);
         MoveChild(_brand, 0);
 
-        SetProcess(true);
+        SetProcess(IsVisibleInTree());
 
         if (AutoOpen != null)
         {
@@ -246,6 +246,12 @@ public partial class MainMenu : MenuScreen
                     return true;
             }
         return false;
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationVisibilityChanged)
+            SetProcess(IsVisibleInTree());
     }
 
     public override void _Process(double delta)

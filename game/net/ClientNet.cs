@@ -61,10 +61,11 @@ public sealed partial class ClientNet : IDisposable
 
     // remote entities, keyed by their server net id.
     private readonly Dictionary<int, RemoteEntity> _remotes = new();
-    private readonly Dictionary<int, NetEntityState> _brushColliders = new();
-    internal IReadOnlyDictionary<int, NetEntityState> BrushColliders => _brushColliders;
+    private readonly Dictionary<int, NetEntityState> _brushModels = new();
+    internal IReadOnlyDictionary<int, NetEntityState> BrushModels => _brushModels;
+    internal event Action<IReadOnlyDictionary<int, NetEntityState>>? BrushesChanged;
 
-    private sealed class RemoteEntity
+    internal sealed class RemoteEntity
     {
         public readonly InterpolationBuffer Interp = new();
         public float LastServerTime;     // serverprevtime for the next Note()
@@ -91,6 +92,10 @@ public sealed partial class ClientNet : IDisposable
     /// NetGame's <c>_renderClock</c>, the local prediction/HUD clock slewed about one interval behind it.
     /// </summary>
     public float RemoteRenderTime => LatestServerTime;
+    /// <summary>Monotonic revision bumped whenever a snapshot updates remote entities or disconnects clear them.</summary>
+    public uint SnapshotRevision { get; private set; }
+    /// <summary>True after a complete entity set has been decoded for the current connection, even if empty.</summary>
+    public bool HasEntitySnapshot { get; private set; }
     private bool _hasSnapshot;
     private float _lastMoveVarsTime = -1f;
     private float _lastResolvedMoveVarsTime = -1f;
@@ -345,11 +350,13 @@ public sealed partial class ClientNet : IDisposable
         public readonly NVec3 ColorMin;
         public readonly NVec3 ColorMax;
         public readonly bool FirstPersonCasing;
+        public readonly ArcPath? ArcPath;
+        public readonly MuzzleFlashSource Flash;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
 
         public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
-            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false)
+            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default, ArcPath? arcPath = null)
         {
             Effect = effect;
             EffectName = effectName;
@@ -359,6 +366,8 @@ public sealed partial class ClientNet : IDisposable
             ColorMin = colorMin;
             ColorMax = colorMax;
             FirstPersonCasing = firstPersonCasing;
+            ArcPath = arcPath;
+            Flash = flash;
         }
     }
 
@@ -423,7 +432,17 @@ public sealed partial class ClientNet : IDisposable
     public static ClientNet? Connect(string host, int port, IMovementStep movement, Func<InputCommand> sampleInput)
     {
         NetTransport.Client? t = NetTransport.Client.Connect(host, port);
-        if (t is null) return null;
+        return t is null ? null : CreateWithTransport(t, host, port, movement, sampleInput);
+    }
+
+    /// <summary>Connect via an in-process listen-server loopback transport (zero UDP syscalls).</summary>
+    public static ClientNet ConnectLocal(NetTransport.Client localTransport, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput)
+        => CreateWithTransport(localTransport, host, port, movement, sampleInput);
+
+    private static ClientNet CreateWithTransport(NetTransport.Client t, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput)
+    {
         PlayerIdentity? identity = null;
         try
         {
@@ -434,8 +453,7 @@ public sealed partial class ClientNet : IDisposable
         {
             GD.PushWarning($"[ClientNet] Could not load the profile identity. This connection uses a temporary identity: {ex.Message}");
         }
-        var cn = new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
-        return cn;
+        return new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
     }
 
     /// <summary>Minimum seconds between input-frame transmits (0 = every tick). DP <c>cl_netfps</c>-style pacing.</summary>
@@ -527,7 +545,10 @@ public sealed partial class ClientNet : IDisposable
         RedirectAddress = null;
         MapTransitionReceivedAt = 0;
         _remotes.Clear();
-        _brushColliders.Clear();
+        HasEntitySnapshot = false;
+        SnapshotRevision++;
+        _brushModels.Clear();
+        BrushesChanged?.Invoke(_brushModels);
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
         // session-scoped replication state: a fresh session re-sends all cvars and starts override-free.
         MovementParameters.PredictionOverride = null;
@@ -1246,12 +1267,12 @@ public sealed partial class ClientNet : IDisposable
             float cr = r.ReadByte() / 255f, cg = r.ReadByte() / 255f, cb = r.ReadByte() / 255f;
             float health = r.ReadFloat();
             float fade = r.ReadFloat();
-            float helpme = r.ReadByte();
+            int extra = r.ReadByte();
             float maxDist = r.ReadFloat();
-            bool hideable = r.ReadBool();
+            var display = (VortexArena.Common.Gameplay.Waypoints.WaypointDisplay)r.ReadByte();
             tmp.Add(new VortexArena.Common.Gameplay.Waypoints.WaypointNet(
                 id, new NVec3(x, y, z), team, sprite, radarIcon, new NVec3(cr, cg, cb),
-                health, fade, helpme, maxDist, hideable));
+                health, fade, maxDist, display, extra == 255 ? -1 : extra));
         }
         if (r.BadRead)
             return;
@@ -1476,25 +1497,27 @@ public sealed partial class ClientNet : IDisposable
         "cl_physics",
     };
 
-    /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:884 ReplicateVars): one per
-    /// registered MSG_CHOICE notification (team variants collapse to a single shared cvar). Built LAZILY from the
-    /// notification registry (Notifications.RegisterAll runs at GameInit, before the first replicate pump) so the
-    /// watcher pushes exactly the choice cvars the server's gate accepts. Without this the client's verbose/terse
-    /// kill-message preference never reaches the server.</summary>
+    /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:889 ReplicateVars): one per
+    /// distinct MSG_CHOICE family (MULTITEAM_CHOICE team variants collapse to a single shared cvar via
+    /// <see cref="Notification.CvarName"/>). Built LAZILY from the notification registry (Notifications.RegisterAll
+    /// runs at GameInit, before the first replicate pump) so the watcher pushes the exact 18 choice cvars the
+    /// server's gate accepts and the Game Settings menu writes.</summary>
     private string[]? _replicatedChoiceCvars;
+    private int _replicatedChoiceNotifCount;
     private string[] ReplicatedChoiceCvars
     {
         get
         {
-            if (_replicatedChoiceCvars is null)
+            if (_replicatedChoiceCvars is null || _replicatedChoiceNotifCount != Notifications.Count)
             {
                 var s = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var n in Notifications.All)
                     if (n.Type == MsgType.Choice)
-                        s.Add("notification_" + NotificationChoiceState.ChoiceCvarName(n));
+                        s.Add(n.CvarName);
                 var arr = new string[s.Count];
                 s.CopyTo(arr);
                 _replicatedChoiceCvars = arr;
+                _replicatedChoiceNotifCount = Notifications.Count;
             }
             return _replicatedChoiceCvars;
         }
@@ -1747,6 +1770,18 @@ public sealed partial class ClientNet : IDisposable
         _hasSnapshot = true;
         LatestServerTime = serverTime;
 
+        // Reconstruct brush poses before replaying input. A missing baseline must not
+        // erase the last good scene. Never feed inline models to the alias-model renderer.
+        Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
+        if (entities is not null)
+        {
+            _brushModels.Clear();
+            foreach (var (id, state) in entities)
+                if (state.Kind == NetEntityKind.BrushCollider)
+                    _brushModels.Add(id, state);
+            BrushesChanged?.Invoke(_brushModels);
+        }
+
         // Fix B — POST-HITCH STALL HOLD (defense-in-depth for the spawn-rubberband; Fix A removes the pre-match-freeze
         // case, this covers any other shared-thread stall: mid-match GC, a heavier map). After a frame hitch the
         // listen server is transiently BEHIND — it hasn't simulated our queued input yet — so this snapshot's
@@ -1808,19 +1843,14 @@ public sealed partial class ClientNet : IDisposable
         if ((!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime) || MatchIntermission)
             _reconciler.ResetError();
 
-        // delta-decompress the entity section against the baseline the server named.
-        IReadOnlyDictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
         if (entities is null)
             return; // bad read or missing baseline — wait for a full snapshot
 
-        // Collider poses belong to the accepted snapshot, independently of render interpolation.
-        _brushColliders.Clear();
         foreach (KeyValuePair<int, NetEntityState> kv in entities)
         {
             int netId = kv.Key;
             if (kv.Value.Kind == NetEntityKind.BrushCollider)
             {
-                _brushColliders.Add(netId, kv.Value);
                 _remotes.Remove(netId);
                 continue;
             }
@@ -1858,6 +1888,9 @@ public sealed partial class ClientNet : IDisposable
         // (e.g. a fire viewmodel frame latched at the moment of death).
         if (LocalNetId != 0 && !entities.ContainsKey(LocalNetId))
             LocalState = null;
+
+        HasEntitySnapshot = true;
+        SnapshotRevision++;
     }
 
     private RemoteEntity GetOrCreateRemote(int netId)
@@ -1872,6 +1905,9 @@ public sealed partial class ClientNet : IDisposable
 
     /// <summary>The net ids of all known remote entities (the renderer iterates these to place nodes).</summary>
     public IReadOnlyCollection<int> RemoteIds => _remotes.Keys;
+
+    /// <summary>Concrete non-boxing key collection for hot-path snapshot iteration.</summary>
+    internal Dictionary<int, RemoteEntity>.KeyCollection RemoteIdKeys => _remotes.Keys;
 
     /// <summary>Replaces <paramref name="into"/> with the remote entity ids in ascending order - a stable
     /// numbering for a consumer that indexes entities 0..N-1 (the mod sandbox's entity records).</summary>
@@ -2007,10 +2043,11 @@ public sealed partial class ClientNet : IDisposable
             colorMax = ReadColor(ref br);
 
         int count = br.ReadByte(); // __pointparticles is always a point effect → count present
+        var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead || string.IsNullOrEmpty(name))
             return;
 
-        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax));
+        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax, flash: flash));
     }
 
     /// <summary>
@@ -2040,12 +2077,15 @@ public sealed partial class ClientNet : IDisposable
 
         bool trail = effect is { IsTrail: true };
         int count = trail ? 0 : br.ReadByte();
+        var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead)
             return;
 
+        ArcPath? path = (flags & ArcPathWire.Flag) != 0 && trail
+            ? ArcPathWire.Read(ref br, origin, velocity) : null;
         bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
         EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
-            colorMin, colorMax, firstPersonCasing));
+            colorMin, colorMax, firstPersonCasing, flash, path));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.

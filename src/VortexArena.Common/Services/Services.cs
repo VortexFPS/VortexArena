@@ -140,6 +140,11 @@ public interface ICvarService
     /// actually applies. The live <see cref="CvarService"/> overrides this with a real registry-membership test;
     /// this default (a non-empty effective value) suffices for the lightweight in-memory stores used by tests.</summary>
     bool Has(string name) => !string.IsNullOrEmpty(GetString(name));
+
+    /// <summary>Monotonic counter incremented whenever any cvar value changes or a new cvar is registered.
+    /// Hot per-frame render loops check <c>ChangeVersion == _lastVersion</c> to skip string dictionary lookups
+    /// on the 99.99% of frames where no cvar changed. Implementations that don't track versions return 0.</summary>
+    int ChangeVersion => 0;
 }
 
 // Mirrors QuakeC's CH_* constants (common/sounds/sound.qh) + Darkplaces' channel model (sound.h): a NEGATIVE

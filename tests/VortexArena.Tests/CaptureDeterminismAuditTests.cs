@@ -349,7 +349,7 @@ public sealed class CaptureDeterminismAuditTests
         }
         Assert.True(timeFiles.Count >= 4, $"only {timeFiles.Count} game files with TIME shader text were found; is the scan still "
                                           + "looking at game/? " + string.Join(", ", timeFiles));
-        foreach (string known in new[] { "game/loaders/ShaderCompiler.cs", "game/client/PortalRenderer.cs",
+        foreach (string known in new[] { "game/loaders/ShaderCompiler.cs",
                      "game/client/particles/ModernParticleShaders.cs", "game/loaders/HeroMaterials.cs" })
             Assert.Contains(known, timeFiles);
         Assert.True(offenders.Count == 0, "shaders built from TIME-reading text without CaptureShaderTime.Apply on the line "

@@ -276,6 +276,7 @@ public partial class Shell : Node
 
         // --- one-time client bootstrap: mount assets, load the cvar config tree + user prefs, publish Api ---
         MenuState.Boot(DataPath);
+        Game.Legacy.LegacyData.DefaultDataDir = DataPaths.Resolve(DataPath);
         // DS-5: on a server-host boot (--host / --map / --dedicated), exec the operator's server.cfg AFTER the
         // stock tree + config.cfg, and BEFORE the --cvar pins below (so a CLI
         // override is still the last word). Absent by default (the install ships only server.cfg.example), so a
@@ -356,22 +357,23 @@ public partial class Shell : Node
         {
             if (a.Count < 2) _console.Print("usage: legacy_connect <host[:port]>   (join a stock Xonotic server)");
             else ConnectToLegacyServer(a[1]);
-        }, "join a stock Xonotic (DarkPlaces) server in legacy compatibility mode; needs legacy_xonotic_data");
+        }, "join a stock Xonotic (DarkPlaces) server in legacy compatibility mode");
         MenuState.Interp!.RegisterCommand("legacy_menu", a =>
         {
             if (a.Count >= 2 && a[1] == "0") StopLegacyMenu(null);
             else StartLegacyMenu();
-        }, "start Xonotic's own menu program (menu.dat) in place of this menu; \"legacy_menu 0\" returns to it. Needs legacy_xonotic_data");
+        }, "start Xonotic's own menu program (menu.dat) in place of this menu; \"legacy_menu 0\" returns to it. Needs Xonotic's menu.dat (auto-detected or via legacy_xonotic_data)");
         MenuState.Interp!.RegisterCommand("legacy_map", a =>
         {
             if (a.Count < 2 || !VortexArena.Legacy.Local.LegacyLocalCommands.IsMapName(a[1]))
                 _console.Print("usage: legacy_map <map> [gametype] [bots]   (start a local Xonotic game: its own server and client programs)");
             else
                 StartLegacyLocalGame(a[1], a.Count > 2 ? a[2] : null, a.Count > 3 && int.TryParse(a[3], out int bots) ? bots : null);
-        }, "start a local Xonotic game (Xonotic's own server program in this process) on a map; needs legacy_xonotic_data");
+        }, "start a local Xonotic game (Xonotic's own server program in this process) on a map; needs Xonotic's progs.dat (auto-detected or via legacy_xonotic_data)");
 
         var modCanvas = new CanvasLayer { Name = "ModLayer", Layer = 6 };
         AddChild(modCanvas);
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(modCanvas, false);
         var modLayer = new Game.Modding.ModLayer { Name = "Mods" };
         modCanvas.AddChild(modLayer);
         modLayer.Initialize(MenuState.Interp!, MenuState.Cvars, _console.Print);
@@ -393,6 +395,7 @@ public partial class Shell : Node
         // print a hint), so a bind fired outside a match never lands in the void.
         var chatLayer = new CanvasLayer { Name = "ChatPromptLayer", Layer = 90 };
         AddChild(chatLayer);
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, false);
         _chatPrompt = new Game.Hud.ChatPrompt { Name = "ChatPrompt" };
         _chatPrompt.Submit = line =>
         {
@@ -477,7 +480,20 @@ public partial class Shell : Node
         _menu = new MenuRoot();
         _menu.ResumeRequested += Resume;
         _menu.DisconnectRequested += ReturnToMainMenu;
+        _menu.VisibilityChanged += () =>
+        {
+            // The layer stays live (drawing, processing) for as long as the menu is drawn, a fade-out included;
+            // _menuVisible is the logical open state that hands the cursor and input back to the game.
+            _menuVisible = _menu.IsOpen;
+            bool drawn = _menu.Visible;
+            if (GodotObject.IsInstanceValid(_menuLayer))
+            {
+                VortexArena.Game.Client.CanvasLayerDetach.SetActive(_menuLayer, drawn);
+                _menuLayer.ProcessMode = drawn ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
+            }
+        };
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu
+        _menuVisible = _menu.IsOpen;
 
         MouseCapture.SetWantCapture(false); // at the menu the cursor is free
 
@@ -798,7 +814,7 @@ public partial class Shell : Node
     }
 
     private bool IsNamedDialogOpen(string name) =>
-        _menu.Visible && string.Equals(_menu.CurrentRouteName, name, StringComparison.OrdinalIgnoreCase);
+        _menu.IsOpen && string.Equals(_menu.CurrentRouteName, name, StringComparison.OrdinalIgnoreCase);
 
     private bool ReadWelcomeArguments(IReadOnlyList<string> args)
     {
@@ -831,6 +847,11 @@ public partial class Shell : Node
         CreateGameScreen.StartGameRequested -= OnStartGame;
         MultiplayerScreen.Browser.ConnectRequested -= OnConnect;
         MultiplayerScreen.LegacyConnectRequested = null;
+
+        // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
+        Client.DpDynamicLightBuffer.ReleaseStaticResources();
+        Loaders.WorldMegaBatch.ReleaseStaticResources();
+        Client.DisplayFramebuffer.ReleaseStaticResources();
     }
 
     /// <summary>
@@ -1002,7 +1023,7 @@ public partial class Shell : Node
         // gameplay to capture the pointer for).
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 
@@ -1030,7 +1051,9 @@ public partial class Shell : Node
     {
         if (!MatchRunning)
             return;
-        _menu.Visible = false;
+        // menu.qc m_hide: the game has input from now on; the menu fades out over the next 0.2 s.
+        _menu.CloseAnimated();
+        _menuVisible = false;
         _paused = false;
         MouseCapture.MenuWantsCursor = false; // clear BEFORE SetWantCapture so recapture lands this frame
         MouseCapture.SetWantCapture(true);
@@ -1045,8 +1068,36 @@ public partial class Shell : Node
     /// <see cref="AutoPauseEnabled"/>. The Shell owns <c>GetTree().Paused</c>: the match is
     /// <see cref="Node.ProcessModeEnum.Pausable"/> while the Shell is <see cref="Node.ProcessModeEnum.Always"/>, so
     /// this keeps running to RELEASE the pause.</summary>
+    internal static bool IsTreePaused => s_treePaused;
+    private static bool s_treePaused;
+    private bool _menuVisible = true;
+    private int _autoPauseCvarVer = int.MinValue;
+    private bool _autoPauseEnabledCached = true;
+
+    private void SetTreePaused(bool paused)
+    {
+        if (s_treePaused != paused)
+        {
+            s_treePaused = paused;
+            GetTree().Paused = paused;
+        }
+    }
+
+    private bool AutoPauseEnabledCached()
+    {
+        var cv = MenuState.Cvars;
+        int ver = cv.ChangeVersion;
+        if (ver != 0 && ver == _autoPauseCvarVer)
+            return _autoPauseEnabledCached;
+        _autoPauseCvarVer = ver;
+        return _autoPauseEnabledCached = AutoPauseEnabled(cv);
+    }
+
     private void SyncAutoPause()
     {
+        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen || !_windowFocused;
+        if (!cantAct && !s_treePaused)
+            return;
         bool eligible = MatchRunning
             && _loadingScreen is null                        // not mid-load: pausing then would stall the handshake
             && (_netGame?.IsListenServer ?? false)
@@ -1056,11 +1107,9 @@ public partial class Shell : Node
             && !(_netGame?.IsReplay ?? false)
             && !(_netGame?.HasRemoteClients ?? false)
             && !(_netGame?.InIntermission ?? false)            // QC: sv_autopause && !intermission_running
-            && AutoPauseEnabled(MenuState.Cvars);
-        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen || !_windowFocused;
+            && AutoPauseEnabledCached();
         bool want = eligible && cantAct;
-        if (GetTree().Paused != want)
-            GetTree().Paused = want;
+        SetTreePaused(want);
     }
 
     /// <summary>
@@ -1075,30 +1124,29 @@ public partial class Shell : Node
     private static bool IsExplicitZero(VortexArena.Engine.Simulation.CvarService cv, string name) =>
         !string.IsNullOrEmpty(cv.GetString(name)) && cv.GetFloat(name) == 0f;
 
+    private static readonly bool s_isHeadless = DisplayServer.GetName() == "headless";
+    private double _focusPollAccum;
+
     public override void _Process(double delta)
     {
-        // #28: derive window focus from OS TRUTH every frame (not just the notification edges). A window LAUNCHED
-        // into the background misses its focus edges entirely — Godot's flag sits stale-TRUE, the spawn-frame
-        // capture then set the system-wide ClipCursor confine, and the pointer stayed trapped in the game's window
-        // border while ANOTHER app was foreground, with no edge ever arriving to release it. Polling
-        // WindowReallyFocused (Godot flag AND Win32 GetForegroundWindow) both releases such a confine within a
-        // frame (SetFocused → Apply) and lets the #19 auto-pause treat a never-focused background launch as
-        // unfocused (paused until the player actually clicks in). Skipped headless: no cursor to manage, and the
-        // headless DisplayServer's focus answer must never pause an automated smoke/CI run.
-        if (DisplayServer.GetName() != "headless")
+        // #28: derive window focus from OS TRUTH (throttled to 10 Hz so Win32 GetForegroundWindow isn't polled
+        // hundreds of times per second). Skipped headless.
+        if (!s_isHeadless)
         {
-            bool osFocused = MouseCapture.WindowReallyFocused();
-            if (osFocused != _windowFocused)
+            _focusPollAccum += delta;
+            if (_focusPollAccum >= 0.1)
             {
-                _windowFocused = osFocused;
-                MouseCapture.SetFocused(osFocused);
+                _focusPollAccum = 0.0;
+                bool osFocused = MouseCapture.WindowReallyFocused();
+                if (osFocused != _windowFocused)
+                {
+                    _windowFocused = osFocused;
+                    MouseCapture.SetFocused(osFocused);
+                }
             }
         }
 
-        // The menu layer (main or pause) always owns the pointer: re-sync the MouseCapture menu override off
-        // menu visibility every frame (not just the Open/Resume edges) so any other path that shows/hides the
-        // menu keeps the cursor state consistent — same reassert-not-edge-latch reasoning as NetGame's cursor block.
-        MouseCapture.MenuWantsCursor = _menu.Visible;
+        MouseCapture.MenuWantsCursor = _menuVisible;
 
         // Per-frame so console open/close and a remote client joining/leaving (which changes eligibility) are
         // picked up even without a discrete edge — e.g. a remote joins while the host sits in the menu → release
@@ -1130,7 +1178,7 @@ public partial class Shell : Node
         if (IsUnattended)
         {
             Log.Severe($"[Shell] connection to '{target}' failed: {reason}; exiting (nothing here can prompt).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
@@ -1150,7 +1198,7 @@ public partial class Shell : Node
             // its main menu again. The native menu stays hidden and its configuration is not involved.
             _menu.Visible = false;
             _paused = false;
-            GetTree().Paused = false;
+            SetTreePaused(false);
             MouseCapture.SetWantCapture(false);
             return;
         }
@@ -1163,7 +1211,7 @@ public partial class Shell : Node
         _menu.ShowScreen(new MainMenu());
         _menu.Visible = true;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 
@@ -1410,7 +1458,8 @@ public partial class Shell : Node
         string dataDir;
         if (demoFiles is not null)
             dataDir = DataPaths.Resolve(DataPath);
-        else if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out dataDir, out string problem))
+        else if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out dataDir, out string problem,
+            requiredFile: local is not null ? "progs.dat" : null))
         {
             HandleLegacyConnectionFailed(null, problem, address);
             return;
@@ -1435,7 +1484,7 @@ public partial class Shell : Node
             PlayerCvars = MenuState.Cvars,
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,
-            UiHasFocus = () => _paused || _menu.Visible || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
+            UiHasFocus = () => _paused || _menu.IsOpen || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
             ToggleMenu = HandleToggleMenu,
             // Started from Xonotic's own menu: the session runs on that menu's console (null otherwise).
             Menu = _legacyMenu,
@@ -1486,7 +1535,7 @@ public partial class Shell : Node
             Log.Severe($"[Shell] legacy connection to '{target}' failed: {reason}; exiting (nothing here can prompt).");
             // Close the socket before the tree goes down, so the server sees a disconnect rather than a timeout.
             TeardownGame();
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
@@ -1508,12 +1557,13 @@ public partial class Shell : Node
     {
         if (_legacyMenu is not null)
             return;
-        if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out string dataDir, out string problem))
+        if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out string dataDir, out string problem,
+            requiredFile: "menu.dat"))
         {
             Log.Warn($"[Shell] legacy_menu: {problem}");
             _console.Print(problem);
             if (IsUnattended && BootLegacyMenu)
-                GetTree().Quit(1);
+                VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
         Log.Info($"[Shell] starting the Xonotic menu program (data {dataDir}).");
@@ -1521,7 +1571,7 @@ public partial class Shell : Node
         DismissLoadingScreen();
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
 
         var menu = new Game.Legacy.LegacyMenu
@@ -1554,7 +1604,7 @@ public partial class Shell : Node
         if (reason is not null && IsUnattended)
         {
             Log.Severe($"[Shell] the Xonotic menu stopped: {reason}; exiting (nothing here can prompt).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
         ReturnToMainMenu();
@@ -1632,7 +1682,7 @@ public partial class Shell : Node
             if (IsUnattended)
             {
                 Log.Severe("[Shell] cannot host without a port; exiting (DS-4 exit 2 = UDP port in use).");
-                GetTree().Quit(HostPortInUseExit);
+                VortexArena.Main.Quit(GetTree(), HostPortInUseExit);
                 return;
             }
 
@@ -1750,7 +1800,7 @@ public partial class Shell : Node
     {
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 

@@ -195,6 +195,7 @@ public partial class InfoMessagesPanel : HudPanel
     /// <summary>Clear the owner-pushed extra lines.</summary>
     public void ClearLines()
     {
+        if (_extra.Count == 0) return;
         _extra.Clear();
         QueueRedraw();
     }
@@ -205,15 +206,33 @@ public partial class InfoMessagesPanel : HudPanel
     /// </summary>
     public void SetSpectators(IEnumerable<string>? names)
     {
+        if (names is null)
+        {
+            if (_spectators.Count == 0) return;
+            _spectators.Clear();
+            QueueRedraw();
+            return;
+        }
+        int idx = 0;
+        bool same = true;
+        foreach (string n in names)
+        {
+            if (string.IsNullOrWhiteSpace(n)) continue;
+            if (idx >= MaxSpectators) break;
+            if (same && (idx >= _spectators.Count || !string.Equals(_spectators[idx], n, System.StringComparison.Ordinal)))
+                same = false;
+            idx++;
+        }
+        if (same && idx == _spectators.Count) return;
+
         _spectators.Clear();
-        if (names is not null)
-            foreach (string n in names)
-            {
-                if (string.IsNullOrWhiteSpace(n)) continue;
-                _spectators.Add(n);
-                // QC clamps the rendered list to MAX_SPECTATORS; bound the draw-path loop the same way.
-                if (_spectators.Count >= MaxSpectators) break;
-            }
+        foreach (string n in names)
+        {
+            if (string.IsNullOrWhiteSpace(n)) continue;
+            _spectators.Add(n);
+            // QC clamps the rendered list to MAX_SPECTATORS; bound the draw-path loop the same way.
+            if (_spectators.Count >= MaxSpectators) break;
+        }
         QueueRedraw();
     }
 
@@ -275,6 +294,64 @@ public partial class InfoMessagesPanel : HudPanel
             _imgFade = Mathf.Min(1f, _imgFade + frameTime / fadetime);
         }
         return _imgCurMsg;
+    }
+
+    private bool _nrHas;
+    private int _nrBlinkHalfSec, _nrSpecStatus, _nrWantsJoin, _nrPlayersNeeded, _nrMissingMask, _nrCountdownSec, _nrRespawnSec;
+    private bool _nrSpec, _nrWarmup, _nrReadyW, _nrReadyMe, _nrUnbal, _nrCanAdj, _nrObsBlk, _nrLms, _nrConf, _nrEd, _nrDead;
+    private string? _nrSpecName, _nrWarn, _nrJoinHint;
+    private float _nrBgA, _nrFgA;
+    private Vector2 _nrSize;
+
+    private bool HasAnyMessage(bool spectating, bool dead)
+        => !EditorSession && (Configuring || spectating || WarmupStage || ReadyWaiting || ReadyWaitingForMe
+            || CountdownSeconds > 0f || dead || PlayersNeeded > 0 || MissingTeamsMask != 0
+            || TeamsUnbalanced || CanAdjustTeams || ObserveBlocked || LmsNoLives || WantsJoinTeam != 0
+            || RespawnStat != 0f || !string.IsNullOrEmpty(TeamBalanceWarning) || !string.IsNullOrEmpty(JoinHint)
+            || _extra.Count > 0 || _spectators.Count > 0);
+
+    public override bool HasVisibleContent
+        => HasAnyMessage(IsSpectating || SpectateeStatus != 0, Player is { IsDead: true });
+
+    public override bool NeedsRedraw()
+    {
+        bool spectating = IsSpectating || SpectateeStatus != 0;
+        bool dead = Player is { IsDead: true };
+        bool hasAny = HasAnyMessage(spectating, dead);
+        if (!hasAny)
+        {
+            if (!_nrHas) return false;
+            _nrHas = false;
+            return true;
+        }
+        float now = ResolveNow();
+        // While spectating with rotating group0 hints, redraw continuously ONLY during the short 0.4s fade window.
+        if (spectating && CvarBool("group0") && (now > _imgTime || _imgFade < 0.999f))
+            return true;
+        int blinkHalf = (int)Mathf.Floor(now * 2f);
+        int cdSec = CountdownSeconds > 0f ? Mathf.CeilToInt(CountdownSeconds) : 0;
+        int rspSec = RespawnStat != 0f ? Mathf.CeilToInt(Mathf.Abs(RespawnStat) - NetServerTime)
+            : (dead && Now >= 0.0 && Player!.RespawnTime > 0f ? Mathf.CeilToInt((float)(Player.RespawnTime - Now)) : 0);
+        if (!_nrHas || blinkHalf != _nrBlinkHalfSec || spectating != _nrSpec || SpectateeStatus != _nrSpecStatus
+            || WantsJoinTeam != _nrWantsJoin || PlayersNeeded != _nrPlayersNeeded || MissingTeamsMask != _nrMissingMask
+            || cdSec != _nrCountdownSec || rspSec != _nrRespawnSec || WarmupStage != _nrWarmup
+            || ReadyWaiting != _nrReadyW || ReadyWaitingForMe != _nrReadyMe || TeamsUnbalanced != _nrUnbal
+            || CanAdjustTeams != _nrCanAdj || ObserveBlocked != _nrObsBlk || LmsNoLives != _nrLms
+            || Configuring != _nrConf || EditorSession != _nrEd || dead != _nrDead
+            || SpectatingName != _nrSpecName || TeamBalanceWarning != _nrWarn || JoinHint != _nrJoinHint
+            || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        {
+            _nrHas = true; _nrBlinkHalfSec = blinkHalf; _nrSpec = spectating; _nrSpecStatus = SpectateeStatus;
+            _nrWantsJoin = WantsJoinTeam; _nrPlayersNeeded = PlayersNeeded; _nrMissingMask = MissingTeamsMask;
+            _nrCountdownSec = cdSec; _nrRespawnSec = rspSec; _nrWarmup = WarmupStage;
+            _nrReadyW = ReadyWaiting; _nrReadyMe = ReadyWaitingForMe; _nrUnbal = TeamsUnbalanced;
+            _nrCanAdj = CanAdjustTeams; _nrObsBlk = ObserveBlocked; _nrLms = LmsNoLives;
+            _nrConf = Configuring; _nrEd = EditorSession; _nrDead = dead;
+            _nrSpecName = SpectatingName; _nrWarn = TeamBalanceWarning; _nrJoinHint = JoinHint;
+            _nrBgA = LiveBgAlpha; _nrFgA = LiveFgAlpha; _nrSize = Size2;
+            return true;
+        }
+        return false;
     }
 
     protected override void DrawPanel()

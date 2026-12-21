@@ -82,6 +82,10 @@ public sealed class CosmeticModelLayer
     public void Drive(Entity e, Node3D attachRoot)
     {
         if (e is null || attachRoot is null) return;
+        // O(1) zero-lookup fast path for the 99%+ of entities with no countdown/status effects and no active cosmetics.
+        if (_digits.Count == 0 && _ice.Count == 0 && _buffGlow.Count == 0
+            && e.CountdownIndicator.Digit == 0 && e.StatusEffects.Count == 0)
+            return;
         int idx = e.Index;
 
         DriveCountdown(e, attachRoot);

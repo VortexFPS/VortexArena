@@ -167,14 +167,18 @@ public sealed class Ctf : GameType
     // QC VEHICLE_FLAG_OFFSET (sv_ctf.qh:64) = '0 0 96': a boarding flag-carrier's flag is parked directly above
     // the craft's origin (the VehicleEnter / ctf_Handle_Pickup vehicle branches setorigin(flag, VEHICLE_FLAG_OFFSET)).
     private static readonly Vector3 FlagVehicleCarryOffset = new(0f, 0f, 96f);
-    /// <summary>QC FLAG_SCALE (sv_ctf.qh:51): 0.5625 = 9/16 — the model draws at this scale (and FlagMins/FlagMaxs
-    /// below are already the bbox at this scale). playtest-bugs #80: the port never set it, so flags drew at 16/9.</summary>
+    /// <summary>QC FLAG_SCALE (sv_ctf.qh): exactly 9/16 on the wire.</summary>
     public const float FlagScale = 0.5625f;
     /// <summary>QC VEHICLE_FLAG_SCALE (sv_ctf.qh:65): a flag riding a vehicle draws at full size.</summary>
     public const float FlagVehicleScale = 1f;
-    /// <summary>Flag bbox (QC CTF_FLAG.m_mins/m_maxs scaled; here the vrint'd 60x60x70-ish hull).</summary>
-    private static readonly Vector3 FlagMins = new(-30f, -30f, -32f);
-    private static readonly Vector3 FlagMaxs = new(30f, 30f, 38f);
+
+    // QC vrint(CTF_FLAG.m_mins/maxs * scale). At 9/16 this gives a 60 × 60 × 70 pickup.
+    private static (Vector3 Mins, Vector3 Maxs) FlagBounds(float scale)
+    {
+        float Rounded(float value) => System.MathF.Round(value * scale, System.MidpointRounding.AwayFromZero);
+        float radius = Rounded(53f);
+        return (new(-radius, -radius, Rounded(-57f)), new(radius, radius, Rounded(68f)));
+    }
 
     public float ScorePickupBase => TryCvar(CvarScorePickupBase, out float v) ? v : DefaultScorePickupBase;
     public float ScoreReturn     => TryCvar(CvarScoreReturn, out float v) ? v : DefaultScoreReturn;
@@ -194,6 +198,15 @@ public sealed class Ctf : GameType
     public readonly Dictionary<int, FlagState> Flags = new();
 
     public Func<Player, bool>? UidConsentProvider;
+
+    /// <summary>
+    /// Per-recipient MSG_CHOICE resolution source (QC <c>CS(recipient).msg_choice_choices[idx]</c>).
+    /// Wired by <c>GameWorld</c> to <c>Commands.GetChoiceState</c> so each CTF pickup/capture choice resolves
+    /// Option A (terse) vs Option B (verbose) vs Suppress (0) from THAT recipient's replicated
+    /// <c>notification_CHOICE_*</c> preferences. Null (standalone tests / unwired host) falls back to each
+    /// choice's catalog <see cref="Notification.ChoiceDefault"/>.
+    /// </summary>
+    public Func<Player, NotificationChoiceState?>? ChoiceStateProvider { get; set; }
 
     public bool LeaderboardEnabled => Api.Services is not null && Api.Cvars.GetFloat("g_ctf_leaderboard") != 0f;
 
@@ -275,15 +288,24 @@ public sealed class Ctf : GameType
     /// <summary>Detected team count (QC ctf_DelayedInit BIT scan of flag teams), 2..4. Defaults to 2.</summary>
     private int _detectedTeams = 2;
 
+    // The gametype registry reuses this instance across maps. In particular, a neutral
+    // flag from a previous map must not switch the next two-base match to one-flag.
+    public void ClearMapFlags()
+    {
+        foreach (Entity flag in FlagEntities)
+            GametypeEntities.DetachFromCarrier(flag);
+        Flags.Clear();
+        FlagEntities.Clear();
+        OneFlag = false;
+        _detectedTeams = 2;
+    }
+
     public override void OnInit()
     {
-        // QC ctf_Initialize → ctf_DelayedInit: detect the team count and one-flag mode from the flag
-        // entities the BSP lump spawned, and seed the capture-shield tunables. GameRules_teams(true) and the
-        // Flag registrable (NEW(Flag)) are the engine's job; here OnInit wires the shield cvars.
+        ClearMapFlags();
         _captureShieldMinNegScore = (int)Cvar(CvarShieldMinNegScore, DefaultShieldMinNegScore);
         _captureShieldMaxRatio    = Cvar(CvarShieldMaxRatio, DefaultShieldMaxRatio);
         _captureShieldForce       = Cvar(CvarShieldForce, DefaultShieldForce);
-        DelayedInit();
     }
 
     /// <summary>
@@ -477,35 +499,40 @@ public sealed class Ctf : GameType
     /// <summary>The flag whose home base is <paramref name="team"/>, or null if no such flag exists.</summary>
     public FlagState? FlagOf(int team) => Flags.TryGetValue(team, out var f) ? f : null;
 
-    /// <summary>Waypoint sprites: one per flag at its live position, with the state-resolved def (QC the CTF
-    /// WaypointSprite_SpawnFixed flag base / WP_FlagDropped* / WP_FlagCarrier* state machine). The flag entity's
-    /// origin follows its carrier when carried, so rebuilding from it each tick tracks the carrier. Shown to
-    /// everyone, colored by the flag's home team; drives both the 3D in-world "Flag" marker and the radar icon.</summary>
+    /// <summary>The base is a permanent destination. Dropped flags and carriers have separate markers.</summary>
     public override void CollectWaypoints(System.Collections.Generic.List<Waypoints.WaypointSprite> into)
     {
+        bool bases = Cvar("g_ctf_flag_waypoint", 1f) != 0f;
+        float maxDistance = Cvar("g_ctf_flag_waypoint_maxdistance", 0f);
+        float droppedMode = Cvar("g_ctf_flag_dropped_waypoint", 2f);
+        bool reverse = Cvar("g_ctf_reverse", 0f) != 0f || (OneFlag && OneFlagReverse);
+        bool ShowBase(Player? viewer) => viewer is null || CarriedBy(viewer) is not { } held
+            || (reverse ? held.HomeTeam == (int)viewer.Team : held.HomeTeam != (int)viewer.Team);
+
         foreach (FlagState f in Flags.Values)
         {
-            // ----- AtBase / Dropped: a single fixed flag marker shown to everyone (QC wps_flagbase / wps_flagdropped,
-            // both spawned via showto=NULL/team=0 so they are SPRITERULE_DEFAULT-visible to all). -----
-            if (f.Status != FlagStatus.Carried || f.Carrier is not { } carrier)
-            {
-                Vector3 fpos = f.Entity is { } fe ? fe.Origin : f.HomeOrigin;
-                string fsuffix = FlagSuffix(f.HomeTeam);
-                string fsprite = f.Status == FlagStatus.Dropped ? "FlagDropped" + fsuffix : "FlagBase" + fsuffix;
-                Entity? dropped = f.Status == FlagStatus.Dropped
-                    && (FlagReturnTime > 0f || Cvar("g_ctf_flag_return_damage", 0f) != 0f) ? f.Entity : null;
+            string suffix = FlagSuffix(f.HomeTeam);
+            if (bases)
                 into.Add(new Waypoints.WaypointSprite
                 {
-                    // Color is the RADAR tint = the flag's team color (QC WaypointSprite_UpdateTeamRadar with the
-                    // team palette color); the 3D in-world sprite uses the def's own color (tan/white) from the registry.
-                    // Visibility Team = 0: QC ctf_FlagSetup spawns the flag waypoints via WaypointSprite_SpawnFixed
-                    // (showto=NULL, t=0) so flag markers are shown to EVERYONE (the SPRITERULE_DEFAULT team-restriction
-                    // applies only when wp.team is set — the flag's home team lives in Color, not the visibility team).
-                    SpriteName = fsprite, FixedOrigin = fpos, Team = 0, Color = TeamRadarColor(f.HomeTeam),
-                    RadarIcon = 1, Health = dropped?.Health ?? -1f, MaxHealth = dropped?.MaxHealth ?? 1f,
+                    SpriteName = "FlagBase" + suffix, FixedOrigin = f.HomeOrigin + FlagWaypointOffset,
+                    Color = TeamRadarColor(f.HomeTeam), Hideable = true, MaxDistance = maxDistance,
+                    VisibleForPlayer = ShowBase,
                 });
-                continue;
+            if (f.Status == FlagStatus.Dropped && droppedMode != 0f)
+            {
+                Entity? dropped = FlagReturnTime > 0f || Cvar("g_ctf_flag_return_damage", 0f) != 0f ? f.Entity : null;
+                into.Add(new Waypoints.WaypointSprite
+                {
+                    SpriteName = "FlagDropped" + suffix, FixedOrigin = (f.Entity?.Origin ?? f.DropOrigin) + FlagWaypointOffset,
+                    Team = droppedMode == 2f ? 0 : (int)(f.Dropper?.Team ?? 0), Hideable = true,
+                    Color = f.HomeTeam == Teams.None ? Vector3.One
+                        : (new Vector3(0.25f) + TeamRadarColor(f.HomeTeam)) * 0.5f,
+                    Health = dropped is { MaxHealth: > 0f } ? dropped.Health / dropped.MaxHealth : -1f,
+                });
             }
+            if (f.Status != FlagStatus.Carried || f.Carrier is not { } carrier)
+                continue;
 
             // ----- Carried: QC ctf_FlagcarrierWaypoints spawns TWO sprites on the carrier (sv_ctf.qc:160). -----
             int carrierTeam = (int)carrier.Team;
@@ -525,7 +552,6 @@ public sealed class Ctf : GameType
             // QC CTF_SAMETEAM(player, flag): same-team unless a reverse mode is on (then diff-team). The enemy-FC
             // self-carry reveal fires when the carrier "owns" the flag they hold, which in reverse modes means an
             // enemy-team flag instead.
-            bool reverse = (TryCvar("g_ctf_reverse", out float rv) && rv != 0f) || (OneFlag && OneFlagReverse);
             bool sameAsFlag = reverse ? f.HomeTeam != carrierTeam : f.HomeTeam == carrierTeam;
             bool selfCarry = sameAsFlag; // CTF_SAMETEAM(player, player.flagcarried) — usually false (carry the ENEMY flag)
             if (Stalemate || selfCarry)
@@ -533,7 +559,8 @@ public sealed class Ctf : GameType
                 string esuffix = FlagSuffix(carrierTeam);
                 into.Add(new Waypoints.WaypointSprite
                 {
-                    SpriteName = "FlagCarrierEnemy" + esuffix, Owner = carrier, Offset = FlagWaypointOffset,
+                    Hideable = true, SpriteName = OneFlag ? "FlagCarrier" : "FlagCarrierEnemy" + esuffix,
+                    Owner = carrier, Offset = FlagWaypointOffset,
                     Team = 0, Color = CarrierRadarColor(carrierTeam), // WPCOLOR_ENEMYFC(team) = same 0.75 scale
                     RadarIcon = 1, Health = -1f, MaxHealth = 1f,
                     // QC ctf_Stalemate_Customize (sv_ctf.qc:887): shown only to a live player on a DIFFERENT team,
@@ -557,7 +584,7 @@ public sealed class Ctf : GameType
                 Player capturedCarrier = carrier; // closure capture for the visibility lambda
                 into.Add(new Waypoints.WaypointSprite
                 {
-                    SpriteName = "FlagReturn", FixedOrigin = returnPos,
+                    Hideable = true, SpriteName = "FlagReturn", FixedOrigin = returnPos,
                     Team = 0, // not team-restricted by WP team; visibility is per-viewer via the lambda
                     Color = new Vector3(0f, 0.8f, 0.8f), // QC owp.colormod = '0 0.8 0.8'
                     RadarIcon = 1, Health = -1f, MaxHealth = 1f,
@@ -618,7 +645,8 @@ public sealed class Ctf : GameType
         // WaypointSprite_UpdateHealth(wp, healtharmor_maxdamage(player)) — here Health is pre-normalized 0..1.
         Waypoints.WaypointSprites.UpdateMaxHealth(wp, CarrierMaxHealth);
         Waypoints.WaypointSprites.UpdateHealth(wp, CarrierHealthFraction(carrier));
-        // The radar tint stays the team color (WPCOLOR_FLAGCARRIER = team palette * 0.75); the sprite body is tan.
+        wp.Hideable = true;
+        Waypoints.WaypointSprites.Ping(wp);
         Waypoints.WaypointSprites.UpdateTeamRadar(wp, 1, CarrierRadarColor(carrierTeam));
         flag.CarrierWaypoint = wp;
     }
@@ -653,16 +681,8 @@ public sealed class Ctf : GameType
         _ => "Neutral",
     };
 
-    /// <summary>Flag team → its radar tint (QC colormapPaletteColor(team-1); neutral → white). Matches the
-    /// client radar's Team_ColorRGB so flag icons read in the team color.</summary>
-    private static Vector3 TeamRadarColor(int team) => team switch
-    {
-        Teams.Red => new Vector3(1f, 0.0625f, 0.0625f),
-        Teams.Blue => new Vector3(0.0625f, 0.0625f, 1f),
-        Teams.Yellow => new Vector3(1f, 1f, 0.0625f),
-        Teams.Pink => new Vector3(1f, 0.0625f, 1f),
-        _ => new Vector3(1f, 1f, 1f),
-    };
+    // The port already stores zero-based palette codes. Neutral maps to white.
+    private static Vector3 TeamRadarColor(int team) => Teams.ColormapPaletteColor(team, 0f);
 
     /// <summary>
     /// QC ctf_Handle_Pickup (PICKUP_BASE/DROPPED): <paramref name="player"/> takes the enemy flag
@@ -747,7 +767,7 @@ public sealed class Ctf : GameType
                     : neutral ? "CTF_PICKUP_ENEMY_NEUTRAL"
                     : (int)it.Team == flag.HomeTeam ? "CTF_PICKUP_ENEMY"
                     : $"CTF_PICKUP_ENEMY_OTHER_{flagSuffix}";
-                NotificationSystem.Send(NotifBroadcast.One, it, MsgType.Choice, notif, carrierColor, player.NetName);
+                SendChoiceToRecipient(NotifBroadcast.One, it, notif, carrierColor, player.NetName);
             }
         }
         return true;
@@ -953,7 +973,7 @@ public sealed class Ctf : GameType
             fe.GtDropTime = now;
             fe.GtLandTime = 0f;
             fe.GtCapturer = carrier;
-            GametypeEntities.SetOrigin(fe, carrier.Origin + FlagDropOffset);
+            PlaceDroppedFlag(fe, carried, carrier);
             // QC ctf_Handle_Throw DROP_NORMAL draws the Y component first, then X.
             float up   = Cvar(CvarDropVelocityUp,   DefaultDropVelocityUp);
             float side = Cvar(CvarDropVelocitySide, DefaultDropVelocitySide);
@@ -961,6 +981,27 @@ public sealed class Ctf : GameType
             float cx = Prandom.Float() * 2f - 1f;
             fe.Velocity = WeaponFiring.CalculateProjectileVelocity(carrier, new Vector3(cx * side, cy * side, up));
         }
+    }
+
+    // QC ctf_Handle_Throw: start level with the player's feet and sweep up to the
+    // release point. Simply adding 32 can put the top of the flag inside a ceiling.
+    private static void PlaceDroppedFlag(Entity entity, FlagState flag, Player carrier)
+    {
+        entity.ScaleFactor = flag.HomeScale;
+        var (mins, maxs) = FlagBounds(flag.HomeScale);
+        GametypeEntities.SetSize(entity, mins, maxs);
+        Vector3 start = carrier.Origin + Vector3.UnitZ * (carrier.Mins.Z - mins.Z);
+        Vector3 end = carrier.Origin + FlagDropOffset;
+        TraceResult tr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, entity);
+        GametypeEntities.SetOrigin(entity, tr.EndPos);
+        if (tr.StartSolid && !NudgeOutOfSolid.Apply(entity))
+        {
+            // In a tight passage use the carrier's hull until the flag has room again.
+            tr = Api.Trace.Trace(carrier.Origin, carrier.Mins, carrier.Maxs, end, MoveFilter.NoMonsters, entity);
+            GametypeEntities.SetSize(entity, carrier.Mins, carrier.Maxs);
+            GametypeEntities.SetOrigin(entity, tr.EndPos);
+        }
+        flag.DropOrigin = entity.Origin;
     }
 
     /// <summary>The enemy flag <paramref name="player"/> is currently carrying, or null.</summary>
@@ -1223,9 +1264,6 @@ public sealed class Ctf : GameType
         float now = Now;
         flag.Status = FlagStatus.Dropped;
         flag.Carrier = null;
-        // QC ctf_Handle_Drop (sv_ctf.qc:1256): a flag dropped from a vehicle goes back to FLAG_SCALE.
-        if (flag.Entity is Entity dropped)
-            dropped.ScaleFactor = FlagScale;
         flag.DropOrigin = carrier.Origin;
         flag.DropTime = now;
         flag.Dropper = carrier;
@@ -1247,7 +1285,7 @@ public sealed class Ctf : GameType
             fe.GtDropTime = now;
             fe.GtLandTime = 0f;
             fe.GtCapturer = carrier;
-            GametypeEntities.SetOrigin(fe, carrier.Origin + FlagDropOffset);
+            PlaceDroppedFlag(fe, flag, carrier);
         }
 
         // QC ctf_Handle_Throw routing: DROP_THROW falls through to ctf_Handle_Drop (the same body as a death/
@@ -1371,19 +1409,19 @@ public sealed class Ctf : GameType
         else if (capRecord <= 0f || !validRecord)
         {
             // QC CHOICE_CTF_CAPTURE_TIME: first cap (no record yet) → the plain/timed capture line (netname, time).
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, $"CTF_CAPTURE_TIME_{suffix}",
+            SendChoiceToAll($"CTF_CAPTURE_TIME_{suffix}",
                 player.NetName, Scoring.GameScores.TimeEncode(capTime));
         }
         else if (capTime < capRecord)
         {
             // QC CHOICE_CTF_CAPTURE_BROKEN: a new record (netname, refername, new time, old record).
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, $"CTF_CAPTURE_BROKEN_{suffix}",
+            SendChoiceToAll($"CTF_CAPTURE_BROKEN_{suffix}",
                 player.NetName, refername, Scoring.GameScores.TimeEncode(capTime), Scoring.GameScores.TimeEncode(capRecord));
         }
         else
         {
             // QC CHOICE_CTF_CAPTURE_UNBROKEN: failed to beat the record (netname, refername, this time, record).
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, $"CTF_CAPTURE_UNBROKEN_{suffix}",
+            SendChoiceToAll($"CTF_CAPTURE_UNBROKEN_{suffix}",
                 player.NetName, refername, Scoring.GameScores.TimeEncode(capTime), Scoring.GameScores.TimeEncode(capRecord));
         }
 
@@ -1401,6 +1439,46 @@ public sealed class Ctf : GameType
             float rankedTime = Scoring.GameScores.TimeDecode(Scoring.GameScores.TimeEncode(capTime));
             RaceRecords.SetTime(map, RaceRecords.CtfRecord, rankedTime, player.PersistentId, player.NetName);
         }
+    }
+
+    private void SendChoiceToRecipient(NotifBroadcast broadcast, Player recipient, string name, params object[] args)
+    {
+        NotificationSystem.ChoiceValues.Clear();
+        ChoiceStateProvider?.Invoke(recipient)?.ApplyTo(NotificationSystem.ChoiceValues);
+        try
+        {
+            NotificationSystem.Send(broadcast, recipient, MsgType.Choice, name, args);
+        }
+        finally
+        {
+            NotificationSystem.ChoiceValues.Clear();
+        }
+    }
+
+    /// <summary>
+    /// QC <c>Send_Notification_Core</c> MSG_CHOICE broadcast fan-out (notifications/all.qc:1577-1617): when per-client
+    /// choice state is wired and a roster is present, resolve the choice individually per non-bot client (including
+    /// spectators/observers) and dispatch via <see cref="NotifBroadcast.OneOnly"/> so spectators do not receive
+    /// duplicates. Falls back to a single <see cref="NotifBroadcast.All"/> dispatch (using catalog
+    /// <see cref="Notification.ChoiceDefault"/>) when unwired or in bot-only/standalone tests.
+    /// </summary>
+    private void SendChoiceToAll(string name, params object[] args)
+    {
+        if (ChoiceStateProvider is not null && _lastRoster is { Count: > 0 } roster)
+        {
+            bool sentAny = false;
+            foreach (Player it in roster)
+            {
+                if (it.IsBot)
+                    continue;
+                SendChoiceToRecipient(NotifBroadcast.OneOnly, it, name, args);
+                sentAny = true;
+            }
+            if (sentAny)
+                return;
+        }
+        NotificationSystem.ChoiceValues.Clear();
+        NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, name, args);
     }
 
     private bool OnDeath(ref DeathEvent ev)
@@ -1527,14 +1605,16 @@ public sealed class Ctf : GameType
     /// wire its touch/think so the carry/drop/return/capture state machine runs on the entity. Returns the
     /// <see cref="FlagState"/> (with its <see cref="FlagState.Entity"/> set when a facade is present).
     /// </summary>
-    public FlagState SpawnFlag(int team, Vector3 origin, Vector3 angles = default)
+    public FlagState SpawnFlag(int team, Vector3 origin, Vector3 angles = default, float scale = FlagScale,
+        bool noAlign = false)
     {
-        // QC ctf_FlagSetup (sv_ctf.qc:1426): the flag rests at (map origin + FLAG_SPAWN_OFFSET), a fixed
-        // vertical lift of PL_MAX_CONST.z − 13 = 45 − 13 = 32qu, so the flag model sits ON the floor instead of
-        // sinking into it. PL_MAX_CONST is the compile-time player-hull max (a constant, not the cvar), so the
-        // lift is a constant 32. Applied to `origin` here so the stored HomeOrigin/spawn origin carries it too
-        // (playtest-bugs #15).
-        origin += new Vector3(0f, 0f, 32f);
+        // FLAG_SPAWN_OFFSET is the starting height for DropToFloor_QC, not the final placement.
+        origin.Z += 32f;
+        if (team == Teams.None)
+            OneFlag = true;
+        if (!float.IsFinite(scale) || scale <= 0f)
+            scale = FlagScale;
+        var (mins, maxs) = FlagBounds(scale);
         if (!Flags.TryGetValue(team, out FlagState? flag))
         {
             flag = new FlagState(team);
@@ -1544,15 +1624,20 @@ public sealed class Ctf : GameType
             Scoring.GameScores.SetTeamScore(team, Scoring.GameScores.TeamSlotSecondary,
                 Scoring.GameScores.TeamScore(team, Scoring.GameScores.TeamSlotSecondary)); // ensure a zeroed caps slot
 
-        Entity? e = GametypeEntities.SpawnObjective("item_flag_team", origin, team, FlagMins, FlagMaxs,
+        flag.HomeScale = scale;
+        Entity? e = GametypeEntities.SpawnObjective("item_flag_team", origin, team, mins, maxs,
             touch: FlagTouchEntity, think: FlagThinkEntity);
         if (e is not null)
         {
             e.Angles = angles;
             e.GtSpawnAngles = angles;
-            // QC ctf_FlagSetup: if(!flag.scale) flag.scale = FLAG_SCALE (a mapper-set "scale" key would win; the
-            // port's flag entity is created here rather than from the map edict, so there is none to honour).
-            e.ScaleFactor = FlagScale;
+            e.ScaleFactor = scale;
+            e.NoAlign = noAlign;
+            if (!noAlign)
+            {
+                DropFlagToFloor(e);
+                origin = e.GtSpawnOrigin = e.Origin;
+            }
             e.GtStatus = (int)FlagStatus.AtBase;
             e.NextThink = GametypeEntities.Now + 0.2f; // QC FLAG_THINKRATE
             e.GtEventDamage = FlagDamage;
@@ -1596,9 +1681,21 @@ public sealed class Ctf : GameType
     /// (spawned via <see cref="SpawnFlag"/>) become capture-point bases.
     /// </summary>
     public FlagState SpawnNeutralFlag(Vector3 origin, Vector3 angles = default)
+        => SpawnFlag(Teams.None, origin, angles);
+
+    // world.qc DropToFloor_QC uses a narrow box for FL_ITEM so trim does not catch the
+    // pickup. Restore the full hull and free it from sloped surfaces before saving home.
+    private static void DropFlagToFloor(Entity flag)
     {
-        OneFlag = true;
-        return SpawnFlag(Teams.None, origin, angles);
+        Vector3 mins = flag.Mins, maxs = flag.Maxs;
+        GametypeEntities.SetSize(flag, new(-15, -15, mins.Z), new(15, 15, mins.Z + 30f));
+        NudgeOutOfSolid.Apply(flag);
+        Vector3 end = flag.Origin - Vector3.UnitZ * 4096f;
+        TraceResult tr = Api.Trace.Trace(flag.Origin, flag.Mins, flag.Maxs, end, MoveFilter.NoMonsters, flag);
+        if (!tr.StartSolid && tr.Fraction < 1f)
+            GametypeEntities.SetOrigin(flag, tr.EndPos);
+        GametypeEntities.SetSize(flag, mins, maxs);
+        NudgeOutOfSolid.Apply(flag);
     }
 
     /// <summary>The <see cref="FlagState"/> bound to a world flag <see cref="Entity"/>, or null.</summary>
@@ -1644,8 +1741,8 @@ public sealed class Ctf : GameType
         // QC setsize(shield, shield.scale * shield.mins, shield.scale * shield.maxs): the (invisible) push-trigger
         // hull is the flag bbox halved. scale 0.5.
         const float scale = 0.5f;
-        Vector3 scaledMins = FlagMins * scale;
-        Vector3 scaledMaxs = FlagMaxs * scale;
+        Vector3 scaledMins = flagEnt.Mins * scale;
+        Vector3 scaledMaxs = flagEnt.Maxs * scale;
         GametypeEntities.SetSize(s, scaledMins, scaledMaxs);
         GametypeEntities.SetOrigin(s, origin);
         s.Touch = ShieldTouchEntity;
@@ -1693,7 +1790,9 @@ public sealed class Ctf : GameType
         if (flag.Entity is not Entity e)
             return;
         GametypeEntities.DetachFromCarrier(e);
-        e.ScaleFactor = FlagScale; // a flag captured/returned from a vehicle carry drops VEHICLE_FLAG_SCALE
+        e.ScaleFactor = flag.HomeScale;
+        var (mins, maxs) = FlagBounds(flag.HomeScale);
+        GametypeEntities.SetSize(e, mins, maxs);
         e.Solid = Solid.Trigger;
         e.MoveType = MoveType.None;
         e.TakeDamage = DamageMode.No;
@@ -1847,6 +1946,14 @@ public sealed class Ctf : GameType
         float now = GametypeEntities.Now;
         var status = (FlagStatus)self.GtStatus;
 
+        // QC ctf_FlagThink restores the normal pickup size after a cramped drop.
+        if (FlagForEntity(self) is not { } flag)
+            return;
+        var (mins, maxs) = FlagBounds(flag.HomeScale);
+        if ((self.Mins != mins || self.Maxs != maxs) &&
+            (self.NoAlign || !Api.Trace.Trace(self.Origin, mins, maxs, self.Origin, MoveFilter.NoMonsters, self).StartSolid))
+            GametypeEntities.SetSize(self, mins, maxs);
+
         // QC FLAG_BASE: a home flag auto-captures any DROPPED flag that settled within the capture radius (a flag
         // thrown onto your base scores for the dropper). Settle = the dropped flag has a land time + the delay passed.
         if (status == FlagStatus.AtBase)
@@ -1881,7 +1988,7 @@ public sealed class Ctf : GameType
         float floatVel = Cvar(CvarFlagFloatInWater, 0f);
         if (floatVel != 0f && Api.Services is not null)
         {
-            Vector3 mid = self.Origin + (FlagMins + FlagMaxs) * 0.5f;
+            Vector3 mid = self.Origin + (self.Mins + self.Maxs) * 0.5f;
             if ((Api.Trace.PointContents(mid) & SuperContentsWater) != 0)
             {
                 self.Velocity *= 0.5f;
@@ -1896,8 +2003,7 @@ public sealed class Ctf : GameType
 
         // QC g_ctf_flag_return_dropped: if the flag came to rest within this distance of its own base, return it now.
         float returnDropped = Cvar(CvarFlagReturnDropped, 0f);
-        FlagState? flag = FlagForEntity(self);
-        if (flag is not null && returnDropped != 0f)
+        if (returnDropped != 0f)
         {
             bool nearBase = returnDropped == -1f || (self.Origin - self.GtSpawnOrigin).Length() <= returnDropped;
             if (nearBase)
@@ -1907,8 +2013,6 @@ public sealed class Ctf : GameType
             }
         }
 
-        if (flag is null)
-            return;
         float returnTime = flag.DamagedByWorld ? Cvar("g_ctf_flag_return_damage_delay", 0f) : FlagReturnTime;
         if (returnTime > 0f)
             self.Health -= self.MaxHealth * (0.2f / returnTime);
@@ -2050,7 +2154,7 @@ public sealed class Ctf : GameType
                 cfe.Angles = new Vector3(0f, anchor.Angles.Y, 0f);
                 // QC VEHICLE_FLAG_SCALE while riding a vehicle (ctf_Handle_Pickup / VehicleEnter), FLAG_SCALE back
                 // on foot (VehicleExit, sv_ctf.qc:2568).
-                cfe.ScaleFactor = carrier.Vehicle is not null ? FlagVehicleScale : FlagScale;
+                cfe.ScaleFactor = carrier.Vehicle is not null ? FlagVehicleScale : flag.HomeScale;
             }
             // QC ctf_FlagThink FLAG_PASSING: re-aim / retrieve / give up an in-flight passed flag every tick.
             else if (flag.Status == FlagStatus.Passing)
@@ -2494,6 +2598,9 @@ public sealed class FlagState
 
     /// <summary>Home base position the flag returns to (QC ctf_spawnorigin / dropped_origin).</summary>
     public Vector3 HomeOrigin;
+
+    /// <summary>Map scale to restore after vehicle carry, drops and returns.</summary>
+    public float HomeScale = Ctf.FlagScale;
 
     /// <summary>The player who last dropped this flag (QC ctf_dropper), gating quick re-pickup.</summary>
     public Player? Dropper;

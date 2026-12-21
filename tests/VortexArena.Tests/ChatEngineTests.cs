@@ -1,9 +1,13 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
+using VortexArena.Common.Config;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
+using VortexArena.Engine.Console;
+using VortexArena.Engine.Simulation;
 using VortexArena.Server;
 using Xunit;
 
@@ -69,6 +73,80 @@ public class ChatEngineTests
 
     private static int Received(Dictionary<Player, List<string>> inbox, Player p)
         => inbox.TryGetValue(p, out var list) ? list.Count : 0;
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Xoylent_WorldTellFiresBothTargetsInRangeWithoutSendingChat(bool listenHost)
+    {
+        var world = NewWorld();
+        var origin = new Vector3(536, -752, 664);
+        world.RespawnMapEntities(new[]
+        {
+            new EntityDict("trigger_magicear", origin)
+            {
+                Fields = { ["message"] = "sev", ["radius"] = "64", ["spawnflags"] = "55",
+                    ["target"] = "Egg_IdDoor", ["target2"] = "Egg_PwSevDelay" }
+            },
+            new EntityDict("trigger_relay") { Fields = { ["targetname"] = "Egg_IdDoor" } },
+            new EntityDict("trigger_relay") { Fields = { ["targetname"] = "Egg_PwSevDelay" } },
+        });
+        var caller = AddPlayer(world, "a");
+        var other = AddPlayer(world, "b");
+        var inbox = CaptureDelivery(world);
+        var fired = new List<string>();
+        foreach (var relay in Api.Entities.FindByClass("trigger_relay"))
+            relay.Use = (self, actor) => { Assert.Same(caller, actor); fired.Add(self.TargetName); };
+
+        var cvars = new CvarService();
+        var interp = new ConfigInterpreter(cvars, _ => null);
+        var output = new List<string>();
+        string Run(string line) => world.Commands.Execute(line, listenHost, caller).Output;
+        _ = new ConsoleCommands(interp, cvars, output.Add, output.Clear,
+            localRouter: line => listenHost ? Run(line) : null, remoteSender: line => output.Add(Run(line)));
+        caller.Origin = origin + new Vector3(65, 0, 0);
+        interp.ExecuteLine("tell #0 sev");
+        Assert.Empty(fired);
+        caller.Origin = origin;
+        interp.ExecuteLine("tell #0 wrong");
+        Assert.Contains(output, line => line.Contains("could not find"));
+        output.Clear();
+        interp.ExecuteLine("tell #0 sev");
+        Assert.Equal(new[] { "Egg_IdDoor", "Egg_PwSevDelay" }, fired);
+        Assert.All(output, line => Assert.Empty(line));
+        Assert.Empty(inbox);
+
+        world.Commands.Execute("tell b sev", listenHost, caller);
+        Assert.True(Received(inbox, other) > 0);
+        Assert.Equal(2, fired.Count);
+        world.RespawnMapEntities(System.Array.Empty<EntityDict>());
+        Assert.Contains("could not find", Run("tell #0 sev"));
+    }
+
+    [Fact]
+    public void MapMessage_ReachesActivatorWithRealLineBreaks()
+    {
+        var world = NewWorld();
+        world.RespawnMapEntities(new[]
+        {
+            new EntityDict("trigger_multiple") { Fields = {
+                ["message"] = @"^1Access restricted!\n^7Please enter valid admin ID.\nConsole command: ^3tell #0"
+            } }
+        });
+        var caller = AddPlayer(world, "a");
+        var trigger = Assert.Single(Api.Entities.FindByClass("trigger_multiple"));
+        var previous = NotificationSystem.Sink;
+        var sink = new NotificationSystem.RecordingSink();
+        NotificationSystem.Sink = sink;
+        try
+        {
+            trigger.Use!(trigger, caller);
+            var message = Assert.Single(sink.Log, d => d.WireType == MsgType.CenterRaw);
+            Assert.Same(caller, message.Target);
+            Assert.Equal("^1Access restricted!\n^7Please enter valid admin ID.\nConsole command: ^3tell #0", message.Text);
+        }
+        finally { NotificationSystem.Sink = previous; }
+    }
 
     // ============================================================================== allowed gates
 

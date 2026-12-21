@@ -54,6 +54,32 @@ public static class Q3ShaderParser
     public static IReadOnlyDictionary<string, ShaderDef> ParseFiles(IEnumerable<string> texts, Action<string>? onWarning = null)
     {
         ArgumentNullException.ThrowIfNull(texts);
+        if (onWarning is null && texts is IReadOnlyList<string> list && list.Count >= 8)
+        {
+            var perFile = new Dictionary<string, ShaderDef>?[list.Count];
+            System.Threading.Tasks.Parallel.For(0, list.Count, i =>
+            {
+                string text = list[i];
+                if (string.IsNullOrEmpty(text))
+                    return;
+                var local = new Dictionary<string, ShaderDef>(StringComparer.OrdinalIgnoreCase);
+                ParseInto(new Tokenizer(text), local, null);
+                perFile[i] = local;
+            });
+
+            int total = 0;
+            for (int i = 0; i < perFile.Length; i++)
+                if (perFile[i] is { } d) total += d.Count;
+            var merged = new Dictionary<string, ShaderDef>(total, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < perFile.Length; i++)
+            {
+                if (perFile[i] is not { } d) continue;
+                foreach (var kv in d)
+                    merged.TryAdd(kv.Key, kv.Value);
+            }
+            return merged;
+        }
+
         var result = new Dictionary<string, ShaderDef>(StringComparer.OrdinalIgnoreCase);
         foreach (var text in texts)
         {

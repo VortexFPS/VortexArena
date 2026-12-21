@@ -54,7 +54,31 @@ public sealed partial class GodotLegacyPresentation
         public bool Stale;
         public Skeleton3D? Skeleton;
         public int[]? BoneParents;
+        public Rid DirectSkelRid;
+        public int[]? DirectBindBones;
+        public Transform3D[]? DirectBindPoses;
+        public Transform3D[]? DirectSkinPushed;
+        public List<Skin>? OwnedDetachedSkins;
         public ModelAnimator? Animator;
+
+        public void FreeDirectSkeleton()
+        {
+            if (DirectSkelRid.IsValid)
+            {
+                RenderingServer.FreeRid(DirectSkelRid);
+                DirectSkelRid = default;
+            }
+            DirectBindBones = null;
+            DirectBindPoses = null;
+            DirectSkinPushed = null;
+            if (OwnedDetachedSkins is not null)
+            {
+                for (int i = 0; i < OwnedDetachedSkins.Count; i++)
+                    if (GodotObject.IsInstanceValid(OwnedDetachedSkins[i]))
+                        OwnedDetachedSkins[i].Dispose();
+                OwnedDetachedSkins.Clear();
+            }
+        }
         // A vertex-animated model the asset pipeline built (a skin other than the first): posed the same way.
         public VortexArena.Game.Loaders.Models.Md3Morph? Morph;
         // A Quake .mdl (its Morph is the field above; this adds the skin pictures) and a sprite drawn the
@@ -70,6 +94,7 @@ public sealed partial class GodotLegacyPresentation
         public bool CastsShadow = true;
         public List<MeshInstance3D>? Meshes;
         public bool DepthHack, IsSubmodel;
+        public NVec3 SubmodelMins, SubmodelMaxs;
         public int DepthHackAsserted;
         public (Color ColorMod, Color GlowMod, Color Shirt, Color Pants)? Tint;
         public int LastFrameB = int.MinValue;
@@ -80,6 +105,9 @@ public sealed partial class GodotLegacyPresentation
         public BoneMatrix Placement;
         /// <summary>The bone-local pose last handed to the skeleton, per bone (NaN before the first).</summary>
         public Transform3D[]? PoseLocals;
+        /// <summary>Raw Quake-space bone transforms last processed, so unchanged poses skip conjugation + AffineInverse.</summary>
+        public BoneMatrix[]? RawPose;
+        public bool HasRawPose;
         // The visibility cull (PvsCulled): how far the model reaches from its origin (0 = not measured yet,
         // negative = too large to cull), and the last answer with what it was an answer about.
         public float CullRadius;
@@ -98,6 +126,46 @@ public sealed partial class GodotLegacyPresentation
     }
 
     private readonly Dictionary<int, Proxy> _proxies = new();
+    private readonly Proxy?[] _edictProxies = new Proxy?[DpProtocol.MaxEdicts];
+
+    private bool TryGetProxy(int key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Proxy? proxy)
+    {
+        if ((uint)key < (uint)_edictProxies.Length)
+        {
+            proxy = _edictProxies[key];
+            return proxy is not null;
+        }
+        return _proxies.TryGetValue(key, out proxy);
+    }
+
+    private void SetProxy(int key, Proxy proxy)
+    {
+        if ((uint)key < (uint)_edictProxies.Length) _edictProxies[key] = proxy;
+        else _proxies[key] = proxy;
+    }
+
+    private bool RemoveProxy(int key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Proxy? proxy)
+    {
+        if ((uint)key < (uint)_edictProxies.Length)
+        {
+            proxy = _edictProxies[key];
+            _edictProxies[key] = null;
+            return proxy is not null;
+        }
+        return _proxies.Remove(key, out proxy);
+    }
+
+    private sealed class PolyBatch
+    {
+        public string Texture = "";
+        public int DrawFlags;
+        public readonly List<Vector3> Positions = new();
+        public readonly List<Vector2> Uvs = new();
+        public readonly List<Color> Colors = new();
+    }
+    private readonly Dictionary<(string Texture, int DrawFlags), PolyBatch> _polyBatches = new();
+    private readonly List<PolyBatch> _activePolyBatches = new();
+    private bool _polygonsFlushed;
     // An entity not submitted for this many frames gives its node back. It was 180, which at 200 frames a second
     // is under a second: a door out of sight for a moment was built again when it came back (50-100 ms for a
     // map submodel), and every weapon model a few times a minute. A hidden node costs the renderer nothing.
@@ -110,16 +178,19 @@ public sealed partial class GodotLegacyPresentation
     private readonly Dictionary<(string Texture, int Flags), ShaderMaterial> _polygonMaterials = new();
     private readonly string?[] _lightStyles = new string?[DpProtocol.MaxLightStyles];
     private readonly LegacyRefdef _refdef = new();
-    private ImmediateMesh _polygonMesh = null!;
+    private ArrayMesh _polygonMesh = null!;
     private MeshInstance3D _polygonNode = null!;
+    private Vector3[] _polyPosArr = Array.Empty<Vector3>();
+    private Vector2[] _polyUvArr = Array.Empty<Vector2>();
+    private Color[] _polyColArr = Array.Empty<Color>();
     private int _proxyNodes, _oneOffs, _buildsThisFrame, _polygonsThisFrame, _polygonVertices, _submittedThisFrame, _viewsThisFrame;
     private bool _mainRendered;
     private double _buildSecondsThisFrame;
 
     private void InitializeScene()
     {
-        _polygonMesh = new ImmediateMesh();
-        _polygonNode = new MeshInstance3D { Name = "LegacyPolygons", Mesh = _polygonMesh, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off };
+        _polygonMesh = new ArrayMesh();
+        _polygonNode = new MeshInstance3D { Name = "LegacyPolygons", Mesh = _polygonMesh, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off, Visible = false };
         _sceneRoot.AddChild(_polygonNode);
     }
 
@@ -150,7 +221,20 @@ public sealed partial class GodotLegacyPresentation
         _oneOffsOfModel.Clear();
         BeginQuakeFrame();
         CollectDeferredModels();
-        _polygonMesh.ClearSurfaces();
+        if (_polygonMesh.GetSurfaceCount() > 0)
+            _polygonMesh.ClearSurfaces();
+        if (_polygonNode.Visible)
+            _polygonNode.Visible = false;
+        for (int i = 0; i < _activePolyBatches.Count; i++)
+        {
+            PolyBatch b = _activePolyBatches[i];
+            b.Positions.Clear();
+            b.Uvs.Clear();
+            b.Colors.Clear();
+        }
+        _activePolyBatches.Clear();
+        _polygonsFlushed = false;
+        BeginStaticBatches();
         _ledger.BeginFrame();
         _idleFrame++;
         BeginCullFrame();
@@ -166,7 +250,7 @@ public sealed partial class GodotLegacyPresentation
         LastSceneEntities = _submittedThisFrame;
         _ledger.Sweep(_hide, _release);
         foreach (int key in _hide)
-            if (_proxies.TryGetValue(key, out Proxy? hidden) && hidden.Node is { } node)
+            if (TryGetProxy(key, out Proxy? hidden) && hidden!.Node is { } node)
             {
                 if (hidden.Shown)
                 {
@@ -218,7 +302,7 @@ public sealed partial class GodotLegacyPresentation
             if (_idleFrame - hiddenAt < IdleStealFrames) return;   // the oldest is too fresh, so are the rest
             queue.Dequeue();
             // Submitted again since (and perhaps hidden again: that is a later entry), rebuilt, or gone.
-            if (!_proxies.TryGetValue(key, out Proxy? idle) || idle.HiddenAt != hiddenAt || idle.Shown || !idle.Built || idle.Stale || idle.Node is null
+            if (!TryGetProxy(key, out Proxy? idle) || idle!.HiddenAt != hiddenAt || idle.Shown || !idle.Built || idle.Stale || idle.Node is null
                 || _ledger.IsCurrent(key) || idle.Skin != skin || !string.Equals(idle.Model, model, StringComparison.Ordinal)) continue;
             _ledger.Release(key);
             RetireProxy(key);
@@ -269,7 +353,7 @@ public sealed partial class GodotLegacyPresentation
     // The proxy of a key whose entity is gone or shows something else now: kept for reuse if there is room.
     private void RetireProxy(int key)
     {
-        if (!_proxies.TryGetValue(key, out Proxy? proxy) || proxy.Node is not { } node || !GodotObject.IsInstanceValid(node)
+        if (!TryGetProxy(key, out Proxy? proxy) || proxy!.Node is not { } node || !GodotObject.IsInstanceValid(node)
             || proxy.IsSubmodel || proxy.Failed || proxy.Model.Length == 0 || _pooled >= MaxPooled)
         {
             FreeProxy(key);
@@ -285,13 +369,14 @@ public sealed partial class GodotLegacyPresentation
             FreeProxy(key);
             return;
         }
-        _proxies.Remove(key);
+        RemoveProxy(key, out _);
         if (proxy.Shown)
         {
             proxy.Shown = false;
             node.Visible = false;
         }
         proxy.Stale = false;
+        proxy.HasRawPose = false;
         stack.Push(proxy);
         _pooled++;
     }
@@ -300,14 +385,18 @@ public sealed partial class GodotLegacyPresentation
     {
         foreach (Stack<Proxy> stack in _pool.Values)
             foreach (Proxy proxy in stack)
+            {
+                proxy.FreeDirectSkeleton();
                 if (proxy.Node is { } node && GodotObject.IsInstanceValid(node)) node.QueueFree();
+            }
         _pool.Clear();
         _pooled = 0;
     }
 
     private void FreeProxy(int key)
     {
-        if (!_proxies.Remove(key, out Proxy? proxy)) return;
+        if (!RemoveProxy(key, out Proxy? proxy)) return;
+        proxy!.FreeDirectSkeleton();
         if (proxy.Node is { } node && GodotObject.IsInstanceValid(node))
         {
             node.QueueFree();
@@ -320,6 +409,8 @@ public sealed partial class GodotLegacyPresentation
         _ledger.Clear(_release);
         foreach (int key in _release) FreeProxy(key);
         // Anything the ledger did not know (it should know all of them).
+        for (int i = 0; i < _edictProxies.Length; i++)
+            if (_edictProxies[i] is not null) FreeProxy(i);
         foreach (int key in new List<int>(_proxies.Keys)) FreeProxy(key);
         FreePool();
         _proxyNodes = 0;
@@ -327,6 +418,7 @@ public sealed partial class GodotLegacyPresentation
         _materialVariants.Clear();
         _oneOffKeys.Clear();
         _idle.Clear();
+        ReleaseStaticBatches();
         ClearQuakeState();
     }
 
@@ -399,11 +491,17 @@ public sealed partial class GodotLegacyPresentation
         QcCoreBuiltins.AngleVectors(angles, out QcVector forward, out QcVector right, out QcVector up);
         BoneMatrix placement = new(N(forward) * scale, N(right) * -scale, N(up) * scale, N(origin));
 
+        QcVector netColorMod = new(entity.ColorMod0 / 32f, entity.ColorMod1 / 32f, entity.ColorMod2 / 32f);
+        QcVector netGlowMod = new(entity.GlowMod0 / 32f, entity.GlowMod1 / 32f, entity.GlowMod2 / 32f);
+        if (!submodel && TrySubmitStaticBatch(key, model, entity.Skin, placement, scale, entity.Alpha / 255f,
+            effects, 0, entity.Colormap, netColorMod, netGlowMod))
+            return;
+
         if (Touch(key, model, entity.Skin) is not { Node: { } } proxy) return;
         if (s_debugEntities && _debugEntities.Count < 300)
             _debugEntities.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"net {key - NetworkKeyBase,4} {model} ef {entity.Effects}->{effects} a {entity.Alpha} skin {entity.Skin} fr {entity.Frame} org {origin.X:0.#} {origin.Y:0.#} {origin.Z:0.#} ang {angles.X:0.#} {angles.Y:0.#} {angles.Z:0.#} meshes {proxy.Geometry.Count}{Q1DebugSubmodel(proxy)}"));
-        if ((effects & EfNoDepthTest) == 0 && PvsCulled(proxy, placement.Origin, scale)) return;
+        if ((effects & EfNoDepthTest) == 0 && PvsCulled(proxy, placement.Origin, scale, placement)) return;
         if (!PlaceProxy(proxy, placement)) return;
         if (_levelQ1 is not null) ApplyQ1ModelLight(proxy, placement.Origin);
         if (proxy.Q1 is not null) ApplyQ1Frame(proxy, entity.Frame);
@@ -502,14 +600,18 @@ public sealed partial class GodotLegacyPresentation
 
     /// <summary>True when <paramref name="proxy"/> at <paramref name="origin"/> cannot be seen, in which case it
     /// has been hidden and the caller does nothing more for it this frame.</summary>
-    private bool PvsCulled(Proxy proxy, NVec3 origin, float scale)
+    private bool PvsCulled(Proxy proxy, NVec3 origin, float scale, in BoneMatrix placement = default)
     {
         // [T81] A director's camera is not where the program's view is, and the entities are added before its pose is
         // known: no culling from the wrong room while one drives (the recording holds only what the recorded player's
         // PVS let through anyway).
-        if (!_cullOn || !VortexArena.Legacy.Replay.LegacyCameraView.CullsFromProgramView(CameraDriven) || proxy.IsSubmodel || proxy.Node is not { } node || _cullPvs is not { } pvs) return ClearCull(proxy);
-        if (proxy.CullRadius == 0) proxy.CullRadius = MeasureCullRadius(proxy);
-        if (proxy.CullRadius < 0 || !Finite(origin)) return ClearCull(proxy);
+        if (!_cullOn || !VortexArena.Legacy.Replay.LegacyCameraView.CullsFromProgramView(CameraDriven) || proxy.Node is not { } node || _cullPvs is not { } pvs) return ClearCull(proxy);
+        if (!Finite(origin)) return ClearCull(proxy);
+        if (!proxy.IsSubmodel)
+        {
+            if (proxy.CullRadius == 0) proxy.CullRadius = MeasureCullRadius(proxy);
+            if (proxy.CullRadius < 0) return ClearCull(proxy);
+        }
         if (!_cullNowKnown)
         {
             _cullNowKnown = true;
@@ -531,10 +633,36 @@ public sealed partial class GodotLegacyPresentation
             hidden = proxy.CullHidden;
         else
         {
-            float reach = proxy.CullRadius * MathF.Max(1f, scale) + CullPadding * 2f;
-            NVec3 box = new(reach, reach, reach);
-            hidden = !pvs.BoxAnyClusterVisibleFrom(_cullNowCluster, origin - box, origin + box)
-                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, origin - box, origin + box));
+            NVec3 boxMin, boxMax;
+            if (proxy.IsSubmodel)
+            {
+                NVec3 pad = new(CullPadding * 2f);
+                NVec3 lo = proxy.SubmodelMins, hi = proxy.SubmodelMaxs;
+                bool unrotated = MathF.Abs(placement.Fwd.X - 1f) < 1e-3f && MathF.Abs(placement.Left.Y - 1f) < 1e-3f && MathF.Abs(placement.Up.Z - 1f) < 1e-3f;
+                if (unrotated || (placement.Fwd == default && placement.Left == default && placement.Up == default))
+                {
+                    boxMin = origin + lo - pad;
+                    boxMax = origin + hi + pad;
+                }
+                else
+                {
+                    NVec3 c = (lo + hi) * 0.5f;
+                    float rad = (hi - c).Length() * MathF.Max(1f, scale) + CullPadding * 2f;
+                    NVec3 wc = origin + placement.Fwd * c.X + placement.Left * c.Y + placement.Up * c.Z;
+                    NVec3 rv = new(rad);
+                    boxMin = wc - rv;
+                    boxMax = wc + rv;
+                }
+            }
+            else
+            {
+                float reach = proxy.CullRadius * MathF.Max(1f, scale) + CullPadding * 2f;
+                NVec3 box = new(reach, reach, reach);
+                boxMin = origin - box;
+                boxMax = origin + box;
+            }
+            hidden = !pvs.BoxAnyClusterVisibleFrom(_cullNowCluster, boxMin, boxMax)
+                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, boxMin, boxMax));
             proxy.CullStamp = _cullStamp;
             proxy.CullOrigin = origin;
             proxy.CullHidden = hidden;
@@ -595,23 +723,77 @@ public sealed partial class GodotLegacyPresentation
         }
 
         BoneMatrix placement;
-        if (key < DpProtocol.MaxEdicts && ModelData.TagMatrix(entity.Edict, 0, out BoneMatrix matrix) == 0) placement = matrix;
-        else
+        bool hasGodotTransform = false;
+        Transform3D cachedGodotTransform = default;
+        float entScale = entity.Scale == 0 ? 1f : entity.Scale;
+        if (key < DpProtocol.MaxEdicts
+            && (entity.TagEntity != 0 || (entity.RenderFlags & RfViewModel) != 0)
+            && ModelData.TagMatrix(entity.Edict, 0, out BoneMatrix matrix) == 0)
         {
-            // addentity with no persistent edict (or one the tag walk refused): its own fields only.
-            float scale = entity.Scale == 0 ? 1 : entity.Scale;
-            if ((entity.RenderFlags & RfUseAxis) != 0)
-                placement = new BoneMatrix(N(entity.AxisForward) * scale, N(entity.AxisRight) * -scale, N(entity.AxisUp) * scale, N(entity.Origin));
+            placement = matrix;
+        }
+        else if ((entity.RenderFlags & RfUseAxis) != 0)
+        {
+            placement = new BoneMatrix(
+                N(entity.AxisForward) * entScale,
+                N(entity.AxisRight) * -entScale,
+                N(entity.AxisUp) * entScale,
+                N(entity.Origin));
+        }
+        else if ((uint)key < (uint)_edictPlacementCache.Length)
+        {
+            ref EdictPlacementCache cached = ref _edictPlacementCache[key];
+            if (ReferenceEquals(cached.Model, model)
+                && cached.Origin.X == entity.Origin.X && cached.Origin.Y == entity.Origin.Y && cached.Origin.Z == entity.Origin.Z
+                && cached.Angles.X == entity.Angles.X && cached.Angles.Y == entity.Angles.Y && cached.Angles.Z == entity.Angles.Z
+                && cached.Scale == entScale)
+            {
+                placement = cached.Placement;
+                cachedGodotTransform = cached.GodotTransform;
+                hasGodotTransform = true;
+            }
             else
             {
+                bool isAlias = ReferenceEquals(cached.Model, model)
+                    ? cached.IsAlias
+                    : ModelData.KindOf(model) == LegacyModelKind.Alias;
                 QcVector angles = entity.Angles;
-                if (ModelData.KindOf(model) == LegacyModelKind.Alias) angles.X = -angles.X;
-                QcCoreBuiltins.AngleVectors(angles, out QcVector forward, out QcVector right, out QcVector up);
-                placement = new BoneMatrix(N(forward) * scale, N(right) * -scale, N(up) * scale, N(entity.Origin));
+                if (isAlias) angles.X = -angles.X;
+                var em = VortexArena.Engine.Collision.EntityMatrix.FromQuakeEntity(N(entity.Origin), new NVec3(angles.X, angles.Y, angles.Z));
+                placement = new BoneMatrix(
+                    new NVec3(em.M00, em.M10, em.M20) * entScale,
+                    new NVec3(em.M01, em.M11, em.M21) * entScale,
+                    new NVec3(em.M02, em.M12, em.M22) * entScale,
+                    new NVec3(em.M03, em.M13, em.M23));
+                cachedGodotTransform = IqmBuilder.ConjugateQuakeWorldToGodot(ToTransform(placement));
+                hasGodotTransform = true;
+                cached.Model = model;
+                cached.Origin = entity.Origin;
+                cached.Angles = entity.Angles;
+                cached.Scale = entScale;
+                cached.IsAlias = isAlias;
+                cached.Placement = placement;
+                cached.GodotTransform = cachedGodotTransform;
             }
+        }
+        else
+        {
+            QcVector angles = entity.Angles;
+            if (ModelData.KindOf(model) == LegacyModelKind.Alias) angles.X = -angles.X;
+            QcCoreBuiltins.AngleVectors(angles, out QcVector forward, out QcVector right, out QcVector up);
+            placement = new BoneMatrix(N(forward) * entScale, N(right) * -entScale, N(up) * entScale, N(entity.Origin));
         }
 
         lap = Lap(profile, 1, lap);
+        float batchAlpha = entity.Alpha == 0 ? 1f : entity.Alpha;
+        if (TrySubmitStaticBatch(key, model, entity.Skin, placement,
+            entScale, batchAlpha, entity.Effects, entity.RenderFlags,
+            entity.ColorMap, entity.ColorMod, entity.GlowMod,
+            hasGodotTransform, cachedGodotTransform))
+        {
+            Lap(profile, 2, lap);
+            return true;
+        }
         if (Touch(key, model, entity.Skin) is not { } proxy) return false;
         lap = Lap(profile, 2, lap);
         if (s_debugEntities && _debugEntities.Count < 300)
@@ -621,7 +803,7 @@ public sealed partial class GodotLegacyPresentation
         // Only an entity with a number of its own, drawn into the depth buffer like the level: a one-off
         // (a flash, a model in a HUD panel's own little view) and a view model are not in the level's space.
         if (key < DpProtocol.MaxEdicts && (entity.RenderFlags & (RfViewModel | RfDepthHack)) == 0 && (entity.Effects & EfNoDepthTest) == 0
-            && PvsCulled(proxy, placement.Origin, entity.Scale))
+            && PvsCulled(proxy, placement.Origin, entity.Scale, placement))
             return true;
         if (!PlaceProxy(proxy, placement)) return true;
         lap = Lap(profile, 3, lap);
@@ -681,10 +863,10 @@ public sealed partial class GodotLegacyPresentation
     {
         LegacySceneLedger.TouchResult result = _ledger.Touch(key, model, skin);
         if (result == LegacySceneLedger.TouchResult.Refused) return null;
-        if (!_proxies.TryGetValue(key, out Proxy? proxy))
+        if (!TryGetProxy(key, out Proxy? proxy))
         {
             proxy = new Proxy();
-            _proxies[key] = proxy;
+            SetProxy(key, proxy);
         }
         // One build always; more only while the frame has spent little on them. A level's first frames have
         // seventy models to build, and six a frame made each of those frames take half a second.
@@ -716,7 +898,7 @@ public sealed partial class GodotLegacyPresentation
             }
             RetireProxy(key);
             proxy = new Proxy();
-            _proxies[key] = proxy;
+            SetProxy(key, proxy);
         }
         else if (proxy.Stale) proxy.Stale = false;   // it went back to the model it still shows
         if (proxy.Built || proxy.Failed) return proxy;
@@ -725,7 +907,7 @@ public sealed partial class GodotLegacyPresentation
         if (!HasPooled(model, skin)) StealIdle(model, skin);
         if (TakePooled(model, skin) is { } pooled)
         {
-            _proxies[key] = pooled;
+            SetProxy(key, pooled);
             return pooled;
         }
         // Being read on a worker thread: nothing to draw for it yet, and no stall either.
@@ -796,6 +978,7 @@ public sealed partial class GodotLegacyPresentation
         ModelTint.EnableGridLight(node, true);
         if (LegacyPerfLog.Enabled && System.Diagnostics.Stopwatch.GetElapsedTime(step).TotalMilliseconds >= 2) LegacyPerfLog.Event("model step: grid light " + model, step);
 
+        proxy.FreeDirectSkeleton();
         proxy.Skeleton = IqmBuilder.FindSkeleton(node);
         if (proxy.Skeleton is { } skeleton)
         {
@@ -810,6 +993,7 @@ public sealed partial class GodotLegacyPresentation
             int bones = skeleton.GetBoneCount();
             proxy.BoneParents = new int[bones];
             for (int i = 0; i < bones; i++) proxy.BoneParents[i] = skeleton.GetBoneParent(i);
+            SetupProxyDirectSkinning(proxy, node, skeleton, bones);
         }
         return ahead;
     }
@@ -901,6 +1085,9 @@ public sealed partial class GodotLegacyPresentation
         _proxyNodes++;
         proxy.Node = node;
         proxy.IsSubmodel = true;
+        VortexArena.Formats.Bsp.BspModel subRange = bsp.Models[index];
+        proxy.SubmodelMins = subRange.Mins;
+        proxy.SubmodelMaxs = subRange.Maxs;
         CollectGeometry(node, proxy.Geometry);
         foreach (GeometryInstance3D geometry in proxy.Geometry) geometry.Visible = true;
         SubmodelsBuilt++;
@@ -948,7 +1135,7 @@ public sealed partial class GodotLegacyPresentation
             int first = Math.Max(0, range.FirstFace), end = (int)Math.Min((long)range.FirstFace + range.FaceCount, faces.Length);
             for (int i = 0; i < faces.Length; i++)
                 faces[i] = i >= first && i < end ? bsp.Faces[i] : bsp.Faces[i] with { Type = VortexArena.Formats.Bsp.BspFaceType.Flare, IndexCount = 0, VertexCount = 0 };
-            if (end > first)
+            if (end > first && s_memberwiseClone is not null && s_bspFaces is not null)
             {
                 VortexArena.Formats.Bsp.BspData view = (VortexArena.Formats.Bsp.BspData)s_memberwiseClone.Invoke(bsp, null)!;
                 s_bspFaces.SetValue(view, faces);
@@ -1254,24 +1441,152 @@ public sealed partial class GodotLegacyPresentation
         int bones = ModelData.RenderBones(entity.Edict, absolute);
         // The Skeleton3D was built from the same file in the same bone order; a count that differs means it was not.
         if (bones == 0 || bones != parents.Length) return;
+
+        // Fast skip: if every raw Quake-space bone matches last frame bit-for-bit, skip all conjugation,
+        // matrix inversions, and SetBonePose calls.
+        BoneMatrix[] raw = proxy.RawPose is { } keptRaw && keptRaw.Length == bones ? keptRaw : proxy.RawPose = new BoneMatrix[bones];
+        if (proxy.HasRawPose)
+        {
+            bool same = true;
+            for (int i = 0; i < bones; i++)
+            {
+                if (raw[i].Origin != absolute[i].Origin || raw[i].Fwd != absolute[i].Fwd
+                    || raw[i].Left != absolute[i].Left || raw[i].Up != absolute[i].Up)
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;
+        }
+
         Span<Transform3D> world = stackalloc Transform3D[MaxBones];
-        Transform3D[] locals = proxy.PoseLocals is { } kept && kept.Length == bones ? kept : proxy.PoseLocals = NewPoseCache(bones);
         for (int i = 0; i < bones; i++)
         {
             ref readonly BoneMatrix bone = ref absolute[i];
             if (!Finite(bone.Fwd) || !Finite(bone.Left) || !Finite(bone.Up) || !Finite(bone.Origin)) return;
-            Transform3D pose = IqmBuilder.ConjugateQuakeWorldToGodot(ToTransform(bone));
-            world[i] = pose;
-            int parent = parents[i];
-            Transform3D local = parent >= 0 && parent < i ? world[parent].AffineInverse() * pose : pose;
-            // Only a bone that moved is handed to the engine, and in ONE call (perf 2026-11-19). It was two - a
-            // position and a rotation, each compared and sent on its own - with the rotation taken out of
-            // the matrix here for every bone of every player whether it had moved or not, to have something
-            // to compare. The matrix is compared as it is and the engine decomposes it on its side.
-            if (locals[i] == local) continue;
-            locals[i] = local;
-            skeleton.SetBonePose(i, local);
+            // Direct algebraic Quake->Godot similarity conjugation M * W * M^-1 (0 matrix multiplies).
+            world[i] = new Transform3D(
+                new Basis(
+                    new Vector3(bone.Fwd.X, bone.Fwd.Z, -bone.Fwd.Y),
+                    new Vector3(bone.Up.X, bone.Up.Z, -bone.Up.Y),
+                    new Vector3(-bone.Left.X, -bone.Left.Z, bone.Left.Y)),
+                new Vector3(bone.Origin.X, bone.Origin.Z, -bone.Origin.Y));
         }
+
+        if (proxy.DirectSkelRid.IsValid && proxy.DirectBindBones is { } bindBones && proxy.DirectBindPoses is { } bindPoses)
+        {
+            int bindCount = bindBones.Length;
+            bool first = proxy.DirectSkinPushed is null || proxy.DirectSkinPushed.Length != bindCount;
+            if (first) proxy.DirectSkinPushed = new Transform3D[bindCount];
+            Transform3D[] pushed = proxy.DirectSkinPushed!;
+            Rid rid = proxy.DirectSkelRid;
+            for (int k = 0; k < bindCount; k++)
+            {
+                int b = bindBones[k];
+                Transform3D skinPose = (uint)b < (uint)bones ? world[b] * bindPoses[k] : Transform3D.Identity;
+                if (!first && pushed[k] == skinPose) continue;
+                pushed[k] = skinPose;
+                RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
+            }
+        }
+        else
+        {
+            Span<Transform3D> worldInv = stackalloc Transform3D[MaxBones];
+            Span<bool> hasInv = stackalloc bool[MaxBones];
+            Transform3D[] locals = proxy.PoseLocals is { } kept && kept.Length == bones ? kept : proxy.PoseLocals = NewPoseCache(bones);
+            for (int i = 0; i < bones; i++)
+            {
+                Transform3D pose = world[i];
+                int parent = parents[i];
+                Transform3D local;
+                if (parent >= 0 && parent < i)
+                {
+                    if (!hasInv[parent])
+                    {
+                        worldInv[parent] = Client.PlayerModel.FastAffineInverse(in world[parent]);
+                        hasInv[parent] = true;
+                    }
+                    local = worldInv[parent] * pose;
+                }
+                else
+                {
+                    local = pose;
+                }
+                if (locals[i] == local) continue;
+                locals[i] = local;
+                skeleton.SetBonePose(i, local);
+            }
+        }
+        absolute[..bones].CopyTo(raw);
+        proxy.HasRawPose = true;
+    }
+
+    private static readonly bool s_disableLegacyDirectSkinning =
+        System.Environment.GetEnvironmentVariable("VORTEX_NO_DIRECT_SKINNING") == "1";
+
+    private static void SetupProxyDirectSkinning(Proxy proxy, Node3D root, Skeleton3D skel, int boneCount)
+    {
+        if (s_disableLegacyDirectSkinning || DisplayServer.GetName() == "headless")
+            return;
+        var skinned = new List<MeshInstance3D>(4);
+        Skin? firstSkin = null;
+        void Walk(Node n)
+        {
+            if (n is MeshInstance3D mi && mi.Skin is Skin s)
+            {
+                firstSkin ??= s;
+                skinned.Add(mi);
+            }
+            int cc = n.GetChildCount();
+            for (int i = 0; i < cc; i++) Walk(n.GetChild(i));
+        }
+        Walk(root);
+        if (firstSkin is null || skinned.Count == 0) return;
+        int bindCount = firstSkin.GetBindCount();
+        if (bindCount <= 0) return;
+        for (int i = 0; i < skinned.Count; i++)
+        {
+            Skin? s = skinned[i].Skin;
+            if (s is null || (!ReferenceEquals(s, firstSkin) && s.GetBindCount() != bindCount))
+                return;
+        }
+        var bindBones = new int[bindCount];
+        var bindPoses = new Transform3D[bindCount];
+        for (int k = 0; k < bindCount; k++)
+        {
+            int b = firstSkin.GetBindBone(k);
+            if (b < 0)
+            {
+                string bn = firstSkin.GetBindName(k);
+                b = string.IsNullOrEmpty(bn) ? -1 : skel.FindBone(bn);
+            }
+            bindBones[k] = (uint)b < (uint)boneCount ? b : -1;
+            bindPoses[k] = firstSkin.GetBindPose(k);
+        }
+        Rid rid = RenderingServer.SkeletonCreate();
+        if (!rid.IsValid) return;
+        RenderingServer.SkeletonAllocateData(rid, bindCount, false);
+        for (int k = 0; k < bindCount; k++)
+            RenderingServer.SkeletonBoneSetTransform(rid, k, Transform3D.Identity);
+        for (int i = 0; i < skinned.Count; i++)
+        {
+            MeshInstance3D mi = skinned[i];
+            if (mi.Skin is Skin s && !IqmBuilder.IsShared(s))
+            {
+                proxy.OwnedDetachedSkins ??= new List<Skin>(1);
+                if (!proxy.OwnedDetachedSkins.Contains(s))
+                    proxy.OwnedDetachedSkins.Add(s);
+            }
+            mi.Skin = null;
+            mi.Skeleton = new NodePath();
+            RenderingServer.InstanceAttachSkeleton(mi.GetInstance(), rid);
+        }
+        skel.SetProcessInternal(false);
+        skel.SetProcess(false);
+        proxy.DirectSkelRid = rid;
+        proxy.DirectBindBones = bindBones;
+        proxy.DirectBindPoses = bindPoses;
     }
 
     // A pose cache that matches nothing yet (NaN equals nothing), so the first pose sets every bone.
@@ -1353,6 +1668,8 @@ public sealed partial class GodotLegacyPresentation
             _mapRoot.Visible = showWorld;
         }
         OrientSprites();
+        FlushPolygons();
+        FlushStaticBatches();
         ApplyProgramFog();
 
         LastDynamicLights = _lights.Count;
@@ -1401,6 +1718,7 @@ public sealed partial class GodotLegacyPresentation
                 env.FogEnabled = _levelFog.On;
                 env.FogLightColor = _levelFog.Color;   // already as the engine wants it
                 env.FogDensity = _levelFog.Density;
+                Client.Particles.ParticleFog.Apply(env);
             }
             return;
         }
@@ -1413,6 +1731,7 @@ public sealed partial class GodotLegacyPresentation
         if (!(density > 0) || !(alpha > 0) || !float.IsFinite(density) || !Finite(View.FogColor))
         {
             env.FogEnabled = false;
+            Client.Particles.ParticleFog.Apply(env);
             return;
         }
         float range = Math.Clamp(2048f / density + start, start, end);
@@ -1420,11 +1739,13 @@ public sealed partial class GodotLegacyPresentation
         if (maxFog < 0.002f || !(range > 0))
         {
             env.FogEnabled = false;
+            Client.Particles.ParticleFog.Apply(env);
             return;
         }
         env.FogEnabled = true;
         env.FogLightColor = DisplayFramebuffer.ForEngine(new Color(Math.Clamp(View.FogColor.X, 0f, 1f), Math.Clamp(View.FogColor.Y, 0f, 1f), Math.Clamp(View.FogColor.Z, 0f, 1f)));
         env.FogDensity = -MathF.Log(1f - MathF.Min(maxFog, 0.98f)) / range;
+        Client.Particles.ParticleFog.Apply(env, new Vector4(density, alpha, start, range));
     }
 
     /// <summary>VM_CL_R_AddDynamicLight: "if we've run out of dlights, just return". The style, cubemap and corona are not used.</summary>
@@ -1453,24 +1774,61 @@ public sealed partial class GodotLegacyPresentation
         foreach (ref readonly LegacyPolygonVertex vertex in vertices)
             if (!Finite(vertex.Position)) return;
 
-        _polygonMesh.SurfaceBegin(Mesh.PrimitiveType.Triangles, PolygonMaterial(texture, drawFlags));
+        // Batch 3D polygons by (texture, drawFlags) so all polygons sharing a material emit 1 surface/draw call.
+        (string, int) batchKey = (texture, drawFlags);
+        if (!_polyBatches.TryGetValue(batchKey, out PolyBatch? batch))
+        {
+            batch = new PolyBatch { Texture = texture, DrawFlags = drawFlags };
+            if (_polyBatches.Count < 256) _polyBatches[batchKey] = batch;
+        }
+        if (batch.Positions.Count == 0) _activePolyBatches.Add(batch);
         for (int i = 1; i + 1 < vertices.Length; i++)
         {
-            Emit(vertices[0]);
-            Emit(vertices[i]);
-            Emit(vertices[i + 1]);
+            Append(batch, vertices[0]);
+            Append(batch, vertices[i]);
+            Append(batch, vertices[i + 1]);
         }
-        _polygonMesh.SurfaceEnd();
         _polygonsThisFrame++;
         _polygonVertices += triangles * 3;
         PolygonsDrawn++;
 
-        void Emit(in LegacyPolygonVertex vertex)
+        static void Append(PolyBatch b, in LegacyPolygonVertex vertex)
         {
-            _polygonMesh.SurfaceSetColor(new Color(vertex.Color.X, vertex.Color.Y, vertex.Color.Z, vertex.Alpha));
-            _polygonMesh.SurfaceSetUV(new Vector2(vertex.TexCoord.X, vertex.TexCoord.Y));
-            _polygonMesh.SurfaceAddVertex(G(vertex.Position));
+            b.Colors.Add(new Color(vertex.Color.X, vertex.Color.Y, vertex.Color.Z, vertex.Alpha));
+            b.Uvs.Add(new Vector2(vertex.TexCoord.X, vertex.TexCoord.Y));
+            b.Positions.Add(G(vertex.Position));
         }
+    }
+
+    private void FlushPolygons()
+    {
+        if (_polygonsFlushed || _activePolyBatches.Count == 0) return;
+        _polygonsFlushed = true;
+        int surf = 0;
+        for (int b = 0; b < _activePolyBatches.Count; b++)
+        {
+            PolyBatch batch = _activePolyBatches[b];
+            int n = batch.Positions.Count;
+            if (n < 3) continue;
+            if (_polyPosArr.Length != n)
+            {
+                _polyPosArr = new Vector3[n];
+                _polyUvArr = new Vector2[n];
+                _polyColArr = new Color[n];
+            }
+            batch.Positions.CopyTo(_polyPosArr);
+            batch.Uvs.CopyTo(_polyUvArr);
+            batch.Colors.CopyTo(_polyColArr);
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = _polyPosArr;
+            arrays[(int)Mesh.ArrayType.TexUV] = _polyUvArr;
+            arrays[(int)Mesh.ArrayType.Color] = _polyColArr;
+            _polygonMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            _polygonMesh.SurfaceSetMaterial(surf++, PolygonMaterial(batch.Texture, batch.DrawFlags));
+        }
+        if (surf > 0 && !_polygonNode.Visible)
+            _polygonNode.Visible = true;
     }
 
     // One unlit, vertex-coloured, two-sided material per texture and draw flag.

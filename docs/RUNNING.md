@@ -170,6 +170,7 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `--quit-after-seconds <s>` | Auto-quit after `s` seconds; implies `--no-save-config` and writes frame-time stats to `logs/bench-last.txt` |
 | `--no-save-config` | Prevent saving `~/XonData/config.cfg` on exit |
 | `+<command> [args]` | Execute a console command at boot (runs last; e.g. `+toggleconsole`, `+exec test.cfg`) |
+| `--fx-demo shockwave_attack` | Preview the native Compression pulse along the aim line on a local map. The separate Shockwave weapon is reserved for future use. |
 | `--screenshot <path>` | Capture a windowed frame PNG after settling (`--screenshot-frames N`, default 90) and quit |
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
 | `--model <name>` | Open the player-model viewer on `models/player/<name>.iqm` |
@@ -200,6 +201,24 @@ A healthy boot reports zero `ERROR:`, `SCRIPT ERROR`, or `Unhandled exception` l
 
 ## Visual QA
 
+### Native weapon effects
+
+Run `./vx run debug --host stormkeep --bots 0 --fx-demo shockwave_attack` to see Compression.
+The pulse travels for 150 milliseconds, stops at the first wall within 970 units, and repeats every
+850 milliseconds. This demo leaves the Shotgun and its damage unchanged.
+
+For a gameplay check, fire Arc at a distant surface and turn back and forth. Its core follows the
+server trace. The trace moves by up to 1.8 units under steady aim and retains the previous sweep
+distance in turns. Extra strands and forks are decorative. Fire Vortex for an instant rail and Electro
+for the bolt, orb and combo. Hold Crylink primary to spread the spikes, then release before they
+hit a wall. A confirmed join produces a single violet crystal burst at convergence. A secondary
+hit that triggers chain detonation flashes pink between the participating spikes.
+
+These effects run in native matches. Their lights follow `r_shadow_realtime_dlight` and the
+dynamic light budget. Legacy mode keeps its original effects.
+
+### General visual checks
+
 Godot's headless renderer produces blank images, so rendering verification is split into two layers:
 
 1. **Automated structural checks (`VisualQaTests`):** Pure xUnit tests verifying that every stock map, model skeleton/bind-pose, and `.shader` parses cleanly without a GPU (`dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --filter VisualQa`).
@@ -223,6 +242,39 @@ When inspecting captured PNGs (or live builds), verify:
 - [ ] **Player model pose** — skeleton stands upright with feet grounded and un-twisted limbs.
 
 Use `--observe "<x y z>" --look-at "<x y z>"` alongside `--screenshot` to frame specific pickups, seams, or props deterministically. For item respawn-ghost checks, add `--cvar g_debug_items_start_unavailable <classname|all>`.
+
+For a **Running Man CTF** pickup check on a minimal install, fetch all three packs below.
+The `--only` filter selects packs by name. In `maps-2026.08`, `shared` defines the two
+`map_glowplant/biolumi2_*` shaders and `glowplant` supplies their red and blue images.
+Omitting `glowplant` leaves 40 faces with missing textures. A full `./vx maps` already includes it.
+
+```sh
+./vx maps --only runningmanctf --only shared --only glowplant
+./vx run debug --host runningmanctf --gametype ctf --bots 0 --observe "368 242 -151" --look-at "368 384 -221" --screenshot screenshots/blue-empty.png --screenshot-frames 480
+./vx run debug --host runningmanctf --gametype ctf --bots 2 --observe "368 242 -151" --look-at "368 384 -221" --screenshot screenshots/blue-bots.png --screenshot-frames 480
+```
+
+Run these separately with the window in the background to exercise auto-pause. Both frames should
+show the megahealth and green crosses on the blue platform. The fixed camera can be positioned
+before the server handshake finishes. The loading screen now stays up until the client decodes
+its first entity snapshot, keeping the host running until the world arrives. If the observer still
+isn't ready at capture time, the game exits with an error and writes no PNG. For motion checks
+that need the simulation to keep advancing after loading, add `--cvar sv_autopause 0`.
+
+**Renderer diagnostics** (Windows, Godot 4.6.3, 2026-12-20). Repeating the two-bot shot with
+`--verbose` separated the following messages from the missing map images.
+
+| Engine and render thread | Empty image updates (`_texture_2d_update`) | Shutdown (`finalize` and two raw `Object` instances) |
+| --- | ---: | --- |
+| Stock editor, separate | 3 | Yes |
+| Stock editor, separate, `--cvar gl_texturecompression 0` | 3 | Yes |
+| Local editor with the font atlas patch, separate | 0 | Yes |
+| Stock editor, `--render-thread safe` | 0 | No |
+
+These are single-run counts. The upload results agree with the
+[font atlas race](../tools/engine-patches/README.md) and the shutdown messages match the
+separate-thread teardown documented in `project.godot`. All four runs wrote PNGs and exited
+successfully. Use safe mode for diagnosis only, since it changes rendering performance.
 
 ---
 

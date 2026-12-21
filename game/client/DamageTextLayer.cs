@@ -79,27 +79,32 @@ public partial class DamageTextLayer : Control
         QueueRedraw();
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    internal void TickFrame(double delta)
     {
         using var _scope = FrameProfiler.Scope("damagetext"); // [profiling] §18: out of proc:other
-        // (perf 2026-08-03) Nothing to prune or draw with no live items — skip the config read + RemoveAll,
+        // (perf 2026-08-03) Nothing to prune or draw with no live items — skip the config read + prune loop,
         // matching the early-out EffectSystem and DecalSplats already use. Damage text is bursty, so the
         // empty case is the common one.
         if (_items.Count == 0)
             return;
-        // Prune dead items (alpha/size/lifetime expired) and request a redraw each frame (animated).
+        // Prune dead items (alpha/size/lifetime expired) without allocating a closure, and request a redraw.
         float now = Now();
         var cfg = DamageTextConfig.Read();
-        _items.RemoveAll(it =>
+        for (int i = _items.Count - 1; i >= 0; i--)
         {
+            Item it = _items[i];
             float since = now - it.HitTime;
             float a = it.Alpha - since * it.FadeRate;
             float s = it.Size - since * it.ShrinkRate * it.Size;
             bool hasLifetime = cfg.Lifetime < 0f || since < cfg.Lifetime;
-            bool dead = a <= 0f || s <= 0f || !hasLifetime;
-            if (dead && _screenCount > 0) --_screenCount; // QC DESTRUCTOR: --DamageText_screen_count
-            return dead;
-        });
+            if (a <= 0f || s <= 0f || !hasLifetime)
+            {
+                if (_screenCount > 0) --_screenCount; // QC DESTRUCTOR: --DamageText_screen_count
+                _items.RemoveAt(i);
+            }
+        }
         QueueRedraw();
     }
 

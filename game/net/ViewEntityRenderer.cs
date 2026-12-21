@@ -25,6 +25,7 @@ public sealed class ViewEntityRenderer
 
     /// <summary>Builds the world model for a weapon registry id (host-wired to the asset pipeline). Null → placeholder.</summary>
     public Func<int, Node3D?>? WeaponModelFactory { get; set; }
+    public Func<string, Node3D?>? FlashModelFactory { get; set; }
 
     /// <summary>The hand offset (Godot local space, relative to the player's posed frame) the weapon sits at.</summary>
     public Vector3 HandOffset { get; set; } = new(6f, 36f, -18f);
@@ -41,6 +42,8 @@ public sealed class ViewEntityRenderer
         public Node3D Holder = null!;  // posed to the player frame each Update
         public Node3D? Model;          // the built weapon model child (offset by HandOffset + the switch dip)
         public int WeaponId = int.MinValue;
+        public readonly MuzzleFlashModel Flash = new();
+        public Node3D? Muzzle;
         public float LastAlpha = float.NaN; // last applied render alpha (QC exteriorweaponentity.alpha)
 
         // [#34] Hand-tag attachment (QC CL_ExteriorWeaponentity_Think: gettagindex "tag_weapon" else
@@ -73,7 +76,21 @@ public sealed class ViewEntityRenderer
 
     private readonly Dictionary<int, Held> _held = new();
 
+    private static readonly StringName s_tagWeaponName = "tag_weapon";
+
     public ViewEntityRenderer(ClientWorld render) => _render = render;
+
+    /// <summary>Use the actual attack. A late packet must never flash the replacement gun.</summary>
+    public void Flash(in MuzzleFlashSource source)
+    {
+        if (source.ShooterId <= 0 || (uint)source.WeaponId >= Weapons.Count
+            || !_held.TryGetValue(source.ShooterId, out Held? held) || held.WeaponId != source.WeaponId
+            || held.Muzzle is not { } socket || !GodotObject.IsInstanceValid(socket) || !socket.IsVisibleInTree())
+            return;
+
+        WeaponFlash flash = WeaponFlash.For(Weapons.ById(source.WeaponId), source.Mode);
+        held.Flash.Play(socket, FlashModelFactory, flash.Model, firstPerson: false);
+    }
 
     /// <summary>
     /// Update (or create) the weapon view-entity for <paramref name="e"/>: a player shows its
@@ -102,42 +119,47 @@ public sealed class ViewEntityRenderer
 
         // [#34] Attach a player's held weapon to the owner's HAND marker when available (QC setattachment to
         // tag_weapon / "bip01 r hand"); fall back to the origin+yaw fixed-offset pose while the skeletal model
-        // is still streaming. Re-checked every Update so the gun migrates onto the hand as soon as it exists —
-        // the old unconditional fallback left the gun hovering at roughly eye height, yaw-aligned to the view.
+        // is still streaming. Fast-path when already attached to the exact same marker (0 StringName allocs,
+        // 0 Node.Name / GetParent() Godot interop calls per bot per frame!).
         if (GodotObject.IsInstanceValid(h.Holder))
         {
             Node3D? marker = s.Kind == NetEntityKind.Player ? _render.GetAttachmentMarker(e.Index, "tag_weapon") : null;
-            // Only a REAL hand/tag marker counts — the entity-root fallback GetAttachmentMarker returns for a
-            // model-less owner would just re-create the wrong-anchor bug with extra reparenting.
-            bool markerUsable = marker is not null && GodotObject.IsInstanceValid(marker)
-                && !ReferenceEquals(marker, _render) && marker.Name == "tag_weapon";
-            if (markerUsable)
+            if (marker is not null && ReferenceEquals(h.AttachedTo, marker))
             {
-                if (!ReferenceEquals(h.AttachedTo, marker) || h.Holder.GetParent() != marker)
+                // Already attached to this live hand marker — bone pose IS the gun pose; nothing to reparent.
+            }
+            else
+            {
+                bool markerUsable = marker is not null && GodotObject.IsInstanceValid(marker)
+                    && !ReferenceEquals(marker, _render) && marker.Name == s_tagWeaponName;
+                if (markerUsable)
                 {
-                    h.Holder.Reparent(marker!, keepGlobalTransform: false);
-                    h.Holder.Transform = Transform3D.Identity; // the bone pose IS the gun pose
+                    if (h.Holder.GetParent() != marker)
+                    {
+                        h.Holder.Reparent(marker!, keepGlobalTransform: false);
+                        h.Holder.Transform = Transform3D.Identity; // the bone pose IS the gun pose
+                    }
                     h.AttachedTo = marker;
                     h.RestOffset = Vector3.Zero;
                     if (h.Model is not null && GodotObject.IsInstanceValid(h.Model))
                         h.Model.Position = h.RestOffset; // re-seat immediately (AdvanceSwitch keeps it fresh)
                     _render.InvalidateEntityMeshCache(e.Index);
                 }
-            }
-            else
-            {
-                if (h.AttachedTo is not null)
+                else
                 {
-                    // Marker went away (model rebuild / respawn) — fall back to the render-root pose.
-                    if (GodotObject.IsInstanceValid(_render) && h.Holder.GetParent() != _render)
-                        h.Holder.Reparent(_render, keepGlobalTransform: false);
-                    h.AttachedTo = null;
-                    h.RestOffset = HandOffset;
-                    _render.InvalidateEntityMeshCache(e.Index);
+                    if (h.AttachedTo is not null)
+                    {
+                        // Marker went away (model rebuild / respawn) — fall back to the render-root pose.
+                        if (GodotObject.IsInstanceValid(_render) && h.Holder.GetParent() != _render)
+                            h.Holder.Reparent(_render, keepGlobalTransform: false);
+                        h.AttachedTo = null;
+                        h.RestOffset = HandOffset;
+                        _render.InvalidateEntityMeshCache(e.Index);
+                    }
+                    // Pose the holder to the player's interpolated frame (same Quake→Godot mapping as EntityNode).
+                    h.Holder.Position = Coords.ToGodot(e.Origin);
+                    h.Holder.Basis = Coords.YawBasis(e.Angles.Y); // +θ about Godot +Y (playtest-bugs #76)
                 }
-                // Pose the holder to the player's interpolated frame (same Quake→Godot mapping as EntityNode).
-                h.Holder.Position = Coords.ToGodot(e.Origin);
-                h.Holder.Basis = Coords.YawBasis(e.Angles.Y); // +θ about Godot +Y (playtest-bugs #76)
             }
         }
 
@@ -155,10 +177,12 @@ public sealed class ViewEntityRenderer
         if (h.WeaponId != key)
         {
             h.WeaponId = key;
+            h.Flash.Clear();
             FreeChildren(h.Holder);
             Node3D? model = WeaponModelFactory?.Invoke(s.Kind == NetEntityKind.ViewModel ? weaponId : displayWeaponId);
             model ??= Placeholder();
             h.Model = model;
+            h.Muzzle = playerHeld ? model.GetNodeOrNull<Node3D>("ExteriorMuzzle") : null;
             if (GodotObject.IsInstanceValid(h.Holder))
             {
                 model.Position = h.RestOffset;
@@ -460,6 +484,8 @@ public sealed class ViewEntityRenderer
                 DisposeOwnedMeshes(h.Holder);
                 h.Holder.QueueFree();
             }
+            if (GodotObject.IsInstanceValid(_render))
+                _render.InvalidateEntityMeshCache(id);
         }
     }
 
@@ -524,6 +550,7 @@ public sealed class ViewEntityRenderer
     // always were. MD3 holders keep the per-build dispose.
     private static void DisposeOwnedMeshes(Node n)
     {
+        if (n is ModelAnimator) return; // transient flash owns and disposes its own morph mesh
         if (n is MeshInstance3D mi && mi.Mesh is Mesh m)
         {
             mi.Mesh = null;

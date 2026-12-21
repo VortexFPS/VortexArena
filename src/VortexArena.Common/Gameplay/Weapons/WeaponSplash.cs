@@ -21,6 +21,17 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public static class WeaponSplash
 {
+    // damageeffects.qc: wr_impacteffect places particles two units clear of the surface.
+    // Use the actual contact plane for the touching projectile. Linked/timed explosions
+    // must not inherit the triggering projectile's touch trace.
+    public static Vector3 ImpactOrigin(Entity projectile, bool touching = false)
+    {
+        Vector3 backoff = touching && TouchTrace.TryGet(out var trace) && trace.PlaneNormal != Vector3.Zero
+            ? trace.PlaneNormal
+            : projectile.Velocity == Vector3.Zero ? Vector3.UnitZ : -QMath.Normalize(projectile.Velocity);
+        return projectile.Origin + 2f * backoff;
+    }
+
     /// <summary>QC <c>MAX_DAMAGEEXTRARADIUS</c> (server/damage.qh:127): the broadphase pad QC adds to the
     /// findradius search so the precise per-target nearest-point test is what actually decides hits.</summary>
     private const float MaxDamageExtraRadius = 16f;

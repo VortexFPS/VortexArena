@@ -317,6 +317,12 @@ public partial class ModelAnimator : Node3D
     //  Per-frame advance
     // =================================================================================================
 
+    public override void _Ready()
+    {
+        if (_md3 is null || _md3.FrameCount <= 1)
+            SetProcess(false);
+    }
+
     public override void _Process(double delta)
     {
         Advance((float)delta);
@@ -325,9 +331,9 @@ public partial class ModelAnimator : Node3D
     /// <summary>Advance the playhead and rebuild the morph mesh for this frame (call once per frame).</summary>
     public void Advance(float delta)
     {
-        using var _animScope = VortexArena.Game.Client.FrameProfiler.Scope("md3.morph"); // [profiling] all MD3 morph this frame
         if (_md3.FrameCount <= 1)
             return;
+        using var _animScope = VortexArena.Game.Client.FrameProfiler.Scope("md3.morph"); // [profiling] all MD3 morph this frame
 
         // Entity-frame-driven mode: take the raw networked frame as the playhead directly.
         if (FollowEntityFrame && Entity is not null)
@@ -470,7 +476,7 @@ public partial class ModelAnimator : Node3D
                 // the per-surface copy gives this animator a private morph_amount to drive.
                 sb.Gpu = true;
                 sb.MorphMaterial = material is ShaderMaterial morphable
-                    ? (ShaderMaterial)morphable.Duplicate() // skin/animated-stage shader with its own morph_amount
+                    ? AssetSystem.CloneShaderMaterialFast(morphable) // skin/animated-stage shader with its own morph_amount
                     : BuildMorphMaterial(material as StandardMaterial3D);
                 sb.CustomB0 = new float[vcount * 4];
                 sb.CustomB1 = new float[vcount * 4];
@@ -543,7 +549,7 @@ public partial class ModelAnimator : Node3D
             // PlayerSkinShader (the flag's team skin) and the generated animated-stage shaders (the flag's
             // scrolling-energy surface) both do; a hero/other material without it drops the model to CPU.
             if (material is ShaderMaterial sm && sm.Shader is Shader sh
-                && sh.Code is string code && code.Contains("morph_amount"))
+                && ShaderCompiler.HasMorphAmount(sh))
                 continue;
             return false;
         }

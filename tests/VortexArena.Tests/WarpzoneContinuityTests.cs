@@ -373,7 +373,10 @@ public class WarpzoneContinuityTests
         // Square texels on the exit plane: W / camTanX == H / camTanY.
         float texelsPerUnitX = result.TargetWidth / (2f * result.PlaneDist * camTanX);
         float texelsPerUnitY = result.TargetHeight / (2f * result.PlaneDist * camTanY);
-        Assert.Equal(texelsPerUnitX, texelsPerUnitY, precision: 3);
+        // At the closest view one float step is ~0.001 texels/unit. Allow for rounding in the
+        // aspect ratio, horizontal tangent and two products and divisions (6 × 2^-24 relative).
+        const float relativeTolerance = 4e-7f;
+        Assert.Equal(texelsPerUnitX, texelsPerUnitY, tolerance: texelsPerUnitX * relativeTolerance);
 
         // Compare actual texels/unit against the main screen's pixels/unit at the portal center.
         float focalPx = 1080f / (2f * MathF.Tan(73.7398f * (MathF.PI / 360f)));

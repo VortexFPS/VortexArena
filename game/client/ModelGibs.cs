@@ -231,7 +231,9 @@ public sealed partial class ModelGibs : Node3D
         }
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         double dt = delta * ClientRenderTime.Scale;
         if (dt <= 0.0)

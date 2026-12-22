@@ -48,9 +48,8 @@ only when the key changes, so an update that touches only code costs a player ab
 without the launcher, unzip the pack and start the game with `--data <folder>/assets/data`.
 
 - Servers have no core zip. The launcher would pair it with the full content pack, which is far larger.
-- An **ARM64 Linux server** is built as a Docker image with every release and nightly run
-  ([`server-image-arm64.yml`](../.github/workflows/server-image-arm64.yml)). It is a run artifact, not a release file,
-  and it uses Godot's own engine template because the patched engine has no ARM64 Linux build.
+- An **ARM64 Linux server** is published as a Docker image, not as a release file. See
+  [The ARM64 Server Image](#the-arm64-server-image).
 - There is no macOS server. Operators rent Windows or Linux hosts, and can manage servers with
   [VortexLauncher](https://github.com/VortexFPS/VortexLauncher) (`vortex server *`).
 - GitHub refuses files of 2 GiB. `tools/package.sh` stops at 1.9 GiB, so growth shows up before a release does.
@@ -116,6 +115,24 @@ The app is **not signed by Apple**, which needs a paid Apple Developer account, 
 ```bash
 xattr -dr com.apple.quarantine VortexArena.app
 ```
+
+---
+
+## The ARM64 Server Image
+
+Every release and nightly run builds the dedicated server for ARM64 Linux as a Docker image, starts it and plays a match
+in it ([`server-image-arm64.yml`](../.github/workflows/server-image-arm64.yml)). Each run keeps the image as an artifact.
+
+A release then pushes the tested image to GitHub's container registry, as
+`ghcr.io/vortexfps/vortexarena-dedicated:<version>`. A full release also moves the `latest` tag; a prerelease does not.
+The push needs no secret of ours, because the workflow's own GitHub token may write packages.
+
+**GitHub's registry is a stopgap. We want to move the image off it.** To keep that move small:
+
+- Its address is written in two places: `IMAGE` in [`release.yml`](../.github/workflows/release.yml), and the `docker run`
+  example in [DEDICATED-SERVER.md](DEDICATED-SERVER.md). Do not add a third.
+- Nothing may depend on it to install or update a game. The launcher reads `latest.json`, which does not list the image.
+- After a move, keep the old address filled for a few releases. Servers pull from the address they were set up with.
 
 ---
 

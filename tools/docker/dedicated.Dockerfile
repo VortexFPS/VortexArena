@@ -8,6 +8,9 @@
 
 # The .NET runtime itself comes with the export. This image adds only the system libraries it needs.
 FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble
+# GitHub's registry shows the image on this repository's page because of this label.
+LABEL org.opencontainers.image.source="https://github.com/VortexFPS/VortexArena" \
+      org.opencontainers.image.description="Vortex Arena dedicated server, ARM64 Linux"
 
 WORKDIR /opt/vortexarena
 COPY . .

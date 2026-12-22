@@ -1,7 +1,8 @@
 name: ARM64 server image
 
 # Builds the dedicated server for ARM64 Linux on an ARM64 machine, starts it, and puts it in a Docker image.
-# The image is a run artifact and is not published. docs/DEDICATED-SERVER.md says how to load and run it.
+# The image is a run artifact here; release.yml publishes it with each release. docs/DEDICATED-SERVER.md says how
+# to run it.
 #
 #   from release.yml   with every release, rehearsal and nightly build. A failure here does not hold back a release.
 #   pull request       only when a file that this build depends on changes.

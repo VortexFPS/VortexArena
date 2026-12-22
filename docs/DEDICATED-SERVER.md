@@ -22,16 +22,19 @@ The server resolves `data/` relative to its executable (`--data <dir>` overrides
 
 ### ARM64 Linux, with Docker
 
-Every release and nightly run builds a Docker image for 64-bit ARM machines. It is not on the releases page: open the run under **[Actions → Release](https://github.com/VortexFPS/VortexArena/actions/workflows/release.yml)**, download the `docker-linux-arm64` artifact, unzip it, then:
+Every release after v0.2.0-alpha has a Docker image for 64-bit ARM machines:
 
 ```bash
-docker load -i VortexArena-<ver>-linux-dedicated-arm64-docker.tar.gz
-docker run -d --name vortex -p 26000-26001:26000-26001/udp -v vortex:/var/lib/vortexarena vortexarena-dedicated:<ver> stormkeep
+docker run -d --name vortex -p 26000-26001:26000-26001/udp -v vortex:/var/lib/vortexarena \
+  ghcr.io/vortexfps/vortexarena-dedicated:<ver> stormkeep
 ```
+
+`<ver>` is the release without the `v`, such as `0.3.0-alpha`. The tag `latest` exists once there is a full release; it never points to an alpha or beta.
 
 - Port 26000 is the game. Port 26001 answers the server browser and `rcon`.
 - The volume holds `server.cfg`, bans and logs.
 - Everything after the image name goes to the server, such as `stormkeep --gametype ctf --maxplayers 16`.
+- A nightly build's image is not published. Download the `docker-linux-arm64` artifact of a run under **[Actions → Release](https://github.com/VortexFPS/VortexArena/actions/workflows/release.yml)**, unzip it, and load it with `docker load -i <file>`. Its name is then `vortexarena-dedicated:<ver>`.
 - `docker logs vortex` shows its output and `docker stop vortex` ends it cleanly. Use `docker run -it` for the server console.
 
 ### From a source checkout

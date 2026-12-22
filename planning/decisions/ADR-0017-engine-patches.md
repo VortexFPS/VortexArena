@@ -35,7 +35,7 @@ Three things made that question dangerous to leave unanswered:
    each patch by sha256. The hash is over the **LF** form, which is why `.gitattributes` pins
    `*.patch text eol=lf`: without it the file checks out CRLF under `core.autocrlf` and the same commit
    hashes differently on Windows and on a Linux runner.
-2. **`.github/workflows/build-engine-template.yml`** builds it on `windows-latest`, manual dispatch only.
+2. **The engine build workflow** (since 2026-12-22 `build-templates.yml` in [VortexEngine](https://github.com/VortexFPS/VortexEngine), before that `build-engine-template.yml` here) builds it on `windows-latest`, manual dispatch only.
    A .NET template cannot be built in one scons call — the C# bindings compile from generated glue, and
    the glue is produced by *running* a Godot editor binary, so the editor is built first purely to
    generate it. That is Godot's own sequence.

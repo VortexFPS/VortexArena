@@ -11,45 +11,60 @@ git tag v0.2.0-alpha
 git push origin v0.2.0-alpha
 ```
 
-Pushing any `v*` tag triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which exports each target on its native OS runner, packages the game content, checksums the zips, and publishes a GitHub Release at **[github.com/VortexFPS/VortexArena/releases](https://github.com/VortexFPS/VortexArena/releases)**.
+Pushing any `v*` tag runs [`.github/workflows/release.yml`](../.github/workflows/release.yml). It exports each
+platform on its own system, packages the results, starts every zip and plays a short match in it, and publishes a
+[GitHub Release](https://github.com/VortexFPS/VortexArena/releases). Nothing is published if any Windows or Linux
+step fails.
 
-- Tags containing `-alpha`, `-beta`, or `-rc` are automatically published as GitHub **prereleases**.
-- To dry-run the release pipeline without publishing a GitHub Release, trigger **Actions → Release → Run workflow** manually (`workflow_dispatch`). That produces the zips as workflow artifacts only.
+- A version with a suffix (`-alpha`, `-beta.2`, `-rc1`) becomes a **prerelease**. GitHub never calls a prerelease
+  "latest".
+- **Rehearse first:** Actions → Release → Run workflow. It does everything a tag does except sign and publish, and
+  keeps the files as run artifacts for three days.
+- **Nightly builds** of `main` run at 07:23 UTC (2:23 AM Eastern in winter). They are run artifacts, kept for a week:
+  the small `core` zips, the servers, and the content pack when it changed. They are not releases, because older
+  launchers offer players the newest release of any kind.
 
-> **Important:** Never publish a non-game-build release (such as an engine template or tooling artifact) as a full release in this repository. GitHub resolves `/releases/latest` to the newest non-prerelease release, and `VortexLauncher` reads `/releases/latest/download/latest.json` as its primary stable feed. Always mark non-game releases as `prerelease`.
+> **Do not publish anything but game builds as a release here.** Launchers up to v0.1.3 take the newest release of
+> any kind, prereleases included. Engine templates live in
+> [VortexEngine](https://github.com/VortexFPS/VortexEngine) for this reason.
 
 ---
 
 ## Shipped Archives
 
-Every archive is a self-contained **"complete" zip** containing the game executable, Godot runtime, and all game content (`data/`). Extract and run—keep the extracted files together because `DataPaths.Resolve` locates `data/` beside the executable (or inside `Contents/Resources/` on macOS).
-
-*(Older launcher builds referred to these as `fat` zips; `tools/make-manifest.py` keeps the `fat` alias beside `complete` in `latest.json` for backward compatibility.)*
-
-| Archive | Contents | Launch |
+| Archive | Contents | Size |
 |---|---|---|
-| `VortexArena-<ver>-windows-x86_64.zip` | `VortexArena.exe`, `.NET` data folder, `data/` | Double-click `VortexArena.exe` |
-| `VortexArena-<ver>-windows-dedicated-x86_64.zip` | `vortexarena-dedicated.exe`, `run-dedicated.cmd`, `data/` | `run-dedicated.cmd [map]` |
-| `VortexArena-<ver>-linux-x86_64.zip` | `VortexArena.x86_64`, `run-client.sh`, `data/` | `./run-client.sh` |
-| `VortexArena-<ver>-linux-dedicated-x86_64.zip` | `vortexarena-dedicated.x86_64`, `run-dedicated.sh`, `data/` | `./run-dedicated.sh [map]` |
-| `VortexArena-<ver>-macos-universal.zip` | `VortexArena.app` (content in `Contents/Resources/`) | See macOS note below |
-| `SHA256SUMS-<ver>.txt` | SHA-256 checksums for all archives | — |
+| `VortexArena-<ver>-<platform>.zip` | Everything: game, runtimes, content. Unzip and play. | 1.75 GB |
+| `VortexArena-<ver>-<platform>-core.zip` | The same without content, for the launcher | 0.12 GB |
+| `VortexArena-assets-<key>.zip` | The content, once for all platforms | 1.53 GB |
+| `VortexArena-<ver>-<platform>-dedicated-x86_64.zip` | Server, without the pictures and sounds only a client uses | 0.27 GB |
+| `latest.json` | What the launcher reads: addresses, sizes and checksums | |
+| `SHA256SUMS-<ver>.txt` | Checksums of all zips | |
 
-There is deliberately no `macos-dedicated` archive. Server operators run Windows or Linux hosts, and can manage packaged or source-built servers with [VortexLauncher](https://github.com/VortexFPS/VortexLauncher) (`vortex server *`).
+`<platform>` is `windows-x86_64`, `linux-x86_64` or `macos-universal` (servers: `windows`, `linux`).
+
+`<key>` is a hash of the files in `data/` (`tools/content-pack.py`). The launcher keeps the pack and fetches it again
+only when the key changes, so an update that touches only code costs a player about 0.12 GB. To run a core zip
+without the launcher, unzip the pack and start the game with `--data <folder>/assets/data`.
+
+- Servers have no core zip. The launcher would pair it with the full content pack, which is far larger.
+- There is no macOS server. Operators rent Windows or Linux hosts, and can manage servers with
+  [VortexLauncher](https://github.com/VortexFPS/VortexLauncher) (`vortex server *`).
+- GitHub refuses files of 2 GiB. `tools/package.sh` stops at 1.9 GiB, so growth shows up before a release does.
 
 ---
 
-## Pipeline Overview
+## What the Release Checks
 
-```text
-push tag v* ─┬─ windows  export windows-client + windows-dedicated ─┐
-             ├─ linux    export linux-client + linux-dedicated      ├─► package.sh ─► release job (checksums + GitHub Release)
-             └─ macos    export macos-client (continue-on-error)   ─┘
-```
+| Step | Script | Fails when |
+|---|---|---|
+| Version | `tools/stamp-version.py` | the tag is not a version. It sets what the console, server list and file details show. |
+| Engine | `tools/verify-engine-template.py` | a preset does not use the pinned engine, or the exported program lacks its patches |
+| Export | `tools/export-release.sh` | Godot returns an error code, prints an error line, or does not finish the game pack |
+| Package | `tools/package.sh` | content is missing or a zip is too large |
+| Start test | `tools/boot-package.py` | the unpacked zip does not play a match with two bots, logs an error, or reports another version |
 
-- Core content is committed to the repository and arrives with `actions/checkout`. Compiled maps are fetched per `data/maps.lock.json` and cached by lockfile hash.
-- Every platform exports on its own native runner (no cross-OS exporting).
-- Windows and Linux builds verify the pinned engine templates (`tools/engine-patches/engine.lock.json`) before exporting and run post-export binary checks afterward.
+A failed macOS job does not hold back the others; the release then has no macOS download, and the run shows a warning.
 
 ---
 
@@ -61,7 +76,11 @@ Ensure Godot 4.6.3 (.NET) and maps are installed (`./vx setup`), then run:
 ./vx maps                                          # ensure compiled maps are present
 ci/ci.sh --export                                  # fetch + verify templates, export, verify binaries
 tools/package.sh --version 0.2.0 linux-client      # assemble content + zip in dist/
+python tools/boot-package.py dist/VortexArena-0.2.0-linux-x86_64.zip   # start it and play a match
 ```
+
+`--parts core,content` makes the launcher's zips instead. Package Linux builds on Linux: a zip made on Windows does not
+mark the game as executable.
 
 Running `tools/package.sh` without target arguments packages every exported target present in `dist/`. If `--version` is omitted, it defaults to `git describe --tags --always --dirty`.
 
@@ -80,17 +99,36 @@ python tools/verify-engine-template.py --binary dist/linux-client/VortexArena.x8
 
 - **Windows (`windows-client`, `windows-dedicated`):** Verified both on input (`--preset-config`) and on the exported binary (`--patches --binary`, asserting the `GetRawInputBuffer` backport marker and the dev-contamination canary).
 - **Linux (`linux-client`, `linux-dedicated`):** Verified on input (`--preset-config`, SHA-256 + ELF check) plus the post-export contamination canary. No Windows-specific binary marker exists in the Linux binary.
-- **macOS (`macos-client`):** Currently exports from the **stock** Godot 4.6.3 template (declared under `unpinned_presets` in `engine.lock.json`) because Godot's macOS exporter expects a `macos.zip` bundle containing `macos_template.app/` rather than a raw Mach-O fat binary.
+- **macOS (`macos-client`):** Uses a pinned template like the others. The file is a zip, because Godot's macOS exporter opens one (see `tools/make-macos-template-zip.py`).
 
 ---
 
-## macOS Note (Best-Effort)
+## macOS
 
-The `macos` release job runs with `continue-on-error: true` so macOS packaging issues never block Windows/Linux releases. Current macOS archives are **unsigned**, so users must clear the quarantine flag on first launch:
+The macOS app is start-tested like the others but is **not signed by Apple**, which needs a paid Apple Developer
+account. Players must clear the quarantine flag once:
 
 ```bash
 xattr -dr com.apple.quarantine VortexArena.app
 ```
+
+---
+
+## Signing the Update Feed
+
+The launcher can check a [minisign](https://jedisct1.github.io/minisign/) signature on `latest.json`. That file holds
+the checksum of every zip, so one signature covers the whole release. **Releases are not signed yet.**
+
+The order matters. A launcher that has no key for a signature refuses the release, and no launcher up to v0.1.3 has one.
+
+1. Create the key pair: `minisign -G -W -p vortex-release.pub -s vortex-release.key`. `-W` leaves out the password,
+   because the workflow cannot type one.
+2. Keep `vortex-release.key` in a password manager. Never commit it. If it is lost, players must update their
+   launcher by hand.
+3. Add the public key to the launcher (`TrustedKeyLines`), release the launcher, and give players time to update.
+4. Commit the public key here as `tools/release-signing.pub`.
+5. Save the private key file's text as the Actions secret `MINISIGN_SECRET_KEY`. The next release is signed, and the
+   workflow checks the signature against the public key before publishing.
 
 ---
 

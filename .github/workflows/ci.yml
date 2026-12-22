@@ -1,11 +1,12 @@
-﻿# CI for the VortexArena port (T33 â€” see planning/decisions/ADR-0014-ci-packaging-distribution.md).
+# CI for the VortexArena port (T33 - see planning/decisions/ADR-0014-ci-packaging-distribution.md).
 #
 # Topology:
 #   test       - always: restore + run the full xUnit suite (no Godot). Core content is COMMITTED, so
 #                it runs against the real tree; only the map-dependent cases skip until maps are
 #                fetched. `ci/ci.sh` stays the authoritative gate (it also runs the headless smokes).
-#   build-host â€” always: compile the Godot host project (VortexArena.csproj) from a clean clone with
-#                NO Godot editor installed â€” proves the shipping and candidate Godot SDKs restore
+#   windows    - always: the same suite on Windows, where most development and most players are.
+#   build-host - always: compile the Godot host project (VortexArena.csproj) from a clean clone with
+#                NO Godot editor installed - proves the shipping and candidate Godot SDKs restore
 #                purely from nuget.org.
 #   oldest-sdk - always: build and test on the OLDEST .NET SDK global.json accepts (10.0.100) in an
 #                isolated install. See that job for the failure it exists to catch.
@@ -63,6 +64,34 @@ jobs:
         if: always()
         with:
           name: test-results
+          path: TestResults
+
+  windows:
+    name: Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Test
+        run: >
+          dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj
+          -c Debug
+          --logger "trx;LogFileName=test-results-windows.trx"
+          --results-directory TestResults
+
+      - name: Build the vx task runner
+        run: dotnet build tools/vx/Vx.csproj -c Release
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-results-windows
           path: TestResults
 
   # WHY THIS JOB EXISTS. Four separate bugs were fixed on 2026-08-01 — hardcoded Windows Godot paths, a

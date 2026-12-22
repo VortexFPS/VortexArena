@@ -33,6 +33,7 @@ PYTHON="$(find_python)" || { python_not_found; exit 1; }
 # GNU `timeout` is not in BSD userland, so it does not exist on macOS. run_with_timeout uses the real
 # tool wherever there is one and supervises the child itself otherwise.
 . "$ROOT/tools/lib/run-timeout.sh"
+. "$ROOT/tools/lib/game-processes.sh"
 
 do_smoke=true
 do_export=false
@@ -84,7 +85,7 @@ step "build libraries + tests"
 dotnet build "$ROOT/tests/VortexArena.Tests/VortexArena.Tests.csproj" -c Debug --nologo
 
 # ── 2. the full test suite (assets present → real-data tests run too) ─────────
-step "dotnet test (baseline: 4233 passed / 0 failed; only MAP-dependent cases can skip)"
+step "dotnet test (0 failed; only MAP-dependent cases can skip)"
 dotnet test "$ROOT/tests/VortexArena.Tests/VortexArena.Tests.csproj" -c Debug --no-build --nologo
 # Core content is COMMITTED (item 21), so it cannot legitimately be absent — only compiled maps can,
 # and those are a fetch away. Fail loudly on a broken checkout instead of printing a note and carrying on
@@ -109,6 +110,7 @@ dotnet build "$ROOT/VortexArena.csproj" -c Debug --nologo
 
 # ── 4. headless boot smoke (docs/RUNNING.md 'Run headless') ────────────────────────
 if $do_smoke; then
+    smoke_mark="vortex-ci-$$-$RANDOM"   # names this run's games; see stop_marked_game
     if [ -x "$GODOT" ] || [ -f "$GODOT" ]; then
         step "headless smoke (--quit-after 200)"
         log="$(mktemp)"
@@ -135,10 +137,10 @@ if $do_smoke; then
             step "headless host smoke (--host stormkeep --bots 2, 20s)"
             log="$(mktemp)"
             run_with_timeout 240 "$GODOT" --headless --path "$ROOT" --host stormkeep --gametype dm --bots 2 \
-                --quit-after-seconds 20 > "$log" 2>&1 || true
-            # Belt-and-braces: Windows `timeout` can't kill the Godot child; a hung host would hold UDP 26000.
-            command -v powershell >/dev/null 2>&1 && \
-                powershell -Command "Get-Process Godot* -ErrorAction SilentlyContinue | Stop-Process -Force" >/dev/null 2>&1 || true
+                --cvar _ci_run "$smoke_mark" --quit-after-seconds 20 > "$log" 2>&1 || true
+            # Windows `timeout` can't kill the Godot child, and a hung host would hold UDP 26000. The marker
+            # limits this to the game started here: other sessions and the developer may have one open.
+            stop_marked_game "$smoke_mark"
             hard_errors=$(grep -cE '^ERROR:|SCRIPT ERROR|Unhandled exception' "$log" || true)
             echo "hard errors: $hard_errors | warnings: $(grep -c 'WARNING:' "$log" || true)"
             grep -aE "MapLoader|waypoints for|handshake accepted|dedicated slim|listen server on" "$log" || true
@@ -162,9 +164,8 @@ if $do_smoke; then
             dlog="$(mktemp)"
             { sleep 12; echo status; echo quit; } | run_with_timeout 240 "$GODOT" --headless --path "$ROOT" \
                 --dedicated stormkeep --gametype dm --bots 2 --port 26099 \
-                --cvar bot_join_empty 1 --quit-after-seconds 30 > "$dlog" 2>&1 || true
-            command -v powershell >/dev/null 2>&1 && \
-                powershell -Command "Get-Process Godot* -ErrorAction SilentlyContinue | Stop-Process -Force" >/dev/null 2>&1 || true
+                --cvar bot_join_empty 1 --cvar _ci_run "$smoke_mark" --quit-after-seconds 30 > "$dlog" 2>&1 || true
+            stop_marked_game "$smoke_mark"
             d_errors=$(grep -cE '^ERROR:|SCRIPT ERROR|Unhandled exception' "$dlog" || true)
             echo "hard errors: $d_errors | warnings: $(grep -c 'WARNING:' "$dlog" || true)"
             grep -aE "DEDICATED:|dedicated server listening on UDP|players:|waypoints for" "$dlog" || true
@@ -224,8 +225,7 @@ if $do_export; then
     # local path was the hole the release workflow already spent effort closing: an export here used
     # whatever happened to be sitting in the gitignored tools/engine-templates/, or silently fell back
     # to the STOCK template on an empty custom_template/release and produced a launchable binary with
-    # none of the backports (G10). macos is skipped — this script cannot export it, and the macOS
-    # template is a 149 MB download nobody here would use.
+    # none of the backports (G10). macos is skipped: this script does not export it.
     step "fetch the pinned engine templates (windows + linux)"
     "$PYTHON" "$ROOT/tools/data/fetch-engine-template.py" --only windows --only linux
 
@@ -233,9 +233,7 @@ if $do_export; then
     # second rather than after three full exports, and asserts each template is in a form that
     # platform's exporter can actually open (a sha256 cannot see that). This is the only G10 gate the
     # Linux presets have, because no binary marker can discriminate a patched Linux template from a
-    # stock one — the patch set touches platform/windows/ exclusively. macos-client is absent because
-    # it is not exported here AND is not pinned at all yet; see engine.lock.json's unpinned_presets,
-    # and note that step 0's --audit-presets is what keeps that omission from being silent.
+    # stock one.
     step "engine template configured + hashes + form match (pre-export gate)"
     "$PYTHON" "$ROOT/tools/verify-engine-template.py" \
         --preset-config windows-client --preset-config windows-dedicated \

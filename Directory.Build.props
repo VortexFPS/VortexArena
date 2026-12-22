@@ -41,7 +41,11 @@
          localisation ever lands it belongs in string tables, not in CultureInfo — but if that changes, this
          is the line to revisit. LocaleInvarianceTests pins the behaviour. -->
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- What an ordinary build calls itself, so a source build never passes for a release. BuildInfo adds the
+         commit. A release overrides it through version.props, which tools/stamp-version.py writes. -->
+    <Version>0.0.0-dev</Version>
   </PropertyGroup>
+  <Import Project="$(MSBuildThisFileDirectory)version.props" Condition="Exists('$(MSBuildThisFileDirectory)version.props')" />
 
   <!-- (perf 2026-07-03) Debug builds run JIT-OPTIMIZED by default: the editor/dev builds are what gets
        playtested daily, and unoptimized IL is a 2-5x tax on exactly the hot loops (world traces, the 72Hz

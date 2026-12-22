@@ -25,7 +25,7 @@ python tools\perf-report.py                                # re-print summary fo
 
 ```bash
 ./vx setup --profile dev
-./vx engine --editor                 # needed for macos-client stock templates only
+./vx engine                          # the pinned export templates
 ./vx export --preset linux-client    # or macos-client
 PERF_MAP=stormkeep PERF_BOTS=2 tools/perf-run.sh baseline 35
 PERF_PRESET=space-elevator tools/perf-run.sh se 40

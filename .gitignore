@@ -47,6 +47,9 @@ _scratch/*
 # else's commit is precisely what having a separate file avoids.
 /override.cfg
 
+# The release version, written by tools/stamp-version.py just before an export.
+/version.props
+
 # Repo-local Godot install. tools/lib/find-godot.sh probes this BEFORE PATH, so a clone can pin its own
 # engine without touching the machine and two clones can disagree about the version; `./vx setup` will
 # install here. Never committed — it is a ~100 MB binary, and which one you want is a per-machine choice.

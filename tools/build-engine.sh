@@ -7,8 +7,8 @@
 #
 #   the EDITOR    was downloaded, prebuilt, from godotengine's releases (tools/godot.lock.json,
 #                 installed by `vx setup` into .godot-bin/).
-#   the TEMPLATE  was built from source, but ONLY by .github/workflows/build-engine-template.yml on a
-#                 GitHub runner, plus a prose recipe in tools/engine-patches/README.md that one person
+#   the TEMPLATE  was built from source, but ONLY by a GitHub workflow (now build-templates.yml in
+#                 VortexFPS/VortexEngine), plus a prose recipe in tools/engine-patches/README.md that one person
 #                 had run by hand.
 #
 # That is fine while every target architecture has an upstream binary and a GitHub runner. It stops
@@ -240,7 +240,7 @@ if [ "$platform" = "windows" ]; then exe=".exe"; fi
 EDITOR_BIN="bin/godot.${platform}.editor.${arch}.mono${exe}"
 TEMPLATE_BIN="bin/godot.${platform}.template_release.${arch}.mono${exe}"
 
-# Matches build-engine-template.yml's SCONS_COMMON exactly. Do not drift: the whole point of pinning a
+# Matches SCONS_COMMON in VortexEngine's build-templates.yml exactly. Do not drift: the whole point of pinning a
 # template is that the CI artifact and a locally built one are the same CONFIGURATION, not merely both
 # "patched". cvtt_export_templates=yes builds the BPTC/BC7 encoder into templates (upstream excludes
 # the cvtt module from template builds), which together with the etcpak patch is what makes

@@ -1,7 +1,23 @@
 # Builds and packaging: review and plan (2026-12-22)
 
-**Status: proposed.** Nothing here is implemented. It reviews how Vortex Arena is built, zipped and delivered
-to players, and lists the changes worth making in order.
+It reviews how Vortex Arena is built, zipped and delivered to players, and lists the changes worth making in order.
+The sections below describe the state **before** the work. This table is the state after it (pull request #64):
+
+| Item | Status |
+|---|---|
+| P1 launcher finds the game | Game side done: `latest.json` is published, and engine templates moved to [VortexEngine](https://github.com/VortexFPS/VortexEngine). Launcher side is VortexLauncher pull request #3, tested, not merged |
+| P2 version stamp | Done (`tools/stamp-version.py`) |
+| P3 start tests and size limit | Done (`tools/boot-package.py`); passed for all six Windows and Linux packages in a rehearsal |
+| P4 release notes, shared setup | Done |
+| P5 scripts close only their own game | Done |
+| P6 pin vortex4 | Done |
+| P7 split download | Done. An update without content changes fetched 120 MB instead of 1.7 GB |
+| P8 slim server | Done: 260 to 275 MB, from about 1.6 GB |
+| P9 sign the update feed | Workflow ready. Needs a key, and a launcher that knows it: [`RELEASING.md`](../docs/RELEASING.md) |
+| P10 macOS | Done except for Apple signing. The template is pinned and the app is start-tested. That test found that macOS killed the app at launch, which `tools/sign-macos-app.sh` fixes. Apple signing needs a paid account |
+| P11 icon and file details | Done |
+| P12 nightly builds | Done as workflow artifacts, never as releases, because launchers up to v0.1.3 would install them |
+| P13 Windows tests in CI | Done |
 
 Related: [ADR-0014](decisions/ADR-0014-ci-packaging-distribution.md) (packaging),
 [ADR-0017](decisions/ADR-0017-engine-patches.md) (engine patches),

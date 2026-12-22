@@ -31,16 +31,21 @@ public partial class Main : Node
         // console — the verbosity gate is the `developer` cvar (set developer 1 → trace, 2 → debug). Wired
         // first so even boot-time logging lands. Faults (Fatal/Severe) go through GD.PushError so they also
         // register in the editor's Debugger → Errors dock; the rest render with GD.PrintRich, colour-tinted by
-        // level (and any Quake `^` colour codes translated to BBCode) via Log.ToBBCode. Single Godot process =
+        // level (and any Quake `^` colour codes translated to BBCode) via Log.ToBBCode. An exported game has no
+        // Output panel, and its terminal or log file shows the escaped `[lb]` as it is, so it prints plain text.
+        // Single Godot process =
         // single tag; "client" (a listen server shares this process — a future dedicated server would set
         // "server").
         Log.Program = "client";
-        Log.Sink = static (level, line) =>
+        bool outputPanel = OS.HasFeature("editor");
+        Log.Sink = (level, line) =>
         {
             if (level is LogLevel.Fatal or LogLevel.Severe)
                 GD.PushError(Log.StripColors(line));       // real fault → Errors dock + stderr/Output
-            else
+            else if (outputPanel)
                 GD.PrintRich(Log.ToBBCode(level, line));   // colour-tinted, leveled output in the Output panel
+            else
+                GD.Print(Log.StripColors(line));
         };
 
         // Build the weapon/item/mutator/gametype catalogs by scanning the loaded assemblies

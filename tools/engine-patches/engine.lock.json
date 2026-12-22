@@ -159,9 +159,7 @@
         "the main thread after finish(). NO binary marker: it adds no symbol or string. Verify behaviourally:",
         "run any release build to the main menu, quit, and check that neither line above is printed.",
         "",
-        "NOT YET PUBLISHED. Added 2026-12-20, after vortex3; no template in template.platforms carries it.",
-        "It ships with the next rebuild (vortex4). Until then the shipped engine still prints both lines -",
-        "harmless at exit, but noise that hides real shutdown errors."
+        "Ships in vortex4 (pinned 2026-12-22)."
       ]
     }
   ],
@@ -173,14 +171,9 @@
       "export_presets.cfg to be either pinned in template.platforms[].presets or named here, so a preset",
       "added later cannot end up checked by nothing at all. An entry here is reported as a KNOWN GAP,",
       "loudly, and never counts as verified.",
-      "Emptying this object is the goal. Adding to it needs a reason that survives being read out loud."
-    ],
-    "macos-client": {
-      "reason": "The published macOS template asset is a raw Mach-O fat binary, and Godot's macOS exporter requires the macos.zip form (a zip with macos_template.app/ inside). Pointing the preset at the published asset does not fall back to stock - it aborts the export outright, which on a continue-on-error job means the macOS build vanishes from the release without failing it.",
-      "blocked_on": "Republish the macOS template in macos.zip form: take the official Godot 4.6.3 mono macos.zip and swap macos_template.app/Contents/MacOS/godot_macos_release.universal for our lipo output, then re-pin filename/sha256/template_form here and set presets to ['macos-client'].",
-      "exposure": "Provenance only. The patch set touches platform/windows/ exclusively, so the stock macOS template is exactly what a pinned one would have been in behaviour - no backport is lost. What is lost is the ability to say which template a macOS build used.",
-      "since": "2026-07-31"
-    }
+      "Empty since 2026-12-22, when macos-client (the last entry) got a pinned template. Adding to it needs",
+      "a reason that survives being read out loud."
+    ]
   },
   "local_build_presets": {
     "$comment": [
@@ -235,13 +228,11 @@
   },
   "binary_markers": {
     "$comment": [
-      "REQUIRED markers exist for windows-client ONLY, and that is a fact about the patch set rather than",
-      "an unfinished job. The patch set touches platform/windows/ exclusively, so the Linux and macOS",
-      "templates published at this tag are built from stock sources for their platform and are",
-      "byte-equivalent in behaviour to the official ones. There is therefore NO marker that could tell a",
-      "'patched' Linux template from a stock one, because there is no difference to find. Inventing one",
-      "would repeat the RAWINPUTHEADER mistake below in its worst form: a required marker that is absent",
-      "from a perfectly good binary.",
+      "REQUIRED markers exist for the Windows presets ONLY. The mouse-input backport is the one patch that",
+      "adds a string to the binary. Since vortex2 the Linux and macOS templates carry patches too (texture",
+      "encoders, font fixes, render-thread shutdown), but those add no symbol or string that a stock binary",
+      "lacks, so there is no marker to look for. Inventing one would repeat the RAWINPUTHEADER mistake",
+      "below: a required marker that is absent from a perfectly good binary.",
       "",
       "So the non-Windows presets carry the FORBIDDEN canary and nothing else. That canary is genuinely",
       "platform-independent - it asserts no dev material leaked into the pck - and it was previously",
@@ -249,9 +240,8 @@
       "",
       "What guards the pinned non-Windows presets against G10 instead is verify-engine-template.py",
       "--preset-config: custom_template/release is non-empty, names the file this lockfile pins, that",
-      "file's sha256 matches, and its FORM is one the platform's exporter can actually open. (macos-client",
-      "is not pinned at all yet - unpinned_presets.macos-client - so for it even that does not apply, and",
-      "the tooling says so rather than implying otherwise.) Combined with Godot's HARD ABORT on a",
+      "file's sha256 matches, and its FORM is one the platform's exporter can actually open. Combined",
+      "with Godot's HARD ABORT on a",
       "populated-but-missing template path, that leaves only 'Godot ignored a valid path' uncovered,",
       "versus the empty-field case which is the one that fails silently. It is a check on the INPUT, not",
       "on what shipped. Do not let the absence of a required marker below read as 'verified' -",
@@ -311,9 +301,9 @@
         "engine.lock.json"
       ],
       "$comment": [
-        "No required marker, and none is possible: the patch set does not touch platform/linuxbsd/, so a",
-        "patched and a stock Linux template contain the same engine code. This entry exists so the",
-        "contamination canary runs here too, and so a reader finds a stated reason rather than a gap."
+        "No required marker: the patches this template carries add no symbol or string a stock one lacks.",
+        "This entry exists so the contamination canary runs here too, and so a reader finds a stated reason",
+        "rather than a gap."
       ]
     },
     "linux-dedicated": {
@@ -333,8 +323,7 @@
         "engine.lock.json"
       ],
       "$comment": [
-        "No required marker, for the same reason as linux-client, and doubly so while this preset exports",
-        "from the STOCK template (unpinned_presets.macos-client). The canary is still worth running: it is",
+        "No required marker, for the same reason as linux-client. The canary is still worth running: it is",
         "about dev material in the pck, which is a property of exclude_filter, not of the template.",
         "Note the binary lives INSIDE the bundle at VortexArena.app/Contents/MacOS/ -",
         "verify-engine-template.py resolves a .app path to it rather than reading the directory, because a",
@@ -345,50 +334,34 @@
   },
   "template": {
     "$comment": [
-      "Published 2026-12-13 as a PRERELEASE at tag engine-4.6.3-stable-vortex3 (succeeding vortex2). Prerelease is load-bearing, not tidiness:",
-      "GitHub resolves releases/latest to the newest non-prerelease, and the launcher's primary update feed",
-      "is /releases/latest/download/latest.json. A full release here would 404 that manifest and drop every",
-      "client onto the unauthenticated API at 60 req/hr, quietly.",
+      "Published in VortexFPS/VortexEngine, whose only job is to hold these files. They used to be",
+      "prereleases of the game repository; the launcher searches that repository's releases for the newest",
+      "build and picked an engine release instead. Older tags stay there, because older commits pin them.",
       "",
-      "ONLY the windows template differs from stock. The patch set touches platform/windows/ exclusively, so",
-      "linux and macos carry none of it and are stock-equivalent in behaviour; they are pinned here for",
-      "provenance - a template built from known inputs whose hash we can verify - not because they fix",
-      "anything. macos is universal (arm64 + x86_64 lipo'd); a single-arch macOS template would refuse to",
-      "run on half the Mac fleet, which no marker check can see.",
+      "Every template carries the cross-platform patches in patches[] and cvtt_export_templates=yes. The",
+      "mouse-input backport touches platform/windows/ only, so it matters to the Windows file alone.",
       "",
-      "As of 2026-07-31 the windows and linux templates are consumed by three of the four presets, so",
-      "'patched: false' means 'carries no patch', NOT 'unused'. macos is published and pinned but consumed",
-      "by nothing yet - see its own comment and unpinned_presets.macos-client. The 'presets' list is what",
-      "verify-engine-template.py reads to tell a preset it knows has no markers from a preset name someone",
-      "typo'd - the first must not fail the build, the second must not read as verified. Keep it in step",
-      "with export_presets.cfg; --audit-presets fails if they drift.",
-      "",
-      "sha256 means THIS EXACT PUBLISHED ARTIFACT, which is what a fetcher needs to verify a download. It is",
+      "sha256 means THIS EXACT PUBLISHED FILE, which is what a fetcher needs to verify a download. It is",
       "NOT a reproducibility claim: Godot does not build reproducibly across toolchain versions, so",
-      "rebuilding from these same pinned inputs yields a different hash and that must not be read as",
-      "tampering. Measured: the first CI windows build and the dev-box build had identical CONFIGURATION and",
-      "different bytes. The reproducible pin is patches[] + engine.upstream_tag; binary_markers is what",
-      "proves the RESULT carries them.",
-      "",
-      "Every hash below was verified by downloading the published asset and hashing it, not taken from the",
-      "API - the value that causes a hard failure should be checked against what a fetcher actually gets.",
+      "rebuilding from these same inputs yields a different hash and that must not be read as tampering.",
+      "The reproducible pin is patches[] + engine.upstream_tag; binary_markers proves the RESULT carries",
+      "them. Every hash below was verified by downloading the published file and hashing it.",
       "",
       "'template_form' is what Godot's exporter for that platform will actually OPEN, and it is pinned",
       "because a sha256 cannot see it. The Windows and Linux exporters take the template binary directly",
-      "(EditorExportPlatformPC copies it and appends the pck), so those are a raw PE and a raw ELF. The",
-      "macOS exporter does NOT: it calls unzOpen2() on custom_template/release and reads entries under",
-      "'macos_template.app/', i.e. it requires the macos.zip-shaped archive, not a Mach-O. Verified against",
-      "the 4.6.3 editor binary, which carries the strings 'macos.zip', 'macos_template.app/' and",
-      "'Could not find template app to export: \"%s\".' next to each other in export_plugin.cpp order.",
-      "This distinction is not academic - see unpinned_presets.macos-client."
+      "(a raw PE, a raw ELF). The macOS exporter opens custom_template/release as a zip and reads",
+      "'macos_template.app/' out of it; tools/make-macos-template-zip.py makes that zip.",
+      "",
+      "'presets' is what verify-engine-template.py reads to tell a preset it knows from a preset name",
+      "someone typo'd. Keep it in step with export_presets.cfg; --audit-presets fails if they drift."
     ],
-    "tag": "engine-4.6.3-stable-vortex3",
-    "release_url": "https://github.com/VortexFPS/VortexArena/releases/tag/engine-4.6.3-stable-vortex3",
+    "tag": "engine-4.6.3-stable-vortex4",
+    "release_url": "https://github.com/VortexFPS/VortexEngine/releases/tag/engine-4.6.3-stable-vortex4",
     "platforms": {
       "windows": {
         "filename": "godot.windows.template_release.x86_64.mono.exe",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.windows.template_release.x86_64.mono.exe",
-        "sha256": "046ec9c299b760aadae3472c44722202f5f3aaa56c8d0338859c73fb70b5dcdf",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex4/godot.windows.template_release.x86_64.mono.exe",
+        "sha256": "921793b721b582af144c931c989cedfade6db5b36ac69537884598e540fd6019",
         "bytes": 65798144,
         "template_form": "pe",
         "presets": [
@@ -397,22 +370,20 @@
         ],
         "patched": true,
         "$comment": [
-          "vortex3 (2026-12-13): all five patches in patches[] (mouse-input backport, etcpak un-gate,",
-          "ppc64 RID editor patch, hinted-glyph-advance, and font-atlas-upload-race) + cvtt_export_templates=yes.",
-          "Published from CI workflow run 49064018511 (Windows + macOS) alongside Linux run 49067451075.",
-          "MEASURED (RTX 3080 dev box, catharsis demo, 30 s cells, 2026-12-13):",
+          "vortex4 (built 2026-12-20, VortexArena Actions run 50650747858 at 45c5113822): vortex3 plus the",
+          "rd-ownership-after-render-thread patch.",
+          "vortex3 MEASURED (RTX 3080 dev box, catharsis demo, 30 s cells, 2026-12-13):",
           "  both arms gl_texturecompression 0 (isolates codegen):",
           "    vortex2  p50 2.1  p95 3.5  p99 9.6  avg 299.2 fps  1%low 104.0  (post-load p50 2.0, p99 6.3, 1%low 158.5; 1 _texture_2d_update error)",
           "    vortex3  p50 2.2  p95 3.5  p99 7.2  avg 293.6 fps  1%low 138.7  (post-load p50 2.2, p99 4.9, 1%low 204.1; 0 _texture_2d_update errors)",
           "  vortex3 default (gl_texturecompression 1): p50 1.9, p95 3.3, p99 7.6, avg 299.7 fps, 1%low 132.1;",
-          "    VRAM 488 MB (540 textures, 'compression: mode 1, s3tc yes, ok 391, bc7-fallback 0, failed 0'), 0 _texture_2d_update errors.",
-          "History: vortex2 (2026-08-04, run 30866027088) added etcpak + cvtt_export_templates=yes."
+          "    VRAM 488 MB (540 textures, 'compression: mode 1, s3tc yes, ok 391, bc7-fallback 0, failed 0'), 0 _texture_2d_update errors."
         ]
       },
       "linux": {
         "filename": "godot.linuxbsd.template_release.x86_64.mono",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.linuxbsd.template_release.x86_64.mono",
-        "sha256": "3b9f6e8fc784efe362e3fb76bafadc0ae76d040975f43ba48330eeeaf13d2902",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex4/godot.linuxbsd.template_release.x86_64.mono",
+        "sha256": "f4661b87382d210165fbdf812c642fd12c45a33d4d84b0439a62e0350a87d0bc",
         "bytes": 87501576,
         "template_form": "elf",
         "presets": [
@@ -420,36 +391,19 @@
           "linux-dedicated"
         ],
         "patched": true,
-        "$comment": [
-          "vortex3 (2026-12-13, CI workflow run 49067451075 on Ubuntu 24.04): carries the cross-platform",
-          "etcpak un-gate, cvtt_export_templates=yes, hinted-glyph-advance, and font-atlas-upload-race patches.",
-          "Note binary_markers.linux-client still carries no REQUIRED marker: adding one is a separate follow-up."
-        ]
+        "$comment": "vortex4 (built 2026-12-20 on Ubuntu 24.04, VortexArena Actions run 50650747858)."
       },
       "macos": {
-        "filename": "godot.macos.template_release.universal.mono",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.macos.template_release.universal.mono",
-        "sha256": "a32fc153d5bd453906ad1c59d5dc01e8c42ae90e7859a51d32a182779a46fa69",
-        "bytes": 150198312,
-        "template_form": "macho_fat",
-        "presets": [],
+        "filename": "godot.macos.template_release.universal.mono.zip",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex4/godot.macos.template_release.universal.mono.zip",
+        "sha256": "683dd1153cb4f2de7fd6cca3b8926eb99a643feba42feaaca2ea8e12a698de94",
+        "bytes": 49938675,
+        "template_form": "macos_app_zip",
+        "presets": [
+          "macos-client"
+        ],
         "patched": true,
-        "$comment": [
-          "vortex3 (2026-12-13, CI workflow run 49064018511): carries the cross-platform etcpak un-gate,",
-          "cvtt_export_templates=yes, hinted-glyph-advance, and font-atlas-upload-race patches. It remains",
-          "consumed by NOTHING (see below), so those changes are latent until the macos.zip repackaging in",
-          "unpinned_presets.macos-client happens.",
-          "",
-          "'presets' is EMPTY and that is the correction of 2026-07-31, not an omission. This asset is the",
-          "raw lipo output from build-engine-template.yml - measured first bytes ca fe ba be 00 00 00 02,",
-          "a Mach-O fat binary with two architectures. Godot's macOS exporter cannot consume that: it",
-          "unzOpen2()s custom_template/release and reads 'macos_template.app/' entries out of it, so",
-          "pointing macos-client here aborts the export with 'Could not find template app to export'.",
-          "The artifact is still worth pinning and publishing - it is the input a macos.zip would be built",
-          "FROM - but nothing may point a preset at it until it is republished in macos.zip form. Tracked",
-          "in unpinned_presets.macos-client, which is what keeps that from being a fact someone has to",
-          "remember."
-        ]
+        "$comment": "vortex4 (built 2026-12-20, VortexArena Actions run 50655809743): arm64 + x86_64 in one binary, wrapped by tools/make-macos-template-zip.py on 2026-12-22. Release exports only; it holds no debug binary."
       }
     }
   }

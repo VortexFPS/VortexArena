@@ -297,8 +297,7 @@ internal static class Doctor
                 Fix: "left by an older fetcher or a dropped pin — the VFS still mounts them; delete if unwanted");
 
         // Godot's OWN export templates, needed by any preset with an empty custom_template/release
-        // (today: macos-client, a declared exception in engine.lock.json). Separate from the pinned custom
-        // templates below.
+        // (none that we ship) and by debug exports. Separate from the pinned custom templates below.
         //
         // The advice here used to be "nothing in vx installs them, use the editor's GUI". That stopped being
         // true when `vx engine --editor` landed (it fetches what godot.lock.json pins under
@@ -307,7 +306,7 @@ internal static class Doctor
         yield return Wrappers.EditorTemplatesPresent()
             ? new Check("Godot editor templates", Status.Ok, "installed")
             : new Check("Godot editor templates", Status.Warn,
-                "not installed - presets without a pinned custom template cannot export (macos-client)",
+                "not installed - debug exports cannot run (release exports use the pinned templates)",
                 Fix: "./vx engine --editor     (~1.2 GB; or the Godot editor's Manage Export Templates)",
                 Repair: new Fixer("./vx engine --editor", () => Engine.Run(["--editor"], json: false)),
                 Recheck: Wrappers.EditorTemplatesPresent);

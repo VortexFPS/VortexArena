@@ -1527,38 +1527,9 @@ Same convention as above: `qcsrc/…` = `Base/data/xonotic-data.pk3dir/qcsrc/…
   - → *port:* `game/hud/HudNotifications.cs`, `src/.../Gameplay/{Damage/DeathTypes,Notifications,Sounds}/*`
   - *notes:* Announcer voices currently stomp (no queue/dedup); voice-message/taunt subsystem is registry-only (`PlayVoiceMessage` ignores all VOICETYPE routing and has zero call sites). Mostly gated behind T40 obituary emission existing.
 
-## TODO-CORE-ZIP — the `-core` split and manifest wiring are still only on a retired branch
+## TODO-CORE-ZIP — separate program and content downloads
 
-> **DEFERRED by decision 2026-07-30.** (Revisit proposed: P7 in [`builds-and-packaging-plan-2026-12-22.md`](builds-and-packaging-plan-2026-12-22.md).) Wanted eventually, not now. Releases keep shipping the single
-> fat zip until then, which works — it just means a patch release re-pushes the whole ~900 MB to
-> every player instead of only the changed part.
->
-> **The cost of deferring is not zero, and it is worth knowing which way it runs.** The split is
-> cheapest to introduce BEFORE the launcher serves its first update: once players hold a fat-zip
-> install, moving to core+content pack makes them re-download once during the changeover. So this
-> gets more expensive the longer it waits, not less. The trigger to revisit is "the launcher is about
-> to serve real updates", not a date.
->
-> Nothing is lost meanwhile: the branch below still has the working implementation, and
-> `make-manifest.py` on `main` already models both zips and can emit the content key.
-
-`feature/launcher-updater` was retired locally on 2026-07-30 (the launcher itself now lives in
-[VortexLauncher](https://github.com/VortexFPS/VortexLauncher)). `tools/make-manifest.py` was recovered
-onto `main` at that point, because it is the GAME side of the boundary — it emits the `latest.json` the
-launcher consumes.
-
-What was **not** recovered, and is worth knowing before the first launcher-served release:
-
-| file | on that branch | why not recovered now |
-| --- | --- | --- |
-| `.github/workflows/release.yml` | +84 lines: `-core` zip per target, re-upload only when the content key changes, emit `latest.json` | main's `release.yml` has since lost its whole `assets` job and been re-keyed on `data/maps.lock.json`. The branch's version assumes the old shape, so this is a rewrite, not a cherry-pick. |
-| `tools/package.sh` | +83/-38: the fat/core split | same — main's `package.sh` was rewritten for the committed `data/` tree. |
-| `docs/RELEASING.md` | the two-zip layout | follows whatever the above becomes. |
-
-The branch is still on `origin/feature/launcher-updater` (`39e96e9`), so none of this is lost — read it
-there when wiring the split up properly.
-
-The design still holds and is worth keeping: a **fat** zip (binary + runtime + content) for a plain
-download, and a **core** zip (binary + runtime) plus a shared content pack the launcher dedupes across
-releases, so a patch release does not re-push ~900 MB to every player. `make-manifest.py` already models
-both, and `--print-content-key` supplies the pack's identity from the `data/` tree SHA.
+**Done 2026-12-22.** `tools/package.sh --parts core,content` makes the zips, `tools/content-pack.py` names and builds
+the content pack, and the release workflow publishes both with `latest.json`. See
+[`docs/RELEASING.md`](../docs/RELEASING.md). The code was rewritten rather than taken from
+`origin/feature/launcher-updater`, which is no longer needed.

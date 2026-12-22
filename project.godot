@@ -23,6 +23,9 @@ run/main_scene="res://Main.tscn"
 ; slow-then-fast (the motion trace caught 11.11ms-constant deltas over 8.33ms wall frames = 33% slow).
 ; Raw measured deltas are DP-faithful (cl.realframetime) and what every timing system here expects.
 run/delta_smooth=false
+; A release build otherwise holds its output back until 4 KB have collected, so the log of a server run by systemd
+; or Docker shows lines minutes late, and a crash loses the last ones.
+run/flush_stdout_on_print=true
 config/features=PackedStringArray("4.6", "C#", "Forward Plus")
 
 [audio]

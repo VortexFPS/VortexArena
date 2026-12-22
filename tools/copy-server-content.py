@@ -9,7 +9,7 @@ until somebody has checked that a server never opens it.
 
 Checked 2026-12-22 by logging every file a dedicated server opened, with bots, in seven modes on seven maps (dm with
 a map change, ctf, as, ons, nb, cts, tka). It opened no sound. The only pictures and fonts it opened were the menu
-skin's, which nobody sees there. The same runs on the reduced content logged no error or missing file, and a client
+skin's; servers no longer build the menu. The same runs on the reduced content logged no error or missing file, and a client
 with the full content joined and loaded the map. A server neither sends its packs to players nor compares them.
 """
 

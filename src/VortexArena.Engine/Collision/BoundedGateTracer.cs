@@ -139,7 +139,12 @@ public sealed class BoundedGateTracer : ITraceService
         BudgetedWaitsSinceReset++;
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         bool got = Monitor.TryEnter(_gate, wait);
-        _waitTicksThisFrame += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+        long waited = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+        // Windows may end a timed wait a fraction early. Charge a timed-out wait in full, or a budget of one
+        // timeout is left with a sliver and the next trace waits all over again.
+        if (!got)
+            waited = System.Math.Max(waited, wait * System.Diagnostics.Stopwatch.Frequency / 1000);
+        _waitTicksThisFrame += waited;
         return got;
     }
 

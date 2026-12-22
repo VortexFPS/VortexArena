@@ -171,9 +171,13 @@
       "export_presets.cfg to be either pinned in template.platforms[].presets or named here, so a preset",
       "added later cannot end up checked by nothing at all. An entry here is reported as a KNOWN GAP,",
       "loudly, and never counts as verified.",
-      "Empty since 2026-12-22, when macos-client (the last entry) got a pinned template. Adding to it needs",
-      "a reason that survives being read out loud."
-    ]
+      "Adding to it needs a reason that survives being read out loud."
+    ],
+    "linux-dedicated-arm64": {
+      "reason": "No ARM64 Linux build of the patched engine exists. The patches fix mouse input, texture compression at load time, text widths and render-thread races, and a dedicated server draws nothing and has no mouse, so Godot's own template does the job.",
+      "blocked_on": "An ARM64 Linux job in VortexEngine's build-templates.yml. Needed before an ARM64 client, or once a patch changes how a server behaves.",
+      "exposure": "Only .github/workflows/server-image-arm64.yml exports it. That job checks Godot's archive against the hash in tools/godot.lock.json, then starts the server and the image."
+    }
   },
   "local_build_presets": {
     "$comment": [

@@ -1,0 +1,138 @@
+name: ARM64 server image
+
+# Builds the dedicated server for ARM64 Linux on an ARM64 machine, starts it, and puts it in a Docker image.
+# The image is a run artifact and is not published. docs/DEDICATED-SERVER.md says how to load and run it.
+#
+#   from release.yml   with every release, rehearsal and nightly build. A failure here does not hold back a release.
+#   pull request       only when a file that this build depends on changes.
+#   run it by hand     from any branch.
+
+on:
+  workflow_call:
+    inputs:
+      version: { type: string, required: true }
+      keep_days: { type: number, default: 3 }
+  workflow_dispatch:
+    inputs:
+      version: { type: string, default: "v0.0.0-rehearsal" }
+  pull_request:
+    paths:
+      - .github/workflows/server-image-arm64.yml
+      - tools/docker/**
+      - tools/export-release.sh
+      - tools/package.sh
+      - tools/copy-server-content.py
+      - tools/godot.lock.json
+      - export_presets.cfg
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  TAG: ${{ inputs.version || 'v0.0.0-rehearsal' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    name: Build ARM64 server image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: "10.0.x" }
+
+      - name: Stamp the version
+        run: |
+          python3 tools/stamp-version.py "$TAG"
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      # Not the setup-game action: that one fetches the patched engine template, and there is none for ARM64
+      # (tools/engine-patches/engine.lock.json, "linux-dedicated-arm64"). Both files are pinned by checksum.
+      - name: Install Godot and its own ARM64 template
+        run: |
+          work="$RUNNER_TEMP/godot"
+          templates="$HOME/.local/share/godot/export_templates/$(jq -er .editor_templates.install_dir tools/godot.lock.json)"
+          mkdir -p "$work" "$templates"
+          get() {   # get <entry in godot.lock.json> <file>
+            curl -fsSL --retry 3 "$(jq -er "$1.url" tools/godot.lock.json)" -o "$2"
+            echo "$(jq -er "$1.sha256" tools/godot.lock.json)  $2" | sha256sum -c
+          }
+          get '.platforms["linux-arm64"]' "$work/editor.zip"
+          get .editor_templates "$work/templates.tpz"
+          unzip -q "$work/editor.zip" -d "$work"
+          unzip -qj "$work/templates.tpz" templates/linux_release.arm64 -d "$templates"
+          rm "$work/editor.zip" "$work/templates.tpz"
+          godot="$(find "$work" -type f -name 'Godot_v*_linux.arm64')"
+          "$godot" --version
+          echo "GODOT=$godot" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        with:
+          path: data/maps
+          key: vortex-maps-${{ hashFiles('data/maps.lock.json') }}
+      - name: Fetch compiled maps
+        run: python3 tools/data/fetch-maps.py
+
+      # The first import of a fresh checkout can exit non-zero before the C# assembly exists. The export that
+      # follows is strict, so a real import failure still stops the job there.
+      - name: Import resources
+        run: '"$GODOT" --headless --path . --import || echo "import exited with $?"'
+
+      - name: Export and package
+        run: |
+          python3 tools/verify-engine-template.py --audit-presets --preset-config linux-dedicated-arm64
+          tools/export-release.sh linux-dedicated-arm64
+          program=dist/linux-dedicated-arm64/vortexarena-dedicated.arm64
+          readelf -h "$program" | grep AArch64
+          python3 tools/verify-engine-template.py --binary "$program" --preset linux-dedicated-arm64
+          tools/package.sh --no-zip --version "$VERSION" linux-dedicated-arm64
+
+      - name: Start-test the server
+        run: python3 tools/boot-package.py dist/linux-dedicated-arm64 --expect-version "$VERSION"
+
+      - name: Build the image
+        run: |
+          docker build --platform linux/arm64 -t "vortexarena-dedicated:$VERSION" \
+            -f tools/docker/dedicated.Dockerfile dist/linux-dedicated-arm64
+          docker image ls vortexarena-dedicated
+
+      # The same server again, now as the image's own user and with only the image's libraries. `docker stop` must
+      # end it cleanly: that is how an operator stops it.
+      - name: Start-test the image
+        run: |
+          docker run -d --name server --network none "vortexarena-dedicated:$VERSION" \
+            stormkeep --bots 2 --cvar bot_join_empty 1
+          for _ in $(seq 60); do
+            docker logs server 2>&1 | grep -q 'dedicated server listening on UDP' && break
+            sleep 1
+          done
+          sleep 10   # long enough for a match to be running
+          docker stop --time 30 server
+          docker logs server > server.log 2>&1
+          code="$(docker inspect --format '{{.State.ExitCode}}' server)"
+          tail -60 server.log
+          fail() { echo "::error::ARM64 image: $1"; exit 1; }
+          [ "$code" = 0 ] || fail "the server ended with exit code $code"
+          for text in 'DEDICATED: no local client' 'dedicated server listening on UDP'; do
+            grep -Fq "$text" server.log || fail "the output never said '$text'"
+          done
+          if grep -E '^\s*(USER |SCRIPT )?ERROR:|Unhandled exception' server.log; then fail "the server logged errors"; fi
+
+      - name: Save the image
+        run: |
+          mkdir -p image
+          docker save "vortexarena-dedicated:$VERSION" | gzip -1 > "image/VortexArena-$VERSION-linux-dedicated-arm64-docker.tar.gz"
+          ls -lh image
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-linux-arm64
+          path: image/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ inputs.keep_days || 3 }}

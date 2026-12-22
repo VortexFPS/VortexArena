@@ -48,6 +48,9 @@ only when the key changes, so an update that touches only code costs a player ab
 without the launcher, unzip the pack and start the game with `--data <folder>/assets/data`.
 
 - Servers have no core zip. The launcher would pair it with the full content pack, which is far larger.
+- An **ARM64 Linux server** is built as a Docker image with every release and nightly run
+  ([`server-image-arm64.yml`](../.github/workflows/server-image-arm64.yml)). It is a run artifact, not a release file,
+  and it uses Godot's own engine template because the patched engine has no ARM64 Linux build.
 - There is no macOS server. Operators rent Windows or Linux hosts, and can manage servers with
   [VortexLauncher](https://github.com/VortexFPS/VortexLauncher) (`vortex server *`).
 - GitHub refuses files of 2 GiB. `tools/package.sh` stops at 1.9 GiB, so growth shows up before a release does.

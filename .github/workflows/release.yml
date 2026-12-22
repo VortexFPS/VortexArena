@@ -181,6 +181,15 @@ jobs:
           compression-level: 0
           retention-days: ${{ github.event_name == 'schedule' && 30 || 3 }}
 
+  # A run artifact, not part of the release, so the release job does not wait for it.
+  arm64-server:
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    uses: ./.github/workflows/server-image-arm64.yml
+    with:
+      version: ${{ needs.prep.outputs.tag }}
+      keep_days: ${{ fromJSON(needs.prep.outputs.keep_days) }}
+
   release:
     needs: [prep, build]
     # Not "build succeeded": when GitHub has no Mac free it cancels that job, which continue-on-error does not cover.

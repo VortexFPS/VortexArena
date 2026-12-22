@@ -1,0 +1,96 @@
+diff --git a/platform/web/detect.py b/platform/web/detect.py
+index 847f2069..20e5d1cd 100644
+--- a/platform/web/detect.py
++++ b/platform/web/detect.py
+@@ -115,7 +115,10 @@ def configure(env: "SConsEnvironment"):
+     cc_semver = (cc_version["major"], cc_version["minor"], cc_version["patch"])
+ 
+     # Minimum emscripten requirements.
+-    if cc_semver < (4, 0, 0):
++    dotnet_10_static = (
++        cc_semver == (3, 1, 56) and env["library_type"] == "static_library" and not env["threads"]
++    )
++    if cc_semver < (4, 0, 0) and not dotnet_10_static:
+         print_error("The minimum Emscripten version to build Godot is 4.0.0, detected: %s.%s.%s" % cc_semver)
+         sys.exit(255)
+ 
+diff --git a/platform/web/js/libs/library_godot_vortex_emscripten_main_loop.js b/platform/web/js/libs/library_godot_vortex_emscripten_main_loop.js
+new file mode 100644
+index 00000000..6a97fc2c
+--- /dev/null
++++ b/platform/web/js/libs/library_godot_vortex_emscripten_main_loop.js
+@@ -0,0 +1,12 @@
++// Bridge WebXR's MainLoop API to Emscripten 3.1.56 for the .NET 10 link.
++mergeInto(LibraryManager.library, {
++	$MainLoop__deps: ['$Browser'],
++	$MainLoop: {
++		pause: () => Browser.mainLoop.pause(),
++		resume: () => Browser.mainLoop.resume(),
++	},
++	$MainLoop__postset: `Object.defineProperty(MainLoop, 'requestAnimationFrame', {
++		get: () => Browser.requestAnimationFrame,
++		set: (callback) => { Browser.requestAnimationFrame = callback; },
++	});`,
++});
+diff --git a/platform/web/web_libgodot.cpp b/platform/web/web_libgodot.cpp
+index 9f2e8115..d4f4f845 100644
+--- a/platform/web/web_libgodot.cpp
++++ b/platform/web/web_libgodot.cpp
+@@ -32,6 +32,10 @@
+ #include "godot_js.h"
+ #include "os_web.h"
+ 
++#if __has_include("vortex_web_engine_id.gen.h")
++#include "vortex_web_engine_id.gen.h"
++#endif
++
+ #include "core/config/engine.h"
+ #include "core/extension/godot_instance.h"
+ #include "core/extension/libgodot.h"
+@@ -42,6 +46,36 @@
+ #include "main/main.h"
+ 
+ #include <cstdlib>
++#include <emscripten/version.h>
++
++#if __EMSCRIPTEN_major__ == 3
++#include <csetjmp>
++#include <cstdint>
++
++// The .NET 10 Emscripten pack pairs 3.1.56 runtime libraries with LLVM 19.
++// LLVM 19 emits these two calls; the pack's Wasm longjmp still raises the
++// correct exception using the original jmp_buf pointer.
++namespace {
++struct WasmJumpState {
++	void *invocation;
++	uint32_t label;
++};
++} // namespace
++
++static_assert(sizeof(WasmJumpState) <= sizeof(jmp_buf));
++static_assert(alignof(WasmJumpState) <= alignof(jmp_buf));
++
++extern "C" void __wasm_setjmp(void *p_env, uint32_t p_label, void *p_invocation) {
++	auto *state = static_cast<WasmJumpState *>(p_env);
++	state->invocation = p_invocation;
++	state->label = p_label;
++}
++
++extern "C" uint32_t __wasm_setjmp_test(void *p_env, void *p_invocation) {
++	const auto *state = static_cast<const WasmJumpState *>(p_env);
++	return state->invocation == p_invocation ? state->label : 0;
++}
++#endif
+ 
+ static OS_Web *os = nullptr;
+ #ifndef PROXY_TO_PTHREAD_ENABLED
+@@ -81,6 +115,9 @@ static bool web_iteration() {
+ }
+ 
+ void print_web_header() {
++#ifdef VORTEX_WEB_ENGINE_ID
++	print_line(VORTEX_WEB_ENGINE_ID);
++#endif
+ 	// Emscripten.
+ 	char *emscripten_version_char = godot_js_emscripten_get_version();
+ 	String emscripten_version = vformat("Emscripten %s", emscripten_version_char);

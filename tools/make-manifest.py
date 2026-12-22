@@ -92,7 +92,7 @@ SOURCE_BUILD = {
             "./vx export --preset linux-client-ppc64le",
             "./vx run",
         ],
-        "needs": ["a C++ toolchain", "scons", ".NET SDK 8+", "python3", "git"],
+        "needs": ["a C++ toolchain", "scons", ".NET SDK 10+", "python3", "git"],
         "expect": "hours: the engine is compiled twice (the editor generates the C# glue the template needs)",
     },
 }

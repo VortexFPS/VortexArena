@@ -91,7 +91,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", metavar="PLATFORM", action="append",
-                    help="fetch just these platforms (repeatable): windows, linux, macos")
+                    help="fetch just these platforms (repeatable): windows, linux, linux-arm64, macos")
     ap.add_argument("--verify-only", action="store_true", help="report drift, change nothing")
     ap.add_argument("--force", action="store_true", help="re-download even if the hash already matches")
     args = ap.parse_args()

@@ -101,7 +101,7 @@ python tools/verify-engine-template.py --binary dist/linux-client/VortexArena.x8
 ### Engine-template verification limits
 
 - **Windows (`windows-client`, `windows-dedicated`):** Verified both on input (`--preset-config`) and on the exported binary (`--patches --binary`, asserting the `GetRawInputBuffer` backport marker and the dev-contamination canary).
-- **Linux (`linux-client`, `linux-dedicated`):** Verified on input (`--preset-config`, SHA-256 + ELF check) plus the post-export contamination canary. No Windows-specific binary marker exists in the Linux binary.
+- **Linux (`linux-client`, `linux-dedicated`, `linux-dedicated-arm64`):** Verified on input (`--preset-config`, SHA-256 + ELF check) plus the post-export contamination canary. No Windows-specific binary marker exists in the Linux binary.
 - **macOS (`macos-client`):** Uses a pinned template like the others. The file is a zip, because Godot's macOS exporter opens one (see `tools/make-macos-template-zip.py`).
 
 ---

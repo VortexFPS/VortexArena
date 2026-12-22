@@ -24,6 +24,8 @@ on:
       - tools/package.sh
       - tools/copy-server-content.py
       - tools/godot.lock.json
+      - tools/engine-patches/engine.lock.json
+      - tools/data/fetch-engine-template.py
       - export_presets.cfg
 
 permissions:
@@ -53,25 +55,22 @@ jobs:
           python3 tools/stamp-version.py "$TAG"
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
 
-      # Not the setup-game action: that one fetches the patched engine template, and there is none for ARM64
-      # (tools/engine-patches/engine.lock.json, "linux-dedicated-arm64"). Both files are pinned by checksum.
-      - name: Install Godot and its own ARM64 template
+      # Not the setup-game action, which has not been tried on ARM64. The editor here is Godot's own, checked against
+      # tools/godot.lock.json. The template that ends up in the server is ours, from engine.lock.json.
+      - name: Install Godot
         run: |
           work="$RUNNER_TEMP/godot"
-          templates="$HOME/.local/share/godot/export_templates/$(jq -er .editor_templates.install_dir tools/godot.lock.json)"
-          mkdir -p "$work" "$templates"
-          get() {   # get <entry in godot.lock.json> <file>
-            curl -fsSL --retry 3 "$(jq -er "$1.url" tools/godot.lock.json)" -o "$2"
-            echo "$(jq -er "$1.sha256" tools/godot.lock.json)  $2" | sha256sum -c
-          }
-          get '.platforms["linux-arm64"]' "$work/editor.zip"
-          get .editor_templates "$work/templates.tpz"
+          mkdir -p "$work"
+          entry='.platforms["linux-arm64"]'
+          curl -fsSL --retry 3 "$(jq -er "$entry.url" tools/godot.lock.json)" -o "$work/editor.zip"
+          echo "$(jq -er "$entry.sha256" tools/godot.lock.json)  $work/editor.zip" | sha256sum -c
           unzip -q "$work/editor.zip" -d "$work"
-          unzip -qj "$work/templates.tpz" templates/linux_release.arm64 -d "$templates"
-          rm "$work/editor.zip" "$work/templates.tpz"
+          rm "$work/editor.zip"
           godot="$(find "$work" -type f -name 'Godot_v*_linux.arm64')"
           "$godot" --version
           echo "GODOT=$godot" >> "$GITHUB_ENV"
+      - name: Fetch the pinned engine template
+        run: python3 tools/data/fetch-engine-template.py --only linux-arm64
 
       - uses: actions/cache@v6
         with:
@@ -87,7 +86,7 @@ jobs:
 
       - name: Export and package
         run: |
-          python3 tools/verify-engine-template.py --audit-presets --preset-config linux-dedicated-arm64
+          python3 tools/verify-engine-template.py --patches --audit-presets --preset-config linux-dedicated-arm64
           tools/export-release.sh linux-dedicated-arm64
           program=dist/linux-dedicated-arm64/vortexarena-dedicated.arm64
           readelf -h "$program" | grep AArch64

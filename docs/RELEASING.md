@@ -64,7 +64,8 @@ without the launcher, unzip the pack and start the game with `--data <folder>/as
 | Package | `tools/package.sh` | content is missing or a zip is too large |
 | Start test | `tools/boot-package.py` | the unpacked zip does not play a match with two bots, logs an error, or reports another version |
 
-A failed macOS job does not hold back the others; the release then has no macOS download, and the run shows a warning.
+The macOS job does not hold back the others when it fails or when GitHub has no Mac free. The release then has no macOS
+download, and the run shows a warning.
 
 ---
 

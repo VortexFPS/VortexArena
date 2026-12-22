@@ -379,18 +379,18 @@ theme "hive" {
     grade {
       tint 0.86 0.94 0.96
       hue_shift -6
-      saturation 0.86
-      contrast 1.12
-      brightness 0.86
+      saturation 0.774
+      contrast 1.019
+      brightness 0.972
     }
     dirt_bias 0.9
     wear_bias 0.85
     greenery_bias 0.8
     light_warmth -0.5
-    brightness 0.84
-    sun_color 0.48 0.72 0.68
+    brightness 1.12
+    sun_color 0.529 0.706 0.676
     sun_direction 0.42 -0.34 0.84
-    ambient_color 0.06 0.11 0.11
+    ambient_color 0.222 0.279 0.279
     fog_color 0.05 0.1 0.1
     fog_density 0.0007
     sky "textures/skies/exosystem2"
@@ -401,18 +401,18 @@ theme "hive" {
     grade {
       tint 0.9 1.12 0.94
       hue_shift 0
-      saturation 1.24
-      contrast 1.14
-      brightness 0.98
+      saturation 1.116
+      contrast 1.037
+      brightness 1.107
     }
     dirt_bias 1.15
     wear_bias 1.05
     greenery_bias 1.5
     light_warmth -0.15
-    brightness 1
-    sun_color 0.62 1.1 0.78
+    brightness 1.2
+    sun_color 0.737 1.059 0.844
     sun_direction 0.5 -0.25 0.83
-    ambient_color 0.08 0.16 0.12
+    ambient_color 0.276 0.351 0.314
     fog_color 0.07 0.15 0.11
     fog_density 0.0006
     sky "textures/skies/purple_nebulae"
@@ -423,18 +423,18 @@ theme "hive" {
     grade {
       tint 1.16 0.82 0.74
       hue_shift 38
-      saturation 1.3
-      contrast 1.18
-      brightness 0.96
+      saturation 1.17
+      contrast 1.074
+      brightness 1.085
     }
     dirt_bias 1.65
     wear_bias 1.45
     greenery_bias 2.2
     light_warmth 0.55
-    brightness 0.98
-    sun_color 1.12 0.56 0.36
+    brightness 1.2
+    sun_color 0.877 0.616 0.523
     sun_direction 0.55 -0.3 0.78
-    ambient_color 0.14 0.07 0.08
+    ambient_color 0.279 0.219 0.227
     fog_color 0.14 0.06 0.07
     fog_density 0.0008
     sky "textures/skies/distant_sunset"
@@ -487,7 +487,83 @@ theme "hive" {
     }
   }
 
+  ground {
+    rock 0.125 0.07 0.082
+    soil 0.165 0.062 0.075
+    cover 0.5
+    grain 0.25
+  }
+
+  district "throat" {
+    display_name "Throat"
+    wall 0.135 0.065 0.118
+    dado 0.045 0.02 0.04
+    frame 0.34 0.265 0.195
+    metal 0.3 0.14 0.09
+    accent 0.55 0.16 0.05
+    light 1.15 0.7 0.62
+    bays 1
+    motif 0
+    paving Cobble
+    floor 0.07 0.055 0.067
+    tile 0.048 0.038 0.05
+    soffit None
+  }
+
+  district "brood" {
+    display_name "Brood Chamber"
+    wall 0.12 0.135 0.076
+    dado 0.03 0.04 0.026
+    frame 0.31 0.255 0.175
+    metal 0.3 0.2 0.09
+    accent 0.3 0.55 0.06
+    light 0.8 1.15 0.6
+    bays 0.86
+    motif 1
+    paving Cobble
+    floor 0.07 0.068 0.055
+    tile 0.05 0.048 0.04
+    soffit None
+  }
+
+  district "deep" {
+    display_name "Deep Nest"
+    wall 0.055 0.076 0.15
+    dado 0.02 0.022 0.05
+    frame 0.28 0.24 0.265
+    metal 0.24 0.18 0.24
+    accent 0.1 0.35 0.55
+    light 0.72 0.85 1.3
+    bays 1.12
+    motif 2
+    paving Hex
+    floor 0.05 0.052 0.072
+    tile 0.034 0.036 0.054
+    soffit None
+  }
+
   kit {
+    rule "hive_panels" {
+      kind Module
+      target Panel
+      profile "carapace"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 108
+      height 136
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.54 0.1
+      reason "Interlocking shell plates with a faceted rosette."
+    }
     rule "hive_base_tendril" {
       kind Sweep
       target WallFoot
@@ -646,7 +722,7 @@ theme "hive" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 0.45 1.15 0.78
+      light_color 1.13 0.48 0.36
       light_intensity 1.4
       light_radius 310
       reason "Bioluminescent pod sacks glow softly along hive corridors."
@@ -654,7 +730,7 @@ theme "hive" {
     rule "hive_ceiling_pod" {
       kind LightFixture
       target CeilingCenter
-      profile "bio_pod_lamp"
+      profile "ceiling_pendant"
       material_role Detail
       secondary_role MetalAccent
       relief_depth 14
@@ -667,9 +743,9 @@ theme "hive" {
       density_weight 0.85
       dial Detail
       dial_sensitivity 0.85
-      soft false
+      soft true
       emits_light true
-      light_color 0.5 1.2 0.82
+      light_color 1.32 0.63 0.53
       light_intensity 1.55
       light_radius 360
       reason "Suspended overhead spore pod lights large brood chambers."
@@ -677,17 +753,17 @@ theme "hive" {
     rule "hive_tendril_vines" {
       kind FoliageCluster
       target WallHead
-      profile "hanging_vines"
+      profile "alien_tendrils"
       material_role Detail
       secondary_role WallUpper
       relief_depth 8
-      width 36
-      height 72
+      width 207
+      height 130
       spacing 192
       min_span 80
       max_span 0
       min_height 112
-      density_weight 0.9
+      density_weight 0.51
       dial Greenery
       dial_sensitivity 1.35
       soft true
@@ -697,7 +773,7 @@ theme "hive" {
     rule "hive_spore_clump" {
       kind FoliageCluster
       target FloorMargin
-      profile "moss_clump"
+      profile "spore_cluster"
       material_role Detail
       secondary_role Floor
       relief_depth 10
@@ -707,7 +783,7 @@ theme "hive" {
       min_span 64
       max_span 0
       min_height 0
-      density_weight 0.85
+      density_weight 0.55
       dial Greenery
       dial_sensitivity 1.35
       soft true
@@ -717,7 +793,7 @@ theme "hive" {
     rule "hive_fronds" {
       kind FoliageCluster
       target Alcove
-      profile "fern_cluster"
+      profile "spore_cluster"
       material_role Detail
       secondary_role Floor
       relief_depth 14
@@ -732,7 +808,47 @@ theme "hive" {
       dial_sensitivity 1.35
       soft true
       emits_light false
-      reason "Alien frond clusters colonize tucked-away hive alcoves."
+      reason "Clusters of smaller spore sacs colonize sheltered alcoves."
+    }
+    rule "hive_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "spore_litter"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 104
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.08
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Small shed spore sacs gather against the wall."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_organic"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 176
+      height 40
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Grown ribs rise through a membrane that swells between them."
     }
   }
 }

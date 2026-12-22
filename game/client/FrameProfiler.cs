@@ -500,6 +500,7 @@ public partial class FrameProfiler : CanvasLayer
         if (s_gpuPasses) PollGpuPassDump();
         TryRegisterDefaults();
         int mode = Mode();
+        bool meteredAtFence = Prof.Enabled;
         Prof.Enabled = mode >= 1;
         bool wantRenderTime = RenderTimeEnabled();
 
@@ -625,13 +626,19 @@ public partial class FrameProfiler : CanvasLayer
             if (_sessionLog.Active)
             {
                 string? topName = null; double topMs = 0.0;
+                MovementProfile movement = default;
+                StreamingProfile streaming = default;
                 foreach (ScopeRow row in fin.Scopes)
+                {
                     if (row.Ms > topMs) { topMs = row.Ms; topName = row.Name; }
+                    movement.Add(row.Name, row.Ms, row.Calls, row.MaxMs);
+                    streaming.Add(row.Name, row.Ms, row.Calls, row.MaxMs);
+                }
                 double restCsv = Math.Max(0.0, ms - fin.ProcMs - fin.RcpuMs);
                 _sessionLog.WriteFrame(new FrameSample(
                     (long)fin.FrameId, SessionSeconds, ms, fin.ProcMs, fin.RcpuMs, fin.GpuMs, fin.PhysMs, restCsv,
                     fin.AllocBytes, fin.G0, fin.G1, fin.G2, fin.GcPauseMs, fin.DrawCalls, fin.PipeCompiles,
-                    fin.PipeCompilesUber, topName, topMs, fin.LateMs));
+                    fin.PipeCompilesUber, topName, topMs, fin.LateMs, movement, streaming));
             }
 
             // ---- hitch detection + classification + collapse (on the coherent record) ------------------------
@@ -650,7 +657,9 @@ public partial class FrameProfiler : CanvasLayer
         // The true process span of THIS iteration (fence → here). NOT clamped against `ms` — that is the
         // PREVIOUS iteration's time, and the old clamp destroyed exactly the evidence an isolated CPU spike
         // leaves (a 119 ms process phase was clamped to the prior frame's 6.94 in the 2026-07-02 session).
-        _procMs = Prof.FrameProcessMs();
+        // On first enable the earlier frame fence was idle. Its zero (or stale)
+        // timestamp would incorrectly charge system uptime to this one frame.
+        _procMs = meteredAtFence ? Prof.FrameProcessMs() : 0;
 
         // proc:other = the per-frame _Process span not attributed to a named WHOLE-NODE scope.
         double accounted = 0.0;

@@ -212,20 +212,7 @@ public static class SceneLightingSettings
         ApplySky(skyOn);
 
         // ---- N3: volumetric fog + light shafts ----------------------------------------------------
-        _env.VolumetricFogEnabled = fogOn;
-        if (fogOn)
-        {
-            _env.VolumetricFogDensity = fogDensity;
-            // The scatter term is what turns "there is fog" into "there are shafts of light through the
-            // windows": it is how much each light injects into the froxel volume.
-            _env.VolumetricFogGIInject = fogShafts;
-            _env.VolumetricFogAlbedo = new Color(1f, 1f, 1f);
-            _env.VolumetricFogEmission = new Color(0f, 0f, 0f);
-            _env.VolumetricFogAnisotropy = 0.2f;
-            // Bounded so a distant froxel does not cost the same as a near one on a huge open map.
-            _env.VolumetricFogLength = 2048f;
-            _env.VolumetricFogDetailSpread = 2f;
-        }
+        ConfigureVolume(_env, fogOn, fogDensity, fogShafts);
 
         // ---- N9: SDFGI -----------------------------------------------------------------------------
         _env.SdfgiEnabled = giOn;
@@ -271,4 +258,22 @@ public static class SceneLightingSettings
 
     private static bool MapSwitch(string name, bool? mapDefault) => MapClientVisualSettings.EffectiveValue(
         mapDefault, Cvar(name, 1f) != 0f, mapDefault.HasValue && MenuState.Cvars.WasSetByUser(name));
+
+    internal static void ConfigureVolume(Godot.Environment environment, bool fogOn, float fogDensity, float fogShafts)
+    {
+        environment.VolumetricFogEnabled = fogOn;
+        if (fogOn)
+        {
+            environment.VolumetricFogDensity = fogDensity;
+            // The scatter term is what turns "there is fog" into "there are shafts of light through the
+            // windows": it is how much each light injects into the froxel volume.
+            environment.VolumetricFogGIInject = fogShafts;
+            environment.VolumetricFogAlbedo = new Color(1f, 1f, 1f);
+            environment.VolumetricFogEmission = new Color(0f, 0f, 0f);
+            environment.VolumetricFogAnisotropy = 0.2f;
+            // Bounded so a distant froxel does not cost the same as a near one on a huge open map.
+            environment.VolumetricFogLength = 2048f;
+            environment.VolumetricFogDetailSpread = 2f;
+        }
+    }
 }

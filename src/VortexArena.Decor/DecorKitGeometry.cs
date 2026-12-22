@@ -32,8 +32,8 @@ public readonly record struct DecorModuleSpec(
 /// <summary>
 /// Pure Godot-free parametric kit geometry generator (backlog D12):
 /// 12 extruded 2D profile sweeps with mitered corners and end caps,
-/// 16 architectural modules sized dynamically to measured openings/bays/pillars, and
-/// 21 procedural low-poly stylized props and soft foliage clusters.
+/// 18 architectural modules sized dynamically to measured openings/bays/pillars, and
+/// procedural props and soft foliage clusters.
 ///
 /// All geometry is 100% deterministic, strictly finite (zero NaN/Infinity), outward-wound in Quake Z-up
 /// clockwise convention, and honours requested span and relief bounds.
@@ -57,6 +57,7 @@ public static partial class DecorKitGeometry
         "trim_deco",
         "trim_gothic",
         "trim_strip",
+        "wainscot",
     };
 
     /// <summary>All supported parametric architectural module IDs, sorted deterministically.</summary>
@@ -64,15 +65,31 @@ public static partial class DecorKitGeometry
     {
         "bio_rib",
         "buttress_rib",
+        "carapace",
         "ceiling_girder",
+        "conduit",
         "flat_lintel",
+        "heat_sink",
         "industrial_frame",
+        "lancet",
+        "lattice",
+        "order_deco",
+        "order_gothic",
+        "order_masonry",
+        "order_module",
+        "order_organic",
+        "order_plate",
+        "order_tile",
+        "order_timber",
         "pillar_fluted_collar",
         "pillar_plinth_cap",
         "pillar_tech_brace",
         "pointed_arch",
+        "reliquary",
         "round_arch",
+        "service_bay",
         "stained_glass_pane",
+        "sunburst",
         "tech_bulkhead_frame",
         "vault_rib",
         "wall_pilaster",
@@ -83,6 +100,8 @@ public static partial class DecorKitGeometry
     /// <summary>All supported procedural prop, lighting fixture, and foliage IDs, sorted deterministically.</summary>
     public static IReadOnlyList<string> PropIds { get; } = new[]
     {
+        "alien_tendrils",
+        "autumn_drift",
         "barrel_cyl",
         "bio_pod_lamp",
         "brazier",
@@ -91,19 +110,26 @@ public static partial class DecorKitGeometry
         "crate_box",
         "crate_stack",
         "fern_cluster",
+        "forest_litter",
         "glow_rune",
+        "grass_tuft",
         "hanging_vines",
         "ivy_patch",
         "moss_clump",
         "neon_strip",
         "pipe_valve",
+        "rubble_fan",
         "rune_tablet",
+        "spider_web",
+        "spore_cluster",
+        "spore_litter",
         "steam_gauge",
         "steampunk_lantern",
         "torch_sconce",
         "vent_grate",
         "wall_banner",
         "wall_lamp_tech",
+        "workshop_spill",
     };
 
     private static readonly HashSet<string> SweepSet = new(SweepProfileIds, StringComparer.OrdinalIgnoreCase);
@@ -269,8 +295,41 @@ public static partial class DecorKitGeometry
         if (Vector3.Dot(faceN, outwardHint) < 0f)
             faceN = -faceN;
 
-        AddTriangle(mesh, p0, p1, p2, faceN, faceN, faceN, uv0, uv1, uv2, color, color, color);
-        AddTriangle(mesh, p0, p2, p3, faceN, faceN, faceN, uv0, uv2, uv3, color, color, color);
+        // Share the diagonal only inside the same flat face. Keep independent hard normals
+        // and UV seams at every bevel. Degenerate/folded quads still use the triangle fixer.
+        float first = Vector3.Dot(Vector3.Cross(p2 - p0, p1 - p0), faceN);
+        float second = Vector3.Dot(Vector3.Cross(p3 - p0, p2 - p0), faceN);
+        if (MathF.Abs(first) < 1e-5f || MathF.Abs(second) < 1e-5f || first * second < 0)
+        {
+            AddTriangle(mesh, p0, p1, p2, faceN, faceN, faceN, uv0, uv1, uv2, color, color, color);
+            AddTriangle(mesh, p0, p2, p3, faceN, faceN, faceN, uv0, uv2, uv3, color, color, color);
+            return;
+        }
+        if (first < 0)
+        {
+            (p1,p3) = (p3,p1);
+            (uv1,uv3) = (uv3,uv1);
+        }
+        int start = mesh.Vertices.Count;
+        mesh.Vertices.Add(p0);
+        mesh.Vertices.Add(p1);
+        mesh.Vertices.Add(p2);
+        mesh.Vertices.Add(p3);
+        mesh.Uvs.Add(uv0);
+        mesh.Uvs.Add(uv1);
+        mesh.Uvs.Add(uv2);
+        mesh.Uvs.Add(uv3);
+        for (int i = 0; i < 4; i++)
+        {
+            mesh.Normals.Add(faceN);
+            mesh.Colors.Add(color);
+        }
+        mesh.Indices.Add(start);
+        mesh.Indices.Add(start+1);
+        mesh.Indices.Add(start+2);
+        mesh.Indices.Add(start);
+        mesh.Indices.Add(start+2);
+        mesh.Indices.Add(start+3);
     }
 
     internal static void AddDoubleSidedQuad(

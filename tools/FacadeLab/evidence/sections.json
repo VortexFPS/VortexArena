@@ -1,0 +1,1573 @@
+{
+  "finalrage": {
+    "name": "finalrage",
+    "hash": "852DDD536311C1212F26A1B7E01B2A9EB6631A97C388C146A026D8DBC62F4212",
+    "replaced": 322,
+    "risers": [],
+    "limited": [],
+    "extractionMs": 61.6662,
+    "log": [
+      {
+        "arm": "hand",
+        "Runs": 146,
+        "Slopes": 38,
+        "Flat": 212,
+        "Thin": 0,
+        "StairSides": 2,
+        "Fitted": 0,
+        "wallMs": 110.9748,
+        "pavingMs": 59.251,
+        "walls": 77524,
+        "floors": 48573,
+        "Count": 167514,
+        "wallHash": "eff2af789d05d1198065c0954b9410d5901ca7c9fb051648183c0ba733d769fe",
+        "floorHash": "bfac71f71bf9e74b04394e8f9d9969bf8318303a2fbf8816bdcb60ddea1f507d",
+        "Paths": [
+          {
+            "X": -65536,
+            "Y": 0,
+            "D": -16384,
+            "Nodes": [
+              {
+                "X": -448,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": -384,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": -256,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              },
+              {
+                "X": -80,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              }
+            ],
+            "depth": 10,
+            "piers": [
+              -448,
+              -414,
+              -217,
+              -80
+            ],
+            "reference": true,
+            "custom": true
+          },
+          {
+            "X": 65536,
+            "Y": 0,
+            "D": 13312,
+            "Nodes": [
+              {
+                "X": 256,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              },
+              {
+                "X": 384,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": 560,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              }
+            ],
+            "depth": 10,
+            "piers": [
+              256,
+              414,
+              560
+            ],
+            "reference": true,
+            "custom": true
+          }
+        ]
+      },
+      {
+        "arm": "stone",
+        "Runs": 146,
+        "Slopes": 38,
+        "Flat": 212,
+        "Thin": 0,
+        "StairSides": 2,
+        "Fitted": 0,
+        "wallMs": 52.9801,
+        "pavingMs": 37.3084,
+        "walls": 77444,
+        "floors": 48573,
+        "Count": 167434,
+        "wallHash": "480acefda54de7089b1ef048ea5f2439cd0604551bc7cbe86378cfd9855911eb",
+        "floorHash": "bfac71f71bf9e74b04394e8f9d9969bf8318303a2fbf8816bdcb60ddea1f507d",
+        "Paths": [
+          {
+            "X": -65536,
+            "Y": 0,
+            "D": -16384,
+            "Nodes": [
+              {
+                "X": -448,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": -384,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": -256,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              },
+              {
+                "X": -80,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              }
+            ],
+            "depth": 8,
+            "piers": [
+              -448,
+              -402,
+              -238,
+              -80
+            ],
+            "reference": true,
+            "custom": false
+          },
+          {
+            "X": 65536,
+            "Y": 0,
+            "D": 13312,
+            "Nodes": [
+              {
+                "X": 256,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              },
+              {
+                "X": 384,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": 560,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              }
+            ],
+            "depth": 8,
+            "piers": [
+              256,
+              402,
+              560
+            ],
+            "reference": true,
+            "custom": false
+          }
+        ]
+      },
+      {
+        "arm": "metal",
+        "Runs": 146,
+        "Slopes": 38,
+        "Flat": 212,
+        "Thin": 0,
+        "StairSides": 2,
+        "Fitted": 0,
+        "wallMs": 51.3178,
+        "pavingMs": 26.2564,
+        "walls": 77444,
+        "floors": 26438,
+        "Count": 145299,
+        "wallHash": "480acefda54de7089b1ef048ea5f2439cd0604551bc7cbe86378cfd9855911eb",
+        "floorHash": "c9f80eb2b9b3cc6d690d2e70ce330b084638df726e1bdb45c6e2f31ce1ea521a",
+        "Paths": [
+          {
+            "X": -65536,
+            "Y": 0,
+            "D": -16384,
+            "Nodes": [
+              {
+                "X": -448,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": -384,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": -256,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              },
+              {
+                "X": -80,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              }
+            ],
+            "depth": 8,
+            "piers": [
+              -448,
+              -402,
+              -238,
+              -80
+            ],
+            "reference": true,
+            "custom": false
+          },
+          {
+            "X": 65536,
+            "Y": 0,
+            "D": 13312,
+            "Nodes": [
+              {
+                "X": 256,
+                "Foot": 128,
+                "Head": 256,
+                "Height": 128
+              },
+              {
+                "X": 384,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              },
+              {
+                "X": 560,
+                "Foot": 64,
+                "Head": 256,
+                "Height": 192
+              }
+            ],
+            "depth": 8,
+            "piers": [
+              256,
+              402,
+              560
+            ],
+            "reference": true,
+            "custom": false
+          }
+        ]
+      }
+    ],
+    "repeated": {
+      "baseline.bin": "d24f43fd216408f5483fc708de530bf8ac8796e37b220d5658a182702e39f379",
+      "hand.bin": "436438839abba6b2badd32dc0c11e386cd64fa118e48caa4f9095ab0d0ea0819",
+      "metal.bin": "bbbdce8d7b12bd4b0352f23175bba73caf84825b7784278f094fa2de16eef442",
+      "previous.bin": "da013eda52c2a2ad4ce1aa9191404a420653e7c79732b823cca1746ba8e24ae2",
+      "stone.bin": "f0a446384b7efa55894f14edd55ebbb70f55d06f15a10622a3583fa0e3f1ed98"
+    },
+    "cameras": {
+      "door": [
+        [
+          641.6,
+          1098,
+          170
+        ],
+        [
+          608,
+          888,
+          179.2
+        ],
+        76
+      ],
+      "stairs": [
+        [
+          953.92,
+          466,
+          110
+        ],
+        [
+          928,
+          304,
+          114
+        ],
+        76
+      ],
+      "corner": [
+        [
+          368.15982,
+          -131.64928,
+          430
+        ],
+        [
+          443,
+          -235,
+          424
+        ],
+        76
+      ],
+      "room": [
+        [
+          312,
+          312,
+          430
+        ],
+        [
+          398.80347,
+          -236.05518,
+          399.48123
+        ],
+        76
+      ],
+      "descent": [
+        [
+          896,
+          161,
+          174
+        ],
+        [
+          943,
+          423,
+          93
+        ],
+        76
+      ],
+      "landing": [
+        [
+          855,
+          433,
+          113
+        ],
+        [
+          1014,
+          314,
+          133
+        ],
+        76
+      ]
+    },
+    "depth": [
+      {
+        "path": "finalrage-door-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 423,
+          "further": 729
+        }
+      },
+      {
+        "path": "finalrage-stairs-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 151,
+          "further": 644
+        }
+      },
+      {
+        "path": "finalrage-corner-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0
+        }
+      },
+      {
+        "path": "finalrage-room-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 2,
+          "closer": 443,
+          "further": 0
+        }
+      },
+      {
+        "path": "finalrage-descent-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 79,
+          "further": 2148
+        }
+      },
+      {
+        "path": "finalrage-landing-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 475,
+          "further": 0
+        }
+      }
+    ],
+    "sight": {
+      "routes": 26,
+      "rays": 234,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 27,
+          "lengthened": 0,
+          "worst": 92.44336,
+          "segments": [
+            {
+              "start": "<608, 888, 174.1>",
+              "hit": "<518.525, 1104.0117, 174.1>",
+              "distance": 4.9690094
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<819.66064, -160, 238>",
+              "distance": 0.30810547
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<1011.6607, 166.25977, 238>",
+              "distance": 1.3221436
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<755.6606, 371.66058, 238>",
+              "distance": 5.406311
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<819.66064, -160, 238>",
+              "distance": 0.30810547
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<1011.6607, 166.25977, 238>",
+              "distance": 1.3221436
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<755.6606, 371.66058, 238>",
+              "distance": 5.406311
+            },
+            {
+              "start": "<1024, 192, -82>",
+              "hit": "<1081.475, 330.75687, -82>",
+              "distance": 4.9690704
+            },
+            {
+              "start": "<1024, 192, -82>",
+              "hit": "<883.37964, 133.75313, -82>",
+              "distance": 2.9519806
+            },
+            {
+              "start": "<1024, 192, -82>",
+              "hit": "<1081.475, 330.75687, -82>",
+              "distance": 4.9690704
+            },
+            {
+              "start": "<1024, 192, -82>",
+              "hit": "<883.37964, 133.75313, -82>",
+              "distance": 2.9519806
+            },
+            {
+              "start": "<960, 128, 174>",
+              "hit": "<837.67706, 423.31363, 174>",
+              "distance": 2.7531738
+            },
+            {
+              "start": "<960, 128, 174>",
+              "hit": "<837.67706, 423.31363, 174>",
+              "distance": 2.7531738
+            },
+            {
+              "start": "<384, -176, 430>",
+              "hit": "<504.8098, 115.660645, 430>",
+              "distance": 1.3221741
+            },
+            {
+              "start": "<384, -176, 430>",
+              "hit": "<-227.66058, 435.66058, 430>",
+              "distance": 5.406372
+            },
+            {
+              "start": "<384, -176, 430>",
+              "hit": "<504.8098, 115.660645, 430>",
+              "distance": 1.3221741
+            },
+            {
+              "start": "<384, -176, 430>",
+              "hit": "<-227.66058, 435.66058, 430>",
+              "distance": 5.406372
+            },
+            {
+              "start": "<-336, 896, 334>",
+              "hit": "<-71.8884, 786.6014, 334>",
+              "distance": 36.526154
+            },
+            {
+              "start": "<-336, 896, 334>",
+              "hit": "<-71.8884, 786.6014, 334>",
+              "distance": 36.526154
+            },
+            {
+              "start": "<960, 688, 110>",
+              "hit": "<670.2944, 568, 110>",
+              "distance": 92.44336
+            },
+            {
+              "start": "<960, 688, 110>",
+              "hit": "<839.425, 396.90585, 110>",
+              "distance": 7.320709
+            },
+            {
+              "start": "<960, 688, 110>",
+              "hit": "<670.2944, 568, 110>",
+              "distance": 92.44336
+            },
+            {
+              "start": "<960, 688, 110>",
+              "hit": "<839.425, 396.90585, 110>",
+              "distance": 7.320709
+            },
+            {
+              "start": "<1024, 800, 334>",
+              "hit": "<1164.5237, 858.2068, 334>",
+              "distance": 3.056656
+            },
+            {
+              "start": "<1024, 800, 334>",
+              "hit": "<967.5, 663.5968, 334>",
+              "distance": 7.5167694
+            },
+            {
+              "start": "<1024, 800, 334>",
+              "hit": "<1164.5237, 858.2068, 334>",
+              "distance": 3.056656
+            },
+            {
+              "start": "<1024, 800, 334>",
+              "hit": "<967.5, 663.5968, 334>",
+              "distance": 7.5167694
+            }
+          ]
+        },
+        {
+          "arm": "previous",
+          "shortened": 14,
+          "lengthened": 0,
+          "worst": 92.44336,
+          "segments": [
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<819.66064, -160, 238>",
+              "distance": 0.30810547
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<1011.6607, 166.25977, 238>",
+              "distance": 1.3221436
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<755.6606, 371.66058, 238>",
+              "distance": 5.406311
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<819.66064, -160, 238>",
+              "distance": 0.30810547
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<1011.6607, 166.25977, 238>",
+              "distance": 1.3221436
+            },
+            {
+              "start": "<224, -160, 238>",
+              "hit": "<755.6606, 371.66058, 238>",
+              "distance": 5.406311
+            },
+            {
+              "start": "<384, -176, 430>",
+              "hit": "<504.8098, 115.660645, 430>",
+              "distance": 1.3221741
+            },
+            {
+              "start": "<384, -176, 430>",
+              "hit": "<-227.66058, 435.66058, 430>",
+              "distance": 5.406372
+            },
+            {
+              "start": "<384, -176, 430>",
+              "hit": "<504.8098, 115.660645, 430>",
+              "distance": 1.3221741
+            },
+            {
+              "start": "<384, -176, 430>",
+              "hit": "<-227.66058, 435.66058, 430>",
+              "distance": 5.406372
+            },
+            {
+              "start": "<-336, 896, 334>",
+              "hit": "<-71.8884, 786.6014, 334>",
+              "distance": 36.526154
+            },
+            {
+              "start": "<-336, 896, 334>",
+              "hit": "<-71.8884, 786.6014, 334>",
+              "distance": 36.526154
+            },
+            {
+              "start": "<960, 688, 110>",
+              "hit": "<670.2944, 568, 110>",
+              "distance": 92.44336
+            },
+            {
+              "start": "<960, 688, 110>",
+              "hit": "<670.2944, 568, 110>",
+              "distance": 92.44336
+            }
+          ]
+        },
+        {
+          "arm": "hand",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0,
+          "segments": []
+        },
+        {
+          "arm": "stone",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0,
+          "segments": []
+        },
+        {
+          "arm": "metal",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0,
+          "segments": []
+        }
+      ]
+    },
+    "captures": {
+      "door": [
+        "baseline",
+        "stone"
+      ],
+      "stairs": [
+        "baseline",
+        "previous",
+        "hand",
+        "stone",
+        "metal"
+      ],
+      "corner": [
+        "baseline",
+        "stone"
+      ],
+      "room": [
+        "baseline",
+        "stone"
+      ],
+      "descent": [
+        "baseline",
+        "hand",
+        "stone",
+        "metal"
+      ],
+      "landing": [
+        "baseline",
+        "previous",
+        "hand",
+        "stone",
+        "metal"
+      ]
+    }
+  },
+  "fuse": {
+    "name": "fuse",
+    "hash": "9A9DAAD0D356A6B261310ACACFBF3CA64E24956831AEC2D85A8977BA87D74DF9",
+    "replaced": 1128,
+    "risers": [
+      2232,
+      2265,
+      2266,
+      2267,
+      2268,
+      2269,
+      2279,
+      2281,
+      2284,
+      2285,
+      2286,
+      2287,
+      2311,
+      2313,
+      2314,
+      2315,
+      2316,
+      2317,
+      2325,
+      2326,
+      2327,
+      2329,
+      2330,
+      2332,
+      2333,
+      2336,
+      2337,
+      2338,
+      2341,
+      2343,
+      2344,
+      2345,
+      2359,
+      2364,
+      2370,
+      2394,
+      2397,
+      2398,
+      2456,
+      2460,
+      2462,
+      2464,
+      2478,
+      2479,
+      2679,
+      2680,
+      2681,
+      2682,
+      2683,
+      2684,
+      2703,
+      2704,
+      2705,
+      2706,
+      2707,
+      2708,
+      2709,
+      2710,
+      2713,
+      2715,
+      2716,
+      2717,
+      2718,
+      2719
+    ],
+    "limited": [],
+    "extractionMs": 110.827,
+    "log": [
+      {
+        "arm": "stone",
+        "Runs": 320,
+        "Slopes": 34,
+        "Flat": 465,
+        "Thin": 6,
+        "StairSides": 0,
+        "Fitted": 6,
+        "wallMs": 163.6603,
+        "pavingMs": 39.2204,
+        "walls": 112528,
+        "floors": 49347,
+        "Count": 227466,
+        "wallHash": "21506d72ed78f4e2e9fd5b31fa1401c4097747f9c8254a531946f6f5a17d0437",
+        "floorHash": "6561d2667b8149880297bc62b71ec3c7c7860bd535acb54f5af27d3f83ef45de",
+        "Paths": []
+      },
+      {
+        "arm": "metal",
+        "Runs": 320,
+        "Slopes": 34,
+        "Flat": 465,
+        "Thin": 6,
+        "StairSides": 0,
+        "Fitted": 6,
+        "wallMs": 128.9619,
+        "pavingMs": 18.0351,
+        "walls": 112528,
+        "floors": 24014,
+        "Count": 202133,
+        "wallHash": "21506d72ed78f4e2e9fd5b31fa1401c4097747f9c8254a531946f6f5a17d0437",
+        "floorHash": "c168a90ca2e90c9a3dda69070a969bd443fa2c91f999462fd6a801c666ea0047",
+        "Paths": []
+      }
+    ],
+    "repeated": {
+      "baseline.bin": "56c08ff6e954306c06f726e0855010002f694009ab075758ec6e364f36f9b175",
+      "metal.bin": "77d7a5981b2b361bdac3ea6f1a993959847e18163166214c619bac3df4602d2c",
+      "previous.bin": "7fff930c94f19c63081ff3ad2e4aa7656bd5875e75315d5285c94db8bc1ee087",
+      "stone.bin": "8401feeccec59a5963dad342f0c83736ccb9509f44423bb2310f36643dd57745"
+    },
+    "cameras": {
+      "door": [
+        [
+          256,
+          -294.4,
+          -82
+        ],
+        [
+          416,
+          -320,
+          -83.2
+        ],
+        76
+      ],
+      "stairs": [
+        [
+          -1310,
+          -59.199997,
+          -210
+        ],
+        [
+          -1480,
+          -32,
+          -202
+        ],
+        76
+      ],
+      "corner": [
+        [
+          -911.8402,
+          172.35072,
+          -146
+        ],
+        [
+          -837,
+          69,
+          -152
+        ],
+        76
+      ],
+      "room": [
+        [
+          -396,
+          -372,
+          111
+        ],
+        [
+          124.055176,
+          -289.63135,
+          82.04043
+        ],
+        76
+      ]
+    },
+    "depth": [
+      {
+        "path": "fuse-door-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 471,
+          "further": 800
+        }
+      },
+      {
+        "path": "fuse-stairs-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 191,
+          "further": 0
+        }
+      },
+      {
+        "path": "fuse-corner-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 8,
+          "further": 0
+        }
+      },
+      {
+        "path": "fuse-room-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0
+        }
+      }
+    ],
+    "sight": {
+      "routes": 18,
+      "rays": 177,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 11,
+          "lengthened": 0,
+          "worst": 82.060486,
+          "segments": [
+            {
+              "start": "<416, -320, -81.9>",
+              "hit": "<-238.62775, -320.00006, -81.9>",
+              "distance": 5.328003
+            },
+            {
+              "start": "<-984, 192, -138>",
+              "hit": "<-1016.5, 270.4619, -138>",
+              "distance": 7.5167694
+            },
+            {
+              "start": "<-984, 192, -138>",
+              "hit": "<-1016.5, 270.4619, -138>",
+              "distance": 7.5167694
+            },
+            {
+              "start": "<-1248, 480, -138>",
+              "hit": "<-1180.4663, 507.97336, -138>",
+              "distance": 82.060486
+            },
+            {
+              "start": "<320, -728, -330>",
+              "hit": "<443.04074, -430.9534, -330>",
+              "distance": 0.8775635
+            },
+            {
+              "start": "<256, -1312, 54>",
+              "hit": "<423.1667, -908.42395, 54>",
+              "distance": 21.453491
+            },
+            {
+              "start": "<256, -1312, 54>",
+              "hit": "<423.1667, -908.42395, 54>",
+              "distance": 21.453491
+            },
+            {
+              "start": "<32, -672, -82>",
+              "hit": "<120, -459.5492, -82>",
+              "distance": 8.823349
+            },
+            {
+              "start": "<32, -672, -82>",
+              "hit": "<-263.27472, -376.72528, -82>",
+              "distance": 0.30819702
+            },
+            {
+              "start": "<32, -672, -82>",
+              "hit": "<120, -459.5492, -82>",
+              "distance": 8.823349
+            },
+            {
+              "start": "<32, -672, -82>",
+              "hit": "<-263.27472, -376.72528, -82>",
+              "distance": 0.30819702
+            }
+          ]
+        },
+        {
+          "arm": "previous",
+          "shortened": 8,
+          "lengthened": 0,
+          "worst": 82.060486,
+          "segments": [
+            {
+              "start": "<416, -320, -81.9>",
+              "hit": "<-238.62775, -320.00006, -81.9>",
+              "distance": 5.328003
+            },
+            {
+              "start": "<-1248, 480, -138>",
+              "hit": "<-1180.4663, 507.97336, -138>",
+              "distance": 82.060486
+            },
+            {
+              "start": "<256, -1312, 54>",
+              "hit": "<423.1667, -908.42395, 54>",
+              "distance": 21.453491
+            },
+            {
+              "start": "<256, -1312, 54>",
+              "hit": "<423.1667, -908.42395, 54>",
+              "distance": 21.453491
+            },
+            {
+              "start": "<32, -672, -82>",
+              "hit": "<120, -459.5492, -82>",
+              "distance": 8.823349
+            },
+            {
+              "start": "<32, -672, -82>",
+              "hit": "<-263.27472, -376.72528, -82>",
+              "distance": 0.30819702
+            },
+            {
+              "start": "<32, -672, -82>",
+              "hit": "<120, -459.5492, -82>",
+              "distance": 8.823349
+            },
+            {
+              "start": "<32, -672, -82>",
+              "hit": "<-263.27472, -376.72528, -82>",
+              "distance": 0.30819702
+            }
+          ]
+        },
+        {
+          "arm": "stone",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0,
+          "segments": []
+        },
+        {
+          "arm": "metal",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0,
+          "segments": []
+        }
+      ]
+    },
+    "captures": {
+      "door": [
+        "baseline",
+        "stone"
+      ],
+      "stairs": [
+        "baseline",
+        "previous",
+        "stone",
+        "metal"
+      ],
+      "corner": [
+        "baseline",
+        "stone"
+      ],
+      "room": [
+        "baseline",
+        "stone",
+        "metal"
+      ]
+    }
+  },
+  "runningman": {
+    "name": "runningman",
+    "hash": "1F7B73264D7A4703C1BFA118055FD98A4E768BC3B6BA88DA1B9EBD4E60D2A351",
+    "replaced": 643,
+    "risers": [],
+    "limited": [],
+    "extractionMs": 60.3157,
+    "log": [
+      {
+        "arm": "stone",
+        "Runs": 189,
+        "Slopes": 16,
+        "Flat": 324,
+        "Thin": 0,
+        "StairSides": 0,
+        "Fitted": 2,
+        "wallMs": 107.7001,
+        "pavingMs": 45.2653,
+        "walls": 69318,
+        "floors": 41451,
+        "Count": 140619,
+        "wallHash": "cfc8207e65ab3fff9ba1ec0f9bce1d961aa189d791422c8ddb0757a98887997d",
+        "floorHash": "8fd199d6e7927560da60923d629b9777bd333a652b9b32d73539124eb711eb65",
+        "Paths": []
+      },
+      {
+        "arm": "metal",
+        "Runs": 189,
+        "Slopes": 16,
+        "Flat": 324,
+        "Thin": 0,
+        "StairSides": 0,
+        "Fitted": 2,
+        "wallMs": 49.6056,
+        "pavingMs": 23.0625,
+        "walls": 69318,
+        "floors": 20554,
+        "Count": 119722,
+        "wallHash": "cfc8207e65ab3fff9ba1ec0f9bce1d961aa189d791422c8ddb0757a98887997d",
+        "floorHash": "1dae380ecf7153181d4eb5cf26be48527c1a534dd3c2916bbccefd3fb8729029",
+        "Paths": []
+      }
+    ],
+    "repeated": {
+      "baseline.bin": "7cd4f5deed12eb8efba9d4dd8287d96b4e5f0dba929cbfe1e6229a8fb2dd6dbd",
+      "metal.bin": "8bb6f2af05d5f2aa4456812604f3e2cc04b80967d69573cfe66a6d379b0db979",
+      "previous.bin": "4d5aabcccbcba756c598dd6120a578b844db511d89ef35ee870e1f415e88173f",
+      "stone.bin": "a00f19e24429e701fdae201821715780d7d3277a8509a15c5ba9000d853a5092"
+    },
+    "cameras": {
+      "door": [
+        [
+          850,
+          510.4,
+          46
+        ],
+        [
+          640,
+          544,
+          56
+        ],
+        76
+      ],
+      "stairs": [
+        [
+          29.76,
+          -150,
+          -386
+        ],
+        [
+          0,
+          -336,
+          -374
+        ],
+        76
+      ],
+      "corner": [
+        [
+          44.350723,
+          -1136.1598,
+          -82
+        ],
+        [
+          -59,
+          -1211,
+          -56
+        ],
+        76
+      ],
+      "room": [
+        [
+          108,
+          180,
+          688.3704
+        ],
+        [
+          -436.0451,
+          93.831635,
+          658.07495
+        ],
+        76
+      ]
+    },
+    "depth": [
+      {
+        "path": "runningman-door-stone",
+        "depth": {
+          "lost": 1,
+          "gained": 0,
+          "closer": 0,
+          "further": 0
+        }
+      },
+      {
+        "path": "runningman-stairs-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 675,
+          "further": 7899
+        }
+      },
+      {
+        "path": "runningman-corner-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0
+        }
+      },
+      {
+        "path": "runningman-room-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 1,
+          "closer": 5,
+          "further": 131
+        }
+      }
+    ],
+    "sight": {
+      "routes": 16,
+      "rays": 214,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 11,
+          "lengthened": 0,
+          "worst": 471.73013,
+          "segments": [
+            {
+              "start": "<640, 544, 46.1>",
+              "hit": "<946.0767, 670.7811, 46.1>",
+              "distance": 74.72339
+            },
+            {
+              "start": "<928, 544, 46.1>",
+              "hit": "<610.19995, 675.637, 46.1>",
+              "distance": 62.034393
+            },
+            {
+              "start": "<928, 544, 46.1>",
+              "hit": "<610.19995, 412.3629, 46.1>",
+              "distance": 471.73013
+            },
+            {
+              "start": "<896, -328, 246>",
+              "hit": "<895.99994, 457.08624, 246>",
+              "distance": 134.84387
+            },
+            {
+              "start": "<896, -328, 246>",
+              "hit": "<496.51187, 71.48813, 246>",
+              "distance": 418.6006
+            },
+            {
+              "start": "<896, -328, 246>",
+              "hit": "<895.99994, 457.08624, 246>",
+              "distance": 134.84387
+            },
+            {
+              "start": "<896, -328, 246>",
+              "hit": "<496.51187, 71.48813, 246>",
+              "distance": 418.6006
+            },
+            {
+              "start": "<1120, -264, -82>",
+              "hit": "<1120, 25.734894, -82>",
+              "distance": 6.265106
+            },
+            {
+              "start": "<1120, -264, -82>",
+              "hit": "<768.5636, -409.5697, -82>",
+              "distance": 4.721527
+            },
+            {
+              "start": "<1120, -264, -82>",
+              "hit": "<1120, 25.734894, -82>",
+              "distance": 6.265106
+            },
+            {
+              "start": "<1120, -264, -82>",
+              "hit": "<768.5636, -409.5697, -82>",
+              "distance": 4.721527
+            }
+          ]
+        },
+        {
+          "arm": "previous",
+          "shortened": 9,
+          "lengthened": 0,
+          "worst": 471.73013,
+          "segments": [
+            {
+              "start": "<640, 544, 46.1>",
+              "hit": "<946.0767, 670.7811, 46.1>",
+              "distance": 74.72339
+            },
+            {
+              "start": "<928, 544, 46.1>",
+              "hit": "<610.19995, 675.637, 46.1>",
+              "distance": 62.034393
+            },
+            {
+              "start": "<928, 544, 46.1>",
+              "hit": "<610.19995, 412.3629, 46.1>",
+              "distance": 471.73013
+            },
+            {
+              "start": "<896, -328, 246>",
+              "hit": "<895.99994, 457.08624, 246>",
+              "distance": 134.84387
+            },
+            {
+              "start": "<896, -328, 246>",
+              "hit": "<496.51187, 71.48813, 246>",
+              "distance": 418.6006
+            },
+            {
+              "start": "<896, -328, 246>",
+              "hit": "<895.99994, 457.08624, 246>",
+              "distance": 134.84387
+            },
+            {
+              "start": "<896, -328, 246>",
+              "hit": "<496.51187, 71.48813, 246>",
+              "distance": 418.6006
+            },
+            {
+              "start": "<1120, -264, -82>",
+              "hit": "<1120, 25.734894, -82>",
+              "distance": 6.265106
+            },
+            {
+              "start": "<1120, -264, -82>",
+              "hit": "<1120, 25.734894, -82>",
+              "distance": 6.265106
+            }
+          ]
+        },
+        {
+          "arm": "stone",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0,
+          "segments": []
+        },
+        {
+          "arm": "metal",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0,
+          "segments": []
+        }
+      ]
+    },
+    "captures": {
+      "door": [
+        "baseline",
+        "stone"
+      ],
+      "stairs": [
+        "baseline",
+        "previous",
+        "stone",
+        "metal"
+      ],
+      "corner": [
+        "baseline",
+        "stone"
+      ],
+      "room": [
+        "baseline",
+        "stone",
+        "metal"
+      ]
+    }
+  },
+  "catharsis": {
+    "name": "catharsis",
+    "hash": "509243EDCE0E318F2D77EBE8148130CCA0E0C7CD38AD4269EFC3D55174953C9E",
+    "replaced": 1800,
+    "risers": [],
+    "limited": [
+      3851
+    ],
+    "extractionMs": 111.419,
+    "log": [
+      {
+        "arm": "stone",
+        "Runs": 591,
+        "Slopes": 51,
+        "Flat": 662,
+        "Thin": 11,
+        "StairSides": 0,
+        "Fitted": 0,
+        "wallMs": 197.7515,
+        "pavingMs": 88.9857,
+        "walls": 210081,
+        "floors": 117036,
+        "Count": 423765,
+        "wallHash": "5f4ce56d5fe9d8f10709fcf7ec2426477ec332f8a621b6850e73a51e58a60189",
+        "floorHash": "caf3f3d661726f595960c503ed341e202b399a0d3d5a89f316406b7cd2013dc6",
+        "Paths": []
+      },
+      {
+        "arm": "metal",
+        "Runs": 591,
+        "Slopes": 51,
+        "Flat": 662,
+        "Thin": 11,
+        "StairSides": 0,
+        "Fitted": 0,
+        "wallMs": 166.8682,
+        "pavingMs": 57.9392,
+        "walls": 210081,
+        "floors": 54667,
+        "Count": 361396,
+        "wallHash": "5f4ce56d5fe9d8f10709fcf7ec2426477ec332f8a621b6850e73a51e58a60189",
+        "floorHash": "f9303671a8bc51f5227913817e65b0e4fb4da0ca4e0822d054e2749bac19aa22",
+        "Paths": []
+      }
+    ],
+    "repeated": {
+      "baseline.bin": "a6dc18ba31370297adbb268587264c9e85b89036f663ab8a2846f8ae897a1631",
+      "metal.bin": "7ca93c625cd0b68467cbd821c5c598437818dea36ddb6ea27a5ec7c649527db5",
+      "previous.bin": "46ddc0acab47347fbe5272191e909cf737cd4059545ab6a01036b53b9d26e2ff",
+      "stone.bin": "42b7af2eef06f32f9e2c218a6e5b01f89fe35f2c898a4b74b870a11f54fa9106"
+    },
+    "cameras": {
+      "stairs": [
+        [
+          683.19995,
+          1850.924,
+          -242
+        ],
+        [
+          894.6,
+          1817.1,
+          -202
+        ],
+        76
+      ],
+      "corner": [
+        [
+          -1432.4492,
+          1923.0402,
+          -40.399994
+        ],
+        [
+          -1535.7999,
+          1848.2,
+          -46.399994
+        ],
+        76
+      ],
+      "room": [
+        [
+          144,
+          3312,
+          -162.95032
+        ],
+        [
+          222.65967,
+          3233.3403,
+          -169.0686
+        ],
+        76
+      ]
+    },
+    "depth": [
+      {
+        "path": "catharsis-stairs-stone",
+        "depth": {
+          "lost": 6,
+          "gained": 0,
+          "closer": 200,
+          "further": 4
+        }
+      },
+      {
+        "path": "catharsis-corner-stone",
+        "depth": {
+          "lost": 5,
+          "gained": 297,
+          "closer": 0,
+          "further": 0
+        }
+      },
+      {
+        "path": "catharsis-room-stone",
+        "depth": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0
+        }
+      }
+    ],
+    "sight": {
+      "routes": 18,
+      "rays": 192,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 5,
+          "lengthened": 0,
+          "worst": 3.3469162,
+          "segments": [
+            {
+              "start": "<-648, 100.799995, -208.4>",
+              "hit": "<-685.2957, 10.760147, -208.4>",
+              "distance": 3.3469162
+            },
+            {
+              "start": "<-648, 100.799995, -208.4>",
+              "hit": "<-685.2957, 10.760147, -208.4>",
+              "distance": 3.3469162
+            },
+            {
+              "start": "<561.6, 6292.8, -208.4>",
+              "hit": "<599.3416, 6383.916, -208.4>",
+              "distance": 2.181755
+            },
+            {
+              "start": "<561.6, 6292.8, -208.4>",
+              "hit": "<599.3416, 6383.916, -208.4>",
+              "distance": 2.181755
+            },
+            {
+              "start": "<928.8, 6278.4, 101.2>",
+              "hit": "<928.8, 5269.4463, 101.2>",
+              "distance": 1.4152222
+            }
+          ]
+        },
+        {
+          "arm": "previous",
+          "shortened": 1,
+          "lengthened": 0,
+          "worst": 1.4152222,
+          "segments": [
+            {
+              "start": "<928.8, 6278.4, 101.2>",
+              "hit": "<928.8, 5269.4463, 101.2>",
+              "distance": 1.4152222
+            }
+          ]
+        },
+        {
+          "arm": "stone",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0,
+          "segments": []
+        },
+        {
+          "arm": "metal",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0,
+          "segments": []
+        }
+      ]
+    },
+    "captures": {
+      "stairs": [
+        "baseline",
+        "previous",
+        "stone",
+        "metal"
+      ],
+      "corner": [
+        "baseline",
+        "stone"
+      ],
+      "room": [
+        "baseline",
+        "stone",
+        "metal"
+      ]
+    }
+  }
+}

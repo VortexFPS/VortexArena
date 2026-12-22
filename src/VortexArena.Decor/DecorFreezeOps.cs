@@ -350,7 +350,7 @@ public sealed class BakeDecorMaterialsOp : IVmapOp
                     && mask.Length == surf.MaskRes * surf.MaskRes * 4)
                 {
                     Vector3[] winding = VmapWinding.BuildFaceWinding(brush, faceIdx);
-                    VmapTexProjection maskProj = winding.Length >= 3
+                    VmapTexProjection maskProj = surf.MaskProjection.IsValid ? surf.MaskProjection : winding.Length >= 3
                         ? VmapTexAlign.Fit(VmapTexProjection.AxialFor(face.Plane.Normal, 1f), winding, 1f, 1f)
                         : VmapTexProjection.AxialFor(face.Plane.Normal, 1f / 64f);
 

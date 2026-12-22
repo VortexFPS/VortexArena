@@ -439,9 +439,9 @@ theme "stone_keep" {
     greenery_bias 0.35
     light_warmth 0.45
     brightness 1.02
-    sun_color 1.04 0.94 0.8
+    sun_color 1.022 0.942 0.83
     sun_direction 0.54 -0.28 0.79
-    ambient_color 0.12 0.11 0.1
+    ambient_color 0.207 0.196 0.186
     fog_color 0.12 0.12 0.13
     fog_density 0.00035
     sky "textures/skies/calm_sea"
@@ -461,9 +461,9 @@ theme "stone_keep" {
     greenery_bias 2.4
     light_warmth 0.15
     brightness 0.98
-    sun_color 0.98 1.02 0.84
+    sun_color 0.983 1.017 0.864
     sun_direction 0.48 -0.36 0.8
-    ambient_color 0.1 0.13 0.09
+    ambient_color 0.19 0.216 0.182
     fog_color 0.09 0.13 0.09
     fog_density 0.0005
     sky "textures/skies/heaven"
@@ -530,9 +530,9 @@ theme "stone_keep" {
     greenery_bias 0.1
     light_warmth -0.55
     brightness 1.06
-    sun_color 0.86 0.96 1.14
+    sun_color 0.881 0.958 1.097
     sun_direction 0.42 0.34 0.84
-    ambient_color 0.12 0.15 0.2
+    ambient_color 0.213 0.232 0.263
     fog_color 0.16 0.2 0.26
     fog_density 0.0006
     sky "textures/skies/exosystem"
@@ -596,7 +596,126 @@ theme "stone_keep" {
     }
   }
 
+  ground {
+    rock 0.215 0.195 0.165
+    soil 0.12 0.135 0.062
+    cover 0.55
+    grain 0.5
+  }
+
+  district "bailey" {
+    display_name "Bailey"
+    wall 0.42 0.32 0.2
+    dado 0.2 0.075 0.04
+    frame 0.46 0.395 0.295
+    metal 0.3 0.16 0.06
+    accent 0.42 0.03 0.02
+    light 1.011 0.909 0.768
+    bays 1
+    motif 0
+    paving Cobble
+    floor 0.2 0.165 0.12
+    tile 0.15 0.115 0.08
+    soffit Board
+  }
+
+  district "great_hall" {
+    display_name "Great Hall"
+    wall 0.56 0.43 0.25
+    dado 0.112 0.054 0.027
+    frame 0.16 0.085 0.045
+    metal 0.3 0.16 0.06
+    accent 0.03 0.09 0.26
+    light 1.005 0.903 0.764
+    bays 0.9
+    motif 1
+    paving Flag
+    floor 0.24 0.16 0.095
+    tile 0.17 0.105 0.06
+    soffit Board
+  }
+
+  district "undercroft" {
+    display_name "Undercroft"
+    wall 0.13 0.195 0.2
+    dado 0.04 0.065 0.075
+    frame 0.32 0.3 0.26
+    metal 0.16 0.15 0.15
+    accent 0.42 0.22 0.04
+    light 1 0.95 0.9
+    bays 1.1
+    motif 2
+    paving Flag
+    floor 0.12 0.137 0.135
+    tile 0.088 0.102 0.102
+    soffit Board
+  }
+
   kit {
+    rule "stone_keep_downlight" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 0.949 0.774 0.532
+      light_intensity 1.32
+      light_radius 325
+      reason "Pendant lights pool under the deep overhangs between routes."
+    }
+    rule "stone_keep_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role Trim
+      secondary_role FloorTrim
+      relief_depth 7.5
+      width 138
+      height 192
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.63 0.32
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "stone_keep_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "keep_skirting" {
       kind Sweep
       target WallFoot
@@ -755,7 +874,7 @@ theme "stone_keep" {
       dial_sensitivity 0.8
       soft false
       emits_light true
-      light_color 1.18 0.72 0.34
+      light_color 0.945 0.771 0.529
       light_intensity 1.35
       light_radius 290
       reason "Wrought-iron wall torches cast warm firelight across corridors and pillars."
@@ -778,7 +897,7 @@ theme "stone_keep" {
       dial_sensitivity 0.9
       soft false
       emits_light true
-      light_color 1.22 0.68 0.28
+      light_color 0.916 0.747 0.513
       light_intensity 1.6
       light_radius 340
       reason "Iron fire brazier anchors stone alcoves with a strong warm focal beacon."
@@ -870,13 +989,13 @@ theme "stone_keep" {
       material_role Detail
       secondary_role WallUpper
       relief_depth 8
-      width 36
-      height 72
+      width 151
+      height 103
       spacing 224
       min_span 96
       max_span 0
       min_height 112
-      density_weight 0.75
+      density_weight 0.44
       dial Greenery
       dial_sensitivity 1.5
       soft true
@@ -902,6 +1021,46 @@ theme "stone_keep" {
       soft true
       emits_light false
       reason "Soft moss clumps settle in damp flagstone wall joints."
+    }
+    rule "stone_keep_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.18
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone and fine chips gather at the foot of weathered masonry."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_masonry"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 200
+      height 50
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Long and short dressed piers rise from a coursed plinth to the corbel table."
     }
   }
 }

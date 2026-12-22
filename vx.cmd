@@ -6,7 +6,7 @@ REM THIS FILE IS A SHIM, NOT THE TOOL. It finds dotnet, builds tools\vx when it 
 REM hands over every argument. All real work lives in the C# tool - see the header of ./vx and
 REM planning\bootstrap-and-task-runner-2026-08-01.md.
 REM ---------------------------------------------------------------------------------------------------
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 
 REM Every name here is VX_-prefixed on purpose. `set` in cmd creates an ENVIRONMENT variable, which every
 REM child inherits, and MSBuild reads the environment as properties (case-insensitively) — so a bare OUTDIR
@@ -82,7 +82,7 @@ if not exist "%VX_DLL%" set "VX_NEEDS_BUILD=1"
 if not exist "%VX_STAMP%" set "VX_NEEDS_BUILD=1"
 if "%VX_NEEDS_BUILD%"=="0" for /f "usebackq delims=" %%R in (`%VX_PS% -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { if (-not [IO.File]::Exists($env:VX_STAMP)) { throw 'no stamp' }; $built = [IO.File]::GetLastWriteTimeUtc($env:VX_STAMP); $hit = 0; $todo = New-Object Collections.Stack; foreach ($d in $env:VX_SRC_DIRS.Split(';')) { $todo.Push($d) }; while ($todo.Count -and -not $hit) { $d = $todo.Pop(); foreach ($s in [IO.Directory]::GetDirectories($d)) { $n = [IO.Path]::GetFileName($s); if ($n -ne 'obj' -and $n -ne 'bin') { $todo.Push($s) } }; foreach ($f in [IO.Directory]::GetFiles($d)) { if (($f.EndsWith('.cs') -or $f.EndsWith('.csproj')) -and [IO.File]::GetLastWriteTimeUtc($f) -gt $built) { $hit = 1; break } } }; $hit } catch { 1 }"`) do if "%%R"=="1" set "VX_NEEDS_BUILD=1"
 
-if "%VX_NEEDS_BUILD%"=="1" (
+:build
     echo vx: building the task runner ^(first run or sources changed^)... 1>&2
     REM -nodeReuse:false because vx is a short build run by other tools. MSBuild otherwise leaves worker
     REM nodes alive for ~15 minutes holding obj\...\vx.dll, and the next rebuild fails CS2012 "being used
@@ -99,5 +99,6 @@ if "%VX_NEEDS_BUILD%"=="1" (
     move /y "%VX_STAMP%.building" "%VX_STAMP%" >nul
 )
 
+:run
 dotnet "%VX_DLL%" %*
 exit /b %ERRORLEVEL%

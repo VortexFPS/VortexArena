@@ -1,0 +1,5713 @@
+{
+  "finalrage": {
+    "name": "finalrage",
+    "seed": 47,
+    "hash": "852DDD536311C1212F26A1B7E01B2A9EB6631A97C388C146A026D8DBC62F4212",
+    "planMs": 76.2607,
+    "spans": 516,
+    "risers": 0,
+    "limited": [],
+    "fitted": [
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -24576,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1024,
+            "Foot": 160,
+            "Head": 480,
+            "Height": 320
+          },
+          {
+            "X": -992,
+            "Foot": 176,
+            "Head": 480,
+            "Height": 304
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 21504,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 992,
+            "Foot": 176,
+            "Head": 480,
+            "Height": 304
+          },
+          {
+            "X": 1024,
+            "Foot": 160,
+            "Head": 480,
+            "Height": 320
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": 10752,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1312,
+            "Foot": 224,
+            "Head": 448,
+            "Height": 224
+          },
+          {
+            "X": -1184,
+            "Foot": 288,
+            "Head": 448,
+            "Height": 160
+          },
+          {
+            "X": -1152,
+            "Foot": 288,
+            "Head": 448,
+            "Height": 160
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -13824,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 1152,
+            "Foot": 288,
+            "Head": 448,
+            "Height": 160
+          },
+          {
+            "X": 1184,
+            "Foot": 288,
+            "Head": 448,
+            "Height": 160
+          },
+          {
+            "X": 1312,
+            "Foot": 224,
+            "Head": 448,
+            "Height": 224
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -13312,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -256,
+            "Foot": 288,
+            "Head": 448,
+            "Height": 160
+          },
+          {
+            "X": -240,
+            "Foot": 288,
+            "Head": 448,
+            "Height": 160
+          },
+          {
+            "X": -128,
+            "Foot": 344,
+            "Head": 448,
+            "Height": 104
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 13312,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 256,
+            "Foot": 128,
+            "Head": 256,
+            "Height": 128
+          },
+          {
+            "X": 384,
+            "Foot": 64,
+            "Head": 256,
+            "Height": 192
+          },
+          {
+            "X": 560,
+            "Foot": 64,
+            "Head": 256,
+            "Height": 192
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -5120,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 768,
+            "Foot": -64,
+            "Head": 64,
+            "Height": 128
+          },
+          {
+            "X": 896,
+            "Foot": -128,
+            "Head": 64,
+            "Height": 192
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -12032,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 704,
+            "Foot": 96,
+            "Head": 256,
+            "Height": 160
+          },
+          {
+            "X": 768,
+            "Foot": 64,
+            "Head": 256,
+            "Height": 192
+          },
+          {
+            "X": 1008,
+            "Foot": 64,
+            "Head": 256,
+            "Height": 192
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": 8960,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -832,
+            "Foot": 64,
+            "Head": 256,
+            "Height": 192
+          },
+          {
+            "X": -768,
+            "Foot": 64,
+            "Head": 256,
+            "Height": 192
+          },
+          {
+            "X": -704,
+            "Foot": 96,
+            "Head": 256,
+            "Height": 160
+          },
+          {
+            "X": -672,
+            "Foot": 96,
+            "Head": 256,
+            "Height": 160
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 10240,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 128,
+            "Foot": 344,
+            "Head": 448,
+            "Height": 104
+          },
+          {
+            "X": 240,
+            "Foot": 288,
+            "Head": 448,
+            "Height": 160
+          },
+          {
+            "X": 256,
+            "Foot": 288,
+            "Head": 448,
+            "Height": 160
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": -3072,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -448,
+            "Foot": 128,
+            "Head": 352,
+            "Height": 224
+          },
+          {
+            "X": -320,
+            "Foot": 192,
+            "Head": 352,
+            "Height": 160
+          },
+          {
+            "X": -304,
+            "Foot": 192,
+            "Head": 352,
+            "Height": 160
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": 1024,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -512,
+            "Foot": -96,
+            "Head": -64,
+            "Height": 32
+          },
+          {
+            "X": -336,
+            "Foot": -96,
+            "Head": -64,
+            "Height": 32
+          },
+          {
+            "X": -320,
+            "Foot": -88,
+            "Head": -64,
+            "Height": 24
+          },
+          {
+            "X": -272,
+            "Foot": -64,
+            "Head": -64,
+            "Height": 0
+          },
+          {
+            "X": -256,
+            "Foot": -64,
+            "Head": -64,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -11776,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 704,
+            "Foot": 96,
+            "Head": 96,
+            "Height": 0
+          },
+          {
+            "X": 752,
+            "Foot": 72,
+            "Head": 72,
+            "Height": 0
+          },
+          {
+            "X": 768,
+            "Foot": 64,
+            "Head": 64,
+            "Height": 0
+          }
+        ]
+      }
+    ],
+    "joints": 438,
+    "lower": 221,
+    "partial": 190,
+    "turns": 319,
+    "flat": 304,
+    "Ambiguous": 4,
+    "Unsupported": 0,
+    "log": [
+      {
+        "arm": "previous",
+        "digest": "f0a446384b7efa55894f14edd55ebbb70f55d06f15a10622a3583fa0e3f1ed98",
+        "walls": 77444,
+        "floors": 48573,
+        "checks": 0,
+        "caps": 0,
+        "wallMs": 79.0555,
+        "floorMs": 36.0734
+      },
+      {
+        "arm": "tide",
+        "digest": "5d2ebef9ea3136edc40e1f7e7a9c2961cd0cd8f3cb3fabadaabb6cea1f4d9003",
+        "walls": 133640,
+        "floors": 48573,
+        "checks": 438,
+        "caps": 656,
+        "wallMs": 88.4949,
+        "floorMs": 35.005
+      },
+      {
+        "arm": "basalt",
+        "digest": "386cbdf45bdae3f771f511b16f92077a4153d45a01347c5f470c17fd7327839f",
+        "walls": 144836,
+        "floors": 45940,
+        "checks": 438,
+        "caps": 656,
+        "wallMs": 64.4694,
+        "floorMs": 36.8274
+      },
+      {
+        "arm": "porcelain",
+        "digest": "4936ae768e81e42536073247b666305c33c0cea36f799e2425abe480fe692cd4",
+        "walls": 126732,
+        "floors": 28457,
+        "checks": 438,
+        "caps": 656,
+        "wallMs": 65.8707,
+        "floorMs": 11.8166
+      }
+    ],
+    "baseline": {
+      "Seed": 47,
+      "SolutionFingerprint": "26a4e497f369d12e23d955dc165c72a46d1f5fd98d2a00eab05735ed8bf143f7",
+      "Passed": true,
+      "digest": "d24f43fd216408f5483fc708de530bf8ac8796e37b220d5658a182702e39f379",
+      "solveMs": 3095.3854
+    },
+    "cameras": {
+      "door": [
+        [
+          641.6,
+          1098,
+          170
+        ],
+        [
+          608,
+          888,
+          179.2
+        ],
+        76
+      ],
+      "stairs": [
+        [
+          953.92,
+          466,
+          110
+        ],
+        [
+          928,
+          304,
+          114
+        ],
+        76
+      ],
+      "corner": [
+        [
+          368.15982,
+          -131.64928,
+          430
+        ],
+        [
+          443,
+          -235,
+          424
+        ],
+        76
+      ],
+      "room": [
+        [
+          312,
+          312,
+          430
+        ],
+        [
+          398.80347,
+          -236.05518,
+          399.48123
+        ],
+        76
+      ],
+      "landing": [
+        [
+          855,
+          433,
+          113
+        ],
+        [
+          1014,
+          314,
+          133
+        ],
+        76
+      ],
+      "descent": [
+        [
+          896,
+          161,
+          174
+        ],
+        [
+          943,
+          423,
+          93
+        ],
+        76
+      ],
+      "mitre": [
+        [
+          -560.804,
+          -496.80405,
+          370
+        ],
+        [
+          -640,
+          -576,
+          356
+        ],
+        76
+      ]
+    },
+    "captures": [
+      "finalrage-door-previous.png",
+      "finalrage-stairs-previous.png",
+      "finalrage-corner-previous.png",
+      "finalrage-room-previous.png",
+      "finalrage-landing-previous.png",
+      "finalrage-descent-previous.png",
+      "finalrage-mitre-previous.png",
+      "finalrage-door-tide.png",
+      "finalrage-stairs-tide.png",
+      "finalrage-corner-tide.png",
+      "finalrage-room-tide.png",
+      "finalrage-landing-tide.png",
+      "finalrage-descent-tide.png",
+      "finalrage-mitre-tide.png",
+      "finalrage-stairs-basalt.png",
+      "finalrage-room-basalt.png",
+      "finalrage-landing-basalt.png",
+      "finalrage-descent-basalt.png",
+      "finalrage-mitre-basalt.png",
+      "finalrage-stairs-porcelain.png",
+      "finalrage-room-porcelain.png",
+      "finalrage-landing-porcelain.png",
+      "finalrage-descent-porcelain.png",
+      "finalrage-mitre-porcelain.png"
+    ],
+    "sight": {
+      "routes": 26,
+      "rays": 234,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 27,
+          "lengthened": 0,
+          "worst": 92.44336
+        },
+        {
+          "arm": "previous",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "tide",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "basalt",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "porcelain",
+          "shortened": 0,
+          "lengthened": 4,
+          "worst": 0
+        }
+      ]
+    },
+    "depth": {
+      "door": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 7073,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 423,
+          "further": 729,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 423,
+          "further": 818,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 447,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 419,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "stairs": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 2181,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 151,
+          "further": 644,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 151,
+          "further": 793,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 140,
+          "further": 5,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 172,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "corner": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "room": {
+        "baseline": {
+          "lost": 0,
+          "gained": 1463,
+          "closer": 1359,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 2,
+          "closer": 443,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 2,
+          "closer": 443,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 2,
+          "closer": 392,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 2,
+          "closer": 405,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "landing": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 5071,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 475,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 475,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 467,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 493,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "descent": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 2779,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 79,
+          "further": 2148,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 79,
+          "further": 2339,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 79,
+          "further": 207,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 79,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "mitre": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 1,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      }
+    }
+  },
+  "fuse": {
+    "name": "fuse",
+    "seed": 47,
+    "hash": "9A9DAAD0D356A6B261310ACACFBF3CA64E24956831AEC2D85A8977BA87D74DF9",
+    "planMs": 180.1843,
+    "spans": 1814,
+    "risers": 64,
+    "limited": [],
+    "fitted": [
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": -25600,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -320,
+            "Foot": -64,
+            "Head": 192,
+            "Height": 256
+          },
+          {
+            "X": -304,
+            "Foot": -64,
+            "Head": 192,
+            "Height": 256
+          },
+          {
+            "X": -184,
+            "Foot": -124,
+            "Head": 192,
+            "Height": 316
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -4096,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 64,
+            "Foot": -384,
+            "Head": -384,
+            "Height": 0
+          },
+          {
+            "X": 80,
+            "Foot": -384,
+            "Head": -384,
+            "Height": 0
+          },
+          {
+            "X": 192,
+            "Foot": -440,
+            "Head": -384,
+            "Height": 56
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -7168,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 1344,
+            "Foot": 0,
+            "Head": 160,
+            "Height": 160
+          },
+          {
+            "X": 1360,
+            "Foot": 0,
+            "Head": 160,
+            "Height": 160
+          },
+          {
+            "X": 1472,
+            "Foot": -56,
+            "Head": 160,
+            "Height": 216
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 3072,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -832,
+            "Foot": 0,
+            "Head": 160,
+            "Height": 160
+          },
+          {
+            "X": -816,
+            "Foot": 0,
+            "Head": 160,
+            "Height": 160
+          },
+          {
+            "X": -768,
+            "Foot": -24,
+            "Head": 160,
+            "Height": 184
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 3072,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -768,
+            "Foot": -24,
+            "Head": 448,
+            "Height": 472
+          },
+          {
+            "X": -560,
+            "Foot": -128,
+            "Head": 448,
+            "Height": 576
+          },
+          {
+            "X": -512,
+            "Foot": -128,
+            "Head": 448,
+            "Height": 576
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -4864,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -384,
+            "Foot": -184,
+            "Head": -184,
+            "Height": 0
+          },
+          {
+            "X": -272,
+            "Foot": -128,
+            "Head": -128,
+            "Height": 0
+          },
+          {
+            "X": -256,
+            "Foot": -128,
+            "Head": -128,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": -21504,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 64,
+            "Foot": -256,
+            "Head": -192,
+            "Height": 64
+          },
+          {
+            "X": 176,
+            "Foot": -256,
+            "Head": -192,
+            "Height": 64
+          },
+          {
+            "X": 304,
+            "Foot": -192,
+            "Head": -192,
+            "Height": 0
+          },
+          {
+            "X": 320,
+            "Foot": -192,
+            "Head": -192,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -6144,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 256,
+            "Foot": -440,
+            "Head": -384,
+            "Height": 56
+          },
+          {
+            "X": 368,
+            "Foot": -384,
+            "Head": -384,
+            "Height": 0
+          },
+          {
+            "X": 384,
+            "Foot": -384,
+            "Head": -384,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -6144,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 384,
+            "Foot": -128,
+            "Head": 0,
+            "Height": 128
+          },
+          {
+            "X": 560,
+            "Foot": -128,
+            "Head": 0,
+            "Height": 128
+          },
+          {
+            "X": 816,
+            "Foot": 0,
+            "Head": 0,
+            "Height": 0
+          },
+          {
+            "X": 832,
+            "Foot": 0,
+            "Head": 0,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": 23552,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 192,
+            "Foot": -120,
+            "Head": 192,
+            "Height": 312
+          },
+          {
+            "X": 304,
+            "Foot": -64,
+            "Head": 192,
+            "Height": 256
+          },
+          {
+            "X": 320,
+            "Foot": -64,
+            "Head": 192,
+            "Height": 256
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 5120,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1472,
+            "Foot": -56,
+            "Head": 160,
+            "Height": 216
+          },
+          {
+            "X": -1360,
+            "Foot": 0,
+            "Head": 160,
+            "Height": 160
+          },
+          {
+            "X": -1344,
+            "Foot": 0,
+            "Head": 160,
+            "Height": 160
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": 18432,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -320,
+            "Foot": -192,
+            "Head": 320,
+            "Height": 512
+          },
+          {
+            "X": -304,
+            "Foot": -192,
+            "Head": 320,
+            "Height": 512
+          },
+          {
+            "X": -176,
+            "Foot": -256,
+            "Head": 320,
+            "Height": 576
+          },
+          {
+            "X": -128,
+            "Foot": -256,
+            "Head": 320,
+            "Height": 576
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -1024,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1664,
+            "Foot": -128,
+            "Head": 320,
+            "Height": 448
+          },
+          {
+            "X": -1648,
+            "Foot": -128,
+            "Head": 320,
+            "Height": 448
+          },
+          {
+            "X": -1408,
+            "Foot": -248,
+            "Head": 320,
+            "Height": 568
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": 2304,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 256,
+            "Foot": -128,
+            "Head": -128,
+            "Height": 0
+          },
+          {
+            "X": 272,
+            "Foot": -128,
+            "Head": -128,
+            "Height": 0
+          },
+          {
+            "X": 384,
+            "Foot": -184,
+            "Head": -184,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -768,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1664,
+            "Foot": -128,
+            "Head": -128,
+            "Height": 0
+          },
+          {
+            "X": -1648,
+            "Foot": -128,
+            "Head": -128,
+            "Height": 0
+          },
+          {
+            "X": -1408,
+            "Foot": -248,
+            "Head": -248,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": 2048,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -192,
+            "Foot": -440,
+            "Head": -160,
+            "Height": 280
+          },
+          {
+            "X": -80,
+            "Foot": -384,
+            "Head": -160,
+            "Height": 224
+          },
+          {
+            "X": -64,
+            "Foot": -384,
+            "Head": -160,
+            "Height": 224
+          }
+        ]
+      }
+    ],
+    "joints": 1111,
+    "lower": 557,
+    "partial": 282,
+    "turns": 964,
+    "flat": 909,
+    "Ambiguous": 34,
+    "Unsupported": 7,
+    "log": [
+      {
+        "arm": "previous",
+        "digest": "8401feeccec59a5963dad342f0c83736ccb9509f44423bb2310f36643dd57745",
+        "walls": 112528,
+        "floors": 49347,
+        "checks": 0,
+        "caps": 0,
+        "wallMs": 148.1043,
+        "floorMs": 46.8607
+      },
+      {
+        "arm": "tide",
+        "digest": "7c09d7bc662e0249ffd871021f1122d0da783aae83f2d19cae6af85a863b3856",
+        "walls": 424230,
+        "floors": 49347,
+        "checks": 1111,
+        "caps": 2764,
+        "wallMs": 234.3621,
+        "floorMs": 38.8512
+      },
+      {
+        "arm": "basalt",
+        "digest": "43830217218298689cc3aae7fd6d5cef0f9762d03744dc98909921693b91ad14",
+        "walls": 468986,
+        "floors": 43564,
+        "checks": 1111,
+        "caps": 2764,
+        "wallMs": 196.6683,
+        "floorMs": 34.886
+      },
+      {
+        "arm": "porcelain",
+        "digest": "f633f8c12e99dc16e90b0fd278a0fc30aef333765ac4973427fb7ef987b733a4",
+        "walls": 406454,
+        "floors": 25335,
+        "checks": 1111,
+        "caps": 2764,
+        "wallMs": 116.5914,
+        "floorMs": 11.117
+      }
+    ],
+    "baseline": {
+      "Seed": 47,
+      "SolutionFingerprint": "07503a9bb575058e95f8ce99a659a65a7f472b96b870e49f9b2a5737a6edcb6d",
+      "Passed": true,
+      "digest": "56c08ff6e954306c06f726e0855010002f694009ab075758ec6e364f36f9b175",
+      "solveMs": 2264.2953
+    },
+    "cameras": {
+      "door": [
+        [
+          256,
+          -294.4,
+          -82
+        ],
+        [
+          416,
+          -320,
+          -83.2
+        ],
+        76
+      ],
+      "stairs": [
+        [
+          -1310,
+          -59.199997,
+          -210
+        ],
+        [
+          -1480,
+          -32,
+          -202
+        ],
+        76
+      ],
+      "corner": [
+        [
+          -911.8402,
+          172.35072,
+          -146
+        ],
+        [
+          -837,
+          69,
+          -152
+        ],
+        76
+      ],
+      "room": [
+        [
+          -396,
+          -372,
+          111
+        ],
+        [
+          124.055176,
+          -289.63135,
+          82.04043
+        ],
+        76
+      ],
+      "mitre": [
+        [
+          144.80405,
+          -991.196,
+          210
+        ],
+        [
+          224,
+          -912,
+          196
+        ],
+        76
+      ]
+    },
+    "captures": [
+      "fuse-door-previous.png",
+      "fuse-stairs-previous.png",
+      "fuse-corner-previous.png",
+      "fuse-mitre-previous.png",
+      "fuse-door-tide.png",
+      "fuse-stairs-tide.png",
+      "fuse-corner-tide.png",
+      "fuse-room-tide.png",
+      "fuse-mitre-tide.png",
+      "fuse-stairs-basalt.png",
+      "fuse-room-basalt.png",
+      "fuse-mitre-basalt.png",
+      "fuse-stairs-porcelain.png",
+      "fuse-room-porcelain.png",
+      "fuse-mitre-porcelain.png"
+    ],
+    "sight": {
+      "routes": 18,
+      "rays": 177,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 11,
+          "lengthened": 0,
+          "worst": 82.060486
+        },
+        {
+          "arm": "previous",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "tide",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "basalt",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "porcelain",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        }
+      ]
+    },
+    "depth": {
+      "door": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 2049,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 471,
+          "further": 800,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 471,
+          "further": 805,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 437,
+          "further": 762,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 456,
+          "further": 54,
+          "uncovered": []
+        }
+      },
+      "stairs": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1340,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 191,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 191,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 175,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 193,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "corner": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 584,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 8,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 8,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 13,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 7,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "room": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 3193,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 43,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 45,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 39,
+          "uncovered": []
+        }
+      },
+      "mitre": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1,
+          "further": 1,
+          "uncovered": []
+        }
+      }
+    }
+  },
+  "runningman": {
+    "name": "runningman",
+    "seed": 47,
+    "hash": "1F7B73264D7A4703C1BFA118055FD98A4E768BC3B6BA88DA1B9EBD4E60D2A351",
+    "planMs": 73.255,
+    "spans": 1155,
+    "risers": 0,
+    "limited": [],
+    "fitted": [
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -1024,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 256,
+            "Foot": -428,
+            "Head": -96,
+            "Height": 332
+          },
+          {
+            "X": 512,
+            "Foot": -300,
+            "Head": -96,
+            "Height": 204
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -1024,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 512,
+            "Foot": -300,
+            "Head": -256,
+            "Height": 44
+          },
+          {
+            "X": 600,
+            "Foot": -256,
+            "Head": -256,
+            "Height": 0
+          },
+          {
+            "X": 608,
+            "Foot": -256,
+            "Head": -256,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": -1024,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -608,
+            "Foot": -256,
+            "Head": -256,
+            "Height": 0
+          },
+          {
+            "X": -600,
+            "Foot": -256,
+            "Head": -256,
+            "Height": 0
+          },
+          {
+            "X": -512,
+            "Foot": -300,
+            "Head": -256,
+            "Height": 44
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": -1024,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -512,
+            "Foot": -300,
+            "Head": -96,
+            "Height": 204
+          },
+          {
+            "X": -248,
+            "Foot": -432,
+            "Head": -96,
+            "Height": 336
+          },
+          {
+            "X": -240,
+            "Foot": -432,
+            "Head": -96,
+            "Height": 336
+          }
+        ]
+      }
+    ],
+    "joints": 1020,
+    "lower": 493,
+    "partial": 345,
+    "turns": 807,
+    "flat": 840,
+    "Ambiguous": 83,
+    "Unsupported": 28,
+    "log": [
+      {
+        "arm": "previous",
+        "digest": "a00f19e24429e701fdae201821715780d7d3277a8509a15c5ba9000d853a5092",
+        "walls": 69318,
+        "floors": 41451,
+        "checks": 0,
+        "caps": 0,
+        "wallMs": 74.5588,
+        "floorMs": 29.8375
+      },
+      {
+        "arm": "tide",
+        "digest": "fe2e551203ac975e207d92cb7abce30313874ac28b8436a1a794b91b58088f36",
+        "walls": 279975,
+        "floors": 41451,
+        "checks": 1020,
+        "caps": 1703,
+        "wallMs": 138.9075,
+        "floorMs": 29.5903
+      },
+      {
+        "arm": "basalt",
+        "digest": "0be9a7cf7f3f21ef58aadd7d9935ef427b5026cda056c61f75403d1acc71ddd2",
+        "walls": 300673,
+        "floors": 35795,
+        "checks": 1020,
+        "caps": 1703,
+        "wallMs": 130.965,
+        "floorMs": 22.9138
+      },
+      {
+        "arm": "porcelain",
+        "digest": "7ee2cecff49357a8a6df03ec805133fecf7259ad46943a96370eba0f4abb8bc2",
+        "walls": 263629,
+        "floors": 21242,
+        "checks": 1020,
+        "caps": 1703,
+        "wallMs": 116.3234,
+        "floorMs": 18.9915
+      }
+    ],
+    "baseline": {
+      "Seed": 47,
+      "SolutionFingerprint": "badd75e8b14260355b8a1c69b85ddbf2865ff4970b78f66ea0db3d54b4960cc8",
+      "Passed": true,
+      "digest": "7cd4f5deed12eb8efba9d4dd8287d96b4e5f0dba929cbfe1e6229a8fb2dd6dbd",
+      "solveMs": 1704.9393
+    },
+    "cameras": {
+      "door": [
+        [
+          850,
+          510.4,
+          46
+        ],
+        [
+          640,
+          544,
+          56
+        ],
+        76
+      ],
+      "stairs": [
+        [
+          29.76,
+          -150,
+          -386
+        ],
+        [
+          0,
+          -336,
+          -374
+        ],
+        76
+      ],
+      "corner": [
+        [
+          44.350723,
+          -1136.1598,
+          -82
+        ],
+        [
+          -59,
+          -1211,
+          -56
+        ],
+        76
+      ],
+      "room": [
+        [
+          108,
+          180,
+          688.3704
+        ],
+        [
+          -436.0451,
+          93.831635,
+          658.07495
+        ],
+        76
+      ],
+      "soffit": [
+        [
+          28,
+          -374,
+          -316
+        ],
+        [
+          -62,
+          -535,
+          -258
+        ],
+        76
+      ],
+      "mitre": [
+        [
+          885.13947,
+          -440.5255,
+          242
+        ],
+        [
+          928,
+          -544,
+          228
+        ],
+        76
+      ]
+    },
+    "captures": [
+      "runningman-door-previous.png",
+      "runningman-stairs-previous.png",
+      "runningman-corner-previous.png",
+      "runningman-room-previous.png",
+      "runningman-soffit-previous.png",
+      "runningman-mitre-previous.png",
+      "runningman-door-tide.png",
+      "runningman-stairs-tide.png",
+      "runningman-corner-tide.png",
+      "runningman-room-tide.png",
+      "runningman-soffit-tide.png",
+      "runningman-mitre-tide.png",
+      "runningman-stairs-basalt.png",
+      "runningman-room-basalt.png",
+      "runningman-soffit-basalt.png",
+      "runningman-mitre-basalt.png",
+      "runningman-stairs-porcelain.png",
+      "runningman-room-porcelain.png",
+      "runningman-soffit-porcelain.png",
+      "runningman-mitre-porcelain.png"
+    ],
+    "sight": {
+      "routes": 16,
+      "rays": 214,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 11,
+          "lengthened": 0,
+          "worst": 471.73013
+        },
+        {
+          "arm": "previous",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "tide",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "basalt",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "porcelain",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        }
+      ]
+    },
+    "depth": {
+      "door": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 4707,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 1,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": [
+            154855
+          ]
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "stairs": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 9276,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 675,
+          "further": 7899,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 675,
+          "further": 7982,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 623,
+          "further": 2507,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 683,
+          "further": 2377,
+          "uncovered": []
+        }
+      },
+      "corner": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 247,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "room": {
+        "baseline": {
+          "lost": 0,
+          "gained": 428,
+          "closer": 12576,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 1,
+          "closer": 5,
+          "further": 131,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 46,
+          "closer": 170,
+          "further": 195,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 46,
+          "closer": 170,
+          "further": 159,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 46,
+          "closer": 170,
+          "further": 146,
+          "uncovered": []
+        }
+      },
+      "soffit": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 6787,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1716,
+          "further": 93,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1716,
+          "further": 85,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1607,
+          "further": 84,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 4,
+          "gained": 0,
+          "closer": 1735,
+          "further": 76,
+          "uncovered": []
+        }
+      },
+      "mitre": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 14,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      }
+    }
+  },
+  "catharsis": {
+    "name": "catharsis",
+    "seed": 47,
+    "hash": "509243EDCE0E318F2D77EBE8148130CCA0E0C7CD38AD4269EFC3D55174953C9E",
+    "planMs": 146.126,
+    "spans": 2115,
+    "risers": 0,
+    "limited": [
+      3851
+    ],
+    "fitted": [],
+    "joints": 1650,
+    "lower": 837,
+    "partial": 570,
+    "turns": 1336,
+    "flat": 1290,
+    "Ambiguous": 27,
+    "Unsupported": 9,
+    "log": [
+      {
+        "arm": "previous",
+        "digest": "42b7af2eef06f32f9e2c218a6e5b01f89fe35f2c898a4b74b870a11f54fa9106",
+        "walls": 210081,
+        "floors": 117036,
+        "checks": 0,
+        "caps": 0,
+        "wallMs": 206.4002,
+        "floorMs": 88.9084
+      },
+      {
+        "arm": "tide",
+        "digest": "16609cf31957d1b77d961d7ef656197194b5b520b7598da45f529630337c45b3",
+        "walls": 546760,
+        "floors": 117036,
+        "checks": 1650,
+        "caps": 2687,
+        "wallMs": 226.504,
+        "floorMs": 82.8094
+      },
+      {
+        "arm": "basalt",
+        "digest": "889677835d0df755285cd3b4d76e45f2dcf602554176be1992ffab55b6036f34",
+        "walls": 607504,
+        "floors": 98499,
+        "checks": 1650,
+        "caps": 2687,
+        "wallMs": 212.8108,
+        "floorMs": 30.7672
+      },
+      {
+        "arm": "porcelain",
+        "digest": "fa2bf566b5714bb08fd10386e9b00385d5a610c8f479c5a71f0ce8e707093482",
+        "walls": 514288,
+        "floors": 55100,
+        "checks": 1650,
+        "caps": 2687,
+        "wallMs": 95.1704,
+        "floorMs": 10.7197
+      }
+    ],
+    "baseline": {
+      "Seed": 47,
+      "SolutionFingerprint": "d56f04f23ed15c4179f2cfb882bfe2a18fa7f3fa78fed7b5985d4238a2a10375",
+      "Passed": true,
+      "digest": "a6dc18ba31370297adbb268587264c9e85b89036f663ab8a2846f8ae897a1631",
+      "solveMs": 12890.0868
+    },
+    "cameras": {
+      "stairs": [
+        [
+          683.19995,
+          1850.924,
+          -242
+        ],
+        [
+          894.6,
+          1817.1,
+          -202
+        ],
+        76
+      ],
+      "corner": [
+        [
+          -1432.4492,
+          1923.0402,
+          -40.399994
+        ],
+        [
+          -1535.7999,
+          1848.2,
+          -46.399994
+        ],
+        76
+      ],
+      "room": [
+        [
+          144,
+          3312,
+          -162.95032
+        ],
+        [
+          222.65967,
+          3233.3403,
+          -169.0686
+        ],
+        76
+      ],
+      "mitre": [
+        [
+          -62.673622,
+          -864.31946,
+          366.8
+        ],
+        [
+          -86.399994,
+          -921.6,
+          352.8
+        ],
+        76
+      ]
+    },
+    "captures": [
+      "catharsis-stairs-previous.png",
+      "catharsis-corner-previous.png",
+      "catharsis-mitre-previous.png",
+      "catharsis-stairs-tide.png",
+      "catharsis-corner-tide.png",
+      "catharsis-room-tide.png",
+      "catharsis-mitre-tide.png",
+      "catharsis-stairs-basalt.png",
+      "catharsis-room-basalt.png",
+      "catharsis-mitre-basalt.png",
+      "catharsis-stairs-porcelain.png",
+      "catharsis-room-porcelain.png",
+      "catharsis-mitre-porcelain.png"
+    ],
+    "sight": {
+      "routes": 18,
+      "rays": 192,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 5,
+          "lengthened": 0,
+          "worst": 3.3469162
+        },
+        {
+          "arm": "previous",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "tide",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "basalt",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "porcelain",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        }
+      ]
+    },
+    "depth": {
+      "stairs": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 6160,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 6,
+          "gained": 0,
+          "closer": 200,
+          "further": 4,
+          "uncovered": [
+            122191,
+            194236
+          ]
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 197,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 218,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 182,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "corner": {
+        "baseline": {
+          "lost": 0,
+          "gained": 226,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 5,
+          "gained": 297,
+          "closer": 0,
+          "further": 0,
+          "uncovered": [
+            397,
+            1197,
+            1997,
+            2797,
+            3597
+          ]
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 297,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 293,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 293,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "room": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 4014,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "mitre": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 3891,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      }
+    }
+  },
+  "afterslime": {
+    "name": "afterslime",
+    "seed": 47,
+    "hash": "6ECB2251C46B201B3C85F13366C0F869CADCE7B087F2E5A721E40DB8AB573DE7",
+    "planMs": 299.6087,
+    "spans": 3060,
+    "risers": 3,
+    "limited": [],
+    "fitted": [
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": -18432,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -192,
+            "Foot": 256,
+            "Head": 512,
+            "Height": 256
+          },
+          {
+            "X": -144,
+            "Foot": 256,
+            "Head": 512,
+            "Height": 256
+          },
+          {
+            "X": -128,
+            "Foot": 264,
+            "Head": 512,
+            "Height": 248
+          },
+          {
+            "X": -48,
+            "Foot": 304,
+            "Head": 512,
+            "Height": 208
+          },
+          {
+            "X": -32,
+            "Foot": 304,
+            "Head": 512,
+            "Height": 208
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": 5120,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1280,
+            "Foot": 0,
+            "Head": 64,
+            "Height": 64
+          },
+          {
+            "X": -1232,
+            "Foot": 0,
+            "Head": 64,
+            "Height": 64
+          },
+          {
+            "X": -1200,
+            "Foot": 16,
+            "Head": 64,
+            "Height": 48
+          },
+          {
+            "X": -1184,
+            "Foot": 24,
+            "Head": 64,
+            "Height": 40
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": -13312,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 1184,
+            "Foot": 24,
+            "Head": 64,
+            "Height": 40
+          },
+          {
+            "X": 1200,
+            "Foot": 16,
+            "Head": 64,
+            "Height": 48
+          },
+          {
+            "X": 1232,
+            "Foot": 0,
+            "Head": 64,
+            "Height": 64
+          },
+          {
+            "X": 1280,
+            "Foot": 0,
+            "Head": 64,
+            "Height": 64
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": 14336,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 32,
+            "Foot": 304,
+            "Head": 512,
+            "Height": 208
+          },
+          {
+            "X": 48,
+            "Foot": 304,
+            "Head": 512,
+            "Height": 208
+          },
+          {
+            "X": 128,
+            "Foot": 264,
+            "Head": 512,
+            "Height": 248
+          },
+          {
+            "X": 144,
+            "Foot": 256,
+            "Head": 512,
+            "Height": 256
+          },
+          {
+            "X": 192,
+            "Foot": 256,
+            "Head": 512,
+            "Height": 256
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": -27648,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1872,
+            "Foot": 496,
+            "Head": 784,
+            "Height": 288
+          },
+          {
+            "X": -1560,
+            "Foot": 392,
+            "Head": 784,
+            "Height": 392
+          },
+          {
+            "X": -1536,
+            "Foot": 384,
+            "Head": 784,
+            "Height": 400
+          },
+          {
+            "X": -1472,
+            "Foot": 384,
+            "Head": 784,
+            "Height": 400
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 14336,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1600,
+            "Foot": -72,
+            "Head": 137.125,
+            "Height": 209.125
+          },
+          {
+            "X": -1392,
+            "Foot": -176,
+            "Head": 47.98661,
+            "Height": 223.9866
+          },
+          {
+            "X": -1360,
+            "Foot": -192,
+            "Head": 34.27615,
+            "Height": 226.27615
+          },
+          {
+            "X": -1280,
+            "Foot": -192,
+            "Head": 0,
+            "Height": 192
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": 23552,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 1536,
+            "Foot": 384,
+            "Head": 544,
+            "Height": 160
+          },
+          {
+            "X": 1560,
+            "Foot": 392,
+            "Head": 544,
+            "Height": 152
+          },
+          {
+            "X": 1872,
+            "Foot": 496,
+            "Head": 544,
+            "Height": 48
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": 6144,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 704,
+            "Foot": 240,
+            "Head": 256,
+            "Height": 16
+          },
+          {
+            "X": 728,
+            "Foot": 240,
+            "Head": 244,
+            "Height": 4
+          },
+          {
+            "X": 960,
+            "Foot": 124,
+            "Head": 128,
+            "Height": 4
+          }
+        ]
+      }
+    ],
+    "joints": 1612,
+    "lower": 828,
+    "partial": 449,
+    "turns": 1286,
+    "flat": 1319,
+    "Ambiguous": 54,
+    "Unsupported": 2,
+    "log": [
+      {
+        "arm": "previous",
+        "digest": "977dcdb9049a4081390cb3b045510ec39dfb19bfd1ced06db438a2fbc12f3ed9",
+        "walls": 174770,
+        "floors": 147176,
+        "checks": 0,
+        "caps": 0,
+        "wallMs": 201.9357,
+        "floorMs": 106.1857
+      },
+      {
+        "arm": "tide",
+        "digest": "7e109231964d73bc931e078f6b12b708748e9c8d761062af1ba1bece748cb16d",
+        "walls": 720421,
+        "floors": 147176,
+        "checks": 1612,
+        "caps": 3795,
+        "wallMs": 383.7392,
+        "floorMs": 42.0095
+      },
+      {
+        "arm": "basalt",
+        "digest": "93ac20353177e23342fff1d715775fd3df7c6cd359649cc09e0d3d9d837490d3",
+        "walls": 812817,
+        "floors": 126451,
+        "checks": 1612,
+        "caps": 3795,
+        "wallMs": 252.531,
+        "floorMs": 31.1821
+      },
+      {
+        "arm": "porcelain",
+        "digest": "ce62fb25831d96809fefa7b4eecb78542c0221bd529df1a8e123ecdea9e938cc",
+        "walls": 678137,
+        "floors": 73593,
+        "checks": 1612,
+        "caps": 3795,
+        "wallMs": 159.1504,
+        "floorMs": 18.9288
+      }
+    ],
+    "baseline": {
+      "Seed": 47,
+      "SolutionFingerprint": "06036619ea705993f57d429cfafc617636010f8db24127700f967a0e6d7f476a",
+      "Passed": true,
+      "digest": "af3b29aedb8cfcf91ef1ba6fc570be59e818a54ef44b9a5f24de27335a92f13b",
+      "solveMs": 2858.6871
+    },
+    "cameras": {
+      "stairs": [
+        [
+          984,
+          -1278,
+          -146
+        ],
+        [
+          944,
+          -1528,
+          -98
+        ],
+        76
+      ],
+      "corner": [
+        [
+          1363.6493,
+          -1935.8402,
+          46
+        ],
+        [
+          1467,
+          -1861,
+          40
+        ],
+        76
+      ],
+      "room": [
+        [
+          620,
+          -660,
+          -146
+        ],
+        [
+          385.81323,
+          -1119.6178,
+          -174.37125
+        ],
+        76
+      ],
+      "mitre": [
+        [
+          1592.8041,
+          -5140.804,
+          370
+        ],
+        [
+          1672,
+          -5220,
+          356
+        ],
+        76
+      ]
+    },
+    "captures": [
+      "afterslime-stairs-previous.png",
+      "afterslime-mitre-previous.png",
+      "afterslime-stairs-tide.png",
+      "afterslime-corner-tide.png",
+      "afterslime-room-tide.png",
+      "afterslime-mitre-tide.png",
+      "afterslime-stairs-basalt.png",
+      "afterslime-room-basalt.png",
+      "afterslime-mitre-basalt.png",
+      "afterslime-stairs-porcelain.png",
+      "afterslime-room-porcelain.png",
+      "afterslime-mitre-porcelain.png"
+    ],
+    "sight": {
+      "routes": 20,
+      "rays": 184,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "previous",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "tide",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "basalt",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "porcelain",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        }
+      ]
+    },
+    "depth": {
+      "stairs": {
+        "baseline": {
+          "lost": 0,
+          "gained": 9,
+          "closer": 548,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 1,
+          "closer": 1051,
+          "further": 327,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 1,
+          "closer": 1051,
+          "further": 700,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 1,
+          "closer": 1097,
+          "further": 131,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 1,
+          "closer": 884,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "corner": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 6,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "room": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 332,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 293,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 293,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 278,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 304,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "mitre": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 7,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      }
+    }
+  },
+  "atelier": {
+    "name": "atelier",
+    "seed": 47,
+    "hash": "2AC6276253C58E85B5F137E790709A023403FBD42DE93F6DEA19FF6113FCE49E",
+    "planMs": 172.1885,
+    "spans": 1328,
+    "risers": 0,
+    "limited": [],
+    "fitted": [
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -22528,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -960,
+            "Foot": 96,
+            "Head": 320,
+            "Height": 224
+          },
+          {
+            "X": -944,
+            "Foot": 96,
+            "Head": 320,
+            "Height": 224
+          },
+          {
+            "X": -880,
+            "Foot": 64,
+            "Head": 320,
+            "Height": 256
+          },
+          {
+            "X": -448,
+            "Foot": 64,
+            "Head": 320,
+            "Height": 256
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 17920,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 896,
+            "Foot": 72,
+            "Head": 128,
+            "Height": 56
+          },
+          {
+            "X": 1008,
+            "Foot": 128,
+            "Head": 128,
+            "Height": 0
+          },
+          {
+            "X": 1024,
+            "Foot": 128,
+            "Head": 128,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -28672,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -768,
+            "Foot": 320,
+            "Head": 320,
+            "Height": 0
+          },
+          {
+            "X": -752,
+            "Foot": 320,
+            "Head": 320,
+            "Height": 0
+          },
+          {
+            "X": -704,
+            "Foot": 296,
+            "Head": 320,
+            "Height": 24
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -28672,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -704,
+            "Foot": 296,
+            "Head": 576,
+            "Height": 280
+          },
+          {
+            "X": -640,
+            "Foot": 264,
+            "Head": 576,
+            "Height": 312
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -28672,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -640,
+            "Foot": 264,
+            "Head": 320,
+            "Height": 56
+          },
+          {
+            "X": -512,
+            "Foot": 200,
+            "Head": 320,
+            "Height": 120
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": 20480,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -832,
+            "Foot": 136,
+            "Head": 256,
+            "Height": 120
+          },
+          {
+            "X": -768,
+            "Foot": 168,
+            "Head": 256,
+            "Height": 88
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": 20480,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -768,
+            "Foot": 168,
+            "Head": 576,
+            "Height": 408
+          },
+          {
+            "X": -576,
+            "Foot": 264,
+            "Head": 576,
+            "Height": 312
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": 20480,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -512,
+            "Foot": 296,
+            "Head": 576,
+            "Height": 280
+          },
+          {
+            "X": -480,
+            "Foot": 312,
+            "Head": 576,
+            "Height": 264
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 26624,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 448,
+            "Foot": 192,
+            "Head": 320,
+            "Height": 128
+          },
+          {
+            "X": 496,
+            "Foot": 192,
+            "Head": 320,
+            "Height": 128
+          },
+          {
+            "X": 752,
+            "Foot": 320,
+            "Head": 320,
+            "Height": 0
+          },
+          {
+            "X": 768,
+            "Foot": 320,
+            "Head": 320,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": -24576,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1152,
+            "Foot": 328,
+            "Head": 384,
+            "Height": 56
+          },
+          {
+            "X": -1040,
+            "Foot": 384,
+            "Head": 384,
+            "Height": 0
+          },
+          {
+            "X": -1024,
+            "Foot": 384,
+            "Head": 384,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": 22528,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 1024,
+            "Foot": 384,
+            "Head": 384,
+            "Height": 0
+          },
+          {
+            "X": 1040,
+            "Foot": 384,
+            "Head": 384,
+            "Height": 0
+          },
+          {
+            "X": 1152,
+            "Foot": 328,
+            "Head": 384,
+            "Height": 56
+          }
+        ]
+      }
+    ],
+    "joints": 883,
+    "lower": 425,
+    "partial": 371,
+    "turns": 574,
+    "flat": 742,
+    "Ambiguous": 2,
+    "Unsupported": 0,
+    "log": [
+      {
+        "arm": "previous",
+        "digest": "382c1259ed248c72dd37b2b8318b52fb13d2423eb9c5e82ebd40de65d501a4ed",
+        "walls": 111876,
+        "floors": 80817,
+        "checks": 0,
+        "caps": 0,
+        "wallMs": 167.6205,
+        "floorMs": 60.4737
+      },
+      {
+        "arm": "tide",
+        "digest": "8882a2fe296a0dd4f82057c2549c353b0e5b69978fe07b1041eb153aed06b8cf",
+        "walls": 340027,
+        "floors": 80817,
+        "checks": 883,
+        "caps": 2338,
+        "wallMs": 191.9691,
+        "floorMs": 75.1014
+      },
+      {
+        "arm": "basalt",
+        "digest": "8a4aa1b60c7341ee1c72e1d4e2133402ea36c59d1578f222fc52a715378c5a6d",
+        "walls": 369131,
+        "floors": 68781,
+        "checks": 883,
+        "caps": 2338,
+        "wallMs": 202.0011,
+        "floorMs": 47.6207
+      },
+      {
+        "arm": "porcelain",
+        "digest": "d0d08707b3820a3c16590f4e94bdd9111eecfac45b3a549a797f0b22978acf78",
+        "walls": 321823,
+        "floors": 39787,
+        "checks": 883,
+        "caps": 2338,
+        "wallMs": 66.2566,
+        "floorMs": 8.7318
+      }
+    ],
+    "baseline": {
+      "Seed": 47,
+      "SolutionFingerprint": "db346dbe137574c14d43bb8450635ad22b4c72156e1f3bf5731aeafa6fdfb7a7",
+      "Passed": true,
+      "digest": "ef59d2bdc56827131ffb603514adda1b319cae52c1de65cd22fcf5570d738277",
+      "solveMs": 1995.6048
+    },
+    "cameras": {
+      "door": [
+        [
+          772.80005,
+          -171.2001,
+          238
+        ],
+        [
+          672.00006,
+          -32.00007,
+          243.2
+        ],
+        76
+      ],
+      "stairs": [
+        [
+          1238.08,
+          798,
+          110
+        ],
+        [
+          1264,
+          960,
+          114
+        ],
+        76
+      ],
+      "corner": [
+        [
+          -1555.6493,
+          271.84018,
+          46
+        ],
+        [
+          -1659,
+          197,
+          32
+        ],
+        76
+      ],
+      "room": [
+        [
+          -540,
+          492,
+          430
+        ],
+        [
+          -30.646423,
+          411.3264,
+          401.63635
+        ],
+        76
+      ],
+      "mitre": [
+        [
+          1656.5255,
+          442.86053,
+          658
+        ],
+        [
+          1760,
+          400,
+          644
+        ],
+        76
+      ]
+    },
+    "captures": [
+      "atelier-stairs-previous.png",
+      "atelier-mitre-previous.png",
+      "atelier-door-tide.png",
+      "atelier-stairs-tide.png",
+      "atelier-corner-tide.png",
+      "atelier-room-tide.png",
+      "atelier-mitre-tide.png",
+      "atelier-stairs-basalt.png",
+      "atelier-room-basalt.png",
+      "atelier-mitre-basalt.png",
+      "atelier-stairs-porcelain.png",
+      "atelier-room-porcelain.png",
+      "atelier-mitre-porcelain.png"
+    ],
+    "sight": {
+      "routes": 16,
+      "rays": 137,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 9,
+          "lengthened": 0,
+          "worst": 731.6771
+        },
+        {
+          "arm": "previous",
+          "shortened": 3,
+          "lengthened": 0,
+          "worst": 211.9191
+        },
+        {
+          "arm": "tide",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "basalt",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        },
+        {
+          "arm": "porcelain",
+          "shortened": 0,
+          "lengthened": 2,
+          "worst": 0
+        }
+      ]
+    },
+    "depth": {
+      "door": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 708,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 6,
+          "further": 569,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 817,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 1,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "stairs": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 533,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 405,
+          "further": 329,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 405,
+          "further": 393,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 376,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 324,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "corner": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 550,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "room": {
+        "baseline": {
+          "lost": 0,
+          "gained": 14,
+          "closer": 9197,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 2,
+          "gained": 93,
+          "closer": 941,
+          "further": 4,
+          "uncovered": [
+            38713,
+            53948
+          ]
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 93,
+          "closer": 940,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 93,
+          "closer": 938,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 93,
+          "closer": 939,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "mitre": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 204,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 7,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": [
+            333204,
+            334004,
+            334804,
+            335604,
+            336404,
+            337204
+          ]
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      }
+    }
+  },
+  "stormkeep": {
+    "name": "stormkeep",
+    "seed": 47,
+    "hash": "A5161C656A816DA36FC3B05CCA5008C899906B5DA1B072FC6109CDB61B97DE52",
+    "planMs": 94.9206,
+    "spans": 774,
+    "risers": 0,
+    "limited": [],
+    "fitted": [
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -2048,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -384,
+            "Foot": -32,
+            "Head": -32,
+            "Height": 0
+          },
+          {
+            "X": -352,
+            "Foot": -40,
+            "Head": -32,
+            "Height": 8
+          },
+          {
+            "X": -192,
+            "Foot": -120,
+            "Head": -32,
+            "Height": 88
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": -1024,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 192,
+            "Foot": -120,
+            "Head": -32,
+            "Height": 88
+          },
+          {
+            "X": 352,
+            "Foot": -40,
+            "Head": -32,
+            "Height": 8
+          },
+          {
+            "X": 384,
+            "Foot": -32,
+            "Head": -32,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": 12288,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -928,
+            "Foot": 56,
+            "Head": 64,
+            "Height": 8
+          },
+          {
+            "X": -912,
+            "Foot": 56,
+            "Head": 56,
+            "Height": 0
+          },
+          {
+            "X": -752,
+            "Foot": -24,
+            "Head": -24,
+            "Height": 0
+          },
+          {
+            "X": -736,
+            "Foot": -32,
+            "Head": -32,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": 9728,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 192,
+            "Foot": 56,
+            "Head": 64,
+            "Height": 8
+          },
+          {
+            "X": 208,
+            "Foot": 56,
+            "Head": 56,
+            "Height": 0
+          },
+          {
+            "X": 368,
+            "Foot": -24,
+            "Head": -24,
+            "Height": 0
+          },
+          {
+            "X": 384,
+            "Foot": -32,
+            "Head": -32,
+            "Height": 0
+          }
+        ]
+      }
+    ],
+    "joints": 669,
+    "lower": 324,
+    "partial": 229,
+    "turns": 498,
+    "flat": 529,
+    "Ambiguous": 31,
+    "Unsupported": 0,
+    "log": [
+      {
+        "arm": "previous",
+        "digest": "bb9bd98e48014e9cd83a6ba05aba08a7f057a87a61759e4fcf1d5270d738fc84",
+        "walls": 69815,
+        "floors": 57875,
+        "checks": 0,
+        "caps": 0,
+        "wallMs": 75.017,
+        "floorMs": 48.6053
+      },
+      {
+        "arm": "tide",
+        "digest": "80a3f67d727e0471600605d1340f6e3cbde80e11b55397cf2e13ab85e3b320d7",
+        "walls": 211230,
+        "floors": 57875,
+        "checks": 669,
+        "caps": 1237,
+        "wallMs": 127.1807,
+        "floorMs": 46.74
+      },
+      {
+        "arm": "basalt",
+        "digest": "df5d67ed2226ec170ae0ba0ecb992b5b7235d9abbda7964d82e6c26cea71dc04",
+        "walls": 241732,
+        "floors": 52348,
+        "checks": 669,
+        "caps": 1237,
+        "wallMs": 137.1078,
+        "floorMs": 42.195
+      },
+      {
+        "arm": "porcelain",
+        "digest": "e5ea95c988c4e260cc193be0b5a28bcc903a9538fbadf97bbc7c857c5594a65c",
+        "walls": 192102,
+        "floors": 30423,
+        "checks": 669,
+        "caps": 1237,
+        "wallMs": 92.0645,
+        "floorMs": 27.3485
+      }
+    ],
+    "baseline": {
+      "Seed": 47,
+      "SolutionFingerprint": "61df49015c90f18d0b8c2889a89d69076d959a7abc409bbec6ee790e92cc6eed",
+      "Passed": true,
+      "digest": "aca1f55ede6148e5846fcf696ffc8cd0521751c5411d30869abdcb934db3933a",
+      "solveMs": 2130.5609
+    },
+    "cameras": {
+      "stairs": [
+        [
+          -713.28,
+          542,
+          14
+        ],
+        [
+          -672,
+          800,
+          58
+        ],
+        76
+      ],
+      "corner": [
+        [
+          1427.6493,
+          624.1598,
+          14
+        ],
+        [
+          1531,
+          699,
+          8
+        ],
+        76
+      ],
+      "room": [
+        [
+          1164,
+          -636,
+          14
+        ],
+        [
+          1279.3126,
+          92.05524,
+          -26.542175
+        ],
+        76
+      ],
+      "mitre": [
+        [
+          -432.80405,
+          -1295.1959,
+          -238
+        ],
+        [
+          -512,
+          -1216,
+          -252
+        ],
+        76
+      ]
+    },
+    "captures": [
+      "stormkeep-stairs-previous.png",
+      "stormkeep-corner-previous.png",
+      "stormkeep-mitre-previous.png",
+      "stormkeep-stairs-tide.png",
+      "stormkeep-corner-tide.png",
+      "stormkeep-room-tide.png",
+      "stormkeep-mitre-tide.png",
+      "stormkeep-stairs-basalt.png",
+      "stormkeep-room-basalt.png",
+      "stormkeep-mitre-basalt.png",
+      "stormkeep-stairs-porcelain.png",
+      "stormkeep-room-porcelain.png",
+      "stormkeep-mitre-porcelain.png"
+    ],
+    "sight": {
+      "routes": 64,
+      "rays": 832,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 12,
+          "lengthened": 0,
+          "worst": 9.862915
+        },
+        {
+          "arm": "previous",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "tide",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "basalt",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "porcelain",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        }
+      ]
+    },
+    "depth": {
+      "stairs": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 2209,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 117,
+          "further": 296,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 117,
+          "further": 267,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 105,
+          "further": 269,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 112,
+          "further": 264,
+          "uncovered": []
+        }
+      },
+      "corner": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 181,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "room": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 7077,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 292,
+          "further": 4338,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 292,
+          "further": 4323,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 282,
+          "further": 1628,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 282,
+          "further": 1084,
+          "uncovered": []
+        }
+      },
+      "mitre": {
+        "baseline": {
+          "lost": 0,
+          "gained": 297,
+          "closer": 8415,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      }
+    }
+  },
+  "solarium": {
+    "name": "solarium",
+    "seed": 47,
+    "hash": "DF2D4D7B9F2D4BD3F5D5810ABC78E3D272903AFD7D304AE1AE328638353F641A",
+    "planMs": 114.4473,
+    "spans": 1109,
+    "risers": 2,
+    "limited": [],
+    "fitted": [
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -11776,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 384,
+            "Foot": 0,
+            "Head": 8,
+            "Height": 8
+          },
+          {
+            "X": 468,
+            "Foot": 56,
+            "Head": 64,
+            "Height": 8
+          },
+          {
+            "X": 480,
+            "Foot": 64,
+            "Head": 64,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -11776,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 576,
+            "Foot": 64,
+            "Head": 72,
+            "Height": 8
+          },
+          {
+            "X": 696,
+            "Foot": 144,
+            "Head": 152,
+            "Height": 8
+          },
+          {
+            "X": 708,
+            "Foot": 152,
+            "Head": 152,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -11776,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 2224,
+            "Foot": 88,
+            "Head": 88,
+            "Height": 0
+          },
+          {
+            "X": 2368,
+            "Foot": 184,
+            "Head": 184,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 9728,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -2368,
+            "Foot": 184,
+            "Head": 184,
+            "Height": 0
+          },
+          {
+            "X": -2224,
+            "Foot": 88,
+            "Head": 88,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 9728,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -708,
+            "Foot": 152,
+            "Head": 152,
+            "Height": 0
+          },
+          {
+            "X": -696,
+            "Foot": 144,
+            "Head": 152,
+            "Height": 8
+          },
+          {
+            "X": -576,
+            "Foot": 64,
+            "Head": 72,
+            "Height": 8
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 9728,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -480,
+            "Foot": 64,
+            "Head": 64,
+            "Height": 0
+          },
+          {
+            "X": -468,
+            "Foot": 56,
+            "Head": 64,
+            "Height": 8
+          },
+          {
+            "X": -384,
+            "Foot": 0,
+            "Head": 8,
+            "Height": 8
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -7680,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 384,
+            "Foot": 0,
+            "Head": 8,
+            "Height": 8
+          },
+          {
+            "X": 468,
+            "Foot": 56,
+            "Head": 64,
+            "Height": 8
+          },
+          {
+            "X": 480,
+            "Foot": 64,
+            "Head": 64,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -7680,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 576,
+            "Foot": 64,
+            "Head": 72,
+            "Height": 8
+          },
+          {
+            "X": 696,
+            "Foot": 144,
+            "Head": 152,
+            "Height": 8
+          },
+          {
+            "X": 708,
+            "Foot": 152,
+            "Head": 152,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 5632,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -708,
+            "Foot": 152,
+            "Head": 152,
+            "Height": 0
+          },
+          {
+            "X": -696,
+            "Foot": 144,
+            "Head": 152,
+            "Height": 8
+          },
+          {
+            "X": -576,
+            "Foot": 64,
+            "Head": 72,
+            "Height": 8
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": 5632,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -480,
+            "Foot": 64,
+            "Head": 64,
+            "Height": 0
+          },
+          {
+            "X": -468,
+            "Foot": 56,
+            "Head": 64,
+            "Height": 8
+          },
+          {
+            "X": -384,
+            "Foot": 0,
+            "Head": 8,
+            "Height": 8
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": 16384,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -192,
+            "Foot": 88,
+            "Head": 288,
+            "Height": 200
+          },
+          {
+            "X": -176,
+            "Foot": 88,
+            "Head": 288,
+            "Height": 200
+          },
+          {
+            "X": -160,
+            "Foot": 102.75,
+            "Head": 288,
+            "Height": 185.25
+          },
+          {
+            "X": -96,
+            "Foot": 142.15,
+            "Head": 384,
+            "Height": 241.85
+          },
+          {
+            "X": -88,
+            "Foot": 147.075,
+            "Head": 384,
+            "Height": 236.925
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": -18432,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 88,
+            "Foot": 147.075,
+            "Head": 384,
+            "Height": 236.925
+          },
+          {
+            "X": 96,
+            "Foot": 142.15,
+            "Head": 384,
+            "Height": 241.85
+          },
+          {
+            "X": 160,
+            "Foot": 102.75,
+            "Head": 288,
+            "Height": 185.25
+          },
+          {
+            "X": 176,
+            "Foot": 88,
+            "Head": 288,
+            "Height": 200
+          },
+          {
+            "X": 192,
+            "Foot": 88,
+            "Head": 288,
+            "Height": 200
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": -65536,
+          "D": 16640,
+          "N": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          },
+          "U": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -176,
+            "Foot": 88,
+            "Head": 92.875,
+            "Height": 4.875
+          },
+          {
+            "X": -85,
+            "Foot": 144,
+            "Head": 148.92058,
+            "Height": 4.920578
+          },
+          {
+            "X": -80,
+            "Foot": 144,
+            "Head": 152,
+            "Height": 8
+          },
+          {
+            "X": -72,
+            "Foot": 144,
+            "Head": 152,
+            "Height": 8
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": -65536,
+          "Y": 0,
+          "D": -2304,
+          "N": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": -1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 1344,
+            "Foot": 152,
+            "Head": 152,
+            "Height": 0
+          },
+          {
+            "X": 1360,
+            "Foot": 141.33333,
+            "Head": 152,
+            "Height": 10.666672
+          },
+          {
+            "X": 1440,
+            "Foot": 88,
+            "Head": 98.625,
+            "Height": 10.625
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 65536,
+          "Y": 0,
+          "D": -512,
+          "N": {
+            "X": 1,
+            "Y": 0,
+            "Z": 0
+          },
+          "U": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": -1440,
+            "Foot": 88,
+            "Head": 98.625,
+            "Height": 10.625
+          },
+          {
+            "X": -1360,
+            "Foot": 141.33333,
+            "Head": 152,
+            "Height": 10.666672
+          },
+          {
+            "X": -1344,
+            "Foot": 152,
+            "Head": 152,
+            "Height": 0
+          }
+        ]
+      },
+      {
+        "Wall": {
+          "X": 0,
+          "Y": 65536,
+          "D": -18176,
+          "N": {
+            "X": 0,
+            "Y": 1,
+            "Z": 0
+          },
+          "U": {
+            "X": -1,
+            "Y": 0,
+            "Z": 0
+          }
+        },
+        "Nodes": [
+          {
+            "X": 72,
+            "Foot": 144,
+            "Head": 152,
+            "Height": 8
+          },
+          {
+            "X": 80,
+            "Foot": 144,
+            "Head": 152,
+            "Height": 8
+          },
+          {
+            "X": 85,
+            "Foot": 144,
+            "Head": 148.92058,
+            "Height": 4.920578
+          },
+          {
+            "X": 176,
+            "Foot": 88,
+            "Head": 92.875,
+            "Height": 4.875
+          }
+        ]
+      }
+    ],
+    "joints": 977,
+    "lower": 466,
+    "partial": 388,
+    "turns": 750,
+    "flat": 758,
+    "Ambiguous": 60,
+    "Unsupported": 2,
+    "log": [
+      {
+        "arm": "previous",
+        "digest": "6b5f861b2ace5b4877fab55b4216ca58c1dd631d7fb5e416c0f9fcea96537e92",
+        "walls": 97822,
+        "floors": 68889,
+        "checks": 0,
+        "caps": 0,
+        "wallMs": 103.5148,
+        "floorMs": 59.9144
+      },
+      {
+        "arm": "tide",
+        "digest": "5d42bccc529938159fcaab7ae4a691a8baf89cf84cb34230e5e8c973c198dec0",
+        "walls": 316190,
+        "floors": 68889,
+        "checks": 977,
+        "caps": 1553,
+        "wallMs": 191.428,
+        "floorMs": 76.9625
+      },
+      {
+        "arm": "basalt",
+        "digest": "9ad671fd6843039849c4df5209746cd1ede66f5a84b424d373e5b2cf56b296c5",
+        "walls": 355904,
+        "floors": 61055,
+        "checks": 977,
+        "caps": 1553,
+        "wallMs": 174.6605,
+        "floorMs": 58.7356
+      },
+      {
+        "arm": "porcelain",
+        "digest": "aee9c0a8f06368cd692e3678198f98f80e80741deb6ecabdcd67b63195816484",
+        "walls": 296248,
+        "floors": 37176,
+        "checks": 977,
+        "caps": 1553,
+        "wallMs": 59.7825,
+        "floorMs": 7.8095
+      }
+    ],
+    "baseline": {
+      "Seed": 47,
+      "SolutionFingerprint": "b146408fa764249bd97214686f76f8fd1e88b73b2b6cacdd224ebb0be9dcc0d5",
+      "Passed": true,
+      "digest": "e494744f8837722ccfe1051ed86c8f565bd0394cd0dde54799c338bbc2d0740d",
+      "solveMs": 2177.4496
+    },
+    "cameras": {
+      "stairs": [
+        [
+          -1568.8,
+          368,
+          -82
+        ],
+        [
+          -1592,
+          223,
+          -78
+        ],
+        76
+      ],
+      "corner": [
+        [
+          -1039.8402,
+          -147.64928,
+          -18
+        ],
+        [
+          -965,
+          -251,
+          -24
+        ],
+        76
+      ],
+      "room": [
+        [
+          -780,
+          -1140,
+          718
+        ],
+        [
+          -572.81323,
+          -1546.6267,
+          692.8998
+        ],
+        76
+      ],
+      "mitre": [
+        [
+          405.13947,
+          -3032.5254,
+          234
+        ],
+        [
+          448,
+          -3136,
+          220
+        ],
+        76
+      ]
+    },
+    "captures": [
+      "solarium-stairs-previous.png",
+      "solarium-corner-previous.png",
+      "solarium-mitre-previous.png",
+      "solarium-stairs-tide.png",
+      "solarium-corner-tide.png",
+      "solarium-room-tide.png",
+      "solarium-mitre-tide.png",
+      "solarium-stairs-basalt.png",
+      "solarium-room-basalt.png",
+      "solarium-mitre-basalt.png",
+      "solarium-stairs-porcelain.png",
+      "solarium-room-porcelain.png",
+      "solarium-mitre-porcelain.png"
+    ],
+    "sight": {
+      "routes": 38,
+      "rays": 538,
+      "changes": [
+        {
+          "arm": "baseline",
+          "shortened": 14,
+          "lengthened": 0,
+          "worst": 416.5766
+        },
+        {
+          "arm": "previous",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "tide",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "basalt",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        },
+        {
+          "arm": "porcelain",
+          "shortened": 0,
+          "lengthened": 0,
+          "worst": 0
+        }
+      ]
+    },
+    "depth": {
+      "stairs": {
+        "baseline": {
+          "lost": 0,
+          "gained": 5,
+          "closer": 2314,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 2,
+          "closer": 568,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 2,
+          "closer": 567,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 1,
+          "closer": 602,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 2,
+          "closer": 572,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "corner": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 930,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 1,
+          "gained": 0,
+          "closer": 328,
+          "further": 181,
+          "uncovered": [
+            101690
+          ]
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 321,
+          "further": 168,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 313,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 307,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "room": {
+        "baseline": {
+          "lost": 0,
+          "gained": 44,
+          "closer": 378,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 0,
+          "gained": 7,
+          "closer": 94,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 7,
+          "closer": 94,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 7,
+          "closer": 91,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 7,
+          "closer": 85,
+          "further": 0,
+          "uncovered": []
+        }
+      },
+      "mitre": {
+        "baseline": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "previous": {
+          "lost": 30,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "tide": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "basalt": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        },
+        "porcelain": {
+          "lost": 0,
+          "gained": 0,
+          "closer": 0,
+          "further": 0,
+          "uncovered": []
+        }
+      }
+    }
+  }
+}

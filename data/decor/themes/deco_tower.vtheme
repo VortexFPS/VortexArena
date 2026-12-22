@@ -320,9 +320,9 @@ theme "deco_tower" {
     greenery_bias 0.1
     light_warmth 0.65
     brightness 1.08
-    sun_color 1.18 0.98 0.68
+    sun_color 1.12 0.987 0.787
     sun_direction 0.6 -0.26 0.76
-    ambient_color 0.14 0.12 0.09
+    ambient_color 0.211 0.196 0.173
     fog_color 0.14 0.11 0.08
     fog_density 0.00035
     sky "textures/skies/heaven"
@@ -342,9 +342,9 @@ theme "deco_tower" {
     greenery_bias 0
     light_warmth -0.45
     brightness 0.88
-    sun_color 0.82 0.88 1.04
+    sun_color 0.832 0.88 1.008
     sun_direction -0.5 0.32 0.8
-    ambient_color 0.07 0.08 0.11
+    ambient_color 0.139 0.147 0.169
     fog_color 0.06 0.07 0.1
     fog_density 0.00075
     sky "textures/skies/purple_nebulae"
@@ -388,9 +388,9 @@ theme "deco_tower" {
     greenery_bias 0.25
     light_warmth -0.2
     brightness 0.98
-    sun_color 0.68 1.1 0.9
+    sun_color 0.774 1.069 0.929
     sun_direction 0.48 -0.3 0.82
-    ambient_color 0.08 0.15 0.12
+    ambient_color 0.174 0.22 0.201
     fog_color 0.06 0.14 0.11
     fog_density 0.0006
     sky "textures/skies/calm_sea"
@@ -420,7 +420,103 @@ theme "deco_tower" {
     }
   }
 
+  ground {
+    rock 0.17 0.15 0.14
+    soil 0.36 0.28 0.185
+    cover 0.45
+    grain 0.3
+  }
+
+  district "lobby" {
+    display_name "Lobby"
+    wall 0.49 0.4 0.27
+    dado 0.018 0.02 0.026
+    frame 0.046 0.044 0.05
+    metal 0.72 0.42 0.1
+    accent 0.02 0.2 0.13
+    light 1.06 0.953 0.806
+    bays 1
+    motif 0
+    paving Octagon
+    floor 0.42 0.36 0.27
+    tile 0.022 0.024 0.03
+    soffit Coffer
+  }
+
+  district "salon" {
+    display_name "Salon"
+    wall 0.04 0.15 0.16
+    dado 0.018 0.026 0.03
+    frame 0.36 0.3 0.215
+    metal 0.72 0.42 0.1
+    accent 0.56 0.4 0.2
+    light 1.035 0.931 0.787
+    bays 0.9
+    motif 1
+    paving Parquet
+    floor 0.17 0.078 0.034
+    tile 0.11 0.05 0.024
+    soffit Coffer
+  }
+
+  district "terrace" {
+    display_name "Rose Terrace"
+    wall 0.34 0.185 0.155
+    dado 0.052 0.02 0.022
+    frame 0.052 0.044 0.048
+    metal 0.66 0.38 0.12
+    accent 0.45 0.06 0.03
+    light 1.04 0.94 0.9
+    bays 1.1
+    motif 2
+    paving Lozenge
+    floor 0.33 0.26 0.22
+    tile 0.1 0.04 0.038
+    soffit Coffer
+  }
+
   kit {
+    rule "deco_tower_panels" {
+      kind Module
+      target Panel
+      profile "sunburst"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 7.5
+      width 178
+      height 200
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.45 0.96 1
+      reason "Radial tracery in a stepped stone coffer."
+    }
+    rule "deco_tower_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "dec_skirting" {
       kind Sweep
       target WallFoot
@@ -619,7 +715,7 @@ theme "deco_tower" {
       dial_sensitivity 0.85
       soft true
       emits_light true
-      light_color 1.26 1.04 0.64
+      light_color 1.254 1.035 0.702
       light_intensity 1.75
       light_radius 400
       reason "Opulent gilded Art Deco chandelier crowns central tower atriums."
@@ -642,7 +738,7 @@ theme "deco_tower" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 1.28 1.02 0.6
+      light_color 1.25 1.019 0.7
       light_intensity 1.4
       light_radius 310
       reason "Frosted-amber bronze uplight sconces graze marble wall bays."
@@ -689,6 +785,26 @@ theme "deco_tower" {
       soft true
       emits_light false
       reason "Geometric gold-trimmed lobby banner accentuates grand tower halls."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_deco"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 184
+      height 50
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Black marble pilasters with gilded set-backs divide the walls, and one motif marks each axis."
     }
   }
 }

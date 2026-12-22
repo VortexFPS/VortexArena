@@ -14,6 +14,11 @@ namespace VortexArena.Game;
 /// </summary>
 public static class DataPaths
 {
+    // Loose assets such as decor recipes and relief maps live outside the
+    // exported pack. Use the same root as the client, including --data.
+    internal static string? MountedRoot { get; set; }
+    internal static string ContentRoot => MountedRoot ?? Resolve("res://data");
+
     /// <summary>
     /// Resolve the configured data path to an absolute OS directory. A <c>res://</c> path is rooted at the
     /// project directory (so <c>res://data</c> finds the in-tree content regardless of where the checkout

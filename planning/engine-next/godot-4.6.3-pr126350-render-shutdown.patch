@@ -1,0 +1,41 @@
+Candidate backport of godotengine/godot#126350 by tdaven (MIT).
+Upstream commit 3ae9e4dd27f88c0d11082695063819e1a999fbca
+https://github.com/godotengine/godot/pull/126350
+
+4.6.3 has no RD_ENABLED guard in _assign_mt_ids(). Mirror its unconditional
+RenderingDevice lookup and guard the null case for a renderer without RD.
+
+diff --git a/servers/rendering/rendering_server_default.cpp b/servers/rendering/rendering_server_default.cpp
+--- a/servers/rendering/rendering_server_default.cpp
++++ b/servers/rendering/rendering_server_default.cpp
+@@ -284,13 +284,19 @@
+ void RenderingServerDefault::finish() {
+-	if (create_thread) {
+-		command_queue.push(this, &RenderingServerDefault::_finish);
+-		command_queue.push(this, &RenderingServerDefault::_thread_exit);
+-		if (server_task_id != WorkerThreadPool::INVALID_TASK_ID) {
+-			WorkerThreadPool::get_singleton()->wait_for_task_completion(server_task_id);
+-			server_task_id = WorkerThreadPool::INVALID_TASK_ID;
+-		}
+-		server_thread = Thread::MAIN_ID;
+-	} else {
+-		_finish();
+-	}
++	if (create_thread) {
++		command_queue.push(this, &RenderingServerDefault::_finish);
++		command_queue.push(this, &RenderingServerDefault::_thread_exit);
++		if (server_task_id != WorkerThreadPool::INVALID_TASK_ID) {
++			WorkerThreadPool::get_singleton()->wait_for_task_completion(server_task_id);
++			server_task_id = WorkerThreadPool::INVALID_TASK_ID;
++		}
++		server_thread = Thread::MAIN_ID;
++
++		// Undo _assign_mt_ids() once the worker has released the device.
++		// The display server will destroy it on the main thread.
++		if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
++			rd->make_current();
++		}
++	} else {
++		_finish();
++	}
+ }

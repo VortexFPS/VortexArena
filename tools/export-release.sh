@@ -56,5 +56,6 @@ for preset in "$@"; do
         tail -40 "$log" >&2
         exit 1
     fi
+    case "$name" in *.app) "$ROOT/tools/sign-macos-app.sh" "$dir/$name" ;; esac
     echo "    wrote dist/$preset/$name"
 done

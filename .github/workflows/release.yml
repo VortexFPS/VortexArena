@@ -215,7 +215,9 @@ jobs:
         run: |
           pack="$(basename final/VortexArena-assets-*.zip)"
           ( cd final && sha256sum VortexArena-*.zip > "SHA256SUMS-$VERSION.txt" )
-          python3 tools/make-manifest.py --tag "$TAG" --repo "$GITHUB_REPOSITORY" --dir final \
+          channel=stable
+          case "$TAG" in *-*) channel=prerelease ;; esac
+          python3 tools/make-manifest.py --tag "$TAG" --channel "$channel" --repo "$GITHUB_REPOSITORY" --dir final \
             --sums "final/SHA256SUMS-$VERSION.txt" --assets-name "$pack" --out final/latest.json
           cat final/latest.json
 

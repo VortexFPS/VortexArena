@@ -270,7 +270,7 @@ EOF
             cat >> "$dir/README.txt" <<'EOF'
 
 RUN:  double-click VortexArena.app
-This build is UNSIGNED. The first launch macOS will refuse it ("can't be opened"). Clear the
+This build is not signed by Apple. The first launch macOS will refuse it ("can't be opened"). Clear the
 quarantine flag once, from Terminal in this folder:
     xattr -dr com.apple.quarantine VortexArena.app
 then double-click it (or right-click → Open).
@@ -353,9 +353,13 @@ for t in ${targets[@]+"${targets[@]}"}; do
             cp "$ROOT/tools/run-dedicated.cmd" "$tdir/" ;;
     esac
 
+    # The app's signature covers its content too, so it is signed again whenever that changes.
+    sign_app() { if [ "$(base_of "$t")" = macos-client ]; then "$ROOT/tools/sign-macos-app.sh" "$tdir/VortexArena.app"; fi; }
+
     name="VortexArena-$version-$(suffix_for "$t")"
     if wants core && ! is_dedicated "$t"; then
         write_readme "$tdir" "$t" core
+        sign_app
         if $do_zip; then
             info "zipping $name-core.zip"
             zip_dir "$DIST/$name-core.zip" "$t"
@@ -365,6 +369,7 @@ for t in ${targets[@]+"${targets[@]}"}; do
     if wants complete; then
         write_readme "$tdir" "$t" complete
         copy_assets "$(content_dir "$t")" "$t"
+        sign_app
         if $do_zip; then
             info "zipping $name.zip"
             zip_dir "$DIST/$name.zip" "$t"

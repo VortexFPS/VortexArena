@@ -105,8 +105,9 @@ python tools/verify-engine-template.py --binary dist/linux-client/VortexArena.x8
 
 ## macOS
 
-The macOS app is start-tested like the others but is **not signed by Apple**, which needs a paid Apple Developer
-account. Players must clear the quarantine flag once:
+The macOS app is start-tested like the others. `tools/sign-macos-app.sh` signs it after the export and again after
+content is added, because macOS 26 kills the app with the signature Godot writes. This is a local ("ad hoc") signature.
+The app is **not signed by Apple**, which needs a paid Apple Developer account, so players must clear the quarantine flag once:
 
 ```bash
 xattr -dr com.apple.quarantine VortexArena.app
@@ -129,6 +130,10 @@ The order matters. A launcher that has no key for a signature refuses the releas
 4. Commit the public key here as `tools/release-signing.pub`.
 5. Save the private key file's text as the Actions secret `MINISIGN_SECRET_KEY`. The next release is signed, and the
    workflow checks the signature against the public key before publishing.
+
+Signing does not protect every player yet. On its default beta channel the launcher reads GitHub's release list, which
+cannot be signed, and only falls back to `latest.json`. The launcher must read the signed `latest.json` of the release
+it picked before signatures can be required.
 
 ---
 

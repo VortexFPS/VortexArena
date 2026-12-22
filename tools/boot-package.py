@@ -133,6 +133,11 @@ def main() -> int:
         program = find_program(root.resolve())
         dedicated = "dedicated" in program.name
         check_dotnet(program)
+        if platform.system() == "Darwin":   # content added after signing breaks the seal, and macOS calls the app damaged
+            seal = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(program.parents[2])],
+                                  capture_output=True, text=True)
+            if seal.returncode != 0:
+                fail(f"the app's signature is not valid: {seal.stderr.strip()}")
 
         home = work / "home"
         home.mkdir(parents=True)

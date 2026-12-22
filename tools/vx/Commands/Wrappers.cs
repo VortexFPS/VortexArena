@@ -882,6 +882,13 @@ internal static class Wrappers
 
             Console.WriteLine($"   ok: {outRel}");
             CleanStaleContentLink(outPath);
+            // macOS kills the app at launch with the signature Godot gives it.
+            if (Env.IsMacOS && outPath.EndsWith(".app", StringComparison.OrdinalIgnoreCase)
+                && Env.Exec("bash", [Path.Combine(Env.RepoRoot, "tools", "sign-macos-app.sh"), outPath]) != 0)
+            {
+                Console.Error.WriteLine($"   FAILED: could not sign {outRel}, so macOS will not start it");
+                return 1;
+            }
 
             // The export carries no content: export_presets.cfg excludes data/* from the pck. Said out loud
             // because the failure is silent — a bare double-click launches, mounts NOTHING and renders an

@@ -143,18 +143,18 @@ the checksum of every zip, so one signature covers the whole release. **Releases
 
 The order matters. A launcher that has no key for a signature refuses the release, and no launcher up to v0.1.3 has one.
 
-1. Create the key pair: `minisign -G -W -p vortex-release.pub -s vortex-release.key`. `-W` leaves out the password,
-   because the workflow cannot type one.
-2. Keep `vortex-release.key` in a password manager. Never commit it. If it is lost, players must update their
-   launcher by hand.
-3. Add the public key to the launcher (`TrustedKeyLines`), release the launcher, and give players time to update.
-4. Commit the public key here as `tools/release-signing.pub`.
-5. Save the private key file's text as the Actions secret `MINISIGN_SECRET_KEY`. The next release is signed, and the
-   workflow checks the signature against the public key before publishing.
+1. Make the private key. It is one generated password, kept in the Bitwarden item `Vortex Arena release signing key`.
+   `tools/release-signing-key.py` works out the minisign key pair from it, so the private key is never a file. **Never
+   change that password.** If it is lost or changed, players must update their launcher by hand.
+2. Add the public key to the launcher (`TrustedKeyLines`), release the launcher, and give players time to update.
+3. Commit the public key here as `tools/release-signing.pub`.
+4. Save the private key as the Actions secret `MINISIGN_SECRET_KEY`, by piping the password through the script:
+   `python tools/release-signing-key.py --secret | gh secret set MINISIGN_SECRET_KEY`. The next release is signed, and
+   the workflow checks the signature against the public key before publishing.
 
-Signing does not protect every player yet. On its default beta channel the launcher reads GitHub's release list, which
-cannot be signed, and only falls back to `latest.json`. The launcher must read the signed `latest.json` of the release
-it picked before signatures can be required.
+On its default beta channel the launcher reads GitHub's release list, which cannot be signed. A launcher with the
+public key then checks the signed `latest.json` of the release it picked. An unsigned release still installs. Only when
+every release a launcher can reach is signed may it refuse the rest: `release-signing.md` in the launcher's repository.
 
 ---
 

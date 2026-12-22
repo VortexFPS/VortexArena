@@ -11,7 +11,10 @@ config_version=5
 [application]
 
 config/name="VortexArena"
-config/description="Xonotic, reborn on Godot + C#. See planning/."
+config/description="Vortex Arena — Xonotic, reborn on Godot + C#. See planning/."
+; Window and taskbar icon. The icon Explorer shows for the .exe is set per preset in export_presets.cfg.
+config/icon="res://branding/vortex-arena-1024.png"
+config/windows_native_icon="res://branding/vortex-arena.ico"
 run/main_scene="res://Main.tscn"
 ; r16 rubberband ROOT CAUSE: Godot's delta smoothing (default ON) snaps every _Process delta onto a grid
 ; derived from the DETECTED refresh rate — which this platform misreads as 60Hz on high-refresh panels
@@ -92,24 +95,10 @@ common/physics_jitter_fix=0.0
 ; into a release), `--render-thread` removes it, and `./vx doctor` reports which state a tree is in.
 ; docs/RUNNING.md -> "--no-render-thread". Editing the value here changes it for EVERYONE.
 ;
-; KNOWN, BENIGN, NOT OURS - every exit under this setting ends with:
-;     ERROR: This function (finalize) can only be called from the render thread.  (rendering_device.cpp)
-;     WARNING: ObjectDB instances leaked at exit  (2 raw `Object`s; --verbose names no class)
-; A/B-verified 2026-08-03 on identical 20s stormkeep runs: thread_model=1 exits with 0 of each, =2 with 1 of
-; each. It is upstream's C#-plus-separate-thread teardown order (godot#104263: GodotObject.Dispose() finalizes
-; RD resources off the render thread; godot#96931 is the deadlock sibling), and this codebase constructs no
-; raw GodotObject at all - grep says so. It fires AFTER the profiler summary and the VRAM census, after the
-; session log is flushed and the config is saved, and the process still exits 0. Do NOT spend an afternoon on
-; it; if it ever becomes a nonzero exit or eats the config save, THAT is the regression worth chasing.
-; (2026-12-20, re-verified with --render-thread safe vs this setting on solarium, Debug.) The exact path, read
-; from the 4.6.3 source: ~DisplayServerWindows (display_server_windows.cpp:7735) memdeletes the RenderingDevice
-; on the MAIN thread; ~RenderingDevice (rendering_device.cpp:8422) calls finalize(), whose render-thread guard
-; fails because make_current() (:8418) handed the device to the render thread - so finalize returns before
-; freeing anything (the likely source of the leak too: both vanish together). That supersedes the godot#104263
-; attribution above. FIXED IN THE ENGINE PATCH SET, NOT YET IN A SHIPPED TEMPLATE:
-; tools/engine-patches/godot-4.6.3-rd-ownership-after-render-thread.patch backports godot#126350, which has
-; RenderingServerDefault::finish() take the device back on the main thread once the render thread has exited.
-; Both lines keep printing until a template rebuilt from that patch set (vortex4) is pinned.
+; Exits under this setting used to end with "This function (finalize) can only be called from the render
+; thread." and "ObjectDB instances leaked at exit". The pinned engine template (vortex4) fixes that with
+; tools/engine-patches/godot-4.6.3-rd-ownership-after-render-thread.patch. A stock editor (`vx run debug`)
+; still prints both lines; they are harmless there. From a release build they mean something regressed.
 driver/threads/thread_model=2
 ; (perf 2026-08-03) DEPTH PREPASS OFF. It re-records the ENTIRE opaque render list a second time
 ; (render_forward_clustered.cpp runs _render_list_with_draw_list over RENDER_LIST_OPAQUE for PASS_MODE_DEPTH,

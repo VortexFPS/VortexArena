@@ -51,7 +51,7 @@
     "filename": "Godot_v4.6.3-stable_mono_export_templates.tpz",
     "url": "https://github.com/godotengine/godot/releases/download/4.6.3-stable/Godot_v4.6.3-stable_mono_export_templates.tpz",
     "sha256": "6436f474ee085fb0a94d3d296b9821736bdd663b6e91b2228fdf77066f1d1400",
-    "bytes": 1175747935,
+    "bytes": 1175560948,
     "install_dir": "4.6.3.stable.mono",
     "verified": true
   },
@@ -79,6 +79,15 @@
       "verified": false,
       "arch": ["x86_64"],
       "$comment": "Archive contains a same-named directory; setup normalises the binary to .godot-bin/godot."
+    },
+    "linux-arm64": {
+      "filename": "Godot_v4.6.3-stable_mono_linux_arm64.zip",
+      "url": "https://github.com/godotengine/godot/releases/download/4.6.3-stable/Godot_v4.6.3-stable_mono_linux_arm64.zip",
+      "sha256": "970d2fecb66d8cff7457903e291cac4293e2468d24375db58b747a0f8b6c58e4",
+      "bytes": 99948029,
+      "verified": true,
+      "arch": ["arm64"],
+      "$comment": "Exports the ARM64 dedicated server (.github/workflows/server-image-arm64.yml), which checks this hash."
     },
     "linux-ppc64le": {
       "filename": null,

@@ -104,7 +104,7 @@ def sha256_of(path: Path) -> str:
 # raw ELF are correct. macOS does not: export_plugin.cpp calls unzOpen2() on custom_template/release and
 # reads `macos_template.app/` entries out of it. Verified against the 4.6.3 editor binary, which carries
 # "macos.zip", "macos_template.app/" and 'Could not find template app to export: "%s".' in that order.
-REQUIRED_FORM_BY_PLATFORM = {"windows": "pe", "linux": "elf", "macos": "macos_app_zip"}
+REQUIRED_FORM_BY_PLATFORM = {"windows": "pe", "linux": "elf", "linux-arm64": "elf", "macos": "macos_app_zip"}
 
 FORM_DESCRIPTION = {
     "pe": "a Windows PE executable",

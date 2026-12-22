@@ -19,6 +19,7 @@ out_for() { case "$1" in
     windows-dedicated) echo "vortexarena-dedicated.exe" ;;
     linux-client)      echo "VortexArena.x86_64" ;;
     linux-dedicated)   echo "vortexarena-dedicated.x86_64" ;;
+    linux-dedicated-arm64) echo "vortexarena-dedicated.arm64" ;;
     macos-client)      echo "VortexArena.app" ;;
     *) echo "export-release: unknown preset '$1'" >&2; return 1 ;;
 esac; }

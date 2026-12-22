@@ -171,8 +171,8 @@
       "export_presets.cfg to be either pinned in template.platforms[].presets or named here, so a preset",
       "added later cannot end up checked by nothing at all. An entry here is reported as a KNOWN GAP,",
       "loudly, and never counts as verified.",
-      "Empty since 2026-12-22, when macos-client (the last entry) got a pinned template. Adding to it needs",
-      "a reason that survives being read out loud."
+      "Adding to it needs a reason that survives being read out loud.",
+      "Empty since 2026-12-22, when the ARM64 Linux server got a patched template of its own."
     ]
   },
   "local_build_presets": {
@@ -317,6 +317,13 @@
         "linux-dedicated note in export_presets.cfg for why an unpinned preset was judged the worse option."
       ]
     },
+    "linux-dedicated-arm64": {
+      "required": [],
+      "forbidden": [
+        "engine.lock.json"
+      ],
+      "$comment": "Same as linux-dedicated, for the ARM64 template."
+    },
     "macos-client": {
       "required": [],
       "forbidden": [
@@ -392,6 +399,18 @@
         ],
         "patched": true,
         "$comment": "vortex4 (built 2026-12-20 on Ubuntu 24.04, VortexArena Actions run 50650747858)."
+      },
+      "linux-arm64": {
+        "filename": "godot.linuxbsd.template_release.arm64.mono",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex4/godot.linuxbsd.template_release.arm64.mono",
+        "sha256": "414e4a4151c36ad0c18e85d014ff81d6cbe473339e1f09f48d9604889305e43e",
+        "bytes": 82535568,
+        "template_form": "elf",
+        "presets": [
+          "linux-dedicated-arm64"
+        ],
+        "patched": true,
+        "$comment": "vortex4 (built 2026-12-22 on Ubuntu 24.04 for ARM64, VortexEngine Actions run 51169254115) and added to the existing release. Same patches as the other files."
       },
       "macos": {
         "filename": "godot.macos.template_release.universal.mono.zip",

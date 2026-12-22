@@ -181,6 +181,15 @@ jobs:
           compression-level: 0
           retention-days: ${{ github.event_name == 'schedule' && 30 || 3 }}
 
+  # Not one of the release's files, so the release job does not wait for it. publish-image below publishes it.
+  arm64-server:
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    uses: ./.github/workflows/server-image-arm64.yml
+    with:
+      version: ${{ needs.prep.outputs.tag }}
+      keep_days: ${{ fromJSON(needs.prep.outputs.keep_days) }}
+
   release:
     needs: [prep, build]
     # Not "build succeeded": when GitHub has no Mac free it cancels that job, which continue-on-error does not cover.
@@ -263,3 +272,42 @@ jobs:
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" final/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Vortex Arena $VERSION" --notes-file notes.md --generate-notes "${flags[@]}"
+
+  # GitHub's container registry is a stopgap, and we want to move off it: docs/RELEASING.md, "The ARM64 server
+  # image". Its address is only in IMAGE, so that another registry is a one-line change plus a login.
+  publish-image:
+    name: Publish ARM64 server image
+    needs: [prep, arm64-server, release]
+    # A rehearsal does everything here except log in and push.
+    if: ${{ !cancelled() && needs.arm64-server.result == 'success' && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/vortexfps/vortexarena-dedicated
+      TAG: ${{ needs.prep.outputs.tag }}
+      VERSION: ${{ needs.prep.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: docker-linux-arm64
+          path: image
+
+      # The very image that was start-tested. `latest` follows full releases only, as on the releases page.
+      - name: Load and name the image
+        run: |
+          docker load -i "image/VortexArena-$VERSION-linux-dedicated-arm64-docker.tar.gz"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "vortexarena-dedicated:$VERSION")" = linux/arm64
+          docker tag "vortexarena-dedicated:$VERSION" "$IMAGE:$VERSION"
+          case "$TAG" in *-*) ;; *) docker tag "$IMAGE:$VERSION" "$IMAGE:latest" ;; esac
+          docker image ls "$IMAGE"
+
+      - name: Push
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login "${IMAGE%%/*}" -u "$GITHUB_ACTOR" --password-stdin
+          docker push --all-tags "$IMAGE"
+          echo "ARM64 server image: \`docker pull $IMAGE:$VERSION\`" >> "$GITHUB_STEP_SUMMARY"

@@ -1,60 +1,33 @@
 # Engine patches (custom Godot export template)
 
-The Windows and Linux release exports are built from a Godot 4.6.3 export template pinned in
-`engine.lock.json`, so the engine they ship is a recorded fact rather than whatever the build machine
-happened to have installed. The editor and C# tooling stay stock; only the template binary the export
-embeds is ours. Three of the four presets in `export_presets.cfg` set `custom_template/release`;
-`macos-client` is a declared exception, below.
+Every shipped build is exported with a Godot 4.6.3 export template pinned in `engine.lock.json`, so the
+engine it runs is a recorded fact rather than whatever the build machine happened to have installed. The
+editor and C# tooling stay stock; only the template binary the export embeds is ours.
 
-Only the **Windows** template differs from stock in behaviour: the patch set touches
-`platform/windows/` exclusively, so the Linux and macOS templates carry none of it and are equivalent
-to the official builds. Linux is pinned for **provenance**, which is weaker than the Windows guarantee
-but not nothing: a build from known inputs whose hash we can check.
-
-That asymmetry decides what can be verified where, and the differences are real rather than an
-unfinished job:
+All templates carry the cross-platform patches below. The mouse-input backport touches
+`platform/windows/` alone.
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| template fetched + sha256 checked | yes | yes | n/a, not consumed |
-| `custom_template/release` gated before export | yes | yes | no, declared gap |
-| **shipped binary's content proves which engine** | **yes** | **no, and cannot** | **no, and cannot** |
+| template fetched, sha256 and form checked before export | yes | yes | yes |
+| **shipped binary's content proves which engine** | **yes** | **no** | **no** |
 
-There is no marker that could tell our Linux template from a stock one, because there is nothing
-different to find; requiring one would fail a perfectly good binary. So `verify-engine-template.py`
-prints `NOT CONTENT-VERIFIED` on those platforms and qualifies its summary line rather than implying a
-check it did not run. What covers Linux instead is the pre-export gate plus Godot's hard abort on a
-populated-but-missing template path, leaving only "Godot ignored a valid path" uncovered, versus the
-empty-field case, which is the one that fails silently.
+The mouse-input backport is the only patch that adds a string to the binary, so Windows is the only
+platform where the exported file itself proves the engine. `verify-engine-template.py` prints
+`NOT CONTENT-VERIFIED` on the others. What covers them is the check before export plus Godot's hard abort
+on a populated-but-missing template path.
 
-### macOS is not pinned, and pinning it as published would break the build
+### The macOS template is a zip
 
-Windows and Linux go through `EditorExportPlatformPC`, which takes the template **binary**, copies it
-and appends the pck. macOS does not: `platform/macos/export/export_plugin.cpp` calls `unzOpen2()` on
-`custom_template/release` and reads entries under `macos_template.app/`, i.e. it wants the
-**`macos.zip` form**. The asset we publish is the raw `lipo` output — first bytes `ca fe ba be`, a
-Mach-O fat binary. (Verified against the 4.6.3 editor binary, which carries `macos.zip`,
-`macos_template.app/` and `Could not find template app to export: "%s".` in that order, and against the
-published asset's leading bytes.)
+Windows and Linux take the template **binary**, copy it and append the pck. macOS does not:
+`platform/macos/export/export_plugin.cpp` opens `custom_template/release` as a zip and reads entries under
+`macos_template.app/`. `tools/make-macos-template-zip.py` wraps the raw universal binary from `lipo` in
+Godot's empty app bundle. Pointing the preset at the raw binary stops the export with "Could not find
+template app to export"; it does not fall back to stock.
 
-Pointing `macos-client` at it therefore does **not** fall back to stock. It aborts the export at
-"Creating app bundle", and because the macOS release job is `continue-on-error` the macOS build would
-vanish from the release without failing anything — a worse silence than the empty field, since a green
-run would be hiding a missing artifact rather than a mis-built one.
-
-So the field is empty on purpose and the reason lives in `engine.lock.json` under `unpinned_presets`,
-where the tooling reports it as `KNOWN GAP` on every run instead of leaving a blank nobody reads.
-Nothing is lost in behaviour: the patch set is Windows-only, so the stock macOS template is exactly
-what a pinned one would have been. What is lost is the ability to say which template a macOS build
-used. To close it: take the official Godot 4.6.3 mono `macos.zip`, replace
-`macos_template.app/Contents/MacOS/godot_macos_release.universal` with our `lipo` output, publish that,
-and re-pin `filename` / `sha256` / `template_form` together.
-
-`verify-engine-template.py --preset-config` asserts the pinned file's **form** as well as its hash,
-because a sha256 says the bytes are the ones we published and says nothing about whether Godot can open
-them. `--audit-presets` asserts every preset is either pinned or declared: the per-preset gates are
-invoked by name from `ci/ci.sh` and `release.yml`, so a preset added later would otherwise be gated by
-no step at all, with every job still green.
+`verify-engine-template.py --preset-config` therefore asserts the pinned file's **form** as well as its
+hash. `--audit-presets` asserts every preset is pinned, declared a gap, or declared built from source, so a
+preset added later cannot go unchecked.
 
 ## Current patches
 
@@ -121,8 +94,7 @@ no step at all, with every job still green.
   Vulkan (and a fatal OOB crash in GLES3). Cross-platform (`modules/`), no binary marker; verify
   behaviourally under `thread_model=2`.
 
-- **godot-4.6.3-rd-ownership-after-render-thread.patch** (2026-12-20, **not yet in any published
-  template**; ships in the next rebuild) — backport of
+- **godot-4.6.3-rd-ownership-after-render-thread.patch** (2026-12-20, template `vortex4`) — backport of
   [godotengine/godot#126350](https://github.com/godotengine/godot/pull/126350) (merged to `master`
   2026-12-11, milestone 4.9; fixes [#119000](https://github.com/godotengine/godot/issues/119000)).
   `RenderingServerDefault::finish()` in `servers/rendering/rendering_server_default.cpp` now calls
@@ -140,8 +112,8 @@ no step at all, with every job still green.
 
 ## Rebuilding the template
 
-**Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of
-`.github/workflows/build-engine-template.yml` — same tag, same patch set, same scons flags, same order —
+**Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of the
+[`build-templates` workflow in VortexEngine](https://github.com/VortexFPS/VortexEngine/blob/main/.github/workflows/build-templates.yml) — same tag, same patch set, same scons flags, same order —
 and it also builds the editor, which the workflow does only as a means to the C# glue:
 
 ```bash
@@ -230,20 +202,13 @@ python tools/data/fetch-engine-template.py          # every pinned platform; --o
 The filenames the fetcher writes are exactly the ones the presets name, so a fetch followed by an export
 needs no manual step. `ci/ci.sh --export` does the fetch itself.
 
-Templates for all three platforms are published at
-[`engine-4.6.3-stable-vortex1`](https://github.com/VortexFPS/VortexArena/releases/tag/engine-4.6.3-stable-vortex1),
-deliberately as a **prerelease** — GitHub resolves `releases/latest` to the newest non-prerelease, and the
-launcher's update feed reads `/releases/latest/download/latest.json`. The macOS asset is published and
-hash-pinned but consumed by no preset, for the form reason above; fetching it is harmless and pointless.
+Templates are published in [VortexFPS/VortexEngine](https://github.com/VortexFPS/VortexEngine/releases),
+which also holds the workflow that builds them. They used to be prereleases of this repository, where the
+launcher, searching for the newest game build, picked an engine release instead (2026-12-22). The older
+releases stay here because older commits pin them.
 
-**Widened 2026-07-31.** Until then only `windows-client` set the field and the other three presets were
-empty, which meant Linux players and every dedicated server ran whatever stock template the build
-machine had. The Linux template carries no patches either way, so this bought provenance rather than a
-behaviour change, but it also closed the case where a future cross-platform patch would have missed
-those presets silently. `linux-dedicated` is pinned too, deliberately: it consumes the same file
-`linux-client` already fetches, so it costs nothing, and leaving it unpinned re-creates the hole in the
-place hardest to notice. `macos-client` was pinned in the same pass and **corrected the same day** once
-the exporter's zip requirement was measured — that is the declared gap above, not an oversight.
+Every shipped preset is pinned. The macOS file is a zip because Godot's macOS exporter opens one:
+`tools/make-macos-template-zip.py` wraps the raw universal binary in Godot's empty app bundle.
 
 The paragraph below describes the OLD arrangement and is kept because its failure analysis still applies
 to anyone who points the field somewhere by hand:

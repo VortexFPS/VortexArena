@@ -225,8 +225,7 @@ if $do_export; then
     # local path was the hole the release workflow already spent effort closing: an export here used
     # whatever happened to be sitting in the gitignored tools/engine-templates/, or silently fell back
     # to the STOCK template on an empty custom_template/release and produced a launchable binary with
-    # none of the backports (G10). macos is skipped — this script cannot export it, and the macOS
-    # template is a 149 MB download nobody here would use.
+    # none of the backports (G10). macos is skipped: this script does not export it.
     step "fetch the pinned engine templates (windows + linux)"
     "$PYTHON" "$ROOT/tools/data/fetch-engine-template.py" --only windows --only linux
 
@@ -234,9 +233,7 @@ if $do_export; then
     # second rather than after three full exports, and asserts each template is in a form that
     # platform's exporter can actually open (a sha256 cannot see that). This is the only G10 gate the
     # Linux presets have, because no binary marker can discriminate a patched Linux template from a
-    # stock one — the patch set touches platform/windows/ exclusively. macos-client is absent because
-    # it is not exported here AND is not pinned at all yet; see engine.lock.json's unpinned_presets,
-    # and note that step 0's --audit-presets is what keeps that omission from being silent.
+    # stock one.
     step "engine template configured + hashes + form match (pre-export gate)"
     "$PYTHON" "$ROOT/tools/verify-engine-template.py" \
         --preset-config windows-client --preset-config windows-dedicated \

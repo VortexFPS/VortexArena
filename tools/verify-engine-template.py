@@ -34,29 +34,20 @@ WHY --preset-config CHECKS THE FILE'S FORM AND NOT JUST ITS HASH:
 
 A sha256 says the bytes are the ones we published. It does not say Godot can use them. The macOS
 exporter takes a ZIP (`macos.zip`: a zip with `macos_template.app/` inside) while Windows and Linux take
-the template binary directly, and our published macOS asset is the raw lipo output — a Mach-O fat
-binary. Pinned as-is it hashes correctly, exists, and then aborts the export at "Creating app bundle".
-That is worse than an empty field on a `continue-on-error` job: the build disappears from the release
-without turning anything red. So the form is pinned in the lockfile and asserted here.
+the template binary directly. A raw Mach-O pinned for macOS hashes correctly, exists, and then aborts the
+export at "Creating app bundle". So the form is pinned in the lockfile and asserted here.
 
 WHAT --binary CAN AND CANNOT PROVE, because getting this wrong is worse than not checking:
 
-Only windows-client has a REQUIRED marker, and that is a fact about the patch set, not an unfinished
-job. The patches touch platform/windows/ exclusively, so the Linux and macOS templates we publish are
-built from stock sources for their platform and are byte-equivalent in behaviour to the official ones.
-No marker can tell "our" Linux template from a stock one, because there is nothing different to find,
-and inventing a required marker there would fail a perfectly good binary — the RAWINPUTHEADER mistake
-recorded in engine.lock.json, in its worst form.
+Only the Windows presets have a REQUIRED marker: the mouse-input backport is the one patch that adds a
+string to the binary. The Linux and macOS templates carry patches too, but nothing a search can find, and
+inventing a required marker there would fail a perfectly good binary — the RAWINPUTHEADER mistake recorded
+in engine.lock.json, in its worst form.
 
 So on Linux and macOS this mode asserts only the contamination canary (no dev material in the pck),
 which is real but says NOTHING about which engine went in. It prints that gap out loud and the final
-line reports content verification as PARTIAL rather than "passed". A verification that reports success
-without testing anything is worse than none, because it retires the suspicion. What actually guards
-Linux is --preset-config plus Godot's hard abort on a populated-but-missing template path.
-
-macOS currently has neither: it exports from the STOCK template because the published macOS artifact is
-not in a form the exporter can open (engine.lock.json → unpinned_presets.macos-client). That is a
-declared gap rather than an accident, and --preset-config macos-client prints it as KNOWN GAP.
+line reports content verification as PARTIAL rather than "passed". What actually guards those platforms is
+--preset-config plus Godot's hard abort on a populated-but-missing template path.
 
 Exit 0 on pass, 1 on any failure, 2 on a usage or lockfile problem. Never exits 0 having checked nothing:
 an empty patch list or an unknown preset is an error, not a pass.
@@ -364,7 +355,7 @@ def check_preset_config(lock: dict, preset: str, presets_path: Path) -> tuple[li
     if form_failures:
         return form_failures, True
 
-    patched = " (patched)" if entry.get("patched") else " (stock-equivalent: patches are windows-only)"
+    patched = " (patched)" if entry.get("patched") else " (carries no patch)"
     print(f"  ok: {preset} -> {rel}{patched}")
     print(f"      sha256 {actual[:16]}… matches engine.lock.json")
     print(f"      form {entry['template_form']} — {FORM_DESCRIPTION[entry['template_form']]}")
@@ -624,8 +615,7 @@ def check_binary(lock: dict, binary: Path, preset: str) -> tuple[list[str], bool
         # for proof the right engine went in. It is not, and cannot be — see the module docstring.
         print(f"  NOT CONTENT-VERIFIED: binary_markers['{preset}'] has no required marker, so nothing "
               f"above proves which engine template this binary was built from. None is possible: the "
-              f"patch set touches platform/windows/ only, so a patched and a stock template for this "
-              f"platform contain the same engine code.")
+              f"patches in this platform's template add no symbol or string that a stock one lacks.")
         print(f"      What covers this preset instead: --preset-config (the pinned template is configured "
               f"and its sha256 matches) plus Godot's hard abort on a missing template path.")
 

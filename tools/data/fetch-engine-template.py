@@ -104,7 +104,7 @@ def main() -> int:
     platforms = template.get("platforms") or {}
     if not platforms:
         die("engine.lock.json has no template.platforms — nothing is pinned.\n"
-            "       Build and publish first: .github/workflows/build-engine-template.yml")
+            "       Build and publish first: the build-templates workflow in VortexFPS/VortexEngine")
 
     if args.only:
         unknown = [p for p in args.only if p not in platforms]
@@ -127,7 +127,7 @@ def main() -> int:
         dest = DEST / entry["filename"]
         if dest.is_file() and not args.force:
             if sha256_of(dest) == want:
-                marker = "" if entry.get("patched") else "  (stock-equivalent: patches are windows-only)"
+                marker = "" if entry.get("patched") else "  (carries no patch)"
                 if not entry.get("presets"):
                     # Published and pinned, but no preset consumes it — see unpinned_presets in the
                     # lockfile. Worth saying out loud: otherwise the only signal is a large download that

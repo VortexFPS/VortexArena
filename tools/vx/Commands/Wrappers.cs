@@ -823,8 +823,7 @@ internal static class Wrappers
                 Console.Error.WriteLine($"vx export: {preset} produced no artifact at {outRel} (exit {rc})");
                 // The commonest cause, and one Godot words clearly but out of context: a preset with no
                 // custom_template/release falls back to the EDITOR's stock export templates, which are a
-                // separate ~1.2 GB .tpz that nothing here installs. macos-client is deliberately in that
-                // state (engine.lock.json, unpinned_presets) — see ./vx doctor.
+                // separate ~1.2 GB .tpz (`vx engine --editor`). No shipped preset is in that state.
                 if (LocalBuildPresets.Any(p => p.Preset == preset))
                 {
                     // Reaching here means the template EXISTS (checked before the export) but nothing came
@@ -961,8 +960,8 @@ internal static class Wrappers
 
     /// <summary>
     /// True when the EDITOR's stock export templates are installed. Distinct from tools/engine-templates/:
-    /// those are the pinned custom templates three presets embed, while these are Godot's own set, needed
-    /// by any preset with an empty custom_template/release — today just macos-client, deliberately.
+    /// those are the pinned custom templates every shipped preset embeds, while these are Godot's own set,
+    /// needed by debug exports and by any preset with an empty custom_template/release.
     /// </summary>
     internal static bool EditorTemplatesPresent()
     {

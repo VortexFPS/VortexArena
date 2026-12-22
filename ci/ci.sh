@@ -62,6 +62,9 @@ fail()  { printf '\033[1;31mFAIL:\033[0m %s\n' "$*" >&2; exit 1; }
 # Not --binary: that needs an export, which this gate does not do (the --export path runs it below).
 step "engine patch provenance + preset accounting (engine.lock.json)"
 "$PYTHON" "$ROOT/tools/verify-engine-template.py" --patches --audit-presets
+# The browser engine candidate keeps its own lock and patch set (tools/engine-patches/web/).
+"$PYTHON" "$ROOT/tools/verify-engine-template.py" --patches \
+    --lockfile "$ROOT/tools/engine-patches/web/web-engine.lock.json"
 
 # The parity registry's port_refs are pointers the differ and the parity workflows follow. A dangling one
 # does not look broken - it looks like coverage - so it needs a gate rather than a periodic audit. The

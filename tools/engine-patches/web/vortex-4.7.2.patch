@@ -1,0 +1,108 @@
+diff --git a/modules/etcpak/image_compress_etcpak.cpp b/modules/etcpak/image_compress_etcpak.cpp
+index 1d8c9360..bb71ebe5 100644
+--- a/modules/etcpak/image_compress_etcpak.cpp
++++ b/modules/etcpak/image_compress_etcpak.cpp
+@@ -30,7 +30,7 @@
+ 
+ #include "image_compress_etcpak.h"
+ 
+-#ifdef TOOLS_ENABLED
++// VortexArena: TOOLS_ENABLED guard removed (see register_types.cpp).
+ 
+ #include "core/os/os.h"
+ #include "core/string/print_string.h"
+@@ -305,4 +305,3 @@ void _compress_etcpak(EtcpakType p_compress_type, Image *r_img) {
+ 
+ 	print_verbose(vformat("etcpak: Encoding took %d ms.", OS::get_singleton()->get_ticks_msec() - start_time));
+ }
+-#endif // TOOLS_ENABLED
+diff --git a/modules/etcpak/image_compress_etcpak.h b/modules/etcpak/image_compress_etcpak.h
+index eb57297b..74ae802a 100644
+--- a/modules/etcpak/image_compress_etcpak.h
++++ b/modules/etcpak/image_compress_etcpak.h
+@@ -30,7 +30,8 @@
+ 
+ #pragma once
+ 
+-#ifdef TOOLS_ENABLED
++// VortexArena: TOOLS_ENABLED guard removed — release builds compress at load time
++// (gl_texturecompression); see register_types.cpp.
+ 
+ #include "core/io/image.h"
+ 
+@@ -53,5 +54,3 @@ void _compress_etc2(Image *r_img, Image::UsedChannels p_channels);
+ void _compress_bc(Image *r_img, Image::UsedChannels p_channels);
+ 
+ void _compress_etcpak(EtcpakType p_compress_type, Image *r_img);
+-
+-#endif // TOOLS_ENABLED
+diff --git a/modules/etcpak/register_types.cpp b/modules/etcpak/register_types.cpp
+index da0c1e5c..b4c724ca 100644
+--- a/modules/etcpak/register_types.cpp
++++ b/modules/etcpak/register_types.cpp
+@@ -38,11 +38,12 @@ void initialize_etcpak_module(ModuleInitializationLevel p_level) {
+ 		return;
+ 	}
+ 
+-#ifdef TOOLS_ENABLED
++	// VortexArena: encoders registered unconditionally (upstream guards them TOOLS_ENABLED, leaving
++	// export templates decode-only). This game compresses textures at load time (gl_texturecompression),
++	// so release builds need the BC/ETC encode path; etcpak itself has no editor dependencies.
+ 	Image::_image_compress_etc1_func = _compress_etc1;
+ 	Image::_image_compress_etc2_func = _compress_etc2;
+ 	Image::_image_compress_bc_func = _compress_bc;
+-#endif
+ 
+ 	Image::_image_decompress_etc1 = _decompress_etc;
+ 	Image::_image_decompress_etc2 = _decompress_etc;
+diff --git a/modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs b/modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs
+index eceeb750..4410fa20 100644
+--- a/modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs
++++ b/modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs
+@@ -532,6 +532,10 @@ namespace GodotTools.Export
+                 "arm64-v8a" => "arm64",
+                 "arm32" => "arm",
+                 "arm64" => "arm64",
++                // VortexArena: 64-bit little-endian PowerPC. Godot names the architecture "ppc64"
++                // (SConstruct aliases ppc64le to it, and the engine is little-endian only); .NET's
++                // RID for it is "ppc64le" — there is no big-endian ppc64 RID to confuse it with.
++                "ppc64" => "ppc64le",
+                 _ => throw new ArgumentOutOfRangeException(nameof(arch), arch, "Unexpected architecture")
+             };
+         }
+diff --git a/modules/text_server_adv/text_server_adv.cpp b/modules/text_server_adv/text_server_adv.cpp
+index ed59f588..7be7fd3e 100644
+--- a/modules/text_server_adv/text_server_adv.cpp
++++ b/modules/text_server_adv/text_server_adv.cpp
+@@ -1345,6 +1345,13 @@ bool TextServerAdvanced::_ensure_glyph(FontAdvanced *p_font_data, const Vector2i
+ 			return false;
+ 		}
+ 
++		// vortex: hinted-glyph-advance. A glyph hinted to whole pixels advances by what the hinter made of
++		// it, not by FT_Get_Advance's advance-only answer (for a CFF font: the unhinted advance, rounded).
++		// Unhinted and lightly hinted glyphs are unchanged (FreeType's fast path already is their advance).
++		if (!(flags & FT_LOAD_NO_HINTING) && FT_LOAD_TARGET_MODE(flags) != FT_RENDER_MODE_LIGHT && p_font_data->face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
++			h = (FT_Fixed)p_font_data->face->glyph->advance.x * 1024; // 26.6 -> 16.16, as FT_Get_Advance returns it.
++		}
++
+ 		if (!p_font_data->msdf) {
+ 			if ((p_font_data->subpixel_positioning == SUBPIXEL_POSITIONING_ONE_QUARTER) || (p_font_data->subpixel_positioning == SUBPIXEL_POSITIONING_AUTO && p_size.x <= SUBPIXEL_POSITIONING_ONE_QUARTER_MAX_SIZE * 64)) {
+ 				FT_Pos xshift = (int)((p_glyph >> 27) & 3) << 4;
+diff --git a/modules/text_server_fb/text_server_fb.cpp b/modules/text_server_fb/text_server_fb.cpp
+index bcd838c3..cc8d7163 100644
+--- a/modules/text_server_fb/text_server_fb.cpp
++++ b/modules/text_server_fb/text_server_fb.cpp
+@@ -696,6 +696,13 @@ bool TextServerFallback::_ensure_glyph(FontFallback *p_font_data, const Vector2i
+ 			return false;
+ 		}
+ 
++		// vortex: hinted-glyph-advance. A glyph hinted to whole pixels advances by what the hinter made of
++		// it, not by FT_Get_Advance's advance-only answer (for a CFF font: the unhinted advance, rounded).
++		// Unhinted and lightly hinted glyphs are unchanged (FreeType's fast path already is their advance).
++		if (!(flags & FT_LOAD_NO_HINTING) && FT_LOAD_TARGET_MODE(flags) != FT_RENDER_MODE_LIGHT && p_font_data->face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
++			h = (FT_Fixed)p_font_data->face->glyph->advance.x * 1024; // 26.6 -> 16.16, as FT_Get_Advance returns it.
++		}
++
+ 		if (!p_font_data->msdf) {
+ 			if ((p_font_data->subpixel_positioning == SUBPIXEL_POSITIONING_ONE_QUARTER) || (p_font_data->subpixel_positioning == SUBPIXEL_POSITIONING_AUTO && p_size.x <= SUBPIXEL_POSITIONING_ONE_QUARTER_MAX_SIZE * 64)) {
+ 				FT_Pos xshift = (int)((p_glyph >> 27) & 3) << 4;

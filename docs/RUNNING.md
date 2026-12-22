@@ -14,7 +14,7 @@ For specialized topics, see:
 
 ## Toolchain Resolution
 
-You only need Git and the **.NET 8.0+ SDK** installed system-wide (`global.json` pins `8.0.0` with `rollForward: latestMajor`). Run `./vx setup` (`.\vx.cmd setup` on Windows) to download the pinned **Godot 4.6.3 (.NET)** editor into `.godot-bin/`, fetch compiled maps into `data/maps/`, and fetch the pinned export templates.
+You only need Git and the **.NET 10.0+ SDK** installed system-wide (`global.json` pins `10.0.100` with `rollForward: latestMajor`). Run `./vx setup` (`.\vx.cmd setup` on Windows) to download the pinned **Godot 4.6.3 (.NET)** editor into `.godot-bin/`, fetch compiled maps into `data/maps/`, and fetch the pinned export templates.
 
 Every script resolves Godot through `tools/lib/find-godot.sh` (and `tools/lib/Find-Godot.ps1` / `tools/vx/Env.cs`) in this order:
 

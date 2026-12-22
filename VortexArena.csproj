@@ -1,10 +1,9 @@
 <Project Sdk="Godot.NET.Sdk/4.6.3">
-  <!-- The Godot host: the game client + (headless) dedicated server entry point.
-       This is the ONE Godot-managed C# project; everything else is a referenced class library.
-       SDK version matches the installed Godot 4.6.3 .NET editor; the stable 4.6.3 SDK package isn't on
-       public NuGet, so nuget.config adds the editor's bundled package source. -->
+  <!-- The Godot host is the client and dedicated server entry point.
+       Keep this SDK aligned with the pinned desktop templates. The candidate editor updates the
+       SDK version in a separate source tree for qualification. -->
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <RootNamespace>VortexArena</RootNamespace>
     <!-- C1: pin the GC flavor explicitly so it isn't default-dependent (planning/PERFORMANCE_REPORT.md C1).

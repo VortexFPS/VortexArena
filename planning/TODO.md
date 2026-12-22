@@ -1529,7 +1529,7 @@ Same convention as above: `qcsrc/…` = `Base/data/xonotic-data.pk3dir/qcsrc/…
 
 ## TODO-CORE-ZIP — the `-core` split and manifest wiring are still only on a retired branch
 
-> **DEFERRED by decision 2026-07-30.** Wanted eventually, not now. Releases keep shipping the single
+> **DEFERRED by decision 2026-07-30.** (Revisit proposed: P7 in [`builds-and-packaging-plan-2026-12-22.md`](builds-and-packaging-plan-2026-12-22.md).) Wanted eventually, not now. Releases keep shipping the single
 > fat zip until then, which works — it just means a patch release re-pushes the whole ~900 MB to
 > every player instead of only the changed part.
 >

@@ -151,6 +151,10 @@ def main() -> int:
         errors = [line for line in log.splitlines() if ERROR.search(line)]
         if errors:
             fail(f"{len(errors)} error line(s), first: {errors[0]}", log)
+        # Before the missing lines: a game that was killed at launch says nothing, and how it ended is the only clue.
+        if code != 0:
+            how = f"signal {-code}" if code < 0 else f"exit code {code}"
+            fail(f"the game ended with {how}" + ("" if log.strip() else " and printed nothing"), log)
         wanted = [f"waypoints for '{args.map}'"]
         wanted += (["DEDICATED: no local client", "players: 2 (2 bots)"] if dedicated
                    else ["listen server on 127.0.0.1:", "handshake accepted"])
@@ -164,8 +168,6 @@ def main() -> int:
             got = version[1] if version else "nothing"
             if got.split("+")[0] != args.expect_version.lstrip("v"):
                 fail(f"the game reports version {got}, expected {args.expect_version}", log)
-        if code != 0:
-            fail(f"exit code {code}", log)
         print(f"boot test passed: {program.name}, version {version[1] if version else 'unknown'}")
         return 0
     finally:

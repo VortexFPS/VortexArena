@@ -639,6 +639,12 @@ public partial class FrameProfiler : CanvasLayer
                     (long)fin.FrameId, SessionSeconds, ms, fin.ProcMs, fin.RcpuMs, fin.GpuMs, fin.PhysMs, restCsv,
                     fin.AllocBytes, fin.G0, fin.G1, fin.G2, fin.GcPauseMs, fin.DrawCalls, fin.PipeCompiles,
                     fin.PipeCompilesUber, topName, topMs, fin.LateMs, movement, streaming));
+                // A spawn can exceed a frame budget without crossing the hitch threshold.
+                // Use the finalized record's id so the build lines join to that exact CSV row.
+                if (mode >= 2)
+                    foreach (string entry in fin.Events)
+                        if (entry.StartsWith("stream: ", StringComparison.Ordinal))
+                            _sessionLog.WriteLine(SessionSeconds, $"[frameprofile] frame={fin.FrameId} {entry}");
             }
 
             // ---- hitch detection + classification + collapse (on the coherent record) ------------------------

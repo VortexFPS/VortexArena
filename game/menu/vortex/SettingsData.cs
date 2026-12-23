@@ -120,6 +120,7 @@ public sealed partial class SettingsPage
             S.Choice("Texture compression", "gl_texturecompression", "Fits more into graphics memory, for a slightly rougher picture.", ("None", "0"), ("Fast", "1"), ("Good", "2")),
             S.Choice("Curved surfaces", "r_subdivisions_tolerance", "How round pipes and arches are.", ("Lowest", "16"), ("Low", "8"), ("Normal", "4"), ("Good", "3"), ("Best", "2"), ("Highest", "1")),
             S.Toggle("Sky", "r_sky", "Off draws black instead, which is a little faster."),
+            S.Choice("Sky detail", "r_sky_quality", "For the skies drawn by the game. Low uses small ready-made pictures.", ("Low", "1"), ("Medium", "2"), ("High", "3")).If("r_sky"),
             S.Toggle("Baked lighting", "mod_q3bsp_nolightmaps", "The light and shadow made with the map. Off is flat and bright.", "0", "1"),
             S.Toggle("Light direction", "r_glsl_deluxemapping", "Lets surface detail catch the light.").If(Lit),
             S.Toggle("Shine", "r_shadow_gloss", "Highlights on metal and wet stone.").If(Lit),
@@ -140,6 +141,10 @@ public sealed partial class SettingsPage
             S.Toggle("Glare hides behind walls", "r_coronas_occlusionquery", "Checks whether each lamp can be seen.").If("r_coronas"),
             S.Toggle("Bloom", "r_bloom", "Bright things spill light around them."),
             S.Choice("Motion blur", "r_motionblur", "Smears the picture as you turn. Most players leave it off.", ("Off", "0"), ("Light", "0.2"), ("Medium", "0.4"), ("Strong", "0.7"), ("Strongest", "1")),
+
+            S.Group("Weather"),
+            S.Choice("Weather", "r_weather", "Rain, snow, puddles and fog, on maps that have them. A server can insist on the fog.", ("Off", "0"), ("Low", "1"), ("Medium", "2"), ("High", "3")),
+            S.Slide("Lightning", "r_weather_flashes", 0f, 1f, 0.1f, "How bright the flashes are. Off if flashing light bothers you.", Share).If("r_weather"),
 
             S.Group("Particles"),
             S.Toggle("Particles", "cl_particles", "Smoke, sparks and trails."),
@@ -175,6 +180,7 @@ public sealed partial class SettingsPage
             S.Volume("Players", "Footsteps and landings.", "snd_channel7volume"),
             S.Volume("Pain", "Players being hurt.", "snd_channel6volume"),
             S.Volume("Voices", "Taunts and team calls.", "snd_channel2volume"),
+            S.Volume("Weather", "Rain, wind and thunder.", "r_weather_sound").If("r_weather"),
             S.Toggle("Quiet when switched away", "snd_mutewhenidle", "No sound while another window is in front."),
             fading,
             S.Choice("Menu sounds", "menu_sounds", "Clicks in the menus.", ("Off", "0"), ("Clicks", "1"), ("Clicks and moving", "2")),

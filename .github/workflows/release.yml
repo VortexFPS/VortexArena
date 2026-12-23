@@ -219,7 +219,7 @@ jobs:
             test -f "VortexArena-$VERSION-$file.zip" || { echo "::error::VortexArena-$VERSION-$file.zip is missing"; exit 1; }
           done
           test -f "VortexArena-$VERSION-macos-universal.zip" ||
-            echo "::warning::the macOS build failed, so this release has no macOS download"
+            echo "::warning::This release has no macOS download yet. Re-run the failed jobs of this run to add it."
           ls -lh
 
       - name: Write checksums and the launcher's latest.json
@@ -232,8 +232,7 @@ jobs:
             --sums "final/SHA256SUMS-$VERSION.txt" --assets-name "$pack" --out final/latest.json
           cat final/latest.json
 
-      # A launcher that does not know the signing key refuses a signed release. So the secret must stay unset until
-      # a launcher that carries the public key has shipped: docs/RELEASING.md, "Signing the update feed".
+      # docs/RELEASING.md, "Signing the update feed".
       - name: Sign latest.json
         if: github.event_name == 'push'
         env:
@@ -250,8 +249,7 @@ jobs:
           minisign -S -s "$key" -m final/latest.json -t "VortexArena $TAG" < /dev/null
           minisign -V -p tools/release-signing.pub -m final/latest.json
 
-      # `gh` uploads everything to a draft and publishes it last, so nobody sees a half-filled release. A version
-      # with a suffix (-alpha, -beta.2, -rc1) is a prerelease and never becomes "latest".
+      # On a second attempt of this run, once the macOS job got its machine, this adds the macOS files to the release.
       - name: Publish
         if: github.event_name == 'push'
         env:
@@ -268,10 +266,8 @@ jobs:
           [VortexEngine](https://github.com/VortexFPS/VortexEngine), pinned by checksum. The macOS app is not signed
           by Apple; its README says how to open it the first time.
           NOTES
-          flags=()
-          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
-          gh release create "$TAG" final/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Vortex Arena $VERSION" --notes-file notes.md --generate-notes "${flags[@]}"
+          python3 tools/publish-release.py --tag "$TAG" --repo "$GITHUB_REPOSITORY" --dir final \
+            --title "Vortex Arena $VERSION" --notes-file notes.md
 
   # GitHub's container registry is a stopgap, and we want to move off it: docs/RELEASING.md, "The ARM64 server
   # image". Its address is only in IMAGE, so that another registry is a one-line change plus a login.

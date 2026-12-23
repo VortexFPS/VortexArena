@@ -128,7 +128,6 @@ Route checks use the [game collision service](../src/VortexArena.Engine/Collisio
 
 * `platform` visits the Final Rage platform, the magnified curve, a marker lens, the column foot, the lower room and both approaches to the Vortex passage. `atrium` selects only the overview in addition to spawn.
 * `check-models` checks lit regions on original brush models in a matched, non-cycle spawn comparison. A model is sampled only where its compiled face is visible and the unthemed image is bright enough. Zero reference samples means that this camera cannot assess the regression.
-* `threshold` looks back across the junction with the sloping deck nearest spawn. Use a map with a fitted ramp, such as Fuse.
 * `litter` looks for a supported, visible close view of a themed debris cluster.
 * `travel` warms a three-second lateral camera move, then measures another pass with no image readbacks. The scene reports median and 95th percentile graphics processor times and a separate wall-clock interval. Run with `--fixed-fps 60` for consistent motion.
 * `reel` adds a separate repeat of that path, exporting every second frame to a numbered WebP sequence. `mist` selects the optional low density volumetric fog setting on Forward+. The regular timing comparison leaves global volumetric fog disabled.

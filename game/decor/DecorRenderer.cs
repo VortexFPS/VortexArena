@@ -996,37 +996,6 @@ public sealed partial class DecorRenderer : Node3D
         mat.SetShaderParameter("jamb_count",count);
     }
 
-    private static void BindRampEnds(ShaderMaterial material, DecorSurfaceSkinMesh skin, DecorRampEnd[] ends)
-    {
-        var lo = new NVec3(float.PositiveInfinity);
-        var hi = new NVec3(float.NegativeInfinity);
-        foreach (var p in skin.VerticesQuake)
-        {
-            lo = NVec3.Min(lo, p);
-            hi = NVec3.Max(hi, p);
-        }
-        // A page may contain non-contiguous floor polygons. Reject unrelated
-        // landings in 3D here and do the exact height and span tests per pixel.
-        const int limit = 24;
-        var centres = new Vector4[limit];
-        var axes = new Vector4[limit];
-        int n = 0;
-        foreach (var end in ends.OrderByDescending(e => e.Width))
-        {
-            var c = end.Centre;
-            var d = NVec3.Abs(c - NVec3.Clamp(c, lo, hi));
-            if (d.Z > 1 || d.LengthSquared() > end.Width*end.Width) continue;
-            centres[n] = new(c.X, -c.Y, c.Z, end.Width*.5f);
-            axes[n] = new(end.Outward.X, -end.Outward.Y, Math.Min(82,end.Width*.35f), 0);
-            if (++n == limit) break;
-        }
-        // Negative means use no grid on a distant page of a ramp map.
-        material.SetShaderParameter("threshold_count", n == 0 ? -1 : n);
-        if (n == 0) return;
-        material.SetShaderParameter("thresholds", centres);
-        material.SetShaderParameter("threshold_axes", axes);
-    }
-
     private IEnumerable<bool> BuildSurfaceMaterialsAndOverlays(DecorSolution solution, VmapDocument? doc, AssetSystem? assets,
         Prepared prepared)
     {
@@ -1047,7 +1016,6 @@ public sealed partial class DecorRenderer : Node3D
 
         var returns = solution.Pieces.Where(p => p.PortalReveal.Z > 0).ToArray();
         var courses = DecorElevation.PaintLevels(skins);
-        var landings = skins.SelectMany(b => b.RampEnds).Distinct().ToArray();
         ImageTexture? plan = null;
         if (solution.FloorPlan is { } survey)
         {
@@ -1068,9 +1036,6 @@ public sealed partial class DecorRenderer : Node3D
             if (courses is { } z && surface.Finish.Palette is
                 "brassworks" or "foundry" or "undercity" or "installation" or "orbital_station")
                 mat.SetShaderParameter("paint_levels", new Vector3(z.X,z.Y,z.Z));
-            if (landings.Length != 0 && surface.SurfaceRole == SurfaceRole.Floor &&
-                surface.Finish.Palette is "sun_temple" or "deco_tower")
-                BindRampEnds(mat, batch.Skin, landings);
             if (plan != null && batch.Skin.Plan.Count != 0)
             {
                 mat.SetShaderParameter(EditorDecorShader.NormalTexParam, plan);

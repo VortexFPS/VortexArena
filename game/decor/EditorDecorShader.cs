@@ -891,9 +891,6 @@ uniform bool surface_attributes = false;
 uniform sampler2D weather_atlas : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform vec3 weather_amount = vec3(0.0);
 uniform vec3 wall_pigment = vec3(0.0);
-uniform int threshold_count = 0;
-uniform vec4 thresholds[24];
-uniform vec4 threshold_axes[24];
 uniform vec3 paint_levels = vec3(-1000000.);
 uniform vec3 landing_z = vec3(0.0);
 // 1 for rock, 2 for loose soil, 0 for anything built. How far up a slope soil lies, and how coarse it is.
@@ -1708,19 +1705,6 @@ void decor_finish(vec2 world, float ny, float slabs, vec3 seed, float macro, flo
     base += 0.081 * rim * amount;
     relief += amount * (-0.55*bevel + 0.21*rim - 0.31*bolt + 0.045*grain);
     alloy += amount * (0.54*rim + 0.17*splash);
-    if (paint_style == 8 && ny > .997 && support_kind == 0 && threshold_count == 0 && slabs > .9) {
-        // A single continuous course, with cut corners. Use world space even
-        // when an adjoining floor is triangulated or has a different scale.
-        vec2 run = abs(mod(world + 244., 488.) - 244.);
-        float turn = max(max(run.x,run.y), (run.x + run.y - 370.)*.707 + 199.);
-        float line = abs(turn-199.);
-        float border = 1.-smoothstep(1.8-aa,2.4+aa,line);
-        float inset = 1.-smoothstep(1.2-aa,1.6+aa,line);
-        float feature = 1.-smoothstep(1.2,4.0,aa);
-        base = mix(base, mix(vec3(.036),edge_pigment*.58,inset),border*feature);
-        alloy += .72*inset*feature;
-        relief -= (.37*border-.25*inset)*feature;
-    }
 }
 
 // A continuous triangular lattice. Adjacent triangles share both random phases
@@ -2493,36 +2477,6 @@ void vertex() {
                 relief = mix(relief,alt_depth,side_weight);
                 alloy = mix(alloy,alt_alloy,side_weight);
             }}
-        }}
-        // The gold shoulder turns through the actual landing, even when
-        // adjacent tiles are separate brushes. The medallion is a step in
-        // the course itself. No overlaid mesh can project into a drop.
-        if (threshold_count > 0 && natural == 0 && wn.y > .997 && support_kind == 0) {{
-            float aa = clamp(.53*length(fwidth(v_world_pos.xz)),.11,2.4);
-            float line = 10000.;
-            for (int i=0; i<threshold_count; i++) {{
-                vec4 seat = thresholds[i];
-                if (abs(v_world_pos.y-seat.z)>.76) continue;
-                vec2 axis = threshold_axes[i].xy;
-                vec2 rel = v_world_pos.xz-seat.xy;
-                float x = abs(dot(rel,vec2(-axis.y,axis.x)));
-                float y = dot(rel,axis);
-                if (y<-.5 || y>threshold_axes[i].z+12. || x>seat.w) continue;
-                float shoulder = x-(seat.w-9.);
-                float end = y-threshold_axes[i].z;
-                float cut = (shoulder+end+min(15.,seat.w*.19))*.7071;
-                float point = max(0.,7.-x);
-                line = min(line,abs(max(max(shoulder,end-point),cut)));
-            }}
-            float inset = 1.-smoothstep(.84-aa,1.26+aa,line);
-            float kerf = 1.-smoothstep(1.4-aa,1.88+aa,line);
-            composite = mix(composite,vec3(.024),kerf);
-            float lip = 1.-smoothstep(.04,.36+aa,abs(line-.87));
-            vec3 bronze = edge_pigment*(.26+.32*macro+.35*lip);
-            composite = mix(composite,OUTPUT_IS_SRGB?sqrt(bronze):bronze,inset);
-            material_metal = mix(material_metal,.83,inset);
-            material_rough = mix(material_rough,.22+.08*macro,inset);
-            relief -= .41*kerf-.32*inset;
         }}
         if (has_material_set && (support_kind == 6 || support_kind == 7)) {{
             // Inset light, bronze lip and through screws on the original

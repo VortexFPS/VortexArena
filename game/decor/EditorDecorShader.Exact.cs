@@ -14,7 +14,7 @@ public static partial class EditorDecorShader
 
     // Every shader costs a map about 0.14 s to load. One for each pattern of a floor and each mix of coats draws no faster
     // (measured on Solarium), so of these switches only their absence is worth a shader.
-    private static readonly HashSet<string> Counts = ["threshold_count", "jamb_count", "capture_count", "paving", "natural"];
+    private static readonly HashSet<string> Counts = ["jamb_count", "capture_count", "paving", "natural"];
 
     private static readonly Dictionary<string, Shader> ExactShaders = new();
 

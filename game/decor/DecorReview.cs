@@ -235,21 +235,6 @@ public partial class DecorReview : Node3D
                             await Capture($"{map}-{id}-hearth");
                             if (_reel) await Traverse($"{map}-{id}-hearth");
                         }
-                        if (args.Contains("threshold"))
-                        {
-                            // Sight back down the nearest ramp at the seam the
-                            // spawn view sees almost edge-on.
-                            var entries = DecorSkinBatcher.Build(doc, solved.Surfaces)
-                                .SelectMany(page => page.RampEnds).ToArray();
-                            if (entries.Length == 0) throw new InvalidDataException($"No sloping deck in {map}");
-                            var end = entries.MinBy(e => ToGodot(e.Centre).DistanceSquaredTo(spawnTransform.Origin));
-                            var centre = ToGodot(end.Centre);
-                            var axis = ToGodot(end.Outward);
-                            _camera.Position = centre - axis*76 + Vector3.Up*100;
-                            _camera.LookAt(centre + axis*26);
-                            GD.Print($"[Review] {map} threshold {centre}, axis {axis}, width {end.Width}");
-                            await Capture($"{map}-{id}-threshold");
-                        }
                         if (args.Contains("litter") && DecorReviewViews.Scatter(fields,solved) is { } close)
                         {
                             _camera.Fov = 46;

@@ -103,7 +103,7 @@ public partial class DecorReview
                 ["tap"] = [(@"for \(int i = 0; i < 3; i\+\+\) \{(\s+vec2 vertex)", "for (int i = 0; i < 1; i++) {$1")],
                 ["parallax"] = [(@"if \(dot\(parallax, parallax\) > 1e-10\)", "if (false)")],
                 ["floor"] = [Skip("decor_floor", "vec3(.3)"), Skip("decor_paving")],
-                ["thresholds"] = [(@"if \(threshold_count > 0", "if (false"), (@"j<jamb_count", "j<0")],
+                ["jambs"] = [(@"j<jamb_count", "j<0")],
             };
             foreach (string arg in OS.GetCmdlineUserArgs().Where(a => a.StartsWith("cut=")))
             foreach (string cut in arg["cut=".Length..].Split(','))

@@ -46,6 +46,7 @@ public sealed partial class MenuStage : Node3D
     private StageDef _def = new();
     private AssetLoader _assets = null!;
     private Texture3D _noise = null!;
+    private ShaderMaterial? _sky;
     private Camera3D? _camera;
     private readonly CameraAttributesPractical _lens = new() { DofBlurFarEnabled = true, DofBlurAmount = 0.04f };
     private Node3D? _map;
@@ -132,13 +133,19 @@ public sealed partial class MenuStage : Node3D
         }
     }
 
+    private void AddCamera()
+    {
+        AddChild(_camera = new Camera3D { Name = "StageCamera", Near = 0.05f, Far = 400f, Current = true, Attributes = _lens });
+        BuildEnvironment();
+    }
+
     private IEnumerable<Action> BuildSteps(Prepared set)
     {
-        yield return () => _noise = BuildNoise(set.Noise);
+        if (_camera is null) yield return AddCamera;
         yield return () =>
         {
-            AddChild(_camera = new Camera3D { Name = "StageCamera", Near = 0.05f, Far = 400f, Current = true, Attributes = _lens });
-            BuildEnvironment();
+            _noise = BuildNoise(set.Noise);
+            _sky?.SetShaderParameter("noise_tex", _noise);
         };
         yield return () => BuildMap(set);
         foreach (Action step in RelightMap()) yield return step;
@@ -163,8 +170,15 @@ public sealed partial class MenuStage : Node3D
     private async void BuildLater()
     {
         _building = true;
+        // The first frame with these effects costs the renderer most of a second, even with nothing in it. Spend that
+        // behind the picture while the game is still starting, where nobody is pressing anything yet. Drawing stays on
+        // while the scene is put together, so what is added is made ready for the graphics card as it comes.
+        if (_camera is null) AddCamera();
+        SetEffects(GetViewport(), _env!, Math.Max(Low, WantedQuality));
+        GetViewport().Disable3D = false;
         for (int i = 0; i < 20; i++)        // let the menu itself come up first
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
         ulong slowest = 0, total = 0, start = Time.GetTicksMsec();
         System.Threading.Tasks.Task<Prepared> work = System.Threading.Tasks.Task.Run(Prepare);
         while (!work.IsCompleted)
@@ -175,6 +189,15 @@ public sealed partial class MenuStage : Node3D
         if (work.IsFaulted)
         {
             GD.PrintErr($"[MenuStage] the scene could not be loaded, keeping the picture: {work.Exception?.InnerException?.Message}");
+            _building = false;
+            GetViewport().Disable3D = true;
+            return;
+        }
+        if (work.Result.Bsp is null && _def.Map.Length > 0)
+        {
+            GD.Print($"[MenuStage] map '{_def.Map}' is not installed, keeping the picture");
+            _building = false;
+            GetViewport().Disable3D = true;
             return;
         }
         ulong prepared = Time.GetTicksMsec() - start;
@@ -190,6 +213,7 @@ public sealed partial class MenuStage : Node3D
         if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
         (_building, _built) = (false, true);
         GD.Print($"[MenuStage] prepared in {prepared} ms on another thread, built in {total} ms over several frames, the longest {slowest} ms");
+        GetViewport().Disable3D = WantedQuality == Still;
         SetQuality(WantedQuality);
     }
 
@@ -243,16 +267,12 @@ public sealed partial class MenuStage : Node3D
 
         if (_quality == Still || _camera is null)
         {
+            if (_building && _camera is not null)
+                _camera.LookAtFromPosition(_pos, _look, Vector3.Up);
             MoveStills(k);
             return;
         }
-        if (_waiting.Count > 0)
-        {
-            for (int i = 0; i < 2 && _waiting.TryDequeue(out GeometryInstance3D? g); i++)
-                if (IsInstanceValid(g)) g.Visible = true;
-            MoveStills(1f);
-        }
-        else if (_reveal > 0f)
+        if (_reveal > 0f)
         {
             _reveal = Mathf.Max(0f, _reveal - dt / 0.7f);
             MoveStills(1f);
@@ -384,7 +404,7 @@ public sealed partial class MenuStage : Node3D
     private void BuildEnvironment()
     {
         var sky = new ShaderMaterial { Shader = new Shader { Code = StageShaders.Sky } };
-        sky.SetShaderParameter("noise_tex", _noise);
+        _sky = sky;
         AddChild(new WorldEnvironment
         {
             Name = "StageEnvironment",
@@ -450,22 +470,36 @@ public sealed partial class MenuStage : Node3D
             return;
         }
         PlaceMap(StageDef_Origin(), _def.Yaw, set.Floor);
+        // It looks the camera up in the map's own coordinates, and the map has just been moved and turned. Its first look
+        // also costs most of a second.
+        foreach (Node n in _map.GetChildren())
+            if (n is WorldPvsCuller) n.Free();
+        // Hold the meshes back until RelightMap: the renderer compiles for every surface that exists, in the scene or
+        // not, and here that would be for the materials that are about to be replaced.
+        foreach (MeshInstance3D mi in Meshes(_map))
+        {
+            _held.Add((mi, mi.Mesh));
+            mi.Mesh = null;
+        }
         AddChild(_map);
     }
 
-    /// <summary>Swaps the map's materials for ones that can be relit, a few meshes at a time.</summary>
+    private readonly List<(MeshInstance3D At, Mesh Mesh)> _held = new();
+
+    /// <summary>Puts the map into the scene one mesh at a time, with materials that can be relit. One, because what
+    /// it costs is the graphics driver's work for a new kind of surface, which comes after the step and is not seen in it.</summary>
     private IEnumerable<Action> RelightMap()
     {
         if (_map is null) yield break;
         var swapped = new Dictionary<ulong, Material?>();
         int kept = 0;
-        var meshes = new List<MeshInstance3D>(Meshes(_map));
-        for (int at = 0; at < meshes.Count;)
+        foreach ((MeshInstance3D at, Mesh mesh) in _held)
             yield return () =>
             {
-                ulong until = Time.GetTicksUsec() + 3000;
-                do Swap(meshes[at++]); while (at < meshes.Count && Time.GetTicksUsec() < until);
+                at.Mesh = mesh;
+                Swap(at);
             };
+        _held.Clear();
         GD.Print($"[MenuStage] {_def.Map}: {swapped.Count} materials relit, {kept} surfaces left as they were");
 
         void Swap(MeshInstance3D mi)

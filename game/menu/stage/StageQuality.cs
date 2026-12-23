@@ -25,7 +25,6 @@ public sealed partial class MenuStage
     private string _shot = "";
     private int _quality = -1;
     private bool _built, _building, _released, _counted;
-    private readonly Queue<GeometryInstance3D> _waiting = new();
     private float _reveal;                          // what is left of the picture fading off the live scene
     // Shared by every stage: the menu can put up a new one in the frame the old one goes, and what is remembered
     // here has to be the game's own settings, never those of another stage.
@@ -52,18 +51,19 @@ public sealed partial class MenuStage
         bool reveal = Background && _quality == Still && q != Still && _stills is not null;
         _quality = q;
         vp.Disable3D = q == Still;
-        if (reveal)
-        {
-            _reveal = 1f;
-            // Drawing a thing for the first time makes the graphics driver build programs for it, which for the whole
-            // scene at once is most of a second. So put things up a few at a time while the picture still covers them.
-            foreach (GeometryInstance3D g in FindChildren("*", nameof(GeometryInstance3D), true, false).OfType<GeometryInstance3D>())
-                if (g.Visible) { g.Visible = false; _waiting.Enqueue(g); }
-        }
-        else ShowStill(q == Still);
+        if (reveal) _reveal = 1f; else ShowStill(q == Still);
         if (q == Still || _env is null)
             return;
+        SetEffects(vp, _env, q);
+        for (int i = 0; i < _shadowLamps.Count; i++)
+            _shadowLamps[i].ShadowEnabled = q >= Medium || i == 0;
+        foreach (ShaderMaterial m in _blasts)
+            m.SetShaderParameter("steps", q == High ? 56 : q == Medium ? 36 : 22);
+        GD.Print($"[MenuStage] quality {q}");
+    }
 
+    private void SetEffects(Viewport vp, Godot.Environment env, int q)
+    {
         vp.Msaa3D = q == High ? Viewport.Msaa.Msaa4X : Viewport.Msaa.Msaa2X;
         vp.UseTaa = q >= Medium;
         vp.ScreenSpaceAA = q == Low ? Viewport.ScreenSpaceAAEnum.Fxaa : Viewport.ScreenSpaceAAEnum.Disabled;
@@ -71,18 +71,13 @@ public sealed partial class MenuStage
         vp.Scaling3DMode = q == Low ? Viewport.Scaling3DModeEnum.Fsr : Viewport.Scaling3DModeEnum.Bilinear;
         vp.Scaling3DScale = q == Low ? 0.77f : 1f;
 
-        _env.SsrEnabled = q >= Medium;
-        _env.SsrMaxSteps = q == High ? 96 : 40;
-        _env.SsaoEnabled = q >= Medium;
-        _env.SsilEnabled = q == High;
-        _env.VolumetricFogEnabled = q >= Medium && _def.Fog > 0f;
+        env.SsrEnabled = q >= Medium;
+        env.SsrMaxSteps = q == High ? 96 : 40;
+        env.SsaoEnabled = q >= Medium;
+        env.SsilEnabled = q == High;
+        env.VolumetricFogEnabled = q >= Medium && _def.Fog > 0f;
         // Low swaps the lit haze for plain distance fog, so the far wall still sits back.
-        _env.FogEnabled = q == Low && _def.Fog > 0f;
-        for (int i = 0; i < _shadowLamps.Count; i++)
-            _shadowLamps[i].ShadowEnabled = q >= Medium || i == 0;
-        foreach (ShaderMaterial m in _blasts)
-            m.SetShaderParameter("steps", q == High ? 56 : q == Medium ? 36 : 22);
-        GD.Print($"[MenuStage] quality {q}");
+        env.FogEnabled = q == Low && _def.Fog > 0f;
     }
 
     /// <summary>Set the size the world is drawn at (r_viewscale). While the scene is up that is what the viewport

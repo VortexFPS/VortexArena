@@ -12,7 +12,7 @@ Vortex Arena is built in the open across three major release milestones—from a
 | Milestone | Status | Features | Checklist progress |
 |---|---|---|---|
 | [**Alpha**](#alpha) | In Progress | 7 (6 active, 0 complete) | 10/33 (30%) |
-| [**Beta**](#beta) | Planned | 11 (2 active, 0 complete) | 3/45 (7%) |
+| [**Beta**](#beta) | Planned | 11 (2 active, 0 complete) | 4/46 (9%) |
 | [**1.0**](#10) | Planned | 7 planned | 0/29 (0%) |
 
 ---

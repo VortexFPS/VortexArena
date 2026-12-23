@@ -67,6 +67,7 @@ step "engine patch provenance + preset accounting (engine.lock.json)"
 "$PYTHON" "$ROOT/tools/verify-engine-template.py" --patches \
     --lockfile "$ROOT/tools/engine-patches/web/web-engine.lock.json"
 "$PYTHON" -B -m unittest discover -s "$ROOT/tools/tests" -p test_boot_package.py
+"$PYTHON" -B -m unittest discover -s "$ROOT/tools/tests" -p test_perf_report.py
 
 # The parity registry's port_refs are pointers the differ and the parity workflows follow. A dangling one
 # does not look broken - it looks like coverage - so it needs a gate rather than a periodic audit. The

@@ -286,11 +286,13 @@ public partial class VxSettingRow : VxItem
     public override void _Input(InputEvent e)
     {
         if (!_waiting) return;
-        if (e is not (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true })) return;
+        if (e is not (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true })
+            && !(VortexArena.Game.Console.PadInput.KeyOf(e, out bool down) is not null && down)) return;
         GetViewport().SetInputAsHandled();
         if (e is InputEventKey { Keycode: Godot.Key.Capslock or Godot.Key.Numlock }) return;
         _waiting = QcKeyBinder.AnyGrabbing = false;
-        if (e is not InputEventKey { Keycode: Godot.Key.Escape } && VortexArena.Game.Console.BindInput.EventKey(e) is { } key) QcKeyBinder.BindFunction(It.Bind!.Func, key);
+        // Escape gives up, and so does the gamepad's menu button, which opens the menu in a match and has to keep doing that.
+        if (e is not (InputEventKey { Keycode: Godot.Key.Escape } or InputEventJoypadButton { ButtonIndex: JoyButton.Start }) && VortexArena.Game.Console.BindInput.EventKey(e) is { } key) QcKeyBinder.BindFunction(It.Bind!.Func, key);
         Told();
     }
 
@@ -364,6 +366,7 @@ public partial class VxSettingRow : VxItem
     /// <summary>"MWHEELUP" is the game's name for a key; this is a person's.</summary>
     internal static string KeyName(string key) => key.ToUpperInvariant() switch
     {
+        var pad when VortexArena.Common.Input.GamepadKeys.Label(pad, VortexArena.Engine.Console.BindHints.Style) is { } label => Localization.Tr(label),
         "MOUSE1" => Localization.Tr("Left mouse"), "MOUSE2" => Localization.Tr("Right mouse"), "MOUSE3" => Localization.Tr("Middle mouse"),
         "MWHEELUP" => Localization.Tr("Wheel up"), "MWHEELDOWN" => Localization.Tr("Wheel down"),
         "UPARROW" or "UP" => Localization.Tr("Up"), "DOWNARROW" or "DOWN" => Localization.Tr("Down"), "LEFTARROW" or "LEFT" => Localization.Tr("Left"), "RIGHTARROW" or "RIGHT" => Localization.Tr("Right"),

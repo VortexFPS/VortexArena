@@ -112,7 +112,7 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
         CloseOverlay();
         (VxPanel panel, Control calm) = VortexMenu.Question(VortexMenu.QuitTitle, null, CloseOverlay, VortexMenu.QuitAnswers);
         _root.AddChild(_overlay = VortexMenu.Veil(panel));
-        if (Vx.KeyNav) Callable.From(() => { if (IsInstanceValid(calm)) calm.GrabFocus(); }).CallDeferred();
+        Callable.From(() => { if (IsInstanceValid(calm)) calm.GrabFocus(); }).CallDeferred();
     }
 
     private void CloseOverlay()

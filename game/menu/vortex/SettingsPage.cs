@@ -169,6 +169,7 @@ public sealed partial class SettingsPage : VxPage
         if (_cur?.It is not { } it) return;
         var p = new VxPanel(it.Label.Length > 0 ? it.Label : "Key", gap: 12f, fill: Vx.Solid);
         if (it.Help.Length > 0) p.Body.AddChild(Vx.T(it.Help, Vx.Face.Body, 19f, Vx.ChipText, wrap: true));
+        if (it.TakesHelp is { Length: > 0 } when) p.Body.AddChild(Vx.T(when, Vx.Face.Body, 19f, Vx.Blue, wrap: true));
         if (it.Sample?.Invoke() is { } sample)
         {
             sample.MouseFilter = MouseFilterEnum.Ignore;

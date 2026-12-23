@@ -23,6 +23,8 @@ public sealed class VxSetting
     public Func<float, float>? Show, Store;
     /// <summary>Where the value lives when it is not simply a variable.</summary>
     public Func<string>? Get;
+    /// <summary>Turns what is stored into one of the options, where several stored values mean the same.</summary>
+    public Func<string, string>? Read;
     public Action<string>? Set;
     /// <summary>False greys the row out: something else has to be on first.</summary>
     public Func<bool>? When;
@@ -65,9 +67,28 @@ public sealed class VxSetting
 
     // ---- the value -----------------------------------------------------------------------------------------
 
-    public string Value => Get is not null ? Get() : Name.Length == 0 ? "" : MenuState.Cvars.GetString(CvarUi.EnsureEngine(Name)) ?? "";
+    public string Value => Get is not null ? Get() : Name.Length == 0 ? "" : Shape(MenuState.Cvars.GetString(CvarUi.EnsureEngine(Name)) ?? "");
+    private string Shape(string s) => Read is null ? s : Read(s);
 
-    private string? Default => Get is not null || Name.Length == 0 ? null : MenuState.Cvars.GetDefault(CvarUi.EnsureEngine(Name));
+    private string _from = "";
+    /// <summary>It does not change the match that is running, only from this point on.</summary>
+    public VxSetting From(string when) { _from = when; return this; }
+
+    /// <summary>When the setting starts to count, if that is not at once: a few words for its line. "" for most.</summary>
+    public string Takes => Elsewhere ? "Not on this server" : _from.Length > 0 ? _from : Array.IndexOf(ClientSettings.MapBuildApplyCvars, Name) >= 0 ? "Next map" : "";
+
+    /// <summary>The match is on a stock Xonotic server, whose own program draws it and has nothing for this setting.</summary>
+    public bool Elsewhere => Name.Length > 0 && MenuCommand.SettingReaches is { } reaches && !reaches(Name.TrimStart('!'));
+
+    public string TakesHelp => Takes switch
+    {
+        "" => "",
+        "Not on this server" => "This server runs the original Xonotic, which has no such setting. It counts again in your next match on a Vortex Arena server.",
+        "Next map" => "It is built into a map when the map loads, so it shows from the next one on.",
+        _ => "It counts from your next match on.",
+    };
+
+    private string? Default => Get is not null || Name.Length == 0 ? null : MenuState.Cvars.GetDefault(CvarUi.EnsureEngine(Name)) is { } d ? Shape(d) : null;
 
     private static float Parse(string s) => float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : 0f;
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase)
@@ -311,7 +332,15 @@ public partial class VxSettingRow : VxItem
         float cy = Size.Y * 0.5f, x = ControlX, end = ControlEnd;
         // A small mark on every line that is not as it came.
         if (It.Altered && _left >= 24f) DrawRect(new Rect2(Vx.F(_left - 18f), Mathf.Round(cy - Vx.F(4)), Vx.F(8), Vx.F(8)), Vx.Blue);
-        Put(Vx.F(_left), cy, _label, Vx.Face.Body, _font, null, x - Vx.F(_left + 14f));
+        float room = x - Vx.F(_left + 14f);
+        if (It.Takes is { Length: > 0 } takes)
+        {
+            takes = Localization.Tr(takes);
+            float tw = Vx.Width(takes, Vx.Face.Body, 16f);
+            Put(x - Vx.F(22) - tw, cy, takes, Vx.Face.Body, 16f, Dim, tw + 2f);
+            room -= tw + Vx.F(20);
+        }
+        Put(Vx.F(_left), cy, _label, Vx.Face.Body, _font, null, room);
         switch (It.Type)
         {
             case VxSetting.Kind.Choice:

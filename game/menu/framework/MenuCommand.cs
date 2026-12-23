@@ -115,6 +115,10 @@ public static class MenuCommand
     /// </summary>
     public static Func<bool>? InMatch;
 
+    /// <summary>Set during a match on a stock Xonotic server: whether one of the player's settings does anything there.</summary>
+    public static Func<string, bool>? SettingReaches => _reaches?.Invoke();
+    internal static Func<Func<string, bool>?>? _reaches;
+
     /// <summary>
     /// The display names of everyone on the server right now, colour codes included — DP's <c>cl.scores[].name</c>
     /// as consumed by <c>Nicks_CompleteCountPossible</c> (console.c:2570). Feeds the console's nick completion, so

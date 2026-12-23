@@ -839,6 +839,17 @@ public partial class LegacyGame : Node
         Log($"{copied} of the player's own settings copied into the session");
     }
 
+    /// <summary>Whether a setting of the player's does anything in this session. Only those that belong to the part
+    /// the server's own program plays (its HUD, crosshair, messages and view) can fail to.</summary>
+    public bool SettingReaches(string name)
+    {
+        if (_shared is not null || _cvars is not { } session) return true;
+        bool theirs = name.StartsWith("hud_", StringComparison.Ordinal) || name.StartsWith("crosshair", StringComparison.Ordinal)
+            || name.StartsWith("notification_", StringComparison.Ordinal) || name.StartsWith("g_waypointsprite_", StringComparison.Ordinal)
+            || LegacyPlayerCvars.IsPlayerSetting(name) || name.StartsWith("cl_movement_", StringComparison.Ordinal);
+        return !theirs || LegacyPlayerCvars.IsPlayerSetting(name) && session.Has(name);
+    }
+
     private void OnPlayerSettingChanged(string name)
     {
         if (_shutDown || _failed || _shared is not null || PlayerCvars is not { } player || _cvars is not { } session)

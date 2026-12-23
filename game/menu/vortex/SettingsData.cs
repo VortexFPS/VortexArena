@@ -18,7 +18,7 @@ public sealed partial class SettingsPage
     private static readonly (string Title, Func<SettingsPage, List<S>> Fill)[] Pages =
     {
         ("Video", p => p.Video()), ("Effects", _ => Effects()), ("Audio", _ => Audio()), ("Game", _ => Game()), ("Weapons", p => p.Weapons()),
-        ("Crosshair", p => p.Crosshair()), ("HUD", p => p.Hud()), ("Mouse", _ => Mouse()), ("Keys", p => p.Keys()), ("Other", p => p.Other()),
+        ("Crosshair", p => p.Crosshair()), ("HUD", p => p.Hud()), ("Controls", _ => Mouse()), ("Keys", p => p.Keys()), ("Other", p => p.Other()),
     };
 
     private static string Times(float v) => v.ToString("0.##", CultureInfo.InvariantCulture) + "x";
@@ -32,15 +32,16 @@ public sealed partial class SettingsPage
     private List<S> Video() => new()
     {
         S.Group("Screen"),
-        new() { Type = S.Kind.Choice, Label = "Window", Help = "Full screen lets other windows draw over the game. Exclusive gives the game the whole screen, which avoids some stutter and makes switching away slower.",
+        new() { Type = S.Kind.Choice, Label = "Window", Help = "Full screen lets other windows draw over the game. Exclusive gives the game the whole screen, which avoids some stutter and makes switching away slower. It changes when you press Apply.",
             Options = { ("Window", "0"), ("Borderless window", "1"), ("Full screen", "2"), ("Exclusive full screen", "3") }, Get = () => WantedMode.ToString(), Set = v => s_mode = int.Parse(v) },
-        new() { Type = S.Kind.Choice, Label = "Resolution", Help = "The size of the window. Full screen always fills the desktop: to draw less there, lower the resolution scaling instead.",
+        new() { Type = S.Kind.Choice, Label = "Resolution", Help = "The size of the window. Full screen always fills the desktop: to draw less there, lower the resolution scaling instead. It changes when you press Apply.",
             Options = Sizes(), Get = () => $"{WantedSize.X} {WantedSize.Y}", Set = v => { string[] t = v.Split(' '); s_size = new Vector2I(int.Parse(t[0]), int.Parse(t[1])); }, When = () => WantedMode < 2 },
         S.Slide("Resolution scaling", "r_viewscale", 0.5f, 2f, 0.25f, "How finely the world is drawn, against the size of the window. Below 1x is faster and softer. Above 1x is smoother and costs a lot. Menus and text stay sharp.", Times),
         S.Choice("Menu size", Vx.SizeCvar, "How large the menus are drawn. It changes nothing in a match.", ("Small", "65"), ("Medium", "75"), ("Large", "85")),
         S.Choice("Vertical sync", "vid_vsync", "Stops the picture tearing across the middle. On holds the frame rate to the screen's. Mailbox does not, and adds the least delay.", ("Off", "0"), ("On", "1"), ("Mailbox", "2"), ("Adaptive", "3")),
 
         S.Group("Picture"),
+        S.Choice("Anti-aliasing", "vid_samples", "Smooths the jagged edges of walls, players and your weapon. 4x is a good middle; 8x costs a lot on a small graphics card.", ("Off", "1"), ("2x", "2"), ("4x", "4"), ("8x", "8")),
         S.Slide("Brightness", "v_brightness", 0f, 0.5f, 0.02f, "Lifts the darkest parts. Raise it until the second square from the left just shows.").See(Greys),
         S.Slide("Contrast", "v_contrast", 1f, 3f, 0.05f, "How bright white is. Too high and bright areas lose their detail.").See(Greys),
         S.Slide("Gamma", "v_gamma", 0.5f, 2f, 0.05f, "Brightens the middle tones and leaves black and white alone.").See(Greys),
@@ -50,6 +51,7 @@ public sealed partial class SettingsPage
 
         S.Group("Frame rate"),
         S.Choice("Highest", "cl_maxfps", "A steady rate just under what your computer manages feels smoother than an uneven higher one.", ("128", "128"), ("256", "256"), ("512", "512"), ("1024", "1024"), ("2048", "2048"), ("No limit", "0")),
+        S.Choice("In the background", "cl_maxidlefps", "The highest rate while another window is in front. Low keeps the computer cool and quiet.", ("10", "10"), ("32", "32"), ("60", "60"), ("120", "120"), ("No limit", "0")),
         S.Toggle("Show frames per second", "showfps", "In the lower right corner during a match."),
         S.Toggle("Show ping", "showping", "The time to the server and back, above the frame rate."),
         S.Toggle("Show position", "showposition", "Where you stand on the map, as three numbers. For map makers."),
@@ -97,6 +99,14 @@ public sealed partial class SettingsPage
         return l;
     }
 
+    /// <summary>The classic menu goes below 0 and far above 4, which look the same as 0 and 4 here.</summary>
+    private static S Textures()
+    {
+        S s = S.Choice("Textures", "gl_picmip", "How detailed surfaces are. Lower uses less graphics memory.", ("Lowest", "4"), ("Very low", "2"), ("Low", "1"), ("Full", "0"));
+        s.Read = v => S.Str(Mathf.Clamp(float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out float n) ? n : 0f, 0f, 4f));
+        return s;
+    }
+
     private static List<S> Effects()
     {
         bool Lit() => S.Num("mod_q3bsp_nolightmaps") == 0f;
@@ -106,7 +116,7 @@ public sealed partial class SettingsPage
                 Options = Presets.Select(p => (p.Label, p.File)).ToList(), Get = PresetNow, Set = v => MenuCommand.Run($"exec effects-{v}.cfg") },
 
             S.Group("Maps"),
-            S.Choice("Textures", "gl_picmip", "How detailed surfaces are. Lower uses less graphics memory.", ("Plain colors", "1337"), ("Very low", "2"), ("Low", "1"), ("Normal", "0"), ("Good", "-1"), ("Best", "-2")),
+            Textures(),
             S.Choice("Texture compression", "gl_texturecompression", "Fits more into graphics memory, for a slightly rougher picture.", ("None", "0"), ("Fast", "1"), ("Good", "2")),
             S.Choice("Curved surfaces", "r_subdivisions_tolerance", "How round pipes and arches are.", ("Lowest", "16"), ("Low", "8"), ("Normal", "4"), ("Good", "3"), ("Best", "2"), ("Highest", "1")),
             S.Toggle("Sky", "r_sky", "Off draws black instead, which is a little faster."),
@@ -167,12 +177,12 @@ public sealed partial class SettingsPage
             S.Volume("Voices", "Taunts and team calls.", "snd_channel2volume"),
             S.Toggle("Quiet when switched away", "snd_mutewhenidle", "No sound while another window is in front."),
             fading,
+            S.Choice("Menu sounds", "menu_sounds", "Clicks in the menus.", ("Off", "0"), ("Clicks", "1"), ("Clicks and moving", "2")),
 
             S.Group("In a match"),
             S.Choice("Hit sound", "cl_hitsound", "A click when your shot lands. Its pitch can follow how much damage you did.", ("Off", "0"), ("Always the same", "1"), ("Lower for more", "2"), ("Higher for more", "3")),
             S.Toggle("Chat sound", "con_chatsound", "A beep when somebody writes."),
-            S.Choice("Time warnings", "cl_announcer_maptime", "The announcer says how long is left.", ("Off", "0"), ("One minute", "1"), ("Five minutes", "5"), ("Both", "3")),
-            S.Choice("Taunts by themselves", "cl_autotaunt", "Your character says something after a kill.", ("Never", "0"), ("Sometimes", "0.35"), ("Often", "0.65"), ("Always", "1")),
+            S.Choice("Time warnings", "cl_announcer_maptime", "The announcer says how long is left.", ("Off", "0"), ("One minute", "1"), ("Five minutes", "2"), ("Both", "3")),
         };
     }
 
@@ -200,6 +210,8 @@ public sealed partial class SettingsPage
             S.Choice("Speed", "cl_zoomspeed", "How fast it gets there.", ("Very slow", "1"), ("Slow", "2"), ("Medium", "4"), ("Fast", "6"), ("Very fast", "8"), ("Instant", "-1")),
             S.Slide("Mouse speed while zoomed", "cl_zoomsensitivity", 0f, 1f, 0.05f, "At 0% the mouse slows down as much as the view closes in. At 100% it does not slow down.", Share),
             S.Toggle("Wheel changes the zoom", "cl_zoomscroll", "Turn the mouse wheel while zoomed."),
+            S.Toggle("Let go when changing weapons", "cl_unpress_zoom_on_weapon_switch", "The zoom ends when you take another weapon, even with the key held."),
+            S.Toggle("Let go when you die", "cl_unpress_zoom_on_death", "The zoom ends, and you press the key again after coming back.").Also("cl_unpress_zoom_on_spawn"),
             S.Toggle("Scope picture", "cl_reticle", "The dark ring of a scope while zoomed."),
             S.Toggle("Zoom with speed", "cl_velocityzoom_enabled", "The view changes as you go faster."),
             S.Slide("How much", "cl_velocityzoom_factor", -1f, 1f, 0.1f, "Below zero the view widens with speed. Above zero it closes in.").If("cl_velocityzoom_enabled"),
@@ -212,8 +224,13 @@ public sealed partial class SettingsPage
             S.Toggle("No blood", "cl_gentle", "No blood or body parts, and calmer messages.").Also("cl_gentle_gibs cl_gentle_damage cl_gentle_messages"),
 
             S.Group("Items"),
+            S.Toggle("Flat icons", "cl_simple_items", "Pickups are drawn as plain signs that always face you. Some servers do not allow it."),
+            S.Choice("Icon style", "cl_simpleitems_postfix", "How those signs look.", ("Glowing", "_luma"), ("Plain", "_simple")).If("cl_simple_items"),
             S.Slide("Taken items", "cl_ghost_items", 0f, 1f, 0.1f, "How clearly you still see where an item will come back.", Share),
             S.Choice("Color of taken items", "cl_ghost_items_color", "What tells them apart from items you can take.", ("Black", "-1 -1 -1"), ("Dark", "0.1 0.1 0.1"), ("Tinted", "0.6 0.6 0.6"), ("Normal", "1 1 1"), ("Blue", "-1 -1 3")).If("cl_ghost_items"),
+
+            S.Group("After a match"),
+            S.Choice("Picture of the scoreboard", "cl_autoscreenshot", "Saves a screenshot when a match ends. It appears under Media.", ("Never", "0"), ("If the server asks", "1"), ("Always", "2")),
         };
     }
 
@@ -226,10 +243,11 @@ public sealed partial class SettingsPage
         S.Toggle("Switch to better weapons", "cl_autoswitch", "Picking up a weapon higher in your order takes it in hand."),
         S.Choice("Switch in a race", "cl_autoswitch_cts", "The same, in race modes.", ("Never", "0"), ("As above", "-1"), ("Always", "1")),
         S.Toggle("Number keys go through a group", "cl_weaponimpulsemode", "Pressing a number again takes the next weapon with that number.", "0", "1"),
+        S.Toggle("Stop firing when changing", "cl_unpress_attack_on_weapon_switch", "You press fire again for the new weapon, so it does not go off by surprise."),
 
         S.Group("In your hands"),
         S.Toggle("Show the weapon", "r_drawviewmodel", "Off leaves the view clear."),
-        S.Choice("Held", "cl_gunalign", "Takes effect when you next join a match.", ("On the left", "4"), ("In the middle", "1"), ("On the right", "3")).If("r_drawviewmodel"),
+        S.Choice("Held", "cl_gunalign", "Which hand the weapon is in.", ("On the left", "4"), ("In the middle", "1"), ("On the right", "3")).If("r_drawviewmodel").From("Next match"),
         S.Slide("How solid", "cl_viewmodel_alpha", 0.05f, 1f, 0.05f, "Lower lets you see through it.", Share).If("r_drawviewmodel"),
         S.Toggle("Moves with you", "cl_followmodel", "It lags behind a little as you turn.").Also("cl_leanmodel").If("r_drawviewmodel"),
         S.Toggle("Sways while running", "cl_bobmodel", "It swings with each step.").If("r_drawviewmodel"),
@@ -305,6 +323,8 @@ public sealed partial class SettingsPage
 
     private List<S> Hud()
     {
+        const string Board = "hud_panel_scoreboard_";
+        bool NewBoard() => !string.Equals(MenuState.Cvars.GetString(Board + "style"), "classic", StringComparison.OrdinalIgnoreCase);
         bool Names() => S.Num("hud_shownames") != 0f;
         bool Numbers() => S.Num("cl_damagetext") != 0f;
         bool Marks() => S.Num("cl_hidewaypoints") == 0f;
@@ -322,6 +342,12 @@ public sealed partial class SettingsPage
             S.Choice("Speed shown in", "hud_speed_unit", "For the speed meter.", ("Game units", "1"), ("m/s", "2"), ("km/h", "3"), ("mph", "4"), ("Knots", "5")),
 
             S.Group("Scoreboard"),
+            S.Choice("Look", Board + "style", "The new one covers less of the match. Classic is the one from Xonotic.", ("New", "vortex"), ("Classic", "classic")),
+            S.Slide("Text size", Board + "textsize", 70f, 140f, 5f, "It still shrinks by itself when there are many players.", v => $"{v:0}%").If(NewBoard),
+            S.Slide("Widest", Board + "maxwidth", 0.4f, 0.95f, 0.05f, "How much of the screen it may take from side to side.", Share).If(NewBoard),
+            S.Choice("Place", Board + "align", "Automatic keeps the middle free where it can.", ("Automatic", "0"), ("Left", "1"), ("Middle", "2"), ("Right", "3")).If(NewBoard),
+            S.Slide("How solid", Board + "opacity", 0.3f, 1f, 0.05f, "Lower lets you see the match through it.", Share).If(NewBoard),
+            S.Toggle("Weapons and items below", Board + "details", "Your accuracy and pickups, under the scores. S hides them while the scoreboard is open.").If(NewBoard),
             S.Toggle("Mark every other line", "hud_panel_scoreboard_table_highlight", "Makes long lists easier to follow."),
             S.Toggle("Accuracy below the scores", "hud_panel_scoreboard_accuracy", "How often each of your weapons hit."),
             S.Choice("Team sizes", "hud_panel_scoreboard_team_size_position", "How many are on each team, beside its score.", ("Off", "0"), ("On the left", "1"), ("On the right", "2")),
@@ -374,6 +400,8 @@ public sealed partial class SettingsPage
     private static List<S> Mouse()
     {
         bool Faster() => S.Num("m_accelerate") > 1f;
+        bool Pad() => S.Num("joy_enable") != 0f;
+        static string Turn(float v) => $"{v:0}°/s";
         return new List<S>
         {
             S.Group("Mouse"),
@@ -389,6 +417,20 @@ public sealed partial class SettingsPage
             S.Group("Movement"),
             S.Toggle("Hold jump to keep jumping", "cl_movement_track_canjump", "Off means one press for every jump.", "0", "1"),
             S.Choice("Jump starts the jetpack", "cl_jetpack_jump", "Where there is one.", ("Never", "0"), ("In the air", "1"), ("Always", "2")),
+
+            S.Group("Gamepad"),
+            S.Toggle("Use a gamepad", "joy_enable", "Play and work the menus with one. Its buttons are set under Keys."),
+            S.Slide("Turning speed", "cl_gamepad_look_h", 60f, 720f, 10f, "How fast you turn with the stick pushed all the way.", Turn).If(Pad),
+            S.Slide("Looking up and down", "cl_gamepad_look_v", 60f, 720f, 10f, "The same, up and down. Slower is easier to aim with.", Turn).If(Pad),
+            S.Slide("Fine aim", "cl_gamepad_curve", 1f, 4f, 0.25f, "Higher makes small movements of the stick gentler, and keeps full speed at the edge.").If(Pad),
+            S.Toggle("Up is down", "cl_gamepad_invert", "Pushing the stick forward looks down.").If(Pad),
+            S.Toggle("Swap the sticks", "cl_gamepad_swapsticks", "Move with the right one and look with the left.").If(Pad),
+            S.Slide("Still zone for looking", "cl_gamepad_deadzone_look", 0f, 0.5f, 0.02f, "How far the stick moves before it counts. Raise it if the view drifts by itself.", Share).If(Pad),
+            S.Slide("Still zone for moving", "cl_gamepad_deadzone_move", 0f, 0.5f, 0.02f, "The same for the other stick. Raise it if you walk by yourself.", Share).If(Pad),
+            S.Slide("Vibration", "cl_gamepad_vibration", 0f, 1f, 0.1f, "When you are hit.", Share).If(Pad),
+
+            S.Group("Button hints"),
+            S.Choice("Show keys for", VortexArena.Engine.Console.BindHints.ModeCvar, "The small keys at the bottom of the menus and in messages. Automatic follows what you used last.", ("What I use", "auto"), ("Keyboard", "keyboard"), ("Gamepad", "gamepad"), ("Nothing: no hints", "none")),
         };
     }
 
@@ -408,7 +450,7 @@ public sealed partial class SettingsPage
         {
             if (e.Func.Length == 0) { if (e.Descr.Length > 0) group = e.Descr; continue; }
             if (group.Length > 0) { l.Add(S.Group(group)); group = ""; }
-            l.Add(new S { Type = S.Kind.Key, Bind = e, Label = e.Descr.StartsWith('$') ? "" : e.Descr, Help = "Press Enter, then the key or button you want. D takes away the ones that are set." });
+            l.Add(new S { Type = S.Kind.Key, Bind = e, Label = e.Descr.StartsWith('$') ? "" : e.Descr, Help = "Choose it, then press the key, mouse button or gamepad button you want. Esc, or Start on a gamepad, leaves it as it was." });
         }
         return l;
     }
@@ -431,7 +473,8 @@ public sealed partial class SettingsPage
                 }) },
 
             S.Group("Screen"),
-            S.Toggle("Clock", "showtime", "The date and time of day, in a corner during a match.").Also("showdate"),
+            S.Toggle("Clock", "showtime", "The time of day, in the lower right corner during a match."),
+            S.Toggle("Date", "showdate", "Today's date, in the same place."),
             S.Toggle("Shadows under text", "r_textshadow", "Keeps the HUD readable over bright maps."),
             S.Toggle("Console key closes the console", "con_closeontoggleconsole", "Otherwise only Esc does."),
             S.Toggle("Smooth corrections", "cl_movement_errorcompensation", "When a server puts you somewhere else, the view glides there instead of jumping."),

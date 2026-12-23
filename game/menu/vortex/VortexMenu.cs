@@ -503,6 +503,12 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         else if (e is InputEventJoypadButton { Pressed: true } j)
         {
             if (j.ButtonIndex == JoyButton.B) { GetViewport().SetInputAsHandled(); Back(); return; }
+            if (j.ButtonIndex is JoyButton.X or JoyButton.Y && _page is { } on && on.PadKey(j.ButtonIndex == JoyButton.X ? 0 : 1) is { } letter)
+            {
+                GetViewport().SetInputAsHandled();
+                on.PressShortcut(letter);
+                return;
+            }
             tab = j.ButtonIndex == JoyButton.LeftShoulder ? -1 : j.ButtonIndex == JoyButton.RightShoulder ? 1 : 0;
         }
         else if (e is InputEventJoypadMotion { AxisValue: > 0.9f } m && _trigger != m.Axis)
@@ -580,7 +586,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         CloseOverlay();
         _focusBefore = GetViewport().GuiGetFocusOwner();
         _root.AddChild(_overlay = Veil(panel));
-        if (Vx.KeyNav && focus is not null) Callable.From(() => { if (IsInstanceValid(focus)) focus.GrabFocus(); }).CallDeferred();
+        // Also with the mouse, where it does not show: a key pressed next belongs to this, not to the page behind it.
+        if (focus is not null) Callable.From(() => { if (IsInstanceValid(focus)) focus.GrabFocus(); }).CallDeferred();
     }
 
     /// <summary>A dark sheet over the window with a panel in the middle.</summary>
@@ -708,7 +715,7 @@ public sealed partial class VxHints : Control
             // The same actions by their gamepad buttons; what only a keyboard can do is left out.
             var pad = new List<(string, string)>();
             foreach ((string key, string text) in _keys)
-                if (PadName(key) is { } name) pad.Add((name, text));
+                if ((PadName(key) ?? (key == _menu.CurrentPage?.PadKey(0) ? BindHints.Label("X360_X") : key == _menu.CurrentPage?.PadKey(1) ? BindHints.Label("X360_Y") : null)) is { } name) pad.Add((name, text));
             _keys = pad;
         }
         QueueRedraw();
@@ -785,6 +792,16 @@ public abstract partial class VxPage : Control
     public virtual void PictureLoaded() { }
     /// <summary>A key nothing on the page used, for the shortcuts in <see cref="Hints"/>. True when it was one.</summary>
     protected virtual bool Shortcut(Key key) => false;
+
+    /// <summary>The page's letter keys on a gamepad: the first one it names in its hints is X, the second is Y.</summary>
+    public string? PadKey(int n)
+    {
+        foreach ((string key, _) in Hints())
+            if (key.Length == 1 && char.IsAsciiLetter(key[0]) && key is not ("Q" or "E") && n-- == 0) return key;
+        return null;
+    }
+
+    public void PressShortcut(string letter) => Shortcut(OS.FindKeycodeFromString(letter));
 
     public override void _UnhandledKeyInput(InputEvent e)
     {

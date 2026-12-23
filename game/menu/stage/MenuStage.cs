@@ -478,7 +478,7 @@ public sealed partial class MenuStage : Node3D
         // not, and here that would be for the materials that are about to be replaced.
         foreach (MeshInstance3D mi in Meshes(_map))
         {
-            _held.Add((mi, mi.Mesh));
+            _held.Add((mi, mi.Mesh!));
             mi.Mesh = null;
         }
         AddChild(_map);

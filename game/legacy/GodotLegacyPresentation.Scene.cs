@@ -1819,7 +1819,7 @@ public sealed partial class GodotLegacyPresentation
             arrays[(int)Mesh.ArrayType.Vertex] = _polyPosArr;
             arrays[(int)Mesh.ArrayType.TexUV] = _polyUvArr;
             arrays[(int)Mesh.ArrayType.Color] = _polyColArr;
-            _polygonMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            _polygonMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
             _polygonMesh.SurfaceSetMaterial(surf++, PolygonMaterial(batch.Texture, batch.DrawFlags));
         }
         if (surf > 0 && !_polygonNode.Visible)

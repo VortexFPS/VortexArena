@@ -327,6 +327,7 @@ public sealed partial class FaithfulParticleRenderer : Node3D
         foreach (Vector4 r in _cellRects)
             arr.Add(r);
         b.Material.SetShaderParameter("cell_rects", arr);
+        GC.KeepAlive(arr);   // see EngineCollections
         b.Material.SetShaderParameter("cell_count", _cellRects.Length);
     }
 

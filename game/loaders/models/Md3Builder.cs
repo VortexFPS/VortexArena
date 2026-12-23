@@ -619,8 +619,7 @@ public partial class Md3Morph : Node3D
                         arrays[(int)Mesh.ArrayType.Custom1] = ps.Custom1;
                         flags = ps.Flags;
                     }
-                    fastMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, flags);
-                    GC.KeepAlive(arrays);
+                    fastMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, flags);
                     if (mat is not null)
                         fastMesh.SurfaceSetMaterial(sIdx, mat);
                     sIdx++;
@@ -735,8 +734,7 @@ public partial class Md3Morph : Node3D
                     ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift) |
                     ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift));
             }
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, flags);
-            GC.KeepAlive(arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, flags);
 
             if (material is not null)
                 mesh.SurfaceSetMaterial(surfaceIndex, material);

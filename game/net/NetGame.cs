@@ -13741,7 +13741,9 @@ public sealed partial class NetGame : Node3D
             return false;
         if (!_editor.CommitOp(op))
             return false;
-        if (!_editor.LastOpDeferred)
+        // A decoration edit (picking a theme, moving a dial) leaves the map itself alone. Rebuilding every map mesh
+        // for it stalled the editor on each click; the Decorate workspace re-solves from the new decoration version.
+        if (!_editor.LastOpDeferred && _editor.Session is not { LastTransitionWasDecorOnly: true })
         {
             _editor.BumpGeometryVersion();
             RefreshEditorWorld();

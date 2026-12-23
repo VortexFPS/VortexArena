@@ -637,7 +637,7 @@ public sealed partial class DecorRenderer : Node3D
         arrays[(int)Mesh.ArrayType.Index] = idx;
 
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 
@@ -803,7 +803,7 @@ public sealed partial class DecorRenderer : Node3D
         arrays[(int)Mesh.ArrayType.Index] = indices;
 
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 
@@ -1178,7 +1178,7 @@ public sealed partial class DecorRenderer : Node3D
         arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
 
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 
@@ -1208,7 +1208,7 @@ public sealed partial class DecorRenderer : Node3D
         arrays[(int)Mesh.ArrayType.Color] = lineCols.ToArray();
 
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Lines, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, arrays);
         return mesh;
     }
 
@@ -1224,7 +1224,7 @@ public sealed partial class DecorRenderer : Node3D
         arrays[(int)Mesh.ArrayType.Color] = cols.ToArray();
 
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Lines, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, arrays);
         return mesh;
     }
 
@@ -1251,7 +1251,7 @@ public sealed partial class DecorRenderer : Node3D
         arrays[(int)Mesh.ArrayType.Index] = indices;
 
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 

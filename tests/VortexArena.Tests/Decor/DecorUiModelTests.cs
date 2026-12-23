@@ -141,6 +141,7 @@ public sealed class DecorUiModelTests
         Assert.True(catalog.TryGetById("cathedral", out DecorThemePack cathedral));
 
         Assert.True(session.Apply(DecorWorkspaceModel.BuildSelectThemeOp(doc, cathedral.Id, cathedral.DefaultVariant?.Id, cathedral)));
+        Assert.True(session.LastTransitionWasDecorOnly);
         Assert.True(session.Apply(DecorWorkspaceModel.BuildSetDialsOp(doc, detail: 0.9f, wear: 0.45f, clutter: 0.8f, greenery: 0.65f)));
 
         InterpretedMap map = MapInterpreter.Interpret(doc);
@@ -501,6 +502,8 @@ public sealed class DecorUiModelTests
         FreezeDecorPieceOp freezeOp = DecorWorkspaceModel.BuildMakeItMineOp(doc, piece);
         Assert.True(session.Apply(freezeOp));
         Assert.True(doc.Brushes.Count > brushesBefore);
+        // It made real brushes, so the editor must still rebuild the map for it.
+        Assert.False(session.LastTransitionWasDecorOnly);
         Assert.NotEmpty(freezeOp.CreatedBrushIds);
 
         // Piece is suppressed from subsequent solves so it never duplicates.

@@ -74,8 +74,7 @@ public static class MdlBuilder
             arrays[(int)Mesh.ArrayType.Vertex] = cpu.Positions;
             arrays[(int)Mesh.ArrayType.Normal] = cpu.Normals;
             arrays[(int)Mesh.ArrayType.TexUV] = cpu.Uvs;
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-            GC.KeepAlive(arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         }
         return new Prepared(mesh, cpu.SkinMaterial, cpu.Name);
     }

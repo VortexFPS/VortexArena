@@ -778,12 +778,70 @@ public sealed class DecorRendererModelTests
         string renderStateSrc = File.ReadAllText(Path.Combine(repoRoot, "src", "VortexArena.Decor", "DecorRenderState.cs"));
         Assert.DoesNotContain("using Godot", renderStateSrc, StringComparison.Ordinal);
 
-        string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
-        Assert.DoesNotContain("override void _Process(", rendererSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("new StaticBody3D", rendererSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("new CollisionShape3D", rendererSrc, StringComparison.Ordinal);
+        string[] rendererFiles = Directory.GetFiles(Path.Combine(repoRoot, "game", "decor"), "DecorRenderer*.cs");
+        Assert.NotEmpty(rendererFiles);
+        foreach (string file in rendererFiles)
+        {
+            string rendererSrc = File.ReadAllText(file);
+            Assert.DoesNotContain("override void _Process(", rendererSrc, StringComparison.Ordinal);
+            Assert.DoesNotContain("new StaticBody3D", rendererSrc, StringComparison.Ordinal);
+            Assert.DoesNotContain("new CollisionShape3D", rendererSrc, StringComparison.Ordinal);
+        }
 
         string overlaySrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorCompareOverlay.cs"));
         Assert.DoesNotContain("override void _Process(", overlaySrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EditorTheme_IsUploadedOverFrames_AndItsOwnerKeepsItGoing()
+    {
+        // The renderer has no _Process, so a theme begun over frames never appears unless the owner continues it.
+        string owner = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "net", "NetGame.Decor.cs"));
+        Assert.Contains("overFrames: prepared is not null", owner, StringComparison.Ordinal);
+        Assert.Contains(".ContinueBuild(DecorBuildBudgetMs)", owner, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DecorShaders_AreCachedStatically_AndWarmedBehindEditorLoadScreen()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string obscurance = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.Obscurance.cs"));
+        string scatter = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.Scatter.cs"));
+        string surfaces = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.Surfaces.cs"));
+        string netGame = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.cs"));
+
+        // Neither shader may allocate a fresh Shader resource per theme switch (which triggers a sync compile every time).
+        Assert.DoesNotContain("new Shader { Code = ContactShadowCode }", obscurance, StringComparison.Ordinal);
+        Assert.DoesNotContain("new Shader { Code = ScatterShadow }", scatter, StringComparison.Ordinal);
+        Assert.Contains("ContactShadowShader", obscurance, StringComparison.Ordinal);
+        Assert.Contains("ScatterShadowShader", scatter, StringComparison.Ordinal);
+
+        // Debug review teardown disposes all static shaders so leak checks stay clean.
+        Assert.Contains("_contactShadowShader?.Dispose();", surfaces, StringComparison.Ordinal);
+        Assert.Contains("_scatterShadowShader?.Dispose();", surfaces, StringComparison.Ordinal);
+
+        // Editor loads warm decoration shaders in GpuWarmPass behind the loading screen.
+        Assert.Contains("Decor.DecorRenderer.BuildWarmupInstances()", netGame, StringComparison.Ordinal);
+
+        // Selecting a theme or variant updates existing gallery cards in place rather than rebuilding all card nodes.
+        string stylePanel = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "EditorDecorStylePanel.cs"));
+        Assert.Contains("UpdateGalleryCardSelection(activeThemeId, activeVariantId);", stylePanel, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MeshBatcher_SplitsBatchesExceedingMaxBatchVertices()
+    {
+        // Build enough small pieces with the same key to cross MaxBatchVertices (65,536).
+        // Each quad has 4 vertices, so 17,000 pieces = 68,000 vertices -> must split into 2 batches.
+        const int pieceCount = 17_000;
+        var pieces = new List<DecorSolvedPiece>(pieceCount);
+        for (int i = 0; i < pieceCount; i++)
+            pieces.Add(MakePiece($"room:1:p:{i:D5}", 1, new Vector3(i * 4f, 0f, 0f), "textures/stone/wall01"));
+
+        DecorMeshBatchResult res = DecorMeshBatcher.BatchPieces(pieces);
+        Assert.Equal(2, res.BatchCount);
+        Assert.Equal(pieceCount, res.TotalPieces);
+        Assert.Equal(pieceCount * 4, res.TotalVertices);
+        Assert.All(res.Batches, b => Assert.True(b.VertexCount <= DecorMeshBatcher.MaxBatchVertices));
     }
 }

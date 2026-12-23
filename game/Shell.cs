@@ -454,6 +454,7 @@ public partial class Shell : Node
 
         // Editor view aids: the world-space alignment grid's cvars + its `editor_grid` / `editor_grid_size`
         // commands. Client-side and bindable; the grid node itself lives in the match scene (NetGame).
+        Atmosphere.AtmosphereHost.RegisterDefaults(MenuState.Cvars);
         Vmap.EditorGrid.RegisterDefaults(MenuState.Cvars);
         Vmap.EditorGrid.RegisterCommands(MenuState.Interp!, MenuState.Cvars);
         Vmap.EditorController.RegisterDefaults(MenuState.Cvars);
@@ -472,7 +473,7 @@ public partial class Shell : Node
         // --- the front-end menu, on a CanvasLayer above any 3D match ---
         _menuLayer = new CanvasLayer { Name = "MenuLayer", Layer = 10 };
         AddChild(_menuLayer);
-        _menu = new MenuRoot();
+        _menu = new MenuRoot { Enabled = !VortexArena.Game.Net.NetGame.DedicatedRequested };
         _menu.ResumeRequested += Resume;
         _menu.DisconnectRequested += ReturnToMainMenu;
         _menu.VisibilityChanged += () =>
@@ -822,6 +823,7 @@ public partial class Shell : Node
         Loaders.WorldMegaBatch.ReleaseStaticResources();
         Client.DisplayFramebuffer.ReleaseStaticResources();
         Vmap.VmapLiquids.ReleaseStaticResources();
+        Atmosphere.AtmoShaders.Release();
     }
 
     /// <summary>
@@ -1007,6 +1009,8 @@ public partial class Shell : Node
 
     private void ShowInteractiveMenu()
     {
+        if (!_menu.Enabled)
+            return;
         _menu.Visible = true;
         if (!MatchRunning)
             return;

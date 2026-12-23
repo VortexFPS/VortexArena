@@ -2303,7 +2303,7 @@ public sealed class GameWorld
             _weaponBalanceDirty = true;
         // QC: the engine doesn't clear serverflags on map change, but readlevelcvars re-derives the two
         // world-rules bits every level; re-publish them when an admin toggles either source cvar mid-session.
-        else if (name == "sv_allow_fullbright" || name == "sv_forbid_pickuptimer")
+        else if (name is "sv_allow_fullbright" or "sv_forbid_pickuptimer" or "sv_weather_fog_required")
             ReadLevelCvars();
     }
 
@@ -2327,6 +2327,9 @@ public sealed class GameWorld
         flags &= ~ServerFlags.ForbidPickupTimer;
         if (Cvars.Bool("sv_forbid_pickuptimer"))
             flags |= ServerFlags.ForbidPickupTimer;
+        flags &= ~ServerFlags.RequireFog;
+        if (Cvars.Bool("sv_weather_fog_required"))
+            flags |= ServerFlags.RequireFog;
 
         ServerFlags.Value = flags;
         // Mirror onto the cvar so the (shared-store) client reads the engine-networked QC `serverflags` global.
@@ -3103,6 +3106,11 @@ public sealed class GameWorld
         // (or is force-respawned with g_forced_respawn). The input was already dequeued/acked above.
         if (p.IsDead && !p.IsObserver)
         {
+            // Playermodel lean: a corpse carries no lean (QC lean_players: "Don't lean dead players, which
+            // causes them to spin all over the place"). Dead players never reach OnPlayerPostThink's lean
+            // step, so clear the networked offset + working state here.
+            p.LeanAngles = Vector3.Zero;
+            p.LeanDmgForce = Vector3.Zero;
             if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandbox)
                 sandbox.DriveDrag(p, held: false, Simulation.FrameTime);
             // SimulationLoop excludes clients from its MOVETYPE pass. Advance the corpse here
@@ -3215,6 +3223,11 @@ public sealed class GameWorld
             OnPlayerPostThink(p, input);
     }
 
+    /// <summary>The g_leanplayer_* cvar pack, re-read once per tick (guarded by <see cref="_leanCfgTime"/>)
+    /// instead of six facade lookups per player per tick.</summary>
+    private PlayerLean.Config _leanCfg;
+    private float _leanCfgTime = -1f;
+
     /// <summary>
     /// QC <c>PlayerPostThink</c> + <c>player_regen</c> (the Godot-free slice): per-player post-move
     /// bookkeeping run every tick — drowning (air timer + drown damage), health/armor/fuel regen+rot,
@@ -3238,6 +3251,31 @@ public sealed class GameWorld
 
         ServerPlayerState st = PlayerStates.Of(p);
         bool gameStopped = GameStopped || Time < GameStartTime;
+
+        // Playermodel lean (the recovered mirceakitsune/lean_players branch — see PlayerLean.cs): recompute
+        // the render-only lean offset from this tick's velocity + damage state. Runs for humans AND bots
+        // (both funnel through PostThink); the offset is networked via EntityField.Lean and composed onto the
+        // body basis client-side — never fed back into aim/physics (the original's dead-spin feedback bug).
+        using (Prof.Sample("mp.lean"))
+        {
+            if (_leanCfgTime != Time)
+            {
+                _leanCfgTime = Time;
+                _leanCfg = new PlayerLean.Config(
+                    Api.Cvars.GetFloat("g_leanplayer_acceleration"),
+                    Api.Cvars.GetFloat("g_leanplayer_acceleration_fade"),
+                    Api.Cvars.GetFloat("g_leanplayer_acceleration_max"),
+                    Api.Cvars.GetFloat("g_leanplayer_damage"),
+                    Api.Cvars.GetFloat("g_leanplayer_damage_fade"),
+                    Api.Cvars.GetFloat("g_leanplayer_damage_max"));
+            }
+            var lean = PlayerLean.Step(
+                p.Velocity, p.Angles.Y, p.LeanAvgVel, p.LeanDmgLoc, p.LeanDmgForce, p.IsDead, _leanCfg,
+                Simulation.FrameTime);
+            p.LeanAngles = lean.Offset;
+            p.LeanAvgVel = lean.AvgVel;
+            p.LeanDmgForce = lean.DmgForce;
+        }
 
         // QC GetPressedKeys (server/client.qc:1767), called from PlayerPostThink: compute the player's held-button
         // bitset from this tick's move command and store it in the networked PRESSED_KEYS stat (Player.PressedKeys)
@@ -5303,6 +5341,7 @@ public sealed class GameWorld
         LogicGates.MagicEars = null;
         _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
+        MapWeather.Load(null);
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
         (GameType as Race)?.ClearMapSpawns();
@@ -5656,6 +5695,7 @@ public sealed class GameWorld
         // QC world.qc: a mapinfo fog value overrides worldspawn, including an explicit "none".
         if (AuthoredMapInfo?.Fog is null && f.TryGetValue("fog", out var fog) && MapFogSettings.TryParse(fog, out _))
             MapFog = fog;
+        MapWeather.Load(f);
         if (f.TryGetValue("message", out var title)) Cvars.Set("sv_worldmessage", title);
         if (f.TryGetValue("author", out var author)) Cvars.Set("sv_worldauthor", author);
 
@@ -5969,7 +6009,7 @@ public sealed class GameWorld
     /// GET_GAMETYPE_EXTENSION, waypoints.qc:1314), falling back to the base name; same fallback for the
     /// <c>.cache</c> (skips the O(N²) AutoLink) and <c>.hardwired</c> companions. With no file (or no
     /// ConfigReader at all) <see cref="Bot.WaypointNetwork.ForMap"/> auto-generates a graph from the spawned
-    /// map entities so bots still roam. Called ONCE by the population on the first frame with bots present.
+    /// map entities so bots still roam. Called once per map at host startup or on first demand.
     /// </summary>
     internal Bot.WaypointNetwork LoadWaypointNetwork()
     {

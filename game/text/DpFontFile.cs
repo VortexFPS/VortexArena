@@ -34,6 +34,7 @@ public static class DpFontFile
         Godot.Collections.Dictionary features = new();
         foreach (string tag in new[] { "kern", "liga", "clig", "calt", "dlig" }) features[server.NameToTag(tag)] = 0;
         file.OpentypeFeatureOverrides = features;
+        GC.KeepAlive(features);   // see EngineCollections
         return file;
     }
 

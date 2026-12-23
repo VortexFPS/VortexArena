@@ -123,6 +123,17 @@ public class VmapMeshTests
         Assert.False(BspToVmap.NeedsMeshes(new VmapDocument { FormatVersion = 3 }), "never came from a .bsp");
     }
 
+    [Fact]
+    public void AnAutosaveCopyOfTheDocumentKeepsItsMeshes()
+    {
+        var doc = new VmapDocument();
+        doc.Meshes.Add(Grid(4));
+        VmapDocument copy = doc.Clone();
+        Assert.Equal(VmapText.Write(doc), VmapText.Write(copy));
+        copy.Meshes[0].Positions[0] += Vector3.One;
+        Assert.NotEqual(doc.Meshes[0].Positions[0], copy.Meshes[0].Positions[0]);
+    }
+
     private static List<(Vector3 A, Vector3 B, Vector3 C)> Triangles(IReadOnlyList<VmapSurface> surfaces, Func<VmapSurface, bool> pick)
     {
         var all = new List<(Vector3, Vector3, Vector3)>();

@@ -1,3 +1,4 @@
+using System.Threading;
 using Godot;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
@@ -177,6 +178,15 @@ public static partial class EditorDecorShader
     private static Shader? _doubleSidedLitShader;
     private static Shader? _translucentGlassShader;
 
+    // A theme's worker can ask for a shader at the same time as the main thread. Both must get the same one:
+    // materials are told apart by it.
+    private static Shader Shared(ref Shader? field, string code)
+    {
+        if (Volatile.Read(ref field) is { } shader) return shader;
+        shader = new Shader { Code = code };
+        return Interlocked.CompareExchange(ref field, shader, null) ?? shader;
+    }
+
 #if DEBUG
     internal static void ReleaseReviewShaders()
     {
@@ -194,29 +204,29 @@ public static partial class EditorDecorShader
 #endif
 
     /// <summary>Cached real-time PBR/Lambert lit decoration shader (UV2 = blend mask).</summary>
-    public static Shader LitInstance => _litShader ??= new Shader { Code = LitCode };
+    public static Shader LitInstance => Shared(ref _litShader, LitCode);
 
     /// <summary><see cref="LitInstance"/> for masonry and joinery, which neither sways nor has holes.
     /// Godot redraws a lamp's shadow map in every frame when a caster in its reach has a shader that reads
     /// the clock and also moves vertices or discards pixels. It decides that from the shader text, not from
     /// what the shader does for one mesh, so a single shared shader kept every lamp shadow on every map
     /// redrawing. Without those two features the depth pass also uses the engine's own plain material.</summary>
-    public static Shader FixedLitInstance => _fixedLitShader ??= new Shader { Code = FixedLitCode };
+    public static Shader FixedLitInstance => Shared(ref _fixedLitShader, FixedLitCode);
 
     /// <summary>Casts the shadow of foliage at rest, for the reason given at <see cref="FixedLitInstance"/>.</summary>
-    public static Shader CutoutShadowInstance => _cutoutShadowShader ??= new Shader { Code = CutoutShadowCode };
+    public static Shader CutoutShadowInstance => Shared(ref _cutoutShadowShader, CutoutShadowCode);
 
     /// <summary>Cached P3 lightmap-atlas decoration shader (UV2 = lightmap/deluxemap, CUSTOM1.xy = blend mask).</summary>
-    public static Shader LightmapAtlasInstance => _atlasShader ??= new Shader { Code = LightmapAtlasCode };
+    public static Shader LightmapAtlasInstance => Shared(ref _atlasShader, LightmapAtlasCode);
 
     /// <summary>Cached unshaded decoration shader (UV2 = blend mask; ideal for flat/Understand/solid views).</summary>
-    public static Shader FlatInstance => _flatShader ??= new Shader { Code = FlatCode };
+    public static Shader FlatInstance => Shared(ref _flatShader, FlatCode);
 
     /// <summary>Cached double-sided alpha-cutout lit decoration shader for soft foliage and hanging banners.</summary>
-    public static Shader DoubleSidedLitInstance => _doubleSidedLitShader ??= new Shader { Code = DoubleSidedLitCode };
+    public static Shader DoubleSidedLitInstance => Shared(ref _doubleSidedLitShader, DoubleSidedLitCode);
 
     /// <summary>Cached double-sided translucent lit decoration shader for stained-glass panes.</summary>
-    public static Shader TranslucentGlassInstance => _translucentGlassShader ??= new Shader { Code = TranslucentGlassCode };
+    public static Shader TranslucentGlassInstance => Shared(ref _translucentGlassShader, TranslucentGlassCode);
 
     /// <summary>Return the cached <see cref="Shader"/> for <paramref name="mode"/>.</summary>
     public static Shader GetShader(EditorDecorShaderMode mode) => mode switch

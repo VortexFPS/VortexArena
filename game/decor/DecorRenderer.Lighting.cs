@@ -10,20 +10,9 @@ namespace VortexArena.Game.Decor;
 
 public sealed partial class DecorRenderer
 {
-    private void CaptureSurroundings(IReadOnlyList<DecorSkinBatch> skins, VmapBakedCache? baked)
+    private void ShowSurroundings(Prepared prepared)
     {
-        if (!Enhanced || !EnhancedShadows.Forward || _lightingConfig.PreserveOriginalMapLights || _solution == null) return;
-        if (_mapLighting.Quality == 0)
-        {
-            // Fast: with every light in the bake there is no highlight for the grain of a surface to move,
-            // and the room is not mirrored in it.
-            foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("baked_light", _mapLighting.Shadows == 0);
-            PassAmbient();
-            return;
-        }
-        var stored = DecorRadiance.Read(baked, skins, _solution, _mapLighting.Quality);
-        var surroundings = stored ?? DecorRadiance.Build(skins, _solution, _mapLighting.Quality);
-        if (surroundings == null) return;
+        if (prepared.Surroundings is not { } surroundings) return;
         int n = surroundings.Sites.Count;
         var bytes = new byte[surroundings.Rgba.Length*sizeof(float)];
         Buffer.BlockCopy(surroundings.Rgba,0,bytes,0,bytes.Length);
@@ -44,7 +33,7 @@ public sealed partial class DecorRenderer
             mat.SetShaderParameter("capture_centres",sites);
             mat.SetShaderParameter("capture_count",n);
         }
-        GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(stored == null ? "traced" : "baked")}");
+        GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
     }
 
     // A fully baked surface leaves out the engine's constant light with the rest of its shading, and adds it itself.
@@ -59,8 +48,6 @@ public sealed partial class DecorRenderer
         }
         foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("matt_ambient", light);
     }
-
-    private readonly List<ShaderMaterial> _surfaceMaterials = new();
 
     // Look for a clear route to an actual floor across the room. A steep fixed
     // angle often colours only the narrow lip of the window's own balcony.

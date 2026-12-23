@@ -645,7 +645,7 @@ public partial class DecorReview : Node3D
         arrays[(int)Mesh.ArrayType.Color] = colors.ToArray();
         arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return new MeshInstance3D
         {
             Mesh = mesh,

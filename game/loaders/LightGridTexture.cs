@@ -84,7 +84,7 @@ public sealed class LightGridTexture
         }
 
         var tex = new ImageTexture3D();
-        Error err = tex.Create(Image.Format.Rgba8, layout.Width, layout.Height, layout.Depth,
+        Error err = tex.CreateKept(Image.Format.Rgba8, layout.Width, layout.Height, layout.Depth,
                                useMipmaps: false, slices);
         if (err != Error.Ok)
         {

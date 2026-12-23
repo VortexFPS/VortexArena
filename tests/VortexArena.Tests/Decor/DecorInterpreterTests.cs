@@ -932,6 +932,7 @@ public sealed class DecorInterpreterTests
         Assert.Equal(geomBefore, session.GeometryVersion); // Must NOT trigger world geometry rebuild!
         Assert.True(session.LastTransitionTouchedDecor);
         Assert.False(session.LastTransitionTouchedBrushes);
+        Assert.True(session.LastTransitionWasDecorOnly);
 
         // 2. Apply feature reclassification correction (Pillar -> Cover)
         var corrOp = new SetDecorCorrectionOp(targetFeatureKey, overrideClass: "Cover");

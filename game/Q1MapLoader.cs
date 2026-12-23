@@ -95,7 +95,7 @@ public sealed class Q1Level
             var layers = new Godot.Collections.Array<Image>();
             foreach (byte[] rgb in page.Rgb) layers.Add(Image.CreateFromData(page.Width, page.Height, false, Image.Format.Rgb8, rgb));
             var texture = new Texture2DArray();
-            if (texture.CreateFromImages(layers) == Error.Ok) _pages[p] = texture;
+            if (texture.CreateFromImagesKept(layers) == Error.Ok) _pages[p] = texture;
             foreach (Image layer in layers) layer.Dispose();
         }
         BuildSky(skyBox, fog);
@@ -473,8 +473,7 @@ public sealed class Q1Level
         arrays[(int)Mesh.ArrayType.TexUV2] = b.Uv2.ToArray();
         arrays[(int)Mesh.ArrayType.Color] = b.Styles.ToArray();
         arrays[(int)Mesh.ArrayType.Index] = b.Indices.ToArray();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-        GC.KeepAlive(arrays);   // see MapLoader.PackSurface
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return b.Indices.Count / 3;
     }
 

@@ -150,8 +150,10 @@ public sealed partial class ClientEntityView : Node
             _attachedDamageMatchStart = _net.MatchStartTime;
         }
 
-        // Interpolate remote entities at the latest server time (a one-snapshot delay falls out of the lerp).
-        float now = _net.LatestServerTime;
+        // Player poses move between snapshots on the same clock as their action clips.
+        // Keep non-player entities on their original snapshot timing.
+        float PoseTime(NetEntityKind kind) => kind is NetEntityKind.Player or NetEntityKind.Body
+            ? _net.PlayerRenderTime : _net.LatestServerTime;
         float animationDelta = ClientRenderTime.ScaleDelta((float)delta);
         _iconTime += animationDelta;
 
@@ -179,10 +181,11 @@ public sealed partial class ClientEntityView : Node
                 if (LocalBgmModel?.Invoke(id) == true || !_net.TryGetRemoteState(id, out NetEntityState s))
                     continue;
 
-                if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+                if (!_net.SampleRemote(id, PoseTime(s.Kind), out NVec3 origin, out NVec3 angles, out NVec3 lean))
                 {
                     origin = s.Origin;
                     angles = s.Angles;
+                    lean = s.Lean;
                 }
 
                 // A player leaving the PVS can remain on radar. Let CullDeparted
@@ -193,7 +196,7 @@ public sealed partial class ClientEntityView : Node
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {
                     _dynamicIds.Add(id);
-                    DriveEntity(id, s, origin, angles, animationDelta);
+                    DriveEntity(id, s, origin, angles, lean, animationDelta);
                 }
             }
 
@@ -201,7 +204,7 @@ public sealed partial class ClientEntityView : Node
             {
                 _seen.Add(_net.LocalNetId);
                 DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
-                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
+                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, local.Lean, animationDelta);
             }
 
             using (FrameProfiler.Scope("cev.cull"))
@@ -220,18 +223,19 @@ public sealed partial class ClientEntityView : Node
                 int id = _dynamicIds[i];
                 if (!_net.TryGetRemoteState(id, out NetEntityState s))
                     continue;
-                if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+                if (!_net.SampleRemote(id, PoseTime(s.Kind), out NVec3 origin, out NVec3 angles, out NVec3 lean))
                 {
                     origin = s.Origin;
                     angles = s.Angles;
+                    lean = s.Lean;
                 }
-                DriveEntity(id, s, origin, angles, animationDelta);
+                DriveEntity(id, s, origin, angles, lean, animationDelta);
             }
 
             if (localBody && _net.LocalState is { Kind: NetEntityKind.Player } local)
             {
                 DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
-                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
+                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, local.Lean, animationDelta);
             }
 
             using (FrameProfiler.Scope("cev.cull"))
@@ -261,7 +265,7 @@ public sealed partial class ClientEntityView : Node
     //  Per-entity drive
     // =====================================================================================
 
-    private void DriveEntity(int id, in NetEntityState s, NVec3 origin, NVec3 angles, float animationDelta)
+    private void DriveEntity(int id, in NetEntityState s, NVec3 origin, NVec3 angles, NVec3 lean, float animationDelta)
     {
         // Fast skip for unchanged static pickups/items (~80-145 entities per map that rarely change):
         // when the proxy already exists and every visual field matches last frame, skip the 40-field copy,
@@ -322,6 +326,7 @@ public sealed partial class ClientEntityView : Node
             e.Angles = angles;
             e.ViewPitch = 0f;
         }
+        e.LeanAngles = lean;
         e.Velocity = id == _net.LocalNetId && LocalBodyOrigin.HasValue ? _net.PredictedVelocity : s.Velocity;
         e.Frame = s.Frame;
         float oldSkin = e.Skin;

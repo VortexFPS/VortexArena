@@ -91,7 +91,7 @@ public sealed class VmapDocument
     /// and omitted completely from <see cref="VmapText"/> output when empty so blockless maps serialize
     /// byte-identically to before.
     /// </summary>
-    public VmapBlockLayer Blocks { get; } = new();
+    public VmapBlockLayer Blocks { get; init; } = new();
 
     /// <summary>
     /// Procedural decoration recipe and persistent D9 map-reading corrections (backlog D9 / D13, plan §11.7).
@@ -216,6 +216,40 @@ public sealed class VmapDocument
             if (Entities[i].PatchIds.Contains(patchId))
                 return Entities[i];
         return null;
+    }
+
+    /// <summary>
+    /// Deep copy of the entire document (manifest, groups, brushes, patches, meshes, entities, blend maps, blocks, and
+    /// decoration state) so a background writer can serialize it without racing against live editor edits.
+    /// </summary>
+    public VmapDocument Clone()
+    {
+        var copy = new VmapDocument
+        {
+            FormatVersion = FormatVersion,
+            Manifest = Manifest.Clone(),
+            Blocks = Blocks.Clone(),
+        };
+        copy.Brushes.Capacity = Brushes.Count;
+        for (int i = 0; i < Brushes.Count; i++)
+            copy.Brushes.Add(Brushes[i].Clone());
+        copy.Patches.Capacity = Patches.Count;
+        for (int i = 0; i < Patches.Count; i++)
+            copy.Patches.Add(Patches[i].Clone());
+        copy.Meshes.Capacity = Meshes.Count;
+        for (int i = 0; i < Meshes.Count; i++)
+            copy.Meshes.Add(Meshes[i].Clone());
+        copy.Entities.Capacity = Entities.Count;
+        for (int i = 0; i < Entities.Count; i++)
+            copy.Entities.Add(Entities[i].Clone());
+        copy.BlendMaps.Capacity = BlendMaps.Count;
+        for (int i = 0; i < BlendMaps.Count; i++)
+            copy.BlendMaps.Add(BlendMaps[i].Clone());
+        copy.Groups.Capacity = Groups.Count;
+        for (int i = 0; i < Groups.Count; i++)
+            copy.Groups.Add(Groups[i].Clone());
+        copy.Decor.CopyFrom(Decor);
+        return copy;
     }
 }
 
@@ -367,6 +401,15 @@ public sealed class VmapManifest
     /// keyed against the geometry it was built from. Hex, lower-case; empty when authored natively.
     /// </summary>
     public string SourceHash { get; set; } = string.Empty;
+
+    public VmapManifest Clone() => new()
+    {
+        Name = Name,
+        Title = Title,
+        SourceKind = SourceKind,
+        SourcePath = SourcePath,
+        SourceHash = SourceHash,
+    };
 }
 
 /// <summary>
@@ -563,7 +606,17 @@ public sealed class VmapFace
     /// The layer stack, base first. Never empty: a face always has a base layer even when it is untextured,
     /// so <see cref="Material"/> and <see cref="Projection"/> always have somewhere to read and write.
     /// </summary>
-    public List<VmapFaceLayer> Layers { get; } = new() { new VmapFaceLayer() };
+    public List<VmapFaceLayer> Layers { get; }
+
+    public VmapFace()
+    {
+        Layers = new List<VmapFaceLayer>(1) { new VmapFaceLayer() };
+    }
+
+    private VmapFace(List<VmapFaceLayer> layers)
+    {
+        Layers = layers;
+    }
 
     /// <summary>The base layer — what a single-textured face is, and what an export flattens a stack to.</summary>
     public VmapFaceLayer Base
@@ -616,7 +669,13 @@ public sealed class VmapFace
     /// <summary>Deep copy, layer stack included.</summary>
     public VmapFace Clone()
     {
-        var copy = new VmapFace
+        int count = Layers.Count;
+        var layers = new List<VmapFaceLayer>(count > 0 ? count : 1);
+        for (int i = 0; i < count; i++)
+            layers.Add(Layers[i].Clone());
+        if (layers.Count == 0)
+            layers.Add(new VmapFaceLayer());
+        return new VmapFace(layers)
         {
             Plane = Plane,
             CompilerSource = CompilerSource,
@@ -624,12 +683,6 @@ public sealed class VmapFace
             ContentFlags = ContentFlags,
             BlendMapId = BlendMapId,
         };
-        copy.Layers.Clear();
-        foreach (VmapFaceLayer l in Layers)
-            copy.Layers.Add(l.Clone());
-        if (copy.Layers.Count == 0)
-            copy.Layers.Add(new VmapFaceLayer());
-        return copy;
     }
 }
 
@@ -643,7 +696,17 @@ public sealed class VmapBrush
     public int Id { get; set; }
 
     /// <summary>The bounding faces (>= 4 for a closed volume).</summary>
-    public List<VmapFace> Faces { get; } = new();
+    public List<VmapFace> Faces { get; }
+
+    public VmapBrush()
+    {
+        Faces = new List<VmapFace>();
+    }
+
+    private VmapBrush(int faceCapacity)
+    {
+        Faces = new List<VmapFace>(faceCapacity);
+    }
 
     /// <summary>The polygons these faces enclosed when last asked for. <see cref="VmapWinding"/> checks and renews it.</summary>
     internal VmapWinding.BrushOutline? Outline;
@@ -795,7 +858,7 @@ public sealed class VmapBrush
         // submodel silently moves a gametype-conditional func_wall into worldspawn, and dropping the tool flag
         // makes a caulk volume pickable. Undo restores from a clone, so an omission here surfaces as "undoing a
         // delete brought the brush back subtly different".
-        var copy = new VmapBrush
+        var copy = new VmapBrush(Faces.Count)
         {
             Id = Id,
             IsDetail = IsDetail,
@@ -807,8 +870,8 @@ public sealed class VmapBrush
         // Through VmapFace.Clone so the whole LAYER STACK comes along. Copying Material/Projection by hand
         // would silently flatten a layered face to its base every time undo snapshotted it — the same class of
         // omission as the classification fields above, and harder to see because the face still looks right.
-        foreach (VmapFace f in Faces)
-            copy.Faces.Add(f.Clone());
+        for (int i = 0; i < Faces.Count; i++)
+            copy.Faces.Add(Faces[i].Clone());
         return copy;
     }
 }
@@ -832,10 +895,22 @@ public sealed class VmapPatch
     public int Height { get; set; }
 
     /// <summary>Control-point positions, row-major, <see cref="Width"/> * <see cref="Height"/> entries.</summary>
-    public List<Vector3> Controls { get; } = new();
+    public List<Vector3> Controls { get; }
 
     /// <summary>Control-point texture coordinates, parallel to <see cref="Controls"/>.</summary>
-    public List<Vector2> ControlUvs { get; } = new();
+    public List<Vector2> ControlUvs { get; }
+
+    public VmapPatch()
+    {
+        Controls = new List<Vector3>();
+        ControlUvs = new List<Vector2>();
+    }
+
+    private VmapPatch(int controlCount, int uvCount)
+    {
+        Controls = new List<Vector3>(controlCount);
+        ControlUvs = new List<Vector2>(uvCount);
+    }
 
     /// <summary>Q3 surface flags for the patch's shader.</summary>
     public int SurfaceFlags { get; set; }
@@ -860,7 +935,7 @@ public sealed class VmapPatch
     /// <summary>Deep copy, for the undo journal and the clipboard. Same contract as <see cref="VmapBrush.Clone"/>.</summary>
     public VmapPatch Clone()
     {
-        var copy = new VmapPatch
+        var copy = new VmapPatch(Controls.Count, ControlUvs.Count)
         {
             Id = Id,
             Material = Material,
@@ -889,13 +964,27 @@ public sealed class VmapEntity
     public string ClassName { get; set; } = string.Empty;
 
     /// <summary>All key/values including <c>classname</c>, <c>origin</c>, <c>angle</c>, targets, spawnflags.</summary>
-    public Dictionary<string, string> Fields { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> Fields { get; }
 
     /// <summary>Ids of brushes owned by this entity (empty for a point entity).</summary>
-    public List<int> BrushIds { get; } = new();
+    public List<int> BrushIds { get; }
 
     /// <summary>Ids of patches owned by this entity.</summary>
-    public List<int> PatchIds { get; } = new();
+    public List<int> PatchIds { get; }
+
+    public VmapEntity()
+    {
+        Fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        BrushIds = new List<int>();
+        PatchIds = new List<int>();
+    }
+
+    private VmapEntity(int fieldCount, int brushCount, int patchCount)
+    {
+        Fields = new Dictionary<string, string>(fieldCount, StringComparer.OrdinalIgnoreCase);
+        BrushIds = new List<int>(brushCount);
+        PatchIds = new List<int>(patchCount);
+    }
 
     /// <summary>True when this entity owns geometry (a brush entity rather than a point entity).</summary>
     public bool IsBrushEntity => BrushIds.Count > 0 || PatchIds.Count > 0;
@@ -922,7 +1011,12 @@ public sealed class VmapEntity
     /// </summary>
     public VmapEntity Clone()
     {
-        var copy = new VmapEntity { Id = Id, ClassName = ClassName, GroupId = GroupId };
+        var copy = new VmapEntity(Fields.Count, BrushIds.Count, PatchIds.Count)
+        {
+            Id = Id,
+            ClassName = ClassName,
+            GroupId = GroupId,
+        };
         foreach (KeyValuePair<string, string> kv in Fields)
             copy.Fields[kv.Key] = kv.Value;
         copy.BrushIds.AddRange(BrushIds);

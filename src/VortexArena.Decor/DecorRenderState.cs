@@ -718,17 +718,6 @@ public sealed class DecorMeshBatchResult
         : 0f;
 }
 
-/// <summary>The meshes of a solution before any of them is uploaded. They need no renderer, so another thread can make them.</summary>
-public sealed record DecorPrepared(DecorMeshBatchResult Batches, DecorSkinBatch[] Skins)
-{
-    public static DecorPrepared From(DecorSolution solution, VmapDocument doc)
-    {
-        var batches = Task.Run(() => DecorMeshBatcher.BatchSolution(solution));
-        var skins = DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
-        return new(batches.GetAwaiter().GetResult(), skins);
-    }
-}
-
 /// <summary>
 /// Groups <see cref="DecorSolution.Pieces"/> by <see cref="DecorMeshBatchKey"/>
 /// <c>(RoomId, MaterialName, ColorGradeHash, IsSoft, IsGlass)</c> into minimal room-scoped batches
@@ -736,6 +725,12 @@ public sealed record DecorPrepared(DecorMeshBatchResult Batches, DecorSkinBatch[
 /// </summary>
 public static class DecorMeshBatcher
 {
+    /// <summary>
+    /// Soft vertex cap per merged kit batch. Keeping each batch under 65,536 vertices lets Godot use 16-bit
+    /// index buffers and keeps single-step incremental GPU uploads inside the per-frame budget on dense themes.
+    /// </summary>
+    public const int MaxBatchVertices = 65536;
+
     /// <summary>Exact Godot-free twin of <c>Coords.ToGodot</c>: Quake Z-up <c>(x, y, z)</c> -&gt; Godot Y-up <c>(x, z, -y)</c>.</summary>
     public static Vector3 QuakeToGodot(Vector3 q) => new(q.X, q.Z, -q.Y);
 
@@ -817,7 +812,7 @@ public static class DecorMeshBatcher
             return c != 0 ? c : StringComparer.Ordinal.Compare(a.PieceId, b.PieceId);
         });
 
-        var accumulators = new Dictionary<DecorMeshBatchKey, BatchAccumulator>();
+        var accumulators = new Dictionary<DecorMeshBatchKey, List<BatchAccumulator>>();
         var rooms = new HashSet<int>();
 
         for (int i = 0; i < sortedPieces.Count; i++)
@@ -826,10 +821,22 @@ public static class DecorMeshBatcher
             DecorMeshBatchKey key = KeyForPiece(piece);
             rooms.Add(key.RoomId);
 
-            if (!accumulators.TryGetValue(key, out BatchAccumulator? acc))
+            if (!accumulators.TryGetValue(key, out List<BatchAccumulator>? list))
+            {
+                list = new List<BatchAccumulator>(1);
+                accumulators[key] = list;
+            }
+
+            BatchAccumulator acc;
+            if (list.Count == 0
+                || (list[^1].VertexCount > 0 && list[^1].VertexCount + piece.Mesh.Vertices.Count > MaxBatchVertices))
             {
                 acc = new BatchAccumulator(key, piece.Mesh.MaterialName?.Trim() ?? string.Empty, piece.Mesh.ColorGrade.Clamped());
-                accumulators[key] = acc;
+                list.Add(acc);
+            }
+            else
+            {
+                acc = list[^1];
             }
 
             acc.Append(piece);
@@ -857,12 +864,16 @@ public static class DecorMeshBatcher
 
         for (int i = 0; i < orderedKeys.Count; i++)
         {
-            DecorMeshBatch batch = accumulators[orderedKeys[i]].Build();
-            if (batch.MergedMesh.IsEmpty)
-                continue;
-            batches.Add(batch);
-            totalVerts += batch.VertexCount;
-            totalTris += batch.TriangleCount;
+            List<BatchAccumulator> list = accumulators[orderedKeys[i]];
+            for (int j = 0; j < list.Count; j++)
+            {
+                DecorMeshBatch batch = list[j].Build();
+                if (batch.MergedMesh.IsEmpty)
+                    continue;
+                batches.Add(batch);
+                totalVerts += batch.VertexCount;
+                totalTris += batch.TriangleCount;
+            }
         }
 
         return new DecorMeshBatchResult
@@ -883,6 +894,8 @@ public static class DecorMeshBatcher
         private readonly DecorMeshData _merged;
         private readonly List<string> _pieceIds = new();
         private readonly List<DecorPieceMeshRange> _ranges = new();
+
+        public int VertexCount => _merged.Vertices.Count;
 
         public BatchAccumulator(DecorMeshBatchKey key, string originalMaterialName, DecorColorGrade grade)
         {

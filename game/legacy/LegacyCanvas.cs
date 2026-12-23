@@ -667,6 +667,7 @@ public sealed class LegacyCanvas : ILegacyDraw
         _slotFaces[slot] = faces.ToArray();
         _glyphs.Clear();
         if (font is not null && fallbacks.Count > 0) font = new FontVariation { BaseFont = font, Fallbacks = fallbacks };
+        GC.KeepAlive(fallbacks);   // see EngineCollections
         font ??= _assets.Fonts.GetUiFont() ?? ThemeDB.FallbackFont;
         if (_slotFonts.Count > LegacyFontSlots.MaxSlots) { _slotFonts.Clear(); _slotFaces.Clear(); }
         _generation++;   // a slot's font was (re)resolved: text drawn with the old one is stale

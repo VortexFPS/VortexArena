@@ -146,9 +146,8 @@ internal static class Engine
     /// before it does. A .tpz is a zip whose members sit under <c>templates/</c>; they are flattened into
     /// the version directory, which is the layout the editor expects.</para>
     ///
-    /// <para>Only presets with an empty <c>custom_template/release</c> need this — today just macos-client,
-    /// a declared exception in engine.lock.json. The other three embed the pinned custom templates and are
-    /// unaffected.</para>
+    /// <para>Only presets with an empty <c>custom_template/release</c> need this, and debug exports. Every
+    /// shipped preset embeds a pinned custom template and is unaffected.</para>
     /// </summary>
     private static int InstallEditorTemplates(bool force)
     {

@@ -16,24 +16,21 @@ public sealed partial class DecorRenderer
     private readonly record struct SunReceiver(MeshInstance3D Node, IReadOnlyList<NVec3> Points,
         IReadOnlyList<NVec3> Normals, IReadOnlyList<int> Indices, bool TwoSided);
 
-    private readonly List<SunReceiver> _sunlit = new();
-    private CancellationTokenSource? _shading;
-
     /// <summary>
     /// Takes the meshes the sun never reaches out of its light, so that their pixels skip its shadow maps. The answer
     /// is the same from every place, and the meshes still throw their shadows.
     /// </summary>
     private void ShadeFromSun(DecorLightingPreviewConfig config)
     {
-        _shading?.Cancel();
-        if (_document is null || _sunlit.Count == 0) return;
+        _picture.Shading?.Cancel();
+        if (_document is null || _picture.Sunlit.Count == 0) return;
         var travel = config.SunTravelDirectionGodot;
         if (travel.LengthSquared() < .01f) return;
         var toward = -new NVec3(travel.X, -travel.Z, travel.Y);
         // The editor may change the document while the rays run.
         var walls = LightReach.Walls(_document).ToArray();
-        var receivers = _sunlit.ToArray();
-        var stop = (_shading = new CancellationTokenSource()).Token;
+        var receivers = _picture.Sunlit.ToArray();
+        var stop = (_picture.Shading = new CancellationTokenSource()).Token;
         Task.Run(() =>
         {
             var reach = new LightReach(walls, toward);

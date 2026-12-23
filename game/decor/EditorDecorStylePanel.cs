@@ -600,10 +600,10 @@ public sealed partial class EditorDecorStylePanel : Control
         string solFp = generating ? "generating" : failed ? "failed" : solution?.SolutionFingerprint ?? string.Empty;
 
         bool catalogChanged = _catalog.Packs.Count != _builtCatalogCount;
-        bool galleryChanged = catalogChanged
+        bool galleryListChanged = catalogChanged
             || !string.Equals(_searchQuery, _builtSearch, StringComparison.Ordinal)
-            || _categoryFilter != _builtCategory
-            || !string.Equals(activeThemeId, _builtActiveThemeId, StringComparison.OrdinalIgnoreCase)
+            || _categoryFilter != _builtCategory;
+        bool selectionChanged = !string.Equals(activeThemeId, _builtActiveThemeId, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(activeVariantId, _builtActiveVariantId, StringComparison.OrdinalIgnoreCase);
 
         // A theme that brings its own lights also changes the path nobody chose.
@@ -619,15 +619,16 @@ public sealed partial class EditorDecorStylePanel : Control
 
         bool inspectorChanged = catalogChanged
             || decorVer != _builtDecorVersion
-            || !string.Equals(activeThemeId, _builtActiveThemeId, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(activeVariantId, _builtActiveVariantId, StringComparison.OrdinalIgnoreCase)
+            || selectionChanged
             || !string.Equals(solFp, _builtSolutionFp, StringComparison.Ordinal);
 
         if (catalogChanged)
             RebuildCategoryChips();
 
-        if (galleryChanged)
+        if (galleryListChanged)
             RebuildGalleryCards();
+        else if (selectionChanged)
+            UpdateGalleryCardSelection(activeThemeId, activeVariantId);
 
         if (inspectorChanged)
         {
@@ -648,7 +649,7 @@ public sealed partial class EditorDecorStylePanel : Control
         _builtDecorVersion = decorVer;
         _builtSolutionFp = solFp;
 
-        if (galleryChanged || inspectorChanged)
+        if (galleryListChanged || inspectorChanged)
             SetInteractive(_interactive);
     }
 
@@ -725,8 +726,8 @@ public sealed partial class EditorDecorStylePanel : Control
         }
         else
         {
-            RebuildGalleryCards();
-            SetInteractive(_interactive);
+            UpdateGalleryCardSelection(_document?.Decor.Recipe.ThemeId ?? string.Empty,
+                _document?.Decor.Recipe.VariantId ?? string.Empty);
         }
     }
 
@@ -857,10 +858,29 @@ public sealed partial class EditorDecorStylePanel : Control
                 previewVar,
                 isSelected,
                 _hudScale,
-                onClick: () => SelectTheme(pack, previewVar?.Id),
+                onClick: selectedVarId => SelectTheme(pack, selectedVarId),
                 onWheel: delta => OnCardWheelFlip(pack, delta));
             _galleryList.AddChild(card);
             _cardViews.Add(card);
+        }
+    }
+
+    private void UpdateGalleryCardSelection(string activeId, string activeVarId)
+    {
+        for (int i = 0; i < _cardViews.Count; i++)
+        {
+            StyleCardView card = _cardViews[i];
+            if (!GodotObject.IsInstanceValid(card))
+                continue;
+            DecorThemePack pack = card.Pack;
+            bool isSelected = string.Equals(pack.Id, activeId, StringComparison.OrdinalIgnoreCase);
+            string previewVarId = isSelected && !string.IsNullOrWhiteSpace(activeVarId)
+                ? activeVarId
+                : (_cardPreviewVariants.TryGetValue(pack.Id, out string? saved)
+                    ? saved
+                    : pack.DefaultVariant?.Id ?? string.Empty);
+            DecorVariantSpec? previewVar = pack.FindVariant(previewVarId) ?? pack.DefaultVariant;
+            card.UpdateState(isSelected, previewVar);
         }
     }
 
@@ -976,13 +996,21 @@ public sealed partial class EditorDecorStylePanel : Control
         return strip;
     }
 
-    private static void AddSwatch(HBoxContainer strip, NVec3 rgb) => strip.AddChild(new ColorRect
+    private static Color ToSwatchColor(NVec3 rgb)
+        => new(Math.Clamp(rgb.X, 0f, 1f), Math.Clamp(rgb.Y, 0f, 1f), Math.Clamp(rgb.Z, 0f, 1f), 1f);
+
+    private static ColorRect AddSwatch(HBoxContainer strip, NVec3 rgb)
     {
-        Color = new Color(Math.Clamp(rgb.X, 0f, 1f), Math.Clamp(rgb.Y, 0f, 1f), Math.Clamp(rgb.Z, 0f, 1f), 1f),
-        SizeFlagsHorizontal = SizeFlags.ExpandFill,
-        SizeFlagsVertical = SizeFlags.ExpandFill,
-        MouseFilter = MouseFilterEnum.Ignore,
-    });
+        var rect = new ColorRect
+        {
+            Color = ToSwatchColor(rgb),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        strip.AddChild(rect);
+        return rect;
+    }
 
     private void ApplyChrome()
     {
@@ -1122,25 +1150,31 @@ public sealed partial class EditorDecorStylePanel : Control
 
     private sealed partial class StyleCardView : PanelContainer
     {
-        private readonly Action _onClick;
+        private readonly Action<string?> _onClick;
         private readonly Action<int> _onWheel;
-        private readonly bool _selected;
         private readonly VBoxContainer _col;
         private readonly HBoxContainer _swatchStrip;
+        private readonly ColorRect[] _swatches = new ColorRect[5];
         private readonly Label _titleLabel;
         private readonly Label _badgeLabel;
         private readonly Label _descLabel;
+        private DecorVariantSpec? _previewVariant;
+        private bool _selected;
         private bool _hovered;
         private float _scale;
+
+        public DecorThemePack Pack { get; }
 
         public StyleCardView(
             DecorThemePack pack,
             DecorVariantSpec? previewVariant,
             bool selected,
             float scale,
-            Action onClick,
+            Action<string?> onClick,
             Action<int> onWheel)
         {
+            Pack = pack;
+            _previewVariant = previewVariant;
             _selected = selected;
             _scale = scale;
             _onClick = onClick;
@@ -1162,11 +1196,11 @@ public sealed partial class EditorDecorStylePanel : Control
             _col.AddChild(_swatchStrip);
 
             DecorThemePaletteSwatches sw = DecorWorkspaceModel.GetPaletteSwatches(pack, previewVariant);
-            AddSwatch(_swatchStrip, sw.Floor);
-            AddSwatch(_swatchStrip, sw.Wall);
-            AddSwatch(_swatchStrip, sw.Trim);
-            AddSwatch(_swatchStrip, sw.Accent);
-            AddSwatch(_swatchStrip, sw.Light);
+            _swatches[0] = AddSwatch(_swatchStrip, sw.Floor);
+            _swatches[1] = AddSwatch(_swatchStrip, sw.Wall);
+            _swatches[2] = AddSwatch(_swatchStrip, sw.Trim);
+            _swatches[3] = AddSwatch(_swatchStrip, sw.Accent);
+            _swatches[4] = AddSwatch(_swatchStrip, sw.Light);
 
             var titleRow = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
             _col.AddChild(titleRow);
@@ -1205,6 +1239,33 @@ public sealed partial class EditorDecorStylePanel : Control
             ApplyScale(scale);
         }
 
+        public void UpdateState(bool selected, DecorVariantSpec? previewVariant)
+        {
+            bool variantChanged = !string.Equals(_previewVariant?.Id, previewVariant?.Id, StringComparison.OrdinalIgnoreCase);
+            bool selectionChanged = _selected != selected;
+            if (!variantChanged && !selectionChanged)
+                return;
+
+            _selected = selected;
+            _previewVariant = previewVariant;
+
+            if (variantChanged)
+            {
+                string varLabel = previewVariant?.DisplayName ?? "Default";
+                TooltipText = $"{Pack.DisplayName} ({Pack.Category}) — Variant: {varLabel}\nScroll wheel over card to preview variants; click to apply.";
+                _badgeLabel.Text = $"{Pack.Category} · {varLabel}";
+                DecorThemePaletteSwatches sw = DecorWorkspaceModel.GetPaletteSwatches(Pack, previewVariant);
+                _swatches[0].Color = ToSwatchColor(sw.Floor);
+                _swatches[1].Color = ToSwatchColor(sw.Wall);
+                _swatches[2].Color = ToSwatchColor(sw.Trim);
+                _swatches[3].Color = ToSwatchColor(sw.Accent);
+                _swatches[4].Color = ToSwatchColor(sw.Light);
+            }
+
+            if (selectionChanged)
+                ApplyVisuals();
+        }
+
         public override void _GuiInput(InputEvent @event)
         {
             if (@event is InputEventMouseButton { Pressed: true } mb)
@@ -1212,7 +1273,7 @@ public sealed partial class EditorDecorStylePanel : Control
                 if (mb.ButtonIndex == MouseButton.Left)
                 {
                     AcceptEvent();
-                    _onClick();
+                    _onClick(_previewVariant?.Id);
                 }
                 else if (mb.ButtonIndex == MouseButton.WheelUp)
                 {
@@ -1255,6 +1316,8 @@ public sealed partial class EditorDecorStylePanel : Control
             _titleLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _selected ? EditorHudPalette.Bright : EditorHudPalette.Text);
             if (_selected && EditorHudStyle.BoldFont is { } bold)
                 _titleLabel.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
+            else
+                _titleLabel.RemoveThemeFontOverride(EditorHudStyle.PropFont);
 
             _badgeLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseKeyFontSize, _scale));
             _badgeLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _selected ? EditorHudPalette.Accent : EditorHudPalette.DimText);

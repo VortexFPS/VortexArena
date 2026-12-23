@@ -78,7 +78,7 @@ public partial class FrameProfiler : CanvasLayer
     // The §18 effect nodes (music/weather/decals/vehicles/damagetext) are included so they leave proc:other.
     private static readonly string[] TopLevelNodeScopes =
         { "ng.process", "cw.process", "md3.morph", "entitynode", "hud.mgr", "proj", "viewmodel", "nethud",
-          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "decals.splat", "vehicle.vis", "damagetext",
+          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "atmosphere", "decals.splat", "vehicle.vis", "damagetext",
           // (perf-investigation 2026-06-14) the previously-unscoped client _Process nodes that leaked into
           // proc:other on big/populated maps — now attributed so the residual is provably Godot-internal.
           "cev.process", "world.pvscull", "emitters", "clientmisc", "shownames", "hud.radar", "hud.waypoints",
@@ -502,7 +502,7 @@ public partial class FrameProfiler : CanvasLayer
         if (s_gpuPasses) PollGpuPassDump();
         TryRegisterDefaults();
         int mode = Mode();
-        bool meteredAtFence = Prof.Enabled;
+        bool hadFrameStart = Prof.Enabled;
         Prof.Enabled = mode >= 1;
         bool wantRenderTime = RenderTimeEnabled();
 
@@ -641,6 +641,12 @@ public partial class FrameProfiler : CanvasLayer
                     (long)fin.FrameId, SessionSeconds, ms, fin.ProcMs, fin.RcpuMs, fin.GpuMs, fin.PhysMs, restCsv,
                     fin.AllocBytes, fin.G0, fin.G1, fin.G2, fin.GcPauseMs, fin.DrawCalls, fin.PipeCompiles,
                     fin.PipeCompilesUber, topName, topMs, fin.LateMs, movement, streaming));
+                // A spawn can exceed a frame budget without crossing the hitch threshold.
+                // Use the finalized record's id so the build lines join to that exact CSV row.
+                if (mode >= 2)
+                    foreach (string entry in fin.Events)
+                        if (entry.StartsWith("stream: ", StringComparison.Ordinal))
+                            _sessionLog.WriteLine(SessionSeconds, $"[frameprofile] frame={fin.FrameId} {entry}");
             }
 
             // ---- hitch detection + classification + collapse (on the coherent record) ------------------------
@@ -656,12 +662,19 @@ public partial class FrameProfiler : CanvasLayer
         // ---- start THIS iteration's pending record: drain the scopes its process phase produced ----------------
         Prof.SnapshotAndReset(_lastScopes, _lastCounters, _allocScratch, _lastSelf, _lastParent, _lastCalls, _lastMax);
 
+        // The collector enables profiling after the frame-start node has run.
+        // Seed the counters above but wait for a complete frame. Subtracting a
+        // zero or stale timestamp would charge uptime to the first sample.
+        if (!hadFrameStart)
+        {
+            Prof.MarkCollectorEnd();
+            return;
+        }
+
         // The true process span of THIS iteration (fence → here). NOT clamped against `ms` — that is the
         // PREVIOUS iteration's time, and the old clamp destroyed exactly the evidence an isolated CPU spike
         // leaves (a 119 ms process phase was clamped to the prior frame's 6.94 in the 2026-07-02 session).
-        // On first enable the earlier frame fence was idle. Its zero (or stale)
-        // timestamp would incorrectly charge system uptime to this one frame.
-        _procMs = meteredAtFence ? Prof.FrameProcessMs() : 0;
+        _procMs = Prof.FrameProcessMs();
 
         // proc:other = the per-frame _Process span not attributed to a named WHOLE-NODE scope.
         double accounted = 0.0;

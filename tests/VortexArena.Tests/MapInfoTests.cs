@@ -156,6 +156,57 @@ public class MapInfoTests
         Assert.Equal("10", g.Settings[0].Value);
     }
 
+    [Fact]
+    public void ReadsLegacyNexuizTypeDirectivesAndRoundTripsThemVerbatim()
+    {
+        const string legacy = """
+            title CupolaArena -
+            author MikeeUSA
+            has weapons
+            type dm 300 15
+            type tdm 300 15 2
+            type ctf
+            gametype duel
+            """;
+
+        MapInfo m = MapInfo.Parse(legacy);
+        Assert.True(m.IsPlayable);
+        Assert.Equal(4, m.Gametypes.Count);
+        Assert.True(m.Supports("dm"));
+        Assert.True(m.Supports("tdm"));
+        Assert.True(m.Supports("ctf"));
+        Assert.True(m.Supports("duel"));
+
+        Assert.True(m.Gametypes[0].IsLegacyType);
+        Assert.Equal("300 15", m.Gametypes[0].LegacyArgs);
+        Assert.True(m.Gametypes[1].IsLegacyType);
+        Assert.Equal("300 15 2", m.Gametypes[1].LegacyArgs);
+        Assert.True(m.Gametypes[2].IsLegacyType);
+        Assert.Equal("", m.Gametypes[2].LegacyArgs);
+        Assert.False(m.Gametypes[3].IsLegacyType);
+
+        string written = m.Write();
+        Assert.Contains("type dm 300 15\n", written);
+        Assert.Contains("type tdm 300 15 2\n", written);
+        Assert.Contains("type ctf\n", written);
+        Assert.Contains("gametype duel\n", written);
+
+        MapInfo again = MapInfo.Parse(written);
+        Assert.Equal(4, again.Gametypes.Count);
+        Assert.Equal("300 15 2", again.Gametypes[1].LegacyArgs);
+        Assert.True(again.RemoveGametype("tdm"));
+        Assert.False(again.Supports("tdm"));
+    }
+
+    [Fact]
+    public void BareLegacyTypeLineDoesNotAddEmptyGametype()
+    {
+        MapInfo m = MapInfo.Parse("title Bare\ntype\n");
+        Assert.False(m.IsPlayable);
+        Assert.Empty(m.Gametypes);
+        Assert.Contains("type", m.Unrecognised);
+    }
+
     /// <summary>
     /// The silent-data-loss guard. A directive this parser does not model must come back out, or the first
     /// time the editor saves a mapinfo it quietly strips whatever it did not expect.

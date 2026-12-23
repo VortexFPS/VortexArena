@@ -129,7 +129,34 @@ An enhanced theme replacing map lights uses the solved masks and live fixture ri
 
 ## Verification
 
-With the four pinned packs installed in `data/maps`, run from the repository root. The opt-in tests verify each pack hash, generate an enhanced decorated map, reopen the file, then require a runtime cache hit, a matching solution fingerprint and a passing fairness report. With `VX_LIGHTING_PACKS` unset, only the fixture tests run. These commands use the latest installed .NET runtime when .NET 8 is unavailable.
+### Partial map installs
+
+The lighting tests use Runningman, Fuse, Final Rage and Catharsis. For a partial install
+that also passes the full suite's texture audit, run this from the repository root.
+It installs the shared assets and nine maps in `data/maps`. A full `./vx maps` already
+includes these packs.
+
+```sh
+./vx maps --only shared --only stormkeep --only atelier \
+  --only runningman --only fuse --only finalrage --only catharsis \
+  --only glowplant --only space-elevator --only xoylent
+dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj \
+  --filter FullyQualifiedName~MapTextureAuditTests.StockMapsAuditClean
+```
+
+The `--only` flag selects packs by name. Three of the lighting maps reference textures
+from other packs. Missing one of these packs can leave the lighting tests green while
+the texture audit fails.
+
+| Lighting map | Additional pack | Textures supplied |
+|---|---|---|
+| Runningman | `glowplant` | `biolumi2_blue` |
+| Fuse | `space-elevator` | `hangwires` |
+| Final Rage | `xoylent` | `lamp` and `lamp_light` |
+
+### Lighting and regression tests
+
+The opt-in tests verify each pack hash, generate an enhanced decorated map, reopen the file, then require a runtime cache hit, a matching solution fingerprint and a passing fairness report. With `VX_LIGHTING_PACKS` unset, only the fixture tests run. These commands use the latest installed .NET runtime when .NET 8 is unavailable.
 
 ```sh
 dotnet build VortexArena.csproj -c Debug -m:2

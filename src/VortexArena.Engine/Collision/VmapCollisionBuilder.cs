@@ -314,7 +314,7 @@ public static class VmapCollisionBuilder
     //  (the same technique BspCollisionBuilder uses; without it patch floors and grates are intangible).
     // =============================================================================================
 
-    private static void AppendPatchBrushes(VmapPatch patch, Action<Brush> sink)
+    public static void AppendPatchBrushes(VmapPatch patch, Action<Brush> sink)
     {
         foreach (Brush b in BuildPatchBrushes(patch))
             sink(b);

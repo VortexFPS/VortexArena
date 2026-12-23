@@ -111,8 +111,7 @@ public sealed class PlayerIdentity : IDisposable
         ArgumentNullException.ThrowIfNull(publicKeySpki);
         Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
         SHA256.HashData(publicKeySpki, digest);
-        // Convert.ToHexStringLower is .NET 9+; we target net8.0, so lowercase the net5+ uppercase form.
-        return Convert.ToHexString(digest).ToLowerInvariant();
+        return Convert.ToHexStringLower(digest);
     }
 
     /// <summary>Release the underlying key material.</summary>

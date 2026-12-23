@@ -169,8 +169,8 @@ public partial class BackgroundAssetStreamer : Node
             double t0 = sw.Elapsed.TotalMilliseconds;
             try { build(); }
             catch (Exception ex) { GD.PrintErr($"[Streamer] main-thread build failed: {ex.Message}"); }
-            if (label is not null)
-                Prof.Event($"stream: {label} built ({sw.Elapsed.TotalMilliseconds - t0:0.0}ms)");
+            if (Prof.Enabled)
+                Prof.Event(FormattableString.Invariant($"stream: {label ?? "(unlabelled)"} built ({sw.Elapsed.TotalMilliseconds - t0:F3}ms)"));
             if (sw.Elapsed.TotalMilliseconds >= BudgetMs)
             {
                 // Budget spent. Bank whatever we ran over by so the next frames sit it out; without this the
@@ -322,7 +322,13 @@ public partial class BackgroundAssetStreamer : Node
             Monitor.PulseAll(WorkGate);
         }
         foreach (Thread worker in workers)
-            worker.Join();
+        {
+            // With thread_model=1 (--render-thread safe, --no-render-thread) this thread is the one that runs
+            // queued RenderingServer calls. A worker that needs an answer from one waits for us, so a plain
+            // Join would hang the exit. Keep the queue moving while the job finishes.
+            while (!worker.Join(1))
+                RenderingServer.ForceSync();
+        }
         if (workers.Length != 0)
             GD.Print($"[Streamer] joined {workers.Length} workers ({active} active at shutdown)");
     }

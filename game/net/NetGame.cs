@@ -858,6 +858,11 @@ public sealed partial class NetGame : Node3D
                         _render.Water.PrepareForGpuWarm(GetViewport(), _deferredGpuWarmNodes);
                         VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(itemWarms, _deferredGpuWarmNodes);
                     }
+                    if (IsEditorGametype)
+                    {
+                        using (LoadTimeline.Phase("warm.decor"))
+                            _deferredGpuWarmNodes.AddRange(Decor.DecorRenderer.BuildWarmupInstances());
+                    }
                 }
                 // All prewarmed assets are now consumed; shut down load worker threads before GPU PSO warm.
                 _loadPrewarmer?.Dispose();
@@ -1577,6 +1582,14 @@ public sealed partial class NetGame : Node3D
         // many humans can even reach it.
         int slots = VortexArena.Common.Config.ServerSlots.Adopt();
         _serverWorld.Bots.MaxClients = slots;
+
+        // Bake route costs after launch and map skill overrides, before the
+        // server worker starts. Leave bot-free servers on the lazy path.
+        if (_serverWorld.Services.Cvars.GetFloat("bot_number") >= 1f)
+        {
+            using (LoadTimeline.Phase("bots.navigation"))
+                _serverWorld.Bots.EnsureWaypointNetwork();
+        }
 
         ServerNet? server;
         using (LoadTimeline.Phase("server.net"))
@@ -2645,9 +2658,9 @@ public sealed partial class NetGame : Node3D
         // CSQC appearance context (FORCEMODEL/FORCECOLORS need the local player + gametype): read live each frame.
         _render.AppearanceProvider = BuildAppearanceContext;
 
-        // [W14b LI3] the server clock for the remote torso-action overlay — the networked Entity.AnimActionTime is
-        // stamped on this clock, so the client derives the action play phase as LatestServerTime − start.
-        _render.ServerTimeProvider = () => _client?.LatestServerTime ?? 0f;
+        // Action timestamps are in server seconds. Advance their phase between
+        // snapshots on the same clock ClientEntityView uses for player transforms.
+        _render.ServerTimeProvider = () => _client?.PlayerRenderTime ?? 0f;
 
         // Render the world geometry + PVS entity-cull + client particle/decal collision from the loaded BSP.
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and
@@ -4461,6 +4474,20 @@ public sealed partial class NetGame : Node3D
             {
                 warmRoots.Add(parts.Root);
                 _warmedPlayerModels.Add(m);
+                // The pipeline warm only exercises the mesh. Run the first player setup
+                // during loading on bot hosts, sharing that mesh but owning a separate
+                // skeleton. Free it in-tree so _ExitTree releases native skinning handles.
+                if (warmRoots.Count == 1 && _isListenServer && !_dedicatedNoClient && _botCount > 0)
+                {
+                    using var phase = LoadTimeline.Phase("roster player setup");
+                    if (_assets.LoadSkeletalModel(m, 0) is { } rig)
+                    {
+                        var player = new PlayerModel { Visible = false };
+                        AddChild(player);
+                        try { player.Setup(rig.Iqm, rig.Root, rig.Groups, rig.Info); }
+                        finally { player.Free(); }
+                    }
+                }
             }
             await YieldIfDueAsync(600);
             if (!IsInsideTree()) return;
@@ -4528,7 +4555,7 @@ public sealed partial class NetGame : Node3D
                     return sample;
                 },
                 _ => PumpNextSound(),
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle sound {sample}");
         }
 
         void PumpNextModel()
@@ -4558,7 +4585,7 @@ public sealed partial class NetGame : Node3D
                     return m;
                 },
                 _ => PumpNextModel(),
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle model {m}");
         }
 
         PumpNextSound();
@@ -4827,6 +4854,14 @@ public sealed partial class NetGame : Node3D
         FreeDeferredGpuWarmNodes();
         Vmap.EditorLightBake.Cancel();   // never tear the scene down with rays still in flight
         Shutdown();
+        _editorAutosave.WaitPending(2000);
+        if (_editorAutosave.TryTakeCompleted(out var autosaveDone))
+        {
+            if (autosaveDone.Error is null)
+                VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {autosaveDone.Path}");
+            else
+                VortexArena.Common.Diagnostics.Log.Warn($"editor autosave: {autosaveDone.Error.Message}");
+        }
         VortexArena.Game.Loaders.AssetSystem.FlushPendingDdsSaves();
     }
 
@@ -4944,6 +4979,7 @@ public sealed partial class NetGame : Node3D
         if (_shutDown)
             return;
         _shutDown = true;
+        DetachAtmosphere();
         if (_worldEnv is not null)
             Client.SceneLightingSettings.Detach(_worldEnv);
 
@@ -5190,7 +5226,10 @@ public sealed partial class NetGame : Node3D
             return;
 
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.process")) // [profiling] whole-method cost
+        {
             ProcessNetGameCore(delta);
+            UpdateAtmosphere();
+        }
 
         if (!_shutDown && !_dedicatedNoClient && !_connectFailed)
             PumpManagedChildren(delta);
@@ -8031,6 +8070,7 @@ public sealed partial class NetGame : Node3D
         RefreshEditorWorld();
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights) && _camera is not null)
         {
+            SyncSkySun();
             _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f);
             // Per-frame, not once at build: the environment is owned by the WorldEnvironment NODE (_worldEnv),
             // which may not exist yet when the first world is built, and the GI/ambient cvars are things a
@@ -8206,6 +8246,10 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.CommandSink ??= line => Menu.MenuState.Interp?.ExecuteLine(line);
             _editorHudShell.ClearMeasureCallback ??= () => _editor?.ClearMeasurePoints();
             _editorHudShell.ApplyInspectorOp ??= ApplyEditorInspectorOp;
+            _editorHudShell.ReadGameFile ??= ReadAtmosphereFile;
+            // A new sky or weather needs none of the rebuilding that other edits do.
+            _editorHudShell.AtmospherePanel.CommitOp ??= op => _editor?.CommitOp(op) == true;
+            _editorHudShell.AtmospherePanel.MapSun ??= MapSunOfEditedMap;
             _editorHudShell.FocusSelectionCallback ??= FocusEditorSelection;
             _editorHudShell.ControllerProvider ??= () => _editor;
             _editorHudShell.FlyToCallback ??= (pos, lookAt) => MoveEditorCameraTo(pos, lookAt);
@@ -10153,7 +10197,8 @@ public sealed partial class NetGame : Node3D
             BakePhase = Vmap.EditorLightBake.ProgressPhase,
             ApplyRemaining = Vmap.VmapMapBuilder.RecolorRemaining,
             ApplyTotal = Vmap.VmapMapBuilder.RecolorTotal,
-            ShadowsStale = _lighting.Path == LightingPath.Legacy && _bakedShadowsStale,
+            ShadowsStale = _lighting.Path == LightingPath.Legacy
+                && (_bakedShadowsStale || baked && _editorLights!.SkySignature != _bakedSky),
 
             CanUndo = canUndo,
             UndoLabel = undoLabel,
@@ -11066,6 +11111,7 @@ public sealed partial class NetGame : Node3D
                         _pendingBounce = atlasBounce;
                         _pendingBounces = atlasBounces;
                         _atlasBakePending = true;
+                        _bakedSky = _editorLights.SkySignature;
                         _bakedShadowsStale = true;
                     }
 
@@ -11139,6 +11185,7 @@ public sealed partial class NetGame : Node3D
                 Vmap.EditorLightBake.Deferred = true;
                 Vmap.EditorLightBake.BeginCapture(1 << 20);
                 _bakePending = true;
+                _bakedSky = _editorLights.SkySignature;
             }
         }
 
@@ -11353,6 +11400,8 @@ public sealed partial class NetGame : Node3D
     public const string CvarAutosave = "cl_editor_autosave";
 
     private double _nextAutosave;
+    private readonly VortexArena.Formats.Vmap.VmapAutosaveWorker _editorAutosave = new();
+    private (VortexArena.Formats.Vmap.VmapDocument? Doc, int Geom, uint SessionGeom, uint Blocks, uint Decor, int Blend) _lastAutosavedRev;
 
     /// <summary>
     /// Periodic autosave (design doc §11.8).
@@ -11361,12 +11410,22 @@ public sealed partial class NetGame : Node3D
     /// deliberate one — the whole value of the thing is that it costs nothing to have running, and a version
     /// that could overwrite good work would not be worth its risk.
     ///
-    /// Only fires when the session is actually dirty, so an editor left open overnight does not rewrite the
-    /// same bytes every minute.
+    /// Only fires when the session is actually dirty and its document revision moved since the last autosave,
+    /// so an editor left open overnight does not rewrite the same bytes every minute. Text serialization and
+    /// disk I/O run on a background worker via <see cref="VortexArena.Formats.Vmap.VmapAutosaveWorker"/> so
+    /// large maps never hitch the editor main thread.
     /// </summary>
     private void TickEditorAutosave(double now)
     {
-        if (_editor is not { Session: { IsDirty: true } } ed || string.IsNullOrEmpty(_map))
+        if (_editorAutosave.TryTakeCompleted(out var done))
+        {
+            if (done.Error is null)
+                VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {done.Path}");
+            else
+                VortexArena.Common.Diagnostics.Log.Warn($"editor autosave: {done.Error.Message}");
+        }
+
+        if (_editor is not { Session: { IsDirty: true } session, Document: { } doc } ed || string.IsNullOrEmpty(_map))
             return;
 
         float interval = Menu.MenuState.Cvars is { } cv
@@ -11377,16 +11436,29 @@ public sealed partial class NetGame : Node3D
         if (interval <= 0f)
             return;
 
-        if (now < _nextAutosave)
+        if (_nextAutosave <= 0.0)
+        {
+            _nextAutosave = now + interval;
             return;
-        _nextAutosave = now + interval;
+        }
 
+        if (now < _nextAutosave || _editorAutosave.IsRunning)
+            return;
+
+        var rev = (doc, ed.GeometryVersion, session.GeometryVersion, ed.BlockVersion, doc.Decor.DecorVersion, ed.BlendVersion);
+        if (ReferenceEquals(rev.doc, _lastAutosavedRev.Doc) && rev == _lastAutosavedRev)
+        {
+            _nextAutosave = now + interval;
+            return;
+        }
+
+        _nextAutosave = now + interval;
         try
         {
             string path = System.IO.Path.Combine(Vmap.VmapService.EditorOutputDirectory(),
                 _map + ".autosave" + VortexArena.Formats.Vmap.VmapPackage.Extension);
-            VortexArena.Formats.Vmap.VmapPackage.Write(ed.Session!.Document, path);
-            VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {path}");
+            if (_editorAutosave.TryStart(doc, path))
+                _lastAutosavedRev = rev;
         }
         catch (Exception ex)
         {
@@ -11431,7 +11503,7 @@ public sealed partial class NetGame : Node3D
             }
 
             var defs = VortexArena.Formats.Vmap.EntityDefs.Parse(
-                _assets.Vfs.ReadText(VortexArena.Formats.Vmap.EntityDefs.VirtualPath));
+                _assets.Vfs.ReadText(VortexArena.Formats.Vmap.EntityDefs.VirtualPath)).WithOwnEntities();
             _editor.Defs = defs;
             VortexArena.Common.Diagnostics.Log.Info($"editor: {defs.Count} entity classes loaded");
         }
@@ -13911,7 +13983,9 @@ public sealed partial class NetGame : Node3D
             return false;
         if (!_editor.CommitOp(op))
             return false;
-        if (!_editor.LastOpDeferred)
+        // A decoration edit (picking a theme, moving a dial) leaves the map itself alone. Rebuilding every map mesh
+        // for it stalled the editor on each click; the Decorate workspace re-solves from the new decoration version.
+        if (!_editor.LastOpDeferred && _editor.Session is not { LastTransitionWasDecorOnly: true })
         {
             _editor.BumpGeometryVersion();
             RefreshEditorWorld();
@@ -15790,20 +15864,19 @@ public sealed partial class NetGame : Node3D
             () => new SkeletalParseBox(assets.ParseSkeletalModel(model, skin)),
             box =>
             {
-                if (box?.Parse is null)
+                // A missing parse takes the usual fallback. A live mesh already has materials.
+                if (box?.Parse is null || assets.HasSkeletalMesh(box.Parse))
                 {
-                    DeliverPlayerModel(pm, e, model, skin, null, forced);   // miss → fall-back attach, as before
+                    DeliverPlayerModel(pm, e, model, skin, box?.Parse, forced);
                     return;
                 }
-                // (§12.3-1) Stage the texture pipeline BEFORE the delivery: one streamer job per material
-                // (worker pre-decodes its images, main thread only uploads), then the now-cheap assembly.
-                // The old single delivery paid ~395 ms of synchronous decode+upload in one frame.
+                // Only a new mesh needs the per-texture decode and upload stages.
                 EnqueueStagedSkeletalBuild(assets, box.Parse,
                     VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High, $"player model {model}",
                     () => DeliverPlayerModel(pm, e, model, skin, box.Parse, forced));
             },
             VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High,
-            label: $"player model {model} (parse)");
+            label: $"player model {model} skin {skin}");
         return pm;
     }
 
@@ -16358,6 +16431,7 @@ public sealed partial class NetGame : Node3D
 
         _worldEnv = env; // kept so a pure client can swap in the real map's sky/fog/tint once its BSP loads (ApplyMapSky)
         AddChild(new WorldEnvironment { Name = "WorldEnvironment", Environment = env });
+        AttachAtmosphere();
     }
 
     /// <summary>
@@ -16409,6 +16483,8 @@ public sealed partial class NetGame : Node3D
         // here (and a later r_sky 1 would restore the boot-time procedural sky instead of the map one).
         Client.SceneLightingSettings.NoteSkyChanged(_worldEnv.Sky);
         Client.SceneLightingSettings.NoteMapSettingsChanged(ResolveClientMapSettings(info, _gametype));
+        _atmosphere?.ReleaseFog();
+        ReadMapAtmosphere();
         if (LightingBsp is not null)
         {
             VortexArena.Game.MapLoader.ApplyMountedMapFog(_worldEnv, LightingBsp, info?.Fog);
@@ -16456,6 +16532,7 @@ public sealed partial class NetGame : Node3D
         _lastServerFog = client.ServerFog;
         if (!MapFogSettings.TryParse(client.ServerFog, out var fog))
             return;
+        _atmosphere?.ReleaseFog();
         VortexArena.Game.MapLoader.ApplyMapFog(_worldEnv, fog);
         Client.SceneLightingSettings.NoteMapFogChanged();
     }

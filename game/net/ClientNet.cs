@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
@@ -112,6 +113,9 @@ public sealed class ClientNet : IDisposable
     public WarpFrame ViewFrame => UseClientMovement ? _reconciler.Predicted.WarpFrame : _serverState.WarpFrame;
     public bool NoLerp;
     public float RenderNow;
+    // Positions, body angles, lean and action clips share one presentation time.
+    // Sampling at LatestServerTime always returns the newest endpoint.
+    public float PlayerRenderTime => NoLerp ? LatestServerTime : RenderNow;
     private NVec3 _ownerOrigin, _ownerVelocity;
     private float _ownerTime = -1f;
 
@@ -830,6 +834,10 @@ public sealed class ClientNet : IDisposable
             case NetControl.RadarLinks: HandleRadarLinks(ref r); break;
             case NetControl.ClientInit: HandleClientInit(ref r); break;
             case NetControl.MapVote: HandleMapVote(ref r); break;
+            case NetControl.Weather:
+                if (Accepted && WeatherWire.Read(ref r) is { } weather)
+                    Weather = weather;
+                break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.ModFrame: HandleModFrame(data); break;
             case NetControl.JoinNotice:
@@ -1025,6 +1033,9 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>Effective server map fog, with explicit "none" distinguished from an absent value.</summary>
     public string ServerFog { get; private set; } = "";
+
+    /// <summary>The server's weather. Null until it sent one; the map's own keys count until then.</summary>
+    public WeatherOrder? Weather { get; private set; }
 
     /// <summary>QC <c>g_nexball_meter_period</c> — the nexball powershot meter cycle period.</summary>
     public float NexballMeterPeriod { get; private set; }
@@ -1811,7 +1822,7 @@ public sealed class ClientNet : IDisposable
             RemoteEntity re = GetOrCreateRemote(netId);
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
-            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles };
+            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles, Lean = s.Lean };
             re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager);
             re.LastServerTime = serverTime;
         }
@@ -1864,15 +1875,20 @@ public sealed class ClientNet : IDisposable
     /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false when interpolation is disabled
     /// or there is no sample.
     /// Interpolate slightly behind the latest server time for smoothness; here <paramref name="now"/> is
-    /// typically <see cref="LatestServerTime"/> (a one-snapshot delay falls out of the two-snapshot lerp).
+    /// typically <see cref="RenderNow"/>. Passing <see cref="LatestServerTime"/> selects the newest pose.
     /// </summary>
     public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles)
+        => SampleRemote(netId, now, out origin, out angles, out _);
+
+    /// <inheritdoc cref="SampleRemote(int, float, out NVec3, out NVec3)"/>
+    public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles, out NVec3 lean)
     {
         if (NoLerp)
         {
             // DP cl_nolerp 1: no two-snapshot interpolation — callers fall back to the raw newest state.
             origin = default;
             angles = default;
+            lean = default;
             return false;
         }
         if (_remotes.TryGetValue(netId, out RemoteEntity? re) && re.Interp.HasData)
@@ -1880,10 +1896,12 @@ public sealed class ClientNet : IDisposable
             Snapshot s = re.Interp.Sample(now);
             origin = s.Origin;
             angles = s.Angles;
+            lean = s.Lean;
             return true;
         }
         origin = default;
         angles = default;
+        lean = default;
         return false;
     }
 

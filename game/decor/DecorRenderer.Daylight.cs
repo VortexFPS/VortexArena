@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Vmap;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Vmap;
 
 namespace VortexArena.Game.Decor;
@@ -110,7 +111,7 @@ public sealed partial class DecorRenderer
         arrays[(int)Mesh.ArrayType.Vertex] = points.ToArray();
         arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles,arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles,arrays);
         var mat = new ShaderMaterial { Shader = new Shader { Code = Skylight } };
         mat.SetShaderParameter("roof",roof);
         mat.SetShaderParameter("phase",(float)(_solution!.Seed & 1023));

@@ -521,7 +521,7 @@ public static partial class VmapMapBuilder
             arrays[(int)Mesh.ArrayType.Vertex] = points.ToArray();
             arrays[(int)Mesh.ArrayType.Index] = corners.ToArray();
             var mesh = new ArrayMesh();
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
             node.AddChild(new MeshInstance3D
             {
                 Name = "VmapShadow",
@@ -2361,8 +2361,7 @@ public static partial class VmapMapBuilder
             arrays[(int)Mesh.ArrayType.Index] = (indices ?? Indices).ToArray();
             // The custom channel's FORMAT has to be declared in the surface flags or the attribute is
             // silently dropped — the mesh builds fine and the shader reads zeros.
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays,
-                null, null, (Mesh.ArrayFormat)_customFormat);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, (Mesh.ArrayFormat)_customFormat);
         }
     }
 }

@@ -49,14 +49,14 @@ Measure the machine before committing to a run — the environment is the real g
 is a property of the box:
 
 ```bash
-dotnet tools/neural/VortexArena.NeuralHost/bin/Release/net8.0/va-neural-host.dll --bench 4000 --agents 8
+dotnet tools/neural/VortexArena.NeuralHost/bin/Release/net10.0/va-neural-host.dll --bench 4000 --agents 8
 ```
 
 The weight format has two implementations in two languages that only meet at a binary file, and a
 transposed matrix produces a network that loads, runs, and is wrong. After every export:
 
 ```bash
-dotnet tools/neural/VortexArena.NeuralHost/bin/Release/net8.0/va-neural-host.dll --verify-weights policy.vxpw
+dotnet tools/neural/VortexArena.NeuralHost/bin/Release/net10.0/va-neural-host.dll --verify-weights policy.vxpw
 ```
 
 Point the trainer at this build with `VX_NEURAL_HOST`, or a `neural-host.json`; see the NeuralBotLab README.

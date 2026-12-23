@@ -29,7 +29,7 @@ public partial class NetGame
     private DecorThemeCatalog? _runtimeDecorCatalog;
     private (VmapDocument Doc, Task<(VmapBakedCache? Cache, string? Dir)> Baked, Task<DecorAhead>? Decor)? _ahead;
 
-    private sealed record DecorAhead(DecorSolution? Solution, DecorRuntimeResolveInfo Info, DecorPrepared? Prepared);
+    private sealed record DecorAhead(DecorSolution? Solution, DecorRuntimeResolveInfo Info, DecorRenderer.Prepared? Prepared);
 
     /// <summary>
     /// Read what is stored with a map, and get its decoration ready to upload, while the server and the player's
@@ -51,7 +51,12 @@ public partial class NetGame
                 var (cache, dir) = await baked;
                 // The map is built from the same cache meanwhile, and a fresh solution is stored in it.
                 var solution = ResolveDecoration(doc, cache?.Copy(), dir, hash, out var info, () => collision.Wait());
-                return new DecorAhead(solution, info, solution is null ? null : DecorPrepared.From(solution, doc));
+                if (solution is null) return new DecorAhead(null, info, null);
+                collision.Wait();
+                var lighting = MapLighting.Read(doc);
+                bool reflections = DecorRenderer.MirrorsRooms(lighting) && !doc.Decor.Recipe.KeepCustomLights;
+                return new DecorAhead(solution, info, DecorRenderer.Prepared.Build(solution, doc, lighting, reflections,
+                    info.CacheHit ? cache : null, background: true));
             })
             : null);
     }
@@ -129,7 +134,9 @@ public partial class NetGame
             }
         }
         _editorHudShell.SyncDecorateWorkspace(_editor, Menu.MenuState.Cvars, _camera);
-        CaptureGate.DecorPending = workspace.MaintainLighting && workspace.LightingPending;
+        if (_editorDecorRenderer?.ContinueBuild(DecorBuildBudgetMs) == true) LabelShownDecor();
+        CaptureGate.DecorPending = workspace.MaintainLighting &&
+            (workspace.LightingPending || _editorDecorRenderer?.Building == true);
 
         if (_decorCompareOverlay is not null && GodotObject.IsInstanceValid(_decorCompareOverlay))
         {
@@ -169,7 +176,7 @@ public partial class NetGame
         ws.SolidViewRequested += OnDecorSolidViewRequested;
     }
 
-    private void OnDecorSolutionChanged(DecorSolution? solution)
+    private void OnDecorSolutionChanged(DecorSolution? solution, DecorRenderer.Prepared? prepared)
     {
         EnsureEditorDecorNodes();
         if (_editorDecorRenderer is null)
@@ -185,17 +192,25 @@ public partial class NetGame
         bool keepCustomLights = doc?.Decor.Recipe.KeepCustomLights ?? false;
         _editorDecorRenderer.ApplySolution(
             solution,
+            prepared,
             doc: doc,
             assets: _assets?.Assets,
             worldEnvironment: _worldEnv,
             sceneSun: null,
-            keepCustomLights: keepCustomLights);
+            keepCustomLights: keepCustomLights,
+            // Without prepared data this frame pauses anyway, as when a saved map opens.
+            overFrames: prepared is not null);
+        if (!_editorDecorRenderer.Building) LabelShownDecor();
+    }
 
-        if (_decorCompareOverlay is not null)
-        {
-            _decorCompareOverlay.SetThemeLabel(solution?.ThemeId, solution?.VariantId);
-            _decorCompareOverlay.SetFairnessSummary(solution?.Fairness);
-        }
+    // Main-thread time a frame spends on a theme that is being uploaded behind the present one.
+    private const double DecorBuildBudgetMs = 4;
+
+    private void LabelShownDecor()
+    {
+        var solution = _editorDecorRenderer?.CurrentSolution;
+        _decorCompareOverlay?.SetThemeLabel(solution?.ThemeId, solution?.VariantId);
+        _decorCompareOverlay?.SetFairnessSummary(solution?.Fairness);
     }
 
     private void OnDecorUnderstandStateChanged(
@@ -276,13 +291,13 @@ public partial class NetGame
         _mapRoot.AddChild(renderer);
         renderer.ApplySolution(
             solution,
+            prepared,
             doc: doc,
             assets: _assets.Assets,
             worldEnvironment: _worldEnv,
             sceneSun: null,
             keepCustomLights: doc.Decor.Recipe.KeepCustomLights,
-            baked: info.CacheHit ? baked : null,
-            prepared: prepared);
+            baked: info.CacheHit ? baked : null);
 
         Log.Info($"[DecorRuntime] '{_map}' decorated with '{solution.ThemeId}/{solution.VariantId}' " +
                  $"({solution.Pieces.Count} pieces, {solution.Lights.Count} lights, " +

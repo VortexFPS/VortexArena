@@ -3,8 +3,8 @@
        asset parsers. The fidelity/golden-trace harnesses (planning/process/testing-strategy.md) grow here. -->
   <PropertyGroup>
     <TargetFramework>$(VortexArenaTfm)</TargetFramework>
-    <!-- Allow net8.0 test runs to roll forward on .NET 9/10-only hosts without DOTNET_ROLL_FORWARD=Major;
-         stays on .NET 8 when 8.x is installed (including CI's oldest-sdk job). -->
+    <!-- Allow net10.0 test runs to roll forward on hosts that have only a newer .NET, without
+         DOTNET_ROLL_FORWARD=Major; stays on .NET 10 when 10.x is installed (including CI's oldest-sdk job). -->
     <RollForward>Major</RollForward>
     <RootNamespace>VortexArena.Tests</RootNamespace>
     <IsPackable>false</IsPackable>

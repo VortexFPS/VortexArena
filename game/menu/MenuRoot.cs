@@ -56,7 +56,13 @@ public partial class MenuRoot : Control
     /// so callers that decide who gets input (and whether the cursor is free) ask this rather than
     /// <see cref="CanvasItem.Visible"/>.
     /// </summary>
-    public bool IsOpen => Visible && !_closing;
+    public bool IsOpen => Enabled && Visible && !_closing;
+
+    /// <summary>
+    /// False on a dedicated server, which has nobody to show a menu to: the menu then loads no skin, builds no
+    /// screen and discards the ones it is given. Set before the menu enters the tree.
+    /// </summary>
+    public bool Enabled { get; init; } = true;
 
     // The live screen stack. Each entry pairs the actual screen with its display Host: a root screen
     // (ShowScreen) is its own host and fills the viewport; a pushed sub-dialog (Push) is wrapped in a
@@ -107,6 +113,11 @@ public partial class MenuRoot : Control
     public override void _Ready()
     {
         Name = "MenuRoot";
+        if (!Enabled)
+        {
+            Visible = false;
+            return;
+        }
         // Xonotic's menu draws its pictures at fractional positions (a dialog row is 21.4 menu px apart) and only
         // snaps text. Godot's per-control snapping rounds every nested control's position in the scaled design
         // space instead, which piles up into whole-pixel offsets against Xonotic's layout, so it is off while the
@@ -351,6 +362,8 @@ public partial class MenuRoot : Control
 
     public override void _ExitTree()
     {
+        if (!Enabled)
+            return;
         if (GetTree() is { } tree)
             tree.NodeAdded -= OnNodeAdded;
 
@@ -387,6 +400,8 @@ public partial class MenuRoot : Control
 
     public void Restart()
     {
+        if (!Enabled)
+            return;
         MenuSkin.Reload();
         Theme = MenuSkin.Theme; // re-built lazily from the (possibly new) skin; cascades to all descendants
 
@@ -704,6 +719,11 @@ public partial class MenuRoot : Control
     /// </summary>
     private void AddScreen(Control screen, bool framed, bool resumeOnClose = false, string? routeName = null)
     {
+        if (!Enabled)
+        {
+            screen.QueueFree();
+            return;
+        }
         if (_stack.Count > 0)
         {
             if (GetViewport().GuiGetFocusOwner() is { } focused && _stack[^1].Host.IsAncestorOf(focused))

@@ -27,7 +27,7 @@ python tools\perf-report.py                                # re-print summary fo
 
 ```bash
 ./vx setup --profile dev
-./vx engine --editor                 # needed for macos-client stock templates only
+./vx engine                          # the pinned export templates
 ./vx export --preset linux-client    # or macos-client
 PERF_MAP=stormkeep PERF_BOTS=2 tools/perf-run.sh baseline 35
 PERF_PRESET=space-elevator tools/perf-run.sh se 40
@@ -129,6 +129,29 @@ Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `c
 | `./vx perf-smoke` (`tools/perf-smoke.*`) | Pre-merge perf gate: headless `ServerTickPerfBench` budgets + optional `--live` (`catharsis`) and `--heavy` (`space-elevator` + `solarium`, 10 bots) captures |
 | `dotnet test --filter PerfBench` | Headless micro-benchmarks (`NetSnapshotPerfBench`, `TracePerfBench`, `ServerTickPerfBench`, `BotPerfBench`) |
 | `dotnet-counters` | Live managed allocation rate & GC monitoring on a running Godot PID |
+
+### Measuring the first bot spawn
+
+In the frame CSV, find the first row with a positive `bot_spawn_ms` and check the following
+rows for `bot_think_ms`. This works even when the frame is below the hitch threshold. The
+roster update (`bot_roster_ms`) includes automatic spawning. Spawning includes player
+creation, joining the match, and registering the bot brain (`bot_connect_ms`). The first
+decision runs during movement. Its navigation time includes the initial search for
+reachable waypoints (`bot_seed_ms`). These times overlap, so compare them individually.
+
+Use `cl_frameprofiler 2` and `sv_dedicated_slim 0` for a headless listen server with client
+assets. Run `python3 tools/perf-report.py <session.log>` with the matching CSV beside it.
+The first bot spawn entry lists the frame time, total `stream_build_ms` and individual
+main-thread callbacks recorded for that frame. The log also lists builds on adjacent
+frames under `[frameprofile] frame=<number> stream:`. Match frame numbers, since two
+callbacks can share a timestamp. Each callback includes any work it triggers inline.
+Worker parsing and later texture jobs have separate timing. The profiler retains up to
+64 events per frame, so an exceptionally busy frame may omit earlier labels.
+
+Release exports precompile the simulation libraries together in `VortexArena.r2r.dll`
+on ReadyToRun targets. Keep the native image and its component assemblies from the
+same build when comparing exports. A runtime trace can reveal first-use compilation
+in `ClientManager.Spawn` and `BotBrain.ThinkProduce` if the image is missing or stale.
 
 ### Sampling managed stacks on release exports (.NET EventPipe)
 

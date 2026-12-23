@@ -673,6 +673,9 @@ public sealed class AssetLoader
         string key = AssetPaths.Normalize(vpath);
         if (key.Length == 0) return null;
         string sidecar = $"{key}_{skinIndex}.txt";
+        // Alternate skins share the same rig unless they provide their own overrides.
+        if (skinIndex != 0 && !_vfs.Exists(sidecar))
+            sidecar = $"{key}_0.txt";
         if (!_vfs.Exists(sidecar)) return null;
         try { return ModelInfoParser.Parse(_vfs.ReadText(sidecar)); }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] modelinfo '{sidecar}' failed: {ex.Message}"); return null; }
@@ -810,6 +813,12 @@ public sealed class AssetLoader
         }
         return mats;
     }
+
+    // Main thread only. A live mesh already owns its surface materials. Match IqmBuilder's
+    // validity check so disposed entries and different skins still go through staging.
+    internal bool HasSkeletalMesh(SkeletalModelParse parse) =>
+        parse.GeometryKey.Length != 0 && _skeletalGeometryCache.TryGetValue(parse.GeometryKey, out var shared)
+        && shared.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh);
 
     /// <summary>
     /// MAIN-THREAD phase of a skeletal-model load (S1): turn an off-thread <see cref="ParseSkeletalModel"/> bundle

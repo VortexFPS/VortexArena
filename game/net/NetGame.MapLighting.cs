@@ -33,6 +33,9 @@ public partial class NetGame
     private ulong _snapshotAt;
     private bool _ignoreLightCache;
     private int _lightingGeneration;
+    private bool _themeLit;
+    private string _litSky = "";      // the light of the procedural sky that the preview shows or is making
+    private string _bakedSky = "";    // the same for the retained bake of Original lighting
     private string? _beforeCollisionHash, _afterCollisionHash;
 
     private BspCollisionBuilder.Result BuildInitialEditorCollision(VmapDocument doc)
@@ -95,6 +98,7 @@ public partial class NetGame
             BindModelGrid();
         }
         _lighting = default;
+        _themeLit = false;
         _lightingGeneration++;
     }
 
@@ -105,8 +109,22 @@ public partial class NetGame
         if (_editor?.Document is not { } doc) return;
         var revision = (_editor.GeometryVersion, _editor.Session?.GeometryVersion ?? 0,
             _editor.BlockVersion, doc.Decor.DecorVersion, _editor.BlendVersion, lit);
+        string sky = SkyBake.Signature(doc);
         if (ReferenceEquals(doc, _lightingDoc) && revision == _lightingRevision)
         {
+            if (sky != _litSky)
+            {
+                _litSky = sky;
+                // The shapes are the same, so the old light stays on screen until the new one is ready.
+                if (_lighting.Path == LightingPath.Enhanced && !_themeLit)
+                {
+                    _cancelLighting?.Cancel();
+                    _cancelLighting?.Dispose();
+                    _cancelLighting = null;
+                    _lightingJob = null;
+                    _snapshotAt = Godot.Time.GetTicksMsec() + 400;
+                }
+            }
             if (_snapshotAt != 0 && Godot.Time.GetTicksMsec() >= _snapshotAt)
                 StartMapLightingJob(doc);
             if (_lightingJob is { IsCompleted: true } done)
@@ -126,6 +144,7 @@ public partial class NetGame
             return;
         }
 
+        _litSky = sky;
         bool wasAuthored = _lighting.Path != LightingPath.Legacy;
         var settings = lit ? MapLighting.Read(doc) : default;
         if (!wasAuthored && settings.Path == LightingPath.Legacy)
@@ -134,7 +153,18 @@ public partial class NetGame
             _lightingRevision = revision;
             return;
         }
+        // Going from one theme to another: the theme supplied every light before and still does, so there is no
+        // baked atlas or job to discard. Resetting anyway would rebuild every map mesh on each theme click.
+        bool themeLit = ThemeReplacesLights(doc, settings);
+        var decorOnly = _lightingRevision;
+        decorOnly.Decor = revision.DecorVersion;
+        if (_themeLit && themeLit && settings == _lighting && ReferenceEquals(doc, _lightingDoc) && revision == decorOnly)
+        {
+            _lightingRevision = revision;
+            return;
+        }
         ResetMapLighting();
+        _themeLit = themeLit;
         _lightingDoc = doc;
         _lightingRevision = revision;
         _lighting = settings;
@@ -148,7 +178,7 @@ public partial class NetGame
             EditorLightBake.TakeFinishedAtlas();
             EditorLightBake.CacheReset();
         }
-        if (settings.Path == LightingPath.Legacy || ThemeReplacesLights(doc, settings))
+        if (settings.Path == LightingPath.Legacy || themeLit)
         {
             _ignoreLightCache = false;
             return;
@@ -166,6 +196,20 @@ public partial class NetGame
         // Coalesce a drag before serializing a potentially large editable map.
         _snapshotAt = Godot.Time.GetTicksMsec() + 240;
     }
+
+    // Original lighting is made again only when the mapper asks for it. A new sky turns the real-time sun at once.
+    private void SyncSkySun()
+    {
+        if (_editorLights is not { } rig || _editor?.Document is not { } doc || _assets is null
+            || _lighting.Path != LightingPath.Legacy || SkyBake.Signature(doc) == rig.SkySignature)
+            return;
+        rig.UpdateSun(doc, _assets.Assets, Menu.MenuState.Cvars);
+    }
+
+    /// <summary>The sun in the shader of the map's own sky, which its existing shadows follow.</summary>
+    private (float Azimuth, float Elevation)? MapSunOfEditedMap()
+        => _editor?.Document is { } doc && _assets is not null && EditorLighting.MapSun(doc, _assets.Assets).Sun is { } sun
+            ? (sun.Degrees, sun.Elevation) : null;
 
     private void StartMapLightingJob(VmapDocument doc)
     {
@@ -315,6 +359,12 @@ public partial class NetGame
         var sun = GetNodeOrNull<DirectionalLight3D>("Sun");
         if (sun != null && _hasRuntimeAtlas)
             sun.LightCullMask &= ~EditorLighting.WorldLayers;
+        // Players and items stand in the same sun as the lightmaps.
+        if (sun != null && _hasRuntimeAtlas && SkyBake.Of(_vmapDoc)?.Sun is { } lamp)
+        {
+            var to = new Vector3(lamp.ToLight.X, lamp.ToLight.Z, -lamp.ToLight.Y);
+            sun.LookAtFromPosition(Vector3.Zero, -to, Mathf.Abs(to.Y) > .99f ? Vector3.Right : Vector3.Up);
+        }
         _mapRoot.GetNodeOrNull<DecorRenderer>("VmapRuntimeDecorRenderer")?.BindSceneAtmosphere(_worldEnv, sun);
     }
 

@@ -5,6 +5,7 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Formats.Bsp;
+using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client.Particles;
@@ -670,7 +671,7 @@ public sealed partial class DecalSplats : Node3D
         arrays.Resize((int)Mesh.ArrayType.Max);
         arrays[(int)Mesh.ArrayType.Vertex] = new Vector3[] { new(0f, 0f, 0f), new(1f, 0f, 0f), new(0f, 1f, 0f) };
         arrays[(int)Mesh.ArrayType.TexUV] = new Vector2[] { new(0f, 0f), new(1f, 0f), new(0f, 1f) };
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         s_unitTriangle = mesh;
         return mesh;
     }

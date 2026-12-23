@@ -150,9 +150,14 @@ if ($MapArm -eq "Bsp") {
     }
 }
 
-# A second client would skew the profile and could occupy the host port.
-if (Get-Process Godot*, VortexArena*, darkplaces* -ErrorAction SilentlyContinue) {
-    throw "Another client is running. Wait for it to exit before starting a capture."
+# --- refuse to measure beside another game ----------------------------------------------------
+# A second game takes CPU and GPU time and makes the numbers worthless (and may hold UDP 26000). Never
+# stop it: it may be the developer's own match or another session's run. tools/lib/game-processes.sh is
+# the shell twin of this list.
+$others = @(Get-Process | Where-Object { $_.ProcessName -match "^(Godot|VortexArena|vortexarena-dedicated|darkplaces|xonotic)" })
+if ($others.Count -gt 0) {
+    $list = ($others | ForEach-Object { "$($_.ProcessName) (pid $($_.Id))" }) -join ", "
+    throw "another game is running, which would distort this measurement: $list. Close it, or wait for it to finish, then run this again. Nothing was stopped."
 }
 
 $before = Get-ChildItem $logDir -Filter "session-*.log" -ErrorAction SilentlyContinue |

@@ -20,6 +20,23 @@ run-dedicated.cmd stormkeep
 
 The server resolves `data/` relative to its executable (`--data <dir>` overrides it), so keep the extracted files together.
 
+### ARM64 Linux, with Docker
+
+Every release after v0.2.0-alpha has a Docker image for 64-bit ARM machines:
+
+```bash
+docker run -d --name vortex -p 26000-26001:26000-26001/udp -v vortex:/var/lib/vortexarena \
+  ghcr.io/vortexfps/vortexarena-dedicated:<ver> stormkeep
+```
+
+`<ver>` is the release without the `v`, such as `0.3.0-alpha`. The tag `latest` exists once there is a full release; it never points to an alpha or beta.
+
+- Port 26000 is the game. Port 26001 answers the server browser and `rcon`.
+- The volume holds `server.cfg`, bans and logs.
+- Everything after the image name goes to the server, such as `stormkeep --gametype ctf --maxplayers 16`.
+- A nightly build's image is not published. Download the `docker-linux-arm64` artifact of a run under **[Actions → Release](https://github.com/VortexFPS/VortexArena/actions/workflows/release.yml)**, unzip it, and load it with `docker load -i <file>`. Its name is then `vortexarena-dedicated:<ver>`.
+- `docker logs vortex` shows its output and `docker stop vortex` ends it cleanly. Use `docker run -it` for the server console.
+
 ### From a source checkout
 
 ```bash
@@ -69,6 +86,10 @@ Use `--serverconfig <filename>` to execute a different config file.
 - **`g_maxplayers`** is an optional tighter gameplay cap layered on top; it can only lower the active cap, never raise it above `maxplayers`.
 - **`bot_join_empty 1`** is required on a `--dedicated` server if you want bots present when zero humans are connected (because dedicated mode has no phantom local client).
 - **`minplayers <N>`** fills empty slots with deductible bots that automatically step aside when human players join, whereas `bot_number` fills hard slots and can make the server report full.
+
+### Fog and fairness
+
+- **`sv_weather_fog_required 1`** makes every client draw the fog of the map's weather, also with weather effects switched off (`r_weather 0`). Default `0`: a player may turn the fog off and then sees further than others. See [ATMOSPHERE.md](ATMOSPHERE.md).
 
 ---
 

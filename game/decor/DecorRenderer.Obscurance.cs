@@ -5,8 +5,6 @@ namespace VortexArena.Game.Decor;
 
 public sealed partial class DecorRenderer
 {
-    private MeshInstance3D? _contactShadows;
-
     // The bake handles occlusion across a room. Here only resolve contacts
     // that fall between luxels, e.g. the gap beneath an eave or pipe collar.
     // Work in view units, independently of the map's resolution and FOV.
@@ -73,6 +71,9 @@ public sealed partial class DecorRenderer
         }
         """;
 
+    private static Shader? _contactShadowShader;
+    internal static Shader ContactShadowShader => SharedShader(ref _contactShadowShader, ContactShadowCode);
+
     private void BuildContactShadows()
     {
         if (!Enhanced || _mapLighting.Quality < 2 || !EnhancedShadows.Forward ||
@@ -83,7 +84,7 @@ public sealed partial class DecorRenderer
             Mesh = new QuadMesh { Size = new Vector2(2, 2) },
             MaterialOverride = new ShaderMaterial
             {
-                Shader = new Shader { Code = ContactShadowCode },
+                Shader = ContactShadowShader,
                 RenderPriority = -127
             },
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,

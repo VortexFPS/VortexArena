@@ -8,7 +8,7 @@ namespace VortexArena.Tests;
 /// <c>Directory.Build.props</c>'s <c>LangVersion</c> and <c>global.json</c>'s SDK floor must agree, because
 /// nothing else makes them.
 ///
-/// <para><b>The failure this exists for, reported 2026-08-20.</b> global.json asks for SDK <c>8.0.0</c>, so an
+/// <para><b>The failure this exists for, reported 2026-08-20.</b> global.json then asked for SDK <c>8.0.0</c>, so an
 /// SDK 8 satisfies it and the version check passes. <c>LangVersion</c> was <c>13.0</c>, which needs SDK 9 —
 /// C# 13 does not exist in SDK 8's compiler. The result on a machine with only SDK 8 was that every project
 /// failed to COMPILE with <c>CS1617: Invalid option '13.0' for /langversion</c>, several steps away from

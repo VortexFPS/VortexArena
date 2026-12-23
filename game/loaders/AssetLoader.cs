@@ -814,6 +814,12 @@ public sealed class AssetLoader
         return mats;
     }
 
+    // Main thread only. A live mesh already owns its surface materials. Match IqmBuilder's
+    // validity check so disposed entries and different skins still go through staging.
+    internal bool HasSkeletalMesh(SkeletalModelParse parse) =>
+        parse.GeometryKey.Length != 0 && _skeletalGeometryCache.TryGetValue(parse.GeometryKey, out var shared)
+        && shared.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh);
+
     /// <summary>
     /// MAIN-THREAD phase of a skeletal-model load (S1): turn an off-thread <see cref="ParseSkeletalModel"/> bundle
     /// into the Godot scene parts (<see cref="IqmBuilder.Build"/> creates the Skeleton3D + skinned mesh +

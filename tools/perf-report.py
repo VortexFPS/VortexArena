@@ -141,6 +141,11 @@ def parse_csv(path: Path, postload_secs: float = 20.0) -> dict:
 
     out = frame_metrics(rows, fl)
     out["old_schema"] = old_schema
+    for r in rows:
+        if fl(r, "bot_spawn_ms") > 0 and (r.get("frame") or "").isdigit():
+            out["first_bot_spawn"] = {"frame": int(r["frame"]), "ms": fl(r, "ms"),
+                                      "stream_build_ms": fl(r, "stream_build_ms")}
+            break
     p50, slow_cut = out["p50_ms"], out["slow_cut_ms"]
 
     top_hist: dict[str, float] = {}
@@ -188,11 +193,12 @@ def parse_csv(path: Path, postload_secs: float = 20.0) -> dict:
 HITCH_FULL = re.compile(r"\(t=([\d.]+)\)\s+\[hitch ([A-Z/\-]+(?:·recovery)?)\] ([\d.]+)ms")
 HITCH_RUN = re.compile(r"\(t=([\d.]+)\)\s+\[hitch ([A-Z/\-]+(?:·recovery)?) ×(\d+)\] ([\d.]+)[–-]([\d.]+)ms")
 SUMMARY_HITCHES = re.compile(r"hitches: (\d+) total")
+BUILD = re.compile(r"\[frameprofile\] frame=(\d+) stream: (.+) built \((\d+\.\d+)ms\)$")
 
 
-def parse_log(path: Path) -> dict:
+def parse_log(path: Path, spawn_frame: int | None = None) -> dict:
     if not path.exists():
-        return {"events": [], "census": {}, "recovery": 0, "env": "", "summary": []}
+        return {"events": [], "census": {}, "recovery": 0, "env": "", "summary": [], "spawn_builds": []}
     text = ANSI.sub("", path.read_text(encoding="utf-8", errors="replace"))
     lines = text.splitlines()
 
@@ -202,7 +208,12 @@ def parse_log(path: Path) -> dict:
     events: list[dict] = []       # every hitch occurrence (runs expanded), for clustering
     census: dict[str, int] = {}   # class -> primaries
     recovery = 0
+    builds = []
     for ln in lines:
+        if spawn_frame is not None and (m := BUILD.search(ln)):
+            if int(m[1]) == spawn_frame:
+                builds.append({"asset": m[2], "ms": float(m[3])})
+            continue
         if "…]" in ln:            # interim "ongoing" line for a still-open run — not a new count
             continue
         m = HITCH_RUN.search(ln)
@@ -229,7 +240,7 @@ def parse_log(path: Path) -> dict:
 
     i = next((k for k, ln in enumerate(lines) if "session summary" in ln), None)
     summary = [ln.split(") ", 1)[-1] for ln in lines[i:i + 14]] if i is not None else []
-    return {"events": events, "census": census, "recovery": recovery, "env": env,
+    return {"events": events, "census": census, "recovery": recovery, "env": env, "spawn_builds": builds,
             "debug_build": debug_build, "summary": summary}
 
 
@@ -256,7 +267,7 @@ def analyze(arg: str | None, postload_secs: float = 20.0) -> dict:
     log_path, csv_path = resolve_session(arg)
     data = {"session": log_path.stem, "log": str(log_path)}
     data.update(parse_csv(csv_path, postload_secs))
-    data["logdata"] = parse_log(log_path)
+    data["logdata"] = parse_log(log_path, data.get("first_bot_spawn", {}).get("frame"))
     # Cluster the SUBSTANTIVE hitches only — VSYNC/PRESENT pacing blips pepper the whole session and would
     # merge everything into one blob (they are also the machine-load-noisy class).
     data["clusters"] = clusters([e for e in data["logdata"]["events"] if e["cls"] != "VSYNC/PRESENT"])
@@ -291,6 +302,11 @@ def fmt_report(d: dict) -> str:
         out.append("no CSV frame data (rows dropped or file missing) — log-only report")
     else:
         out.append(f"frames: {d['frames']}  duration: {d['duration_s']:.0f}s  avg {d['avg_fps']:.1f} fps")
+        if spawn := d.get("first_bot_spawn"):
+            out.append(f"first bot spawn (frame {spawn['frame']}): {spawn['ms']:.2f}ms, "
+                       f"including {spawn['stream_build_ms']:.3f}ms in stream.build")
+            for build in ld["spawn_builds"]:
+                out.append(f"  {build['ms']:.3f}ms  {build['asset']}")
         out.append(f"frame ms: p50 {d['p50_ms']:.1f}  p95 {d['p95_ms']:.1f}  p99 {d['p99_ms']:.1f}"
                    f"  p99.9 {d['p999_ms']:.1f}  max {d['max_ms']:.1f}")
         out.append(f"lows: 1%low {d['low1_fps']:.0f} fps  0.1%low {d['low01_fps']:.0f} fps")

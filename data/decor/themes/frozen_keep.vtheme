@@ -354,9 +354,9 @@ theme "frozen_keep" {
     greenery_bias 0.05
     light_warmth -0.75
     brightness 1.08
-    sun_color 0.82 0.98 1.22
+    sun_color 0.862 0.975 1.145
     sun_direction 0.48 -0.3 0.82
-    ambient_color 0.14 0.2 0.28
+    ambient_color 0.163 0.181 0.207
     fog_color 0.16 0.24 0.34
     fog_density 0.00055
     sky "textures/skies/exosystem"
@@ -376,9 +376,9 @@ theme "frozen_keep" {
     greenery_bias 1.25
     light_warmth -0.15
     brightness 0.98
-    sun_color 0.94 0.96 1.02
+    sun_color 0.942 0.96 1.015
     sun_direction 0.52 -0.24 0.82
-    ambient_color 0.12 0.14 0.16
+    ambient_color 0.138 0.149 0.16
     fog_color 0.14 0.17 0.2
     fog_density 0.0007
     sky "textures/skies/calm_sea"
@@ -445,15 +445,111 @@ theme "frozen_keep" {
     greenery_bias 0.1
     light_warmth -0.65
     brightness 0.92
-    sun_color 0.48 1.08 0.96
+    sun_color 0.66 1.027 0.954
     sun_direction -0.4 0.36 0.84
-    ambient_color 0.08 0.16 0.2
+    ambient_color 0.129 0.156 0.169
     fog_color 0.06 0.14 0.18
     fog_density 0.00065
     sky "textures/skies/purple_nebulae"
   }
 
+  ground {
+    rock 0.165 0.2 0.245
+    soil 0.66 0.73 0.8
+    cover 0.7
+    grain 0.06
+  }
+
+  district "frost_ward" {
+    display_name "Frost Ward"
+    wall 0.46 0.48 0.49
+    dado 0.05 0.082 0.145
+    frame 0.15 0.172 0.2
+    metal 0.3 0.34 0.38
+    accent 0.03 0.22 0.46
+    light 0.86 0.98 1.18
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.135 0.15 0.17
+    tile 0.205 0.22 0.24
+    soffit Coffer
+  }
+
+  district "hearth_hall" {
+    display_name "Hearth Hall"
+    wall 0.5 0.42 0.32
+    dado 0.105 0.05 0.026
+    frame 0.23 0.22 0.21
+    metal 0.36 0.22 0.1
+    accent 0.42 0.05 0.02
+    light 1.029 0.925 0.782
+    bays 0.92
+    motif 1
+    paving Parquet
+    floor 0.22 0.12 0.065
+    tile 0.16 0.088 0.05
+    soffit Coffer
+  }
+
+  district "glacier_gallery" {
+    display_name "Glacier Gallery"
+    wall 0.17 0.32 0.38
+    dado 0.03 0.075 0.11
+    frame 0.5 0.54 0.56
+    metal 0.3 0.34 0.38
+    accent 0.12 0.5 0.55
+    light 0.72 1 1.2
+    bays 1.1
+    motif 2
+    paving Hex
+    floor 0.36 0.4 0.42
+    tile 0.2 0.28 0.33
+    soffit Coffer
+  }
+
   kit {
+    rule "frozen_keep_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role MetalAccent
+      secondary_role Ceiling
+      relief_depth 7.5
+      width 112
+      height 168
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.2 0.78 1
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "frozen_keep_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "frz_skirting" {
       kind Sweep
       target WallFoot
@@ -612,7 +708,7 @@ theme "frozen_keep" {
       dial_sensitivity 0.9
       soft false
       emits_light true
-      light_color 1.18 0.76 0.4
+      light_color 0.985 0.803 0.551
       light_intensity 1.5
       light_radius 320
       reason "Warm iron hearth brazier provides dramatic warm-vs-cold contrast in alcoves."
@@ -663,6 +759,29 @@ theme "frozen_keep" {
       light_radius 240
       reason "Glowing cyan frost rune etched into granite bays lights cold halls."
     }
+    rule "frz_ceiling_crystal" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 100
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 0.66 1.02 1.3
+      light_intensity 1.55
+      light_radius 390
+      reason "An ice crystal in a steel cage hangs from the coffers and lights the halls blue."
+    }
     rule "frz_banner" {
       kind Prop
       target WallBay
@@ -702,6 +821,26 @@ theme "frozen_keep" {
       soft true
       emits_light false
       reason "Hardy tundra lichen appears along floor seams during thaws."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_masonry"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 200
+      height 48
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Frost-pale piers and coursed lower walls keep the scale of the old fortress."
     }
   }
 }

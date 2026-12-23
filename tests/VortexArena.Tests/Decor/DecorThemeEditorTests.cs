@@ -469,7 +469,7 @@ public sealed class DecorThemeEditorTests
             // Also verify layering user dir OVER shipped themes works cleanly
             DecorThemeCatalog combined = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir, tempDir]);
             Assert.Empty(combined.LoadErrors);
-            Assert.Equal(19, combined.Packs.Count);
+            Assert.Equal(22, combined.Packs.Count);
             Assert.True(combined.TryGetById("verdigris_cathedral", out DecorThemePack combinedPack));
             Assert.Equal(expectedHash, combinedPack.ComputeContentHash());
         }

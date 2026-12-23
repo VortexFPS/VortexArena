@@ -300,7 +300,7 @@ public readonly record struct DecorPieceAnchorId(
         {
             "torch_sconce" or "wall_lamp_tech" or "ceiling_pendant" or "neon_strip"
                 or "brazier" or "glow_rune" or "steampunk_lantern" or "bio_pod_lamp" => "lightfixture",
-            "hanging_vines" or "moss_clump" or "ivy_patch" or "fern_cluster" => "foliage",
+            _ when DecorKitGeometry.IsOrganicProp(profile) => "foliage",
             "wall_banner" => "softprop",
             _ => "prop",
         };
@@ -331,9 +331,18 @@ public readonly record struct DecorPieceAnchorId(
 /// </summary>
 public sealed class DecorSolvedPiece
 {
+    // Solve-time only. A round needs every chord and both supporting straight runs.
+    internal string[]? RoundSupports { get; set; }
+    // Solve-time only. The mounted line of a base or coping moulding.
+    internal DecorTrimSpan? Trim { get; set; }
+    // Solve-time only. How far the piece stands out from a curved wall, which no single plane can tell.
+    internal float Relief { get; set; }
+
     public string PieceId { get; init; } = string.Empty;
     public string AnchorKey { get; init; } = string.Empty;
     public int RoomId { get; init; }
+    /// <summary>Which district of the theme the piece stands in.</summary>
+    public int District { get; init; }
     public string RuleId { get; init; } = string.Empty;
     public DecorKitRuleKind LayerKind { get; init; }
     public DecorTargetClass TargetClass { get; init; }
@@ -353,8 +362,27 @@ public sealed class DecorSolvedPiece
     public Vector3 LightColor { get; set; }
     public float LightIntensity { get; set; }
     public float LightRadius { get; set; }
+    // Half width, drop from the crown and usable depth of the actual jambs.
+    // Zero if a return is masked, too thin or missing on any facet.
+    public Vector3 PortalReveal { get; set; }
     public string PlainReason { get; init; } = string.Empty;
 }
+
+/// <summary>Surface insets share their rhythm and enamel colour with the room's architectural kit.</summary>
+public readonly record struct DecorFinish(string Profile, string Texture, Vector3 Accent, float Pitch, float Detail,
+    DecorMaterialSet Material = DecorMaterialSet.None, string Palette = "", Vector3 Levels = default, float Wear = 0, byte PipeAxis = 0,
+    // District pigments. Zero keeps the colour of the theme.
+    Vector3 Wall = default, Vector3 Apron = default, Vector3 Edge = default,
+    // Top of the wainscot above each landing. The painted courses of the wall give way to a modelled one.
+    float Rail = 0,
+    int District = 0,
+    // Pattern and the two colours of a floor or ceiling, and the colour of its inlays.
+    DecorPaving Paving = DecorPaving.None, Vector3 Floor = default, Vector3 Tile = default, Vector3 Inlay = default,
+    // Too large to be a post, a louvre or a moulding.
+    bool Broad = false,
+    // How far loose soil lies up a slope, and how coarse it is. Only on natural ground, whose wall colour is
+    // that of its rock and whose floor colour is that of its soil.
+    Vector2 Lay = default);
 
 /// <summary>
 /// Resolved surface re-texturing, colour grading, and 4-channel procedural weathering/overgrowth blend mask
@@ -362,6 +390,7 @@ public sealed class DecorSolvedPiece
 /// </summary>
 public sealed class DecorSolvedSurface
 {
+    public DecorFinish Finish { get; init; }
     public int SurfaceRunId { get; init; }
     public string TargetKey { get; init; } = string.Empty;
     public int RoomId { get; init; }
@@ -373,8 +402,14 @@ public sealed class DecorSolvedSurface
     public DecorColorGrade EffectiveGrade { get; init; } = DecorColorGrade.Identity;
     public byte[]? BlendMaskRgba { get; init; }
     public int MaskRes { get; init; }
+    internal DecorMaskFrame? Probes { get; set; }
+    /// <summary>Compressed local irradiance (RGB) and ambient visibility (A), aligned with the weather mask.</summary>
+    public byte[]? LightingRgba { get; init; }
+    public VmapTexProjection MaskProjection { get; init; }
     public bool PreservedCustomTexture { get; init; }
     public string OriginalMaterial { get; init; } = string.Empty;
+    /// <summary>Place of a flat floor or ceiling in <see cref="DecorSolution.FloorPlan"/>.</summary>
+    public DecorPlanFrame Plan { get; set; }
 }
 
 /// <summary>
@@ -426,6 +461,8 @@ public sealed class DecorSolution
     public IReadOnlyList<DecorOrphanedOverride> OrphanedOverrides { get; init; } = Array.Empty<DecorOrphanedOverride>();
     public DecorFairnessReport Fairness { get; init; } = DecorFairnessReport.Clean();
     public DecorVariantSpec EffectiveVariant { get; init; } = new();
+    /// <summary>Distances to walls and drops, from which floors and ceilings get their borders.</summary>
+    public DecorFloorPlan? FloorPlan { get; init; }
 
     /// <summary>
     /// Deterministic lowercase SHA-256 hex digest over sorted surfaces, pieces (including full mesh buffers),
@@ -445,7 +482,8 @@ public sealed class DecorSolution
         IReadOnlyList<DecorSolvedPiece> pieces,
         IReadOnlyList<DecorSolvedLight> lights,
         IReadOnlyList<DecorOrphanedOverride> orphanedOverrides,
-        DecorFairnessReport fairness)
+        DecorFairnessReport fairness,
+        DecorFloorPlan? floorPlan = null)
     {
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
@@ -478,6 +516,11 @@ public sealed class DecorSolution
             return c != 0 ? c : a.SurfaceRunId.CompareTo(b.SurfaceRunId);
         });
 
+        if (floorPlan != null)
+        {
+            DecorDeterministicHash.WriteInt(hasher, floorPlan.Width);
+            hasher.AppendData(floorPlan.Rgba);
+        }
         DecorDeterministicHash.WriteInt(hasher, sortedSurfaces.Length);
         for (int i = 0; i < sortedSurfaces.Length; i++)
         {
@@ -490,6 +533,34 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteInt(hasher, (int)s.SurfaceRole);
             DecorDeterministicHash.WriteBool(hasher, s.PreservedCustomTexture);
             DecorDeterministicHash.WriteString(hasher, s.OriginalMaterial);
+            DecorDeterministicHash.WriteString(hasher, s.Finish.Profile);
+            DecorDeterministicHash.WriteString(hasher, s.Finish.Texture);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Accent);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Pitch);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Detail);
+            DecorDeterministicHash.WriteInt(hasher, (int)s.Finish.Material);
+            DecorDeterministicHash.WriteString(hasher, s.Finish.Palette ?? string.Empty);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Levels);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Wear);
+            DecorDeterministicHash.WriteInt(hasher, s.Finish.PipeAxis);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Wall);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Apron);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Edge);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Rail);
+            DecorDeterministicHash.WriteInt(hasher, s.Finish.District);
+            DecorDeterministicHash.WriteInt(hasher, (int)s.Finish.Paving);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Floor);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Tile);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Inlay);
+            DecorDeterministicHash.WriteBool(hasher, s.Finish.Broad);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Lay.X);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Lay.Y);
+            DecorDeterministicHash.WriteBool(hasher, s.Plan.Valid);
+            if (s.Plan.Valid)
+            {
+                DecorDeterministicHash.WriteVec3(hasher, new(s.Plan.Origin, s.Plan.Angle));
+                DecorDeterministicHash.WriteVec3(hasher, new(s.Plan.Centre, 0));
+            }
             DecorDeterministicHash.WriteString(hasher, s.ResolvedMaterial.BaseTexture);
             DecorDeterministicHash.WriteGrade(hasher, s.ResolvedMaterial.BaseGrade);
             DecorDeterministicHash.WriteFloat(hasher, s.ResolvedMaterial.TexScale);
@@ -513,6 +584,11 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteInt(hasher, maskLen);
             if (maskLen > 0)
                 hasher.AppendData(s.BlendMaskRgba!);
+            if (s.LightingRgba is { } lighting) hasher.AppendData(lighting);
+            DecorDeterministicHash.WriteVec3(hasher, s.MaskProjection.AxisU);
+            DecorDeterministicHash.WriteVec3(hasher, s.MaskProjection.AxisV);
+            DecorDeterministicHash.WriteFloat(hasher, s.MaskProjection.OffsetU);
+            DecorDeterministicHash.WriteFloat(hasher, s.MaskProjection.OffsetV);
         }
 
         // Pieces (canonical sort by RoomId, PieceId)
@@ -530,6 +606,7 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteString(hasher, p.PieceId);
             DecorDeterministicHash.WriteString(hasher, p.AnchorKey);
             DecorDeterministicHash.WriteInt(hasher, p.RoomId);
+            DecorDeterministicHash.WriteInt(hasher, p.District);
             DecorDeterministicHash.WriteString(hasher, p.RuleId);
             DecorDeterministicHash.WriteInt(hasher, (int)p.LayerKind);
             DecorDeterministicHash.WriteInt(hasher, (int)p.TargetClass);
@@ -548,6 +625,7 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteVec3(hasher, p.LightColor);
             DecorDeterministicHash.WriteFloat(hasher, p.LightIntensity);
             DecorDeterministicHash.WriteFloat(hasher, p.LightRadius);
+            DecorDeterministicHash.WriteVec3(hasher, p.PortalReveal);
             DecorDeterministicHash.WriteString(hasher, p.PlainReason);
 
             // Full mesh buffer hash

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vortex Arena · Observatory study</title>
+<style>
+*{box-sizing:border-box}body{background:#111b21;color:#edf2ef;font:16px/1.5 system-ui;margin:0}
+main{width:min(1240px,94vw);margin:3vh auto 5vh}small,label{color:#86d5c5;font:600 12px/1.5 monospace;letter-spacing:.1em}
+h1{font:normal clamp(32px,4vw,54px)/1.12 Georgia,serif;margin:8px 0;color:#f6ebd5}
+p,summary{margin:8px 0 14px;color:#bdcbc9}nav,header,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{justify-content:space-between;padding:10px 0 16px;border-top:1px solid #405055}
+button,select{font:inherit;cursor:pointer;color:inherit;background:#233038;padding:7px 12px;border:1px solid #425159;border-radius:5px}
+button[aria-pressed=true]{color:#0e2426;background:#8fe0cb;border-color:transparent}
+button:hover,select:hover{border-color:#8fe0cb}select{font-size:15px;max-width:100%}option{color:white;background:#233038}
+.row{justify-content:space-between;padding-bottom:8px}.pair{display:flex;gap:8px}.pair img{display:block;min-width:0;width:calc(50% - 4px);aspect-ratio:16/9}
+.wipe{position:relative;max-width:980px;margin:auto}.wipe img{width:100%;display:block}.wipe img+img{position:absolute;inset:0;clip-path:inset(0 0 0 var(--cut))}
+.wipe:after{content:"";position:absolute;left:var(--cut);top:0;bottom:0;border-left:2px solid #ffda98;pointer-events:none}
+input{width:100%;accent-color:#e9b578}#camera,#numbers{font:14px/1.6 monospace;color:#a5c6c4}
+#numbers{color:#f0c791}.controls{display:flex;justify-content:center;gap:10px;align-items:center;margin:10px auto}
+details{border-top:1px solid #405055;padding:8px 0}summary{cursor:pointer}b{color:#f6ebd5}
+@media(max-width:700px){.pair{display:grid}.pair img{width:100%}.row select{max-width:48%}}
+</style>
+<main>
+<small>VORTEX ARENA &nbsp; / &nbsp; FACADE LAB &nbsp; / &nbsp; SEED 47</small>
+<h1>The tide observatory</h1>
+<p>Matched geometry studies · Tideglass / Lagoon · 800 × 450 · Offline clay renders, without game lighting or textures.</p>
+<header><nav id="maps"></nav><nav id="views"></nav></header>
+<div class="row"><select id="a" aria-label="First image"></select><select id="b" aria-label="Second image"></select></div>
+<div id="stage" class="pair"><img id="first" alt=""><img id="second" alt=""></div>
+<div class="controls"><button id="mode">Use split slider</button><input type="range" id="slide" aria-label="Wipe" hidden></div>
+<div id="camera"></div><div id="numbers"></div>
+<p id="caption"></p>
+<details><summary>Reading the comparison</summary>
+<p><b>Import</b> shows compiled static geometry. <b>Baseline</b> adds the solved kit from f73636d4.
+The experiments retain its other pieces and replace vertical wall panels in memory.
+<b>Dense</b> shows the first grammar with all eligible spans and high contrast.
+<b>Grammar</b> and <b>Wave function collapse</b> share the same quieter hierarchy, backing, reservations and mesh builder.</p>
+<p>Use <b>Grammar · after clear</b> to inspect an 18-unit clear mask at the largest retained span.
+The mask may be outside the frame. <b>Runningman / Exterior</b> reproduces the floating panel when compiled support is ignored.</p>
+<p>The detail camera looks at a long eligible span. It can float above the floor.
+The other cameras come from the baseline survey. Close views exaggerate small differences.
+The depth count measures pixels where adding only the selected wall layer moved the nearest surface
+over 32 units toward the camera along its forward axis. Compare each to the common scene with that layer removed.
+A grazing view can register a large depth change even with shallow relief.</p>
+<p>Static, opaque, two-sided triangle rasterization. No sky geometry, glass surfaces, dynamic models,
+gameplay entities, materials, animations or game shader effects. Colour is illustrative. Use the report for test limits.</p></details>
+<noscript>Enable local JavaScript for the comparison controls.</noscript>
+</main>
+<script>
+const study=__STUDY__;
+const names={fuse:'Fuse',finalrage:'Final Rage',catharsis:'Catharsis',runningman:'Runningman'};
+const arms={import:'Import',baseline:'Baseline · f73636d4',dense:'Dense · first pass',grammar:'Grammar',wfc:'Wave function collapse',edit:'Grammar · after clear',unguarded:'Without visible support test'};
+const $=id=>document.getElementById(id);
+let map='fuse',kind='room';
+function buttons(id,labels,current,action){
+  $(id).replaceChildren();
+  for(const [key,label] of Object.entries(labels)){
+    const x=document.createElement('button');x.textContent=label;x.setAttribute('aria-pressed',key===current);
+    x.onclick=()=>{action(key);draw()};$(id).append(x)
+  }
+}
+for(const id of ['a','b']){
+  for(const [value,title] of Object.entries(arms))$(id).add(new Option(title,value));
+  $(id).onchange=draw;
+}
+$('a').value='baseline';$('b').value='grammar';
+function draw(){
+  const m=study[map],v=m.cameras.find(c=>c.Kind===kind) || m.cameras[0];
+  kind=v.Kind;
+  const broken=kind==='exterior';
+  for(const id of ['a','b']){
+    const select=$(id);
+    select.options[select.options.length-1].disabled=!broken;
+    if(!broken && select.value==='unguarded')select.value='baseline';
+  }
+  buttons('maps',names,map,k=>map=k);
+  buttons('views',Object.fromEntries(m.cameras.map(c=>[c.Kind,c.Kind[0].toUpperCase()+c.Kind.slice(1)])),kind,k=>{kind=k;if(k==='exterior'){$('a').value='unguarded';$('b').value='grammar'}});
+  function show(id,key){
+    $(id).src=v.images[key];$(id).alt=names[map]+' · '+kind+' · '+arms[key];
+    return (key==='import'?'Import':arms[key]+' · '+v.stats[key].closer.toLocaleString()+' px')
+  }
+  const xyz=p=>Object.values(p).map(v=>v.toFixed(1)).join(', ');
+  $('camera').textContent='Eye ('+xyz(v.Eye)+')  →  ('+xyz(v.Target)+')   /   '+v.Source;
+  $('numbers').textContent='Depth shift >32 units    '+show('first',$('a').value)+'    /    '+show('second',$('b').value);
+  $('caption').textContent=m.spans+' spans · '+m.bays+' bays · '+m.multiSource+' spans backed by multiple faces · '+m.routes+' standing sweeps · '+m.rays+' sampled sightlines'+(v.Source===m.edit.Key?' · clear mask at centre':'');
+}
+$('slide').oninput=()=>$('stage').style.setProperty('--cut',$('slide').value+'%');
+$('mode').onclick=()=>{
+  const wipe=$('stage').className==='pair';
+  $('stage').className=wipe?'wipe':'pair';$('slide').hidden=!wipe;$('slide').oninput();
+  $('mode').textContent=wipe?'Show side by side':'Use split slider';
+};
+draw();
+</script>
+</html>

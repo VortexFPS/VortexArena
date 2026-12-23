@@ -119,6 +119,8 @@ public sealed class DecorThemeEditorSession
             Materials = cloned.Materials,
             Variants = cloned.Variants.Count > 0 ? cloned.Variants : new[] { CreateDefaultVariant() },
             KitRules = cloned.KitRules,
+            Districts = cloned.Districts,
+            Ground = cloned.Ground,
             GameplayKeep = new DecorGameplayKeepDefaults(
                 KeepCollision: true,
                 KeepItems: cloned.GameplayKeep.KeepItems,
@@ -1230,6 +1232,8 @@ public sealed class DecorThemeEditorSession
             Materials = CloneMaterialMap(source.Materials),
             Variants = variants,
             KitRules = rules,
+            Districts = source.Districts.ToArray(),
+            Ground = source.Ground,
             GameplayKeep = source.GameplayKeep,
         };
     }
@@ -1486,6 +1490,8 @@ public sealed class DecorThemeEditorSession
         Materials = materials ?? p.Materials,
         Variants = variants ?? p.Variants,
         KitRules = kitRules ?? p.KitRules,
+        Districts = p.Districts,
+        Ground = p.Ground,
         GameplayKeep = gameplayKeep ?? p.GameplayKeep,
     };
 

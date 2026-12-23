@@ -269,9 +269,9 @@ theme "void_platforms" {
     greenery_bias 0.05
     light_warmth 0.05
     brightness 1.12
-    sun_color 1.04 1 0.94
+    sun_color 1.037 1 0.946
     sun_direction 0.52 -0.3 0.8
-    ambient_color 0.18 0.2 0.24
+    ambient_color 0.204 0.216 0.238
     fog_color 0.18 0.22 0.28
     fog_density 0.00018
     sky "textures/skies/heaven"
@@ -291,9 +291,9 @@ theme "void_platforms" {
     greenery_bias 0
     light_warmth -0.6
     brightness 0.92
-    sun_color 0.58 0.82 1.18
+    sun_color 0.672 0.809 1.014
     sun_direction -0.45 0.35 0.82
-    ambient_color 0.07 0.1 0.16
+    ambient_color 0.121 0.133 0.157
     fog_color 0.02 0.04 0.08
     fog_density 0.00028
     sky "textures/skies/extragalactic_asteroids"
@@ -354,9 +354,9 @@ theme "void_platforms" {
     greenery_bias 0
     light_warmth -0.15
     brightness 0.98
-    sun_color 0.98 0.68 1.16
+    sun_color 0.903 0.718 1.014
     sun_direction 0.48 0.38 0.79
-    ambient_color 0.12 0.08 0.18
+    ambient_color 0.137 0.123 0.159
     fog_color 0.09 0.05 0.14
     fog_density 0.00032
     sky "textures/skies/extragalactic_nebulae"
@@ -375,7 +375,83 @@ theme "void_platforms" {
     }
   }
 
+  ground {
+    rock 0.095 0.088 0.145
+    soil 0.19 0.17 0.26
+    cover 0.45
+    grain 0.2
+  }
+
+  district "violet" {
+    display_name "Violet Reach"
+    wall 0.118 0.118 0.136
+    dado 0.078 0.036 0.18
+    frame 0.34 0.34 0.385
+    metal 0.3 0.3 0.4
+    accent 0.36 0.14 0.85
+    light 0.8 0.85 1.3
+    bays 1
+    motif 0
+    paving Hex
+    floor 0.062 0.063 0.074
+    tile 0.092 0.092 0.108
+    soffit Panel
+  }
+
+  district "sunward" {
+    display_name "Sunward"
+    wall 0.46 0.4 0.36
+    dado 0.085 0.035 0.06
+    frame 0.1 0.086 0.104
+    metal 0.4 0.33 0.34
+    accent 0.9 0.36 0.1
+    light 1.011 0.909 0.769
+    bays 1.1
+    motif 1
+    paving Lozenge
+    floor 0.155 0.13 0.135
+    tile 0.1 0.082 0.092
+    soffit Panel
+  }
+
+  district "tidal" {
+    display_name "Tidal Reach"
+    wall 0.1 0.26 0.28
+    dado 0.018 0.045 0.06
+    frame 0.36 0.39 0.4
+    metal 0.28 0.34 0.38
+    accent 0.1 0.75 0.62
+    light 0.7 1.1 1.15
+    bays 0.9
+    motif 2
+    paving Octagon
+    floor 0.075 0.09 0.1
+    tile 0.045 0.058 0.066
+    soffit Panel
+  }
+
   kit {
+    rule "void_platforms_panels" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 174
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.68 0.47 1
+      reason "A cross-lapped screen of narrow beveled rails."
+    }
     rule "void_base_strip" {
       kind Sweep
       target WallFoot
@@ -564,6 +640,26 @@ theme "void_platforms" {
       light_intensity 0.9
       light_radius 200
       reason "Geometric glowing sigil accents platform alcoves and jump-pad flanks."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_module"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 196
+      height 42
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pressed ribs with inset light channels hold the platforms to one module."
     }
   }
 }

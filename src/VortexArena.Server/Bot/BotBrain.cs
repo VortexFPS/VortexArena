@@ -873,8 +873,14 @@ public sealed partial class BotBrain
             // an enemy existed, held one direction for up to 0.8 s, and probed nothing on the strafe axis. With
             // the sticky-enemy window that covered most of the time a bot spends near other players, which is
             // exactly when the corner-sticking was observed. See parity report D7.
-            var losTr = Api.Trace.Trace(bot.Origin, (enemy.AbsMin + enemy.AbsMax) * 0.5f,
-                Vector3.Zero, Vector3.Zero, MoveFilter.NoMonsters, null);
+            // QC havocbot.qc:1193 uses traceline(origin, enemyCenter, true, NULL).
+            // Trace takes hull bounds BEFORE the endpoint. A world-space coordinate
+            // in either bound turns this ray into an arena-sized swept box.
+            TraceResult losTr;
+            using (VortexArena.Common.Diagnostics.Prof.Sample("bot.dodge_los"))
+                losTr = Api.Trace.Trace(bot.Origin, mins: Vector3.Zero, maxs: Vector3.Zero,
+                    end: (enemy.AbsMin + enemy.AbsMax) * 0.5f,
+                    MoveFilter.NoMonsters, null);
             if (losTr.Ent is Player)
                 dodgeEnemyFactor = QMath.Bound(0f, (Skill + bot.BotDodgeSkill) / 7f, 1f);
         }

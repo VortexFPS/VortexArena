@@ -1,0 +1,870 @@
+// vtheme 1
+theme "salt_palace" {
+  display_name "Salt Palace"
+  version 1
+  category Ancient
+  asset_source ShippedOnly
+  description "A mineral palace cut into a salt flat, with chalk-white arches, gilded friezes, crystal panes and fire bowls."
+  tags "mineral" "salt" "palace" "crystal"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/base/base_crete02"
+      tex_scale 1.15
+      grade {
+        tint 0.8 0.96 1.18
+        hue_shift -6
+        saturation 1.08
+        contrast 1.14
+        brightness 1.02
+      }
+      layer {
+        texture "textures/terrain01x/ground/ice01"
+        channel Frost
+        blend Vertex
+        strength 0.62
+        contrast 1.25
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.9 1.08 1.28
+          hue_shift -4
+          saturation 1.05
+          contrast 1.08
+          brightness 1.14
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/drylake02"
+        channel Dirt
+        blend Vertex
+        strength 0.28
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.94 1.02 1.14
+          hue_shift 0
+          saturation 0.65
+          contrast 1.05
+          brightness 1.16
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.36 1.12 0.6
+        hue_shift 6
+        saturation 1.32
+        contrast 1.12
+        brightness 1.04
+      }
+    }
+    role WallLower {
+      base_texture "textures/stein1x/base/base_crete02"
+      tex_scale 1
+      grade {
+        tint 0.76 0.92 1.14
+        hue_shift -6
+        saturation 1.05
+        contrast 1.16
+        brightness 0.96
+      }
+      layer {
+        texture "textures/terrain01x/ground/ice01"
+        channel Frost
+        blend Vertex
+        strength 0.58
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 64
+        grade {
+          tint 0.92 1.08 1.28
+          hue_shift -4
+          saturation 1
+          contrast 1.08
+          brightness 1.14
+        }
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.3
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 112
+        grade {
+          tint 0.72 0.88 1.08
+          hue_shift -4
+          saturation 0.95
+          contrast 1.18
+          brightness 0.92
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/stein1x/wall/wall_cement01"
+      tex_scale 1
+      grade {
+        tint 1.08 0.99 0.86
+        hue_shift 4
+        saturation 0.94
+        contrast 1.1
+        brightness 0.98
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.36
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.88 0.82 0.72
+          hue_shift 0
+          saturation 0.85
+          contrast 1.16
+          brightness 0.9
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.32
+        contrast 1.4
+        scale 1.4
+        height_min 0
+        height_max 160
+        grade {
+          tint 0.68 0.94 0.6
+          hue_shift -6
+          saturation 1.16
+          contrast 1.06
+          brightness 0.88
+        }
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.22
+        contrast 1.25
+        scale 1.5
+        height_min 72
+        height_max 224
+        grade {
+          tint 0.74 0.7 0.64
+          hue_shift 0
+          saturation 0.65
+          contrast 1.12
+          brightness 0.86
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/narmorx/base/concrete04"
+      tex_scale 1
+      grade {
+        tint 1.26 1.04 0.7
+        hue_shift 6
+        saturation 1.22
+        contrast 1.12
+        brightness 1.02
+      }
+      layer {
+        texture "textures/terrain01x/ground/drylake01"
+        channel Wear
+        blend Vertex
+        strength 0.26
+        contrast 1.3
+        scale 1.5
+        height_min 96
+        height_max 288
+        grade {
+          tint 1.2 1 0.68
+          hue_shift 6
+          saturation 1.15
+          contrast 1.12
+          brightness 0.98
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 0.78 0.96 1.2
+        hue_shift -6
+        saturation 1.08
+        contrast 1.14
+        brightness 0.98
+      }
+    }
+    role Pillar {
+      base_texture "textures/stein1x/wall/wall_cement05"
+      tex_scale 1
+      grade {
+        tint 1.3 1.08 0.72
+        hue_shift 6
+        saturation 1.26
+        contrast 1.14
+        brightness 1.04
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.32
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 64
+        grade {
+          tint 1.32 1.12 0.76
+          hue_shift 6
+          saturation 1.18
+          contrast 1.06
+          brightness 1.06
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.08 1 0.88
+        hue_shift 3
+        saturation 0.92
+        contrast 1.14
+        brightness 0.98
+      }
+    }
+    role StairTread {
+      base_texture "textures/stein1x/base/base_crete02"
+      tex_scale 1.15
+      grade {
+        tint 1.26 1.04 0.7
+        hue_shift 6
+        saturation 1.22
+        contrast 1.12
+        brightness 1.02
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.34 1.14 0.78
+          hue_shift 6
+          saturation 1.18
+          contrast 1.06
+          brightness 1.08
+        }
+      }
+    }
+    role StairRiser {
+      base_texture "textures/stein1x/base/base_crete01"
+      tex_scale 1
+      grade {
+        tint 0.76 0.92 1.14
+        hue_shift -6
+        saturation 1.04
+        contrast 1.16
+        brightness 0.96
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1.1
+      grade {
+        tint 0.86 1.06 1.26
+        hue_shift -4
+        saturation 1.08
+        contrast 1.1
+        brightness 1.1
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.38 1.14 0.6
+        hue_shift 6
+        saturation 1.34
+        contrast 1.14
+        brightness 1.04
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.02 0.94 0.84
+        hue_shift 3
+        saturation 0.9
+        contrast 1.15
+        brightness 0.96
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.78 1.12 1.34
+        hue_shift -4
+        saturation 1.22
+        contrast 1.06
+        brightness 1.12
+      }
+    }
+    role Trim {
+      base_texture "textures/metaltechx/wall/aluyellow"
+      tex_scale 1
+      grade {
+        tint 1.42 1.18 0.5
+        hue_shift 6
+        saturation 1.38
+        contrast 1.14
+        brightness 1.06
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal01"
+      tex_scale 1
+      grade {
+        tint 1.42 1.14 0.54
+        hue_shift 6
+        saturation 1.36
+        contrast 1.18
+        brightness 1.04
+      }
+    }
+    role Detail {
+      base_texture "textures/liquids_lava/lava0_blue"
+      tex_scale 1
+      grade {
+        tint 0.62 1.12 1.42
+        hue_shift 0
+        saturation 1.35
+        contrast 1.14
+        brightness 1.1
+      }
+    }
+  }
+
+  variant "alabaster" {
+    display_name "Alabaster"
+    grade {
+      tint 1.21 1.16 1.06
+      hue_shift 0
+      saturation 1.12
+      contrast 1.02
+      brightness 1.08
+    }
+    dirt_bias 0.55
+    wear_bias 0.55
+    greenery_bias 0.15
+    light_warmth 0
+    brightness 1
+    sun_color 1.332 1.187 1.005
+    sun_direction 0.58 -0.42 0.7
+    ambient_color 0.349 0.333 0.349
+    fog_color 0.74 0.67 0.55
+    fog_density 0.00032
+    sky "textures/skies/exosystem"
+  }
+
+  variant "rose" {
+    display_name "Rose"
+    grade {
+      tint 1.34 0.87 0.83
+      hue_shift 0
+      saturation 1.12
+      contrast 1.02
+      brightness 1.08
+    }
+    dirt_bias 1.2
+    wear_bias 1.2
+    greenery_bias 0.25
+    light_warmth 0
+    brightness 1
+    sun_color 1.214 0.887 0.807
+    sun_direction 0.58 -0.42 0.7
+    ambient_color 0.329 0.271 0.29
+    fog_color 0.55 0.28 0.33
+    fog_density 0.00047
+    sky "textures/skies/polluted_earth"
+  }
+
+  variant "geode" {
+    display_name "Geode"
+    grade {
+      tint 0.84 0.75 1.28
+      hue_shift 0
+      saturation 1.12
+      contrast 1.02
+      brightness 1.08
+    }
+    dirt_bias 1.55
+    wear_bias 1.55
+    greenery_bias 0.5
+    light_warmth 0
+    brightness 1
+    sun_color 0.873 0.75 1.058
+    sun_direction 0.58 -0.42 0.7
+    ambient_color 0.24 0.237 0.292
+    fog_color 0.2 0.17 0.35
+    fog_density 0.0006
+    sky "textures/skies/exosystem"
+  }
+
+  ground {
+    rock 0.44 0.325 0.285
+    soil 0.68 0.6 0.55
+    cover 0.6
+    grain 0.15
+  }
+
+  district "throne" {
+    display_name "Throne Rooms"
+    wall 0.55 0.4 0.335
+    dado 0.2 0.062 0.045
+    frame 0.7 0.66 0.62
+    metal 0.62 0.34 0.12
+    accent 0.016 0.245 0.31
+    light 1.06 0.95 0.84
+    bays 1
+    motif 0
+    paving Octagon
+    floor 0.5 0.46 0.43
+    tile 0.16 0.07 0.055
+    soffit Coffer
+  }
+
+  district "brine_baths" {
+    display_name "Brine Baths"
+    wall 0.32 0.47 0.47
+    dado 0.046 0.145 0.165
+    frame 0.64 0.62 0.58
+    metal 0.58 0.34 0.14
+    accent 0.55 0.16 0.09
+    light 0.88 1.04 1.1
+    bays 0.9
+    motif 1
+    paving Hex
+    floor 0.28 0.4 0.4
+    tile 0.07 0.18 0.2
+    soffit Coffer
+  }
+
+  district "rose_gallery" {
+    display_name "Rose Gallery"
+    wall 0.49 0.21 0.165
+    dado 0.105 0.036 0.032
+    frame 0.64 0.58 0.52
+    metal 0.66 0.38 0.13
+    accent 0.65 0.42 0.12
+    light 0.999 0.898 0.759
+    bays 1.1
+    motif 2
+    paving Herringbone
+    floor 0.42 0.36 0.32
+    tile 0.22 0.1 0.08
+    soffit Coffer
+  }
+
+  kit {
+    rule "salt_palace_panels" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 7.5
+      width 148
+      height 202
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.18 0.86 0.88
+      reason "A cross-lapped screen of narrow beveled rails."
+    }
+    rule "salt_palace_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Fluted jambs and a carved arch frame a broad wall bay."
+    }
+    rule "salt_palace_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 20
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A stone plinth follows the base of the wall."
+    }
+    rule "salt_palace_gold_frieze" {
+      kind Sweep
+      target WallHead
+      profile "trim_deco"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 18
+      height 16
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 108
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A gold frieze follows the ceiling line."
+    }
+    rule "salt_palace_pointed_arch" {
+      kind Module
+      target Doorway
+      profile "pointed_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "A pointed arch frames the entrance."
+    }
+    rule "salt_palace_window_tracery" {
+      kind Module
+      target Window
+      profile "window_tracery"
+      material_role WindowFrame
+      secondary_role Arch
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Carved tracery divides a tall existing window."
+    }
+    rule "salt_palace_frosted_pane" {
+      kind Module
+      target Window
+      profile "stained_glass_pane"
+      material_role WindowGlass
+      secondary_role WindowFrame
+      relief_depth 2
+      width 96
+      height 112
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "A translucent crystal pane colours the light entering the palace."
+    }
+    rule "salt_palace_pillar_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A fluted collar wraps the salt column."
+    }
+    rule "salt_palace_buttress" {
+      kind Module
+      target WallBay
+      profile "buttress_rib"
+      material_role Pillar
+      secondary_role Trim
+      relief_depth 8
+      width 36
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A stone buttress fits against the wall."
+    }
+    rule "salt_palace_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 20
+      width 192
+      height 30
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A pointed rib spans the vaulted ceiling."
+    }
+    rule "salt_palace_glyph_light" {
+      kind LightFixture
+      target WallBay
+      profile "glow_rune"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 4
+      width 26
+      height 26
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light true
+      light_color 1.3 1.02 0.42
+      light_intensity 1.05
+      light_radius 220
+      reason "A glowing glyph lights the wall bay."
+    }
+    rule "salt_palace_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.9
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 0.985 0.803 0.551
+      light_intensity 1.5
+      light_radius 320
+      reason "A fire bowl lights a recessed alcove."
+    }
+    rule "salt_palace_ceiling_crystal" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 100
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.233 1.005 0.69
+      light_intensity 1.55
+      light_radius 390
+      reason "A rock-salt crystal in a gilt cage hangs from the coffers."
+    }
+    rule "salt_palace_tablet" {
+      kind Prop
+      target WallBay
+      profile "rune_tablet"
+      material_role Arch
+      secondary_role Detail
+      relief_depth 6
+      width 32
+      height 46
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 36
+      density_weight 0.9
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A carved tablet marks the centre of the bay."
+    }
+    rule "salt_palace_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 6
+      width 32
+      height 76
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "A ceremonial pennant hangs from the wall."
+    }
+    rule "salt_palace_lichen" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 24
+      height 10
+      spacing 224
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.55
+      dial Greenery
+      dial_sensitivity 1.4
+      soft true
+      emits_light false
+      reason "Lichen grows at the edge of the stone floor."
+    }
+    rule "salt_palace_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.18
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone and fine chips gather at the foot of weathered masonry."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_deco"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 188
+      height 48
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Stepped salt pilasters and polished lower walls run through the palace rooms."
+    }
+  }
+}

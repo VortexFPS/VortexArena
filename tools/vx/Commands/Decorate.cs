@@ -24,6 +24,9 @@ internal static class Decorate
             return 0;
         }
 
+        if (args[0] is "--audit-maps" or "--profile-pairs")
+            return DecorAudit.Run(args, json);
+
         if (!TryParseArgs(args, out DecorHeadlessOptions options, out string? parseError))
         {
             if (json)
@@ -38,6 +41,7 @@ internal static class Decorate
             return 2;
         }
 
+        options.DataRoot = Path.Combine(Env.RepoRoot, "data");
         if (string.IsNullOrWhiteSpace(options.ThemesDir))
         {
             string repoThemes = Path.Combine(Env.RepoRoot, "data", "decor", "themes");
@@ -180,6 +184,12 @@ internal static class Decorate
                     if (!TryConsumeOptionalBool(args, ref i, flag, inlineVal, defaultTrue: true, out bool keepTex, out error))
                         return false;
                     options.KeepCustomTextures = keepTex;
+                    break;
+
+                case "--lighting":
+                    if (!TryConsumeValue(args, ref i, flag, inlineVal, out string? lighting, out error))
+                        return false;
+                    options.Lighting = lighting;
                     break;
 
                 case "--keep-custom-lights":
@@ -501,10 +511,14 @@ internal static class Decorate
             vx decorate — headless procedural map decoration (D20, policy O5-B)
 
             Usage:
+              ./vx decorate --audit-maps [report-directory] [--solve] [--json]
+              ./vx decorate --profile-pairs <new-directory> <map1,map2,...> [--json]
               ./vx decorate --list-styles [--themes-dir <dir>] [--user-themes-dir <dir>] [--json]
               ./vx decorate <map.vmap|map.bsp|map.map> --style <id> [options]
 
             Options:
+              --audit-maps [dir]       Verify locked packs and inventory every map. Optionally save per-map JSON.
+              --solve                  Also run high-detail generation and check meshes, skins and fairness.
               --list-styles            List all available .vtheme styles, categories, variants, and descriptions.
               --style <id>             Decoration theme id (required unless input .vmap already has a recipe).
               --variant <v>            Theme variant id (defaults to theme's first variant).
@@ -518,6 +532,7 @@ internal static class Decorate
               --keep-items [bool]      Preserve gameplay item presentation (default: true).
               --keep-custom-textures [bool]
                                        Preserve hand-textured non-greybox brush faces.
+              --lighting "enhanced [spacing [rays [lights [shadows [quality 0..2]]]]]" | legacy
               --keep-custom-lights [bool]
                                        Preserve authored map light entities in rooms that have them.
               --out <path.vmap>        Write updated .vmap atomically to <path.vmap>.

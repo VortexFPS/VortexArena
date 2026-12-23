@@ -25,16 +25,19 @@ public readonly struct FrameSample
     public readonly long PipeCompiles, PipeUber;
     public readonly string? Top1;       // dominant scope name (interned literal ⇒ no alloc to reference)
     public readonly double Top1Ms;
+    public readonly MovementProfile Movement;
+    public readonly StreamingProfile Streaming;
     public readonly double LateMs;      // the iteration's deferred+present gap (P2; see Prof.LastLateMs)
 
     public FrameSample(long frame, double timeS, double ms, double procMs, double rcpuMs, double gpuMs,
         double physMs, double restMs, long allocBytes, int g0, int g1, int g2, double gcPauseMs,
-        double drawCalls, long pipeCompiles, long pipeUber, string? top1, double top1Ms, double lateMs)
+        double drawCalls, long pipeCompiles, long pipeUber, string? top1, double top1Ms, double lateMs,
+        MovementProfile movement = default, StreamingProfile streaming = default)
     {
         Frame = frame; TimeS = timeS; Ms = ms; ProcMs = procMs; RcpuMs = rcpuMs; GpuMs = gpuMs;
         PhysMs = physMs; RestMs = restMs; AllocBytes = allocBytes; G0 = g0; G1 = g1; G2 = g2;
         GcPauseMs = gcPauseMs; DrawCalls = drawCalls; PipeCompiles = pipeCompiles; PipeUber = pipeUber;
-        Top1 = top1; Top1Ms = top1Ms; LateMs = lateMs;
+        Top1 = top1; Top1Ms = top1Ms; LateMs = lateMs; Movement = movement; Streaming = streaming;
     }
 }
 
@@ -62,7 +65,8 @@ public sealed class SessionProfileLog
     private const int QueueCapacity = 8192;      // ~a minute of frames; bounds memory if the disk stalls
     private const int FlushIntervalMs = 1000;    // periodic flush cadence
 
-    private readonly ConcurrentQueue<object> _queue = new();   // boxed FrameSample or string; drained off-thread
+    // Preserve ordering with text events without boxing the larger frame row.
+    private readonly ConcurrentQueue<(FrameSample Frame, TextLine? Text)> _queue = new();
     private int _approxCount;
     private long _droppedFrames;
 
@@ -112,7 +116,7 @@ public sealed class SessionProfileLog
         _log.WriteLine($"# columns key: t=SECONDS = session seconds; the HH:MM:SS stamp is wall-clock.");
         _log.WriteLine();
         _csv.WriteLine("frame,time_s,ms,proc_ms,rcpu_ms,gpu_ms,phys_ms,rest_ms,alloc_kb,gc0,gc1,gc2," +
-                       "gc_pause_ms,draw_calls,pipe_compiles,pipe_uber,top1,top1_ms,late_ms");
+                       "gc_pause_ms,draw_calls,pipe_compiles,pipe_uber,top1,top1_ms,late_ms," + MovementProfile.CsvHeader + "," + StreamingProfile.CsvHeader);
 
         _stopping = false;
         _thread = new Thread(WriterLoop)
@@ -131,12 +135,12 @@ public sealed class SessionProfileLog
         if (_log is null)
             return;
         Interlocked.Increment(ref _approxCount);
-        _queue.Enqueue(new TextLine(sessionSeconds, text));
+        _queue.Enqueue((default, new TextLine(sessionSeconds, text)));
         _signal.Set();
     }
 
     /// <summary>Enqueue a per-frame CSV row. Dropped (and counted) first under backpressure so a slow disk can
-    /// never stall the game. Allocation-free on the caller (value-type sample boxed once into the queue).</summary>
+    /// never stall the game. No per-row boxing, formatting or I/O on the caller.</summary>
     public void WriteFrame(in FrameSample s)
     {
         if (_csv is null)
@@ -147,7 +151,7 @@ public sealed class SessionProfileLog
             return;
         }
         Interlocked.Increment(ref _approxCount);
-        _queue.Enqueue(s);   // boxes the struct; ConcurrentQueue segments amortize the allocation
+        _queue.Enqueue((s, null));
         // No Set() per frame — the writer wakes on its periodic timeout and drains in bulk (avoids a syscall/frame).
     }
 
@@ -208,13 +212,13 @@ public sealed class SessionProfileLog
 
     private void DrainOnce()
     {
-        while (_queue.TryDequeue(out object? item))
+        while (_queue.TryDequeue(out var item))
         {
             Interlocked.Decrement(ref _approxCount);
-            if (item is TextLine t)
-                WriteTextLine(t);
-            else if (item is FrameSample s)
-                WriteCsvRow(in s);
+            if (item.Text is { } text)
+                WriteTextLine(text);
+            else
+                WriteCsvRow(in item.Frame);
         }
     }
 
@@ -252,7 +256,9 @@ public sealed class SessionProfileLog
           .Append(s.PipeCompiles).Append(',').Append(s.PipeUber).Append(',')
           .Append(Csv(s.Top1)).Append(',')
           .Append(s.Top1Ms.ToString("0.00", ci)).Append(',')
-          .Append(s.LateMs.ToString("0.00", ci));
+          .Append(s.LateMs.ToString("0.00", ci)).Append(',');
+        s.Movement.AppendCsv(sb);
+        s.Streaming.AppendCsv(sb.Append(','));
         _csv.WriteLine(sb.ToString());
     }
 

@@ -328,18 +328,18 @@ theme "brassworks" {
     grade {
       tint 1.04 0.98 0.9
       hue_shift 2
-      saturation 1.06
-      contrast 1.06
-      brightness 1.02
+      saturation 0.954
+      contrast 0.965
+      brightness 1.153
     }
     dirt_bias 0.7
     wear_bias 0.65
     greenery_bias 0.1
     light_warmth 0.7
     brightness 1.04
-    sun_color 1.14 0.88 0.54
-    sun_direction 0.6 -0.26 0.76
-    ambient_color 0.14 0.11 0.08
+    sun_color 1.032 1.099 1.208
+    sun_direction 0.49 -0.39 0.78
+    ambient_color 0.26 0.234 0.209
     fog_color 0.14 0.1 0.06
     fog_density 0.00045
     sky "textures/skies/distant_sunset"
@@ -350,18 +350,18 @@ theme "brassworks" {
     grade {
       tint 1.02 0.88 0.76
       hue_shift -4
-      saturation 0.95
-      contrast 1.16
-      brightness 0.92
+      saturation 0.855
+      contrast 1.056
+      brightness 1.04
     }
     dirt_bias 1.7
     wear_bias 1.55
     greenery_bias 0.05
     light_warmth 0.85
     brightness 0.94
-    sun_color 1.16 0.74 0.4
+    sun_color 0.987 0.771 0.597
     sun_direction 0.54 -0.32 0.78
-    ambient_color 0.12 0.08 0.06
+    ambient_color 0.223 0.191 0.175
     fog_color 0.16 0.1 0.06
     fog_density 0.0008
     sky "textures/skies/polluted_earth"
@@ -372,18 +372,18 @@ theme "brassworks" {
     grade {
       tint 0.76 1.08 1
       hue_shift 96
-      saturation 1.08
-      contrast 1.1
-      brightness 0.96
+      saturation 0.972
+      contrast 1.001
+      brightness 1.085
     }
     dirt_bias 1.15
     wear_bias 1.9
     greenery_bias 0.8
     light_warmth -0.25
     brightness 0.96
-    sun_color 0.76 1.04 0.98
+    sun_color 0.808 1.026 0.979
     sun_direction 0.44 0.34 0.83
-    ambient_color 0.08 0.14 0.13
+    ambient_color 0.217 0.27 0.261
     fog_color 0.07 0.13 0.12
     fog_density 0.0006
     sky "textures/skies/calm_sea"
@@ -419,7 +419,103 @@ theme "brassworks" {
     }
   }
 
+  ground {
+    rock 0.21 0.17 0.135
+    soil 0.23 0.175 0.115
+    cover 0.42
+    grain 0.7
+  }
+
+  district "engine_hall" {
+    display_name "Engine Hall"
+    wall 0.46 0.42 0.33
+    dado 0.014 0.085 0.062
+    frame 0.086 0.078 0.074
+    metal 0.54 0.245 0.052
+    accent 0.5 0.1 0.02
+    light 1.016 0.914 0.772
+    bays 1
+    motif 0
+    paving Plate
+    floor 0.075 0.085 0.092
+    tile 0.105 0.11 0.11
+    soffit Panel
+  }
+
+  district "boiler_house" {
+    display_name "Boiler House"
+    wall 0.285 0.1 0.05
+    dado 0.044 0.036 0.033
+    frame 0.098 0.092 0.086
+    metal 0.54 0.245 0.052
+    accent 0.6 0.3 0.03
+    light 0.97 0.872 0.737
+    bays 1.1
+    motif 1
+    paving Herringbone
+    floor 0.105 0.093 0.086
+    tile 0.072 0.063 0.059
+    soffit Panel
+  }
+
+  district "instrument_rooms" {
+    display_name "Instrument Rooms"
+    wall 0.53 0.47 0.35
+    dado 0.105 0.047 0.022
+    frame 0.105 0.086 0.07
+    metal 0.6 0.3 0.07
+    accent 0.025 0.153 0.182
+    light 1 0.97 0.88
+    bays 0.88
+    motif 2
+    paving Checker
+    floor 0.36 0.32 0.235
+    tile 0.035 0.075 0.065
+    soffit Panel
+  }
+
   kit {
+    rule "brassworks_panels" {
+      kind Module
+      target Panel
+      profile "conduit"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 7.5
+      width 144
+      height 178
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.52 0.14
+      reason "Folded service lines, valve covers and inset indicator slots."
+    }
+    rule "brassworks_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "brs_skirting" {
       kind Sweep
       target WallFoot
@@ -618,7 +714,7 @@ theme "brassworks" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 1.22 0.86 0.44
+      light_color 1.086 0.885 0.608
       light_intensity 1.45
       light_radius 310
       reason "Filigree Victorian gaslight lanterns bathe brass bays in golden warmth."
@@ -641,7 +737,7 @@ theme "brassworks" {
       dial_sensitivity 0.8
       soft true
       emits_light true
-      light_color 1.18 0.88 0.5
+      light_color 1.096 0.893 0.614
       light_intensity 1.65
       light_radius 380
       reason "Suspended brass chandelier illuminates open central machinery rooms."
@@ -725,6 +821,46 @@ theme "brassworks" {
       soft false
       emits_light false
       reason "Brass-cornered timber crate stages parts out of player traffic."
+    }
+    rule "brassworks_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "workshop_spill"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 95
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.86
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dropped fasteners, washers and grit collect outside the traffic lanes."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_plate"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 196
+      height 46
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Riveted columns, enamelled lower plates and framed sheet panels follow the bays of the engine hall."
     }
   }
 }

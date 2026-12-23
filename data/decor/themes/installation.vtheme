@@ -89,7 +89,7 @@ theme "installation" {
       }
     }
     role WallLower {
-      base_texture "textures/facility114x/wall/corridor02"
+      base_texture "textures/facility114x/wall/corridor03"
       tex_scale 1
       grade {
         tint 0.88 0.93 1
@@ -179,7 +179,7 @@ theme "installation" {
       }
     }
     role WallUpper {
-      base_texture "textures/facility114x/wall/corridor01"
+      base_texture "textures/facility114x/wall/corridor04"
       tex_scale 1
       grade {
         tint 0.92 0.97 1.04
@@ -439,9 +439,9 @@ theme "installation" {
     greenery_bias 0.1
     light_warmth -0.15
     brightness 1.1
-    sun_color 0.94 0.98 1.06
-    sun_direction 0.45 -0.35 0.82
-    ambient_color 0.14 0.16 0.2
+    sun_color 0.944 0.98 1.051
+    sun_direction 0.46 -0.42 0.78
+    ambient_color 0.165 0.176 0.196
     fog_color 0.1 0.13 0.18
     fog_density 0.00025
     sky "textures/skies/exosystem"
@@ -461,9 +461,9 @@ theme "installation" {
     greenery_bias 0.55
     light_warmth 0.25
     brightness 0.92
-    sun_color 1.05 0.84 0.64
+    sun_color 0.992 0.85 0.714
     sun_direction 0.62 -0.24 0.74
-    ambient_color 0.11 0.1 0.1
+    ambient_color 0.144 0.134 0.134
     fog_color 0.14 0.11 0.09
     fog_density 0.00065
     sky "textures/skies/polluted_earth"
@@ -530,9 +530,9 @@ theme "installation" {
     greenery_bias 0.15
     light_warmth -0.55
     brightness 0.82
-    sun_color 0.35 0.52 0.88
+    sun_color 0.431 0.515 0.691
     sun_direction -0.38 0.45 0.8
-    ambient_color 0.06 0.09 0.15
+    ambient_color 0.106 0.117 0.138
     fog_color 0.04 0.07 0.13
     fog_density 0.00055
     sky "textures/skies/purple_nebulae"
@@ -568,7 +568,126 @@ theme "installation" {
     }
   }
 
+  ground {
+    rock 0.3 0.24 0.195
+    soil 0.42 0.33 0.25
+    cover 0.5
+    grain 0.4
+  }
+
+  district "command" {
+    display_name "Command"
+    wall 0.58 0.59 0.6
+    dado 0.042 0.058 0.092
+    frame 0.112 0.132 0.168
+    metal 0.42 0.44 0.46
+    accent 0.66 0.115 0.015
+    light 0.94 1 1.08
+    bays 1
+    motif 0
+    paving Checker
+    floor 0.145 0.158 0.176
+    tile 0.092 0.104 0.122
+    soffit Panel
+  }
+
+  district "laboratories" {
+    display_name "Laboratories"
+    wall 0.5 0.57 0.55
+    dado 0.018 0.105 0.125
+    frame 0.05 0.128 0.145
+    metal 0.42 0.44 0.46
+    accent 0.02 0.42 0.44
+    light 0.85 1.05 1.1
+    bays 0.88
+    motif 1
+    paving Hex
+    floor 0.2 0.245 0.25
+    tile 0.132 0.178 0.188
+    soffit Panel
+  }
+
+  district "plant" {
+    display_name "Plant Rooms"
+    wall 0.44 0.365 0.235
+    dado 0.056 0.053 0.052
+    frame 0.118 0.11 0.102
+    metal 0.38 0.36 0.33
+    accent 0.8 0.36 0.018
+    light 1.067 0.96 0.811
+    bays 1.1
+    motif 2
+    paving Plate
+    floor 0.13 0.125 0.115
+    tile 0.17 0.155 0.13
+    soffit Panel
+  }
+
   kit {
+    rule "installation_downlight" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.03 0.88 0.68
+      light_intensity 1.28
+      light_radius 330
+      reason "Pendant lights pool under the deep overhangs between routes."
+    }
+    rule "installation_panels" {
+      kind Module
+      target Panel
+      profile "conduit"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 7.5
+      width 156
+      height 172
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.4 0.89 1
+      reason "Folded service lines, valve covers and inset indicator slots."
+    }
+    rule "installation_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "inst_skirting" {
       kind Sweep
       target WallFoot
@@ -834,6 +953,46 @@ theme "installation" {
       soft true
       emits_light false
       reason "Sparse moss tufts creep into damp floor corners when the Greenery dial is raised."
+    }
+    rule "installation_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "workshop_spill"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 95
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.86
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dropped fasteners, washers and grit collect outside the traffic lanes."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_module"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 200
+      height 42
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pressed ribs and recessed hull panels share one module across the whole base."
     }
   }
 }

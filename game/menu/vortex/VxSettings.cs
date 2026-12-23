@@ -126,6 +126,8 @@ public sealed class VxSetting
         }
     }
 
+    /// <summary>It has a default, and is not at it.</summary>
+    public bool Altered => CanReset && Type != Kind.Key && Default is { } d && !Same(Value, d);
     public bool CanReset => Type == Kind.Key || Default is not null && Type is not Kind.Do;
     public void Reset() { if (Default is { } d) Write(d); }
 }
@@ -305,6 +307,8 @@ public partial class VxSettingRow : VxItem
         if (Selected) DrawRect(Box, Vx.Frost);
         else DrawRect(new Rect2(0f, Size.Y - 1f, Size.X, 1f), Vx.Line);
         float cy = Size.Y * 0.5f, x = ControlX, end = ControlEnd;
+        // A small mark on every line that is not as it came.
+        if (It.Altered && _left >= 24f) DrawRect(new Rect2(Vx.F(_left - 18f), Mathf.Round(cy - Vx.F(4)), Vx.F(8), Vx.F(8)), Vx.Blue);
         Put(Vx.F(_left), cy, _label, Vx.Face.Body, _font, null, x - Vx.F(_left + 14f));
         switch (It.Type)
         {

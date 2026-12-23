@@ -43,7 +43,7 @@ public sealed partial class CreditsPage : VxPage
         _scroll = Vx.Scroll(Vx.Pad(col, 0f, 32f, 24f, 40f));
         _scroll.FocusMode = FocusModeEnum.All;
         First = _scroll;
-        Area(Vx.Pad(_scroll, 48f, 0f, 14f, 0f), 0f, Top, null, Bottom, w: Mathf.Min(AreaW, Wide));
+        Area(Vx.Pad(_scroll, 48f, 0f, 14f, 0f), Mid(AreaW), Top, null, Bottom, w: Mathf.Min(AreaW, Wide));
     }
 
     /// <summary>Some sections set in columns: each goes under whichever column is shortest, and a very long one is

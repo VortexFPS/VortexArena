@@ -63,7 +63,7 @@ public sealed partial class InstantActionPage : VxPage
         _grid.AddThemeConstantOverride("v_separation", Vx.P(Gap));
         ScrollContainer scroll = Vx.Scroll(Vx.Pad(_grid, 0f, 0f, 0f, 20f));
         col.AddChild(scroll);
-        Area(Vx.Pad(col, 48f, 24f, 48f, 0f), 0f, Top, null, Bottom, w: AreaW);
+        Area(Vx.Pad(col, 48f, 24f, 48f, 0f), Mid(AreaW), Top, null, Bottom, w: AreaW);
         Fill();
     }
 

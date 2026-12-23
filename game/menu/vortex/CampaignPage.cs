@@ -39,7 +39,7 @@ public sealed partial class CampaignPage : VxPage
         {
             Area(Vx.Pad(Vx.Col(12f,
                 Vx.T("No campaign installed", Vx.Face.Display, 27f),
-                Vx.T("The campaign comes with the map files, and they are not here yet.", Vx.Face.Body, 19f, Vx.ChipText, wrap: true)), 48f, 36f, 48f, 0f), 0f, Top, null, Bottom, w: w);
+                Vx.T("The campaign comes with the map files, and they are not here yet.", Vx.Face.Body, 19f, Vx.ChipText, wrap: true)), 48f, 36f, 48f, 0f), Mid(w), Top, null, Bottom, w: w);
             return;
         }
 
@@ -76,7 +76,7 @@ public sealed partial class CampaignPage : VxPage
 
         VBoxContainer col = Vx.Col(0f, _scroll, Vx.Gap(h: 20f), Vx.Rule(), Vx.Gap(h: 20f), Vx.Row(48f, about, act), Vx.Gap(h: 14f));
         _scroll.SizeFlagsVertical = SizeFlags.ExpandFill;
-        Area(Vx.Pad(col, 48f, 24f, 48f, 0f), 0f, Top, null, Bottom, w: w);
+        Area(Vx.Pad(col, 48f, 24f, 48f, 0f), Mid(w), Top, null, Bottom, w: w);
         Pick(_at < 0 ? Mathf.Min(_next, _levels.Count - 1) : _at);
     }
 

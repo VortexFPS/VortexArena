@@ -71,7 +71,7 @@ public sealed partial class QuickPlayPage : VxPage
         }
         col.AddChild(Vx.Pad(_hint = Vx.Data("", Vx.Face.Body, 18f, Vx.Muted, wrap: true), 0f, 16f, 0f, 24f));
 
-        Area(Vx.Scroll(Vx.Pad(col, 48f, 28f, 48f, 0f)), 0f, Top, null, Bottom, w: 1200f);
+        Area(Vx.Scroll(Vx.Pad(col, 48f, 28f, 48f, 0f)), Mid(1200f), Top, null, Bottom, w: 1200f);
         _servers = -1;
         Update();
     }

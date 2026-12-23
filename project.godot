@@ -15,6 +15,9 @@ config/description="Vortex Arena — Xonotic, reborn on Godot + C#. See planning
 ; Window and taskbar icon. The icon Explorer shows for the .exe is set per preset in export_presets.cfg.
 config/icon="res://branding/vortex-arena-1024.png"
 config/windows_native_icon="res://branding/vortex-arena.ico"
+; The picture in the window while the engine and the game data start: our mark on the menu's own background.
+boot_splash/bg_color=Color(0.0431373, 0.054902, 0.0745098, 1)
+boot_splash/image="res://branding/boot-splash.png"
 run/main_scene="res://Main.tscn"
 ; r16 rubberband ROOT CAUSE: Godot's delta smoothing (default ON) snaps every _Process delta onto a grid
 ; derived from the DETECTED refresh rate — which this platform misreads as 60Hz on high-refresh panels

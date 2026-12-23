@@ -6,13 +6,14 @@ using Godot;
 namespace VortexArena.Game.Menu.Vortex;
 
 /// <summary>Every server, with filters for what people pick a server by: mode, rules and mods, how full it is, how far
-/// away. The panel on the right says what joining the selected one means before you do it.</summary>
+/// away. Matches with people in them come first and get a picture; the empty servers follow as plain lines. The panel on
+/// the right says what joining the selected one means before you do it.</summary>
 public sealed partial class ServersPage : VxPage
 {
     /// <summary>Address to select when the page next opens.</summary>
     public static string? SelectNext;
 
-    private const int ByName = 1, ByRules = 2, ByMode = 3, ByMap = 4, ByPlayers = 5, ByPing = 6;
+    private const int ByName = 1, ByRules = 2, ByMap = 4, ByPlayers = 5, ByPing = 6;
     private const string FullCvar = "menu_slist_showfull", EmptyCvar = "menu_slist_showempty", PingCvar = "menu_slist_maxping";
     private const float PingTop = 400f;
 
@@ -21,8 +22,11 @@ public sealed partial class ServersPage : VxPage
     private readonly HashSet<string> _modes = new(StringComparer.OrdinalIgnoreCase), _mods = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<VxServers.Code> _codes = new();
     private readonly List<ServerEntry> _list = new();
+    // What the table shows: a server, or for null the heading of the part that follows.
+    private readonly List<ServerEntry?> _lines = new();
+    private int _busy;
     private string _search = "", _selected = "", _shownDetail = "";
-    private bool _favorites, _allModes;
+    private bool _favorites, _peopled, _allModes;
     private int _sort = ByPlayers, _servers = -1;
     private bool _down = true;
     private double _since;
@@ -41,17 +45,18 @@ public sealed partial class ServersPage : VxPage
         Area(Vx.Scroll(Vx.Pad(_filters, 48f, 20f, 20f, 20f)), 0f, Top, null, Bottom, w: 300f, fill: Vx.Side);
 
         bool wide = Wide >= 2400f;
-        var cols = new List<VxTable.Column> { new("", 46f), new("", 46f), new(Localization.Tr("Server"), 0f, -1, ByName), new(Localization.Tr("Rules"), 200f, -1, ByRules) };
-        if (wide) cols.Add(new(Localization.Tr("Mode"), 176f, -1, ByMode));
-        cols.Add(new(Localization.Tr("Map"), wide ? 230f : 200f, -1, ByMap));
-        cols.Add(new(Localization.Tr("Players"), 150f, -1, ByPlayers));
-        cols.Add(new(Localization.Tr("Ping"), 78f, 1, ByPing));
         _table = new VxTable(50f)
         {
-            Columns = cols.ToArray(), Cell = PaintCell, ActionColumn = 0, SortKey = _sort, SortDown = _down,
-            OnSelect = i => { _selected = _list[i].Address; ShowDetail(); },
-            OnActivate = i => VxServers.Join(Host, _list[i].Address),
-            OnCellPress = (i, _) => Favorite(_list[i]),
+            Columns = new VxTable.Column[]
+            {
+                new("", 58f), new("", 164f), new(Localization.Tr("Server"), 0f, -1, ByName), new(Localization.Tr("Rules"), wide ? 230f : 200f, -1, ByRules),
+                new(Localization.Tr("Map"), wide ? 220f : 180f, -1, ByMap), new(Localization.Tr("Players"), wide ? 220f : 190f, -1, ByPlayers), new(Localization.Tr("Ping"), 116f, 1, ByPing),
+            },
+            Cell = PaintCell, ActionColumn = 0, SortKey = _sort, SortDown = _down,
+            RowUnits = i => _lines[i] is not { } s ? 58f : Lively(s) ? 92f : 50f, IsHeading = i => _lines[i] is null, Heading = PaintHeading,
+            OnSelect = i => { _selected = _lines[i]!.Address; ShowDetail(); },
+            OnActivate = i => VxServers.Join(Host, _lines[i]!.Address),
+            OnCellPress = (i, _) => Favorite(_lines[i]!),
             OnSort = SortBy,
         };
         First = _table;
@@ -69,7 +74,7 @@ public sealed partial class ServersPage : VxPage
         _box = VxControl.Search(_search, "Server, map, player or address", 330f, null);
         _box.TextChanged += t => { _search = t.Trim(); Refill(); };
         _box.TextSubmitted += _ => { if (LooksLikeAddress) VxServers.Join(Host, _search); else _table.GrabFocus(); };
-        return Vx.Row(12f, new VxSegment(new[] { "All servers", "Favorites" }, _favorites ? 1 : 0, i => { _favorites = i == 1; Refill(); }, pad: 14f) { SizeFlagsVertical = SizeFlags.ShrinkCenter }, _box);
+        return Vx.Row(12f, new VxSegment(new[] { "All servers", "People playing", "Favorites" }, _favorites ? 2 : _peopled ? 1 : 0, i => { (_peopled, _favorites) = (i == 1, i == 2); Refill(); }, pad: 14f) { SizeFlagsVertical = SizeFlags.ShrinkCenter }, _box);
     }
 
     public override void Enter()
@@ -79,10 +84,11 @@ public sealed partial class ServersPage : VxPage
         SelectNext = null;
         // The server asked for has to be in the list, whatever the filters were left on.
         _modes.Clear(); _mods.Clear(); _codes.Clear();
-        (_favorites, _search, _selected, _filterShape) = (false, "", at, "");
+        (_favorites, _peopled, _search, _selected, _filterShape) = (false, false, "", at, "");
+        Host.RefreshBar();
         if (_box is not null) _box.Text = "";
         Refill();
-        int row = _list.FindIndex(s => s.Address == at);
+        int row = _lines.FindIndex(s => s?.Address == at);
         if (row >= 0) _table.Select(row);
     }
 
@@ -103,7 +109,7 @@ public sealed partial class ServersPage : VxPage
 
     private bool Fits(ServerEntry s)
     {
-        if (_favorites && !s.Favorite) return false;
+        if (_favorites && !s.Favorite || _peopled && s.Humans < 1) return false;
         if (_modes.Count > 0 && !_modes.Contains(Mode(s))) return false;
         if (_codes.Count > 0 && !_codes.Contains(VxServers.CodeOf(s))) return false;
         if (_mods.Count > 0 && !_mods.Contains(VxServers.ModOf(s))) return false;
@@ -129,7 +135,6 @@ public sealed partial class ServersPage : VxPage
             {
                 ByName => string.Compare(VxServers.Name(a), VxServers.Name(b), StringComparison.OrdinalIgnoreCase),
                 ByRules => string.Compare(Rules(a), Rules(b), StringComparison.OrdinalIgnoreCase),
-                ByMode => string.Compare(VxServers.ModeName(a.Gametype), VxServers.ModeName(b.Gametype), StringComparison.OrdinalIgnoreCase),
                 ByMap => string.Compare(VxServers.MapTitle(a.Map), VxServers.MapTitle(b.Map), StringComparison.OrdinalIgnoreCase),
                 ByPing => 0,
                 _ => a.Humans.CompareTo(b.Humans),
@@ -141,15 +146,24 @@ public sealed partial class ServersPage : VxPage
             c = a.Ping.CompareTo(b.Ping) * (_sort == ByPing ? dir : 1);
             return c != 0 ? c : string.CompareOrdinal(a.Address, b.Address);
         });
-        _table.Count = _list.Count;
-        int at = _list.FindIndex(s => s.Address == _selected);
-        if (at < 0 && _list.Count > 0) { at = 0; _selected = _list[0].Address; }
+        _lines.Clear();
+        List<ServerEntry> busy = _list.Where(Lively).ToList(), quiet = _list.Where(s => !Lively(s)).ToList();
+        _busy = busy.Count;
+        if (busy.Count > 0) { _lines.Add(null); _lines.AddRange(busy); }
+        if (quiet.Count > 0) { _lines.Add(null); _lines.AddRange(quiet); }
+        _table.Count = _lines.Count;
+        int at = _lines.FindIndex(s => s is not null && s.Address == _selected);
+        if (at < 0 && _lines.Count > 1) { at = 1; _selected = _lines[1]!.Address; }
         _table.Selected = at;
         _table.Empty = _list.Count > 0 ? "" : LooksLikeAddress ? Localization.Tr("Press Enter to join this address") : VxServers.Totals().Servers == 0 ? VxServers.TotalsText()
-            : _favorites ? Localization.Tr("No favorites yet. Click a star, or press F on a server.") : Localization.Tr("No server fits these filters");
+            : _favorites ? Localization.Tr("No favorites yet. Click a star, or press F on a server.")
+            : _peopled ? Localization.Tr("Nobody is on a server right now. An empty server fills up when somebody waits on it.") : Localization.Tr("No server fits these filters");
         Foot();
         ShowDetail();
     }
+
+    /// <summary>Somebody is there: worth a picture and a row of its own size.</summary>
+    private static bool Lively(ServerEntry s) => s.Queried && s.Humans > 0;
 
     private static string Rules(ServerEntry s) { foreach ((string t, _) in VxServers.Chips(s)) return t; return ""; }
 
@@ -295,17 +309,30 @@ public sealed partial class ServersPage : VxPage
 
         VBoxContainer col = Vx.Col(0f);
         string title = VxServers.MapTitle(s.Map);
-        col.AddChild(Line(title.Length > 0 ? title : VxServers.Name(s), Vx.Face.Display, 31f, 42f, Vx.Frost));
-        col.AddChild(Line(VxServers.Name(s), Vx.Face.BodyBold, 19f, 28f, Vx.Frost));
+        Label name = Vx.Data(VxServers.Name(s), Vx.Face.Display, 27f, Vx.Frost, wrap: true);
+        name.MaxLinesVisible = 2;
+        col.AddChild(name);
         string mode = VxServers.ModeName(s.Gametype);
-        if (mode.Length > 0) col.AddChild(Line(mode, Vx.Face.Body, 18f, 28f, Vx.Muted));
-        col.AddChild(Vx.Gap(h: 12f));
+        string what = mode.Length > 0 && title.Length > 0 ? string.Format(Localization.Tr("{0} on {1}"), mode, title) : mode + title;
+        if (what.Length > 0) col.AddChild(Line(what, Vx.Face.BodyBold, 19f, 34f, Vx.ChipText));
+        col.AddChild(Vx.Gap(h: 14f));
+        if (s.Queried)
+        {
+            // How full it is, in one look: a block for every place.
+            col.AddChild(new Control { CustomMinimumSize = new Vector2(0f, Vx.F(84)), MouseFilter = MouseFilterEnum.Ignore }.With(c => c.Draw += () =>
+            {
+                float big = Vx.Text(c, 0f, Vx.F(24), s.Humans.ToString(), Vx.Face.Display, 40f, s.Humans > 0 ? Vx.Frost : Vx.Muted);
+                string bots = s.Bots > 0 ? $", {s.Bots} {Localization.Tr(s.Bots == 1 ? "bot" : "bots")}" : "";
+                Vx.Text(c, big + Vx.F(12), Vx.F(28), Localization.Tr(s.Humans == 1 ? "player" : "players") + bots, Vx.Face.Semi, 20f, Vx.ChipText);
+                Vx.Text(c, 0f, Vx.F(28), s.FreeSlots < 1 ? Localization.Tr("Full") : $"{s.FreeSlots} {Localization.Tr("places free")}", Vx.Face.Semi, 20f, s.FreeSlots < 1 ? Vx.Amber : Vx.Muted, c.Size.X, 1);
+                Places(c, new Rect2(0f, Vx.F(54), c.Size.X, Vx.F(14)), s, Vx.Frost, Mathf.Clamp(s.MaxPlayers, 1, 40));
+            }));
+            col.AddChild(Vx.Gap(h: 6f));
+        }
 
         var facts = new List<(string, string)>();
         if (s.Queried)
         {
-            facts.Add(("Players", s.Bots > 0 ? $"{s.Humans}, {Localization.Tr("and")} {s.Bots} {Localization.Tr(s.Bots == 1 ? "bot" : "bots")}" : s.Humans.ToString()));
-            facts.Add(("Free slots", s.FreeSlots.ToString()));
             facts.Add(("Ping", s.Ping < 0 ? Localization.Tr("No answer") : $"{s.Ping} ms"));
             if (s.HasPlayerStats) facts.Add(("Player stats", Localization.Tr("Recorded")));
             if (s.IsVortexArena && s.Version.Length > 0) facts.Add(("Version", s.Version));
@@ -344,7 +371,17 @@ public sealed partial class ServersPage : VxPage
         {
             col.AddChild(Vx.Gap(h: 22f));
             col.AddChild(VxPanel.Heading("Playing now", names.Length.ToString(), out _, 19f));
-            foreach (string n in names.Take(24)) col.AddChild(Line(n, Vx.Face.Semi, 20f, 32f, Vx.Frost));
+            var grid = new GridContainer { Columns = 2, MouseFilter = MouseFilterEnum.Ignore };
+            grid.AddThemeConstantOverride("h_separation", Vx.P(18));
+            grid.AddThemeConstantOverride("v_separation", 0);
+            foreach (string n in names.Take(32))
+            {
+                Control cell = Line(n, Vx.Face.Semi, 20f, 34f, Vx.Frost);
+                cell.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+                cell.Draw += () => cell.DrawRect(new Rect2(0f, cell.Size.Y - 1f, cell.Size.X, 1f), Vx.Light(0.1f));
+                grid.AddChild(cell);
+            }
+            col.AddChild(grid);
         }
         _detail.AddChild(Vx.Scroll(col).At(pad, 150f, pad, 54f + 26f + 20f));
 
@@ -362,20 +399,77 @@ public sealed partial class ServersPage : VxPage
 
     // ----------------------------------------------------------------------------------------------- painting
 
+    private void PaintHeading(VxTable t, int row, Rect2 r)
+    {
+        bool busy = row == 0 && _busy > 0;
+        int n = busy ? _busy : _list.Count - _busy;
+        float cy = r.End.Y - Vx.F(22), x = r.Position.X + Vx.F(20);
+        x += Vx.Text(t, x, cy, Localization.Tr(busy ? "People playing" : "Waiting for players"), Vx.Face.Display, 20f, busy ? Vx.Frost : Vx.ChipText) + Vx.F(12);
+        x += Vx.Text(t, x, cy, n.ToString(), Vx.Face.Semi, 19f, Vx.Muted) + Vx.F(16);
+        t.DrawRect(new Rect2(x, Mathf.Round(cy), Mathf.Max(0f, r.End.X - x), 1f), busy ? Vx.A(Vx.Blue, 0.55f) : Vx.Light(0.12f));
+    }
+
+    /// <summary>One block for every place, or for every few on a large server: people, then bots, then free places.</summary>
+    private static void Places(CanvasItem on, Rect2 r, ServerEntry s, Color ink, int blocks, bool onLight = false)
+    {
+        int most = Math.Max(1, s.MaxPlayers), people = s.Humans == 0 ? 0 : Mathf.Clamp(Mathf.RoundToInt((float)blocks * s.Humans / most), 1, blocks),
+            bots = Mathf.Clamp(Mathf.RoundToInt((float)blocks * s.Players / most), people, blocks);
+        float gap = Vx.L(2), w = (r.Size.X + gap) / blocks;
+        Color live = s.FreeSlots < 1 ? onLight ? new Color("b27600") : Vx.Amber : Vx.Blue;
+        for (int i = 0; i < blocks; i++)
+        {
+            float a = Mathf.Round(r.Position.X + i * w), b = Mathf.Round(r.Position.X + (i + 1) * w - gap);
+            on.DrawRect(new Rect2(a, r.Position.Y, Mathf.Max(1f, b - a), r.Size.Y), i < people ? live : Vx.A(ink, i < bots ? 0.45f : 0.16f));
+        }
+    }
+
+    /// <summary>Four bars, as a phone shows its signal: more of them is a shorter way there.</summary>
+    private static void Signal(CanvasItem on, float x, float cy, int ping, Color ink, bool onLight)
+    {
+        int bars = ping < 0 ? 0 : ping < 50 ? 4 : ping < 100 ? 3 : ping < 180 ? 2 : 1;
+        for (int i = 0; i < 4; i++)
+        {
+            float h = Vx.F(6 + i * 4), w = Vx.F(4);
+            on.DrawRect(new Rect2(x + i * (w + Vx.L(2)), Mathf.Round(cy + Vx.F(9) - h), w, h), i < bars ? VxServers.PingColor(ping, onLight) : Vx.A(ink, 0.2f));
+        }
+    }
+
     private void PaintCell(VxTable t, int row, int col, Rect2 r, bool sel)
     {
-        if (row >= _list.Count) return;
-        ServerEntry s = _list[row];
-        if (t.Columns.Length < 8 && col >= 4) col++;       // the narrow layout has no mode column
-        float cy = r.Position.Y + r.Size.Y * 0.5f, x = r.Position.X + Vx.F(10), w = r.Size.X - Vx.F(20);
-        Color ink = sel ? Vx.Ink : s.Queried ? Vx.Frost : Vx.Muted, dim = sel ? Vx.MutedInk : Vx.Muted;
+        if (row >= _lines.Count || _lines[row] is not { } s) return;
+        bool big = Lively(s);
+        float cy = r.Position.Y + r.Size.Y * 0.5f, x = r.Position.X + Vx.F(10), w = r.Size.X - Vx.F(20), up = cy - Vx.F(14), down = cy + Vx.F(16);
+        Color ink = sel ? Vx.Ink : s.Queried ? Vx.Frost : Vx.Muted, dim = sel ? Vx.MutedInk : Vx.Muted, plain = big ? ink : sel ? Vx.Ink : Vx.ChipText;
         switch (col)
         {
-            case 0: Vx.Star(t, new Vector2(r.Position.X + Vx.F(27), cy), 19f, s.Favorite, s.Favorite ? sel ? new Color("b27600") : Vx.Amber : Vx.A(dim, 0.7f)); break;
+            case 0: Vx.Star(t, new Vector2(r.Position.X + Vx.F(31), cy), 19f, s.Favorite, s.Favorite ? sel ? new Color("b27600") : Vx.Amber : Vx.A(dim, 0.7f)); break;
             case 1:
-                if (Vx.ModeIcon(s.Gametype) is { } icon) t.DrawTextureRect(icon, new Rect2(Mathf.Round(r.Position.X + Vx.F(6)), Mathf.Round(cy - Vx.F(14)), Vx.F(28), Vx.F(28)), false, ink);
+                Texture2D? icon = Vx.ModeIcon(s.Gametype);
+                if (!big)
+                {
+                    if (icon is not null) t.DrawTextureRect(icon, new Rect2(Mathf.Round(r.End.X - Vx.F(44)), Mathf.Round(cy - Vx.F(14)), Vx.F(28), Vx.F(28)), false, Vx.A(ink, 0.75f));
+                    break;
+                }
+                var pic = new Rect2(r.Position.X, r.Position.Y + Vx.F(6), r.Size.X - Vx.F(8), r.Size.Y - Vx.F(12));
+                Texture2D? thumb = Vx.MapThumb(s.Map);
+                if (thumb is null && icon is not null)
+                {
+                    // The map is not here: its mode says more than an empty frame.
+                    t.DrawRect(pic, new Color("141a22"));
+                    float side = Vx.F(48);
+                    t.DrawTextureRect(icon, new Rect2((pic.GetCenter() - new Vector2(side, side) * 0.5f).Round(), new Vector2(side, side)), false, Vx.A(Vx.Frost, 0.85f));
+                    break;
+                }
+                VxPaint.Cover(t, thumb, pic);
+                if (icon is null) break;
+                var tab = new Rect2(pic.Position.X, pic.End.Y - Vx.F(34), Vx.F(34), Vx.F(34));
+                t.DrawRect(tab, Vx.A(Vx.Ink, 0.85f));
+                t.DrawTextureRect(icon, tab.Grow(-Vx.F(5)), false, Vx.Frost);
                 break;
-            case 2: Vx.Text(t, x, cy, VxServers.Name(s), Vx.Face.Bold, 20f, ink, w); break;
+            case 2:
+                Vx.Text(t, x, big ? up : cy, VxServers.Name(s), big ? Vx.Face.Bold : Vx.Face.Semi, big ? 23f : 20f, plain, w);
+                if (big) Vx.Text(t, x, down, VxServers.ModeName(s.Gametype), Vx.Face.Semi, 19f, dim, w);
+                break;
             case 3:
                 foreach ((string text, VxPaint.Tone tone) in VxServers.Chips(s))
                 {
@@ -383,14 +477,19 @@ public sealed partial class ServersPage : VxPage
                     x += VxPaint.Chip(t, x, cy, text, tone, sel) + Vx.F(6);
                 }
                 break;
-            case 4: Vx.Text(t, x, cy, VxServers.ModeName(s.Gametype), Vx.Face.Semi, 20f, dim, w); break;
+            case 4: Vx.Text(t, x, cy, VxServers.MapTitle(s.Map), Vx.Face.Semi, 20f, plain, w); break;
             case 5:
-                if (s.Map.Length == 0) break;
-                if (Vx.MapThumb(s.Map) is { } shot) VxPaint.Cover(t, shot, new Rect2(x, Mathf.Round(cy - Vx.F(18)), Vx.F(58), Vx.F(36)));
-                Vx.Text(t, x + Vx.F(70), cy, VxServers.MapTitle(s.Map), Vx.Face.Semi, 20f, ink, w - Vx.F(70));
+                if (!s.Queried) break;
+                if (!big) { Vx.Text(t, x, cy, s.PlayersText, Vx.Face.Semi, 20f, dim, w); break; }
+                float n = Vx.Text(t, x, up, s.Humans.ToString(), Vx.Face.Bold, 25f, ink);
+                n += Vx.Text(t, x + n, up, $"/{s.MaxPlayers}", Vx.Face.Semi, 20f, dim);
+                if (s.Bots > 0) Vx.Text(t, x + n + Vx.F(12), up, $"+{s.Bots} {Localization.Tr(s.Bots == 1 ? "bot" : "bots")}", Vx.Face.Medium, 18f, dim, w - n - Vx.F(12));
+                Places(t, new Rect2(x, Mathf.Round(down - Vx.F(6)), w, Vx.F(12)), s, ink, 16, sel);
                 break;
-            case 6: if (s.Queried) VxPaint.Players(t, x, cy, s, ink); break;
-            case 7: Vx.Text(t, x, cy, s.PingText, Vx.Face.Semi, 20f, VxServers.PingColor(s.Ping, sel), w, 1); break;
+            case 6:
+                Vx.Text(t, x, cy, s.PingText, Vx.Face.Semi, big ? 22f : 20f, VxServers.PingColor(s.Ping, sel), w - Vx.F(34), 1);
+                Signal(t, r.End.X - Vx.F(36), cy, s.Ping, ink, sel);
+                break;
         }
     }
 
@@ -400,7 +499,7 @@ public sealed partial class ServersPage : VxPage
     {
         switch (key)
         {
-            case Key.F when _table.Selected >= 0 && _table.Selected < _list.Count: Favorite(_list[_table.Selected]); return true;
+            case Key.F when _table.Selected >= 0 && _table.Selected < _lines.Count && _lines[_table.Selected] is { } on: Favorite(on); return true;
             case Key.Slash: _box?.GrabFocus(); _box?.SelectAll(); return true;
             case Key.F5: VxServers.Refresh(true); return true;
         }

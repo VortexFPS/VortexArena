@@ -760,7 +760,7 @@ public sealed partial class NetGame : Node3D
         {
         if (_isListenServer)
         {
-            LoadingScreen?.BeginStage("Loading map…", 0.30f, 4.0f);
+            LoadingScreen?.BeginStage("Loading the map", 0.30f, 4.0f);
             await YieldForLoadingFrame();
             if (!IsInsideTree()) return;
 
@@ -768,20 +768,20 @@ public sealed partial class NetGame : Node3D
                 StartListenServer();
             if (_compilerRejected) return;
 
-            LoadingScreen?.BeginStage("Booting world…", 0.42f, 0.5f);
+            LoadingScreen?.BeginStage("Starting the match", 0.42f, 0.5f);
             await YieldIfDueAsync();
             if (!IsInsideTree()) return;
         }
         else
         {
-            LoadingScreen?.BeginStage("Preparing client…", 0.30f, 0.5f);
+            LoadingScreen?.BeginStage("Getting ready", 0.30f, 0.5f);
             await YieldForLoadingFrame();
             if (!IsInsideTree()) return;
 
             using (LoadTimeline.Phase("client.boot"))
                 BootClientFacade();
 
-            LoadingScreen?.BeginStage("Resolving server…", 0.42f, 0.5f);
+            LoadingScreen?.BeginStage("Finding the server", 0.42f, 0.5f);
             await YieldIfDueAsync();
             if (!IsInsideTree()) return;
         }
@@ -792,7 +792,7 @@ public sealed partial class NetGame : Node3D
             using (LoadTimeline.Phase("client.start"))
                 StartClient();
 
-        LoadingScreen?.BeginStage("Setting up renderer…", 0.55f, 1.0f);
+        LoadingScreen?.BeginStage("Building the map", 0.55f, 1.0f);
         await YieldIfDueAsync();
         if (!IsInsideTree()) return;
 
@@ -842,7 +842,7 @@ public sealed partial class NetGame : Node3D
             }
         }
 
-        LoadingScreen?.BeginStage("Starting music…", 0.62f, 0.3f);
+        LoadingScreen?.BeginStage("Starting the music", 0.62f, 0.3f);
         if (!IsInsideTree()) return;
 
         // Map music: read the cdtrack from the mapinfo file (VFS) and wire a MusicPlayer into the render tree.
@@ -852,7 +852,7 @@ public sealed partial class NetGame : Node3D
             using (LoadTimeline.Phase("music"))
                 SetupMusic();
 
-        LoadingScreen?.BeginStage("Precaching weapon models…", 0.82f, 3.0f);
+        LoadingScreen?.BeginStage("Loading weapons", 0.82f, 3.0f);
         // Submit one loading frame right after SetupRender/SetupCameraAndHud (when all map textures, lightmaps,
         // world meshes, and portal shaders are queued, and heavy main-thread scene/HUD construction is done) so
         // Godot's separate Render Thread drains GPU uploads and compiles world/portal PSOs IN PARALLEL with
@@ -874,7 +874,7 @@ public sealed partial class NetGame : Node3D
         // Dedicated-slim: pure client warm — the server plays no audio and renders no players; skip it all.
         if (!_dedicatedSlim)
         {
-            LoadingScreen?.BeginStage("Precaching sounds…", 0.87f, 1.5f);
+            LoadingScreen?.BeginStage("Loading players and sounds", 0.87f, 1.5f);
             if (!IsInsideTree()) return;
             LoadTimeline.Handle soundPhase = LoadTimeline.Open("precache.sounds+models");
             await PrecacheCombatSoundsAndModelsAsync();
@@ -949,7 +949,7 @@ public sealed partial class NetGame : Node3D
         if (!_dedicatedSlim)
             GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsInsideTree()) StartIdleWarmup(); };
 
-        LoadingScreen?.BeginStage("Connecting…", 0.90f, 0.5f);
+        LoadingScreen?.BeginStage("Connecting", 0.90f, 0.5f);
 
         // Keep the cursor FREE during load: the per-frame reassert in _Process grabs it for mouse-look the frame
         // the local player spawns (gated on LoadingScreen going null), so there's nothing to capture here — and
@@ -5861,6 +5861,7 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[NetGame] handshake accepted by '{_client.ServerName}': netId {_client.LocalNetId}.");
                 // A pure --connect client now knows the server's map — load its BSP so the remote player renders
                 // and collides with the REAL world instead of the flat prediction floor (no-op on a listen server).
+                LoadingScreen?.Found(_client.ServerMapName, _client.ServerGametype, _isListenServer ? "" : _client.ServerName);
                 if (!_isListenServer)
                     LoadClientMapFromServer(_client.ServerMapName, _client.ServerGametype);
             }
@@ -6168,13 +6169,13 @@ public sealed partial class NetGame : Node3D
                 switch (stage)
                 {
                     case HandshakeStage.Connecting:
-                        LoadingScreen?.BeginStage("Connecting to server…", 0.94f, 1.0f);
+                        LoadingScreen?.BeginStage("Connecting to the server", 0.94f, 1.0f);
                         break;
                     case HandshakeStage.WaitingForServer:
-                        LoadingScreen?.BeginStage("Waiting for first snapshot…", 0.97f, 0.5f);
+                        LoadingScreen?.BeginStage("Waiting for the match", 0.97f, 0.5f);
                         break;
                     case HandshakeStage.Joining:
-                        LoadingScreen?.BeginStage("Joining game…", 0.99f, 0.5f);
+                        LoadingScreen?.BeginStage("Joining", 0.99f, 0.5f);
                         break;
                     case HandshakeStage.Spawned:
                         BenchCounter.MarkPlayable();

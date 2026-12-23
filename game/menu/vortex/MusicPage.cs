@@ -34,9 +34,10 @@ public sealed partial class MusicPage : VxPage
             Empty = Localization.Tr("No music is installed"),
         };
         First = _table;
-        Area(Vx.Pad(_table, 24f, 0f, 0f, 0f), 0f, Top, null, Bottom, w: Mathf.Min(ListW, Wide - SideW - 96f));
+        float list = Mathf.Min(ListW, Wide - SideW - 72f), left = Mid(list + 24f + SideW);
+        Area(Vx.Pad(_table, 24f, 0f, 0f, 0f), left, Top, null, Bottom, w: list);
 
-        _panel = new VxPanel("Your playlist", "").At(null, null, 48f, Bottom + 36f, w: SideW);
+        _panel = new VxPanel("Your playlist", "").At(left + list + 24f, Top + 24f, null, null, w: SideW);
         AddChild(_panel);
         _panel.Body.AddChild(_rows = Vx.Col(0f));
         _panel.Body.AddChild(Vx.Pad(Vx.Row(16f, Vx.T("Random order", Vx.Face.Semi, 19f).Clip(),

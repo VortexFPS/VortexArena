@@ -10,12 +10,13 @@ using S = VortexArena.Game.Menu.Vortex.VxSetting;
 namespace VortexArena.Game.Menu.Vortex;
 
 /// <summary>
-/// One tab of the settings: a column of lines at the left, and at the right what the current one means. Everything takes
-/// effect as it is changed, except the shape of the window (which asks to be kept) and what is built into a map.
+/// One tab of the settings: its sections at the left to jump to, the lines in the middle, and at the right what the
+/// current one means. Everything takes effect as it is changed, except the shape of the window (which asks to be kept)
+/// and what is built into a map.
 /// </summary>
 public sealed partial class SettingsPage : VxPage
 {
-    private const float ListW = 1080f, HelpW = 520f;
+    private const float RailW = 270f, ListW = 1020f, HelpW = 480f, Space = 24f;
 
     public static (string, Func<VxPage>)[] Tabs() => Pages.Select((p, i) => (p.Title, (Func<VxPage>)(() => new SettingsPage(i)))).ToArray();
 
@@ -24,6 +25,9 @@ public sealed partial class SettingsPage : VxPage
     private VxSettingRow? _cur;
     private string _curLabel = "", _find = "";
     private VBoxContainer _list = null!, _help = null!, _apply = null!;
+    private VBoxContainer? _rail;
+    private ScrollContainer _scroll = null!;
+    private readonly List<(Control Head, VxItem Jump, VxSettingRow? First)> _parts = new();
     private Label? _value;
     private string _seen = "", _pending = "";
     private double _since;
@@ -36,9 +40,14 @@ public sealed partial class SettingsPage : VxPage
     protected override void Build()
     {
         _list = Vx.Col(0f);
-        Area(Vx.Scroll(_list), 0f, Top, null, Bottom, w: ListW, fill: Vx.Side);
-        AddChild(_help = Vx.Col(0f).At(null, null, 48f, Bottom + 24f, w: HelpW));
-        AddChild(_apply = Vx.Col(0f).At(null, Top + 24f, 48f, null, w: HelpW));
+        bool rail = Wide >= RailW + ListW + Space + HelpW + 48f;
+        float side = rail ? RailW : 0f, list = Mathf.Min(ListW, Wide - side - Space * 2f - HelpW), left = Mid(side + list + Space + HelpW);
+        _rail = null;
+        if (rail) Area(Vx.Scroll(_rail = Vx.Col(0f)), left, Top, null, Bottom, w: RailW, fill: Vx.Solid);
+        Area(_scroll = Vx.Scroll(_list), left + side, Top, null, Bottom, w: list, fill: Vx.Side);
+        VBoxContainer right = Vx.Col(18f, _apply = Vx.Col(0f), _help = Vx.Col(0f));
+        AddChild(right.At(left + side + list + Space, Top + Space, null, null, w: HelpW));
+        _apply.Visible = false;
         _seen = _pending = "";
         Fill();
         ShowPending();
@@ -48,6 +57,9 @@ public sealed partial class SettingsPage : VxPage
     {
         foreach (Node n in _list.GetChildren()) { _list.RemoveChild(n); n.QueueFree(); }
         _rows.Clear();
+        _parts.Clear();
+        if (_rail is not null) foreach (Node n in _rail.GetChildren()) { _rail.RemoveChild(n); n.QueueFree(); }
+        _rail?.AddChild(Vx.Gap(h: 24f));
         _cur = null;
         if (_find.Length == 0)
         {
@@ -71,6 +83,11 @@ public sealed partial class SettingsPage : VxPage
             if (_rows.Count == 0) _list.AddChild(Vx.Pad(Vx.T("Nothing here goes by that name.", Vx.Face.Body, 19f, Vx.Muted), 48f, 32f, 28f, 0f));
         }
         _list.AddChild(Vx.Gap(h: 24f));
+        if (_rail is not null && _rows.Any(r => r.It.CanReset && r.It.Type != S.Kind.Key))
+        {
+            _rail.AddChild(Vx.Gap(h: 20f));
+            _rail.AddChild(Vx.Pad(new VxButton("Reset this page", VxButton.Kind.Plain, 3, ResetPage) { SizeFlagsHorizontal = SizeFlags.ShrinkBegin }, 28f, 0f, 20f, 24f));
+        }
         VxSettingRow? start = _rows.Find(r => _curLabel.Length > 0 && r.It.Label == _curLabel) ?? _rows.FirstOrDefault();
         First = start;
         if (start is not null) Current(start); else ShowHelp();
@@ -82,15 +99,42 @@ public sealed partial class SettingsPage : VxPage
     {
         if (s.Type == S.Kind.Group)
         {
-            _list.AddChild(Vx.Pad(Vx.T(label, Vx.Face.Display, 19f), 48f, _list.GetChildCount() == 0 ? 24f : 30f, 28f, 12f));
+            Control head = Vx.Pad(Vx.T(label, Vx.Face.Display, 21f, Vx.Frost), 36f, _list.GetChildCount() == 0 ? 24f : 38f, 28f, 12f);
+            _list.AddChild(head);
             _list.AddChild(Vx.Rule());
+            string name = Localization.Tr(label);
+            int part = _parts.Count;
+            var jump = new VxItem(0f, 46f, x =>
+            {
+                if (x.Selected) { x.DrawRect(x.Box, Vx.Light(0.10f)); x.DrawRect(new Rect2(0f, 0f, Vx.L(4), x.Size.Y), Vx.Blue); }
+                else if (x.Hot) x.DrawRect(x.Box, Vx.Light(0.07f));
+                x.Put(Vx.F(28), x.Size.Y * 0.5f, name, Vx.Face.Semi, 20f, x.Selected || x.Hot ? Vx.Frost : Vx.Muted, x.Size.X - Vx.F(40));
+            }, () => Jump(part));
+            _parts.Add((head, jump, null));
+            _rail?.AddChild(jump);
+            if (_rail is null) jump.QueueFree();
             return;
         }
         if (_list.GetChildCount() == 0) _list.AddChild(Vx.Gap(h: 24f));
-        var row = new VxSettingRow(Host, s, Current, Changed);
+        var row = new VxSettingRow(Host, s, Current, Changed, left: 36f);
+        if (_parts.Count > 0 && _parts[^1].First is null) _parts[^1] = _parts[^1] with { First = row };
         _rows.Add(row);
         _list.AddChild(row);
     }
+
+    /// <summary>Bring a section to the top of the list, and make its first line the current one.</summary>
+    private void Jump(int part)
+    {
+        (Control head, _, VxSettingRow? first) = _parts[part];
+        _scroll.ScrollVertical = (int)head.Position.Y;
+        if (first is null) return;
+        _scroll.FollowFocus = false;
+        if (Vx.KeyNav) first.GrabFocus(); else Current(first);
+        _scroll.FollowFocus = true;
+    }
+
+    private void ResetPage() => Host.Ask("Reset this page?", "Every setting in this list goes back to how it came. The other pages stay as they are.",
+        ("Reset", () => { foreach (VxSettingRow r in _rows) if (r.It.Type != S.Kind.Key && r.It.CanReset) r.It.Reset(); Changed(); ShowHelp(); }), ("Keep mine", () => { }));
 
     public override Control BarTools() => VxControl.Search(_find, "Find a setting", 280f, t => { _find = t; Fill(); });
 
@@ -104,6 +148,8 @@ public sealed partial class SettingsPage : VxPage
         _curLabel = row.It.Label;
         row.Selected = true;
         First = row;
+        int at = _rows.IndexOf(row), part = _parts.FindLastIndex(p => p.First is not null && _rows.IndexOf(p.First) <= at);
+        if (_rail is not null) for (int i = 0; i < _parts.Count; i++) _parts[i].Jump.Selected = i == part;
         ShowHelp();
         Host.RefreshHints();
     }
@@ -122,7 +168,6 @@ public sealed partial class SettingsPage : VxPage
         _value = null;
         if (_cur?.It is not { } it) return;
         var p = new VxPanel(it.Label.Length > 0 ? it.Label : "Key", gap: 12f, fill: Vx.Solid);
-        if (it.DefaultText.Length > 0) p.Body.AddChild(_value = Vx.Data(it.DefaultText, Vx.Face.Semi, 19f, Vx.Muted));
         if (it.Help.Length > 0) p.Body.AddChild(Vx.T(it.Help, Vx.Face.Body, 19f, Vx.ChipText, wrap: true));
         if (it.Sample?.Invoke() is { } sample)
         {
@@ -130,6 +175,7 @@ public sealed partial class SettingsPage : VxPage
             sample.FocusMode = FocusModeEnum.None;
             p.Body.AddChild(Vx.Pad(sample, 0f, 8f, 0f, 0f));
         }
+        if (it.DefaultText.Length > 0) p.Body.AddChild(Vx.Pad(_value = Vx.Data(it.DefaultText, Vx.Face.Semi, 19f, Vx.Muted), 0f, 6f, 0f, 0f));
         _help.AddChild(p);
     }
 
@@ -232,6 +278,7 @@ public sealed partial class SettingsPage : VxPage
         if (now == _pending) return;
         _pending = now;
         foreach (Node n in _apply.GetChildren()) { _apply.RemoveChild(n); n.QueueFree(); }
+        _apply.Visible = now.Length > 0;
         if (now.Length == 0) return;
         var p = new VxPanel(now == "window" ? "Window not changed yet" : "Waiting for the next map", gap: 16f, fill: Vx.Solid);
         p.Body.AddChild(Vx.T(now == "window" ? "The window changes when you apply it. You are asked to keep it, and it goes back by itself if you do not."

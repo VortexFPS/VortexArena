@@ -365,7 +365,14 @@ public partial class VxTable : Control
     public string Empty = "";
     public int SortKey;
     public bool SortDown;
+    /// <summary>A row's height in design units, when they are not all alike.</summary>
+    public Func<int, float>? RowUnits;
+    /// <summary>Rows that only name what follows: they cannot be picked.</summary>
+    public Func<int, bool>? IsHeading;
+    /// <summary>Paints a heading row across all columns.</summary>
+    public Action<VxTable, int, Rect2>? Heading;
     private readonly float _rowUnits;
+    private float[] _tops = { 0f };                    // where each row starts, and one more for the end of the last
     private int _count, _selected = -1, _over = -1, _overHead = -1;
     private float _scroll, _target;
     private bool _dragging;
@@ -380,13 +387,35 @@ public partial class VxTable : Control
         SetProcess(false);
     }
 
-    public int Count { get => _count; set { _count = value; if (_selected >= value) _selected = value - 1; Clamp(); QueueRedraw(); } }
+    public int Count { get => _count; set { _count = value; if (_selected >= value) _selected = value - 1; Measure(); Clamp(); QueueRedraw(); } }
+
+    private void Measure()
+    {
+        _tops = new float[_count + 1];
+        for (int i = 0; i < _count; i++) _tops[i + 1] = _tops[i] + (RowUnits is null ? RowH : Vx.F(RowUnits(i)));
+    }
+
+    /// <summary>The row at this height down the list; past the end, the last one.</summary>
+    private int RowOf(float y)
+    {
+        int i = Array.BinarySearch(_tops, y);
+        return Math.Clamp(i >= 0 ? i : ~i - 1, 0, Math.Max(0, _count - 1));
+    }
+
+    private bool Picks(int i) => IsHeading?.Invoke(i) != true;
+
+    /// <summary>The row to land on when moving to this one: past a heading in the same direction, or -1 at an end.</summary>
+    private int Land(int to, int by)
+    {
+        while (to >= 0 && to < _count && !Picks(to)) to += by;
+        return to >= 0 && to < _count ? to : -1;
+    }
     public int Selected { get => _selected; set { _selected = value; QueueRedraw(); } }
 
     private float RowH => Vx.F(_rowUnits);
     private float HeadH => Columns.Length > 0 && Array.Exists(Columns, c => c.Title.Length > 0) ? Vx.F(36) : 0f;
     private float ViewH => Size.Y - HeadH;
-    private float MaxScroll => Mathf.Max(0f, _count * RowH - ViewH);
+    private float MaxScroll => Mathf.Max(0f, _tops[_count] - ViewH);
     private float BarW => Vx.F(8);
 
     public override void _Notification(int what)
@@ -395,7 +424,7 @@ public partial class VxTable : Control
         else if (what == NotificationMouseExit) { _over = _overHead = -1; QueueRedraw(); }
         else if (what == NotificationFocusEnter)
         {
-            if (Vx.KeyNav && _selected < 0 && _count > 0) Select(0);
+            if (Vx.KeyNav && _selected < 0 && Land(0, 1) is >= 0 and var start) Select(start);
             QueueRedraw();
         }
         else if (what == NotificationFocusExit) QueueRedraw();
@@ -409,12 +438,14 @@ public partial class VxTable : Control
 
     public void Select(int i, bool reveal = true)
     {
-        if (i < 0 || i >= _count) return;
+        if (i < 0 || i >= _count || !Picks(i)) return;
         _selected = i;
         if (reveal)
         {
-            if (i * RowH < _target) ScrollTo(i * RowH);
-            else if ((i + 1) * RowH > _target + ViewH) ScrollTo((i + 1) * RowH - ViewH);
+            // A heading right above comes into view with its first row.
+            float top = _tops[i > 0 && !Picks(i - 1) ? i - 1 : i];
+            if (top < _target) ScrollTo(top);
+            else if (_tops[i + 1] > _target + ViewH) ScrollTo(_tops[i + 1] - ViewH);
         }
         QueueRedraw();
         OnSelect?.Invoke(i);
@@ -440,7 +471,7 @@ public partial class VxTable : Control
             case InputEventMouseMotion m:
                 if (_dragging)
                 {
-                    float grip = Mathf.Max(Vx.F(40), ViewH * ViewH / Mathf.Max(1f, _count * RowH));
+                    float grip = Mathf.Max(Vx.F(40), ViewH * ViewH / Mathf.Max(1f, _tops[_count]));
                     _scroll = _target = Mathf.Clamp((m.Position.Y - HeadH - grip * 0.5f) / Mathf.Max(1f, ViewH - grip), 0f, 1f) * MaxScroll;
                     QueueRedraw();
                     return;
@@ -461,7 +492,7 @@ public partial class VxTable : Control
                     break;
                 }
                 int row = RowAt(b.Position);
-                if (row < 0) break;
+                if (row < 0 || !Picks(row)) break;
                 if (ActionColumn >= 0 && ColumnAt(b.Position.X) == ActionColumn) { OnCellPress?.Invoke(row, ActionColumn); break; }
                 Select(row, reveal: false);
                 if (b.DoubleClick) OnActivate?.Invoke(row);
@@ -471,6 +502,7 @@ public partial class VxTable : Control
                 int to = VxKey.Is(e, VxKey.Down, true) ? _selected + 1 : VxKey.Is(e, VxKey.Up, true) ? _selected - 1
                     : VxKey.Is(e, VxKey.PageDown, true) ? Mathf.Min(_count - 1, _selected + page) : VxKey.Is(e, VxKey.PageUp, true) ? Mathf.Max(0, _selected - page)
                     : VxKey.Is(e, VxKey.Home) ? 0 : VxKey.Is(e, VxKey.End) ? _count - 1 : int.MinValue;
+                if (to != int.MinValue) to = Land(to, to < _selected || VxKey.Is(e, VxKey.End) ? -1 : 1) is >= 0 and var land ? land : -1;
                 if (to == int.MinValue)
                 {
                     if (VxKey.Is(e, VxKey.Accept) && _selected >= 0) { OnActivate?.Invoke(_selected); AcceptEvent(); }
@@ -484,8 +516,8 @@ public partial class VxTable : Control
     private int RowAt(Vector2 p)
     {
         if (p.Y < HeadH || p.X > Size.X - BarW * 1.5f && MaxScroll > 0f) return -1;
-        int i = (int)((p.Y - HeadH + _scroll) / RowH);
-        return i >= 0 && i < _count ? i : -1;
+        float y = p.Y - HeadH + _scroll;
+        return _count > 0 && y >= 0f && y < _tops[_count] ? RowOf(y) : -1;
     }
 
     private int ColumnAt(float x)
@@ -513,11 +545,12 @@ public partial class VxTable : Control
         float headH = HeadH;
         // With the keyboard somewhere else on the page the row stays marked, but quietly: only one white bar is "here".
         bool here = !Vx.KeyNav || HasFocus();
-        int first = Mathf.Max(0, (int)(_scroll / RowH)), last = Mathf.Min(_count - 1, (int)((_scroll + ViewH) / RowH));
+        int first = RowOf(_scroll), last = _count == 0 ? -1 : RowOf(_scroll + ViewH);
         for (int r = first; r <= last; r++)
         {
-            float y = Mathf.Round(headH + r * RowH - _scroll);
-            var box = new Rect2(0f, y, Size.X - (MaxScroll > 0f ? BarW * 1.5f : 0f), RowH);
+            float y = Mathf.Round(headH + _tops[r] - _scroll), rowH = _tops[r + 1] - _tops[r];
+            var box = new Rect2(0f, y, Size.X - (MaxScroll > 0f ? BarW * 1.5f : 0f), rowH);
+            if (!Picks(r)) { Heading?.Invoke(this, r, box); continue; }
             bool sel = r == _selected && here;
             if (sel) DrawRect(box, Vx.Frost);
             else if (r == _selected)
@@ -528,7 +561,7 @@ public partial class VxTable : Control
             else if (r == _over) DrawRect(box, Vx.Light(0.10f));
             if (!sel) DrawRect(new Rect2(box.Position.X, box.End.Y - 1f, box.Size.X, 1f), Vx.Light(0.09f));
             for (int c = 0; c < Columns.Length; c++)
-                Cell?.Invoke(this, r, c, ColumnBox(c, y, RowH), sel);
+                Cell?.Invoke(this, r, c, ColumnBox(c, y, rowH), sel);
         }
         if (_count == 0 && Empty.Length > 0)
             Vx.Text(this, 0f, headH + Vx.F(70), Empty, Vx.Face.Medium, 21f, Vx.Muted, Size.X, 0);
@@ -554,7 +587,7 @@ public partial class VxTable : Control
         }
         if (MaxScroll > 0f)
         {
-            float grip = Mathf.Max(Vx.F(40), ViewH * ViewH / (_count * RowH));
+            float grip = Mathf.Max(Vx.F(40), ViewH * ViewH / _tops[_count]);
             DrawRect(new Rect2(Size.X - BarW, headH, BarW, ViewH), Vx.Light(0.06f));
             DrawRect(new Rect2(Size.X - BarW, headH + (ViewH - grip) * (_scroll / MaxScroll), BarW, grip), _dragging ? Vx.Blue : Vx.Light(0.32f));
         }

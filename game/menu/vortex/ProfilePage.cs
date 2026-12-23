@@ -77,8 +77,6 @@ public sealed partial class ProfilePage : VxPage
             _stats.Add(row);
             col.AddChild(row);
         }
-        Area(Vx.Scroll(Vx.Pad(col, 48f, 30f, 36f, 24f)), 0f, VortexMenu.TopBar, null, Bottom, w: SideW, fill: Vx.Side);
-
         // ---- the models
         List<PlayerModelSelector.ModelEntry> models = PlayerModelSelector.FindModels();
         // The Overkill models have no picture and share names; that mode hands them out by itself.
@@ -86,6 +84,8 @@ public sealed partial class ProfilePage : VxPage
         models.RemoveAll(m => m.Model.StartsWith("models/ok_player/") && m.Model != worn);
         float room = Wide - SideW - 48f;
         int across = Mathf.Clamp((int)((room - 100f) / (TileW + TileGap)), 2, 6);
+        float gridW = across * (TileW + TileGap) - TileGap + 84f, left = Mid(SideW + gridW);
+        Area(Vx.Scroll(Vx.Pad(col, 48f, 30f, 36f, 24f)), left, VortexMenu.TopBar, null, Bottom, w: SideW, fill: Vx.Side);
         var grid = new GridContainer { Columns = across, MouseFilter = MouseFilterEnum.Ignore };
         grid.AddThemeConstantOverride("h_separation", Vx.P(TileGap));
         grid.AddThemeConstantOverride("v_separation", Vx.P(TileGap));
@@ -101,7 +101,7 @@ public sealed partial class ProfilePage : VxPage
             grid.AddChild(tile);
         }
         var side = Vx.Col(0f, VxPanel.Heading("Player model", $"{models.Count} {Localization.Tr("models")}", out _), Vx.Scroll(Vx.Pad(grid, 0f, 0f, 0f, 24f)));
-        Area(Vx.Pad(side, 36f, 30f, 36f, 0f), SideW, VortexMenu.TopBar, null, Bottom, w: across * (TileW + TileGap) - TileGap + 84f);
+        Area(Vx.Pad(side, 36f, 30f, 36f, 0f), left + SideW, VortexMenu.TopBar, null, Bottom, w: gridW);
     }
 
     public override void _EnterTree() => MenuState.Cvars.Changed += OnCvar;

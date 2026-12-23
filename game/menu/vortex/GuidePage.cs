@@ -52,7 +52,8 @@ public sealed partial class GuidePage : VxPage
             _topics.Add(t);
             col.AddChild(t);
         }
-        Area(Vx.Scroll(col), 0f, Top, null, Bottom, w: TopicW, fill: Vx.Side);
+        float text = Mathf.Min(TextW, Wide - TopicW - EntryW), left = Mid(TopicW + EntryW + text);
+        Area(Vx.Scroll(col), left, Top, null, Bottom, w: TopicW, fill: Vx.Side);
 
         // ---- the things in it
         _table = new VxTable(50f)
@@ -61,7 +62,7 @@ public sealed partial class GuidePage : VxPage
             OnSelect = Show,
         };
         First = _table;
-        Area(_table, TopicW, Top, null, Bottom, w: EntryW);
+        Area(_table, left + TopicW, Top, null, Bottom, w: EntryW);
 
         // ---- the picked one
         _icon = Vx.Picture(null, 58f, 58f);
@@ -77,8 +78,8 @@ public sealed partial class GuidePage : VxPage
         VBoxContainer title = Vx.Col(4f, _name, _where);
         title.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         title.SizeFlagsVertical = SizeFlags.ShrinkCenter;
-        Area(Vx.Pad(Vx.Col(22f, Vx.Row(18f, _icon, title), Vx.Rule(), _text), 40f, 32f, 34f, 24f), TopicW + EntryW, Top, null, Bottom,
-            w: Mathf.Min(TextW, Wide - TopicW - EntryW), fill: new Color(Vx.Solid, 0.94f));
+        Area(Vx.Pad(Vx.Col(22f, Vx.Row(18f, _icon, title), Vx.Rule(), _text), 40f, 32f, 34f, 24f), left + TopicW + EntryW, Top, null, Bottom,
+            w: text, fill: new Color(Vx.Solid, 0.94f));
         Fill();
     }
 

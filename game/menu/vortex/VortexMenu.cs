@@ -181,7 +181,10 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             if (word is not null) x.DrawTexture(word, new Vector2(ew + Vx.F(12), Mathf.Round((x.Size.Y - word.GetHeight()) * 0.5f)));
         };
         row.AddChild(brand);
-        row.AddChild(Vx.Gap(40f));
+        // The tabs stand in the middle of the window, or right after the logo when there is no room for that.
+        Control lead = Vx.Gap(40f);
+        row.AddChild(lead);
+        float across = 0f;
         _tabItems.Clear();
         for (int i = 0; i < Tabs.Length; i++)
         {
@@ -197,7 +200,9 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             t.CustomMinimumSize = new Vector2(Vx.Width(text, Vx.Face.Display, 18f) + Vx.F(40), Vx.F(TopBar + 5f));
             _tabItems.Add(t);
             row.AddChild(t);
+            across += t.CustomMinimumSize.X;
         }
+        lead.CustomMinimumSize = new Vector2(Mathf.Max(Vx.F(40), Mathf.Round((_window.X - across) * 0.5f) - Vx.F(48) - brand.CustomMinimumSize.X), 0f);
         row.AddChild(Vx.Spring());
         _profileOf = ProfileKey();
         row.AddChild(_profile = BuildProfile());
@@ -272,6 +277,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _chrome.MoveChild(bar, 0);          // under the active tab, which hangs over it
         var row = Vx.Row(32f).At(48f, 0f, 48f, null, h: SubBar);
         bar.AddChild(row);
+        Control lead = new() { MouseFilter = MouseFilterEnum.Ignore };
+        float across = -Vx.F(32);
         for (int i = 0; i < Tabs[_tab].Pages.Length; i++)
         {
             int at = i;
@@ -285,9 +292,18 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             t.CustomMinimumSize = new Vector2(Vx.Width(text, Vx.Face.Semi, 21f), Vx.F(SubBar));
             _subItems.Add(t);
             row.AddChild(t);
+            across += t.CustomMinimumSize.X + Vx.F(32);
         }
         row.AddChild(Vx.Spring());
-        if (_page?.BarTools() is { } tools) row.AddChild(tools);
+        Control? tools = _page?.BarTools();
+        if (tools is not null) row.AddChild(tools);
+        // In the middle like the tabs above, but never so far along that the search box is pushed out.
+        float room = _window.X - Vx.F(96) - across - (tools is null ? 0f : tools.GetCombinedMinimumSize().X + Vx.F(64)) - Vx.F(32);
+        float gap = Mathf.Min(Mathf.Round((_window.X - across) * 0.5f) - Vx.F(48 + 32), room);
+        if (gap <= 0f) { lead.Free(); return; }
+        lead.CustomMinimumSize = new Vector2(gap, 0f);
+        row.AddChild(lead);
+        row.MoveChild(lead, 0);
     }
 
     // -------------------------------------------------------------------------------------------- navigation
@@ -663,7 +679,7 @@ public sealed partial class VxHints : Control
     private readonly VortexMenu _menu;
     private IReadOnlyList<(string Key, string Text)> _keys = Array.Empty<(string, string)>();
     private string _status = "";
-    private bool _pad;
+    private bool _pad, _fps;
 
     public VxHints(VortexMenu menu) { _menu = menu; MouseFilter = MouseFilterEnum.Ignore; }
 
@@ -691,8 +707,9 @@ public sealed partial class VxHints : Control
     public void Tick()
     {
         string s = _menu.CurrentPage?.Status() ?? "";
-        if (s == _status) return;
-        _status = s;
+        bool fps = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_showfps") > 0f;
+        if (s == _status && fps == _fps) return;
+        (_status, _fps) = (s, fps);
         QueueRedraw();
     }
 
@@ -704,7 +721,9 @@ public sealed partial class VxHints : Control
             x += VxPaint.KeyCap(this, x, cy, key) + Vx.F(9);
             x += Vx.Text(this, x, cy, Localization.Tr(text), Vx.Face.Semi, 20f, Vx.ChipText) + Vx.F(28);
         }
-        Vx.Text(this, x, cy, _status, Vx.Face.Medium, 20f, Vx.Muted, Mathf.Max(0f, Size.X - x), 1);
+        // The frame counter has the corner of the window when it is on.
+        float free = Size.X - (_fps ? Vx.F(150) : 0f);
+        Vx.Text(this, x, cy, _status, Vx.Face.Medium, 20f, Vx.Muted, Mathf.Max(0f, free - x), 1);
     }
 }
 
@@ -764,6 +783,9 @@ public abstract partial class VxPage : Control
     /// <summary>The page's width in design units.</summary>
     protected float Wide => Host.Window.X / Vx.S;
     protected float High => Host.Window.Y / Vx.S;
+
+    /// <summary>Where something this wide starts when it stands in the middle of the page.</summary>
+    protected float Mid(float w) => Mathf.Max(0f, Mathf.Round((Wide - w) * 0.5f));
 
     /// <summary>A dark column or area tied to the page's edges, holding whatever is given.</summary>
     protected Control Area(Control inner, float? left, float top, float? right, float bottom, float w = 0f, Color? fill = null)

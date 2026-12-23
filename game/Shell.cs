@@ -1317,7 +1317,7 @@ public partial class Shell : Node
         Log.Info($"[Shell] connecting to {address}.");
         Game.Menu.Vortex.VxServers.Remember(address);
         TeardownGame();
-        ShowLoadingScreen(address);
+        ShowLoadingScreenFor(address);
 
         // Hide the menu (and unfreeze the tree) NOW so the loading screen is the only thing on screen during the
         // blocking connect — not the menu frozen behind the overlay. The cursor stays free until the player spawns.
@@ -1359,7 +1359,7 @@ public partial class Shell : Node
     {
         Log.Info($"[Shell] replaying demo: {demoPath}");
         TeardownGame();
-        ShowLoadingScreen("");
+        ShowLoadingScreen("", "", Localization.Tr("Recording"));
 
         // Hide the menu (unfreeze + capture mouse) so the loading screen owns the screen during the blocking load.
         EnterMatchView();
@@ -1461,7 +1461,9 @@ public partial class Shell : Node
             : local is null ? $"connecting to {address}" : $"starting a {address}";
         Log.Info($"[Shell] {action} (legacy compatibility mode; data {dataDir}).");
         TeardownGame();
-        ShowLoadingScreen(local?.Map ?? address);
+        if (local is not null) ShowLoadingScreen(local.Map, local.GameType ?? "");
+        else if (demo is not null) ShowLoadingScreen("", "", Localization.Tr("Recording"));
+        else ShowLoadingScreenFor(address);
         EnterMatchView();
 
         var legacy = new Game.Legacy.LegacyGame
@@ -1687,7 +1689,7 @@ public partial class Shell : Node
                     : $"No free network port ({BootPort}–{HostPortScanLimit}) was available to host on."));
             return;
         }
-        ShowLoadingScreen(config.Map ?? "");
+        ShowLoadingScreen(config.Map ?? "", string.IsNullOrWhiteSpace(config.Gametype) ? "dm" : config.Gametype);
 
         // Hide the menu (and unfreeze) NOW so the loading screen is the only thing on screen during the blocking
         // load, not the menu frozen behind it. The cursor stays free until the player spawns.
@@ -1800,21 +1802,27 @@ public partial class Shell : Node
     //  Loading screen (DP SCR_DrawLoadingScreen)
     // -------------------------------------------------------------------------------------------------
 
-    /// <summary>Show the Darkplaces-style loading screen (gfx/loading.tga + progress bar + status text)
-    /// on a high CanvasLayer above the HUD, before a match enters the tree.</summary>
-    private void ShowLoadingScreen(string mapName)
+    /// <summary>The loading screen for joining a server: what the server list knows about it, until it speaks for itself.</summary>
+    private void ShowLoadingScreenFor(string address)
+    {
+        ServerEntry? s = Game.Menu.Vortex.VxServers.Known().FirstOrDefault(e => e.Address == address && e.Queried);
+        if (s is null) ShowLoadingScreen("", "", address);
+        else ShowLoadingScreen(s.Map, s.Gametype, Game.Menu.Vortex.VxServers.Name(s));
+    }
+
+    /// <summary>Show the loading screen on a high CanvasLayer above the HUD, before a match enters the tree.</summary>
+    private void ShowLoadingScreen(string map, string gametype = "", string server = "")
     {
         DismissLoadingScreen();
 
         _loadingScreen = new LoadingScreen();
-        _loadingScreen.UpdateProgress(0f, "Loading...");
+        _loadingScreen.UpdateProgress(0f, "Loading");
+        _loadingScreen.Describe(map, gametype, server);
 
         // CanvasLayer above everything (same layer 100 the old black connect overlay used)
         _loadingLayer = new CanvasLayer { Name = "LoadingLayer", Layer = 100 };
         _loadingLayer.AddChild(_loadingScreen);
         AddChild(_loadingLayer);
-
-        _loadingScreen.SetMapName(mapName);
     }
 
     /// <summary>Tear down the loading screen layer (idempotent).</summary>

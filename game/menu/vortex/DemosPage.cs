@@ -46,8 +46,9 @@ public sealed partial class DemosPage : VxPage
             OnSort = k => { (_down, _sort) = (k == _sort ? !_down : k != 1, k); Fill(); },
         };
         First = _table;
-        Area(Vx.Pad(_table, 24f, 0f, 0f, 0f), 0f, Top, null, Bottom, w: Mathf.Min(ListW, Wide - SideW - 96f));
-        AddChild(_detail = Vx.Col(0f).At(null, null, 48f, Bottom + 36f, w: SideW));
+        float list = Mathf.Min(ListW, Wide - SideW - 72f), left = Mid(list + 24f + SideW);
+        Area(Vx.Pad(_table, 24f, 0f, 0f, 0f), left, Top, null, Bottom, w: list);
+        AddChild(_detail = Vx.Col(0f).At(left + list + 24f, Top + 24f, null, null, w: SideW));
         Fill();
     }
 

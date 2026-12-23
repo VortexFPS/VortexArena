@@ -188,6 +188,22 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `menu_size` | How large the Vortex menu is drawn, in percent: `85` large, `75` medium (default), `65` small |
 | `cl_menu_stage_quality` | The battle scene behind the menu: `0` still pictures, `1` low, `2` medium (default), `3` high |
 
+### Gamepad
+
+The left stick moves, the right stick aims, and every button and trigger is a key like any other: `bind X360_A "+jump"`
+(names: `X360_A/B/X/Y`, `X360_LEFT_SHOULDER`, `X360_RIGHT_TRIGGER`, `X360_DPAD_UP`, `X360_START` and so on). The first
+binds are in `data/core.pk3dir/vortex-binds.cfg`. A script can work one: `--menu-script "axis LeftY -1; pad +A"`.
+
+| Console variable | What it does |
+| --- | --- |
+| `joy_enable` | `1` (default) listens to a gamepad, `0` ignores it everywhere |
+| `cl_gamepad_look_h`, `cl_gamepad_look_v` | Turning speed at full stick, in degrees a second (250 and 150) |
+| `cl_gamepad_deadzone_move`, `cl_gamepad_deadzone_look` | How far a stick moves before it counts, 0 to 0.9 (0.15 and 0.12) |
+| `cl_gamepad_curve` | `1` is even; higher aims more finely near the middle (2, up to 4) |
+| `cl_gamepad_invert`, `cl_gamepad_swapsticks` | Up looks down; the right stick moves and the left one aims |
+| `cl_gamepad_vibration` | How hard the gamepad shakes when you are hurt, 0 to 1 (0.5) |
+| `cl_input_hints` | Which buttons hints name: `auto` (default, whatever was used last), `keyboard`, `gamepad`, `none` |
+
 `--menu-stage measure` draws every camera position of that scene at every quality with no frame limit, prints the graphics card, processor and memory cost of each, and quits. It takes about 40 seconds. Only compare release builds.
 
 ---

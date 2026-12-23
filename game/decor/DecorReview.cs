@@ -36,6 +36,8 @@ public partial class DecorReview : Node3D
 
     public override async void _Ready()
     {
+        // The world's own materials are made before the first style is applied.
+        WorldTint.EnsureRegistered();
         int result = 0;
         try
         {

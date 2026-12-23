@@ -511,6 +511,10 @@ public sealed partial class DecorRenderer : Node3D
         var sun = _lightingConfig.HasSun ? _lightingConfig.SunColorRgb * Math.Min(2f, _lightingConfig.SunEnergy) : default;
         Vmap.VmapLiquids.Style(new(solution.Water.Body, solution.Water.Clarity),
             new Vector3(travel.X, travel.Y, travel.Z), new Vector3(sun.X, sun.Y, sun.Z));
+        // Its grates and models: iron, warmed or cooled by the metal that most of the map wears.
+        var edge = solution.Surfaces.GroupBy(s => s.Finish.Edge).OrderByDescending(g => g.Count()).Select(g => g.Key).FirstOrDefault();
+        var iron = new Color(.11f, .11f, .115f).Lerp(new Color(edge.X, edge.Y, edge.Z), edge == default ? 0 : .3f).LinearToSrgb();
+        VmapMapBuilder.StyleMetal(new(iron.R, iron.G, iron.B));
     }
 
     /// <summary>
@@ -522,6 +526,7 @@ public sealed partial class DecorRenderer : Node3D
         CancelBuild();
         RestoreAtmosphere();
         Vmap.VmapLiquids.Style(null, Vector3.Zero, Vector3.Zero);
+        VmapMapBuilder.StyleMetal(Vector3.Zero);
         Replace(new Picture());
         VmapMapBuilder.CoverFaces(_skinnedFaces, visible: true);
         _highlightedPieceId = string.Empty;

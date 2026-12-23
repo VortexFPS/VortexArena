@@ -1789,7 +1789,8 @@ public static partial class VmapMapBuilder
         }
 
         if (fill && !extraPass)
-            return EditorMaterials[key] = DisplayWorldMaterial(diffuse, albedo, SurfaceEmit(assets, shaderName));
+            return EditorMaterials[key] = DisplayWorldMaterial(diffuse, albedo, SurfaceEmit(assets, shaderName),
+                IsBareMetal(shaderName, diffuse.AlphaCutoff > 0));
 
         var mat = new StandardMaterial3D
         {
@@ -1864,18 +1865,37 @@ public static partial class VmapMapBuilder
         return mat;
     }
 
+    private static readonly StringName DecorMetalParam = "decor_metal";
+    private static readonly List<ShaderMaterial> BareMetal = new();
+    private static Vector3 _bareMetal;
+
+    // Leaves and signs are cut out too, and keep their own colours.
+    private static bool IsBareMetal(string name, bool cutout) => (cutout
+            ? new[] { "grate", "grill", "grid", "chainlink", "fence", "mesh" } : ["metal", "trim-", "/trim_", "pipe", "support"])
+        .Any(w => name.Contains(w, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The metal, in display values, of what the decoration leaves in place. Zero gives everything its own colours back.</summary>
+    internal static void StyleMetal(Vector3 metal)
+    {
+        _bareMetal = metal;
+        BareMetal.RemoveAll(m => !GodotObject.IsInstanceValid(m));
+        foreach (var m in BareMetal) m.SetShaderParameter(DecorMetalParam, metal);
+    }
+
     // NativeColour suppresses both ambient and directional light for lightmapped maps.
     // A runtime Enhanced import may exceed the on-load bake budget. Themed maps also
     // leave some of the source visible (grilles, jump pads and narrow recesses).
     // Give only these uncharted world faces a soft sky/ground fill in display space.
     // A scene-wide light would also relight players, baked skins and effects.
     private static ShaderMaterial DisplayWorldMaterial(AssetSystem.LightmapDiffuse diffuse,
-        Texture2D? albedo, float emit)
+        Texture2D? albedo, float emit, bool metal)
     {
         bool cutout = diffuse.AlphaCutoff > 0;
         string cull = cutout ? "cull_disabled" : "cull_back";
         string alpha = cutout ? "if (texel.a < alpha_cutoff) discard;"
             : diffuse.Translucent ? "ALPHA = texel.a;" : "";
+        // Metal the decoration leaves in place, a grate or a model, keeps its pattern and takes the metal of the style around it.
+        string restyle = metal ? $"if (decor_metal.r > 0.0) texel.rgb = decor_metal * ({(cutout ? "0.35" : "0.7")} + 1.9 * dot(texel.rgb, vec3(0.3, 0.59, 0.11)));" : "";
         // Textures already store display values. Sampling without source_color
         // avoids another gamma decode and a CPU readback of each source texture.
         var material = new ShaderMaterial { Shader = ShaderCompiler.SharedShader($$"""
@@ -1887,10 +1907,12 @@ public static partial class VmapMapBuilder
             uniform vec3 albedo_tint = vec3(1.0);
             uniform float alpha_cutoff = 0.0;
             uniform float glow_energy = 0.0;
+            uniform vec3 decor_metal = vec3(0.0);
             void fragment() {
                 vec2 uv = UV * uv_scale;
                 vec4 texel = texture(albedo_tex, uv);
                 {{alpha}}
+                {{restyle}}
                 vec3 n = mat3(INV_VIEW_MATRIX) * NORMAL;
                 float sky = clamp(0.5 + 0.48 * n.y + 0.15 * n.x - 0.13 * n.z, 0.0, 1.0);
                 vec3 fill = mix(vec3(0.38, 0.34, 0.31), vec3(0.77, 0.80, 0.84), sky);
@@ -1906,6 +1928,12 @@ public static partial class VmapMapBuilder
         if (diffuse.UvScale.X != 0 && diffuse.UvScale.Y != 0)
             material.SetShaderParameter(EditorWorldShader.UvScaleParam, diffuse.UvScale);
         if (cutout) material.SetShaderParameter(EditorWorldShader.AlphaCutoffParam, diffuse.AlphaCutoff);
+        if (metal)
+        {
+            material.SetShaderParameter(DecorMetalParam, _bareMetal);
+            BareMetal.RemoveAll(m => !GodotObject.IsInstanceValid(m));
+            BareMetal.Add(material);
+        }
         if (diffuse.Glow is not null || (emit > 0 && albedo is not null))
         {
             material.SetShaderParameter(EditorWorldShader.GlowTexParam, (diffuse.Glow ?? albedo)!);

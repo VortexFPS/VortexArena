@@ -98,24 +98,30 @@ public sealed class IqmSkeletalModel : ISkeletalModel
             float w1 = MathF.Max(0, anim.Lerp), w2 = MathF.Max(0, anim.Lerp3), w3 = MathF.Max(0, anim.Lerp4);
             float w0 = MathF.Max(0, 1 - w1 - w2 - w3);
             _current = w1 > 0 ? w1 / (w0 + w1) : 0;
-            _previous = w3 > 0 ? w3 / (w2 + w3) : 0;
+            _previous = anim.Outgoing is null && w3 > 0 ? w3 / (w2 + w3) : 0;
             _fade = (w2 + w3) / (w0 + w1 + w2 + w3);
             if (_fade == 0 && _current == 0)
                 _single = model.GetFrameMatrices(anim.Frame);
 
             _a = model.Poses(anim.Frame);
             _b = model.Poses(anim.Frame2);
-            _c = model.Poses(anim.Frame3);
+            _c = anim.Outgoing ?? model.Poses(anim.Frame3);
             _d = model.Poses(anim.Frame4);
         }
 
         public BoneMatrix At(int bone)
         {
             if (_single is not null) return _single[bone];
+            IqmBonePose p = PoseAt(bone);
+            return BoneMatrix.FromTRS(p.Translate, p.Rotate, p.Scale);
+        }
+
+        public IqmBonePose PoseAt(int bone)
+        {
             IqmBonePose p = _fade >= 1 ? Pair(_c, _d, bone, _previous) : Pair(_a, _b, bone, _current);
             if (_fade > 0 && _fade < 1)
                 p = Mix(p, Pair(_c, _d, bone, _previous), _fade);
-            return BoneMatrix.FromTRS(p.Translate, p.Rotate, p.Scale);
+            return p;
         }
 
         private IqmBonePose Pair(IqmBonePose[] a, IqmBonePose[] b, int i, float t)
@@ -124,7 +130,7 @@ public sealed class IqmSkeletalModel : ISkeletalModel
             return t == 0 ? first : Mix(first, i < b.Length ? b[i] : _rest[i], t);
         }
 
-        private static IqmBonePose Mix(in IqmBonePose a, in IqmBonePose b, float t)
+        internal static IqmBonePose Mix(in IqmBonePose a, in IqmBonePose b, float t)
             => new(Vector3.Lerp(a.Translate, b.Translate, t), Quaternion.Lerp(a.Rotate, b.Rotate, t),
                 Vector3.Lerp(a.Scale, b.Scale, t));
     }

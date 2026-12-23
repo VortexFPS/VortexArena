@@ -18,11 +18,25 @@ public sealed class PlayerAnimation
     private L _lastLoco = (L)(-1);
     private float _legsTime;
 
-    private Track _lower, _upper;
+    private readonly Track _lower, _upper;
     private readonly float[] _strideOffsets = new float[(int)L.DuckJump + 1];
     private float _fallSpeed, _impact, _landingTime;
     public float Compression { get; private set; }
     public Vector3 Lean { get; private set; }
+    internal int IdleFrame => _legClips[(int)L.Idle].FirstFrame;
+    internal double Clock { get; private set; }
+    internal double LastReset { get; private set; }
+    internal float Support { get; private set; }
+    internal bool InAction { get; private set; }
+
+    private void UpdateSupport(bool grip, float dt)
+    {
+        // Ease the hand off the weapon for authored gestures and back onto
+        // the foregrip on recovery. A new life has no previous hand target.
+        float target = grip ? 1f : 0f;
+        Support = Clock == LastReset ? target
+            : float.Lerp(Support, target, 1f - MathF.Exp(-32f * dt));
+    }
 
     private static bool Striding(L l) => l is >= L.Run and <= L.BackRight
         or >= L.DuckWalk and <= L.DuckWalkBackLeft;
@@ -96,8 +110,11 @@ public sealed class PlayerAnimation
 
     // CSQCModel_InterpolateAnimation_2To4_Do keeps the previous clip running during
     // a transition. Each track needs two samples per clip for sub-frame interpolation.
-    private struct Track
+    private sealed class Track(IqmSkeletalModel model)
     {
+        private readonly IqmBonePose[] _snapshot = new IqmBonePose[model.BoneCount];
+        private SkeletonAnim _last;
+        private bool _interrupted;
         private FrameGroup _current, _previous;
         private float _time, _previousTime, _elapsed, _duration;
         private bool _action;
@@ -106,9 +123,16 @@ public sealed class PlayerAnimation
         {
             if (clip != _current || time < _time || timed != _action)
             {
-                // A one-frame direction change should not promote a barely visible
-                // incoming clip to full weight when the next snapshot reverses it.
-                if (_previous.FrameCount == 0 || _elapsed >= _duration * 0.5f)
+                // Preserve the actual mixture, even across repeated interruptions.
+                // Each bone only reads its own entry, so capturing in place is safe.
+                _interrupted = _previous.FrameCount != 0 && blendTime > 0;
+                if (_interrupted)
+                {
+                    var outgoing = new IqmSkeletalModel.Blend(model, _last);
+                    for (int i = 0; i < _snapshot.Length; i++)
+                        _snapshot[i] = outgoing.PoseAt(i);
+                }
+                if (!_interrupted || _previous != clip)
                 {
                     _previous = _current;
                     _previousTime = _time;
@@ -120,7 +144,7 @@ public sealed class PlayerAnimation
                 _current = clip;
                 // The locomotion clock may already be seconds into a loop when an
                 // action expires. Its phase says nothing about the age of this fade.
-                _elapsed = timed ? time : MathF.Min(dt, time);
+                _elapsed = timed ? time : _interrupted ? dt : MathF.Min(dt, time);
             }
             else
                 _elapsed += dt;
@@ -129,16 +153,23 @@ public sealed class PlayerAnimation
             if (_previous.FrameCount == 0 || blendTime <= 0 || _elapsed >= _duration)
             {
                 _previous = default;
-                return new SkeletonAnim(a, b, lerp: t);
+                return _last = new SkeletonAnim(a, b, lerp: t);
             }
             _previousTime += dt;
             var (c, d, u) = LocomotionBlend.SampleClip(_previous, _previousTime);
             float f = _elapsed / _duration;
-            f = f * f * (3f - 2f * f);
-            return new SkeletonAnim(a, b, c, d, t * f, (1f - u) * (1f - f), u * (1f - f));
+            // The captured side is stationary. Start moving immediately so
+            // alternate-frame changes cannot pin the model to one pose.
+            f = _interrupted ? f * (2f - f) : f * f * (3f - 2f * f);
+            return _last = new SkeletonAnim(a, b, c, d, t * f, (1f - u) * (1f - f), u * (1f - f))
+            {
+                Outgoing = _interrupted ? _snapshot : null
+            };
         }
     }
 
+    /// <summary>Advance both tracks. Consume the layers before the next call, as
+    /// interrupted transitions reuse the player's pose buffers.</summary>
     public (SkeletonAnim Lower, SkeletonAnim Upper) Pose(Entity e, bool dead, bool frozen,
         float dt, float serverNow, float blendTime = 0.05f, float moveBlend = 0.11f)
     {
@@ -167,6 +198,10 @@ public sealed class PlayerAnimation
             _legsTime = 0;
         if (clone || frozen || (_lastLoco == L.Dead && !dead))
             blendTime = 0f; // no blending a dead pose into a new life
+        Clock += dt;
+        if (blendTime <= 0 || moveBlend <= 0 || dead || _lastLoco == (L)(-1))
+            LastReset = Clock;
+        InAction = false;
         _lastLoco = loco;
 
         (SkeletonAnim, SkeletonAnim) Whole(FrameGroup clip, float time, bool timed = false)
@@ -176,6 +211,7 @@ public sealed class PlayerAnimation
         float phase = clone ? e.AnimActionTime : serverNow - e.AnimActionTime;
         if (dead)
         {
+            Support = 0f;
             // Death is one full-body state. Missing action data (e.g. a local demo) uses the local clock.
             bool timed = (action is A.Die1 or A.Die2) && float.IsFinite(phase);
             FrameGroup death = _actionClips[(int)(action == A.Die2 ? A.Die2 : A.Die1)] with { Loop = false };
@@ -193,6 +229,8 @@ public sealed class PlayerAnimation
             FrameGroup upper = _actionClips[(int)action];
             if (phase <= upper.FrameCount / upper.Fps)
             {
+                InAction = true;
+                UpdateSupport(action == A.Shoot && !clone, dt);
                 upper = upper with { Loop = false };
                 if (loco == L.Idle || (!_splitBody && loco < L.DuckIdle))
                     return Whole(upper, phase, timed: true);
@@ -200,6 +238,7 @@ public sealed class PlayerAnimation
                     return (_lower.Sample(legs, _legsTime, dt, blendTime, moveBlend), _upper.Sample(upper, phase, dt, blendTime, moveBlend, timed: true));
             }
         }
+        UpdateSupport(!clone && !frozen, dt);
         return Whole(legs, _legsTime);
     }
 
@@ -222,6 +261,9 @@ public sealed class PlayerAnimation
     public PlayerAnimation(IqmData iqm, IReadOnlyList<FrameGroup>? groups, bool splitBody)
     {
         _splitBody = splitBody;
+        var model = new IqmSkeletalModel(iqm);
+        _lower = new Track(model);
+        _upper = new Track(model);
         if (groups is not { Count: > 0 } && iqm.Anims.Length > 0)
             groups = Array.ConvertAll(iqm.Anims, a => new FrameGroup(a.FirstFrame, a.FrameCount,
                 a.FrameRate > 0f ? a.FrameRate : 20f, a.Loop, a.Name));

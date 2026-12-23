@@ -1,5 +1,6 @@
 using System.Numerics;
 using VortexArena.Common.Math;
+using VortexArena.Formats.Iqm;
 
 namespace VortexArena.Engine.Simulation;
 
@@ -69,6 +70,9 @@ public sealed class PlayerSkeleton
     private int _numBones;
     private int _pelvis;
     private PlayerLegIk _left, _right;
+    private PlayerArmIk _arms;
+    private Spring[] _history = Array.Empty<Spring>();
+    private double _lastPose = double.NegativeInfinity;
     private int[] _boneType = System.Array.Empty<int>();   // per bone (0-based)
     private int[] _fixBoneChain = System.Array.Empty<int>(); // root->BoneUpperBody 0-based ancestor chain
 
@@ -132,6 +136,7 @@ public sealed class PlayerSkeleton
     public void Free()
     {
         if (_skel != 0) { _mgr.Delete(_skel); _skel = 0; }
+        _lastPose = double.NegativeInfinity;
     }
 
     /// <summary>Decode the compact legs (1+2) and torso (3+4) blend used by LocomotionBlend.Split.</summary>
@@ -146,22 +151,32 @@ public sealed class PlayerSkeleton
         FromLayers(lower, upper, viewPitch, isDead);
     }
 
-    /// <summary>Build independently interpolated layers, then apply the live player's aim.</summary>
+    /// <summary>Build a live pose with the same track history, lean and landing as the clip samples.</summary>
+    public void FromAnimation(SkeletonAnim lower, SkeletonAnim upper, float viewPitch, bool isDead, PlayerAnimation motion)
+        => BuildPose(lower, upper, viewPitch, isDead, motion.Lean, motion.Compression, motion);
+
+    /// <summary>Pose a single sample without a playback clock or motion history.</summary>
     public void FromLayers(SkeletonAnim lower, SkeletonAnim upper, float viewPitch, bool isDead,
         Vector3 lean = default, float compression = 0f)
+        => BuildPose(lower, upper, viewPitch, isDead, lean, compression, null);
+
+    private void BuildPose(SkeletonAnim lower, SkeletonAnim upper, float viewPitch, bool isDead,
+        Vector3 lean, float compression, PlayerAnimation? motion)
     {
         EnsureCreated();
         if (_skel == 0) return;
         int n = _numBones;
 
-        // Whole-body clips (especially deaths) need no split or spine re-anchoring.
-        // Reconstructing a relative transform from interpolated axes can distort the original pose.
-        if (lower.Frame == upper.Frame && lower.Frame2 == upper.Frame2 && lower.Frame3 == upper.Frame3
+        // Keep deaths and single sample queries independent of any previous live motion.
+        if (!isDead && motion != null && _model is IqmSkeletalModel iqm)
+            BuildSmoothed(iqm, lower, upper, motion);
+        else if (lower.Frame == upper.Frame && lower.Frame2 == upper.Frame2 && lower.Frame3 == upper.Frame3
             && lower.Frame4 == upper.Frame4 && lower.Lerp == upper.Lerp && lower.Lerp3 == upper.Lerp3
-            && lower.Lerp4 == upper.Lerp4)
+            && lower.Lerp4 == upper.Lerp4 && lower.Outgoing == upper.Outgoing)
             _mgr.Build(_skel, lower, _model, 0f, 1, n);
         else
             BuildSplit(lower, upper);
+        _lastPose = !isDead && motion != null ? motion.Clock : double.NegativeInfinity;
 
         if (!isDead)
         {
@@ -189,13 +204,91 @@ public sealed class PlayerSkeleton
                 RotateAboutJoint(_cfg.BoneUpperBody, lean);
 
             float pitch = QMath.Bound(-90f, viewPitch, 90f);
-            if (pitch == 0) return;
-            foreach ((int aimBone, float weight) in _cfg.AimBones)
+            bool carryWeapon = motion != null && _arms.Upper != 0;
+            if (pitch != 0)
             {
-                if (aimBone <= 0) continue;
-                RotateAboutJoint(aimBone, new Vector3(pitch * weight, 0f, 0f));
+                foreach ((int aimBone, float weight) in _cfg.AimBones)
+                {
+                    if (aimBone <= 0 || (carryWeapon && aimBone == _arms.Upper)) continue;
+                    var angle = new Vector3(pitch * weight, 0f, 0f);
+                    if (carryWeapon && aimBone == BoneWeapon)
+                    {
+                        // The last pitch contribution used to rotate the gun
+                        // inside the fist. Carry both arms with it instead.
+                        RotateAboutJoint(_arms.RightShoulder, angle);
+                        RotateAboutJoint(_arms.LeftShoulder, angle);
+                    }
+                    else
+                        RotateAboutJoint(aimBone, angle);
+                }
             }
+            if (_arms.Upper != 0 && motion is { Support: > 0.001f })
+                _arms.Apply(this, motion.Support);
         }
+    }
+
+    // Analytic step of two cascaded exponential filters (critical damping).
+    // Interpolate rotations on the short arc, never average matrix columns.
+    private readonly record struct Response(float Lag, float Follow, float Drive)
+    {
+        public static Response For(float x)
+        {
+            float decay = MathF.Exp(-x);
+            return new(x / (1 + x), 1 - (1 + x) * decay, 1 - decay);
+        }
+    }
+
+    private struct Spring
+    {
+        private IqmBonePose _driver, _output;
+
+        public BoneMatrix Step(in IqmBonePose input, in Response r, bool reset)
+        {
+            if (reset)
+                _output = _driver = input;
+            else if (r.Drive > 0f)
+            {
+                var next = IqmSkeletalModel.Blend.Mix(_output, _driver, r.Lag);
+                _output = IqmSkeletalModel.Blend.Mix(next, input, r.Follow);
+                _driver = IqmSkeletalModel.Blend.Mix(_driver, input, r.Drive);
+            }
+            return BoneMatrix.FromTRS(_output.Translate, _output.Rotate, _output.Scale);
+        }
+    }
+
+    // Filter local transforms before contact constraints, aim and lean. The clock
+    // includes skipped distant poses. Reseed on long absences and hard cuts.
+    private void BuildSmoothed(IqmSkeletalModel model, SkeletonAnim lower, SkeletonAnim upper, PlayerAnimation motion)
+    {
+        if (_history.Length == 0)
+        {
+            _history = new Spring[_numBones + _fixBoneChain.Length];
+            _arms = PlayerArmIk.Resolve(_mgr, _skel, model, BoneWeapon, motion.IdleFrame);
+        }
+        float dt = (float)(motion.Clock - _lastPose);
+        bool reset = motion.Clock == motion.LastReset || _lastPose < motion.LastReset || dt is < 0 or > 0.12f;
+        // Half response in ~36 ms, or ~20 ms for the weapon layer.
+        var legs = Response.For(reset ? 0 : dt * 46f);
+        var torso = motion.InAction ? Response.For(reset ? 0 : dt * 85f) : legs;
+        var lo = new IqmSkeletalModel.Blend(model, lower);
+        var hi = new IqmSkeletalModel.Blend(model, upper);
+        for (int i = 0; i < _numBones; i++)
+        {
+            bool top = _boneType[i] == BoneTypeUpper;
+            var input = top ? hi.PoseAt(i) : lo.PoseAt(i);
+            _mgr.SetBone(_skel, i + 1, _history[i].Step(input, top ? torso : legs, reset));
+        }
+
+        // Keep the virtual upper ancestry warm through whole-body frames too.
+        // Otherwise starting a shot would reuse the root of the previous shot.
+        if (_fixBoneChain.Length == 0) return;
+        BoneMatrix orientation = BoneMatrix.Identity;
+        for (int i = 0; i < _fixBoneChain.Length; i++)
+        {
+            var local = _history[_numBones + i].Step(hi.PoseAt(_fixBoneChain[i]), torso, reset);
+            orientation = BoneMatrix.Concat(orientation, local);
+        }
+        SetJointOrientation(_cfg.BoneUpperBody, orientation);
     }
 
     private void SolveLeg(in PlayerLegIk leg)
@@ -255,7 +348,7 @@ public sealed class PlayerSkeleton
     // Aim, lean and the split adjust orientation only. Preserve the authored local
     // offset and scale, even under a scaled root (e.g. Gak). Inverting a normalised
     // parent to recover the offset would compound the scale down the arm chain.
-    private void SetJointOrientation(int bonenum, in BoneMatrix abs)
+    internal void SetJointOrientation(int bonenum, in BoneMatrix abs)
     {
         int parent = _mgr.GetBoneParent(_skel, bonenum);
         BoneMatrix local = _mgr.GetBoneRel(_skel, bonenum);

@@ -1,4 +1,5 @@
 using VortexArena.Common.Math;
+using VortexArena.Formats.Iqm;
 
 namespace VortexArena.Engine.Simulation;
 
@@ -33,6 +34,10 @@ public struct SkeletonAnim
 {
     public int Frame, Frame2, Frame3, Frame4;
     public float Lerp, Lerp3, Lerp4;
+
+    // Only for an interrupted player crossfade. The outgoing side is already
+    // a mixture of clips. Borrowed from the track until its next sample.
+    internal IqmBonePose[]? Outgoing;
 
     public SkeletonAnim(int frame = 0, int frame2 = 0, int frame3 = 0, int frame4 = 0,
         float lerp = 0f, float lerp3 = 0f, float lerp4 = 0f)

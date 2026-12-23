@@ -66,7 +66,7 @@ public partial class PlayerModel : Node3D
     /// [freezetag.presentation.frozen_anim] When set, hold the skeleton in the frozen standing/idle pose: the
     /// legs are pinned to the idle locomotion (the morph holds one frame) and the
     /// upper-body action overlay is skipped (a frozen player plays no shoot/pain torso). The body still aims with
-    /// view pitch (FromLayers runs unchanged), matching Base, which sets the frozen frame and stops the animation.
+    /// view pitch, matching Base, which sets the frozen frame and stops the animation.
     /// </summary>
     public bool FrozenHold { get; set; }
 
@@ -241,7 +241,7 @@ public partial class PlayerModel : Node3D
         // Angles.X there. The two are never both non-zero, so this can't double-count.
         float aimPitch = e.ViewPitch != 0f ? e.ViewPitch : e.Angles.X;
         using (FrameProfiler.Scope("cw.player.pose"))
-            _player.FromLayers(lower, upper, aimPitch, dead, _animation.Lean, _animation.Compression);
+            _player.FromAnimation(lower, upper, aimPitch, dead, _animation);
 
         // Clear _forcePush only after a successful push, so a regain that lands on an off-screen-again frame
         // still pushes once it's actually drawn.

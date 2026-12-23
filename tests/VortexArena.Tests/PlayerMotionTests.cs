@@ -55,6 +55,80 @@ public class PlayerMotionTests
         Assert.Equal(pose.Lower, pose.Upper);
     }
 
+    private static IqmData StepClips()
+    {
+        static IqmFrame At(float x) => new() { Bones = new[]
+        {
+            new IqmBonePose(Vector3.UnitX * x, Quaternion.Identity, Vector3.One)
+        }};
+        return new IqmData
+        {
+            Joints = new[] { new IqmJoint("root", -1, default, Quaternion.Identity, Vector3.One) },
+            Frames = new[] { At(0), At(10), At(-10) },
+            Anims = new[]
+            {
+                new IqmAnim("idle", 0, 1, 10, true),
+                new IqmAnim("run", 1, 1, 10, true),
+                new IqmAnim("strafeleft", 2, 1, 10, true)
+            }
+        };
+    }
+
+    [Fact]
+    public void InterruptedFadesRetainTheFullMixtureEvenWhenInterruptedAgain()
+    {
+        var iqm = StepClips();
+        var anim = new PlayerAnimation(iqm, null, false);
+        var player = new PlayerSkeleton(new(), new IqmSkeletalModel(iqm), new());
+        var e = new Entity { Flags = EntFlags.OnGround };
+        float Sample(Vector3 direction, float dt)
+        {
+            e.Velocity = 320 * direction;
+            var (lower, upper) = anim.Pose(e, false, false, dt, 0, moveBlend: 0.1f);
+            // Inspect the actual crossfade without the extra damping pass.
+            player.FromLayers(lower, upper, 0, false);
+            return player.GetBoneAbs(1).Origin.X;
+        }
+
+        Sample(default, 0);
+        Sample(Vector3.UnitX, 0);
+        Assert.Equal(5f, Sample(Vector3.UnitX, 0.05f), 4);
+        Assert.Equal(5f, Sample(Vector3.UnitY, 0), 4);
+        var midway = Sample(Vector3.UnitY, 0.03f);
+        Assert.InRange(midway, -9f, 4f);
+        Assert.Equal(midway, Sample(default, 0), 4);
+        Assert.Equal(0, Sample(default, 0.11f));
+        for (int i = 0; i < 30; i++)
+            Sample(i % 2 == 0 ? Vector3.UnitX : default, 1f / 120);
+        Assert.InRange(player.GetBoneAbs(1).Origin.X, 2f, 8f);
+    }
+
+    [Fact]
+    public void DampingUsesElapsedTimeAndDoesNotReplayStaleMotion()
+    {
+        static float Step(int ticks, bool skip, bool cut = false)
+        {
+            var iqm = StepClips();
+            var anim = new PlayerAnimation(iqm, null, false);
+            var player = new PlayerSkeleton(new(), new IqmSkeletalModel(iqm), new());
+            var e = new Entity { Flags = EntFlags.OnGround };
+            anim.Pose(e, false, false, 0, 0);
+            player.FromAnimation(new(0), new(0), 0, false, anim);
+            for (int i = 1; i <= ticks; i++)
+            {
+                anim.Pose(e, false, false, 1f / 120, 0, blendTime: cut ? 0 : 0.05f);
+                if (!skip || i == ticks)
+                    player.FromAnimation(new(1), new(1), 0, false, anim);
+            }
+            return player.GetBoneAbs(1).Origin.X;
+        }
+        var visible = Step(5, false);
+        Assert.InRange(visible, 4f, 7f);
+        Assert.Equal(visible, Step(5, true), 4);
+        Assert.Equal(10f, Step(30, true));
+        Assert.Equal(10f, Step(1, false, cut: true));
+    }
+
     [Fact]
     public void LandingAndLeanUseRealTimeAndClearForFrozenAndDeadPlayers()
     {
@@ -108,6 +182,75 @@ public class PlayerMotionTests
         BoneMatrix joint = mgr.GetBoneAbs(s, 1);
         Assert.Equal(1f, Vector3.Dot(Vector3.Cross(joint.Fwd, joint.Left), joint.Up), 5);
         Assert.Equal(1f, MathF.Abs(joint.Fwd.Y), 5);
+    }
+
+    [Fact]
+    public void StockArmsCarryTheGunThroughAimChangesAndReleaseItForGestures()
+    {
+        string dir = Path.Combine(TestPaths.CorePk3Dir, "models", "player");
+        if (!Directory.Exists(dir)) return;
+        var infos = Directory.GetFiles(dir, "*.iqm_0.txt");
+        Assert.NotEmpty(infos);
+        foreach (string info in infos)
+        {
+            string path = info[..^6];
+            var iqm = IqmReader.Read(File.ReadAllBytes(path));
+            var groups = FrameGroups.Parse(File.ReadAllText(path + ".framegroups"));
+            var model = new IqmSkeletalModel(iqm);
+            var mgr = new SkeletonManager();
+            int bind = mgr.Create(model);
+            var cfg = PlayerSkeletonConfig.FromModelInfo(ModelInfoParser.Parse(File.ReadAllText(info)), mgr, bind);
+            var sk = new PlayerSkeleton(mgr, model, cfg);
+            var anim = new PlayerAnimation(iqm, groups, true);
+            int wrist = mgr.FindBone(bind, "hand_L"), elbow = mgr.FindBone(bind, "forearm_L");
+            int arm = mgr.FindBone(bind, "upperarm_L");
+            Vector3 Grip()
+            {
+                var tag = sk.GetBoneAbs(cfg.BoneWeapon);
+                return tag.ToRigid().InverseOrthonormal().Transform(sk.GetBoneAbs(wrist).Origin) / tag.Up.Length();
+            }
+
+            var e = new Entity { Flags = EntFlags.OnGround };
+            var idle = new SkeletonAnim(groups[7].FirstFrame);
+            sk.FromLayers(idle, idle, 0, false);
+            Vector3 grip = Grip();
+            const float dt = 1f / 60;
+            for (int i = 0; i < 120; i++)
+            {
+                e.Velocity = i switch
+                {
+                    0 => default, < 45 => new(320, 0, 0), < 49 => new(0, -320, 0),
+                    < 53 => new(-320, 0, 0), < 86 => new(0, 320, 0), _ => new(320, 0, 0)
+                };
+                e.Flags = i is >= 78 and < 104 ? 0 : EntFlags.OnGround;
+                e.UpperAction = i is >= 25 and < 56 ? (byte)A.Shoot : (byte)0;
+                e.AnimActionTime = 25 * dt;
+                var (lo, hi) = anim.Pose(e, false, false, dt, i * dt);
+                sk.FromAnimation(lo, hi, 0, false, anim);
+                var flat = sk.GetBoneAbs(cfg.BoneWeapon).ToRigid();
+                var socket = sk.GetBoneRel(cfg.BoneWeapon);
+                var length = Vector3.Distance(sk.GetBoneAbs(arm).Origin, sk.GetBoneAbs(elbow).Origin);
+                float pitch = i % 2 == 0 ? 70 : -70;
+                sk.FromAnimation(lo, hi, pitch, false, anim);
+                var raised = sk.GetBoneAbs(cfg.BoneWeapon).ToRigid();
+                var expected = Vector3.Transform(flat.Fwd, Quaternion.CreateFromAxisAngle(Vector3.UnitY, pitch * MathF.PI / 180));
+                Assert.True(Vector3.Distance(expected, raised.Fwd) < 0.002f, $"{path} aim {i}");
+                Assert.Equal(socket.Fwd, sk.GetBoneRel(cfg.BoneWeapon).Fwd);
+                float raisedLength = Vector3.Distance(sk.GetBoneAbs(arm).Origin, sk.GetBoneAbs(elbow).Origin);
+                Assert.True(MathF.Abs(raisedLength - length) < 0.001f, $"{path} upper arm {i}");
+                float gap = Vector3.Distance(grip, Grip());
+                Assert.True(gap < 1.5f, $"{path} frame {i} support drift {gap}");
+            }
+
+            e.Velocity = default;
+            e.UpperAction = (byte)A.Taunt;
+            e.AnimActionTime = 2;
+            var gesture = anim.Pose(e, false, false, 0.5f, 2.5f, blendTime: 0);
+            sk.FromAnimation(gesture.Lower, gesture.Upper, 0, false, anim);
+            Vector3 released = sk.GetBoneAbs(wrist).Origin;
+            sk.FromLayers(gesture.Lower, gesture.Upper, 0, false);
+            Assert.True(Vector3.Distance(released, sk.GetBoneAbs(wrist).Origin) < 0.002f, path);
+        }
     }
 
     [Fact]

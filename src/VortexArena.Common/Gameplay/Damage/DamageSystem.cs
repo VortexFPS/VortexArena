@@ -791,6 +791,11 @@ public sealed class DamageSystem : IDamageSystem
         // the MutatorHooks.GiveFragsForKill chain (declared for this purpose) must be Called from there to be
         // able to rewrite the score. The chain + its args exist; wiring the Scores.Obituary Call site is the
         // one cross-boundary step (Scores.cs is owned by the scoring task). See the T3 report.
+        // Replay match events: the kill is reported before the death bus, so a carrier kill and the drop it causes
+        // (raised by the gametype's death handler) follow it in the stream.
+        if (victim is Player || (attacker is Player && victim.ClassName == "monster"))
+            MatchEvents.RaiseDeath(victim, attacker, deathType);
+
         var death = new DeathEvent
         {
             Victim = victim,

@@ -794,6 +794,7 @@ public partial class ProjectileRenderer : Node3D
             // leaves view, making the trail vanish/flicker. Pin a generous box so the smoke stays drawn.
             VisibilityAabb = new Aabb(new Vector3(-256f, -256f, -256f), new Vector3(512f, 512f, 512f)),
         };
+        DeterministicParticles.Apply(p); // [T65] fixed GPU seed under capture
 
         if (!_trailResCache.TryGetValue(desc.Type, out (ParticleProcessMaterial Proc, Mesh Mesh) res))
         {

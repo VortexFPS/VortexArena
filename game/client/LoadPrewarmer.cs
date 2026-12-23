@@ -994,12 +994,12 @@ internal sealed class LoadPrewarmer : IDisposable
 
         public bool Wait(int timeoutMs)
         {
-            long deadline = Stopwatch.GetTimestamp() + (long)timeoutMs * Stopwatch.Frequency / 1000L;
+            long deadline = Stopwatch.GetTimestamp() + (long)timeoutMs * Stopwatch.Frequency / 1000L; // capture-audit: a load-time wait timeout, before any capture frame
             lock (_gate)
             {
                 while (_pending > 0 && !_cancelled)
                 {
-                    long remMs = (deadline - Stopwatch.GetTimestamp()) * 1000L / Stopwatch.Frequency;
+                    long remMs = (deadline - Stopwatch.GetTimestamp()) * 1000L / Stopwatch.Frequency; // capture-audit: a load-time wait timeout, before any capture frame
                     if (remMs <= 0)
                         return false;
                     Monitor.Wait(_gate, (int)remMs);

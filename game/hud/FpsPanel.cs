@@ -112,17 +112,21 @@ public partial class FpsPanel : HudPanel
     /// </summary>
     private static int s_showModeVer = int.MinValue;
     private static int s_showModeCached;
+    private static bool s_showModeCapture;
     private static readonly bool s_isDebugBuild = OS.IsDebugBuild();
 
     private static int ShowMode()
     {
         int ver = Menu.MenuState.Cvars.ChangeVersion;
-        if (ver != 0 && ver == s_showModeVer)
+        bool capture = VideoCaptureHook.Active;
+        if (ver != 0 && ver == s_showModeVer && capture == s_showModeCapture)
             return s_showModeCached;
         int mode = ShowToggleMode("showfps", "cl_showfps");
-        if (mode == 0 && s_isDebugBuild && ShowToggleUntouched("showfps", "cl_showfps"))
+        // [T65] Not in a capture render child: the counter is wall-clock speed and would differ in every render.
+        if (mode == 0 && s_isDebugBuild && !capture && ShowToggleUntouched("showfps", "cl_showfps"))
             mode = 1;
         s_showModeVer = ver;
+        s_showModeCapture = capture;
         s_showModeCached = mode;
         return mode;
     }

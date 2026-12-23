@@ -118,6 +118,31 @@ public sealed class HudNotifications
     /// and the countdown count).
     /// </summary>
     public void OnNotification(Notification? notif, MsgType type, string text, string[] strs, float[] flts)
+        => Route(notif, type, text, strs, flts, ageSeconds: 0, silent: false);
+
+    /// <summary>
+    /// [T76] Re-apply a recorded notification after a replay seek (spec §7, "same picture after any seek"): the
+    /// visible state (kill-feed line, centerprint, title) is restored <paramref name="ageSeconds"/> into its
+    /// lifetime, and nothing audible happens — the announcer line of a frag 3 s ago must not play again on every
+    /// scrub. Everything else routes exactly like a live notification, so the rebuilt feed is the live one.
+    /// </summary>
+    public void OnNotificationRebuild(Notification? notif, MsgType type, string text, string[] strs, float[] flts,
+        float ageSeconds)
+        => Route(notif, type, text, strs, flts, ageSeconds, silent: true);
+
+    /// <summary>[T76] Drop the transient notification state of the instant a replay jumped away from: kill-feed
+    /// lines, centerprint messages and queued announcer plays. The centerprint TITLE stays — it is set once at match
+    /// start, long before any rebuild window, and belongs to the match rather than to an instant.</summary>
+    public void ClearTransients()
+    {
+        _hud.Notify.Clear();
+        _hud.CenterPrint.ClearAll();
+        _announcerQueue.Clear();
+        _queueNextTime = 0;
+    }
+
+    private void Route(Notification? notif, MsgType type, string text, string[] strs, float[] flts,
+        float ageSeconds, bool silent)
     {
         // QC ARG_CS key-bind tokens (pass_key/nade_key/join_key): the server formatted these to a sentinel
         // because only the client knows its binds (Base resolves them CSQC-side via getcommandkey). Swap each
@@ -128,12 +153,14 @@ public sealed class HudNotifications
         switch (type)
         {
             case MsgType.Center:
-                ShowCenter(notif, text, flts);
+                ShowCenter(notif, text, flts, ageSeconds);
                 break;
             case MsgType.Info:
-                ShowInfo(notif, text, strs, flts);
+                ShowInfo(notif, text, strs, flts, ageSeconds, silent);
                 break;
             case MsgType.Annce:
+                if (silent)
+                    break; // a rebuild restores what is SEEN; the voice belonged to the moment, which has passed
                 // QC Create_Notification_Entity_Annce (all.qc:402) + Local_Notification (all.qc:1193): honor
                 // notification_ANNCE_* (0=never, 1=gentle-off, 2=always) and notif.Queuetime (nent_queuetime).
                 if (NotificationRouting.ShouldPlayAnnouncer(notif,
@@ -146,7 +173,7 @@ public sealed class HudNotifications
                 if (string.IsNullOrEmpty(text))
                     _hud.CenterPrint.ClearAll();
                 else
-                    _hud.CenterPrint.Kill(text);
+                    _hud.CenterPrint.Kill(text, ageSeconds); // [T76] a rebuilt kill is backdated like the push it retracts
                 break;
             case MsgType.CenterTitle:
                 // QC centerprint_SetTitle/_ClearTitle (announcer.qc Announcer_Gamestart): the gametype-name title
@@ -164,7 +191,7 @@ public sealed class HudNotifications
                 // QC raw centerprint() builtin (chat /tell, map/trigger .message, target_print, MOTD): push the
                 // literal text via centerprint_AddStandard (no cpid group).
                 if (!string.IsNullOrEmpty(text))
-                    _hud.CenterPrint.Add(text);
+                    _hud.CenterPrint.Add(text, ageSeconds);
                 break;
             default:
                 // MSG_MULTI/MSG_CHOICE are fanned out server-side into INFO/CENTER/ANNCE before the wire, so
@@ -227,7 +254,7 @@ public sealed class HudNotifications
     //  MSG_CENTER
     // =====================================================================================
 
-    private void ShowCenter(Notification? notif, string text, float[] flts)
+    private void ShowCenter(Notification? notif, string text, float[] flts, float ageSeconds = 0)
     {
         if (string.IsNullOrWhiteSpace(text))
             return;
@@ -250,7 +277,7 @@ public sealed class HudNotifications
                   : (flts.Length > 0 ? Math.Max(0, (int)flts[0]) : -1);
         }
 
-        _hud.CenterPrint.Push(text, duration, cpid, count);
+        _hud.CenterPrint.Push(text, duration, cpid, count, ageSeconds);
     }
 
     /// <summary>QC notification_item_centerprinttime (common/notifications/all.qh:310). The display time of
@@ -307,13 +334,15 @@ public sealed class HudNotifications
     //  MSG_INFO  (kill feed + info lines)
     // =====================================================================================
 
-    private void ShowInfo(Notification? notif, string text, string[] strs, float[] flts)
+    private void ShowInfo(Notification? notif, string text, string[] strs, float[] flts, float ageSeconds = 0,
+        bool rebuild = false)
     {
         InfoRouteResult route = NotificationRouting.RouteInfo(
             notif, text, strs, flts,
             name => VortexArena.Game.Menu.MenuState.Cvars.GetString(name));
 
-        if (route.PrintConsole || route.PrintChat)
+        // [T76] A replay rebuild restores the kill feed only: the console and chat already hold this line.
+        if (!rebuild && (route.PrintConsole || route.PrintChat))
         {
             // QC Create_Notification_Entity_InfoCenter applies CCR() before print(); expand ^BG/^K1/^F1.. to
             // engine ^0..^9 codes so both ConsoleOverlay (Log.ToBBCode) and ChatPanel render true colors.
@@ -328,7 +357,7 @@ public sealed class HudNotifications
         // with both an icon and hudargs push to NotifyPanel. Iconless MSG_INFO lines stay in console/chat.
         if (route.PushHudNotify)
             _hud.Notify.Push(string.IsNullOrEmpty(route.HudAttacker) ? null : route.HudAttacker,
-                route.HudVictim, route.HudIcon);
+                route.HudVictim, route.HudIcon, ageSeconds);
     }
 
     // =====================================================================================
@@ -348,7 +377,7 @@ public sealed class HudNotifications
         if (string.IsNullOrWhiteSpace(soundName) || AnnouncerVolume <= 0f)
             return;
 
-        double now = Time.GetTicksMsec() / 1000.0;
+        double now = VortexArena.Game.Client.VisualClock.Seconds; // [T65] capture clock under video capture
 
         // QC: if (queue_time == 0) queue_time = soundlength(AnnouncerFilename(notif.nent_snd)).
         double spacing = queueTime;
@@ -382,7 +411,7 @@ public sealed class HudNotifications
     {
         if (_announcerQueue.Count == 0)
             return;
-        double now = Time.GetTicksMsec() / 1000.0;
+        double now = VortexArena.Game.Client.VisualClock.Seconds; // [T65] capture clock under video capture
         // QC: if (!notif_queue_length || notif_queue_time[0] > time) return;
         if (_announcerQueue[0].ScheduledTime > now)
             return;

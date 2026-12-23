@@ -43,6 +43,9 @@ namespace VortexArena.Game.Client;
 ///         Off by default because reading them syncs the main thread against the render thread every frame;
 ///         the perf scripts turn it on. See <see cref="RenderTimeEnabled"/>.</item>
 ///   <item><c>cl_frameprofiler_dump</c> — transient: writes the forensic ring to <c>frameprofile_ring.csv</c>.</item>
+///   <item><c>cl_frameprofiler_watch</c> — space-separated scope names (top-level or nested) printed every window
+///         as <c>[frameprofile] watch:</c> with their per-frame mean and worst frame to 0.001 ms, even when far too
+///         small for the top-10 <c>ms/frame</c> line (which stops at 0.05 ms). For measuring a small new system.</item>
 /// </list></para>
 ///
 /// <para><b>Hotkey.</b> <c>Ctrl+F11</c> toggles the expanded overlay — top live scopes
@@ -125,6 +128,11 @@ public partial class FrameProfiler : CanvasLayer
           // overlay (showfps — DP draws it from SCR_DrawScreen, so it exists at the menu too) and the drop-down
           // console (which early-outs while closed, but animates its scrolling conback layers while open).
           "engineoverlay", "console",
+          // [T65] Video capture: the render child's hook (ready watchdog; the drive itself runs inside replay.drive)
+          // and the capture runner's poll of its worker. Both near zero, both absent outside a capture. Plus the
+          // render child's particle restart watch (DeterministicParticles) and the same-frame second look at the
+          // materials of nodes that entered the tree (DeterministicShaders), both run from frame_pre_draw.
+          "capture", "capture.runner", "capture.particles", "capture.shaders",
           // The mod sandbox: one call into the guest per frame (specs/modding.md). No-op with no mod loaded,
           // but a loaded mod may legitimately spend its whole frame budget here, and that must show as its
           // own line rather than as proc:other.
@@ -132,7 +140,11 @@ public partial class FrameProfiler : CanvasLayer
           // Legacy compatibility mode: the whole client frame of a session on a stock Xonotic server -
           // the DarkPlaces protocol pump plus the server's own client program on the QuakeC VM
           // (specs/legacy-compat.md). Measured at ~4 ms a frame in the interpreter before anything is
-          // drawn, so it has to be its own line. Absent outside a legacy session.
+          // drawn, so it has to be its own line. Absent outside a legacy session. [T81] A recording's time
+          // controls ("legacy.timeline": the seeks, which restart, fast-forward and warm up the playback) and its
+          // camera director ("legacy.camera": evaluated inside RenderScene) have scopes of their own that are
+          // NESTED in this one, and are deliberately not listed here: a top-level entry would count them twice.
+          // So has [T65 x T75] a .dem video capture's drive ("legacy.capture": the fixed step and its seek).
           "legacy",
           // Xonotic's own menu program (menu.dat on the QuakeC VM, game/legacy/LegacyMenu.cs): m_draw runs
           // every frame while that menu exists, over a session or on its own. Absent unless --legacy-menu
@@ -146,7 +158,39 @@ public partial class FrameProfiler : CanvasLayer
           "legacy-server",
           // The unattended-run frame counter (BenchCounter): one timestamp and one array store a frame, and
           // only present on a --quit-after-seconds run.
-          "bench" };
+          "bench",
+          // [T76] Demo replay: the time-control bar. Ticks every frame of a replay and nowhere else. (The replay
+          // spectator camera's own "spectator.cam" scope went away with T77: SpectatorCamera has no per-frame work
+          // now; its FreeFly/Follow evaluation is the camera host's, counted under "camhost".)
+          "replay.bar",
+          // [match events, 2026-12-21] The replay bar's event strip (ReplayControlBar → ReplayEventStrip): places the
+          // strip, works out whose events show, and lays the icons out again only when one of those changed. Run after
+          // "replay.bar" has closed, so it is its own line, not part of the bar's. (Its icon drawing is the renderer's.)
+          "replay.events",
+          // [T77] The camera-director host (CameraDirectorHost): evaluates the active camera director (replay
+          // free fly / follow, and the live-spectate seam) and writes its pose onto the camera. Its own node,
+          // so its own line; idle (an early-out) outside a replay unless cl_camera_director is set.
+          // [T79] The action camera's evaluation is the nested scope "actioncam" (ActionCamDirector.ProfScope),
+          // deliberately NOT listed here: it runs inside camhost (or inside the legacy renderer's frame), so
+          // listing it would count its time twice when proc:other is computed. It shows as its own line in the tree.
+          "camhost",
+          // [T75] Camera-path authoring in a replay (CampathDriver): the flight recorder's sample and the first-person
+          // body hide, after the camera host. Near zero; present only in a native replay.
+          "campath",
+          // [T75 part 2] The camera-path editor overlay (CinematicEditor): its panel refresh and the in-world path
+          // gizmo rebuild, both only when the script changed. Ticks only while the editor is open in a replay.
+          "campath.editor",
+          // [T75 follow-up] The camera-path panel over a legacy .dem playback (CampathPickerPanel): the player picker,
+          // Save As / Load. Redraws only when the script, the selection or the shot at the playhead changed; ticks
+          // only while the panel is open.
+          "campath.panel",
+          // [T80 F2] The relay process's uplink listener (RelayService): polls the match server's link, files the
+          // received frames into the relay's buffer and recording, acks. Its own node for the whole run of a relay
+          // and absent everywhere else. (The match server's side, "relay.uplink", and the relay host's viewer drive,
+          // "relay.drive", are NESTED in ng.process / replay.drive and deliberately not listed: they would count
+          // twice. Likewise [T80] the relay host's per-viewer control-bar state, "relay.timeline", nested in
+          // server.tick, and a relay viewer's client-side bar pump, "relay.viewerbar", nested in ng.process.)
+          "relay" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
           // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.
@@ -175,7 +219,7 @@ public partial class FrameProfiler : CanvasLayer
     private double _snapshotClock;      // accumulates ms for the periodic snapshot
     private bool _defaultsRegistered;
 
-    private readonly Stopwatch _sessionSw = Stopwatch.StartNew();
+    private readonly Stopwatch _sessionSw = Stopwatch.StartNew(); // capture-audit: profiler session clock: what it measures
     private double SessionSeconds => _sessionSw.Elapsed.TotalSeconds;
 
     // ---- forensic frame records (the hitch-attribution ring) --------------------------------------------------
@@ -289,6 +333,11 @@ public partial class FrameProfiler : CanvasLayer
     // (perf-investigation) per-scope inclusive-ms summed over the snapshot window → a steady-state top-scope
     // breakdown printed each snapshot, so every experiment yields comparable per-frame averages without a hitch.
     private readonly Dictionary<string, double> _windowScopeMs = new();
+    // cl_frameprofiler_watch: the watched scopes' worst single frame in the window (their mean comes from
+    // _windowScopeMs). Parsed only when the cvar's text changes.
+    private readonly Dictionary<string, double> _windowWatchMax = new();
+    private string _watchText = "";
+    private string[] _watch = Array.Empty<string>();
     private readonly Dictionary<string, double> _windowScopeAlloc = new();   // bytes per scope this window (GC audit)
     private int _initGc0, _initGc1, _initGc2;
     private double _initGcPauseMs;
@@ -329,7 +378,7 @@ public partial class FrameProfiler : CanvasLayer
         _lastGcPauseMs = _initGcPauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
 
         ArmCensusSweep();   // first incremental sweep starts now, so the first snapshot has real numbers
-        _launchWall = DateTime.Now;
+        _launchWall = DateTime.Now; // capture-audit: profiler capture file timestamp
 
         _view = new FrameProfilerGraph { Name = "Graph", Visible = false };
         CanvasLayerDetach.SetActive(this, false);
@@ -685,6 +734,9 @@ public partial class FrameProfiler : CanvasLayer
             // (perf-investigation) sum into the snapshot window for the steady-state top-scope dump.
             _windowScopeMs.TryGetValue(kv.Key, out double ws);
             _windowScopeMs[kv.Key] = ws + kv.Value;
+            if (_watch.Length > 0 && Array.IndexOf(_watch, kv.Key) >= 0
+                && (!_windowWatchMax.TryGetValue(kv.Key, out double wm) || kv.Value > wm))
+                _windowWatchMax[kv.Key] = kv.Value;
             // (GC audit 2026-08-03) same aggregation for ALLOCATION, so the snapshot can print a
             // steady-state allocator census (KB/s per scope) instead of only hitch-frame samples.
             if (bytes > 0)
@@ -725,7 +777,7 @@ public partial class FrameProfiler : CanvasLayer
         // OverlayRedrawHz, and at once when its size changes (F11), so every capture taken with the profiler
         // on stops paying for its own picture. The numbers it shows are the same ones, a few frames older.
         var wantSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: profiler overlay redraw throttle; the overlay is pinned off in a render child
         bool resized = wantSize != _overlaySize;
         if (resized)
         {
@@ -733,7 +785,7 @@ public partial class FrameProfiler : CanvasLayer
             _view.CustomMinimumSize = wantSize;
             _view.Size = wantSize;
         }
-        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz)
+        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz) // capture-audit: profiler overlay redraw throttle (off in a render child)
         {
             _overlayDrawnAt = nowTicks;
             _view.QueueRedraw();
@@ -1076,6 +1128,7 @@ public partial class FrameProfiler : CanvasLayer
             }
             Emit(sb.ToString(), toConsole: false);
         }
+        EmitWatched();
 
         // (GC audit 2026-08-03) The steady-state ALLOCATOR census: top scopes by bytes over the window,
         // as KB/s — the evidence line for the 15 MB/s ambient churn (hitch trees only sample the hitch
@@ -1101,6 +1154,8 @@ public partial class FrameProfiler : CanvasLayer
 
         _windowHist.Reset();
         _windowScopeMs.Clear();
+        _windowWatchMax.Clear();
+        RefreshWatchList();
         _windowScopeAlloc.Clear();
         Array.Clear(_windowHitchByClass);
         _windowRecovery = 0;
@@ -1645,8 +1700,8 @@ public partial class FrameProfiler : CanvasLayer
 
     private static double BudgetMs()
     {
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency)
+        long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: profiler budget re-read throttle; only colours the profiler graph
+        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency) // capture-audit: profiler budget re-read throttle
             return _budgetMs;
         double hz = DisplayServer.ScreenGetRefreshRate();
         if (!(hz > 1.0)) hz = 60.0;   // also catches NaN (a display server that reports no rate, e.g. Xvfb)
@@ -1687,6 +1742,36 @@ public partial class FrameProfiler : CanvasLayer
         cvars.Register("cl_frameprofiler_rendertime", "0");
         // Transient trigger (NOT archived): `set cl_frameprofiler_dump 1` writes the forensic ring CSV + re-arms.
         cvars.Register("cl_frameprofiler_dump", "0");
+        // Scopes to print every window to 0.001 ms (see the class summary); empty = none.
+        cvars.Register("cl_frameprofiler_watch", "");
+    }
+
+    /// <summary>Re-read <c>cl_frameprofiler_watch</c> (once a window; parses only when its text changed).</summary>
+    private void RefreshWatchList()
+    {
+        string text = ClientCvars()?.GetString("cl_frameprofiler_watch") ?? "";
+        if (text == _watchText)
+            return;
+        _watchText = text;
+        _watch = text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    /// <summary>The <c>cl_frameprofiler_watch</c> line: each watched scope's mean per frame over the window and its
+    /// worst frame. A scope that never ran in the window prints 0.</summary>
+    private void EmitWatched()
+    {
+        if (_watch.Length == 0 || _windowHist.Count == 0)
+            return;
+        var sb = new StringBuilder("[frameprofile] watch: ");
+        for (int i = 0; i < _watch.Length; i++)
+        {
+            _windowScopeMs.TryGetValue(_watch[i], out double total);
+            _windowWatchMax.TryGetValue(_watch[i], out double max);
+            if (i > 0) sb.Append("  ");
+            sb.Append(_watch[i]).Append(' ').Append((total / _windowHist.Count).ToString("0.000"))
+              .Append(" (max ").Append(max.ToString("0.000")).Append(')');
+        }
+        Emit(sb.ToString(), toConsole: false);
     }
 
     /// <summary>Effective mode: 0 off / 1 graph+hitch-log+record / 2 +console snapshot. Debug-default-on.</summary>
@@ -1696,6 +1781,7 @@ public partial class FrameProfiler : CanvasLayer
     private static int s_modeVer = int.MinValue;
     private static int s_modeCached;
     private static bool s_rtCached;
+    private static bool s_modeCapture;
 
     private static void RefreshModeCache()
     {
@@ -1703,17 +1789,20 @@ public partial class FrameProfiler : CanvasLayer
         if (cv is null)
         {
             s_modeCvars = null;
-            s_modeCached = s_isDebugBuild ? 1 : 0;
+            s_modeCached = s_isDebugBuild && !VideoCaptureHook.Active ? 1 : 0;
             s_rtCached = false;
             return;
         }
         int ver = cv.ChangeVersion;
-        if (ReferenceEquals(cv, s_modeCvars) && ver != 0 && ver == s_modeVer)
+        bool capture = VideoCaptureHook.Active;
+        if (ReferenceEquals(cv, s_modeCvars) && ver != 0 && ver == s_modeVer && capture == s_modeCapture)
             return;
         s_modeCvars = cv;
         s_modeVer = ver;
+        s_modeCapture = capture;
         int m = (int)cv.GetFloat("cl_frameprofiler");
-        if (m == 0 && s_isDebugBuild && !cv.IsModified("cl_frameprofiler"))
+        // [T65] Not in a capture render child: the graph is wall-clock frame times, different in every render.
+        if (m == 0 && s_isDebugBuild && !capture && !cv.IsModified("cl_frameprofiler"))
             m = 1;
         s_modeCached = m;
         s_rtCached = cv.GetFloat("cl_frameprofiler_rendertime") != 0f;
@@ -1883,7 +1972,7 @@ internal sealed class PhaseWatchdog
             }
             long seq = Prof.FrameSeq;
             long started = Prof.FrameStartTicks;
-            double elapsed = Prof.SpanMs(Stopwatch.GetTimestamp() - started);
+            double elapsed = Prof.SpanMs(Stopwatch.GetTimestamp() - started); // capture-audit: profiler hitch sampler thread: measures frame time
             if (elapsed >= SampleThresholdMs)
             {
                 string phase = Prof.MainPhase ?? "(unscoped)";

@@ -77,6 +77,16 @@ public sealed class ConfigInterpreter
         "maxplayers",
         "defer", "wait", "echo", "toggle", "cycle", "inc", "dec", "play", "play2", "playall",
         "cd", "sv_startdownload", "prvm_language", "fpredict", "fdisconnect", "togglemenu",
+        // The demo, camera-path, capture and relay commands live on the running world, not here: without an entry,
+        // `demo_seek 30` minted a cvar named demo_seek and the replay keys (demo_speed -1, demo_seek +5) did nothing.
+        // ReplayConsoleRoutingTests holds this in step with what game/net registers.
+        "record", "playdemo", "stop", "capture", "relay_status",
+        "demo_pause", "demo_seek", "demo_speed", "demo_slower", "demo_faster", "demo_step", "demo_time", "demo_at",
+        "demo_at_clear", "demo_bind", "demo_unbind", "demo_live", "demo_markers", "demo_bookmark",
+        "demo_bookmark_next", "demo_bookmark_prev",
+        "campath_new", "campath_load", "campath_save", "campath_list", "campath_info", "campath_key", "campath_shot",
+        "campath_play", "campath_stop", "campath_record", "campath_goto", "campath_select", "campath_players",
+        "campath_rename", "campath_undo", "campath_redo", "campath_edit", "campath_bind", "campath_unbind",
         "alias", "unalias", "exec", "set", "seta", // builtins (already handled; listed for completeness)
     };
 

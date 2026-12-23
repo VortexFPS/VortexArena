@@ -14,6 +14,7 @@ using VortexArena.Game.Loaders;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Presentation;
 using VortexArena.Legacy.Protocol;
+using VortexArena.Legacy.Replay;
 using VortexArena.QuakeC;
 using NVec3 = System.Numerics.Vector3;
 
@@ -208,6 +209,28 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         ReleaseAllProxies();
     }
 
+    // [T81] Which levels of a restarted recording keep the shown map, pass through, or load (KeepLoadedWorldForNextLevel).
+    private readonly VortexArena.Legacy.Replay.LegacyRestartWorldKeeper _restartKeeper = new();
+
+    /// <summary>
+    /// [T81] A demo playback is restarting (a backward seek, a video capture's seek) towards level
+    /// <paramref name="targetLevel"/> of the recording: the levels before it pass through without touching the
+    /// shown world, and the target level keeps the map and what was built for it if it names the map being shown
+    /// (LegacyRestartWorldKeeper). Any other map loads as usual. <see cref="EndRestart"/> after the seek.
+    /// </summary>
+    public void KeepLoadedWorldForNextLevel(int targetLevel = 0) => _restartKeeper.Arm(_state?.WorldModel, targetLevel);
+
+    /// <summary>
+    /// [T65 x T81] The restart's seek is over: a level it stopped in but only passed through (the recording held
+    /// fewer stamped levels than it began) is loaded now. Returns true when it was.
+    /// </summary>
+    public bool EndRestart()
+    {
+        if (!_restartKeeper.Disarm() || _state is not { } state) return false;
+        LoadLevel(state, state.WorldModel, first: false, preloaded: false);
+        return true;
+    }
+
     /// <summary>
     /// A level begins (svc_serverinfo): its map is parsed once and used three ways - collision for the
     /// program's traces, the render geometry, and the particle system's own collision. This runs inside
@@ -224,6 +247,32 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         bool first = _levelsBegun++ == 0;
         bool preloaded = first && _preloadedWorld is { } ready && ready == map && _mapRoot is not null;
         _preloadedWorld = null;
+        // [T81] A demo's backward seek restarts the recording, which begins the level being shown again: the map, the
+        // models built for it and the parsed model data stay (rebuilding them froze the frame for seconds). What
+        // belonged to the old program goes - its entities (the new program numbers its own), the statics and every
+        // sound (the signon sends the statics again). [T65] The levels before the target are read through without
+        // loading them: their maps would be thrown away by the next serverinfo, and loading them tore down the shown
+        // map, so the target level loaded again after the seek, on frames a capture cannot repeat.
+        LegacyRestartLevel restart = first
+            ? LegacyRestartLevel.Load
+            : _restartKeeper.OnLevel(map, _mapRoot is not null && _worldError is null && !state.LevelLoadDeferred);
+        if (restart != LegacyRestartLevel.Load)
+        {
+            ReleaseAllProxies();
+            _staticEntities.Clear();
+            StopAllSounds();
+            _refdef.Reset();
+            _note(restart == LegacyRestartLevel.Keep
+                ? $"map \"{map}\" kept: the recording restarted on the level it was showing"
+                : $"map \"{map}\" read through: the restarted recording is on its way to a later level");
+            return;
+        }
+        LoadLevel(state, map, first, preloaded);
+    }
+
+    // The part of BeginLevel that loads the level's map and starts its precache (EndRestart too).
+    private void LoadLevel(CsqcClientState state, string map, bool first, bool preloaded)
+    {
         if (!first)
         {
             CancelPrecache();
@@ -408,7 +457,8 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         EndSceneFrame();
         LastDrawCommands = DrawList.Count;
         ApplyAblation();
-        if (s_noHud) DrawList.Clear();
+        // [T81] A camera director's view is not the recorded player's eye: no HUD over it.
+        if (s_noHud || !VortexArena.Legacy.Replay.LegacyCameraView.ShowsHud(CameraOverridden)) DrawList.Clear();
         _drawLayer.Present(Canvas);
         UpdateSounds();
     }

@@ -143,6 +143,14 @@ public sealed partial class Commands
     /// </summary>
     public Action<Player, string>? ChatToPlayer { get; set; }
 
+    /// <summary>
+    /// [T78] Optional demo-recording tap for chat: called ONCE per delivered public/team/spectator message (not per
+    /// recipient) with the QC <c>teamsay</c> value (0 public, &gt;0 team, &lt;0 spectator) and the line recipients saw.
+    /// Private <c>tell</c> messages, minigame-session chat and the faked muted/flood lines never reach it. The host
+    /// decides whether the active recording may keep it (VortexArena.Net.Demo.DemoChatPolicy).
+    /// </summary>
+    public Action<int, string>? ChatRecorded { get; set; }
+
     /// <summary>[T46] Optional server-console echo sink — QC <c>dedicated_print(text)</c>. The chat engine echoes
     /// each delivered public/team/private line to the SERVER console through this (distinct from a client print).</summary>
     public Action<string>? ChatConsole { get; set; }
@@ -1755,7 +1763,13 @@ public sealed partial class Commands
         // and the editor's "EDIT is where you live" gate — while the auto-join path honored all of them.
         // An already-live (dead) player is a respawn, not a join, and QC lets that through unchecked.
         if (p.IsObserver && !_world.Clients.JoinAllowed(p, _world.Time))
+        {
+            // [T80] A watch-only connection is the one refusal with nothing to wait for, so it is the one that
+            // says why (the gametype gates stay silent, as in QC).
+            if (_world.Clients.InfoOf(p)?.SpectatorOnly == true)
+                ctx.Print(ClientManager.SpectatorOnlyJoinRefusal);
             return true;
+        }
         if (!p.IsObserver && _world.Clients.ClanArenaRoundInProgress)
             return true;
         // QC Join_Try (client.qc:2274): a non-INGAME client in g_playban_list cannot (re)join — the play-ban's
@@ -1874,6 +1888,16 @@ public sealed partial class Commands
     private bool CmdSpectate(CommandContext ctx)
     {
         if (ctx.Caller is null) { ctx.Print("spectate is a client command"); return true; }
+        // [T80] Admitted to a server that takes no spectators (sv_maxspectators 0 / a relay): staying in the match
+        // was the condition of getting in. Point at the relay, where watching is allowed, when there is one.
+        if (_world.Clients.InfoOf(ctx.Caller)?.MustPlay == true)
+        {
+            string relay = Cvars.String("sv_relay_address").Trim();
+            ctx.Print(relay.Length > 0
+                ? $"{ClientManager.MustPlaySpectateRefusal} Watch through its relay: connect {relay}"
+                : ClientManager.MustPlaySpectateRefusal);
+            return true;
+        }
         if (!Cvars.Bool("sv_spectate")) { ctx.Print("Spectating is not allowed."); return true; }
         Player p = ctx.Caller;
         if (_world.GameType is ClanArena && ctx.ArgCount >= 2)

@@ -37,6 +37,52 @@ Full technical specification and remaining checklist: **[`planning/specs/legacy-
 
 ---
 
+## Playing a DarkPlaces recording (`.dem`), with time controls (T81)
+
+```bash
+"$GODOT" --path . --legacy-data <Xonotic data dir> --legacy-demo <file.dem>
+```
+
+A recording chosen in Xonotic's own menu (or named with `--legacy-demo`) gets the native replay's time controls
+in the console, over a timeline of its own: `demo_pause`, `demo_seek <seconds|m:ss|+rel|-rel|pct%>`,
+`demo_speed <0.25..4>` (0 pauses; `host_timescale` multiplies in), `demo_slower` / `demo_faster`,
+`demo_step [ticks]`, `demo_time`, `demo_at <time> <command…>` / `demo_at_clear`, and `demo_restart`. A seek
+forward reads ahead silently; a seek back starts the playback again and reads forward to the target (no smooth
+rewind: a negative speed is refused). Either way the last second before the target is played with the client
+program drawing unseen, so the first frame after a seek is the picture linear play shows there. `demo_step` moves
+one recorded frame at a time. A menu-started recording holds on its last frame; a `--legacy-demo` run still ends
+when the recording does. With `VORTEX_LEGACY_TIMEDEMO` set (a timedemo) there are no time controls. A recording
+cannot run these commands itself (stuffed text or its client program, however spelled), and the cvars it sets are
+taken back when a seek restarts it.
+
+`camera_director freefly` (or `follow`, or `action`; `camera_director none` gives the view back) replaces the
+recorded player's view with a camera director's: no HUD, no viewmodel, the listener at the camera. A name that is
+not registered in legacy playback (`camera_director list`) leaves the recording's own view untouched.
+`camera_follow [next|prev|<n>]` picks who `follow` and `action` watch. `action` is the action camera (T79, see
+[Demos](DEMOS.md#camera-directors-and-the-action-camera-t79)): it uses the map's PVS for rooms, the recording
+player's own view angles for what they look at (other players: their body's facing), and the same
+`cl_actioncam_*` cvars (registered by the playback itself, so they can be set and Tab-completed in the session
+console even when no native game ran first). Live connections to stock servers do not offer it yet. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
+
+**Camera paths (T75)** work over a `.dem` too: the `campath_*` commands (see
+[Demos & Video Capture → Camera paths](DEMOS.md#camera-paths-t75-scripted-cameras-over-a-demo)) build and preview a
+script against the recording's timeline, and `camera_director campath` (or `campath_play`) plays it. Player ids are
+the recording's entity numbers (1 to maxclients; names come from the scoreboard). Two differences from `.xgd`: a
+DarkPlaces playback only knows "now", so chase smoothing is off, a blend looks back at the present, and an `action`
+shot is the interactive action camera stepped at the playhead (its cuts depend on where you started playing). A
+script saved over a `.dem` records `"kind": "dem"` and warns when loaded over an `.xgd` (and the other way round).
+The recording itself cannot run campath commands. `campath_players` lists who a shot can follow or look at.
+`campath_edit` opens a smaller panel over a `.dem`: the player picker, look-at toggles and Save As / Load (no
+keyframe strip). The Demos menu lists a `.dem`'s scripts and plays it with one.
+
+**Video capture of a `.dem`** works through the same capture runner as native demos (the Demos menu's
+**Export video…**, or `--playdemo path/to/x.dem --capture out.mp4`): the render child plays the recording in this
+mode at exact frame steps, with a camera script, a camera director or the recording's own view. It needs the Xonotic
+data (`--legacy-data`, passed on, or the saved `legacy_xonotic_data`). What differs from native capture, and what
+cannot be promised bit-identical: [Demos & Video Capture → Capturing a `.dem`](DEMOS.md#capturing-a-dem-legacy-recordings).
+
+The same time controls and camera directors work on native `.xgd` demos; see [Demos & Video Capture](DEMOS.md).
+
 ## DarkPlaces Software Audio Mixer
 
 Both native Vortex Arena and legacy compatibility mode route audio through a Godot-free port of DarkPlaces' software mixer (`src/VortexArena.Engine/Audio/DpSoundSystem.cs` + `game/audio/DpAudio.cs`), mixing 512-frame blocks at 48 kHz directly on the audio thread (`DpMixerStream`) for faithful attenuation, panning, looping, underwater filtering, soft clipping, and channel stealing.

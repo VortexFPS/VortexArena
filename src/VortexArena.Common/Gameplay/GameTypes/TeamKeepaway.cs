@@ -509,6 +509,7 @@ public sealed class TeamKeepaway : GameType
 
         // QC tka_TouchEvent messages: kill-feed line to all + centerprint to everyone-except + self centerprint.
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, "KEEPAWAY_PICKUP", carrier.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectivePickup, carrier, obj: ObjectiveType.Ball);
         NotificationSystem.Send(NotifBroadcast.AllExcept, carrier, MsgType.Center, "KEEPAWAY_PICKUP", carrier.NetName);
         NotificationSystem.Send(NotifBroadcast.One, carrier, MsgType.Center, "KEEPAWAY_PICKUP_SELF");
     }
@@ -532,6 +533,7 @@ public sealed class TeamKeepaway : GameType
 
         // QC tka_DropEvent messages and sounds: kill-feed line to all + centerprint to all + global drop sfx.
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, "KEEPAWAY_DROPPED", carrier.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectiveDrop, carrier, obj: ObjectiveType.Ball);
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Center, "KEEPAWAY_DROPPED", carrier.NetName);
         SoundSystem.PlayGlobal(Sounds.ByName("KA_DROPPED")); // QC SND_KA_DROPPED, NULL emitter, ATTEN_NONE
     }
@@ -590,6 +592,8 @@ public sealed class TeamKeepaway : GameType
 
         // QC: the bonus for fragging the enemy ball-carrier is checked BEFORE the ball drops below.
         bool victimWasCarrier = ReferenceEquals(Carrier, victim);
+        if (victimWasCarrier && attacker is not null && !ReferenceEquals(attacker, victim))
+            MatchEvents.Raise(MatchEventKind.CarrierKill, attacker, victim, ObjectiveType.Ball);
 
         if (scoringKill && attacker is not null)
         {

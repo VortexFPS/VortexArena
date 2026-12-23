@@ -172,6 +172,10 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
     /// <summary>True when the last <see cref="LoadMap"/> failed on a file that IS in the game data: a map of a
     /// kind this client cannot read, or a damaged one. (A missing map is the other failure.)</summary>
     public bool LoadFailedOnPresentFile { get; private set; }
+    /// <summary>[T81] The map's visibility data (CheckPvs answers from it), or null before a map loads. A camera
+    /// director reads rooms from it through LegacyWorldQuery.</summary>
+    public BspPvs? Pvs => _pvs;
+
     /// <summary>The static collision world, for a caller that traces on its own account.</summary>
     public CollisionWorld? Collision { get; private set; }
     /// <summary>Traces that ran into the <see cref="MaxTouchedEdicts"/> bound.</summary>

@@ -142,10 +142,9 @@ public partial class ModIconsPanel : HudPanel
     /// <summary>QC <c>race_status_name</c>: the player name shown under the medal (record holder / local player).</summary>
     public string RaceModIconStatusName { get; set; } = "";
 
-    // QC race_status_prev / race_status_name_prev: edge-detect to re-arm the 5-second fade window.
-    private int _raceStatusPrev = -1;
-    private string _raceStatusNamePrev = "";
-    private double _raceStatusTime; // QC race_status_time = time + 5 (absolute expiry)
+    /// <summary>Seconds the medal still shows (QC <c>race_status_time - time</c>), set by the net layer each frame from
+    /// when the record was filed, so a demo seek lands at the same point of its fade.</summary>
+    public double RaceModIconStatusRemaining { get; set; }
 
     /// <summary>QC rank-color resolution for status==2: true = green medal (local player improved their own rank),
     /// false = yellow (someone else moved into the rank). Set by the net layer alongside the status.</summary>
@@ -255,7 +254,7 @@ public partial class ModIconsPanel : HudPanel
                 animating = NexBallCarrying || (_nbStatusChangeTime > 0.0 && now - _nbStatusChangeTime < 0.55);
                 break;
             case ModIconsMode.Race:
-                animating = (_raceStatusTime > 0.0 && now < _raceStatusTime + 0.05)
+                animating = RaceModIconStatusRemaining > -0.05 && RaceModIconStatus >= 0 // [T78] the medal is still fading
                     || (_racePbChangeTime > 0.0 && now - _racePbChangeTime < 0.55)
                     || (_raceServerRecordChangeTime > 0.0 && now - _raceServerRecordChangeTime < 0.55);
                 break;
@@ -1160,23 +1159,8 @@ public partial class ModIconsPanel : HudPanel
             _raceServerRecordChangeTime = now;
         }
 
-        // ---- medal-status edge → set the 5-second fade window (QC race_status_time = time + 5) ----
         int status = RaceModIconStatus;
         string statusName = RaceModIconStatusName;
-        if (status != _raceStatusPrev || statusName != _raceStatusNamePrev)
-        {
-            if (status >= 0)
-                _raceStatusTime = now + 5.0; // QC: race_status_time = time + 5
-            _raceStatusPrev = status;
-            _raceStatusNamePrev = statusName;
-        }
-        // QC: if (race_status_time - time <= 0) reset
-        if (_raceStatusTime - now <= 0.0 && status >= 0)
-        {
-            RaceModIconStatus = -1;
-            RaceModIconStatusName = "";
-            status = -1;
-        }
 
         // Any data to show?  Suppress entirely when there is nothing (QC mod_active = 0 => blank).
         bool hasPb = pb > 0f;
@@ -1223,8 +1207,8 @@ public partial class ModIconsPanel : HudPanel
             "Server best", sr, baseAlpha * srFade);
 
         // ---- medal flash (QC race_status 0/1/2/3, faded over last second of the 5-s window) ----
-        if (status < 0 || _raceStatusTime <= now) return;
-        float a = Mathf.Clamp((float)(_raceStatusTime - now), 0f, 1f); // QC bound(0, race_status_time - time, 1)
+        if (status < 0) return;
+        float a = Mathf.Clamp((float)RaceModIconStatusRemaining, 0f, 1f); // QC bound(0, race_status_time - time, 1)
         if (a <= 0f) return;
 
         string art = status switch

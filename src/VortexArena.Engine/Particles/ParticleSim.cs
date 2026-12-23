@@ -474,6 +474,12 @@ public sealed partial class ParticleSim
                 cnt += (traillen / info.TrailSpacing) * quality;
             cnt *= fade;
             if (cnt == 0f) continue;
+            if (info.AccumulatorEpoch != _accumulatorEpoch)
+            {
+                // [T65] First spawn of this block since a restart (RestartClock): the old fraction is not carried over.
+                info.ParticleAccumulator = 0;
+                info.AccumulatorEpoch = _accumulatorEpoch;
+            }
             info.ParticleAccumulator += cnt;
 
             // immediatebloodstain (1723-1729). Decals only fire through OnStain; pure sim is unaffected.
@@ -1081,6 +1087,24 @@ public sealed partial class ParticleSim
         _lastActiveCount = 0;   // rings fully covered again (parity state)
         _traceCursor = _contentCursor = 0;
     }
+
+    /// <summary>
+    /// [T65] <see cref="Clear"/>, then the sim clock back to zero, for an owner whose own clock restarts (a replay
+    /// discontinuity, FaithfulParticleBackend.ClearAndRestartClock). The next <see cref="Update(float, in UpdateSettings)"/>
+    /// then steps from zero exactly as the first update of a new simulation does.
+    /// </summary>
+    public void RestartClock()
+    {
+        Clear();
+        _currentTime = 0f;
+        _updateTime = 0f;
+        // A new accumulator epoch (ParticleEmitterInfo.AccumulatorEpoch), unique over every simulation in the process
+        // so a block shared by two simulations is never mistaken for current.
+        _accumulatorEpoch = System.Threading.Interlocked.Increment(ref s_nextAccumulatorEpoch);
+    }
+
+    private int _accumulatorEpoch;
+    private static int s_nextAccumulatorEpoch;
 
     // -----------------------------------------------------------------------------------------------------
     //  helpers

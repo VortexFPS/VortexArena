@@ -24,6 +24,15 @@ public partial class GpuWarmPass : Node
     // particle emission; frame 2 renders emitted particles; frame 3 ensures the separate render thread finishes
     // flushing every compiled PSO before gameplay snapshot 1 starts.
     private int _framesLeft = 3;
+
+    // [T65] Warm passes in the tree, process-wide.
+    private static int s_live;
+
+    /// <summary>[T65] True while a warm pass is rendering. A video capture waits for this before its seek.</summary>
+    public static bool AnyRunning => s_live > 0;
+
+    public override void _EnterTree() => s_live++;
+
     private List<Node3D> _instances = new();
     private readonly System.Threading.Tasks.TaskCompletionSource<bool> _doneTcs =
         new(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
@@ -540,6 +549,7 @@ public partial class GpuWarmPass : Node
 
     public override void _ExitTree()
     {
+        s_live--; // [T65]
         // Guard against early teardown while a caller (e.g. RunUnifiedGpuWarmAsync) awaits _onDone.
         CompleteOnce(detachInstances: false);
     }

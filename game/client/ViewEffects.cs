@@ -246,6 +246,14 @@ public partial class ViewEffects : CanvasLayer
             _pendingDamage += amount;
     }
 
+    /// <summary>[T76] Drop the accumulated damage flash (a replay seek/rewind): the red tint is the decay of hits
+    /// taken at the instant the playhead left. The next <see cref="UpdateEffects"/> repaints from zero.</summary>
+    public void ClearDamageFlash()
+    {
+        _pendingDamage = 0f;
+        _myHealthFlash = 0f;
+    }
+
     /// <summary>
     /// Advance both screen effects one frame and repaint the overlays. Port of the per-frame bodies of
     /// <c>HUD_Damage</c> and <c>HUD_Contents</c> in view.qc.

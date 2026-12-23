@@ -33,6 +33,17 @@ public sealed class NullLegacyPresentation : ILegacyPresentation, ILegacyCallCou
     /// <summary>Entities submitted since the last clearscene.</summary>
     public int SceneEntities { get; private set; }
 
+    /// <summary>
+    /// [T81] When set, one line per thing the program puts on screen - every entity it submits (model, place, pose,
+    /// frame, look), every view property it sets, and every 2D text, picture and fill - in order: "the picture" as
+    /// a headless run can know it. Used to compare a frame drawn after a demo seek with the same frame of linear
+    /// play. Null (the default) records nothing.
+    /// </summary>
+    public List<string>? PictureLog { get; set; }
+
+    private void Picture(string line) => PictureLog?.Add(line);
+    private static string V(QcVector v) => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{v.X:R},{v.Y:R},{v.Z:R}");
+
     public ILegacyScene Scene => this;
     public ILegacyDraw Draw => this;
     public ILegacySound Sound => this;
@@ -67,6 +78,9 @@ public sealed class NullLegacyPresentation : ILegacyPresentation, ILegacyCallCou
         // CSQC_AddRenderEdict: no model, nothing to add.
         if (string.IsNullOrEmpty(entity.Model)) return false;
         SceneEntities++;
+        if (PictureLog is not null)
+            Picture(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"entity {entity.Model} o{V(entity.Origin)} a{V(entity.Angles)} f{entity.Frame}/{entity.Frame2}@{entity.LerpFrac:R} s{entity.Skin} rf{entity.RenderFlags} fx{entity.Effects} c{entity.ColorMap} al{entity.Alpha:R} sc{entity.Scale:R} cm{V(entity.ColorMod)} gm{V(entity.GlowMod)} t{entity.TagEntity}/{entity.TagIndex}"));
         return true;
     }
 
@@ -78,6 +92,7 @@ public sealed class NullLegacyPresentation : ILegacyPresentation, ILegacyCallCou
         Count();
         if (!KnownProperty(property)) return false;
         _properties[property] = (a, b);
+        if (PictureLog is not null) Picture($"view {property} {V(a)} {V(b)}");
         return true;
     }
 
@@ -152,11 +167,21 @@ public sealed class NullLegacyPresentation : ILegacyPresentation, ILegacyCallCou
     QcVector ILegacyDraw.Text(in LegacyText text)
     {
         Count();
+        if (PictureLog is not null) Picture(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"text \"{text.Text}\" at {V(text.Position)} size {V(text.Scale)} color {V(text.Color)} alpha {text.Alpha:R}"));
         return text.Color;
     }
 
-    void ILegacyDraw.Picture(in LegacyPicture picture) => Count();
-    void ILegacyDraw.Fill(QcVector position, QcVector size, QcVector color, float alpha, int flags) => Count();
+    void ILegacyDraw.Picture(in LegacyPicture picture)
+    {
+        Count();
+        if (PictureLog is not null) Picture(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"pic {picture.Name} at {V(picture.Position)} size {V(picture.Size)} color {V(picture.Color)} alpha {picture.Alpha:R} angle {picture.Angle:R}"));
+    }
+
+    void ILegacyDraw.Fill(QcVector position, QcVector size, QcVector color, float alpha, int flags)
+    {
+        Count();
+        if (PictureLog is not null) Picture(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"fill at {V(position)} size {V(size)} color {V(color)} alpha {alpha:R}"));
+    }
     void ILegacyDraw.SetClipArea(float x, float y, float width, float height) => Count();
     void ILegacyDraw.ResetClipArea() => Count();
 

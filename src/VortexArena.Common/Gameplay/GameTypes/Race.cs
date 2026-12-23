@@ -146,6 +146,14 @@ public sealed class Race : GameType
         /// index (sparse; 0 = none). Used for the HUD "my previous best" anticipation line.</summary>
         public readonly Dictionary<int, float> PersonalCheckpointRecords = new();
 
+        /// <summary>QC <c>race_checkpoint_splits[]</c>: this racer's latest delta against the match record at each
+        /// checkpoint (the checkpoints panel), in crossing-index order.</summary>
+        public readonly SortedDictionary<int, float> SplitDeltas = new();
+
+        /// <summary>This racer's last record attempt and when it was filed (QC race_SendStatus; 0 = none).</summary>
+        public RaceRecordResult LastRecord;
+        public float LastRecordTime;
+
         // ---- respawn-at-last-checkpoint (QC race_respawn_checkpoint / race_respawn_spotref, server/race.qc:807-809) ----
 
         /// <summary>QC <c>race_respawn_checkpoint</c>: the checkpoint index this racer must respawn at (0 = start
@@ -972,6 +980,7 @@ public sealed class Race : GameType
         float prec = st.PersonalCheckpointRecords.TryGetValue(checkpointIndex, out float pv) ? pv : 0f;
         if (prec <= 0f || split < prec)
             st.PersonalCheckpointRecords[checkpointIndex] = split;
+        st.SplitDeltas[checkpointIndex] = split - CheckpointRecord(checkpointIndex);
     }
 
     /// <summary>
@@ -1046,6 +1055,7 @@ public sealed class Race : GameType
         string uid = p.PersistentId;
         LastRecordPlayer = p;
         LastRecordTime = Api.Services is not null ? Api.Clock.Time : 0f;
+        RaceState st = GetState(p);
 
         // QC race_setTime (server/race.qc:407-421): once the time is confirmed to be a NEW record (would rank,
         // not a fail), there are two reasons it can still NOT be stored — and each fires its own notification
@@ -1059,14 +1069,30 @@ public sealed class Race : GameType
         {
             // Record-worthy but consent withheld: announce the loss and DON'T store (QC NEW_MISSING_NAME).
             LastRecord = new RaceRecordResult(RaceRecordKind.Fail, 0, 0, 0f, "");
+            (st.LastRecord, st.LastRecordTime) = (LastRecord, LastRecordTime);
             if (Api.Services is not null)
                 NotificationSystem.Info("RACE_NEW_MISSING_NAME", p.NetName, Scoring.GameScores.TimeEncode(time));
+            RaiseRaceEvent(p, time, 0);
             return;
         }
 
         RaceRecordResult r = RaceRecords.SetTime(MapName, RecordType, time, uid, p.NetName);
         LastRecord = r;
+        (st.LastRecord, st.LastRecordTime) = (r, LastRecordTime);
         SendRecordNotification(p, time, uid, r);
+    }
+
+    /// <summary>Replay match event for a finished run: a record when it ranked (position &gt; 0), else a finish.</summary>
+    private static void RaiseRaceEvent(Player p, float time, int position)
+    {
+        if (!MatchEvents.Listening)
+            return;
+        string t = time.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
+        if (position > 0)
+            MatchEvents.Raise(MatchEventKind.RaceRecord, p,
+                detail: t + " " + position.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        else
+            MatchEvents.Raise(MatchEventKind.RaceFinish, p, detail: t);
     }
 
     /// <summary>
@@ -1075,6 +1101,7 @@ public sealed class Race : GameType
     /// </summary>
     private static void SendRecordNotification(Player p, float time, string uid, RaceRecordResult r)
     {
+        RaiseRaceEvent(p, time, r.Kind == RaceRecordKind.Fail ? 0 : r.NewPos);
         if (Api.Services is null)
             return;
         string name = p.NetName;

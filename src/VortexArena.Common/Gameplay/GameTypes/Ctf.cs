@@ -742,6 +742,7 @@ public sealed class Ctf : GameType
         // QC ctf_Handle_Pickup: the global "flag taken" voice + the kill-feed line + the carrier's centerprint.
         FlagAnnounceSound(flag.HomeTeam, "TAKEN");
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, $"CTF_PICKUP_{TeamSuffix(flag.HomeTeam)}", player.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectivePickup, player, obj: ObjectiveType.Flag, objectTeam: flag.HomeTeam);
         NotificationSystem.Center(player, $"CTF_PICKUP_{TeamSuffix(flag.HomeTeam)}");
 
         // QC ctf_Handle_Pickup per-audience fan-out (sv_ctf.qc:790-801): every OTHER player gets an explicit
@@ -838,6 +839,7 @@ public sealed class Ctf : GameType
         // QC ctf_Handle_Capture (sv_ctf.qc:634): the capturer's centerprint, then ctf_CaptureRecord (the kill-feed
         // broadcast incl. the fastest-cap time), then the global "flag captured" voice.
         NotificationSystem.Center(player, $"CTF_CAPTURE_{TeamSuffix(carried.HomeTeam)}");
+        MatchEvents.Raise(MatchEventKind.ObjectiveScore, player, obj: ObjectiveType.Flag, objectTeam: carried.HomeTeam);
         float capRunTime = carried.PickupTime > 0f ? ((Api.Services is not null ? Api.Clock.Time : 0f) - carried.PickupTime) : 0f;
         CaptureRecord(carried.HomeTeam, player, capRunTime);
         // QC ctf_Handle_Capture (sv_ctf.qc:636): the capture VOICE is keyed on the CAPTURING team's flag
@@ -897,6 +899,7 @@ public sealed class Ctf : GameType
         // (APP_TEAM_NUM(flag.team, INFO_CTF_RETURN)) + the returner's centerprint (CENTER_CTF_RETURN).
         FlagAnnounceSound(flag.HomeTeam, "RETURNED");
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, $"CTF_RETURN_{TeamSuffix(flag.HomeTeam)}", player.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectiveReturn, player, obj: ObjectiveType.Flag, objectTeam: flag.HomeTeam);
         NotificationSystem.Center(player, $"CTF_RETURN_{TeamSuffix(flag.HomeTeam)}");
 
         flag.ResetToBase();
@@ -919,6 +922,7 @@ public sealed class Ctf : GameType
     {
         FlagAnnounceSound(flag.HomeTeam, "RETURNED");
         NotificationSystem.Info($"CTF_FLAGRETURN_{reason}_{TeamSuffix(flag.HomeTeam)}");
+        MatchEvents.Raise(MatchEventKind.ObjectiveReturn, null, obj: ObjectiveType.Flag, objectTeam: flag.HomeTeam, detail: reason);
 
         flag.ResetToBase();
         RespawnFlagEntity(flag);
@@ -955,6 +959,7 @@ public sealed class Ctf : GameType
         // QC ctf_Handle_Drop: the global "flag dropped/lost" voice + the kill-feed line crediting the dropper.
         FlagAnnounceSound(carried.HomeTeam, "DROPPED");
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, $"CTF_LOST_{TeamSuffix(carried.HomeTeam)}", carrier.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectiveDrop, carrier, obj: ObjectiveType.Flag, objectTeam: carried.HomeTeam);
 
         // Position the world flag entity at the drop point as a tossable pickup (QC MOVETYPE_TOSS, SOLID_TRIGGER).
         if (carried.Entity is Entity fe)
@@ -1297,6 +1302,7 @@ public sealed class Ctf : GameType
                 }
                 AddCol(carrier, "CTF_DROPS", 1); // QC GameRules_scoring_add(player, CTF_DROPS, 1)
                 NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, $"CTF_LOST_{TeamSuffix(flag.HomeTeam)}", carrier.NetName);
+                MatchEvents.Raise(MatchEventKind.ObjectiveDrop, carrier, obj: ObjectiveType.Flag, objectTeam: flag.HomeTeam, detail: "throw");
                 FlagAnnounceSound(flag.HomeTeam, "DROPPED"); // QC _sound(flag, …, snd_flag_dropped, ATTEN_NONE)
                 break;
             case FlagDropType.Pass:
@@ -1488,6 +1494,7 @@ public sealed class Ctf : GameType
         // a teamkill of a carrier is penalized.
         if (attacker is not null && !ReferenceEquals(attacker, victim) && CarriedBy(victim) is not null)
         {
+            MatchEvents.Raise(MatchEventKind.CarrierKill, attacker, victim, ObjectiveType.Flag, CarriedBy(victim)!.HomeTeam);
             float kill = ScoreKill;
             attacker.ScoreFrags += Teams.SameTeam(attacker, victim) ? -(int)kill : (int)kill;
             AddCol(attacker, "CTF_FCKILLS", 1); // QC GameRules_scoring_add(frag_attacker, CTF_FCKILLS, 1)

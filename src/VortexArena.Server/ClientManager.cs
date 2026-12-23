@@ -41,6 +41,28 @@ public sealed class ClientManager
         /// <summary>Reusable position in the server's client table (QC sv_entnum order).</summary>
         public int ClientSlot { get; internal set; }
 
+        /// <summary>
+        /// [T80] Admitted as a spectator for the whole connection (<c>JoinIntent.Spectate</c> on a server with no
+        /// relay). <see cref="JoinAllowed"/> refuses this client, so a spectator who got in without passing the
+        /// player allowlist cannot type <c>join</c> to take a seat. Set by the network host right after
+        /// <see cref="ClientConnect"/>; a bot or a listen host's own client never has it.
+        /// </summary>
+        public bool SpectatorOnly { get; set; }
+
+        /// <summary>
+        /// [T80] Admitted on a server that takes no spectators (<c>sv_maxspectators 0</c> or a relay address):
+        /// the delayed autojoin puts this client into the match whatever <c>sv_spectate</c> says, and the
+        /// <c>spectate</c> command is refused. Without it, a client that claimed it came to play could sit as an
+        /// observer for the whole match on a server whose point is that nobody watches from it. Set by the
+        /// network host right after <see cref="ClientConnect"/>; never set together with <see cref="SpectatorOnly"/>.
+        /// </summary>
+        public bool MustPlay { get; set; }
+
+        /// <summary>[T80] Holds one of the <c>maxplayers</c> seats. Watch-only spectators do not: they connect
+        /// through a separate reserve (<c>sv_maxspectators</c>), so a stranger who came to watch never blocks
+        /// a player's seat, a bot's slot or the browser's free-slot count.</summary>
+        public bool TakesSeat => !SpectatorOnly;
+
         /// <summary>QC <c>.jointime</c>: sim time the client joined as a player (0 while observing).</summary>
         public float JoinTime { get; internal set; }
 
@@ -126,6 +148,27 @@ public sealed class ClientManager
 
     /// <summary>How many connected clients are humans (not bots).</summary>
     public int HumanCount => _clients.Count - BotCount;
+
+    /// <summary>[T80] Clients holding a <c>maxplayers</c> seat: everyone but watch-only spectators
+    /// (<see cref="ClientInfo.TakesSeat"/>). The full-server check counts this, not <see cref="PlayerCount"/>.</summary>
+    public int SeatCount
+    {
+        get
+        {
+            int n = 0;
+            for (int i = 0; i < _clients.Count; i++)
+                if (_clients[i].TakesSeat) n++;
+            return n;
+        }
+    }
+
+    /// <summary>[T80] Why a watch-only client's <c>join</c> / +jump does nothing, shown to them, because the
+    /// refusal is otherwise silent and <c>cl_connect_spectate</c> is easy to leave set.</summary>
+    public const string SpectatorOnlyJoinRefusal =
+        "You connected as a spectator only, so you cannot join from this connection. Reconnect without --spectate (set cl_connect_spectate 0) to play.";
+
+    /// <summary>[T80] Why a <see cref="ClientInfo.MustPlay"/> client's <c>spectate</c> does nothing.</summary>
+    public const string MustPlaySpectateRefusal = "This server does not accept spectators.";
 
     public ClientManager(SimulationLoop sim, Scores scores, Teamplay teamplay, MatchController match)
     {
@@ -317,6 +360,8 @@ public sealed class ClientManager
     /// </summary>
     public bool Join(Player p, bool clanArenaRoundReset = false)
     {
+        if (WatchOnly && !p.IsBot)
+            return false;
         if (!clanArenaRoundReset && ClanArenaRoundInProgress)
             return false;
         // QC Join: TRANSMUTE(Player, this) — leave the observer phase. Spawn() (PutPlayerInServer) resets MoveType
@@ -354,6 +399,8 @@ public sealed class ClientManager
         // broadcasts INFO_JOIN_PLAY ("<name> is now playing"); a team game centerprints CENTER_JOIN_PLAY_TEAM_<col>
         // to the joiner. The queue-conflict (CENTER_JOIN_PLAY_TEAM_QUEUECONFLICT) + queued-player ANNCE_BEGIN paths
         // depend on the unmodeled join-queue (wants_join / player_with_dibs) and stay deferred.
+        // [match events] Here, not at the team assignment: a team game gives a connecting observer its team already.
+        MatchEvents.Raise(MatchEventKind.PlayerJoin, p, objectTeam: _teamplay.IsTeamGame ? (int)p.Team : 0, detail: p.NetName);
         if (!_teamplay.IsTeamGame)
             NotificationSystem.Info("JOIN_PLAY", p.NetName);
         else
@@ -369,6 +416,10 @@ public sealed class ClientManager
         Teams.Red => "RED", Teams.Blue => "BLUE", Teams.Yellow => "YELLOW", Teams.Pink => "PINK", _ => "RED",
     };
 
+    /// <summary>A replay (or relay) world has no match to play: every connection watches, whatever route a join takes
+    /// (the listen host's autojoin, +jump, <c>join</c>, a team pick).</summary>
+    public bool WatchOnly { get; set; }
+
     /// <summary>QC <c>MIN_SPEC_TIME</c> (server/client.qh:403): the minimum observer dwell before a join is allowed.</summary>
     public const float MinSpecTime = 1f;
 
@@ -379,8 +430,12 @@ public sealed class ClientManager
     /// </summary>
     public bool JoinAllowed(Player p, float now)
     {
+        if (WatchOnly)
+            return false;
         ClientInfo? info = InfoOf(p);
         if (info is null) return false;
+        if (info.SpectatorOnly) // [T80] connected to watch only; see ClientInfo.SpectatorOnly
+            return false;
         if (now < info.JoinTime + MinSpecTime) // QC: time < jointime + MIN_SPEC_TIME
             return false;
         if (_teamplay.IsTeamGame && TeamsLocked) // QC: teamplay && lockteams
@@ -469,7 +524,14 @@ public sealed class ClientManager
         // autojoin below still spawns the host without any keypress.)
         if (p.JoinJumpReleased)
         {
-            if (jumpHeld && (JoinAllowed(p, now) || withinGrace))
+            if (jumpHeld && info.SpectatorOnly)
+            {
+                // [T80] say why instead of ignoring the press (once per press: JoinJumpReleased re-arms it).
+                p.JoinJumpReleased = false;
+                if (!p.IsBot)
+                    NotificationSystem.SendCenterRaw(NotifBroadcast.OneOnly, p, SpectatorOnlyJoinRefusal);
+            }
+            else if (jumpHeld && (JoinAllowed(p, now) || withinGrace))
             {
                 p.JoinJumpReleased = false;
                 if (JoinAllowed(p, now))
@@ -567,8 +629,12 @@ public sealed class ClientManager
         // server clears the former (sv_spectate 0) and, for a single-player campaign, opts the host out of the
         // latter so it spawns straight into the level instead of spectating it (CampaignHostAutojoin).
         bool campaignHold = Api.Cvars.GetFloat("g_campaign") != 0f && !CampaignHostAutojoin;
-        bool spectateOnly = Api.Services is not null
-            && (Api.Cvars.GetFloat("sv_spectate") != 0f || campaignHold);
+        ClientInfo? access = InfoOf(p);
+        bool spectateOnly = (Api.Services is not null
+            && (Api.Cvars.GetFloat("sv_spectate") != 0f || campaignHold))
+            || access?.SpectatorOnly == true; // [T80] held for the whole connection, no autojoin retries
+        if (access?.MustPlay == true)
+            spectateOnly = false; // [T80] a server with no spectators: into the match, retrying until it lands
         // QC: autojoin unless held as a spectator (sv_spectate / g_campaign). Not gated on warmup (joinable).
         if (earlyJoinRequested || !spectateOnly)
         {

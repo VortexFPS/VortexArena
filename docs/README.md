@@ -13,6 +13,7 @@ Guides for playing, developing, operating dedicated servers, and debugging Vorte
 - **[Running & Building](RUNNING.md)** — toolchain setup, `./vx run` vs `./vx run debug`, launch flags, user data paths (`~/XonData`), building Godot from source (`ppc64le`), visual QA, and bot-player / neural-bot options
 - **[Developer Console](CONSOLE.md)** — `search`/`apropos`, `cvar_changes`, Tab completion, shortcuts, `+command` boot flags, and alias dispatch
 - **[Client Mods (WebAssembly)](MODDING.md)** — enabling, consenting to, testing, and serving sandboxed WebAssembly client mods (see also [`modding-sdk/README.md`](../modding-sdk/README.md))
+- **[Demos & Video Capture](DEMOS.md)** — recording and replaying `.xgd` demos, rewind and `demo_*` timeline commands, bookmarks, camera directors, and rendering clips to video (`--capture*`)
 - **[Legacy Xonotic Mode](LEGACY-MODE.md)** — joining stock DarkPlaces/Xonotic servers, configuration isolation, DarkPlaces audio mixer, and renderer comparison commands
 
 ## Server Operators & Releases

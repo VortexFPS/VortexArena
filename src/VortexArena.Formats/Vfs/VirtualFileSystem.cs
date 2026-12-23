@@ -492,6 +492,33 @@ public sealed class VirtualFileSystem : IDisposable
     }
 
     /// <summary>
+    /// [T78] A cheap identity of the bytes <paramref name="vpath"/> resolves to — which file or pack provides it, with
+    /// that file's size and modification time — or null when absent. Two equal stamps mean the same bytes for any
+    /// practical purpose (the same rule <see cref="Rescan"/> uses to carry a pack over), so a cache of something
+    /// derived from a large asset (a map's content hash) can be checked without reading the asset.
+    /// </summary>
+    public string? TryGetContentStamp(string vpath)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        if (key.Length == 0)
+            return null;
+        foreach (IMount m in _mounts)
+        {
+            if (!m.Contains(key))
+                continue;
+            try
+            {
+                return m.ContentStamp(key);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
     /// Fast, zero-decompression fingerprint for <paramref name="vpath"/> derived from the winning mount's
     /// metadata (ZIP central-directory CRC32 + sizes for <c>.pk3</c> mounts; file length + mtime for loose
     /// directories). Used for speculative cache preloading prior to inflating large assets such as BSPs.
@@ -929,6 +956,9 @@ public sealed class VirtualFileSystem : IDisposable
         /// <summary>Absolute on-disk path for <paramref name="key"/> if backed by a loose file, else null.</summary>
         string? TryGetDiskPath(string key) => null;
 
+        /// <summary>[T78] See <see cref="VirtualFileSystem.TryGetContentStamp"/>. Null = no cheap identity.</summary>
+        string? ContentStamp(string key) => null;
+
         /// <summary>Fast metadata fingerprint for <paramref name="key"/> without decompressing its contents.</summary>
         bool TryGetFastFingerprint(string key, out ulong fingerprint) { fingerprint = 0; return false; }
     }
@@ -963,6 +993,14 @@ public sealed class VirtualFileSystem : IDisposable
         public IEnumerable<string> Keys => _index.Keys;
         public bool Contains(string key) => _index.ContainsKey(key);
         public string? TryGetDiskPath(string key) => _index.TryGetValue(key, out string? full) ? full : null;
+
+        public string? ContentStamp(string key)
+        {
+            if (!_index.TryGetValue(key, out string? full))
+                return null;
+            var info = new FileInfo(full);
+            return info.Exists ? $"{full}|{info.Length}|{info.LastWriteTimeUtc.Ticks}" : null;
+        }
 
         public bool TryGetFastFingerprint(string key, out ulong fingerprint)
         {
@@ -1154,6 +1192,11 @@ public sealed class VirtualFileSystem : IDisposable
         public string SourcePath => _path;
         public IEnumerable<string> Keys => _index.Keys;
         public bool Contains(string key) => _index.ContainsKey(key);
+
+        /// <summary>The pack's stamp from when it was opened (a rewritten pack is a different mount after a rescan),
+        /// plus the entry the key resolves to through any link.</summary>
+        public string? ContentStamp(string key)
+            => _index.ContainsKey(key) ? $"{_path}|{_stampLength}|{_stampWriteUtc.Ticks}|{FollowLinks(key)}" : null;
 
         public bool TryGetFastFingerprint(string key, out ulong fingerprint)
         {

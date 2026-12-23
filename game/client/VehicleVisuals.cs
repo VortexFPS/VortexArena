@@ -4,6 +4,7 @@ using Godot;
 using VortexArena.Formats.Md3;
 using VKind = VortexArena.Game.Client.VehicleCatalog.VehicleKind;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -364,7 +365,7 @@ public partial class VehicleVisuals : Node3D
         PlayOneShot(_desc.DeathSound);
 
         // Gib chunks: small debris that bursts out, falls, and fades (QC gib entities).
-        var rng = new Random(GetInstanceId().GetHashCode());
+        Random rng = VisualRandom.World; // [T65] was seeded by the node's instance id, which differs per run
         for (int i = 0; i < _desc.GibCount; i++)
             SpawnGib(rng);
 

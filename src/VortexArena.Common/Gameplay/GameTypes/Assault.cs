@@ -561,6 +561,8 @@ public sealed class Assault : GameType
             if (f is not null) Scoring.GameScores.AddToPlayer(actor, f, 1);
         }
 
+        MatchEvents.Raise(MatchEventKind.PointDestroyed, actor, obj: ObjectiveType.Target, objectTeam: DefenderTeam,
+            detail: o.Name);
         // Objective destroyed (QC SetResourceExplicit(enemy, -1)). Fire its target to activate the next one.
         Objective? next = Objectives.Find(n => !ReferenceEquals(n, o) && n.Name == o.Target);
         if (next is not null)

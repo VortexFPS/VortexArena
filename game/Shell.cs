@@ -82,6 +82,10 @@ public partial class Shell : Node
     /// <summary>Bot count for the <c>--host</c> listen server (CLI <c>--bots N</c>); 0 = no bots.</summary>
     public int BootBots { get; set; }
 
+    /// <summary>[T63] <c>--playdemo &lt;path&gt;</c>: boot straight into a demo replay (a ReplayMode listen server +
+    /// free-fly observer), bypassing the menu. Path is a <c>.xgd</c> (OS path, or <c>user://[demos/]</c> relative).</summary>
+    public string? PlayDemoPath { get; set; }
+
     /// <summary>Server slot count for this boot (CLI <c>--maxplayers N</c>, DP's <c>-dedicated N</c>/<c>-listen N</c>);
     /// 0 = unset, keep whatever the config tree chose. Applied in <see cref="_Ready"/> AFTER the cfg load rather
     /// than at parse time: DP lets <c>xonotic-server.cfg</c>'s own <c>maxplayers</c> win over its CLI flag, which
@@ -260,7 +264,7 @@ public partial class Shell : Node
             VortexArena.Engine.Console.ConsoleCommands.EditMaplist(args, MenuState.Cvars, text => GD.Print(text),
                 map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(map, MenuState.Vfs, Vmap.VmapService.FindPackage),
                 map => MapInfoCache.Supports(MapInfoCache.Get(map),
-                    GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars), Random.Shared));
+                    GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars), Random.Shared)); // capture-audit: the maplist console command shuffles the server rotation; never drawn
         MenuState.ExecServerConfig(fileName);
     }
 
@@ -287,6 +291,7 @@ public partial class Shell : Node
         // test/automation/A-B run can force e.g. `--cvar vid_vsync 2 --cvar cl_frameprofiler 2` without editing a
         // config. Overrides the loaded config.cfg value (last writer wins), exactly like a console `set` would.
         ApplyCvarOverrides();
+        ApplyJoinAccessFlags(); // [T80] --password / --spectate (Shell.Relay.cs)
         ClientSettings.ApplyAll();
         // The colour arithmetic of the 3D picture (r_darkplaces_colour): fixed here, once the cvar store holds
         // the configuration and the --cvar pins and before anything of a level is loaded.
@@ -502,7 +507,11 @@ public partial class Shell : Node
             GD.Print("[bot-player] --bot-player: the local player will be driven by a bot brain.");
 #endif
 
-        if (!string.IsNullOrWhiteSpace(ConnectAddress))
+        if (BootRelay)
+            StartRelay();                                   // [T80] --relay: wait for a match server, host its viewers
+        else if (!string.IsNullOrWhiteSpace(PlayDemoPath))
+            StartReplay(PlayDemoPath!);                     // --playdemo <path>: demo replay (ReplayMode + free-fly)
+        else if (!string.IsNullOrWhiteSpace(ConnectAddress))
             ConnectToServer(ConnectAddress!);               // --connect <addr>: join a real server
         else if (!string.IsNullOrWhiteSpace(LegacyConnectAddress))
         {
@@ -679,9 +688,31 @@ public partial class Shell : Node
         MenuCommand.Connect = OnConnect;
         MenuCommand.PlayDemo = (path, timedemo) =>
         {
-            if (MenuState.Vfs is { } files)
+            // [T63] The port's own recordings (.xgd, from `record`/cl_autodemo) replay on the native host; there is
+            // no benchmark mode for them, so Timedemo on one plays it normally. A .dem is DarkPlaces' format and
+            // goes to the legacy viewer.
+            VortexArena.Net.Cinematic.ReplayScriptHandoff.Shared.Clear(); // [T75] a plain Play never inherits a script
+            if (path.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase))
+            {
+                if (timedemo) Log.Info("[Shell] timedemo is not supported for .xgd demos; playing it instead");
+                StartReplay(path);
+            }
+            else if (MenuState.Vfs is { } files)
                 StartLegacySession(path, null, path, files, timedemo);
         };
+        // [T75] The Demos menu's camera-path scripts (NetGame.CampathMenu.cs; a .dem through LegacyGame.Campath.cs).
+        MenuCommand.PlayDemoWithScript = (demo, script) =>
+        {
+            VortexArena.Net.Cinematic.ReplayScriptHandoff.Shared.Set(demo, script);
+            if (demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase))
+                StartReplay(demo);
+            else if (MenuState.Vfs is { } files)
+                StartLegacySession(demo, null, demo, files);
+        };
+        // [T65 x T75] The Demos menu's Export video dialog: one job with its own settings.
+        MenuCommand.ExportDemo = VortexArena.Game.Net.NetGame.ExportCapture;
+        MenuCommand.CaptureDefaults = VortexArena.Game.Net.NetGame.CaptureExportDefaults;
+        MenuCommand.StageDemoForCapture = StageDemoForCapture;
 
         // --- T50: the menu nav verbs + the live-match gameplay-command channel ---
         // The menu→match channel: route through the SAME path the console uses — the in-process listen-server
@@ -1072,6 +1103,10 @@ public partial class Shell : Node
         bool eligible = MatchRunning
             && _loadingScreen is null                        // not mid-load: pausing then would stall the handshake
             && (_netGame?.IsListenServer ?? false)
+            // A replay (or a relay host) is not a game anyone can miss: it has its own pause (demo_pause). Freezing its
+            // world while the playhead runs on sends no snapshots, so an unfocused window or an open console showed an
+            // empty map, and a video capture whose window never got the focus filmed one.
+            && !(_netGame?.IsReplay ?? false)
             && !(_netGame?.HasRemoteClients ?? false)
             && !(_netGame?.InIntermission ?? false)            // QC: sv_autopause && !intermission_running
             && AutoPauseEnabledCached();
@@ -1231,14 +1266,17 @@ public partial class Shell : Node
     /// </summary>
     private void OnConnect(string address) => ConnectToServer(address);
 
-    /// <summary>Tear down any match and spin up a client NetGame connected to <paramref name="address"/>.</summary>
-    public async void ConnectToServer(string address)
+    /// <summary>Tear down any match and spin up a client NetGame connected to <paramref name="address"/>.
+    /// <paramref name="followingRedirect"/> is set only by <see cref="HandleRedirect"/> [T80]: it keeps the
+    /// current redirect trail instead of starting a new one, which is what makes the loop guard work.</summary>
+    public async void ConnectToServer(string address, bool followingRedirect = false)
     {
         if (string.IsNullOrWhiteSpace(address))
         {
             Log.Warn("[Shell] connect: empty address.");
             return;
         }
+        _redirectTrail.BeginConnect(address, followingRedirect); // [T80] fresh trail unless following a redirect
         Log.Info($"[Shell] connecting to {address}.");
         TeardownGame();
         ShowLoadingScreen(address);
@@ -1258,15 +1296,107 @@ public partial class Shell : Node
         net.LoadingScreen = _loadingScreen;
         net.DismissLoadingScreen = DismissLoadingScreen;
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, address);
+        net.OnRedirect = (target, reason) => HandleRedirect(net, target, reason, address); // [T80] Shell.Relay.cs
+        net.FollowingRedirect = followingRedirect; // [T80] spectate, no password (RedirectTrail.JoinSettings)
         net.OnMapReconnect = () =>
         {
             if (_netGame == net)
-                ConnectToServer(address);
+                ConnectToServer(address, followingRedirect); // [T80] a relay stays a relay connect across maps
         };
         WireConsoleToNet(net);
         _netGame = net;
 
         // Wait for the loading screen to actually be PAINTED before kicking off the blocking connect.
+        await WaitForFramePainted();
+        if (_netGame != net) return; // abandoned: TeardownGame was called while we awaited
+
+        AddChild(net);
+    }
+
+    /// <summary>
+    /// [T75] A demo the Demos tab lists, as an OS file for the capture runner: a <c>.xgd</c> is one already; a
+    /// <c>.dem</c> comes from the game's file system and is copied to <c>&lt;user&gt;/capture/demos/</c>
+    /// (<see cref="VortexArena.Net.Capture.CaptureDemoStaging"/>), hashed while it is copied, once per process
+    /// (<see cref="s_stagedDemos"/>). Blocking: the Demos tab calls it off the main thread.
+    /// </summary>
+    private static (string? Path, string? Error) StageDemoForCapture(string demo)
+    {
+        if (demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase) || System.IO.Path.IsPathRooted(demo) && System.IO.File.Exists(demo))
+            return (demo, null);
+        if (MenuState.Vfs is not { } files)
+            return (null, "the game's files are not mounted");
+        string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "capture", "demos");
+        string? path = s_stagedDemos.GetOrStage(demo, () =>
+        {
+            try
+            {
+                using System.IO.Stream source = files.Open(demo);
+                string? staged = VortexArena.Net.Capture.CaptureDemoStaging.Stage(source, System.IO.Path.GetFileName(demo), dir, out string? stageError);
+                return (staged, stageError);
+            }
+            catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
+            {
+                return (null, $"cannot read {demo}: {ex.Message}");
+            }
+        }, out string? error);
+        return (path, error);
+    }
+
+    // [T75] The .dem copies staged in this process (StageDemoForCapture).
+    private static readonly VortexArena.Net.Capture.CaptureDemoStagingCache s_stagedDemos = new();
+
+    /// <summary>
+    /// [T63] Boot a DEMO REPLAY: a <see cref="VortexArena.Server.GameWorld.ReplayMode"/> listen server playing back
+    /// <paramref name="demoPath"/>, with the local client self-connected as a free-flying observer
+    /// (demo-replay-and-spectator.md §10). The <c>--playdemo</c> entry; the Demos-menu Play button routes here too.
+    /// Map/gametype are read from the demo header inside <c>NetGame.ConfigureReplay</c>.
+    /// </summary>
+    public async void StartReplay(string demoPath)
+    {
+        Log.Info($"[Shell] replaying demo: {demoPath}");
+        TeardownGame(); // frees our own previous server's port before the probe below
+        int hostPort = ResolveHostPort();
+        if (hostPort < 0)
+        {
+            // A replay is a listen server too, so it needs a bindable port; ResolveHostPort has logged why not.
+            if (IsUnattended)
+            {
+                Log.Severe("[Shell] cannot host the replay without a port; exiting (DS-4 exit 2 = UDP port in use).");
+                GetTree().Quit(HostPortInUseExit);
+                return;
+            }
+            ReturnToMainMenu();
+            _menu.Push(new DialogConnectionFailed(demoPath,
+                BootPortExplicit
+                    ? $"UDP port {BootPort} is already in use. Close the other program, or host on a different --port."
+                    : $"No free network port ({BootPort}–{HostPortScanLimit}) was available to host the replay on."));
+            return;
+        }
+        ShowLoadingScreen("");
+
+        // Hide the menu (unfreeze + capture mouse) so the loading screen owns the screen during the blocking load.
+        EnterMatchView();
+
+        var net = new VortexArena.Game.Net.NetGame
+        {
+            Name = "Replay",
+            ProcessMode = ProcessModeEnum.Always, // the hosted replay server keeps ticking under the pause menu
+        };
+        // ConfigureReplay reads the demo header (map/gametype) up front and refuses an unreadable file —
+        // return to the menu instead of booting a broken session.
+        if (!net.ConfigureReplay(VortexArena.Game.Net.NetGame.ResolveDemoPath(demoPath),
+                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars, hostPort))
+        {
+            net.QueueFree();
+            ReturnToMainMenu();
+            return;
+        }
+        net.LoadingScreen = _loadingScreen;
+        net.DismissLoadingScreen = DismissLoadingScreen;
+        net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, demoPath);
+        WireConsoleToNet(net);
+        _netGame = net;
+
         await WaitForFramePainted();
         if (_netGame != net) return; // abandoned: TeardownGame was called while we awaited
 
@@ -1725,7 +1855,8 @@ public partial class Shell : Node
             _welcome = data;
             if (_menu.Current is DialogWelcome dialog)
                 dialog.SetData(data);
-            if (show)
+            // A replay has no match to join: its Join!/Spectate briefing would only cover the recording.
+            if (show && !net.IsReplay)
                 OpenMenuDialog("Welcome", [], resumeOnClose: true);
         };
         // A listen-server changelevel (map/gotomap/rotation) reboots the server on the new map, preserving the

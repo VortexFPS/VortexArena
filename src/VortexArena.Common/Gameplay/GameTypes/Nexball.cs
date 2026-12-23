@@ -285,6 +285,7 @@ public sealed class Nexball : GameType
         _ballCnt = 0;                 // QC ball gets caught — cnt stays clear (no reset pending)
         _ballDropper = player;        // QC ball.nb_dropper = plyr (delay_collect cooldown is keyed off the catcher)
         _ballDropTime = GametypeEntities.Now;
+        MatchEvents.Raise(MatchEventKind.ObjectivePickup, player, obj: ObjectiveType.Ball, objectTeam: (int)player.Team);
 
         if (BallEntity is Entity e)
         {
@@ -388,6 +389,7 @@ public sealed class Nexball : GameType
             // QC nexball_setstatus: Send_Notification(NOTIF_ALL, MSG_INFO, APP_TEAM_NUM(this.team,
             // INFO_NEXBALL_RETURN_HELD)) — announce the team that held the ball too long, keyed by the holder's team.
             NotificationSystem.Info($"NEXBALL_RETURN_HELD_{TeamSuffix((int)held.Team)}");
+            MatchEvents.Raise(MatchEventKind.ObjectiveReturn, null, held, ObjectiveType.Ball, (int)held.Team, "held too long");
             DropBall(held.Origin, Vector3.Zero); // QC DropBall(ball, owner.origin, '0 0 0')
             _ballCnt = 0;
             ResetBall();                          // QC ResetBall(ball) — start the glide-home state machine
@@ -677,17 +679,21 @@ public sealed class Nexball : GameType
                 NotificationSystem.Info("NEXBALL_OUT_PLAYER", pname);
             else
                 NotificationSystem.Info("NEXBALL_OUT");
+            MatchEvents.Raise(MatchEventKind.Foul, ballWasCarried ? BallPusher : null, obj: ObjectiveType.Ball,
+                objectTeam: BallTeam, detail: "out");
         }
         else if (goalTeam == BallTeam)
         {
             // QC own-goal: pscore = -1, bprint "Boo! <name> scored a goal against their own team!".
             NotificationSystem.Info("NEXBALL_OWNGOAL", pname);
+            MatchEvents.Raise(MatchEventKind.Foul, BallPusher, obj: ObjectiveType.Ball, objectTeam: BallTeam, detail: "own goal");
             ScoreGoal(BallTeam, GoalKind.OwnGoal, otherTeam);
         }
         else if (goalTeam == GoalFault)
         {
             // QC fault: pscore = -1. Two-team → the OTHER team gains a point ("<otherteam> gets a point due to
             // <name>'s silliness"); >2-team → the ball's team loses one ("<ballteam> loses a point ...").
+            MatchEvents.Raise(MatchEventKind.Foul, BallPusher, obj: ObjectiveType.Ball, objectTeam: BallTeam, detail: "fault");
             if (TeamCountIsTwo())
                 NotificationSystem.Info($"NEXBALL_FAULT_{TeamSuffix(otherTeam)}", pname);
             else
@@ -698,6 +704,7 @@ public sealed class Nexball : GameType
         {
             // QC enemy goal: pscore = +1 for the ball's team, bprint "Goaaaaal! <name> scored a point for the <team>".
             NotificationSystem.Info($"NEXBALL_GOAL_{TeamSuffix(BallTeam)}", pname);
+            MatchEvents.Raise(MatchEventKind.ObjectiveScore, BallPusher, obj: ObjectiveType.Ball, objectTeam: BallTeam);
             ScoreGoal(BallTeam, GoalKind.Score, otherTeam);
         }
 
@@ -1355,6 +1362,9 @@ public sealed class Nexball : GameType
             return false;
         // QC nb (PlayerDies / DropSpecialItems hooks → nb_DropBall): a carrier who dies drops the ball where they
         // fell, inheriting their velocity.
+        if (ev.Attacker is Player killer && !ReferenceEquals(killer, victim) && ReferenceEquals(victim.GtCarried, BallEntity)
+            && BallEntity is not null)
+            MatchEvents.Raise(MatchEventKind.CarrierKill, killer, victim, ObjectiveType.Ball);
         DropBall(victim);
         Events?.OnFrag(ev.Attacker as Player, victim, ev.DeathType);
         return false;

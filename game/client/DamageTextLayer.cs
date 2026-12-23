@@ -69,6 +69,16 @@ public partial class DamageTextLayer : Control
         MouseFilter = MouseFilterEnum.Ignore;
     }
 
+    /// <summary>[T76] Drop every floating damage number (replay ClearTransients, spec §7).</summary>
+    public void Clear()
+    {
+        if (_items.Count == 0)
+            return;
+        _items.Clear();
+        _screenCount = 0;
+        QueueRedraw();
+    }
+
     public override void _Process(double delta) => TickFrame(delta);
 
     internal void TickFrame(double delta)
@@ -353,6 +363,6 @@ public partial class DamageTextLayer : Control
     private float Now()
     {
         if (Api.Services is not null) return Api.Clock.Time;
-        return (float)Time.GetTicksMsec() / 1000f;
+        return (float)VisualClock.Seconds; // [T65] the capture clock under video capture
     }
 }

@@ -1806,10 +1806,10 @@ public sealed class AssetSystem
     /// <summary>Wait for any asynchronous DDS cache writes queued during load to finish hitting disk.</summary>
     public static void FlushPendingDdsSaves(int timeoutMs = 10_000)
     {
-        long deadline = System.Diagnostics.Stopwatch.GetTimestamp()
-            + timeoutMs * (System.Diagnostics.Stopwatch.Frequency / 1000L);
+        long deadline = System.Diagnostics.Stopwatch.GetTimestamp() // capture-audit: the DDS cache flush timeout at load, no frame depends on it
+            + timeoutMs * (System.Diagnostics.Stopwatch.Frequency / 1000L); // capture-audit: the DDS cache flush timeout at load, no frame depends on it
         while (System.Threading.Volatile.Read(ref _pendingDdsSaves) > 0
-               && System.Diagnostics.Stopwatch.GetTimestamp() < deadline)
+               && System.Diagnostics.Stopwatch.GetTimestamp() < deadline) // capture-audit: the DDS cache flush timeout at load, no frame depends on it
         {
             System.Threading.Thread.Sleep(5);
         }
@@ -2403,12 +2403,12 @@ public sealed class AssetSystem
         }
         gate.Wait();
         bool shouldSaveDds = false;
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: texture-encode timing for the load report
         try { shouldSaveDds = MaybeCompressCore(vpath, image, cacheRoot); }
         finally
         {
-            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency;
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: texture-encode timing for the load report
+            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency; // capture-audit: texture-encode timing for the load report
             System.Threading.Interlocked.Add(ref _compressMicros, micros);
             if (VortexArena.Common.Diagnostics.Prof.IsMainThread)
                 System.Threading.Interlocked.Add(ref _compressMicrosMain, micros);
@@ -2455,7 +2455,7 @@ public sealed class AssetSystem
         long first, last;
         lock (_compressWallGate) { first = _compressWallFirst; last = _compressWallLast; }
         double wallMs = first == 0 ? 0.0
-            : (last - first) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            : (last - first) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; // capture-audit: texture-encode timing for the load report
         string what = TextureCompression >= 2 ? "BC7/BPTC, high quality" : "S3TC/DXT, fast";
         string cache = _ddsSaved > 0
             ? $"; cached {_ddsSaved} to {Formats.Vfs.VirtualFileSystem.DdsCacheDir}/ - next launch skips this"

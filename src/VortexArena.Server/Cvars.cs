@@ -478,6 +478,48 @@ public static class Cvars
         // wrong one costs a download attempt and nothing else.
         new("sv_master_catalog_url", "", "base URL where this server's .pk3 packages can be downloaded ('' = none)"),
 
+        // ---- [T80] join access: the private duel server (planning/specs/demo-replay-and-spectator.md §18) ----
+        // DarkPlaces and Xonotic have no join password (only rcon_password), so there is no compatible name to
+        // reuse; sv_password on the server and `password` on the client follow the Quake/QW spelling players
+        // already know. Private: never shown by cvarlist/apropos values or copied into a QC VM. The password
+        // itself never crosses the wire (JoinPassword: an HMAC over the session challenge).
+        new("sv_password", "", CvarFlags.Private, "password players need to join this server ('' = none); spectators need it too unless sv_relay_address sends them to a relay"),
+        // Ids are SessionAuth fingerprints (64 lowercase hex chars; a refused player is told theirs). Space,
+        // comma or semicolon separated. The file is relative to the user data dir, one id per line, # comments.
+        new("sv_allowlist", "", "player ids allowed to PLAY here ('' = anyone with the password); spectators are not affected"),
+        new("sv_allowlist_file", "", "file (in the user data dir) listing more player ids for sv_allowlist, one per line"),
+        // Watch-only clients get their own pool beside the maxplayers seats, sized at server start
+        // (JoinAccessPolicy.SpectatorPeerReserve). 0 also forces every admitted client to play (JoinDecision.MustPlay).
+        new("sv_maxspectators", "-1", "watch-only clients allowed, outside the player seats; sized at server start, raising it later is clamped to that (-1 = a quarter of maxplayers, at least 2, 0 = no spectators at all: everyone admitted must play)"),
+        // A redirect, not a proxy: the match server refuses the spectator with this address and the client
+        // reconnects there by itself (ClientNet.RedirectAddress, RedirectTrail's loop guard).
+        new("sv_relay_address", "", "host:port of this match's relay; spectators (and anyone arriving to a full match) are sent there, and nobody may spectate here ('' = no relay)"),
+        // ---- [T80] relay uplink settings (VortexArena.Net.Relay) ----
+        new("sv_relay_key", "", CvarFlags.Private, "shared secret this server proves to its relay (at least 16 characters; same value on the relay)"),
+        new("sv_relay_delay", "0", "seconds the relay holds the match back from its viewers (0 = live; never below sv_relay_delay_min)"),
+        new("sv_relay_delay_min", "0", "the smallest relay delay this match allows, whatever sv_relay_delay says"),
+        new("sv_relay_chat", "0", "1 = chat from relay spectators reaches the players; 0 = it stays on the relay"),
+        // ---- [T80 F2] the streaming relay (planning/specs/demo-replay-and-spectator.md §18.3-18.7) ----
+        // The uplink address is the relay's UPLINK port, not the viewers' port sv_relay_address names: the two
+        // differ (a relay listens for its match server and for its viewers on separate sockets).
+        new("sv_relay_uplink", "", "host:port of the relay's uplink port this server pushes its match to ('' = no uplink; needs sv_relay_key)"),
+        new("sv_relay_chat_rate", "1", "relay spectator lines per second the match server lets through to its players, all spectators together"),
+        new("sv_relay_chat_burst", "5", "relay spectator lines the match server lets through at once before sv_relay_chat_rate applies"),
+        // Relay side (a process started with --relay). sv_relay_key is the same secret as on the match server.
+        new("sv_relay_listen_port", "26010", "UDP port a relay (--relay) listens on for its match server's uplink (--relay-listen overrides)"),
+        new("sv_relay_upstream", "", "on a relay: the only address allowed to push a match ('' = any server that proves sv_relay_key; --relay <addr> sets it)"),
+        new("sv_relay_dvr_seconds", "600", "on a relay: how far back a viewer can rewind behind the live picture, in seconds"),
+        new("sv_relay_dvr_viewers", "16", "on a relay: how many viewers may be off the live picture (paused or rewound) at once"),
+        new("sv_relay_buffer_mb", "256", "on a relay: memory cap for the buffered stream in MiB (the delay is always kept; the rewind window shrinks first)"),
+        new("sv_relay_catchup", "1", "on a relay: playback rate (1 to 1.25) used to catch up after the delay is shortened; 1 = drift correction only"),
+        new("sv_relay_record", "1", "on a relay: 1 = record every received match to demos/relay_*.xgd (the undelayed stream)"),
+        // [T80] the relay viewers' control bar: how often each viewer is told where their timeline stands
+        new("sv_relay_timeline_rate", "4", "on a relay: timeline updates per second sent to each viewer's replay control bar (1-20; 0 = none: the bar stays hidden, or hides within 3 s if already shown)"),
+        // Client side: the password a client answers a passworded server with (`password` in DP/QW), and
+        // whether it connects only to watch (JoinIntent.Spectate). Not saved, like DP's password.
+        new("password", "", CvarFlags.Private, "password sent to a server that asks for one (sv_password)"),
+        new("cl_connect_spectate", "0", "1 = connect to servers as a spectator only (a relay-enabled server redirects you to its relay)"),
+
         // ---- voting (server/command/vote.qc) ----
         new("sv_vote_call", "1", "allow players to call votes"),
         new("sv_vote_change", "0", "allow changing a vote after casting"),
@@ -614,9 +656,24 @@ public static class Cvars
         new("timelimit_max", "60"),
 
         // ---- demo recording (engine sv_autodemo; host-driven) ----
-        new("sv_autodemo", "0", "record a server demo of the whole match"),
-        new("sv_autodemo_perclient", "0", "record a per-client demo (0=off,1=players,2=all)"),
-        new("sv_autodemo_perclient_discardable", "0", "per-client demos may be auto-deleted"),
+        // DELIBERATE deviation from DP/Xonotic (which ship sv_autodemo 0): we default the omniscient server demo
+        // ON so a replay/cinematic always exists (demo-replay-and-spectator.md §4). One-cvar opt-out. NOT a parity bug.
+        new("sv_autodemo", "1", Save, "record a server demo of the whole match (default ON — replay source)"),
+        new("sv_autodemo_perclient", "0", Save, "record a per-client demo (0=off,1=players,2=all)"),
+        new("sv_autodemo_perclient_discardable", "0", Save, "per-client demos may be auto-deleted"),
+        new("demo_keyframe_interval", "144", Save, "demo keyframe cadence in ticks (~2s @ 72Hz) — file size vs seek latency"),
+        // [T76] spec §7: after a demo seek/rewind the viewer silently re-applies the notifications of this many
+        // seconds before the new playhead, so the kill feed and centerprints match first playback.
+        new("demo_seek_rebuild_window", "5", Save, "seconds of recorded kill feed/centerprints a demo seek rebuilds (0 = none)"),
+        // [T65] video-capture.md §11.7: reseed the client's visual random streams (gibs, particles, casings, decals)
+        // from the demo at every seek, so a seek to the same instant shows the same effects. A capture always seeds.
+        new("demo_visual_seed", "1", Save, "seed effect randomness (gibs, particles, casings) from the demo at each seek, so a seek repeats them (0 = unseeded)"),
+        // [T78] spec §17 bookmarks: demo_bookmark marks the recording; a jump lands `pre` seconds before the mark.
+        new("sv_demo_bookmark", "1", Save, "accept clients' demo_bookmark requests into the server demo (0 = refuse)"),
+        new("demo_bookmark_min_interval", "1", Save, "minimum seconds between accepted bookmarks from one player (debounce)"),
+        new("demo_bookmark_notify", "1", Save, "confirm each accepted demo bookmark in the console"),
+        new("demo_bookmark_pre", "10", Save, "seconds of demo before a bookmark that a jump (or clip export) starts at"),
+        new("demo_bookmark_post", "5", Save, "seconds of demo after a bookmark that a clip export includes"),
 
         // ---- world-item pickups (T35: common/items/* + server/items/items.qc; values from balance-xonotic.cfg
         //      + _all.cfg). Gametype item filters and the weapon-arena gate handle the default -1.

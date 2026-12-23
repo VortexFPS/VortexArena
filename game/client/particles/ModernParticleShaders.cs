@@ -126,7 +126,8 @@ public static class ModernParticleShaders
     {
         if (_processCache.TryGetValue(f, out Shader? cached))
             return cached;
-        var shader = new Shader { Code = BuildProcessShader(f) };
+        // [T65] TIME → the capture's shader clock under a video capture (CaptureShaderTime); unchanged otherwise.
+        var shader = new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(BuildProcessShader(f)) };
         _processCache[f] = shader;
         return shader;
     }
@@ -136,7 +137,7 @@ public static class ModernParticleShaders
     {
         if (_drawCache.TryGetValue(f, out Shader? cached))
             return cached;
-        var shader = new Shader { Code = BuildDrawShader(f) };
+        var shader = new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(BuildDrawShader(f)) };
         _drawCache[f] = shader;
         return shader;
     }

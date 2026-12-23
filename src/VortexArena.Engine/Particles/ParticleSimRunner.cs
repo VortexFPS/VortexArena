@@ -116,6 +116,7 @@ public sealed class ParticleSimRunner : IDisposable
         ParticleSim.SpawnSettings settings = _sim.ReadSpawnSettings();
         if (!Threaded)
         {
+            SyncRng();
             _sim.SpawnEffect(blocks, count, originMins, originMaxs, velocityMins, velocityMaxs, tint, fade, wantTrail, settings);
             return;
         }
@@ -130,6 +131,7 @@ public sealed class ParticleSimRunner : IDisposable
     public void Begin(float time, in ParticleSim.UpdateSettings settings, Action? afterUpdate = null)
     {
         Join();
+        SyncRng(); // [T65] owner thread, nothing in flight: the only moments a reseed may reach the simulation
         if (!Threaded)
         {
             Apply(_pending);
@@ -186,7 +188,20 @@ public sealed class ParticleSimRunner : IDisposable
     public void Flush()
     {
         Join();
+        SyncRng();
         Apply(_pending);
+    }
+
+    /// <summary>
+    /// [T65] Let a <see cref="ISyncedParticleRng"/> adopt its source's reseed (<see cref="VisualParticleRng"/>). Only
+    /// on the owner's thread and only with no run in flight, which <see cref="Begin"/>, <see cref="Flush"/> and an
+    /// in-place <see cref="Spawn"/> guarantee; an owner that calls <c>sim.Update</c> itself calls this first. A no-op
+    /// while a run is in flight (the reseed is then seen at the next sync point).
+    /// </summary>
+    public void SyncRng()
+    {
+        if (!_inFlight && _sim.Rng is ISyncedParticleRng synced)
+            synced.Sync();
     }
 
     private void Apply(List<SpawnRequest> requests)

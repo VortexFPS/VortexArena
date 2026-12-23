@@ -37,7 +37,7 @@ namespace VortexArena.Game.Net;
 /// TODO(net): a client-side interpolation delay / jitter buffer tuned to RTT (we interpolate at the latest
 /// received server time, which is correct but minimally buffered). The predict/reconcile/interpolate core is complete.
 /// </summary>
-public sealed class ClientNet : IDisposable
+public sealed partial class ClientNet : IDisposable
 {
     private NetTransport.Client _transport;
     private readonly PredictionBuffer _inputBuffer = new();
@@ -83,6 +83,15 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The latest server time carried by a snapshot (the clock we interpolate remote entities at).</summary>
     public float LatestServerTime { get; private set; }
+
+    /// <summary>
+    /// The ENTITY render clock: the time every remote entity model is drawn at (ClientEntityView) and the time a
+    /// camera director samples its subject at (T77), named once so the two cannot drift apart — a camera sampled
+    /// on another clock than the model it films trails or leads it by up to a snapshot interval. Today this is
+    /// <see cref="LatestServerTime"/> (the one-snapshot delay falls out of the two-snapshot lerp); it is NOT
+    /// NetGame's <c>_renderClock</c>, the local prediction/HUD clock slewed about one interval behind it.
+    /// </summary>
+    public float RemoteRenderTime => LatestServerTime;
     /// <summary>Monotonic revision bumped whenever a snapshot updates remote entities or disconnects clear them.</summary>
     public uint SnapshotRevision { get; private set; }
     /// <summary>True after a complete entity set has been decoded for the current connection, even if empty.</summary>
@@ -214,6 +223,10 @@ public sealed class ClientNet : IDisposable
     /// sends one. Consumers: NetGame.UpdateModIcons (ModIconsPanel) + UpdateScoreboard (eliminated grey-out).</summary>
     public VortexArena.Net.GametypeStatusBlock.Decoded? LatestModeStatus { get; private set; }
 
+    /// <summary>The Race / CTS timer, splits and records, or the Assault role, of the player this client plays, spectates
+    /// or follows in a replay. Null when there is none (another mode, a free observer).</summary>
+    public VortexArena.Net.ModeHud? LatestModeHud { get; private set; }
+
     /// <summary>[T57] The local player's own per-weapon accuracy bytes (QC ENT_CLIENT_ACCURACY, owner-only):
     /// one QC accuracy_byte per Registry&lt;Weapon&gt; id (0 = never fired, 1..101 = pct+1, 255 = &gt;100%).
     /// Empty until the first owner block carrying the array arrives; updated only when the server's
@@ -313,6 +326,19 @@ public sealed class ClientNet : IDisposable
     /// <summary>Raised for each received notification (the client HUD shows the kill-feed / centerprint / announce).</summary>
     public event Action<NotificationEvent>? NotificationReceived;
 
+    /// <summary>[T76] Raised for each decoded replay-discontinuity marker (spec §7). The host clears transients and
+    /// feeds the marker's rebuild packets back through <see cref="ApplyReplayRebuildPacket"/>.</summary>
+    public event Action<VortexArena.Net.Replay.ReplayDiscontinuityMarker>? ReplayDiscontinuityReceived;
+
+    /// <summary>[T76] Whether this client is watching a replay its own process hosts. Markers are dropped unread
+    /// otherwise (<see cref="VortexArena.Net.Replay.ReplayDiscontinuityPolicy.ViewerAcceptsMarkers"/>): a live-play
+    /// server must not be able to wipe this client's effects and HUD. Evaluated per marker because the replay can
+    /// fail to open after the client exists.</summary>
+    public Func<bool>? HostsReplay { get; set; }
+
+    // ≥ 0 while a replay rebuild packet is being dispatched: the age stamped on the notifications it raises.
+    private float _rebuildAge = -1f;
+
     /// <summary>A decoded effect event (the client-side counterpart of <see cref="EffectRequest"/>).</summary>
     public readonly struct EffectEvent
     {
@@ -376,8 +402,13 @@ public sealed class ClientNet : IDisposable
         public readonly string Text;                 // pre-formatted message / announcer sound name
         public readonly string[] StringArgs;
         public readonly float[] FloatArgs;
-        public NotificationEvent(Notification? n, MsgType type, string text, string[] s, float[] f)
-        { Notification = n; Type = type; Text = text; StringArgs = s; FloatArgs = f; }
+        /// <summary>[T76] ≥ 0: a replay REBUILD of a notification that originally fired this many seconds before the
+        /// new playhead — show it that far into its lifetime and play nothing. −1: a live notification.</summary>
+        public readonly float RebuildAge;
+        public NotificationEvent(Notification? n, MsgType type, string text, string[] s, float[] f, float rebuildAge = -1f)
+        { Notification = n; Type = type; Text = text; StringArgs = s; FloatArgs = f; RebuildAge = rebuildAge; }
+
+        public bool IsRebuild => RebuildAge >= 0f;
     }
 
     public ClientNet(NetTransport.Client transport, IMovementStep movement, Func<InputCommand> sampleInput,
@@ -511,6 +542,7 @@ public sealed class ClientNet : IDisposable
         MapStats = default;
         MapWeaponBits = 0;
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
+        RedirectAddress = null;
         MapTransitionReceivedAt = 0;
         _remotes.Clear();
         HasEntitySnapshot = false;
@@ -541,6 +573,7 @@ public sealed class ClientNet : IDisposable
         _lastScoreInfoTime = -1f;
         _lastScoreboardTime = -1f;
         _lastModeStatusTime = -1f;
+        LatestModeHud = null;
         OnslaughtCamera = null;
         OnslaughtDestructionChanged?.Invoke(null);
         return true;
@@ -562,9 +595,9 @@ public sealed class ClientNet : IDisposable
 
         // With the local simulation frozen, inputs and snapshots both stop.
         // Keep the loopback link alive on wall time without advancing the match.
-        if (localPaused && _transport.IsConnected && Godot.Time.GetTicksMsec() >= _nextPausedPing)
+        if (localPaused && _transport.IsConnected && Godot.Time.GetTicksMsec() >= _nextPausedPing) // capture-audit: paused keepalive ping cadence: network only
         {
-            _nextPausedPing = Godot.Time.GetTicksMsec() + 250;
+            _nextPausedPing = Godot.Time.GetTicksMsec() + 250; // capture-audit: paused keepalive ping cadence
             _transport.PingServer();
         }
 
@@ -656,6 +689,8 @@ public sealed class ClientNet : IDisposable
         byte[] pub = Identity.PublicKey;
         _writer.WriteUShort(pub.Length);
         _writer.WriteBytes(pub);
+        HandshakeWire.WriteIntent(_writer, Intent); // [T80] tail: play or spectate
+        HandshakeWire.WriteClientFeatures(_writer, HandshakeWire.ClientFeatures.RelayTimeline); // [T80] tail: the relay control bar
         _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
@@ -664,11 +699,13 @@ public sealed class ClientNet : IDisposable
     {
         ReadOnlySpan<byte> challenge = r.ReadBytes(r.ReadUShort());
         if (r.BadRead) return;
+        HandshakeWire.ChallengeFlags flags = HandshakeWire.ReadChallengeFlags(ref r); // [T80] tail
         byte[] sig = Identity.Sign(challenge);
         _writer.Reset();
         _writer.WriteByte((byte)NetControl.HandshakeAuth);
         _writer.WriteUShort(sig.Length);
         _writer.WriteBytes(sig);
+        HandshakeWire.WritePasswordProof(_writer, PasswordProofFor(flags, challenge)); // [T80] tail
         _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
@@ -798,6 +835,7 @@ public sealed class ClientNet : IDisposable
             case NetControl.HandshakeChallenge: HandleChallenge(ref r); break;
             case NetControl.HandshakeAccept: HandleAccept(ref r); break;
             case NetControl.HandshakeReject: HandleReject(ref r); break;
+            case NetControl.HandshakeRedirect: HandleRedirect(ref r); break;
             case NetControl.Snapshot: HandleSnapshot(ref r); break;
             // [zero-hitch 2026-08-03] cn.events/cn.sounds: the ng.poll hitch class showed 10-15ms with
             // cn.snapshot at 0.2ms and the rest UNATTRIBUTED inside the poll — the event/sound bundle
@@ -818,10 +856,19 @@ public sealed class ClientNet : IDisposable
                 }
                 break;
             case NetControl.ReliableBundle: HandleReliableBundle(ref r); break;
+            case NetControl.ReplayDiscontinuity:
+                if (Accepted
+                    && VortexArena.Net.Replay.ReplayDiscontinuityPolicy.ViewerAcceptsMarkers(HostsReplay?.Invoke() == true,
+                        serverAnnouncedReplay: ServerAnnouncedReplay) // [T80] a relay's (or remote replay's) accept flag
+                    && VortexArena.Net.Replay.ReplayDiscontinuityWire.Decode(data) is { } marker)
+                    ReplayDiscontinuityReceived?.Invoke(marker);
+                break;
             case NetControl.ServerPrint: HandleServerPrint(ref r); break;
+            case NetControl.RelayTimeline: HandleRelayTimeline(data); break; // [T80] ClientNet.Access.cs
+            case NetControl.ReplayChat: HandleReplayChat(ref r, ageSeconds: 0f, rebuild: false); break;
             case NetControl.MapTransition:
                 if (Accepted && r.Remaining == 0 && MapTransitionReceivedAt == 0)
-                    MapTransitionReceivedAt = Math.Max(1UL, Time.GetTicksMsec());
+                    MapTransitionReceivedAt = Math.Max(1UL, Time.GetTicksMsec()); // capture-audit: live-server map-change notice time (reconnect); a replay host sends none
                 break;
             case NetControl.MinigameState: HandleMinigameState(ref r); break;
             case NetControl.MatchState: HandleMatchState(ref r); break;
@@ -850,6 +897,10 @@ public sealed class ClientNet : IDisposable
                     OnslaughtCamera = showCamera ? destruction : null;
                     OnslaughtDestructionChanged?.Invoke(destruction);
                 }
+                break;
+            case NetControl.ModeHud:
+                if (Accepted && VortexArena.Net.ModeHud.Read(ref r) is { } modeHud)
+                    LatestModeHud = modeHud.Kind == VortexArena.Net.ModeHudKind.None ? null : modeHud;
                 break;
             case NetControl.OnslaughtRadar:
                 if (Accepted && ServerGametype == "ons" && r.Remaining == 0)
@@ -962,32 +1013,20 @@ public sealed class ClientNet : IDisposable
 
     private void HandleMatchState(ref BitReader r)
     {
-        float gameStart = r.ReadFloat();
-        float timeLimit = r.ReadFloat();
-        bool warmup = r.ReadBool();
-        float warmupLimit = r.ReadFloat();
-        bool intermission = r.ReadBool();
-        string nextMap = r.ReadString();
-        int overtimes = r.ReadLong();
-        // [W14a] QC randomseed.cnt — read in the SAME trailing position ServerNet.SendMatchState appended it (after
-        // overtimes). A truncated old-server packet leaves BadRead set; we guard below so a missing seed is harmless.
-        int randomSeed = r.ReadUShort();
-        if (r.BadRead)
+        // [T78] One layout for server, client and demo: MatchStateWire. A truncated packet (an old server's, or a
+        // malformed one) leaves the clock as it was; the map stats and weapon bits are an optional suffix.
+        if (!MatchStateWire.TryRead(ref r, out MatchStateWire m))
             return;
-        // Older native builds end MatchState after the seed. The four map stats are an optional suffix.
-        MapStats = r.Remaining >= 4 * sizeof(int)
-            ? (r.ReadLong(), r.ReadLong(), r.ReadLong(), r.ReadLong())
-            : default;
-        MapWeaponBits = r.Remaining >= 2 * sizeof(uint)
-            ? r.ReadULong() | ((ulong)r.ReadULong() << 32)
-            : 0;
-        MatchStartTime = gameStart;
-        MatchTimeLimit = timeLimit;
-        MatchWarmup = warmup;
-        MatchWarmupLimit = warmupLimit;
-        MatchIntermission = intermission;
-        NextMap = nextMap ?? "";
-        MatchOvertimes = overtimes;
+        MapStats = m.HasMapStats ? (m.MonstersTotal, m.MonstersKilled, m.SecretsTotal, m.SecretsFound) : default;
+        MapWeaponBits = m.HasMapWeapons ? m.MapWeaponBits : 0;
+        MatchStartTime = m.GameStart;
+        MatchTimeLimit = m.TimeLimitSeconds;
+        MatchWarmup = m.Warmup;
+        MatchWarmupLimit = m.WarmupLimit;
+        MatchIntermission = m.Intermission;
+        NextMap = m.NextMap ?? "";
+        MatchOvertimes = m.Overtimes;
+        int randomSeed = m.RandomSeed;
         // [W14a] reseed the per-instance deterministic RNG only when the seed actually changes (every 5s server-side),
         // so a steady ~1×/s match-state heartbeat doesn't keep resetting the stream mid-window.
         if (randomSeed != RandomSeed)
@@ -1326,6 +1365,19 @@ public sealed class ClientNet : IDisposable
         PrintReceived?.Invoke(text);
     }
 
+    /// <summary>[T78] A recorded chat line from a replay host: forward playback (<c>rebuild</c> false, age 0) or a
+    /// seek's rebuild window (backdated by its age). Kept apart from <see cref="PrintReceived"/> so the chat panel can
+    /// clear and rebuild recorded lines on a seek without touching the replay session's own prints.</summary>
+    public event Action<string, float, bool>? ReplayChatReceived;
+
+    private void HandleReplayChat(ref BitReader r, float ageSeconds, bool rebuild)
+    {
+        string text = r.ReadString();
+        if (r.BadRead || string.IsNullOrEmpty(text))
+            return;
+        ReplayChatReceived?.Invoke(text, ageSeconds, rebuild);
+    }
+
     /// <summary>
     /// Raised with one applied map-editor op, as a <see cref="VortexArena.Formats.Vmap.VmapOpWire"/> line
     /// (design doc §11.7). The host decodes and applies it to its editing session — the server has already
@@ -1390,6 +1442,7 @@ public sealed class ClientNet : IDisposable
         ServerWarpzonePredictionKey = r.Remaining > 0 ? r.ReadString() : "";
         if (r.BadRead)
             ServerWarpzonePredictionKey = "";
+        ReadAcceptReplayTail(ref r); // [T80] the replay flag (ClientNet.Access.cs)
         _reconciler.TickRate = ServerTickRate;
         Accepted = true;
         // ReplicateVars_Start (lib/replicate.qh:50-57): push ALL replicated cvars once at session init, then the
@@ -1691,8 +1744,10 @@ public sealed class ClientNet : IDisposable
         // Gametype status (T53).
         if (r.ReadBool())
         {
-            VortexArena.Net.GametypeStatusBlock.Decoded? ms = VortexArena.Net.GametypeStatusBlock.Deserialize(ref r);
-            if (ms is not null && !r.BadRead && (!stale || serverTime >= _lastModeStatusTime))
+            VortexArena.Net.GametypeStatusBlock.Decoded? ms = VortexArena.Net.GametypeStatusBlock.Deserialize(ref r,
+                out bool modeStatusCleared);
+            // [T78 recorder gaps] A cleared block (a replay seeked to before the first recorded one) takes it down.
+            if ((ms is not null || modeStatusCleared) && !r.BadRead && (!stale || serverTime >= _lastModeStatusTime))
             {
                 _lastModeStatusTime = serverTime;
                 LatestModeStatus = ms;
@@ -1809,10 +1864,14 @@ public sealed class ClientNet : IDisposable
 
             NetEntityState s = kv.Value;
             RemoteEntity re = GetOrCreateRemote(netId);
+            // [T76] A SpawnParity flip is a respawn: snap, even if the segment would unfold through a warpzone.
+            bool respawned = re.Interp.HasData
+                && ((re.State.Flags ^ s.Flags) & NetEntityFlags.SpawnParity) != 0;
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
             var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles };
-            re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager);
+            re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager,
+                respawned);
             re.LastServerTime = serverTime;
         }
 
@@ -1893,7 +1952,7 @@ public sealed class ClientNet : IDisposable
         int followId = SpectatingNetId;
         if (followId != 0)
         {
-            if (SampleRemote(followId, LatestServerTime, out origin, out angles))
+            if (SampleRemote(followId, RemoteRenderTime, out origin, out angles))
                 return true;
             if (TryGetViewedState(followId, out var state))
             {
@@ -2057,6 +2116,63 @@ public sealed class ClientNet : IDisposable
         }
     }
 
+    /// <summary>
+    /// [T76] Dispatch one packet from a replay-discontinuity marker's rebuild window. Only three kinds are accepted
+    /// (anything else from a misbehaving server is dropped rather than dispatched, so a marker cannot smuggle a
+    /// handshake or a snapshot): notification bundles, whose notifications carry
+    /// <see cref="NotificationEvent.RebuildAge"/> = <paramref name="ageSeconds"/>; [T78] recorded chat lines, raised
+    /// on <see cref="ReplayChatReceived"/> backdated by the age; and [T78] the loop-sound bundle (spec §7), of which
+    /// only LOOP records are dispatched — a rebuild restarts what was looping at the new instant and must never
+    /// re-fire a one-shot.
+    /// </summary>
+    public void ApplyReplayRebuildPacket(byte[] packet, float ageSeconds)
+    {
+        if (packet.Length == 0 || !float.IsFinite(ageSeconds))
+            return;
+        if (packet[0] == (byte)NetControl.ReplayChat)
+        {
+            var cr = new BitReader(packet);
+            cr.ReadByte();
+            HandleReplayChat(ref cr, Math.Max(0f, ageSeconds), rebuild: true);
+            return;
+        }
+        if (packet[0] == (byte)NetControl.SoundBundle)
+        {
+            ApplyRebuildLoops(packet);
+            return;
+        }
+        if (packet[0] != (byte)NetControl.ReliableBundle)
+            return;
+        var r = new BitReader(packet);
+        r.ReadByte();
+        _rebuildAge = Math.Max(0f, ageSeconds);
+        try
+        {
+            HandleReliableBundle(ref r);
+        }
+        finally
+        {
+            _rebuildAge = -1f;
+        }
+    }
+
+    private void ApplyRebuildLoops(byte[] packet)
+    {
+        var r = new BitReader(packet);
+        r.ReadByte();
+        int count = r.ReadUShort();
+        for (int i = 0; i < count; i++)
+        {
+            VortexArena.Net.SoundWire rec = VortexArena.Net.SoundWire.Read(ref r);
+            if (r.BadRead)
+                return;
+            if (!rec.Loop || rec.Stop)
+                continue;
+            SoundReceived?.Invoke(new SoundEvent(rec.Sample, rec.Origin, rec.Volume, rec.Attenuation,
+                rec.Channel, rec.SourceNetId, loop: true, stop: false, rec.Pitch));
+        }
+    }
+
     private void HandleReliableBundle(ref BitReader r)
     {
         int count = r.ReadUShort();
@@ -2075,7 +2191,7 @@ public sealed class ClientNet : IDisposable
                 return;
 
             Notification? notif = (notifId >= 0 && notifId < Notifications.Count) ? Notifications.ById(notifId) : null;
-            NotificationReceived?.Invoke(new NotificationEvent(notif, type, text, strs, flts));
+            NotificationReceived?.Invoke(new NotificationEvent(notif, type, text, strs, flts, _rebuildAge));
         }
     }
 

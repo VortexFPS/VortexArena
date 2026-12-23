@@ -6,6 +6,7 @@ using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Game;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -174,9 +175,9 @@ public sealed partial class Decals : Node3D
         // DP's VectorRandom loops until |v|^2 in (0,1]; reproduce so the ray spread matches.
         for (int tries = 0; tries < 16; tries++)
         {
-            float x = (float)GD.RandRange(-1.0, 1.0);
-            float y = (float)GD.RandRange(-1.0, 1.0);
-            float z = (float)GD.RandRange(-1.0, 1.0);
+            float x = (float)VisualRandom.Decals.Range(-1.0, 1.0);
+            float y = (float)VisualRandom.Decals.Range(-1.0, 1.0);
+            float z = (float)VisualRandom.Decals.Range(-1.0, 1.0);
             float len2 = x * x + y * y + z * z;
             if (len2 > 0.0001f && len2 <= 1f)
             {
@@ -255,6 +256,15 @@ public sealed partial class Decals : Node3D
             if (GodotObject.IsInstanceValid(decal))
                 decal.QueueFree();
         }));
+    }
+
+    /// <summary>[T76] Free every live decal now (replay ClearTransients, spec §7): scorch marks from the instant a
+    /// replay jumped away from must not sit on the walls of the new one. Their fade tweens die with the nodes.</summary>
+    public void Clear()
+    {
+        while (_live.TryDequeue(out Decal? d))
+            if (GodotObject.IsInstanceValid(d))
+                d.QueueFree();
     }
 
     private void Track(Decal decal)

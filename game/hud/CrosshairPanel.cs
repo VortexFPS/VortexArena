@@ -6,6 +6,7 @@ using VortexArena.Common.Math;
 using VortexArena.Common.Services;
 using VortexArena.Game.Client;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Hud;
 
@@ -137,6 +138,16 @@ public partial class CrosshairPanel : HudPanel
     /// <see cref="HitColor"/>. The owner sets this to 1 on a confirmed hit; it decays each frame.
     /// </summary>
     public float HitFlash { get; set; }
+
+    /// <summary>[T76] Drop the hit-indication and pickup pulses (a replay seek/rewind): they belong to the instant the
+    /// playhead left, and decaying on after the jump would flash a hit that, at the new instant, never happened.</summary>
+    public void ClearTransients()
+    {
+        HitFlash = 0f;
+        _hitIndSize = 0f;
+        _pickupSize = 0f;
+        QueueRedraw();
+    }
 
     /// <summary>Color blended in while <see cref="HitFlash"/> is active (QC hit indication red).</summary>
     public Color HitColor { get; set; } = new(1f, 0.2f, 0.2f, 1f);
@@ -898,9 +909,9 @@ public partial class CrosshairPanel : HudPanel
 
     /// <summary>QC <c>randomvec()</c>: a random vector with each component uniform in [-1,1].</summary>
     private static Vector3 RandomVec() => new(
-        (float)GD.RandRange(-1.0, 1.0),
-        (float)GD.RandRange(-1.0, 1.0),
-        (float)GD.RandRange(-1.0, 1.0));
+        (float)VisualRandom.Hud.Range(-1.0, 1.0),
+        (float)VisualRandom.Hud.Range(-1.0, 1.0),
+        (float)VisualRandom.Hud.Range(-1.0, 1.0));
 
     // -------------------------------------------------------------------------------------------------
     //  Goal-based smooth scale/alpha (QC wcross_changedonetime block)

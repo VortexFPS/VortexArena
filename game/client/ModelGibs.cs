@@ -4,6 +4,7 @@ using Godot;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -98,6 +99,14 @@ public sealed partial class ModelGibs : Node3D
     private readonly RubblePool<Gib> _shellfrags = new();
     private const int ShellfragLimit = 64;
 
+    /// <summary>[T76] Remove every live gib and shell fragment (replay ClearTransients, spec §7). The next frame
+    /// hides the batches.</summary>
+    public void Clear()
+    {
+        _pool.Clear();
+        _shellfrags.Clear();
+    }
+
     /// <summary>One MultiMesh batch per distinct gib model (mesh/material resolved once via SharedMeshCache).</summary>
     private sealed class Batch
     {
@@ -178,7 +187,7 @@ public sealed partial class ModelGibs : Node3D
         {
             modelPath = modelPath == "models/gibs/bloodyskull.md3"
                 ? "models/gibs/robo.md3"
-                : RobotFragments[GD.Randi() % (uint)RobotFragments.Length];
+                : RobotFragments[VisualRandom.Gibs.NextUInt() % (uint)RobotFragments.Length];
             skin = species == ModelSpecies.RobotShiny ? 1 : 0;
         }
 
@@ -217,7 +226,7 @@ public sealed partial class ModelGibs : Node3D
                 GravityScale = 0.15f,
                 Lifetime = 3f,
                 FloorZ = float.NegativeInfinity,
-                FragmentRandom = GD.Randi() | 1u,
+                FragmentRandom = VisualRandom.Gibs.NextUInt() | 1u,
             };
         }
     }
@@ -404,7 +413,7 @@ public sealed partial class ModelGibs : Node3D
     }
 
     private static NVec3 RandomVec()
-        => new((float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0));
+        => new((float)VisualRandom.Gibs.Range(-1.0, 1.0), (float)VisualRandom.Gibs.Range(-1.0, 1.0), (float)VisualRandom.Gibs.Range(-1.0, 1.0));
 
     private float Cvar(string name, float fallback)
     {
@@ -414,7 +423,7 @@ public sealed partial class ModelGibs : Node3D
 
     // CSQC lib/random.qc uses three unsigned prandom() values, each in [0, 1).
     // The Raptor code uses the separate, signed randomvec() distribution.
-    private static float GibRandom() => (GD.Randi() >> 16) / 65536f;
+    private static float GibRandom() => (VisualRandom.Gibs.NextUInt() >> 16) / 65536f;
 
     private static NVec3 RandomGibVector()
     {

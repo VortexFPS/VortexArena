@@ -147,7 +147,11 @@ public sealed partial class FakeShadowRenderer : Node3D
         // On render frames between sim ticks where the camera hasn't shifted materially and no drop is due for
         // revalidation, the MultiMesh output is bit-for-bit identical — skip FindInRadius + sort + trace checks.
         float simTime = Api.Services.Clock.Time;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        // [T65] The drop cache's lifetime runs on the capture clock under video capture (which frame re-traces a
+        // shadow must not depend on render speed).
+        long now = VortexArena.Common.Presentation.PresentationDeterminism.Active
+            ? (long)(VisualClock.Seconds * System.Diagnostics.Stopwatch.Frequency) // capture-audit: ticks scale for the capture clock (VisualClock) under capture
+            : System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: live play only: the drop cache clock
         if (simTime == _lastSimTime
             && NVec3.DistanceSquared(eye, _lastEye) < 64f
             && NVec3.Dot(fwd, _lastFwd) > 0.999f
@@ -211,7 +215,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     }
 
     private readonly Dictionary<int, Drop> _drops = new();
-    private static readonly long DropLifetime = System.Diagnostics.Stopwatch.Frequency / 2;
+    private static readonly long DropLifetime = System.Diagnostics.Stopwatch.Frequency / 2; // capture-audit: a duration constant (ticks per half second), not a read
 
     private Drop DropFor(int index, NVec3 start, NVec3 dir, float throwDist, long now)
     {

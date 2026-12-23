@@ -92,6 +92,23 @@ public partial class ModLayer : Control, IModHost
 
     public bool IsRunning => (_session?.Sandbox ?? _sandbox) is { State: ModSandboxState.Running };
 
+    /// <summary>
+    /// [T75] The camera / replay-control policy for whichever mod runs (one at a time: a server's mod replaces a
+    /// developer-loaded one). Its rate limits use real time, not the game clock a replay can pause. Detached whenever
+    /// a mod stops, so the camera and the playhead go back to the player.
+    /// </summary>
+    private readonly ModPresentationControl _presentation = new(static () => VortexArena.Game.Client.VisualClock.Seconds); // [T65] rate limits on the capture clock under capture
+
+    /// <summary>
+    /// [T75] The game's side of mod camera and replay requests (NetGame.ModCamera.cs), or null outside a session —
+    /// every such request is then refused. Replacing it releases whatever the mod held on the old session.
+    /// </summary>
+    public IModPresentationBackend? PresentationBackend
+    {
+        get => _presentation.Backend;
+        set => _presentation.Backend = value;
+    }
+
     /// <summary>The shell's one mod layer, or null before the shell built it. The net layer reaches it through here.</summary>
     public static ModLayer? Instance { get; private set; }
 
@@ -173,7 +190,7 @@ public partial class ModLayer : Control, IModHost
     /// </summary>
     private ModCompileCache CompileCache() => _compileCache ??= new ModCompileCache(Path.Combine(UserPaths.BaseDir, "modcompiled"));
 
-    private static double Clock => Time.GetTicksMsec() / 1000.0;
+    private static double Clock => Time.GetTicksMsec() / 1000.0; // capture-audit: the mod offer's consent timeouts (mods: cl_allow_mods 0 for captures, video-capture.md 11.7)
 
     /// <summary>
     /// Called by the net layer when the game connection to a Vortex server is accepted.
@@ -207,6 +224,7 @@ public partial class ModLayer : Control, IModHost
         {
             CompileCache = CompileCache(),
             CompileOffThread = true,
+            Presentation = _presentation, // [T75] gated per capability by the session, released by it on every unload
         };
         _session.Loaded += OnServerModLoaded;
         _session.Unloaded += OnServerModUnloaded;
@@ -390,14 +408,24 @@ public partial class ModLayer : Control, IModHost
                 ModClientState.Downloading => $"{what}: downloading, {offer.DownloadedBytes / 1024} of {offer.DownloadTotalBytes / 1024} KiB",
                 ModClientState.Declined => $"{what}: not running ({offer.DeclineReason}{(offer.DeclineText.Length > 0 ? " - " + offer.DeclineText : "")})",
                 ModClientState.ReadyToLoad when session.IsPreparing => $"{what}: verified, compiling",
-                _ when session.Sandbox is { } running => $"{what} {running.State}, {running.MemoryBytes / 1024} KiB of guest memory, {_ops.Count} draw commands last frame, {_pictures.Count} picture(s) and {_sounds.Count} sound(s) resolved, {_soundsStarted} sound(s) started",
+                _ when session.Sandbox is { } running => $"{what} {running.State}, {running.MemoryBytes / 1024} KiB of guest memory, {_ops.Count} draw commands last frame, {_pictures.Count} picture(s) and {_sounds.Count} sound(s) resolved, {_soundsStarted} sound(s) started{PresentationStatus()}",
                 _ => $"{what}: {offer.State}",
             };
         }
         if (_sandbox is null) return "no mod loaded";
         return _sandbox.State == ModSandboxState.Disabled
             ? $"mod '{_sandbox.Name}' disabled: {_sandbox.DisabledReason}"
-            : $"mod '{_sandbox.Name}' {_sandbox.State}, {_sandbox.MemoryBytes / 1024} KiB of guest memory, {_ops.Count} draw commands last frame, {_pictures.Count} picture(s) and {_sounds.Count} sound(s) resolved, {_soundsStarted} sound(s) started";
+            : $"mod '{_sandbox.Name}' {_sandbox.State}, {_sandbox.MemoryBytes / 1024} KiB of guest memory, {_ops.Count} draw commands last frame, {_pictures.Count} picture(s) and {_sounds.Count} sound(s) resolved, {_soundsStarted} sound(s) started{PresentationStatus()}";
+    }
+
+    /// <summary>[T75] ", has the camera, 3 demo trigger(s), 2 request(s) refused" — empty when the mod used none of it.</summary>
+    private string PresentationStatus()
+    {
+        var parts = new List<string>();
+        if (_presentation.CameraHeld) parts.Add("has the camera");
+        if (_presentation.TriggerCount > 0) parts.Add($"{_presentation.TriggerCount} demo trigger(s)");
+        if (_presentation.Refusals > 0) parts.Add($"{_presentation.Refusals} camera/replay request(s) refused");
+        return parts.Count == 0 ? "" : ", " + string.Join(", ", parts);
     }
 
     /// <summary>
@@ -450,7 +478,7 @@ public partial class ModLayer : Control, IModHost
             ModCompiledModule compiled = WasmModSandbox.Compile(name, wasm, limits, CompileCache());
             compileMs = compiled.Milliseconds;
             fromCache = compiled.FromCache;
-            started = System.Diagnostics.Stopwatch.GetTimestamp();
+            started = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: a mod call's CPU budget (mods are not capture-deterministic; cl_allow_mods 0)
             _sandbox = WasmModSandbox.Load(compiled, this);
         }
         catch (ModLoadException e)
@@ -465,7 +493,7 @@ public partial class ModLayer : Control, IModHost
             Unload(null);
             return false;
         }
-        double startMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        double startMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds; // capture-audit: a mod call's CPU budget (mods are not capture-deterministic; cl_allow_mods 0)
         _print($"mod '{name}' running ({(fromCache ? "machine code from the compile cache" : "compiled")} in {compileMs:0} ms, started in {startMs:0} ms)");
         return true;
     }
@@ -478,6 +506,7 @@ public partial class ModLayer : Control, IModHost
         _sandbox.Shutdown();
         _sandbox.Dispose();
         _sandbox = null;
+        _presentation.Detach(); // [T75] the camera and the playhead go back to the player
         if (clearPresentation) ClearPresentation();
         if (reason is not null) _print($"mod '{name}' {reason}");
     }
@@ -505,12 +534,17 @@ public partial class ModLayer : Control, IModHost
         }
         _ops.Clear();
         _pendingSounds.Clear();
+        // [T75] Gate check and replay-trigger events before the frame; the frame's last camera pose after it.
+        _presentation.BeginFrame();
+        for (int i = 0; i < ModClientSession.MaxEventsPerFrame && _presentation.TryDequeueEvent(out int id, out byte[] payload); i++)
+            _sandbox.Event(id, payload);
         if (!_sandbox.Frame((float)delta))
         {
             _print($"mod '{_sandbox.Name}' disabled: {_sandbox.DisabledReason}");
             Unload(null);
             return;
         }
+        _presentation.EndFrame();
         Present();
     }
 
@@ -634,7 +668,7 @@ public partial class ModLayer : Control, IModHost
 
     int IModHost.EntityCount => Math.Max(0, EntityCountProvider?.Invoke() ?? 0);
 
-    double IModHost.Time => TimeProvider?.Invoke() ?? Time.GetTicksMsec() / 1000.0;
+    double IModHost.Time => TimeProvider?.Invoke() ?? VortexArena.Game.Client.VisualClock.Seconds; // [T65] capture clock under capture
 
     int IModHost.ReadState(ModStateKind kind, int index, Span<byte> destination)
     {
@@ -652,6 +686,10 @@ public partial class ModLayer : Control, IModHost
                 return index >= 0 && EntityProvider?.Invoke(index) is { } entity ? Copy(entity, destination) : -1;
             case ModStateKind.Match:
                 return MatchProvider?.Invoke() is { } match ? Copy(match, destination) : -1;
+            case ModStateKind.Camera:
+                return _presentation.ReadCamera(destination);   // [T75] capability-gated by the session for server mods
+            case ModStateKind.Replay:
+                return _presentation.ReadReplay(destination);
             default:
                 return -1;
         }
@@ -720,6 +758,19 @@ public partial class ModLayer : Control, IModHost
     // member: ModClientSession answers send_to_server itself, through the offer flow's size and rate
     // limits, and only when the manifest declared the "net" capability.
     bool IModHost.SendToServer(ReadOnlySpan<byte> payload) => false;
+
+    // [T75] Camera and local replay control. A server's mod reaches these only through ModClientSession's gate (its
+    // manifest must declare "camera" / "replay_control"); a developer-loaded mod (mod_load, the player's own file, like
+    // sound) has both. Either way ModPresentationControl decides the context, the rate and the values.
+    int IModHost.CameraRequestDirector(string name) => _presentation.RequestDirector(name);
+    int IModHost.CameraSetPose(in ModCameraPose pose, int blendMs) => _presentation.SetPose(pose, blendMs);
+    int IModHost.CameraRelease() => _presentation.Release();
+    int IModHost.ReplaySeek(double seconds) => _presentation.Seek(seconds);
+    int IModHost.ReplaySetSpeed(float speed) => _presentation.SetSpeed(speed);
+    int IModHost.ReplaySetPaused(bool paused) => _presentation.SetPaused(paused);
+    int IModHost.ReplayStep(int ticks) => _presentation.Step(ticks);
+    int IModHost.ReplayAt(double seconds, int tag) => _presentation.At(seconds, tag);
+    int IModHost.ReplayAtClear() => _presentation.AtClear();
 
     // ---- validation of names that come from outside ---------------------------------------------------
 

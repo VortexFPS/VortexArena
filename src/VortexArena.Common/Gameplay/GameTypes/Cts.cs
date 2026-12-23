@@ -84,6 +84,10 @@ public sealed class Cts : GameType
         internal int LastCheckpoint = -1;
 
         public readonly Dictionary<int, CheckpointSplit> BestSplits = new();
+
+        /// <summary>This runner's last record attempt and when it was filed (QC race_SendStatus; 0 = none).</summary>
+        public RaceRecordResult LastRecord;
+        public float LastRecordTime;
     }
 
     public readonly record struct CheckpointSplit(float Time, float Speed, string Name);
@@ -560,12 +564,15 @@ public sealed class Cts : GameType
             LastRecord = new RaceRecordResult(RaceRecordKind.Fail, 0, 0, 0f, "");
             if (Api.Services is not null)
                 NotificationSystem.Info("RACE_NEW_MISSING_NAME", p.NetName, Scoring.GameScores.TimeEncode(runTime));
+            RaiseRaceEvent(p, runTime, 0);
         }
         else
         {
             LastRecord = RaceRecords.SetTime(MapName, RecordType, runTime, uid, p.NetName);
             SendRecordNotification(p, runTime, uid, LastRecord);
         }
+
+        (st.LastRecord, st.LastRecordTime) = (LastRecord, LastRecordTime);
 
         // QC Race_FinalCheckpoint: schedule the kill-delay re-teleport back to the start.
         ScheduleRetract(p, now);
@@ -575,6 +582,19 @@ public sealed class Cts : GameType
     private static float RunTime(CtsState state, float now) =>
         state.RaceMoveTime > 0f ? state.RaceMoveTime : now - state.RunStartTime;
 
+    /// <summary>Replay match event for a finished run: a record when it ranked (position &gt; 0), else a finish.</summary>
+    private static void RaiseRaceEvent(Player p, float time, int position)
+    {
+        if (!MatchEvents.Listening)
+            return;
+        string t = time.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
+        if (position > 0)
+            MatchEvents.Raise(MatchEventKind.RaceRecord, p,
+                detail: t + " " + position.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        else
+            MatchEvents.Raise(MatchEventKind.RaceFinish, p, detail: t);
+    }
+
     /// <summary>
     /// QC race_setTime's <c>showmessage</c> branch (server/race.qc:373): fire the right INFO_RACE_* line for the
     /// classified result. Encoded-time tokens (<c>t</c>, <c>oldrec</c>) mirror QC's TIME_ENCODE'd notification
@@ -582,6 +602,7 @@ public sealed class Cts : GameType
     /// </summary>
     private static void SendRecordNotification(Player p, float time, string uid, RaceRecordResult r)
     {
+        RaiseRaceEvent(p, time, r.Kind == RaceRecordKind.Fail ? 0 : r.NewPos);
         if (Api.Services is null)
             return;
         string name = p.NetName;

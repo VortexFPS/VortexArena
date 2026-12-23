@@ -86,11 +86,14 @@ public static class ShaderCompiler
     /// source concurrently while distinct shaders still build without global lock serialization.</summary>
     internal static Shader SharedShader(string code)
     {
+        // [T65] Under a video capture, TIME becomes the capture's shader clock (CaptureShaderTime): Godot's TIME counts
+        // the engine frames since boot, which differ between two renders of one clip. A no-op outside a capture.
+        code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(code);
         while (true)
         {
             Lazy<Shader> entry = _sharedShadersByCode.GetOrAdd(code, static src => new Lazy<Shader>(() =>
             {
-                var created = new Shader { Code = src };
+                var created = new Shader { Code = src }; // capture-shader-time: code went through CaptureShaderTime.Apply at the top of this method
                 _morphFlagCache.AddOrUpdate(created, src.Contains("morph_amount", StringComparison.Ordinal) ? MorphYes : MorphNo);
                 return created;
             }, System.Threading.LazyThreadSafetyMode.ExecutionAndPublication));

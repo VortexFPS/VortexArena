@@ -161,6 +161,9 @@ public static class NetProtocol
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
     /// v34: owner warp rotation with each position ack, input aim in the original room frame.
     /// v35: reliable map warpzone geometry and link changes.
+    /// (v35 was not bumped for [T80] join access: its handshake tails are optional on read and HandshakeRedirect is
+    /// backed by a plain HandshakeReject, so old and new builds still understand each other — see
+    /// VortexArena.Net.HandshakeWire.)
     /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
     /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
     public const uint ProtocolVersion = 37;
@@ -239,6 +242,10 @@ public enum NetControl : byte
     HandshakeChallenge = 4,
     /// <summary>Client → server: the signature over the challenge (proves ownership of the public key). SessionAuth.</summary>
     HandshakeAuth = 5,
+    /// <summary>Server → client: not admitted here, connect to this address instead (the match's relay) [T80]. Carries
+    /// <c>string address, string reason</c> (<see cref="VortexArena.Net.HandshakeWire.WriteRedirect"/>). The client
+    /// follows it by itself, guarded against loops by <see cref="VortexArena.Net.RedirectTrail"/>.</summary>
+    HandshakeRedirect = 6,
 
     // ---- gameplay frames ----
     /// <summary>Client → server (unreliable): a redundant tail of recent <see cref="InputCommand"/>s.</summary>
@@ -370,4 +377,39 @@ public enum NetControl : byte
 
     /// <summary>Server to client, reliable replacement of dynamic map portals.</summary>
     WarpzoneState = 39,
+
+    /// <summary>[T76] Replay host → viewer (reliable): the demo playhead jumped (seek, backward step, smooth rewind
+    /// start/settle). Clear transients, maybe cut the camera, then silently re-apply the notification packets it
+    /// carries. Layout: <see cref="VortexArena.Net.Replay.ReplayDiscontinuityWire"/> (which mirrors this value).
+    /// Only a replay host or relay sends it; unknown to old clients (dispatch falls through harmlessly).</summary>
+    ReplayDiscontinuity = 40,
+
+    /// <summary>[T78] Replay host → viewer (reliable): one RECORDED chat line, re-sent by demo playback (a recorded
+    /// <see cref="ServerPrint"/> re-tagged by <c>VortexArena.Net.Demo.DemoEventIndex.RetagChat</c>, which mirrors
+    /// this value). Same layout as ServerPrint (one string). A separate id so the viewer's chat panel can clear and
+    /// rebuild recorded lines on a seek without touching the replay session's own prints. Only a replay host sends
+    /// it; unknown to old clients (dispatch falls through harmlessly), so, like <see cref="ReplayDiscontinuity"/>, it
+    /// does not bump <see cref="NetProtocol.ProtocolVersion"/> (a bump would change BuildParity and orphan every
+    /// recorded demo).</summary>
+    ReplayChat = 41,
+
+    /// <summary>[T78 recorder gaps] Viewer → replay host (reliable): the recorded player this viewer follows, so the
+    /// host sends that player's recorded HUD in the viewer's owner block, as a live server does for a spectator.
+    /// Layout and validation: <see cref="VortexArena.Net.Replay.ReplayFollowWire"/> (which mirrors this value). Sent
+    /// only to a server whose accept carried the replay flag; a host not serving a replay ignores it, and an older one
+    /// drops the unknown id. No <see cref="NetProtocol.ProtocolVersion"/> bump (BuildParity would orphan every demo).</summary>
+    ReplayFollow = 42,
+
+    /// <summary>[T80] Relay → viewer: the viewer's own DVR timeline (playhead, live edge, buffer start, speed, pause) or
+    /// the marker ticks, for the replay control bar of a remote relay viewer. Layout and bounds:
+    /// <see cref="VortexArena.Net.Relay.RelayTimelineWire"/>, whose constant this IS (so the two cannot drift). Sent only
+    /// by a relay, only to a client that asked in its handshake (<c>HandshakeWire.ClientFeatures.RelayTimeline</c>);
+    /// no protocol bump, for the same reason as <see cref="ReplayChat"/>.</summary>
+    RelayTimeline = VortexArena.Net.Relay.RelayTimelineWire.Control,
+
+    /// <summary>Server → client (reliable, on change): the Race / CTS timer, splits, records and medal, or the Assault
+    /// role, of the player this client plays or spectates (QC's TE_CSQC_RACE, sent to the racer and their spectators).
+    /// Body: <see cref="VortexArena.Net.ModeHud"/>; its empty kind takes the panels down. Unknown to old clients (dispatch
+    /// falls through harmlessly), so no protocol bump, for the same reason as <see cref="ReplayChat"/>.</summary>
+    ModeHud = VortexArena.Net.ModeHud.Control,
 }

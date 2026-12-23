@@ -179,7 +179,7 @@ public partial class LegacyGame : Node
     /// <summary>Levels entered in this session: 1 in the first, one more after each level change.</summary>
     public int LevelsEntered => _levelsEntered;
 
-    private static double Now => Time.GetTicksUsec() / 1_000_000.0;
+    private static double Now => VideoCaptureHook.Active ? CaptureNow : Time.GetTicksUsec() / 1_000_000.0;   // [T75] LegacyGame.Capture.cs
     private static bool Headless => DisplayServer.GetName() == "headless";
 
     // To the process's output, and to the session's own log file (LegacyLog): a game started the ordinary
@@ -358,11 +358,6 @@ public partial class LegacyGame : Node
 
         _shared?.EnterSession();   // from here to the end of Start is the session's own work
         _services = services;
-        _session = new LegacyClientSession(services, _interpreter, _presentation, _options) { EngineMessages = _presentation };
-        // Every block of an in-band download is acknowledged, also after a long frame (see DpDownload.MaxPendingAcks).
-        _session.Client.Download.MaxPendingAcks = 64;
-        if (_cvars.Has("cl_nettimesyncboundmode")) _session.Clock.BoundMode = (int)_cvars.GetFloat("cl_nettimesyncboundmode");
-        _session.Event += text => Log("event: " + Printable(text, 600));
         // What is sent to the server as console commands, for the log file: each level's first commands in
         // full, then counted by name once a second (LegacyCommandLog; a chat line's words are never written).
         int commandLinesShown = 0;
@@ -371,17 +366,7 @@ public partial class LegacyGame : Node
             if (Headless && commandLinesShown++ < 12) Log(Printable(line));
             else LegacyLog.Write(Printable(line));
         }, () => Now);
-        _session.Client.CommandSent += _commandLog.OnSent;
-        // cmd.c Cmd_ExecuteString: what is no command, alias or cvar is "Unknown command" - a DarkPlaces client
-        // forwards "cmd ..." and a short list of its own (say, kill, status, ...: DpClientCommands), never a word
-        // it does not know. ("wait" was such a word here once, and the server's flood control counted every one.)
-        // Set after the defaults ran, so a configuration file's typos are not listed. On the menu's console the
-        // menu's handler stays.
-        if (_shared is null)
-        {
-            _session.Console.UnknownCommand = _commandLog.OnUnknown;
-            _session.Console.ForwardAsDarkPlaces();
-        }
+        _session = CreateSession(services);
         // CL_KeepaliveMessage: starting the client program parses a few hundred model files in one call.
         _presentation.ModelData.Working = () =>
         {
@@ -397,17 +382,20 @@ public partial class LegacyGame : Node
         if (DemoPath is { Length: > 0 } demoPath)
         {
             // --- a recording: CL_PlayDemo_f. The messages are read in Frame, where datagrams would be ---
-            System.IO.Stream demo;
+            Func<System.IO.Stream> openDemo;
             if (DemoFiles is { } files)
             {
-                try { demo = new System.IO.MemoryStream(files.ReadBytes(demoPath), writable: false); }
+                byte[] bytes;
+                try { bytes = files.ReadBytes(demoPath); }
                 catch (VortexArena.Formats.AssetParseException ex) { Fail(ex.Message); return; }
+                openDemo = () => new System.IO.MemoryStream(bytes, writable: false);
             }
             else
             {
-                demo = new System.IO.FileStream(demoPath, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                openDemo = () => new System.IO.FileStream(demoPath, System.IO.FileMode.Open, System.IO.FileAccess.Read,
                     System.IO.FileShare.Read, 1 << 16);
             }
+            System.IO.Stream demo = openDemo();
             bool timeDemo = Timedemo || (DemoFiles is null
                 && !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("VORTEX_LEGACY_TIMEDEMO")));
             _transport = new NoTransport(demoPath);
@@ -415,7 +403,10 @@ public partial class LegacyGame : Node
             Log($"playing the demo {demoPath} ({demo.Length} bytes{(timeDemo ? ", as a timedemo: one message a frame" : "")})");
             // CheckConnection must observe a transition even if the demo ends during its first frame.
             _lastState = DpClientState.Connecting;
-            _session.PlayDemo(demo, Now, timeDemo);
+            // [T81] A recording played at its own pace gets the time controls (LegacyGame.Replay.cs); a timedemo
+            // reads one message a frame and has no timeline to move along.
+            if (!timeDemo && StartDemoTimeline(services, openDemo)) demo.Dispose();
+            else _session.PlayDemo(demo, Now, timeDemo);
             LoadingScreen?.UpdateProgress(0.05f, "Reading the demo...");
             _presentation.BeginPreload(null);
             _shared?.LeaveSession();
@@ -856,6 +847,31 @@ public partial class LegacyGame : Node
         return host.Length > 0;
     }
 
+    /// <summary>
+    /// A new session with everything this node wires into one. [T81] Also called by a recording's timeline
+    /// (LegacyGame.Replay.cs) for the playback a backward seek restarts, so nothing here may assume it runs once.
+    /// </summary>
+    private LegacyClientSession CreateSession(LegacyQcHost services)
+    {
+        LegacyClientSession session = new(services, _interpreter!, _presentation!, _options!) { EngineMessages = _presentation };
+        // Every block of an in-band download is acknowledged, also after a long frame (see DpDownload.MaxPendingAcks).
+        session.Client.Download.MaxPendingAcks = 64;
+        if (_cvars!.Has("cl_nettimesyncboundmode")) session.Clock.BoundMode = (int)_cvars.GetFloat("cl_nettimesyncboundmode");
+        session.Event += text => Log("event: " + Printable(text, 600));
+        if (_commandLog is { } commandLog) session.Client.CommandSent += commandLog.OnSent;
+        // cmd.c Cmd_ExecuteString: what is no command, alias or cvar is "Unknown command" - a DarkPlaces client
+        // forwards "cmd ..." and a short list of its own (say, kill, status, ...: DpClientCommands), never a word
+        // it does not know. ("wait" was such a word here once, and the server's flood control counted every one.)
+        // Set after the defaults ran, so a configuration file's typos are not listed. On the menu's console the
+        // menu's handler stays.
+        if (_shared is null && _commandLog is { } unknown)
+        {
+            session.Console.UnknownCommand = unknown.OnUnknown;
+            session.Console.ForwardAsDarkPlaces();
+        }
+        return session;
+    }
+
     // =====================================================================================================
     //  The session's console: the engine commands a configuration file or the server may run
     // =====================================================================================================
@@ -920,6 +936,7 @@ public partial class LegacyGame : Node
         // scoreboard is drawn while that global is set. The program does not register the command itself.
         _commands.Register(interpreter, "+showscores", _ => _session?.Host?.UpdateShowingScoresState(true), "show the scoreboard while held");
         _commands.Register(interpreter, "-showscores", _ => _session?.Host?.UpdateShowingScoresState(false), "hide the scoreboard");
+        RegisterDemoTimeCommands(interpreter);   // [T81]
         _commands.Register(interpreter, "messagemode", _ => OpenChat?.Invoke(false), "open the chat input line");
         _commands.Register(interpreter, "messagemode2", _ => OpenChat?.Invoke(true), "open the team chat input line");
         _commands.Register(interpreter, "impulse", argv =>
@@ -1114,7 +1131,11 @@ public partial class LegacyGame : Node
         // Everything below is the session's own work: the server's console text runs in it and its client
         // program sets cvars in it. On the menu's console that has to be told apart from the player's.
         _shared?.EnterSession();
-        try { Frame(session, transport, presentation, delta); }
+        try
+        {
+            DriveLegacyCapture();   // [T75] a .dem video capture's fixed step (LegacyGame.Capture.cs)
+            Frame(session, transport, presentation, delta);
+        }
         finally { _shared?.LeaveSession(); }
         if (_inGame) _clientMeter.Add(System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds);
     }
@@ -1263,7 +1284,7 @@ public partial class LegacyGame : Node
             // CL_ReadDemoMessage: the recorded messages whose time has come.
             session.ReadDemo();
             // "pausedemo": DarkPlaces' particles and lights run on cl.time and stand still with it.
-            presentation.FreezeEffects(session.DemoPaused);
+            presentation.FreezeEffects(DemoEffectsFrozen(session));
             if (_traceInstalled) CloseTracedCommand(-1);
             if (_shutDown || _failed) return;
         }
@@ -1294,6 +1315,7 @@ public partial class LegacyGame : Node
             builtinsBefore = frameProfile.BuiltinTicks;
             drawBegan = System.Diagnostics.Stopwatch.GetTimestamp();
         }
+        BeginDemoCameraFrame(presentation, delta);   // [T81]
         session.Draw(delta);
         if (frameProfile is not null && System.Diagnostics.Stopwatch.GetElapsedTime(drawBegan).TotalMilliseconds >= 8) NoteSlowProgramFrame(session, frameProfile, drawBegan, builtinsBefore, profiled);
         LegacyPerfLog.Part(LegacyPerfLog.Program);
@@ -1323,6 +1345,7 @@ public partial class LegacyGame : Node
         if (now >= _nextStatus) Status(session, presentation, now);
         _commandLog?.Tick();
         CaptureForReview(now);
+        EndDemoTimelineFrame();   // [T81] seeks run here, after the session's frame
         LegacyPerfLog.Part(LegacyPerfLog.Present);
     }
 
@@ -2065,7 +2088,7 @@ public partial class LegacyGame : Node
     private void UpdateCursor(LegacyClientSession session)
     {
         if (Headless) return;
-        MouseCapture.SetWantCapture(GameHasKeyFocus && !session.State.WantsMouseMove);
+        MouseCapture.SetWantCapture(GameHasKeyFocus && !session.State.WantsMouseMove && !CampathPanelPointing);
     }
 
     /// <summary>
@@ -2236,6 +2259,7 @@ public partial class LegacyGame : Node
         if (_shutDown) return;
         _shutDown = true;
         _shared?.EnterSession();   // CSQC_Shutdown may set cvars: still the session's doing
+        DisposeDemoTimeline();   // [T81] (the session it played is disposed below, as any)
         try
         {
             if (_session is { } session)

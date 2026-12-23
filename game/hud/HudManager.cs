@@ -330,7 +330,11 @@ public partial class Hud : CanvasLayer
     /// </summary>
     private long RedrawIntervalTicks(long now)
     {
-        if (_redrawIntervalKnown && now - _redrawIntervalReadAt < System.Diagnostics.Stopwatch.Frequency)
+        // [T65] Under video capture every panel redraws every frame: a wall-clock cap would decide per render
+        // which frames show a panel's new state.
+        if (VortexArena.Common.Presentation.PresentationDeterminism.Active)
+            return _redrawInterval = 0;
+        if (_redrawIntervalKnown && now - _redrawIntervalReadAt < System.Diagnostics.Stopwatch.Frequency) // capture-audit: the redraw cap, off under capture (every panel redraws every frame)
             return _redrawInterval;
         _redrawIntervalKnown = true;
         _redrawIntervalReadAt = now;
@@ -348,7 +352,7 @@ public partial class Hud : CanvasLayer
             else if (hz < 60.0) hz = 60.0;
         }
         // A hair under the period, so a game running AT the cap redraws every frame instead of every other one.
-        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9);
+        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9); // capture-audit: the redraw cap, off under capture (every panel redraws every frame)
     }
 
     private int _hmCvarVer = int.MinValue;
@@ -489,7 +493,7 @@ public partial class Hud : CanvasLayer
         for (int i = 0; i < _panelEntries.Count; i++)
             _panelEntries[i].Panel.DriveFrame(delta);
 
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: the redraw cap, off under capture (every panel redraws every frame)
         long redrawInterval = RedrawIntervalTicks(nowTicks);
 
         for (int i = 0; i < _panelEntries.Count; i++)

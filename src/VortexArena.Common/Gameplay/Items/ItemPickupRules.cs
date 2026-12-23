@@ -448,6 +448,7 @@ public static class ItemPickupRules
         // QC (items.qc:746): MUTATOR_CALLHOOK(ItemTouched, this, toucher); if (wasfreed(this)) return; — fired
         // AFTER the give + pickup sound. random_items re-randomizes the picked-up MAP item here: it spawns a fresh
         // replacement, schedules the replacement's respawn, and deletes THIS item — so the re-check below bails.
+        MatchEvents.RaiseItem(item, toucher); // replay match events: megas, powerups, superweapons
         MutatorHooks.FireItemTouched(item, toucher);
         if (item.IsFreed)
             return;

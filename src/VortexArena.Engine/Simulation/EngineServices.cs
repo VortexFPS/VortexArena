@@ -674,6 +674,24 @@ public sealed class CvarService : ICvarService
         System.Threading.Interlocked.Increment(ref _changeVersion);
     }
 
+    /// <summary>
+    /// [T81] Forget a cvar entirely, as if it had never been set or registered (raises <see cref="Changed"/>).
+    /// DarkPlaces has no such command; it exists for legacy .dem playback, which restarts a recording on a backward
+    /// seek and must take back the cvars the recording itself created, so the restarted playback sees the store as
+    /// linear play did at that instant (VortexArena.Legacy.Replay.LegacyDemoCvarJournal). Returns false if absent.
+    /// </summary>
+    public bool Remove(string name)
+    {
+        bool removed = _varsSafe is not null ? _varsSafe.TryRemove(name, out _) : _varsFast!.Remove(name);
+        if (removed)
+            Changed?.Invoke(name);
+        return removed;
+    }
+
+    /// <summary>[T81] True when the cvar was created by a bare <c>set</c> rather than declared by a code
+    /// <see cref="Register(string, string, CvarFlags)"/> (DP CF_ALLOCATED).</summary>
+    public bool IsAllocated(string name) => TryGetVar(name, out var v) && v.Allocated;
+
     // ---- menu-facing extras (the DP cvar-store features the front-end binds to) ---------------------------
 
     /// <summary>Whether a cvar exists in the store (set or registered).</summary>

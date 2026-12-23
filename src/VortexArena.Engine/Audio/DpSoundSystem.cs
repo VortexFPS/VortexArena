@@ -72,7 +72,7 @@ public sealed class DpSoundSystem
     public DpSoundSettings Settings { get; set; } = new();
     public IDpSoundWorld World { get; set; } = new DpNullSoundWorld();
     /// <summary>A number in [0, 1): lhrandom's source for the identical-sound offset.</summary>
-    public Func<double> Random { get; set; } = System.Random.Shared.NextDouble;
+    public Func<double> Random { get; set; } = System.Random.Shared.NextDouble; // capture-audit: the default only; DpAudio replaces it with the seeded Sounds stream
     /// <summary>"cl.mtime[0] - cl.mtime[1]" while connected, else 0: the length of a server tick, which bounds the identical-sound offset.</summary>
     public double ServerTickSeconds { get; set; }
 
@@ -216,7 +216,7 @@ public sealed class DpSoundSystem
                 }
 
             if (!PlaySfxOnChannel(sfx, target, flags, origin, volume, attenuation, false, entnum, entchannel, startPos, speed)) return -1;
-            System.Threading.Interlocked.Exchange(ref _lastStartTicks, System.Diagnostics.Stopwatch.GetTimestamp());
+            System.Threading.Interlocked.Exchange(ref _lastStartTicks, System.Diagnostics.Stopwatch.GetTimestamp()); // capture-audit: output-latency measurement; never what is mixed
             return index;
         }
     }
@@ -283,6 +283,23 @@ public sealed class DpSoundSystem
             for (int i = 0; i < _totalChannels; i++) _channels[i].Clear();
             _totalChannels = MaxDynamicChannels;
         }
+    }
+
+    /// <summary>
+    /// [T76] Stop every DYNAMIC channel that is not a local sound: the world sounds of the instant a replay just
+    /// jumped away from (spec §7 ClearTransients). Unlike <see cref="StopAllSounds"/> it keeps the static channels
+    /// (the map's ambient speakers, which belong to every instant) and local sounds (menu clicks, announcer voices
+    /// the HUD owns). Entity loops stop too; a replay restarts them from the recorded keepalive re-emits.
+    /// </summary>
+    public void StopGameSounds()
+    {
+        lock (_lock)
+            for (int i = 0; i < MaxDynamicChannels; i++)
+            {
+                Channel ch = _channels[i];
+                if (ch.Sfx is not null && (ch.Flags & ChannelFlagLocalSound) == 0)
+                    ch.Clear();
+            }
     }
 
     /// <summary>S_PauseGameSounds: every channel that is not a local sound.</summary>

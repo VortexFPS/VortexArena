@@ -4,6 +4,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Formats;
 using VortexArena.Formats.Sidecars;
 using VortexArena.Formats.Vfs;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Loaders;
 
@@ -31,7 +32,7 @@ public static class PlayerSoundResolver
         new(StringComparer.Ordinal);
 
     private static VirtualFileSystem? _vfs;
-    private static readonly Random _rng = new();
+    private static Random _rng => VisualRandom.Sounds; // [T65] the sound visual stream (seeded in replay/capture)
 
     private const string DefaultManifest = "sound/player/default.sounds";
 

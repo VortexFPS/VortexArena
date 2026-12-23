@@ -30,6 +30,7 @@ using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Particles;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -71,8 +72,13 @@ public partial class MapParticleEmitters : Node3D
 
     private readonly Dictionary<Entity, MapEmitter> _emitters = new();
     private readonly List<NVec3> _points = new();
-    private readonly Random _rng = new();
+    // [T65] The map-emitter visual stream (reseeded by replay seeks and the capture), not a private generator.
+    private static Random _rng => VisualRandom.MapEmitters;
     private float _rescanIn;
+
+    /// <summary>[T65] A replay discontinuity: rescan on the next frame, so the rescan cadence counts from the
+    /// discontinuity rather than from when this node was made (the capture's warm-up length).</summary>
+    public void ClearTransients() => _rescanIn = 0f;
 
     public override void _Process(double delta) => TickFrame(delta);
 

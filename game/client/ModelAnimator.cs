@@ -181,9 +181,9 @@ public partial class ModelAnimator : Node3D
     {
         _md3 = md3 ?? throw new ArgumentNullException(nameof(md3));
         _assets = assets;
-        long probe = BuildProbe is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+        long probe = BuildProbe is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: build-time probe for the load log
         ResolveSurfaces(skin);
-        if (BuildProbe is { } p1) { p1("animator step: materials " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); }
+        if (BuildProbe is { } p1) { p1("animator step: materials " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); } // capture-audit: build-time probe for the load log
 
         // (playtest-bugs #69) No throwaway frame-0 snapshot: the old ModelLoader.BuildModel here built and
         // uploaded a full ArrayMesh that the first ApplyFrame (Play below, or the explicit one at the end)
@@ -203,9 +203,9 @@ public partial class ModelAnimator : Node3D
                     _tagMarkers.Add((tag, m));
             }
 
-        if (BuildProbe is { } p3) { p3("animator step: tags " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); }
+        if (BuildProbe is { } p3) { p3("animator step: tags " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); } // capture-audit: build-time probe for the load log
         AutoRegisterClips();
-        if (BuildProbe is { } p4) { p4("animator step: clips " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); }
+        if (BuildProbe is { } p4) { p4("animator step: clips " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); } // capture-audit: build-time probe for the load log
 
         // Default to the first registered clip (idle if present), else just hold frame 0.
         if (_clips.TryGetValue("idle", out AnimClip idle)) Play(idle.Name);

@@ -326,14 +326,20 @@ public static class DpDynamicLightBuffer
         }
     }
 
+    /// <summary>[T65] The hysteresis clock, in Stopwatch ticks: the capture clock under video capture (when a cell or the
+    /// whole map switches shader tier must not depend on render speed), the wall clock otherwise.</summary>
+    private static long NowTicks() => VortexArena.Common.Presentation.PresentationDeterminism.Active
+        ? (long)(VisualClock.Seconds * System.Diagnostics.Stopwatch.Frequency) // capture-audit: the capture clock (VisualClock) in ticks
+        : System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: live play only
+
     private static void UpdateWorldCellOverrides(ReadOnlySpan<PackedLight> lights, int count)
     {
         if (!UseTierSplit || s_debugOverrides || !UnshadedActive)
             return;
         if (count == 0 && s_overriddenCellCount == 0)
             return;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
-        long holdTicks = System.Diagnostics.Stopwatch.Frequency / 4; // 0.25s per-cell hysteresis
+        long now = NowTicks();
+        long holdTicks = System.Diagnostics.Stopwatch.Frequency / 4; // 0.25s per-cell hysteresis // capture-audit: a tick scale, not a read
         lock (s_gate)
         {
             for (int i = s_worldCells.Count - 1; i >= 0; i--)
@@ -453,9 +459,9 @@ public static class DpDynamicLightBuffer
         UpdateWorldCellOverrides(ReadOnlySpan<PackedLight>.Empty, 0);
         if (s_dlightsActive)
         {
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            long now = NowTicks();
             // 0.5 s hysteresis avoids shader swaps between rapid muzzle flashes/projectiles.
-            if (s_lastNonZeroTicks == 0 || now - s_lastNonZeroTicks >= System.Diagnostics.Stopwatch.Frequency / 2)
+            if (s_lastNonZeroTicks == 0 || now - s_lastNonZeroTicks >= System.Diagnostics.Stopwatch.Frequency / 2) // capture-audit: a tick scale, not a read
             {
                 s_dlightsActive = false;
                 ApplyTierIfChanged();
@@ -477,7 +483,7 @@ public static class DpDynamicLightBuffer
             Clear();
             return;
         }
-        s_lastNonZeroTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        s_lastNonZeroTicks = NowTicks();
         if (!s_dlightsActive)
         {
             s_dlightsActive = true;

@@ -8,9 +8,6 @@ namespace VortexArena.Game.Decor;
 
 public sealed partial class DecorRenderer
 {
-    private ImageTexture3D? _contactLight;
-    private Vector3 _contactScale, _contactOffset;
-
     private static ImageTexture3D? UploadContact(DecorContactVolume volume, byte[] data)
     {
         var slices = new Godot.Collections.Array<Image>();

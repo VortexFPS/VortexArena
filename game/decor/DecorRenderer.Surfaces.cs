@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using Godot;
@@ -7,8 +8,8 @@ namespace VortexArena.Game.Decor;
 
 public sealed partial class DecorRenderer
 {
-    // Fixed library, loaded once per application and shared by all rooms and LODs.
-    private static readonly Dictionary<string,ImageTexture?> SurfaceLibrary = new();
+    // Fixed library, loaded once per application and shared by all rooms and LODs. A theme's worker fills it too.
+    private static readonly ConcurrentDictionary<string,ImageTexture?> SurfaceLibrary = new();
 
 #if DEBUG
     // Only the isolated review process may drain these shared caches. Normal
@@ -62,17 +63,45 @@ public sealed partial class DecorRenderer
         return SurfaceLibrary[key] = ImageTexture.CreateFromImage(detail);
     }
 
+    private static string DetailOf(DecorFinish finish, bool fitting) => finish.Palette switch
+    {
+        "dojo" when fitting => "heartwood",
+        _ when !fitting && finish.Material == DecorMaterialSet.Cedar && finish.Paving != DecorPaving.None => "heartwood",
+        "installation" or "orbital_station" or "brassworks" or "undercity" or "foundry" => "forged",
+        "canopy_lab" or "dojo" when finish.Material != DecorMaterialSet.Slate => "limewash",
+        _ => "tuff"
+    };
+
+    // The picture behind a theme's windows.
+    private static string? SceneOf(DecorFinish finish) => finish.Palette switch
+    {
+        "canopy_lab" or "jungle_ruin" => "conservatory",
+        "infernal" => "caldera",
+        "stone_keep" or "elder_runic" => Valley,
+        "cathedral" => "vespers",
+        _ => null
+    };
+
+    /// <summary>Load what <see cref="BindDetail"/> and <see cref="BindInterior"/> will ask for.</summary>
+    private static void LoadSurfaces(Prepared prepared)
+    {
+        var ids = new HashSet<string>();
+        foreach (var run in prepared.Solution.Surfaces)
+            if (run.Finish.Detail > 0) ids.Add(DetailOf(run.Finish, fitting: false));
+        foreach (var finish in prepared.Finishes)
+        {
+            if (finish.Detail <= 0) continue;
+            ids.Add(DetailOf(finish, fitting: true));
+            if (SceneOf(finish) is not { } scene) continue;
+            ids.Add(scene);
+            if (scene == "conservatory") ids.UnionWith(["boughs", "alluvium"]);
+        }
+        foreach (string id in ids) LoadSurface(id);
+    }
+
     private static void BindDetail(ShaderMaterial mat, DecorFinish finish, bool fitting = false)
     {
-        string detail = finish.Palette switch
-        {
-            "dojo" when fitting => "heartwood",
-            _ when !fitting && finish.Material == DecorMaterialSet.Cedar && finish.Paving != DecorPaving.None => "heartwood",
-            "installation" or "orbital_station" or "brassworks" or "undercity" or "foundry" => "forged",
-            "canopy_lab" or "dojo" when finish.Material != DecorMaterialSet.Slate => "limewash",
-            _ => "tuff"
-        };
-        if (LoadSurface(detail) is not { } surface) return;
+        if (LoadSurface(DetailOf(finish, fitting)) is not { } surface) return;
         // Keep the legacy GL texture budget. Full PBR skins already source their
         // specular response from the roughness map and do not need legacy gloss.
         mat.SetShaderParameter(EditorDecorShader.GlossTexParam, surface);
@@ -81,14 +110,7 @@ public sealed partial class DecorRenderer
 
     private static void BindInterior(ShaderMaterial mat, DecorFinish finish)
     {
-        string? key = finish.Palette switch
-        {
-            "canopy_lab" or "jungle_ruin" => "conservatory",
-            "infernal" => "caldera",
-            "stone_keep" or "elder_runic" => Valley,
-            "cathedral" => "vespers",
-            _ => null
-        };
+        string? key = SceneOf(finish);
         if (key == null || LoadSurface(key) is not { } scene) return;
         // Rigid kits don't sample a secondary surface finish.
         mat.SetShaderParameter(EditorDecorShader.FinishTexParam, scene);

@@ -175,8 +175,9 @@
         "empty handle to C#, which threw 'InvalidOperationException: Handle is not initialized'.",
         "Cause, reproduction and results: planning/csharp-handle-error-2026-12-22.md.",
         "",
-        "NOT IN A PINNED TEMPLATE YET: the vortex4 files below were built without it. The next engine build",
-        "picks it up. CROSS-PLATFORM (modules/mono/). NO binary marker: it adds no symbol or string."
+        "CROSS-PLATFORM (modules/mono/). NO binary marker: it adds no symbol or string.",
+        "",
+        "Ships in vortex5 (pinned 2026-12-22)."
       ]
     }
   ],
@@ -379,14 +380,14 @@
       "'presets' is what verify-engine-template.py reads to tell a preset it knows from a preset name",
       "someone typo'd. Keep it in step with export_presets.cfg; --audit-presets fails if they drift."
     ],
-    "tag": "engine-4.6.3-stable-vortex4",
-    "release_url": "https://github.com/VortexFPS/VortexEngine/releases/tag/engine-4.6.3-stable-vortex4",
+    "tag": "engine-4.6.3-stable-vortex5",
+    "release_url": "https://github.com/VortexFPS/VortexEngine/releases/tag/engine-4.6.3-stable-vortex5",
     "platforms": {
       "windows": {
         "filename": "godot.windows.template_release.x86_64.mono.exe",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex4/godot.windows.template_release.x86_64.mono.exe",
-        "sha256": "921793b721b582af144c931c989cedfade6db5b36ac69537884598e540fd6019",
-        "bytes": 65798144,
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex5/godot.windows.template_release.x86_64.mono.exe",
+        "sha256": "e098784f83f6d46194c9890cd71f238c77189d3c9cd9c115eebd334a32b5139b",
+        "bytes": 65798656,
         "template_form": "pe",
         "presets": [
           "windows-client",
@@ -394,8 +395,8 @@
         ],
         "patched": true,
         "$comment": [
-          "vortex4 (built 2026-12-20, VortexArena Actions run 50650747858 at 45c5113822): vortex3 plus the",
-          "rd-ownership-after-render-thread patch.",
+          "vortex5 (built 2026-12-22, VortexEngine Actions run 51238688400 at c2f5a0fa68): vortex4 plus the",
+          "csharp-released-handle patch. vortex4 was vortex3 plus rd-ownership-after-render-thread.",
           "vortex3 MEASURED (RTX 3080 dev box, catharsis demo, 30 s cells, 2026-12-13):",
           "  both arms gl_texturecompression 0 (isolates codegen):",
           "    vortex2  p50 2.1  p95 3.5  p99 9.6  avg 299.2 fps  1%low 104.0  (post-load p50 2.0, p99 6.3, 1%low 158.5; 1 _texture_2d_update error)",
@@ -406,8 +407,8 @@
       },
       "linux": {
         "filename": "godot.linuxbsd.template_release.x86_64.mono",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex4/godot.linuxbsd.template_release.x86_64.mono",
-        "sha256": "f4661b87382d210165fbdf812c642fd12c45a33d4d84b0439a62e0350a87d0bc",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex5/godot.linuxbsd.template_release.x86_64.mono",
+        "sha256": "f5f6894e36813c4a3e3cc2b9750048a85663279c6030d22be79668cf02878602",
         "bytes": 87501576,
         "template_form": "elf",
         "presets": [
@@ -415,31 +416,31 @@
           "linux-dedicated"
         ],
         "patched": true,
-        "$comment": "vortex4 (built 2026-12-20 on Ubuntu 24.04, VortexArena Actions run 50650747858)."
+        "$comment": "vortex5 (built 2026-12-22 on Ubuntu 24.04, VortexEngine Actions run 51238688400)."
       },
       "linux-arm64": {
         "filename": "godot.linuxbsd.template_release.arm64.mono",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex4/godot.linuxbsd.template_release.arm64.mono",
-        "sha256": "414e4a4151c36ad0c18e85d014ff81d6cbe473339e1f09f48d9604889305e43e",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex5/godot.linuxbsd.template_release.arm64.mono",
+        "sha256": "b13738ef2e3731fbc300bfaab0e921430f2c0388d60ca42a6b782649644d264a",
         "bytes": 82535568,
         "template_form": "elf",
         "presets": [
           "linux-dedicated-arm64"
         ],
         "patched": true,
-        "$comment": "vortex4 (built 2026-12-22 on Ubuntu 24.04 for ARM64, VortexEngine Actions run 51169254115) and added to the existing release. Same patches as the other files."
+        "$comment": "vortex5 (built 2026-12-22 on Ubuntu 24.04 for ARM64, VortexEngine Actions run 51238688400)."
       },
       "macos": {
         "filename": "godot.macos.template_release.universal.mono.zip",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex4/godot.macos.template_release.universal.mono.zip",
-        "sha256": "683dd1153cb4f2de7fd6cca3b8926eb99a643feba42feaaca2ea8e12a698de94",
-        "bytes": 49938675,
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex5/godot.macos.template_release.universal.mono.zip",
+        "sha256": "bcb50585cb2369d4eb91cf5844ef474077d2c5883c1ec0a98d241f8323bdda62",
+        "bytes": 50033301,
         "template_form": "macos_app_zip",
         "presets": [
           "macos-client"
         ],
         "patched": true,
-        "$comment": "vortex4 (built 2026-12-20, VortexArena Actions run 50655809743): arm64 + x86_64 in one binary, wrapped by tools/make-macos-template-zip.py on 2026-12-22. Release exports only; it holds no debug binary."
+        "$comment": "vortex5 (built 2026-12-22, VortexEngine Actions run 51241974407): arm64 + x86_64 in one binary, wrapped by tools/make-macos-template-zip.py. Release exports only; it holds no debug binary."
       }
     }
   }

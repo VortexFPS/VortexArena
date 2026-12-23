@@ -110,15 +110,14 @@ preset added later cannot go unchecked.
   upstream is the missing `#ifdef RD_ENABLED`: 4.6.3 uses `RenderingDevice` unguarded in the same file.
   Drop it at 4.9, or earlier if it is cherry-picked to 4.8.x.
 
-- **godot-4.6.3-csharp-released-handle.patch** (2026-12-22, **not in a published template yet**) — our own fix, not
+- **godot-4.6.3-csharp-released-handle.patch** (2026-12-22, template `vortex5`) — our own fix, not
   an upstream backport. In `modules/mono/csharp_script.cpp`, `_instance_binding_free_callback` and
   `_instance_binding_reference_callback` now skip a C# wrapper handle that is already released. Without it,
   a reference-counted object that native code takes up again after its C# wrapper was collected logs
   `System.InvalidOperationException: Handle is not initialized`; the object itself is unharmed. Built for Windows
   x86_64 and tested as an editor and as a release template. Cross-platform (`modules/mono/`), no binary marker.
   Verify it with the reproduction in `planning/csharp-handle-error-2026-12-22.md`: three errors without the patch,
-  none with it. The next template built from `engine.lock.json` will contain it; name that template here then.
-  Drop it when upstream checks the handle in both functions.
+  none with it. Drop it when upstream checks the handle in both functions.
 
 ## Rebuilding the template
 

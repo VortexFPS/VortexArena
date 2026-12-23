@@ -42,7 +42,7 @@ public sealed class VmapCompiledVisibilityTests
         VmapBrush added = VmapText.Read(VmapText.Write(doc)).Brushes[0];
         added.Id = 5000;
         doc.Brushes.Add(added);
-        Assert.True(VmapCompiledVisibility.StillHolds(doc, bsp));
+        Assert.True(VmapCompiledVisibility.StillHolds(doc, bsp, _ => false));
     }
 
     [Fact]
@@ -62,6 +62,29 @@ public sealed class VmapCompiledVisibilityTests
         VmapDocument cut = Import(bsp);
         cut.Brushes[0].Faces.Add(new VmapFace { Material = "m", Plane = new VmapPlane(Vector3.Normalize(Vector3.One), 10) });
         Assert.False(VmapCompiledVisibility.StillHolds(cut, bsp));
+    }
+
+    [Fact]
+    public void AWallThatBecameGlassPassableOrADoorDoesToo()
+    {
+        BspData bsp = Boxes(Solid, Solid);
+
+        VmapDocument glass = Import(bsp);
+        glass.Brushes[1].Faces[0].Material = "textures/test/glass";
+        Assert.False(VmapCompiledVisibility.StillHolds(glass, bsp, m => m.EndsWith("glass")));
+        Assert.True(VmapCompiledVisibility.StillHolds(glass, bsp, _ => false));
+        Assert.False(VmapCompiledVisibility.StillHolds(glass, bsp), "nobody to ask");
+
+        foreach (int contents in new[] { Water, Solid | Translucent, VmapBrush.NoContents })
+        {
+            VmapDocument passable = Import(bsp);
+            passable.Brushes[1].ContentFlags = contents;
+            Assert.False(VmapCompiledVisibility.StillHolds(passable, bsp));
+        }
+
+        VmapDocument door = Import(bsp);
+        door.Entities.Add(new VmapEntity { Id = 900, ClassName = "func_door", BrushIds = { 2 } });
+        Assert.False(VmapCompiledVisibility.StillHolds(door, bsp));
     }
 
     /// <summary>The compiler never counted on water or glass to block a view.</summary>

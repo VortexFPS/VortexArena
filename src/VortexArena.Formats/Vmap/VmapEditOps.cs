@@ -427,6 +427,7 @@ public sealed class TranslateBrushesOp : IVmapOp
             brushes.Add(b);
         }
 
+        VmapMeshCarry.Transform(VmapMeshCarry.CarriedBy(doc, _ids), p => p + _delta);
         foreach (VmapBrush b in brushes)
         {
             foreach (VmapFace f in b.Faces)
@@ -672,6 +673,8 @@ public sealed class RotateBrushesOp : IVmapOp
             brushes.Add(b);
         }
 
+        VmapMeshCarry.Transform(VmapMeshCarry.CarriedBy(doc, _ids),
+            p => _pivot + Vector3.Transform(p - _pivot, q), n => Vector3.Transform(n, q));
         foreach (VmapBrush b in brushes)
         {
             foreach (VmapFace f in b.Faces)
@@ -859,6 +862,7 @@ public sealed class DeleteBrushesOp : IVmapOp
     public bool Apply(VmapDocument doc)
     {
         bool removed = false;
+        var meshes = new HashSet<VmapMesh>(VmapMeshCarry.CarriedBy(doc, _ids));
         foreach (int id in _ids)
         {
             VmapBrush? b = doc.FindBrush(id);
@@ -869,6 +873,8 @@ public sealed class DeleteBrushesOp : IVmapOp
                 e.BrushIds.Remove(id);
             removed = true;
         }
+        if (meshes.Count > 0)
+            doc.Meshes.RemoveAll(meshes.Contains);
         return removed;
     }
 }
@@ -1176,6 +1182,8 @@ public sealed class ScaleSelectionOp : IVmapOp
             scaled.Add(candidate);
         }
 
+        VmapMeshCarry.Transform(VmapMeshCarry.CarriedBy(doc, _brushIds),
+            p => _pivot + (p - _pivot) * _scale, n => n * normalScale);
         for (int i = 0; i < brushes.Count; i++)
         {
             VmapEdit.CopyPlanesInto(scaled[i], brushes[i]);
@@ -1227,10 +1235,12 @@ public sealed class PasteOp : IVmapOp
     private readonly VmapBrush[] _brushes;
     private readonly VmapPatch[] _patches;
     private readonly VmapEntity[] _entities;
+    private readonly VmapMesh[] _meshes;
     private readonly Vector3 _offset;
     private readonly List<int> _createdBrushIds = new();
     private readonly List<int> _createdPatchIds = new();
     private readonly List<int> _createdEntityIds = new();
+    private readonly List<int> _createdMeshIds = new();
 
     /// <summary>
     /// Snapshot <paramref name="clipboard"/> and place its pivot at <paramref name="at"/>.
@@ -1244,6 +1254,7 @@ public sealed class PasteOp : IVmapOp
         _brushes = clipboard.Brushes.Select(b => b.Clone()).ToArray();
         _patches = clipboard.Patches.Select(p => p.Clone()).ToArray();
         _entities = clipboard.Entities.Select(e => e.Clone()).ToArray();
+        _meshes = clipboard.Meshes.Select(m => m.Clone()).ToArray();
         _offset = at - clipboard.Pivot;
     }
 
@@ -1255,6 +1266,9 @@ public sealed class PasteOp : IVmapOp
 
     /// <summary>Entity ids created by the paste; valid after a successful <see cref="Apply"/>.</summary>
     public IReadOnlyList<int> CreatedEntityIds => _createdEntityIds;
+
+    /// <summary>Mesh ids created by the paste; valid after a successful <see cref="Apply"/>.</summary>
+    public IReadOnlyList<int> CreatedMeshIds => _createdMeshIds;
 
     // Nothing pre-exists to snapshot: the session detects the additions itself and undo removes them.
     public IReadOnlyList<int> TouchedBrushIds => Array.Empty<int>();
@@ -1276,6 +1290,7 @@ public sealed class PasteOp : IVmapOp
         _createdBrushIds.Clear();
         _createdPatchIds.Clear();
         _createdEntityIds.Clear();
+        _createdMeshIds.Clear();
 
         var brushRemap = new Dictionary<int, int>();
         var patchRemap = new Dictionary<int, int>();
@@ -1352,6 +1367,15 @@ public sealed class PasteOp : IVmapOp
         {
             doc.Entities.Add(e);
             _createdEntityIds.Add(e.Id);
+        }
+        List<VmapMesh> meshes = _meshes.Select(m => m.Clone()).ToList();
+        VmapMeshCarry.Transform(meshes, p => p + _offset);
+        int nextMesh = doc.NextMeshId();
+        foreach (VmapMesh m in meshes)
+        {
+            m.Id = nextMesh++;
+            doc.Meshes.Add(m);
+            _createdMeshIds.Add(m.Id);
         }
 
         return true;
@@ -3128,6 +3152,7 @@ public sealed class AddObjectsOp : IVmapOp
     private readonly VmapBrush[] _brushes;
     private readonly VmapPatch[] _patches;
     private readonly VmapEntity[] _entities;
+    private readonly VmapMesh[] _meshes;
     private readonly int[][] _entityBrushes;
     private readonly int[][] _entityPatches;
 
@@ -3141,12 +3166,14 @@ public sealed class AddObjectsOp : IVmapOp
     /// ownership comes from the index arrays, which is what makes the op independent of the sender's ids.</param>
     /// <param name="entityBrushes">Per entity, the indices into <paramref name="brushes"/> it owns.</param>
     /// <param name="entityPatches">Per entity, the indices into <paramref name="patches"/> it owns.</param>
+    /// <param name="meshes">Models to add, same id rule.</param>
     public AddObjectsOp(
         IReadOnlyList<VmapBrush> brushes,
         IReadOnlyList<VmapPatch> patches,
         IReadOnlyList<VmapEntity> entities,
         IReadOnlyList<int[]>? entityBrushes = null,
-        IReadOnlyList<int[]>? entityPatches = null)
+        IReadOnlyList<int[]>? entityPatches = null,
+        IReadOnlyList<VmapMesh>? meshes = null)
     {
         ArgumentNullException.ThrowIfNull(brushes);
         ArgumentNullException.ThrowIfNull(patches);
@@ -3155,6 +3182,7 @@ public sealed class AddObjectsOp : IVmapOp
         _brushes = brushes.Select(b => b.Clone()).ToArray();
         _patches = patches.Select(p => p.Clone()).ToArray();
         _entities = entities.Select(e => e.Clone()).ToArray();
+        _meshes = meshes?.Select(m => m.Clone()).ToArray() ?? Array.Empty<VmapMesh>();
 
         _entityBrushes = new int[_entities.Length][];
         _entityPatches = new int[_entities.Length][];
@@ -3175,6 +3203,9 @@ public sealed class AddObjectsOp : IVmapOp
 
     /// <inheritdoc cref="Brushes"/>
     public IReadOnlyList<VmapEntity> Entities => _entities;
+
+    /// <inheritdoc cref="Brushes"/>
+    public IReadOnlyList<VmapMesh> Meshes => _meshes;
 
     /// <summary>Per-entity ownership, as indices into <see cref="Brushes"/>. Read by the wire codec.</summary>
     public IReadOnlyList<int[]> EntityBrushIndices => _entityBrushes;
@@ -3261,6 +3292,9 @@ public sealed class AddObjectsOp : IVmapOp
             addedEntities.Add(copy);
         }
 
+        if (Array.Exists(_meshes, static m => !m.IsValid))
+            return false;
+
         // Commit only once every piece has been validated.
         foreach (VmapBrush b in addedBrushes)
         {
@@ -3277,6 +3311,14 @@ public sealed class AddObjectsOp : IVmapOp
             doc.Entities.Add(e);
             _createdEntityIds.Add(e.Id);
         }
+        int nextMesh = doc.NextMeshId();
+        foreach (VmapMesh source in _meshes)
+        {
+            VmapMesh copy = source.Clone();
+            if (copy.Id == 0)
+                copy.Id = nextMesh++;
+            doc.Meshes.Add(copy);
+        }
         return true;
     }
 
@@ -3285,7 +3327,8 @@ public sealed class AddObjectsOp : IVmapOp
     /// other clients can replay. The ids come along, so every peer ends up numbering the paste identically.
     /// </summary>
     public static AddObjectsOp Capture(
-        VmapDocument doc, IReadOnlyList<int> brushIds, IReadOnlyList<int> patchIds, IReadOnlyList<int> entityIds)
+        VmapDocument doc, IReadOnlyList<int> brushIds, IReadOnlyList<int> patchIds, IReadOnlyList<int> entityIds,
+        IReadOnlyList<int>? meshIds = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
 
@@ -3322,7 +3365,8 @@ public sealed class AddObjectsOp : IVmapOp
             ownedPatches.Add(e.PatchIds.Where(patchSlot.ContainsKey).Select(x => patchSlot[x]).ToArray());
         }
 
-        return new AddObjectsOp(brushes, patches, entities, ownedBrushes, ownedPatches);
+        var meshes = (meshIds ?? Array.Empty<int>()).Select(doc.FindMesh).OfType<VmapMesh>().ToList();
+        return new AddObjectsOp(brushes, patches, entities, ownedBrushes, ownedPatches, meshes);
     }
 }
 
@@ -3343,9 +3387,11 @@ public sealed class SetObjectsOp : IVmapOp
     private readonly VmapBrush[] _brushes;
     private readonly VmapPatch[] _patches;
     private readonly VmapEntity[] _entities;
+    private readonly VmapMesh[] _meshes;
     private readonly int[] _removedBrushes;
     private readonly int[] _removedPatches;
     private readonly int[] _removedEntities;
+    private readonly int[] _removedMeshes;
     private readonly string? _description;
 
     public SetObjectsOp(
@@ -3355,7 +3401,9 @@ public sealed class SetObjectsOp : IVmapOp
         IReadOnlyList<int> removedBrushIds,
         IReadOnlyList<int> removedPatchIds,
         IReadOnlyList<int> removedEntityIds,
-        string? description = null)
+        string? description = null,
+        IReadOnlyList<VmapMesh>? meshes = null,
+        IReadOnlyList<int>? removedMeshIds = null)
     {
         ArgumentNullException.ThrowIfNull(brushes);
         ArgumentNullException.ThrowIfNull(patches);
@@ -3367,6 +3415,8 @@ public sealed class SetObjectsOp : IVmapOp
         _removedBrushes = removedBrushIds?.ToArray() ?? Array.Empty<int>();
         _removedPatches = removedPatchIds?.ToArray() ?? Array.Empty<int>();
         _removedEntities = removedEntityIds?.ToArray() ?? Array.Empty<int>();
+        _meshes = meshes?.Select(m => m.Clone()).ToArray() ?? Array.Empty<VmapMesh>();
+        _removedMeshes = removedMeshIds?.ToArray() ?? Array.Empty<int>();
         _description = string.IsNullOrWhiteSpace(description) ? null : description.Trim();
     }
 
@@ -3379,6 +3429,9 @@ public sealed class SetObjectsOp : IVmapOp
     /// <inheritdoc cref="Brushes"/>
     public IReadOnlyList<VmapEntity> Entities => _entities;
 
+    /// <inheritdoc cref="Brushes"/>
+    public IReadOnlyList<VmapMesh> Meshes => _meshes;
+
     /// <summary>Ids that must not exist afterwards. Read by the wire codec.</summary>
     public IReadOnlyList<int> RemovedBrushIds => _removedBrushes;
 
@@ -3387,6 +3440,9 @@ public sealed class SetObjectsOp : IVmapOp
 
     /// <inheritdoc cref="RemovedBrushIds"/>
     public IReadOnlyList<int> RemovedEntityIds => _removedEntities;
+
+    /// <inheritdoc cref="RemovedBrushIds"/>
+    public IReadOnlyList<int> RemovedMeshIds => _removedMeshes;
 
     // Every id is declared, so the journal snapshots the right objects and this op is itself undoable.
     public IReadOnlyList<int> TouchedBrushIds =>
@@ -3480,6 +3536,17 @@ public sealed class SetObjectsOp : IVmapOp
             }
         }
 
+        foreach (VmapMesh source in _meshes)
+        {
+            if (!source.IsValid)
+                return false;
+            int at = doc.Meshes.FindIndex(m => m.Id == source.Id);
+            if (at >= 0)
+                doc.Meshes[at] = source.Clone();
+            else
+                doc.Meshes.Add(source.Clone());
+        }
+
         foreach (int id in _removedBrushes)
             if (doc.FindBrush(id) is { } b)
                 doc.Brushes.Remove(b);
@@ -3489,6 +3556,8 @@ public sealed class SetObjectsOp : IVmapOp
         foreach (int id in _removedEntities)
             if (doc.FindEntity(id) is { } e)
                 doc.Entities.Remove(e);
+        foreach (int id in _removedMeshes)
+            doc.Meshes.RemoveAll(m => m.Id == id);
 
         return true;
     }
@@ -3498,7 +3567,8 @@ public sealed class SetObjectsOp : IVmapOp
     /// clients can replay. An id with nothing behind it went away, so it lands in the removed list.
     /// </summary>
     public static SetObjectsOp Capture(
-        VmapDocument doc, IReadOnlyList<int> brushIds, IReadOnlyList<int> patchIds, IReadOnlyList<int> entityIds)
+        VmapDocument doc, IReadOnlyList<int> brushIds, IReadOnlyList<int> patchIds, IReadOnlyList<int> entityIds,
+        IReadOnlyList<int>? meshIds = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
 
@@ -3517,11 +3587,18 @@ public sealed class SetObjectsOp : IVmapOp
         foreach (int id in entityIds ?? Array.Empty<int>())
             if (doc.FindEntity(id) is { } e) entities.Add(e); else goneEntities.Add(id);
 
-        return new SetObjectsOp(brushes, patches, entities, goneBrushes, gonePatches, goneEntities);
+        var meshes = new List<VmapMesh>();
+        var goneMeshes = new List<int>();
+        foreach (int id in meshIds ?? Array.Empty<int>())
+            if (doc.FindMesh(id) is { } m) meshes.Add(m); else goneMeshes.Add(id);
+
+        return new SetObjectsOp(brushes, patches, entities, goneBrushes, gonePatches, goneEntities,
+            meshes: meshes, removedMeshIds: goneMeshes);
     }
 
     /// <summary>True when there is nothing to say — no state to write and nothing to remove.</summary>
     public bool IsEmpty =>
         _brushes.Length == 0 && _patches.Length == 0 && _entities.Length == 0
-        && _removedBrushes.Length == 0 && _removedPatches.Length == 0 && _removedEntities.Length == 0;
+        && _removedBrushes.Length == 0 && _removedPatches.Length == 0 && _removedEntities.Length == 0
+        && _meshes.Length == 0 && _removedMeshes.Length == 0;
 }

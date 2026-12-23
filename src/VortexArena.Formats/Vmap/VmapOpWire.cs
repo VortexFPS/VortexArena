@@ -426,7 +426,7 @@ public static class VmapOpWire
 
         if (op is PasteOp paste)
             return Serialize(AddObjectsOp.Capture(
-                doc, paste.CreatedBrushIds, paste.CreatedPatchIds, paste.CreatedEntityIds));
+                doc, paste.CreatedBrushIds, paste.CreatedPatchIds, paste.CreatedEntityIds, paste.CreatedMeshIds));
 
         return Serialize(op);
     }
@@ -1186,6 +1186,8 @@ public static class VmapOpWire
             sb.Append(' ');
             AppendIds(sb, add.EntityPatchIndices[i]);
         }
+        AppendBrushKinds(sb, add.Brushes);
+        AppendMeshes(sb, add.Meshes);
     }
 
     private static void AppendSetObjects(StringBuilder sb, SetObjectsOp set)
@@ -1212,6 +1214,8 @@ public static class VmapOpWire
         AppendIds(sb, set.RemovedPatchIds);
         sb.Append(' ');
         AppendIds(sb, set.RemovedEntityIds);
+        AppendBrushKinds(sb, set.Brushes);
+        AppendMeshes(sb, set.Meshes, set.RemovedMeshIds);
     }
 
     private static void AppendBrushes(StringBuilder sb, IReadOnlyList<VmapBrush> brushes)
@@ -1270,6 +1274,110 @@ public static class VmapOpWire
             sb.Append(' ').Append(Escape(kv.Key)).Append(' ').Append(Escape(kv.Value));
     }
 
+    /// <summary>
+    /// What a brush is besides its faces: contents, inline model, detail and group. Without it a pasted or restored
+    /// clip shape or pool of water arrives as a solid wall. It has a word of its own behind the rest of the line, which
+    /// an older reader stops before.
+    /// </summary>
+    private static void AppendBrushKinds(StringBuilder sb, IReadOnlyList<VmapBrush> brushes)
+    {
+        if (!brushes.Any(b => b.ContentFlags != 0 || b.SubmodelIndex != 0 || b.IsDetail || b.GroupId != 0))
+            return;
+        sb.Append(" kinds ").Append(brushes.Count);
+        foreach (VmapBrush b in brushes)
+            sb.Append(' ').Append(b.ContentFlags).Append(' ').Append(b.SubmodelIndex)
+              .Append(' ').Append(b.IsDetail ? 1 : 0).Append(' ').Append(b.GroupId);
+    }
+
+    private static bool TryReadBrushKinds(string[] tok, ref int at, List<VmapBrush> brushes)
+    {
+        if (at >= tok.Length || tok[at] != "kinds")
+            return true;
+        at++;
+        if (!TryCount(tok, ref at, out int count) || count != brushes.Count || !Fits(tok, at, count, stride: 4))
+            return false;
+        foreach (VmapBrush b in brushes)
+        {
+            b.ContentFlags = int.Parse(tok[at], CultureInfo.InvariantCulture);
+            b.SubmodelIndex = int.Parse(tok[at + 1], CultureInfo.InvariantCulture);
+            b.IsDetail = tok[at + 2] == "1";
+            b.GroupId = int.Parse(tok[at + 3], CultureInfo.InvariantCulture);
+            at += 4;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The models of an add or a restore, at the end of the line behind a word of their own. Most edits involve none,
+    /// and those lines stay as they always were.
+    /// </summary>
+    private static void AppendMeshes(StringBuilder sb, IReadOnlyList<VmapMesh> meshes, IReadOnlyList<int>? removed = null)
+    {
+        if (meshes.Count == 0 && removed is not { Count: > 0 })
+            return;
+        sb.Append(" meshes ").Append(meshes.Count);
+        foreach (VmapMesh m in meshes)
+        {
+            sb.Append(' ').Append(m.Id).Append(' ').Append(m.SubmodelIndex).Append(' ').Append(m.SurfaceFlags)
+              .Append(' ').Append(m.ContentFlags).Append(' ').Append(Escape(m.Material))
+              .Append(' ').Append(m.Positions.Count).Append(' ').Append(m.Indices.Count);
+            for (int i = 0; i < m.Positions.Count; i++)
+            {
+                sb.Append(' ');
+                AppendVec(sb, m.Positions[i]);
+                sb.Append(' ');
+                AppendVec(sb, m.Normals[i]);
+                sb.Append(' ').Append(Fmt(m.Uvs[i].X)).Append(' ').Append(Fmt(m.Uvs[i].Y));
+            }
+            foreach (int index in m.Indices)
+                sb.Append(' ').Append(index);
+        }
+        sb.Append(' ');
+        AppendIds(sb, removed ?? Array.Empty<int>());
+    }
+
+    private static bool TryReadMeshes(string[] tok, ref int at, out List<VmapMesh> meshes, out int[] removed)
+    {
+        meshes = new List<VmapMesh>();
+        removed = Array.Empty<int>();
+        if (at >= tok.Length || tok[at] != "meshes")
+            return true;
+        at++;
+        if (!TryCount(tok, ref at, out int count) || !Fits(tok, at, count, stride: 7))
+            return false;
+        for (int i = 0; i < count; i++)
+        {
+            if (at + 7 > tok.Length)
+                return false;
+            var mesh = new VmapMesh
+            {
+                Id = int.Parse(tok[at], CultureInfo.InvariantCulture),
+                SubmodelIndex = int.Parse(tok[at + 1], CultureInfo.InvariantCulture),
+                SurfaceFlags = int.Parse(tok[at + 2], CultureInfo.InvariantCulture),
+                ContentFlags = int.Parse(tok[at + 3], CultureInfo.InvariantCulture),
+                Material = Unescape(tok[at + 4]),
+            };
+            at += 5;
+            if (!TryCount(tok, ref at, out int vertices) || !TryCount(tok, ref at, out int indices)
+                || !Fits(tok, at, vertices, stride: 8))
+                return false;
+            for (int v = 0; v < vertices; v++, at += 8)
+            {
+                mesh.Positions.Add(ReadVec(tok, at));
+                mesh.Normals.Add(ReadVec(tok, at + 3));
+                mesh.Uvs.Add(new Vector2(ReadFloat(tok[at + 6]), ReadFloat(tok[at + 7])));
+            }
+            if (!Fits(tok, at, indices, stride: 1))
+                return false;
+            for (int n = 0; n < indices; n++)
+                mesh.Indices.Add(int.Parse(tok[at++], CultureInfo.InvariantCulture));
+            if (!mesh.IsValid)
+                return false;
+            meshes.Add(mesh);
+        }
+        return TryReadIds(tok, at, out removed, out at);
+    }
+
     private static AddObjectsOp? ReadAddObjects(string[] tok)
     {
         int at = 1;
@@ -1298,7 +1406,9 @@ public static class VmapOpWire
             ownedPatches.Add(pi);
         }
 
-        return new AddObjectsOp(brushes, patches, entities, ownedBrushes, ownedPatches);
+        if (!TryReadBrushKinds(tok, ref at, brushes) || !TryReadMeshes(tok, ref at, out List<VmapMesh> meshes, out _))
+            return null;
+        return new AddObjectsOp(brushes, patches, entities, ownedBrushes, ownedPatches, meshes);
     }
 
     private static SetObjectsOp? ReadSetObjects(string[] tok)
@@ -1326,10 +1436,13 @@ public static class VmapOpWire
 
         if (!TryReadIds(tok, at, out int[] goneBrushes, out at)
             || !TryReadIds(tok, at, out int[] gonePatches, out at)
-            || !TryReadIds(tok, at, out int[] goneEntities, out _))
+            || !TryReadIds(tok, at, out int[] goneEntities, out at)
+            || !TryReadBrushKinds(tok, ref at, brushes)
+            || !TryReadMeshes(tok, ref at, out List<VmapMesh> meshes, out int[] goneMeshes))
             return null;
 
-        return new SetObjectsOp(brushes, patches, entities, goneBrushes, gonePatches, goneEntities);
+        return new SetObjectsOp(brushes, patches, entities, goneBrushes, gonePatches, goneEntities,
+            meshes: meshes, removedMeshIds: goneMeshes);
     }
 
     private static bool TryReadBrushes(string[] tok, ref int at, out List<VmapBrush> brushes)

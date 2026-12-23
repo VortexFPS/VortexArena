@@ -216,6 +216,7 @@ public sealed class VmapEditSession
         var patchBefore = SnapshotPatches(op.TouchedPatchIds);
         var entityBefore = SnapshotEntities(op.TouchedEntityIds);
         var blendBefore = SnapshotBlend(op.TouchedBlendRegions);
+        MeshState? meshState = CaptureMeshes(op);
 
         // An entity that OWNS a touched brush or patch is itself touched, whether or not the op said so. Geometry
         // ops mutate ownership links as a side effect — a clip hands the off-cut to the same brush entity, a
@@ -298,6 +299,8 @@ public sealed class VmapEditSession
         Dictionary<int, VmapEntity?> entityAfter = entityBefore.Count == 0 ? new() : SnapshotEntities(entityBefore.Keys.ToList());
         List<BlendPatch> blendAfter = SnapshotBlend(op.TouchedBlendRegions);
 
+        (Dictionary<int, VmapMesh?> meshBefore, Dictionary<int, VmapMesh?> meshAfter) = CompareMeshes(meshState);
+
         bool requiresFullRebuild = unsnapshottedRemoval
             || !BlendLayoutsEqual(blendLayoutBefore, Document)
             || !GroupLayoutsEqual(groupLayoutBefore, Document)
@@ -306,8 +309,8 @@ public sealed class VmapEditSession
         bool touchedBrushes = requiresFullRebuild
             || before.Count > 0 || after.Count > 0
             || patchBefore.Count > 0 || patchAfter.Count > 0
-            || entityBefore.Count > 0 || entityAfter.Count > 0;
-        if (!unsnapshottedRemoval && before.Count == 0 && patchBefore.Count == 0
+            || entityBefore.Count > 0 || entityAfter.Count > 0 || meshBefore.Count > 0;
+        if (!unsnapshottedRemoval && before.Count == 0 && patchBefore.Count == 0 && meshBefore.Count == 0
             && blendBefore.Count == 0 && blendAfter.Count == 0
             && BlendLayoutsEqual(blendLayoutBefore, Document) && GroupLayoutsEqual(groupLayoutBefore, Document)
             && OnlyAtmosphereChanged(entityBefore, entityAfter))
@@ -316,6 +319,7 @@ public sealed class VmapEditSession
         if (touchedBrushes)
         {
             RecordDirtyTransition(before, after, patchBefore, patchAfter, requiresFullRebuild);
+            RecordDirtyMeshes(meshBefore, meshAfter);
             GeometryVersion++;
         }
 
@@ -330,7 +334,8 @@ public sealed class VmapEditSession
             requiresFullRebuild,
             ++_timelineSeq,
             blockDelta,
-            decorDelta));
+            decorDelta,
+            meshBefore, meshAfter));
         if (_undo.Count > UndoLimit)
             _undo.RemoveAt(0);
 
@@ -461,6 +466,9 @@ public sealed class VmapEditSession
     public event Action<IReadOnlyList<int>, IReadOnlyList<int>, IReadOnlyList<int>,
         IReadOnlyList<VmapBlendRegion>>? Restored;
 
+    /// <summary>The models that the undo or redo behind the current <see cref="Restored"/> put back or took away.</summary>
+    public IReadOnlyList<int> LastRestoredMeshIds { get; private set; } = Array.Empty<int>();
+
     /// <summary>
     /// Raised after an undo, redo, or history jump restored block-layer changes (backlog K1 co-editing).
     /// Separate from <see cref="Restored"/> so existing brush/patch/entity subscribers stay unchanged.
@@ -481,6 +489,7 @@ public sealed class VmapEditSession
         _undo.RemoveAt(_undo.Count - 1);
         Restore(e.Before);
         RestorePatches(e.PatchesBefore);
+        RestoreMeshes(e.MeshesBefore);
         RestoreEntities(e.EntitiesBefore);
         RestoreBlend(e.BlendBefore);
         bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
@@ -497,12 +506,13 @@ public sealed class VmapEditSession
         bool touchedBrushes = requiresFull
             || e.Before.Count > 0 || e.After.Count > 0
             || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
-            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0 || e.MeshesBefore is { Count: > 0 };
         if (IsAtmosphereOnly(e))
             requiresFull = touchedBrushes = false;
         if (touchedBrushes)
         {
             RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
+            RecordDirtyMeshes(e.MeshesAfter, e.MeshesBefore);
             GeometryVersion++;
         }
 
@@ -529,6 +539,7 @@ public sealed class VmapEditSession
         _redo.RemoveAt(_redo.Count - 1);
         Restore(e.After);
         RestorePatches(e.PatchesAfter);
+        RestoreMeshes(e.MeshesAfter);
         RestoreEntities(e.EntitiesAfter);
         RestoreBlend(e.BlendAfter);
         bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
@@ -545,12 +556,13 @@ public sealed class VmapEditSession
         bool touchedBrushes = requiresFull
             || e.Before.Count > 0 || e.After.Count > 0
             || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
-            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0 || e.MeshesBefore is { Count: > 0 };
         if (IsAtmosphereOnly(e))
             requiresFull = touchedBrushes = false;
         if (touchedBrushes)
         {
             RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
+            RecordDirtyMeshes(e.MeshesBefore, e.MeshesAfter);
             GeometryVersion++;
         }
 
@@ -571,6 +583,7 @@ public sealed class VmapEditSession
     /// <summary>The journal entry names every id it snapshotted, which is exactly the set a restore rewrote.</summary>
     private void RaiseRestored(Entry e)
     {
+        LastRestoredMeshIds = e.MeshesBefore?.Keys.ToArray() ?? Array.Empty<int>();
         if (Restored is null)
             return;
         var blend = new List<VmapBlendRegion>(e.BlendBefore.Count);
@@ -925,7 +938,9 @@ public sealed class VmapEditSession
         bool RequiresFullRebuild,
         long Sequence = 0,
         VmapBlockDelta? BlockDelta = null,
-        VmapDecorDelta? DecorDelta = null);
+        VmapDecorDelta? DecorDelta = null,
+        Dictionary<int, VmapMesh?>? MeshesBefore = null,
+        Dictionary<int, VmapMesh?>? MeshesAfter = null);
 
     /// <summary>A recorded selection-history transition (backlog T9).</summary>
     private readonly record struct SelectionEntry(
@@ -933,6 +948,77 @@ public sealed class VmapEditSession
         VmapSelection[] Before,
         VmapSelection[] After,
         long Sequence);
+
+    // ---- models. No op names the ones it moves (see VmapMeshCarry), so they are found by asking the same question.
+
+    private sealed record MeshState(HashSet<int> Ids, Dictionary<int, VmapMesh> Near);
+
+    private MeshState? CaptureMeshes(IVmapOp op)
+    {
+        // An op can bring the first models into a map without any.
+        var near = new Dictionary<int, VmapMesh>();
+        if (Document.Meshes.Count > 0)
+        {
+            foreach (VmapMesh mesh in VmapMeshCarry.CarriedBy(Document, new HashSet<int>(op.TouchedBrushIds)))
+                near[mesh.Id] = mesh.Clone();
+            if (op is SetObjectsOp set)
+                foreach (int id in set.Meshes.Select(static m => m.Id).Concat(set.RemovedMeshIds))
+                    if (Document.FindMesh(id) is { } mesh)
+                        near[id] = mesh.Clone();
+        }
+        return near.Count == 0 && op is not (PasteOp or AddObjectsOp or SetObjectsOp)
+            ? null : new MeshState(Document.Meshes.Select(static m => m.Id).ToHashSet(), near);
+    }
+
+    private (Dictionary<int, VmapMesh?> Before, Dictionary<int, VmapMesh?> After) CompareMeshes(MeshState? state)
+    {
+        var before = new Dictionary<int, VmapMesh?>();
+        var after = new Dictionary<int, VmapMesh?>();
+        if (state is null)
+            return (before, after);
+        foreach ((int id, VmapMesh old) in state.Near)
+        {
+            VmapMesh? now = Document.FindMesh(id);
+            if (now is not null && now.Positions.SequenceEqual(old.Positions))
+                continue;
+            before[id] = old;
+            after[id] = now?.Clone();
+        }
+        foreach (VmapMesh mesh in Document.Meshes)
+            if (!state.Ids.Contains(mesh.Id))
+            {
+                before[mesh.Id] = null;
+                after[mesh.Id] = mesh.Clone();
+            }
+        return (before, after);
+    }
+
+    private void RestoreMeshes(Dictionary<int, VmapMesh?>? snapshot)
+    {
+        if (snapshot is null)
+            return;
+        foreach ((int id, VmapMesh? saved) in snapshot)
+        {
+            int at = Document.Meshes.FindIndex(m => m.Id == id);
+            if (saved is null)
+            {
+                if (at >= 0)
+                    Document.Meshes.RemoveAt(at);
+            }
+            else if (at >= 0)
+                Document.Meshes[at] = saved.Clone();
+            else
+                Document.Meshes.Add(saved.Clone());
+        }
+    }
+
+    private void RecordDirtyMeshes(params Dictionary<int, VmapMesh?>?[] states)
+    {
+        foreach (Dictionary<int, VmapMesh?>? state in states)
+            foreach (VmapMesh? mesh in state?.Values ?? Enumerable.Empty<VmapMesh?>())
+                if (mesh is not null && mesh.TryGetBounds(out var lo, out var hi))
+                    _incremental.RecordRegion(new VmapDirtyRegion(lo, hi));
+    }
 
     private void RecordDirtyTransition(
         Dictionary<int, VmapBrush?> brushesBefore,
@@ -1070,7 +1156,7 @@ public sealed class VmapEditSession
     // full-rebuild flag set, and an atmosphere-only op leaves it clear.
     private static bool IsAtmosphereOnly(in Entry e)
         => !e.RequiresFullRebuild
-            && e.Before.Count == 0 && e.PatchesBefore.Count == 0
+            && e.Before.Count == 0 && e.PatchesBefore.Count == 0 && e.MeshesBefore is not { Count: > 0 }
             && e.BlendBefore.Count == 0 && e.BlendAfter.Count == 0
             && OnlyAtmosphereChanged(e.EntitiesBefore, e.EntitiesAfter);
 

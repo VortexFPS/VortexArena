@@ -10711,7 +10711,7 @@ public sealed partial class NetGame : Node3D
             return;
 
         var op = VortexArena.Formats.Vmap.SetObjectsOp.Capture(
-            session.Document, brushIds, patchIds, entityIds);
+            session.Document, brushIds, patchIds, entityIds, session.LastRestoredMeshIds);
         if (!op.IsEmpty && VortexArena.Formats.Vmap.VmapOpWire.Serialize(op) is { } line)
             BroadcastEditorOpGated(line);
 
@@ -14063,6 +14063,14 @@ public sealed partial class NetGame : Node3D
                     doc.Patches.Add(pt.Clone());
                 foreach (VortexArena.Formats.Vmap.VmapEntity e in clip.Entities)
                     doc.Entities.Add(e.Clone());
+                foreach (VortexArena.Formats.Vmap.VmapMesh m in clip.Meshes)
+                    doc.Meshes.Add(m.Clone());
+                int left = VortexArena.Formats.Vmap.VmapMeshCarry.LeftBehind(
+                    session.Document, clip.Brushes.Select(static b => b.Id).ToArray());
+                if (left > 0)
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        $"editor: {left} {(left == 1 ? "model" : "models")} inside this selection stayed behind. "
+                        + "A model comes along when it touches a selected brush and fits within the selection, so select the brushes around it too.");
 
                 try
                 {
@@ -16262,13 +16270,19 @@ public sealed partial class NetGame : Node3D
         if (IsEditorGametype || !doc.Manifest.SourceKind.Equals("bsp", StringComparison.OrdinalIgnoreCase)
             || (_assets?.Vfs ?? _vfs) is not { } vfs || SourceBsp(doc, vfs) is not { } name)
             return;
+        // Asked for here, since the shaders are not read from two threads at once.
+        var clear = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string material in System.Linq.Enumerable.ToHashSet(System.Linq.Enumerable.SelectMany(doc.Brushes,
+                     b => System.Linq.Enumerable.Select(b.Faces, f => f.Material)), StringComparer.OrdinalIgnoreCase))
+            if (_assets?.Assets.GetSurfaceInfo(material) is not { Translucent: false, NoDraw: false, Liquid: false })
+                clear.Add(material);
         _sourceVisibility = Task.Run(() =>
         {
             try
             {
                 var bsp = VortexArena.Formats.Bsp.BspReader.Read(vfs.ReadBytes(name));
                 var pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
-                return pvs.HasVis && VortexArena.Formats.Vmap.VmapCompiledVisibility.StillHolds(doc, bsp) ? pvs : null;
+                return pvs.HasVis && VortexArena.Formats.Vmap.VmapCompiledVisibility.StillHolds(doc, bsp, clear.Contains) ? pvs : null;
             }
             catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
             {

@@ -38,7 +38,7 @@ public partial class NetGame
     private void ReadStoredAhead(VmapDocument doc, string hash, Task collision)
     {
         _ahead = null;
-        if (IsEditorGametype || _dedicatedSlim || _isHeadless || _runtimeCompilerWorld is not null)
+        if (IsEditorGametype || _dedicatedSlim || _isHeadless || _assets is null || _runtimeCompilerWorld is not null)
             return;
         var baked = Task.Run(() =>
         {

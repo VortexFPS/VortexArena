@@ -156,6 +156,18 @@ public sealed class VmapDocument
         return null;
     }
 
+    /// <summary>Find a mesh by its stable id, or null.</summary>
+    public VmapMesh? FindMesh(int id) => Meshes.Find(m => m.Id == id);
+
+    /// <summary>The next free mesh id.</summary>
+    public int NextMeshId()
+    {
+        int max = 0;
+        foreach (VmapMesh mesh in Meshes)
+            max = Math.Max(max, mesh.Id);
+        return max + 1;
+    }
+
     /// <summary>The next unused patch id. Independent of the brush sequence — the two never collide.</summary>
     public int NextPatchId()
     {

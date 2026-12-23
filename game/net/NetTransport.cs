@@ -250,6 +250,8 @@ public abstract class NetTransport : IDisposable
     // ENetPacketPeer.ThrottleConfigure == enet_peer_throttle_configure (the change is replicated to the other end).
     // How long a silent peer is kept while a map loads. ENet's own limits are 5 seconds, or 30 for an answer to one packet.
     private const int LoadTimeoutMs = 60_000;
+    /// <summary>How long after the game runs again the usual limit comes back.</summary>
+    private const ulong SettleMs = 10_000;
     private const int ThrottleIntervalMs = 100;                          // recalc 50× faster than the 5000 ms default
     private const int ThrottleAccel = 32;                                // ENET_PEER_PACKET_THROTTLE_SCALE → max in one interval
     private const int ThrottleDecel = 4;                                 // still backs off on real congestion
@@ -324,7 +326,6 @@ public abstract class NetTransport : IDisposable
         private readonly Dictionary<int, ulong> _loading = new();
         // What was sent during the load still waits for its answer when the first input arrives, and ENet would count that
         // wait against the usual limit at once.
-        private const ulong SettleMs = 10_000;
 
         private static readonly long IdleEnetPollIntervalTicks = System.Diagnostics.Stopwatch.Frequency / 20; // 20 Hz when no remote ENet peers
 
@@ -602,7 +603,15 @@ public abstract class NetTransport : IDisposable
                 return;
             }
             base.Poll();
+            if (_settled != 0 && Godot.Time.GetTicksMsec() >= _settled)
+            {
+                _settled = 0;
+                Peer?.GetPeer(ServerPeerId)?.SetTimeout(0, 0, 0);
+            }
         }
+
+        private bool _loadingMap;
+        private ulong _settled;
 
         public override void Send(int targetPeerId, ReadOnlySpan<byte> payload, bool reliable)
         {
@@ -652,7 +661,18 @@ public abstract class NetTransport : IDisposable
             }
             c.HookSignals();
             // The same on this side: the answers to what was sent before the load are only read after it.
-            c.PeerConnected += id => c.Peer?.GetPeer(id)?.SetTimeout(32, 5000, LoadTimeoutMs);
+            c.PeerConnected += id =>
+            {
+                c._loadingMap = true;
+                c.Peer?.GetPeer(id)?.SetTimeout(32, 5000, LoadTimeoutMs);
+            };
+            // The server sends the state of the game once this side has loaded and answers.
+            c.PacketReceived += (_, channel, _) =>
+            {
+                if (!c._loadingMap || channel != NetProtocol.UnreliableChannel) return;
+                c._loadingMap = false;
+                c._settled = Godot.Time.GetTicksMsec() + SettleMs;
+            };
             GD.Print($"[NetTransport.Client] connecting to {host}:{port} …");
             return c;
         }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client;
@@ -170,8 +171,7 @@ public partial class BeamRenderer : Node3D
         arrays[(int)Mesh.ArrayType.TexUV] = uvs;
         arrays[(int)Mesh.ArrayType.Index] = indices;
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-        GC.KeepAlive(arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         _unitRibbonMesh = mesh;
         return mesh;
     }

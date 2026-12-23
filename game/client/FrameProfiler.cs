@@ -500,7 +500,7 @@ public partial class FrameProfiler : CanvasLayer
         if (s_gpuPasses) PollGpuPassDump();
         TryRegisterDefaults();
         int mode = Mode();
-        bool meteredAtFence = Prof.Enabled;
+        bool hadFrameStart = Prof.Enabled;
         Prof.Enabled = mode >= 1;
         bool wantRenderTime = RenderTimeEnabled();
 
@@ -654,12 +654,19 @@ public partial class FrameProfiler : CanvasLayer
         // ---- start THIS iteration's pending record: drain the scopes its process phase produced ----------------
         Prof.SnapshotAndReset(_lastScopes, _lastCounters, _allocScratch, _lastSelf, _lastParent, _lastCalls, _lastMax);
 
+        // The collector enables profiling after the frame-start node has run.
+        // Seed the counters above but wait for a complete frame. Subtracting a
+        // zero or stale timestamp would charge uptime to the first sample.
+        if (!hadFrameStart)
+        {
+            Prof.MarkCollectorEnd();
+            return;
+        }
+
         // The true process span of THIS iteration (fence → here). NOT clamped against `ms` — that is the
         // PREVIOUS iteration's time, and the old clamp destroyed exactly the evidence an isolated CPU spike
         // leaves (a 119 ms process phase was clamped to the prior frame's 6.94 in the 2026-07-02 session).
-        // On first enable the earlier frame fence was idle. Its zero (or stale)
-        // timestamp would incorrectly charge system uptime to this one frame.
-        _procMs = meteredAtFence ? Prof.FrameProcessMs() : 0;
+        _procMs = Prof.FrameProcessMs();
 
         // proc:other = the per-frame _Process span not attributed to a named WHOLE-NODE scope.
         double accounted = 0.0;

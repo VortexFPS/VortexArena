@@ -33,7 +33,7 @@ public partial class NetGame
     private ulong _snapshotAt;
     private bool _ignoreLightCache;
     private int _lightingGeneration;
-    private bool _themeReplacedLights;
+    private bool _themeLit;
     private bool _decorEditedSincePreview;   // the baked light still fits, only the document's hash moved on
     private string? _beforeCollisionHash, _afterCollisionHash;
 
@@ -98,6 +98,7 @@ public partial class NetGame
             BindModelGrid();
         }
         _lighting = default;
+        _themeLit = false;
         _lightingGeneration++;
     }
 
@@ -131,11 +132,11 @@ public partial class NetGame
 
         bool wasAuthored = _lighting.Path != LightingPath.Legacy;
         var settings = lit ? MapLighting.Read(doc) : default;
-        bool themeReplaces = ThemeReplacesLights(doc, settings);
-        // The map's own light is baked without the decoration, so moving a plant leaves it valid. Without this
-        // every such edit would throw it away and build the whole world again.
+        bool themeLit = ThemeReplacesLights(doc, settings);
+        // The map's own light is baked without the decoration, so moving a plant or going from one theme that supplies
+        // every light to another leaves it valid. Without this every such edit would build the whole world again.
         if (ReferenceEquals(doc, _lightingDoc) && settings.Path == LightingPath.Enhanced && settings.Equals(_lighting) &&
-            themeReplaces == _themeReplacedLights && !_ignoreLightCache &&
+            themeLit == _themeLit && !_ignoreLightCache &&
             revision == _lightingRevision with { Item4 = revision.DecorVersion })
         {
             _lightingRevision = revision;
@@ -149,10 +150,10 @@ public partial class NetGame
             return;
         }
         ResetMapLighting();
+        _themeLit = themeLit;
         _lightingDoc = doc;
         _lightingRevision = revision;
         _lighting = settings;
-        _themeReplacedLights = themeReplaces;
         _editorLightmapAtlas = null;
         _bakeAtlasNextBuild = _bakeShadowsNextBuild = false;
         if (!wasAuthored)
@@ -163,7 +164,7 @@ public partial class NetGame
             EditorLightBake.TakeFinishedAtlas();
             EditorLightBake.CacheReset();
         }
-        if (settings.Path == LightingPath.Legacy || themeReplaces)
+        if (settings.Path == LightingPath.Legacy || themeLit)
         {
             _ignoreLightCache = false;
             return;

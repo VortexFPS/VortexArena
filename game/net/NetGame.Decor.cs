@@ -216,7 +216,7 @@ public partial class NetGame
         ws.SolidViewRequested += OnDecorSolidViewRequested;
     }
 
-    private void OnDecorSolutionChanged(DecorSolution? solution)
+    private void OnDecorSolutionChanged(DecorSolution? solution, DecorRenderer.Prepared? prepared)
     {
         EnsureEditorDecorNodes();
         if (_editorDecorRenderer is null)
@@ -234,6 +234,7 @@ public partial class NetGame
         {
             _editorDecorRenderer.ApplySolution(
                 solution,
+                prepared,
                 doc: doc,
                 assets: _assets?.Assets,
                 worldEnvironment: _worldEnv,

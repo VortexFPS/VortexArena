@@ -1268,6 +1268,11 @@ public sealed class WaypointNetwork
         if (maxUpdate <= 0 || _nodes.Count == 0)
             return;
 
+        // During setup the map usually contains no projectiles. Skip the
+        // non-hazard prefix once, while still clearing stale danger in budget.
+        int first = 0;
+        while (first < entities.Count && entities[first] is not { IsFreed: false, BotDodge: true })
+            first++;
         bool canTrace = Api.Services is not null;
         int c = 0;
         foreach (var wp in _nodes)
@@ -1276,7 +1281,7 @@ public sealed class WaypointNetwork
             Vector3 m2 = wp.AbsMax;
             float danger = 0f;
 
-            for (int i = 0; i < entities.Count; i++)
+            for (int i = first; i < entities.Count; i++)
             {
                 var it = entities[i];
                 if (it is null || it.IsFreed || !it.BotDodge) continue;

@@ -10,12 +10,9 @@ namespace VortexArena.Game.Decor;
 
 public sealed partial class DecorRenderer
 {
-    private void CaptureSurroundings(IReadOnlyList<DecorSkinBatch> skins, VmapBakedCache? baked)
+    private void ShowSurroundings(Prepared prepared)
     {
-        if (!Enhanced || !EnhancedShadows.Forward || _lightingConfig.PreserveOriginalMapLights || _solution == null) return;
-        var stored = DecorRadiance.Read(baked, skins, _solution, _mapLighting.Quality);
-        var surroundings = stored ?? DecorRadiance.Build(skins, _solution, _mapLighting.Quality);
-        if (surroundings == null) return;
+        if (prepared.Surroundings is not { } surroundings) return;
         int n = surroundings.Sites.Count;
         var bytes = new byte[surroundings.Rgba.Length*sizeof(float)];
         Buffer.BlockCopy(surroundings.Rgba,0,bytes,0,bytes.Length);
@@ -32,7 +29,7 @@ public sealed partial class DecorRenderer
         }
         _surroundings = (texture,sites,n);
         foreach (var mat in _surfaceMaterials) ReflectSurroundings(mat);
-        GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(stored == null ? "traced" : "baked")}");
+        GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
     }
 
     private (Texture2D Texture, Vector4[] Sites, int Count)? _surroundings;

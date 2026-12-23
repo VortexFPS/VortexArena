@@ -66,12 +66,16 @@ step "engine patch provenance + preset accounting (engine.lock.json)"
 # The browser engine candidate keeps its own lock and patch set (tools/engine-patches/web/).
 "$PYTHON" "$ROOT/tools/verify-engine-template.py" --patches \
     --lockfile "$ROOT/tools/engine-patches/web/web-engine.lock.json"
+"$PYTHON" -B -m unittest discover -s "$ROOT/tools/tests" -p test_boot_package.py
 
 # The parity registry's port_refs are pointers the differ and the parity workflows follow. A dangling one
 # does not look broken - it looks like coverage - so it needs a gate rather than a periodic audit. The
 # Tier-1 rename broke all 360 in a single commit and nothing noticed until someone went looking.
 step "parity registry pointers resolve"
 "$PYTHON" "$ROOT/tools/check-parity-refs.py"
+
+# Publishing runs only on a release tag, where a mistake is public. Its tests use a pretend GitHub.
+"$PYTHON" "$ROOT/tools/tests/test_publish_release.py"
 
 step "roadmap sync (docs/roadmap.yaml -> ROADMAP.md + docs/roadmap.json)"
 if "$PYTHON" -c "import yaml" 2>/dev/null; then

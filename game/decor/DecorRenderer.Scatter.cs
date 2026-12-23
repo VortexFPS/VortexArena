@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using Godot;
 using VortexArena.Decor;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Vmap;
 
 namespace VortexArena.Game.Decor;
@@ -49,22 +50,18 @@ public sealed partial class DecorRenderer
         }
         """;
 
-    private void BuildScatterContacts(DecorSolution solution)
+    private void BuildScatterContacts(DecorSolution solution, IEnumerable<ScatterPage> pages)
     {
-        const int size = DecorScatterContact.Size;
         const float pad = DecorScatterContact.Margin;
         if (!GodotObject.IsInstanceValid(_scatter.Node) || _scatter.Node.GetParent() == null)
         {
             _scatter = new RoomKit(new Node3D { Name = "DecorScatterContacts" });
             _piecesRoot!.AddChild(_scatter.Node);
         }
-        var clusters = solution.Pieces.Where(p => DecorKitGeometry.IsScatterProp(p.ProfileOrModuleId) && !p.Mesh.IsEmpty);
         Shader? shader = null;
-        foreach (var group in clusters.Chunk(256))
+        foreach (var (group, cols, pixels) in pages)
         {
-            int cols = (int)Math.Ceiling(Math.Sqrt(group.Length));
-            int stride = size * cols;
-            var pixels = new byte[stride * stride];
+            int stride = DecorScatterContact.Size * cols;
             var points = new Vector3[group.Length * 4];
             var owners = new string[group.Length];
             var uvs = new Vector2[points.Length];
@@ -76,7 +73,6 @@ public sealed partial class DecorRenderer
                 var mesh = group[i].Mesh;
                 owners[i] = group[i].PieceId;
                 int x = i % cols, y = i / cols;
-                DecorScatterContact.Rasterize(mesh, pixels.AsSpan((y * stride + x) * size), stride);
                 var lo = mesh.BoundsMin;
                 var hi = mesh.BoundsMax;
                 float h = lo.Z + DecorSurfaceSkinBuilder.DefaultNormalOffset + .011f;
@@ -109,7 +105,7 @@ public sealed partial class DecorRenderer
             if (seats != null) arrays[(int)Mesh.ArrayType.TexUV2] = seats;
             arrays[(int)Mesh.ArrayType.Index] = indices;
             var surface = new ArrayMesh();
-            surface.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            surface.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
             for (int i = 0; i < owners.Length; i++) _scatter.Drawn.Add((owners[i], surface, i * 4, 4));
             var instance = new MeshInstance3D
             {

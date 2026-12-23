@@ -1,0 +1,30 @@
+diff --git a/modules/mono/csharp_script.cpp b/modules/mono/csharp_script.cpp
+index e06090c..281c4dc 100644
+--- a/modules/mono/csharp_script.cpp
++++ b/modules/mono/csharp_script.cpp
+@@ -1239,10 +1239,13 @@ void CSharpLanguage::_instance_binding_free_callback(void *, void *, void *p_bin
+ 		if (script_binding.inited) {
+ 			// Set the native instance field to IntPtr.Zero, if not yet garbage collected.
+ 			// This is done to avoid trying to dispose the native instance from Dispose(bool).
+-			GDMonoCache::managed_callbacks.ScriptManagerBridge_SetGodotObjectPtr(
+-					script_binding.gchandle.get_intptr(), nullptr);
++			// The handle is already released if the managed instance was collected first.
++			if (!script_binding.gchandle.is_released()) {
++				GDMonoCache::managed_callbacks.ScriptManagerBridge_SetGodotObjectPtr(
++						script_binding.gchandle.get_intptr(), nullptr);
+ 
+-			script_binding.gchandle.release();
++				script_binding.gchandle.release();
++			}
+ 			script_binding.inited = false;
+ 		}
+ 
+@@ -1276,7 +1279,7 @@ GDExtensionBool CSharpLanguage::_instance_binding_reference_callback(void *p_tok
+ 
+ 	if (p_reference) {
+ 		// Refcount incremented
+-		if (refcount > 1 && gchandle.is_weak()) { // The managed side also holds a reference, hence 1 instead of 0
++		if (refcount > 1 && !gchandle.is_released() && gchandle.is_weak()) { // The managed side also holds a reference, hence 1 instead of 0
+ 			// The reference count was increased after the managed side was the only one referencing our owner.
+ 			// This means the owner is being referenced again by the unmanaged side,
+ 			// so the owner must hold the managed side alive again to avoid it from being GCed.

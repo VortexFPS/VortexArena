@@ -9,6 +9,7 @@ using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Particles;
 using VortexArena.Formats.Vfs;
+using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client.Particles;
@@ -545,7 +546,7 @@ public sealed partial class SdfCollisionService : Node3D
         }
 
         var tex = new ImageTexture3D();
-        tex.Create(SdfTextureFormat, res, res, res, useMipmaps: false, layers);
+        tex.CreateKept(SdfTextureFormat, res, res, res, useMipmaps: false, layers);
         return tex;
     }
 

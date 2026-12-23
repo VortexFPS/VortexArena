@@ -66,9 +66,17 @@ def check_dotnet(program: pathlib.Path) -> None:
     if not folders:
         fail(f"no data_VortexArena_* folder beside {program.name}: the .NET half of the export is missing")
     for folder in folders:
-        for name in ("VortexArena.dll", HOSTFXR[platform.system()]):
+        for name in ("VortexArena.dll", "VortexArena.Server.dll", HOSTFXR[platform.system()]):
             if not (folder / name).is_file():
                 fail(f"{folder.name}/{name} is missing")
+        # A composite ReadyToRun component records the name of its native image.
+        # A stripped package can still boot by compiling the server at first use.
+        # Standalone assemblies (including builds without ReadyToRun) have no owner.
+        image = folder / "VortexArena.r2r.dll"
+        server = folder / "VortexArena.Server.dll"
+        if image.name.encode() + b"\0" in server.read_bytes():
+            if not image.is_file() or not image.stat().st_size:
+                fail(f"{folder.name}/{image.name} is missing or empty, required by {server.name}")
 
 
 def ask_console(game: subprocess.Popen, stop: threading.Event) -> None:

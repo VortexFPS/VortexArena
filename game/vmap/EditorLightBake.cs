@@ -180,7 +180,7 @@ public static class EditorLightBake
         RunBudgeted((values.Length + ChunkSize - 1) / ChunkSize, chunk =>
         {
         int chunkEnd = Math.Min(chunk * ChunkSize + ChunkSize, values.Length);
-        for (int i = chunk * ChunkSize; i < chunkEnd; i++)
+        for (int i = chunk * ChunkSize; i < chunkEnd && Volatile.Read(ref _cancel) == 0; i++)
         {
             bool isBuried = buried is not null && buried[i];
             if (!isBuried && values[i].R + values[i].G + values[i].B > 1e-4f)
@@ -388,6 +388,10 @@ public static class EditorLightBake
 
     private static bool _cacheMode;
 
+    // Whether a world build should light its vertices from the bake. Separate from the indices below, which a
+    // background worker may still be reading after the builder has finished with them.
+    private static bool _armed;
+
     /// <summary>Cell size of the retained bake, in Quake units — the luxel spacing it was baked at.</summary>
     private const float CacheCell = 64f;
 
@@ -575,6 +579,7 @@ public static class EditorLightBake
             return;
         }
 
+        _armed = false;     // the worker lights these; a world build meanwhile must not
         Volatile.Write(ref _running, 1);
         Volatile.Write(ref _progress, 0);
         Volatile.Write(ref _cancel, 0);
@@ -675,7 +680,7 @@ public static class EditorLightBake
                 : _greyAlbedo;
             float bounceAreaScale = Math.Clamp(chart.LuxelArea / baseLuxelArea, 0.01f, 64f);
 
-            for (int ly = 0; ly < h; ly++)
+            for (int ly = 0; ly < h && Volatile.Read(ref _cancel) == 0; ly++)
             {
                 int row = ly * w;
                 for (int lx = 0; lx < w; lx++)
@@ -719,7 +724,7 @@ public static class EditorLightBake
                 NVec3[] lights = chartLights[c];
                 float[] dirts = chartDirts[c];
 
-                for (int ly = 0; ly < h; ly++)
+                for (int ly = 0; ly < h && Volatile.Read(ref _cancel) == 0; ly++)
                 {
                     int row = ly * w;
                     for (int lx = 0; lx < w; lx++)
@@ -850,7 +855,8 @@ public static class EditorLightBake
     }
 
     /// <summary>
-    /// Ask a running bake to stop and wait briefly for it to notice.
+    /// Ask a running bake to stop and wait briefly for it to notice. The passes test the flag per sample, so
+    /// this normally takes a few milliseconds.
     ///
     /// Shutdown is the reason this exists: the worker holds the light and occluder indices, and a process
     /// that tears the scene down while minutes of ray tracing are still in flight is a process that looks
@@ -882,6 +888,7 @@ public static class EditorLightBake
             return;
         }
 
+        _armed = false;     // the worker lights these; a world build meanwhile must not
         Volatile.Write(ref _running, 1);
         Volatile.Write(ref _progress, 0);
         Volatile.Write(ref _cancel, 0);
@@ -914,7 +921,7 @@ public static class EditorLightBake
                         return;
                     int start = chunk * ChunkSize;
                     int end = Math.Min(start + ChunkSize, pos.Length);
-                    for (int i = start; i < end; i++)
+                    for (int i = start; i < end && Volatile.Read(ref _cancel) == 0; i++)
                     {
                         result[i] = SampleDirect(pos[i], nrm[i], geo[i], alb[i],
                             out float d, out NVec3 ld, out bool b);
@@ -934,7 +941,7 @@ public static class EditorLightBake
                             return;
                         int start = chunk * ChunkSize;
                         int end = Math.Min(start + ChunkSize, pos.Length);
-                        for (int i = start; i < end; i++)
+                        for (int i = start; i < end && Volatile.Read(ref _cancel) == 0; i++)
                         {
                             Color bounce = SampleBounce(pos[i], nrm[i]);
                             Color c = result[i];
@@ -964,8 +971,10 @@ public static class EditorLightBake
                 // log-n times over, and this tail runs AFTER the bar looks done - exactly where seconds hurt.
                 _exact.EnsureCapacity(pos.Length);
                 _cache.EnsureCapacity(pos.Length / 4 + 1);
-                for (int i = 0; i < pos.Length; i++)
+                for (int i = 0; i < pos.Length && Volatile.Read(ref _cancel) == 0; i++)
                     CacheStore(pos[i], result[i], dirs[i]);
+                if (Volatile.Read(ref _cancel) != 0)
+                    CacheReset();
             }
         }
         finally
@@ -1154,7 +1163,8 @@ public static class EditorLightBake
     public static void Begin(IReadOnlyList<BakedLight> lights, EditorShadowTrace? shadows = null, bool bounce = true,
         int bounces = 8)
     {
-        _cacheMode = _workerOnly = false;
+        _cacheMode = false;
+        _armed = true;
         _grid = new Grid(lights);
         _shadows = shadows;
         // bounces <= 0 means NO bounce at all, exactly like q3map2's -bounce 0 — the earlier clamp to a
@@ -1167,16 +1177,15 @@ public static class EditorLightBake
     }
 
     /// <summary>
-    /// The indices are kept for the worker alone. A world that is built meanwhile must not light itself with them: when a
-    /// rebuild came during the first bake, that traced every shadow of the map on the main thread, which took minutes.
+    /// Stop lighting world builds from the bake and release every index. While a background bake still owns the
+    /// indices only the first half happens. Leaving the bake armed then would make the next build trace the
+    /// whole map on the main thread.
     /// </summary>
-    private static bool _workerOnly;
-
-    /// <summary>Release every index.</summary>
     public static void End()
     {
-        _workerOnly = BakeRunning;
-        if (_workerOnly)
+        _armed = false;
+        _cacheMode = false;
+        if (BakeRunning)
             return;     // the worker still owns these; the poll calls End() again once it finishes
         _grid = null;
         _bounceGrid = null;
@@ -1185,10 +1194,10 @@ public static class EditorLightBake
     }
 
     /// <summary>True when the builder should write baked vertex colours — computing them or resampling them.</summary>
-    public static bool Active => _cacheMode || !_workerOnly && _grid is { Lights.Count: > 0 };
+    public static bool Active => _cacheMode || (_armed && _grid is { Lights.Count: > 0 });
 
     /// <summary>True when the armed bake wants the bounce pass. Never in resample mode: it is already in there.</summary>
-    public static bool BounceActive => !_cacheMode && _grid is { Lights.Count: > 0 } && _bounceWanted;
+    public static bool BounceActive => !_cacheMode && _armed && _grid is { Lights.Count: > 0 } && _bounceWanted;
 
     // ---- pass 1: direct ---------------------------------------------------------------------------
 

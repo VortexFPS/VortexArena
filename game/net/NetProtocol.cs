@@ -163,7 +163,8 @@ public static class NetProtocol
     /// v35: reliable map warpzone geometry and link changes.
     /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
     /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
-    public const uint ProtocolVersion = 37;
+    /// v38: player snapshots append the render-only lean offset under delta bit 29.
+    public const uint ProtocolVersion = 38;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;

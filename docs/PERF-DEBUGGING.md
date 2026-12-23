@@ -130,6 +130,20 @@ Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `c
 | `dotnet test --filter PerfBench` | Headless micro-benchmarks (`NetSnapshotPerfBench`, `TracePerfBench`, `ServerTickPerfBench`, `BotPerfBench`) |
 | `dotnet-counters` | Live managed allocation rate & GC monitoring on a running Godot PID |
 
+### Measuring the first bot spawn
+
+In the frame CSV, find the first row with a positive `bot_spawn_ms` and check the following
+rows for `bot_think_ms`. This works even when the frame is below the hitch threshold. The
+roster update (`bot_roster_ms`) includes automatic spawning. Spawning includes player
+creation, joining the match, and registering the bot brain (`bot_connect_ms`). The first
+decision runs during movement. Its navigation time includes the initial search for
+reachable waypoints (`bot_seed_ms`). These times overlap, so compare them individually.
+
+Release exports precompile the simulation libraries together in `VortexArena.r2r.dll`
+on ReadyToRun targets. Keep the native image and its component assemblies from the
+same build when comparing exports. A runtime trace can reveal first-use compilation
+in `ClientManager.Spawn` and `BotBrain.ThinkProduce` if the image is missing or stale.
+
 ### Sampling managed stacks on release exports (.NET EventPipe)
 
 Capture CPU wall-time stacks on a release export without installing external tools:

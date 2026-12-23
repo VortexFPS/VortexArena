@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Godot;
 using VortexArena.Decor;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Vmap;
 using NVec3 = System.Numerics.Vector3;
 
@@ -28,8 +29,7 @@ public sealed partial class DecorRenderer
     private RoomKit _scatter = new(new Node3D());
     private IReadOnlyList<DecorSkinBatch> _skins = [];
     private Func<DecorSolution, DecorLightingPreviewConfig>? _lightingFor;
-    private readonly Dictionary<(int Room, int District), DecorFinish> _finishes = new();
-    private readonly Dictionary<int, DecorFinish> _districts = new();
+    private WallFinishes _finishes = new(null);
 
     private readonly HashSet<string> _lifted = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<DecorMeshBatchKey, ShaderMaterial> _ghostMaterials = new();
@@ -85,29 +85,6 @@ public sealed partial class DecorRenderer
             if (root != null && GodotObject.IsInstanceValid(root)) ClearChildren(root);
     }
 
-    private void ReadFinishes()
-    {
-        _finishes.Clear();
-        _districts.Clear();
-        if (_solution == null) return;
-        foreach (var run in _solution.Surfaces)
-            if (run.Finish.Material is not (DecorMaterialSet.None or DecorMaterialSet.Rock or DecorMaterialSet.Soil) && run.SurfaceRole is
-                SurfaceRole.WallMain or SurfaceRole.WallLower or SurfaceRole.WallUpper)
-            {
-                _finishes.TryAdd((run.RoomId, run.Finish.District), run.Finish);
-                _districts.TryAdd(run.Finish.District, run.Finish);
-            }
-    }
-
-    private DecorFinish FinishOf(DecorMeshBatch batch)
-    {
-        // A piece may stand in a district that has no wall in its own room.
-        if (!_finishes.TryGetValue((batch.RoomId, batch.Key.District), out var finish)
-            && _districts.TryGetValue(batch.Key.District, out finish))
-            finish = finish with { Levels = _finishes.FirstOrDefault(f => f.Key.Room == batch.RoomId, new(default, finish)).Value.Levels };
-        return finish;
-    }
-
     // =============================================================================================
     //  Edits by hand
     // =============================================================================================
@@ -160,7 +137,8 @@ public sealed partial class DecorRenderer
         }
         _activeMaterials.RemoveAll(gone.Contains);
         _surfaceMaterials.RemoveAll(gone.Contains);
-        BuildKitGeometryNodes(DecorMeshBatcher.BatchPieces(_solution.Pieces.Where(p => rooms.Contains(p.RoomId))), _assets);
+        var batches = DecorMeshBatcher.BatchPieces(_solution.Pieces.Where(p => rooms.Contains(p.RoomId)));
+        BuildKitGeometryNodes(Kits.Build(batches, _finishes, _piecesById, _solution.ThemeId, Enhanced), _assets);
         foreach (int id in rooms)
             if (_rooms.TryGetValue(id, out var kit))
                 foreach (var mat in kit.Materials) ReflectSurroundings(mat);
@@ -173,7 +151,7 @@ public sealed partial class DecorRenderer
         _scatter.Materials.Clear();
         _scatter.Drawn.Clear();
         ClearChildren(_scatter.Node);
-        BuildScatterContacts(_solution);
+        BuildScatterContacts(_solution, ScatterPage.Build(_solution));
     }
 
     /// <summary>
@@ -272,14 +250,15 @@ public sealed partial class DecorRenderer
         foreach (var batch in DecorMeshBatcher.BatchPieces(pieces.Values).Batches)
         {
             if (batch.MergedMesh.IsEmpty) continue;
-            var finish = FinishOf(batch);
-            if (UploadBatchArrayMesh(batch, finish.Levels.X, pieces, out bool sways) is not { } mesh) continue;
+            var finish = _finishes.Of(batch);
+            if (KitArrays.Build(batch, finish.Levels.X, pieces, _solution?.ThemeId) is not { } kit) continue;
+            var mesh = UploadKitMesh(kit);
             if (!_ghostMaterials.TryGetValue(batch.Key, out var own))
             {
                 _ghostMaterials[batch.Key] = own = CreateBatchMaterial(batch, _assets, finish);
                 ReflectSurroundings(own);
             }
-            if (sways && own.Shader == EditorDecorShader.FixedLitInstance) own.Shader = EditorDecorShader.LitInstance;
+            if (kit.Sways && own.Shader == EditorDecorShader.FixedLitInstance) own.Shader = EditorDecorShader.LitInstance;
             var material = own;
             if (flat is { } tint)
             {
@@ -366,7 +345,7 @@ public sealed partial class DecorRenderer
         arrays[(int)Mesh.ArrayType.Color] = colors;
         arrays[(int)Mesh.ArrayType.Index] = indices;
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 }

@@ -926,7 +926,7 @@ public sealed class AssetSystem
             faces.Add(img);
         }
         var cube = new Cubemap();
-        cube.CreateFromImages(faces);
+        cube.CreateFromImagesKept(faces);
         _defaultReflectCube = cube;
         return cube;
     }
@@ -1004,8 +1004,7 @@ public sealed class AssetSystem
                 layers.Add(face);
             }
             var cube = new Cubemap();
-            cube.CreateFromImages(layers);
-            GC.KeepAlive(layers);   // a fresh Godot array with no later use: keep it past the call
+            cube.CreateFromImagesKept(layers);
             return cube;
         }
         VortexArena.Common.Diagnostics.Log.Info($"[AssetSystem] dpreflectcube '{name}': no face image found.");
@@ -1038,8 +1037,7 @@ public sealed class AssetSystem
             layers.Add(face);
         }
         _whiteCube = new Cubemap();
-        _whiteCube.CreateFromImages(layers);
-        GC.KeepAlive(layers);
+        _whiteCube.CreateFromImagesKept(layers);
         return _whiteCube;
     }
 

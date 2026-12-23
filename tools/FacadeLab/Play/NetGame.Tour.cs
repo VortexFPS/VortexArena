@@ -6,6 +6,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Godot;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Client;
 using VortexArena.Game.Console;
 using VortexArena.Game.Hud;
@@ -292,7 +293,7 @@ public sealed partial class NetGame
         arrays[(int)Mesh.ArrayType.Color] = colors;
         arrays[(int)Mesh.ArrayType.Index] = indices;
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         if (mesh.GetSurfaceCount() != 1) throw new InvalidDataException($"Mesh upload failed for {path}");
         return mesh;
     }

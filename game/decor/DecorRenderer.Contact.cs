@@ -2,6 +2,7 @@ using Godot;
 using System;
 using System.Collections.Generic;
 using VortexArena.Decor;
+using VortexArena.Game.Loaders;
 
 namespace VortexArena.Game.Decor;
 
@@ -21,7 +22,7 @@ public sealed partial class DecorRenderer
             slices.Add(Image.CreateFromData(volume.Width, volume.Height, false, Image.Format.Rgba8, slice));
         }
         var tex = new ImageTexture3D();
-        var result = tex.Create(Image.Format.Rgba8, volume.Width, volume.Height, volume.Depth, false, slices);
+        var result = tex.CreateKept(Image.Format.Rgba8, volume.Width, volume.Height, volume.Depth, false, slices);
         foreach (var image in slices) image.Dispose();
         if (result == Error.Ok) return tex;
         GD.PushWarning($"Decoration volume upload failed ({result}). Local face masks remain active.");
@@ -29,9 +30,8 @@ public sealed partial class DecorRenderer
         return null;
     }
 
-    private void PrepareContact(IReadOnlyList<DecorSkinBatch> batches)
+    private void BindContact(DecorContactVolume volume)
     {
-        if (DecorContactVolume.Build(batches) is not { } volume) return;
         var size = new Vector3(volume.Width, volume.Height, volume.Depth);
         var p = volume.Origin;
         _contactScale = Vector3.One / size / volume.Spacing;

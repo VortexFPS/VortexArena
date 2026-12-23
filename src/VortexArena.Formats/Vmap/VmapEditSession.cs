@@ -139,6 +139,14 @@ public sealed class VmapEditSession
     /// <summary>True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated <see cref="VmapDocument.Decor"/>.</summary>
     public bool LastTransitionTouchedDecor { get; private set; }
 
+    /// <summary>
+    /// True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> changed the decoration
+    /// recipe and nothing else, so the map's own geometry, picking and collision are still current. Decoration is
+    /// drawn by its own renderer, which follows <see cref="VmapDecorState.DecorVersion"/>.
+    /// </summary>
+    public bool LastTransitionWasDecorOnly =>
+        LastTransitionTouchedDecor && !LastTransitionTouchedBrushes && !LastTransitionTouchedBlocks;
+
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
 

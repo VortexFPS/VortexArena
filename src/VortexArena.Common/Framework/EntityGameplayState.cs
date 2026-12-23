@@ -49,6 +49,8 @@ public partial class Entity
     public int SwitchingWeapon = -1;
     /// <summary>QC the exterior weapon's render phase: 0 = ready, 1 = WS_RAISE, 2 = WS_DROP (drives the raise/lower tween).</summary>
     public byte WepPhase;
+    /// <summary>Keep holding the old mesh through drop, then grip the replacement on raise.</summary>
+    public int DisplayWeaponId => WepPhase == 1 && SwitchingWeapon >= 0 ? SwitchingWeapon : ActiveWeaponId;
     /// <summary>QC the exterior weapon's render alpha (1 = opaque default; 0..1 fade; -1 = hidden). The exterior gun's
     /// transparency, networked independently of the body so Running Guns can hide the body but keep the gun visible.</summary>
     public float WepAlpha = 1f;

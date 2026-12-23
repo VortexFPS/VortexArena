@@ -666,7 +666,7 @@ public partial class ModelAnimator : Node3D
             // Only the morphing streams are re-uploaded; UV + index Variants stay as set in BuildMorphBuffers.
             sb.Arrays[(int)Mesh.ArrayType.Vertex] = positions;
             sb.Arrays[(int)Mesh.ArrayType.Normal] = normals;
-            _morphMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, sb.Arrays);
+            _morphMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, sb.Arrays);
             if (sb.Material is not null)
                 _morphMesh.SurfaceSetMaterial(surfaceIndex, sb.Material);
             surfaceIndex++;
@@ -738,9 +738,8 @@ public partial class ModelAnimator : Node3D
 
                 // Pass blendShapes/lods explicitly null (positional) so the custom-format flags reach the 5th
                 // arg regardless of the binding's parameter naming.
-                _morphMesh.AddSurfaceFromArrays(
-                    Mesh.PrimitiveType.Triangles, sb.Arrays,
-                    null, null, (Mesh.ArrayFormat)customFmt);
+                _morphMesh.AddSurfaceKept(
+                    Mesh.PrimitiveType.Triangles, sb.Arrays, (Mesh.ArrayFormat)customFmt);
                 if (sb.MorphMaterial is not null)
                 {
                     sb.MorphMaterial.SetShaderParameter(Md3MorphShader.MorphAmountUniform, t);

@@ -33,6 +33,7 @@ public partial class NetGame
     private ulong _snapshotAt;
     private bool _ignoreLightCache;
     private int _lightingGeneration;
+    private bool _themeLit;
     private string? _beforeCollisionHash, _afterCollisionHash;
 
     private BspCollisionBuilder.Result BuildInitialEditorCollision(VmapDocument doc)
@@ -95,6 +96,7 @@ public partial class NetGame
             BindModelGrid();
         }
         _lighting = default;
+        _themeLit = false;
         _lightingGeneration++;
     }
 
@@ -134,7 +136,18 @@ public partial class NetGame
             _lightingRevision = revision;
             return;
         }
+        // Going from one theme to another: the theme supplied every light before and still does, so there is no
+        // baked atlas or job to discard. Resetting anyway would rebuild every map mesh on each theme click.
+        bool themeLit = ThemeReplacesLights(doc, settings);
+        var decorOnly = _lightingRevision;
+        decorOnly.Decor = revision.DecorVersion;
+        if (_themeLit && themeLit && settings == _lighting && ReferenceEquals(doc, _lightingDoc) && revision == decorOnly)
+        {
+            _lightingRevision = revision;
+            return;
+        }
         ResetMapLighting();
+        _themeLit = themeLit;
         _lightingDoc = doc;
         _lightingRevision = revision;
         _lighting = settings;
@@ -148,7 +161,7 @@ public partial class NetGame
             EditorLightBake.TakeFinishedAtlas();
             EditorLightBake.CacheReset();
         }
-        if (settings.Path == LightingPath.Legacy || ThemeReplacesLights(doc, settings))
+        if (settings.Path == LightingPath.Legacy || themeLit)
         {
             _ignoreLightCache = false;
             return;

@@ -1565,6 +1565,14 @@ public sealed partial class NetGame : Node3D
         int slots = VortexArena.Common.Config.ServerSlots.Adopt();
         _serverWorld.Bots.MaxClients = slots;
 
+        // Bake route costs after launch and map skill overrides, before the
+        // server worker starts. Leave bot-free servers on the lazy path.
+        if (_serverWorld.Services.Cvars.GetFloat("bot_number") >= 1f)
+        {
+            using (LoadTimeline.Phase("bots.navigation"))
+                _serverWorld.Bots.EnsureWaypointNetwork();
+        }
+
         ServerNet? server;
         using (LoadTimeline.Phase("server.net"))
         {
@@ -2627,9 +2635,9 @@ public sealed partial class NetGame : Node3D
         // CSQC appearance context (FORCEMODEL/FORCECOLORS need the local player + gametype): read live each frame.
         _render.AppearanceProvider = BuildAppearanceContext;
 
-        // [W14b LI3] the server clock for the remote torso-action overlay — the networked Entity.AnimActionTime is
-        // stamped on this clock, so the client derives the action play phase as LatestServerTime − start.
-        _render.ServerTimeProvider = () => _client?.LatestServerTime ?? 0f;
+        // Action timestamps are in server seconds. Advance their phase between
+        // snapshots on the same clock ClientEntityView uses for player transforms.
+        _render.ServerTimeProvider = () => _client?.PlayerRenderTime ?? 0f;
 
         // Render the world geometry + PVS entity-cull + client particle/decal collision from the loaded BSP.
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and
@@ -4391,6 +4399,20 @@ public sealed partial class NetGame : Node3D
             {
                 warmRoots.Add(parts.Root);
                 _warmedPlayerModels.Add(m);
+                // The pipeline warm only exercises the mesh. Run the first player setup
+                // during loading on bot hosts, sharing that mesh but owning a separate
+                // skeleton. Free it in-tree so _ExitTree releases native skinning handles.
+                if (warmRoots.Count == 1 && _isListenServer && !_dedicatedNoClient && _botCount > 0)
+                {
+                    using var phase = LoadTimeline.Phase("roster player setup");
+                    if (_assets.LoadSkeletalModel(m, 0) is { } rig)
+                    {
+                        var player = new PlayerModel { Visible = false };
+                        AddChild(player);
+                        try { player.Setup(rig.Iqm, rig.Root, rig.Groups, rig.Info); }
+                        finally { player.Free(); }
+                    }
+                }
             }
             await YieldIfDueAsync(600);
             if (!IsInsideTree()) return;
@@ -4458,7 +4480,7 @@ public sealed partial class NetGame : Node3D
                     return sample;
                 },
                 _ => PumpNextSound(),
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle sound {sample}");
         }
 
         void PumpNextModel()
@@ -4488,7 +4510,7 @@ public sealed partial class NetGame : Node3D
                     return m;
                 },
                 _ => PumpNextModel(),
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle model {m}");
         }
 
         PumpNextSound();
@@ -13847,7 +13869,9 @@ public sealed partial class NetGame : Node3D
             return false;
         if (!_editor.CommitOp(op))
             return false;
-        if (!_editor.LastOpDeferred)
+        // A decoration edit (picking a theme, moving a dial) leaves the map itself alone. Rebuilding every map mesh
+        // for it stalled the editor on each click; the Decorate workspace re-solves from the new decoration version.
+        if (!_editor.LastOpDeferred && _editor.Session is not { LastTransitionWasDecorOnly: true })
         {
             _editor.BumpGeometryVersion();
             RefreshEditorWorld();
@@ -15726,20 +15750,19 @@ public sealed partial class NetGame : Node3D
             () => new SkeletalParseBox(assets.ParseSkeletalModel(model, skin)),
             box =>
             {
-                if (box?.Parse is null)
+                // A missing parse takes the usual fallback. A live mesh already has materials.
+                if (box?.Parse is null || assets.HasSkeletalMesh(box.Parse))
                 {
-                    DeliverPlayerModel(pm, e, model, skin, null, forced);   // miss → fall-back attach, as before
+                    DeliverPlayerModel(pm, e, model, skin, box?.Parse, forced);
                     return;
                 }
-                // (§12.3-1) Stage the texture pipeline BEFORE the delivery: one streamer job per material
-                // (worker pre-decodes its images, main thread only uploads), then the now-cheap assembly.
-                // The old single delivery paid ~395 ms of synchronous decode+upload in one frame.
+                // Only a new mesh needs the per-texture decode and upload stages.
                 EnqueueStagedSkeletalBuild(assets, box.Parse,
                     VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High, $"player model {model}",
                     () => DeliverPlayerModel(pm, e, model, skin, box.Parse, forced));
             },
             VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High,
-            label: $"player model {model} (parse)");
+            label: $"player model {model} skin {skin}");
         return pm;
     }
 

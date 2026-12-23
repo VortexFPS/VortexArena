@@ -58,6 +58,10 @@ public sealed class ProfHierarchyTests
         sample.Add("move.link", .01, 18, .005);
         sample.Add("move.touch", .13, 18, .015);
         sample.Add("move.pm", 4.5, 18, .5);
+        sample.Add("bots.fixcount", 3.75, 1, 3.75);
+        sample.Add("bots.spawn", 3.5, 1, 3.5);
+        sample.Add("bots.connect", 3.1, 1, 3.1);
+        sample.Add("bot.think", 4, 2, 2.5);
         sample.Add("bot.strategy", 2, 2, 1);
         sample.Add("bot.rate", 1.8, 2, .9);
         sample.Add("bot.seed", .8, 2, .4);
@@ -74,6 +78,11 @@ public sealed class ProfHierarchyTests
         Assert.Equal("4.500", Read("move_phys_ms"));
         Assert.Equal("0.010", Read("move_link_ms"));
         Assert.Equal("0.130", Read("move_touch_ms"));
+        Assert.Equal("3.750", Read("bot_roster_ms"));
+        Assert.Equal("3.500", Read("bot_spawn_ms"));
+        Assert.Equal("3.100", Read("bot_connect_ms"));
+        Assert.Equal("4.000", Read("bot_think_ms"));
+        Assert.Equal("0.800", Read("bot_seed_ms"));
         Assert.Equal("2.250", Read("bot_nav_ms"));
         Assert.Equal("0.033", Read("bot_dodge_los_ms"));
         Assert.Equal("5", Read("bot_dodge_los_calls"));

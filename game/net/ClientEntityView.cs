@@ -409,6 +409,7 @@ public sealed partial class ClientEntityView : Node
         // priority (matches the client's if/else if). EntityNode reads this to drive the float + rotation.
         e.ItemAnimate = (s.Flags & NetEntityFlags.ItemAnimate1) != 0 ? (byte)1
                       : (s.Flags & NetEntityFlags.ItemAnimate2) != 0 ? (byte)2 : (byte)0;
+        e.ItemNoSimple = (s.Flags & NetEntityFlags.NoSimpleItem) != 0;
         // QC FL_DUCKED: a remote player's crouch drives LocomotionBlend (duck legs) + the lowered hull/nameplate.
         e.IsDucked = (s.Flags & NetEntityFlags.Crouched) != 0;
         // QC IT_USING_JETPACK (common/physics/player.qc:878): a firing jetpack → the client derives

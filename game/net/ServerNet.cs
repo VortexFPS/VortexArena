@@ -79,6 +79,27 @@ public sealed class ServerNet : IDisposable
     /// <summary>The transport's connection cap — the browser's slots fallback when g_maxplayers is unset.</summary>
     private int _maxClients = 32;
 
+    // --- demo record/replay seams (T62/T63, planning/specs/demo-replay-and-spectator.md §4/§6) ---
+
+    /// <summary>[T62] The optional demo tap: when set, <see cref="BroadcastSnapshots"/> hands it the omniscient
+    /// per-tick entity set right after <see cref="BuildEntitySet"/> (before the per-client encode), and each
+    /// flushed event bundle is recorded verbatim. Null = not recording (the live path pays one null check).</summary>
+    public VortexArena.Net.Demo.IDemoSink? DemoSink { get; set; }
+
+    /// <summary>[T63] The replay entity injector: when set, <see cref="BuildEntitySet"/> uses the recorded set
+    /// INSTEAD of the live world scan (a replay host's humans are all observers, which the scan skips anyway),
+    /// and observer join-edges are suppressed so viewers stay free-flying spectators.</summary>
+    public VortexArena.Net.Demo.IReplayEntitySource? ReplaySource { get; set; }
+
+    /// <summary>[T63] Re-broadcast a recorded server→client wire packet (an effect/sound/notification bundle,
+    /// leading control byte included) to every viewer — the replay host emits these as the demo playhead
+    /// crosses their recorded timestamps.
+    /// <para>Routes through <see cref="BroadcastPacket"/>, not the transport directly: today's only caller is
+    /// the replay drive in NetGame._Process (main thread, where this is a straight passthrough), but going
+    /// through the funnel keeps it ordered against worker-staged outbox packets and safe if it is ever called
+    /// from the sim worker.</para></summary>
+    public void BroadcastRaw(ReadOnlySpan<byte> packet, bool reliable) => BroadcastPacket(packet, reliable);
+
     // Reused writers (the networking spec's allocation discipline: one writer per send path, reset+refilled).
     private readonly BitWriter _snapshotWriter = new(2048);
     private readonly BitWriter _eventWriter = new(1024);
@@ -398,6 +419,7 @@ public sealed class ServerNet : IDisposable
         // is off (the stock default) — the sim then reads the global cvars exactly as before.
         _presetProvider = ResolvePresetVector;
         MovementParameters.PresetProvider = _presetProvider;
+
     }
 
     // --- per-player preset physics (T54): the provider + a per-sim-tick resolve cache ---
@@ -872,12 +894,17 @@ public sealed class ServerNet : IDisposable
         // Observer/join lifecycle: a human connects as an OBSERVER (ClientConnect → TRANSMUTE(Observer)) and only
         // enters the match via Join — on +jump/+attack or the delayed autojoin. The headless world doesn't drive
         // this on the real-client path, so we run it here per accepted peer from its last input. (Bots autojoin.)
-        // WS1 per-tick gating: this MUTATES the world (join → spawn), and StepWorld no longer runs under one big
-        // gate hold — take a short hold of its own when threaded (null gate = unthreaded, lock-free as before).
-        if (_simGate is { } g)
-            lock (g) DriveObserverJoins();
-        else
-            DriveObserverJoins();
+        // [T63] Suppressed in replay mode: a demo viewer must STAY a free-flying observer — +attack there means
+        // "cycle spectate target", never "join the (recorded) match".
+        if (ReplaySource is null)
+        {
+            // WS1 per-tick gating: this MUTATES the world (join → spawn), and StepWorld no longer runs under one big
+            // gate hold — take a short hold of its own when threaded (null gate = unthreaded, lock-free as before).
+            if (_simGate is { } g)
+                lock (g) DriveObserverJoins();
+            else
+                DriveObserverJoins();
+        }
         return ticksRan;
     }
 
@@ -3016,6 +3043,11 @@ public sealed class ServerNet : IDisposable
 
         BuildEntitySet(now);
 
+        // [T62] Demo tap: record the omniscient per-tick entity set (the data free-cam replay needs — spec §4
+        // "record server-side, not in-eye") before any per-client PVS filtering/delta below can narrow it.
+        // Runs every advanced tick independent of connected clients — a 0-bot listen server still records.
+        DemoSink?.RecordTick(now, _entityScratch);
+
         // movevars (the prediction-relevant sv_* set): recomputed once; sent per client only when its hash changes.
         _moveVars = MoveVarsBlock.Capture(_world.Services.Cvars);
         _moveVarsHash = MoveVarsBlock.Hash(_moveVars);
@@ -3253,6 +3285,21 @@ public sealed class ServerNet : IDisposable
         _entityBounds.Clear();
         _onslaughtShields.Clear();
         _scratchHasOwnerPrivate = false;
+        // sv_simple_items: whether this server lets its players draw pickups as flat icons (yes unless it says no).
+        bool simpleItems = _world.Services.Cvars.GetString("sv_simple_items") is not { Length: > 0 } || _world.Services.Cvars.GetFloat("sv_simple_items") != 0f;
+
+        // [T63] Replay injection (spec §6): the recorded set REPLACES the live scan — a replay world has no
+        // match players (all humans are observers, skipped below) and its own map entities must not shadow the
+        // recording. CopyEntities samples at the PLAYHEAD (spec §3's two-clock model — the playhead advances at
+        // realDelta×speed in NetGame._Process while `now`/snapshot time keeps real-time, so pause/slow/fast render
+        // smoothly), remaps recorded ids clear of live spectators, and stamps Teleported on the first post-seek
+        // copy so the client snaps instead of lerping the gap. No bounds are filled, so the per-client PVS cull
+        // conservatively keeps every recorded entity; antilag rings are pointless here (no shooting).
+        if (ReplaySource is not null)
+        {
+            ReplaySource.CopyEntities(_entityScratch);
+            return;
+        }
 
         // QC world.qc:EndFrame records antilag history at `altime` (time + frametime*(1+g_antilag_nudge)), NOT at
         // the bare current time — so the ring aligns with the time the client will see this frame. Compute it once.
@@ -3571,7 +3618,8 @@ public sealed class ServerNet : IDisposable
                         | (e.ItemExpiringFx ? NetEntityFlags.ItemExpiring : NetEntityFlags.None)
                         | (e.ItemAnimate == 1 ? NetEntityFlags.ItemAnimate1 : NetEntityFlags.None)
                         | (e.ItemAnimate == 2 ? NetEntityFlags.ItemAnimate2 : NetEntityFlags.None)
-                        | (kind == NetEntityKind.Item && !e.ItemAvailable ? NetEntityFlags.ItemGhost : NetEntityFlags.None),
+                        | (kind == NetEntityKind.Item && !e.ItemAvailable ? NetEntityFlags.ItemGhost : NetEntityFlags.None)
+                        | (kind == NetEntityKind.Item && !simpleItems ? NetEntityFlags.NoSimpleItem : NetEntityFlags.None),
             };
 
             // [objstream] Fold the turret-head + objective-state extras into the SAME snapshot record (no second
@@ -4121,6 +4169,10 @@ public sealed class ServerNet : IDisposable
         return NetEntityKind.Generic; // monsters, turrets, vehicles, mapobjects with alias models
     }
 
+    /// <summary>[T62] Public forward mapping for the demo header roster: the SAME stable id the snapshot
+    /// networks this player under, so a replay's spectate-target list keys match the recorded entity stream.</summary>
+    public int NetIdForPlayer(Player p) => NetIdFor(p);
+
     /// <summary>Get (or allocate) a player's small stable net id — works for bots (which have no ENet peer).</summary>
     private int NetIdFor(Player p)
     {
@@ -4610,6 +4662,21 @@ public sealed class ServerNet : IDisposable
         if (_effectQueue.Count == 0)
             return;
 
+        // [T62] Demo tap: the demo is omniscient, so record EVERY effect unfiltered (the per-recipient "except"
+        // routing below is a live-shooter courtesy that doesn't apply to a replay viewer).
+        if (DemoSink is not null)
+        {
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.EventBundle);
+            int dpos = ReserveCount(_scratchWriter);
+            int dn = 0;
+            for (int i = 0; i < _effectQueue.Count; i++)
+                if (WriteEffect(_scratchWriter, _effectQueue[i])) dn++;
+            PatchCount(_scratchWriter, dpos, dn);
+            if (dn > 0)
+                DemoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: false);
+        }
+
         if (_effectQueue.Exists(static request => request.Except is not null || request.CasingOwner is not null))
         {
             // Encode once, then filter in queue order so casings stay in sequence with shared gib splashes.
@@ -4758,7 +4825,13 @@ public sealed class ServerNet : IDisposable
             if (WriteSound(_eventWriter, _soundQueue[i].Event)) n++;
         PatchCount(_eventWriter, countPos, n);
         if (n > 0)
+        {
+            // BroadcastPacket, NOT _transport.Broadcast — on the threaded path this runs on the sim worker and
+            // the Godot ENet peer is main-thread-affine (the outbox funnel; see the cross-thread crash fix).
             BroadcastPacket(_eventWriter.WrittenSpan, reliable: false);
+            // [T62] Demo tap: DP sound() is a pure broadcast, so the shared bundle IS the omniscient record.
+            DemoSink?.RecordEventPacket(_eventWriter.WrittenSpan, reliable: false);
+        }
 
         _soundQueue.Clear();
     }
@@ -4811,6 +4884,28 @@ public sealed class ServerNet : IDisposable
     {
         if (_notifyQueue.Count == 0)
             return;
+
+        // [T62] Demo tap: record the BROADCAST notifications (kill-feed / captures — NOTIF_ALL/ALL_EXCEPT; a
+        // replay viewer is never the excluded player). Targeted per-player notifications (pickup messages,
+        // private centerprints) are personal to the original recipient and stay out of the demo.
+        if (DemoSink is not null)
+        {
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.ReliableBundle);
+            int dpos = ReserveCount(_scratchWriter);
+            int dn = 0;
+            for (int i = 0; i < _notifyQueue.Count; i++)
+            {
+                NotificationDispatch d = _notifyQueue[i].Dispatch;
+                if (d.Broadcast is not (NotifBroadcast.All or NotifBroadcast.AllExcept))
+                    continue;
+                WriteNotification(_scratchWriter, d);
+                dn++;
+            }
+            PatchCount(_scratchWriter, dpos, dn);
+            if (dn > 0)
+                DemoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: true);
+        }
 
         foreach (PeerState st in _peers.Values)
         {
@@ -4918,6 +5013,8 @@ public sealed class ServerNet : IDisposable
         _fireballBlasts.Clear();
         if (_world.GameType is Onslaught ons)
             ons.RadarRequested -= SendOnslaughtRadar;
+        // (Any in-progress demo is finalized by NetGame.Shutdown → StopDemoRecording before this runs.)
+
         // restore the default recording sinks so a torn-down server doesn't leave dangling net sinks.
         if (EffectEmitter.Sink is EffectNetSink) EffectEmitter.Sink = EffectEmitter.Recorder;
         if (NotificationSystem.Sink is NotificationNetSink) NotificationSystem.Sink = NotificationSystem.Recorder;

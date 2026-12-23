@@ -123,7 +123,7 @@ internal readonly record struct WelcomeDialogData(string? Title, string? Message
         var entry = level > 0 ? levels.Find(item => item.Index == level - 1) : null;
         string message = entry is null
             ? $"^1Error: invalid level number {level}"
-            : template.Replace("_LEVEL_DESC", entry.ShortDesc + "\n\n" + entry.LongDesc, StringComparison.Ordinal);
+            : template.Replace("_LEVEL_DESC", entry.ShortDesc + "\n\n" + Localization.TrOurs(entry.LongDesc), StringComparison.Ordinal);
         return new(string.IsNullOrWhiteSpace(title) ? Localization.Tr("Campaign") : title, message);
     }
 }

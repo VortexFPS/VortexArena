@@ -106,6 +106,14 @@ public sealed class HudNotifications
 
     public HudNotifications(Hud hud) => _hud = hud ?? throw new ArgumentNullException(nameof(hud));
 
+    // cl_announcer_maptime is this player's choice; the server announces both minutes to everyone.
+    private static bool WantsTimeWarning(Notification? notif)
+    {
+        int minute = notif?.Name switch { "REMAINING_MIN_1" => 1, "REMAINING_MIN_5" => 5, _ => 0 };
+        return minute == 0 || VortexArena.Server.AnnouncerController.Wanted(
+            (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_announcer_maptime"), minute);
+    }
+
     // =====================================================================================
     //  Entry point — one decoded notification (from ClientNet or the local sink)
     // =====================================================================================
@@ -136,7 +144,7 @@ public sealed class HudNotifications
             case MsgType.Annce:
                 // QC Create_Notification_Entity_Annce (all.qc:402) + Local_Notification (all.qc:1193): honor
                 // notification_ANNCE_* (0=never, 1=gentle-off, 2=always) and notif.Queuetime (nent_queuetime).
-                if (NotificationRouting.ShouldPlayAnnouncer(notif,
+                if (WantsTimeWarning(notif) && NotificationRouting.ShouldPlayAnnouncer(notif,
                         name => VortexArena.Game.Menu.MenuState.Cvars.GetString(name)))
                     PlayAnnouncer(!string.IsNullOrEmpty(text) ? text : notif?.Sound ?? "", notif?.Queuetime ?? 0f);
                 break;
@@ -208,14 +216,14 @@ public sealed class HudNotifications
     /// <c>+use</c> (CTF flag-pass request / vehicle enter / onslaught teleport, key <c>f</c>), <c>weapon_drop</c>
     /// (the drop-weapon bind that primes/throws the nade, keys <c>g</c>/<c>BACKSPACE</c>) and <c>+jump</c>
     /// (spectator join, <c>SPACE</c>). When no key is bound,
-    /// <see cref="VortexArena.Engine.Console.BindTable.CommandKey"/> returns the descriptive fallback (Base's
+    /// <see cref="VortexArena.Engine.Console.BindHints.CommandKey"/> returns the descriptive fallback (Base's
     /// <c>_("drop flag")</c>/<c>_("throw nade")</c>/<c>_("jump")</c>).
     /// </summary>
     private static string ResolveKeyBind(string token) => token switch
     {
-        "pass_key" => VortexArena.Engine.Console.BindTable.CommandKey("drop flag", "+use"),
-        "nade_key" => VortexArena.Engine.Console.BindTable.CommandKey("throw nade", "weapon_drop"),
-        "join_key" => VortexArena.Engine.Console.BindTable.CommandKey("jump", "+jump"),
+        "pass_key" => VortexArena.Engine.Console.BindHints.CommandKey("drop flag", "+use"),
+        "nade_key" => VortexArena.Engine.Console.BindHints.CommandKey("throw nade", "weapon_drop"),
+        "join_key" => VortexArena.Engine.Console.BindHints.CommandKey("jump", "+jump"),
         _ => "",
     };
 

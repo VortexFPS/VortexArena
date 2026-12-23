@@ -1392,6 +1392,36 @@ public partial class ClientWorld : Node3D
     private bool _cvPoseCull, _cvPvsCullEntities = true, _cvWeaponItemColors = true, _cvProjectilePredict = true;
     private float _cvPoseCullDist = 1500f, _cvPvsMargin = 64f;
 
+    // cl_simple_items: items as flat icons. The icon set is the file-name ending in cl_simpleitems_postfix.
+    private bool _cvSimpleItems;
+    private string _cvSimplePostfix = "";
+
+    private void RefreshSimpleItems()
+    {
+        bool on = CvarF("cl_simple_items", 0f) != 0f;
+        string postfix = VortexArena.Game.Menu.MenuState.Cvars.GetString("cl_simpleitems_postfix");
+        if (on == _cvSimpleItems && (!on || postfix == _cvSimplePostfix)) return;
+        (_cvSimpleItems, _cvSimplePostfix) = (on, postfix);
+        foreach (EntityNode node in new List<EntityNode>(_entityNodes.Values))
+            if (GodotObject.IsInstanceValid(node) && node.Entity is { IsFreed: false } e && IsPickup(e))
+                RebuildEntityModel(e);
+    }
+
+    private static bool IsPickup(Entity e) => e.ItemAnimate != 0
+        || e.ClassName.Equals("item", StringComparison.OrdinalIgnoreCase)
+        || e.ClassName.StartsWith("item_", StringComparison.OrdinalIgnoreCase)
+        || e.ClassName.StartsWith("ammo_", StringComparison.OrdinalIgnoreCase)
+        || e.ClassName.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The icon model an item is drawn with now, or null when it is drawn as its 3D model.</summary>
+    public string? SimpleItemModel(string? model)
+    {
+        if (!_cvSimpleItems || Assets is not { } assets) return null;
+        foreach (string path in SimpleItems.Candidates(model, _cvSimplePostfix))
+            if (assets.Vfs.Exists(path)) return path;
+        return null;
+    }
+
     private void RefreshCwCvars()
     {
         int ver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
@@ -1404,6 +1434,7 @@ public partial class ClientWorld : Node3D
         _cvPvsMargin = Mathf.Max(CvarF("r_pvs_cull_entities_margin", 64f), 0f);
         _cvWeaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
         _cvProjectilePredict = CvarF("cl_projectile_prediction", 1f) != 0f;
+        RefreshSimpleItems();
         _ghostColorThisFrame = CvarColormodCached("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f), ref _ghostColorRaw, ref _ghostColorCached);
         _stayColorThisFrame = CvarColormodCached("cl_weapon_stay_color", new Godot.Vector3(2f, 0.5f, 0.5f), ref _stayColorRaw, ref _stayColorCached);
         _ghostAlphaThisFrame = Mathf.Clamp(CvarF("cl_ghost_items", 0.45f), 0f, 1f);
@@ -1962,7 +1993,7 @@ public partial class ClientWorld : Node3D
         float stay = _stayAlphaThisFrame; // cl_weapon_stay_alpha, read once a frame in DriveCsqcModelHooks
         float alpha = stay * Mathf.Clamp(distAlpha, 0f, 1f); // QC: alpha = distFade; then alpha *= cl_weapon_stay_alpha
         SetTreeTransparency(node, st, 1f - alpha);
-        ApplyItemTint(node, st, ItemTintSpec.ForColormod(_stayColorThisFrame));
+        if (!node.HoldStill) ApplyItemTint(node, st, ItemTintSpec.ForColormod(_stayColorThisFrame));
         node.SetGameplayVisible(alpha > 0.001f);
     }
 
@@ -1981,7 +2012,8 @@ public partial class ClientWorld : Node3D
         float ghost = _ghostAlphaThisFrame; // cl_ghost_items, read once a frame in DriveCsqcModelHooks
         float alpha = ghost * Mathf.Clamp(distAlpha, 0f, 1f); // QC: alpha = distFade; then alpha *= cl_ghost_items
         SetTreeTransparency(node, st, 1f - alpha);
-        ApplyItemTint(node, st, ItemTintSpec.ForColormod(_ghostColorThisFrame));
+        // The dark silhouette is a plain fill, which would turn an icon into a black square: it only fades.
+        if (!node.HoldStill) ApplyItemTint(node, st, ItemTintSpec.ForColormod(_ghostColorThisFrame));
         node.SetGameplayVisible(alpha > 0.001f);
     }
 
@@ -2217,6 +2249,7 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private static void ApplyRestingItemTint(Entity e, EntityNode node, CsqcState st, bool colorsOn)
     {
+        if (node.HoldStill) return; // a flat icon carries its own colours
         if (string.Equals(e.Model, "models/relics/relic.md3", StringComparison.OrdinalIgnoreCase))
         {
             var buffs = StatusEffectsCatalog.All;
@@ -2859,6 +2892,16 @@ public partial class ClientWorld : Node3D
             CsqcStateFor(entity).IsPlayerModel = true;
             // Seed the tint immediately so the model isn't a frame untinted (the per-frame pass refreshes it).
             ModelTint.ApplyAppearance(node, ResolveForcedColormap(entity), isDead: false, deathTime: 0f, isRespawnGhost: false);
+            return;
+        }
+
+        node.HoldStill = false;
+        if (_cvSimpleItems && !entity.ItemNoSimple && IsPickup(entity)
+            && SimpleItemModel(entity.Model) is { } iconPath && CosmeticModelLoader?.Invoke(iconPath, 0) is { } icon)
+        {
+            node.AddChild(icon);
+            node.HoldStill = true;
+            node.ForceSync();
             return;
         }
 

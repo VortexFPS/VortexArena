@@ -243,6 +243,10 @@ public partial class Md3Morph : Node3D
     /// <summary>Number of morph frames in the model.</summary>
     public int FrameCount => _md3?.FrameCount ?? 0;
 
+    /// <summary>True when the file has at least one surface, not hidden by the skin, with triangles to draw.</summary>
+    internal bool HasDrawableSurface => _surfaces.Exists(s =>
+        s.visible && s.surface.VertexCount > 0 && s.surface.Triangles.Length > 0 && s.surface.FrameVertices.Length > 0);
+
     /// <summary>The currently playing clip name, or "" when idle / frame-pinned.</summary>
     public string CurrentClip => _hasClip ? _current.Name : "";
 
@@ -269,10 +273,9 @@ public partial class Md3Morph : Node3D
         RegisterClips(framegroups);
 
         // Default to the first registered clip if any (idle preferred), else hold frame 0.
-        // Static 1-frame MD3 models never animate, so they start no clip and keep _Process off. Their one frame
-        // still has to be applied here: nothing else builds the mesh, and a model without it draws nothing
-        // (every single-frame view weapon, pickup and prop was invisible while this step was missing).
-        // Avoid building frame 0 twice when Play() immediately applies the initial clip frame.
+        // Play() applies the clip's first frame itself, so frame 0 is only built here on the paths that don't play.
+        // A 1-frame model never animates (keep _Process off) but still needs its one frame built: this is the
+        // only place its mesh is assigned, and nothing calls SetFrame on most static models.
         if (_md3.FrameCount <= 1)
         {
             SetPlaying(false);

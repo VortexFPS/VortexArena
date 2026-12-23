@@ -70,6 +70,14 @@ public partial class DialogSettingsMisc : QcTab
             TD(1, 2, Qc.Button("Advanced settings...", () => Menu?.Push(new DialogCvarList()),
                 "Advanced settings where you can tweak every single variable of the game"));
         TR();
+            TDempty(0.5f);
+            TD(1, 2, Qc.Button("Use the Vortex menu", () =>
+            {
+                MenuState.Cvars.Set(Vortex.Vx.StyleCvar, "vortex");
+                MenuState.Cvars.MarkArchived(Vortex.Vx.StyleCvar);
+                MenuState.SaveUserConfig();
+                MenuCommand.Run("menu_restart");
+            }, "Go back to the Vortex Arena menu in place of this one"));
         TR();
             TDempty(0.5f);
             TD(1, 2, Qc.Button("Factory reset", () => Menu?.Push(new DialogSettingsReset()), tint: new Color(1, 0, 0)));

@@ -192,6 +192,7 @@ $exeArgs += @("--host", ('"' + $Map + '"'), "--gametype", $Gametype, "--bots", "
               "--cvar", "cl_portal_render", "0",
               "--cvar", "vid_vsync", "0",
               "--cvar", "cl_maxfps", "0",
+              "--cvar", "cl_maxidlefps", "0",
               "--quit-after-seconds", "$Secs")
 if ($Scenario -eq "demo") {
     # The spectated-bot gameplay scenario (see param help). The arena list is ONE argv token - embedded

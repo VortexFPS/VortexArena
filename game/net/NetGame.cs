@@ -5161,9 +5161,12 @@ public sealed partial class NetGame : Node3D
         if (_radar is { Visible: true })
         {
             _radar.LoadConfig(_radar.GetViewportRect().Size, _fullHud?.HudFadeAlpha ?? 1f,
-                _radar.Maximized ? 1f : 1f - (_scoreboard?.FadeAlpha ?? 0f));
+                _radar.Maximized || _scoreboard is { LeavesRoom: true } b && !b.PanelRect.Intersects(_radar.PanelRect)
+                    ? 1f : 1f - (_scoreboard?.FadeAlpha ?? 0f));
             _radar.DriveFrame(delta);
         }
+        // So is the scoreboard: without this it never fades in.
+        if (_scoreboard is { Visible: true }) _scoreboard.DriveFrame(delta);
         if (_waypointLayer is not null && _client is not null)
         {
             _waypointLayer.Spectator = _client.SpectateeStatus != 0;
@@ -8730,6 +8733,8 @@ public sealed partial class NetGame : Node3D
                 ? _scoreboard.DrawnRect
                 : _scoreboard.PanelRect;
             _fullHud.Vehicle.ScoreboardActive = show;
+            _fullHud.ScoreboardLeavesRoom = _scoreboard.LeavesRoom;
+            if (show) _scoreboard.SetClock(_fullHud.Timer.ClockSeconds(out bool left, out string note), left, note);
         }
         // QC GET_NEXTMAP: feed the "Next map:" line from the server-broadcast _nextmap (ClientNet.NextMap).
         if (show && _scoreboard.NextMap != _client.NextMap)
@@ -9238,6 +9243,7 @@ public sealed partial class NetGame : Node3D
                 GetViewport().SetInputAsHandled();
                 return;
             }
+            scoreboard.UiMouse(@event);
             if (@event is InputEventMouseButton button)
             {
                 if (!button.Pressed)
@@ -14848,6 +14854,7 @@ public sealed partial class NetGame : Node3D
     /// menus. Without this check the FPS mouse capture is reasserted on every frame of
     /// voting and its mouse navigation becomes effectively invisible (issue #38).</summary>
     private bool UiOwnsCursor => _replayBar is { WantsCursor: true } || _fullHud?.MapVote.Visible == true
+                                 || _scoreboard is { WantsCursor: true }
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen

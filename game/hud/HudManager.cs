@@ -77,6 +77,10 @@ public partial class Hud : CanvasLayer
     /// by the net/match layer so <see cref="NotifyPanel"/> can dim to 0.5 alpha when overlapping it.</summary>
     public Rect2 ScoreboardRect { get; set; }
 
+    /// <summary>The scoreboard leaves room around itself: only the panels it stands on fade, so health, ammo and
+    /// the crosshair stay in view. Off for the classic look, which clears the whole HUD as Xonotic does.</summary>
+    public bool ScoreboardLeavesRoom { get; set; }
+
     /// <summary>Global HUD fade (QC <c>hud_fade_alpha</c>; 1 = opaque). Settable by the host if it wants the HUD
     /// to dim under a menu; defaults to fully on.</summary>
     public float HudFadeAlpha { get; set; } = 1f;
@@ -533,7 +537,7 @@ public partial class Hud : CanvasLayer
             if (!vis) continue;
 
             // Non-scoreboard panels fade out as the scoreboard fades in (QC panel_fade_alpha).
-            float panelFade = pe.WithScoreboard ? 1f : 1f - sbFade;
+            float panelFade = pe.WithScoreboard || ScoreboardLeavesRoom && !p.PanelRect.Intersects(ScoreboardRect) ? 1f : 1f - sbFade;
 
             // (R8) While the scoreboard is fully up a non-WithScoreboard panel renders at ~0 alpha. Each panel's
             // NeedsRedraw carries the fade alpha, so it has already drawn its final near-transparent frame on the

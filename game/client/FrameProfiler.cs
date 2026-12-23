@@ -106,6 +106,8 @@ public partial class FrameProfiler : CanvasLayer
           "menustage",
           // The Vortex menu's own frame: page polling (servers, music) and the hint bar. Menu only as well.
           "vortexmenu", "menumusic", "replaybar",
+          // The Vortex scoreboard: measuring its sheet when something on it changes, and drawing it.
+          "scoreboard",
           // r_water: the reflective water pass (one mirrored render per visible water plane).
           "water",
           // r_debug_frustum_probe: the light-culler corner test over every current camera. Inert at the default

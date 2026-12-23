@@ -17,7 +17,20 @@ public partial class VxItem : Control
     public bool Frameless;
     private bool _over, _down, _selected;
 
-    public VxItem() { FocusMode = FocusModeEnum.All; MouseFilter = MouseFilterEnum.Stop; }
+    public VxItem()
+    {
+        FocusMode = FocusModeEnum.All;
+        MouseFilter = MouseFilterEnum.Stop;
+        // The signal, not _GuiInput: the kinds of row that handle their own input are heard too.
+        GuiInput += e =>
+        {
+            if (Pressable && (e is InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: true } || VxKey.Is(e, VxKey.Accept)))
+                MenuSounds.Click();
+        };
+    }
+
+    // A plain item without an action is only a picture.
+    private bool Pressable => !Disabled && (OnPress is not null || OnDouble is not null || GetType() != typeof(VxItem));
 
     public VxItem(float w, float h, Action<VxItem>? painter = null, Action? press = null) : this()
     {
@@ -41,9 +54,9 @@ public partial class VxItem : Control
     {
         switch ((long)what)
         {
-            case NotificationMouseEnter: _over = true; QueueRedraw(); break;
+            case NotificationMouseEnter: _over = true; if (Pressable) MenuSounds.Hover(); QueueRedraw(); break;
             case NotificationMouseExit: _over = _down = false; QueueRedraw(); break;
-            case NotificationFocusEnter: OnFocus?.Invoke(); QueueRedraw(); break;
+            case NotificationFocusEnter: if (Vx.KeyNav && Pressable) MenuSounds.Hover(); OnFocus?.Invoke(); QueueRedraw(); break;
             case NotificationFocusExit: QueueRedraw(); break;
             case NotificationVisibilityChanged: if (!IsVisibleInTree()) _over = _down = false; break;
         }
@@ -462,6 +475,7 @@ public partial class VxTable : Control
                 }
                 int row = RowAt(b.Position);
                 if (row < 0) break;
+                MenuSounds.Click("select");
                 if (ActionColumn >= 0 && ColumnAt(b.Position.X) == ActionColumn) { OnCellPress?.Invoke(row, ActionColumn); break; }
                 Select(row, reveal: false);
                 if (b.DoubleClick) OnActivate?.Invoke(row);

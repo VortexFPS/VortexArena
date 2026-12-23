@@ -112,6 +112,13 @@ public static class Program
         for (int s = 0; s < sampleSpecs.Length; s++)
         {
             (string name, float[] obs, bool weaponAllowed, bool[] weaponReady) = sampleSpecs[s];
+            // Stamp the weapon-ready and weapon-permit flags into the observation's weapon section so the
+            // recorded observation and explicit mask flags are self-consistent (matching NeuralObservation.Build
+            // and Python's extract_weapon_mask).
+            for (int wi = 0; wi < 3 && wi < weaponReady.Length; wi++)
+                obs[NeuralObservation.OffWeapon + 8 + wi] = weaponReady[wi] ? 1f : 0f;
+            obs[NeuralObservation.OffWeapon + 11] = weaponAllowed ? 1f : 0f;
+
             net.Evaluate(obs, scratch, logits);
             NeuralAction decoded = ActionSpace.Decode(logits, weaponAllowed, weaponReady);
 

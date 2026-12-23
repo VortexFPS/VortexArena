@@ -516,6 +516,7 @@ public static class ClientSettings
         // once by Shell on the plain-menu boot path; a --map/--host/--connect/--menu-screen boot never shows it.
         c.Register("cl_startup_disclaimer", "1", save);
         Vortex.Vx.RegisterDefaults(c);
+        PlayerAccount.RegisterDefaults(c); // menu_account_server
         c.Register("cl_menu_stage_quality", "2", save,
             "the battle scene behind the menu: 0 still pictures (loads no map), 1 low, 2 medium, 3 high");
         // Paint weapon PICKUPS with their weapon's registry color (a two-tone base/icon duotone) and dropped

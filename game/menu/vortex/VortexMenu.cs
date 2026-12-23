@@ -222,10 +222,10 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     }
 
     private Control _profile = null!;
-    private (string, string, string) _profileOf;
+    private (string, string, string, string) _profileOf;
 
-    private static (string, string, string) ProfileKey() =>
-        (MenuState.Cvars.GetString("_cl_name"), MenuState.Cvars.GetString("_cl_playermodel"), MenuState.Cvars.GetString("_cl_playerskin"));
+    private static (string, string, string, string) ProfileKey() =>
+        (MenuState.Cvars.GetString("_cl_name"), MenuState.Cvars.GetString("_cl_playermodel"), MenuState.Cvars.GetString("_cl_playerskin"), PlayerAccount.Entry);
 
     /// <summary>The name and model change in the profile dialog, and arrive late at start-up when the config loads.</summary>
     private void WatchProfile()
@@ -248,6 +248,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         if (model.Length == 0) model = "models/player/erebus.iqm";
         Texture2D? face = MenuSkin.Image(model + "_" + (int)MenuState.Cvars.GetFloat("_cl_playerskin"));
         float w = Mathf.Min(Vx.Width(name, Vx.Face.Bold, 22f), Vx.F(260));
+        string entry = Localization.Tr(PlayerAccount.Entry);
+        float up = entry.Length > 0 ? Vx.F(11) : 0f, entryW = entry.Length > 0 ? Vx.Width(entry, Vx.Face.Semi, 18f) : 0f, both = Mathf.Max(w, entryW);
         var it = new VxItem(0f, TopBar, x =>
         {
             if (x.Selected) Vx.Cut(x.GetCanvasItem(), x.Box, Vx.Frost, Vx.F(12));
@@ -262,11 +264,15 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
                 float side = Mathf.Min(t.X, t.Y) * 0.42f;
                 x.DrawTextureRectRegion(face, r, new Rect2((t.X - side) * 0.5f, 0f, side, side));
             }
-            x.Put(Vx.F(12 + 46 + 14), cy, name, Vx.Face.Bold, 22f, null, w + 2f);
+            x.Put(Vx.F(12 + 46 + 14), cy - up, name, Vx.Face.Bold, 22f, null, w + 2f);
         }, () => Go("profile")) { Selected = _page is ProfilePage };
-        it.CustomMinimumSize = new Vector2(w + Vx.F(12 + 46 + 14 + 14), Vx.F(TopBar));
+        it.CustomMinimumSize = new Vector2(both + Vx.F(12 + 46 + 14 + 14), Vx.F(TopBar));
         it.SizeFlagsVertical = SizeFlags.ShrinkBegin;
         it.TooltipText = Localization.Tr("Your name, player model and colors");
+        if (entry.Length > 0)
+            it.AddChild(new VxItem(0f, 26f, x => x.Put(0f, x.Size.Y * 0.5f, entry, Vx.Face.Semi, 18f, it.Selected ? Vx.MutedInk : x.Hot || _page is SignInPage or AccountPage ? Vx.Frost : Vx.Cyan),
+                () => Go(PlayerAccount.SignedIn ? "account" : "signin"))
+                { Position = new Vector2(Vx.F(12 + 46 + 14), Vx.F(TopBar * 0.5f)), Size = new Vector2(entryW + Vx.F(6), Vx.F(26)), TooltipText = Localization.Tr("Your player account") });
         return it;
     }
 
@@ -337,6 +343,16 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             Show(new WelcomePage(), instant);
             return;
         }
+        if (part[0].ToLowerInvariant() is "signin" or "account" && PlayerAccount.Entry.Length > 0)
+        {
+            // One of the two fits, whichever was asked for.
+            bool signedIn = PlayerAccount.SignedIn;
+            if (signedIn ? _page is AccountPage : _page is SignInPage) return;
+            (_titleSeen, _tab, _sub) = (true, -1, signedIn ? 2 : 1);
+            if (!_pages.TryGetValue((-1, _sub), out VxPage? account)) _pages[(-1, _sub)] = account = signedIn ? new AccountPage() : new SignInPage();
+            Show(account, instant);
+            return;
+        }
         int tab = Array.FindIndex(Tabs, t => t.Title.StartsWith(part[0], StringComparison.OrdinalIgnoreCase));
         if (tab < 0) tab = 0;
         int sub = part.Length < 2 ? _lastSub[tab]
@@ -372,7 +388,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _pageHost.AddChild(page);
         page.EnsureBuilt();
         _chrome.Visible = !Alone(page);
-        if (_profile is VxItem who) who.Selected = page is ProfilePage;
+        if (_profile is VxItem who) { who.Selected = page is ProfilePage; foreach (Node n in who.GetChildren()) ((CanvasItem)n).QueueRedraw(); }
         for (int i = 0; i < _tabItems.Count; i++) _tabItems[i].Selected = i == _tab;
         BuildSubTabs();
         page.Enter();

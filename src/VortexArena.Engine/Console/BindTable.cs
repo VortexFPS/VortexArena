@@ -100,6 +100,7 @@ public static class BindTable
         _table.Clear();
         _releaseCommands.Clear();
         ReleaseAll();
+        SetStick(0f, 0f);
     }
 
     // =============================================================================================
@@ -247,6 +248,19 @@ public static class BindTable
         _ => null,
     };
 
+    /// <summary>Bind a key unless the player gave it something to do. False when it was taken.</summary>
+    public static bool BindIfFree(string key, string command)
+    {
+        if (_table.TryGetValue(key, out string? bound) && !string.IsNullOrEmpty(bound)) return false;
+        Bind(key, command);
+        return true;
+    }
+
+    /// <summary>True when two binds do the same thing: the same text, or two names of one button (+fire, +attack).</summary>
+    public static bool SameCommand(string a, string b) =>
+        string.Equals(a, b, StringComparison.OrdinalIgnoreCase)
+        || (a.Length > 1 && b.Length > 1 && a[0] == '+' && b[0] == '+' && ButtonFor(a) is { } button && ReferenceEquals(button, ButtonFor(b)));
+
     /// <summary>The held buttons that become bits of a move, the ones DP packs from <c>state &amp; 3</c>
     /// (cl_input.c:1801-1817): attack, jump, button3 (+fire2), button4 (+zoom), button5 (+crouch), button6 (+hook),
     /// use. The movement axes are left out, as DP's are (CL_KeyState gives a tap a quarter of a frame's move).</summary>
@@ -300,11 +314,21 @@ public static class BindTable
     //  sampled state (read by NetGame.SampleInput; consumer assembles InputButtons from the *Held bools)
     // =============================================================================================
 
-    /// <summary>Forward axis: +forward minus +back, in [-1, 1] (the sampler rescales against sv_maxspeed).</summary>
-    public static float Forward => (_fwd.Down ? 1f : 0f) - (_back.Down ? 1f : 0f);
+    /// <summary>Forward axis: +forward minus +back, plus the stick, in [-1, 1] (the sampler rescales against sv_maxspeed).</summary>
+    public static float Forward => Math.Clamp(KeyForward + StickForward, -1f, 1f);
 
-    /// <summary>Side axis: +moveright minus +moveleft.</summary>
-    public static float Side => (_right.Down ? 1f : 0f) - (_left.Down ? 1f : 0f);
+    /// <summary>Side axis: +moveright minus +moveleft, plus the stick.</summary>
+    public static float Side => Math.Clamp(KeySide + StickSide, -1f, 1f);
+
+    /// <summary>The keys' share of <see cref="Forward"/> and <see cref="Side"/>: -1, 0 or 1.</summary>
+    public static float KeyForward => (_fwd.Down ? 1f : 0f) - (_back.Down ? 1f : 0f);
+    public static float KeySide => (_right.Down ? 1f : 0f) - (_left.Down ? 1f : 0f);
+
+    /// <summary>The gamepad's share, anywhere between -1 and 1. Its owner sets it every frame.</summary>
+    public static float StickForward { get; private set; }
+    public static float StickSide { get; private set; }
+
+    public static void SetStick(float forward, float side) => (StickForward, StickSide) = (forward, side);
 
     /// <summary>Up axis: +jump minus +crouch (jump/swim-up vs crouch/down).</summary>
     public static float Up => (_up.Down ? 1f : 0f) - (_down.Down ? 1f : 0f);

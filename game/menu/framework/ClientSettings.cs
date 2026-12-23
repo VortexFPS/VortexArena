@@ -204,6 +204,10 @@ public static class ClientSettings
         c.Register("cl_showfps", "0", save);
         c.Register("cl_showping", "0", save);
         c.Register("cl_showposition", "0", save);
+        c.Register("showtime", "0", save, "shows the time of day during a match (useful on screenshots)");
+        c.Register("showdate", "0", save, "shows the date during a match (useful on screenshots)");
+        c.Register("cl_showtime", "0", save, "shows the time of day during a match; the menus set showtime");
+        c.Register("cl_showdate", "0", save, "shows the date during a match; the menus set showdate");
 
         // ---- the drop-down console's look (DP cl_screen.c + console.c) ------------------------------------
         // Xonotic's xonotic-client.cfg assigns most of these, but bare (`scr_conalpha 1`), so with no content

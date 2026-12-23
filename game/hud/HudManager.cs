@@ -161,7 +161,7 @@ public partial class Hud : CanvasLayer
     // refreshes their cvar layout, it never sets their Visible (else it would fight them frame-to-frame).
     // (FpsPanel used to be here too. It moved to EngineOverlay — DP draws showfps from the engine screen pass,
     // so it must survive outside a match; see HudRegistry.EngineGlobal.)
-    private static readonly HashSet<Type> SelfManaged = new() { typeof(PingPanel), typeof(PositionPanel) };
+    private static readonly HashSet<Type> SelfManaged = new() { typeof(PingPanel), typeof(PositionPanel), typeof(ClockPanel) };
 
     // Panels conditionally shown by the net/match layer or by a gameplay event (kept hidden until shown), and
     // the newly-discovered Radar (no data wiring yet). Matches the old manager's `{ Visible = false }` set.
@@ -170,7 +170,7 @@ public partial class Hud : CanvasLayer
     private static readonly HashSet<string> StartHiddenIds = new()
     {
         "racetimer", "checkpoints", "vote", "modicons", "itemstime", "mapvote",
-        "vehicle", "ping", "position", "radar",
+        "vehicle", "ping", "position", "clock", "radar",
     };
 
     private string _skin = "luma";

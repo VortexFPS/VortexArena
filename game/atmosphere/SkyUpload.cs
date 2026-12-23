@@ -2,6 +2,7 @@
 using System;
 using System.Threading;
 using Godot;
+using VortexArena.Game.Loaders;
 
 namespace VortexArena.Game.Atmosphere;
 
@@ -126,7 +127,7 @@ internal sealed class SkyCube : IDisposable
         private SkyCube Whole()
         {
             var cube = new Cubemap();
-            Error error = cube.CreateFromImages(new Godot.Collections.Array<Image>(_faces));
+            Error error = cube.CreateFromImagesKept(new Godot.Collections.Array<Image>(_faces));
             return error == Error.Ok ? new SkyCube(cube) : throw new InvalidOperationException($"cube map: {error}");
         }
 
@@ -141,7 +142,7 @@ internal sealed class SkyCube : IDisposable
             using RDTextureFormat format = Format((uint)image.GetWidth(), RenderingDevice.TextureType.Type2D, 1,
                 RenderingDevice.TextureUsageBits.CanCopyFromBit | RenderingDevice.TextureUsageBits.SamplingBit);
             using var view = new RDTextureView();
-            return device.TextureCreate(format, view, [image.GetData()]);
+            return device.TextureCreateKept(format, view, image.GetData());
         }
 
         // On the thread that draws.
@@ -153,7 +154,7 @@ internal sealed class SkyCube : IDisposable
                 using RDTextureFormat format = Format(_size, RenderingDevice.TextureType.Cube, 6,
                     RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.CanCopyToBit);
                 using var view = new RDTextureView();
-                _raw = device.TextureCreate(format, view);
+                _raw = device.TextureCreateKept(format, view);
             }
             if (_dropped)
                 return;

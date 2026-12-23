@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using Godot;
 using VortexArena.Common.Atmosphere;
+using VortexArena.Game.Loaders;
 using Vec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Atmosphere;
@@ -183,8 +184,8 @@ public sealed class SkyBaker : IDisposable
             throw new InvalidOperationException($"The {pass} shader was refused");
         Rid pipeline = _rd.ComputePipelineCreate(shader);
         // The last two passes read no light; the driver drops unused bindings, so only offer what the shader declares.
-        Rid common = _rd.UniformSetCreate(new Godot.Collections.Array<RDUniform>(CommonInputs(pass)), shader, 0);
-        Rid own = _rd.UniformSetCreate(new Godot.Collections.Array<RDUniform>(uniforms), shader, 1);
+        Rid common = _rd.UniformSetCreateKept(new Godot.Collections.Array<RDUniform>(CommonInputs(pass)), shader, 0);
+        Rid own = _rd.UniformSetCreateKept(new Godot.Collections.Array<RDUniform>(uniforms), shader, 1);
         try
         {
             byte[] push = new byte[64];
@@ -361,7 +362,7 @@ public sealed class SkyBaker : IDisposable
                 | RenderingDevice.TextureUsageBits.CanCopyFromBit,
         };
         using var view = new RDTextureView();
-        Rid r = _rd.TextureCreate(f, view, []);
+        Rid r = _rd.TextureCreateKept(f, view);
         return r.IsValid ? r : throw new InvalidOperationException($"No room for a {w}x{h}x{deep} texture");
     }
 

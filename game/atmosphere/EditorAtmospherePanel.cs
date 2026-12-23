@@ -165,8 +165,10 @@ public sealed partial class EditorAtmospherePanel : EditorHudPanel
             return;
         var ops = new List<IVmapOp>();
         foreach ((string key, string value) in keys)
-            ops.Add(new SetEntityKeyOp(_world.Id, key, value));
-        CommitOp(ops.Count == 1 ? ops[0] : new CompositeVmapOp("Change sky or weather", ops));
+            if (Value(key) != value)   // a step that changes nothing would make the editor refuse the others
+                ops.Add(new SetEntityKeyOp(_world.Id, key, value));
+        if (ops.Count > 0)
+            CommitOp(ops.Count == 1 ? ops[0] : new CompositeVmapOp("Change sky or weather", ops));
     }
 
     /// <summary>Follow the open map. Called every frame; does nothing while the panel is closed.</summary>

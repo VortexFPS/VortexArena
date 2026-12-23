@@ -1,6 +1,7 @@
 // The one owner of the procedural sky and the weather in a running game.
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Godot;
 using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Services;
@@ -37,6 +38,7 @@ public sealed partial class AtmosphereHost : Node3D
     private AtmoValues? _sky;
     private SkyLook? _look;           // what is on screen when it is ours
     private SkyLook? _wrapped;        // the map's own sky, able to show weather
+    private Task<SkyLook.OldSky?>? _reading;   // what that is made from; null inside when it cannot be made
     private SkyPicture? _loading;     // on its way to the graphics card
     private readonly List<(SkyLook Look, int Frames)> _retired = new();   // replaced, but a frame in flight may still draw it
     private Sky? _original;           // the sky the game put there
@@ -210,6 +212,7 @@ public sealed partial class AtmosphereHost : Node3D
             _original = now;
             _originalKnown = true;
             _wrapped = null;
+            _reading = null;
         }
         else if (!_originalKnown && now is not null && !SkyLook.IsOurs(now))
         {
@@ -220,8 +223,12 @@ public sealed partial class AtmosphereHost : Node3D
             Put(_look.Sky);
         else if (_original is not null && _sky is null)
         {
-            if (weather)
-                _wrapped ??= SkyLook.From(_original);
+            if (weather && _wrapped is null)
+            {
+                _reading ??= SkyLook.Read(_original);
+                if (_reading.IsCompletedSuccessfully && _reading.Result is { } old)
+                    _wrapped = SkyLook.From(old);
+            }
             Put(weather && _wrapped is not null ? _wrapped.Sky : _original);
         }
     }

@@ -1,7 +1,10 @@
 // Builds the material that draws a sky, from a finished picture or from a map's original six-sided sky.
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using VortexArena.Common.Atmosphere;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Client;
 using Vec3 = System.Numerics.Vector3;
 
@@ -56,48 +59,55 @@ internal sealed record SkyLook(Sky Sky, Texture Mirror, float Level, Vector3 Zen
         _clouds?.Dispose();
     }
 
-    /// <summary>The same picture as a map's own sky, in a material that can also show the weather. Null for other kinds of sky.</summary>
-    public static SkyLook? From(Sky original)
+    /// <summary>What <see cref="From(OldSky)"/> needs of a map's own sky: its picture, and a small copy to reflect.</summary>
+    internal sealed record OldSky(Cubemap? Cube, Texture2D[] Faces, Image[] Small);
+
+    /// <summary>Reads the picture of a map's own sky back from the graphics card, on another thread: that takes
+    /// longer than a frame. The result is null for a kind of sky that cannot show weather.</summary>
+    public static Task<OldSky?> Read(Sky original)
     {
         if (original.SkyMaterial is not ShaderMaterial old)
-            return null;
-        var faces = new Image[6];
-        ShaderMaterial m;
-        bool cube = old.GetShaderParameter("sky_cube").AsGodotObject() is Cubemap;
-        if (cube)
+            return Task.FromResult<OldSky?>(null);
+        var cube = old.GetShaderParameter("sky_cube").AsGodotObject() as Cubemap;
+        var sides = new Texture2D[6];
+        for (int i = 0; cube is null && i < 6; i++)
         {
-            var map = (Cubemap)old.GetShaderParameter("sky_cube").AsGodotObject();
-            m = new ShaderMaterial { Shader = AtmoShaders.Get("sky_live", OldCube) };
-            m.SetShaderParameter("sky_cube", map);
-            for (int i = 0; i < 6; i++)
-                faces[i] = map.GetLayerData(i);
+            if (old.GetShaderParameter(FaceNames[i]).AsGodotObject() is not Texture2D side)
+                return Task.FromResult<OldSky?>(null);
+            sides[i] = side;
         }
-        else
+        return Task.Run<OldSky?>(() =>
         {
-            m = new ShaderMaterial { Shader = AtmoShaders.Get("sky_live", OldSix) };
+            var small = new Image[6];
             for (int i = 0; i < 6; i++)
             {
-                if (old.GetShaderParameter(FaceNames[i]).AsGodotObject() is not Texture2D face)
-                    return null;
-                m.SetShaderParameter(FaceNames[i], face);
-                faces[i] = face.GetImage();
+                if (i > 0)
+                    Thread.Sleep(12);   // the drawing thread waits for each of these
+                Image f = small[i] = cube?.GetLayerData(i) ?? sides[i].GetImage();
+                if (f.IsCompressed())
+                    f.Decompress();
+                f.ClearMipmaps();
+                f.Convert(Image.Format.Rgba8);
+                f.Resize(32, 32, Image.Interpolation.Trilinear);
             }
-        }
+            return new OldSky(cube, sides, Turn(small));
+        });
+    }
+
+    /// <summary>The same picture as a map's own sky, in a material that can also show the weather.</summary>
+    public static SkyLook From(OldSky old)
+    {
+        var m = new ShaderMaterial { Shader = AtmoShaders.Get("sky_live", old.Cube is null ? OldSix : OldCube) };
+        if (old.Cube is not null)
+            m.SetShaderParameter("sky_cube", old.Cube);
+        for (int i = 0; old.Cube is null && i < 6; i++)
+            m.SetShaderParameter(FaceNames[i], old.Faces[i]);
         m.SetShaderParameter("noise", AtmoShaders.Noise);
-        foreach (Image f in faces)
-        {
-            if (f.IsCompressed())
-                f.Decompress();
-            f.ClearMipmaps();
-            f.Convert(Image.Format.Rgba8);
-            f.Resize(32, 32, Image.Interpolation.Trilinear);
-        }
-        Image[] turned = Turn(faces, cube);
-        Vector3 up = Mean(turned[2], 0, 32), side = Vector3.Zero;
+        Vector3 up = Mean(old.Small[2], 0, 32), side = Vector3.Zero;
         foreach (int i in (int[])[0, 1, 4, 5])
-            side += Mean(turned[i], 6, 15) * 0.25f;
+            side += Mean(old.Small[i], 6, 15) * 0.25f;
         var mirror = new Cubemap();
-        mirror.CreateFromImages(new Godot.Collections.Array<Image>(turned));
+        mirror.CreateFromImagesKept(new Godot.Collections.Array<Image>(old.Small));
         return new SkyLook(Wrap(m), mirror, LevelOf(up * 0.5f + side * 0.5f), up, side);
     }
 
@@ -163,7 +173,7 @@ internal sealed record SkyLook(Sky Sky, Texture Mirror, float Level, Vector3 Zen
     }
 
     // The old faces are stored in the map's axes. This is original() of sky_live.glsl.inc for 32x32 pictures.
-    private static Image[] Turn(Image[] old, bool cube)
+    private static Image[] Turn(Image[] old)
     {
         var turned = new Image[6];
         for (int f = 0; f < 6; f++)

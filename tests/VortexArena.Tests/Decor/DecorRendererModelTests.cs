@@ -778,12 +778,26 @@ public sealed class DecorRendererModelTests
         string renderStateSrc = File.ReadAllText(Path.Combine(repoRoot, "src", "VortexArena.Decor", "DecorRenderState.cs"));
         Assert.DoesNotContain("using Godot", renderStateSrc, StringComparison.Ordinal);
 
-        string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
-        Assert.DoesNotContain("override void _Process(", rendererSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("new StaticBody3D", rendererSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("new CollisionShape3D", rendererSrc, StringComparison.Ordinal);
+        string[] rendererFiles = Directory.GetFiles(Path.Combine(repoRoot, "game", "decor"), "DecorRenderer*.cs");
+        Assert.NotEmpty(rendererFiles);
+        foreach (string file in rendererFiles)
+        {
+            string rendererSrc = File.ReadAllText(file);
+            Assert.DoesNotContain("override void _Process(", rendererSrc, StringComparison.Ordinal);
+            Assert.DoesNotContain("new StaticBody3D", rendererSrc, StringComparison.Ordinal);
+            Assert.DoesNotContain("new CollisionShape3D", rendererSrc, StringComparison.Ordinal);
+        }
 
         string overlaySrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorCompareOverlay.cs"));
         Assert.DoesNotContain("override void _Process(", overlaySrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EditorTheme_IsUploadedOverFrames_AndItsOwnerKeepsItGoing()
+    {
+        // The renderer has no _Process, so a theme begun over frames never appears unless the owner continues it.
+        string owner = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "net", "NetGame.Decor.cs"));
+        Assert.Contains("overFrames: prepared is not null", owner, StringComparison.Ordinal);
+        Assert.Contains(".ContinueBuild(DecorBuildBudgetMs)", owner, StringComparison.Ordinal);
     }
 }

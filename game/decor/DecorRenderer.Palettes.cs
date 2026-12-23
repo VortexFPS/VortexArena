@@ -7,6 +7,15 @@ public sealed partial class DecorRenderer
 {
     private static ImageTexture? _weatherAtlas;
 
+    private static ImageTexture WeatherAtlas()
+    {
+        if (_weatherAtlas is { } atlas) return atlas;
+        using var field = Image.CreateFromData(DecorWeather.Size, DecorWeather.Size, false,
+            Image.Format.Rgba8, DecorWeather.Generate());
+        field.GenerateMipmaps();
+        return _weatherAtlas = ImageTexture.CreateFromImage(field);
+    }
+
     // Linear reflectance. Deck and apron stay distinct under the theme's key light.
     // The edge colour belongs to the small return beside a landing, never a full wall.
     private static void BindPalette(ShaderMaterial mat, DecorFinish finish)
@@ -33,13 +42,6 @@ public sealed partial class DecorRenderer
             "infernal" => (new(.095f,.082f,.084f), new(.34f,.053f,.014f), new(.97f,.33f,.049f)),
             _ => (new(.075f,.092f,.145f), new(.084f,.042f,.206f), new(.27f,.87f,.97f)),
         };
-        if (_weatherAtlas is null)
-        {
-            using var field = Image.CreateFromData(DecorWeather.Size, DecorWeather.Size, false,
-                Image.Format.Rgba8, DecorWeather.Generate());
-            field.GenerateMipmaps();
-            _weatherAtlas = ImageTexture.CreateFromImage(field);
-        }
         // Each recipe selects a substrate, paint treatment and exposure to water.
         // The first three values are the weights of fracture, oxidation and pooling.
         (Vector3 Wall, Vector3 Weather, int Style) mix = finish.Palette switch
@@ -54,7 +56,7 @@ public sealed partial class DecorRenderer
             "sun_temple" or "deco_tower" => (new(.74f,.56f,.345f), new(.73f,.14f,.09f),8),
             _ => (new(0,0,0),new(.25f,.18f,.25f),0)
         };
-        mat.SetShaderParameter("weather_atlas", _weatherAtlas);
+        mat.SetShaderParameter("weather_atlas", WeatherAtlas());
         mat.SetShaderParameter("weather_amount", mix.Weather * finish.Wear);
         mat.SetShaderParameter("wall_pigment", Own(finish.Wall, mix.Wall));
         mat.SetShaderParameter("order_rail", finish.Rail);

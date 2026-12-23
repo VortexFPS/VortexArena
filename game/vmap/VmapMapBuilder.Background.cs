@@ -30,7 +30,9 @@ public static partial class VmapMapBuilder
     {
         private sealed record WorkerOutput(
             ((int X, int Y, int Z) Key, Dictionary<string, CellSurface> ByStack)[] OrderedCells,
-            List<(VmapSurface Surface, bool IsDecor)> PortalSurfaces);
+            List<(VmapSurface Surface, bool IsDecor)> PortalSurfaces,
+            EditorShadowTrace? ShadowTrace,
+            bool ColorsPrecomputed);
 
         private readonly CancellationTokenSource _cts = new();
         private readonly Task<WorkerOutput?> _workerTask;
@@ -40,6 +42,9 @@ public static partial class VmapMapBuilder
         private readonly bool _bakeExpected;
 
         private WorkerOutput? _output;
+        private bool _workerCollected;
+        private bool _workerFailed;
+        private EditorShadowTrace? _shadowTrace;
         private Node3D? _stagedRoot;
         private Node3D? _stagedPortalRoot;
         private List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)>? _stagedLiveCells;
@@ -58,6 +63,8 @@ public static partial class VmapMapBuilder
             bool bakeExpected,
             bool phongShading,
             float sampleSpacing,
+            bool buildShadowTrace,
+            bool resampleCached,
             int viewKey,
             int modeKey,
             int geometryVersion,
@@ -133,6 +140,16 @@ public static partial class VmapMapBuilder
 
                     token.ThrowIfCancellationRequested();
 
+                    // Build the shadow-ray occluder grid off-thread against the already-hydrated snapshot
+                    // (whose brushes already carry cached winding bounds from BuildSurfaces above).
+                    EditorShadowTrace? shadowTrace = null;
+                    if (buildShadowTrace)
+                    {
+                        shadowTrace = new EditorShadowTrace(snapshot);
+                        token.ThrowIfCancellationRequested();
+                    }
+
+                    bool colorsPrecomputed = false;
                     if (bakeExpected)
                     {
                         CellSurface[] uncut = [.. cells.Values.SelectMany(static c => c.Values).Where(static c => c.Uncut.Count > 0)];
@@ -151,6 +168,20 @@ public static partial class VmapMapBuilder
                         token.ThrowIfCancellationRequested();
                         if (phongShading)
                             SmoothShadingNormals(cells, assets);
+
+                        token.ThrowIfCancellationRequested();
+                        if (uncut.Length > 0)
+                        {
+                            bool canResample = resampleCached && EditorLightBake.CacheReady && !EditorLightBake.BakeRunning;
+                            Parallel.For(0, uncut.Length, new ParallelOptions { CancellationToken = token }, i =>
+                            {
+                                if (canResample)
+                                    uncut[i].ResampleColors();
+                                else
+                                    uncut[i].EnsureDeluxe();
+                            });
+                            colorsPrecomputed = canResample;
+                        }
                     }
                     else if (ActiveAtlas is not null)
                     {
@@ -170,7 +201,7 @@ public static partial class VmapMapBuilder
                         .Select(k => (k, cells[k]))
                         .ToArray();
 
-                    return new WorkerOutput(ordered, portalSurfaces);
+                    return new WorkerOutput(ordered, portalSurfaces, shadowTrace, colorsPrecomputed);
                 }
                 catch (OperationCanceledException)
                 {
@@ -206,7 +237,53 @@ public static partial class VmapMapBuilder
             _stagedLiveCells = null;
             _stagedCellNodes = null;
             _stagedPortalCells = null;
+            _shadowTrace = null;
             _output = null;
+        }
+
+        private bool TryCollectWorkerOutput(out bool fallbackToSync)
+        {
+            fallbackToSync = false;
+            if (_workerCollected)
+            {
+                fallbackToSync = _workerFailed;
+                return _output is not null && !_canceled;
+            }
+            if (!_workerTask.IsCompleted || _canceled)
+                return false;
+
+            _workerCollected = true;
+            try
+            {
+                _output = _workerTask.GetAwaiter().GetResult();
+                _shadowTrace = _output?.ShadowTrace;
+            }
+            catch (Exception ex)
+            {
+                VortexArena.Common.Diagnostics.Log.Warn($"[VmapMapBuilder] background world build failed ({ex.Message}); falling back to sync.");
+                _workerFailed = true;
+                fallbackToSync = true;
+                return false;
+            }
+            finally
+            {
+                _cts.Dispose();
+            }
+
+            return _output is not null && !_canceled;
+        }
+
+        /// <summary>
+        /// Take ownership of the <see cref="EditorShadowTrace"/> built on the worker thread (if any) once
+        /// <see cref="IsWorkerCompleted"/> is true, so lighting setup does not rebuild it on the main thread.
+        /// </summary>
+        public EditorShadowTrace? TakeShadowTrace()
+        {
+            if (!TryCollectWorkerOutput(out _))
+                return null;
+            EditorShadowTrace? trace = _shadowTrace;
+            _shadowTrace = null;
+            return trace;
         }
 
         /// <summary>
@@ -219,26 +296,7 @@ public static partial class VmapMapBuilder
             fallbackToSync = false;
             if (_prepared)
                 return true;
-            if (!_workerTask.IsCompleted || _canceled)
-                return false;
-
-            WorkerOutput? output;
-            try
-            {
-                output = _workerTask.GetAwaiter().GetResult();
-            }
-            catch (Exception ex)
-            {
-                VortexArena.Common.Diagnostics.Log.Warn($"[VmapMapBuilder] background world build failed ({ex.Message}); falling back to sync.");
-                fallbackToSync = true;
-                return false;
-            }
-            finally
-            {
-                _cts.Dispose();
-            }
-
-            if (output is null || _canceled)
+            if (!TryCollectWorkerOutput(out fallbackToSync) || _output is not { } output)
                 return false;
 
             if (EditorLightBake.Active != _bakeExpected)
@@ -247,7 +305,6 @@ public static partial class VmapMapBuilder
                 return false;
             }
 
-            _output = output;
             ApplyStaticBuildFlags();
             UploadLightmapAtlas(ActiveAtlas);
             if (liveDoc.BlendMaps.Count > 0 || _blendPages.Count > 0)
@@ -271,7 +328,13 @@ public static partial class VmapMapBuilder
                     bool wasResampled = EditorLightBake.Resampling || EditorLightBake.Deferred;
                     if (EditorLightBake.Deferred)
                         EditorLightBake.CaptureLater(set => { foreach (CellSurface cs in bakeCells) cs.Capture(set); });
-                    EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
+
+                    // Worker already ran EnsureDeluxe() (and ResampleColors() when resampling a retained bake).
+                    // Skip the synchronous main-thread pass when nothing remains to fill.
+                    bool skipColorPass = (EditorLightBake.Deferred && (!EditorLightBake.CacheReady || output.ColorsPrecomputed))
+                        || (EditorLightBake.Resampling && output.ColorsPrecomputed);
+                    if (!skipColorPass)
+                        EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
 
                     if (!EditorLightBake.Deferred && EditorLightBake.BounceActive && EditorLightBake.BuildBounceLights() > 0)
                         EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].AddBounceColors());
@@ -381,13 +444,16 @@ public static partial class VmapMapBuilder
         int viewKey,
         int modeKey,
         int geometryVersion,
-        int blendVersion)
+        int blendVersion,
+        bool buildShadowTrace = false,
+        bool resampleCached = false)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(assets);
         ArgumentNullException.ThrowIfNull(options);
         return new BackgroundWorldBuild(
             doc, assets, options, lit, activeAtlas, bakeExpected, phongShading, sampleSpacing,
+            buildShadowTrace, resampleCached,
             viewKey, modeKey, geometryVersion, blendVersion);
     }
 }

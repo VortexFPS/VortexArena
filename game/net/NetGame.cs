@@ -2697,31 +2697,38 @@ public sealed partial class NetGame : Node3D
         }
 
         // Editor nodes are only instantiated in the editor gametype (all references in NetGame are null-safe).
-        if (IsEditorGametype)
-        {
-            LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
-            var editorGrid = new Vmap.EditorGrid();
-            AddChild(editorGrid);
-
-            _editor = new Vmap.EditorController();
-            _editor.Attach(_camera);
-            AddChild(_editor);
-
-            _editorGizmos = new Vmap.EditorGizmos();
-            _editorGizmos.Attach(_editor);
-            AddChild(_editorGizmos);
-
-            _editorOrtho = new Vmap.EditorOrthoView { Name = "EditorOrtho" };
-            _editorOrtho.Attach(_camera, _editor, _editorGizmos);
-            AddChild(_editorOrtho);
-            _editor.Ortho = _editorOrtho;
-            editorGrid.Attach(_editor);
-            editorNodes.Close();
-        }
+        // Pure --connect guests learn the server's gametype after handshake, so EnsureEditorNodes() is also
+        // called once IsEditorGametype becomes true on the client.
+        EnsureEditorNodes();
 
         using (LoadTimeline.Phase("light"))
             AddLight();
         BindRuntimeLighting();
+    }
+
+    private void EnsureEditorNodes()
+    {
+        if (!IsEditorGametype || _editor is not null || _camera is null)
+            return;
+
+        LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
+        var editorGrid = new Vmap.EditorGrid();
+        AddChild(editorGrid);
+
+        _editor = new Vmap.EditorController();
+        _editor.Attach(_camera);
+        AddChild(_editor);
+
+        _editorGizmos = new Vmap.EditorGizmos();
+        _editorGizmos.Attach(_editor);
+        AddChild(_editorGizmos);
+
+        _editorOrtho = new Vmap.EditorOrthoView { Name = "EditorOrtho" };
+        _editorOrtho.Attach(_camera, _editor, _editorGizmos);
+        AddChild(_editorOrtho);
+        _editor.Ortho = _editorOrtho;
+        editorGrid.Attach(_editor);
+        editorNodes.Close();
     }
 
     /// <summary>
@@ -7923,6 +7930,8 @@ public sealed partial class NetGame : Node3D
         if (editorSession || _editorWasActive)
         {
             _editorWasActive = editorSession;
+            if (editorSession)
+                EnsureEditorNodes();
             bool editorFreeFly = editorSession && (_client?.IsObserving ?? true);
             if (_editor is not null)
             {
@@ -11067,11 +11076,35 @@ public sealed partial class NetGame : Node3D
                 : 24f;
             bool bgPhong = Menu.MenuState.Cvars is not { } phCv
                 || CvarOr(phCv, Vmap.EditorLighting.CvarBakePhong, 1f) != 0f;
+            bool bgShadowsWanted = Menu.MenuState.Cvars is not { } shCv
+                || string.IsNullOrEmpty(shCv.GetString(Vmap.EditorLighting.CvarBakeShadows))
+                || shCv.GetFloat(Vmap.EditorLighting.CvarBakeShadows) != 0f;
+            bool bgWillDoBake = !authored && lit && bakeEnabled && !Vmap.EditorLightBake.BakeRunning
+                && (wantAtlas
+                    ? (_bakeAtlasNextBuild || _editorLightmapAtlas is null)
+                    : (_bakeShadowsNextBuild || !Vmap.EditorLightBake.CacheReady));
+            bool hasVisFilter = _editor.Visibility.ExplicitHiddenCount > 0
+                || _editor.Visibility.HiddenGroups.Count > 0
+                || _editor.Visibility.HasRegion
+                || _editor.Visibility.HasKindFilters;
+            bool bgBuildShadowTrace = bgWillDoBake && bgShadowsWanted && !hasVisFilter;
+            if (bgBuildShadowTrace && Menu.MenuState.Cvars is { } stCv)
+            {
+                Vmap.EditorShadowTrace.PatchShadows = CvarOr(stCv, Vmap.EditorLighting.CvarPatchShadows, 1f) != 0f;
+                Vmap.EditorShadowTrace.PatchThickness = Math.Clamp(
+                    CvarOr(stCv, Vmap.EditorLighting.CvarPatchThickness, 0.1f), 0.01f, 8f);
+                Vmap.EditorShadowTrace.SurfaceBias = Math.Clamp(
+                    CvarOr(stCv, Vmap.EditorLighting.CvarSampleOffset, 1f), 0.05f, 8f);
+            }
+            bool bgResampleCached = bgWillVertexBake && !bgWillDoBake
+                && Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeRunning;
 
             _bgWorldBuild = Vmap.VmapMapBuilder.BeginBackgroundBuild(
                 _editor.Document!, _assets.Assets, surfaceOptions, bgEffectiveLit, bgAtlas,
                 bgWillVertexBake, bgPhong, bgSampleSpacing,
-                viewKey, modeKey, _editor.GeometryVersion, _editor.BlendVersion);
+                viewKey, modeKey, _editor.GeometryVersion, _editor.BlendVersion,
+                buildShadowTrace: bgBuildShadowTrace,
+                resampleCached: bgResampleCached);
             CaptureGate.AtlasPending = true;
             return;
         }
@@ -11141,8 +11174,9 @@ public sealed partial class NetGame : Node3D
 
         if (!_bgWorldBuild.IsPrepared)
         {
+            Vmap.EditorShadowTrace? precomputedTrace = _bgWorldBuild.TakeShadowTrace();
             PrepareEditorLightsForBuild(authored, lit, wantAtlas, surfaceOptions,
-                out _, out _, out _bgWorldLights);
+                out _, out _, out _bgWorldLights, precomputedTrace);
             if (!_bgWorldBuild.PrepareForUpload(_editor!.Document!, out bool fallbackToSync))
             {
                 CancelBackgroundWorldBuild();
@@ -11179,7 +11213,8 @@ public sealed partial class NetGame : Node3D
         VmapSurfaceOptions surfaceOptions,
         out VmapLightmapAtlas? activeAtlas,
         out bool atlasOnItsWay,
-        out Vmap.EditorLighting? newLights)
+        out Vmap.EditorLighting? newLights,
+        Vmap.EditorShadowTrace? precomputedTrace = null)
     {
         newLights = null;
         activeAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
@@ -11236,13 +11271,13 @@ public sealed partial class NetGame : Node3D
                         _pendingAtlas = VmapLightmapAtlas.BuildCharts(_editor.Document!, surfaceOptions, luxelSize);
                         _pendingAtlasAlbedos = CollectChartAlbedos(_editor.Document!, _pendingAtlas, _assets.Assets);
                         _pendingTrace = shadowsWanted
-                            ? new Vmap.EditorShadowTrace(_editor.Document!,
+                            ? precomputedTrace ?? new Vmap.EditorShadowTrace(_editor.Document!,
                                 b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
                             : null;
                         _pendingBounce = atlasBounce;
                         _pendingBounces = atlasBounces;
                         _atlasBakePending = true;
-                        _bakedSky = _editorLights.SkySignature;
+                        _bakedSky = newLights.SkySignature;
                         _bakedShadowsStale = true;
                     }
 
@@ -11287,7 +11322,7 @@ public sealed partial class NetGame : Node3D
                 Vmap.VmapMapBuilder.PhongShading =
                     CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarBakePhong, 1f) != 0f;
                 var shadowTrace = tracedShadows
-                    ? new Vmap.EditorShadowTrace(_editor.Document!,
+                    ? precomputedTrace ?? new Vmap.EditorShadowTrace(_editor.Document!,
                         b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
                     : null;
                 Vmap.EditorLightBake.RaysTraced = 0;
@@ -11318,7 +11353,7 @@ public sealed partial class NetGame : Node3D
                 Vmap.EditorLightBake.Deferred = true;
                 Vmap.EditorLightBake.BeginCapture(1 << 20);
                 _bakePending = true;
-                _bakedSky = _editorLights.SkySignature;
+                _bakedSky = newLights.SkySignature;
             }
         }
 

@@ -1974,7 +1974,7 @@ public static partial class VmapMapBuilder
         /// </summary>
         public readonly List<NVec3> Deluxe = new();
 
-        private void EnsureDeluxe()
+        internal void EnsureDeluxe()
         {
             if (Deluxe.Count == Positions.Count)
                 return;

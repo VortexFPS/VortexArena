@@ -492,6 +492,19 @@ public sealed partial class EditorLighting : Node3D
             if (brush.IsToolBrush)
                 continue;
 
+            // Fast pre-check: 99%+ of brushes on large maps have no emissive faces, so avoid winding them.
+            bool hasEmissive = false;
+            for (int f = 0; f < brush.Faces.Count; f++)
+            {
+                if (VmapMapBuilder.SurfaceEmit(assets, brush.Faces[f].Material) > 0f)
+                {
+                    hasEmissive = true;
+                    break;
+                }
+            }
+            if (!hasEmissive)
+                continue;
+
             NVec3[][] windings = VmapWinding.BuildBrushWindings(brush);
             for (int i = 0; i < windings.Length && i < brush.Faces.Count; i++)
             {

@@ -5,6 +5,7 @@ using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Decor;
 using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Editor.Hud;
 using VortexArena.Game.Vmap;
@@ -64,6 +65,8 @@ public sealed partial class EditorDecorateWorkspace : Control
     private InterpretedMap? _interpretedMap;
     private DecorFieldSampler? _fieldSampler;
     private DecorPreviewQueue? _preview;
+    private DecorInterpretJob? _interpreting;
+    private DecorInterpretJob.Result? _interpreted;
     private bool _previewFailed;
     private DecorSolution? _solution;
 
@@ -83,7 +86,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     private int? _pendingRoomSolveId;
     private bool _forceResolve;
     internal bool MaintainLighting { get; set; }
-    internal bool LightingPending => _preview?.Pending == true || _hiddenRefreshAt != 0;
+    internal bool LightingPending => _interpreting != null || _preview?.Pending == true || _hiddenRefreshAt != 0;
     private ulong _hiddenRefreshAt;
     private (int Geometry, uint Blocks, uint Decor) _hiddenRequest;
     private bool _wasMaintained;
@@ -96,7 +99,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _interpretedBlockVer = doc.Blocks.BlockVersion;
         _solvedDecorVer = doc.Decor.DecorVersion;
         _solution = solution;
-        SolutionChanged?.Invoke(solution);
+        SolutionChanged?.Invoke(solution, null);
     }
 
     private bool _lastUnderstandVisible;
@@ -329,7 +332,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     }
 
     /// <summary>Raised whenever the solved procedural <see cref="DecorSolution"/> updates (or clears to null).</summary>
-    public event Action<DecorSolution?>? SolutionChanged;
+    internal event Action<DecorSolution?, DecorRenderer.Prepared?>? SolutionChanged;
 
     /// <summary>
     /// Raised whenever Step 1 Understand overlay visibility, interpreted map, cutaway Z, colour-blind flag,
@@ -685,10 +688,11 @@ public sealed partial class EditorDecorateWorkspace : Control
             // only to the original, unchanged document, never to its replacement.
             if (clearLighting)
             {
+                _interpreting = null;
                 _preview = null;
                 _solution = null;
                 _forceReinterpret = true;
-                SolutionChanged?.Invoke(null);
+                SolutionChanged?.Invoke(null, null);
             }
             if (_preview?.Pending == true)
             {
@@ -702,10 +706,16 @@ public sealed partial class EditorDecorateWorkspace : Control
                     _preview = null;
                     _forceReinterpret = true;
                     _solution = null;
-                    SolutionChanged?.Invoke(null);
+                    SolutionChanged?.Invoke(null, null);
                 }
             }
-            if (!MaintainLighting || controller == null || doc == null)
+            // The same goes for a map still being read: finish it, then solve and publish.
+            if (_interpreting != null && !ReferenceEquals(doc, _interpretedDoc))
+            {
+                _interpreting = null;
+                _forceReinterpret = true;
+            }
+            if ((!MaintainLighting && _interpreting == null) || controller == null || doc == null)
             {
                 _hiddenRefreshAt = 0;
                 return;
@@ -714,7 +724,8 @@ public sealed partial class EditorDecorateWorkspace : Control
             // outside F8 before re-interpreting or starting a background solve.
             var key = (controller.GeometryVersion, doc.Blocks.BlockVersion, doc.Decor.DecorVersion);
             if (ReferenceEquals(doc, _solvedDoc) &&
-                key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer) && !_forceReinterpret)
+                key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer) && !_forceReinterpret &&
+                _interpreting == null)
             {
                 _hiddenRefreshAt = 0;
                 return;
@@ -740,31 +751,48 @@ public sealed partial class EditorDecorateWorkspace : Control
         uint blockVer = doc.Blocks.BlockVersion;
         int corrHash = ComputeCorrectionsHash(doc.Decor.Corrections);
 
-        bool needInterpret = _forceReinterpret
-            || _interpretedMap is null
+        bool changed = _forceReinterpret
             || !ReferenceEquals(doc, _interpretedDoc)
             || geomVer != _interpretedGeomVer
             || blockVer != _interpretedBlockVer
             || corrHash != _interpretedCorrectionsHash;
 
-        if (needInterpret)
+        // A large map is read on a worker. An edit made meanwhile outdates that reading, so read it again.
+        if (_interpreting is { IsCompleted: true } read)
+        {
+            _interpreting = null;
+            if (!changed) AdoptInterpretation(read.Take());
+        }
+
+        if (_interpreting is null && (changed || _interpretedMap is null))
         {
             _forceReinterpret = false;
-            _interpretedMap = MapInterpreter.Interpret(doc);
-            _interpretedMapFp = _interpretedMap.ComputeFingerprint();
+            _interpreted = null;
             _fieldSampler = null;
+            // Step 1 keeps showing the previous reading of the same map until the new one arrives.
+            if (!ReferenceEquals(doc, _interpretedDoc))
+                _interpretedMap = null;
             if (_solution != null || _preview?.Pending == true)
             {
                 _solution = null;
-                SolutionChanged?.Invoke(null);
+                SolutionChanged?.Invoke(null, null);
             }
             _preview = null;
             _interpretedDoc = doc;
             _interpretedGeomVer = geomVer;
             _interpretedBlockVer = blockVer;
             _interpretedCorrectionsHash = corrHash;
-            _pendingRoomSolveId = null;
-            _forceResolve = true;
+            if (DecorInterpretJob.Worthwhile(doc))
+            {
+                _interpreting = new DecorInterpretJob(doc);
+            }
+            else
+            {
+                _interpretedMap = MapInterpreter.Interpret(doc);
+                _interpretedMapFp = _interpretedMap.ComputeFingerprint();
+                _pendingRoomSolveId = null;
+                _forceResolve = true;
+            }
         }
 
         // 2. Re-solve procedural decoration when map, recipe version, draft pack, or fairness setting changes.
@@ -773,12 +801,12 @@ public sealed partial class EditorDecorateWorkspace : Control
         uint decorVer = doc.Decor.DecorVersion;
         string draftHash = _liveDraftHash;
 
-        bool needSolve = _forceResolve
+        bool needSolve = _interpreting is null && (_forceResolve
             || !ReferenceEquals(doc, _solvedDoc)
             || !string.Equals(mapFp, _solvedMapFp, StringComparison.Ordinal)
             || decorVer != _solvedDecorVer
             || !string.Equals(draftHash, _solvedDraftHash, StringComparison.Ordinal)
-            || MathF.Abs(reliefLimit - _solvedReliefLimit) > 1e-3f;
+            || MathF.Abs(reliefLimit - _solvedReliefLimit) > 1e-3f);
 
         if (needSolve)
         {
@@ -789,7 +817,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             {
                 _preview = null;
                 _solution = null;
-                SolutionChanged?.Invoke(null);
+                SolutionChanged?.Invoke(null, null);
             }
             else
             {
@@ -807,9 +835,13 @@ public sealed partial class EditorDecorateWorkspace : Control
                 InterpretedMap interpreted = _interpretedMap!;
                 if (interpreted.Surfaces.Count >= 256)
                 {
-                    _preview ??= new DecorPreviewQueue(doc, interpreted);
+                    _preview ??= _interpreted is { } copy ? new DecorPreviewQueue(copy) : new DecorPreviewQueue(doc, interpreted);
+                    // The recipe decides part of the lighting, and the queue's map copy still holds an older one.
+                    var lighting = MapLighting.Read(doc);
+                    bool reflections = EnhancedShadows.Forward && !doc.Decor.Recipe.KeepCustomLights;
                     _preview.Submit(doc.Decor.Recipe, theme, _catalog, settings,
-                        canRoomSolve ? roomSolveId : null, canRoomSolve ? _solution : null);
+                        canRoomSolve ? roomSolveId : null, canRoomSolve ? _solution : null,
+                        (map, solved) => DecorRenderer.Prepared.Build(solved, map, lighting, reflections, background: true));
                     // Retain the last frame visually, but don't let Refine/Finish use stale geometry.
                     _solution = null;
                 }
@@ -821,7 +853,7 @@ public sealed partial class EditorDecorateWorkspace : Control
                             fields: _fieldSampler, themeCatalog: _catalog, fairnessSettings: settings)
                         : DecorSolver.Solve(doc, interpreted, theme, fields: _fieldSampler,
                             themeCatalog: _catalog, fairnessSettings: settings);
-                    SolutionChanged?.Invoke(_solution);
+                    SolutionChanged?.Invoke(_solution, null);
                 }
             }
 
@@ -843,6 +875,20 @@ public sealed partial class EditorDecorateWorkspace : Control
     //  Internal Coordination Helpers
     // =============================================================================================
 
+    private void AdoptInterpretation(DecorInterpretJob.Result read)
+    {
+        _interpreted = read;
+        _interpretedMap = read.Map;
+        _interpretedMapFp = read.Fingerprint;
+        _pendingRoomSolveId = null;
+        _forceResolve = true;
+        if (read.Error is { } error)
+        {
+            Log.Warn($"Could not read the map for decoration: {error}");
+            _toastCallback?.Invoke("Could not read this map's rooms and surfaces", EditorTone.Bad);
+        }
+    }
+
     private void CollectPreview()
     {
         if (_preview?.TryTake() is not { } result) return;
@@ -853,7 +899,9 @@ public sealed partial class EditorDecorateWorkspace : Control
             Log.Warn($"Decor preview failed: {error}");
             _toastCallback?.Invoke("Could not generate the style preview", EditorTone.Bad);
         }
-        SolutionChanged?.Invoke(_solution);
+        // The renderer repeats the work itself, which costs a pause rather than the picture.
+        if (result.PrepareError is { } late) Log.Warn($"Could not prepare the decoration in the background: {late}");
+        SolutionChanged?.Invoke(_solution, result.Prepared as DecorRenderer.Prepared);
     }
 
     private void EnsureCatalogLoaded()
@@ -887,7 +935,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, _hudScale);
 
         StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: step == DecorateStep.Style,
-            generating: _preview?.Pending == true, failed: _previewFailed);
+            generating: _interpreting != null || _preview?.Pending == true, failed: _previewFailed);
         RefinePanel.Sync(_document, _interpretedMap, _catalog, activeTheme, _solution, State, visible: step == DecorateStep.Refine);
         FinishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: step == DecorateStep.Finish);
     }

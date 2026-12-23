@@ -6,7 +6,8 @@ the map-decoration crash fix with garbage collection forced to run very often.
 
 **Conclusion:** it is a bookkeeping bug in Godot 4.6.3's C# module, not in the game. In the sequence reproduced here
 it only prints an error: the object survives while native code uses it and is freed correctly afterwards. It is
-unrelated to the crash fixed by `game/loaders/EngineCollections.cs`. The engine fix below has **not** been built.
+unrelated to the crash fixed by `game/loaders/EngineCollections.cs`. The engine fix below
+is built and tested on Windows, but no published template contains it yet, so released games still log the error.
 
 ## What happens
 
@@ -53,26 +54,27 @@ public partial class Main : Node {
 }
 ```
 
-## Proposed engine fix (not built or tested)
+## The engine fix
 
-Both call sites in `modules/mono/csharp_script.cpp` should skip a handle that is already empty:
+`tools/engine-patches/godot-4.6.3-csharp-released-handle.patch` makes both functions in
+`modules/mono/csharp_script.cpp` skip a handle that is already released. The "reference removed" half of the second
+function already had this check.
 
-```diff
-@@ CSharpLanguage::_instance_binding_free_callback
--			GDMonoCache::managed_callbacks.ScriptManagerBridge_SetGodotObjectPtr(
--					script_binding.gchandle.get_intptr(), nullptr);
-+			// The handle is empty when the managed side was collected before this object was referenced again.
-+			if (!script_binding.gchandle.is_released()) {
-+				GDMonoCache::managed_callbacks.ScriptManagerBridge_SetGodotObjectPtr(
-+						script_binding.gchandle.get_intptr(), nullptr);
-+			}
-@@ CSharpLanguage::_instance_binding_reference_callback
--		if (refcount > 1 && gchandle.is_weak()) {
-+		if (refcount > 1 && !gchandle.is_released() && gchandle.is_weak()) {
-```
+Results of the reproduction above on Windows x86_64, 2026-12-22. Every run ended normally:
 
-The "reference removed" half of the second function already has this check. Shipping the fix means a new patch in
-`tools/engine-patches/` and new engine builds for every platform.
+| Engine | Runs | Errors for each run |
+| --- | --- | --- |
+| Official 4.6.3 editor | 1 | 3 |
+| Editor with the previous six patches | 1 | 3 |
+| Editor with this patch added | 5 | 0 |
+| Release template `vortex4` | 3 | 3 |
+| Release template with this patch added | 3 | 0 |
+
+The game itself also ran on the patched release template: 20 decoration theme changes on `atelier` with collections
+forced to run often, no errors, normal exit. The same run on `vortex4` was clean too, so it shows that the patch
+breaks nothing, not that it removes the error; the reproduction shows that.
+
+Players get the fix only from a new template: engine builds for every platform, then new pins in `engine.lock.json`.
 
 **Still open:** the same function empties the handle and refills it without holding a lock. Another thread using the
 object at that moment could see it empty. That was found by reading the code, not observed.

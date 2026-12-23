@@ -50,27 +50,22 @@ public sealed partial class DecorRenderer
         }
         """;
 
-    private void BuildScatterContacts(DecorSolution solution)
+    private void BuildScatterContacts(Prepared prepared)
     {
-        const int size = DecorScatterContact.Size;
         const float pad = DecorScatterContact.Margin;
-        var clusters = solution.Pieces.Where(p => DecorKitGeometry.IsScatterProp(p.ProfileOrModuleId) && !p.Mesh.IsEmpty);
         Shader? shader = null;
-        foreach (var group in clusters.Chunk(256))
+        foreach (var (group, cols, pixels) in prepared.Scatter)
         {
-            int cols = (int)Math.Ceiling(Math.Sqrt(group.Length));
-            int stride = size * cols;
-            var pixels = new byte[stride * stride];
+            int stride = DecorScatterContact.Size * cols;
             var points = new Vector3[group.Length * 4];
             var uvs = new Vector2[points.Length];
-            bool windblown = solution.ThemeId is "sun_temple" or "salt_palace";
+            bool windblown = prepared.Solution.ThemeId is "sun_temple" or "salt_palace";
             var seats = windblown ? new Vector2[points.Length] : null;
             var indices = new int[group.Length * 6];
             for (int i = 0; i < group.Length; i++)
             {
                 var mesh = group[i].Mesh;
                 int x = i % cols, y = i / cols;
-                DecorScatterContact.Rasterize(mesh, pixels.AsSpan((y * stride + x) * size), stride);
                 var lo = mesh.BoundsMin;
                 var hi = mesh.BoundsMax;
                 float h = lo.Z + DecorSurfaceSkinBuilder.DefaultNormalOffset + .011f;

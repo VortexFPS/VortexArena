@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Decor;
@@ -146,6 +147,7 @@ public sealed partial class DecorRenderer : Node3D
     private VmapDocument? _document;
     private AssetSystem? _assets;
     private DecorMeshBatchResult _batchResult = DecorMeshBatchResult.Empty;
+    private Prepared? _prepared; // only while a solution is being applied
     private MapLighting _mapLighting;
     private bool Enhanced => _mapLighting.Path == LightingPath.Enhanced;
     private DecorLightingPreviewConfig _lightingConfig = DecorLightingPreviewConfig.Empty;
@@ -248,6 +250,22 @@ public sealed partial class DecorRenderer : Node3D
         IReadOnlySet<int>? authoredLightRoomIds = null,
         float previewBrightnessScale = 1f,
         VmapBakedCache? baked = null)
+        => ApplySolution(solution, null, doc, assets, worldEnvironment, sceneSun, keepCustomLights,
+            maxDynamicPreviewLights, authoredLightRoomIds, previewBrightnessScale, baked);
+
+    /// <param name="prepared">Work already done for this solution, or null to do it here and now.</param>
+    internal void ApplySolution(
+        DecorSolution? solution,
+        Prepared? prepared,
+        VmapDocument? doc,
+        AssetSystem? assets = null,
+        Godot.Environment? worldEnvironment = null,
+        DirectionalLight3D? sceneSun = null,
+        bool keepCustomLights = false,
+        int maxDynamicPreviewLights = DecorLightingPreviewConfig.DefaultMaxDynamicPreviewLights,
+        IReadOnlySet<int>? authoredLightRoomIds = null,
+        float previewBrightnessScale = 1f,
+        VmapBakedCache? baked = null)
     {
         EnsureContainerNodes();
 
@@ -283,39 +301,37 @@ public sealed partial class DecorRenderer : Node3D
         _solidDiagnosticBuilt = false;
 
         // Index pieces for O(1) highlight lookup.
-        for (int i = 0; i < solution.Pieces.Count; i++)
-        {
-            DecorSolvedPiece p = solution.Pieces[i];
-            if (p is not null && !string.IsNullOrEmpty(p.PieceId))
-                _piecesById[p.PieceId] = p;
-        }
+        foreach (var (id, piece) in PiecesById(solution)) _piecesById[id] = piece;
 
-        // Reuse the skin atlas for mounted objects before building their materials.
-        DecorSkinBatch[] skins;
-        using (LoadTimeline.Phase("decor.skin.atlas"))
-            skins = doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
-        using (LoadTimeline.Phase("decor.contact"))
-            if (Enhanced && skins.Length > 0 && solution.Pieces.Count != 0) PrepareContact(skins);
+        // The map's lighting settings can change while a preview is being prepared.
+        bool surroundings = Enhanced && EnhancedShadows.Forward && !_lightingConfig.PreserveOriginalMapLights;
+        if (prepared is null || !ReferenceEquals(prepared.Solution, solution) || prepared.Lighting != _mapLighting ||
+            surroundings && !prepared.HasSurroundings)
+            prepared = Prepared.Build(solution, doc, _mapLighting, surroundings, baked);
+        _prepared = prepared;
+        var skins = prepared.Skins;
+        if (prepared.Contact is { } contact) BindContact(contact);
 
         // 1. Batched kit geometry meshes (1 draw call per unique material/grade/flags per room).
-        using (LoadTimeline.Phase("decor.kit.batch"))
-            _batchResult = DecorMeshBatcher.BatchSolution(solution);
+        _batchResult = prepared.Batches;
         using (LoadTimeline.Phase("decor.kit.upload"))
-            BuildKitGeometryNodes(_batchResult, assets);
-        using (LoadTimeline.Phase("decor.scatter"))
-            BuildScatterContacts(solution);
+            BuildKitGeometryNodes(prepared, assets);
+        using (LoadTimeline.Phase("decor.scatter.upload"))
+            BuildScatterContacts(prepared);
 
         // 2. Surface material / weathering overlays + ResolvedSurfaceMaterials dictionary.
         using (LoadTimeline.Phase("decor.skin.upload"))
-            BuildSurfaceMaterialsAndOverlays(solution, doc, assets, skins);
+            BuildSurfaceMaterialsAndOverlays(solution, doc, assets, prepared);
 
         // 3. Budgeted dynamic preview lights + complete P3 bake light config.
-        _airTrace = null;
+        _airTrace = prepared.Air;
         using (LoadTimeline.Phase("decor.lighting"))
             BuildDynamicPreviewLights(_lightingConfig, skins);
         _airTrace = null;
-        using (LoadTimeline.Phase("decor.reflections"))
-            CaptureSurroundings(skins, baked);
+        if (surroundings)
+            using (LoadTimeline.Phase("decor.reflections.upload"))
+                ShowSurroundings(prepared);
+        _prepared = null;
         if (skins.Length > 0) BuildContactShadows();
 
         // 4. Re-apply active compare mode, cutaway, and piece highlight cleanly.
@@ -607,30 +623,18 @@ public sealed partial class DecorRenderer : Node3D
         }
     }
 
-    private void BuildKitGeometryNodes(DecorMeshBatchResult batchResult, AssetSystem? assets)
+    private void BuildKitGeometryNodes(Prepared prepared, AssetSystem? assets)
     {
+        var batchResult = prepared.Batches;
         if (batchResult.Batches.Count == 0)
             return;
 
         var roomNodes = new Dictionary<int, Node3D>();
-        var finishes = new Dictionary<(int Room, int District), DecorFinish>();
-        var districts = new Dictionary<int, DecorFinish>();
         var casters = new Dictionary<Node3D, (List<Vector3> Points, List<int> Indices)>();
-        if (_solution != null)
-        {
-            foreach (var run in _solution.Surfaces)
-                if (run.Finish.Material is not (DecorMaterialSet.None or DecorMaterialSet.Rock or DecorMaterialSet.Soil) && run.SurfaceRole is
-                    SurfaceRole.WallMain or SurfaceRole.WallLower or SurfaceRole.WallUpper)
-                {
-                    finishes.TryAdd((run.RoomId, run.Finish.District), run.Finish);
-                    districts.TryAdd(run.Finish.District, run.Finish);
-                }
-        }
-
         for (int i = 0; i < batchResult.Batches.Count; i++)
         {
             DecorMeshBatch batch = batchResult.Batches[i];
-            if (batch.MergedMesh.IsEmpty)
+            if (prepared.KitMeshes[i] is not { } kit)
                 continue;
 
             if (!roomNodes.TryGetValue(batch.RoomId, out Node3D? roomNode))
@@ -640,15 +644,9 @@ public sealed partial class DecorRenderer : Node3D
                 roomNodes[batch.RoomId] = roomNode;
             }
 
-            // A piece may stand in a district that has no wall in its own room.
-            if (!finishes.TryGetValue((batch.RoomId, batch.Key.District), out var finish)
-                && districts.TryGetValue(batch.Key.District, out finish))
-                finish = finish with { Levels = finishes.FirstOrDefault(f => f.Key.Room == batch.RoomId, new(default, finish)).Value.Levels };
-            ArrayMesh? arrayMesh = UploadBatchArrayMesh(batch, finish.Levels.X, out bool sways);
-            if (arrayMesh is null)
-                continue;
-
-            ShaderMaterial material = CreateBatchMaterial(batch, assets, finish);
+            ArrayMesh arrayMesh = UploadKitMesh(kit);
+            bool sways = kit.Sways;
+            ShaderMaterial material = CreateBatchMaterial(batch, assets, prepared.Finishes[i]);
             if (sways && material.Shader == EditorDecorShader.FixedLitInstance) material.Shader = EditorDecorShader.LitInstance;
             _activeMaterials.Add(material);
             if (!batch.IsGlass) _surfaceMaterials.Add(material);
@@ -668,7 +666,9 @@ public sealed partial class DecorRenderer : Node3D
             if (!sways && !batch.IsSoft)
             {
                 if (!casters.TryGetValue(roomNode, out var caster)) casters[roomNode] = caster = ([], []);
-                CollectCasters(batch, caster.Points, caster.Indices);
+                int shift = caster.Points.Count;
+                caster.Points.AddRange(kit.CasterPoints);
+                foreach (int index in kit.CasterIndices) caster.Indices.Add(index + shift);
                 continue;
             }
             // Leaves move in the picture and rest in the shadow maps, so a lamp near them keeps its map.
@@ -709,215 +709,16 @@ public sealed partial class DecorRenderer : Node3D
         }
     }
 
-    /// <summary>Add the pieces of a batch that stand far enough off their surface to throw a visible shadow.
-    /// The bake and the contact pass already shade the lines beside flatter ones.</summary>
-    private void CollectCasters(DecorMeshBatch batch, List<Vector3> points, List<int> indices)
+    private static ArrayMesh UploadKitMesh(KitArrays kit)
     {
-        const float shallow = 2f;
-        var source = batch.MergedMesh;
-        foreach (var range in batch.PieceRanges)
-        {
-            int last = range.VertexStart + range.VertexCount;
-            if (_piecesById.TryGetValue(range.PieceId, out var piece) && piece.AnchorNormal.LengthSquared() > .5f)
-            {
-                float depth = 0;
-                for (int i = range.VertexStart; i < last; i++)
-                    depth = Math.Max(depth, Math.Abs(NVec3.Dot(source.Vertices[i] - piece.AnchorPos, piece.AnchorNormal)));
-                if (depth < shallow) continue;
-            }
-            int shift = points.Count - range.VertexStart;
-            for (int i = range.VertexStart; i < last; i++) points.Add(Coords.ToGodot(source.Vertices[i]));
-            for (int i = range.IndexStart; i < range.IndexStart + range.IndexCount; i++) indices.Add(source.Indices[i] + shift);
-        }
-    }
-
-    private ArrayMesh? UploadBatchArrayMesh(DecorMeshBatch batch, float ground, out bool sways)
-    {
-        sways = false;
-        batch.BuildGodotSpaceBuffers(
-            out NVec3[] pos,
-            out NVec3[] norm,
-            out NVec2[] uvs,
-            out NVec4[] cols,
-            out int[] idx);
-
-        if (pos.Length == 0 || idx.Length < 3)
-            return null;
-
-        var gPos = new Vector3[pos.Length];
-        var gNorm = new Vector3[pos.Length];
-        var gUv = new Vector2[pos.Length];
-        var gUv2 = new Vector2[pos.Length];
-        var gCol = new Color[pos.Length];
-
-        for (int i = 0; i < pos.Length; i++)
-        {
-            gPos[i] = new Vector3(pos[i].X, pos[i].Y, pos[i].Z);
-            gNorm[i] = new Vector3(norm[i].X, norm[i].Y, norm[i].Z);
-            gUv[i] = new Vector2(uvs[i].X, uvs[i].Y);
-            gCol[i] = new Color(cols[i].X, cols[i].Y, cols[i].Z, cols[i].W);
-        }
-
-        // Kit meshes have no painted mask. Encode flexibility in UV2.x and the
-        // foliage flag in UV2.y per piece, even when batched alongside other props.
-        foreach (var range in batch.PieceRanges)
-        {
-            if (!_piecesById.TryGetValue(range.PieceId, out var piece)) continue;
-            if (piece.TargetClass is DecorTargetClass.Panel or DecorTargetClass.WallFoot
-                or DecorTargetClass.WallHead or DecorTargetClass.Doorway or DecorTargetClass.Window
-                or DecorTargetClass.WallField)
-            {
-                // Sub-half values mark rigid parts. Carry the finish through every
-                // miter, ramp and round, including a change of support polygon.
-                bool hearth = piece.AnchorKey.Contains(":hearth:",StringComparison.Ordinal);
-                bool clutch = _solution?.ThemeId == "hive" && piece.AnchorKey.Contains(":sleeve:",StringComparison.Ordinal);
-                float trim = piece.TargetClass switch
-                {
-                    DecorTargetClass.WallHead => -.25f,
-                    DecorTargetClass.WallFoot => .25f,
-                    DecorTargetClass.Doorway => -.125f,
-                    _ => 0,
-                };
-                // The whole opening shares a crop and glass aspect, including
-                // the areas between physical mullions. Positive X is unused on rigid trim.
-                var size = piece.BoundsMax-piece.BoundsMin;
-                if (piece.TargetClass == DecorTargetClass.WallField)
-                {
-                    // A bay holds more than its window: wainscot, sill and planting.
-                    NVec3 low = new(float.MaxValue), high = new(float.MinValue);
-                    for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
-                        if (Math.Abs(cols[i].W-.4375f)<.001f)
-                        {
-                            low = NVec3.Min(low,batch.MergedMesh.Vertices[i]);
-                            high = NVec3.Max(high,batch.MergedMesh.Vertices[i]);
-                        }
-                    if (high.X >= low.X) size = high-low;
-                }
-                float aspect = Math.Clamp(Math.Max(size.X,size.Y)/Math.Max(1,size.Z),.38f,7f);
-                int phase = ((int)Math.Round(piece.AnchorPos.X*.07f + piece.AnchorPos.Y*.23f + piece.AnchorPos.Z*.19f)) & 31;
-                // Vary the view by height in the building, never by draw order.
-                if (piece.BoundsMin.Z < ground + 180f) phase += 32;
-                // Negative X on rigid trim carries proximity to the mounting surface.
-                // Keep fixture, lens and foliage semantics distinct in the same batch.
-                for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
-                {
-                    if (clutch && gUv[i].X >= DecorKitGeometry.PodUvOffset)
-                    {
-                        bool skin = gUv[i].X >= DecorKitGeometry.MembraneUvOffset;
-                        gUv[i].X -= skin ? DecorKitGeometry.MembraneUvOffset : DecorKitGeometry.PodUvOffset;
-                        gUv2[i] = new Vector2(0,skin ? 4 : 3);
-                        continue;
-                    }
-                    float depth = NVec3.Dot(batch.MergedMesh.Vertices[i]-piece.AnchorPos, piece.AnchorNormal);
-                    if (piece.TargetClass is DecorTargetClass.Panel or DecorTargetClass.WallField && Math.Abs(cols[i].W-.4375f)<.001f)
-                    {
-                        gUv2[i] = new Vector2(phase*8+aspect,0);
-                        continue;
-                    }
-                    gUv2[i] = cols[i].W == 0 && piece.TargetClass == DecorTargetClass.Panel
-                        ? new Vector2(1.1f,hearth ? -3f : -1f) : new Vector2(-Math.Clamp(1-depth/4,0,1),trim);
-                }
-            }
-            if (piece.EmitsLight && piece.LayerKind == DecorKitRuleKind.LightFixture)
-            {
-                // Fixture meshes use bright vertex colours for the lens, muted ones for the housing.
-                for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
-                {
-                    var c = cols[i];
-                    if (piece.ProfileOrModuleId=="bio_pod_lamp")
-                    {
-                        if (gUv[i].X>=DecorKitGeometry.PodUvOffset)
-                        {
-                            gUv[i].X-=DecorKitGeometry.PodUvOffset;
-                            gUv2[i]=new Vector2(0,3);
-                        }
-                        continue;
-                    }
-                    if (MathF.Max(c.X, MathF.Max(c.Y, c.Z)) < 0.76f) continue;
-                    var hue = piece.LightColor;
-                    if (piece.ProfileOrModuleId == "ceiling_pendant" && _solution?.ThemeId is
-                        "dojo" or "cathedral" or "stone_keep" or "infernal" or "sun_temple" or "brassworks")
-                        hue *= new NVec3(1,.66f,.36f);
-                    // Broad diffusers are painted darker than bare flames and bulbs, and glow less.
-                    hue *= MathF.Min(1, MathF.Max(c.X, MathF.Max(c.Y, c.Z)));
-                    gCol[i] = new Color(hue.X, hue.Y, hue.Z);
-                    gUv2[i] = new Vector2(Math.Min(piece.LightIntensity, 2f), -2);
-                }
-            }
-            if (DecorKitGeometry.IsScatterProp(piece.ProfileOrModuleId))
-            {
-                // Placement and picking use the true brush. The visible skin is a
-                // fraction higher and otherwise clips the base of curled leaves.
-                float kind = piece.ProfileOrModuleId switch
-                {
-                    "workshop_spill" => 1,
-                    "spore_litter" => 2,
-                    _ => 0,
-                };
-                for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
-                {
-                    gPos[i].Y += DecorSurfaceSkinBuilder.DefaultNormalOffset + .025f;
-                    if (kind == 2 && gUv[i].X >= DecorKitGeometry.PodUvOffset)
-                    {
-                        gUv[i].X -= DecorKitGeometry.PodUvOffset;
-                        gUv2[i] = new Vector2(0, 3);
-                    }
-                    else gUv2[i] = new Vector2(kind, .5f);
-                }
-                continue;
-            }
-            if (!DecorKitGeometry.IsOrganicProp(piece.ProfileOrModuleId)) continue;
-            // The root line of a curtain can extend hundreds of units from its anchor.
-            // Its wind weight depends on drop, independent of the width of the ledge.
-            bool fixedGrowth = piece.ProfileOrModuleId is "moss_clump" or "spore_cluster" or "spider_web";
-            bool vertical = piece.ProfileOrModuleId is "hanging_vines" or "alien_tendrils" or "grass_tuft";
-            var span = piece.BoundsMax - piece.BoundsMin;
-            float reach = MathF.Max(1f, vertical ? span.Z : span.Length());
-            for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
-            {
-                var offset = batch.MergedMesh.Vertices[i] - piece.AnchorPos;
-                float distance = vertical ? MathF.Abs(offset.Z) : offset.Length();
-                float weight = fixedGrowth ? 0f : Math.Clamp(distance / reach, 0, 1);
-                if (piece.ProfileOrModuleId is "hanging_vines" or "moss_clump" &&
-                    gUv[i].X >= DecorKitGeometry.BarkUvOffset)
-                {
-                    // A woody aerial root has a rigid trunk. Wind only moves
-                    // the individual sprays attached along its length.
-                    gUv[i].X -= DecorKitGeometry.BarkUvOffset;
-                    gUv2[i] = new Vector2(0, 5f);
-                    continue;
-                }
-                if (piece.ProfileOrModuleId == "alien_tendrils" && gUv[i].X >= DecorKitGeometry.MembraneUvOffset)
-                {
-                    gUv[i].X -= DecorKitGeometry.MembraneUvOffset;
-                    gUv2[i] = new Vector2(weight * weight, 4f);
-                    continue;
-                }
-                if (piece.ProfileOrModuleId is "alien_tendrils" or "spore_cluster" &&
-                    gUv[i].X >= DecorKitGeometry.PodUvOffset)
-                {
-                    gUv[i].X -= DecorKitGeometry.PodUvOffset;
-                    gUv2[i] = new Vector2(weight * weight, 3f);
-                    continue;
-                }
-                bool blade = piece.ProfileOrModuleId is "hanging_vines" or "ivy_patch" or "fern_cluster" or "moss_clump"
-                    && gUv[i].X >= DecorKitGeometry.LeafUvOffset;
-                if (blade) gUv[i].X -= DecorKitGeometry.LeafUvOffset;
-                gUv2[i] = new Vector2(weight * weight, blade ? 2f : 1f);
-            }
-        }
-
-        // The same test as the vertex stage of the shader.
-        foreach (var flex in gUv2) sways |= flex.X != 0 && flex.Y is > .75f and < 4.5f;
-
         using var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
-        arrays[(int)Mesh.ArrayType.Vertex] = gPos;
-        arrays[(int)Mesh.ArrayType.Normal] = gNorm;
-        arrays[(int)Mesh.ArrayType.TexUV] = gUv;
-        arrays[(int)Mesh.ArrayType.TexUV2] = gUv2;
-        arrays[(int)Mesh.ArrayType.Color] = gCol;
-        arrays[(int)Mesh.ArrayType.Index] = idx;
+        arrays[(int)Mesh.ArrayType.Vertex] = kit.Points;
+        arrays[(int)Mesh.ArrayType.Normal] = kit.Normals;
+        arrays[(int)Mesh.ArrayType.TexUV] = kit.Uv1;
+        arrays[(int)Mesh.ArrayType.TexUV2] = kit.Uv2;
+        arrays[(int)Mesh.ArrayType.Color] = kit.Colors;
+        arrays[(int)Mesh.ArrayType.Index] = kit.Indices;
 
         var mesh = new ArrayMesh();
         mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
@@ -1052,8 +853,9 @@ public sealed partial class DecorRenderer : Node3D
     }
 
     private void BuildSurfaceMaterialsAndOverlays(DecorSolution solution, VmapDocument? doc, AssetSystem? assets,
-        IReadOnlyList<DecorSkinBatch> skins)
+        Prepared prepared)
     {
+        var skins = prepared.Skins;
         if (solution.Surfaces.Count == 0)
             return;
 
@@ -1074,8 +876,9 @@ public sealed partial class DecorRenderer : Node3D
             using var image = Image.CreateFromData(survey.Width, survey.Height, false, Image.Format.Rgba8, survey.Rgba);
             plan = ImageTexture.CreateFromImage(image);
         }
-        foreach (var batch in skins)
+        for (int page = 0; page < skins.Length; page++)
         {
+            var batch = skins[page];
             var surface = batch.Runs[0];
             var mat = CreateSurfaceMaterial(surface, assets, batch.Atlas, batch.Size);
             if (courses is { } z && surface.Finish.Palette is
@@ -1097,9 +900,9 @@ public sealed partial class DecorRenderer : Node3D
             if (batch.Skin.SurfaceAttributes.Count != 0) mat.SetShaderParameter("surface_attributes",true);
             if (returns.Length != 0 && surface.Finish.Material != DecorMaterialSet.None)
                 BindPortalPaint(mat, batch.Skin, returns);
-            ArrayMesh? skinMesh = UploadSurfaceSkinMesh(batch.Skin);
-            if (skinMesh is null)
+            if (prepared.SkinMeshes[page] is not { } arrays)
                 continue;
+            ArrayMesh skinMesh = UploadSurfaceSkinMesh(arrays);
 
             // Render-only thin offset skin over brush faces — zero collision created (D14).
             var inst = new MeshInstance3D
@@ -1140,9 +943,9 @@ public sealed partial class DecorRenderer : Node3D
 
     // Lazily built on the render host's main thread. A theme switch reuses the GPU pair
     // across all its rooms, including the small atlas pages of highly fragmented maps.
-    private static readonly Dictionary<DecorMaterialSet, (ImageTexture Color, ImageTexture Relief)> MaterialMaps = new();
+    private static readonly ConcurrentDictionary<DecorMaterialSet, (ImageTexture Color, ImageTexture Relief)> MaterialMaps = new();
 
-    private static void BindMaterialMaps(ShaderMaterial mat, DecorMaterialSet set)
+    private void BindMaterialMaps(ShaderMaterial mat, DecorMaterialSet set)
     {
         if (set == DecorMaterialSet.None) return;
         // Soil lies on rock, and rock shows through it.
@@ -1152,21 +955,22 @@ public sealed partial class DecorRenderer : Node3D
         mat.SetShaderParameter(EditorDecorShader.HasMaterialParam, true);
     }
 
-    private static (ImageTexture Color, ImageTexture Relief) MaterialMapsOf(DecorMaterialSet set)
+    private (ImageTexture Color, ImageTexture Relief) MaterialMapsOf(DecorMaterialSet set)
     {
         if (!MaterialMaps.TryGetValue(set, out var pair))
         {
-            DecorMaterials maps;
-            using (LoadTimeline.Phase("decor.material.generate"))
-                maps = DecorMaterials.Generate(set);
+            DecorMaterials? maps = null;
+            if (_prepared?.Materials.TryGetValue(set, out maps) != true)
+                using (LoadTimeline.Phase("decor.material.generate"))
+                    maps = DecorMaterials.Generate(set);
             ImageTexture Texture(byte[] bytes)
             {
-                using var image = Image.CreateFromData(maps.Size, maps.Size, false, Image.Format.Rgba8, bytes);
+                using var image = Image.CreateFromData(maps!.Size, maps.Size, false, Image.Format.Rgba8, bytes);
                 image.GenerateMipmaps();
                 return ImageTexture.CreateFromImage(image);
             }
             using (LoadTimeline.Phase("decor.material.upload"))
-                MaterialMaps[set] = pair = (Texture(maps.ColorMetal), Texture(maps.NormalHeightRough));
+                MaterialMaps[set] = pair = (Texture(maps!.ColorMetal), Texture(maps.NormalHeightRough));
         }
         return pair;
     }
@@ -1274,47 +1078,22 @@ public sealed partial class DecorRenderer : Node3D
         return ImageTexture.CreateFromImage(img);
     }
 
-    private static ArrayMesh? UploadSurfaceSkinMesh(DecorSurfaceSkinMesh skin)
+    private static ArrayMesh UploadSurfaceSkinMesh(SkinArrays skin)
     {
-        int vc = skin.VerticesQuake.Count;
-        int ic = skin.Indices.Count;
-        if (vc == 0 || ic < 3)
-            return null;
-
-        var gPos = new Vector3[vc];
-        var gNorm = new Vector3[vc];
-        var gUv1 = new Vector2[vc];
-        var gUv2 = new Vector2[vc];
-        var indices = new int[ic];
-
-        for (int i = 0; i < vc; i++)
-        {
-            gPos[i] = Coords.ToGodot(skin.VerticesQuake[i]);
-            gNorm[i] = Coords.ToGodot(skin.NormalsQuake[i]).Normalized();
-            gUv1[i] = new Vector2(skin.Uv1[i].X, skin.Uv1[i].Y);
-            gUv2[i] = new Vector2(skin.Uv2[i].X, skin.Uv2[i].Y);
-        }
-
-        for (int i = 0; i < ic; i++)
-            indices[i] = skin.Indices[i];
-
         using var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
-        arrays[(int)Mesh.ArrayType.Vertex] = gPos;
-        arrays[(int)Mesh.ArrayType.Normal] = gNorm;
-        arrays[(int)Mesh.ArrayType.TexUV] = gUv1;
-        arrays[(int)Mesh.ArrayType.TexUV2] = gUv2;
-        if (skin.SurfaceAttributes.Count == vc)
-            arrays[(int)Mesh.ArrayType.Color] = skin.SurfaceAttributes.Select(q => new Color(q.X,q.Y,q.Z,q.W)).ToArray();
-        arrays[(int)Mesh.ArrayType.Index] = indices;
+        arrays[(int)Mesh.ArrayType.Vertex] = skin.Points;
+        arrays[(int)Mesh.ArrayType.Normal] = skin.Normals;
+        arrays[(int)Mesh.ArrayType.TexUV] = skin.Uv1;
+        arrays[(int)Mesh.ArrayType.TexUV2] = skin.Uv2;
+        if (skin.Attributes != null) arrays[(int)Mesh.ArrayType.Color] = skin.Attributes;
+        arrays[(int)Mesh.ArrayType.Index] = skin.Indices;
 
         var mesh = new ArrayMesh();
         Mesh.ArrayFormat format = 0;
-        if (skin.Plan.Count == vc)
+        if (skin.Plan != null)
         {
-            var plan = new float[vc * 4];
-            for (int i = 0; i < vc; i++) skin.Plan[i].CopyTo(plan, i * 4);
-            arrays[(int)Mesh.ArrayType.Custom0] = plan;
+            arrays[(int)Mesh.ArrayType.Custom0] = skin.Plan;
             format = (Mesh.ArrayFormat)((long)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift);
         }
         mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, flags: format);

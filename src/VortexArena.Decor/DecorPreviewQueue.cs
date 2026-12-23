@@ -8,39 +8,61 @@ namespace VortexArena.Decor;
 /// </summary>
 public sealed class DecorPreviewQueue
 {
-    private readonly VmapDocument _snapshot = new();
+    private readonly VmapDocument _snapshot;
+    private VmapDocument? _solids;
     private readonly InterpretedMap _map;
     private DecorFieldSampler? _fields;
     private Task<Result>? _active;
-    private Request? _latest;
+    private volatile Request? _latest;
 
     private sealed record Request(DecorRecipeState Recipe, DecorThemePack Theme, DecorThemeCatalog Catalog,
-        DecorFairnessSettings Settings, int? Room, DecorSolution? Existing);
+        DecorFairnessSettings Settings, int? Room, DecorSolution? Existing,
+        Func<VmapDocument, DecorSolution, object?>? Prepare);
 
-    public sealed record Result(DecorSolution? Solution, Exception? Error);
+    /// <param name="Prepared">What the request's last stage made of the solution, or null.</param>
+    public sealed record Result(DecorSolution? Solution, Exception? Error, object? Prepared = null,
+        Exception? PrepareError = null);
 
     public DecorPreviewQueue(VmapDocument source, InterpretedMap map)
     {
         _map = map;
         // No mutable editor document, Godot object or live brush is touched from the worker.
-        foreach (var b in source.Brushes) _snapshot.Brushes.Add(b.Clone());
-        foreach (var p in source.Patches) _snapshot.Patches.Add(p.Clone());
-        foreach (var e in source.Entities) _snapshot.Entities.Add(e.Clone());
-        if (source.Blocks.TotalBlockCount > 0)
+        _snapshot = DecorInterpretJob.Capture(source);
+    }
+
+    /// <summary>Solve against the copy an interpretation already made, instead of copying the map again.</summary>
+    public DecorPreviewQueue(DecorInterpretJob.Result interpreted)
+    {
+        _map = interpreted.Map;
+        _snapshot = interpreted.Snapshot;
+    }
+
+    // Worker only: the map with its blocks expressed as brushes.
+    private VmapDocument Solids()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.AddRange(_snapshot.Brushes);
+        doc.Patches.AddRange(_snapshot.Patches);
+        doc.Entities.AddRange(_snapshot.Entities);
+        if (_snapshot.Blocks.TotalBlockCount > 0)
         {
             int id = -1;
-            _snapshot.Brushes.AddRange(VmapBlockConvert.BuildBrushes(source.Blocks, () => id--));
+            doc.Brushes.AddRange(VmapBlockConvert.BuildBrushes(_snapshot.Blocks, () => id--));
         }
+        return doc;
     }
 
     public bool Pending => _active != null;
 
+    /// <param name="prepare">Optional last stage on the worker: work the display needs, from the map copy and its
+    /// solution. A superseded request skips it. If it fails, the solution still arrives, without prepared data.</param>
     public void Submit(DecorRecipeState recipe, DecorThemePack theme, DecorThemeCatalog catalog,
-        DecorFairnessSettings settings, int? room = null, DecorSolution? existing = null)
+        DecorFairnessSettings settings, int? room = null, DecorSolution? existing = null,
+        Func<VmapDocument, DecorSolution, object?>? prepare = null)
     {
         // Coalescing multiple edits can invalidate more than one room.
         var request = new Request(recipe.Clone(), theme, catalog, settings,
-            Pending ? null : room, Pending ? null : existing);
+            Pending ? null : room, Pending ? null : existing, prepare);
         if (Pending) _latest = request;
         else Start(request);
     }
@@ -62,13 +84,22 @@ public sealed class DecorPreviewQueue
         {
             try
             {
-                _fields ??= new DecorFieldSampler(_snapshot, _map);
+                var doc = _solids ??= Solids();
+                _fields ??= new DecorFieldSampler(doc, _map);
                 var solution = request.Room is int room && request.Existing != null
-                    ? DecorSolver.SolveRoom(_snapshot, _map, room, request.Theme, request.Existing,
+                    ? DecorSolver.SolveRoom(doc, _map, room, request.Theme, request.Existing,
                         _fields, request.Recipe, request.Catalog, request.Settings)
-                    : DecorSolver.Solve(_snapshot, _map, request.Theme, request.Recipe,
+                    : DecorSolver.Solve(doc, _map, request.Theme, request.Recipe,
                         _fields, request.Catalog, request.Settings);
-                return new Result(solution, null);
+                if (request.Prepare is null || _latest != null) return new Result(solution, null);
+                try
+                {
+                    return new Result(solution, null, request.Prepare(_snapshot, solution));
+                }
+                catch (Exception error)
+                {
+                    return new Result(solution, null, null, error);
+                }
             }
             catch (Exception error)
             {

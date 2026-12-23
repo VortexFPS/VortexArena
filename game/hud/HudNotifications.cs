@@ -106,6 +106,14 @@ public sealed class HudNotifications
 
     public HudNotifications(Hud hud) => _hud = hud ?? throw new ArgumentNullException(nameof(hud));
 
+    // cl_announcer_maptime is this player's choice; the server announces both minutes to everyone.
+    private static bool WantsTimeWarning(Notification? notif)
+    {
+        int minute = notif?.Name switch { "REMAINING_MIN_1" => 1, "REMAINING_MIN_5" => 5, _ => 0 };
+        return minute == 0 || VortexArena.Server.AnnouncerController.Wanted(
+            (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_announcer_maptime"), minute);
+    }
+
     // =====================================================================================
     //  Entry point — one decoded notification (from ClientNet or the local sink)
     // =====================================================================================
@@ -136,7 +144,7 @@ public sealed class HudNotifications
             case MsgType.Annce:
                 // QC Create_Notification_Entity_Annce (all.qc:402) + Local_Notification (all.qc:1193): honor
                 // notification_ANNCE_* (0=never, 1=gentle-off, 2=always) and notif.Queuetime (nent_queuetime).
-                if (NotificationRouting.ShouldPlayAnnouncer(notif,
+                if (WantsTimeWarning(notif) && NotificationRouting.ShouldPlayAnnouncer(notif,
                         name => VortexArena.Game.Menu.MenuState.Cvars.GetString(name)))
                     PlayAnnouncer(!string.IsNullOrEmpty(text) ? text : notif?.Sound ?? "", notif?.Queuetime ?? 0f);
                 break;

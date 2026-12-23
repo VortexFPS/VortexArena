@@ -36,8 +36,6 @@ public sealed partial class DecorRenderer
         GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
     }
 
-    private readonly List<ShaderMaterial> _surfaceMaterials = new();
-
     // Look for a clear route to an actual floor across the room. A steep fixed
     // angle often colours only the narrow lip of the window's own balcony.
     private Vector3 WindowDirection(DecorWindowCast cast, IReadOnlyList<DecorSkinBatch> skins)

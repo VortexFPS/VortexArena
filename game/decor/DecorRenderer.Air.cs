@@ -147,6 +147,5 @@ public sealed partial class DecorRenderer
         GD.Print($"[MapLighting] {name} span {length:F1}");
     }
 
-    private LightTrace? _airTrace;
     private static Shader? _airShader;
 }

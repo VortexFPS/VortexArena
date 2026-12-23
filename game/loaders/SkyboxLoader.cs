@@ -121,7 +121,7 @@ public static class SkyboxLoader
     /// Q3 sky shader name (e.g. <c>textures/skies/calm_sea</c>, resolved through its <c>skyParms</c> far box)
     /// or a direct skybox base path (e.g. <c>env/calm_sea/calm_sea</c>). Returns null if empty or not found.
     /// </summary>
-    public static Sky? TryBuildByName(string? skyIdOrShader, AssetSystem? assets)
+    public static Sky? TryBuildByName(string? skyIdOrShader, AssetSystem? assets, int maxDop = -1)
     {
         if (string.IsNullOrWhiteSpace(skyIdOrShader) || assets is null)
             return null;
@@ -134,7 +134,7 @@ public static class SkyboxLoader
             boxName = farBox.Trim();
         }
 
-        return Build(boxName, assets);
+        return Build(boxName, assets, maxDop);
     }
 
     /// <summary>
@@ -144,9 +144,9 @@ public static class SkyboxLoader
     public static string ResolveSkyName(BspData bsp, AssetSystem assets)
         => SkyboxPaths.ResolveName(bsp, assets.GetShader);
 
-    private static Sky? Build(string name, AssetSystem assets)
+    private static Sky? Build(string name, AssetSystem assets, int maxDop = -1)
     {
-        Image[]? faces = LoadFaces(name, assets);
+        Image[]? faces = LoadFaces(name, assets, maxDop);
         if (faces is null)
         {
             GD.PrintErr($"[Skybox] '{name}': could not load all 6 faces; using fallback sky.");

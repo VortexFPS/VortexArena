@@ -138,6 +138,21 @@ public sealed class DecorOrderTests(DressedMaps maps, ITestOutputHelper log) : I
     }
 
     [Fact]
+    public void EmblemsMarkAFewWallsAndTheRestIsPanelling()
+    {
+        foreach (var m in maps.All)
+        {
+            var fields = m.Solved.Pieces.Where(p => Slot(p, "bay", "crest")).ToArray();
+            var marks = fields.Where(p => p.Emblem || Slot(p, "crest")).Select(p => (p.PieceId, At: (p.BoundsMin + p.BoundsMax) / 2)).ToArray();
+            log.WriteLine($"{m}: {marks.Length} emblems and centrepieces on {fields.Length} fields");
+            Assert.InRange(marks.Length, 2, Math.Max(2, fields.Length / 8));
+            for (int i = 0; i < marks.Length; i++)
+                for (int j = i + 1; j < marks.Length; j++)
+                    Assert.True(Vector3.Distance(marks[i].At, marks[j].At) > 400, $"{m}: {marks[i].PieceId} at {marks[i].At:F0} and {marks[j].PieceId} at {marks[j].At:F0}");
+        }
+    }
+
+    [Fact]
     public void CeilingLampsHangFreeAndApart()
     {
         foreach (var m in maps.All)
@@ -348,10 +363,10 @@ public sealed class DecorOrderTests(DressedMaps maps, ITestOutputHelper log) : I
         for (int motif = 0; motif < DecorKitGeometry.OrderMotifs; motif++)
             foreach (float width in new[] { 15f, 28, 64, 112, 200, 420 })
                 foreach (float height in new[] { 18f, 40, 72, 128, 288, 640 })
-                    foreach (bool accent in new[] { false, true })
+                    foreach (var (accent, figure) in new[] { (false, false), (false, true), (true, true) })
                     {
                         var at = new OrderLevels(0, 8, height > 90 ? 44 : 0, height - 8, height);
-                        var bay = DecorKitGeometry.GenerateBay(order, Vector3.Zero, Vector3.UnitX, Vector3.UnitY, 0, width, 6, at, Paint, motif, accent, "test", DecorColorGrade.Identity, 64);
+                        var bay = DecorKitGeometry.GenerateBay(order, Vector3.Zero, Vector3.UnitX, Vector3.UnitY, 0, width, 6, at, Paint, motif, accent, "test", DecorColorGrade.Identity, 64, figure: figure);
                         Check(bay, $"{order} {motif} {width}x{height}");
                         if (bay.Vertices.Count == 0) continue;
                         Assert.True(bay.BoundsMin.X >= -.5f && bay.BoundsMax.X <= width + .5f && bay.BoundsMin.Z >= -.1f && bay.BoundsMax.Z <= height + .1f,

@@ -66,6 +66,8 @@ public static partial class DecorSolver
     private sealed record Bay(float From, float To, int Motif, RoomSolveContext Ctx)
     {
         public bool Accent { get; set; }
+        /// <summary>The field carries the emblem of its motif, and not only the panelling.</summary>
+        public bool Figure { get; set; }
         /// <summary>Something else fills the field above the rail.</summary>
         public bool Taken { get; set; }
         public float Centre => (From + To) * .5f;
@@ -862,10 +864,38 @@ public static partial class DecorSolver
                     if (left == 0 || !bank.Columns || bank.Slope != 0 || bank.Bays.Count % 2 == 0 || bank.Length < 200) continue;
                     var bay = bank.Bays[bank.Bays.Count / 2];
                     if (bay.Width < 84) continue;
-                    var at = bank.Wall.At(bay.Centre);
+                    var at = Middle(bank, bay);
                     if (taken.Any(t => Vector3.DistanceSquared(t, at) < apart * apart)) continue;
                     taken.Add(at);
                     bay.Accent = true;
+                    left--;
+                }
+            }
+            Figures(taken);
+        }
+
+        // Where the field itself hangs. Two storeys of one wall share a foot, and that foot may lie far below both.
+        private static Vector3 Middle(Bank bank, Bay bay)
+            => bank.Wall.At(bay.Centre) + Vector3.UnitZ * (bank.Wall.Foot(bay.Centre) + (bank.Low + bank.Clear) * .5f);
+
+        // The emblem of a motif follows the same rule at a smaller scale: on the axis of a wall, a few to a room, never two close
+        // together. The panelling goes on without it everywhere else.
+        private void Figures(List<Vector3> centrepieces)
+        {
+            const float apart = 512;
+            var taken = new List<Vector3>(centrepieces);
+            foreach (var room in Walls.SelectMany(w => w.Banks).Where(b => b.Bays.Count % 2 == 1).GroupBy(b => b.Bays[b.Bays.Count / 2].Ctx.Room.Id))
+            {
+                int left = Math.Clamp(1 + (int)(room.First().Bays[0].Ctx.Room.FootprintArea / 200_000), 1, 6);
+                foreach (var bank in room.OrderByDescending(b => b.Length).ThenBy(b => b.Wall.Lines[0].Line.Id))
+                {
+                    if (left == 0) break;
+                    var bay = bank.Bays[bank.Bays.Count / 2];
+                    if (bay.Motif < 0 || bay.Accent || bay.Taken || bay.Width < 64 || bank.Length < 112) continue;
+                    var at = Middle(bank, bay);
+                    if (taken.Any(t => Vector3.DistanceSquared(t, at) < apart * apart)) continue;
+                    taken.Add(at);
+                    bay.Figure = true;
                     left--;
                 }
             }
@@ -920,13 +950,14 @@ public static partial class DecorSolver
                     // Curved walls are drawn flat and then bent.
                     var (along, normal) = wall.Frame(wall.Curved ? 0 : b.Centre);
                     var origin = (wall.Curved ? Vector3.Zero : wall.At(0)) with { Z = wall.Origin.Z + ground };
-                    Emit(b.Ctx, wall.Rule, wall.District, wall.Curved, run, part, slot, wall.At(b.Centre) + Vector3.UnitZ * (ground + levels.Sill), wall.Frame(b.Centre).Normal, (profile, material, grade, uv, paint) =>
+                    var field = Emit(b.Ctx, wall.Rule, wall.District, wall.Curved, run, part, slot, wall.At(b.Centre) + Vector3.UnitZ * (ground + levels.Sill), wall.Frame(b.Centre).Normal, (profile, material, grade, uv, paint) =>
                     {
                         var mesh = DecorKitGeometry.GenerateBay(profile, origin, along, normal, b.From, b.To, 3, levels, paint,
                             b.Taken ? -1 : b.Motif, b.Accent && !b.Taken, material, grade, uv, rise, pitch, outline,
-                            b.Ctx.Theme.CrestStyle, DecorDeterministicHash.DerivePieceSeed(b.Ctx.MapSeed, run.Id, "crest"));
+                            b.Ctx.Theme.CrestStyle, DecorDeterministicHash.DerivePieceSeed(b.Ctx.MapSeed, run.Id, "crest"), b.Figure);
                         return wall.Curved ? DecorKitGeometry.Bend(mesh, along, normal, wall.Path()) : mesh;
                     });
+                    if (field != null) field.Emblem = b.Figure && !b.Taken;
                 }
             }
             foreach (var f in fittings)
@@ -941,21 +972,22 @@ public static partial class DecorSolver
             float middle = (s.Levels.Base + s.Levels.Top) * .5f;
             Emit(s.Ctx, rule, s.Ctx.DistrictOf(s.Run), true, s.Run, "bay", slot, s.Origin + s.Along * ((s.From + s.To) * .5f) + Vector3.UnitZ * middle + s.Normal * (s.Lean * middle), s.Run.Normal,
                 (profile, material, grade, uv, paint) => DecorKitGeometry.Lean(DecorKitGeometry.GenerateBay(profile, s.Origin, s.Along, s.Normal, s.From, s.To, 3, s.Levels, paint,
-                    s.Motif, false, material, grade, uv, outline: s.Outline), s.Normal, s.Lean, s.Origin.Z));
+                    s.Motif, false, material, grade, uv, outline: s.Outline, figure: false), s.Normal, s.Lean, s.Origin.Z));
         }
 
         // A piece on a bent or leaning wall does not lie in one upright plane, so its relief has to be stated.
-        void Emit(RoomSolveContext ctx, DecorKitRule rule, int district, bool shaped, InterpretedSurfaceRun run, string part, int slot, Vector3 at, Vector3 normal,
+        DecorSolvedPiece? Emit(RoomSolveContext ctx, DecorKitRule rule, int district, bool shaped, InterpretedSurfaceRun run, string part, int slot, Vector3 at, Vector3 normal,
             Func<string, string, DecorColorGrade, float, OrderPaint, DecorMeshData> make)
         {
             var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, "wallrun", run.Id, rule.ProfileOrModuleId, rule.Kind, part, slot);
-            if (!EvaluateCandidateDecision(ctx, rule, anchor, at, masks, overrides, out var edit, out var profile, out bool pinned, out bool swapped, connected: true)) return;
+            if (!EvaluateCandidateDecision(ctx, rule, anchor, at, masks, overrides, out var edit, out var profile, out bool pinned, out bool swapped, connected: true)) return null;
             if (!DecorKitGeometry.IsOrder(profile)) (profile, swapped) = (rule.ProfileOrModuleId, false);
             ResolvePieceMaterial(ctx, rule.MaterialRole, out string material, out var grade);
             var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, edit, pinned, swapped,
                 DecorKitGeometry.DropSlivers(make(profile, material, grade, ResolveUvScale(ctx, rule.MaterialRole), PaintOf(ctx.District(district)))),
                 at, normal, pieces, lights, district);
             if (piece != null && shaped) piece.Relief = 4;
+            return piece;
         }
 
         void Mount(Fitting f, Elevation wall, int slot)

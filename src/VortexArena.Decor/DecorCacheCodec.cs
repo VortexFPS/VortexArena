@@ -16,7 +16,7 @@ namespace VortexArena.Decor;
 /// </summary>
 public static class DecorCacheCodec
 {
-    public const int FormatVersion = 21; // Water lights the room around it.
+    public const int FormatVersion = 22; // Emblems on a few walls, light of the procedural sky.
 
     private static readonly byte[] Magic = "VDEC1"u8.ToArray();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);

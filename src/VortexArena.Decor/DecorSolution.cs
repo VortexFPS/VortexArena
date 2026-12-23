@@ -359,6 +359,8 @@ public sealed class DecorSolvedPiece
     public bool IsGlass { get; init; }
     public bool IsPinned { get; init; }
     public bool IsUserSwapped { get; init; }
+    /// <summary>A wall field that carries the emblem of its motif. Known only in a fresh solution: the cache does not keep it.</summary>
+    public bool Emblem { get; set; }
     public bool EmitsLight { get; set; }
     public Vector3 LightPos { get; set; }
     public Vector3 LightColor { get; set; }

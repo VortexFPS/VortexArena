@@ -83,7 +83,7 @@ public sealed partial class MenuScript : Node
         }
         if (!Enum.TryParse(button, true, out JoyButton b)) { GD.PrintErr($"[MenuScript] no gamepad button '{button}'"); return; }
         foreach (bool down in edges)
-            Input.ParseInputEvent(new InputEventJoypadButton { ButtonIndex = b, Pressed = down, Pressure = down ? 1f : 0f });
+            Input.ParseInputEvent(new InputEventJoypadButton { ButtonIndex = b, Pressed = down });
     }
 
     private static void Axis(JoyAxis axis, float value) => Input.ParseInputEvent(new InputEventJoypadMotion { Axis = axis, AxisValue = value });

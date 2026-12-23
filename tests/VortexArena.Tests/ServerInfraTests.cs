@@ -92,6 +92,26 @@ public class ServerInfraTests
     }
 
     [Fact]
+    public void AHostedMatchGetsThePlayersSettingsItDoesNotHave()
+    {
+        var shared = new CvarService();
+        var server = new CvarService();
+        shared.Register("cl_zoomfactor", "5");
+        shared.Register("cl_gunalign", "3");
+        shared.Register("sv_only_here", "1");
+        shared.Register("cl_secret", "x");
+        shared.MarkPrivate("cl_secret");
+        server.Register("cl_gunalign", "1");
+
+        CvarService.CopyMissingClientSettings(shared, server);
+
+        Assert.Equal(5f, server.GetFloat("cl_zoomfactor"));   // at its default, yet the reader must not guess it
+        Assert.Equal(1f, server.GetFloat("cl_gunalign"));     // what the match loaded itself stays
+        Assert.False(server.Has("sv_only_here"));
+        Assert.False(server.Has("cl_secret"));
+    }
+
+    [Fact]
     public void PrivateWorldBoot_AppliesLaunchOverridesBeforeMutatorsAndCheatPolicy()
     {
         var shared = new CvarService();

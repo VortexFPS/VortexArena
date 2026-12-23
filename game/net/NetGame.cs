@@ -1605,6 +1605,10 @@ public sealed partial class NetGame : Node3D
             else if (!string.IsNullOrEmpty(_campaignName))
                 CopyCvarIfSet(_sharedCvars, _serverWorld.Services.Cvars, "sv_weaponstats_file");
 
+            // Before the bridge, which forwards only names the match's store has.
+            VortexArena.Engine.Simulation.CvarService.CopyMissingClientSettings(
+                _sharedCvars, _serverWorld.Services.CvarsImpl);
+
             _sharedCvarBridge = name =>
             {
                 var server = _serverWorld?.Services.CvarsImpl;   // re-read the field so a map change is followed

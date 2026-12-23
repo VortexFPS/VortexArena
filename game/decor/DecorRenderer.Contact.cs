@@ -30,9 +30,8 @@ public sealed partial class DecorRenderer
         return null;
     }
 
-    private void PrepareContact(IReadOnlyList<DecorSkinBatch> batches)
+    private void BindContact(DecorContactVolume volume)
     {
-        if (DecorContactVolume.Build(batches) is not { } volume) return;
         var size = new Vector3(volume.Width, volume.Height, volume.Depth);
         var p = volume.Origin;
         _contactScale = Vector3.One / size / volume.Spacing;

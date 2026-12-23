@@ -84,7 +84,7 @@ public sealed class VmapDocument
     /// and omitted completely from <see cref="VmapText"/> output when empty so blockless maps serialize
     /// byte-identically to before.
     /// </summary>
-    public VmapBlockLayer Blocks { get; } = new();
+    public VmapBlockLayer Blocks { get; init; } = new();
 
     /// <summary>
     /// Procedural decoration recipe and persistent D9 map-reading corrections (backlog D9 / D13, plan §11.7).

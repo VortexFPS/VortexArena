@@ -93,7 +93,19 @@ statistics and achievements, so friends, invites and presence would be new work.
 | Steam friends who also play, "Join game", invites | Yes. Small messages in both directions |
 | Status shown in Steam ("CTF on Dance, 14 of 16") | Yes. One line of text |
 | Achievements and statistics | Yes. `steamshim` already does it |
-| The Steam overlay inside the game | Unknown. Needs a test with the game started by the helper |
+| The Steam overlay inside the game | It attaches and answers (test below). Nobody has looked at it yet |
+
+**Tested 23 December 2026** on Windows with Steam signed in, Valve's example application number (480) and the helper in
+`tools/steam-helper`:
+
+- The sign-in ticket (234 bytes), the friends list, the status line and the pipe messages all worked. A missing library
+  or a closed Steam did not stop the game.
+- The release version of the game was started by the helper. Steam loaded its overlay into it, tracked its window and
+  answered a request to open the friends page. The game kept running. This was on a hidden desktop, so what the overlay
+  looks like over the game, and whether Shift+Tab reaches it, still needs a person at the screen.
+- The helper has to set `ENABLE_VK_LAYER_VALVE_steam_overlay_1=1` for the game, as Steam does for the games it starts.
+- Not tested: checking a ticket with Valve on the server (needs a Web API key), Linux and macOS.
+- While 480 is used, friends see "Spacewar". The game needs a number of its own before players use this.
 
 **What is not settled.** The GNU GPL FAQ says pipes and sockets are normally used between separate programs, but that a
 close enough exchange of complex data could still make them one work, and that judges decide in the end. So keep the

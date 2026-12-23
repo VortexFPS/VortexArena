@@ -863,6 +863,10 @@ public partial class ClientWorld : Node3D
         return null;
     }
 
+    internal bool DrivesWeaponSwitch(int ownerIndex) =>
+        _playerModels.TryGetValue(ownerIndex, out var player) && GodotObject.IsInstanceValid(player)
+        && player.DrivesWeaponSwitch;
+
     /// <summary>Invalidate the cached mesh list for <paramref name="entityIndex"/> so newly attached or swapped
     /// child models (such as a third-person held weapon under <c>tag_weapon</c>) join the lighting, tint, and
     /// warpzone-split mesh passes on the next frame.</summary>

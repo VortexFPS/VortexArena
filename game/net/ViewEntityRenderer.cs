@@ -3,6 +3,7 @@ using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Game.Client;
+using VortexArena.Engine.Simulation;
 using VortexArena.Net;
 
 namespace VortexArena.Game.Net;
@@ -30,11 +31,7 @@ public sealed class ViewEntityRenderer
     /// <summary>The hand offset (Godot local space, relative to the player's posed frame) the weapon sits at.</summary>
     public Vector3 HandOffset { get; set; } = new(6f, 36f, -18f);
 
-    // [W14a QW5] Weapon-switch raise/lower timing — the third-person counterpart of ViewModel.RaiseTime /
-    // HolsterTime (view.qc viewmodel_draw raise/drop). On a switch the held world weapon dips down out of the hand
-    // (WS_DROP) and the new one rises back into place (WS_RAISE) instead of the model popping in/out.
-    private const float SwitchRaiseTime = 0.15f;   // seconds to raise the new gun into place (WS_RAISE)
-    private const float SwitchDropTime = 0.10f;    // seconds to lower the gun out (WS_DROP)
+    // Fallback for a mesh without a calibrated hand pose.
     private const float SwitchLowerDistance = 22f; // Godot units the gun dips below the hand when fully lowered
 
     private sealed class Held
@@ -168,9 +165,7 @@ public sealed class ViewEntityRenderer
         // (phase 1) raises the NEW weapon (.m_switchingweapon) into place. Outside a transition (phase 0) show the
         // settled active weapon. Standalone ViewModel entities ignore the wepent block (model index only).
         bool playerHeld = s.Kind == NetEntityKind.Player;
-        int displayWeaponId = (playerHeld && e.WepPhase == 1 && e.SwitchingWeapon >= 0)
-            ? e.SwitchingWeapon
-            : weaponId;
+        int displayWeaponId = playerHeld ? e.DisplayWeaponId : weaponId;
 
         // Rebuild the mesh only when the weapon changed (CSQCMODEL: a weapon swap respawns the wepent).
         int key = s.Kind == NetEntityKind.ViewModel ? -1 - s.ModelIndex : displayWeaponId;
@@ -498,22 +493,27 @@ public sealed class ViewEntityRenderer
     public void Process()
     {
         float dt = (float)(GodotObject.IsInstanceValid(_render) ? _render.GetProcessDeltaTime() : 0.0);
-        foreach (Held h in _held.Values)
-            AdvanceSwitch(h, dt);
+        foreach (var (owner, held) in _held)
+            AdvanceSwitch(owner, held, dt);
     }
 
     /// <summary>
     /// Move a held weapon's dip toward its phase target (down on WS_DROP, up otherwise) and apply it as a Y-offset
     /// below the hand. The drop and raise use distinct rates (Base switchdelay_drop / switchdelay_raise).
     /// </summary>
-    private void AdvanceSwitch(Held h, float dt)
+    private void AdvanceSwitch(int owner, Held h, float dt)
     {
-        float target = h.SwitchPhase == 2 ? 1f : 0f;            // WS_DROP lowers; ready/raise settle to rest
-        float rate = h.SwitchPhase == 2 ? SwitchDropTime : SwitchRaiseTime;
-        h.SwitchOffset = Mathf.MoveToward(h.SwitchOffset, target, dt / Mathf.Max(rate, 1e-3f));
+        h.SwitchOffset = PlayerAnimation.AdvanceWeaponDip(h.SwitchOffset, h.SwitchPhase, dt);
 
         if (h.Model is null || !GodotObject.IsInstanceValid(h.Model))
             return;
+        // A rigged player's shoulders lower both hands together. A second
+        // offset here would slide the handle out of the firing hand.
+        if (h.SwitchOffset > 0 && h.AttachedTo is not null && _render.DrivesWeaponSwitch(owner))
+        {
+            h.Model.Position = h.RestOffset;
+            return;
+        }
         // The model rests at RestOffset (#34: Zero when parented to the hand marker — the bone pose IS the gun
         // pose — else the legacy HandOffset fallback); the dip lowers it (Godot −Y) and tucks it slightly back
         // toward the body (−Z) so it reads as stowed rather than sinking through the hand. A zero dip

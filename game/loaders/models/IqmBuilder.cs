@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Diagnostics;
+using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Sidecars;
 using SN = System.Numerics;
@@ -131,6 +132,7 @@ public static class IqmBuilder
     public static PreparedSurface[] PrepareMesh(IqmData iqm, SkinFile? skin)
     {
         bool skinned = HasSkinning(iqm);
+        var skinning = PlayerFingerSkin.Resolve(iqm);
         int totalVerts = iqm.Positions.Length;
         bool haveNormals = iqm.Normals is { Length: > 0 };
         var list = new List<PreparedSurface>(iqm.Meshes.Length);
@@ -171,7 +173,7 @@ public static class IqmBuilder
                     ? new Vector2(iqm.TexCoords[g].X, iqm.TexCoords[g].Y)
                     : Vector2.Zero;
                 if (skinned)
-                    FillSkinVertex(iqm, g, v, bones!, weights!);
+                    FillSkinVertex(iqm.Joints.Length, skinning, g, v, bones!, weights!);
             }
 
             int triStart = sub.FirstTriangle * 3;
@@ -450,6 +452,7 @@ public static class IqmBuilder
     {
         var mesh = new ArrayMesh { ResourceName = "IqmMesh" };
         bool skinned = HasSkinning(iqm);
+        var skinning = PlayerFingerSkin.Resolve(iqm);
         int totalVerts = iqm.Positions.Length;
 
         int surfaceIndex = 0;
@@ -499,7 +502,7 @@ public static class IqmBuilder
 
                 if (skinned)
                 {
-                    FillSkinVertex(iqm, g, v, bones!, weights!);
+                    FillSkinVertex(iqm.Joints.Length, skinning, g, v, bones!, weights!);
                 }
             }
 
@@ -560,12 +563,13 @@ public static class IqmBuilder
     /// 0..255 bytes normalized to 0..1 floats. Falls back to a rigid bind to bone 0 if the file lacks
     /// per-vertex skin data for this index.
     /// </summary>
-    private static void FillSkinVertex(IqmData iqm, int globalVertex, int localVertex, int[] bones, float[] weights)
+    private static void FillSkinVertex(int jointCount, (byte[]? Bones, byte[]? Weights) skinning,
+        int globalVertex, int localVertex, int[] bones, float[] weights)
     {
         int b = localVertex * 4;
         int g = globalVertex * 4;
-        byte[]? bi = iqm.BlendIndexes;
-        byte[]? bw = iqm.BlendWeights;
+        byte[]? bi = skinning.Bones;
+        byte[]? bw = skinning.Weights;
 
         if (bi is null || bw is null || g < 0 || g + 4 > bi.Length || g + 4 > bw.Length)
         {
@@ -575,7 +579,6 @@ public static class IqmBuilder
             return;
         }
 
-        int jointCount = iqm.Joints.Length;
         float sum = 0f;
         for (int j = 0; j < 4; j++)
         {

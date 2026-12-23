@@ -37,13 +37,13 @@ internal readonly record struct PlayerArmIk(int LeftShoulder, int RightShoulder,
         return new(left, right, upper, elbow, wrist, gunArm, gunElbow, gunHand, grip);
     }
 
-    public void Apply(PlayerSkeleton player, float weight)
+    public void Apply(PlayerSkeleton player, float weight, PlayerFingers? grip)
     {
         var upper = player.GetBoneAbs(Upper);
         var elbow = player.GetBoneAbs(Elbow);
         var hand = player.GetBoneAbs(Wrist);
         var tag = player.GetBoneAbs(player.BoneWeapon);
-        Vector3 target = Vector3.Lerp(hand.Origin, tag.Transform(Grip), weight);
+        Vector3 target = Vector3.Lerp(hand.Origin, tag.Transform(grip?.Wrist ?? Grip), weight);
         float extent = Vector3.Distance(upper.Origin, elbow.Origin) + Vector3.Distance(elbow.Origin, hand.Origin);
         if (extent < 0.001f) return;
 
@@ -70,8 +70,8 @@ internal readonly record struct PlayerArmIk(int LeftShoulder, int RightShoulder,
                 var gunHand = player.GetBoneAbs(GunHand);
                 // Let the gun follow the support arm up to the same soft
                 // reach used by Bend. A fixed cap left Gak's wrist behind
-                // during strafes. Ease into a limit of a quarter arm length.
-                float tuck = SoftLimit(excess, extent * 0.25f, extent * 0.08f) * weight;
+                // during strafes. Ease earlier for the uncalibrated fallback pose.
+                float tuck = SoftLimit(excess, extent * (grip == null ? 0.25f : 0.38f), extent * 0.08f) * weight;
                 var goal = gunHand.Origin - Vector3.Normalize(delta) * tuck;
                 Bend(player, GunArm, GunElbow, GunHand, player.GetBoneAbs(GunArm), player.GetBoneAbs(GunElbow),
                     gunHand, goal, MathF.Min(tuck, 1f));
@@ -79,6 +79,11 @@ internal readonly record struct PlayerArmIk(int LeftShoulder, int RightShoulder,
             }
         }
         Bend(player, Upper, Elbow, Wrist, upper, elbow, hand, target, weight);
+        if (grip != null)
+        {
+            // Follow the weapon's roll and pitch as well as its position.
+            player.SetJointOrientation(Wrist, grip.SupportPalm(tag, hand, weight));
+        }
     }
 
     private static float SoftLimit(float value, float limit, float band)

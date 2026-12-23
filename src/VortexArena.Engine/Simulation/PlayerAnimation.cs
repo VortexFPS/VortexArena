@@ -29,12 +29,18 @@ public sealed class PlayerAnimation
     internal double Clock { get; private set; }
     internal double LastReset { get; private set; }
     internal float Support { get; private set; }
+    internal WeaponGrip Grip { get; private set; }
+    internal float LowerWeapon { get; private set; }
     internal A Action { get; private set; }
     internal L Locomotion => _lastLoco;
     internal bool ChangingStride => _lower.Fading && Striding(_lastLoco);
     private float _stanceWeight;
     internal float GroundStride { get; private set; }
     private int StanceFrame => _legClips[(int)(_lastLoco >= L.DuckIdle ? L.DuckIdle : L.Idle)].FirstFrame;
+
+    /// <summary>Shared exterior switch timing for rigged arms and the fallback mesh offset.</summary>
+    public static float AdvanceWeaponDip(float current, byte phase, float dt) =>
+        Math.Clamp(current + (phase == 2 ? dt / 0.10f : -dt / 0.15f), 0f, 1f);
 
     private void UpdateSupport(bool grip, float dt)
     {
@@ -292,6 +298,9 @@ public sealed class PlayerAnimation
         float grounded = loco is >= L.Run and <= L.BackRight && !clone ? 1f : 0f;
         GroundStride = LastReset == Clock ? grounded
             : float.Lerp(GroundStride, grounded, 1f - MathF.Exp(-20f * dt));
+        Grip = dead || clone || frozen ? default : WeaponGrip.For(e);
+        // Match the exterior drop/raise timing. Keep advancing off screen.
+        LowerWeapon = Grip == default ? 0f : AdvanceWeaponDip(LowerWeapon, e.WepPhase, dt);
         Action = A.None;
         _lastLoco = loco;
 

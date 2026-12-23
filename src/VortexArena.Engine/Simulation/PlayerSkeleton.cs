@@ -74,6 +74,7 @@ public sealed class PlayerSkeleton
     private int _chest;
     private PlayerLegIk _left, _right;
     private PlayerArmIk _arms;
+    private PlayerFingers? _fingers;
     private Spring[] _history = Array.Empty<Spring>();
     private Part[] _part = Array.Empty<Part>();
     private readonly float[] _halfMs = new float[(int)Part.Count];
@@ -86,6 +87,7 @@ public sealed class PlayerSkeleton
         _mgr = mgr; _model = model; _cfg = cfg;
     }
 
+    public bool DrivesWeaponSwitch { get; private set; }
     public int Handle => _skel;
 
     /// <summary>The resolved weapon attachment bone (1-based bonenum; 0 = unresolved). The renderer hangs a
@@ -181,6 +183,7 @@ public sealed class PlayerSkeleton
             _mgr.Build(_skel, lower, _model, 0f, 1, n);
         else
             BuildSplit(lower, upper);
+        DrivesWeaponSwitch = !isDead && motion != null && motion.Grip != default && _fingers != null;
         _lastPose = !isDead && motion != null ? motion.Clock : double.NegativeInfinity;
 
         if (!isDead)
@@ -224,9 +227,37 @@ public sealed class PlayerSkeleton
                         RotateAboutJoint(aimBone, angle);
                 }
             }
-            if (_arms.Upper != 0 && motion is { Support: > 0.001f })
-                _arms.Apply(this, motion.Support);
+            if (motion != null && _arms.Upper != 0)
+            {
+                PlayerFingers? grip = motion.Grip != default ? _fingers : null;
+                if (grip != null)
+                {
+                    if (motion.LowerWeapon > 0)
+                    {
+                        float t = motion.LowerWeapon;
+                        var dip = new Vector3(28f * t * t * (3f - 2f * t), 0, 0);
+                        RotateAboutJoint(_arms.RightShoulder, dip);
+                        RotateAboutJoint(_arms.LeftShoulder, dip);
+                    }
+                    SeatWeapon(grip);
+                }
+                if (motion.Support > 0.001f)
+                    _arms.Apply(this, motion.Support, grip);
+            }
         }
+    }
+
+    private void SeatWeapon(PlayerFingers grip)
+    {
+        // Clips animate the socket independently of the hand (particularly
+        // during recoil). Preserve its aim but rotate the wrist with it.
+        var tag = GetBoneAbs(BoneWeapon);
+        var palm = BoneMatrix.Concat(tag.ToRigid(), grip.TriggerPalm);
+        SetJointOrientation(_arms.GunHand, palm);
+        SetJointOrientation(BoneWeapon, tag);
+        var socket = GetBoneRel(BoneWeapon);
+        var origin = socket.Rotate(grip.Socket - grip.TriggerPalm.Origin);
+        _mgr.SetBone(_skel, BoneWeapon, new BoneMatrix(socket.Fwd, socket.Left, socket.Up, origin));
     }
 
     private enum Part { Hips, Leg, Foot, Chest, Head, Shoulder, Arm, Hand, Count }
@@ -330,10 +361,15 @@ public sealed class PlayerSkeleton
             ClassifyBones();
             _arms = PlayerArmIk.Resolve(_mgr, _skel, model, BoneWeapon, motion.IdleFrame);
             if (_arms.Upper != 0)
+            {
                 _chest = _mgr.GetBoneParent(_skel, _arms.LeftShoulder);
+                _fingers = PlayerFingers.Resolve(model, _arms, BoneWeapon, motion.IdleFrame);
+            }
         }
         float dt = (float)(motion.Clock - _lastPose);
         bool reset = motion.Clock == motion.LastReset || _lastPose < motion.LastReset || dt is < 0 or > 0.12f;
+        PlayerFingers? grip = motion.Grip != default ? _fingers : null;
+        grip?.Prepare(motion.Grip, dt, reset || !DrivesWeaponSwitch);
         Span<Response> responses = stackalloc Response[(int)Part.Count];
         PrepareResponses(motion, responses, dt, reset);
         var lo = new IqmSkeletalModel.Blend(model, lower);
@@ -342,6 +378,8 @@ public sealed class PlayerSkeleton
         {
             bool top = _boneType[i] == BoneTypeUpper;
             var input = top ? hi.PoseAt(i) : lo.PoseAt(i);
+            if (grip != null && _part[i] == Part.Hand)
+                input = grip.Pose(i, input, motion.Action == A.Shoot, motion.Support);
             _mgr.SetBone(_skel, i + 1, _history[i].Step(input, responses[(int)_part[i]], reset));
         }
 

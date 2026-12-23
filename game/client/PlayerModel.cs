@@ -55,6 +55,7 @@ public partial class PlayerModel : Node3D
     /// <summary>The marker tracking the resolved weapon bone, or null when the bone is unresolved / not skeletal.
     /// Used by <c>ClientWorld.GetAttachmentMarker</c> to attach a remote player's weapon to the hand bone.</summary>
     public Node3D? TagWeaponMarker => _tagWeapon;
+    internal bool DrivesWeaponSwitch => Active && _player.DrivesWeaponSwitch;
 
     /// <summary>True once the skeleton + poser are wired (a non-skeletal IQM stays a static prop).</summary>
     public bool Active { get; private set; }

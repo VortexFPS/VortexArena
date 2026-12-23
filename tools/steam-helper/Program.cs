@@ -61,7 +61,12 @@ if (probe)
 string pipe = "vortex-steam-" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8));
 var start = new ProcessStartInfo(game[0]) { UseShellExecute = false };
 foreach (string a in game.Skip(1)) start.ArgumentList.Add(a);
-if (steam is not null) start.Environment["VORTEX_STEAM_PIPE"] = pipe;
+if (steam is not null)
+{
+    start.Environment["VORTEX_STEAM_PIPE"] = pipe;
+    // Steam sets this for the games it starts itself; without it its overlay does not attach to a Vulkan game.
+    start.Environment["ENABLE_VK_LAYER_VALVE_steam_overlay_1"] = "1";
+}
 using Process child = Process.Start(start)!;
 
 // Everything that touches Steam happens on this thread, between the callbacks.

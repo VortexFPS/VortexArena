@@ -9,6 +9,8 @@ public static partial class DecorSolver
     private const int MaxAreas = 7;
     // Two hundred units square. Anything larger was meant to be a floor of its own.
     private const float MostScrap = 40_000;
+    // Above this share of spots with two styles in one room, a team map is an open one.
+    private const float OpenMap = .18f;
 
     /// <summary>
     /// Divides the map among the districts of each theme. The unit is the place, a whole room in most maps, so the paint changes
@@ -49,11 +51,17 @@ public static partial class DecorSolver
         private readonly Dictionary<int, int> _largest = [];
         private readonly Vector3 _middle;
         private readonly bool _quadrants;
+        // An open team map: each team's half is one district in the colour of that team, and the halves meet on the middle line.
+        private bool _halves;
         private int[] _colour = [0];
 
         /// <summary>Share of the visible walls and floors given to each district.</summary>
         public float[] Shares { get; private set; }
         public DecorDistrictMode Mode { get; }
+        /// <summary>True for a team map without doors between its bases, where each half wears one district.</summary>
+        internal bool Halves => _halves;
+        /// <summary>The share of all spots from which a player sees two districts in the room they stand in.</summary>
+        internal float Mixed { get; private set; }
         /// <summary>The areas of a map divided by its rooms: the share of the map each holds, its district, and how much of the views is shared with the others.</summary>
         internal (float[] Size, int[] District, float[,] Near) Layout { get; private set; } = ([], [], new float[0, 0]);
 
@@ -76,19 +84,15 @@ public static partial class DecorSolver
             var items = Group(sampler, runs);
             float whole = items.Sum(i => i.Mass);
             _middle = new(Median(items.Select(i => (i.Eye.X, i.Mass)), .5f), Median(items.Select(i => (i.Eye.Y, i.Mass)), .5f), 0);
-            foreach (var place in items.GroupBy(i => i.Place).OrderBy(g => g.Key))
-            {
-                // One great arena can hold both bases, and is then divided by whose half a wall stands in.
-                bool shared = _teams != null && _teams.Shared(place.Key), wide = _quadrants && place.Sum(i => i.Mass) > whole * .45f;
-                if (shared || wide) _parted.Add(place.Key);
-                foreach (var i in place)
-                {
-                    var key = (place.Key, Part(place.Key, i.Eye));
-                    if (!_quarters.TryGetValue(key, out i.Quarter)) _quarters[key] = i.Quarter = _quarters.Count;
-                }
-                _largest[place.Key] = place.GroupBy(i => i.Quarter).OrderByDescending(g => g.Sum(i => i.Mass)).ThenBy(g => g.Key).First().Key;
-            }
-            var paint = Choose(sampler, items);
+            Lay(sampler, items, whole);
+            if (Mode != DecorDistrictMode.Side || Mixed < OpenMap) return;
+            _halves = true;
+            Lay(sampler, items, whole);
+        }
+
+        private void Lay(DecorFieldSampler sampler, List<Face> items, float whole)
+        {
+            var paint = Divide(sampler, items, whole);
             // After the quarters comes one more for every colour there is, for a wall that leaves its own.
             int own = _quarters.Count;
             _colour = new int[own + _districts.Length];
@@ -96,6 +100,10 @@ public static partial class DecorSolver
             foreach (var (key, q) in _quarters) _colour[q] = paint[q] + _count * (side[q] = _districts.Length > _count ? Side(key.Place, key.Part) : 0);
             for (int c = 0; c < _districts.Length; c++) _colour[own + c] = c;
             if (Mode is DecorDistrictMode.Area or DecorDistrictMode.Side) Match(items, paint, q => own + _count * side[q]);
+            // On an open map the style is the side, so a wall that takes the style from across the line takes the team colour too.
+            if (_halves && _districts.Length > _count)
+                foreach (var i in items)
+                    if (i.Quarter >= own && (i.Quarter - own) % _count is var c) i.Quarter = own + c + _count * (c + 1);
             var quarters = items.Select(i => i.Quarter).ToArray();
             Shares = new float[_count];
             foreach (var i in items) Shares[_colour[i.Quarter] % _count] += i.Mass / whole;
@@ -104,6 +112,43 @@ public static partial class DecorSolver
             Mend([.. items.Select(i => i.Run)], quarters, _colour);
             if (twins != null) Mirror(items, twins, quarters, own, false);
             for (int i = 0; i < items.Count; i++) _runs[items[i].Run.Id] = quarters[i];
+            Mixed = Mixture(items);
+        }
+
+        // Puts every face in its quarter and gives each quarter a district.
+        private int[] Divide(DecorFieldSampler sampler, List<Face> items, float whole)
+        {
+            _quarters.Clear();
+            _parted.Clear();
+            foreach (var place in items.GroupBy(i => i.Place).OrderBy(g => g.Key))
+            {
+                // One great arena can hold both bases, and is then divided by whose half a wall stands in.
+                bool shared = _teams != null && (_halves || _teams.Shared(place.Key)), wide = _quadrants && place.Sum(i => i.Mass) > whole * .45f;
+                if (shared || wide) _parted.Add(place.Key);
+                foreach (var i in place)
+                {
+                    var key = (place.Key, Part(place.Key, i.Eye));
+                    if (!_quarters.TryGetValue(key, out i.Quarter)) _quarters[key] = i.Quarter = _quarters.Count;
+                }
+                _largest[place.Key] = place.GroupBy(i => i.Quarter).OrderByDescending(g => g.Sum(i => i.Mass)).ThenBy(g => g.Key).First().Key;
+            }
+            return Choose(sampler, items);
+        }
+
+        // A sliver of another style at the edge of the view is not a mixture.
+        private float Mixture(List<Face> items)
+        {
+            var at = items.ToDictionary(i => i.Run.Id);
+            int mixed = 0;
+            var share = new float[_count];
+            foreach (var sight in _places.Sights)
+            {
+                Array.Clear(share);
+                foreach (var (run, part) in sight.Seen)
+                    if (at.TryGetValue(run, out var face) && face.Place == sight.Place) share[_colour[_runs[run]] % _count] += part;
+                if (share.Sum() - share.Max() > .03f * share.Sum()) mixed++;
+            }
+            return _places.Sights.Count == 0 ? 0 : mixed / (float)_places.Sights.Count;
         }
 
         /// <summary>The district of one surface.</summary>
@@ -120,8 +165,8 @@ public static partial class DecorSolver
 
         // Which part of a divided place a spot lies in. Zero in any other place.
         private int Part(int place, Vector3 p) => !_parted.Contains(place) ? 0
-            : 1 + (_teams != null && _teams.Shared(place) ? _teams.SideAt(p) : 0) + (_quadrants ? 8 * Quadrant(p) : 0);
-        private int Side(int place, int part) => part > 0 && _teams!.Shared(place) ? (part - 1) % 8 : _teams!.SideOf(place);
+            : 1 + (_halves ? _teams!.HalfAt(p) : _teams != null && _teams.Shared(place) ? _teams.SideAt(p) : 0) + (_quadrants ? 8 * Quadrant(p) : 0);
+        private int Side(int place, int part) => part > 0 && (_halves || _teams!.Shared(place)) ? (part - 1) % 8 : _teams!.SideOf(place);
         private int Quadrant(Vector3 p) => (p.X < _middle.X ? 0 : 1) + (p.Y < _middle.Y ? 0 : 2);
 
         private static float Median(IEnumerable<(float At, float Mass)> values, float share)
@@ -322,6 +367,7 @@ public static partial class DecorSolver
             {
                 case DecorDistrictMode.Floor: return Bands([.. key.Select(k => _places.Floor[k.Place])], mass, 0);
                 case DecorDistrictMode.Ceiling: return Bands([.. key.Select(k => _places.Height[k.Place])], mass, 0);
+                case DecorDistrictMode.Side when _halves: return [.. key.Select(k => (k.Part - 2) % _count)];
                 case DecorDistrictMode.Side:
                     // The middle of the map is common ground, and both bases are built alike.
                     var off = key.Select(k => k.Part > 0 ? _teams!.Lead(items.Where(i => i.Quarter == _quarters[k]).Select(i => i.Eye)) : _teams!.Lead(k.Place)).ToArray();
@@ -506,7 +552,9 @@ public static partial class DecorSolver
         // Gives the second side what the first one wears, in its own colour. The rest of a room follows what has a twin if all is set.
         private void Mirror(List<Face> items, int[] twins, int[] quarters, int own, bool all)
         {
-            int Other(int colour) => colour % _count + _count * (colour / _count is 1 or 2 ? 3 - colour / _count : colour / _count);
+            // On an open map the second half has a district of its own.
+            int Style(int district) => _halves && _count > 1 && district < 2 ? 1 - district : district;
+            int Other(int colour) => Style(colour % _count) + _count * (colour / _count is 1 or 2 ? 3 - colour / _count : colour / _count);
             var want = twins.Select(t => t >= 0 ? Other(_colour[quarters[t]]) : -1).ToArray();
             if (all)
             {

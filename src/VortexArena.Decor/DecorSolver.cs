@@ -173,8 +173,10 @@ public static partial class DecorSolver
         ApplyOrders(sampler, contexts, trim, recipe.PaintedMasks, overrides, doorways, pieces, pieces, lights);
         HangLamps(map, sampler, contexts, floorPlan, frames, recipe.PaintedMasks, overrides, pieces, lights);
         var sheets = FindSheets(doc);
-        ClearSheets(sheets, pieces, lights);
+        var falls = FindFalls(doc);
+        ClearSheets(sheets, falls, pieces, lights);
         LightPassages(map, sampler, contexts, recipe.PaintedMasks, overrides, pieces, lights);
+        ClearSheets(sheets, falls, pieces, lights);
         LightWater(doc, map, sampler, contexts, sheets, lights);
 
         // Enforce D14 competitive fairness invariants across the whole map.
@@ -277,8 +279,10 @@ public static partial class DecorSolver
             ApplyOrders(sampler, contexts, trim, recipe.PaintedMasks, overrides, doorways, [.. pieces, .. roomPieces], roomPieces, roomLights, roomId);
             HangLamps(map, sampler, contexts, existing.FloorPlan, plans, recipe.PaintedMasks, overrides, roomPieces, roomLights, roomId);
             var sheets = FindSheets(doc);
-            ClearSheets(sheets, roomPieces, roomLights);
+            var falls = FindFalls(doc);
+            ClearSheets(sheets, falls, roomPieces, roomLights);
             LightPassages(map, sampler, contexts, recipe.PaintedMasks, overrides, roomPieces, roomLights, roomId);
+            ClearSheets(sheets, falls, roomPieces, roomLights);
             LightWater(doc, map, sampler, contexts, sheets, roomLights, roomId);
         }
 
@@ -1433,6 +1437,22 @@ public static partial class DecorSolver
         return supported >= 3;
     }
 
+    // A block built into a wall, or one of a stack of them, has the shape of a pillar too. A light belongs on a post that one can
+    // walk around and that rises from the floor below the light, so that all lights of a room hang at one height.
+    private static bool StandsFree(InterpretedMap map, DecorFieldSampler sampler, InterpretedFeature pillar, Vector3 right, Vector3 ahead, float height)
+    {
+        if (pillar.Height < 128) return false;
+        int open = 0, grounded = 0;
+        foreach (var (side, half) in new[] { (right, pillar.Width), (-right, pillar.Width), (ahead, pillar.Depth), (-ahead, pillar.Depth) })
+        {
+            var beside = new Vector3(pillar.Center.X, pillar.Center.Y, height) + side * (half * .5f + 24);
+            if (!map.Voxels.IsPlayableAir(map.Voxels.WorldToVoxel(beside))) continue;
+            open++;
+            if (sampler.TraceRay(beside, -Vector3.UnitZ, height - pillar.BoundsMin.Z + 40, out _, out bool sky, out _) && !sky) grounded++;
+        }
+        return open >= 3 && grounded >= 3;
+    }
+
     private static void ApplyPillarRule(
         InterpretedMap map,
         RoomSolveContext ctx, DecorFieldSampler sampler,
@@ -1503,6 +1523,7 @@ public static partial class DecorSolver
                     (-fwd, pillar.Depth * 0.5f, "south"),
                 ];
 
+                if (rule.Kind == DecorKitRuleKind.LightFixture && !StandsFree(map, sampler, pillar, right, fwd, mountZ)) continue;
                 int placedOnPillar = 0;
                 for (int s = 0; s < sides.Length && placedOnPillar < 2; s++)
                 {
@@ -1991,6 +2012,12 @@ public static partial class DecorSolver
             Vector3 coat = rail ? livery.Metal : livery.Frame;
             for (int i = 0; i < mesh.Colors.Count; i++)
                 mesh.Colors[i] = new(coat * MathF.Min(1.1f, mesh.Colors[i].X / .9f), rail ? .25f : .75f);
+        }
+
+        if (anchor.AnchorType is "fitting" or "housing" or "kerb" || effProfile is "heat_sink" or "service_bay" || effProfile.StartsWith("pipe_", StringComparison.Ordinal))
+        {
+            var ground = ctx.District(quarter);
+            for (int i = 0; i < mesh.Colors.Count; i++) mesh.Colors[i] = DecorTeams.Enamel(mesh.Colors[i], ground);
         }
 
         // Apply subtle deterministic wear patina to vertex colours so Wear visibly tones kit pieces too.

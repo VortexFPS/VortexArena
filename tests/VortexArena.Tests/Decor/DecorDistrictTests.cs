@@ -213,6 +213,34 @@ public sealed class DecorDistrictTests(ITestOutputHelper log)
         Assert.All(Plan(doc, 5, 1, DecorDistrictMode.Auto), x => Assert.InRange(x, 0, n - 1));
     }
 
+    /// <summary>No doors divide this map, so its style may change once, halfway, and nothing between the bases is common ground.</summary>
+    [Fact]
+    public void AnOpenTeamMapChangesStyleOnlyAtTheMiddleLine()
+    {
+        string pack = Path.Combine(TestPaths.Data, "maps", "implosion.pk3");
+        if (!File.Exists(pack)) { log.WriteLine(TestPaths.NoMapsReason); return; }
+        using var archive = System.IO.Compression.ZipFile.OpenRead(pack);
+        using var file = archive.GetEntry("maps/implosion.bsp")!.Open();
+        using var bytes = new MemoryStream();
+        file.CopyTo(bytes);
+        var doc = BspToVmap.Import(VortexArena.Formats.Bsp.BspReader.Read(bytes.ToArray()), "implosion");
+        var map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc, map);
+        var plan = new DecorSolver.DistrictPlan(fields, map.Rooms.Where(r => !r.Ignored).Select(r => r.Id).ToHashSet(), Three, DecorDistrictMode.Auto, .6f);
+        Assert.True(plan.Halves, $"mixed {plan.Mixed}");
+        int right = 0, all = 0;
+        foreach (var run in map.Surfaces.Where(r => !r.Ignored && r.Area > 4096))
+        {
+            int district = plan.Of(run), side = district / Three.Length;
+            Assert.InRange(side, 1, 2);
+            Assert.Equal(side - 1, district % Three.Length);
+            all++;
+            if (side == fields.Teams!.HalfAt(run.Center + run.Normal * 24)) right++;
+        }
+        // A face across the line and its neighbours may go either way.
+        Assert.True(right > all * .9f, $"{right} of {all}");
+    }
+
     /// <summary>Players know such a map by heart from one side, and expect to find the same rooms on the other.</summary>
     [Theory]
     [InlineData(true)]
@@ -231,6 +259,20 @@ public sealed class DecorDistrictTests(ITestOutputHelper log)
             int o = turned ? 15 - i : 12 - i / 4 * 4 + i % 4;
             Assert.Equal((d[i] % n, (d[i] / n) switch { 1 => 2, 2 => 1, var side => side }), (d[o] % n, d[o] / n));
         }
+    }
+
+    [Fact]
+    public void PipesTakeTheColourOfTheSideTheyRunThrough()
+    {
+        var sides = DecorTeams.Paint(Three, [1, 2], .6f);
+        var orange = new Vector4(.92f, .418f, .015f, .25f);
+        Assert.Equal(orange, DecorTeams.Enamel(orange, sides[0]));
+        var blue = DecorTeams.Enamel(orange, sides[2 * Three.Length]);
+        Assert.True(blue.Z > blue.X * 1.5f, $"{blue}");
+        Assert.Equal(orange.W, blue.W);
+        // Bare steel and glowing parts keep their own colour.
+        foreach (var other in new Vector4[] { new(.51f, .53f, .51f, .25f), new(1, .114f, .003f, .5f) })
+            Assert.Equal(other, DecorTeams.Enamel(other, sides[2 * Three.Length]));
     }
 
     public static IEnumerable<object[]> Themes => DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")])

@@ -36,13 +36,35 @@ public static partial class DecorSolver
     }
 
     /// <summary>Takes down what the rules put up behind a sheet of water. A row of pilasters there hides that one can walk through it.</summary>
-    private static void ClearSheets(List<WaterSheet> sheets, List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights)
+    private static void ClearSheets(List<WaterSheet> sheets, List<(Vector3 Min, Vector3 Max)> falls, List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights)
     {
-        if (sheets.Count == 0) return;
-        var gone = pieces.Where(p => !p.IsPinned && sheets.Any(s => s.Holds(p.BoundsMin, p.BoundsMax))).Select(p => p.PieceId).ToHashSet(StringComparer.Ordinal);
+        if (sheets.Count + falls.Count == 0) return;
+        var gone = pieces.Where(p => !p.IsPinned && (sheets.Any(s => s.Holds(p.BoundsMin, p.BoundsMax)) || p.EmitsLight && Math.Abs(p.AnchorNormal.Z) < .1f && Drowned(p))).Select(p => p.PieceId).ToHashSet(StringComparer.Ordinal);
         if (gone.Count == 0) return;
         pieces.RemoveAll(p => gone.Contains(p.PieceId));
         lights.RemoveAll(l => gone.Contains(l.SourcePieceId));
+
+        // A lamp below the surface, or one that looks straight into falling water, lights little but the back of the water.
+        bool Drowned(DecorSolvedPiece p) => Enumerable.Range(0, 7).Select(i => p.AnchorPos + p.AnchorNormal * (2 + i * 15))
+            .Any(at => falls.Any(f => Vector3.Clamp(at, f.Min, f.Max) == at));
+    }
+
+    /// <summary>
+    /// Where liquid stands or falls. A pool is a brush. A waterfall is mostly a bare sheet without contents, and only its material
+    /// tells what it is.
+    /// </summary>
+    internal static List<(Vector3 Min, Vector3 Max)> FindFalls(VmapDocument doc)
+    {
+        var falls = new List<(Vector3, Vector3)>();
+        foreach (var brush in doc.Brushes)
+            if ((LiquidPool.KindOf(brush.ContentFlags) != LiquidKind.None || brush.Faces.Any(f => Falls(f.Material))) && VmapWinding.TryGetBounds(brush, out var lo, out var hi))
+                falls.Add((lo, hi));
+        foreach (var patch in doc.Patches)
+            if (Falls(patch.Material) && patch.Controls.Count > 0)
+                falls.Add((patch.Controls.Aggregate(Vector3.Min) - new Vector3(8), patch.Controls.Aggregate(Vector3.Max) + new Vector3(8)));
+        return falls;
+
+        static bool Falls(string material) => material.Contains("waterfall", StringComparison.OrdinalIgnoreCase) || material.Contains("lavafall", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

@@ -1469,7 +1469,9 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
     }
     float vertical = 1.0-smoothstep(.32,.65,abs(n.y));
     float runoff = max(w.b, fine.b*.56)*vertical;
-    vec3 rust = vec3(.241,.054,.009);
+    // Orange streaks turn a blue base brown. Under a cold accent iron weathers to dark scale instead.
+    float cold = smoothstep(.15,.6,(inlay_pigment.b-inlay_pigment.r)/max(max(inlay_pigment.b,inlay_pigment.g),.01));
+    vec3 rust = mix(vec3(.241,.054,.009),vec3(.052,.056,.066),cold);
     vec3 metal = vec3(.38,.336,.28);
     if (support_kind == 1 || support_kind == 5) {
         float axis = pipe_axis == 1 ? p.x : (pipe_axis == 2 ? -p.z : p.y);

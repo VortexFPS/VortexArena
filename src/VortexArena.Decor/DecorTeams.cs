@@ -97,6 +97,8 @@ public static class DecorTeams
         /// <summary>True for a place so large that several teams hold a part of it.</summary>
         public bool Shared(int place) => _shared[place];
         public int SideAt(Vector3 p) => Balance([p]) is var b && b.Share < Near ? b.Side : _ways.Length + 1;
+        /// <summary>The team whose base is nearer, however little: 1 and up, never common ground.</summary>
+        public int HalfAt(Vector3 p) => Math.Max(1, Balance([p]).Side);
         /// <summary>0 halfway between the bases, 1 in the middle of one.</summary>
         public float Lead(int place) => _lead[place];
         public float Lead(IEnumerable<Vector3> spots) => 1 - 2 * Balance(spots).Share;
@@ -206,6 +208,21 @@ public static class DecorTeams
             Tile = Coat(d.Tile, .75f, .02f),
             Lamp = new(lamp, team > 0 ? Math.Clamp(strength * 1.1f, 0, .9f) : 0),
         };
+    }
+
+    /// <summary>
+    /// The enamel of a pipe, a valve or a housing in a district. Its orange is the same in every theme, and on the ground of a team it
+    /// says the wrong thing, so there it takes the colour of that team, as light or as dark as it was. Steel, brass and lit parts stay.
+    /// </summary>
+    internal static Vector4 Enamel(Vector4 colour, DecorDistrict? d)
+    {
+        if (d == null || d.Lamp.W <= 0 || d.Accent == Vector3.Zero || colour.W is 0 or .5f) return colour;
+        var c = new Vector3(colour.X, colour.Y, colour.Z);
+        float top = MathF.Max(c.X, MathF.Max(c.Y, c.Z)), low = MathF.Min(c.X, MathF.Min(c.Y, c.Z));
+        if (top < .15f || low > top * .15f) return colour;
+        var own = d.Accent / MathF.Max(d.Accent.X, MathF.Max(d.Accent.Y, d.Accent.Z));
+        float share = Math.Clamp(Luma(c) / MathF.Max(Luma(own), .01f), .2f, .9f);
+        return new(Vector3.Lerp(c, own * share, Math.Clamp(d.Lamp.W * 1.5f, 0, 1)), colour.W);
     }
 
     /// <summary>The colour of a lamp in a district: tinted glass keeps the lamp as bright as it was.</summary>

@@ -152,16 +152,16 @@ The generator works from the whole map down to the single wall. Earlier versions
 
 | Choice | `--districts` | Which rooms look alike |
 |---|---|---|
-| Auto | `auto` | On a team map, both bases alike and the middle apart. On any other map, neighbouring rooms that are seen together |
+| Auto | `auto` | On a team map, both bases alike and the middle apart, or one district for each half where the map is open. On any other map, neighbouring rooms that are seen together |
 | Area | `area` | Neighbouring rooms that are seen together form one area |
 | Room | `room` | Each room for itself, with a different district next door where possible |
 | Floor level | `floor` | Rooms whose floors lie at a similar height |
 | Ceiling height | `ceiling` | Rooms of a similar clear height, so halls differ from corridors |
 | Quadrant | `quadrant` | Rooms in the same quarter of the map, seen from above |
-| Sides | `side` | Both bases alike, and the middle of the map apart from them |
+| Sides | `side` | Both bases alike, and the middle of the map apart from them. On an open map, one district for each half |
 | One style | `single` | The first district everywhere |
 
-A map counts as a team map when flags, goals, generators or team spawns belong to at least two teams. Each room belongs to the team whose base is clearly the shorter walk away. The ground between is shared. It keeps the colours of the theme, with strong red and blue toned down so that it does not look like a base. The rooms of a side get their frames, accents and light shifted toward the colour of the team: red for team 1, blue for team 2, yellow for team 3 and pink for team 4. The two bases of a map get the same district and differ only in this colour. **Team colors**, or `--team-colors` from 0 to 1, sets the strength. The default is 0.6.
+A map counts as a team map when flags, goals, generators or team spawns belong to at least two teams. Each room belongs to the team whose base is clearly the shorter walk away. The ground between is shared. It keeps the colours of the theme, with strong red and blue toned down so that it does not look like a base. The rooms of a side get their frames, accents and light shifted toward the colour of the team: red for team 1, blue for team 2, yellow for team 3 and pink for team 4. The two bases of a map get the same district and differ only in this colour. An open team map, with no doors between its bases, is the exception: Implosion, Catharsis and Nexball Arena are examples. There each half gets one district in the colour of its team, and the style changes once, on the middle line. **Team colors**, or `--team-colors` from 0 to 1, sets the strength. The default is 0.6.
 
 ### Water
 

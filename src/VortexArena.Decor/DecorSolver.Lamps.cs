@@ -91,7 +91,9 @@ public static partial class DecorSolver
             if (heights.TryGetValue(p, out float known)) return known;
             float clear = 0;
             if (sampler.HasBacking(p, -Vector3.UnitZ))
-                clear = sampler.TraceRay(p - Vector3.UnitZ, -Vector3.UnitZ, 1536, out float fall, out bool sky, out _) && !sky ? fall + 1 : 1536;
+                // The underside of a platform over the void has no floor to light, and nobody who could look up at it. No lamp
+                // reaches a floor more than twelve hundred units below either.
+                clear = sampler.TraceRay(p - Vector3.UnitZ, -Vector3.UnitZ, 4096, out float fall, out bool sky, out _) && !sky && fall < 1200 ? fall + 1 : 0;
             return heights[p] = clear;
         }
         bool Free(Vector3 p, float radius, float depth)

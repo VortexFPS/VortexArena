@@ -116,7 +116,7 @@ public sealed partial class DemosPage : VxPage
 
     private static string Weight(long b) => b <= 0 ? "" : b < 1 << 20 ? $"{Math.Max(1, b >> 10)} KB" : $"{b / 1048576.0:0.0} MB";
     private static string Length(float s) => s <= 0f ? "" : $"{(int)s / 60}:{(int)s % 60:00}";
-    private static string Date(DateTime? t) => t?.ToString("MMMM d, yyyy, h:mm tt", System.Globalization.CultureInfo.GetCultureInfo("en-US")) ?? "";
+    private static string Date(DateTime? t) => t?.ToString("MMMM d, yyyy, h:mm tt", System.Globalization.CultureInfo.InvariantCulture) ?? "";
 
     private void ShowDetail()
     {

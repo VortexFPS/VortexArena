@@ -92,11 +92,11 @@ public sealed partial class ScreenshotsPage : VxPage
     {
         int days = (DateTime.Today - t.Date).Days;
         string day = days == 0 ? Localization.Tr("Today") : days == 1 ? Localization.Tr("Yesterday")
-            : t.ToString(t.Year == DateTime.Today.Year ? "MMMM d" : "MMMM d, yyyy", System.Globalization.CultureInfo.GetCultureInfo("en-US"));
+            : t.ToString(t.Year == DateTime.Today.Year ? "MMMM d" : "MMMM d, yyyy", System.Globalization.CultureInfo.InvariantCulture);
         return day;
     }
 
-    private static string Clock(DateTime t) => t.ToString("h:mm tt", System.Globalization.CultureInfo.GetCultureInfo("en-US"));
+    private static string Clock(DateTime t) => t.ToString("h:mm tt", System.Globalization.CultureInfo.InvariantCulture);
 
     public override void Enter()
     {

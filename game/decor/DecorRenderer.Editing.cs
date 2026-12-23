@@ -25,13 +25,6 @@ public sealed partial class DecorRenderer
         public List<(string Id, int Start, int Count)> Casters { get; } = [];
     }
 
-    private readonly Dictionary<int, RoomKit> _rooms = new();
-    private RoomKit _scatter = new(new Node3D());
-    private IReadOnlyList<DecorSkinBatch> _skins = [];
-    private Func<DecorSolution, DecorLightingPreviewConfig>? _lightingFor;
-    private WallFinishes _finishes = new(null);
-    private IReadOnlyList<DecorSolvedPiece> _former = [];
-
     private readonly HashSet<string> _lifted = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<DecorMeshBatchKey, ShaderMaterial> _ghostMaterials = new();
     private int _editRevision = -1;
@@ -69,14 +62,8 @@ public sealed partial class DecorRenderer
             if (!string.IsNullOrEmpty(piece?.PieceId)) _piecesById[piece.PieceId] = piece;
     }
 
-    private void ForgetRooms()
+    private void ResetEditVisuals()
     {
-        _rooms.Clear();
-        if (GodotObject.IsInstanceValid(_scatter.Node) && _scatter.Node.GetParent() == null) _scatter.Node.QueueFree();
-        _scatter = new RoomKit(new Node3D());
-        _surroundings = null;
-        _skins = [];
-        _former = [];
         _lifted.Clear();
         _ghostMaterials.Clear();
         _ghostsDrawn = [];
@@ -97,7 +84,19 @@ public sealed partial class DecorRenderer
     /// </summary>
     public bool TryApplyEdit(DecorSolution? next)
     {
-        if (_solution is not { } shown || next == null || _lightingFor == null || !DecorSolver.IsEditOf(shown, next)) return false;
+        if (next == null) return false;
+        if (_waiting is { } waiting && DecorSolver.IsEditOf(waiting.Picture.Solution, next))
+        {
+            waiting.PendingEdit = next;
+            return true;
+        }
+        if (_building is { } building && _waiting is null && DecorSolver.IsEditOf(building.Picture.Solution, next))
+        {
+            building.PendingEdit = next;
+            return true;
+        }
+        if (_building != null || _waiting != null) return false;
+        if (_solution is not { } shown || _lightingFor == null || !DecorSolver.IsEditOf(shown, next)) return false;
         var former = DecorFormerPieces.Build(_document, next);
         var rooms = DecorFormerPieces.ChangedRooms(_former, former);
         if (ReferenceEquals(shown, next) && rooms.Count == 0) return true;
@@ -149,7 +148,7 @@ public sealed partial class DecorRenderer
         _surfaceMaterials.RemoveAll(gone.Contains);
         var batches = DecorMeshBatcher.BatchPieces(_solution.Pieces.Concat(_former).Where(p => rooms.Contains(p.RoomId)));
         var kits = Kits.Build(batches, _finishes, _piecesById, _solution.ThemeId, Enhanced);
-        BuildKitGeometryNodes(kits, _assets, ContentKeys.Later(kits.Meshes));
+        foreach (bool _ in BuildKitGeometryNodes(kits, _assets, ContentKeys.Later(kits.Meshes))) { }
         foreach (int id in rooms)
             if (_rooms.TryGetValue(id, out var kit))
                 foreach (var mat in kit.Materials) ReflectSurroundings(mat);
@@ -158,10 +157,13 @@ public sealed partial class DecorRenderer
     private void RebuildScatter()
     {
         if (_solution == null) return;
-        _activeMaterials.RemoveAll(_scatter.Materials.Contains);
-        _scatter.Materials.Clear();
-        _scatter.Drawn.Clear();
-        ClearChildren(_scatter.Node);
+        if (_scatter != null)
+        {
+            _activeMaterials.RemoveAll(_scatter.Materials.Contains);
+            _scatter.Materials.Clear();
+            _scatter.Drawn.Clear();
+            if (GodotObject.IsInstanceValid(_scatter.Node)) ClearChildren(_scatter.Node);
+        }
         BuildScatterContacts(_solution, ScatterPage.Build(_solution));
     }
 
@@ -181,6 +183,7 @@ public sealed partial class DecorRenderer
                     {
                         mesh.SurfaceUpdateVertexRegion(0, start * 12, new byte[count * 12]);
                         _uploaded.Remove(mesh);
+                        if (_building is not null) _mutatedWhileBuilding.Add(mesh);
                     }
         }
         if (_lifted.Count == ids.Count) return;

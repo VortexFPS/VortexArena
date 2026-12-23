@@ -139,6 +139,15 @@ creation, joining the match, and registering the bot brain (`bot_connect_ms`). T
 decision runs during movement. Its navigation time includes the initial search for
 reachable waypoints (`bot_seed_ms`). These times overlap, so compare them individually.
 
+Use `cl_frameprofiler 2` and `sv_dedicated_slim 0` for a headless listen server with client
+assets. Run `python3 tools/perf-report.py <session.log>` with the matching CSV beside it.
+The first bot spawn entry lists the frame time, total `stream_build_ms` and individual
+main-thread callbacks recorded for that frame. The log also lists builds on adjacent
+frames under `[frameprofile] frame=<number> stream:`. Match frame numbers, since two
+callbacks can share a timestamp. Each callback includes any work it triggers inline.
+Worker parsing and later texture jobs have separate timing. The profiler retains up to
+64 events per frame, so an exceptionally busy frame may omit earlier labels.
+
 Release exports precompile the simulation libraries together in `VortexArena.r2r.dll`
 on ReadyToRun targets. Keep the native image and its component assemblies from the
 same build when comparing exports. A runtime trace can reveal first-use compilation

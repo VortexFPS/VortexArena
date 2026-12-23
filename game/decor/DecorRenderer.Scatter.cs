@@ -53,7 +53,7 @@ public sealed partial class DecorRenderer
     private void BuildScatterContacts(DecorSolution solution, IEnumerable<ScatterPage> pages)
     {
         const float pad = DecorScatterContact.Margin;
-        if (!GodotObject.IsInstanceValid(_scatter.Node) || _scatter.Node.GetParent() == null)
+        if (_scatter is null || !GodotObject.IsInstanceValid(_scatter.Node) || _scatter.Node.GetParent() == null)
         {
             _scatter = new RoomKit(new Node3D { Name = "DecorScatterContacts" });
             _piecesRoot!.AddChild(_scatter.Node);

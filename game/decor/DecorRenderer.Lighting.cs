@@ -32,8 +32,6 @@ public sealed partial class DecorRenderer
         GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
     }
 
-    private (Texture2D Texture, Vector4[] Sites, int Count)? _surroundings;
-
     private void ReflectSurroundings(ShaderMaterial mat)
     {
         if (_surroundings is not { } around) return;
@@ -41,8 +39,6 @@ public sealed partial class DecorRenderer
         mat.SetShaderParameter("capture_centres",around.Sites);
         mat.SetShaderParameter("capture_count",around.Count);
     }
-
-    private readonly List<ShaderMaterial> _surfaceMaterials = new();
 
     // Look for a clear route to an actual floor across the room. A steep fixed
     // angle often colours only the narrow lip of the window's own balcony.

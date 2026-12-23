@@ -112,9 +112,6 @@ public sealed partial class DecorRenderer
         return (points.ToArray(), indices.ToArray());
     }
 
-    // Kept while the decoration is shown: a lamp edited by hand builds the lights again on its own.
-    private (Vector3[] Points, int[] Indices)? _skylights;
-
     private void FilterSkylights()
     {
         if (!EnhancedShadows.Forward || _skylights is not { Indices.Length: > 0 } faces) return;

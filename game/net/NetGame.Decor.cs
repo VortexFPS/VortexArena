@@ -87,8 +87,10 @@ public partial class NetGame
             }
         }
         _editorHudShell.SyncDecorateWorkspace(_editor, Menu.MenuState.Cvars, _camera);
+        if (_editorDecorRenderer?.ContinueBuild(DecorBuildBudgetMs) == true) LabelShownDecor();
         SyncDecorateEditing(workspace);
-        CaptureGate.DecorPending = workspace.MaintainLighting && workspace.LightingPending;
+        CaptureGate.DecorPending = workspace.MaintainLighting &&
+            (workspace.LightingPending || _editorDecorRenderer?.Building == true);
 
         if (_decorCompareOverlay is not null && GodotObject.IsInstanceValid(_decorCompareOverlay))
         {
@@ -232,6 +234,7 @@ public partial class NetGame
         // An edit of single pieces redraws only the rooms they stand in.
         if (!_editorDecorRenderer.TryApplyEdit(solution))
         {
+            bool keepCustomLights = doc?.Decor.Recipe.KeepCustomLights ?? false;
             _editorDecorRenderer.ApplySolution(
                 solution,
                 prepared,
@@ -239,14 +242,21 @@ public partial class NetGame
                 assets: _assets?.Assets,
                 worldEnvironment: _worldEnv,
                 sceneSun: null,
-                keepCustomLights: doc?.Decor.Recipe.KeepCustomLights ?? false);
+                keepCustomLights: keepCustomLights,
+                // Without prepared data this frame pauses anyway, as when a saved map opens.
+                overFrames: prepared is not null);
         }
+        if (!_editorDecorRenderer.Building) LabelShownDecor();
+    }
 
-        if (_decorCompareOverlay is not null)
-        {
-            _decorCompareOverlay.SetThemeLabel(solution?.ThemeId, solution?.VariantId);
-            _decorCompareOverlay.SetFairnessSummary(solution?.Fairness);
-        }
+    // Main-thread time a frame spends on a theme that is being uploaded behind the present one.
+    private const double DecorBuildBudgetMs = 4;
+
+    private void LabelShownDecor()
+    {
+        var solution = _editorDecorRenderer?.CurrentSolution;
+        _decorCompareOverlay?.SetThemeLabel(solution?.ThemeId, solution?.VariantId);
+        _decorCompareOverlay?.SetFairnessSummary(solution?.Fairness);
     }
 
     private void OnDecorUnderstandStateChanged(

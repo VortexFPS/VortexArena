@@ -99,7 +99,7 @@ common/physics_jitter_fix=0.0
 ; docs/RUNNING.md -> "--no-render-thread". Editing the value here changes it for EVERYONE.
 ;
 ; Exits under this setting used to end with "This function (finalize) can only be called from the render
-; thread." and "ObjectDB instances leaked at exit". The pinned engine template (vortex4) fixes that with
+; thread." and "ObjectDB instances leaked at exit". The pinned engine template (since vortex4) fixes that with
 ; tools/engine-patches/godot-4.6.3-rd-ownership-after-render-thread.patch. A stock editor (`vx run debug`)
 ; still prints both lines; they are harmless there. From a release build they mean something regressed.
 driver/threads/thread_model=2

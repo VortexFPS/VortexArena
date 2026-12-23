@@ -169,8 +169,8 @@ public partial class BackgroundAssetStreamer : Node
             double t0 = sw.Elapsed.TotalMilliseconds;
             try { build(); }
             catch (Exception ex) { GD.PrintErr($"[Streamer] main-thread build failed: {ex.Message}"); }
-            if (label is not null)
-                Prof.Event($"stream: {label} built ({sw.Elapsed.TotalMilliseconds - t0:0.0}ms)");
+            if (Prof.Enabled)
+                Prof.Event(FormattableString.Invariant($"stream: {label ?? "(unlabelled)"} built ({sw.Elapsed.TotalMilliseconds - t0:F3}ms)"));
             if (sw.Elapsed.TotalMilliseconds >= BudgetMs)
             {
                 // Budget spent. Bank whatever we ran over by so the next frames sit it out; without this the

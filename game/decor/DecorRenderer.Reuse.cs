@@ -13,9 +13,6 @@ namespace VortexArena.Game.Decor;
 // screen already. Meshes and textures with the same content stay on the graphics card instead of being sent again.
 public sealed partial class DecorRenderer
 {
-    /// <summary>The content of what is on screen, for resources that nothing changed since their upload.</summary>
-    private readonly Dictionary<Resource, Func<UInt128?>> _uploaded = new(ReferenceEqualityComparer.Instance);
-
     /// <summary>What the last solution uploaded, while the next one is being shown.</summary>
     private Dictionary<UInt128, Resource> _reusable = new();
 

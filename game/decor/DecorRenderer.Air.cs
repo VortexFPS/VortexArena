@@ -148,17 +148,5 @@ public sealed partial class DecorRenderer
         GD.Print($"[MapLighting] {name} span {length:F1}");
     }
 
-    private LightTrace? _airTrace;
-    private (VmapDocument? Doc, string Map) _airTraceOf;
-
     private LightTrace WorldTrace(VmapDocument doc) => _airTrace ??= new LightTrace(LightTrace.World(doc));
-
-    // In the editor the light is set up again after every pause, over the same walls. A match needs this only once.
-    // A changed map clears the decoration first, and the trace with it.
-    private void KeepWorldTrace(bool keep)
-    {
-        var of = (_document, _solution?.InterpretedMapFingerprint ?? string.Empty);
-        if (!keep || of != _airTraceOf) _airTrace = null;
-        _airTraceOf = of;
-    }
 }

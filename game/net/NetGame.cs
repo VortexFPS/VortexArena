@@ -4409,6 +4409,20 @@ public sealed partial class NetGame : Node3D
             {
                 warmRoots.Add(parts.Root);
                 _warmedPlayerModels.Add(m);
+                // The pipeline warm only exercises the mesh. Run the first player setup
+                // during loading on bot hosts, sharing that mesh but owning a separate
+                // skeleton. Free it in-tree so _ExitTree releases native skinning handles.
+                if (warmRoots.Count == 1 && _isListenServer && !_dedicatedNoClient && _botCount > 0)
+                {
+                    using var phase = LoadTimeline.Phase("roster player setup");
+                    if (_assets.LoadSkeletalModel(m, 0) is { } rig)
+                    {
+                        var player = new PlayerModel { Visible = false };
+                        AddChild(player);
+                        try { player.Setup(rig.Iqm, rig.Root, rig.Groups, rig.Info); }
+                        finally { player.Free(); }
+                    }
+                }
             }
             await YieldIfDueAsync(600);
             if (!IsInsideTree()) return;
@@ -4476,7 +4490,7 @@ public sealed partial class NetGame : Node3D
                     return sample;
                 },
                 _ => PumpNextSound(),
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle sound {sample}");
         }
 
         void PumpNextModel()
@@ -4506,7 +4520,7 @@ public sealed partial class NetGame : Node3D
                     return m;
                 },
                 _ => PumpNextModel(),
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle model {m}");
         }
 
         PumpNextSound();
@@ -15800,20 +15814,19 @@ public sealed partial class NetGame : Node3D
             () => new SkeletalParseBox(assets.ParseSkeletalModel(model, skin)),
             box =>
             {
-                if (box?.Parse is null)
+                // A missing parse takes the usual fallback. A live mesh already has materials.
+                if (box?.Parse is null || assets.HasSkeletalMesh(box.Parse))
                 {
-                    DeliverPlayerModel(pm, e, model, skin, null, forced);   // miss → fall-back attach, as before
+                    DeliverPlayerModel(pm, e, model, skin, box?.Parse, forced);
                     return;
                 }
-                // (§12.3-1) Stage the texture pipeline BEFORE the delivery: one streamer job per material
-                // (worker pre-decodes its images, main thread only uploads), then the now-cheap assembly.
-                // The old single delivery paid ~395 ms of synchronous decode+upload in one frame.
+                // Only a new mesh needs the per-texture decode and upload stages.
                 EnqueueStagedSkeletalBuild(assets, box.Parse,
                     VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High, $"player model {model}",
                     () => DeliverPlayerModel(pm, e, model, skin, box.Parse, forced));
             },
             VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High,
-            label: $"player model {model} (parse)");
+            label: $"player model {model} skin {skin}");
         return pm;
     }
 

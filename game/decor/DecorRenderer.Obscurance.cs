@@ -5,8 +5,6 @@ namespace VortexArena.Game.Decor;
 
 public sealed partial class DecorRenderer
 {
-    private MeshInstance3D? _contactShadows;
-
     // The bake handles occlusion across a room. Here only resolve contacts
     // that fall between luxels, e.g. the gap beneath an eave or pipe collar.
     // Work in view units, independently of the map's resolution and FOV.

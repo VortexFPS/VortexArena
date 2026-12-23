@@ -270,6 +270,14 @@ public static class VmapGeometryBuilder
     /// removed. The render path wants both; collision and single-brush picking want neither.
     /// </summary>
     public static IReadOnlyList<VmapSurface> BuildSurfaces(VmapDocument doc, VmapSurfaceOptions options)
+        => BuildSurfaces(doc, options, trace: false);
+
+    // BSP overlays are drawable, but a non-solid translucent surface with
+    // SURF_NOLIGHTMAP must not create an opaque wall in a static ray query.
+    private static bool IsLightOverlay(int surfaceFlags, int contents)
+        => (surfaceFlags & 0x400) != 0 && (contents & 0x2000_0001) == 0x2000_0000;
+
+    internal static IReadOnlyList<VmapSurface> BuildSurfaces(VmapDocument doc, VmapSurfaceOptions options, bool trace)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(options);
@@ -303,7 +311,7 @@ public static class VmapGeometryBuilder
         {
             if (!Visible(brush))
                 continue;
-            AppendBrush(brush, byMaterial, options.IncludeSky, culling, atlas, blendMapsById, lightmapAtlas);
+            AppendBrush(brush, byMaterial, options.IncludeSky, culling, atlas, blendMapsById, lightmapAtlas, trace);
         }
 
         foreach (VmapPatch patch in doc.Patches)
@@ -312,6 +320,7 @@ public static class VmapGeometryBuilder
             // look broken on any map with patch architecture, and there was nothing in a log to explain it.
             if (!options.IsPatchVisible(patch))
                 continue;
+            if (trace && IsLightOverlay(patch.SurfaceFlags, patch.ContentFlags)) continue;
             AppendPatch(patch, byMaterial, options.IncludeSky, options.PatchSubdivisions);
         }
 
@@ -827,7 +836,7 @@ public static class VmapGeometryBuilder
 
     private static void AppendBrush(
         VmapBrush brush, Dictionary<string, Builder> byMaterial, bool includeSky, VmapFaceCulling? culling,
-        VmapBlendAtlas? atlas, Dictionary<int, VmapBlendMap>? blendMapsById, VmapLightmapAtlas? lightmapAtlas)
+        VmapBlendAtlas? atlas, Dictionary<int, VmapBlendMap>? blendMapsById, VmapLightmapAtlas? lightmapAtlas, bool trace)
     {
         Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
         for (int i = 0; i < windings.Length; i++)
@@ -837,6 +846,7 @@ public static class VmapGeometryBuilder
                 continue; // bevel plane or fully-clipped face: contributes no surface
 
             VmapFace face = brush.Faces[i];
+            if (trace && IsLightOverlay(face.SurfaceFlags, face.ContentFlags)) continue;
             if (!IsDrawable(face.SurfaceFlags, includeSky))
                 continue;
             // Also skip the invisible shader families. A compiled map's brushes carry caulk, noshader and

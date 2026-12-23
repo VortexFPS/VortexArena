@@ -615,7 +615,8 @@ public readonly record struct DecorMeshBatchKey(
     string MaterialName,
     ulong ColorGradeHash,
     bool IsSoft,
-    bool IsGlass);
+    bool IsGlass,
+    int District = 0);
 
 /// <summary>Sub-range of a merged <see cref="DecorMeshBatch"/> belonging to one <see cref="DecorSolvedPiece"/>.</summary>
 public readonly record struct DecorPieceMeshRange(
@@ -753,9 +754,10 @@ public static class DecorMeshBatcher
         string mat = NormalizeMaterialKey(mesh.MaterialName);
         DecorColorGrade grade = mesh.ColorGrade.Clamped();
         ulong gradeHash = ComputeColorGradeHash(grade);
-        bool isSoft = piece.IsSoft || mesh.IsSoft;
+        // A lamp counts as soft for the clearance rules, since shots and players pass through it. It is still made of metal and glass.
+        bool isSoft = (piece.IsSoft || mesh.IsSoft) && !(piece.LayerKind == DecorKitRuleKind.LightFixture && piece.ProfileOrModuleId == "ceiling_pendant");
         bool isGlass = piece.IsGlass || mesh.IsGlass;
-        return new DecorMeshBatchKey(piece.RoomId, mat, gradeHash, isSoft, isGlass);
+        return new DecorMeshBatchKey(piece.RoomId, mat, gradeHash, isSoft, isGlass, piece.District);
     }
 
     /// <summary>Batch all non-empty pieces in <paramref name="solution"/> into room-grouped draw-call batches.</summary>
@@ -826,6 +828,8 @@ public static class DecorMeshBatcher
         orderedKeys.Sort(static (a, b) =>
         {
             int c = a.RoomId.CompareTo(b.RoomId);
+            if (c != 0) return c;
+            c = a.District.CompareTo(b.District);
             if (c != 0) return c;
             c = a.IsGlass.CompareTo(b.IsGlass);
             if (c != 0) return c;
@@ -986,6 +990,11 @@ public sealed class DecorSurfaceSkinMesh
     public List<Vector3> NormalsQuake { get; } = new();
     public List<Vector2> Uv1 { get; } = new();
     public List<Vector2> Uv2 { get; } = new();
+    // UNorm8 colours on procedural skins only. A=1 holds local ramp stationing,
+    // otherwise R/G carry the support and the pipe axis. Never shared across faces.
+    public List<Vector4> SurfaceAttributes { get; } = new();
+    /// <summary>Texel of the floor plan (XY) and position in the paving (ZW). Empty without a plan.</summary>
+    public List<Vector4> Plan { get; } = new();
     public List<int> Indices { get; } = new();
 
     public bool IsEmpty => VerticesQuake.Count == 0 || Indices.Count < 3;
@@ -1010,6 +1019,22 @@ public static class DecorSurfaceSkinBuilder
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(surface);
 
+        return Build(IndexBrushes(doc), doc.Patches.ToDictionary(p => p.Id), surface, normalOffset);
+    }
+
+    internal static Dictionary<int, VmapBrush> IndexBrushes(VmapDocument doc)
+    {
+        var brushes = doc.Brushes.ToDictionary(b => b.Id);
+        int id = -1;
+        if (doc.Blocks.TotalBlockCount > 0)
+            foreach (var b in VmapBlockConvert.BuildBrushes(doc.Blocks, () => id--))
+                brushes[b.Id] = b;
+        return brushes;
+    }
+
+    internal static DecorSurfaceSkinMesh Build(Dictionary<int, VmapBrush> brushById,
+        Dictionary<int, VmapPatch> patches, DecorSolvedSurface surface, float normalOffset)
+    {
         var result = new DecorSurfaceSkinMesh
         {
             SurfaceRunId = surface.SurfaceRunId,
@@ -1020,10 +1045,8 @@ public static class DecorSurfaceSkinBuilder
             return result;
 
         float offset = float.IsFinite(normalOffset) ? Math.Clamp(normalOffset, 0.02f, 2f) : DefaultNormalOffset;
-
-        var brushById = new Dictionary<int, VmapBrush>(doc.Brushes.Count);
-        for (int i = 0; i < doc.Brushes.Count; i++)
-            brushById[doc.Brushes[i].Id] = doc.Brushes[i];
+        // Rounded ground closes its own ridges, see DecorGround.Round.
+        bool natural = DecorGround.Is(surface.Finish.Material);
 
         IReadOnlyList<(int BrushId, int FaceIndex)> faces = surface.SourceFaces.Count > 0
             ? surface.SourceFaces
@@ -1034,6 +1057,32 @@ public static class DecorSurfaceSkinBuilder
         for (int f = 0; f < faces.Count; f++)
         {
             (int brushId, int faceIdx) = faces[f];
+            if (brushId == 0 && patches.TryGetValue(faceIdx, out var patch) && patch.IsValid)
+            {
+                // Match the real renderer at every Bezier sample, including non-planar seams.
+                var one = new VmapDocument();
+                one.Patches.Add(patch);
+                foreach (var grid in VmapGeometryBuilder.BuildSurfaces(one))
+                {
+                    int first = result.VerticesQuake.Count;
+                    int steps = VmapGeometryBuilder.DefaultPatchSubdivisions;
+                    int stride = steps + 1;
+                    int cols = patch.Width / 2, rows = patch.Height / 2;
+                    for (int i = 0; i < grid.Positions.Count; i++)
+                    {
+                        int tile = i / (stride * stride);
+                        result.VerticesQuake.Add(grid.Positions[i] + grid.Normals[i] * offset);
+                        result.NormalsQuake.Add(grid.Normals[i]);
+                        result.Uv1.Add(grid.Uvs[i]);
+                        result.Uv2.Add(surface.MaskProjection.IsValid
+                            ? Vector2.Clamp(surface.MaskProjection.Evaluate(grid.Positions[i]), Vector2.Zero, Vector2.One)
+                            : new Vector2((tile % cols + i % stride / (float)steps) / cols,
+                            (tile / cols + i / stride % stride / (float)steps) / rows));
+                    }
+                    foreach (int index in grid.Indices) result.Indices.Add(first + index);
+                }
+                continue;
+            }
             if (!brushById.TryGetValue(brushId, out VmapBrush? brush))
                 continue;
             if (brush.IsToolBrush || faceIdx < 0 || faceIdx >= brush.Faces.Count)
@@ -1074,16 +1123,19 @@ public static class DecorSurfaceSkinBuilder
                 ? face.Projection
                 : VmapTexProjection.AxialFor(normal);
 
+            var reach = natural ? new Vector3[winding.Length] : Corners(brush, faceIdx, winding, normal);
             int baseIdx = result.VerticesQuake.Count;
             for (int i = 0; i < winding.Length; i++)
             {
                 Vector3 wp = winding[i];
-                result.VerticesQuake.Add(wp + normal * offset);
+                result.VerticesQuake.Add(wp + (normal + reach[i]) * offset);
                 result.NormalsQuake.Add(normal);
                 result.Uv1.Add(proj.Evaluate(wp));
                 float u2 = Math.Clamp((Vector3.Dot(wp, axisU) - uMin) / uSpan, 0f, 1f);
                 float v2 = Math.Clamp((Vector3.Dot(wp, axisV) - vMin) / vSpan, 0f, 1f);
-                result.Uv2.Add(new Vector2(u2, v2));
+                result.Uv2.Add(surface.MaskProjection.IsValid
+                    ? Vector2.Clamp(surface.MaskProjection.Evaluate(wp), Vector2.Zero, Vector2.One)
+                    : new Vector2(u2, v2));
             }
 
             // Fan-triangulate with guaranteed outward clockwise winding in Quake space (matches Godot front face).
@@ -1112,6 +1164,42 @@ public static class DecorSurfaceSkinBuilder
         }
 
         return result;
+    }
+
+    // How far each corner of a face moves within its plane for the skins of two faces to meet where they fold. Left at
+    // the edge of the brush, they stand apart by their offset, and the old texture shows as a dark hair along the fold.
+    private static Vector3[] Corners(VmapBrush brush, int face, Vector3[] winding, Vector3 normal)
+    {
+        int n = winding.Length;
+        var middle = winding.Aggregate(Vector3.Zero, (sum, p) => sum + p) / n;
+        var side = new (Vector3 Out, float Reach)[n];
+        for (int i = 0; i < n; i++)
+        {
+            Vector3 a = winding[i], b = winding[(i + 1) % n], along = b - a;
+            if (along.LengthSquared() < .01f) continue;
+            var outward = Vector3.Normalize(Vector3.Cross(along, normal));
+            if (Vector3.Dot(middle - a, outward) > 0) outward = -outward;
+            for (int k = 0; k < brush.Faces.Count; k++)
+            {
+                var plane = brush.Faces[k].Plane;
+                float length = plane.Normal.Length();
+                if (k == face || length < 1e-6f || MathF.Abs(Vector3.Dot(a, plane.Normal) - plane.Dist) > .06f * length || MathF.Abs(Vector3.Dot(b, plane.Normal) - plane.Dist) > .06f * length) continue;
+                float sin = Vector3.Dot(plane.Normal, outward) / length, cos = Vector3.Dot(plane.Normal, normal) / length;
+                if (sin > .01f) side[i] = (outward, MathF.Min(1.5f, (1 - cos) / sin));
+                break;
+            }
+        }
+        var moved = new Vector3[n];
+        for (int i = 0; i < n; i++)
+        {
+            var (p, s) = side[(i + n - 1) % n];
+            var (q, t) = side[i];
+            float d = Vector3.Dot(p, q), square = 1 - d * d;
+            // Two sides that run on in one line move together. At a sharp point the corner would shoot out too far.
+            moved[i] = square < .1f ? (s > t ? p * s : q * t) : p * ((s - d * t) / square) + q * ((t - d * s) / square);
+            if (moved[i].LengthSquared() > 9) moved[i] *= 3 / moved[i].Length();
+        }
+        return moved;
     }
 
     private static void BuildTangentFrame(Vector3 normal, out Vector3 tangent, out Vector3 bitangent)
@@ -1555,7 +1643,7 @@ public static class DecorCacheHelper
         {
             foreach (KeyValuePair<string, byte[]> kv in existing.Blobs)
             {
-                if (string.Equals(kv.Key, VmapBakedCache.DecorBlob, StringComparison.Ordinal))
+                if (kv.Key is VmapBakedCache.DecorBlob or DecorRadiance.Blob)
                     continue;
                 nextBaked.SetBlob(kv.Key, kv.Value, existing.GetBlobVersion(kv.Key));
             }

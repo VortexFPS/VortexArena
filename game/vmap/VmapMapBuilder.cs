@@ -1,4 +1,7 @@
 using Godot;
+using VortexArena.Formats.Lighting;
+using VortexArena.Formats.Materials;
+using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Loaders;
 using NVec2 = System.Numerics.Vector2;
@@ -60,16 +63,21 @@ public static class VmapMapBuilder
     /// When null/empty and <paramref name="cacheDir"/> is set, computed via
     /// <see cref="VmapBuildCache.ComputeDocumentHash"/>.
     /// </param>
+    /// <param name="runtime">Playing the map, where native colour can disable the editor's fill lighting.</param>
     public static Node3D BuildMap(VmapDocument doc, AssetSystem assets, VmapSurfaceOptions? options = null,
         bool lit = false, string? cacheDir = null, VmapBakedCache? bakedCache = null, string? documentHash = null,
-        VmapLightmapAtlas? lightmapAtlas = null)
+        VmapLightmapAtlas? lightmapAtlas = null, bool runtime = false)
     {
         Lit = lit;
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(assets);
 
+        var path = MapLighting.Read(doc).Path;
+        _mapLighting = path != LightingPath.Legacy;
+        _enhancedLighting = path == LightingPath.Enhanced;
+        _displayFill = runtime && lit && _enhancedLighting && Client.DisplayFramebuffer.Active;
         VmapLightmapAtlas? bakedBlobAtlas = null;
-        if (lit && lightmapAtlas is null && options?.LightmapAtlas is null
+        if (lit && !_mapLighting && lightmapAtlas is null && options?.LightmapAtlas is null
             && bakedCache is not null
             && bakedCache.TryGetBlob(VmapBakedCache.LightmapsBlob, out byte[]? lmBlob)
             && lmBlob is { Length: > 0 })
@@ -152,8 +160,11 @@ public static class VmapMapBuilder
         _liveWorldRoot = root;
         RecolorRemaining = 0;
 
+        bool repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
         foreach (VmapSurface surface in surfaces)
         {
+            if (repainted && MapInterpreter.IsPaintedMark(surface.Material))
+                continue;
             if (IsPortalCameraShader(assets, surface.Material))
             {
                 RecordPortalCells(surface);
@@ -322,8 +333,10 @@ public static class VmapMapBuilder
             ? AppendBakedTriangle
             : static (cell, s, i0, i1, i2) => cell.AddTriangle(s, i0, i1, i2);
 
+        bool repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
         for (int i = 0; i < surfaces.Count; i++)
-            VmapGeometryBuilder.BucketSurfaceTriangles(cells, surfaces[i], CellSize, createCell, addTriangle);
+            if (!repainted || !MapInterpreter.IsPaintedMark(surfaces[i].Material))
+                VmapGeometryBuilder.BucketSurfaceTriangles(cells, surfaces[i], CellSize, createCell, addTriangle);
 
         if (baked && PhongShading && cells.Count > 0)
             SmoothShadingNormals(cells, assets);
@@ -912,6 +925,10 @@ public static class VmapMapBuilder
     private static byte[]? _blendScratch;
 
     // ---- lightmap-atlas GPU textures (backlog P3) --------------------------------------------------
+    private static readonly StringName MapLightingParam = "map_lighting";
+    private static bool _mapLighting;
+    private static bool _enhancedLighting;
+    private static bool _displayFill;
     private static VmapLightmapAtlas? _activeLightmapAtlas;
     private static readonly List<ImageTexture> _lightmapPages = new();
     private static readonly List<ImageTexture> _deluxemapPages = new();
@@ -1174,7 +1191,7 @@ public static class VmapMapBuilder
 
     private static readonly Dictionary<string, Color> _albedoAverages = new(StringComparer.OrdinalIgnoreCase);
 
-    private static string ModePrefix => Lit ? (EditorLightBake.Active ? "baked:" : "lit:") : "flat:";
+    private static string ModePrefix => !Lit ? "flat:" : EditorLightBake.Active ? "baked:" : _displayFill ? "display:" : "lit:";
 
     /// <summary>
     /// The material for a surface, including any layers blended over its base.
@@ -1214,7 +1231,7 @@ public static class VmapMapBuilder
             return baseMat;
 
         bool useLightmapAtlas = HasUploadedLightmapPage(lightmapAtlasPage);
-        string cacheKey = ModePrefixFor(lightmapAtlasPage) + stackKey;
+        string cacheKey = (Lit && _enhancedLighting ? "enhanced:" : "") + ModePrefixFor(lightmapAtlasPage) + stackKey;
         if (EditorMaterials.TryGetValue(cacheKey, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
@@ -1238,7 +1255,7 @@ public static class VmapMapBuilder
             }
             else
             {
-                pass = (Material)EditorMaterial(assets, layer.Material, lightmapAtlasPage).Duplicate();
+                pass = (Material)EditorMaterial(assets, layer.Material, lightmapAtlasPage, extraPass: true).Duplicate();
                 if (pass is BaseMaterial3D pbr)
                 {
                     pbr.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
@@ -1305,6 +1322,7 @@ public static class VmapMapBuilder
             if (hasDeluxe)
                 mat.SetShaderParameter(EditorBlendShader.DeluxemapTexParam, _deluxemapPages[lightmapAtlasPage]);
             mat.SetShaderParameter(EditorBlendShader.HasDeluxemapParam, hasDeluxe);
+            mat.SetShaderParameter(MapLightingParam, _mapLighting);
             mat.SetShaderParameter(EditorBlendShader.AtlasEncodeRangeParam, _lightmapAtlasEncodeRange);
         }
 
@@ -1330,6 +1348,48 @@ public static class VmapMapBuilder
         return mat;
     }
 
+    // The editable world normally replaces the original shader with a lit
+    // albedo. Doing this to a scorch mark or a scrolling glow paints an opaque
+    // rectangle. These single-stage overlays composite over the lit surface.
+    private static Material? UnlitOverlay(AssetSystem assets, string name)
+    {
+        if (assets.GetShader(name) is not { Stages.Count: 1 } def || !def.SurfaceParms.Contains("trans")) return null;
+        var stage = def.Stages[0];
+        if (stage is { BlendSrc: BlendFactor.One, BlendDst: BlendFactor.One, AnimMap: null } && !def.SurfaceParms.Contains("water") &&
+            !string.IsNullOrEmpty(stage.MapTexture) && assets.LoadTexture(stage.MapTexture) is { } picture) return Additive(picture, def, stage);
+        if (!def.SurfaceParms.Contains("nolightmap")) return null;
+        if (stage.BlendMode == BlendMode.Filter) return assets.ResolveMaterial(name);
+        if (stage.BlendSrc != BlendFactor.SrcAlpha || stage.BlendDst != BlendFactor.One ||
+            string.IsNullOrEmpty(stage.MapTexture) || stage.AnimMap != null ||
+            assets.LoadTexture(stage.MapTexture) is not { } texture) return null;
+        var code = new System.Text.StringBuilder("shader_type spatial;\nrender_mode unshaded, blend_add, depth_draw_never, ");
+        code.Append(def.Cull == CullMode.None ? "cull_disabled" : "cull_back");
+        code.Append(";\nuniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;\n")
+            .Append("void fragment() {\n    vec2 uv = UV;\n");
+        foreach (var mod in stage.TcMods) Q3StageGlsl.EmitTcMod(code, mod);
+        code.Append("    vec4 texel = texture(albedo_tex, uv);\n    ALBEDO = texel.rgb;\n    ALPHA = texel.a;\n}\n");
+        var mat = new ShaderMaterial { Shader = ShaderCompiler.SharedShader(code.ToString()) };
+        mat.SetShaderParameter(EditorWorldShader.AlbedoTexParam, texture);
+        return mat;
+    }
+
+    // A sign or a pane that adds its picture to whatever lies behind it. A pane shows the picture of its surroundings,
+    // which Darkplaces looks up by the direction in which the eye is mirrored, in Quake's axes.
+    private static ShaderMaterial Additive(Texture2D picture, ShaderDef def, ShaderStage stage)
+    {
+        var code = new System.Text.StringBuilder("shader_type spatial;\nrender_mode unshaded, blend_add, depth_draw_never, ");
+        code.Append(def.Cull == CullMode.None ? "cull_disabled" : "cull_back")
+            .Append(";\nuniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;\nvoid fragment() {\n");
+        if (stage.TcGen is { Type: TcGenType.Environment })
+            code.Append("    vec3 away = (INV_VIEW_MATRIX * vec4(reflect(-VIEW, NORMAL), 0.0)).xyz;\n    vec2 uv = 0.5 - 0.5 * away.zy;\n");
+        else code.Append("    vec2 uv = UV;\n");
+        foreach (var mod in stage.TcMods) Q3StageGlsl.EmitTcMod(code, mod);
+        code.Append("    ALBEDO = texture(albedo_tex, uv).rgb;\n}\n");
+        var mat = new ShaderMaterial { Shader = ShaderCompiler.SharedShader(code.ToString()) };
+        mat.SetShaderParameter(EditorWorldShader.AlbedoTexParam, picture);
+        return mat;
+    }
+
     /// <summary>
     /// FULLBRIGHT, lit, baked-vertex, or lightmap-atlas textured material for a single editor world shader.
     ///
@@ -1339,13 +1399,21 @@ public static class VmapMapBuilder
     /// same way Radiant does: draw the world fullbright. You lose the lighting, which is meaningless mid-edit
     /// anyway, and you can actually see what you are building.
     /// </summary>
-    private static Material EditorMaterial(AssetSystem assets, string shaderName, int lightmapAtlasPage = -1)
+    private static Material EditorMaterial(AssetSystem assets, string shaderName, int lightmapAtlasPage = -1,
+        bool extraPass = false)
     {
         bool useLightmapAtlas = HasUploadedLightmapPage(lightmapAtlasPage);
-        string key = ModePrefixFor(lightmapAtlasPage) + shaderName;
+        bool enhanced = Lit && _enhancedLighting;
+        bool fill = _displayFill && !useLightmapAtlas && !EditorLightBake.Active;
+        string key = (enhanced ? "enhanced:" : "") + ModePrefixFor(lightmapAtlasPage)
+            + (fill && extraPass ? "overlay:" : "") + shaderName;
         if (EditorMaterials.TryGetValue(key, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
+        // The legacy lit preview has the same unlit effect surfaces. Keep
+        // offline compiler materials and the fullbright editor path separate.
+        if ((enhanced || (Lit && !_mapLighting)) && UnlitOverlay(assets, shaderName) is { } overlay)
+            return EditorMaterials[key] = overlay;
         AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
         Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(shaderName);
 
@@ -1383,6 +1451,7 @@ public static class VmapMapBuilder
             if (hasDeluxe)
                 atlasMat.SetShaderParameter(EditorWorldShader.DeluxemapTexParam, _deluxemapPages[lightmapAtlasPage]);
             atlasMat.SetShaderParameter(EditorWorldShader.HasDeluxemapParam, hasDeluxe);
+            atlasMat.SetShaderParameter(MapLightingParam, _mapLighting);
             atlasMat.SetShaderParameter(EditorWorldShader.AtlasEncodeRangeParam, _lightmapAtlasEncodeRange);
 
             EditorMaterials[key] = atlasMat;
@@ -1424,6 +1493,9 @@ public static class VmapMapBuilder
             EditorMaterials[key] = baked;
             return baked;
         }
+
+        if (fill && !extraPass)
+            return EditorMaterials[key] = DisplayWorldMaterial(diffuse, albedo, SurfaceEmit(assets, shaderName));
 
         var mat = new StandardMaterial3D
         {
@@ -1496,6 +1568,57 @@ public static class VmapMapBuilder
 
         EditorMaterials[key] = mat;
         return mat;
+    }
+
+    // NativeColour suppresses both ambient and directional light for lightmapped maps.
+    // A runtime Enhanced import may exceed the on-load bake budget. Themed maps also
+    // leave some of the source visible (grilles, jump pads and narrow recesses).
+    // Give only these uncharted world faces a soft sky/ground fill in display space.
+    // A scene-wide light would also relight players, baked skins and effects.
+    private static ShaderMaterial DisplayWorldMaterial(AssetSystem.LightmapDiffuse diffuse,
+        Texture2D? albedo, float emit)
+    {
+        bool cutout = diffuse.AlphaCutoff > 0;
+        string cull = cutout ? "cull_disabled" : "cull_back";
+        string alpha = cutout ? "if (texel.a < alpha_cutoff) discard;"
+            : diffuse.Translucent ? "ALPHA = texel.a;" : "";
+        // Textures already store display values. Sampling without source_color
+        // avoids another gamma decode and a CPU readback of each source texture.
+        var material = new ShaderMaterial { Shader = ShaderCompiler.SharedShader($$"""
+            shader_type spatial;
+            render_mode {{cull}}, ambient_light_disabled;
+            uniform sampler2D albedo_tex : hint_default_white, filter_linear_mipmap_anisotropic;
+            uniform sampler2D glow_tex : hint_default_black, filter_linear_mipmap_anisotropic;
+            uniform vec2 uv_scale = vec2(1.0);
+            uniform vec3 albedo_tint = vec3(1.0);
+            uniform float alpha_cutoff = 0.0;
+            uniform float glow_energy = 0.0;
+            void fragment() {
+                vec2 uv = UV * uv_scale;
+                vec4 texel = texture(albedo_tex, uv);
+                {{alpha}}
+                vec3 n = mat3(INV_VIEW_MATRIX) * NORMAL;
+                float sky = clamp(0.5 + 0.48 * n.y + 0.15 * n.x - 0.13 * n.z, 0.0, 1.0);
+                vec3 fill = mix(vec3(0.38, 0.34, 0.31), vec3(0.77, 0.80, 0.84), sky);
+                ALBEDO = texel.rgb * albedo_tint;
+                ROUGHNESS = 0.9;
+                EMISSION = ALBEDO * fill + texture(glow_tex, uv).rgb * glow_energy;
+            }
+            """) };
+        if (albedo is not null)
+            material.SetShaderParameter(EditorWorldShader.AlbedoTexParam, albedo);
+        else
+            material.SetShaderParameter(EditorWorldShader.AlbedoTintParam, new Vector3(.55f, .55f, .58f));
+        if (diffuse.UvScale.X != 0 && diffuse.UvScale.Y != 0)
+            material.SetShaderParameter(EditorWorldShader.UvScaleParam, diffuse.UvScale);
+        if (cutout) material.SetShaderParameter(EditorWorldShader.AlphaCutoffParam, diffuse.AlphaCutoff);
+        if (diffuse.Glow is not null || (emit > 0 && albedo is not null))
+        {
+            material.SetShaderParameter(EditorWorldShader.GlowTexParam, diffuse.Glow ?? albedo);
+            material.SetShaderParameter(EditorWorldShader.GlowEnergyParam,
+                diffuse.Glow is not null ? 1.1f : Math.Clamp(emit / 1000, .3f, 1.5f));
+        }
+        return material;
     }
 
     /// <summary>

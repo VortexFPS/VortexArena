@@ -1,6 +1,7 @@
 using System.Numerics;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Bsp;
 using Xunit;
 
 namespace VortexArena.Tests.Decor;
@@ -74,7 +75,7 @@ public sealed class DecorInterpreterTests
         return b;
     }
 
-    private static VmapEntity MakePointEntity(int id, string className, Vector3 origin)
+    internal static VmapEntity MakePointEntity(int id, string className, Vector3 origin)
     {
         var e = new VmapEntity { Id = id, ClassName = className };
         e.Fields["classname"] = className;
@@ -86,7 +87,7 @@ public sealed class DecorInterpreterTests
     /// Build a sealed rectangular room with interior spanning [min, max], walls of thickness <paramref name="wall"/>,
     /// optionally omitting the ceiling (open courtyard) or capping with a sky brush.
     /// </summary>
-    private static void AddRoomShell(
+    internal static void AddRoomShell(
         VmapDocument doc,
         Vector3 min,
         Vector3 max,
@@ -216,6 +217,130 @@ public sealed class DecorInterpreterTests
     // =============================================================================================
     //  D2 — Spatial Fields & Deterministic Blend-Mask Generation
     // =============================================================================================
+
+    [Fact]
+    public void ReviewViews_SelectSupportedCamerasAndOmitMissingFeatures()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, Vector3.Zero, new Vector3(512,512,192));
+        doc.Entities.Add(MakePointEntity(1, "info_player_deathmatch", new Vector3(256,256,32)));
+        var map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc, map);
+        var views = DecorReviewViews.Select(fields);
+        Assert.Equal(views, DecorReviewViews.Select(fields));
+        Assert.Equal(new[] { "corner", "room" }, views.Select(v => v.Kind));
+        foreach (var view in views)
+        {
+            Assert.True(map.Voxels.TryGetCell(view.Eye, out var air) && !air.InLiquid);
+            Assert.InRange(view.Eye.Z, 45.99f, 46.01f);
+            Assert.InRange(view.Eye.X, 18, 494);
+            Assert.InRange(view.Eye.Y, 18, 494);
+            Assert.True(Vector3.Distance(view.Target, view.Eye) > 64);
+        }
+        Assert.Empty(DecorReviewViews.Select(new DecorFieldSampler(doc, new InterpretedMap())));
+    }
+
+    [Fact]
+    public void ReviewViews_RejectSightlinesBlockedByNonSolidPatches()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, Vector3.Zero, new Vector3(512, 512, 192));
+        doc.Entities.Add(MakePointEntity(1, "info_player_deathmatch", new Vector3(256, 256, 32)));
+        var map = MapInterpreter.Interpret(doc);
+        var view = DecorReviewViews.Select(new DecorFieldSampler(doc, map)).Single(v => v.Kind == "room");
+        var forward = Vector3.Normalize(view.Target - view.Eye);
+        var side = Vector3.Cross(forward, Vector3.UnitZ);
+        var panel = new VmapPatch { Id = 1, Width = 3, Height = 3, Material = "textures/test/curved" };
+        for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+        {
+            panel.Controls.Add(view.Eye + forward * (x == 0 ? 67 : 60) + side * (42 * x) + Vector3.UnitZ * (38 * y));
+            panel.ControlUvs.Add(new Vector2(x, y));
+        }
+        doc.Patches.Add(panel);
+        var index = new VmapPickIndex();
+        index.EnsureBuilt(doc, 0);
+        Assert.True(VmapPicking.IsOccluded(index, view.Eye, view.Target));
+        var updated = DecorReviewViews.Select(new DecorFieldSampler(doc, map)).Single(v => v.Kind == "room");
+        Assert.False(VmapPicking.IsOccluded(index, updated.Eye, updated.Target));
+    }
+
+    [Fact]
+    public void ReviewAndSolver_RejectDoorwayBetweenTwoOpenSpaces()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, Vector3.Zero, new Vector3(512,512,192));
+        doc.Entities.Add(MakePointEntity(1, "info_player_deathmatch", new Vector3(128,256,32)));
+        var layout = MapInterpreter.Interpret(doc);
+        Vector3 min = new(248,192,0), max = new(264,320,128);
+        var map = new InterpretedMap
+        {
+            Rooms = layout.Rooms, Voxels = layout.Voxels, Surfaces = layout.Surfaces,
+            Features = [new InterpretedFeature
+            {
+                Id = 1, RoomId = layout.Rooms.First().Id, Kind = InterpretedFeatureKind.Doorway,
+                FacingNormal = Vector3.UnitX, ClearMin = min, ClearMax = max, BoundsMin = min, BoundsMax = max,
+                Width = 128, Height = 128, Depth = 16,
+            }],
+        };
+        var pack = new DecorThemePack
+        {
+            Id = "doors", KitRules = [new DecorKitRule
+            {
+                RuleId = "arch", Kind = DecorKitRuleKind.Module, TargetClass = DecorTargetClass.Doorway,
+                ProfileOrModuleId = "round_arch", DensityWeight = 2, ScaleDial = DecorDialKind.None,
+                Width = 128, Height = 128, ReliefDepth = 6,
+            }]
+        };
+        Assert.DoesNotContain(DecorReviewViews.Select(new DecorFieldSampler(doc, map)), v => v.Kind == "door");
+        Assert.Empty(DecorSolver.Solve(doc, map, pack).Pieces);
+    }
+
+    [Fact]
+    public void Panels_FollowActualBrushPlanesAndRespectDetailAndPreservation()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, Vector3.Zero, new Vector3(512,512,192));
+        doc.Entities.Add(MakePointEntity(1, "info_player_deathmatch", new Vector3(256,256,32)));
+        var map = MapInterpreter.Interpret(doc);
+        var rule = new DecorKitRule
+        {
+            Kind = DecorKitRuleKind.Module, TargetClass = DecorTargetClass.Panel, ProfileOrModuleId = "conduit",
+            RuleId = "test", Width = 112, Height = 120, ReliefDepth = 7, DialSensitivity = 1,
+            ScaleDial = DecorDialKind.Detail, DensityWeight = 2,
+            MaterialRole = SurfaceRole.WallMain, SecondaryRole = SurfaceRole.Floor,
+        };
+        var pack = new DecorThemePack { Id = "paneltest", KitRules = [rule] };
+        var recipe = doc.Decor.Recipe;
+        recipe.KeepCustomTextures = false;
+        recipe.Detail = 1;
+        var solved = DecorSolver.Solve(doc, map, pack);
+        Assert.NotEmpty(solved.Pieces);
+        Assert.All(solved.Pieces, piece =>
+        {
+            Assert.Equal(DecorTargetClass.Panel, piece.TargetClass);
+            Assert.True(piece.Mesh.ValidateGeometry(out _));
+            Assert.All(piece.Mesh.Vertices, v =>
+            {
+                float d = Vector3.Dot(v - piece.AnchorPos, piece.AnchorNormal);
+                Assert.InRange(d, -.01f, piece.AnchorNormal.Z > .45f ? .85f : 7.01f);
+            });
+        });
+        var returns = solved.Pieces.Where(p => p.AnchorKey.Contains(":return:")).ToArray();
+        Assert.Equal(4, returns.Length);
+        foreach (var piece in returns)
+        {
+            Assert.True(piece.Mesh.TriangleCount >= 32);
+            Assert.True(piece.BoundsMax.X-piece.BoundsMin.X < 6);
+            Assert.True(piece.BoundsMax.Y-piece.BoundsMin.Y < 6);
+        }
+        Assert.All(solved.Surfaces, s => Assert.Equal("conduit", s.Finish.Profile));
+        recipe.Detail = 0;
+        Assert.Empty(DecorSolver.Solve(doc, map, pack).Pieces);
+        recipe.Detail = 1;
+        recipe.KeepCustomTextures = true;
+        Assert.Empty(DecorSolver.Solve(doc, map, pack).Pieces);
+    }
 
     [Fact]
     public void FieldSampler_Enclosure_HigherInCornersThanOpenCenter()
@@ -448,11 +573,65 @@ public sealed class DecorInterpreterTests
         Assert.Contains(map.Rooms, r => r.Role == RoomRole.Courtyard);
         Assert.Contains(map.Rooms, r => r.Role == RoomRole.Corridor);
         Assert.True(map.FeaturesOfKind(InterpretedFeatureKind.Doorway).Count >= 2);
+        Assert.Contains(DecorReviewViews.Select(new DecorFieldSampler(doc, map)), v => v.Kind == "door");
     }
 
     // =============================================================================================
     //  D9 — Surface Classification, Pillars, Stairs, Ramps, Windows, Bays, Vaults
     // =============================================================================================
+
+    [Fact]
+    public void Interpreter_FitsRotatedColumnAndRejectsSquareBoundsOfDiagonalWallAndWedge()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, Vector3.Zero, new Vector3(640, 640, 192));
+        doc.Entities.Add(MakePointEntity(1, "info_player_deathmatch", new Vector3(64, 64, 32)));
+        VmapBrush RotatedBox(Vector3 center, float width, float depth, float angle)
+        {
+            var extents = new Vector3(width / 2, depth / 2, 96);
+            var box = MakeBox(doc.NextBrushId(), -extents, extents);
+            foreach (var face in box.Faces)
+            {
+                var n = Vector3.Transform(face.Plane.Normal, Matrix4x4.CreateRotationZ(angle));
+                face.Plane = new VmapPlane(n, face.Plane.Dist + Vector3.Dot(center, n));
+            }
+            return box;
+        }
+
+        doc.Brushes.Add(RotatedBox(new Vector3(160, 160, 96), 64, 32, MathF.PI / 6));
+        doc.Brushes.Add(RotatedBox(new Vector3(448, 160, 96), 112, 16, MathF.PI / 4));
+        doc.Brushes.Add(MakeRampWedge(doc.NextBrushId(), new Vector3(128, 420, 0), new Vector3(192, 484, 128)));
+        var map = MapInterpreter.Interpret(doc);
+        var pillar = Assert.Single(map.FeaturesOfKind(InterpretedFeatureKind.Pillar));
+        Assert.InRange(pillar.Width, 63.9f, 64.1f);
+        Assert.InRange(pillar.Depth, 31.9f, 32.1f);
+        Assert.InRange(pillar.TangentRight.Y, 0.499f, 0.501f);
+        Assert.InRange(pillar.FacingNormal.X, -0.501f, -0.499f);
+
+        var origin = pillar.Center with { Z = pillar.BoundsMin.Z };
+        var mesh = DecorKitGeometry.GenerateModule("pillar_tech_brace", new DecorModuleSpec(
+            origin, pillar.TangentRight, Vector3.UnitZ, pillar.FacingNormal,
+            pillar.Width, pillar.Height, pillar.Depth, ReliefDepth: 8));
+        var pieces = new List<DecorSolvedPiece>
+        {
+            new()
+            {
+                PieceId = $"room:{pillar.RoomId}:pillar:{pillar.Id}:pillar_tech_brace",
+                RoomId = pillar.RoomId, LayerKind = DecorKitRuleKind.Module, TargetClass = DecorTargetClass.Pillar,
+                Mesh = mesh, AnchorPos = origin, BoundsMin = mesh.BoundsMin, BoundsMax = mesh.BoundsMax,
+            },
+        };
+        DecorFairnessChecker.CheckAndRemediate(map, pieces, [], new DecorVariantSpec(), doc,
+            new DecorFairnessSettings { MaxTouchRelief = 3 });
+        Assert.Single(pieces);
+        Assert.NotEmpty(mesh.Vertices);
+        Assert.All(mesh.Vertices, vertex =>
+        {
+            Vector3 offset = vertex - origin;
+            Assert.True(MathF.Abs(Vector3.Dot(offset, pillar.TangentRight)) <= 35.01f);
+            Assert.True(MathF.Abs(Vector3.Dot(offset, pillar.FacingNormal)) <= 19.01f);
+        });
+    }
 
     [Fact]
     public void Interpreter_ClassifiesAndMergesSurfaces_RecognizesPillarStairsRampAndWindows()
@@ -514,6 +693,7 @@ public sealed class DecorInterpreterTests
         Assert.True(pillars.Count >= 2, $"Expected tall pillar + ambiguous short block, got {pillars.Count}");
         Assert.Contains(pillars, p => p.Height >= 180f && p.Confidence >= 0.85f);
 
+        Assert.Contains(DecorReviewViews.Select(new DecorFieldSampler(doc, map)), v => v.Kind == "stairs");
         IReadOnlyList<InterpretedFeature> stairs = map.FeaturesOfKind(InterpretedFeatureKind.Stairs);
         Assert.Single(stairs);
         Assert.True(stairs[0].StepCount >= 4);
@@ -822,5 +1002,586 @@ public sealed class DecorInterpreterTests
         Assert.Equal(64, fp1.Length);
         Assert.Equal(fp1, fp2);
         Assert.Equal(fp1, fp3);
+    }
+
+    [Fact]
+    public void WidelySeparatedSpawnRoomsBothSurviveTheVoxelBudget()
+    {
+        var doc = new VmapDocument();
+        Vector3 distant = new(12000, 12000, 0);
+        foreach (var origin in new[] { Vector3.Zero, distant })
+        {
+            AddRoomShell(doc, origin, origin + new Vector3(512, 512, 256), wall: 96f);
+            doc.Entities.Add(MakePointEntity(doc.Entities.Count + 1, "info_player_deathmatch", origin + new Vector3(256, 256, 64)));
+        }
+
+        var grid = MapInterpreter.Interpret(doc).Voxels;
+        Assert.True(grid.CellSize > MapInterpreter.VoxelSize);
+        var first = grid.FindRoomIdNear(new(256, 256, 64));
+        var second = grid.FindRoomIdNear(distant + new Vector3(256, 256, 64));
+        Assert.True(first > 0 && second > 0);
+        Assert.NotEqual(first, second);
+    }
+
+    [Fact]
+    public void CollapsedControlNetStillSkinsTriangularFloor()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, default, new(320, 320, 192));
+        doc.Entities.Add(MakePointEntity(1, "info_player_deathmatch", new(160, 160, 96)));
+        var patch = new VmapPatch { Id = 84, Material = "textures/test/stone", Width = 3, Height = 3 };
+        for (int y = 0; y < 3; y++)
+        for (int x = 0; x < 3; x++)
+        {
+            patch.Controls.Add(new(x == 0 ? 144 : 80, x == 2 && y == 2 ? 80 : 144, 16));
+            patch.ControlUvs.Add(new(x*.5f, y*.5f));
+        }
+        doc.Patches.Add(patch);
+        var map = MapInterpreter.Interpret(doc);
+        var run = Assert.Single(map.Surfaces, r => r.IsPatch);
+        Assert.Equal(SurfaceClass.Floor, run.Class);
+        // Integrate 4 * 64² * (1-u) * u² * v over the unit square.
+        Assert.Equal(4096f / 6, run.Area, 2);
+        doc.Decor.Recipe.KeepCustomTextures = false;
+        var solution = DecorSolver.Solve(doc, map, MakeSampleTheme());
+        var surface = Assert.Single(solution.Surfaces, s => s.TargetKey == "patch:84");
+        Assert.Equal(SurfaceRole.Floor, surface.SurfaceRole);
+        var skin = Assert.Single(DecorSkinBatcher.Build(doc, [surface])).Skin;
+        Assert.All(skin.VerticesQuake, v => Assert.Equal(16.25f, v.Z, 3));
+    }
+
+    private static VmapDocument? ImportReviewMap(string name)
+    {
+        string pack = Path.Combine(TestPaths.Data, "maps", name + ".pk3");
+        if (!File.Exists(pack)) return null;
+        using var archive = System.IO.Compression.ZipFile.OpenRead(pack);
+        using var stream = archive.GetEntry($"maps/{name}.bsp")!.Open();
+        using var data = new MemoryStream();
+        stream.CopyTo(data);
+        return BspToVmap.Import(BspReader.Read(data.ToArray()), name);
+    }
+
+    [Fact]
+    public void FuseDoesNotHangVinesFromStairRisers()
+    {
+        if (ImportReviewMap("fuse") is not { } doc) return;
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var jungle = catalog.Packs.Single(t => t.Id == "jungle_ruin");
+        DecorReviewSettings.Configure(doc, jungle);
+        var map = MapInterpreter.Interpret(doc);
+        var flight = Assert.Single(map.Features, f => f.Kind == InterpretedFeatureKind.Stairs && f.Id == 180);
+        var solved = DecorSolver.Solve(doc, map, jungle);
+        Assert.Contains(solved.Pieces, p => p.ProfileOrModuleId == "hanging_vines");
+        // On the spawn ramp the pile belongs on the flat landing, beside the
+        // short curb, without spreading onto the inclined running surface.
+        var toe = Assert.Single(solved.Pieces, p => p.PieceId.Contains(":toe:") && p.ProfileOrModuleId == "forest_litter" &&
+            p.BoundsMax.X is > -1720 and < -1600 && p.BoundsMin.Y is > -200 and < 0 && p.BoundsMin.Z is > -140 and < -100);
+        Assert.Equal(-128f, toe.BoundsMin.Z, 2);
+        Assert.True(toe.BoundsMin.Y > -128 && toe.BoundsMax.X <= -1648);
+        foreach (var vine in solved.Pieces.Where(p => p.ProfileOrModuleId == "hanging_vines"))
+            Assert.True(vine.Mesh.ValidateGeometry(out var error), $"{vine.PieceId} {error}");
+        Assert.DoesNotContain(solved.Pieces, p => p.ProfileOrModuleId == "hanging_vines" &&
+            p.BoundsMin.X < flight.BoundsMax.X && p.BoundsMax.X > flight.BoundsMin.X &&
+            p.BoundsMin.Y < flight.BoundsMax.Y && p.BoundsMax.Y > flight.BoundsMin.Y &&
+            p.BoundsMin.Z < flight.BoundsMax.Z && p.BoundsMax.Z > flight.BoundsMin.Z);
+    }
+
+    [Fact]
+    public void StormkeepRoundsKeepTheirCorniceBehindAPickup()
+    {
+        if (ImportReviewMap("stormkeep") is not { } doc) return;
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var dojo = catalog.Packs.Single(t => t.Id == "dojo");
+        DecorReviewSettings.Configure(doc, dojo);
+        var solved = DecorSolver.Solve(doc, MapInterpreter.Interpret(doc), dojo);
+        Assert.True(solved.Fairness.Passed);
+        // A hanging pickup used to clear the round behind it and leave the mouldings on both sides without an end.
+        Assert.DoesNotContain(solved.Fairness.Findings, f => f.Rule == DecorFairnessRuleKind.GameplayEntityClearance && f.PieceId.Contains(":head:"));
+        var rounds = solved.Pieces.Where(p => p.PieceId.Contains(":patch:") && p.PieceId.Contains(":head:")).ToArray();
+        Assert.True(rounds.Length > 60, $"{rounds.Length} rounded cornices");
+        Assert.All(rounds, p => Assert.True(p.Mesh.ValidateGeometry(out _)));
+    }
+
+    [Fact]
+    public void AfterSlimeFoldedLeavesKeepOutwardNormalsAfterCompression()
+    {
+        if (ImportReviewMap("afterslime") is not { } doc) return;
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var theme = catalog.Packs.Single(t => t.Id == "canopy_lab");
+        DecorReviewSettings.Configure(doc, theme);
+        var solved = DecorSolver.Solve(doc, MapInterpreter.Interpret(doc), theme);
+        var vines = solved.Pieces.Where(p => p.ProfileOrModuleId == "hanging_vines").ToArray();
+        Assert.NotEmpty(vines);
+        foreach (var vine in vines)
+            Assert.True(vine.Mesh.ValidateGeometry(out var error), $"{vine.PieceId} {error}");
+    }
+
+    [Fact]
+    public void FinalRageConcaveReturnsReceiveAmbientLight()
+    {
+        if (ImportReviewMap("finalrage") is not { } doc) return;
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var dojo = catalog.Packs.Single(t => t.Id == "dojo");
+        DecorReviewSettings.Configure(doc, dojo);
+        doc.Worldspawn()!.Fields[Formats.Lighting.MapLighting.Key] = "enhanced 24 8 6 2";
+        var solved = DecorSolver.Solve(doc, MapInterpreter.Interpret(doc), dojo);
+        foreach (int patch in new[] { 27, 90 })
+        {
+            var skin = Assert.Single(solved.Surfaces, s => s.TargetKey == $"patch:{patch}");
+            var light = Assert.IsType<byte[]>(skin.LightingRgba);
+            Assert.True(light.Where((_,i) => i%4 == 3).Average(v => (double)v) > 96);
+        }
+    }
+
+    [Fact]
+    public void FinalRageRoundMeetsBothCornicesAndDojoClearsCanopy()
+    {
+        if (ImportReviewMap("finalrage") is not { } doc) return;
+        var map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc, map);
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var canopy = catalog.Packs.Single(t => t.Id == "canopy_lab");
+        var dojo = catalog.Packs.Single(t => t.Id == "dojo");
+        DecorReviewSettings.Configure(doc, canopy);
+        var green = DecorSolver.Solve(doc, map, canopy, fields: fields);
+        Assert.Contains(green.Pieces, p => p.LayerKind == DecorKitRuleKind.FoliageCluster);
+        var beds = green.Pieces.Where(p => p.PieceId.Contains(":growth:")).ToArray();
+        Assert.True(beds.Select(p => p.AnchorPos.Z).Distinct().Count() > 2);
+        foreach (var bed in beds)
+        {
+            Assert.True(bed.IsSoft && bed.Mesh.ValidateGeometry(out _));
+            Assert.InRange(bed.BoundsMax.Z - bed.AnchorPos.Z, 0, 36);
+            Assert.InRange(bed.BoundsMin.Z - bed.AnchorPos.Z, -.05f, .05f);
+        }
+        Assert.Contains(green.Pieces, p => p.PieceId.Contains(":patch:97:head:"));
+        // Fairness used to lift a rooted vine on the front gallery over 80 units
+        // off the ledge. Every crown must stay on its original wall header.
+        var vines = green.Pieces.Where(p => p.ProfileOrModuleId == "hanging_vines").ToList();
+        Assert.NotEmpty(vines);
+        // Sky brushes close the level at the parapet itself. Only the
+        // unwalkable skyline may carry a full-height flowering thicket.
+        Assert.Contains(vines, v => v.AnchorPos.Z > 779 && v.BoundsMax.Z > 840 &&
+            v.Mesh.Colors.Any(c => c.X > .7f && c.Y < .12f));
+        Assert.All(vines.Where(v => v.AnchorPos.Z < 340), v =>
+            Assert.True(v.BoundsMax.Z <= v.AnchorPos.Z + 36));
+        foreach (var vine in vines)
+        {
+            Assert.True(DecorPieceAnchorId.TryParse(vine.PieceId, out var key));
+            var wall = map.Surfaces.Single(w => w.Id == key.AnchorIndex);
+            Assert.Equal(wall.HeadStart.Z - 4, vine.AnchorPos.Z, 2);
+        }
+        Assert.All(green.Pieces.Where(p => p.TargetClass == DecorTargetClass.FloorMargin), p =>
+        {
+            Assert.True(DecorPieceAnchorId.TryParse(p.PieceId, out var anchor));
+            Assert.True(map.Surfaces.Single(r => r.Id == anchor.AnchorIndex).Height >= 40);
+        });
+        DecorReviewSettings.Configure(doc, dojo);
+        var solved = DecorSolver.SolveRoom(doc, map, 1, dojo, green, fields);
+        Assert.True(solved.Fairness.Passed);
+        Assert.Contains(solved.Pieces, p => p.ProfileOrModuleId == "autumn_drift" &&
+            p.PieceId.Contains(":drift:") && p.BoundsMax.Z - p.AnchorPos.Z is > 0 and < 7);
+        Assert.DoesNotContain(solved.Pieces, p => p.LayerKind == DecorKitRuleKind.FoliageCluster);
+        Assert.Equal(DecorSolver.Solve(doc, map, dojo, fields: fields).SolutionFingerprint, solved.SolutionFingerprint);
+        var infill = Assert.Single(solved.Surfaces, s => s.TargetKey == "patch:84");
+        Assert.Equal(SurfaceRole.Floor, infill.SurfaceRole);
+        Assert.True(infill.MaskProjection.IsValid);
+        Assert.Contains(solved.Surfaces, s => s.BrushId != 0 && s.SurfaceRole == SurfaceRole.Floor &&
+            s.MaskProjection.Equals(infill.MaskProjection) && ReferenceEquals(infill.BlendMaskRgba, s.BlendMaskRgba));
+        // The outer return, the inner return and the lower balcony run on into the walls on both sides.
+        foreach (var result in new[] { green, solved })
+        {
+            var ends = DecorTrimAudit.Measure(result, fields).Where(e => e.PieceId.Contains(":patch:97:head:") ||
+                e.PieceId.Contains(":patch:90:head:") || e.PieceId.Contains(":patch:132:head:")).ToArray();
+            Assert.True(ends.Length >= 6);
+            Assert.All(ends, e => Assert.Equal(DecorTrimEnd.Joined, e.Kind));
+        }
+        foreach (var result in new[] { green, solved })
+        {
+            var panels = result.Pieces.Where(p => p.TargetClass == DecorTargetClass.Panel &&
+                !p.AnchorKey.Contains(":return:")).ToArray();
+            Assert.NotEmpty(panels);
+            Assert.All(panels, p => Assert.True(Math.Abs(p.AnchorNormal.Z) < .01f));
+            Assert.True(panels.Length < 100);
+        }
+    }
+
+    [Fact]
+    public void CurvesUseRealTessellationAndMoversKeepTheirOwnPatches()
+    {
+        var verts = Enumerable.Range(0, 9).Select(i => new BspVertex
+        {
+            Position = new(64 + i % 3 * 64, 64 + i / 3 * 64, i % 3 == 1 ? 56 : 16),
+            TexCoord = new(i % 3 * 0.5f, i / 3 * 0.5f), Normal = Vector3.UnitZ,
+        }).ToArray();
+        var face = new BspFace { Type = BspFaceType.Patch, VertexCount = 9, PatchWidth = 3, PatchHeight = 3 };
+        var bsp = new BspData
+        {
+            Models = [new(default, default, 0, 1, 0, 0), new(default, default, 1, 1, 0, 0)],
+            Vertices = verts, Faces = [face, face], Textures = [new("textures/exx/base_wall01", 0, 1)],
+            Entities = [new Dictionary<string, string> { ["classname"] = "worldspawn" },
+                new Dictionary<string, string> { ["classname"] = "func_door", ["model"] = "*1" }],
+        };
+        var inventory = DecorMapInventory.Read(bsp);
+        Assert.All(inventory.Faces, f => Assert.Equal("Curve", f.Role));
+        Assert.NotEqual(inventory.Faces[0].Component, inventory.Faces[1].Component);
+        var doc = BspToVmap.Import(bsp, "test");
+        Assert.Equal(2, Assert.Single(doc.Entities.Single(e => e.ClassName == "func_door").PatchIds));
+        AddRoomShell(doc, default, new(320, 320, 192));
+        doc.Entities.Add(MakePointEntity(3, "info_player_deathmatch", new(160, 160, 96)));
+        var map = MapInterpreter.Interpret(doc);
+        var run = Assert.Single(map.Surfaces, r => r.IsPatch);
+        Assert.Equal((0, 1), Assert.Single(run.SourceFaces));
+        doc.Decor.Recipe.KeepCustomTextures = false;
+        var solved = DecorSolver.Solve(doc, map, MakeSampleTheme());
+        var cached = DecorCacheCodec.Decode(DecorCacheCodec.Encode(solved));
+        var curve = Assert.Single(cached.Surfaces, s => s.SurfaceRunId == run.Id);
+        Assert.Equal(curve.MaskRes * curve.MaskRes * 4, curve.LightingRgba!.Length);
+        Assert.Equal(solved.Surfaces.Single(s => s.SurfaceRunId == run.Id).LightingRgba, curve.LightingRgba);
+        var skin = Assert.Single(DecorSkinBatcher.Build(doc, [curve])).Skin;
+        Assert.True(skin.VerticesQuake.Count > 9);
+        Assert.Contains(skin.VerticesQuake, p => p.Z > 30 && p.Z < 40);
+        Assert.All(skin.Uv2, uv => Assert.True(uv.X > 0 && uv.X < 1 && uv.Y > 0 && uv.Y < 1));
+    }
+
+    [Fact]
+    public void BatchedPipeAxesAndFlatWallRemainDistinctWithinOneDraw()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(MakeBox(1, default, new(128,128,128)));
+        DecorSolvedSurface Face(int index, byte axis) => new()
+        {
+            RoomId = 1, SurfaceRunId = index+1, SourceFaces = [(1,index)], SurfaceRole = SurfaceRole.WallMain,
+            Finish = new DecorFinish("conduit","",Vector3.One,100,1,DecorMaterialSet.Alloy) with {PipeAxis=axis},
+            OriginalMaterial="textures/walls/paint", ResolvedMaterial = new() { BaseTexture = "stone" }
+        };
+        var skin = Assert.Single(DecorSkinBatcher.Build(doc,[Face(0,0),Face(1,1),Face(2,3)])).Skin;
+        Assert.Equal(skin.VerticesQuake.Count,skin.SurfaceAttributes.Count);
+        var tags = skin.SurfaceAttributes.Distinct().ToArray();
+        Assert.Equal(3,tags.Length);
+        Assert.Contains(Vector4.Zero,tags);
+        Assert.Contains(new Vector4(.125f,.25f,0,0),tags);
+        Assert.Contains(new Vector4(.125f,.75f,0,0),tags);
+        foreach (var tri in skin.Indices.Chunk(3))
+        {
+            var a = skin.SurfaceAttributes[tri[0]];
+            Assert.Equal(a,skin.SurfaceAttributes[tri[1]]);
+            Assert.Equal(a,skin.SurfaceAttributes[tri[2]]);
+        }
+    }
+
+    [Fact]
+    public void AtlasDuplicatesTheOuterTexelsAndKeepsMasksAndLightAligned()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(MakeBox(1, default, new(64, 64, 64)));
+        DecorSolvedSurface Face(int index, byte channel) => new()
+        {
+            RoomId = 1, SurfaceRunId = index + 1, SourceFaces = [(1, index)], MaskRes = 2,
+            ResolvedMaterial = new() { BaseTexture = "stone" },
+            BlendMaskRgba = Enumerable.Repeat(channel, 16).ToArray(),
+            LightingRgba = Enumerable.Repeat((byte)(channel + 1), 16).ToArray(),
+        };
+        var batch = Assert.Single(DecorSkinBatcher.Build(doc, [Face(0, 12), Face(1, 213)]));
+        Assert.Equal(8, batch.Size);
+        for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 8; x++)
+        {
+            int i = (y * batch.Size + x) * 4;
+            Assert.Equal(x < 4 ? 12 : 213, batch.Atlas![i]);
+            Assert.Equal(batch.Atlas[i] + 1, batch.LightingRgba![i]);
+        }
+    }
+
+    [Theory]
+    [InlineData(128, false, InterpretedFeatureKind.Doorway)]
+    [InlineData(192, false, InterpretedFeatureKind.Passage)]
+    [InlineData(128, true, InterpretedFeatureKind.BlockedOpening)]
+    public void OpeningsRequireAHeaderAndFullStandingClearance(int top, bool clip, InterpretedFeatureKind kind)
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, Vector3.Zero, new(1056,512,192));
+        AddWallWithOpeningX(doc,512,544,0,512,0,192,192,320,0,top);
+        if (clip)
+        {
+            // Past the wall. The centre ray, both jambs and the floor remain clear.
+            doc.Brushes.Add(MakeBox(doc.NextBrushId(), new(556,267,51), new(564,272,90),
+                "textures/common/playerclip", contentFlags: 0x10000));
+        }
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(256,256,32)));
+        var map = MapInterpreter.Interpret(doc);
+        var f = Assert.Single(map.Features, f => f.Kind == kind);
+        Assert.InRange(f.Center.Y,252,260);
+        var views = DecorReviewViews.Select(new DecorFieldSampler(doc,map));
+        Assert.Equal(kind == InterpretedFeatureKind.Doorway, views.Any(v => v.Kind == "door"));
+        Assert.Equal(kind == InterpretedFeatureKind.Passage, views.Any(v => v.Kind == "passage"));
+        if (kind != InterpretedFeatureKind.Doorway) Assert.Empty(map.FeaturesOfKind(InterpretedFeatureKind.Doorway));
+    }
+
+    [Fact]
+    public void ThreeLintelSlabsMakeOneContinuousOpening()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc,Vector3.Zero,new(1056,1024,256));
+        AddWallWithOpeningX(doc,480,544,320,704,0,192,416,608,0,192);
+        foreach (var (a,b) in new[] { (480,496), (496,528), (528,544) })
+            doc.Brushes.Add(MakeBox(doc.NextBrushId(),new(a,416,128),new(b,608,192)));
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(256,512,32)));
+        var map = MapInterpreter.Interpret(doc);
+        var door = Assert.Single(map.FeaturesOfKind(InterpretedFeatureKind.Doorway));
+        Assert.Equal(64,door.Depth,2);
+        Assert.Equal(512,door.Center.X,2);
+        Assert.Equal(192,door.Width,2);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DoorRouteIncludesSolidPatchSlabsButIgnoresNonSolidOnes(bool solid)
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc,Vector3.Zero,new(1056,512,192));
+        AddWallWithOpeningX(doc,512,544,0,512,0,192,192,320,0,128);
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(256,256,32)));
+        var panel = new VmapPatch
+        {
+            Id = 1, Width = 3, Height = 3, Material = "textures/test/curved",
+            SurfaceFlags = solid ? 0 : 0x4000,
+        };
+        for (int v = 0; v < 3; v++)
+        for (int u = 0; u < 3; u++)
+        {
+            panel.Controls.Add(new(568+(u==1 ? 3 : 0),210+u*46,v*47));
+            panel.ControlUvs.Add(new(u,v));
+        }
+        doc.Patches.Add(panel);
+        var map = MapInterpreter.Interpret(doc);
+        Assert.Equal(!solid,map.Features.Any(f => f.Kind == InterpretedFeatureKind.Doorway));
+    }
+
+    [Theory]
+    [InlineData("heat_sink")]
+    [InlineData("conduit")]
+    [InlineData("lattice")]
+    [InlineData("carapace")]
+    [InlineData("sunburst")]
+    [InlineData("lancet")]
+    public void ArcadesUseSharedStationsAcrossBrushSeamsButStopAtGaps(string profile)
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc,Vector3.Zero,new(512,512,192));
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(256,256,32)));
+        var layout = MapInterpreter.Interpret(doc);
+        var room = layout.Rooms.First();
+        var rule = new DecorKitRule
+        {
+            Kind = DecorKitRuleKind.Module, TargetClass = DecorTargetClass.Panel, ProfileOrModuleId = profile,
+            RuleId = "test", Width = 128, Height = 160, ReliefDepth = 7, DensityWeight = 2,
+            ScaleDial = DecorDialKind.Detail, MaterialRole = SurfaceRole.WallMain,
+        };
+        var pack = new DecorThemePack { Id = "dojo", KitRules = [rule] };
+        var recipe = doc.Decor.Recipe;
+        recipe.KeepCustomTextures = false;
+        recipe.Detail = 1;
+        InterpretedSurfaceRun Wall(int id, float a, float b) => new()
+        {
+            Id = id, RoomId = room.Id, Class = SurfaceClass.Wall, Normal = Vector3.UnitY, Area = 192*(b-a),
+            BoundsMin = new(a,0,0), BoundsMax = new(b,0,192), SpanLength = b-a, Height = 192,
+            Polygons = [[new(a,0,0),new(b,0,0),new(b,0,192),new(a,0,192)]],
+        };
+        var map = new InterpretedMap
+        {
+            Rooms = layout.Rooms, Voxels = layout.Voxels,
+            Surfaces = [Wall(1,8,136), Wall(2,136,264), Wall(3,344,472)]
+        };
+        var result = DecorSolver.Solve(doc,map,pack);
+        var arcade = Assert.Single(result.Pieces, p => p.AnchorKey.Contains("arcade"));
+        Assert.Equal(2,result.Pieces.Count);
+        Assert.True(arcade.Mesh.ValidateGeometry(out string? error),error);
+        Assert.True(arcade.BoundsMin.X < 24 && arcade.BoundsMax.X > 240);
+        Assert.All(result.Pieces, p => Assert.All(p.Mesh.Vertices,v =>
+        {
+            Assert.InRange(v.Y,-.01f,7.01f);
+            Assert.InRange(v.Z,14.99f,174.01f);
+            Assert.True(v.X < 264 || v.X > 344);
+        }));
+        var cached = DecorCacheCodec.Decode(DecorCacheCodec.Encode(result));
+        Assert.Equal(result.SolutionFingerprint,cached.SolutionFingerprint);
+        Assert.All(cached.Surfaces,s => Assert.Equal(DecorMaterialSet.Cedar,s.Finish.Material));
+        string mesh = arcade.Mesh.ComputeGeometryHash();
+        Assert.Equal(mesh,DecorSolver.Solve(doc,map,pack).Pieces.Single(p => p.AnchorKey == arcade.AnchorKey).Mesh.ComputeGeometryHash());
+        recipe.PieceOverrides.Add(new DecorPieceOverride { PieceId = arcade.PieceId, Pinned = true });
+        var pinned = Assert.Single(DecorSolver.Solve(doc,map,pack).Pieces, p => p.AnchorKey == arcade.AnchorKey);
+        Assert.True(pinned.IsPinned);
+        Assert.Equal(mesh, pinned.Mesh.ComputeGeometryHash());
+        recipe.PieceOverrides.Clear();
+        recipe.Seed += 23;
+        Assert.NotEqual(mesh,DecorSolver.Solve(doc,map,pack).Pieces.Single(p => p.AnchorKey == arcade.AnchorKey).Mesh.ComputeGeometryHash());
+        recipe.PaintedMasks.Add(new() { Channel = "clear", Center = new(136,0,94), Radius = 40, Strength = 1 });
+        Assert.DoesNotContain(DecorSolver.Solve(doc,map,pack).Pieces,p => p.AnchorKey.Contains("arcade"));
+    }
+
+    [Theory]
+    [InlineData("bio_tendril")]
+    [InlineData("skirting_bevel")]
+    [InlineData("cornice_stepped")]
+    public void MiteredTrimSharesAllProfileVerticesAndTexturePhase(string profile)
+    {
+        var first = DecorKitGeometry.GenerateSweep(profile, [new(-125,0,0),Vector3.Zero],Vector3.UnitY,6,16,
+            endJoin: -Vector3.UnitX,capEnds:false);
+        var second = DecorKitGeometry.GenerateSweep(profile,[Vector3.Zero,new(0,87,0)],-Vector3.UnitX,6,16,
+            startJoin:Vector3.UnitY,textureOffset:125,capEnds:false);
+        static (Vector3,Vector2)[] AtJoint(DecorMeshData m) => m.Vertices.Zip(m.Uvs)
+            .Where(p => p.First.Length() < 26).Distinct().OrderBy(p => p.Second.Y).ToArray();
+        Assert.NotEmpty(AtJoint(first));
+        Assert.Equal(AtJoint(first),AtJoint(second));
+        Assert.True(first.ValidateGeometry(out string? error),error);
+        Assert.True(second.ValidateGeometry(out error),error);
+    }
+
+    [Fact]
+    public void OutsideCornerReturnFitsBothWallsAndStopsAtTheTrim()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc,Vector3.Zero,new(512,512,192));
+        doc.Brushes.Add(MakeBox(doc.NextBrushId(),new(128,128,0),new(320,320,192)));
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(64,64,32)));
+        doc.Decor.Recipe.KeepCustomTextures = false;
+        doc.Decor.Recipe.Detail = 1;
+        var layout = MapInterpreter.Interpret(doc);
+        var map = new InterpretedMap
+        {
+            Rooms = layout.Rooms, Voxels = layout.Voxels,
+            Surfaces = new[] {Vector3.UnitX,Vector3.UnitY}.Select((n,i) =>
+            {
+                Vector3 p = new(320,320,0), q = p - new Vector3(n.Y,n.X,0)*192;
+                Vector3 u = Vector3.UnitZ*192;
+                return new InterpretedSurfaceRun
+                {
+                    Id = i+1, RoomId = layout.Rooms.First().Id, Class = SurfaceClass.Wall, Normal = n,
+                    BoundsMin = q, BoundsMax = p+u, Height = 192, SpanLength = 192, Area = 192*192,
+                    FootStart = i==0 ? q : p, FootEnd = i==0 ? p : q,
+                    HeadStart = (i==0 ? q : p)+u, HeadEnd = (i==0 ? p : q)+u,
+                    Polygons = [[p,q,q+u,p+u]],
+                };
+            }).ToArray()
+        };
+        DecorKitRule Rule(DecorTargetClass target,string profile,float height) => new()
+        {
+            Kind = target == DecorTargetClass.Panel ? DecorKitRuleKind.Module : DecorKitRuleKind.Sweep,
+            RuleId = profile, TargetClass = target, ProfileOrModuleId = profile,
+            Height = height, Width = 128, ReliefDepth = 6, DensityWeight = 2, ScaleDial = DecorDialKind.Detail,
+            MaterialRole = SurfaceRole.Trim,
+        };
+        var theme = new DecorThemePack { Id = "dojo", KitRules =
+        [
+            Rule(DecorTargetClass.WallFoot,"skirting_bevel",14),
+            Rule(DecorTargetClass.WallHead,"cornice_stepped",18),
+            Rule(DecorTargetClass.Panel,"lattice",156),
+        ]};
+        var solved = DecorSolver.Solve(doc,map,theme);
+        var post = Assert.Single(solved.Pieces,p => p.AnchorKey.Contains(":return:"));
+        Assert.True(post.Mesh.ValidateGeometry(out var error),error);
+        Assert.Equal(14,post.BoundsMin.Z,3);
+        Assert.Equal(174,post.BoundsMax.Z,3);
+        Assert.Contains(post.Mesh.Vertices,p => p.X > 321 && p.Y > 321);
+        Assert.All(post.Mesh.Vertices,p => Assert.True(p.X >= 320 || p.Y >= 320));
+    }
+
+    [Fact]
+    public void MaterialNormalsFollowWrappedHeightAndRoughnessVaries()
+    {
+        var seen = new HashSet<string>();
+        foreach (var set in Enum.GetValues<DecorMaterialSet>().Where(s => s != DecorMaterialSet.None))
+        {
+            var maps = DecorMaterials.Generate(set);
+            int n = maps.Size;
+            var packed = maps.NormalHeightRough;
+            Assert.Equal(n*n*4,maps.ColorMetal.Length);
+            Assert.Equal(n*n*4,packed.Length);
+            Assert.True(seen.Add(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(packed))));
+            int Height(int x,int y) => packed[4*((y+n)%n*n+(x+n)%n)+2];
+            // The steeper a map stands, the more a rounded height weighs in its slope.
+            float flat = DecorMaterials.Flatness(set), slack = 1+.57f/flat;
+            int min = 255, max = 0;
+            for (int y = 0; y < n; y+=7)
+            for (int x = 0; x < n; x+=7)
+            {
+                int p = 4*(y*n+x);
+                var normal = Vector3.Normalize(new Vector3(Height(x-1,y)-Height(x+1,y),
+                    Height(x,y-1)-Height(x,y+1),flat*255));
+                Assert.InRange(Math.Abs(packed[p] - (normal.X+1)*127.5f),0,slack);
+                Assert.InRange(Math.Abs(packed[p+1] - (normal.Y+1)*127.5f),0,slack);
+                min = Math.Min(min,packed[p+3]);
+                max = Math.Max(max,packed[p+3]);
+            }
+            Assert.True(max-min > 24);
+        }
+        Assert.Equal(Enum.GetValues<DecorMaterialSet>().Length-1,seen.Count);
+        Assert.Equal(DecorMaterialSet.None,DecorMaterials.Select("third_party",SurfaceRole.Floor));
+    }
+
+    [Fact]
+    public void WallSweepsStopAtAnOpeningAndFollowSlopingCuts()
+    {
+        var wall = new InterpretedSurfaceRun
+        {
+            Normal = Vector3.UnitY, FootEnd = new(300, 0, 0), SpanLength = 300,
+            Polygons = [
+                [new(0, 0, 0), new(100, 0, 0), new(0, 0, 100)],
+                [new(180, 0, 0), new(300, 0, 0), new(300, 0, 100), new(180, 0, 100)],
+            ],
+        };
+        var strips = DecorWallLayout.Strips(wall, 20, 10);
+        Assert.Equal(2, strips.Count);
+        Assert.Equal(70, strips[0].B.X, 3);
+        Assert.Equal(180, strips[1].A.X, 3);
+        Assert.Empty(DecorWallLayout.Strips(wall, 99, 10));
+        var x = Vector3.UnitX;
+        var y = Vector3.UnitY;
+        Assert.Equal(x + y, DecorWallLayout.Miter(x, y, 4, 100));
+        Assert.Equal(x + y, DecorWallLayout.Miter(y, x, 4, 100));
+        Assert.Equal(x, DecorWallLayout.Miter(x, -x, 4, 100));
+        Assert.Equal(x, DecorWallLayout.Miter(x, y, 4, 6));
+    }
+
+    [Fact]
+    public void ComponentsJoinSplitVerticesAlongEdgesOnlyAndRespectSpecialMaterials()
+    {
+        var v = new BspVertex { Normal = Vector3.UnitZ };
+        var tri = new BspFace { Type = BspFaceType.Flat, VertexCount = 3, IndexCount = 3 };
+        var bsp = new BspData
+        {
+            Models = [new(default, default, 0, 4, 0, 1)],
+            Textures = [new("stone", 0, 1), new("liquid", 0, Q3ContentsWater)],
+            BrushSides = [], Brushes = [new(0, 0, 1)], Triangles = [0, 1, 2],
+            Vertices = new Vector3[] { new(0,0,0), new(1,0,0), new(0,1,0),
+                new(1.001f,0,0), new(1,1,0), new(0,1,0), new(1,1,0), new(2,1,0), new(1,2,0) }
+                .Select(p => v with { Position = p }).ToArray(),
+            Faces = [tri, tri with { FirstVertex = 3 }, tri with { FirstVertex = 6 }, tri with { TextureIndex = 1 }],
+        };
+        var inv = DecorMapInventory.Read(bsp);
+        Assert.Equal("Floor", inv.Faces[0].Role);
+        Assert.Equal(inv.Faces[0].Component, inv.Faces[1].Component);
+        Assert.NotEqual(inv.Faces[1].Component, inv.Faces[2].Component);
+        Assert.Equal("Water", inv.Faces[3].Role);
+        Assert.Equal("Water", inv.Brushes[0].Role);
+    }
+
+    [Fact]
+    public void TranslucentGratesAndLightStripsDoNotReceiveWindowFrames()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, default, new(512, 512, 256));
+        var grate = MakeBox(11, new(96, 128, 0), new(104, 256, 160),
+            "textures/exx/floor-grate01", Q3ContentsSolid | Q3ContentsTranslucent);
+        var light = MakeBox(12, new(180, 128, 0), new(188, 256, 160),
+            "textures/map_glowplant/biolumi2_blue", Q3ContentsSolid | Q3ContentsTranslucent);
+        var glass = MakeBox(13, new(352, 128, 0), new(360, 256, 160),
+            "textures/trak5x/misc-glass", Q3ContentsSolid | Q3ContentsTranslucent);
+        doc.Brushes.AddRange([grate, light, glass]);
+        doc.Entities.Add(MakePointEntity(1, "info_player_deathmatch", new(256, 256, 64)));
+        var windows = MapInterpreter.Interpret(doc).FeaturesOfKind(InterpretedFeatureKind.Window);
+        Assert.Contains(windows, f => f.SourceBrushIds.Contains(glass.Id));
+        Assert.DoesNotContain(windows, f => f.SourceBrushIds.Contains(grate.Id) || f.SourceBrushIds.Contains(light.Id));
     }
 }

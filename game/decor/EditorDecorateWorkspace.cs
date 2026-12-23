@@ -63,6 +63,8 @@ public sealed partial class EditorDecorateWorkspace : Control
     private EditorController? _controller;
     private InterpretedMap? _interpretedMap;
     private DecorFieldSampler? _fieldSampler;
+    private DecorPreviewQueue? _preview;
+    private bool _previewFailed;
     private DecorSolution? _solution;
 
     // Change-gating keys
@@ -80,6 +82,22 @@ public sealed partial class EditorDecorateWorkspace : Control
     private float _solvedReliefLimit = -1f;
     private int? _pendingRoomSolveId;
     private bool _forceResolve;
+    internal bool MaintainLighting { get; set; }
+    internal bool LightingPending => _preview?.Pending == true || _hiddenRefreshAt != 0;
+    private ulong _hiddenRefreshAt;
+    private (int Geometry, uint Blocks, uint Decor) _hiddenRequest;
+    private bool _wasMaintained;
+
+    internal void OpenSavedLighting(EditorController controller, DecorSolution solution)
+    {
+        if (controller.Document is not { } doc) return;
+        _solvedDoc = doc;
+        _interpretedGeomVer = controller.GeometryVersion;
+        _interpretedBlockVer = doc.Blocks.BlockVersion;
+        _solvedDecorVer = doc.Decor.DecorVersion;
+        _solution = solution;
+        SolutionChanged?.Invoke(solution);
+    }
 
     private bool _lastUnderstandVisible;
     private float _lastUnderstandCutaway = float.NaN;
@@ -638,7 +656,10 @@ public sealed partial class EditorDecorateWorkspace : Control
     {
         _ = camera; // Reserved for future room-under-camera auto-focus without breaking signature.
 
-        if (!visible || controller is not { Document: { } doc })
+        var doc = controller?.Document;
+        bool clearLighting = _wasMaintained && !MaintainLighting;
+        _wasMaintained = MaintainLighting;
+        if (!visible || controller == null || doc == null)
         {
             if (StyleEditorPanel.IsOpen)
                 CloseStyleEditor();
@@ -660,10 +681,54 @@ public sealed partial class EditorDecorateWorkspace : Control
             RefinePanel.Visible = false;
             FinishPanel.Visible = false;
             EmitUnderstandStateIfChanged();
-            return;
+            // A mapper can switch to Play while a large map is still generating. Publish
+            // only to the original, unchanged document, never to its replacement.
+            if (clearLighting)
+            {
+                _preview = null;
+                _solution = null;
+                _forceReinterpret = true;
+                SolutionChanged?.Invoke(null);
+            }
+            if (_preview?.Pending == true)
+            {
+                if (controller?.Document is { } current && ReferenceEquals(current, _solvedDoc)
+                    && controller.GeometryVersion == _interpretedGeomVer
+                    && current.Blocks.BlockVersion == _interpretedBlockVer
+                    && current.Decor.DecorVersion == _solvedDecorVer)
+                    CollectPreview();
+                else
+                {
+                    _preview = null;
+                    _forceReinterpret = true;
+                    _solution = null;
+                    SolutionChanged?.Invoke(null);
+                }
+            }
+            if (!MaintainLighting || controller == null || doc == null)
+            {
+                _hiddenRefreshAt = 0;
+                return;
+            }
+            // A saved lighting rig stays visible in Fly and Play. Debounce edits
+            // outside F8 before re-interpreting or starting a background solve.
+            var key = (controller.GeometryVersion, doc.Blocks.BlockVersion, doc.Decor.DecorVersion);
+            if (ReferenceEquals(doc, _solvedDoc) &&
+                key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer) && !_forceReinterpret)
+            {
+                _hiddenRefreshAt = 0;
+                return;
+            }
+            if (_hiddenRefreshAt == 0 || _hiddenRequest != key)
+            {
+                _hiddenRequest = key;
+                _hiddenRefreshAt = Godot.Time.GetTicksMsec() + 240;
+            }
+            if (Godot.Time.GetTicksMsec() < _hiddenRefreshAt) return;
         }
 
-        if (!Visible)
+        _hiddenRefreshAt = 0;
+        if (visible && !Visible)
             Visible = true;
 
         _controller = controller;
@@ -687,7 +752,13 @@ public sealed partial class EditorDecorateWorkspace : Control
             _forceReinterpret = false;
             _interpretedMap = MapInterpreter.Interpret(doc);
             _interpretedMapFp = _interpretedMap.ComputeFingerprint();
-            _fieldSampler = new DecorFieldSampler(doc, _interpretedMap);
+            _fieldSampler = null;
+            if (_solution != null || _preview?.Pending == true)
+            {
+                _solution = null;
+                SolutionChanged?.Invoke(null);
+            }
+            _preview = null;
             _interpretedDoc = doc;
             _interpretedGeomVer = geomVer;
             _interpretedBlockVer = blockVer;
@@ -712,14 +783,13 @@ public sealed partial class EditorDecorateWorkspace : Control
         if (needSolve)
         {
             _forceResolve = false;
+            _previewFailed = false;
             DecorThemePack? theme = ResolveActiveTheme();
             if (theme is null)
             {
-                if (_solution is not null)
-                {
-                    _solution = null;
-                    SolutionChanged?.Invoke(null);
-                }
+                _preview = null;
+                _solution = null;
+                SolutionChanged?.Invoke(null);
             }
             else
             {
@@ -735,25 +805,24 @@ public sealed partial class EditorDecorateWorkspace : Control
                     && string.Equals(_solution.ThemeId, theme.Id, StringComparison.OrdinalIgnoreCase);
 
                 InterpretedMap interpreted = _interpretedMap!;
-                _solution = canRoomSolve
-                    ? DecorSolver.SolveRoom(
-                        doc,
-                        interpreted,
-                        roomSolveId!.Value,
-                        theme,
-                        existing: _solution,
-                        fields: _fieldSampler,
-                        themeCatalog: _catalog,
-                        fairnessSettings: settings)
-                    : DecorSolver.Solve(
-                        doc,
-                        interpreted,
-                        theme,
-                        fields: _fieldSampler,
-                        themeCatalog: _catalog,
-                        fairnessSettings: settings);
-
-                SolutionChanged?.Invoke(_solution);
+                if (interpreted.Surfaces.Count >= 256)
+                {
+                    _preview ??= new DecorPreviewQueue(doc, interpreted);
+                    _preview.Submit(doc.Decor.Recipe, theme, _catalog, settings,
+                        canRoomSolve ? roomSolveId : null, canRoomSolve ? _solution : null);
+                    // Retain the last frame visually, but don't let Refine/Finish use stale geometry.
+                    _solution = null;
+                }
+                else
+                {
+                    _fieldSampler ??= new DecorFieldSampler(doc, interpreted);
+                    _solution = canRoomSolve
+                        ? DecorSolver.SolveRoom(doc, interpreted, roomSolveId!.Value, theme, existing: _solution,
+                            fields: _fieldSampler, themeCatalog: _catalog, fairnessSettings: settings)
+                        : DecorSolver.Solve(doc, interpreted, theme, fields: _fieldSampler,
+                            themeCatalog: _catalog, fairnessSettings: settings);
+                    SolutionChanged?.Invoke(_solution);
+                }
             }
 
             _solvedDoc = doc;
@@ -763,6 +832,8 @@ public sealed partial class EditorDecorateWorkspace : Control
             _solvedReliefLimit = reliefLimit;
         }
 
+        CollectPreview();
+
         // 3. Sync visible step panel & Step 1 overlay state.
         SyncVisiblePanels();
         EmitUnderstandStateIfChanged();
@@ -771,6 +842,19 @@ public sealed partial class EditorDecorateWorkspace : Control
     // =============================================================================================
     //  Internal Coordination Helpers
     // =============================================================================================
+
+    private void CollectPreview()
+    {
+        if (_preview?.TryTake() is not { } result) return;
+        _solution = result.Solution;
+        if (result.Error is { } error)
+        {
+            _previewFailed = true;
+            Log.Warn($"Decor preview failed: {error}");
+            _toastCallback?.Invoke("Could not generate the style preview", EditorTone.Bad);
+        }
+        SolutionChanged?.Invoke(_solution);
+    }
 
     private void EnsureCatalogLoaded()
     {
@@ -802,7 +886,8 @@ public sealed partial class EditorDecorateWorkspace : Control
         if (step == DecorateStep.Understand)
             UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, _hudScale);
 
-        StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: step == DecorateStep.Style);
+        StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: step == DecorateStep.Style,
+            generating: _preview?.Pending == true, failed: _previewFailed);
         RefinePanel.Sync(_document, _interpretedMap, _catalog, activeTheme, _solution, State, visible: step == DecorateStep.Refine);
         FinishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: step == DecorateStep.Finish);
     }
@@ -923,7 +1008,7 @@ public sealed partial class EditorDecorateWorkspace : Control
 
     private static IEnumerable<string> GetDefaultThemeDirectories()
     {
-        string shipped = Path.Combine(DataPaths.Resolve("res://data"), "decor", "themes");
+        string shipped = Path.Combine(DataPaths.ContentRoot, "decor", "themes");
         string user = Path.Combine(UserPaths.GameDir, "decor", "themes");
         return new[] { shipped, user };
     }

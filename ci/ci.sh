@@ -73,6 +73,9 @@ step "engine patch provenance + preset accounting (engine.lock.json)"
 step "parity registry pointers resolve"
 "$PYTHON" "$ROOT/tools/check-parity-refs.py"
 
+# Publishing runs only on a release tag, where a mistake is public. Its tests use a pretend GitHub.
+"$PYTHON" "$ROOT/tools/tests/test_publish_release.py"
+
 step "roadmap sync (docs/roadmap.yaml -> ROADMAP.md + docs/roadmap.json)"
 if "$PYTHON" -c "import yaml" 2>/dev/null; then
     "$PYTHON" "$ROOT/tools/render-roadmap.py" --check

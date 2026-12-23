@@ -182,24 +182,12 @@ public sealed class BuffsMutator : MutatorBase
         return fz is not null && StatusEffectsCatalog.Has(e, fz);
     }
 
-    // Resolve a buff def by its short name (e.g. "resistance" -> the "buff_resistance" StatusEffectDef).
-    // The full name is memoized: Active() runs five times per player per tick from the PreThink handler, and
-    // a per-call "buff_" + shortName concat was a steady ~2.5 KB/tick of GC churn at 12 players.
-    private static readonly Dictionary<string, string> _buffNameCache = new(StringComparer.Ordinal);
-
-    private static StatusEffectDef? Buff(string shortName)
-    {
-        if (!_buffNameCache.TryGetValue(shortName, out string? full))
-            _buffNameCache[shortName] = full = "buff_" + shortName;
-        return StatusEffectsCatalog.ByName(full);
-    }
-
-    private static bool Active(Entity? e, string shortName)
-    {
-        if (e is null) return false;
-        var def = Buff(shortName);
-        return def is not null && StatusEffectsCatalog.Has(e, def);
-    }
+    // Prediction and the server can enter different hooks concurrently. Use
+    // full-name literals for the hot path so first use needs no shared writes
+    // or per-tick concatenation. Resolve against the current game registry.
+    private static bool HasBuff(Entity? e, string fullName)
+        => e is not null && StatusEffectsCatalog.ByName(fullName) is { } def &&
+           StatusEffectsCatalog.Has(e, def);
 
     // =====================================================================================
     //  Pickup / spawning
@@ -374,7 +362,7 @@ public sealed class BuffsMutator : MutatorBase
         if (Api.Services is null) return; // no live world to configure into (test harness without services)
         // QC buff_Init_Compat / BUFF_SPAWNFUNC: team_forced only applies in teamplay.
         e.TeamForced = GameScores.Teamplay ? teamForced : 0;
-        StatusEffectDef? type = buffShortName is null ? null : Buff(buffShortName);
+        StatusEffectDef? type = buffShortName is null ? null : StatusEffectsCatalog.ByName("buff_" + buffShortName);
         // Use a transient instance only to reach the (instance) ConfigureBuffEntity/think closures — it carries no
         // per-spawn state, so any instance configures identically.
         new BuffsMutator().ConfigureBuffEntity(e, type);
@@ -631,8 +619,8 @@ public sealed class BuffsMutator : MutatorBase
 
         // QC buff_Waypoint_Spawn customize (WaypointSprite_FilterForLocalPlayer-style hide): a player already
         // holding this buff type doesn't see its waypoint (no point chasing a buff you can't pick up anyway).
-        string shortName = ShortName(def);
-        wp.VisibleForPlayer = viewer => viewer is null || !Active(viewer, shortName);
+        string fullName = "buff_" + ShortName(def);
+        wp.VisibleForPlayer = viewer => !HasBuff(viewer, fullName);
 
         buffItem.BuffWaypoint = wp;
         return wp;
@@ -745,12 +733,12 @@ public sealed class BuffsMutator : MutatorBase
         bool needKill = IsNeedKill(dt);
 
         // resistance — flat damage reduction (also on self-damage).
-        if (Active(target, "resistance"))
+        if (HasBuff(target, "buff_resistance"))
             damage = QMath.Bound(0f, damage * (1f - _resistanceBlock), damage);
 
         // medic — survive a fatal hit with a sliver of health, by chance. QC guards with !ITEM_DAMAGE_NEEDKILL
         // so lava/slime/swamp/void hits are never wrongly survived.
-        if (Active(target, "medic") && attacker is not null && !needKill
+        if (HasBuff(target, "buff_medic") && attacker is not null && !needKill
             && target.GetResource(ResourceType.Health) - damage <= 0f)
         {
             if (Prandom.Float() <= _medicSurviveChance)
@@ -758,25 +746,25 @@ public sealed class BuffsMutator : MutatorBase
         }
 
         // jump — immune to fall damage.
-        if (Active(target, "jump") && dt == DeathTypes.Fall)
+        if (HasBuff(target, "buff_jump") && dt == DeathTypes.Fall)
             damage = 0f;
 
         // vengeance — reflect a share back at the attacker (after a short delay, like QC). QC guards with
         // !ITEM_DAMAGE_NEEDKILL so a lava/slime/void kill doesn't reflect.
-        if (Active(target, "vengeance") && attacker is not null && !ReferenceEquals(attacker, target) && !needKill)
+        if (HasBuff(target, "buff_vengeance") && attacker is not null && !ReferenceEquals(attacker, target) && !needKill)
         {
             float reflected = damage * _vengeanceMult;
             ScheduleVengeance(target, attacker, reflected);
         }
 
         // bash — target takes no knockback; attacker deals scaled knockback.
-        if (Active(target, "bash") && !ReferenceEquals(attacker, target))
+        if (HasBuff(target, "buff_bash") && !ReferenceEquals(attacker, target))
             force = Vector3.Zero;
-        if (Active(attacker, "bash") && force != Vector3.Zero)
+        if (HasBuff(attacker, "buff_bash") && force != Vector3.Zero)
             force *= ReferenceEquals(attacker, target) ? _bashForceSelf : _bashForce;
 
         // disability — the attacker's hit slows the target down for a while.
-        if (Active(attacker, "disability") && attacker is not null && !ReferenceEquals(attacker, target))
+        if (HasBuff(attacker, "buff_disability") && attacker is not null && !ReferenceEquals(attacker, target))
         {
             var stunned = StatusEffectsCatalog.ByName("stunned");
             if (stunned is not null)
@@ -784,7 +772,7 @@ public sealed class BuffsMutator : MutatorBase
         }
 
         // inferno (carrier as target) — immune to plain fire, half damage from lava.
-        if (Active(target, "inferno"))
+        if (HasBuff(target, "buff_inferno"))
         {
             if (dt == DeathTypes.Fire) damage = 0f;
             if (dt == DeathTypes.Lava) damage *= 0.5f; // QC: TODO cvarize
@@ -793,14 +781,14 @@ public sealed class BuffsMutator : MutatorBase
         if (!ReferenceEquals(attacker, target))
         {
             // luck — chance to crit for a damage multiplier.
-            if (Active(attacker, "luck") && _luckMult > 0f)
+            if (HasBuff(attacker, "buff_luck") && _luckMult > 0f)
             {
                 if (Prandom.Float() <= _luckChance)
                     damage *= _luckMult;
             }
 
             // inferno (carrier as attacker) — set the target alight, burning for a log-curve time.
-            if (Active(attacker, "inferno"))
+            if (HasBuff(attacker, "buff_inferno"))
             {
                 float btime = InfernoBurnTime(damage);
                 MonsterFramework.AddFireDamage(target, attacker, damage * _infernoDamageMult, btime,
@@ -856,7 +844,7 @@ public sealed class BuffsMutator : MutatorBase
     {
         Entity attacker = args.Attacker;
         Entity target = args.Target;
-        if (!Active(attacker, "vampire")) return false;
+        if (!HasBuff(attacker, "buff_vampire")) return false;
 
         float healthTake = QMath.Bound(0f, args.DamageTake, target.GetResource(ResourceType.Health));
         if (!ReferenceEquals(target, attacker) && IsPlayer(attacker)
@@ -878,7 +866,7 @@ public sealed class BuffsMutator : MutatorBase
     // like QC's M_ARGV(1..4) slots, so setting them here reproduces the QC curve (no ad-hoc per-frame heal needed).
     private bool OnPlayerRegen(ref MutatorHooks.PlayerRegenArgs args)
     {
-        if (!Active(args.Player, "medic")) return false;
+        if (!HasBuff(args.Player, "buff_medic")) return false;
         args.RotMod = _medicRot;                          // M_ARGV(3) rot_mod
         args.LimitMod = args.MaxMod = _medicMax;          // M_ARGV(4) limit_mod = M_ARGV(1) max_mod
         args.RegenMod = _medicRegen;                      // M_ARGV(2) regen_mod
@@ -898,7 +886,7 @@ public sealed class BuffsMutator : MutatorBase
         player.SpeedMultiplier = 1f;
 
         // QC JumpBuff PlayerPhysics: raise the jump velocity while held.
-        if (Active(player, "jump"))
+        if (HasBuff(player, "buff_jump"))
             player.JumpVelocityOverride = _jumpVelocity;
 
         // disability (Stunned) — slow the affected player down.
@@ -939,7 +927,7 @@ public sealed class BuffsMutator : MutatorBase
     {
         if (Api.Services is null || VehicleCommon.GameStopped) return false;
         Entity player = args.Player;
-        if (!Active(player, "swapper")) return false;
+        if (!HasBuff(player, "buff_swapper")) return false;
 
         // Find the nearest valid enemy within g_buffs_swapper_range.
         Entity? closest = null;
@@ -1061,7 +1049,7 @@ public sealed class BuffsMutator : MutatorBase
         if (!IsPlayer(player) || player.DeadState != DeadFlag.No) return false;
 
         // QC FlightBuff PlayerPreThink: crouch in midair flips gravity once per press (toggle flight).
-        if (Active(player, "flight"))
+        if (HasBuff(player, "buff_flight"))
         {
             if (!player.ButtonCrouch)
                 player.BuffFlightCrouchHeld = false;
@@ -1074,8 +1062,8 @@ public sealed class BuffsMutator : MutatorBase
 
         // Per-frame buff ticks (QC StatusEffect m_tick equivalents). NOTE: medic regen is NOT a tick — it is the
         // PlayerRegen hook (OnPlayerRegen) scaling the shared regen/rot/limit factors, exactly like QC.
-        if (Active(player, "magnet")) MagnetTick(player);
-        if (Active(player, "ammo")) AmmoTick(player);
+        if (HasBuff(player, "buff_magnet")) MagnetTick(player);
+        if (HasBuff(player, "buff_ammo")) AmmoTick(player);
 
         return false;
     }

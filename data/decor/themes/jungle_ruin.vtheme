@@ -422,9 +422,9 @@ theme "jungle_ruin" {
     greenery_bias 1.8
     light_warmth 0.3
     brightness 1.06
-    sun_color 1.04 1.12 0.8
+    sun_color 1.049 1.111 0.864
     sun_direction 0.44 -0.3 0.85
-    ambient_color 0.11 0.16 0.09
+    ambient_color 0.215 0.251 0.201
     fog_color 0.11 0.17 0.1
     fog_density 0.0005
     sky "textures/skies/heaven"
@@ -444,9 +444,9 @@ theme "jungle_ruin" {
     greenery_bias 2.1
     light_warmth -0.45
     brightness 0.88
-    sun_color 0.62 0.86 0.92
+    sun_color 0.672 0.847 0.891
     sun_direction 0.38 0.36 0.85
-    ambient_color 0.07 0.13 0.13
+    ambient_color 0.174 0.218 0.218
     fog_color 0.08 0.15 0.15
     fog_density 0.00095
     sky "textures/skies/calm_sea"
@@ -496,15 +496,91 @@ theme "jungle_ruin" {
     greenery_bias 1.65
     light_warmth 0.75
     brightness 0.96
-    sun_color 1.22 0.76 0.4
+    sun_color 1.027 0.796 0.614
     sun_direction 0.74 -0.22 0.64
-    ambient_color 0.12 0.1 0.08
+    ambient_color 0.206 0.189 0.171
     fog_color 0.15 0.1 0.07
     fog_density 0.00065
     sky "textures/skies/distant_sunset"
   }
 
+  ground {
+    rock 0.215 0.195 0.145
+    soil 0.085 0.135 0.04
+    cover 0.75
+    grain 0.4
+  }
+
+  district "outer_court" {
+    display_name "Outer Court"
+    wall 0.47 0.41 0.3
+    dado 0.09 0.105 0.076
+    frame 0.29 0.278 0.238
+    metal 0.4 0.2 0.05
+    accent 0.023 0.23 0.18
+    light 1.06 1 0.84
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.25 0.225 0.172
+    tile 0.175 0.16 0.126
+    soffit Coffer
+  }
+
+  district "overgrown" {
+    display_name "Overgrown Halls"
+    wall 0.28 0.285 0.25
+    dado 0.043 0.074 0.036
+    frame 0.36 0.32 0.235
+    metal 0.36 0.2 0.06
+    accent 0.6 0.28 0.05
+    light 0.9 1.08 0.82
+    bays 0.92
+    motif 1
+    paving Cobble
+    floor 0.16 0.15 0.122
+    tile 0.11 0.105 0.087
+    soffit Coffer
+  }
+
+  district "painted_temple" {
+    display_name "Painted Temple"
+    wall 0.42 0.13 0.062
+    dado 0.033 0.083 0.084
+    frame 0.5 0.44 0.335
+    metal 0.48 0.26 0.06
+    accent 0.02 0.3 0.34
+    light 1.045 0.94 0.794
+    bays 1.1
+    motif 2
+    paving Checker
+    floor 0.33 0.27 0.19
+    tile 0.058 0.12 0.122
+    soffit Coffer
+  }
+
   kit {
+    rule "jungle_ruin_panels" {
+      kind Module
+      target Panel
+      profile "carapace"
+      material_role Trim
+      secondary_role Detail
+      relief_depth 7.5
+      width 158
+      height 180
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.96 0.78 0.19
+      reason "Interlocking shell plates with a faceted rosette."
+    }
     rule "jng_skirting" {
       kind Sweep
       target WallFoot
@@ -643,7 +719,7 @@ theme "jungle_ruin" {
       dial_sensitivity 0.9
       soft false
       emits_light true
-      light_color 1.24 0.8 0.36
+      light_color 1.031 0.84 0.577
       light_intensity 1.55
       light_radius 340
       reason "Pitch-burning stone brazier casts warm golden firelight against lush green stone."
@@ -666,10 +742,33 @@ theme "jungle_ruin" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 1.2 0.78 0.38
+      light_color 1.005 0.819 0.563
       light_intensity 1.3
       light_radius 290
       reason "Temple resin torches warm shadowed rainforest corridors."
+    }
+    rule "jng_ceiling_bowl" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 100
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.07 0.872 0.599
+      light_intensity 1.5
+      light_radius 380
+      reason "Bronze oil bowls hang on chains from the coffers."
     }
     rule "jng_tablet" {
       kind Prop
@@ -698,13 +797,13 @@ theme "jungle_ruin" {
       material_role Detail
       secondary_role WallUpper
       relief_depth 10
-      width 40
-      height 88
+      width 385
+      height 176
       spacing 160
       min_span 64
       max_span 0
       min_height 108
-      density_weight 1
+      density_weight 0.59
       dial Greenery
       dial_sensitivity 1.4
       soft true
@@ -724,7 +823,7 @@ theme "jungle_ruin" {
       min_span 80
       max_span 0
       min_height 24
-      density_weight 1
+      density_weight 0.43
       dial Greenery
       dial_sensitivity 1.35
       soft true
@@ -744,7 +843,7 @@ theme "jungle_ruin" {
       min_span 64
       max_span 0
       min_height 0
-      density_weight 1
+      density_weight 0.51
       dial Greenery
       dial_sensitivity 1.35
       soft true
@@ -764,12 +863,52 @@ theme "jungle_ruin" {
       min_span 48
       max_span 0
       min_height 0
-      density_weight 1
+      density_weight 0.55
       dial Greenery
       dial_sensitivity 1.3
       soft true
       emits_light false
       reason "Velvety moss pads soften flagstone corners throughout the ruin."
+    }
+    rule "jungle_ruin_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "forest_litter"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 128
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.42
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Tufts of moss and fallen leaves gather at the base of the wall."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_masonry"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 200
+      height 48
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Weathered piers and coursed plinths survive between the painted fields of the temple."
     }
   }
 }

@@ -371,9 +371,9 @@ theme "sun_temple" {
     greenery_bias 0.1
     light_warmth 0.75
     brightness 1.14
-    sun_color 1.22 1.08 0.82
+    sun_color 1.185 1.083 0.893
     sun_direction 0.3 -0.22 0.93
-    ambient_color 0.18 0.14 0.1
+    ambient_color 0.213 0.192 0.17
     fog_color 0.22 0.18 0.12
     fog_density 0.00035
     sky "textures/skies/heaven"
@@ -393,9 +393,9 @@ theme "sun_temple" {
     greenery_bias 0.05
     light_warmth 0.85
     brightness 0.84
-    sun_color 0.94 0.68 0.36
+    sun_color 0.838 0.694 0.518
     sun_direction 0.64 -0.2 0.74
-    ambient_color 0.08 0.06 0.05
+    ambient_color 0.134 0.118 0.11
     fog_color 0.1 0.08 0.05
     fog_density 0.00085
     sky "textures/skies/exosystem2"
@@ -445,15 +445,134 @@ theme "sun_temple" {
     greenery_bias 0
     light_warmth 0.1
     brightness 0.88
-    sun_color 1.18 0.56 0.42
+    sun_color 0.917 0.624 0.558
     sun_direction 0.76 -0.15 0.63
-    ambient_color 0.1 0.07 0.12
+    ambient_color 0.141 0.123 0.153
     fog_color 0.12 0.07 0.11
     fog_density 0.0007
     sky "textures/skies/distant_sunset"
   }
 
+  ground {
+    rock 0.4 0.265 0.15
+    soil 0.56 0.42 0.25
+    cover 0.55
+    grain 0.14
+  }
+
+  district "sun_court" {
+    display_name "Sun Court"
+    wall 0.62 0.5 0.335
+    dado 0.02 0.098 0.15
+    frame 0.42 0.285 0.155
+    metal 0.7 0.4 0.09
+    accent 0.02 0.1 0.36
+    light 1.076 0.967 0.818
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.4 0.33 0.235
+    tile 0.3 0.24 0.165
+    soffit Coffer
+  }
+
+  district "kings_way" {
+    display_name "Kings Way"
+    wall 0.4 0.15 0.066
+    dado 0.05 0.032 0.028
+    frame 0.58 0.465 0.32
+    metal 0.7 0.4 0.09
+    accent 0.02 0.11 0.32
+    light 1 0.899 0.76
+    bays 1.1
+    motif 1
+    paving Lozenge
+    floor 0.36 0.29 0.2
+    tile 0.1 0.05 0.04
+    soffit Coffer
+  }
+
+  district "cistern" {
+    display_name "Cistern"
+    wall 0.16 0.34 0.33
+    dado 0.024 0.075 0.09
+    frame 0.5 0.42 0.3
+    metal 0.62 0.36 0.1
+    accent 0.68 0.36 0.06
+    light 0.86 1.05 1.05
+    bays 0.9
+    motif 2
+    paving Hex
+    floor 0.24 0.25 0.225
+    tile 0.14 0.19 0.185
+    soffit Coffer
+  }
+
   kit {
+    rule "sun_temple_downlight" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.105 0.9 0.619
+      light_intensity 1.26
+      light_radius 350
+      reason "Pendant lights pool under the deep overhangs between routes."
+    }
+    rule "sun_temple_panels" {
+      kind Module
+      target Panel
+      profile "sunburst"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 7.5
+      width 168
+      height 184
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.69 0.13
+      reason "Radial tracery in a stepped stone coffer."
+    }
+    rule "sun_temple_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "sun_skirting" {
       kind Sweep
       target WallFoot
@@ -592,7 +711,7 @@ theme "sun_temple" {
       dial_sensitivity 0.9
       soft false
       emits_light true
-      light_color 1.28 0.84 0.36
+      light_color 1.075 0.876 0.602
       light_intensity 1.65
       light_radius 350
       reason "Gilded temple oil brazier illuminates alcoves with radiant golden flame."
@@ -615,7 +734,7 @@ theme "sun_temple" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 1.24 0.8 0.36
+      light_color 1.031 0.84 0.577
       light_intensity 1.35
       light_radius 300
       reason "Bronze flame sconces on temple columns light interior corridors."
@@ -682,6 +801,46 @@ theme "sun_temple" {
       soft true
       emits_light false
       reason "Lapis-and-gold ceremonial pennant hangs gracefully beside sun pillars."
+    }
+    rule "sun_temple_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.18
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone and fine chips gather at the foot of weathered masonry."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_masonry"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 200
+      height 50
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Sandstone piers and a dark coursed plinth frame the painted fields."
     }
   }
 }

@@ -360,6 +360,8 @@ public sealed partial class DecorRenderer : Node3D
             // Fast: with every light in the bake there is no highlight for the grain of a surface to move,
             // and the room is not mirrored in it.
             foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("baked_light", _mapLighting.Shadows == 0);
+        if (OwnAmbient && !_lightingConfig.PreserveOriginalMapLights)
+            foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("own_ambient", true);
         if (skins.Length > 0) BuildContactShadows();
         // Every switch of a material is set now, so it can get the shader for exactly those.
         if (_compareState.ActiveMode == DecorCompareMode.Decorated)

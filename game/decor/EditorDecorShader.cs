@@ -605,16 +605,16 @@ public static partial class EditorDecorShader
         ALBEDO = dp_display(ALBEDO);
         glow = dp_display(glow);
     }
-#ifdef DECOR_MATT
+#ifdef DECOR_OWN_AMBIENT
     if (overlay_mode==0) {
-        // All that the engine would add with every light in the bake: the constant light of the scene, and the
-        // room in the sheen of the surface. Its own code for that works through every kind of light and mirror.
+        // All that the engine would add beside the lights: the constant light of the scene, and the room in the
+        // sheen of the surface. Its own code for that works through every kind of light and mirror.
         vec4 fit = ROUGHNESS*vec4(-1.,-.0275,-.572,.022)+vec4(1.,.0425,1.04,-.04);
         float facing = clamp(dot(NORMAL,VIEW),0.,1.);
         float lobe = min(fit.x*fit.x,exp2(-9.28*facing))*fit.x+fit.y;
         vec2 sheen = vec2(-1.04,1.04)*lobe+fit.zw;
         vec3 f0 = mix(vec3(.16*SPECULAR*SPECULAR),ALBEDO,METALLIC);
-        glow += mirrored*(f0*sheen.x+sheen.y*clamp(50.*f0.g,METALLIC,1.)) + matt_ambient*ALBEDO*(1.-METALLIC)*AO;
+        glow += .88*mirrored*(f0*sheen.x+sheen.y*clamp(50.*f0.g,METALLIC,1.)) + own_ambient_light*ALBEDO*(1.-METALLIC)*AO;
     }
 #endif
     EMISSION = glow + diag_emission;
@@ -881,7 +881,8 @@ varying flat int pipe_axis;
 uniform sampler2D surroundings : filter_linear_mipmap, repeat_enable;
 uniform vec4 capture_centres[16];
 uniform bool baked_light = false;
-uniform vec3 matt_ambient = vec3(0.0);
+uniform bool own_ambient = false;
+uniform vec3 own_ambient_light = vec3(0.0);
 uniform int capture_count = 0;
 uniform bool surface_relief = false;
 uniform bool glazed = false;

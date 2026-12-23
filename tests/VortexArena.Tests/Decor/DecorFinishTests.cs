@@ -366,6 +366,6 @@ public sealed class DecorFinishTests
         Assert.All(System.Text.RegularExpressions.Regex.Matches(counts[..counts.IndexOf(']')], "\"(\\w+)\"").Select(m => m.Groups[1].Value), name => Assert.Contains(name, switches));
         Assert.Contains("baked_light", switches);
         Assert.Contains("depth_draw_opaque;\\n", whole, StringComparison.Ordinal);
-        Assert.Contains("ifdef DECOR_MATT", whole, StringComparison.Ordinal);
+        Assert.Contains("ifdef DECOR_OWN_AMBIENT", whole, StringComparison.Ordinal);
     }
 }

@@ -36,17 +36,20 @@ public sealed partial class DecorRenderer
         GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
     }
 
-    // A fully baked surface leaves out the engine's constant light with the rest of its shading, and adds it itself.
+    // Only the screen-space mirror of High needs the engine's own ambient pass.
+    private bool OwnAmbient => Enhanced && EnhancedShadows.Forward && _mapLighting.Quality <= 1;
+
+    // A surface that leaves out the engine's constant light adds it itself.
     private void PassAmbient()
     {
-        if (_mapLighting.Shadows != 0 || _mapLighting.Quality != 0) return;
+        if (!OwnAmbient) return;
         var light = Vector3.Zero;
         if (_targetEnv is { AmbientLightSource: Godot.Environment.AmbientSource.Color } env)
         {
             var c = env.AmbientLightColor.SrgbToLinear();
             light = new Vector3(c.R,c.G,c.B)*env.AmbientLightEnergy;
         }
-        foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("matt_ambient", light);
+        foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("own_ambient_light", light);
     }
 
     // Look for a clear route to an actual floor across the room. A steep fixed

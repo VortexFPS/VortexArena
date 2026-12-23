@@ -63,10 +63,12 @@ public static partial class EditorDecorShader
                 string name = m.Groups[2].Value;
                 return Open(name, values[name]) ? m.Value : $"const {m.Groups[1].Value} {name} = {values[name]};";
             });
-            // With no light but the baked one the engine's shading has nothing to add but the glow of a shot. Leave out
-            // the rest of it: mirrors, sky and highlights.
-            if (Value("baked_light", "false") == "true")
-                exact = exact.Replace("depth_draw_opaque;\n", "depth_draw_opaque, ambient_light_disabled, specular_disabled;\n#define DECOR_MATT\n");
+            // The surface works out its own constant light and the room it mirrors, for less than the engine's general
+            // code. With no light but the baked one there are no highlights to draw either.
+            string less = Value("baked_light", "false") == "true" ? "ambient_light_disabled, specular_disabled"
+                : Value("own_ambient", "false") == "true" ? "ambient_light_disabled" : "";
+            if (less.Length != 0)
+                exact = exact.Replace("depth_draw_opaque;\n", $"depth_draw_opaque, {less};\n#define DECOR_OWN_AMBIENT\n");
             ExactShaders[id] = shader = new Shader { Code = exact };
         }
         mat.SetMeta(WholeMeta, whole);

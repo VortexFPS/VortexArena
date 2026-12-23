@@ -64,11 +64,14 @@ internal readonly record struct PlayerArmIk(int LeftShoulder, int RightShoulder,
                 elbow = player.GetBoneAbs(Elbow);
             }
             Vector3 delta = target - upper.Origin;
-            excess = delta.Length() - extent * 0.94f;
+            excess = delta.Length() - extent * 0.92f;
             if (excess > 0)
             {
                 var gunHand = player.GetBoneAbs(GunHand);
-                float tuck = 3f * MathF.Tanh(excess / 3f) * weight;
+                // Let the gun follow the support arm up to the same soft
+                // reach used by Bend. A fixed cap left Gak's wrist behind
+                // during strafes. Ease into a limit of a quarter arm length.
+                float tuck = SoftLimit(excess, extent * 0.25f, extent * 0.08f) * weight;
                 var goal = gunHand.Origin - Vector3.Normalize(delta) * tuck;
                 Bend(player, GunArm, GunElbow, GunHand, player.GetBoneAbs(GunArm), player.GetBoneAbs(GunElbow),
                     gunHand, goal, MathF.Min(tuck, 1f));
@@ -76,6 +79,12 @@ internal readonly record struct PlayerArmIk(int LeftShoulder, int RightShoulder,
             }
         }
         Bend(player, Upper, Elbow, Wrist, upper, elbow, hand, target, weight);
+    }
+
+    private static float SoftLimit(float value, float limit, float band)
+    {
+        float start = limit - band;
+        return band > 1e-5f && value > start ? limit - band * MathF.Exp((start - value) / band) : value;
     }
 
     private static void Bend(PlayerSkeleton player, int armBone, int elbowBone, int wristBone,
@@ -86,13 +95,9 @@ internal readonly record struct PlayerArmIk(int LeftShoulder, int RightShoulder,
         Vector3 lower = player.GetBoneAbs(wristBone).Origin - elbow.Origin;
         float extent = Vector3.Distance(upper.Origin, elbow.Origin) + lower.Length();
         float distance = direction.Length();
-        float soft = extent * 0.08f * weight;
-        float start = extent - soft;
-        if (soft > 1e-5f && distance > start)
-        {
-            float reach = extent - soft * MathF.Exp((start - distance) / soft);
+        float reach = SoftLimit(distance, extent, extent * 0.08f * weight);
+        if (reach < distance)
             target = upper.Origin + direction * (reach / distance);
-        }
         if (!TwoBoneIk.Solve(ref upper, ref elbow, lower, target, -Vector3.UnitZ)) return;
         player.SetJointOrientation(armBone, upper);
         player.SetJointOrientation(elbowBone, elbow);

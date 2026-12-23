@@ -38,6 +38,8 @@ public struct SkeletonAnim
     // Only for an interrupted player crossfade. The outgoing side is already
     // a mixture of clips. Borrowed from the track until its next sample.
     internal IqmBonePose[]? Outgoing;
+    // Low-speed locomotion blends its incoming stride toward the model's stance.
+    internal (int Frame, float Weight) Stance;
 
     public SkeletonAnim(int frame = 0, int frame2 = 0, int frame3 = 0, int frame4 = 0,
         float lerp = 0f, float lerp3 = 0f, float lerp4 = 0f)

@@ -32,6 +32,24 @@ internal readonly record struct PlayerLegIk(int Thigh, int Shin, int Foot, Vecto
         return tip.LengthSquared() > 1e-4f ? new(thigh, shin, foot, tip) : default;
     }
 
+    // Some backward runs fold the ankle almost into the hip. Crossing under it
+    // then swings the knee through a huge arc in just two frames. Soften the
+    // top of the swing while leaving planted boots and jump poses alone.
+    public float SwingCorrection(in BoneMatrix thigh, in BoneMatrix shin, Vector3 ankle)
+    {
+        float length = Vector3.Distance(thigh.Origin, shin.Origin) + shin.Rotate(Tip).Length();
+        float drop = thigh.Origin.Z - ankle.Z;
+        float start = length * 0.68f;
+        if (length < 0.01f || drop >= start) return 0f;
+
+        float band = length * 0.23f;
+        float desired = start - band * (1f - MathF.Exp((drop - start) / band));
+        // Never move the target out of reach.
+        Vector3 delta = ankle - thigh.Origin;
+        float limit = MathF.Sqrt(MathF.Max(0, length * length - delta.X * delta.X - delta.Y * delta.Y));
+        return MathF.Max(0, MathF.Min(desired, limit) - drop);
+    }
+
     public bool Solve(ref BoneMatrix thigh, ref BoneMatrix shin, Vector3 ankle)
         => TwoBoneIk.Solve(ref thigh, ref shin, shin.Rotate(Tip), ankle, Vector3.UnitX);
 }

@@ -1,6 +1,8 @@
 using System.Numerics;
 using VortexArena.Common.Math;
 using VortexArena.Formats.Iqm;
+using A = VortexArena.Common.Gameplay.AnimDecide.AnimUpperAction;
+using L = VortexArena.Engine.Simulation.LocomotionBlend.DirLocomotion;
 
 namespace VortexArena.Engine.Simulation;
 
@@ -69,9 +71,12 @@ public sealed class PlayerSkeleton
     private int _skel;
     private int _numBones;
     private int _pelvis;
+    private int _chest;
     private PlayerLegIk _left, _right;
     private PlayerArmIk _arms;
     private Spring[] _history = Array.Empty<Spring>();
+    private Part[] _part = Array.Empty<Part>();
+    private readonly float[] _halfMs = new float[(int)Part.Count];
     private double _lastPose = double.NegativeInfinity;
     private int[] _boneType = System.Array.Empty<int>();   // per bone (0-based)
     private int[] _fixBoneChain = System.Array.Empty<int>(); // root->BoneUpperBody 0-based ancestor chain
@@ -172,7 +177,7 @@ public sealed class PlayerSkeleton
             BuildSmoothed(iqm, lower, upper, motion);
         else if (lower.Frame == upper.Frame && lower.Frame2 == upper.Frame2 && lower.Frame3 == upper.Frame3
             && lower.Frame4 == upper.Frame4 && lower.Lerp == upper.Lerp && lower.Lerp3 == upper.Lerp3
-            && lower.Lerp4 == upper.Lerp4 && lower.Outgoing == upper.Outgoing)
+            && lower.Lerp4 == upper.Lerp4 && lower.Outgoing == upper.Outgoing && lower.Stance == upper.Stance)
             _mgr.Build(_skel, lower, _model, 0f, 1, n);
         else
             BuildSplit(lower, upper);
@@ -182,26 +187,23 @@ public sealed class PlayerSkeleton
         {
             if (_left.Thigh != 0 && _right.Thigh != 0)
             {
+                // The root also owns the ankle controls. Lower only the pelvis on impact.
                 if (compression > 0)
-                {
-                    // The root also owns the foot controls. Lower just the pelvis in
-                    // model space so the targets stay on their original trajectories.
-                    var root = GetBoneAbs(_mgr.GetBoneParent(_skel, _pelvis));
-                    var pelvis = GetBoneRel(_pelvis);
-                    float scale = root.Up.Length();
-                    Vector3 down = scale > 1e-5f
-                        ? root.ToRigid().InverseOrthonormal().Rotate(-Vector3.UnitZ * (compression / scale))
-                        : Vector3.Zero;
-                    _mgr.SetBone(_skel, _pelvis, new(pelvis.Fwd, pelvis.Left, pelvis.Up, pelvis.Origin + down));
-                }
-                SolveLeg(_left);
-                SolveLeg(_right);
+                    LowerJoint(_pelvis, compression);
+                SolveLeg(_left, motion?.GroundStride ?? 0f);
+                SolveLeg(_right, motion?.GroundStride ?? 0f);
             }
 
             // Lean about the waist in model space. Tilting the entity root would swing the
             // feet through the floor and apply the alias model's reversed pitch convention.
             if (_cfg.BoneUpperBody > 0 && lean != Vector3.Zero)
+            {
                 RotateAboutJoint(_cfg.BoneUpperBody, lean);
+                // Keep the lean at the waist. A smaller opposing turn at the
+                // rib cage lets the gaze and weapon stay closer to the target.
+                if (motion != null && _chest != 0)
+                    RotateAboutJoint(_chest, -0.5f * lean);
+            }
 
             float pitch = QMath.Bound(-90f, viewPitch, 90f);
             bool carryWeapon = motion != null && _arms.Upper != 0;
@@ -224,6 +226,68 @@ public sealed class PlayerSkeleton
             }
             if (_arms.Upper != 0 && motion is { Support: > 0.001f })
                 _arms.Apply(this, motion.Support);
+        }
+    }
+
+    private enum Part { Hips, Leg, Foot, Chest, Head, Shoulder, Arm, Hand, Count }
+
+    private void ClassifyBones()
+    {
+        _part = new Part[_numBones];
+        for (int i = 0; i < _numBones; i++)
+        {
+            // Descendants inherit the timing of their chain, including fingers,
+            // weapon markers and the independently animated ankle controls.
+            int parent = _model.BoneParent(i);
+            _part[i] = _model.BoneName(i) switch
+            {
+                "hip_L" or "hip_R" or "upperleg_L" or "upperleg_R" => Part.Leg,
+                "leg_L" or "leg_R" or "foot_L" or "foot_R" => Part.Foot,
+                "neck" or "head" => Part.Head,
+                "shoulder_L" or "shoulder_R" => Part.Shoulder,
+                "upperarm_L" or "upperarm_R" => Part.Arm,
+                "forearm_L" or "forearm_R" or "hand_L" or "hand_R" => Part.Hand,
+                _ when i + 1 == _cfg.BoneUpperBody => Part.Chest,
+                _ when parent >= 0 => _part[parent],
+                _ => Part.Hips,
+            };
+        }
+    }
+
+    private void PrepareResponses(PlayerAnimation motion, Span<Response> responses, float dt, bool reset)
+    {
+        // Milliseconds to cover half a step. The hips settle into a turn while
+        // the feet finish their step. On a jump the feet can tuck more quickly.
+        var (hips, legs, feet) = motion.Locomotion switch
+        {
+            L.Jump or L.DuckJump => (53f, 49f, 47f),
+            >= L.DuckIdle => (53f, 46f, 40f),
+            L.Idle => (50f, 46f, 43f),
+            _ when motion.Compression > 0.1f => (39f, 34f, 30f),
+            _ when motion.ChangingStride => (60f, 55f, 52f),
+            _ => (39f, 36f, 34f)
+        };
+        // The hands lead a shot. The collarbones and chest follow without
+        // speeding up the whole body whenever the fire button is pressed.
+        var (chest, head, shoulders, arms, hands) = motion.Action switch
+        {
+            A.Shoot or A.Melee => (38f, 42f, 33f, 27f, 22f),
+            A.Draw => (46f, 43f, 38f, 32f, 28f),
+            A.Pain1 or A.Pain2 => (32f, 37f, 36f, 42f, 45f),
+            _ when motion.ChangingStride => (60f, 44f, 56f, 49f, 43f),
+            _ => (49f, 40f, 46f, 41f, 37f)
+        };
+        ReadOnlySpan<float> target = stackalloc float[] { hips, legs, feet, chest, head, shoulders, arms, hands };
+        float change = reset ? 1f : 1f - MathF.Exp(-32f * dt);
+        float recover = reset ? 1f : 1f - MathF.Exp(-14f * dt);
+        for (int i = 0; i < target.Length; i++)
+        {
+            // Ease back to the full stride rate after a cut. A sudden speed-up
+            // would kick the knee forward on the first frame past the blend.
+            bool speedingUp = i <= (int)Part.Foot && target[i] < _halfMs[i];
+            _halfMs[i] = float.Lerp(_halfMs[i], target[i], speedingUp ? recover : change);
+            // (1+x) exp(-x) reaches 0.5 at x ≈ 1.67835.
+            responses[i] = Response.For(reset ? 0 : 1678.35f * dt / _halfMs[i]);
         }
     }
 
@@ -263,20 +327,22 @@ public sealed class PlayerSkeleton
         if (_history.Length == 0)
         {
             _history = new Spring[_numBones + _fixBoneChain.Length];
+            ClassifyBones();
             _arms = PlayerArmIk.Resolve(_mgr, _skel, model, BoneWeapon, motion.IdleFrame);
+            if (_arms.Upper != 0)
+                _chest = _mgr.GetBoneParent(_skel, _arms.LeftShoulder);
         }
         float dt = (float)(motion.Clock - _lastPose);
         bool reset = motion.Clock == motion.LastReset || _lastPose < motion.LastReset || dt is < 0 or > 0.12f;
-        // Half response in ~36 ms, or ~20 ms for the weapon layer.
-        var legs = Response.For(reset ? 0 : dt * 46f);
-        var torso = motion.InAction ? Response.For(reset ? 0 : dt * 85f) : legs;
+        Span<Response> responses = stackalloc Response[(int)Part.Count];
+        PrepareResponses(motion, responses, dt, reset);
         var lo = new IqmSkeletalModel.Blend(model, lower);
         var hi = new IqmSkeletalModel.Blend(model, upper);
         for (int i = 0; i < _numBones; i++)
         {
             bool top = _boneType[i] == BoneTypeUpper;
             var input = top ? hi.PoseAt(i) : lo.PoseAt(i);
-            _mgr.SetBone(_skel, i + 1, _history[i].Step(input, top ? torso : legs, reset));
+            _mgr.SetBone(_skel, i + 1, _history[i].Step(input, responses[(int)_part[i]], reset));
         }
 
         // Keep the virtual upper ancestry warm through whole-body frames too.
@@ -285,17 +351,39 @@ public sealed class PlayerSkeleton
         BoneMatrix orientation = BoneMatrix.Identity;
         for (int i = 0; i < _fixBoneChain.Length; i++)
         {
-            var local = _history[_numBones + i].Step(hi.PoseAt(_fixBoneChain[i]), torso, reset);
+            int bone = _fixBoneChain[i];
+            var input = hi.PoseAt(bone);
+            var local = _history[_numBones + i].Step(input, responses[(int)Part.Chest], reset);
             orientation = BoneMatrix.Concat(orientation, local);
         }
         SetJointOrientation(_cfg.BoneUpperBody, orientation);
     }
 
-    private void SolveLeg(in PlayerLegIk leg)
+    private void LowerJoint(int bone, float distance)
+    {
+        var parent = GetBoneAbs(_mgr.GetBoneParent(_skel, bone));
+        var local = GetBoneRel(bone);
+        float scale = parent.Up.Length();
+        if (scale < 1e-5f) return;
+        var offset = parent.ToRigid().InverseOrthonormal().Rotate(-Vector3.UnitZ * (distance / scale));
+        _mgr.SetBone(_skel, bone, new(local.Fwd, local.Left, local.Up, local.Origin + offset));
+    }
+
+    private void SolveLeg(in PlayerLegIk leg, float stride)
     {
         var thigh = GetBoneAbs(leg.Thigh);
         var shin = GetBoneAbs(leg.Shin);
-        if (!leg.Solve(ref thigh, ref shin, GetBoneAbs(leg.Foot).Origin)) return;
+        var ankle = GetBoneAbs(leg.Foot).Origin;
+        if (stride > 0.001f)
+        {
+            float down = leg.SwingCorrection(thigh, shin, ankle) * stride;
+            if (down > 0)
+            {
+                LowerJoint(_mgr.GetBoneParent(_skel, leg.Foot), down);
+                ankle = GetBoneAbs(leg.Foot).Origin;
+            }
+        }
+        if (!leg.Solve(ref thigh, ref shin, ankle)) return;
         SetJointOrientation(leg.Thigh, thigh);
         SetJointOrientation(leg.Shin, shin);
     }

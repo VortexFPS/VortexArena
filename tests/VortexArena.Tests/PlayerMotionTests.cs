@@ -130,6 +130,82 @@ public class PlayerMotionTests
     }
 
     [Fact]
+    public void EnterStrideMatchesBothFeetAndShortensSlowSteps()
+    {
+        static IqmBonePose Bone(float x) => new(new Vector3(x, 0, 0), Quaternion.Identity, Vector3.One);
+        static IqmFrame Pose(float x) => new() { Bones = new[] { Bone(0), Bone(x), Bone(-x) } };
+        var iqm = new IqmData
+        {
+            Joints = new[]
+            {
+                new IqmJoint("master", -1, default, Quaternion.Identity, Vector3.One),
+                new IqmJoint("leg_L", 0, default, Quaternion.Identity, Vector3.One),
+                new IqmJoint("leg_R", 0, default, Quaternion.Identity, Vector3.One)
+            },
+            Frames = new[] { Pose(1), Pose(-10), Pose(1), Pose(10) },
+            Anims = new[] { new IqmAnim("idle", 0, 1, 10, true), new IqmAnim("run", 1, 3, 10, true) }
+        };
+        var anim = new PlayerAnimation(iqm, null, false);
+        var e = new Entity { Flags = EntFlags.OnGround };
+        anim.Pose(e, false, false, 0, 0);
+        e.Velocity = new(320, 0, 0);
+        var step = anim.Pose(e, false, false, 0.01f, 0.01f, moveBlend: 0.04f);
+        Assert.Equal(2, step.Lower.Frame); // equal heights, different fore/aft positions
+
+        float Excursion(float speed)
+        {
+            var track = new PlayerAnimation(iqm, null, false);
+            var player = new PlayerSkeleton(new(), new IqmSkeletalModel(iqm), new());
+            e.Velocity = new(speed, 0, 0);
+            var (legs, upper) = track.Pose(e, false, false, 0, 0);
+            player.FromAnimation(legs, upper, 0, false, track);
+            return MathF.Abs(player.GetBoneAbs(2).Origin.X - 1);
+        }
+        Assert.Equal(11f, Excursion(320), 4);
+        Assert.InRange(Excursion(72), 3f, 5f);
+    }
+
+    [Fact]
+    public void ShotSpeedsUpTheHandsWithoutSpeedingUpTheHips()
+    {
+        var iqm = new IqmData
+        {
+            Joints = new[]
+            {
+                new IqmJoint("master", -1, default, Quaternion.Identity, Vector3.One),
+                new IqmJoint("spine2", 0, default, Quaternion.Identity, Vector3.One),
+                new IqmJoint("shoulder_R", 1, default, Quaternion.Identity, Vector3.One),
+                new IqmJoint("upperarm_R", 2, default, Quaternion.Identity, Vector3.One),
+                new IqmJoint("hand_R", 3, default, Quaternion.Identity, Vector3.One)
+            },
+            Frames = new[] { 0f, 10f }.Select(x => new IqmFrame
+            {
+                Bones = Enumerable.Repeat(new IqmBonePose(new Vector3(x, 0, 0), Quaternion.Identity, Vector3.One), 5).ToArray()
+            }).ToArray(),
+            Anims = new[] { new IqmAnim("run", 0, 1, 10, true), new IqmAnim("shoot", 1, 1, 2, false) }
+        };
+        PlayerSkeleton Sample(bool shoot)
+        {
+            var player = new PlayerSkeleton(new(), new IqmSkeletalModel(iqm), new() { BoneUpperBody = 2 });
+            var animation = new PlayerAnimation(iqm, null, true);
+            var e = new Entity { Flags = EntFlags.OnGround, Velocity = new(320, 0, 0) };
+            animation.Pose(e, false, false, 0, 0);
+            player.FromAnimation(new(0), new(0), 0, false, animation);
+            if (shoot) e.UpperAction = (byte)A.Shoot;
+            animation.Pose(e, false, false, 0.05f, 0.05f);
+            // Give every joint the same step so only the response times differ.
+            player.FromAnimation(new(1), new(1), 0, false, animation);
+            return player;
+        }
+        var run = Sample(false);
+        var firing = Sample(true);
+        Assert.Equal(run.GetBoneRel(1).Origin, firing.GetBoneRel(1).Origin);
+        Assert.True(firing.GetBoneRel(5).Origin.X > run.GetBoneRel(5).Origin.X);
+        for (int i = 3; i <= 5; i++)
+            Assert.True(firing.GetBoneRel(i).Origin.X > firing.GetBoneRel(i - 1).Origin.X);
+    }
+
+    [Fact]
     public void LandingAndLeanUseRealTimeAndClearForFrozenAndDeadPlayers()
     {
         static PlayerAnimation Land(int ticks)
@@ -239,7 +315,7 @@ public class PlayerMotionTests
                 float raisedLength = Vector3.Distance(sk.GetBoneAbs(arm).Origin, sk.GetBoneAbs(elbow).Origin);
                 Assert.True(MathF.Abs(raisedLength - length) < 0.001f, $"{path} upper arm {i}");
                 float gap = Vector3.Distance(grip, Grip());
-                Assert.True(gap < 1.5f, $"{path} frame {i} support drift {gap}");
+                Assert.True(gap < 0.35f, $"{path} frame {i} support drift {gap}");
             }
 
             e.Velocity = default;
@@ -250,6 +326,37 @@ public class PlayerMotionTests
             Vector3 released = sk.GetBoneAbs(wrist).Origin;
             sk.FromLayers(gesture.Lower, gesture.Upper, 0, false);
             Assert.True(Vector3.Distance(released, sk.GetBoneAbs(wrist).Origin) < 0.002f, path);
+        }
+    }
+
+    [Fact]
+    public void BackwardDiagonalSwingKeepsKneesAwayFromFullFold()
+    {
+        string path = Path.Combine(TestPaths.CorePk3Dir, "models", "player", "erebus.iqm");
+        if (!File.Exists(path)) return;
+        var iqm = IqmReader.Read(File.ReadAllBytes(path));
+        var groups = FrameGroups.Parse(File.ReadAllText(path + ".framegroups"));
+        var model = new IqmSkeletalModel(iqm);
+        var mgr = new SkeletonManager();
+        int bind = mgr.Create(model);
+        var cfg = PlayerSkeletonConfig.FromModelInfo(
+            ModelInfoParser.Parse(File.ReadAllText(path + "_0.txt")), mgr, bind);
+        var player = new PlayerSkeleton(mgr, model, cfg);
+        var anim = new PlayerAnimation(iqm, groups, true);
+        var e = new Entity { Flags = EntFlags.OnGround, Velocity = new(-230, 230, 0) };
+        int hip = mgr.FindBone(bind, "upperleg_L"), knee = mgr.FindBone(bind, "lowerleg_L");
+        int foot = mgr.FindBone(bind, "foot_L");
+        Vector3 last = default;
+        const float dt = 1f / 60f;
+        for (int i = 0; i < 120; i++)
+        {
+            var (lo, hi) = anim.Pose(e, false, false, dt, i * dt);
+            player.FromAnimation(lo, hi, 0, false, anim);
+            Vector3 point = player.GetBoneAbs(knee).Origin;
+            if (i > 0) Assert.True(Vector3.Distance(last, point) < 7f, $"knee step at {i}");
+            float span = Vector3.Distance(player.GetBoneAbs(hip).Origin, player.GetBoneAbs(foot).Origin);
+            Assert.True(span > 14f, $"ankle folded into hip at {i}");
+            last = point;
         }
     }
 

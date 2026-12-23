@@ -91,6 +91,8 @@ public sealed class IqmSkeletalModel : ISkeletalModel
         private readonly IqmBonePose[] _a, _b, _c, _d, _rest;
         private readonly float _current, _previous, _fade;
         private readonly BoneMatrix[]? _single;
+        private readonly IqmBonePose[]? _stance;
+        private readonly float _stanceWeight;
 
         public Blend(IqmSkeletalModel model, in SkeletonAnim anim)
         {
@@ -100,7 +102,10 @@ public sealed class IqmSkeletalModel : ISkeletalModel
             _current = w1 > 0 ? w1 / (w0 + w1) : 0;
             _previous = anim.Outgoing is null && w3 > 0 ? w3 / (w2 + w3) : 0;
             _fade = (w2 + w3) / (w0 + w1 + w2 + w3);
-            if (_fade == 0 && _current == 0)
+            _stanceWeight = anim.Stance.Weight;
+            if (_stanceWeight > 0)
+                _stance = model.Poses(anim.Stance.Frame);
+            else if (_fade == 0 && _current == 0)
                 _single = model.GetFrameMatrices(anim.Frame);
 
             _a = model.Poses(anim.Frame);
@@ -118,8 +123,11 @@ public sealed class IqmSkeletalModel : ISkeletalModel
 
         public IqmBonePose PoseAt(int bone)
         {
-            IqmBonePose p = _fade >= 1 ? Pair(_c, _d, bone, _previous) : Pair(_a, _b, bone, _current);
-            if (_fade > 0 && _fade < 1)
+            if (_fade >= 1) return Pair(_c, _d, bone, _previous);
+            IqmBonePose p = Pair(_a, _b, bone, _current);
+            if (_stance != null && bone < _stance.Length)
+                p = Mix(p, _stance[bone], _stanceWeight);
+            if (_fade > 0)
                 p = Mix(p, Pair(_c, _d, bone, _previous), _fade);
             return p;
         }

@@ -19,15 +19,22 @@ public sealed class PlayerAnimation
     private float _legsTime;
 
     private readonly Track _lower, _upper;
-    private readonly float[] _strideOffsets = new float[(int)L.DuckJump + 1];
+    private readonly FootPair[]?[] _footprints = new FootPair[(int)L.DuckJump + 1][];
+    private int _master, _ankleLeft, _ankleRight;
     private float _fallSpeed, _impact, _landingTime;
+    private Vector3 _leanDriver;
     public float Compression { get; private set; }
     public Vector3 Lean { get; private set; }
     internal int IdleFrame => _legClips[(int)L.Idle].FirstFrame;
     internal double Clock { get; private set; }
     internal double LastReset { get; private set; }
     internal float Support { get; private set; }
-    internal bool InAction { get; private set; }
+    internal A Action { get; private set; }
+    internal L Locomotion => _lastLoco;
+    internal bool ChangingStride => _lower.Fading && Striding(_lastLoco);
+    private float _stanceWeight;
+    internal float GroundStride { get; private set; }
+    private int StanceFrame => _legClips[(int)(_lastLoco >= L.DuckIdle ? L.DuckIdle : L.Idle)].FirstFrame;
 
     private void UpdateSupport(bool grip, float dt)
     {
@@ -41,6 +48,26 @@ public sealed class PlayerAnimation
     private static bool Striding(L l) => l is >= L.Run and <= L.BackRight
         or >= L.DuckWalk and <= L.DuckWalkBackLeft;
 
+    private float StrideRate(L loco, Vector3 velocity, float dt)
+    {
+        // The stock set has no standing walk. Reduce both cadence and excursion
+        // below running speed. Their product follows travel speed, so a small
+        // shuffle doesn't play a full sprint in slow motion.
+        if (Striding(loco) && _footprints[(int)loco] != null)
+        {
+            float speed = new Vector2(velocity.X, velocity.Y).Length();
+            float fraction = MathF.Min(1f, speed / (loco >= L.DuckIdle ? 160f : 320f));
+            float rate = float.Lerp(0.55f, 1f, fraction);
+            float stance = 1f - fraction / rate;
+            _stanceWeight = Striding(_lastLoco) && dt > 0
+                ? float.Lerp(_stanceWeight, stance, 1f - MathF.Exp(-28f * dt)) : stance;
+            if (_stanceWeight < 0.001f) _stanceWeight = 0f;
+            return rate;
+        }
+        _stanceWeight = 0f;
+        return 1f;
+    }
+
     // Runs even on culled frames. A short critically damped response absorbs a landing
     // once, with peak compression at 60 ms. No accumulated forces across lives or freezes.
     private void UpdateMotion(Entity e, float dt, bool reset, bool interpolate)
@@ -48,13 +75,23 @@ public sealed class PlayerAnimation
         if (reset)
         {
             _fallSpeed = _impact = Compression = 0;
-            Lean = default;
+            Lean = _leanDriver = default;
             return;
         }
 
         Vector3 target = QMath.AnglesTransformNormalize(e.LeanAngles);
-        Lean = interpolate ? Vector3.Lerp(Lean, target, 1f - MathF.Exp(-24f * dt)) : target;
-        if (Lean.LengthSquared() < 0.0001f) Lean = default;
+        // Carry lean velocity through a reversal. A single exponential changes
+        // velocity instantly and amplifies the kick at the end of a long gun.
+        if (interpolate)
+        {
+            float x = 46f * dt, decay = MathF.Exp(-x);
+            Lean = target + (Lean - target + x * (_leanDriver - target)) * decay;
+            _leanDriver = Vector3.Lerp(target, _leanDriver, decay);
+            if (Lean.LengthSquared() + _leanDriver.LengthSquared() < 0.0001f)
+                Lean = _leanDriver = default;
+        }
+        else
+            Lean = _leanDriver = target;
 
         if (!e.OnGround)
             _fallSpeed = MathF.Max(0, -e.Velocity.Z);
@@ -78,34 +115,83 @@ public sealed class PlayerAnimation
             Compression = _impact * t * MathF.Exp(1f - t);
     }
 
-    // Stock rigs animate the two ankle controls relative to the same root. Find the
-    // phase of the left-foot lift relative to the right, once per clip. Backward and
-    // strafe clips often start half a stride apart even when they share the same fps.
-    private void FindStrideOffsets(IqmData iqm)
+    private readonly record struct FootPair(Vector3 Left, Vector3 Right)
+    {
+        public float Cost(in FootPair other)
+            => Vector3.DistanceSquared(Left, other.Left) + Vector3.DistanceSquared(Right, other.Right);
+
+        public static FootPair Lerp(in FootPair a, in FootPair b, float t)
+            => new(Vector3.Lerp(a.Left, b.Left, t), Vector3.Lerp(a.Right, b.Right, t));
+    }
+
+    // The master bone rotates between clips. Compare ankle positions in model
+    // space so a left step in one clip can flow into the same step in another.
+    private void FindFootprints(IqmData iqm)
     {
         int left = Array.FindIndex(iqm.Joints, j => j.Name == "leg_L");
         int right = Array.FindIndex(iqm.Joints, j => j.Name == "leg_R");
         if (left < 0 || right < 0 || iqm.Joints[left].Parent != iqm.Joints[right].Parent) return;
         int root = iqm.Joints[left].Parent;
         if (root < 0 || iqm.Joints[root].Parent >= 0) return;
-        for (int i = 0; i < _legClips.Length; i++)
+        (_master, _ankleLeft, _ankleRight) = (root, left, right);
+        for (int i = (int)L.Idle; i < _legClips.Length; i++)
         {
-            FrameGroup clip = _legClips[i];
-            if (!Striding((L)i) || !clip.Loop || clip.FirstFrame < 0 || clip.FirstFrame > iqm.Frames.Length - clip.FrameCount)
+            FrameGroup g = _legClips[i];
+            if (g.FrameCount is <= 0 or > 256 || g.FirstFrame < 0 || g.FirstFrame > iqm.Frames.Length - g.FrameCount)
                 continue;
-            Vector2 lift = default;
-            for (int j = 0; j < clip.FrameCount; j++)
+            var pairs = new FootPair[g.FrameCount];
+            for (int j = 0; j < pairs.Length; j++)
             {
-                var bones = iqm.Frames[clip.FirstFrame + j].Bones;
-                if (bones.Length <= Math.Max(left, right)) continue;
-                var (sin, cos) = MathF.SinCos(MathF.Tau * j / clip.FrameCount);
-                // The master bone is rotated on export. Measure height in model space.
-                Vector3 delta = (bones[left].Translate - bones[right].Translate) * bones[root].Scale;
-                lift += new Vector2(cos, sin) * Vector3.Transform(delta, bones[root].Rotate).Z;
+                var bones = iqm.Frames[g.FirstFrame + j].Bones;
+                if (bones.Length <= Math.Max(left, right)) return;
+                var master = bones[root];
+                var m = BoneMatrix.FromTRS(master.Translate, master.Rotate, master.Scale);
+                pairs[j] = new(m.Transform(bones[left].Translate), m.Transform(bones[right].Translate));
             }
-            if (lift.LengthSquared() > 1f)
-                _strideOffsets[i] = MathF.Atan2(lift.Y, lift.X) / MathF.Tau;
+            _footprints[i] = pairs;
         }
+    }
+
+    private float EnterStride(L loco, float dt, float blend)
+    {
+        var old = _legClips[(int)_lastLoco];
+        var next = _legClips[(int)loco];
+        if (!next.Loop || next.Fps <= 0 || next.FrameCount <= 0 || old.Fps <= 0 || old.FrameCount <= 0)
+            return 0;
+        if (_footprints[(int)_lastLoco] is not { } source || _footprints[(int)loco] is not { } dest)
+        {
+            if (!Striding(_lastLoco) || !old.Loop) return 0;
+            float cycle = (_legsTime + dt) * old.Fps / old.FrameCount;
+            return (cycle - MathF.Floor(cycle)) * next.FrameCount / next.Fps;
+        }
+
+        // Compare now AND midway through the fade. Aligning just the height of
+        // a lifted foot can send it from behind the hips to far ahead in one step.
+        FootPair Sample(float time)
+        {
+            var (a, b, t) = LocomotionBlend.SampleClip(old, time);
+            return FootPair.Lerp(source[a - old.FirstFrame], source[b - old.FirstFrame], t);
+        }
+        float lead = 0.5f * blend;
+        FootPair start = Sample(_legsTime + dt), middle = Sample(_legsTime + dt + lead);
+        if (_lower.Mixed)
+        {
+            // During an interruption the outgoing side will be a snapshot,
+            // so match that mixture rather than a clip we never reached.
+            var mixed = _lower.Current;
+            var root = mixed.At(_master);
+            start = middle = new(root.Transform(mixed.PoseAt(_ankleLeft).Translate),
+                root.Transform(mixed.PoseAt(_ankleRight).Translate));
+        }
+        int advance = (int)MathF.Round(lead * next.Fps);
+        float best = float.PositiveInfinity;
+        int index = 0;
+        for (int i = 0; i < dest.Length; i++)
+        {
+            float cost = start.Cost(dest[i]) + middle.Cost(dest[(i + advance) % dest.Length]);
+            if (cost < best) { best = cost; index = i; }
+        }
+        return index / next.Fps;
     }
 
     // CSQCModel_InterpolateAnimation_2To4_Do keeps the previous clip running during
@@ -118,17 +204,21 @@ public sealed class PlayerAnimation
         private FrameGroup _current, _previous;
         private float _time, _previousTime, _elapsed, _duration;
         private bool _action;
+        public bool Fading => _previous.FrameCount != 0;
+        public bool Mixed => Fading || _last.Stance.Weight > 0;
+        public IqmSkeletalModel.Blend Current => new(model, _last);
 
-        public SkeletonAnim Sample(FrameGroup clip, float time, float dt, float blendTime, float moveBlend, bool timed = false)
+        public SkeletonAnim Sample(FrameGroup clip, float time, float dt, float blendTime, float moveBlend, bool timed = false,
+            (int Frame, float Weight) stance = default)
         {
             if (clip != _current || time < _time || timed != _action)
             {
                 // Preserve the actual mixture, even across repeated interruptions.
                 // Each bone only reads its own entry, so capturing in place is safe.
-                _interrupted = _previous.FrameCount != 0 && blendTime > 0;
+                _interrupted = Mixed && blendTime > 0;
                 if (_interrupted)
                 {
-                    var outgoing = new IqmSkeletalModel.Blend(model, _last);
+                    var outgoing = Current;
                     for (int i = 0; i < _snapshot.Length; i++)
                         _snapshot[i] = outgoing.PoseAt(i);
                 }
@@ -153,7 +243,7 @@ public sealed class PlayerAnimation
             if (_previous.FrameCount == 0 || blendTime <= 0 || _elapsed >= _duration)
             {
                 _previous = default;
-                return _last = new SkeletonAnim(a, b, lerp: t);
+                return _last = new SkeletonAnim(a, b, lerp: t) { Stance = stance };
             }
             _previousTime += dt;
             var (c, d, u) = LocomotionBlend.SampleClip(_previous, _previousTime);
@@ -163,6 +253,7 @@ public sealed class PlayerAnimation
             f = _interrupted ? f * (2f - f) : f * f * (3f - 2f * f);
             return _last = new SkeletonAnim(a, b, c, d, t * f, (1f - u) * (1f - f), u * (1f - f))
             {
+                Stance = stance,
                 Outgoing = _interrupted ? _snapshot : null
             };
         }
@@ -181,19 +272,16 @@ public sealed class PlayerAnimation
         // Changing crouch in midair changes the clip but does not restart the jump.
         bool sameJump = (loco is L.Jump or L.DuckJump) && (_lastLoco is L.Jump or L.DuckJump);
         UpdateMotion(e, dt, dead || frozen || clone || _lastLoco == L.Dead, blendTime > 0);
+        float rate = StrideRate(loco, e.Velocity, blendTime > 0 && moveBlend > 0 ? dt : 0);
         if (clone || frozen)
-            _legsTime = 0;
-        else if (loco == _lastLoco || sameJump)
-            _legsTime += dt;
-        else if (Striding(loco) && Striding(_lastLoco)
-            && _legClips[(int)_lastLoco] is { Loop: true, FrameCount: > 0, Fps: > 0 }
-            && _legClips[(int)loco] is { Loop: true, FrameCount: > 0, Fps: > 0 })
         {
-            FrameGroup old = _legClips[(int)_lastLoco], next = _legClips[(int)loco];
-            float cycle = (_legsTime + dt) * old.Fps / old.FrameCount
-                + _strideOffsets[(int)loco] - _strideOffsets[(int)_lastLoco];
-            _legsTime = (cycle - MathF.Floor(cycle)) * next.FrameCount / next.Fps;
+            _legsTime = 0;
+            _stanceWeight = 0;
         }
+        else if (loco == _lastLoco || sameJump)
+            _legsTime += dt * rate;
+        else if (Striding(loco) && _lastLoco >= L.Idle)
+            _legsTime = EnterStride(loco, dt, moveBlend);
         else
             _legsTime = 0;
         if (clone || frozen || (_lastLoco == L.Dead && !dead))
@@ -201,11 +289,18 @@ public sealed class PlayerAnimation
         Clock += dt;
         if (blendTime <= 0 || moveBlend <= 0 || dead || _lastLoco == (L)(-1))
             LastReset = Clock;
-        InAction = false;
+        float grounded = loco is >= L.Run and <= L.BackRight && !clone ? 1f : 0f;
+        GroundStride = LastReset == Clock ? grounded
+            : float.Lerp(GroundStride, grounded, 1f - MathF.Exp(-20f * dt));
+        Action = A.None;
         _lastLoco = loco;
 
+        SkeletonAnim Sample(Track track, FrameGroup clip, float time, bool timed = false)
+            => track.Sample(clip, time, dt, blendTime, moveBlend, timed,
+                !timed && _stanceWeight > 0 ? (StanceFrame, _stanceWeight) : default);
+
         (SkeletonAnim, SkeletonAnim) Whole(FrameGroup clip, float time, bool timed = false)
-            => (_lower.Sample(clip, time, dt, blendTime, moveBlend, timed), _upper.Sample(clip, time, dt, blendTime, moveBlend, timed));
+            => (Sample(_lower, clip, time, timed), Sample(_upper, clip, time, timed));
 
         A action = (A)e.UpperAction;
         float phase = clone ? e.AnimActionTime : serverNow - e.AnimActionTime;
@@ -229,13 +324,13 @@ public sealed class PlayerAnimation
             FrameGroup upper = _actionClips[(int)action];
             if (phase <= upper.FrameCount / upper.Fps)
             {
-                InAction = true;
+                Action = action;
                 UpdateSupport(action == A.Shoot && !clone, dt);
                 upper = upper with { Loop = false };
                 if (loco == L.Idle || (!_splitBody && loco < L.DuckIdle))
                     return Whole(upper, phase, timed: true);
                 if (_splitBody)
-                    return (_lower.Sample(legs, _legsTime, dt, blendTime, moveBlend), _upper.Sample(upper, phase, dt, blendTime, moveBlend, timed: true));
+                    return (Sample(_lower, legs, _legsTime), Sample(_upper, upper, phase, timed: true));
             }
         }
         UpdateSupport(!clone && !frozen, dt);
@@ -344,7 +439,7 @@ public sealed class PlayerAnimation
         _legClips[(int)L.DuckWalkBackRight] = Pick(Slot.DuckWalkBackRight, Slot.DuckWalk, "duckwalkbackright", "duckwalk", "duck");
         _legClips[(int)L.DuckJump] = Pick(Slot.DuckJump, Slot.Jump, "duckjump", "jump");
 
-        FindStrideOffsets(iqm);
+        FindFootprints(iqm);
 
         // animfixfps uses the model's actual duration. The ANIM_VEC rates are only defaults.
         _actionClips[(int)A.Draw] = Pick(Slot.Draw, Slot.Draw, "draw", "raise");

@@ -141,7 +141,7 @@ public sealed partial class CampaignPage : VxPage
         CampaignLevel l = _levels[i];
         _name.Text = $"{i + 1}. {MapName(i)}";
         _briefing.Text = Locked(i) ? string.Format(Localization.Tr("Win level {0} first."), i)
-            : Localization.Tr(l.LongDesc).Replace("\\n", "\n").Replace("\n\n", "\n").Trim();
+            : Localization.TrOurs(l.LongDesc).Replace("\\n", "\n").Replace("\n\n", "\n").Trim();
         _go.Disabled = Locked(i);
         _go.QueueRedraw();
         _facts.QueueRedraw();
@@ -232,7 +232,7 @@ public sealed partial class CampaignPage : VxPage
             names.Add(title);
         }
         VxButton? pick = null;
-        pick = new VxButton(_title.Trim().Length > 0 ? _title.Trim() : _id, VxButton.Kind.Plain, 3, () => Host.Pick(pick!, names, ids.IndexOf(_id), i =>
+        pick = new VxButton(_title.Trim().Length > 0 ? Localization.TrOurs(_title.Trim()) : _id, VxButton.Kind.Plain, 3, () => Host.Pick(pick!, names, ids.IndexOf(_id), i =>
         {
             VxServers.Save("g_campaign_name", ids[i]);
             Rebuild();

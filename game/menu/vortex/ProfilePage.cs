@@ -78,10 +78,7 @@ public sealed partial class ProfilePage : VxPage
             col.AddChild(row);
         }
         // ---- the models
-        List<PlayerModelSelector.ModelEntry> models = PlayerModelSelector.FindModels();
-        // The Overkill models have no picture and share names; that mode hands them out by itself.
-        string worn = MenuState.Cvars.GetString("_cl_playermodel");
-        models.RemoveAll(m => m.Model.StartsWith("models/ok_player/") && m.Model != worn);
+        List<PlayerModelSelector.ModelEntry> models = Models();
         float room = Wide - SideW - 48f;
         int across = Mathf.Clamp((int)((room - 100f) / (TileW + TileGap)), 2, 6);
         float gridW = across * (TileW + TileGap) - TileGap + 84f, left = Mid(SideW + gridW);
@@ -91,12 +88,7 @@ public sealed partial class ProfilePage : VxPage
         grid.AddThemeConstantOverride("v_separation", Vx.P(TileGap));
         foreach (PlayerModelSelector.ModelEntry m in models)
         {
-            PlayerModelSelector.ModelEntry it = m;
-            var tile = new VxItem(TileW, PictureH + CaptionH, x => PaintModel(x, it), () =>
-            {
-                VxServers.Save("_cl_playermodel", it.Model);
-                VxServers.Save("_cl_playerskin", it.Skin);
-            });
+            VxItem tile = ModelTile(m, TileW, PictureH);
             _looks.Add(tile);
             grid.AddChild(tile);
         }
@@ -167,6 +159,24 @@ public sealed partial class ProfilePage : VxPage
         HBoxContainer head = Vx.Row(12f, Vx.T(label, Vx.Face.Semi, 20f), Vx.T(what, Vx.Face.Body, 17f, Vx.Muted));
         return Vx.Col(5f, head, row);
     }
+
+    /// <summary>The models to choose from.</summary>
+    internal static List<PlayerModelSelector.ModelEntry> Models()
+    {
+        List<PlayerModelSelector.ModelEntry> models = PlayerModelSelector.FindModels();
+        // The Overkill models have no picture and share names; that mode hands them out by itself.
+        string worn = MenuState.Cvars.GetString("_cl_playermodel");
+        models.RemoveAll(m => m.Model.StartsWith("models/ok_player/") && m.Model != worn);
+        return models;
+    }
+
+    /// <summary>One model's picture and name; pressing it puts the model on.</summary>
+    internal static VxItem ModelTile(PlayerModelSelector.ModelEntry it, float w, float pictureH)
+        => new(w, pictureH + CaptionH, x => PaintModel(x, it), () =>
+        {
+            VxServers.Save("_cl_playermodel", it.Model);
+            VxServers.Save("_cl_playerskin", it.Skin);
+        });
 
     private static void PaintModel(VxItem x, PlayerModelSelector.ModelEntry it)
     {

@@ -61,6 +61,7 @@ public static class Vx
         c.Register(SizeCvar, "75", CvarFlags.Save, "how large the Vortex menu is drawn, in percent of full size: 85 large, 75 medium, 65 small");
         VxServers.RegisterDefaults(c);
         VxNews.RegisterDefaults(c);
+        WelcomePage.RegisterDefaults(c);
     }
 
     /// <summary>Works out <see cref="S"/> for a window. Returns true when it changed and pages have to be rebuilt.</summary>

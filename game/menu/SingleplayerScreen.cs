@@ -320,7 +320,7 @@ public partial class QcCampaignList : MenuListBox
             float l = RowsPerItem - 3;
             var r = new System.Text.StringBuilder();
             bool tooLong = false;
-            foreach (string paragraph in level.LongDesc.Replace("\\n", "\n").Split('\n'))
+            foreach (string paragraph in Localization.TrOurs(level.LongDesc).Replace("\\n", "\n").Split('\n'))
             {
                 if (paragraph.Length == 0)
                 {

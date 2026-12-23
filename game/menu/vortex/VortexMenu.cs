@@ -78,6 +78,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public static bool InMatch => MenuCommand.InMatch?.Invoke() == true;
     public Vector2 Window => _window;
     public bool OnTitle => _page is TitlePage;
+    /// <summary>The page has the screen to itself, without the bars and their shortcuts.</summary>
+    private static bool Alone(VxPage? page) => page is TitlePage or WelcomePage;
     public VxPage? CurrentPage => _page;
 
     protected override void BuildUi()
@@ -148,6 +150,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         CloseOverlay();
         foreach (Node n in _root.GetChildren()) { _root.RemoveChild(n); if (n != _pageHost) n.QueueFree(); }
         foreach (VxPage p in _pages.Values) p.Stale = true;
+        if (_page is not null) _page.Stale = true;      // the title and welcome pages are not in that list
         foreach (Node n in _pageHost.GetChildren()) _pageHost.RemoveChild(n);
         _pageHost.QueueFree();
         BuildFrame();
@@ -213,7 +216,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _chrome.AddChild(bottom);
         bottom.AddChild(_hints = new VxHints(this).At(48f, 0f, 48f, 0f));
         BuildSubTabs();
-        _chrome.Visible = !OnTitle;
+        _chrome.Visible = !Alone(_page);
     }
 
     private Control _profile = null!;
@@ -326,6 +329,12 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             Show(profile, instant);
             return;
         }
+        if (part[0].Equals("welcome", StringComparison.OrdinalIgnoreCase))
+        {
+            (_titleSeen, _tab, _sub) = (true, -1, 0);
+            Show(new WelcomePage(), instant);
+            return;
+        }
         int tab = Array.FindIndex(Tabs, t => t.Title.StartsWith(part[0], StringComparison.OrdinalIgnoreCase));
         if (tab < 0) tab = 0;
         int sub = part.Length < 2 ? _lastSub[tab]
@@ -353,14 +362,14 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         {
             old.Leave();
             _pageHost.RemoveChild(old);
-            if (old is TitlePage) old.QueueFree();
+            if (Alone(old)) old.QueueFree();
         }
         _page = page;
         page.Host = this;
         page.At(0f, 0f, 0f, 0f);
         _pageHost.AddChild(page);
         page.EnsureBuilt();
-        _chrome.Visible = page is not TitlePage;
+        _chrome.Visible = !Alone(page);
         if (_profile is VxItem who) who.Selected = page is ProfilePage;
         for (int i = 0; i < _tabItems.Count; i++) _tabItems[i].Selected = i == _tab;
         BuildSubTabs();
@@ -380,7 +389,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             _slide.TweenProperty(page, "position:y", 0f, 0.22f);
         }
         if (Vx.KeyNav) Callable.From(FocusPage).CallDeferred();
-        if (_notice && page is not TitlePage) ShowNotice();
+        if (_notice && !Alone(page)) ShowNotice();
     }
 
     public void RefreshHints() => _hints.Refresh();
@@ -407,7 +416,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     /// <summary>One page along: through this tab's pages, or the tabs themselves.</summary>
     private void Step(int by, bool pages)
     {
-        if (OnTitle) return;
+        if (Alone(_page)) return;
         if (pages && _tab >= 0 && Tabs[_tab].Pages.Length > 1)
         {
             int n = Tabs[_tab].Pages.Length, sub = Mathf.PosMod(_sub + by, n);
@@ -461,7 +470,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             if (VortexArena.Game.Console.ConsoleState.IsOpen) return;
             if (e is InputEventKey { Keycode: Key.Escape or Key.Quoteleft or Key.Print or Key.Alt or Key.Meta or Key.F12 }) return;
             GetViewport().SetInputAsHandled();
-            Go("home");
+            Go(WelcomePage.Due ? "welcome" : "home");
         }
     }
 
@@ -585,7 +594,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public void ShowNotice()
     {
         _notice = true;
-        if (OnTitle || _page is null) return;
+        if (Alone(_page) || _page is null) return;
         _notice = false;
 
         var panel = new VxPanel(gap: 14f, fill: Vx.Solid);

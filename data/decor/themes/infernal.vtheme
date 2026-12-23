@@ -377,20 +377,20 @@ theme "infernal" {
   variant "brimstone" {
     display_name "Brimstone"
     grade {
-      tint 1.12 0.92 0.8
-      hue_shift 4
-      saturation 1.18
-      contrast 1.1
-      brightness 1.02
+      tint 0.96 1.08 1.26
+      hue_shift -3
+      saturation 0.63
+      contrast 0.95
+      brightness 1.32
     }
     dirt_bias 1.2
     wear_bias 1.25
     greenery_bias 0
-    light_warmth 1.1
-    brightness 1.02
-    sun_color 1.32 0.58 0.22
+    light_warmth 0.48
+    brightness 1.28
+    sun_color 0.95 0.716 0.594
     sun_direction 0.6 -0.25 0.76
-    ambient_color 0.16 0.06 0.04
+    ambient_color 0.259 0.259 0.295
     fog_color 0.18 0.06 0.03
     fog_density 0.0008
     sky "textures/skies/distant_sunset"
@@ -409,10 +409,10 @@ theme "infernal" {
     wear_bias 1.1
     greenery_bias 0
     light_warmth 0.2
-    brightness 0.88
-    sun_color 0.94 0.42 0.68
+    brightness 1.16
+    sun_color 0.75 0.483 0.616
     sun_direction -0.48 0.32 0.82
-    ambient_color 0.09 0.05 0.1
+    ambient_color 0.115 0.094 0.12
     fog_color 0.08 0.04 0.09
     fog_density 0.00075
     sky "textures/skies/purple_nebulae"
@@ -461,10 +461,10 @@ theme "infernal" {
     wear_bias 1.65
     greenery_bias 0
     light_warmth 0.35
-    brightness 0.92
-    sun_color 1.04 0.8 0.64
+    brightness 1.2
+    sun_color 0.975 0.813 0.704
     sun_direction 0.52 -0.35 0.78
-    ambient_color 0.13 0.11 0.1
+    ambient_color 0.161 0.146 0.139
     fog_color 0.18 0.15 0.13
     fog_density 0.00105
     sky "textures/skies/polluted_earth"
@@ -500,7 +500,103 @@ theme "infernal" {
     }
   }
 
+  ground {
+    rock 0.088 0.066 0.06
+    soil 0.05 0.045 0.045
+    cover 0.45
+    grain 0.55
+  }
+
+  district "gate" {
+    display_name "Gate of Ash"
+    wall 0.2 0.155 0.135
+    dado 0.03 0.024 0.024
+    frame 0.064 0.056 0.056
+    metal 0.36 0.14 0.05
+    accent 0.5 0.05 0.01
+    light 0.981 0.816 0.588
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.086 0.077 0.075
+    tile 0.058 0.051 0.051
+    soffit Coffer
+  }
+
+  district "ossuary" {
+    display_name "Ossuary"
+    wall 0.36 0.325 0.27
+    dado 0.05 0.042 0.04
+    frame 0.11 0.1 0.098
+    metal 0.32 0.17 0.08
+    accent 0.62 0.22 0.03
+    light 1.15 0.88 0.7
+    bays 0.9
+    motif 2
+    paving Octagon
+    floor 0.19 0.17 0.155
+    tile 0.05 0.042 0.042
+    soffit Coffer
+  }
+
+  district "altar" {
+    display_name "Blood Altar"
+    wall 0.22 0.032 0.026
+    dado 0.03 0.013 0.013
+    frame 0.195 0.17 0.152
+    metal 0.46 0.21 0.06
+    accent 0.65 0.38 0.1
+    light 0.882 0.733 0.529
+    bays 1.12
+    motif 1
+    paving Lozenge
+    floor 0.088 0.077 0.076
+    tile 0.12 0.018 0.015
+    soffit Coffer
+  }
+
   kit {
+    rule "infernal_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role MetalAccent
+      secondary_role WallMain
+      relief_depth 7.5
+      width 124
+      height 224
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.19 0.035
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "infernal_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "inf_skirting" {
       kind Sweep
       target WallFoot
@@ -639,7 +735,7 @@ theme "infernal" {
       dial_sensitivity 0.9
       soft false
       emits_light true
-      light_color 1.35 0.56 0.18
+      light_color 0.92 0.673 0.331
       light_intensity 1.85
       light_radius 360
       reason "Blazing fire brazier floods alcoves with fierce molten-orange hellfire."
@@ -662,7 +758,7 @@ theme "infernal" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 1.3 0.52 0.16
+      light_color 0.866 0.634 0.312
       light_intensity 1.45
       light_radius 300
       reason "Iron hellfire torches flare from columns to outline combat sightlines."
@@ -689,6 +785,29 @@ theme "infernal" {
       light_intensity 1.15
       light_radius 240
       reason "Glowing magma sigil burns on basalt wall bays as an iconic infernal landmark."
+    }
+    rule "inf_ceiling_bowl" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 100
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 0.904 0.661 0.325
+      light_intensity 1.6
+      light_radius 380
+      reason "Fire bowls hang on chains from the coffers."
     }
     rule "inf_tablet" {
       kind Prop
@@ -729,6 +848,46 @@ theme "infernal" {
       soft true
       emits_light false
       reason "Tattered crimson war standard hangs overhead without hindering movement."
+    }
+    rule "infernal_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.18
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone and fine chips gather at the foot of weathered masonry."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_gothic"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 192
+      height 50
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Black shafts and pointed recesses climb from a scorched plinth."
     }
   }
 }

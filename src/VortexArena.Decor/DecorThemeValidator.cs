@@ -145,6 +145,34 @@ public static class DecorThemeValidator
             }
         }
 
+        ValidateColorVec(diags, "ground.rock", pack.Ground.Rock, maxChannel: 1f);
+        ValidateColorVec(diags, "ground.soil", pack.Ground.Soil, maxChannel: 1f);
+        CheckRange(diags, "INVALID_GROUND_COVER", "ground.cover", pack.Ground.Cover, 0f, 1f);
+        CheckRange(diags, "INVALID_GROUND_GRAIN", "ground.grain", pack.Ground.Grain, 0f, 1f);
+
+        var districtIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < pack.Districts.Count; i++)
+        {
+            var d = pack.Districts[i];
+            string path = $"districts[{i}]";
+            if (!IsValidIdentifier(d.Id))
+                AddError(diags, "INVALID_DISTRICT_ID", $"{path}.id", $"District id '{d.Id}' must be 1..{MaxIdLength} lowercase ASCII [a-z0-9_-].");
+            else if (!districtIds.Add(d.Id))
+                AddError(diags, "DUPLICATE_DISTRICT_ID", $"{path}.id", $"Duplicate district id '{d.Id}'.");
+            if (string.IsNullOrWhiteSpace(d.DisplayName))
+                AddError(diags, "MISSING_DISTRICT_NAME", $"{path}.display_name", $"District '{d.Id}' must have a display name.");
+            foreach (var (name, color) in new[] { ("wall", d.Wall), ("dado", d.Dado), ("frame", d.Frame), ("metal", d.Metal), ("accent", d.Accent),
+                ("floor", d.Floor), ("tile", d.Tile) })
+                ValidateColorVec(diags, $"{path}.{name}", color, maxChannel: 1f);
+            ValidateColorVec(diags, $"{path}.light", d.Light, maxChannel: 4f);
+            CheckRange(diags, "INVALID_BAYS", $"{path}.bays", d.Bays, .5f, 2f);
+            CheckRange(diags, "INVALID_MOTIF", $"{path}.motif", d.Motif, 0, 7);
+            if (d.Paving is >= DecorPaving.Coffer || !Enum.IsDefined(d.Paving))
+                AddError(diags, "INVALID_PAVING", $"{path}.paving", $"'{d.Paving}' is not a floor pattern.");
+            if (d.Soffit is not (DecorPaving.None or DecorPaving.Coffer or DecorPaving.Panel or DecorPaving.Board))
+                AddError(diags, "INVALID_SOFFIT", $"{path}.soffit", $"'{d.Soffit}' is not a ceiling pattern.");
+        }
+
         // Kit rules
         var seenRuleIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < pack.KitRules.Count; i++)
@@ -182,6 +210,19 @@ public static class DecorThemeValidator
                 AddError(diags, "UNKNOWN_KIT_ID", $"{rPath}.profile",
                     $"Kit id '{r.ProfileOrModuleId}' is not a known {r.Kind} profile/module/prop.");
             }
+
+            if (r.TargetClass == DecorTargetClass.Panel)
+            {
+                if (r.Kind != DecorKitRuleKind.Module || !DecorKitGeometry.IsPanel(r.ProfileOrModuleId ?? string.Empty))
+                    AddError(diags, "INVALID_PANEL", $"{rPath}.profile", "Panels require a surface-mounted panel module.");
+                if (!r.EmitsLight)
+                    ValidateColorVec(diags, $"{rPath}.light_color", r.LightColor, maxChannel: 16f);
+            }
+
+            if ((r.TargetClass == DecorTargetClass.WallField) != DecorKitGeometry.IsOrder(r.ProfileOrModuleId))
+                AddError(diags, "INVALID_WALL_ORDER", $"{rPath}.profile", "A wall field takes an order_* module, and an order_* module needs a wall field.");
+            else if (r.TargetClass == DecorTargetClass.WallField && (r.Kind != DecorKitRuleKind.Module || r.Width < 64 || r.Height is not (0 or >= 24 and <= 80)))
+                AddError(diags, "INVALID_WALL_ORDER", $"{rPath}.width", "A wall order is a module with bays of 64 or more and a rail at 0 or 24 to 80.");
 
             // Dimensions & fairness relief sanity checks
             if (!float.IsFinite(r.ReliefDepth) || r.ReliefDepth < 0f || r.ReliefDepth > MaxSanityReliefDepth)

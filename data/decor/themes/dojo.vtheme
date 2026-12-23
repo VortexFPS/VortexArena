@@ -4,7 +4,7 @@ theme "dojo" {
   version 1
   category Ancient
   asset_source ShippedOnly
-  description "Traditional martial-arts courtyard dojo of warm cedar timber framing, ivory shoji plaster, vermilion lacquer accents, paper-screen windows, hanging lanterns, and mossy zen gardens."
+  description "Traditional martial-arts courtyard dojo of warm cedar timber framing, ivory shoji plaster, vermilion lacquer accents, paper-screen windows, hanging lanterns, and inset sun screens."
   tags "dojo" "japanese" "wood" "timber" "shoji" "lantern" "martial" "zen"
 
   gameplay_keep {
@@ -320,12 +320,12 @@ theme "dojo" {
     greenery_bias 0.9
     light_warmth 0.65
     brightness 1.06
-    sun_color 1.18 0.88 0.56
-    sun_direction 0.64 -0.26 0.72
-    ambient_color 0.14 0.12 0.09
-    fog_color 0.16 0.12 0.09
+    sun_color 1.088 0.966 0.858
+    sun_direction -0.41 0.31 0.86
+    ambient_color 0.214 0.232 0.27
+    fog_color 0.14 0.17 0.24
     fog_density 0.00038
-    sky "textures/skies/distant_sunset"
+    sky "textures/skies/calm_sea"
   }
 
   variant "lantern" {
@@ -342,9 +342,9 @@ theme "dojo" {
     greenery_bias 0.8
     light_warmth 0.45
     brightness 0.88
-    sun_color 0.56 0.52 0.86
+    sun_color 0.557 0.533 0.743
     sun_direction -0.44 0.34 0.83
-    ambient_color 0.08 0.07 0.12
+    ambient_color 0.168 0.161 0.199
     fog_color 0.07 0.06 0.11
     fog_density 0.00055
     sky "textures/skies/purple_nebulae"
@@ -364,15 +364,91 @@ theme "dojo" {
     greenery_bias 1.2
     light_warmth -0.3
     brightness 1.02
-    sun_color 0.88 0.96 1
+    sun_color 0.887 0.958 0.994
     sun_direction 0.46 0.32 0.83
-    ambient_color 0.15 0.17 0.18
+    ambient_color 0.27 0.291 0.302
     fog_color 0.19 0.22 0.23
     fog_density 0.00085
     sky "textures/skies/calm_sea"
   }
 
+  ground {
+    rock 0.155 0.16 0.165
+    soil 0.34 0.325 0.29
+    cover 0.35
+    grain 0.5
+  }
+
+  district "courtyard" {
+    display_name "Lantern Courtyard"
+    wall 0.62 0.56 0.45
+    dado 0.13 0.058 0.026
+    frame 0.07 0.032 0.016
+    metal 0.42 0.21 0.05
+    accent 0.5 0.03 0.012
+    light 1.036 0.931 0.787
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.2 0.19 0.17
+    tile 0.15 0.145 0.135
+    soffit Board
+  }
+
+  district "tea_house" {
+    display_name "Tea House"
+    wall 0.3 0.35 0.26
+    dado 0.085 0.045 0.022
+    frame 0.075 0.036 0.017
+    metal 0.42 0.21 0.05
+    accent 0.6 0.27 0.05
+    light 1 0.97 0.84
+    bays 0.9
+    motif 1
+    paving Tatami
+    floor 0.33 0.3 0.16
+    tile 0.26 0.25 0.13
+    soffit Board
+  }
+
+  district "indigo_hall" {
+    display_name "Indigo Hall"
+    wall 0.12 0.16 0.27
+    dado 0.038 0.042 0.066
+    frame 0.105 0.047 0.022
+    metal 0.46 0.24 0.06
+    accent 0.56 0.44 0.26
+    light 0.86 0.96 1.14
+    bays 1.12
+    motif 2
+    paving Plank
+    floor 0.16 0.078 0.038
+    tile 0.12 0.058 0.03
+    soffit Board
+  }
+
   kit {
+    rule "dojo_panels" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role Trim
+      secondary_role FloorTrim
+      relief_depth 7.5
+      width 124
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.6 0.27
+      reason "A vermilion sun seal in a timber screen with a brass lip."
+    }
     rule "doj_skirting" {
       kind Sweep
       target WallFoot
@@ -571,7 +647,7 @@ theme "dojo" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 1.28 0.86 0.44
+      light_color 1.099 0.896 0.616
       light_intensity 1.4
       light_radius 310
       reason "Warm glowing wooden lantern casts tranquil amber light across timber bays."
@@ -594,7 +670,7 @@ theme "dojo" {
       dial_sensitivity 0.8
       soft true
       emits_light true
-      light_color 1.24 0.88 0.5
+      light_color 1.111 0.906 0.622
       light_intensity 1.55
       light_radius 360
       reason "Suspended silk-and-cedar lantern illuminates central martial arenas."
@@ -619,45 +695,45 @@ theme "dojo" {
       emits_light false
       reason "Hanging vermilion martial scroll accents wide plaster wall bays."
     }
-    rule "doj_ferns" {
-      kind FoliageCluster
+    rule "dojo_scatter" {
+      kind Prop
       target FloorMargin
-      profile "fern_cluster"
+      profile "autumn_drift"
       material_role Detail
       secondary_role Floor
-      relief_depth 12
-      width 32
-      height 26
-      spacing 224
+      relief_depth 7
+      width 140
+      height 7
+      spacing 208
       min_span 80
       max_span 0
       min_height 0
-      density_weight 0.8
-      dial Greenery
-      dial_sensitivity 1.35
-      soft true
+      density_weight 1.6
+      dial Clutter
+      dial_sensitivity 1
+      soft false
       emits_light false
-      reason "Courtyard ferns soften zen garden edges without blocking footing."
+      reason "Vermilion and amber leaves settle in small drifts beside sheltered walls."
     }
-    rule "doj_moss" {
-      kind FoliageCluster
-      target FloorMargin
-      profile "moss_clump"
-      material_role Detail
-      secondary_role Floor
-      relief_depth 10
-      width 24
-      height 12
-      spacing 192
-      min_span 64
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_timber"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 188
+      height 46
+      spacing 0
+      min_span 0
       max_span 0
       min_height 0
-      density_weight 0.85
-      dial Greenery
-      dial_sensitivity 1.35
-      soft true
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
       emits_light false
-      reason "Manicured zen moss pads nestle beside stone ramps and corner posts."
+      reason "Cedar posts, a boarded wainscot and plaster fields set out to the length of each wall."
     }
   }
 }

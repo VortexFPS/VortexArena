@@ -857,6 +857,11 @@ public sealed partial class NetGame : Node3D
                         _render.Water.PrepareForGpuWarm(GetViewport(), _deferredGpuWarmNodes);
                         VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(itemWarms, _deferredGpuWarmNodes);
                     }
+                    if (IsEditorGametype)
+                    {
+                        using (LoadTimeline.Phase("warm.decor"))
+                            _deferredGpuWarmNodes.AddRange(Decor.DecorRenderer.BuildWarmupInstances());
+                    }
                 }
                 // All prewarmed assets are now consumed; shut down load worker threads before GPU PSO warm.
                 _loadPrewarmer?.Dispose();
@@ -11327,6 +11332,12 @@ public sealed partial class NetGame : Node3D
             : 300f;
         if (interval <= 0f)
             return;
+
+        if (_nextAutosave <= 0.0)
+        {
+            _nextAutosave = now + interval;
+            return;
+        }
 
         if (now < _nextAutosave)
             return;

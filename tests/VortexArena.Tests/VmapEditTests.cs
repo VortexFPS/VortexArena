@@ -520,4 +520,73 @@ public class VmapEditTests
         Assert.True(VmapEdit.TryGetSelectionCenter(doc, new[] { 1, 2 }, out Vector3 center));
         Assert.Equal(new Vector3(48, 16, 16), center);
     }
+
+    [Fact]
+    public void Session_Apply_LargeMapDecorOnlyOpsStayLinearAndFast()
+    {
+        // Regression test for O(N^2) Document.FindBrush/FindPatch/FindEntity scans inside VmapEditSession.Apply:
+        // on a 7,300-brush map (bromine) every theme click stalled the main thread for ~80-100 ms.
+        var doc = new VmapDocument();
+        for (int i = 1; i <= 7500; i++)
+            doc.Brushes.Add(Box(new Vector3(i * 64, 0, 0), new Vector3(i * 64 + 32, 32, 32), id: i));
+
+        var session = new VmapEditSession(doc);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < 10; i++)
+        {
+            VmapDecorState next = doc.Decor.Clone();
+            next.Recipe.ThemeId = $"theme_{i}";
+            Assert.True(session.Apply(new SetDecorStateOp(next, $"Select theme_{i}")));
+            Assert.True(session.LastTransitionWasDecorOnly);
+        }
+        sw.Stop();
+
+        Assert.Equal("theme_9", doc.Decor.Recipe.ThemeId);
+        // 10 applies on 7,500 brushes used to take ~800-1000 ms (O(N^2)); O(N) takes a few milliseconds.
+        Assert.True(sw.ElapsedMilliseconds < 500, $"Expected 10 decor applies on 7,500 brushes to stay fast, took {sw.ElapsedMilliseconds} ms.");
+
+        Assert.True(session.Undo());
+        Assert.Equal("theme_8", doc.Decor.Recipe.ThemeId);
+    }
+
+    private sealed class UnsnapshottedRemoveBrushOp : IVmapOp
+    {
+        private readonly int _removeId;
+        private readonly int _createId;
+        public UnsnapshottedRemoveBrushOp(int removeId, int createId)
+        {
+            _removeId = removeId;
+            _createId = createId;
+        }
+        public string Describe() => "Remove and create brush";
+        public IReadOnlyList<int> TouchedBrushIds => Array.Empty<int>();
+        public bool Apply(VmapDocument doc)
+        {
+            int idx = doc.Brushes.FindIndex(b => b.Id == _removeId);
+            if (idx < 0) return false;
+            doc.Brushes.RemoveAt(idx);
+            doc.Brushes.Add(Box(new Vector3(128, 0, 0), new Vector3(160, 32, 32), id: _createId));
+            return true;
+        }
+    }
+
+    [Fact]
+    public void Session_Apply_DetectsUndeclaredBrushAdditionAndRemoval()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(new Vector3(0, 0, 0), new Vector3(32, 32, 32), id: 1));
+        doc.Brushes.Add(Box(new Vector3(64, 0, 0), new Vector3(96, 32, 32), id: 2));
+        var session = new VmapEditSession(doc);
+
+        Assert.True(session.Apply(new UnsnapshottedRemoveBrushOp(removeId: 1, createId: 3)));
+        Assert.True(session.LastTransitionTouchedBrushes);
+        Assert.True(session.FullRebuildRequired);
+        Assert.Null(doc.FindBrush(1));
+        Assert.NotNull(doc.FindBrush(3));
+
+        // Undo removes the created brush (id 3).
+        Assert.True(session.Undo());
+        Assert.Null(doc.FindBrush(3));
+        Assert.NotNull(doc.FindBrush(2));
+    }
 }

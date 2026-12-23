@@ -28,6 +28,11 @@ public sealed partial class DecorRenderer
         _weatherAtlas = null;
         _airShader?.Dispose();
         _airShader = null;
+        _contactShadowShader?.Dispose();
+        _contactShadowShader = null;
+        _scatterShadowShader?.Dispose();
+        _scatterShadowShader = null;
+        _shadersWarmed = false;
         EditorDecorShader.ReleaseReviewShaders();
     }
 #endif

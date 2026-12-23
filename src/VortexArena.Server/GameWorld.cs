@@ -5885,6 +5885,16 @@ public sealed class GameWorld
     /// entity's Use→reset via its think, returning movers to their spawn state. In this port the map objects
     /// expose their reset through the engine <see cref="Entity.Think"/>; we invoke any registered reset hook.
     /// </summary>
+    public static bool IsProjectileClass(string className) => className switch
+    {
+        "projectile" or "rocket" or "spike" or "blasterbolt" or "grenade"
+            or "electro_bolt" or "electro_orb" or "electro_orb_chain" or "plasma_prim"
+            or "missile" or "seeker_missile" or "seeker_tag" or "hlacbolt" or "mine"
+            or "grapplinghook" or "hookbomb" or "porto" or "okrpc_missile"
+            or "ballstealer" or "tuba_note" => true,
+        _ => className.StartsWith("weapon_proj", System.StringComparison.Ordinal),
+    };
+
     private void ResetMapObjects()
     {
         // QC reset_map_global (server/world.qc): on a round/match restart, clear projectiles (FL_PROJECTILE
@@ -5901,7 +5911,7 @@ public sealed class GameWorld
         foreach (Entity e in snapshot)
         {
             if (e.IsFreed || e is Player) continue;
-            if (e.ClassName == "projectile" || e.ClassName.StartsWith("weapon_proj", System.StringComparison.Ordinal))
+            if (IsProjectileClass(e.ClassName))
             {
                 Api.Entities.Remove(e);
                 continue;

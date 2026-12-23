@@ -1536,6 +1536,46 @@ public class NeuralBotTests
         Assert.True(wideGapCases >= 8, $"expected wide-gap cases across 40 seeds, saw only {wideGapCases}");
     }
 
+    [Fact]
+    public void TrainingEnv_EvalReset_DoesNotInjectPhantomPrevAction()
+    {
+        PolicyNetwork policy = PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size, seed: 77);
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 2,
+            TicksPerStep = 4,
+            MaxSteps = 60,
+            Stage = CourseGenerator.Stage.Flat,
+            Seed = 7701,
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfg);
+        env.SetEvalPolicy(policy);
+        var obs = new float[cfg.Agents * TrainingEnv.ObservationSize];
+        env.Reset(obs);
+
+        // prev_action slice (8 floats) must be all zeros immediately after eval Reset (no phantom Think).
+        for (int a = 0; a < cfg.Agents; a++)
+        {
+            int baseOff = a * TrainingEnv.ObservationSize + NeuralObservation.OffPrevAction;
+            for (int k = 0; k < ActionEncoding.Size; k++)
+                Assert.Equal(0f, obs[baseOff + k]);
+        }
+    }
+
+    [Fact]
+    public void GameWorld_IsProjectileClass_RecognizesWeaponProjectiles()
+    {
+        Assert.True(GameWorld.IsProjectileClass("rocket"));
+        Assert.True(GameWorld.IsProjectileClass("spike"));
+        Assert.True(GameWorld.IsProjectileClass("blasterbolt"));
+        Assert.True(GameWorld.IsProjectileClass("grenade"));
+        Assert.True(GameWorld.IsProjectileClass("projectile"));
+        Assert.True(GameWorld.IsProjectileClass("weapon_proj_custom"));
+        Assert.False(GameWorld.IsProjectileClass("info_player_deathmatch"));
+        Assert.False(GameWorld.IsProjectileClass("trigger_push"));
+    }
+
     private static CollisionWorld FlatFloorWorld()
     {
         var w = new CollisionWorld();

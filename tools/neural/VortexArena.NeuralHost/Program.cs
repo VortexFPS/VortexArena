@@ -384,9 +384,11 @@ public static class Program
                         env.Step(actions, observations, rewards, dones, truncated);
 
                         // O7-C#: flat reusable send buffer + bulk Span.CopyTo + single Stream.Write syscall.
+                        // Astra #9: append exact completed agent-episodes count (4 bytes) after meanRemaining
+                        // using DetailedEpisodeSummary() so O5 auto-reset never rounds or inflates arrival rates.
                         ReadOnlySpan<byte> obsBytes = AsBytes(observations);
                         ReadOnlySpan<byte> rewBytes = AsBytes(rewards);
-                        int stepPayloadLen = obsBytes.Length + rewBytes.Length + dones.Length + truncated.Length + 13;
+                        int stepPayloadLen = obsBytes.Length + rewBytes.Length + dones.Length + truncated.Length + 17;
                         Span<byte> dst = frames.ReserveSendPayload(stepPayloadLen);
 
                         int off = 0;
@@ -397,11 +399,12 @@ public static class Program
 
                         bool episodeOver = env.AllDone();
                         dst[off++] = (byte)(episodeOver ? 1 : 0);
-                        (int arrived, float meanTime, float meanRemaining) =
-                            episodeOver ? env.EpisodeSummary() : (0, 0f, 0f);
+                        (int arrived, int completed, float meanTime, float meanRemaining) =
+                            episodeOver ? env.DetailedEpisodeSummary() : (0, 0, 0f, 0f);
                         BinaryPrimitives.WriteInt32LittleEndian(dst[off..(off + 4)], arrived); off += 4;
                         BinaryPrimitives.WriteSingleLittleEndian(dst[off..(off + 4)], meanTime); off += 4;
-                        BinaryPrimitives.WriteSingleLittleEndian(dst[off..(off + 4)], meanRemaining);
+                        BinaryPrimitives.WriteSingleLittleEndian(dst[off..(off + 4)], meanRemaining); off += 4;
+                        BinaryPrimitives.WriteInt32LittleEndian(dst[off..(off + 4)], completed);
 
                         frames.CommitSend(OpCode.StepResult, stepPayloadLen);
                         break;

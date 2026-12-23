@@ -490,6 +490,8 @@ public sealed class TrainingEnv
             _world.Bots.Neural = _service;
         }
 
+        // Two-pass placement (Astra #6): place EVERY agent first before building opening observations,
+        // so trace fans and peer checks see every agent at its final reset spawn.
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
@@ -502,6 +504,11 @@ public sealed class TrainingEnv
             a.Loco.DeferObservationBuild = _evalPolicy is null;
 
             ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: false, respawnPlayer: false);
+        }
+
+        for (int i = 0; i < _agents.Count; i++)
+        {
+            Agent a = _agents[i];
             RunLocomotor(a);
             a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
         }
@@ -569,6 +576,8 @@ public sealed class TrainingEnv
         float tickSec = TickSeconds;
         for (int t = 0; t < 2; t++) _world.Frame(tickSec);
 
+        // Two-pass placement (Astra #6): place EVERY agent cleanly at its validated route spawn AFTER warm-up
+        // before tracing ANY opening observations.
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
@@ -584,7 +593,11 @@ public sealed class TrainingEnv
             // A3: Place each agent cleanly at its OWN validated route spawn AFTER warm-up so dummy-net
             // warm-up ticks never drift the bot away from its validated starting point.
             FinalizeAgentPlacementAndState(a);
+        }
 
+        for (int i = 0; i < _agents.Count; i++)
+        {
+            Agent a = _agents[i];
             RunLocomotor(a);
             a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
         }
@@ -755,13 +768,45 @@ public sealed class TrainingEnv
         }
     }
 
+    private void RemoveOwnedProjectiles(Player owner)
+    {
+        if (_world is null || Api.Services is null) return;
+        var snapshot = new List<Entity>(_world.ServerServices.ServerEntities.Inner.All);
+        foreach (Entity e in snapshot)
+        {
+            if (e.IsFreed || e is Player) continue;
+            if (!GameWorld.IsProjectileClass(e.ClassName)) continue;
+            if (ReferenceEquals(e.Owner, owner))
+                Api.Entities.Remove(e);
+        }
+    }
+
     private void ConfigureAgentForFreshEpisode(Agent a, bool useSharedEpisodeRoute, bool respawnPlayer)
     {
+        // Astra #8: clear any live projectiles owned by this agent so O5 in-place auto-reset never lets
+        // an old rocket/spike/blasterbolt kill or boost the newly respawned agent or its neighbors.
+        RemoveOwnedProjectiles(a.Player);
+
         if (respawnPlayer)
         {
             // Respawn cleanly without spawning a leftover corpse entity into the training world.
             a.Player.IsCorpse = false;
-            _world.Clients.Spawn(a.Player, clanArenaRoundReset: true);
+            bool spawned = _world.Clients.Spawn(a.Player, clanArenaRoundReset: true);
+            if (!spawned)
+            {
+                // Fallback when all map spawnpoints are transiently occupied: force-revive the player
+                // directly at its validated course spawn so the bot is never left dead or observer.
+                StatusEffectsCatalog.ClearAll(a.Player);
+                SpawnSystem.PutPlayerInServer(a.Player, new SpawnPoint(a.Spawn, Vector3.Zero),
+                    warmup: false, restartAfterCountdown: false);
+                a.Player.RespawnTime = 0f;
+                a.Player.RespawnTimeMax = 0f;
+                a.Player.RespawnFlags = RespawnFlag.None;
+                a.Player.RespawnTimeStat = 0f;
+                a.Player.CanPickupItems = true;
+                a.Player.IsObserver = false;
+                _world.ServerServices.ServerEntities.LinkPlayer(a.Player);
+            }
         }
 
         AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute);
@@ -780,7 +825,27 @@ public sealed class TrainingEnv
 
     private void FinalizeAgentPlacementAndState(Agent a)
     {
-        PlaceAtSpawn(a.Player, a.Spawn, a.Target);
+        bool placed = PlaceAtSpawn(a.Player, a.Spawn, a.Target);
+        if (!placed && _currentMap is not null && _mapSource is not null)
+        {
+            // Astra #8: redraw route/spawn up to 4 times if the selected spawn starts inside solid geometry.
+            for (int retry = 0; retry < 4 && !placed; retry++)
+            {
+                AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute: false);
+                placed = PlaceAtSpawn(a.Player, a.Spawn, a.Target);
+            }
+        }
+        if (!placed)
+        {
+            // Last resort: place at episode course spawn and link cleanly.
+            a.Spawn = _course.Spawn;
+            a.Target = _course.Target;
+            a.Distance = _distance;
+            a.Player.Origin = a.Spawn;
+            a.Player.OldOrigin = a.Spawn;
+            _world.ServerServices.ServerEntities.LinkPlayer(a.Player);
+        }
+
         a.Brain.Aim.ViewAngles = a.Player.ViewAngles;
         a.Brain.ResetForNewEpisode(_world.Time);
         a.Loco.Reset(a.Player, _world.Time);
@@ -798,9 +863,10 @@ public sealed class TrainingEnv
 
     /// <summary>
     /// Place <paramref name="p"/> directly at its validated <paramref name="spawn"/>, clear motion, orient
-    /// cleanly toward <paramref name="target"/>, and ground-settle onto the floor below.
+    /// cleanly toward <paramref name="target"/>, and ground-settle onto the floor below. Returns false if
+    /// both ground-settle traces start inside solid geometry.
     /// </summary>
-    private void PlaceAtSpawn(Player p, Vector3 spawn, Vector3 target)
+    private bool PlaceAtSpawn(Player p, Vector3 spawn, Vector3 target)
     {
         p.Origin = spawn;
         p.OldOrigin = spawn;
@@ -818,7 +884,10 @@ public sealed class TrainingEnv
         TraceResult tr = Api.Trace.Trace(start, p.Mins, p.Maxs, end, MoveFilter.Normal, p);
         if (tr.StartSolid)
             tr = Api.Trace.Trace(spawn, p.Mins, p.Maxs, end, MoveFilter.Normal, p);
-        if (!tr.StartSolid && tr.Fraction < 1f && tr.PlaneNormal.Z > 0.7f)
+        if (tr.StartSolid || tr.AllSolid)
+            return false;
+
+        if (tr.Fraction < 1f && tr.PlaneNormal.Z > 0.7f)
         {
             p.Origin = tr.EndPos;
             p.OldOrigin = tr.EndPos;
@@ -833,6 +902,7 @@ public sealed class TrainingEnv
         p.Angles = new Vector3(0f, yaw, 0f);
         p.ViewAngles = p.Angles;
         _world.ServerServices.ServerEntities.LinkPlayer(p);
+        return true;
     }
 
     private void GrantMovementWeapons(Player p)
@@ -899,15 +969,10 @@ public sealed class TrainingEnv
 
     private void RunLocomotor(Agent a)
     {
-        if (_evalPolicy is null)
-        {
-            a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
-                a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
-            return;
-        }
-        float stepDt = _cfg.TicksPerStep * TickSeconds;
-        a.Loco.Think(a.Player, BuildIntent(a), _field, _features,
-            a.Player.ViewAngles, _world.Time, stepDt, 400f, _cfg.TraceFan);
+        // Astra #7: ALWAYS build the opening observation without running Think() during reset/settle
+        // (both training and eval), so eval never discards a phantom action into prev_action before tick 0.
+        a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
+            a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
     }
 
     // =============================================================================================
@@ -927,7 +992,6 @@ public sealed class TrainingEnv
         {
             Agent a = _agents[i];
             if (a.Done) continue;
-            RefreshCorridor(a);
             a.ThinksBeforeStep = a.Loco.ThinkCount;
             if (_evalPolicy is not null) continue;
             a.Loco.PendingExternalAction = ActionEncoding.Decode(actions.Slice(i * ActionEncoding.Size, ActionEncoding.Size));
@@ -956,8 +1020,10 @@ public sealed class TrainingEnv
                 continue;
             }
 
-            // A2: Verify every submitted external action was consumed exactly once by the neural locomotor.
-            if (checkStrictCadence)
+            // A2: Verify every submitted external action was consumed exactly once by the neural locomotor
+            // on living bots. Bots that died mid-step (hazard/telefrag) take BotBrain's dead-bot early return
+            // before their think fires and are handled cleanly as terminal in Reward().
+            if (checkStrictCadence && !a.Player.IsDead && a.Player.Health > 0f && !a.Player.IsObserver)
             {
                 long consumed = a.Loco.ThinkCount - a.ThinksBeforeStep;
                 if (consumed == 1)
@@ -992,6 +1058,8 @@ public sealed class TrainingEnv
                     RecordCompletedAgent(a);
                     LogReachIfNeeded(a);
 
+                    // Astra #6: refresh corridor AFTER physics before building the emitted observation.
+                    RefreshCorridor(a);
                     // Emit true post-step observation for PPO timeout bootstrapping on truncated agents.
                     if (_evalPolicy is null)
                         a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
@@ -1017,6 +1085,8 @@ public sealed class TrainingEnv
                 {
                     dones[i] = 0;
                     truncated[i] = 0;
+                    // Astra #6: refresh corridor AFTER physics so CorridorA/B match post-step origin & ribbon.
+                    RefreshCorridor(a);
                     if (_evalPolicy is null)
                         a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
                             a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
@@ -1035,6 +1105,8 @@ public sealed class TrainingEnv
                 LogReachIfNeeded(a);
             }
 
+            // Astra #6: refresh corridor AFTER physics so emitted observations and next eval think stay in sync.
+            RefreshCorridor(a);
             if (_evalPolicy is null)
                 a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
                     a.Player.ViewAngles, _world.Time, _cfg.TraceFan);

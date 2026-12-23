@@ -1526,10 +1526,13 @@ public sealed partial class DecorRenderer : Node3D
         if (_targetEnv is not null && GodotObject.IsInstanceValid(_targetEnv))
         {
             if (!_savedEnv.HasValue || !ReferenceEquals(_savedEnv.Value.Env, _targetEnv))
+            {
+                Atmosphere.AtmosphereHost.Current?.ReleaseFog();   // the weather's fog is not part of the original scene
                 _savedEnv = new SavedEnvironmentState(_targetEnv);
+            }
 
-            // Sky
-            if (!string.IsNullOrEmpty(config.SkyId) && _assets is not null)
+            // Sky. A sky that the mapper chose for the map goes before the theme's.
+            if (!string.IsNullOrEmpty(config.SkyId) && _assets is not null && Atmosphere.AtmosphereHost.Current?.HasSky != true)
             {
                 if (!_skyCache.TryGetValue(config.SkyId, out Sky? cachedSky))
                 {
@@ -1612,6 +1615,7 @@ public sealed partial class DecorRenderer : Node3D
 
         if (_savedEnv.HasValue)
         {
+            Atmosphere.AtmosphereHost.Current?.ReleaseFog();
             _savedEnv.Value.Restore();
             _savedEnv = null;
         }

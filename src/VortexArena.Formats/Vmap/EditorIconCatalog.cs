@@ -65,6 +65,9 @@ public enum EditorIconId
     WorkspaceRadiant,
     WorkspaceDecorate,
     WorkspacePlay,
+
+    // ---- Panels ----
+    SkyWeather,
 }
 
 /// <summary>
@@ -188,6 +191,7 @@ public static class EditorIconCatalog
         EditorIconId.WorkspaceFly => "Fly workspace",
         EditorIconId.WorkspaceRadiant => "Radiant workspace",
         EditorIconId.WorkspaceDecorate => "Decorate workspace",
+        EditorIconId.SkyWeather => "Sky and weather",
         EditorIconId.WorkspacePlay => "Playtest",
         _ => icon.ToString(),
     };

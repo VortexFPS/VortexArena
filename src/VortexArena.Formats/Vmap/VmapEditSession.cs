@@ -284,6 +284,11 @@ public sealed class VmapEditSession
             || before.Count > 0 || after.Count > 0
             || patchBefore.Count > 0 || patchAfter.Count > 0
             || entityBefore.Count > 0 || entityAfter.Count > 0;
+        if (!unsnapshottedRemoval && before.Count == 0 && patchBefore.Count == 0
+            && blendBefore.Count == 0 && blendAfter.Count == 0
+            && BlendLayoutsEqual(blendLayoutBefore, Document) && GroupLayoutsEqual(groupLayoutBefore, Document)
+            && OnlyAtmosphereChanged(entityBefore, entityAfter))
+            requiresFullRebuild = touchedBrushes = false;
 
         if (touchedBrushes)
         {
@@ -470,6 +475,8 @@ public sealed class VmapEditSession
             || e.Before.Count > 0 || e.After.Count > 0
             || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
             || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+        if (IsAtmosphereOnly(e))
+            requiresFull = touchedBrushes = false;
         if (touchedBrushes)
         {
             RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
@@ -516,6 +523,8 @@ public sealed class VmapEditSession
             || e.Before.Count > 0 || e.After.Count > 0
             || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
             || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+        if (IsAtmosphereOnly(e))
+            requiresFull = touchedBrushes = false;
         if (touchedBrushes)
         {
             RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
@@ -1032,6 +1041,47 @@ public sealed class VmapEditSession
                 return true;
 
         return false;
+    }
+
+    // Applying the op already sorted out layout changes and unsnapshotted removals: those leave the entry's
+    // full-rebuild flag set, and an atmosphere-only op leaves it clear.
+    private static bool IsAtmosphereOnly(in Entry e)
+        => !e.RequiresFullRebuild
+            && e.Before.Count == 0 && e.PatchesBefore.Count == 0
+            && e.BlendBefore.Count == 0 && e.BlendAfter.Count == 0
+            && OnlyAtmosphereChanged(e.EntitiesBefore, e.EntitiesAfter);
+
+    /// <summary>
+    /// True when the entities differ, and only in their sky and weather keys. Those are drawn over the finished
+    /// map, so such a step must not rebuild the world or mark its baked light as out of date.
+    /// </summary>
+    private static bool OnlyAtmosphereChanged(
+        Dictionary<int, VmapEntity?> before,
+        Dictionary<int, VmapEntity?> after)
+    {
+        bool changed = false;
+        foreach ((int id, VmapEntity? a) in before)
+        {
+            after.TryGetValue(id, out VmapEntity? b);
+            if (a is null && b is null)
+                continue;
+            if (a is null || b is null
+                || !string.Equals(a.ClassName, b.ClassName, StringComparison.OrdinalIgnoreCase)
+                || a.GroupId != b.GroupId
+                || !a.BrushIds.SequenceEqual(b.BrushIds) || !a.PatchIds.SequenceEqual(b.PatchIds))
+                return false;
+            foreach (string key in a.Fields.Keys.Union(b.Fields.Keys))
+            {
+                a.Fields.TryGetValue(key, out string? av);
+                b.Fields.TryGetValue(key, out string? bv);
+                if (string.Equals(av, bv, StringComparison.Ordinal))
+                    continue;
+                if (!key.StartsWith(VmapBuildCache.AtmosphereKeyPrefix, StringComparison.Ordinal))
+                    return false;
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     /// <summary>

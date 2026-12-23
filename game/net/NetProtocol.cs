@@ -163,7 +163,8 @@ public static class NetProtocol
     /// v35: reliable map warpzone geometry and link changes.
     /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
     /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
-    public const uint ProtocolVersion = 37;
+    /// v38: the weather order.
+    public const uint ProtocolVersion = 38;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -370,4 +371,8 @@ public enum NetControl : byte
 
     /// <summary>Server to client, reliable replacement of dynamic map portals.</summary>
     WarpzoneState = 39,
+
+    /// <summary>Server → client (reliable): the weather, as a <c>WeatherOrder</c> on the server's clock. Sent on join
+    /// and when the weather is changed. Clients work out every moment of a change or a cycle themselves.</summary>
+    Weather = 40,
 }

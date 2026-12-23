@@ -5297,6 +5297,7 @@ public sealed class GameWorld
         LogicGates.MagicEars = null;
         _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
+        MapWeather.Load(null);
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
         (GameType as Race)?.ClearMapSpawns();
@@ -5650,6 +5651,7 @@ public sealed class GameWorld
         // QC world.qc: a mapinfo fog value overrides worldspawn, including an explicit "none".
         if (AuthoredMapInfo?.Fog is null && f.TryGetValue("fog", out var fog) && MapFogSettings.TryParse(fog, out _))
             MapFog = fog;
+        MapWeather.Load(f);
         if (f.TryGetValue("message", out var title)) Cvars.Set("sv_worldmessage", title);
         if (f.TryGetValue("author", out var author)) Cvars.Set("sv_worldauthor", author);
 

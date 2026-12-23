@@ -484,6 +484,16 @@ public sealed class CollisionWorld
         }
     }
 
+    /// <summary>A list of every brush at this moment, those of the block layer included.</summary>
+    public List<Brush> Snapshot()
+    {
+        var all = new List<Brush>(_brushes);
+        if (ChunkOwner._chunkBrushes is { } chunks)
+            foreach (ChunkBucket bucket in chunks.Values)
+                all.AddRange(bucket.Brushes);
+        return all;
+    }
+
     internal bool DarkPlacesArithmetic { get; init; }
 
     public CollisionWorld() { }

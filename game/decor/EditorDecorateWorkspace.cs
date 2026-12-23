@@ -46,6 +46,8 @@ public sealed partial class EditorDecorateWorkspace : Control
     private readonly EditorHudButton _quickSplitBtn;
     private readonly EditorHudButton _quickSolidBtn;
     private readonly EditorHudButton _quickStyleEditorBtn;
+    private readonly EditorHudButton _atmosphereBtn;
+    private bool _atmosphereOpen;
 
     private Action<string>? _commandSink;
     private Func<IVmapOp, bool>? _applyOpSink;
@@ -205,6 +207,14 @@ public sealed partial class EditorDecorateWorkspace : Control
         };
         _quickStyleEditorBtn.Pressed += ToggleStyleEditor;
         _pipelineRow.AddChild(_quickStyleEditorBtn);
+
+        _atmosphereBtn = new EditorHudButton("Sky & Weather", EditorIconId.SkyWeather, compact: true, scale: _hudScale)
+        {
+            Name = "AtmosphereButton",
+            TooltipText = "Choose and adjust the sky and the weather of this map",
+        };
+        _atmosphereBtn.Pressed += () => CommandSink?.Invoke("editor_atmosphere");
+        _pipelineRow.AddChild(_atmosphereBtn);
 
         // =========================================================================
         //  Mounted Step 1–4 Panels + D21 Style Editor
@@ -874,6 +884,16 @@ public sealed partial class EditorDecorateWorkspace : Control
         return _catalog.TryGetById(themeId, out DecorThemePack pack) ? pack : null;
     }
 
+    /// <summary>The Sky and Weather panel takes the place of the step panels while it is open.</summary>
+    public void SetAtmosphereOpen(bool open)
+    {
+        if (_atmosphereOpen == open)
+            return;
+        _atmosphereOpen = open;
+        _atmosphereBtn.IsActive = open;
+        SyncVisiblePanels();
+    }
+
     private void SyncVisiblePanels()
     {
         if (!Visible)
@@ -882,14 +902,14 @@ public sealed partial class EditorDecorateWorkspace : Control
         DecorThemePack? activeTheme = ResolveActiveTheme();
         DecorateStep step = State.ActiveStep;
 
-        UnderstandPanel.Sync(_document, _interpretedMap, visible: step == DecorateStep.Understand);
+        UnderstandPanel.Sync(_document, _interpretedMap, visible: !_atmosphereOpen && step == DecorateStep.Understand);
         if (step == DecorateStep.Understand)
             UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, _hudScale);
 
-        StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: step == DecorateStep.Style,
+        StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: !_atmosphereOpen && step == DecorateStep.Style,
             generating: _preview?.Pending == true, failed: _previewFailed);
-        RefinePanel.Sync(_document, _interpretedMap, _catalog, activeTheme, _solution, State, visible: step == DecorateStep.Refine);
-        FinishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: step == DecorateStep.Finish);
+        RefinePanel.Sync(_document, _interpretedMap, _catalog, activeTheme, _solution, State, visible: !_atmosphereOpen && step == DecorateStep.Refine);
+        FinishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: !_atmosphereOpen && step == DecorateStep.Finish);
     }
 
     private void RefreshLiveIfVisible()
@@ -1003,6 +1023,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickSplitBtn.HudScale = s;
         _quickSolidBtn.HudScale = s;
         _quickStyleEditorBtn.HudScale = s;
+        _atmosphereBtn.HudScale = s;
         UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, s);
     }
 

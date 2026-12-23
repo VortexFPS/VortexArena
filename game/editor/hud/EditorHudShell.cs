@@ -93,6 +93,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorInspectorPanel _inspector = null!;
     private EditorShapeBuilderCard _shapeBuilderCard = null!;
     private EditorFilterPanel _filterPanel = null!;
+    private Atmosphere.EditorAtmospherePanel _atmospherePanel = null!;
     private EditorCrosshairLabel _crosshairLabel = null!;
     private EditorHintStrip _hintStrip = null!;
     private EditorSettingsDialog _settingsDialog = null!;
@@ -330,6 +331,19 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             EnsureBuilt();
             return _filterPanel;
+        }
+    }
+
+    /// <summary>Reads a file of the game's data for the sky pictures. Set before the shell is built.</summary>
+    public Func<string, byte[]?>? ReadGameFile { get; set; }
+
+    /// <summary>The Sky and Weather panel, opened with <c>editor_atmosphere</c>.</summary>
+    public Atmosphere.EditorAtmospherePanel AtmospherePanel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _atmospherePanel;
         }
     }
 
@@ -935,6 +949,29 @@ public sealed partial class EditorHudShell : CanvasLayer
             }
         });
 
+        interp.RegisterCommand("editor_atmosphere", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_atmosphere: available only while editing in the map editor");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : "toggle";
+            if (verb is "toggle")
+                shell.AtmospherePanel.SetOpen(!shell.AtmospherePanel.IsOpen);
+            else if (verb is "close" or "0")
+                shell.AtmospherePanel.SetOpen(false);
+            else if (argv.Count > 2 && verb is ("sky" or "weather"))
+            {
+                if (!shell.AtmospherePanel.Use(verb, string.Join(' ', System.Linq.Enumerable.Skip(argv, 2))))
+                    Log.Info($"editor_atmosphere: no {verb} preset called '{argv[2]}'");
+            }
+            else if (!shell.AtmospherePanel.OpenTab(verb))
+                Log.Info("editor_atmosphere [sky | weather | time | close], editor_atmosphere sky|weather <preset> [key=value ...]");
+        }, "Open the sky and weather panel of the map editor");
+
         interp.RegisterCommand("editor_style_editor", argv =>
         {
             EditorHudShell? shell = shellResolver();
@@ -1329,6 +1366,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _inspector.Clear();
             _shapeBuilderCard.Clear();
             _filterPanel.Sync(null, shellActive: false, hudPanelsVisible: false);
+            _atmospherePanel.Sync(null, show: false);
             _tourCard.SyncVisibility(shellActive: false, suppressed: true, pointerVisible: false);
             _hasCrosshairCacheKey = false;
             _hasInspectorCache = false;
@@ -1646,6 +1684,12 @@ public sealed partial class EditorHudShell : CanvasLayer
             return true;
         }
 
+        if (_atmospherePanel.IsOpen && _atmospherePanel.Visible)
+        {
+            _atmospherePanel.SetOpen(false);
+            return true;
+        }
+
         if (IsDecorateActive && _decorateWorkspace.HandleEscape())
             return true;
 
@@ -1696,12 +1740,14 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             _inspector.Clear();
             _filterPanel.Sync(controller?.Visibility, shellActive: false, hudPanelsVisible: _hudPanelsVisible);
+            _atmospherePanel.Sync(null, show: false);
             _hasInspectorCache = false;
             _lastInspectorDoc = null;
             return;
         }
 
         _filterPanel.Sync(controller.Visibility, shellActive: true, hudPanelsVisible: _hudPanelsVisible);
+        _atmospherePanel.Sync(doc, show: _hudPanelsVisible);
 
         if (IsRadiantActive || IsBlocksActive || IsDecorateActive)
         {
@@ -2108,6 +2154,10 @@ public sealed partial class EditorHudShell : CanvasLayer
             {
                 panel.Visible = _hudPanelsVisible && _filterPanel.IsOpen;
             }
+            else if (ReferenceEquals(panel, _atmospherePanel))
+            {
+                panel.Visible = _hudPanelsVisible && _atmospherePanel.IsOpen;
+            }
             else if (ReferenceEquals(panel, _shapeBuilderCard))
             {
                 panel.Visible = _hudPanelsVisible && !hideFlyChrome && _shapeBuilderCard.IsCardActive;
@@ -2379,6 +2429,17 @@ public sealed partial class EditorHudShell : CanvasLayer
         };
         AddPanel(_filterPanel);
         _filterPanel.Visible = false;
+
+        _atmospherePanel = new Atmosphere.EditorAtmospherePanel(path => ReadGameFile?.Invoke(path)) { Name = "EditorAtmospherePanel" };
+        _atmospherePanel.OpenChanged += open =>
+        {
+            _topBar.SetAtmosphereOpen(open);
+            _decorateWorkspace.SetAtmosphereOpen(open);
+            if (open && !PointerVisible)
+                SetCursorFree(true);
+        };
+        AddPanel(_atmospherePanel);
+        _atmospherePanel.Visible = false;
     }
 
     private void OnProblemIssueSelected(MapCheckIssue issue)

@@ -1,0 +1,408 @@
+// The one owner of the procedural sky and the weather in a running game.
+using System;
+using System.Collections.Generic;
+using Godot;
+using VortexArena.Common.Atmosphere;
+using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
+using VortexArena.Engine.Simulation;
+using VortexArena.Game.Client;
+using VortexArena.Game.Client.Particles;
+using VortexArena.Game.Menu;
+using NVec3 = System.Numerics.Vector3;
+
+namespace VortexArena.Game.Atmosphere;
+
+/// <summary>
+/// Shows the sky and the weather it is told to show. The match gives it a sky choice, a
+/// <see cref="WeatherOrder"/> and a clock; the map editor gives it previews through the same two calls.
+/// </summary>
+public sealed partial class AtmosphereHost : Node3D
+{
+    public const string SkyQualityCvar = "r_sky_quality", WeatherCvar = "r_weather", FlashCvar = "r_weather_flashes",
+        SoundCvar = "r_weather_sound", ForceSkyCvar = "r_sky_force", ForceWeatherCvar = "r_weather_force";
+
+    /// <summary>The live node, if a map is showing. The editor's panel talks to it.</summary>
+    public static AtmosphereHost? Current { get; private set; }
+
+    private readonly WeatherClock _clock = new();
+    private readonly FogLayer _fog = new();
+    private SkyWorker? _worker;
+    private Godot.Environment? _env;
+    private WeatherView? _view;
+
+    // Sky.
+    private string _skyText = "", _shownText = "";
+    private AtmoValues? _sky;
+    private SkyLook? _look;           // what is on screen when it is ours
+    private SkyLook? _wrapped;        // the map's own sky, able to show weather
+    private Sky? _original;           // the sky the game put there
+    private bool _originalKnown;
+
+    // Settings, read when one of them changes.
+    private CvarService? _cvars;
+    private bool _cvarsDirty = true;
+    private int _skyQuality = 2, _weatherQuality = 2;
+    private float _flashes = 1f, _volume = 1f;
+    private string _forceSky = "", _forceWeather = "";
+    private WeatherOrder _order = WeatherOrder.None;
+
+    // Running state.
+    private double _seconds, _windX, _windZ;
+    private float _cursor;
+
+    /// <summary>The server's time as the client shows it, in seconds.</summary>
+    public Func<double>? ServerTime { get; set; }
+
+    public AtmoValues Weather { get; private set; } = new(WeatherSchema.Schema);
+    public bool HasSky => _sky is not null;
+    public int WeatherQuality => _weatherQuality;
+    public SkyLight? Light { get; private set; }
+
+    /// <summary>The sky text that is on screen, or empty while the map shows its own sky.</summary>
+    public string SkyText => _skyText;
+
+    public static void RegisterDefaults(CvarService c)
+    {
+        ArgumentNullException.ThrowIfNull(c);
+        c.Register(SkyQualityCvar, "2", CvarFlags.Save);
+        c.Register(WeatherCvar, "2", CvarFlags.Save);
+        c.Register(FlashCvar, "1", CvarFlags.Save);
+        c.Register(SoundCvar, "1", CvarFlags.Save);
+        c.Register(ForceSkyCvar, "", CvarFlags.None);
+        c.Register(ForceWeatherCvar, "", CvarFlags.None);
+    }
+
+    public static AtmosphereHost Create(Godot.Environment env, Func<string, byte[]?> read)
+    {
+        AtmoShaders.Warm();
+        return new AtmosphereHost { Name = "Atmosphere", _env = env, _worker = new SkyWorker(read) };
+    }
+
+    public override void _EnterTree() => Current = this;
+
+    public override void _Ready()
+    {
+        ProcessPriority = 90;   // after everything that may write to the environment in the same frame
+        _view = new WeatherView { Name = "WeatherView" };
+        AddChild(_view);
+    }
+
+    public override void _ExitTree()
+    {
+        if (Current == this)
+            Current = null;
+        if (_cvars is not null)
+            _cvars.Changed -= OnCvar;
+        _worker?.Dispose();
+        _worker = null;
+        AtmoShaders.PushGlobals(new Vector4(0, 0, 0, 1), default, default, default, default);
+        WorldTint.SetWeather(Vector3.One, Vector3.One);
+        if (_env is not null && IsInstanceValid(_env))
+            _fog.Release(_env);
+        _env = null;
+    }
+
+    /// <summary>Show a sky: preset text, or empty for the map's own sky.</summary>
+    /// <param name="editing">True while a slider moves, so that only quick versions are made.</param>
+    public void SetSky(string? text, bool editing = false)
+    {
+        text = text?.Trim() ?? "";
+        if (text == _skyText && editing == _draft)
+            return;
+        // A finished edit asks for the same sky again, now in full.
+        if (text == _skyText && _forceSky.Length == 0)
+            _shownText = "\0";
+        _skyText = text;
+        _draft = editing;
+        ShowSky(editing);
+    }
+
+    public void SetWeather(WeatherOrder order)
+    {
+        if (_order == order)
+            return;
+        _order = order;
+        if (_forceWeather.Length == 0)
+            _clock.Order = order;
+    }
+
+    /// <summary>What lies open to the sky. Null until it is known; weather then falls everywhere.</summary>
+    public void SetExposure(SkyExposure? map) => _view?.SetExposure(map);
+
+    /// <summary>Call before code that rewrites the map's fog, so that it does not see the weather's share.</summary>
+    public void ReleaseFog()
+    {
+        if (_env is not null)
+            _fog.Release(_env);
+    }
+
+    private bool _draft;
+
+    private void ShowSky(bool editing)
+    {
+        string text = _forceSky.Length > 0 ? _forceSky : _skyText;
+        if (text == _shownText)
+            return;
+        _shownText = text;
+        if (AtmoChoice.TryParse(text, AtmoCatalog.Skies, out AtmoChoice choice))
+        {
+            _sky = choice.Resolve(AtmoCatalog.Skies);
+            _worker?.Ask(_sky, SizeFor(_skyQuality), editing);
+            return;
+        }
+        _sky = null;
+        _look = null;
+        Light = null;
+        _cursor = 1f;
+        Restore();
+    }
+
+    private static SkyBakeSize SizeFor(int quality) => quality switch
+    {
+        <= 1 => SkyBakeSize.Low,
+        2 => SkyBakeSize.Medium,
+        _ => SkyBakeSize.High,
+    };
+
+    private void Restore()
+    {
+        if (_env is null || !_originalKnown || _original is null)
+            return;
+        Put(_original);
+    }
+
+    private void Put(Sky sky)
+    {
+        if (_env is null || ReferenceEquals(_env.Sky, sky))
+            return;
+        _env.Sky = sky;
+        SceneLightingSettings.NoteSkyChanged(sky);
+    }
+
+    // Decoration themes, the editor and a late map load all put their own sky in the environment. Remember that
+    // one as the original and put the wanted one back.
+    private void KeepSky(bool weather)
+    {
+        if (_env is null)
+            return;
+        Sky? now = _env.Sky;
+        if (now is not null && !SkyLook.IsOurs(now) && !ReferenceEquals(now, _original))
+        {
+            _original = now;
+            _originalKnown = true;
+            _wrapped = null;
+        }
+        else if (!_originalKnown && now is not null && !SkyLook.IsOurs(now))
+        {
+            _original = now;
+            _originalKnown = true;
+        }
+        if (_look is not null)
+            Put(_look.Sky);
+        else if (_original is not null && _sky is null)
+        {
+            if (weather)
+                _wrapped ??= SkyLook.From(_original);
+            Put(weather && _wrapped is not null ? _wrapped.Sky : _original);
+        }
+    }
+
+    public override void _Process(double delta)
+    {
+        using var scope = FrameProfiler.Scope("atmosphere");
+        if (_env is null || !IsInstanceValid(_env))
+            return;
+        PollCvars();
+        if (_worker?.Take() is { } picture && _sky is not null && picture.Values.Equals(_sky))
+        {
+            _look = SkyLook.From(picture);
+            Light = picture.Light;
+            _cursor = 1f;
+        }
+
+        double server = ServerTime?.Invoke() ?? _seconds;
+        AtmoValues w = Weather = _clock.At(server);
+        bool on = _weatherQuality > 0 && !_clock.Order.IsEmpty;
+        float overcast = on ? w.Get(WeatherView.Overcast) : 0f, fog = on ? w.Get(WeatherView.Fog) : 0f;
+        float low = on ? w.Get(WeatherView.FogLow) : 0f;
+        bool inSky = on && (overcast > 0f || fog > 0f || w.Get(WeatherView.Lightning) > 0f);
+        _cursor += (float)delta * 4f;
+        if (_cursor >= 1f || inSky && _look is null && _wrapped is null)
+        {
+            _cursor = 0f;
+            KeepSky(inSky);
+        }
+
+        // Wind. The shift is kept in a range that every pattern using it repeats in.
+        float dt = (float)Math.Min(delta, 0.1);
+        _seconds += delta;
+        float t = (float)(_seconds % 100000.0);
+        float gust = 1f + w.Get(WeatherView.Gusts) * 0.8f * (MathF.Sin(t * 0.37f) * 0.5f + MathF.Sin(t * 0.93f + 1.3f) * 0.3f + MathF.Sin(t * 2.1f + 0.4f) * 0.2f);
+        float az = Mathf.DegToRad(w.Get(WeatherView.WindAz)), speed = w.Get(WeatherView.Wind) * WeatherView.UnitsPerMetre * gust;
+        var wind = new Vector3(MathF.Cos(az) * speed, 0f, -MathF.Sin(az) * speed);
+        _windX = Wrap(_windX + wind.X * dt);
+        _windZ = Wrap(_windZ + wind.Z * dt);
+
+        SkyLook? look = _look ?? _wrapped;
+        float level = look?.Level ?? 1f;
+        Lightning strike = on ? Lightning.At(server, w.Get(WeatherView.Lightning)) : default;
+        Vector3 flash = Linear(w.GetColor(WeatherView.LightningTint)) * strike.Light * _flashes * 1.6f;
+        // Night keeps its colour and loses its brightness.
+        Vector3 cloud = Linear(w.GetColor(WeatherView.OvercastTint)) * level, haze = Linear(w.GetColor(WeatherView.FogTint)) * MathF.Max(level, 0.12f);
+        haze += flash * 0.25f;
+        AtmoShaders.PushGlobals(new Vector4(t, (float)_windX, (float)_windZ, level),
+            on ? new Vector4(cloud.X, cloud.Y, cloud.Z, overcast) : default,
+            on ? new Vector4(haze.X, haze.Y, haze.Z, fog) : default,
+            new Vector4(flash.X, flash.Y, flash.Z, strike.Direction),
+            new Vector4(strike.Seed, strike.Bolt * _flashes, strike.Distance, 0f));
+
+        float dark = on ? w.Get(WeatherView.Dim) : 0f, shine = flash.Y * (1f - 0.5f * strike.Distance);
+        Vector3 cool = Vector3.One.Lerp(new Vector3(0.36f, 0.40f, 0.46f), dark);
+        WorldTint.SetWeather(cool * (1f + shine * 0.45f), Vector3.One.Lerp(cool, 0.5f) * (1f + shine * 0.3f));
+
+        _fog.Update(_env, fog, haze);
+        _view?.Show(new WeatherFrame(w, on, _weatherQuality, server, t, dt, wind, level, look, strike, _volume, low));
+    }
+
+    private static double Wrap(double shift) => shift - Math.Floor(shift / WeatherView.WindRepeat) * WeatherView.WindRepeat;
+
+    internal static Vector3 Linear(NVec3 c)
+    {
+        Color l = new Color(c.X, c.Y, c.Z).SrgbToLinear();
+        return new Vector3(l.R, l.G, l.B);
+    }
+
+    private void OnCvar(string name)
+    {
+        if (name.StartsWith("r_sky", StringComparison.Ordinal) || name.StartsWith("r_weather", StringComparison.Ordinal))
+            _cvarsDirty = true;
+    }
+
+    private void PollCvars()
+    {
+        CvarService cvars = MenuState.Cvars;
+        if (!ReferenceEquals(cvars, _cvars))
+        {
+            if (_cvars is not null)
+                _cvars.Changed -= OnCvar;
+            _cvars = cvars;
+            cvars.Changed += OnCvar;
+            _cvarsDirty = true;
+        }
+        if (!_cvarsDirty)
+            return;
+        _cvarsDirty = false;
+        float Read(string name, float def) => cvars.Has(name) ? cvars.GetFloat(name) : def;
+        int quality = Math.Clamp((int)Read(SkyQualityCvar, 2f), 1, 3);
+        _weatherQuality = Math.Clamp((int)Read(WeatherCvar, 2f), 0, 3);
+        _flashes = Mathf.Clamp(Read(FlashCvar, 1f), 0f, 1f);
+        _volume = Mathf.Clamp(Read(SoundCvar, 1f), 0f, 1f);
+        _forceSky = cvars.Has(ForceSkyCvar) ? cvars.GetString(ForceSkyCvar).Trim() : "";
+        string weather = cvars.Has(ForceWeatherCvar) ? cvars.GetString(ForceWeatherCvar).Trim() : "";
+        if (weather != _forceWeather)
+        {
+            _forceWeather = weather;
+            _clock.Order = weather.Length == 0 ? _order
+                : WeatherCycle.Parse(weather) is { } cycle && weather.Contains(':') ? new WeatherOrder("", "", 0f, 0f, cycle.ToString())
+                : WeatherOrder.Fixed(weather);
+        }
+        if (quality != _skyQuality)
+        {
+            _skyQuality = quality;
+            if (_sky is not null)
+                _worker?.Ask(_sky, SizeFor(quality), false);
+        }
+        ShowSky(false);
+    }
+}
+
+/// <summary>Lightning at one moment. Worked out from the server's time, so all players see the same strike.</summary>
+internal readonly record struct Lightning(float Light, float Bolt, float Direction, float Distance, float Seed, int Id)
+{
+    private const double Slot = 1.25;
+
+    public static Lightning At(double time, float often)
+    {
+        if (often <= 0f || time < 0)
+            return default;
+        int slot = (int)(time / Slot);
+        for (int i = slot; i > slot - 2 && i >= 0; i--)
+        {
+            uint h = (uint)i * 2654435769u;
+            h = (h ^ (h >> 15)) * 2246822519u;
+            h ^= h >> 13;
+            float Part(int k) => ((h * (uint)(k * 2 + 3)) >> 8 & 0xffff) / 65535f;
+            if (Part(0) > often * 0.27f)
+                continue;
+            float at = (float)(time - i * Slot) - Part(1) * 0.7f;
+            if (at is < 0f or > 0.9f)
+                continue;
+            float distance = Part(2), second = 0.09f + Part(3) * 0.12f, third = second + 0.10f + Part(4) * 0.2f;
+            static float Pulse(float x) => x < 0f ? 0f : MathF.Exp(-x * 16f);
+            float light = Pulse(at) * 0.7f + Pulse(at - second) + Pulse(at - third) * 0.6f;
+            return new Lightning(MathF.Min(light, 1.3f) * (1f - distance * 0.6f), Part(5) < 0.62f ? MathF.Min(light * 1.5f, 1f) : 0f,
+                Part(6) * MathF.Tau, distance, Part(7), i);
+        }
+        return default;
+    }
+}
+
+/// <summary>Adds the weather's fog to whatever fog the map has, and takes it away again without a trace.</summary>
+internal sealed class FogLayer
+{
+    private static readonly StringName Curve = "particle_fog_curve";
+    private const float Full = 0.0021f;   // fog of 1 hides 96% at 1500 units
+
+    private bool _active, _hadFog;
+    private float _density, _skyAffect;
+    private Color _color;
+    private Variant _curve;
+    private float _putDensity;
+    private Color _putColor;
+
+    public void Update(Godot.Environment env, float fog, Vector3 haze)
+    {
+        if (fog <= 0.001f)
+        {
+            Release(env);
+            return;
+        }
+        // Somebody else changed the fog since the last frame: that is the new base.
+        if (!_active || !env.FogEnabled || env.FogDensity != _putDensity || env.FogLightColor != _putColor)
+        {
+            _hadFog = env.FogEnabled;
+            _density = env.FogDensity;
+            _color = env.FogLightColor;
+            _skyAffect = env.FogSkyAffect;
+            _curve = env.GetMeta(Curve, Vector4.Zero);
+            _active = true;
+        }
+        float mine = fog * Full, theirs = _hadFog ? _density : 0f, share = mine / (mine + theirs);
+        Color c = DisplayFramebuffer.ForEngine(new Color(haze.X, haze.Y, haze.Z).LinearToSrgb());
+        env.FogEnabled = true;
+        env.FogDensity = _putDensity = (float)(mine + theirs);
+        env.FogLightColor = _hadFog ? _color.Lerp(c, share) : c;
+        env.FogSkyAffect = _hadFog ? _skyAffect * (1f - share) : 0f;
+        // Read back what the engine keeps, so the comparison above is exact.
+        _putDensity = env.FogDensity;
+        _putColor = env.FogLightColor;
+        ParticleFog.SetMapCurve(env, (mine + theirs) / 0.004f, 1f, 0f, 16384f);
+        ParticleFog.Apply(env);
+    }
+
+    public void Release(Godot.Environment env)
+    {
+        if (!_active)
+            return;
+        _active = false;
+        if (env.FogDensity != _putDensity || env.FogLightColor != _putColor)
+            return;   // already replaced
+        env.FogDensity = _density;
+        env.FogLightColor = _color;
+        env.FogSkyAffect = _skyAffect;
+        env.FogEnabled = _hadFog;
+        env.SetMeta(Curve, _curve);
+        ParticleFog.Apply(env);
+    }
+}

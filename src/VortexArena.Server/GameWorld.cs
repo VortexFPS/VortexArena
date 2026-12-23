@@ -1429,15 +1429,13 @@ public sealed class GameWorld
         };
 
         // [T41] wire the time-remaining announcer's context to the live match state (QC Announcer_Time reads
-        // STAT(GAMESTARTTIME)/warmup_stage/STAT(WARMUP_TIMELIMIT)/STAT(TIMELIMIT)/intermission + the per-client
-        // cl_announcer_maptime; the port broadcasts globally off the server config value, default 3 = both).
+        // STAT(GAMESTARTTIME)/warmup_stage/STAT(WARMUP_TIMELIMIT)/STAT(TIMELIMIT)/intermission).
         Announcer.Now = () => Time;
         Announcer.GameStartTime = () => GameStartTime;
         Announcer.WarmupStage = () => Warmup.WarmupStage;
         Announcer.WarmupTimeLimitSeconds = () => Warmup.WarmupLimit > 0f ? Warmup.WarmupLimit : 0f;
         Announcer.TimeLimitMinutes = () => Cvars.TimeLimitMinutes;
         Announcer.Intermission = () => Intermission.Running;
-        Announcer.AnnouncerMapTime = () => (int)Cvars.FloatOr("cl_announcer_maptime", 3f);
 
         // QC server/clientkill.qc ClientKill_TeamChange/KillIndicator_Think — the deferred `kill` countdown that
         // drives the spoken kill announcer + the CENTER_TEAMCHANGE countdown print. The death itself is the same

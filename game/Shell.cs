@@ -896,12 +896,14 @@ public partial class Shell : Node
         {
             _windowFocused = false;
             MouseCapture.SetFocused(false);
+            ClientSettings.SetIdle(MenuState.Cvars, true);
             SyncAutoPause();   // #19: freeze a solo local game when the window loses focus / is minimized
         }
         else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
         {
             _windowFocused = true;
             MouseCapture.SetFocused(true);
+            ClientSettings.SetIdle(MenuState.Cvars, false);
             SyncAutoPause();   // ...and resume it on regaining focus
         }
     }
@@ -1476,8 +1478,8 @@ public partial class Shell : Node
             ProcessMode = ProcessModeEnum.Always,
             Address = address,
             DataDirectory = dataDir,
-            // Read-only: the session copies the player's name, colours, sensitivity and fov out of it and
-            // keeps its own store for everything the server and its program set.
+            // Read-only: the session copies the player's own settings out of it (LegacyPlayerCvars), follows them
+            // while it runs, and keeps its own store for everything the server and its program set.
             PlayerCvars = MenuState.Cvars,
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,

@@ -216,6 +216,9 @@ public static class BindTable
         _attack2.Clear();
     }
 
+    /// <summary>Release zoom (DP <c>-zoom</c>, what Base's <c>cl_unpress_zoom_on_*</c> run) until it is pressed again.</summary>
+    public static void ReleaseZoom() => _zoom.Clear();
+
     /// <summary>
     /// Release the <c>+showscores</c> button (QC <c>HUD_Scoreboard_UI_Disable</c> sets <c>sb_showscores = false</c>,
     /// scoreboard.qc:184). Closing the interactive scoreboard while the scoreboard key is still HELD must clear the

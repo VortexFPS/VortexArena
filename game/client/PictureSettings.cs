@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Godot;
 using VortexArena.Engine.Simulation;
 
@@ -6,12 +7,13 @@ namespace VortexArena.Game.Client;
 
 /// <summary>
 /// The picture settings DarkPlaces applies to the finished frame, and the two that decide how sharply the world is
-/// drawn. They were in the settings menu but nothing here read them.
+/// drawn. Everything here applies at once, in a running match too.
 ///
 /// <para><b>On the finished frame</b> (DarkPlaces' gamma table plus its saturation step, the menu and HUD included):
 /// <c>v_brightness</c>, <c>v_contrast</c>, <c>v_gamma</c>, <c>v_contrastboost</c>, <c>r_glsl_saturation</c>. One
 /// full-window pass that exists only while one of them is away from its default, so a player who leaves them alone
-/// pays nothing. <b>On the world:</b> <c>r_viewscale</c> (render resolution) and <c>gl_texture_anisotropy</c>.</para>
+/// pays nothing. <b>On the world:</b> <c>r_viewscale</c> (render resolution), <c>vid_samples</c> (anti-aliasing)
+/// and <c>gl_texture_anisotropy</c>. The menu scene keeps its own render size but follows the anti-aliasing.</para>
 ///
 /// <para>Driven by the variables changing, not by a frame callback.</para>
 /// </summary>
@@ -55,7 +57,25 @@ public static class PictureSettings
         Callable.From(Apply).CallDeferred();
     }
 
-    private static bool Mine(string name) => name is "r_viewscale" or "gl_texture_anisotropy" || Array.Exists(Frame, f => f.Name == name);
+    private static bool Mine(string name) => name is "r_viewscale" or "vid_samples" or "gl_texture_anisotropy" || Array.Exists(Frame, f => f.Name == name);
+
+    private static readonly List<(Viewport View, bool Samples)> Views = new();
+
+    /// <summary>Keep a further view of the world (a portal, a reflection) at the player's settings while it lives.</summary>
+    public static void Follow(Viewport view, bool samples)
+    {
+        Views.RemoveAll(v => !GodotObject.IsInstanceValid(v.View));
+        Views.Add((view, samples));
+    }
+
+    /// <summary>The multisampling level for a <c>vid_samples</c> value: the highest one that does not exceed it.</summary>
+    public static Viewport.Msaa Samples(float samples) => samples switch
+    {
+        >= 8f => Viewport.Msaa.Msaa8X,
+        >= 4f => Viewport.Msaa.Msaa4X,
+        >= 2f => Viewport.Msaa.Msaa2X,
+        _ => Viewport.Msaa.Disabled,
+    };
 
     private static float Value(string name, float fallback) => string.IsNullOrWhiteSpace(_cvars.GetString(name)) ? fallback : _cvars.GetFloat(name);
 
@@ -65,6 +85,8 @@ public static class PictureSettings
         if (_root is null || !GodotObject.IsInstanceValid(_root)) return;
 
         Menu.Stage.MenuStage.WorldScale(_root, Mathf.Clamp(Value("r_viewscale", 1f), 0.25f, 2f));
+        Viewport.Msaa samples = Samples(Value("vid_samples", 4f));
+        Menu.Stage.MenuStage.WorldSamples(_root, samples);
         _root.AnisotropicFilteringLevel = Value("gl_texture_anisotropy", 8f) switch
         {
             < 2f => Viewport.AnisotropicFiltering.Disabled,
@@ -73,6 +95,12 @@ public static class PictureSettings
             < 16f => Viewport.AnisotropicFiltering.Anisotropy8X,
             _ => Viewport.AnisotropicFiltering.Anisotropy16X,
         };
+        foreach ((Viewport view, bool follows) in Views)
+        {
+            if (!GodotObject.IsInstanceValid(view)) continue;
+            if (follows) view.Msaa3D = samples;
+            view.AnisotropicFilteringLevel = _root.AnisotropicFilteringLevel;
+        }
 
         bool wanted = false;
         foreach ((string name, float normal) in Frame) wanted |= Mathf.Abs(Value(name, normal) - normal) > 0.001f;

@@ -1605,6 +1605,10 @@ public sealed partial class NetGame : Node3D
             else if (!string.IsNullOrEmpty(_campaignName))
                 CopyCvarIfSet(_sharedCvars, _serverWorld.Services.Cvars, "sv_weaponstats_file");
 
+            // Before the bridge, which forwards only names the match's store has.
+            VortexArena.Engine.Simulation.CvarService.CopyMissingClientSettings(
+                _sharedCvars, _serverWorld.Services.CvarsImpl);
+
             _sharedCvarBridge = name =>
             {
                 var server = _serverWorld?.Services.CvarsImpl;   // re-read the field so a map change is followed
@@ -3952,6 +3956,12 @@ public sealed partial class NetGame : Node3D
                 VortexArena.Common.Gameplay.Weapon outgoing = VortexArena.Common.Gameplay.Weapons.ById(_equippedWeaponId);
                 _switchDropLeft = outgoing?.SwitchDelayDrop() ?? 0f;
                 _viewModel.PlayHolster(); // no-op refresh if the manual keypress already started the slide
+                if (MenuState.Cvars.GetFloat("cl_unpress_zoom_on_weapon_switch") != 0f) BindTable.ReleaseZoom();
+                if (MenuState.Cvars.GetFloat("cl_unpress_attack_on_weapon_switch") != 0f)
+                {
+                    BindTable.ReleaseAttack();
+                    _attackLatch = _attack2Latch = false;
+                }
 
                 // Out-of-ammo FORCED switch with the trigger still down: Base (cl_unpress_attack_on_weapon_switch
                 // 0 default) lets the switched-to weapon open fire the moment it raises — surprising, since the
@@ -5033,6 +5043,8 @@ public sealed partial class NetGame : Node3D
             {
                 if (_assets.LoadModel(path) is { } node)
                     list.Add(node);
+                if (_render?.SimpleItemModel(path) is { } icon && _assets.LoadModel(icon) is { } flat)
+                    list.Add(flat);
             }
             catch { /* a missing / unsupported item model simply isn't warmed */ }
         }
@@ -6247,7 +6259,11 @@ public sealed partial class NetGame : Node3D
             {
                 _view.TriggerSpawnZoom();
                 _everAlive = true; // first/again alive: now Health<=0 means a real death (enables the death-cam)
+                if (MenuState.Cvars.GetFloat("cl_unpress_zoom_on_spawn") != 0f) BindTable.ReleaseZoom();
             }
+            // Also while dead: no zoom again until the respawn.
+            if (h <= 0 && BindTable.ZoomHeld && !IsLocalObserving && MenuState.Cvars.GetFloat("cl_unpress_zoom_on_death") != 0f)
+                BindTable.ReleaseZoom();
             _prevAliveHealth = h;
         }
 
@@ -6258,7 +6274,8 @@ public sealed partial class NetGame : Node3D
         // view zooms out on death), paused, or the console is open. Fed to the shared view, which lerps
         // current_viewzoom toward the target in UpdateView.
         RefreshClientViewCvars();
-        bool zoomActive = !Shell.IsTreePaused && !ConsoleState.IsOpen && _client.Accepted && _client.Health > 0;
+        bool zoomActive = !Shell.IsTreePaused && !ConsoleState.IsOpen && _client.Accepted
+            && (_client.Health > 0 || MenuState.Cvars.GetFloat("cl_unpress_zoom_on_death") == 0f);
         VortexArena.Common.Gameplay.Weapon? activeWep =
             _client.ActiveWeaponId >= 0 ? VortexArena.Common.Gameplay.Weapons.ById(_client.ActiveWeaponId) : null;
         bool weaponZoom = activeWep is not null && activeWep.ZoomOnSecondary && BindTable.Attack2Held;

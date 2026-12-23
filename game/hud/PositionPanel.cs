@@ -93,7 +93,7 @@ public partial class PositionPanel : HudPanel
     /// <summary>The effective <c>cl_showposition</c> mode: 0 = off, non-zero = show. Reads <c>showposition</c>
     /// (the menu-bound name) then <c>cl_showposition</c>; in a debug build it defaults to 1 unless the player has
     /// changed the cvar from its default (so devs always see it, releases stay opt-in) — mirrors FpsPanel.</summary>
-    private static int ShowMode()
+    internal static int ShowMode()
     {
         int mode = ShowToggleMode("showposition", "cl_showposition");
         if (mode != 0)

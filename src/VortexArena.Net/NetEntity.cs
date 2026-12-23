@@ -48,6 +48,7 @@ public enum NetEntityFlags : ushort
     SpawnParity = 1 << 9, // persistent across the life, including when the first spawn snapshot is lost
     NonSolidBrush = 1 << 10, // visual-only inline model, e.g. a rotating healpod ring
     RadarHidden = 1 << 11, // model visible, but the recipient lacks private ent_cs data
+    NoSimpleItem = 1 << 12, // QC !ITS_ALLOWSI: the server forbids drawing this item as a flat icon (sv_simple_items 0)
 }
 
 /// <summary>

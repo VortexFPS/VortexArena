@@ -5032,6 +5032,8 @@ public sealed partial class NetGame : Node3D
             {
                 if (_assets.LoadModel(path) is { } node)
                     list.Add(node);
+                if (_render?.SimpleItemModel(path) is { } icon && _assets.LoadModel(icon) is { } flat)
+                    list.Add(flat);
             }
             catch { /* a missing / unsupported item model simply isn't warmed */ }
         }

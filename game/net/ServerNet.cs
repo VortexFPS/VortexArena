@@ -3266,6 +3266,8 @@ public sealed class ServerNet : IDisposable
         _entityBounds.Clear();
         _onslaughtShields.Clear();
         _scratchHasOwnerPrivate = false;
+        // sv_simple_items: whether this server lets its players draw pickups as flat icons (yes unless it says no).
+        bool simpleItems = _world.Services.Cvars.GetString("sv_simple_items") is not { Length: > 0 } || _world.Services.Cvars.GetFloat("sv_simple_items") != 0f;
 
         // [T63] Replay injection (spec §6): the recorded set REPLACES the live scan — a replay world has no
         // match players (all humans are observers, skipped below) and its own map entities must not shadow the
@@ -3597,7 +3599,8 @@ public sealed class ServerNet : IDisposable
                         | (e.ItemExpiringFx ? NetEntityFlags.ItemExpiring : NetEntityFlags.None)
                         | (e.ItemAnimate == 1 ? NetEntityFlags.ItemAnimate1 : NetEntityFlags.None)
                         | (e.ItemAnimate == 2 ? NetEntityFlags.ItemAnimate2 : NetEntityFlags.None)
-                        | (kind == NetEntityKind.Item && !e.ItemAvailable ? NetEntityFlags.ItemGhost : NetEntityFlags.None),
+                        | (kind == NetEntityKind.Item && !e.ItemAvailable ? NetEntityFlags.ItemGhost : NetEntityFlags.None)
+                        | (kind == NetEntityKind.Item && !simpleItems ? NetEntityFlags.NoSimpleItem : NetEntityFlags.None),
             };
 
             // [objstream] Fold the turret-head + objective-state extras into the SAME snapshot record (no second

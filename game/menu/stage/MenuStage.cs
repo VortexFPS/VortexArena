@@ -932,7 +932,9 @@ public sealed partial class MenuStage : Node3D
     private static Godot.Collections.Array<Image> NoiseSlices()
     {
         const int n = NoiseSize;
-        var gen = new FastNoiseLite
+        // "using" is what keeps it alive: in an optimized build nothing else refers to it once the call below has
+        // begun, and the collector freed it while the engine was still computing (a crash in release builds only).
+        using var gen = new FastNoiseLite
         {
             NoiseType = FastNoiseLite.NoiseTypeEnum.SimplexSmooth, Seed = 7, Frequency = 0.045f,
             FractalType = FastNoiseLite.FractalTypeEnum.Fbm, FractalOctaves = 3,

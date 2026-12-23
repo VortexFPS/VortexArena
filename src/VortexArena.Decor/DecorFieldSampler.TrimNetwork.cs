@@ -146,7 +146,12 @@ public sealed partial class DecorFieldSampler
             Tangents();
             Link();
             Bridge();
-            if (Carry() | Turn() | Extend()) Link();
+            // A curve takes hold of its neighbours before an edge that is still loose runs on into it.
+            if (Carry() | Turn()) Link();
+            if (Extend()) Link();
+            // A crack in the floor at the foot of a wall is no underside.
+            foreach (var l in _lines)
+                if (l is { Edge: TrimEdge.Underside, Length: <= 8, Prev.Edge: TrimEdge.Floor, Next.Edge: TrimEdge.Floor }) l.Edge = TrimEdge.Floor;
             for (int i = 0; i < _lines.Count; i++) _lines[i].Id = i;
             LinkFields();
             for (int i = 0; i < Fields.Count; i++) Fields[i].Id = _lines.Count + i;

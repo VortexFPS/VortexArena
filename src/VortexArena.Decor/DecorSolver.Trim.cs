@@ -41,6 +41,8 @@ public static partial class DecorSolver
     private sealed class TrimPlan
     {
         private const float LowFoot = 14, Crown = 18;
+        /// <summary>What is left of an edge up to this length follows the rest of it, as long as the moulding fits.</summary>
+        private const float Remnant = 96;
 
         private readonly record struct Span(TrimLine Line, float From, float To, bool Strong)
         {
@@ -130,7 +132,8 @@ public static partial class DecorSolver
             }
             else
             {
-                foreach (var chain in Merge(Chains(lines, (l, clear) => FootClass(l, clear, Math.Min(LowFoot, main.Height), bridges))
+                foreach (var chain in Merge(Chains(lines, (l, clear) => FootClass(l, clear, Math.Min(LowFoot, main.Height), bridges),
+                    (l, clear) => l.Edge == TrimEdge.Underside && !l.Opening && clear >= Math.Min(LowFoot, main.Height) + 3)
                     .Where(c => KeepFoot(c, relief)).ToList()))
                 {
                     // A few low sills on the way do not take the height from the base of a whole room.
@@ -172,7 +175,25 @@ public static partial class DecorSolver
                 if (!(left && right) && !(left && last.Next == null && last.StopB == TrimStop.Butt) && !(right && first.Prev == null && first.StopA == TrimStop.Butt)) continue;
                 if (ledge.Sum(l => l.Length) <= 256 && ledge.All(l => l.Shelf >= 6)) bridges.UnionWith(ledge);
             }
+            // A floor that tapers off beside a slanting wall gives out a hand's breadth before the corner. The base goes on to the end.
+            foreach (var line in lines.Where(l => l.Edge == TrimEdge.Floor))
+            {
+                Carry(line, l => l.Next);
+                Carry(line, l => l.Prev);
+            }
             return bridges;
+
+            void Carry(TrimLine floor, Func<TrimLine, TrimLine?> step)
+            {
+                var tail = new List<TrimLine>();
+                float length = 0;
+                for (var at = step(floor); at is { Edge: TrimEdge.Ledge, Shelf: >= 6 } && !tail.Contains(at); at = step(at))
+                {
+                    if ((length += at.Length) > Remnant) return;
+                    tail.Add(at);
+                }
+                bridges.UnionWith(tail);
+            }
         }
 
         private static void Index(Dictionary<TrimLine, List<TrimPart>> index, List<TrimPart> parts)
@@ -307,16 +328,19 @@ public static partial class DecorSolver
 
         private static int NosingClass(TrimLine l, float clear) => l.Edge == TrimEdge.Coping && !l.Opening && !l.Raking && clear >= 20 ? 2 : 0;
 
-        private static List<Chain> Chains(TrimLine[] lines, Func<TrimLine, float, int> classify)
+        private static List<Chain> Chains(TrimLine[] lines, Func<TrimLine, float, int> classify, Func<TrimLine, float, bool>? fits = null)
         {
             var spans = new Dictionary<TrimLine, List<Span>>();
             foreach (var l in lines)
             {
                 var list = new List<Span>();
                 int last = 0;
-                foreach (var c in l.Clear)
+                var kinds = l.Clear.Select(c => classify(l, Math.Min(c.ClearStart, c.ClearEnd))).ToArray();
+                if (fits != null) Remnants(l, kinds, fits);
+                for (int i = 0; i < kinds.Length; i++)
                 {
-                    int kind = classify(l, Math.Min(c.ClearStart, c.ClearEnd));
+                    var c = l.Clear[i];
+                    int kind = kinds[i];
                     if (kind == 0) { if (c.End - c.Start > .5f) last = 0; continue; }
                     if (last > 0 && list.Count > 0) list[^1] = list[^1] with { To = c.End, Strong = list[^1].Strong || kind == 2 };
                     else list.Add(new(l, c.Start, c.End, kind == 2));
@@ -348,6 +372,21 @@ public static partial class DecorSolver
                 chains.Add(new(chain, closed));
             }
             return chains;
+        }
+
+        // A few steps where the wall is lower than it should be do not part an edge, nor end it just before a corner.
+        private static void Remnants(TrimLine line, int[] kinds, Func<TrimLine, float, bool> fits)
+        {
+            if (!kinds.Any(k => k > 0)) return;
+            for (int from = 0; from < kinds.Length; from++)
+            {
+                if (kinds[from] > 0) continue;
+                int to = from;
+                while (to + 1 < kinds.Length && kinds[to + 1] == 0) to++;
+                var gap = line.Clear.Skip(from).Take(to - from + 1).ToArray();
+                if (gap[^1].End - gap[0].Start <= Remnant && gap.All(c => fits(line, Math.Min(c.ClearStart, c.ClearEnd)))) Array.Fill(kinds, 1, from, gap.Length);
+                from = to;
+            }
         }
 
         // A base that turns into the edge of a deck at the same level is one moulding once both are wanted.

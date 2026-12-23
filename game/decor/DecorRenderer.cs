@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Godot;
 using VortexArena.Decor;
@@ -359,10 +360,14 @@ public sealed partial class DecorRenderer : Node3D
         foreach (var set in prepared.Materials.Keys) MaterialMapsOf(set, prepared);
         LoadSurfaces(prepared);
         WeatherAtlas();
-        // The first theme of a session also compiles these.
-        foreach (var shader in (ReadOnlySpan<Shader>)[EditorDecorShader.FixedLitInstance, EditorDecorShader.LitInstance,
-            EditorDecorShader.DoubleSidedLitInstance, EditorDecorShader.TranslucentGlassInstance])
-            shader.GetShaderUniformList();
+        // The first theme of a session compiles shaders if the editor's load-time PSO warm did not already run.
+        if (!_shadersWarmed)
+        {
+            foreach (var shader in (ReadOnlySpan<Shader>)[EditorDecorShader.FixedLitInstance, EditorDecorShader.LitInstance,
+                EditorDecorShader.DoubleSidedLitInstance, EditorDecorShader.TranslucentGlassInstance,
+                EditorDecorShader.CutoutShadowInstance, ContactShadowShader, ScatterShadowShader, AirShader])
+                shader.GetShaderUniformList();
+        }
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var batch in prepared.Kits.Batches) names.Add(batch.MaterialName ?? "");
         foreach (var run in prepared.Solution.Surfaces)
@@ -375,6 +380,101 @@ public sealed partial class DecorRenderer : Node3D
             if (!name.StartsWith('$')) // engine images are made on the main thread
                 ResolveTextures(assets, name, out _, out _, out _, out _, out _);
         return skyId is null ? null : SkyboxLoader.TryBuildByName(skyId, assets, maxDop: 2);
+    }
+
+    private static volatile bool _shadersWarmed;
+
+    private static Shader SharedShader(ref Shader? field, string code)
+    {
+        if (Volatile.Read(ref field) is { } shader) return shader;
+        shader = new Shader { Code = code };
+        return Interlocked.CompareExchange(ref field, shader, null) ?? shader;
+    }
+
+    /// <summary>
+    /// Build tiny 1-triangle warmup nodes for every decoration shader and vertex layout so
+    /// <see cref="Client.GpuWarmPass"/> compiles their Vulkan pipelines behind the editor's loading screen
+    /// instead of stalling the first theme click.
+    /// </summary>
+    internal static List<Node3D> BuildWarmupInstances()
+    {
+        var list = new List<Node3D>(16);
+        if (DisplayServer.GetName() == "headless")
+            return list;
+
+        WorldTint.EnsureRegistered();
+        _shadersWarmed = true;
+
+        var kitTri = BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: false);
+        var skinTri = BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: false, withPlan: false);
+        var skinPlanTri = BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: false, withPlan: true);
+        var skinAttrPlanTri = BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: true);
+        var shadowTri = BuildWarmupTriangle(withNormal: false, withUv: false, withUv2: false, withColor: false, withPlan: false);
+        var scatterTri = BuildWarmupTriangle(withNormal: false, withUv: true, withUv2: false, withColor: false, withPlan: false);
+        var scatterUv2Tri = BuildWarmupTriangle(withNormal: false, withUv: true, withUv2: true, withColor: false, withPlan: false);
+
+        void Add(string name, Mesh mesh, Material? mat, GeometryInstance3D.ShadowCastingSetting shadow = GeometryInstance3D.ShadowCastingSetting.Off)
+        {
+            list.Add(new MeshInstance3D
+            {
+                Name = name,
+                Mesh = mesh,
+                MaterialOverride = mat,
+                CastShadow = shadow,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+                Layers = EditorLighting.WorldLayerMask,
+            });
+        }
+
+        var fixedLitMat = new ShaderMaterial { Shader = EditorDecorShader.FixedLitInstance };
+        var litMat = new ShaderMaterial { Shader = EditorDecorShader.LitInstance };
+        var doubleLitMat = new ShaderMaterial { Shader = EditorDecorShader.DoubleSidedLitInstance };
+        var glassMat = new ShaderMaterial { Shader = EditorDecorShader.TranslucentGlassInstance };
+        var cutoutShadowMat = new ShaderMaterial { Shader = EditorDecorShader.CutoutShadowInstance };
+        var contactMat = new ShaderMaterial { Shader = ContactShadowShader, RenderPriority = -127 };
+        var scatterMat = new ShaderMaterial { Shader = ScatterShadowShader };
+        var airMat = new ShaderMaterial { Shader = AirShader };
+
+        Add("WarmDecorFixedKit", kitTri, fixedLitMat);
+        Add("WarmDecorFixedSkin", skinTri, fixedLitMat);
+        Add("WarmDecorFixedSkinPlan", skinPlanTri, fixedLitMat);
+        Add("WarmDecorFixedSkinAttrPlan", skinAttrPlanTri, fixedLitMat);
+        Add("WarmDecorLitKit", kitTri, litMat);
+        Add("WarmDecorLitSkin", skinTri, litMat);
+        Add("WarmDecorDoubleLit", kitTri, doubleLitMat);
+        Add("WarmDecorGlass", kitTri, glassMat);
+        Add("WarmDecorCutoutShadow", kitTri, cutoutShadowMat, GeometryInstance3D.ShadowCastingSetting.ShadowsOnly);
+        Add("WarmDecorRoomShadow", shadowTri, null, GeometryInstance3D.ShadowCastingSetting.ShadowsOnly);
+        Add("WarmDecorContact", new QuadMesh { Size = new Vector2(2f, 2f) }, contactMat);
+        Add("WarmDecorScatter", scatterTri, scatterMat);
+        Add("WarmDecorScatterUv2", scatterUv2Tri, scatterMat);
+        Add("WarmDecorAir", new BoxMesh { Size = new Vector3(4f, 4f, 4f) }, airMat);
+        return list;
+    }
+
+    private static ArrayMesh BuildWarmupTriangle(bool withNormal, bool withUv, bool withUv2, bool withColor, bool withPlan)
+    {
+        using var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = new[] { new Vector3(0, 0, 0), new Vector3(4, 0, 0), new Vector3(0, 4, 0) };
+        if (withNormal)
+            arrays[(int)Mesh.ArrayType.Normal] = new[] { Vector3.Back, Vector3.Back, Vector3.Back };
+        if (withUv)
+            arrays[(int)Mesh.ArrayType.TexUV] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        if (withUv2)
+            arrays[(int)Mesh.ArrayType.TexUV2] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        if (withColor)
+            arrays[(int)Mesh.ArrayType.Color] = new[] { Colors.White, Colors.White, Colors.White };
+        Mesh.ArrayFormat format = 0;
+        if (withPlan)
+        {
+            arrays[(int)Mesh.ArrayType.Custom0] = new float[] { 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0 };
+            format = (Mesh.ArrayFormat)((long)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift);
+        }
+        arrays[(int)Mesh.ArrayType.Index] = new[] { 0, 1, 2 };
+        var mesh = new ArrayMesh();
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, flags: format);
+        return mesh;
     }
 
     /// <summary>
@@ -1261,10 +1361,13 @@ public sealed partial class DecorRenderer : Node3D
         {
             EditorLighting.ShowAtFullLight(_targetEnv, false);
             if (!_savedEnv.HasValue || !ReferenceEquals(_savedEnv.Value.Env, _targetEnv))
+            {
+                Atmosphere.AtmosphereHost.Current?.ReleaseFog();   // the weather's fog is not part of the original scene
                 _savedEnv = new SavedEnvironmentState(_targetEnv);
+            }
 
-            // Sky
-            if (SkyOf(config) is { } sky)
+            // Sky. A sky that the mapper chose for the map goes before the theme's.
+            if (Atmosphere.AtmosphereHost.Current?.HasSky != true && SkyOf(config) is { } sky)
             {
                 _targetEnv.BackgroundMode = Godot.Environment.BGMode.Sky;
                 _targetEnv.Sky = sky;
@@ -1340,6 +1443,7 @@ public sealed partial class DecorRenderer : Node3D
         if (_savedEnv.HasValue)
         {
             EditorLighting.ShowAtFullLight(_savedEnv.Value.Env, false);
+            Atmosphere.AtmosphereHost.Current?.ReleaseFog();
             _savedEnv.Value.Restore();
             _savedEnv = null;
         }

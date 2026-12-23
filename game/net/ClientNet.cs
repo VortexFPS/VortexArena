@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
@@ -833,6 +834,10 @@ public sealed class ClientNet : IDisposable
             case NetControl.RadarLinks: HandleRadarLinks(ref r); break;
             case NetControl.ClientInit: HandleClientInit(ref r); break;
             case NetControl.MapVote: HandleMapVote(ref r); break;
+            case NetControl.Weather:
+                if (Accepted && WeatherWire.Read(ref r) is { } weather)
+                    Weather = weather;
+                break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.ModFrame: HandleModFrame(data); break;
             case NetControl.JoinNotice:
@@ -1028,6 +1033,9 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>Effective server map fog, with explicit "none" distinguished from an absent value.</summary>
     public string ServerFog { get; private set; } = "";
+
+    /// <summary>The server's weather. Null until it sent one; the map's own keys count until then.</summary>
+    public WeatherOrder? Weather { get; private set; }
 
     /// <summary>QC <c>g_nexball_meter_period</c> — the nexball powershot meter cycle period.</summary>
     public float NexballMeterPeriod { get; private set; }

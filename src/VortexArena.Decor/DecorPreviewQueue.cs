@@ -1,3 +1,4 @@
+using VortexArena.Common.Atmosphere;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Decor;
@@ -17,7 +18,7 @@ public sealed class DecorPreviewQueue
 
     private sealed record Request(DecorRecipeState Recipe, DecorThemePack Theme, DecorThemeCatalog Catalog,
         DecorFairnessSettings Settings, int? Room, DecorSolution? Existing,
-        Func<VmapDocument, DecorSolution, object?>? Prepare);
+        Func<VmapDocument, DecorSolution, object?>? Prepare, string? Sky, string? SkyLight);
 
     /// <param name="Prepared">What the request's last stage made of the solution, or null.</param>
     public sealed record Result(DecorSolution? Solution, Exception? Error, object? Prepared = null,
@@ -52,17 +53,27 @@ public sealed class DecorPreviewQueue
         return doc;
     }
 
+    // Worker only. The copy of the map belongs to this queue.
+    private static void Put(VmapDocument doc, string key, string? value)
+    {
+        if (doc.Worldspawn() is not { } world) return;
+        if (value is null) world.Fields.Remove(key);
+        else world.Fields[key] = value;
+    }
+
     public bool Pending => _active != null;
 
     /// <param name="prepare">Optional last stage on the worker: work the display needs, from the map copy and its
     /// solution. A superseded request skips it. If it fails, the solution still arrives, without prepared data.</param>
+    /// <param name="world">The map's worldspawn as it is now. Its sky can change without a new copy of the map.</param>
     public void Submit(DecorRecipeState recipe, DecorThemePack theme, DecorThemeCatalog catalog,
         DecorFairnessSettings settings, int? room = null, DecorSolution? existing = null,
-        Func<VmapDocument, DecorSolution, object?>? prepare = null)
+        Func<VmapDocument, DecorSolution, object?>? prepare = null, VmapEntity? world = null)
     {
         // Coalescing multiple edits can invalidate more than one room.
         var request = new Request(recipe.Clone(), theme, catalog, settings,
-            Pending ? null : room, Pending ? null : existing, prepare);
+            Pending ? null : room, Pending ? null : existing, prepare,
+            world?.Fields.GetValueOrDefault(AtmoKeys.Sky), world?.Fields.GetValueOrDefault(AtmoKeys.Light));
         if (Pending) _latest = request;
         else Start(request);
     }
@@ -86,6 +97,8 @@ public sealed class DecorPreviewQueue
             {
                 var doc = _solids ??= Solids();
                 _fields ??= new DecorFieldSampler(doc, _map);
+                Put(doc, AtmoKeys.Sky, request.Sky);
+                Put(doc, AtmoKeys.Light, request.SkyLight);
                 var solution = request.Room is int room && request.Existing != null
                     ? DecorSolver.SolveRoom(doc, _map, room, request.Theme, request.Existing,
                         _fields, request.Recipe, request.Catalog, request.Settings, keepEditable: true)

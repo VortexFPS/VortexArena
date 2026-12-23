@@ -50,6 +50,9 @@ public sealed partial class DecorRenderer
         }
         """;
 
+    private static Shader? _scatterShadowShader;
+    internal static Shader ScatterShadowShader => SharedShader(ref _scatterShadowShader, ScatterShadow);
+
     private void BuildScatterContacts(DecorSolution solution, IEnumerable<ScatterPage> pages)
     {
         const float pad = DecorScatterContact.Margin;
@@ -92,7 +95,7 @@ public sealed partial class DecorRenderer
                 indices[k + 4] = start + 3;
             }
             using var img = Image.CreateFromData(stride, stride, false, Image.Format.R8, pixels);
-            var mat = new ShaderMaterial { Shader = OwnShader(ScatterShadow) };
+            var mat = new ShaderMaterial { Shader = ScatterShadowShader };
             mat.SetShaderParameter("footprints", ImageTexture.CreateFromImage(img));
             mat.SetShaderParameter("windblown",windblown);
             _activeMaterials.Add(mat);

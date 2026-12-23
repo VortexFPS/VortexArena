@@ -161,6 +161,23 @@
         "",
         "Ships in vortex4 (pinned 2026-12-22)."
       ]
+    },
+    {
+      "file": "godot-4.6.3-csharp-released-handle.patch",
+      "sha256": "198e70f9717ff621c1fc0f4b03f934b30d3d84a28a1a6fc314f387a38ba9f432",
+      "bytes": 1677,
+      "upstream": "none yet - found here 2026-12-22, not reported upstream",
+      "drop_at_engine": "when upstream's CSharpLanguage::_instance_binding_reference_callback checks is_released() before is_weak()",
+      "$comment": [
+        "modules/mono/csharp_script.cpp: skip an instance binding's GC handle when it is already empty. A",
+        "wrapper collected before its finalizer ran leaves the binding inited with an empty handle, and the",
+        "next native reference (SwapGCHandleForType) and the final free (SetGodotObjectPtr) both passed that",
+        "empty handle to C#, which threw 'InvalidOperationException: Handle is not initialized'.",
+        "Cause, reproduction and results: planning/csharp-handle-error-2026-12-22.md.",
+        "",
+        "NOT IN A PINNED TEMPLATE YET: the vortex4 files below were built without it. The next engine build",
+        "picks it up. CROSS-PLATFORM (modules/mono/). NO binary marker: it adds no symbol or string."
+      ]
     }
   ],
   "unpinned_presets": {

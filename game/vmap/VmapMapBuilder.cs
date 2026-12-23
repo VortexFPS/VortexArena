@@ -21,7 +21,7 @@ namespace VortexArena.Game.Vmap;
 /// mapping is orientation-preserving (determinant +1), so the counter-clockwise-from-outside winding the
 /// geometry builder guarantees survives into Godot as correct front faces.
 /// </summary>
-public static class VmapMapBuilder
+public static partial class VmapMapBuilder
 {
     /// <summary>
     /// World-space cell edge in Quake units for the frustum-culling split. Mirrors
@@ -240,7 +240,7 @@ public static class VmapMapBuilder
 
         // Deterministic node order so two builds of the same document produce an identical tree.
         foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
-            BuildAndAttachCellNode(root, key, cells[key], assets, lit);
+            BuildAndAttachCellNode(root, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
 
         if (portalRoot.GetChildCount() > 0)
             root.AddChild(portalRoot);
@@ -346,13 +346,29 @@ public static class VmapMapBuilder
             return cell;
         };
         Action<CellSurface, VmapSurface, int, int, int> addTriangle = baked
-            ? AppendBakedTriangle
+            ? static (cell, s, i0, i1, i2) => cell.Uncut.Add((s, i0, i1, i2))
             : static (cell, s, i0, i1, i2) => cell.AddTriangle(s, i0, i1, i2);
 
         bool repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
         for (int i = 0; i < surfaces.Count; i++)
             if (!repainted || !MapInterpreter.IsPaintedMark(surfaces[i].Material))
                 VmapGeometryBuilder.BucketSurfaceTriangles(cells, surfaces[i], CellSize, createCell, addTriangle);
+
+        if (baked)
+        {
+            CellSurface[] uncut = [.. cells.Values.SelectMany(static c => c.Values).Where(static c => c.Uncut.Count > 0)];
+            if (uncut.Length > 0)
+            {
+                System.Threading.Tasks.Parallel.For(0, uncut.Length, i =>
+                {
+                    CellSurface cell = uncut[i];
+                    foreach ((VmapSurface s, int i0, int i1, int i2) in cell.Uncut)
+                        AppendBakedTriangle(cell, s, i0, i1, i2);
+                    cell.Uncut = [];
+                    cell.PrepareTangents();
+                });
+            }
+        }
 
         if (baked && PhongShading && cells.Count > 0)
             SmoothShadingNormals(cells, assets);
@@ -388,7 +404,7 @@ public static class VmapMapBuilder
         {
             if (!dirtyCells.Contains(key))
                 continue;
-            BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit);
+            BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
         }
 
         // Keep an in-progress post-bake recolor valid after LiveCells changed.
@@ -414,7 +430,9 @@ public static class VmapMapBuilder
         (int X, int Y, int Z) key,
         Dictionary<string, CellSurface> byStack,
         AssetSystem assets,
-        bool lit)
+        bool lit,
+        List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)> liveCells,
+        Dictionary<(int X, int Y, int Z), MeshInstance3D> liveCellNodes)
     {
         var mesh = new ArrayMesh();
         var materials = new List<Material>(byStack.Count);
@@ -437,7 +455,7 @@ public static class VmapMapBuilder
 
         // Retained for the post-bake recolour (see LiveCells): the same vertices, relit in place.
         if (lit)
-            LiveCells.Add((key, mesh, packedCells, materials));
+            liveCells.Add((key, mesh, packedCells, materials));
 
         var instance = new MeshInstance3D
         {
@@ -461,7 +479,7 @@ public static class VmapMapBuilder
             instance.SetSurfaceOverrideMaterial(s, materials[s]);
 
         root.AddChild(instance);
-        _liveCellNodes[key] = instance;
+        liveCellNodes[key] = instance;
     }
 
     private static bool IsBlendAtlasCompatible(VmapDocument doc, int blendPageSize)
@@ -487,8 +505,9 @@ public static class VmapMapBuilder
         return true;
     }
 
-    private static void RecordPortalCells(VmapSurface surface)
+    private static void RecordPortalCells(VmapSurface surface, HashSet<(int X, int Y, int Z)>? target = null)
     {
+        HashSet<(int X, int Y, int Z)> dst = target ?? _livePortalCells;
         for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
         {
             NVec3 p0 = surface.Positions[surface.Indices[i]];
@@ -497,7 +516,7 @@ public static class VmapMapBuilder
             NVec3 lo = NVec3.Min(p0, NVec3.Min(p1, p2));
             NVec3 hi = NVec3.Max(p0, NVec3.Max(p1, p2));
             var region = new VmapDirtyRegion(lo, hi);
-            region.TryAddCells(_livePortalCells, CellSize, VmapIncrementalTracker.BoundaryPadding);
+            region.TryAddCells(dst, CellSize, VmapIncrementalTracker.BoundaryPadding);
         }
     }
 
@@ -512,7 +531,7 @@ public static class VmapMapBuilder
     /// square pieces whose vertices sit where a lightmap's luxels would, and because the planes are the same
     /// for every face, samples agree along shared edges.
     /// </summary>
-    private static void AppendBakedTriangle(CellSurface cell, VmapSurface surface, int i0, int i1, int i2)
+    private static void AppendBakedTriangle(CellSurface cell, VmapSurface surface, int i0, int i1, int i2, float sampleSpacing = 0f)
     {
         NVec3 a = surface.Positions[i0], b = surface.Positions[i1], c = surface.Positions[i2];
         NVec2 ua = surface.Uvs[i0], ub = surface.Uvs[i1], uc = surface.Uvs[i2];
@@ -554,8 +573,9 @@ public static class VmapMapBuilder
         //
         // A shared grid cannot produce them: neighbours are cut on the same planes, so their new vertices
         // coincide instead of splitting an edge.
-        float spacingU = EditorLightBake.SampleSpacing;
-        float spacingV = EditorLightBake.SampleSpacing;
+        float spacing = sampleSpacing > 0f ? sampleSpacing : EditorLightBake.SampleSpacing;
+        float spacingU = spacing;
+        float spacingV = spacing;
 
         // The cost guard that the adaptive spacing used to provide, without breaking the shared grid: a face
         // big enough to explode into thousands of pieces is emitted WHOLE. It loses lighting detail, not
@@ -1820,6 +1840,7 @@ public static class VmapMapBuilder
             _cut.Clear();
             _cut.TrimExcess();
             _cutSource = null;
+            _tangents = null;
             _remap.Clear();
             _remap.TrimExcess();
             Positions.TrimExcess();
@@ -2066,7 +2087,7 @@ public static class VmapMapBuilder
                 // Atlas-lit surfaces place lightmap/deluxemap coordinates in UV2 and, when painted with an F2
                 // blend map, carry blend-atlas UVs in CUSTOM1.xy so both atlases coexist cleanly.
                 arrays[(int)Mesh.ArrayType.TexUV2] = LightmapUvs.ToArray();
-                arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
+                arrays[(int)Mesh.ArrayType.Tangent] = _tangents ?? BuildTangents();
                 if (hasBlendUvs)
                 {
                     var blendCustom = new float[Positions.Count * 2];

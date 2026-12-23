@@ -71,6 +71,8 @@ public sealed class VmapPickIndex
     private readonly List<Entry> _entries = new();
     private readonly List<PatchEntry> _patches = new();
     private readonly List<EntityEntry> _entities = new();
+    // Reuse unchanged brush windings across edits on the same document (keyed by brush reference + plane hash).
+    private Dictionary<VmapBrush, (ulong PlaneHash, Entry? Entry)> _brushCache = new(ReferenceEqualityComparer.Instance);
 
     // Brush and patch bounds again, as flat floats (six per item, parallel to Entries/Patches): min x/y/z then
     // max x/y/z. The same numbers the Entry objects hold, laid out contiguously.
@@ -173,12 +175,16 @@ public sealed class VmapPickIndex
         _hiddenStamp = HiddenSubmodels.Count;
         _visStamp = visStamp;
 
+        bool sameDoc = ReferenceEquals(_doc, doc);
+        Dictionary<VmapBrush, (ulong PlaneHash, Entry? Entry)>? prevCache = sameDoc && _brushCache.Count > 0 ? _brushCache : null;
+
         _entries.Clear();
         _patches.Clear();
         _entities.Clear();
         _doc = doc;
         Version = version;
 
+        var visibleBrushes = new List<VmapBrush>(doc.Brushes.Count);
         foreach (VmapBrush brush in doc.Brushes)
         {
             if (brush.IsToolBrush && !includeToolBrushes)
@@ -190,25 +196,53 @@ public sealed class VmapPickIndex
             if (Visibility is { } vis && !vis.IsBrushVisible(brush))
                 continue;   // hidden, out of region, or in a hidden group: not clickable either
 
-            Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
-
-            var mins = new Vector3(float.MaxValue);
-            var maxs = new Vector3(float.MinValue);
-            bool any = false;
-            foreach (Vector3[] w in windings)
-            {
-                foreach (Vector3 p in w)
-                {
-                    mins = Vector3.Min(mins, p);
-                    maxs = Vector3.Max(maxs, p);
-                    any = true;
-                }
-            }
-            if (!any)
-                continue;   // bounds-less brush: nothing to hit or snap to
-
-            _entries.Add(new Entry { Brush = brush, Mins = mins, Maxs = maxs, Windings = windings });
+            visibleBrushes.Add(brush);
         }
+
+        var nextCache = new Dictionary<VmapBrush, (ulong PlaneHash, Entry? Entry)>(visibleBrushes.Count, ReferenceEqualityComparer.Instance);
+        var built = new (ulong Hash, Entry? Entry)[visibleBrushes.Count];
+        var toBuild = new List<int>();
+        for (int i = 0; i < visibleBrushes.Count; i++)
+        {
+            VmapBrush brush = visibleBrushes[i];
+            ulong hash = brush.ComputePlaneHash();
+            if (prevCache is not null && prevCache.TryGetValue(brush, out (ulong PlaneHash, Entry? Entry) cached)
+                && cached.PlaneHash == hash)
+            {
+                built[i] = (hash, cached.Entry);
+            }
+            else
+            {
+                built[i] = (hash, null);
+                toBuild.Add(i);
+            }
+        }
+
+        if (toBuild.Count >= 64)
+        {
+            Parallel.For(0, toBuild.Count, k =>
+            {
+                int i = toBuild[k];
+                built[i] = (built[i].Hash, BuildBrushEntry(visibleBrushes[i]));
+            });
+        }
+        else
+        {
+            for (int k = 0; k < toBuild.Count; k++)
+            {
+                int i = toBuild[k];
+                built[i] = (built[i].Hash, BuildBrushEntry(visibleBrushes[i]));
+            }
+        }
+
+        for (int i = 0; i < built.Length; i++)
+        {
+            Entry? entry = built[i].Entry;
+            nextCache[visibleBrushes[i]] = (built[i].Hash, entry);
+            if (entry is not null)
+                _entries.Add(entry);
+        }
+        _brushCache = nextCache;
 
         // Patches are tessellated once here for the same reason brush windings are: a curved surface has no
         // plane set to intersect, so picking it means testing real triangles, and rebuilding them per frame
@@ -290,6 +324,24 @@ public sealed class VmapPickIndex
             flat[b + 5] = maxs.Z;
         }
         return flat;
+    }
+
+    private static Entry? BuildBrushEntry(VmapBrush brush)
+    {
+        Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+        var mins = new Vector3(float.MaxValue);
+        var maxs = new Vector3(float.MinValue);
+        bool any = false;
+        foreach (Vector3[] w in windings)
+        {
+            foreach (Vector3 p in w)
+            {
+                mins = Vector3.Min(mins, p);
+                maxs = Vector3.Max(maxs, p);
+                any = true;
+            }
+        }
+        return any ? new Entry { Brush = brush, Mins = mins, Maxs = maxs, Windings = windings } : null;
     }
 
     /// <summary>Whether this index was built including tool brushes (drives the per-face pick filter too).</summary>

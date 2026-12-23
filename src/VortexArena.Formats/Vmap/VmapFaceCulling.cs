@@ -102,6 +102,18 @@ public sealed class VmapFaceCulling
     }
 
     /// <summary>
+    /// Index opaque solids whose planes and winding bounds were already computed by the caller (e.g.
+    /// <see cref="VmapMapChecker"/>), avoiding a duplicate full-map winding pass.
+    /// </summary>
+    internal VmapFaceCulling(IEnumerable<(VmapBrush Brush, VmapPlane[] Planes, Vector3 Min, Vector3 Max)> precomputed)
+    {
+        _occluders = new();
+        _grid = new();
+        foreach ((VmapBrush brush, VmapPlane[] planes, Vector3 min, Vector3 max) in precomputed)
+            AddOccluderWithPlanes(brush, planes, min, max);
+    }
+
+    /// <summary>
     /// A second culler over the same finished index with working memory of its own, so several threads can call
     /// <see cref="Subtract"/> at once: one fork each.
     /// </summary>
@@ -126,6 +138,15 @@ public sealed class VmapFaceCulling
         VmapDocument doc,
         Func<VmapBrush, bool>? isVisible,
         IReadOnlyList<VmapDirtyRegion> regions)
+        : this(doc, isVisible, regions, knownBounds: null)
+    {
+    }
+
+    internal VmapFaceCulling(
+        VmapDocument doc,
+        Func<VmapBrush, bool>? isVisible,
+        IReadOnlyList<VmapDirtyRegion> regions,
+        IReadOnlyDictionary<VmapBrush, (Vector3 Min, Vector3 Max)>? knownBounds)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(regions);
@@ -150,6 +171,7 @@ public sealed class VmapFaceCulling
         Vector3 unionCenter = (union.Min + union.Max) * 0.5f;
         Vector3 unionExtent = (union.Max - union.Min) * 0.5f;
 
+        var candidates = new List<VmapBrush>();
         foreach (VmapBrush brush in doc.Brushes)
         {
             if (brush.IsToolBrush || !IsOpaqueSolid(brush))
@@ -179,9 +201,49 @@ public sealed class VmapFaceCulling
                     continue;
             }
 
-            if (!VmapWinding.TryGetBounds(brush, out Vector3 min, out Vector3 max))
+            candidates.Add(brush);
+        }
+
+        if (candidates.Count == 0)
+            return;
+
+        var bounds = new (bool Ok, Vector3 Min, Vector3 Max)[candidates.Count];
+        if (candidates.Count >= 64)
+        {
+            Parallel.For(0, candidates.Count, i =>
+            {
+                VmapBrush brush = candidates[i];
+                if (knownBounds is not null && knownBounds.TryGetValue(brush, out (Vector3 Min, Vector3 Max) known))
+                {
+                    bounds[i] = (true, known.Min, known.Max);
+                    return;
+                }
+                bool ok = VmapWinding.TryGetBounds(brush, out Vector3 min, out Vector3 max);
+                bounds[i] = (ok, min, max);
+            });
+        }
+        else
+        {
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                VmapBrush brush = candidates[i];
+                if (knownBounds is not null && knownBounds.TryGetValue(brush, out (Vector3 Min, Vector3 Max) known))
+                {
+                    bounds[i] = (true, known.Min, known.Max);
+                    continue;
+                }
+                bool ok = VmapWinding.TryGetBounds(brush, out Vector3 min, out Vector3 max);
+                bounds[i] = (ok, min, max);
+            }
+        }
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            if (!bounds[i].Ok)
                 continue;
 
+            Vector3 min = bounds[i].Min;
+            Vector3 max = bounds[i].Max;
             bool overlaps = false;
             for (int r = 0; r < padded.Length; r++)
             {
@@ -194,7 +256,7 @@ public sealed class VmapFaceCulling
             if (!overlaps)
                 continue;
 
-            AddOccluder(brush, min, max);
+            AddOccluder(candidates[i], min, max);
         }
     }
 
@@ -204,6 +266,11 @@ public sealed class VmapFaceCulling
         for (int i = 0; i < brush.Faces.Count; i++)
             planes[i] = brush.Faces[i].Plane;
 
+        AddOccluderWithPlanes(brush, planes, min, max);
+    }
+
+    private void AddOccluderWithPlanes(VmapBrush brush, VmapPlane[] planes, Vector3 min, Vector3 max)
+    {
         int index = _occluders.Count;
         _occluders.Add(new Occluder(brush, planes, min, max));
 

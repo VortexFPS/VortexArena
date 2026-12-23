@@ -635,6 +635,32 @@ public sealed class VmapBrush
     /// <summary>Stable identifier, unique within the document.</summary>
     public int Id { get; set; }
 
+    /// <summary>Cached exact winding bounds keyed by a 64-bit hash of the face planes (thread-safe reference swap).</summary>
+    internal BoundsCacheEntry? CachedBounds;
+
+    internal sealed record BoundsCacheEntry(ulong PlaneHash, bool Ok, Vector3 Mins, Vector3 Maxs);
+
+    /// <summary>
+    /// Fast 64-bit FNV-1a hash over this brush's face count and face planes. Used to validate cached bounds
+    /// and picking windings across edits without requiring manual invalidation at every plane mutation site.
+    /// </summary>
+    internal ulong ComputePlaneHash()
+    {
+        const ulong offsetBasis = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        ulong h = offsetBasis ^ (uint)Faces.Count;
+        h *= prime;
+        for (int i = 0; i < Faces.Count; i++)
+        {
+            VmapPlane p = Faces[i].Plane;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.X)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Y)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Z)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Dist)) * prime;
+        }
+        return h;
+    }
+
     /// <summary>The bounding faces (>= 4 for a closed volume).</summary>
     public List<VmapFace> Faces { get; } = new();
 

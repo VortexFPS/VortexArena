@@ -257,16 +257,70 @@ public static class VmapWinding
     /// </summary>
     public static bool TryGetBounds(VmapBrush brush, out Vector3 mins, out Vector3 maxs)
     {
+        ulong planeHash = brush.ComputePlaneHash();
+        VmapBrush.BoundsCacheEntry? cached = Volatile.Read(ref brush.CachedBounds);
+        if (cached is not null && cached.PlaneHash == planeHash)
+        {
+            mins = cached.Mins;
+            maxs = cached.Maxs;
+            return cached.Ok;
+        }
+
+        if (TryGetExactAxialBoxBounds(brush, out mins, out maxs))
+        {
+            Volatile.Write(ref brush.CachedBounds, new VmapBrush.BoundsCacheEntry(planeHash, true, mins, maxs));
+            return true;
+        }
+
         mins = maxs = Vector3.Zero;
         Vector3[] pts = BrushPoints(brush);
         if (pts.Length < 4)
+        {
+            Volatile.Write(ref brush.CachedBounds, new VmapBrush.BoundsCacheEntry(planeHash, false, Vector3.Zero, Vector3.Zero));
             return false;
+        }
         mins = maxs = pts[0];
         for (int i = 1; i < pts.Length; i++)
         {
             mins = Vector3.Min(mins, pts[i]);
             maxs = Vector3.Max(maxs, pts[i]);
         }
+        Volatile.Write(ref brush.CachedBounds, new VmapBrush.BoundsCacheEntry(planeHash, true, mins, maxs));
+        return true;
+    }
+
+    /// <summary>
+    /// Exact zero-allocation bounds for an axis-aligned 6-plane box whose normals are exact unit axes.
+    /// Produces bit-identical bounds to <see cref="BrushPoints"/> without plane-triple intersection.
+    /// </summary>
+    private static bool TryGetExactAxialBoxBounds(VmapBrush brush, out Vector3 mins, out Vector3 maxs)
+    {
+        mins = maxs = Vector3.Zero;
+        List<VmapFace> faces = brush.Faces;
+        if (faces.Count != 6)
+            return false;
+
+        int mask = 0;
+        float minX = 0f, maxX = 0f, minY = 0f, maxY = 0f, minZ = 0f, maxZ = 0f;
+        for (int i = 0; i < 6; i++)
+        {
+            VmapPlane p = faces[i].Plane;
+            Vector3 n = p.Normal;
+            if (n.X == 1f && n.Y == 0f && n.Z == 0f)       { mask |= 1;  maxX = p.Dist; }
+            else if (n.X == -1f && n.Y == 0f && n.Z == 0f) { mask |= 2;  minX = -p.Dist; }
+            else if (n.X == 0f && n.Y == 1f && n.Z == 0f)  { mask |= 4;  maxY = p.Dist; }
+            else if (n.X == 0f && n.Y == -1f && n.Z == 0f) { mask |= 8;  minY = -p.Dist; }
+            else if (n.X == 0f && n.Y == 0f && n.Z == 1f)  { mask |= 16; maxZ = p.Dist; }
+            else if (n.X == 0f && n.Y == 0f && n.Z == -1f) { mask |= 32; minZ = -p.Dist; }
+            else return false;
+        }
+        if (mask != 63)
+            return false;
+        if (minX >= maxX - OnEpsilon || minY >= maxY - OnEpsilon || minZ >= maxZ - OnEpsilon)
+            return false;
+
+        mins = new Vector3(minX, minY, minZ);
+        maxs = new Vector3(maxX, maxY, maxZ);
         return true;
     }
 

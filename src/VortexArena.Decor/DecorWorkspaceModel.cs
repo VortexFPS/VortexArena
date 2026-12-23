@@ -641,6 +641,27 @@ public static class DecorWorkspaceModel
     // =============================================================================================
 
     /// <summary>
+    /// True when <paramref name="piece"/> is a portal architrave traced directly along the map's own faceted
+    /// opening (<c>ApplyPortalFrames</c>), whose shape always follows that opening instead of a swappable module.
+    /// </summary>
+    public static bool IsFixedShapePortalArch(DecorSolvedPiece? piece)
+        => piece is not null
+            && piece.TargetClass == DecorTargetClass.Doorway
+            && piece.AnchorKey.Contains(":portal:", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Return compatible swap kit IDs for <paramref name="piece"/>, returning an empty list for fixed-shape
+    /// portal architraves whose geometry follows the map's own opening regardless of frame choice.
+    /// </summary>
+    public static IReadOnlyList<string> GetCompatibleSwapIds(DecorSolvedPiece piece)
+    {
+        ArgumentNullException.ThrowIfNull(piece);
+        if (IsFixedShapePortalArch(piece))
+            return Array.Empty<string>();
+        return GetCompatibleSwapIds(piece.LayerKind, piece.ProfileOrModuleId, piece.TargetClass);
+    }
+
+    /// <summary>
     /// Return all compatible kit profile/module/prop IDs from <see cref="DecorKitGeometry"/> for swapping
     /// a piece of <paramref name="kind"/>, limited to what goes on the same sort of surface (<paramref name="target"/>). Always includes <paramref name="currentProfileId"/> if known.
     /// </summary>
@@ -771,7 +792,7 @@ public static class DecorWorkspaceModel
             allCount = Math.Max(1, ResolveScopedPieces(solution, piece.PieceId, DecorRefineScope.All).Count);
         }
 
-        IReadOnlyList<string> swaps = GetCompatibleSwapIds(piece.LayerKind, piece.ProfileOrModuleId, piece.TargetClass);
+        IReadOnlyList<string> swaps = GetCompatibleSwapIds(piece);
 
         return new DecorPieceExplanation(
             PieceId: piece.PieceId,

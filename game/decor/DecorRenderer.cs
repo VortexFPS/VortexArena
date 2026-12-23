@@ -1339,6 +1339,7 @@ public sealed partial class DecorRenderer : Node3D
 
         if (_savedEnv.HasValue)
         {
+            EditorLighting.ShowAtFullLight(_savedEnv.Value.Env, false);
             _savedEnv.Value.Restore();
             _savedEnv = null;
         }

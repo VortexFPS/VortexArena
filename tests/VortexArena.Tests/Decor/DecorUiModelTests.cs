@@ -485,6 +485,36 @@ public sealed class DecorUiModelTests
     }
 
     [Fact]
+    public void FixedShapePortalArch_OffersNoFrameSwapOptions()
+    {
+        var portalArch = new DecorSolvedPiece
+        {
+            PieceId = "room:1:wallrun:4:portal:pointed_arch:0",
+            AnchorKey = "room:1:wallrun:4:portal:module:0",
+            RoomId = 1,
+            LayerKind = DecorKitRuleKind.Module,
+            TargetClass = DecorTargetClass.Doorway,
+            ProfileOrModuleId = "pointed_arch",
+        };
+        var regularDoor = new DecorSolvedPiece
+        {
+            PieceId = "room:1:doorway:2:pointed_arch",
+            AnchorKey = "room:1:doorway:2:module",
+            RoomId = 1,
+            LayerKind = DecorKitRuleKind.Module,
+            TargetClass = DecorTargetClass.Doorway,
+            ProfileOrModuleId = "pointed_arch",
+        };
+
+        Assert.True(DecorWorkspaceModel.IsFixedShapePortalArch(portalArch));
+        Assert.Empty(DecorWorkspaceModel.GetCompatibleSwapIds(portalArch));
+        Assert.Empty(DecorWorkspaceModel.BuildPieceExplanation(portalArch, theme: null, map: null).CompatibleSwapIds);
+
+        Assert.False(DecorWorkspaceModel.IsFixedShapePortalArch(regularDoor));
+        Assert.True(DecorWorkspaceModel.GetCompatibleSwapIds(regularDoor).Count > 1);
+    }
+
+    [Fact]
     public void PieceRemove_WorksAcrossThisOne_LikeItHere_AndAllScopes()
     {
         (VmapDocument doc, VmapEditSession session, InterpretedMap map, DecorThemeCatalog catalog, DecorThemePack cathedral) = CreateSolvedFixture();

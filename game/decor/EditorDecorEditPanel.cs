@@ -347,10 +347,10 @@ public sealed partial class EditorDecorEditPanel : Control
 
         _swap.Clear();
         _swapIds.Clear();
-        if (alike)
+        if (alike && pieces.All(q => !DecorWorkspaceModel.IsFixedShapePortalArch(q)))
         {
             if (pieces.Any(q => q.IsUserSwapped && !DecorPlacedPiece.IsPlacedId(q.PieceId))) Offer("", "What the style chose");
-            foreach (string id in DecorWorkspaceModel.GetCompatibleSwapIds(piece.LayerKind, piece.ProfileOrModuleId, piece.TargetClass))
+            foreach (string id in DecorWorkspaceModel.GetCompatibleSwapIds(piece))
                 Offer(id, DecorWorkspaceModel.FormatKitIdDisplayName(id));
             _swap.Select(_swapIds.FindIndex(id => id.Equals(piece.ProfileOrModuleId, StringComparison.OrdinalIgnoreCase)));
         }

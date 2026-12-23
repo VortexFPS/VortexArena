@@ -81,28 +81,34 @@ public sealed class EditorShadowTrace
     {
         ArgumentNullException.ThrowIfNull(doc);
 
-        foreach (VmapBrush brush in doc.Brushes)
+        // Measuring every brush takes a second on a large map, so the cores share it; they are inserted in order.
+        var occluders = new Occluder?[doc.Brushes.Count];
+        System.Threading.Tasks.Parallel.For(0, occluders.Length, b =>
         {
+            VmapBrush brush = doc.Brushes[b];
             if (brush.IsToolBrush)
-                continue;
+                return;
             if ((brush.ContentFlags & ContentsSolid) == 0 || (brush.ContentFlags & ContentsTranslucent) != 0)
-                continue;
+                return;
             // SKY IS NOT AN OCCLUDER. In q3map2 a sky surface is where the sun and the sky dome come FROM;
             // treating it as solid seals the map against its own light source, which is why the compiled
             // map's sunlit floor had no counterpart here at all.
             if (IsSky(brush))
-                continue;
+                return;
             if (isVisible is not null && !isVisible(brush))
-                continue;
+                return;
             if (!VmapWinding.TryGetBounds(brush, out NVec3 min, out NVec3 max))
-                continue;
+                return;
 
             var planes = new VmapPlane[brush.Faces.Count];
             for (int i = 0; i < brush.Faces.Count; i++)
                 planes[i] = brush.Faces[i].Plane;
 
-            Insert(new Occluder(planes, min, max));
-        }
+            occluders[b] = new Occluder(planes, min, max);
+        });
+        foreach (Occluder? occluder in occluders)
+            if (occluder is { } o)
+                Insert(o);
 
         AddPatchOccluders(doc);
     }

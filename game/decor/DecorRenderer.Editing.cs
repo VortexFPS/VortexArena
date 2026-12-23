@@ -30,6 +30,7 @@ public sealed partial class DecorRenderer
     private IReadOnlyList<DecorSkinBatch> _skins = [];
     private Func<DecorSolution, DecorLightingPreviewConfig>? _lightingFor;
     private WallFinishes _finishes = new(null);
+    private IReadOnlyList<DecorSolvedPiece> _former = [];
 
     private readonly HashSet<string> _lifted = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<DecorMeshBatchKey, ShaderMaterial> _ghostMaterials = new();
@@ -37,7 +38,6 @@ public sealed partial class DecorRenderer
     private Node3D? _ghostRoot, _brushRoot;
     private DecorSolvedPiece[] _ghostsDrawn = [];
     private string _outlined = "";
-    private Shader? _outlineShader;
     private ArrayMesh? _ring, _disc;
 
     // Pulled towards the viewer rather than along the normal: leaves are seen from both sides.
@@ -65,7 +65,7 @@ public sealed partial class DecorRenderer
     private void IndexPieces(DecorSolution solution)
     {
         _piecesById.Clear();
-        foreach (var piece in solution.Pieces)
+        foreach (var piece in solution.Pieces.Concat(_former))
             if (!string.IsNullOrEmpty(piece?.PieceId)) _piecesById[piece.PieceId] = piece;
     }
 
@@ -76,6 +76,7 @@ public sealed partial class DecorRenderer
         _scatter = new RoomKit(new Node3D());
         _surroundings = null;
         _skins = [];
+        _former = [];
         _lifted.Clear();
         _ghostMaterials.Clear();
         _ghostsDrawn = [];
@@ -90,20 +91,25 @@ public sealed partial class DecorRenderer
     // =============================================================================================
 
     /// <summary>
-    /// Shows a solution that differs from the one on screen by edits of single pieces. Only their rooms are built again.
+    /// Shows a solution that differs from the one on screen by edits of single pieces, and the brushes that decorations were
+    /// turned into. Only their rooms are built again.
     /// False when <paramref name="next"/> needs <see cref="ApplySolution"/>.
     /// </summary>
     public bool TryApplyEdit(DecorSolution? next)
     {
         if (_solution is not { } shown || next == null || _lightingFor == null || !DecorSolver.IsEditOf(shown, next)) return false;
-        if (ReferenceEquals(shown, next)) return true;
+        var former = DecorFormerPieces.Build(_document, next);
+        var rooms = DecorFormerPieces.ChangedRooms(_former, former);
+        if (ReferenceEquals(shown, next) && rooms.Count == 0) return true;
 
         var before = shown.Pieces.ToHashSet<DecorSolvedPiece>(ReferenceEqualityComparer.Instance);
         var changed = next.Pieces.Where(p => !before.Remove(p)).ToList();
         changed.AddRange(before);
         _solution = next;
+        _former = former;
         IndexPieces(next);
-        RebuildRooms(changed.Select(p => p.RoomId).ToHashSet());
+        rooms.UnionWith(changed.Select(p => p.RoomId));
+        RebuildRooms(rooms);
         if (changed.Exists(p => DecorKitGeometry.IsScatterProp(p.ProfileOrModuleId))) RebuildScatter();
 
         if (!shown.Lights.SequenceEqual(next.Lights, ReferenceEqualityComparer.Instance) ||
@@ -131,14 +137,19 @@ public sealed partial class DecorRenderer
         {
             if (!_rooms.Remove(id, out var kit)) continue;
             gone.UnionWith(kit.Materials);
-            foreach (var (piece, _, _, _) in kit.Drawn) _lifted.Remove(piece);
+            foreach (var (piece, mesh, _, _) in kit.Drawn)
+            {
+                _lifted.Remove(piece);
+                _uploaded.Remove(mesh);
+            }
             _piecesRoot!.RemoveChild(kit.Node);
             kit.Node.QueueFree();
         }
         _activeMaterials.RemoveAll(gone.Contains);
         _surfaceMaterials.RemoveAll(gone.Contains);
-        var batches = DecorMeshBatcher.BatchPieces(_solution.Pieces.Where(p => rooms.Contains(p.RoomId)));
-        BuildKitGeometryNodes(Kits.Build(batches, _finishes, _piecesById, _solution.ThemeId, Enhanced), _assets);
+        var batches = DecorMeshBatcher.BatchPieces(_solution.Pieces.Concat(_former).Where(p => rooms.Contains(p.RoomId)));
+        var kits = Kits.Build(batches, _finishes, _piecesById, _solution.ThemeId, Enhanced);
+        BuildKitGeometryNodes(kits, _assets, ContentKeys.Later(kits.Meshes));
         foreach (int id in rooms)
             if (_rooms.TryGetValue(id, out var kit))
                 foreach (var mat in kit.Materials) ReflectSurroundings(mat);
@@ -166,7 +177,11 @@ public sealed partial class DecorRenderer
             var kits = fresh.Select(id => _piecesById[id].RoomId).Distinct().Select(r => _rooms.GetValueOrDefault(r)).Append(_scatter);
             foreach (var kit in kits)
                 foreach (var (id, mesh, start, count) in kit?.Drawn ?? [])
-                    if (fresh.Contains(id)) mesh.SurfaceUpdateVertexRegion(0, start * 12, new byte[count * 12]);
+                    if (fresh.Contains(id))
+                    {
+                        mesh.SurfaceUpdateVertexRegion(0, start * 12, new byte[count * 12]);
+                        _uploaded.Remove(mesh);
+                    }
         }
         if (_lifted.Count == ids.Count) return;
         var back = _lifted.Where(id => !ids.Contains(id, StringComparer.OrdinalIgnoreCase)).ToArray();
@@ -262,7 +277,7 @@ public sealed partial class DecorRenderer
             var material = own;
             if (flat is { } tint)
             {
-                material = new ShaderMaterial { Shader = _outlineShader ??= new Shader { Code = OutlineCode } };
+                material = new ShaderMaterial { Shader = OwnShader(OutlineCode) };
                 foreach (var name in (ReadOnlySpan<StringName>)[EditorDecorShader.AlbedoTexParam, EditorDecorShader.AlphaCutoffParam, EditorDecorShader.UvScaleParam])
                     material.SetShaderParameter(name, own.GetShaderParameter(name));
                 material.SetShaderParameter("tint", tint);

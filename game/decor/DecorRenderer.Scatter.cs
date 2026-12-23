@@ -58,7 +58,6 @@ public sealed partial class DecorRenderer
             _scatter = new RoomKit(new Node3D { Name = "DecorScatterContacts" });
             _piecesRoot!.AddChild(_scatter.Node);
         }
-        Shader? shader = null;
         foreach (var (group, cols, pixels) in pages)
         {
             int stride = DecorScatterContact.Size * cols;
@@ -93,7 +92,7 @@ public sealed partial class DecorRenderer
                 indices[k + 4] = start + 3;
             }
             using var img = Image.CreateFromData(stride, stride, false, Image.Format.R8, pixels);
-            var mat = new ShaderMaterial { Shader = shader ??= new Shader { Code = ScatterShadow } };
+            var mat = new ShaderMaterial { Shader = OwnShader(ScatterShadow) };
             mat.SetShaderParameter("footprints", ImageTexture.CreateFromImage(img));
             mat.SetShaderParameter("windblown",windblown);
             _activeMaterials.Add(mat);

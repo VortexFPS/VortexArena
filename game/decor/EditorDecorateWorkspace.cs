@@ -91,6 +91,8 @@ public sealed partial class EditorDecorateWorkspace : Control
     private int _interpretedGeomVer = -1;
     private uint _interpretedBlockVer = uint.MaxValue;
     private int _interpretedCorrectionsHash = int.MinValue;
+    private int? _interpretedBuilding;
+    private int _snapshotGeomVer = -1;
     private string _interpretedMapFp = string.Empty;
     private bool _forceReinterpret;
     private DecorateStep _beforeFix = DecorateStep.Style;
@@ -838,6 +840,24 @@ public sealed partial class EditorDecorateWorkspace : Control
             || blockVer != _interpretedBlockVer
             || corrHash != _interpretedCorrectionsHash;
 
+        // Turning a decoration into brushes, undoing that, or changing those brushes leaves the building as it was. What was
+        // read still holds, so the style stays on screen and only its light is computed again, from a new copy of the map.
+        var shownBefore = _shown;
+        bool formerChanged = changed && !_forceReinterpret && _interpretedBuilding is { } building
+            && ReferenceEquals(doc, _interpretedDoc)
+            && blockVer == _interpretedBlockVer
+            && corrHash == _interpretedCorrectionsHash
+            && DecorFormerPieces.BuildingKey(doc) == building;
+        if (formerChanged)
+        {
+            changed = false;
+            _interpretedGeomVer = geomVer;
+            _preview = null;
+            _fieldSampler = null;
+            if (_solution == null) _forceResolve = true;
+            else _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs;
+        }
+
         // A large map is read on a worker. An edit made meanwhile outdates that reading, so read it again.
         if (_interpreting is { IsCompleted: true } read)
         {
@@ -855,7 +875,9 @@ public sealed partial class EditorDecorateWorkspace : Control
             // The room list keeps showing the previous reading of the same map until the new one arrives.
             if (!ReferenceEquals(doc, _interpretedDoc))
                 _interpretedMap = null;
-            if (!saved && (_shown != null || _preview?.Pending == true))
+            // While the mapper decorates, so does the old decoration, instead of a bare map. Elsewhere it would hide their edit.
+            bool keep = visible && ReferenceEquals(doc, _interpretedDoc);
+            if (!saved && !keep && (_shown != null || _preview?.Pending == true))
             {
                 _shown = null;
                 SolutionChanged?.Invoke(null, null);
@@ -867,6 +889,8 @@ public sealed partial class EditorDecorateWorkspace : Control
             _interpretedGeomVer = geomVer;
             _interpretedBlockVer = blockVer;
             _interpretedCorrectionsHash = corrHash;
+            _interpretedBuilding = DecorFormerPieces.BuildingKey(doc);
+            _snapshotGeomVer = geomVer;
             if (DecorInterpretJob.Worthwhile(doc))
             {
                 _interpreting = new DecorInterpretJob(doc);
@@ -957,6 +981,8 @@ public sealed partial class EditorDecorateWorkspace : Control
             _solvedDraftHash = draftHash;
             _solvedReliefLimit = reliefLimit;
         }
+        // The brushes are drawn along with the decoration, which did not change itself.
+        if (formerChanged && _shown != null && ReferenceEquals(_shown, shownBefore)) SolutionChanged?.Invoke(_shown, null);
 
         Relight();
         CollectPreview();
@@ -1026,7 +1052,14 @@ public sealed partial class EditorDecorateWorkspace : Control
     private DecorPreviewQueue Queue(VmapDocument doc, InterpretedMap map)
     {
         _submittedDecorVer = doc.Decor.DecorVersion;
-        return _preview ??= _interpreted is { } copy ? new DecorPreviewQueue(copy) : new DecorPreviewQueue(doc, map);
+        if (_preview != null) return _preview;
+        if (_interpreted is not { } copy) return _preview = new DecorPreviewQueue(doc, map);
+        if (_snapshotGeomVer != _interpretedGeomVer)
+        {
+            _interpreted = copy = copy with { Snapshot = DecorInterpretJob.Recapture(copy.Snapshot, doc) };
+            _snapshotGeomVer = _interpretedGeomVer;
+        }
+        return _preview = new DecorPreviewQueue(copy);
     }
 
     /// <summary>What the worker computes for the renderer, so that a new solution costs the main thread only its upload.</summary>
@@ -1105,7 +1138,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         if (op is BakeDecorMaterialsOp bakeOp)
             _toastCallback?.Invoke($"Baked materials onto {bakeOp.BakedFaceCount} brush face(s)", EditorTone.Good);
         else if (op is FreezeDecorPieceOp freezeOp)
-            _toastCallback?.Invoke($"Turned into {freezeOp.CreatedBrushIds.Count} editable brush(es)", EditorTone.Good);
+            _toastCallback?.Invoke($"Turned into {freezeOp.Objects.Brushes.Count} editable brush(es)", EditorTone.Good);
 
         RefreshLiveIfVisible();
         return true;

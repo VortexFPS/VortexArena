@@ -127,7 +127,7 @@ public sealed partial class DecorRenderer
             if (length < 42) return;
         }
         var half = new Vector3(radius,radius,length*.5f);
-        var mat = new ShaderMaterial { Shader = _airShader ??= new Shader { Code = AirCode } };
+        var mat = new ShaderMaterial { Shader = OwnShader(AirCode) };
         mat.SetShaderParameter("jet",glass==null);
         mat.SetShaderParameter("cone_tangent",coneTangent);
         mat.SetShaderParameter("extent",half);
@@ -161,5 +161,4 @@ public sealed partial class DecorRenderer
         if (!keep || of != _airTraceOf) _airTrace = null;
         _airTraceOf = of;
     }
-    private static Shader? _airShader;
 }

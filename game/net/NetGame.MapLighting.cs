@@ -131,8 +131,15 @@ public partial class NetGame
         }
 
         bool wasAuthored = _lighting.Path != LightingPath.Legacy;
+        bool sameMap = ReferenceEquals(doc, _lightingDoc);
         var settings = lit ? MapLighting.Read(doc) : default;
         bool themeLit = ThemeReplacesLights(doc, settings);
+        // A theme that supplies every light leaves nothing to bake, so building goes on in the world that is on screen.
+        if (sameMap && themeLit && _themeLit && settings.Equals(_lighting) && !_ignoreLightCache)
+        {
+            _lightingRevision = revision;
+            return;
+        }
         // The map's own light is baked without the decoration, so moving a plant or going from one theme that supplies
         // every light to another leaves it valid. Without this every such edit would build the whole world again.
         if (ReferenceEquals(doc, _lightingDoc) && settings.Path == LightingPath.Enhanced && settings.Equals(_lighting) &&
@@ -162,7 +169,9 @@ public partial class NetGame
             EditorLightBake.End();
             EditorLightBake.ClearFinished();
             EditorLightBake.TakeFinishedAtlas();
-            EditorLightBake.CacheReset();
+            // A finished bake outlives a style that brings its own lights: removing the style shows it again.
+            if (!sameMap)
+                EditorLightBake.CacheReset();
         }
         if (settings.Path == LightingPath.Legacy || themeLit)
         {

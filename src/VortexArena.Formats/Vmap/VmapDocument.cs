@@ -675,6 +675,18 @@ public sealed class VmapBrush
     public int GroupId { get; set; }
 
     /// <summary>
+    /// A surface flag of our own, above the ones Quake 3 uses: the face belongs to a brush that was made from a
+    /// decoration. As a face flag it is saved, sent to co-editors, copied and cut like the rest of the face.
+    /// </summary>
+    public const int SurfaceFromDecoration = 0x01000000;
+
+    /// <summary>
+    /// True for a brush made from a decoration. It is an ornament and not part of the building, so the generator
+    /// leaves it out: otherwise the decorations around it would change to fit it.
+    /// </summary>
+    public bool IsFromDecoration => Faces.Exists(static f => (f.SurfaceFlags & SurfaceFromDecoration) != 0);
+
+    /// <summary>
     /// Classify from the faces: every face draws nothing (Q3 SURF_NODRAW) or names a <c>common/</c> tool
     /// shader. "Every" rather than "any" matters — a normal brush may legitimately have caulked back faces.
     /// </summary>

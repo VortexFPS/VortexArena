@@ -142,7 +142,40 @@ public sealed class DecorPieceOverride
 {
     public string PieceId { get; set; } = string.Empty;
     public bool Pinned { get; set; }
-    public bool Removed { get; set; }
+    public bool Removed
+    {
+        get => _removed;
+        set
+        {
+            _removed = value;
+            if (!value) BecameBrushes = false;
+        }
+    }
+    private bool _removed;
+
+    /// <summary>
+    /// Removed because brushes of the map took its place (<see cref="FreezeDecorPieceOp"/>). Its neighbours keep the
+    /// gap for it, and bringing back removed pieces leaves it out.
+    /// </summary>
+    public bool BecameBrushes { get; private set; }
+
+    /// <summary>Takes the piece out for good, in favour of brushes in the same place.</summary>
+    public void LeaveToBrushes()
+    {
+        Removed = BecameBrushes = true;
+        Pinned = false;
+    }
+
+    /// <summary><see cref="Removed"/> and <see cref="BecameBrushes"/> as one number, for files and messages.</summary>
+    public int RemovedCode
+    {
+        get => BecameBrushes ? 2 : Removed ? 1 : 0;
+        set
+        {
+            Removed = value != 0;
+            BecameBrushes = value == 2;
+        }
+    }
     public string SwapModuleOrPropId { get; set; } = string.Empty;
     public Vector3 NudgeOffset { get; set; }
 
@@ -171,7 +204,7 @@ public sealed class DecorPieceOverride
     {
         PieceId = PieceId,
         Pinned = Pinned,
-        Removed = Removed,
+        RemovedCode = RemovedCode,
         SwapModuleOrPropId = SwapModuleOrPropId,
         NudgeOffset = NudgeOffset,
         YawOffsetDeg = YawOffsetDeg,
@@ -187,7 +220,7 @@ public sealed class DecorPieceOverride
             return false;
         return string.Equals(PieceId, other.PieceId, StringComparison.Ordinal)
             && Pinned == other.Pinned
-            && Removed == other.Removed
+            && RemovedCode == other.RemovedCode
             && string.Equals(SwapModuleOrPropId, other.SwapModuleOrPropId, StringComparison.Ordinal)
             && DecorRoomOverride.FloatEquals(NudgeOffset.X, other.NudgeOffset.X)
             && DecorRoomOverride.FloatEquals(NudgeOffset.Y, other.NudgeOffset.Y)
@@ -787,5 +820,74 @@ public sealed class SetDecorStateOp : IVmapDecorOp
         doc.Decor.CopyFrom(_newState);
         _lastDelta = new VmapDecorDelta(before, doc.Decor.Clone());
         return true;
+    }
+}
+
+/// <summary>
+/// Turns one decoration into ordinary map objects in a single undoable step: adds the brushes (and a light, when it
+/// shone) and takes the piece out of the recipe, so that it is not generated again (wire verb <c>decorfreeze</c>).
+/// </summary>
+public sealed class FreezeDecorPieceOp : IVmapDecorOp
+{
+    /// <summary>Field of the light entity that names the decoration it came from.</summary>
+    public const string LightSourceField = "_decor_frozen_from";
+
+    public FreezeDecorPieceOp(string pieceId, string kitId, AddObjectsOp objects)
+    {
+        ArgumentNullException.ThrowIfNull(objects);
+        PieceId = pieceId?.Trim() ?? string.Empty;
+        KitId = kitId?.Trim() ?? string.Empty;
+        Objects = objects;
+    }
+
+    public string PieceId { get; }
+    public string KitId { get; }
+    public AddObjectsOp Objects { get; }
+
+    public IReadOnlyList<int> CreatedBrushIds => Objects.CreatedBrushIds;
+    public int CreatedLightEntityId => Objects.CreatedEntityIds.Count > 0 ? Objects.CreatedEntityIds[0] : 0;
+
+    // The session finds the new brushes and entities itself.
+    public IReadOnlyList<int> TouchedBrushIds => [];
+    public VmapDecorDelta? LastDecorDelta { get; private set; }
+
+    public string Describe() => $"Turn decoration '{KitId}' into brushes ({PieceId})";
+
+    public bool Apply(VmapDocument doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        if (PieceId.Length == 0 || Objects.Brushes.Count == 0)
+            return false;
+
+        // Two people can convert the same piece at the same moment. The second one finds it gone.
+        DecorRecipeState recipe = doc.Decor.Recipe;
+        bool placed = DecorPlacedPiece.IsPlacedId(PieceId);
+        DecorPieceOverride? existing = doc.Decor.FindPieceOverride(PieceId);
+        if (placed ? !recipe.PlacedPieces.Exists(IsThis) : existing is { Removed: true })
+            return false;
+
+        VmapDecorState before = doc.Decor.Clone();
+        if (!Objects.Apply(doc))
+            return false;
+
+        if (placed)
+        {
+            recipe.PlacedPieces.RemoveAll(IsThis);
+        }
+        else
+        {
+            if (existing is null)
+            {
+                recipe.PieceOverrides.Add(existing = new DecorPieceOverride { PieceId = PieceId });
+                recipe.PieceOverrides.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.PieceId, b.PieceId));
+            }
+            existing.LeaveToBrushes();
+        }
+
+        doc.Decor.BumpDecorVersion();
+        LastDecorDelta = new VmapDecorDelta(before, doc.Decor.Clone());
+        return true;
+
+        bool IsThis(DecorPlacedPiece p) => p.Id.Equals(PieceId, StringComparison.OrdinalIgnoreCase);
     }
 }

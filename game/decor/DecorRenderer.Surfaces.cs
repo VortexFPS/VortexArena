@@ -25,8 +25,8 @@ public sealed partial class DecorRenderer
         MaterialMaps.Clear();
         _weatherAtlas?.Dispose();
         _weatherAtlas = null;
-        _airShader?.Dispose();
-        _airShader = null;
+        foreach (var shader in OwnShaders.Values) shader.Dispose();
+        OwnShaders.Clear();
         EditorDecorShader.ReleaseReviewShaders();
     }
 #endif

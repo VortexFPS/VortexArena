@@ -26,12 +26,21 @@ public sealed partial class DecorRenderer
         public DecorContactVolume? Contact { get; private set; }
         public required WallFinishes Walls { get; init; }
         public Kits Kits { get; private set; } = Kits.Empty;
+
+        /// <summary>Brushes made from decorations, drawn like decorations.</summary>
+        public IReadOnlyList<DecorSolvedPiece> Former { get; private set; } = [];
         public List<ScatterPage> Scatter { get; } = new();
         public Dictionary<DecorMaterialSet, DecorMaterials> Materials { get; } = new();
         public DecorRadiance? Surroundings { get; private set; }
         public bool SurroundingsBaked { get; private set; }
         public bool HasSurroundings { get; private set; }
         public LightTrace? Air { get; private set; }
+
+        /// <summary>The faces that filter the sun through leaves, for a theme that has them.</summary>
+        public (Vector3[] Points, int[] Indices)? Skylights { get; private set; }
+
+        /// <summary>Set for previews only: a match uploads its decoration once.</summary>
+        public ContentKeys? Keys { get; private set; }
 
         private bool Enhanced => Lighting.Path == LightingPath.Enhanced;
 
@@ -54,7 +63,11 @@ public sealed partial class DecorRenderer
                 if (result.Enhanced && result.Skins.Length > 0 && solution.Pieces.Count != 0)
                     result.Contact = DecorContactVolume.Build(result.Skins);
             using (Phase("decor.kit.batch"))
-                result.Kits = Kits.Build(DecorMeshBatcher.BatchSolution(solution), result.Walls, PiecesById(solution), solution.ThemeId, result.Enhanced);
+            {
+                result.Former = DecorFormerPieces.Build(doc, solution);
+                var pieces = solution.Pieces.Concat(result.Former).ToArray();
+                result.Kits = Kits.Build(DecorMeshBatcher.BatchPieces(pieces), result.Walls, PiecesById(pieces), solution.ThemeId, result.Enhanced);
+            }
             using (Phase("decor.scatter"))
                 result.Scatter.AddRange(ScatterPage.Build(solution));
             using (Phase("decor.material.generate"))
@@ -70,8 +83,12 @@ public sealed partial class DecorRenderer
                     result.Surroundings ??= DecorRadiance.Build(result.Skins, solution, quality);
                     result.HasSurroundings = true;
                 }
+            using (Phase("decor.skylights"))
+                if (result.Enhanced && doc != null && SkylightRoof(solution, doc, lighting) != 0)
+                    result.Skylights = SkylightFaces(doc);
             if (background && result.Enhanced && doc != null)
                 result.Air = AirTraces.GetValue(doc, d => new LightTrace(LightTrace.World(d)));
+            if (background) result.Keys = ContentKeys.Of(result);
             return result;
         }
 
@@ -385,10 +402,10 @@ public sealed partial class DecorRenderer
         }
     }
 
-    private static Dictionary<string, DecorSolvedPiece> PiecesById(DecorSolution solution)
+    private static Dictionary<string, DecorSolvedPiece> PiecesById(IEnumerable<DecorSolvedPiece> source)
     {
         var pieces = new Dictionary<string, DecorSolvedPiece>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in solution.Pieces)
+        foreach (var p in source)
             if (p is not null && !string.IsNullOrEmpty(p.PieceId))
                 pieces[p.PieceId] = p;
         return pieces;

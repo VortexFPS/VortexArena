@@ -28,8 +28,8 @@ internal sealed class DecorEntityBrushes
         }
     }
 
-    /// <summary>Nothing to build against: a trigger volume, a ghost, or a wall this mode leaves out.</summary>
-    public bool Absent(VmapBrush brush) => _absent.Contains(brush.Id);
+    /// <summary>Nothing to build against: a trigger volume, a ghost, a wall this mode leaves out, or a former decoration.</summary>
+    public bool Absent(VmapBrush brush) => _absent.Contains(brush.Id) || brush.IsFromDecoration;
 
     /// <summary>Solid, but not part of the fixed architecture, so it is never skinned or trimmed.</summary>
     public bool Detached(VmapBrush brush)

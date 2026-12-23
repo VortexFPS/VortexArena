@@ -272,6 +272,7 @@ public sealed partial class DecorRenderer : Node3D
 
         if (Enhanced || MapLighting.Read(doc).Path == LightingPath.Enhanced)
             RestoreAtmosphere();
+        KeepUploads();
         ClearGeneratedNodesOnly();
 
         // Standalone review scenes skip Main's registration of dp_framebuffer.
@@ -291,14 +292,15 @@ public sealed partial class DecorRenderer : Node3D
         _lightingConfig = _lightingFor(solution);
         _solidDiagnosticBuilt = false;
 
-        IndexPieces(solution);
-
         // The map's lighting settings can change while a preview is being prepared.
         bool surroundings = Enhanced && EnhancedShadows.Forward && !_lightingConfig.PreserveOriginalMapLights;
         if (prepared is null || !ReferenceEquals(prepared.Solution, solution) || prepared.Lighting != _mapLighting ||
             surroundings && !prepared.HasSurroundings)
             prepared = Prepared.Build(solution, doc, _mapLighting, surroundings, baked);
         _prepared = prepared;
+        _skylights = prepared.Skylights;
+        _former = prepared.Former;
+        IndexPieces(solution);
         _finishes = prepared.Walls;
         var skins = prepared.Skins;
         _skins = skins;
@@ -306,7 +308,7 @@ public sealed partial class DecorRenderer : Node3D
 
         // 1. Batched kit geometry meshes (1 draw call per unique material/grade/flags per room).
         using (LoadTimeline.Phase("decor.kit.upload"))
-            BuildKitGeometryNodes(prepared.Kits, assets);
+            BuildKitGeometryNodes(prepared.Kits, assets, prepared.Keys);
         using (LoadTimeline.Phase("decor.scatter.upload"))
             BuildScatterContacts(solution, prepared.Scatter);
 
@@ -324,6 +326,7 @@ public sealed partial class DecorRenderer : Node3D
             using (LoadTimeline.Phase("decor.reflections.upload"))
                 ShowSurroundings(prepared);
         _prepared = null;
+        _reusable.Clear();
         if (skins.Length > 0) BuildContactShadows();
 
         // 4. Re-apply active compare mode and cutaway cleanly.
@@ -500,6 +503,7 @@ public sealed partial class DecorRenderer : Node3D
         _resolvedSurfaceMaterials.Clear();
         _resolvedFaceMaterials.Clear();
         _piecesById.Clear();
+        _uploaded.Clear();
         ForgetRooms();
     }
 
@@ -514,12 +518,12 @@ public sealed partial class DecorRenderer : Node3D
         }
     }
 
-    private void BuildKitGeometryNodes(Kits source, AssetSystem? assets)
+    private void BuildKitGeometryNodes(Kits source, AssetSystem? assets, ContentKeys? keys = null)
     {
         if (source.Batches.Count == 0)
             return;
 
-        var casters = new Dictionary<RoomKit, (List<Vector3> Points, List<int> Indices)>();
+        var casters = new Dictionary<RoomKit, List<KitArrays>>();
         for (int i = 0; i < source.Batches.Count; i++)
         {
             DecorMeshBatch batch = source.Batches[i];
@@ -534,7 +538,7 @@ public sealed partial class DecorRenderer : Node3D
             }
             Node3D roomNode = kit.Node;
 
-            ArrayMesh arrayMesh = UploadKitMesh(mesh);
+            ArrayMesh arrayMesh = Reuse(keys == null ? null : () => keys[mesh], () => UploadKitMesh(mesh));
             bool sways = mesh.Sways;
             ShaderMaterial material = CreateBatchMaterial(batch, assets, source.Finishes[i]);
             if (sways && material.Shader == EditorDecorShader.FixedLitInstance) material.Shader = EditorDecorShader.LitInstance;
@@ -557,11 +561,11 @@ public sealed partial class DecorRenderer : Node3D
             if (!Enhanced || batch.IsGlass) continue;
             if (!sways && !batch.IsSoft)
             {
-                if (!casters.TryGetValue(kit, out var caster)) casters[kit] = caster = ([], []);
-                int shift = caster.Points.Count;
-                caster.Points.AddRange(mesh.CasterPoints);
-                foreach (int index in mesh.CasterIndices) caster.Indices.Add(index + shift);
+                if (mesh.CasterIndices.Count == 0) continue;
+                if (!casters.TryGetValue(kit, out var parts)) casters[kit] = parts = [];
+                int shift = parts.Sum(p => p.CasterPoints.Count);
                 foreach (var (id, start, count) in mesh.CasterRanges) kit.Casters.Add((id, start + shift, count));
+                parts.Add(mesh);
                 continue;
             }
             // Leaves move in the picture and rest in the shadow maps, so a lamp near them keeps its map.
@@ -582,15 +586,9 @@ public sealed partial class DecorRenderer : Node3D
 
         // The sun redraws its casters in every frame, once for each cascade. One bare mesh for each room
         // replaces a draw for each material.
-        foreach (var (room, (points, indices)) in casters)
+        foreach (var (room, parts) in casters)
         {
-            if (indices.Count == 0) continue;
-            using var arrays = new Godot.Collections.Array();
-            arrays.Resize((int)Mesh.ArrayType.Max);
-            arrays[(int)Mesh.ArrayType.Vertex] = points.ToArray();
-            arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
-            var shadow = new ArrayMesh();
-            shadow.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
+            var shadow = Reuse(keys == null ? null : () => ContentKeys.Join(parts.Select(p => keys[p])), () => UploadCasters(parts));
             foreach (var (id, start, count) in room.Casters) room.Drawn.Add((id, shadow, start, count));
             room.Node.AddChild(new MeshInstance3D
             {
@@ -601,6 +599,25 @@ public sealed partial class DecorRenderer : Node3D
                 Layers = EditorLighting.WorldLayerMask,
             });
         }
+    }
+
+    private static ArrayMesh UploadCasters(List<KitArrays> parts)
+    {
+        var points = new List<Vector3>();
+        var indices = new List<int>();
+        foreach (var part in parts)
+        {
+            int shift = points.Count;
+            points.AddRange(part.CasterPoints);
+            foreach (int index in part.CasterIndices) indices.Add(index + shift);
+        }
+        using var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = points.ToArray();
+        arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
+        var mesh = new ArrayMesh();
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
+        return mesh;
     }
 
     private static ArrayMesh UploadKitMesh(KitArrays kit)
@@ -774,7 +791,7 @@ public sealed partial class DecorRenderer : Node3D
         {
             var batch = skins[page];
             var surface = batch.Runs[0];
-            var mat = CreateSurfaceMaterial(surface, assets, batch.Atlas, batch.Size);
+            var mat = CreateSurfaceMaterial(surface, assets, batch.Atlas, batch.Size, prepared.Keys);
             if (courses is { } z && surface.Finish.Palette is
                 "brassworks" or "foundry" or "undercity" or "installation" or "orbital_station")
                 mat.SetShaderParameter("paint_levels", new Vector3(z.X,z.Y,z.Z));
@@ -787,7 +804,7 @@ public sealed partial class DecorRenderer : Node3D
                 mat.SetShaderParameter(EditorDecorShader.NormalStrengthParam, 0f);
                 mat.SetShaderParameter("floor_plan", true);
             }
-            if (CreateAtlasTexture(batch.LightingRgba, batch.Size) is { } lighting)
+            if (CreateAtlasTexture(batch.LightingRgba, batch.Size, prepared.Keys) is { } lighting)
                 mat.SetShaderParameter(EditorDecorShader.LightingTexParam, lighting);
             RegisterMaterial(batch.Runs, mat);
             _surfaceMaterials.Add(mat);
@@ -796,7 +813,7 @@ public sealed partial class DecorRenderer : Node3D
                 BindPortalPaint(mat, batch.Skin, returns);
             if (prepared.SkinMeshes[page] is not { } arrays)
                 continue;
-            ArrayMesh skinMesh = UploadSurfaceSkinMesh(arrays);
+            ArrayMesh skinMesh = Reuse(prepared.Keys is { } keys ? () => keys[arrays] : null, () => UploadSurfaceSkinMesh(arrays));
 
             // Render-only thin offset skin over brush faces — zero collision created (D14).
             var inst = new MeshInstance3D
@@ -877,7 +894,8 @@ public sealed partial class DecorRenderer : Node3D
         "lattice" => 3, _ => 4,
     };
 
-    private ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets, byte[]? mask, int size)
+    private ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets, byte[]? mask, int size,
+        ContentKeys? keys = null)
     {
         DecorRoleMaterialSpec spec = surface.ResolvedMaterial;
         ResolveTextures(assets, spec.BaseTexture, out Texture2D? baseTex, out Texture2D? normalTex,
@@ -895,7 +913,7 @@ public sealed partial class DecorRenderer : Node3D
             }
         }
 
-        Texture2D? blendMaskTex = CreateAtlasTexture(mask, size);
+        Texture2D? blendMaskTex = CreateAtlasTexture(mask, size, keys);
 
         var mat = EditorDecorShader.CreateMaterial(
             roleSpec: spec,
@@ -963,13 +981,16 @@ public sealed partial class DecorRenderer : Node3D
             new Vector3(seed & 1023, (seed >> 10) & 1023, (seed >> 20) & 1023) * 3.73f);
     }
 
-    private static ImageTexture? CreateAtlasTexture(byte[]? rgba, int res)
+    private ImageTexture? CreateAtlasTexture(byte[]? rgba, int res, ContentKeys? keys)
     {
         if (rgba is null || res < 2 || rgba.Length != res * res * 4)
             return null;
 
-        Image img = Image.CreateFromData(res, res, useMipmaps: false, Image.Format.Rgba8, rgba);
-        return ImageTexture.CreateFromImage(img);
+        return Reuse(keys == null ? null : () => keys[rgba], () =>
+        {
+            using Image img = Image.CreateFromData(res, res, useMipmaps: false, Image.Format.Rgba8, rgba);
+            return ImageTexture.CreateFromImage(img);
+        });
     }
 
     private static ArrayMesh UploadSurfaceSkinMesh(SkinArrays skin)
@@ -1198,6 +1219,7 @@ public sealed partial class DecorRenderer : Node3D
 
         if (_targetEnv is not null && GodotObject.IsInstanceValid(_targetEnv))
         {
+            EditorLighting.ShowAtFullLight(_targetEnv, false);
             if (!_savedEnv.HasValue || !ReferenceEquals(_savedEnv.Value.Env, _targetEnv))
                 _savedEnv = new SavedEnvironmentState(_targetEnv);
 

@@ -598,7 +598,7 @@ public sealed partial class EditorDecorRoomPanel : Control
         private readonly EditorHudButton _resetBtn;
         private readonly HSlider _slider;
         private readonly Func<float, string> _formatter;
-        private bool _suppress;
+        private bool _suppress, _held;
 
         public RoomDialRow(
             string title,
@@ -634,15 +634,24 @@ public sealed partial class EditorDecorRoomPanel : Control
                 MinValue = min,
                 MaxValue = max,
                 Step = step,
+                // The wheel scrolls the panel.
+                Scrollable = false,
                 FocusMode = FocusModeEnum.None,
                 SizeFlagsHorizontal = SizeFlags.ExpandFill,
             };
+            // The number follows the hand; the room is decorated again, and one undo step made, on letting go.
+            _slider.DragStarted += () => _held = true;
+            _slider.DragEnded += moved =>
+            {
+                _held = false;
+                if (moved)
+                    onChanged((float)_slider.Value);
+            };
             _slider.ValueChanged += v =>
             {
-                float fv = (float)v;
-                _value.Text = _formatter(fv);
-                if (!_suppress)
-                    onChanged(fv);
+                _value.Text = _formatter((float)v);
+                if (!_suppress && !_held)
+                    onChanged((float)v);
             };
             Root.AddChild(_slider);
         }
@@ -651,6 +660,11 @@ public sealed partial class EditorDecorRoomPanel : Control
 
         public void Sync(float value, bool overridden)
         {
+            // A sync while the slider is held would pull it out of the hand. The button is asked as well, since a
+            // panel hidden mid-drag never hears that it ended.
+            if (_held && Input.IsMouseButtonPressed(MouseButton.Left))
+                return;
+            _held = false;
             _suppress = true;
             _slider.Value = Math.Clamp(value, (float)_slider.MinValue, (float)_slider.MaxValue);
             _value.Text = _formatter((float)_slider.Value);

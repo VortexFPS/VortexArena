@@ -307,12 +307,22 @@ public static class VmapGeometryBuilder
 
         VmapLightmapAtlas? lightmapAtlas = options.LightmapAtlas is { IsEmpty: false } lm ? lm : null;
 
+        // Cutting the faces is nearly all of the work and independent per brush, so it runs on every core. The
+        // pieces are then appended in document order, which keeps the output identical to a serial build.
+        var brushes = new List<VmapBrush>(doc.Brushes.Count);
         foreach (VmapBrush brush in doc.Brushes)
+            if (Visible(brush))
+                brushes.Add(brush);
+        var pieces = new List<(int Face, IReadOnlyList<Vector3> Polygon)>[brushes.Count];
+        Parallel.For(0, brushes.Count, () => culling?.Fork(), (i, _, own) =>
         {
-            if (!Visible(brush))
-                continue;
-            AppendBrush(brush, byMaterial, options.IncludeSky, culling, atlas, blendMapsById, lightmapAtlas, trace);
-        }
+            pieces[i] = CutBrush(brushes[i], options.IncludeSky, own, trace);
+            return own;
+        }, static _ => { });
+        for (int i = 0; i < brushes.Count; i++)
+            foreach ((int face, IReadOnlyList<Vector3> polygon) in pieces[i])
+                AppendPolygon(byMaterial, brushes[i].Id, face, brushes[i].Faces[face], polygon, atlas, blendMapsById,
+                    lightmapAtlas);
 
         foreach (VmapPatch patch in doc.Patches)
         {
@@ -834,10 +844,11 @@ public static class VmapGeometryBuilder
         return dst;
     }
 
-    private static void AppendBrush(
-        VmapBrush brush, Dictionary<string, Builder> byMaterial, bool includeSky, VmapFaceCulling? culling,
-        VmapBlendAtlas? atlas, Dictionary<int, VmapBlendMap>? blendMapsById, VmapLightmapAtlas? lightmapAtlas, bool trace)
+    /// <summary>The visible pieces of every drawable face of a brush, with the face each belongs to.</summary>
+    private static List<(int Face, IReadOnlyList<Vector3> Polygon)> CutBrush(
+        VmapBrush brush, bool includeSky, VmapFaceCulling? culling, bool trace)
     {
+        var pieces = new List<(int, IReadOnlyList<Vector3>)>();
         Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
         for (int i = 0; i < windings.Length; i++)
         {
@@ -857,13 +868,15 @@ public static class VmapGeometryBuilder
 
             if (culling is null)
             {
-                AppendPolygon(byMaterial, brush.Id, i, face, w, atlas, blendMapsById, lightmapAtlas);
+                pieces.Add((i, w));
                 continue;
             }
 
+            // The culler reuses the list it returns, but not the polygons in it.
             foreach (List<Vector3> fragment in culling.Subtract(brush, face.Plane, w))
-                AppendPolygon(byMaterial, brush.Id, i, face, fragment, atlas, blendMapsById, lightmapAtlas);
+                pieces.Add((i, fragment));
         }
+        return pieces;
     }
 
     /// <summary>Emit one convex polygon of a face as a fan-triangulated run of vertices.</summary>

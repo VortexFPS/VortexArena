@@ -45,8 +45,8 @@ public sealed class VmapFaceCulling
     /// <summary>Plane-distance tolerance, in Quake units, for calling two planes the same surface.</summary>
     private const float CoplanarDistance = 0.1f;
 
-    private readonly List<Occluder> _occluders = new();
-    private readonly Dictionary<(int X, int Y, int Z), List<int>> _grid = new();
+    private readonly List<Occluder> _occluders;
+    private readonly Dictionary<(int X, int Y, int Z), List<int>> _grid;
 
     /// <summary>An opaque solid that can hide other faces, with its planes and bounds precomputed.</summary>
     private readonly struct Occluder
@@ -81,18 +81,36 @@ public sealed class VmapFaceCulling
     public VmapFaceCulling(VmapDocument doc, Func<VmapBrush, bool>? isVisible = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
+        _occluders = new();
+        _grid = new();
 
+        var solids = new List<VmapBrush>(doc.Brushes.Count);
         foreach (VmapBrush brush in doc.Brushes)
-        {
-            if (brush.IsToolBrush || !IsOpaqueSolid(brush))
-                continue;
-            if (isVisible is not null && !isVisible(brush))
-                continue;
-            if (!VmapWinding.TryGetBounds(brush, out Vector3 min, out Vector3 max))
-                continue;
+            if (!brush.IsToolBrush && IsOpaqueSolid(brush) && (isVisible is null || isVisible(brush)))
+                solids.Add(brush);
 
-            AddOccluder(brush, min, max);
-        }
+        // The bounds need every face winding, which is most of this constructor's cost and independent per brush.
+        var bounds = new (bool Ok, Vector3 Min, Vector3 Max)[solids.Count];
+        Parallel.For(0, solids.Count, i =>
+        {
+            bool ok = VmapWinding.TryGetBounds(solids[i], out Vector3 min, out Vector3 max);
+            bounds[i] = (ok, min, max);
+        });
+        for (int i = 0; i < solids.Count; i++)
+            if (bounds[i].Ok)
+                AddOccluder(solids[i], bounds[i].Min, bounds[i].Max);
+    }
+
+    /// <summary>
+    /// A second culler over the same finished index with working memory of its own, so several threads can call
+    /// <see cref="Subtract"/> at once: one fork each.
+    /// </summary>
+    public VmapFaceCulling Fork() => new(this);
+
+    private VmapFaceCulling(VmapFaceCulling source)
+    {
+        _occluders = source._occluders;
+        _grid = source._grid;
     }
 
     /// <summary>
@@ -111,6 +129,8 @@ public sealed class VmapFaceCulling
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(regions);
+        _occluders = new();
+        _grid = new();
         if (regions.Count == 0)
             return;
 

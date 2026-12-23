@@ -83,7 +83,7 @@ public sealed partial class DecorRenderer
             Mesh = new QuadMesh { Size = new Vector2(2, 2) },
             MaterialOverride = new ShaderMaterial
             {
-                Shader = new Shader { Code = ContactShadowCode },
+                Shader = OwnShader(ContactShadowCode),
                 RenderPriority = -127
             },
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,

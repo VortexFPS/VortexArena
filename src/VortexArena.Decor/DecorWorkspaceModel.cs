@@ -642,9 +642,9 @@ public static class DecorWorkspaceModel
 
     /// <summary>
     /// Return all compatible kit profile/module/prop IDs from <see cref="DecorKitGeometry"/> for swapping
-    /// a piece of <paramref name="kind"/>, limited to what goes on the same sort of surface. Always includes <paramref name="currentProfileId"/> if known.
+    /// a piece of <paramref name="kind"/>, limited to what goes on the same sort of surface (<paramref name="target"/>). Always includes <paramref name="currentProfileId"/> if known.
     /// </summary>
-    public static IReadOnlyList<string> GetCompatibleSwapIds(DecorKitRuleKind kind, string? currentProfileId = null)
+    public static IReadOnlyList<string> GetCompatibleSwapIds(DecorKitRuleKind kind, string? currentProfileId = null, DecorTargetClass? target = null)
     {
         IReadOnlyList<string> baseList = kind switch
         {
@@ -656,6 +656,9 @@ public static class DecorWorkspaceModel
             DecorKitRuleKind.Prop => GeneralPropKitIds,
             _ => DecorKitGeometry.PropIds,
         };
+
+        if (kind == DecorKitRuleKind.Module && target == DecorTargetClass.Doorway)
+            baseList = baseList.Where(DecorKitGeometry.IsDoorFrame).ToArray();
 
         if (string.IsNullOrWhiteSpace(currentProfileId))
             return baseList;
@@ -768,7 +771,7 @@ public static class DecorWorkspaceModel
             allCount = Math.Max(1, ResolveScopedPieces(solution, piece.PieceId, DecorRefineScope.All).Count);
         }
 
-        IReadOnlyList<string> swaps = GetCompatibleSwapIds(piece.LayerKind, piece.ProfileOrModuleId);
+        IReadOnlyList<string> swaps = GetCompatibleSwapIds(piece.LayerKind, piece.ProfileOrModuleId, piece.TargetClass);
 
         return new DecorPieceExplanation(
             PieceId: piece.PieceId,

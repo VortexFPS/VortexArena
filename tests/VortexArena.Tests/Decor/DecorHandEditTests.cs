@@ -27,6 +27,8 @@ public sealed class DecorHandEditTests
 
         public DecorRecipeState Recipe => Doc.Decor.Recipe;
 
+        public DecorThemePack Theme => Catalog.TryGetById(Recipe.ThemeId, out var theme) ? theme : throw new InvalidOperationException();
+
         public DecorSolution Solve()
         {
             Assert.True(Catalog.TryGetById(Recipe.ThemeId, out var theme));
@@ -367,5 +369,131 @@ public sealed class DecorHandEditTests
 
         var solved = s.Solve();
         Assert.Equal(solved.SolutionFingerprint, DecorCacheCodec.Decode(DecorCacheCodec.Encode(solved)).SolutionFingerprint);
+    }
+
+    /// <summary>A decoration turned into brushes stops being generated, and nothing else in the map changes.</summary>
+    [Fact]
+    public void TurningPiecesIntoBrushesLeavesTheRestAlone()
+    {
+        var s = new Scene("cathedral");
+        s.Recipe.KeepCustomLights = true;
+        s.Shown = s.Solve();
+        foreach (var piece in new[] { s.Any(p => p.EmitsLight), s.Any(p => !p.EmitsLight), s.Shown.Pieces.First(p => p.TargetClass == DecorTargetClass.Doorway) })
+        {
+            var before = DecorSolver.Solve(s.Doc, MapInterpreter.Interpret(s.Doc), s.Theme, themeCatalog: s.Catalog, keepEditable: true);
+            Assert.True(DecorFreezeOps.BuildFreezePieceOp(s.Doc, piece).Apply(s.Doc));
+
+            // Read again from the saved text: the brushes are still known for what they are.
+            var doc = VmapText.Read(VmapText.Write(s.Doc));
+            var after = DecorSolver.Solve(doc, MapInterpreter.Interpret(doc), s.Theme, themeCatalog: s.Catalog, keepEditable: true);
+            Assert.Equal(before.Pieces.Where(p => p.PieceId != piece.PieceId).Select(p => (p.PieceId, p.AnchorPos, p.Mesh.ComputeGeometryHash())),
+                after.Pieces.Select(p => (p.PieceId, p.AnchorPos, p.Mesh.ComputeGeometryHash())));
+            Assert.Equal(0, DecorHandEdits.CountRemoved(doc.Decor.Recipe));
+            Assert.Equal(before.Lights.Where(l => l.SourcePieceId != piece.PieceId).Select(l => l.LightId), after.Lights.Select(l => l.LightId));
+        }
+    }
+
+    /// <summary>What a decoration became is drawn like one, and changing it does not call for reading the map again.</summary>
+    [Fact]
+    public void FormerDecorationsAreDrawnWithTheStyle()
+    {
+        var s = new Scene("cathedral");
+        int building = DecorFormerPieces.BuildingKey(s.Doc);
+        Assert.Empty(DecorFormerPieces.Build(s.Doc, s.Shown));
+        var piece = s.Any(p => !p.EmitsLight && !p.IsSoft);
+        var session = new VmapEditSession(s.Doc);
+        var op = DecorFreezeOps.BuildFreezePieceOp(s.Doc, piece);
+        Assert.True(session.Apply(op));
+        Assert.True(DecorSolver.TryApplyHandEdits(s.Shown, s.Recipe, out var now));
+
+        var coat = Assert.Single(DecorFormerPieces.Build(s.Doc, now));
+        Assert.DoesNotContain(now.Pieces, p => p.PieceId == piece.PieceId);
+        Assert.Equal((piece.RoomId, piece.District, piece.Mesh.MaterialName), (coat.RoomId, coat.District, coat.Mesh.MaterialName));
+        Assert.True(VmapWinding.TryGetBounds(s.Doc.FindBrush(op.CreatedBrushIds[0])!, out var low, out var high));
+        Assert.True(Vector3.Distance(low - new Vector3(.25f), coat.BoundsMin) < .01f && Vector3.Distance(high + new Vector3(.25f), coat.BoundsMax) < .01f);
+        var mesh = coat.Mesh;
+        Assert.Equal(12, mesh.TriangleCount);
+        // Painted like the piece it was.
+        var paint = Assert.Single(mesh.Colors.Distinct());
+        Assert.InRange(paint.X, piece.Mesh.Colors.Min(c => c.X) - .001f, piece.Mesh.Colors.Max(c => c.X) + .001f);
+        Assert.InRange(paint.Z, piece.Mesh.Colors.Min(c => c.Z) - .001f, piece.Mesh.Colors.Max(c => c.Z) + .001f);
+        for (int i = 0; i < mesh.Indices.Count; i += 3)
+        {
+            var (a, b, c) = (mesh.Vertices[mesh.Indices[i]], mesh.Vertices[mesh.Indices[i + 1]], mesh.Vertices[mesh.Indices[i + 2]]);
+            Assert.True(Vector3.Dot(Vector3.Cross(c - a, b - a), mesh.Normals[mesh.Indices[i]]) > 0);
+        }
+        Assert.Equal(building, DecorFormerPieces.BuildingKey(s.Doc));
+
+        // Another texture is the mapper's own choice, so the style's finish stays off that face.
+        s.Doc.FindBrush(op.CreatedBrushIds[0])!.Faces[0].Material = "textures/exx/floor01";
+        var coats = DecorFormerPieces.Build(s.Doc, now);
+        Assert.Equal(2, coats.Count);
+        Assert.NotEqual(piece.District, Assert.Single(coats, p => p.Mesh.MaterialName == "textures/exx/floor01").District);
+        Assert.Equal([coat.RoomId], DecorFormerPieces.ChangedRooms([coat], coats));
+        Assert.Equal(building, DecorFormerPieces.BuildingKey(s.Doc));
+
+        // A copy for the worker takes only the new brushes from the map, and is as good as a full one.
+        var earlier = DecorInterpretJob.Capture(new Scene("cathedral").Doc);
+        var copy = DecorInterpretJob.Recapture(earlier, s.Doc);
+        Assert.Equal(VmapText.Write(DecorInterpretJob.Capture(s.Doc)), VmapText.Write(copy));
+        Assert.Same(earlier.Brushes[0], copy.Brushes[0]);
+        Assert.DoesNotContain(copy.Brushes, b => ReferenceEquals(b, s.Doc.FindBrush(b.Id)));
+
+        // After the style was generated without the piece, undoing still shows it at once.
+        s.Shown = s.Solve();
+        Assert.DoesNotContain(s.Shown.Pieces, p => p.PieceId == piece.PieceId);
+        Assert.True(session.Undo());
+        Assert.True(DecorSolver.TryApplyHandEdits(s.Shown, s.Recipe, out var back));
+        Assert.Contains(back.Pieces, p => p.PieceId == piece.PieceId);
+        Assert.Empty(DecorFormerPieces.Build(s.Doc, back));
+        Assert.Equal(building, DecorFormerPieces.BuildingKey(s.Doc));
+
+        // A wall is part of the building.
+        s.Doc.Brushes[0].Faces[0].Material = "textures/exx/floor01";
+        Assert.NotEqual(building, DecorFormerPieces.BuildingKey(s.Doc));
+    }
+
+    /// <summary>Everyone editing the map gets the same brushes, the same light and the same recipe.</summary>
+    [Fact]
+    public void TurningAPieceIntoBrushesReachesTheOtherEditors()
+    {
+        Scene host = new("cathedral"), guest = new("cathedral");
+        var lamp = guest.Any(p => p.EmitsLight);
+
+        // The guest asks; the host decides on the numbers of the new brushes and light, and tells everyone.
+        // Its numbering is ahead of the guest's by one entity.
+        Assert.True(new CreateEntityOp("info_null", Vector3.Zero).Apply(host.Doc));
+        string asked = Assert.IsType<string>(VmapOpWire.Serialize(DecorFreezeOps.BuildFreezePieceOp(guest.Doc, lamp)));
+        var session = new VmapEditSession(host.Doc);
+        var op = Assert.IsType<FreezeDecorPieceOp>(VmapOpWire.Deserialize(asked, host.Doc));
+        Assert.True(session.Apply(op));
+        string told = Assert.IsType<string>(VmapOpWire.SerializeAfterApply(op, host.Doc));
+        Assert.True(Assert.IsType<FreezeDecorPieceOp>(VmapOpWire.Deserialize(told, guest.Doc)).Apply(guest.Doc));
+        host.Doc.Entities.RemoveAll(e => e.ClassName == "info_null");
+        Assert.Equal(VmapText.Write(host.Doc), VmapText.Write(guest.Doc));
+        Assert.True(op.CreatedLightEntityId > 0);
+
+        // Someone else asking for the same piece a moment later gets nothing.
+        Assert.False(session.Apply(VmapOpWire.Deserialize(asked, host.Doc)!));
+
+        // Undoing it tells them about the recipe too.
+        int told2 = 0;
+        session.DecorRestored += _ => told2++;
+        Assert.True(session.Undo());
+        Assert.Equal(1, told2);
+        Assert.Null(host.Doc.Decor.FindPieceOverride(lamp.PieceId));
+    }
+
+    [Fact]
+    public void AHandPlacedPieceCanBeTurnedIntoBrushes()
+    {
+        var s = new Scene();
+        s.Do(DecorHandEdits.Add(s.Doc, [DecorHandEdits.NewPlaced("crate_box", new(80, 100, 0), Vector3.UnitZ)]));
+        string id = s.Recipe.PlacedPieces[0].Id;
+        var op = DecorFreezeOps.BuildFreezePieceOp(s.Doc, s.Piece(id));
+        Assert.True(op.Apply(s.Doc));
+        Assert.Empty(s.Recipe.PlacedPieces);
+        Assert.All(op.CreatedBrushIds, b => Assert.True(s.Doc.FindBrush(b)!.IsFromDecoration));
+        Assert.False(DecorFreezeOps.BuildFreezePieceOp(s.Doc, s.Piece(id)).Apply(s.Doc));
     }
 }

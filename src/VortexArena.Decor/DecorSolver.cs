@@ -1545,8 +1545,12 @@ public static partial class DecorSolver
                     out DecorPieceOverride? ov, out string effProfile, out bool isPinned, out bool isSwapped))
                 continue;
 
-            if (!DecorKitGeometry.IsKnownModule(effProfile))
+            // A swap to something that would fill the opening leaves the frame as it was.
+            if (!DecorKitGeometry.IsKnownModule(effProfile) || isSwapped && !DecorKitGeometry.IsDoorFrame(effProfile))
+            {
                 effProfile = rule.ProfileOrModuleId;
+                isSwapped = false;
+            }
 
             ResolvePieceMaterial(ctx, rule.MaterialRole, out string matName, out DecorColorGrade grade);
             float relief = MathF.Min(rule.ReliefDepth, 8f);
@@ -2077,8 +2081,9 @@ public static partial class DecorSolver
         if (matchedOverride is not null)
         {
             // Its neighbours close up around a missing moulding or module. A free-standing piece leaves nothing to close,
-            // so it is generated all the same and ApplyHandEdits takes it out. That way nothing else moves.
-            if (matchedOverride.Removed && rule.Kind is (DecorKitRuleKind.Sweep or DecorKitRuleKind.Module))
+            // so it is generated all the same and ApplyHandEdits takes it out. That way nothing else moves. The same goes
+            // for a module that became brushes, which still fill its place.
+            if (matchedOverride.Removed && !matchedOverride.BecameBrushes && rule.Kind is (DecorKitRuleKind.Sweep or DecorKitRuleKind.Module))
                 return false;
 
             isPinned = matchedOverride.Pinned;
@@ -2092,7 +2097,7 @@ public static partial class DecorSolver
 
             // Pinned pieces always survive seed re-rolls, dial tweaks, style switches, and NoDecoration masks.
             // So do pieces that somebody moved, turned or resized, though these still have to fit where they were generated.
-            if ((isPinned || matchedOverride.IsPlacedByHand) && !matchedOverride.Removed)
+            if ((isPinned || matchedOverride.IsPlacedByHand) && !matchedOverride.Removed || matchedOverride.BecameBrushes)
                 return true;
         }
 

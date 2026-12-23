@@ -1163,6 +1163,34 @@ public sealed partial class EditorLighting : Node3D
     private static bool _sunSuppressed;
     private static float _savedSceneSunEnergy = 1f;
 
+    /// <summary>How brightly a world without light of its own is shown. Quake textures are painted dark, for light brighter than white.</summary>
+    public const float FullLight = 3f;
+
+    private static (Godot.Environment Env, Godot.Environment.AmbientSource Source, Color Colour, float Energy)? _beforeFullLight;
+
+    /// <summary>
+    /// Show a world that waits for a style's lights at full light instead of black. The style takes over an
+    /// untouched environment, so this has to be off before it applies its atmosphere.
+    /// </summary>
+    public static void ShowAtFullLight(Godot.Environment? env, bool on)
+    {
+        if (_beforeFullLight is { } was && (!on || was.Env != env))
+        {
+            _beforeFullLight = null;
+            if (GodotObject.IsInstanceValid(was.Env))
+            {
+                was.Env.AmbientLightSource = was.Source;
+                was.Env.AmbientLightColor = was.Colour;
+                was.Env.AmbientLightEnergy = was.Energy;
+            }
+        }
+        if (!on || env is null || _beforeFullLight.HasValue) return;
+        _beforeFullLight = (env, env.AmbientLightSource, env.AmbientLightColor, env.AmbientLightEnergy);
+        env.AmbientLightSource = Godot.Environment.AmbientSource.Color;
+        env.AmbientLightColor = Colors.White;
+        env.AmbientLightEnergy = FullLight;
+    }
+
     /// <summary>Put back the environment the match had before the editor imposed its own preset.</summary>
     public static void RestoreEnvironment()
     {

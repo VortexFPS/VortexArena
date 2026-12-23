@@ -147,7 +147,7 @@ public static class DecorHandEdits
         {
             foreach (var edit in next.PieceOverrides)
             {
-                if (!edit.Removed || !InRoom(edit, roomId)) continue;
+                if (!edit.Removed || edit.BecameBrushes || !InRoom(edit, roomId)) continue;
                 // Unless another shape was grown in its place.
                 if (PoseOf(shown, next, edit.PieceId) is { } pose &&
                     next.PlacedPieces.Exists(p => Vector3.DistanceSquared(p.Position, pose.Position) < 1)) continue;
@@ -158,7 +158,7 @@ public static class DecorHandEdits
     public static int CountRemoved(DecorRecipeState recipe, int? roomId = null)
     {
         ArgumentNullException.ThrowIfNull(recipe);
-        return recipe.PieceOverrides.Count(o => o.Removed && InRoom(o, roomId));
+        return recipe.PieceOverrides.Count(o => o.Removed && !o.BecameBrushes && InRoom(o, roomId));
     }
 
     /// <summary>Drops every edit by hand on the map: moves, removals, swaps, pins and added pieces.</summary>

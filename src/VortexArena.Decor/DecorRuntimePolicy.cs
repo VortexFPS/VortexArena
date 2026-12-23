@@ -136,6 +136,7 @@ public static class DecorRuntimePolicy
             DecorDeterministicHash.WriteString(hasher, po.PieceId ?? string.Empty);
             DecorDeterministicHash.WriteBool(hasher, po.Pinned);
             DecorDeterministicHash.WriteBool(hasher, po.Removed);
+            if (po.BecameBrushes) DecorDeterministicHash.WriteBool(hasher, true);
             DecorDeterministicHash.WriteString(hasher, po.SwapModuleOrPropId ?? string.Empty);
             DecorDeterministicHash.WriteVec3(hasher, po.NudgeOffset);
             DecorDeterministicHash.WriteFloat(hasher, po.YawOffsetDeg);

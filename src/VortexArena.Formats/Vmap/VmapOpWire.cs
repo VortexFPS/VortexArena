@@ -405,6 +405,11 @@ public static class VmapOpWire
                 AppendDecorState(sb, ds);
                 return sb.ToString();
 
+            case FreezeDecorPieceOp freeze:
+                sb.Append("decorfreeze ").Append(Escape(freeze.PieceId)).Append(' ').Append(Escape(freeze.KitId)).Append(' ');
+                AppendAddObjects(sb, freeze.Objects);
+                return sb.ToString();
+
             default:
                 // PasteOp is the one op with no verb of its own: its RESULT is what replicates, encoded as an
                 // AddObjectsOp by SerializeAfterApply once the ids exist.
@@ -427,6 +432,10 @@ public static class VmapOpWire
         if (op is PasteOp paste)
             return Serialize(AddObjectsOp.Capture(
                 doc, paste.CreatedBrushIds, paste.CreatedPatchIds, paste.CreatedEntityIds));
+
+        if (op is FreezeDecorPieceOp freeze)
+            return Serialize(new FreezeDecorPieceOp(freeze.PieceId, freeze.KitId, AddObjectsOp.Capture(
+                doc, freeze.CreatedBrushIds, [], freeze.Objects.CreatedEntityIds)));
 
         return Serialize(op);
     }
@@ -1033,6 +1042,12 @@ public static class VmapOpWire
                 case "decorstate":
                     return TryReadDecorState(tok);
 
+                case "decorfreeze":
+                    // The objects follow in the form an "add" of its own has.
+                    return tok.Length > 4 && tok[3] == "add" && ReadAddObjects(tok[3..]) is { } objects
+                        ? new FreezeDecorPieceOp(Unescape(tok[1]), Unescape(tok[2]), objects)
+                        : null;
+
                 default:
                     return null;
             }
@@ -1514,7 +1529,7 @@ public static class VmapOpWire
             DecorPieceOverride po = r.PieceOverrides[i];
             sb.Append(' ').Append(Escape(po.PieceId))
               .Append(' ').Append(po.Pinned ? 1 : 0)
-              .Append(' ').Append(po.Removed ? 1 : 0)
+              .Append(' ').Append(po.RemovedCode)
               .Append(' ').Append(Escape(po.SwapModuleOrPropId))
               .Append(' ');
             AppendVec(sb, po.NudgeOffset);
@@ -1638,7 +1653,7 @@ public static class VmapOpWire
         {
             string pieceId = Unescape(tok[at++]);
             bool pinned = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0;
-            bool removed = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0;
+            int removed = int.Parse(tok[at++], CultureInfo.InvariantCulture);
             string swapId = Unescape(tok[at++]);
             Vector3 nudge = ReadVec(tok, at);
             at += 3;
@@ -1649,7 +1664,7 @@ public static class VmapOpWire
             {
                 PieceId = pieceId,
                 Pinned = pinned,
-                Removed = removed,
+                RemovedCode = removed,
                 SwapModuleOrPropId = swapId,
                 NudgeOffset = nudge,
                 YawOffsetDeg = yaw,

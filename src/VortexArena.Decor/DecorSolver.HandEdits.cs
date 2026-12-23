@@ -369,14 +369,16 @@ public static partial class DecorSolver
             return bare;
         }
         if (!Bare(a).ContentEquals(Bare(b))) return false;
-        // Mouldings and modules meet their neighbours, so swapping one or bringing one back refits those too.
+        // Mouldings and modules meet their neighbours, so swapping one or bringing one back refits those too. One that became
+        // brushes still has its place among them, and comes back at once.
         static Dictionary<string, (string Swap, bool Gone)> Structure(DecorRecipeState r)
         {
             var found = new Dictionary<string, (string, bool)>(StringComparer.OrdinalIgnoreCase);
             foreach (var o in r.PieceOverrides)
             {
                 if (DecorPieceAnchorId.TryParse(o.PieceId, out var id) && DecorKitGeometry.IsKnownProp(id.ProfileOrModuleId)) continue;
-                if (o.SwapModuleOrPropId.Length > 0 || o.Removed) found[o.PieceId] = (o.SwapModuleOrPropId, o.Removed);
+                bool gone = o.Removed && !o.BecameBrushes;
+                if (o.SwapModuleOrPropId.Length > 0 || gone) found[o.PieceId] = (o.SwapModuleOrPropId, gone);
             }
             return found;
         }

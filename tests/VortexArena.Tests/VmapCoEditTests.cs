@@ -109,6 +109,8 @@ public class VmapCoEditTests
             new[] { new Vector2(0.25f, 0.5f), new Vector2(0.375f, 0.625f) }, 0.125f, 0.75f, 0.5f),
         new SetBlendRegionOp(
             new[] { new VmapBlendRegion(3, 1, 2, 2, 2) }, new[] { new byte[2 * 2 * 4] }),
+        new FreezeDecorPieceOp("room:1/module/3", "buttress", new AddObjectsOp(
+            [Box(new Vector3(0, 0, 0), new Vector3(8, 16, 64), id: 9)], [], [])),
     };
 
     [Theory]

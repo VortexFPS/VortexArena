@@ -447,7 +447,7 @@ public static class VmapText
                 sb.Append("  piece ")
                     .Append(Quote(po.PieceId)).Append(' ')
                     .Append(po.Pinned ? 1 : 0).Append(' ')
-                    .Append(po.Removed ? 1 : 0).Append(' ')
+                    .Append(po.RemovedCode).Append(' ')
                     .Append(Quote(po.SwapModuleOrPropId)).Append(' ');
                 Vec3(sb, po.NudgeOffset);
                 sb.Append(' ').Append(F(po.YawOffsetDeg)).Append(' ')
@@ -1180,7 +1180,7 @@ public static class VmapText
                         {
                             PieceId = tokens[i + 1],
                             Pinned = Int(tokens[i + 2], lineNumber) != 0,
-                            Removed = Int(tokens[i + 3], lineNumber) != 0,
+                            RemovedCode = Int(tokens[i + 3], lineNumber),
                             SwapModuleOrPropId = tokens[i + 4],
                             NudgeOffset = new Vector3(
                                 Float(tokens[i + 5], lineNumber),

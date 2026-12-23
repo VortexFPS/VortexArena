@@ -9,7 +9,8 @@ namespace VortexArena.Game;
 /// type fps; shot b.png"</c>. One launch can so check many pages, and that keys and clicks do what they should.
 ///
 /// <para>Steps, separated by semicolons: <c>wait N</c> (frames), <c>press KEY</c> (Godot's key name),
-/// <c>pad BUTTON</c> (a gamepad's: A, B, DpadDown, LeftShoulder), <c>type TEXT</c>, <c>move X Y</c>, <c>click X Y</c> (window pixels), <c>go TAB/PAGE</c> (the Vortex menu),
+/// <c>pad BUTTON</c> (a gamepad's: A, B, DpadDown, LeftShoulder, or LeftTrigger; <c>pad +A</c> only presses it,
+/// <c>pad -A</c> lets it go), <c>axis AXIS VALUE</c> (a stick: LeftX, LeftY, RightX, RightY; -1 to 1, until changed), <c>type TEXT</c>, <c>move X Y</c>, <c>click X Y</c> (window pixels), <c>go TAB/PAGE</c> (the Vortex menu),
 /// <c>run COMMAND</c> (the console), <c>shot FILE</c>. The game quits after the last one.</para>
 /// </summary>
 public sealed partial class MenuScript : Node
@@ -29,6 +30,11 @@ public sealed partial class MenuScript : Node
                 case "wait": await Frames(int.TryParse(rest, out int n) ? n : 30); continue;
                 case "press": Press(OS.FindKeycodeFromString(rest), '\0'); break;
                 case "pad": Pad(rest); break;
+                case "axis":
+                    string[] a = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (a.Length == 2 && Enum.TryParse(a[0], true, out JoyAxis axis) && float.TryParse(a[1], CultureInfo.InvariantCulture, out float v)) Axis(axis, v);
+                    else GD.PrintErr($"[MenuScript] bad step '{step}'");
+                    break;
                 case "type": foreach (char c in rest) Press(Key.None, c); break;
                 case "move": Point(rest, false); break;
                 case "click": Point(rest, true); break;
@@ -62,10 +68,19 @@ public sealed partial class MenuScript : Node
 
     private static void Pad(string button)
     {
+        bool[] edges = button.StartsWith('+') ? new[] { true } : button.StartsWith('-') ? new[] { false } : new[] { true, false };
+        button = button.TrimStart('+', '-');
+        if (button.ToLowerInvariant() is "lefttrigger" or "righttrigger")
+        {
+            foreach (bool down in edges) Axis(button[0] is 'l' or 'L' ? JoyAxis.TriggerLeft : JoyAxis.TriggerRight, down ? 1f : 0f);
+            return;
+        }
         if (!Enum.TryParse(button, true, out JoyButton b)) { GD.PrintErr($"[MenuScript] no gamepad button '{button}'"); return; }
-        foreach (bool down in new[] { true, false })
+        foreach (bool down in edges)
             Input.ParseInputEvent(new InputEventJoypadButton { ButtonIndex = b, Pressed = down, Pressure = down ? 1f : 0f });
     }
+
+    private static void Axis(JoyAxis axis, float value) => Input.ParseInputEvent(new InputEventJoypadMotion { Axis = axis, AxisValue = value });
 
     private static void Point(string at, bool click)
     {

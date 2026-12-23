@@ -1928,7 +1928,7 @@ public sealed class GameWorld
         if (!p.IsBot && Mutators.ByName("grappling_hook") is HookMutator hookMut && hookMut.Added)
         {
             // QC: string key = getcommandkey(_("offhand hook"), "+hook") — resolve the bound key name.
-            string hookKey = VortexArena.Engine.Console.BindTable.CommandKey("offhand hook", "+hook");
+            string hookKey = VortexArena.Engine.Console.BindHints.CommandKey("offhand hook", "+hook");
             // QC: "^3grappling hook^8 is enabled, press ^3<key>^8 to use it" (cl_hook.qc:11), appended raw (no
             // "Special gameplay tips:" header — that header belongs to the separate cache_mutatormsg line in QC
             // client/main.qc:1441, not to the BuildGameplayTipsString hook output, which is appended verbatim).
@@ -1943,7 +1943,7 @@ public sealed class GameWorld
         if (!p.IsBot && Mutators.ByName("offhand_blaster") is OffhandBlasterMutator offhandMut && offhandMut.Added)
         {
             // QC: string key = getcommandkey(_("offhand hook"), "+hook").
-            string offhandKey = VortexArena.Engine.Console.BindTable.CommandKey("offhand hook", "+hook");
+            string offhandKey = VortexArena.Engine.Console.BindHints.CommandKey("offhand hook", "+hook");
             // QC: "^3offhand blaster^8 is enabled, press ^3%s^8 to use it" (cl_offhand_blaster.qc:9).
             Commands.ChatToPlayer?.Invoke(p,
                 $"^3offhand blaster^8 is enabled, press ^3{offhandKey}^8 to use it");
@@ -2009,7 +2009,7 @@ public sealed class GameWorld
         //   3. per-client delivery (QC SendWelcomeMessage is sent per-client, not bprinted) — so it does not
         //      re-spam every already-connected player on each new join.
         string desc = CampaignLevelDescription(Campaign.Name, Campaign.Level);
-        string jumpKey = VortexArena.Engine.Console.BindTable.CommandKey("jump", "+jump");
+        string jumpKey = VortexArena.Engine.Console.BindHints.CommandKey("jump", "+jump");
         // QC: " ^BG%s\n\n" + "^BGPress ^F2%s^BG to enter the game". The dialog's \n\n becomes " — " on the one
         // chat line; the description is shown only when the level actually carries one (QC's _LEVEL_DESC is the
         // shortdesc, which can be empty).

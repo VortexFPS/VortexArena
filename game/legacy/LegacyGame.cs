@@ -1956,7 +1956,9 @@ public partial class LegacyGame : Node
                 down = m.Pressed;
                 break;
             default:
-                return;
+                key = LegacyKeyMap.PadNumber(@event, out down);
+                if (key < 0) return;
+                break;
         }
         if (key >= 0 && session.Host is { Initialized: true } host && host.InputEvent(down ? 0 : 1, key, character))
         {
@@ -1973,6 +1975,8 @@ public partial class LegacyGame : Node
         if (_session is null || command.Length is 0 or > 1024) return;
         _session.Console.AddText(command + "\n");
     }
+
+    private double _padLookAt;
 
     private LegacyInput SampleInput(LegacyClientSession session)
     {
@@ -2003,10 +2007,10 @@ public partial class LegacyGame : Node
         else if (focus)
         {
             // The bind table folds +forward/+back into one axis, and so on; opposite keys cancel either way.
-            held.Forward |= BindTable.Forward > 0;
-            held.Back |= BindTable.Forward < 0;
-            held.MoveRight |= BindTable.Side > 0;
-            held.MoveLeft |= BindTable.Side < 0;
+            held.Forward |= BindTable.KeyForward > 0;
+            held.Back |= BindTable.KeyForward < 0;
+            held.MoveRight |= BindTable.KeySide > 0;
+            held.MoveLeft |= BindTable.KeySide < 0;
             held.Attack |= _tapLatch.Sample(BindTable.MoveButton.Attack);
             held.Jump |= _tapLatch.Sample(BindTable.MoveButton.Jump);
             held.Button3 |= _tapLatch.Sample(BindTable.MoveButton.Attack2);  // +fire2
@@ -2041,12 +2045,32 @@ public partial class LegacyGame : Node
             }
         }
 
+        double now = Now;
+        float since = (float)Math.Clamp(now - _padLookAt, 0, 0.1);
+        _padLookAt = now;
+        if (focus && !state.WantsMouseMove)
+        {
+            (float yaw, float pitch) = PadInput.Look(since);
+            if (yaw != 0f || pitch != 0f)
+            {
+                float scale = float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1;
+                QcVector v = state.ViewAngles;
+                state.ViewAngles = new QcVector(Math.Clamp(v.X + pitch * scale, Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90)), v.Y + yaw * scale, v.Z);
+            }
+        }
+
         LegacyMoveSpeeds speeds = new()
         {
             Forward = Positive(cvars, "cl_forwardspeed", 400), Back = Positive(cvars, "cl_backspeed", 400), Side = Positive(cvars, "cl_sidespeed", 350),
             Up = Positive(cvars, "cl_upspeed", 400), SpeedKey = Positive(cvars, "cl_movespeedkey", 2),
         };
         LegacyInputMath.Move(held, speeds, out float forward, out float side, out float up);
+        if (focus)
+        {
+            // The stick adds to the keys, but not past what the keys alone can ask for.
+            forward = Math.Clamp(forward + BindTable.StickForward * speeds.Forward, Math.Min(forward, -speeds.Back), Math.Max(forward, speeds.Forward));
+            side = Math.Clamp(side + BindTable.StickSide * speeds.Side, Math.Min(side, -speeds.Side), Math.Max(side, speeds.Side));
+        }
         LegacyInput input = new()
         {
             ForwardMove = forward, SideMove = side, UpMove = up, Buttons = LegacyInputMath.Buttons(held, focus), Impulse = _pendingImpulse,

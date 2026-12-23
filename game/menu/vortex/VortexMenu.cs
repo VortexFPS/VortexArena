@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Input;
+using VortexArena.Engine.Console;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Game.Menu.Stage;
 
@@ -435,18 +437,6 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     {
         if (!OnTop || !IsVisibleInTree())
             return;
-        bool? pad = e switch
-        {
-            InputEventJoypadButton { Pressed: true } => true,
-            InputEventJoypadMotion m when Mathf.Abs(m.AxisValue) > 0.5f => true,
-            InputEventKey { Pressed: true } or InputEventMouseButton { Pressed: true } => false,
-            _ => null,
-        };
-        if (pad is { } p && p != Vx.OnPad)
-        {
-            Vx.OnPad = p;
-            RefreshHints();
-        }
         if (Vx.NavFrom(e, GetViewport()) is { } now && now != Vx.KeyNav)
         {
             Vx.KeyNav = now;
@@ -688,13 +678,15 @@ public sealed partial class VxHints : Control
     private readonly VortexMenu _menu;
     private IReadOnlyList<(string Key, string Text)> _keys = Array.Empty<(string, string)>();
     private string _status = "";
-    private bool _pad, _fps;
+    private bool _fps;
+    private int _version = -1;
 
     public VxHints(VortexMenu menu) { _menu = menu; MouseFilter = MouseFilterEnum.Ignore; }
 
     public void Refresh()
     {
-        _keys = _menu.CurrentPage?.Hints() ?? Array.Empty<(string, string)>();
+        _version = BindHints.Version;
+        _keys = BindHints.Shown && _menu.CurrentPage is { } page ? page.Hints() : Array.Empty<(string, string)>();
         if (Vx.OnPad)
         {
             // The same actions by their gamepad buttons; what only a keyboard can do is left out.
@@ -708,13 +700,16 @@ public sealed partial class VxHints : Control
 
     private static string? PadName(string key) => key switch
     {
-        "Enter" => "A", "Esc" => "B", "Q" => "LB", "E" => "RB", "PgUp" => "LT", "PgDn" => "RT",
+        "Enter" => BindHints.Label(GamepadKeys.A), "Esc" => BindHints.Label(GamepadKeys.B),
+        "Q" => BindHints.Label(GamepadKeys.LeftShoulder), "E" => BindHints.Label(GamepadKeys.RightShoulder),
+        "PgUp" => BindHints.Label(GamepadKeys.LeftTrigger), "PgDn" => BindHints.Label(GamepadKeys.RightTrigger),
         "Up" or "Down" or "Left" or "Right" => key,
         _ => null,
     };
 
     public void Tick()
     {
+        if (_version != BindHints.Version) Refresh();
         string s = _menu.CurrentPage?.Status() ?? "";
         bool fps = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_showfps") > 0f;
         if (s == _status && fps == _fps) return;

@@ -39,8 +39,8 @@ public static class Vx
     /// <summary>True once the keyboard or a gamepad is what moves around the menu; focus is only drawn then.</summary>
     public static bool KeyNav { get; set; }
 
-    /// <summary>True while a gamepad is what the player last used: the key hints then name its buttons.</summary>
-    public static bool OnPad { get; set; }
+    /// <summary>True while key hints name a gamepad's buttons: it was used last, or the player always wants them.</summary>
+    public static bool OnPad => VortexArena.Engine.Console.BindHints.For == VortexArena.Common.Input.InputDevice.Gamepad;
 
     /// <summary>What an input says about <see cref="KeyNav"/>: true for keys and gamepad, false for the mouse, null for neither.</summary>
     public static bool? NavFrom(InputEvent e, Viewport view) => e switch

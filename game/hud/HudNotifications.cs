@@ -208,14 +208,14 @@ public sealed class HudNotifications
     /// <c>+use</c> (CTF flag-pass request / vehicle enter / onslaught teleport, key <c>f</c>), <c>weapon_drop</c>
     /// (the drop-weapon bind that primes/throws the nade, keys <c>g</c>/<c>BACKSPACE</c>) and <c>+jump</c>
     /// (spectator join, <c>SPACE</c>). When no key is bound,
-    /// <see cref="VortexArena.Engine.Console.BindTable.CommandKey"/> returns the descriptive fallback (Base's
+    /// <see cref="VortexArena.Engine.Console.BindHints.CommandKey"/> returns the descriptive fallback (Base's
     /// <c>_("drop flag")</c>/<c>_("throw nade")</c>/<c>_("jump")</c>).
     /// </summary>
     private static string ResolveKeyBind(string token) => token switch
     {
-        "pass_key" => VortexArena.Engine.Console.BindTable.CommandKey("drop flag", "+use"),
-        "nade_key" => VortexArena.Engine.Console.BindTable.CommandKey("throw nade", "weapon_drop"),
-        "join_key" => VortexArena.Engine.Console.BindTable.CommandKey("jump", "+jump"),
+        "pass_key" => VortexArena.Engine.Console.BindHints.CommandKey("drop flag", "+use"),
+        "nade_key" => VortexArena.Engine.Console.BindHints.CommandKey("throw nade", "weapon_drop"),
+        "join_key" => VortexArena.Engine.Console.BindHints.CommandKey("jump", "+jump"),
         _ => "",
     };
 

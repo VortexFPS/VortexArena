@@ -1,4 +1,6 @@
 using Godot;
+using VortexArena.Common.Input;
+using VortexArena.Engine.Console;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Particles;
 using VortexArena.Engine.Simulation;
@@ -44,8 +46,25 @@ public static class ClientSettings
         MenuState.Cvars.Register("cl_spawn_near_teammate", "1", CvarFlags.Save,
             "Toggle relocation near teammates when the server uses per-client spawn preferences.");
         RegisterParticleDefaults(MenuState.Cvars);
+        RegisterGamepadDefaults(MenuState.Cvars);
         Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);
         ApplyTextureCompression();
+    }
+
+    /// <summary>The gamepad (read by <see cref="GamepadSettings"/>) and which key hints to show.</summary>
+    private static void RegisterGamepadDefaults(CvarService c)
+    {
+        void Add(string name, string value, string help) => c.Register(name, value, CvarFlags.Save, help);
+        Add(GamepadSettings.EnableCvar, "1", "use a gamepad, in the menu and in matches");
+        Add(GamepadSettings.LookHCvar, "250", "how fast the look stick turns left and right when fully pushed, in degrees per second (0 to 1080)");
+        Add(GamepadSettings.LookVCvar, "150", "how fast the look stick looks up and down when fully pushed, in degrees per second (0 to 1080)");
+        Add(GamepadSettings.MoveZoneCvar, "0.15", "how far the movement stick can be from its middle before it counts, as a part of its whole way (0 to 0.9)");
+        Add(GamepadSettings.LookZoneCvar, "0.12", "how far the look stick can be from its middle before it counts, as a part of its whole way (0 to 0.9)");
+        Add(GamepadSettings.CurveCvar, "2", "response of the look stick: 1 turns in step with the stick, more is slower near the middle for finer aim (1 to 4)");
+        Add(GamepadSettings.InvertCvar, "0", "push the look stick up to look down");
+        Add(GamepadSettings.SwapCvar, "0", "move with the right stick and look with the left one");
+        Add(GamepadSettings.VibrationCvar, "0.5", "how strongly the gamepad shakes when you are hurt (0 is off, 1 is full)");
+        Add(BindHints.ModeCvar, "auto", "which key hints to show: auto (for the device used last), keyboard, gamepad or none");
     }
 
     /// <summary>

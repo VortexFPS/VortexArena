@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Input;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Console;
 using VortexArena.Game.Console;
@@ -303,7 +304,7 @@ public partial class QcKeyBinder : MenuListBox
     private void KeyGrabbed(InputEvent ev)
     {
         EndGrab();
-        if (ev is InputEventKey { Keycode: Key.Escape }) return;
+        if (ev is InputEventKey { Keycode: Key.Escape } or InputEventJoypadButton { ButtonIndex: JoyButton.Start }) return;
         // "forbid these keys from being bound in the menu"
         if (ev is InputEventKey { Keycode: Key.Capslock or Key.Numlock })
         {
@@ -335,7 +336,8 @@ public partial class QcKeyBinder : MenuListBox
             for (int j = 2; j < parts.Length; j++)
                 UnbindAll(KeysFor(parts[j]));
         }
-        List<string> keys = KeysFor(func);
+        // Two on the keyboard and mouse, and two on the gamepad: binding a button must not cost the player a key.
+        List<string> keys = KeysFor(func).FindAll(k => GamepadKeys.IsPad(k) == GamepadKeys.IsPad(key));
         if (keys.Count >= MaxKeysPerFunction) UnbindAll(keys);
         BindTable.Bind(key, func);
         MenuState.SaveUserConfig();
@@ -346,7 +348,7 @@ public partial class QcKeyBinder : MenuListBox
     public override void _Input(InputEvent ev)
     {
         if (!Grabbing) return;
-        bool press = ev is InputEventKey { Pressed: true, Echo: false } || ev is InputEventMouseButton { Pressed: true };
+        bool press = ev is InputEventKey { Pressed: true, Echo: false } || ev is InputEventMouseButton { Pressed: true } || PadInput.KeyOf(ev, out bool down) is not null && down;
         if (!press) return;
         GetViewport().SetInputAsHandled();
         KeyGrabbed(ev);

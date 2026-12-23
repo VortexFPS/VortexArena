@@ -510,6 +510,9 @@ public partial class Shell : Node
             }
         };
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu
+        // Last, whatever is added later: it must see an event before the menu, the console and the match do.
+        if (!s_isHeadless)
+            AddChild(new PadInput { Name = "Gamepad" }, false, InternalMode.Back);
         _menuVisible = _menu.IsOpen;
 
         MouseCapture.SetWantCapture(false); // at the menu the cursor is free

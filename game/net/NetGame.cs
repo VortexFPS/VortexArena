@@ -3626,6 +3626,7 @@ public sealed partial class NetGame : Node3D
         if (_client is not null)
             _client.OnslaughtRadarRequested += ToggleClickRadar;
         ConsoleState.Opened += ReleaseRadarBind;
+        PadInput.WantsKeys = () => PadTypesKeys;
 
         // 3D in-world waypoint sprites (QC Draw_WaypointSprite): floating objective/ping markers projected through
         // the first-person camera, on their OWN layer BELOW the HUD panels (Layer 3 < the HUD's 4/5) so the
@@ -5090,6 +5091,7 @@ public sealed partial class NetGame : Node3D
     public override void _ExitTree()
     {
         ConsoleState.Opened -= ReleaseRadarBind;
+        PadInput.WantsKeys = null;
         ResetMapLighting();
         CaptureGate.DecorPending = false;
         _loadPrewarmer?.Dispose();
@@ -5157,7 +5159,8 @@ public sealed partial class NetGame : Node3D
         _fullHud?.TickFrame(delta);
         _damageText?.TickFrame(delta);
         _hud?.TickFrame(delta);
-        // The live radar is a sibling of the scoreboard, outside HudManager's panel list.
+        // Neither the scoreboard nor the live radar is in HudManager's panel list, so nobody else drives them.
+        _scoreboard?.DriveFrame(delta);
         if (_radar is { Visible: true })
         {
             _radar.LoadConfig(_radar.GetViewportRect().Size, _fullHud?.HudFadeAlpha ?? 1f,
@@ -5529,6 +5532,7 @@ public sealed partial class NetGame : Node3D
         // audited contract); dt = the conditioned display-interval estimate for m_smoothdt's yaw-channel
         // conditioning (see FlushMouseLook).
         FlushMouseLook(rawDt, dt);
+        ApplyPadLook(dt);
 
         // slowmo / host_timescale: the CLIENT-side time accumulators (input cadence + render clock) scale by the
         // SAME factor the server applies to its sim (ServerNet.StepWorld → SimulationLoop.TimeScale), so the player's
@@ -6375,7 +6379,10 @@ public sealed partial class NetGame : Node3D
 
             int health = _client.Health;
             if (_prevHealth >= 0 && health < _prevHealth)
+            {
                 _viewEffects.ReportDamage(_prevHealth - health);
+                if (_client.SpectateeStatus == 0) PadInput.Hurt(_prevHealth - health);
+            }
             _prevHealth = health;
             // Observing/spectating (spectatee_status != 0) suppresses the death-fade like the pre-spawn window:
             // a free-fly observer has Health 0 (would otherwise ramp the death fade), and a follower's copied
@@ -8743,7 +8750,7 @@ public sealed partial class NetGame : Node3D
             _scoreboard.RespawnServerTime = _client.LatestServerTime;
             // QC scoreboard.qc:2792 getcommandkey(_("jump"), "+jump"): show the actual key bound to +jump in the
             // "press X to respawn" line, falling back to the literal "jump" when nothing is bound.
-            _scoreboard.RespawnJumpKey = VortexArena.Engine.Console.BindTable.CommandKey("jump", "+jump");
+            _scoreboard.RespawnJumpKey = VortexArena.Engine.Console.BindHints.CommandKey("jump", "+jump");
             // QC Scoreboard_AccuracyStats_WouldDraw (scoreboard.qc:1864): suppress the accuracy block during warmup.
             if (_scoreboard.MatchWarmup != _client.MatchWarmup)
             {
@@ -9315,7 +9322,8 @@ public sealed partial class NetGame : Node3D
         // held +attack the moment the prompt closes).
         if (!ConsoleState.IsOpen && !GetTree().Paused && !MinigameMenuOpen
             && !VortexArena.Game.Hud.ChatPrompt.IsOpen
-            && @event is InputEventKey or InputEventMouseButton)
+            && (@event is InputEventKey or InputEventMouseButton
+                || PadInput.KeyOf(@event, out bool padDown) is not null && !(padDown && MouseCapture.MenuWantsCursor)))
         {
             if (_fullHud?.GetPanel<QuickMenuPanel>() is { IsOpen: true } quickMenu)
             {
@@ -9424,6 +9432,32 @@ public sealed partial class NetGame : Node3D
         _viewAngles.X += my * sens * MPitch();
         _viewAngles.X = Mathf.Clamp(_viewAngles.X, _pitchMinCv, _pitchMaxCv);
     }
+
+    /// <summary>The gamepad's look stick, on top of the mouse and held back by the same things. It turns at a speed, so
+    /// this needs the frame's length and none of the mouse's sensitivity; a zoomed view slows it as it slows the mouse.</summary>
+    private void ApplyPadLook(float dt)
+    {
+        if (!GameplayInputActive || MouseCapture.MenuWantsCursor || CameraTrace.Active || _client is not { MatchIntermission: false } client)
+            return;
+        (float yaw, float pitch) = PadInput.Look(MathF.Min(dt, 0.1f));
+        if (yaw == 0f && pitch == 0f)
+            return;
+        if (client is { IsObserving: false, SpectatingNetId: 0, ActiveViewLocation: { } region } && !ObserverCamera.Active)
+        {
+            // A side view: the stick moves the aiming point, a whole screen in the time it takes to turn half around.
+            if (region.FreeAim)
+                _viewLocationCursor = (_viewLocationCursor + new Vector2(-yaw, pitch) / 180f).Clamp(Vector2.Zero, Vector2.One);
+            if (region.SideScroll)
+                return;
+        }
+        float scale = _view.SensitivityScale;
+        _viewAngles.Y += yaw * scale;
+        _viewAngles.X = Mathf.Clamp(_viewAngles.X + pitch * scale, _pitchMinCv, _pitchMaxCv);
+    }
+
+    /// <summary>True while something is open that takes keys and knows nothing of a gamepad (<see cref="PadInput"/>).</summary>
+    private bool PadTypesKeys => ChatPrompt.IsOpen || _fullHud?.MapVote.Visible == true || MinigameMenuOpen || QuickMenuOpen
+                                 || _scoreboard is { UiInputActive: true };
 
     /// <summary>
     /// QC client/mapvoting.qc <c>MapVote_InputEvent</c>: feed a keyboard/mouse event to the showing map-vote

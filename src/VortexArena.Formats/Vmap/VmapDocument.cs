@@ -19,12 +19,13 @@ public sealed class VmapDocument
 {
     /// <summary>
     /// Highest on-disk format version this build can read. 1 was the JSON sections, 2 added painted blend
-    /// maps to them, 3 is the single text file (<see cref="VmapText"/>) and is what gets written.
+    /// maps to them, 3 is the single text file (<see cref="VmapText"/>), 4 adds compiled meshes to it. A
+    /// document without meshes is still written as 3, so an older build can open it.
     ///
     /// The older two are still READ — see <c>VmapPackage.ReadFromDirectory</c> — because a mapper with saves
     /// on disk should not lose them to a format change.
     /// </summary>
-    public const int CurrentFormatVersion = 3;
+    public const int CurrentFormatVersion = 4;
 
     /// <summary>Format version this document was loaded from (or <see cref="CurrentFormatVersion"/> when built in memory).</summary>
     public int FormatVersion { get; set; } = CurrentFormatVersion;
@@ -37,6 +38,12 @@ public sealed class VmapDocument
 
     /// <summary>Bezier patch meshes (Q3 patchDef2/patchDef3 and BSP <c>BspFaceType.Patch</c> faces).</summary>
     public List<VmapPatch> Patches { get; } = new();
+
+    /// <summary>
+    /// Models that were compiled into the source <c>.bsp</c> (terrain, rocks, crates, plants). Empty on a map
+    /// that has none, and omitted completely from <see cref="VmapText"/> output then.
+    /// </summary>
+    public List<VmapMesh> Meshes { get; } = new();
 
     /// <summary>
     /// Entities, including <c>worldspawn</c> at index 0 by convention. A brush entity (func_door, trigger_*)
@@ -638,14 +645,40 @@ public sealed class VmapBrush
     /// <summary>The bounding faces (>= 4 for a closed volume).</summary>
     public List<VmapFace> Faces { get; } = new();
 
+    /// <summary>The polygons these faces enclosed when last asked for. <see cref="VmapWinding"/> checks and renews it.</summary>
+    internal VmapWinding.BrushOutline? Outline;
+
     /// <summary>
     /// True when this brush is a q3map2 DETAIL brush (does not seal the world / take part in vis).
     /// Detail brushes are the primary detection signal for ornament amplification (design doc §9.1).
     /// </summary>
     public bool IsDetail { get; set; }
 
-    /// <summary>Brush-wide Q3 NATIVE content flags (union of the faces' content flags at import time).</summary>
+    /// <summary>Brush-wide Q3 NATIVE content flags, those of the shader the compiler chose for the whole brush. Zero means
+    /// that nobody has set any, and such a brush is solid.</summary>
     public int ContentFlags { get; set; }
+
+    /// <summary>
+    /// What <see cref="ContentFlags"/> holds for a brush that the compiler left without contents, such as a grate or a
+    /// sheet of light with a <c>nodrawnonsolid</c> side. One walks through it, so it must not read as "not set". The
+    /// translucent bit blocks nothing.
+    /// </summary>
+    public const int NoContents = 0x2000_0000;
+
+    /// <summary>
+    /// Settles a brush read from a file. Older imports wrote 0 for a brush without contents. The editor has never
+    /// written 0, so a brush with that and a side one walks through is such a brush.
+    /// </summary>
+    internal void MarkNoContents()
+    {
+        if (ContentFlags != 0) return;
+        foreach (VmapFace f in Faces)
+        {
+            if (!IsPassable(f.SurfaceFlags, f.ContentFlags)) continue;
+            ContentFlags = NoContents;
+            return;
+        }
+    }
 
     /// <summary>
     /// Which inline brush model owns this brush: 0 = worldspawn, N = the entity whose <c>model</c> is "*N".
@@ -707,6 +740,8 @@ public sealed class VmapBrush
             return true;
         if (material.Equals("noshader", StringComparison.OrdinalIgnoreCase))
             return true;
+        if (IsWarpzoneWindow(material))
+            return false;
         ReadOnlySpan<char> m = material.AsSpan();
         int slash = m.LastIndexOf('/');
         ReadOnlySpan<char> leaf = slash >= 0 ? m[(slash + 1)..] : m;
@@ -721,6 +756,32 @@ public sealed class VmapBrush
             || leaf.StartsWith("areaportal", StringComparison.OrdinalIgnoreCase)
             || leaf.StartsWith("origin", StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// True for the opening of a warpzone, through which the place it leads to is seen. The plain one is named like
+    /// the tool shaders (<c>common/warpzone</c>), yet it is drawn.
+    /// </summary>
+    public static bool IsWarpzoneWindow(string? material)
+        => !string.IsNullOrEmpty(material)
+            && (material.EndsWith("common/warpzone", StringComparison.OrdinalIgnoreCase)
+                || material.EndsWith("effects_warpzone/wavy", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>True when a face of this brush is a <see cref="IsWarpzoneWindow">warpzone's opening</see>, so it
+    /// hides nothing even though the compiler called the brush solid.</summary>
+    public bool HasWarpzoneWindow()
+    {
+        foreach (VmapFace f in Faces)
+            if (IsWarpzoneWindow(f.Material))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// True for a face or sheet that one walks straight through (<c>surfaceparm nonsolid</c>): a beam of light, the glow
+    /// round a warpzone, a jump pad's column, ivy, a logo laid on a wall. It is drawn, but it is no wall or floor, and it
+    /// casts no baked shadow.
+    /// </summary>
+    public static bool IsPassable(int surfaceFlags, int contentFlags) => (surfaceFlags & 0x4000) != 0 && (contentFlags & 1) == 0;
 
     /// <summary>
     /// Deep copy, used by the editor's undo journal to snapshot a brush before an op mutates it. Undo by

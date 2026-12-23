@@ -75,6 +75,11 @@ public sealed partial class EditorDecorStylePanel : Control
     private readonly DialSliderRow _warmthSlider;
     private readonly DialSliderRow _brightnessSlider;
 
+    private readonly Label _districtsHeader;
+    private readonly EditorHudButton[] _districtButtons = new EditorHudButton[8];
+    private readonly DialSliderRow _teamSlider;
+    private VmapDocument? _teamsOf;
+
     private readonly Label _lightingHeader;
     private readonly EditorHudButton[] _pathButtons = new EditorHudButton[3];
     private readonly EditorHudButton[] _qualityButtons = new EditorHudButton[3];
@@ -238,14 +243,14 @@ public sealed partial class EditorDecorStylePanel : Control
         _variantHeaderRow = new HBoxContainer { Name = "VariantHeaderRow", MouseFilter = MouseFilterEnum.Ignore };
         variantCol.AddChild(_variantHeaderRow);
 
-        _variantTitleLabel = MakeSectionHeader("VARIANT (WHEEL TO FLIP)", EditorHudPalette.DimText);
+        _variantTitleLabel = MakeSectionHeader("COLOR SCHEME (WHEEL TO FLIP)", EditorHudPalette.DimText);
         _variantTitleLabel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         _variantHeaderRow.AddChild(_variantTitleLabel);
 
         _prevVariantBtn = new EditorHudButton("‹", icon: null, compact: true, scale: _hudScale)
         {
             Name = "PrevVariantButton",
-            TooltipText = "Previous variant",
+            TooltipText = "Previous color scheme",
         };
         _prevVariantBtn.Pressed += () => StepActiveVariant(-1);
         _variantHeaderRow.AddChild(_prevVariantBtn);
@@ -253,7 +258,7 @@ public sealed partial class EditorDecorStylePanel : Control
         _nextVariantBtn = new EditorHudButton("›", icon: null, compact: true, scale: _hudScale)
         {
             Name = "NextVariantButton",
-            TooltipText = "Next variant",
+            TooltipText = "Next color scheme",
         };
         _nextVariantBtn.Pressed += () => StepActiveVariant(1);
         _variantHeaderRow.AddChild(_nextVariantBtn);
@@ -312,7 +317,7 @@ public sealed partial class EditorDecorStylePanel : Control
         _seedInput = new LineEdit
         {
             PlaceholderText = "Seed",
-            TooltipText = "Type a seed. Enter sets placement only. Pristine and Reclaimed generate all six dials and a variant from this seed. Leave blank for a fresh roll.",
+            TooltipText = "Type a seed. Enter sets placement only. Pristine and Reclaimed generate all six dials and a color scheme from this seed. Leave blank for a fresh roll.",
             MaxLength = 11, SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
         _seedInput.TextSubmitted += value =>
@@ -326,7 +331,7 @@ public sealed partial class EditorDecorStylePanel : Control
             bool aged = i == 1;
             var button = new EditorHudButton(aged ? "Reclaimed" : "Pristine", icon: null, compact: true, scale: _hudScale)
             {
-                TooltipText = "Generate a variant and six new dial values. Keeps room edits, pins and preservation settings. Undo as one change.",
+                TooltipText = "Generate a color scheme and six new dial values. Keeps room edits, pins and preservation settings. Undo as one change.",
             };
             button.Pressed += () =>
             {
@@ -376,6 +381,42 @@ public sealed partial class EditorDecorStylePanel : Control
 
         _inspectorContent.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
 
+        // ---- Which rooms share a district ----
+        _districtsHeader = MakeSectionHeader("DISTRICTS", EditorHudPalette.DimText);
+        _inspectorContent.AddChild(_districtsHeader);
+        var districts = new HFlowContainer { Name = "DistrictModes", MouseFilter = MouseFilterEnum.Ignore };
+        _inspectorContent.AddChild(districts);
+        AddDistricts(DecorDistrictMode.Auto, "Auto", "By side on a map with team bases, by area on any other.");
+        AddDistricts(DecorDistrictMode.Area, "Area", "Rooms that open into each other share a district. Doors and narrow ways part them.");
+        AddDistricts(DecorDistrictMode.Room, "Room", "Every room gets a district unlike the one next door.");
+        AddDistricts(DecorDistrictMode.Floor, "Floor level", "By the height of the floor: cellars, main floor, upper decks.");
+        AddDistricts(DecorDistrictMode.Ceiling, "Ceiling height", "By the height of the room: low passages, rooms, halls.");
+        AddDistricts(DecorDistrictMode.Quadrant, "Quadrant", "By the corner of the map a room lies in.");
+        AddDistricts(DecorDistrictMode.Side, "Sides", "Both bases alike, and the middle of the map apart from them.");
+        AddDistricts(DecorDistrictMode.Single, "One style", "The first district of the style everywhere.");
+
+        void AddDistricts(DecorDistrictMode mode, string label, string hint)
+        {
+            var button = new EditorHudButton(label, icon: null, compact: true, scale: _hudScale) { TooltipText = hint };
+            button.Pressed += () =>
+            {
+                if (_document is null || _document.Decor.Recipe.Districts == mode) return;
+                OpSubmitted?.Invoke(DecorWorkspaceModel.BuildSetDistrictsOp(_document, districts: mode));
+            };
+            districts.AddChild(button);
+            _districtButtons[(int)mode] = button;
+        }
+
+        _teamSlider = new DialSliderRow("Team colors", 0f, 1f, 0.05f, FormatPercent, v =>
+        {
+            if (!_syncingUi && _document is not null)
+                OpSubmitted?.Invoke(DecorWorkspaceModel.BuildSetDistrictsOp(_document, teamColours: v));
+        });
+        _teamSlider.Root.TooltipText = "How strongly each team's side is painted and lit in its color.";
+        _inspectorContent.AddChild(_teamSlider.Root);
+
+        _inspectorContent.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
+
         _lightingHeader = MakeSectionHeader("MAP LIGHTING", EditorHudPalette.DimText);
         _inspectorContent.AddChild(_lightingHeader);
         var paths = new HFlowContainer();
@@ -386,9 +427,9 @@ public sealed partial class EditorDecorStylePanel : Control
 
         _qualityRow = new HFlowContainer { Visible = false };
         _inspectorContent.AddChild(_qualityRow);
-        AddQuality(0, "Fast", "Point visibility and two sun cascades. Keeps the selected diffuse ray budget.");
-        AddQuality(1, "Balanced", "Four area samples and two sun cascades. Soft shadows on Forward+.");
-        AddQuality(2, "High", "Eight area samples, traced architectural trim and four sun cascades on Forward+.");
+        AddQuality(0, "Fast", "Every light is baked into the map: no moving shadows from the sun or the lamps, no mirrored room. The highest frame rate.");
+        AddQuality(1, "Balanced", "The sun and the two strongest lamps cast live shadows. Polished surfaces mirror the room.");
+        AddQuality(2, "High", "Balanced, with wider soft shadows, traced trim, contact shading and screen-space reflections.");
 
         void AddQuality(int quality, string label, string hint)
         {
@@ -398,8 +439,10 @@ public sealed partial class EditorDecorStylePanel : Control
                 if (_document?.Worldspawn() is not { } world) return;
                 var current = MapLighting.Read(_document);
                 if (current.Path != LightingPath.Enhanced || current.Quality == quality) return;
+                // Fast owes its speed to having no live light at all. Leaving it brings the usual two back.
+                int shadows = quality == 0 ? 0 : current.Quality == 0 && current.Shadows == 0 ? Math.Min(2, current.Lights) : current.Shadows;
                 var value = FormattableString.Invariant(
-                    $"enhanced {current.Luxel} {current.Rays} {current.Lights} {current.Shadows} {quality}");
+                    $"enhanced {current.Luxel} {current.Rays} {current.Lights} {shadows} {quality}");
                 OpSubmitted?.Invoke(new SetEntityKeyOp(world.Id, MapLighting.Key, value));
             };
             _qualityRow.AddChild(button);
@@ -850,6 +893,15 @@ public sealed partial class EditorDecorStylePanel : Control
             _warmthSlider.SetValue(recipe?.LightWarmth ?? DecorRecipeState.DefaultLightWarmth);
             _brightnessSlider.SetValue(recipe?.Brightness ?? DecorRecipeState.DefaultBrightness);
 
+            var mode = recipe?.Districts ?? DecorDistrictMode.Auto;
+            for (int i = 0; i < _districtButtons.Length; i++) _districtButtons[i].IsActive = i == (int)mode;
+            _teamSlider.SetValue(recipe?.TeamColours ?? DecorRecipeState.DefaultTeamColours);
+            if (!ReferenceEquals(_teamsOf, _document))
+            {
+                _teamsOf = _document;
+                _teamSlider.Root.Visible = _document is not null && DecorTeams.Find(_document).Count > 0;
+            }
+
             DecorGameplayKeepDefaults keep = DecorWorkspaceModel.GetEffectiveKeepSwitches(_document);
             _keepCollisionCheck.SetPressedNoSignal(keep.EffectiveKeepCollision);
             _keepCollisionCheck.Disabled = true;
@@ -898,13 +950,39 @@ public sealed partial class EditorDecorStylePanel : Control
             var btn = new EditorHudButton(v.DisplayName, icon: null, compact: true, scale: _hudScale)
             {
                 IsActive = active,
-                TooltipText = $"Switch to '{v.DisplayName}' variant",
+                TooltipText = $"Paint the map in the '{v.DisplayName}' colors.",
             };
+            btn.SetLeading(MakeSwatches(DecorWorkspaceModel.GetPaletteSwatches(_activeTheme, v), _hudScale));
             btn.Pressed += () => SelectVariant(v.Id);
             _variantFlow.AddChild(btn);
             _variantChips.Add(btn);
         }
     }
+
+    /// <summary>The wall, frame, accent and light of a color scheme side by side, small enough for a chip.</summary>
+    private static HBoxContainer MakeSwatches(DecorThemePaletteSwatches colors, float scale)
+    {
+        var strip = new HBoxContainer
+        {
+            CustomMinimumSize = new Vector2(EditorHudStyle.Px(28, scale), EditorHudStyle.Px(10, scale)),
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        strip.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
+        AddSwatch(strip, colors.Wall);
+        AddSwatch(strip, colors.Trim);
+        AddSwatch(strip, colors.Accent);
+        AddSwatch(strip, colors.Light);
+        return strip;
+    }
+
+    private static void AddSwatch(HBoxContainer strip, NVec3 rgb) => strip.AddChild(new ColorRect
+    {
+        Color = new Color(Math.Clamp(rgb.X, 0f, 1f), Math.Clamp(rgb.Y, 0f, 1f), Math.Clamp(rgb.Z, 0f, 1f), 1f),
+        SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        SizeFlagsVertical = SizeFlags.ExpandFill,
+        MouseFilter = MouseFilterEnum.Ignore,
+    });
 
     private void ApplyChrome()
     {
@@ -951,6 +1029,8 @@ public sealed partial class EditorDecorStylePanel : Control
         ApplySectionFont(_rollsHeader, s);
         ApplySectionFont(_dialsHeader, s);
         ApplySectionFont(_lightingHeader, s);
+        ApplySectionFont(_districtsHeader, s);
+        foreach (var button in _districtButtons) button.HudScale = s;
         foreach (var button in _pathButtons) button.HudScale = s;
         foreach (var button in _qualityButtons) button.HudScale = s;
         ApplySectionFont(_keepHeader, s);
@@ -971,6 +1051,9 @@ public sealed partial class EditorDecorStylePanel : Control
         _greenerySlider.ApplyScale(s);
         _warmthSlider.ApplyScale(s);
         _brightnessSlider.ApplyScale(s);
+        _teamSlider.ApplyScale(s);
+        foreach (var check in new[] { _keepCollisionCheck, _keepItemsCheck, _keepTexturesCheck, _keepLightsCheck })
+            check.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
 
         for (int i = 0; i < _cardViews.Count; i++)
             _cardViews[i].ApplyScale(s);
@@ -1068,7 +1151,7 @@ public sealed partial class EditorDecorStylePanel : Control
             MouseDefaultCursorShape = CursorShape.PointingHand;
 
             string varLabel = previewVariant?.DisplayName ?? "Default";
-            TooltipText = $"{pack.DisplayName} ({pack.Category}) — Variant: {varLabel}\nScroll wheel over card to preview variants; click to apply.";
+            TooltipText = $"{pack.DisplayName} ({pack.Category}) — Color scheme: {varLabel}\nScroll wheel over card to preview color schemes; click to apply.";
 
             _col = new VBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
             AddChild(_col);
@@ -1091,7 +1174,6 @@ public sealed partial class EditorDecorStylePanel : Control
             _titleLabel = new Label
             {
                 Text = pack.DisplayName,
-                SizeFlagsHorizontal = SizeFlags.ExpandFill,
                 MouseFilter = MouseFilterEnum.Ignore,
             };
             titleRow.AddChild(_titleLabel);
@@ -1100,6 +1182,8 @@ public sealed partial class EditorDecorStylePanel : Control
             {
                 Text = $"{pack.Category} · {varLabel}",
                 HorizontalAlignment = HorizontalAlignment.Right,
+                SizeFlagsHorizontal = SizeFlags.ExpandFill,
+                TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis, // the style's name is never the one that gives way
                 MouseFilter = MouseFilterEnum.Ignore,
             };
             titleRow.AddChild(_badgeLabel);
@@ -1107,7 +1191,7 @@ public sealed partial class EditorDecorStylePanel : Control
             _descLabel = new Label
             {
                 Text = string.IsNullOrWhiteSpace(pack.Description)
-                    ? $"{pack.Variants.Count} variants · {pack.KitRules.Count} kit rules"
+                    ? $"{pack.Variants.Count} color schemes · {pack.KitRules.Count} kit rules"
                     : pack.Description,
                 AutowrapMode = TextServer.AutowrapMode.WordSmart,
                 MaxLinesVisible = 2,
@@ -1177,18 +1261,6 @@ public sealed partial class EditorDecorStylePanel : Control
 
             _descLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseKeyFontSize, _scale));
             _descLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.FaintText);
-        }
-
-        private static void AddSwatch(HBoxContainer strip, NVec3 rgb)
-        {
-            var rect = new ColorRect
-            {
-                Color = new Color(Math.Clamp(rgb.X, 0f, 1f), Math.Clamp(rgb.Y, 0f, 1f), Math.Clamp(rgb.Z, 0f, 1f), 1f),
-                SizeFlagsHorizontal = SizeFlags.ExpandFill,
-                SizeFlagsVertical = SizeFlags.ExpandFill,
-                MouseFilter = MouseFilterEnum.Ignore,
-            };
-            strip.AddChild(rect);
         }
     }
 

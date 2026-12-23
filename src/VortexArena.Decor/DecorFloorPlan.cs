@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace VortexArena.Decor;
 
@@ -39,7 +41,7 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
 
     // Before and After are the walls that go on round an outer corner at either end.
     private readonly record struct Edge(Vector2 A, Vector2 Along, float Length, Vector2 Inward, bool Drop, Vector2? Before = null, Vector2? After = null);
-    private sealed record Region(int[] Runs, bool Up, float Z)
+    private sealed record Region(int[] Runs, bool Up, float Z, float Top)
     {
         public Vector2 Low = new(float.MaxValue), High = new(float.MinValue), Centre;
         public float Angle, Rose;
@@ -52,11 +54,12 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
     internal static (DecorFloorPlan? Plan, Dictionary<int, DecorPlanFrame> Frames) Draw(InterpretedMap map, DecorFieldSampler fields,
         Func<InterpretedSurfaceRun, int> district)
     {
-        var runs = map.Surfaces.Where(r => !r.Ignored && !r.IsNatural && r.Class is SurfaceClass.Floor or SurfaceClass.Ceiling
-            && Math.Abs(r.Normal.Z) > .999f && r.BoundsMax.Z - r.BoundsMin.Z < .1f).ToArray();
+        var runs = map.Surfaces.Where(r => !r.Ignored && !r.IsNatural && (r.Class is SurfaceClass.Floor or SurfaceClass.Ceiling
+            && Math.Abs(r.Normal.Z) > .999f && r.BoundsMax.Z - r.BoundsMin.Z < .1f || Dished(r))).ToArray();
         var shapes = runs.Select(r => Shape(r, fields)).ToArray();
         var regions = new List<Region>();
-        foreach (var level in runs.Select((r, i) => (r, i)).GroupBy(x => (Up: x.r.Normal.Z > 0, Z: MathF.Round(x.r.BoundsMin.Z), District: district(x.r)))
+        var levels = new List<(int[] Runs, float Low, float High, int District)>();
+        foreach (var level in runs.Select((r, i) => (r, i)).Where(x => !Dished(x.r)).GroupBy(x => (Up: x.r.Normal.Z > 0, Z: MathF.Round(x.r.BoundsMin.Z), District: district(x.r)))
             .OrderBy(g => g.Key.Up).ThenBy(g => g.Key.Z).ThenBy(g => g.Key.District))
         {
             var members = level.Select(x => x.i).ToArray();
@@ -65,8 +68,11 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
             var seams = new Seams(members.SelectMany(i => shapes[i].Select(p => (i, p))));
             foreach (var (a, b) in seams.Touching()) root[Find(a)] = Find(b);
             foreach (var g in members.GroupBy(Find).OrderBy(g => g.Min()))
-                if (g.Sum(i => runs[i].Area) >= 4096) regions.Add(new([.. g.Order()], level.Key.Up, runs[g.Key].BoundsMin.Z));
+                if (level.Key.Up) levels.Add(([.. g.Order()], runs[g.Key].BoundsMin.Z, runs[g.Key].BoundsMin.Z, level.Key.District));
+                else if (g.Sum(i => runs[i].Area) >= 4096) regions.Add(new([.. g.Order()], false, runs[g.Key].BoundsMin.Z, runs[g.Key].BoundsMin.Z));
         }
+        foreach (var (members, low, high) in JoinSlopes(runs, shapes, levels, district))
+            if (members.Sum(i => runs[i].Area) >= 4096) regions.Add(new(members, true, low, high));
 
         var lines = fields.TrimLines.Where(l => !l.Raking && l.Length > 1 && l.Edge is TrimEdge.Floor or TrimEdge.Ledge or TrimEdge.Ceiling
             && Circuit(l) >= 200).ToLookup(l => (l.Head, (int)MathF.Floor(l.A.Z / 4)));
@@ -99,6 +105,50 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
     }
 
     private const int Pad = 2;
+
+    // A dish or a threshold: too low to be a ramp. The paving runs on over it.
+    private const float DishRise = 24;
+    internal static bool Dished(InterpretedSurfaceRun run) => run.Class == SurfaceClass.Slope && !run.IsPatch && !run.IsNatural && !run.Ignored
+        && run.Normal.Z is >= .93f and <= .999f && run.BoundsMax.Z - run.BoundsMin.Z <= DishRise;
+
+    /// <summary>
+    /// Joins level floors across the low slopes between them. A sunken floor with a sloping rim is one floor to anyone who walks
+    /// there, and its parts are often too narrow to show a pattern of their own.
+    /// </summary>
+    private static IEnumerable<(int[] Runs, float Low, float High)> JoinSlopes(InterpretedSurfaceRun[] runs, IReadOnlyList<Vector3[]>[] shapes,
+        List<(int[] Runs, float Low, float High, int District)> levels, Func<InterpretedSurfaceRun, int> district)
+    {
+        var slopes = Enumerable.Range(0, runs.Length).Where(i => Dished(runs[i])).ToArray();
+        if (slopes.Length == 0) return levels.Select(l => (l.Runs, l.Low, l.High));
+        foreach (int i in slopes) levels.Add(([i], runs[i].BoundsMin.Z, runs[i].BoundsMax.Z, district(runs[i])));
+        var part = new Dictionary<int, int>();
+        for (int k = 0; k < levels.Count; k++) foreach (int i in levels[k].Runs) part[i] = k;
+        var root = Enumerable.Range(0, levels.Count).ToArray();
+        int Find(int k) => root[k] == k ? k : root[k] = Find(root[k]);
+        // Only floors near a slope can join, and most of a map is not.
+        var near = new HashSet<int>(slopes);
+        foreach (int i in slopes)
+        for (int j = 0; j < runs.Length; j++)
+        {
+            var (a, b) = (runs[i], runs[j]);
+            if (b.Normal.Z > 0 && !Dished(b) && a.BoundsMin.X <= b.BoundsMax.X + 1 && a.BoundsMax.X >= b.BoundsMin.X - 1 && a.BoundsMin.Y <= b.BoundsMax.Y + 1
+                && a.BoundsMax.Y >= b.BoundsMin.Y - 1 && a.BoundsMin.Z <= b.BoundsMax.Z + 1 && a.BoundsMax.Z >= b.BoundsMin.Z - 1) near.Add(j);
+        }
+        var seams = new Seams(near.Order().SelectMany(i => shapes[i].Select(p => (i, p))));
+        foreach (var (a, b) in seams.Touching())
+        {
+            int x = Find(part[a]), y = Find(part[b]);
+            if (x == y || levels[x].District != levels[y].District) continue;
+            // A ramp cut into short lengths would climb on for ever.
+            float low = Math.Min(levels[x].Low, levels[y].Low), high = Math.Max(levels[x].High, levels[y].High);
+            if (high - low > DishRise) continue;
+            root[Math.Max(x, y)] = Math.Min(x, y);
+            levels[Math.Min(x, y)] = levels[x] with { Low = low, High = high, Runs = [.. levels[x].Runs, .. levels[y].Runs] };
+        }
+        // A slope that joins no floor is a ramp like any other.
+        return Enumerable.Range(0, levels.Count).Where(k => root[k] == k && levels[k].Runs.Any(i => !Dished(runs[i])))
+            .Select(k => (levels[k].Runs.Order().ToArray(), levels[k].Low, levels[k].High)).ToArray();
+    }
 
     // The outline of a level floor. A round one is a curve that lies flat, and is cut into small pieces here.
     private static IReadOnlyList<Vector3[]> Shape(InterpretedSurfaceRun run, DecorFieldSampler fields)
@@ -139,20 +189,32 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
         int h = region.H = (int)MathF.Ceiling((region.High.Y - region.Low.Y) / Cell) + Pad * 2;
         if (w > MaxSize || h > MaxSize) return;
 
+        // Only the visible floor counts for the middle and the width of the space.
+        bool dished = region.Top - region.Z > .5f;
+        var inside = new bool[w * h];
+        var height = new float[w * h];
+        Array.Fill(height, region.Z);
+        foreach (var (_, poly) in polygons) Fill(poly, inside);
+
         var edges = new List<Edge>();
-        int slab = (int)MathF.Floor(region.Z / 4);
-        for (int k = slab - 1; k <= slab + 1; k++)
+        for (int k = (int)MathF.Floor(region.Z / 4) - 1; k <= (int)MathF.Floor(region.Top / 4) + 1; k++)
             foreach (var l in lines[(!region.Up, k)])
             {
-                if (Math.Abs(l.A.Z - region.Z) > 1.5f) continue;
+                if (l.A.Z < region.Z - 1.5f || l.A.Z > region.Top + 1.5f) continue;
                 Vector2 a = new(l.A.X, l.A.Y), b = new(l.B.X, l.B.Y);
                 var lo = Vector2.Min(a, b);
                 var hi = Vector2.Max(a, b);
                 if (hi.X < region.Low.X - 1 || hi.Y < region.Low.Y - 1 || lo.X > region.High.X + 1 || lo.Y > region.High.Y + 1) continue;
+                if (dished)
+                {
+                    var at = (((a + b) * .5f + Vector2.Normalize(new(l.Normal.X, l.Normal.Y)) * Cell - region.Low) / Cell);
+                    int cell = Math.Clamp((int)at.Y + Pad, 0, h - 1) * w + Math.Clamp((int)at.X + Pad, 0, w - 1);
+                    if (!inside[cell] || Math.Abs(height[cell] - l.A.Z) > 4) continue;
+                }
                 edges.Add(new(a, Vector2.Normalize(b - a), Vector2.Distance(a, b), Vector2.Normalize(new(l.Normal.X, l.Normal.Y)), false));
             }
         float side = region.Up ? 4 : -4;
-        foreach (var (a, b, inward) in new Seams(polygons).Outline())
+        foreach (var (a, b, inward, rise, fall) in new Seams(polygons).Outline())
         {
             var along = Vector2.Normalize(b - a);
             float length = Vector2.Distance(a, b);
@@ -167,8 +229,9 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
             for (int i = 0; i < parts; i++)
             {
                 var mid = a + along * (length * (i + .5f) / parts);
-                Vector3 At(float d) => new(mid + inward * d, region.Z + side);
-                bool seen = !fields.Occupied(At(3)), falls = seen && !fields.Occupied(At(-3)) && !fields.HasTread(new(mid - inward * 3, region.Z), 1.5f);
+                float ground = float.Lerp(rise, fall, (i + .5f) / parts);
+                Vector3 At(float d) => new(mid + inward * d, ground + side);
+                bool seen = !fields.Occupied(At(3)), falls = seen && !fields.Occupied(At(-3)) && !fields.HasTread(new(mid - inward * 3, ground), 1.5f);
                 if (!region.Up) falls = false;
                 if (from >= 0 && (!seen || falls != drop)) Flush(length * i / parts);
                 if (seen && from < 0) (from, drop) = (length * i / parts, falls);
@@ -210,11 +273,10 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
             }
         }
 
-        // Only the visible floor counts for the middle and the width of the space.
-        var inside = new bool[w * h];
-        foreach (var (_, poly) in polygons) Fill(poly, inside);
         for (int k = 0; k < inside.Length; k++)
-            if (inside[k] && fields.Occupied(new(Point(k % w, k / w), region.Z + side * 2))) inside[k] = false;
+            if (inside[k] && fields.Occupied(new(Point(k % w, k / w), height[k] + side * 2))) inside[k] = false;
+
+        var open = (float[])distance.Clone();
 
         // A border runs past small recesses, and straight along a wall with shallow pilasters.
         Morph(distance, w, h, 2, false);
@@ -252,7 +314,7 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
                 {
                     int k = part[n], x = k % w;
                     most = Math.Max(most, Math.Abs(change(k)));
-                    foreach (int o in new[] { x > 0 ? k - 1 : -1, x < w - 1 ? k + 1 : -1, k - w, k + w })
+                    foreach (int o in (ReadOnlySpan<int>)[x > 0 ? k - 1 : -1, x < w - 1 ? k + 1 : -1, k - w, k + w])
                         if (o >= 0 && o < taken.Length && !taken[o] && Math.Abs(change(o)) >= .5f) { taken[o] = true; part.Add(o); }
                 }
                 if (most > depth || part.Count > size) continue;
@@ -286,7 +348,7 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
             flat[first] = false;
             bool field = false;
             for (int n = 0; n < patch.Count; n++)
-                foreach (int o in new[] { patch[n] - 1, patch[n] + 1, patch[n] - w, patch[n] + w })
+                foreach (int o in (ReadOnlySpan<int>)[patch[n] - 1, patch[n] + 1, patch[n] - w, patch[n] + w])
                 {
                     field |= distance[o] >= 26;
                     if (flat[o]) { flat[o] = false; patch.Add(o); }
@@ -294,7 +356,14 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
             foreach (int k in patch) distance[k] = field ? 28 : 16;
         }
         var order = Enumerable.Range(0, w * h).Where(k => inside[k]).OrderByDescending(k => distance[k]).ToArray();
-        if (order.Length == 0 || distance[order[0]] < 20) return;
+        if (order.Length == 0) return;
+        if (distance[order[0]] < 20)
+        {
+            // No room for a border anywhere: a walkway or a ledge. The field of the paving runs from side to side.
+            if (!region.Up || order.Max(k => open[k]) < 12) return;
+            foreach (int k in order) distance[k] = Math.Max(open[k], 28);
+            Array.Sort(order, (a, b) => distance[b] != distance[a] ? distance[b].CompareTo(distance[a]) : a.CompareTo(b));
+        }
         var half = new float[w * h];
         foreach (int k in order)
         {
@@ -323,6 +392,8 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
         void Fill(Vector3[] poly, bool[] cells)
         {
             float low = poly.Min(v => v.Y), high = poly.Max(v => v.Y);
+            var normal = Vector3.Zero;
+            for (int i = 2; i < poly.Length; i++) normal += Vector3.Cross(poly[i - 1] - poly[0], poly[i] - poly[0]);
             for (int j = Math.Max(0, (int)((low - region.Low.Y) / Cell) + Pad); j < Math.Min(h, (int)((high - region.Low.Y) / Cell) + Pad + 1); j++)
             {
                 float at = Point(0, j).Y, a = float.MaxValue, b = float.MinValue;
@@ -335,7 +406,12 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
                     a = Math.Min(a, cut);
                     b = Math.Max(b, cut);
                 }
-                for (int i = Math.Max(0, (int)MathF.Ceiling((a - region.Low.X) / Cell - .5f) + Pad); i < w && Point(i, j).X <= b; i++) cells[j * w + i] = true;
+                for (int i = Math.Max(0, (int)MathF.Ceiling((a - region.Low.X) / Cell - .5f) + Pad); i < w && Point(i, j).X <= b; i++)
+                {
+                    cells[j * w + i] = true;
+                    if (dished && normal.Z != 0)
+                        height[j * w + i] = poly[0].Z - ((Point(i, j).X - poly[0].X) * normal.X + (at - poly[0].Y) * normal.Y) / normal.Z;
+                }
             }
         }
 
@@ -459,21 +535,38 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
     // distances, or fills narrow furrows, and leaves straight and sloping edges as they are.
     private static void Morph(float[] field, int w, int h, int reach, bool grow)
     {
-        var line = new float[Math.Max(w, h)];
-        for (int axis = 0; axis < 2; axis++)
+        // The rows of the field with room round them, so that eight texels at a time need no look at where it ends.
+        int wide = w + reach * 2 + Vector256<float>.Count;
+        var around = new float[wide * (h + reach * 2)];
+        Array.Fill(around, grow ? float.MinValue : float.MaxValue);
+        for (int y = 0; y < h; y++) field.AsSpan(y * w, w).CopyTo(around.AsSpan((y + reach) * wide + reach));
+        var along = new float[around.Length];
+        ref float source = ref MemoryMarshal.GetArrayDataReference(around);
+        ref float middle = ref MemoryMarshal.GetArrayDataReference(along);
+        for (int y = 0; y < h + reach * 2; y++)
+        for (int x = 0; x < w; x += Vector256<float>.Count)
         {
-            int n = axis == 0 ? w : h, rows = axis == 0 ? h : w, step = axis == 0 ? 1 : w, next = axis == 0 ? w : 1;
-            for (int r = 0; r < rows; r++)
+            var v = Vector256.LoadUnsafe(ref source, (nuint)(y * wide + x));
+            for (int k = 1; k <= reach * 2; k++)
             {
-                int at = r * next;
-                for (int i = 0; i < n; i++) line[i] = field[at + i * step];
-                for (int i = 0; i < n; i++)
-                {
-                    float v = line[i];
-                    for (int k = Math.Max(0, i - reach); k <= Math.Min(n - 1, i + reach); k++) v = grow ? Math.Max(v, line[k]) : Math.Min(v, line[k]);
-                    field[at + i * step] = v;
-                }
+                var other = Vector256.LoadUnsafe(ref source, (nuint)(y * wide + x + k));
+                v = grow ? Vector256.Max(v, other) : Vector256.Min(v, other);
             }
+            v.StoreUnsafe(ref middle, (nuint)(y * wide + x));
+        }
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x += Vector256<float>.Count)
+            {
+                var v = Vector256.LoadUnsafe(ref middle, (nuint)(y * wide + x));
+                for (int k = 1; k <= reach * 2; k++)
+                {
+                    var other = Vector256.LoadUnsafe(ref middle, (nuint)((y + k) * wide + x));
+                    v = grow ? Vector256.Max(v, other) : Vector256.Min(v, other);
+                }
+                v.StoreUnsafe(ref source, (nuint)(y * wide + x));
+            }
+            around.AsSpan(y * wide, w).CopyTo(field.AsSpan(y * w));
         }
     }
 
@@ -494,7 +587,7 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
     // Polygon edges filed by the line they lie on, to tell seams between neighbours from the outline they share.
     internal sealed class Seams
     {
-        private readonly record struct Side(int Run, int Polygon, Vector2 A, Vector2 B, Vector2 Inward);
+        private readonly record struct Side(int Run, int Polygon, Vector2 A, Vector2 B, Vector2 Inward, float ZA, float ZB);
         private readonly List<Side> _sides = [];
         private readonly Dictionary<(int, int), List<int>> _lines = [];
 
@@ -514,7 +607,7 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
                     var key = Key(a, b);
                     if (!_lines.TryGetValue(key, out var list)) _lines[key] = list = [];
                     list.Add(_sides.Count);
-                    _sides.Add(new(run, n, a, b, normal));
+                    _sides.Add(new(run, n, a, b, normal, poly[i].Z, poly[(i + 1) % poly.Length].Z));
                 }
                 n++;
             }
@@ -545,7 +638,9 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
                     if (Math.Abs(Vector2.Dot(o.A - s.A, s.Inward)) > .3f || Math.Abs(Vector2.Dot(o.B - s.A, s.Inward)) > .3f) continue;
                     float a = Vector2.Dot(o.A - s.A, along), b = Vector2.Dot(o.B - s.A, along);
                     float from = Math.Max(0, Math.Min(a, b)), to = Math.Min(length, Math.Max(a, b));
-                    if (to - from > .5f) yield return (k, from, to);
+                    if (to - from <= .5f) continue;
+                    float mid = (from + to) * .5f;
+                    if (Math.Abs(float.Lerp(s.ZA, s.ZB, mid / length) - float.Lerp(o.ZA, o.ZB, (mid - a) / (b - a))) < 1.5f) yield return (k, from, to);
                 }
             }
         }
@@ -567,7 +662,7 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
             }
         }
 
-        public IEnumerable<(Vector2 A, Vector2 B, Vector2 Inward)> Outline()
+        public IEnumerable<(Vector2 A, Vector2 B, Vector2 Inward, float ZA, float ZB)> Outline()
         {
             for (int i = 0; i < _sides.Count; i++)
             {
@@ -576,10 +671,11 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
                 float length = Vector2.Distance(s.A, s.B), at = 0;
                 foreach (var (_, from, to) in Shared(i).OrderBy(x => x.From))
                 {
-                    if (from - at > 4) yield return (s.A + along * at, s.A + along * from, s.Inward);
+                    if (from - at > 4) yield return (s.A + along * at, s.A + along * from, s.Inward, Z(at), Z(from));
                     at = Math.Max(at, to);
                 }
-                if (length - at > 4) yield return (s.A + along * at, s.B, s.Inward);
+                if (length - at > 4) yield return (s.A + along * at, s.B, s.Inward, Z(at), s.ZB);
+                float Z(float t) => float.Lerp(s.ZA, s.ZB, t / length);
             }
         }
     }

@@ -75,7 +75,7 @@ public sealed partial class DecorRenderer
     private void FilterSkylights()
     {
         if (_document == null || _mapLighting.Quality == 0 || !EnhancedShadows.Forward) return;
-        var roof = _solution?.ThemeId switch
+        var roof = _solution?.Joinery switch
         {
             "dojo" => 1,
             "canopy_lab" or "jungle_ruin" => 2,

@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 using System.Numerics;
-using System.Security.Cryptography;
+using VortexArena.Formats;
 
 namespace VortexArena.Decor;
 
@@ -243,7 +243,7 @@ public sealed class DecorMeshData
     /// </summary>
     public string ComputeGeometryHash()
     {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
 
         void WriteInt(int value)
         {

@@ -85,7 +85,8 @@ public sealed class EditorShadowTrace
         {
             if (brush.IsToolBrush)
                 continue;
-            if ((brush.ContentFlags & ContentsSolid) == 0 || (brush.ContentFlags & ContentsTranslucent) != 0)
+            if ((brush.ContentFlags & ContentsSolid) == 0 || (brush.ContentFlags & ContentsTranslucent) != 0
+                || brush.HasWarpzoneWindow())
                 continue;
             // SKY IS NOT AN OCCLUDER. In q3map2 a sky surface is where the sun and the sky dome come FROM;
             // treating it as solid seals the map against its own light source, which is why the compiled

@@ -97,7 +97,7 @@ public static partial class DecorSolver
                 // reverse angle. Check the thickness of every real jamb and
                 // soffit before wrapping a thin contrasting lining inside.
                 float reveal = 0;
-                if (!swapped && ctx.Theme.Id is "dojo" or "cathedral" or "canopy_lab")
+                if (!swapped && ctx.Theme.Joinery is "dojo" or "cathedral" or "canopy_lab")
                 {
                     for (float back = 2; back <= 20; back += 2)
                     {
@@ -121,7 +121,7 @@ public static partial class DecorSolver
                     }
                 }
                 var mesh = DecorKitGeometry.GeneratePortal(profile, threshold, right, n, path, miters, width,
-                    depth, ResolveUvScale(ctx, rule.MaterialRole), material, grade,swapped ? "" : ctx.Theme.Id, reveal);
+                    depth, ResolveUvScale(ctx, rule.MaterialRole), material, grade,swapped ? "" : ctx.Theme.Joinery, reveal);
                 var frame = FinalizeAndAddPiece(ctx, rule, anchor, profile, ov, pinned, swapped, mesh, crown, n, pieces, lights);
                 if (frame != null && reveal >= 8 && (ov == null ||
                     (ov.NudgeOffset == Vector3.Zero && Math.Abs(ov.YawOffsetDeg) <= .001f)))

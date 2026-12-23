@@ -206,13 +206,13 @@ public sealed class DecorUiModelTests
     // =============================================================================================
 
     [Fact]
-    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll21ShippedThemes()
+    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll41ShippedThemes()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(21, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
 
         IReadOnlyList<DecorThemePack> all = DecorWorkspaceModel.FilterThemes(catalog);
-        Assert.Equal(21, all.Count);
+        Assert.Equal(41, all.Count);
 
         // Plain-word search
         IReadOnlyList<DecorThemePack> gothicMatches = DecorWorkspaceModel.FilterThemes(catalog, search: "gothic");

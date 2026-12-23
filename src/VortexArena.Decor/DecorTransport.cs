@@ -132,7 +132,7 @@ public sealed partial class DecorMaskFrame
 
         DiffuseGather.Incident reflect = Reflect;
         var results = new (Vector3 Light, float Visible)[surfaces.Count][];
-        Parallel.For(0, surfaces.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, index =>
+        Parallel.For(0, surfaces.Count, index =>
         {
             var surface = surfaces[index];
             if (surface.Probes is not { } frame) return;
@@ -256,6 +256,7 @@ public sealed partial class DecorMaskFrame
                 lit[i] = new(rgb, visibility * (.35f + .65f * ambient));
             }
         }
+        Balance(frames, final);
         final = Weld(frames, final, (from, to) => fields.BlocksLight(from, Vector3.Normalize(to - from), Vector3.Distance(from, to)));
         for (int s = 0; s < surfaces.Count; s++)
         {
@@ -267,5 +268,72 @@ public sealed partial class DecorMaskFrame
             frames[s]!.Fill(rgba);
         }
         foreach (var surface in surfaces) if (surface.Probes != null) surface.Probes = null;
+    }
+
+    /// <summary>
+    /// Evens out how bright the parts of a map are, the way an eye gets used to the room it is in. Lamps are placed
+    /// by room size, so a small corridor ends up with several times the light of the hall beside it. The factor
+    /// comes from a coarse grid over the whole map, not from rooms: it can only change slowly, and two surfaces that
+    /// meet always get the same one. Light and shadow within a room keep their contrast.
+    /// </summary>
+    internal static void Balance(IReadOnlyList<DecorMaskFrame?> frames, IReadOnlyList<Vector4[]?> lights)
+    {
+        const float Cell = 384;
+        static float Luma(Vector4 c) => .2126f * c.X + .7152f * c.Y + .0722f * c.Z;
+        var grid = new Dictionary<(int X, int Y, int Z), Vector2>();
+        Vector2 all = default;
+        for (int s = 0; s < lights.Count; s++)
+        {
+            if (lights[s] is not { } lit) continue;
+            var frame = frames[s]!;
+            float weight = MathF.Max(1, frame.Run.Area) / lit.Length;
+            for (int i = 0; i < lit.Length; i++)
+            {
+                if (frame.Hidden(i)) continue;
+                var p = (frame._samples[i].Position + frame._samples[i].Normal * 48) / Cell;
+                var key = ((int)MathF.Floor(p.X), (int)MathF.Floor(p.Y), (int)MathF.Floor(p.Z));
+                var add = new Vector2(Luma(lit[i]), 1) * weight;
+                grid[key] = grid.GetValueOrDefault(key) + add;
+                all += add;
+            }
+        }
+        if (all.Y <= 0) return;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            var next = new Dictionary<(int, int, int), Vector2>(grid.Count * 2);
+            foreach (var (k, v) in grid)
+                for (int d = -1; d <= 1; d++)
+                {
+                    var to = axis switch { 0 => (k.X + d, k.Y, k.Z), 1 => (k.X, k.Y + d, k.Z), _ => (k.X, k.Y, k.Z + d) };
+                    next[to] = next.GetValueOrDefault(to) + v * (d == 0 ? .5f : .25f);
+                }
+            grid = next;
+        }
+
+        // A night scheme stays darker than a daylight one, but not so dark that its open halls are black.
+        float target = .2f + .5f * all.X / all.Y;
+        for (int s = 0; s < lights.Count; s++)
+        {
+            if (lights[s] is not { } lit) continue;
+            var frame = frames[s]!;
+            for (int i = 0; i < lit.Length; i++)
+            {
+                var p = (frame._samples[i].Position + frame._samples[i].Normal * 48) / Cell - new Vector3(.5f);
+                var (x, y, z) = ((int)MathF.Floor(p.X), (int)MathF.Floor(p.Y), (int)MathF.Floor(p.Z));
+                var f = p - new Vector3(x, y, z);
+                Vector2 sum = default;
+                for (int c = 0; c < 8; c++)
+                    if (grid.TryGetValue((x + (c & 1), y + (c >> 1 & 1), z + (c >> 2)), out var v))
+                        sum += v * ((c & 1) == 0 ? 1 - f.X : f.X) * ((c & 2) == 0 ? 1 - f.Y : f.Y) * ((c & 4) == 0 ? 1 - f.Z : f.Z);
+                if (sum.Y <= 0) continue;
+                float ratio = target / MathF.Max(.02f, sum.X / sum.Y);
+                float gain = Math.Clamp(MathF.Pow(ratio, ratio < 1 ? .75f : .6f), .6f, 1.9f);
+                var rgb = new Vector3(lit[i].X, lit[i].Y, lit[i].Z) * gain;
+                // What is bright already does not get much brighter: a lamp's pool keeps its shape instead of becoming a white patch.
+                float peak = Math.Max(rgb.X, Math.Max(rgb.Y, rgb.Z));
+                if (gain > 1 && peak > .6f) rgb *= Math.Max(peak / gain, .6f + .4f * (1 - MathF.Exp((.6f - peak) / .4f))) / peak;
+                lit[i] = new(rgb, lit[i].W);
+            }
+        }
     }
 }

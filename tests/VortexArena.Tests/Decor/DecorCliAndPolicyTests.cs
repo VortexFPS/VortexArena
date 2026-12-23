@@ -42,7 +42,7 @@ public sealed class DecorCliAndPolicyTests
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(21, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
         return catalog;
     }
 
@@ -392,6 +392,31 @@ public sealed class DecorCliAndPolicyTests
         Assert.Equal(initial.Surfaces.Select(s => s.Finish), loaded.Surfaces.Select(s => s.Finish));
     }
 
+    /// <summary>A match reads the stored decoration on another thread while collision still names the moving parts of the map.</summary>
+    [Fact]
+    public void StoredDecorationIsReadAheadFromACopy()
+    {
+        var catalog = LoadShippedCatalog();
+        var doc = BuildTwoRoomArena();
+        doc.Decor.Recipe.ThemeId = "stone_keep";
+        var cache = new VmapBakedCache { DocumentHash = VmapBuildCache.ComputeDocumentHash(doc) };
+        cache.SetBlob("other", [1, 2, 3], 7);
+        var copy = cache.Copy();
+        int waited = 0;
+        var solved = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var cold, bakedCache: copy, beforeSolving: () => waited++);
+        // Solving reads the whole map, so it waits for the collision. What it found went into the copy alone.
+        Assert.Equal((1, false, true), (waited, cold.CacheHit, cold.CachePopulated));
+        Assert.Equal(["other"], cache.Blobs.Keys);
+        Assert.Equal((cache.DocumentHash, 7), (copy.DocumentHash, copy.GetBlobVersion("other")));
+        var read = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var warm, bakedCache: copy.Copy(), beforeSolving: () => waited++);
+        Assert.Equal((1, true), (waited, warm.CacheHit));
+        Assert.Equal(solved!.SolutionFingerprint, read!.SolutionFingerprint);
+        // The batches made ahead are the ones the renderer would make.
+        var ahead = DecorPrepared.From(read, doc);
+        Assert.Equal(DecorSkinBatcher.Build(doc, read.Surfaces).Select(b => b.Skin.SurfaceAttributes.Count), ahead.Skins.Select(b => b.Skin.SurfaceAttributes.Count));
+        Assert.Equal(DecorMeshBatcher.BatchSolution(read).TotalTriangles, ahead.Batches.TotalTriangles);
+    }
+
     [Fact]
     public void DecorRuntimePolicy_EnforcesO5B_NoPlayerOverride_AndNoneOrEmptyReturnsNull()
     {
@@ -623,7 +648,7 @@ public sealed class DecorCliAndPolicyTests
     // =============================================================================================
 
     [Fact]
-    public void DecorHeadlessRunner_ListStyles_ReturnsAll21ShippedThemes()
+    public void DecorHeadlessRunner_ListStyles_ReturnsAll41ShippedThemes()
     {
         DecorHeadlessResult res = DecorHeadlessRunner.Run(new DecorHeadlessOptions
         {
@@ -635,7 +660,7 @@ public sealed class DecorCliAndPolicyTests
         Assert.Equal(0, res.ExitCode);
         Assert.True(res.IsListStyles);
         Assert.Empty(res.CatalogLoadErrors);
-        Assert.Equal(21, res.Styles.Count);
+        Assert.Equal(41, res.Styles.Count);
         Assert.Contains(res.Styles, s => s.Id == "cathedral");
         Assert.Contains(res.Styles, s => s.Id == "installation");
         Assert.Contains(res.Styles, s => s.Id == "foundry");
@@ -860,6 +885,29 @@ public sealed class DecorCliAndPolicyTests
     }
 
     [Fact]
+    public void DecorHeadlessRunner_WritesHowTheMapIsDivided()
+    {
+        string tempDir = CreateTempDir("districts");
+        try
+        {
+            string input = Path.Combine(tempDir, "in.vmap"), output = Path.Combine(tempDir, "out.vmap");
+            VmapPackage.Write(BuildTwoRoomArena("divided"), input);
+            DecorHeadlessResult made = DecorHeadlessRunner.Run(new DecorHeadlessOptions
+            {
+                InputPath = input, OutPath = output, StyleId = "cathedral", ThemesDir = ShippedThemesDir,
+                Districts = DecorDistrictMode.Room, TeamColours = .3f,
+            });
+            Assert.True(made.Success, made.ErrorMessage);
+            var recipe = VmapPackage.Read(output).Decor.Recipe;
+            Assert.Equal((DecorDistrictMode.Room, .3f), (recipe.Districts, recipe.TeamColours));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void DecorHeadlessRunner_RejectsUnknownStyleUnknownVariantMissingFileAndBadArgs()
     {
         string tempDir = CreateTempDir("errors");
@@ -913,6 +961,17 @@ public sealed class DecorCliAndPolicyTests
             });
             Assert.False(badDial.Success);
             Assert.Equal(2, badDial.ExitCode);
+
+            // More team colour than there is
+            DecorHeadlessResult badTint = DecorHeadlessRunner.Run(new DecorHeadlessOptions
+            {
+                InputPath = validVmap,
+                StyleId = "cathedral",
+                TeamColours = 2,
+                ThemesDir = ShippedThemesDir,
+            });
+            Assert.False(badTint.Success);
+            Assert.Equal(2, badTint.ExitCode);
 
             // Conflicting --in-place and --out
             DecorHeadlessResult conflict = DecorHeadlessRunner.Run(new DecorHeadlessOptions

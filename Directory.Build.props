@@ -70,8 +70,11 @@
        stack traces, Prof scopes and #if DEBUG diagnostics all keep working; what you lose is step-debugging
        fidelity (inlined frames, optimized-away locals). For a breakpoint session, restore classic Debug
        codegen with:  dotnet build -p:VaDebugUnoptimized=true  (the FrameProfiler env banner reports which
-       flavor a session ran: csharp=Debug(jit-opt) vs Debug(unopt)). -->
-  <PropertyGroup Condition="'$(Configuration)' == 'Debug' and '$(VaDebugUnoptimized)' != 'true'">
+       flavor a session ran: csharp=Debug(jit-opt) vs Debug(unopt)).
+       An empty Configuration counts as Debug: this file is read before the SDK fills in the default, so a
+       plain `dotnet build` or `dotnet test` used to leave unoptimized libraries in obj/Debug, and the next
+       `-c Debug` build of the host took them as up to date. -->
+  <PropertyGroup Condition="('$(Configuration)' == 'Debug' or '$(Configuration)' == '') and '$(VaDebugUnoptimized)' != 'true'">
     <Optimize>true</Optimize>
   </PropertyGroup>
 

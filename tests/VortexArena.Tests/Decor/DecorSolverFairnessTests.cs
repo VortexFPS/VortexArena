@@ -12,7 +12,7 @@ namespace VortexArena.Tests.Decor;
 
 /// <summary>
 /// Comprehensive test suite for Phase 4 D13 (Deterministic Decoration Solver, Freeze Ops, P6 Cache Codec)
-/// and D14 (Fairness Checker), including an end-to-end smoke pass across all 21 shipped <c>.vtheme</c> packs.
+/// and D14 (Fairness Checker), including an end-to-end smoke pass across all 41 shipped <c>.vtheme</c> packs.
 /// </summary>
 public sealed class DecorSolverFairnessTests
 {
@@ -39,7 +39,7 @@ public sealed class DecorSolverFairnessTests
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(21, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
         return catalog;
     }
 
@@ -925,14 +925,14 @@ public sealed class DecorSolverFairnessTests
     }
 
     // =============================================================================================
-    //  9. End-to-End Smoke Across ALL 21 Shipped .vtheme Packs
+    //  9. End-to-End Smoke Across ALL 41 Shipped .vtheme Packs
     // =============================================================================================
 
     [Fact]
-    public void EndToEndSmoke_All21ShippedThemesSolveDeterministicallyAndPassFairness()
+    public void EndToEndSmoke_All41ShippedThemesSolveDeterministicallyAndPassFairness()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(21, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
 
         VmapDocument doc = BuildMultiRoomArena();
         InterpretedMap map = MapInterpreter.Interpret(doc);

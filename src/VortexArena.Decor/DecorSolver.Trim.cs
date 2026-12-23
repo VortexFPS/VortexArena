@@ -649,6 +649,7 @@ public static partial class DecorSolver
                 : DecorKitGeometry.GenerateSweep(p.Profile, [p.A, p.B], p.Normal, p.Relief, p.Height, material, grade,
                     uvScale: p.Scale, profileUpHint: Vector3.UnitZ, textureOffset: p.Offset, verticalSection: p.Line.Raking,
                     startOut: startOut, endOut: endOut, returnStart: p.ReturnA, returnEnd: p.ReturnB, skirt: p.Line.Riser);
+            if (p.Line.Patch != 0) DecorKitGeometry.RoundSweep(mesh, p.A, p.B, p.Normal, Facing(p, prev), Facing(p, next));
             var piece = FinalizeAndAddPiece(ctx, rule, p.Anchor, p.Profile, p.Override, p.Pinned, p.Swapped, mesh,
                 (p.A + p.B) * .5f, p.Normal, pieces, lights, ctx.DistrictOf(p.Line.Run));
             if (piece == null) continue;
@@ -662,6 +663,11 @@ public static partial class DecorSolver
                     material, grade, masks, overrides, pieces, lights);
         }
     }
+
+    // Which way a chord of a round faces where it meets the next one. It takes over the direction of a straight wall there.
+    private static Vector3 Facing(TrimPart chord, TrimPart? beside) =>
+        beside == null || Vector3.Dot(chord.Normal, beside.Normal) < .8f ? chord.Normal
+        : beside.Line.Patch == 0 ? beside.Normal : Vector3.Normalize(chord.Normal + beside.Normal);
 
     // One missing chord would leave a gap in a bend, so all chords of a round stand or fall together.
     private static string[]? Supports(TrimPart p, TrimPart? prev, TrimPart? next)

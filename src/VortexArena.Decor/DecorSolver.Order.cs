@@ -924,7 +924,7 @@ public static partial class DecorSolver
                     {
                         var mesh = DecorKitGeometry.GenerateBay(profile, origin, along, normal, b.From, b.To, 3, levels, paint,
                             b.Taken ? -1 : b.Motif, b.Accent && !b.Taken, material, grade, uv, rise, pitch, outline,
-                            b.Ctx.Theme.Id, DecorDeterministicHash.DerivePieceSeed(b.Ctx.MapSeed, run.Id, "crest"));
+                            b.Ctx.Theme.CrestStyle, DecorDeterministicHash.DerivePieceSeed(b.Ctx.MapSeed, run.Id, "crest"));
                         return wall.Curved ? DecorKitGeometry.Bend(mesh, along, normal, wall.Path()) : mesh;
                     });
                 }
@@ -980,7 +980,7 @@ public static partial class DecorSolver
             {
                 if (!DecorKitGeometry.IsKnownProp(profile)) profile = rule.ProfileOrModuleId;
                 mesh = DecorKitGeometry.IsWallLamp(profile)
-                    ? DecorKitGeometry.GenerateWallLamp(profile, f.Ctx.Theme.Id, at, normal, f.Scale, f.Panel, material, grade, seed + slot)
+                    ? DecorKitGeometry.GenerateWallLamp(profile, f.Ctx.Theme.LampStyle, at, normal, f.Scale, f.Panel, material, grade, seed + slot)
                     : DecorKitGeometry.GenerateProp(profile, at, normal, Vector3.UnitZ, ComputePropScale(f.Ctx, rule, profile), seed, material, grade);
             }
             FinalizeAndAddPiece(f.Ctx, rule, anchor, profile, edit, pinned, swapped, mesh, at, normal, pieces, lights, wall.District);

@@ -16,7 +16,7 @@ namespace VortexArena.Decor;
 /// </summary>
 public static class DecorCacheCodec
 {
-    public const int FormatVersion = 17; // Broad walls, mitred floor borders.
+    public const int FormatVersion = 21; // Water lights the room around it.
 
     private static readonly byte[] Magic = "VDEC1"u8.ToArray();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -85,6 +85,9 @@ public static class DecorCacheCodec
             WriteString(w, solution.SolutionFingerprint);
 
             WriteVariant(w, solution.EffectiveVariant);
+            WriteVec3(w, solution.Water.Body);
+            w.Write(solution.Water.Clarity);
+            WriteString(w, solution.Joinery);
 
             // Surfaces
             w.Write(solution.Surfaces.Count);
@@ -217,6 +220,12 @@ public static class DecorCacheCodec
             if (!TryReadVariant(r, out DecorVariantSpec? effectiveVariant))
             {
                 error = "Corrupt VDEC1 variant section.";
+                return false;
+            }
+            var water = new DecorWaterSpec { Body = ReadVec3(r), Clarity = r.ReadSingle() };
+            if (!TryReadString(r, out string joinery))
+            {
+                error = "Corrupt VDEC1 workshop.";
                 return false;
             }
 
@@ -353,6 +362,8 @@ public static class DecorCacheCodec
                 OrphanedOverrides = orphans,
                 Fairness = fairness!,
                 EffectiveVariant = effectiveVariant!,
+                Water = water,
+                Joinery = joinery,
                 SolutionFingerprint = recomputedFp,
                 FloorPlan = floorPlan,
             };

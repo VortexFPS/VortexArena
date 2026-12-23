@@ -306,9 +306,14 @@ public sealed class VmapFaceCulling
     /// The first plane the polygon lies wholly in front of separates it from the volume entirely: Split hands
     /// the whole polygon back as <c>outside</c> with nothing inside, which ends the loop immediately. That is
     /// the early-out for the large majority of pairs that clear the bounds test without really overlapping.
+    ///
+    /// Other pairs only turn out to be apart after a few cuts. The polygon is then handed back whole: kept, those
+    /// cuts multiply with every solid nearby. A compiled-in model has one collision brush for each of its
+    /// triangles, and four crates came to a million slivers that way.
     /// </summary>
     private static void SubtractOne(List<Vector3> polygon, VmapPlane[] planes, List<List<Vector3>> output)
     {
+        int start = output.Count;
         List<Vector3> remaining = polygon;
         foreach (VmapPlane plane in planes)
         {
@@ -316,10 +321,38 @@ public sealed class VmapFaceCulling
             if (outside is not null)
                 output.Add(outside);
             if (inside is null)
+            {
+                Whole();
                 return;
+            }
             remaining = inside;
         }
-        // `remaining` is inside every plane — buried, so it is deliberately not emitted.
+        // `remaining` is inside every plane — buried, so it is deliberately not emitted. A hair along an edge is
+        // the rounding of two solids that touch.
+        if (output.Count > start && IsHair(remaining))
+            Whole();
+
+        void Whole()
+        {
+            if (output.Count - start == 1 && ReferenceEquals(output[start], polygon))
+                return;
+            output.RemoveRange(start, output.Count - start);
+            output.Add(polygon);
+        }
+    }
+
+    /// <summary>True for a piece narrower than the tolerance for calling two planes one.</summary>
+    private static bool IsHair(List<Vector3> polygon)
+    {
+        Vector3 twice = Vector3.Zero;
+        float longest = 0;
+        for (int i = 1; i < polygon.Count; i++)
+        {
+            longest = MathF.Max(longest, Vector3.DistanceSquared(polygon[0], polygon[i]));
+            if (i + 1 < polygon.Count)
+                twice += Vector3.Cross(polygon[i] - polygon[0], polygon[i + 1] - polygon[0]);
+        }
+        return twice.LengthSquared() < longest * (4 * CoplanarDistance * CoplanarDistance);
     }
 
     /// <summary>
@@ -448,9 +481,10 @@ public sealed class VmapFaceCulling
         return false;
     }
 
-    /// <summary>Only opaque solids hide anything: water, fog, clip volumes and glass all leave what is behind them visible.</summary>
+    /// <summary>Only opaque solids hide anything: water, fog, clip volumes, glass and warpzones all leave what is behind them visible.</summary>
     private static bool IsOpaqueSolid(VmapBrush brush)
-        => (brush.ContentFlags & ContentsSolid) != 0 && (brush.ContentFlags & ContentsTranslucent) == 0;
+        => (brush.ContentFlags & ContentsSolid) != 0 && (brush.ContentFlags & ContentsTranslucent) == 0
+            && !brush.HasWarpzoneWindow();
 
     private static IEnumerable<(int X, int Y, int Z)> CellsFor(Vector3 min, Vector3 max)
     {

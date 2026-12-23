@@ -600,6 +600,12 @@ public sealed class GameWorld
     /// </summary>
     public VortexArena.Formats.Bsp.BspData? MapBsp { get; set; }
 
+    /// <summary>True when the map has inline <c>"*N"</c> models, whether it is a compiled map or an editable one.</summary>
+    public bool HasInlineModels => MapBsp is not null || BrushModels.Count > 0;
+
+    /// <summary>The key/values of the map's entities as the server spawns them.</summary>
+    public IEnumerable<IReadOnlyDictionary<string, string>> MapEntityFields => _mapEntities.Select(entity => entity.Fields);
+
     /// <summary>Whether <see cref="Boot"/> has run.</summary>
     public bool Booted { get; private set; }
 

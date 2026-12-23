@@ -1,7 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Numerics;
-using System.Security.Cryptography;
+using VortexArena.Formats;
 using VortexArena.Formats.Vfs;
 using VortexArena.Formats.Vmap;
 
@@ -437,7 +437,7 @@ public sealed class DecorLightingPreviewConfig
             float energy = Math.Clamp(effIntensity * kindEnergyScale, 0.05f, 12f);
             float priorityScore = kindPriority * effIntensity * MathF.Sqrt(MathF.Max(16f, range));
 
-            candidates.Add(new DecorPreviewLight
+            if (src.SourceKind != DecorLightSourceKind.Liquid) candidates.Add(new DecorPreviewLight
             {
                 LightId = src.LightId,
                 SourcePieceId = src.SourcePieceId,
@@ -716,6 +716,17 @@ public sealed class DecorMeshBatchResult
     public float DrawCallReductionRatio => TotalPieces > 0
         ? Math.Clamp(1f - (float)BatchCount / TotalPieces, 0f, 1f)
         : 0f;
+}
+
+/// <summary>The meshes of a solution before any of them is uploaded. They need no renderer, so another thread can make them.</summary>
+public sealed record DecorPrepared(DecorMeshBatchResult Batches, DecorSkinBatch[] Skins)
+{
+    public static DecorPrepared From(DecorSolution solution, VmapDocument doc)
+    {
+        var batches = Task.Run(() => DecorMeshBatcher.BatchSolution(solution));
+        var skins = DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
+        return new(batches.GetAwaiter().GetResult(), skins);
+    }
 }
 
 /// <summary>
@@ -1065,19 +1076,19 @@ public static class DecorSurfaceSkinBuilder
                 foreach (var grid in VmapGeometryBuilder.BuildSurfaces(one))
                 {
                     int first = result.VerticesQuake.Count;
-                    int steps = VmapGeometryBuilder.DefaultPatchSubdivisions;
-                    int stride = steps + 1;
+                    var (across, down) = VmapGeometryBuilder.PatchSteps(patch);
+                    int stride = across + 1, tileSize = stride * (down + 1);
                     int cols = patch.Width / 2, rows = patch.Height / 2;
                     for (int i = 0; i < grid.Positions.Count; i++)
                     {
-                        int tile = i / (stride * stride);
+                        int tile = i / tileSize;
                         result.VerticesQuake.Add(grid.Positions[i] + grid.Normals[i] * offset);
                         result.NormalsQuake.Add(grid.Normals[i]);
                         result.Uv1.Add(grid.Uvs[i]);
                         result.Uv2.Add(surface.MaskProjection.IsValid
                             ? Vector2.Clamp(surface.MaskProjection.Evaluate(grid.Positions[i]), Vector2.Zero, Vector2.One)
-                            : new Vector2((tile % cols + i % stride / (float)steps) / cols,
-                            (tile / cols + i / stride % stride / (float)steps) / rows));
+                            : new Vector2((tile % cols + i % stride / (float)across) / cols,
+                            (tile / cols + i % tileSize / stride / (float)down) / rows));
                     }
                     foreach (int index in grid.Indices) result.Indices.Add(first + index);
                 }
@@ -1411,7 +1422,7 @@ public static class DecorCacheHelper
         DecorRecipeState? recipe,
         IReadOnlyList<DecorCorrection>? corrections = null)
     {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
 
         DecorRecipeState r = recipe ?? new DecorRecipeState();
         DecorDeterministicHash.WriteString(hasher, r.ThemeId);
@@ -1426,6 +1437,8 @@ public static class DecorCacheHelper
         DecorDeterministicHash.WriteBool(hasher, r.KeepItems);
         DecorDeterministicHash.WriteBool(hasher, r.KeepCustomTextures);
         DecorDeterministicHash.WriteBool(hasher, r.KeepCustomLights);
+        DecorDeterministicHash.WriteInt(hasher, (int)r.Districts);
+        DecorDeterministicHash.WriteFloat(hasher, r.TeamColours);
 
         // Room overrides (sorted canonically by RoomKey)
         DecorRoomOverride[] sortedRooms = r.RoomOverrides
@@ -1520,7 +1533,7 @@ public static class DecorCacheHelper
     /// </summary>
     public static string ComputeCacheRecipeHash(string recipeFingerprint, string themeContentHash)
     {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
         DecorDeterministicHash.WriteInt(hasher, DecorCacheCodec.FormatVersion);
         DecorDeterministicHash.WriteString(hasher, recipeFingerprint ?? string.Empty);
         DecorDeterministicHash.WriteString(hasher, themeContentHash ?? string.Empty);
@@ -1752,14 +1765,14 @@ public static class DecorCacheHelper
         return true;
     }
 
-    private static void WriteNullableInt(IncrementalHash hasher, int? v)
+    private static void WriteNullableInt(BufferedHash hasher, int? v)
     {
         DecorDeterministicHash.WriteBool(hasher, v.HasValue);
         if (v.HasValue)
             DecorDeterministicHash.WriteInt(hasher, v.Value);
     }
 
-    private static void WriteNullableFloat(IncrementalHash hasher, float? v)
+    private static void WriteNullableFloat(BufferedHash hasher, float? v)
     {
         DecorDeterministicHash.WriteBool(hasher, v.HasValue);
         if (v.HasValue)

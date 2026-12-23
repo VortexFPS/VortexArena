@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
 using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Decor;
@@ -25,6 +27,47 @@ public partial class NetGame
     private DecorCompareOverlay? _decorCompareOverlay;
     private bool _decorWorkspaceEventsWired;
     private DecorThemeCatalog? _runtimeDecorCatalog;
+    private (VmapDocument Doc, Task<(VmapBakedCache? Cache, string? Dir)> Baked, Task<DecorAhead>? Decor)? _ahead;
+
+    private sealed record DecorAhead(DecorSolution? Solution, DecorRuntimeResolveInfo Info, DecorPrepared? Prepared);
+
+    /// <summary>
+    /// Read what is stored with a map, and get its decoration ready to upload, while the server and the player's
+    /// collision start. <paramref name="collision"/> ends when nothing writes to the document any more.
+    /// </summary>
+    private void ReadStoredAhead(VmapDocument doc, string hash, Task collision)
+    {
+        _ahead = null;
+        if (IsEditorGametype || _dedicatedSlim || _isHeadless || _runtimeCompilerWorld is not null)
+            return;
+        var baked = Task.Run(() =>
+        {
+            var cache = LoadVmapBakedCache(hash, out string? dir);
+            return (cache, dir);
+        });
+        _ahead = (doc, baked, MapLighting.Read(doc).Path != LightingPath.Q3Map2 && DecorRuntimePolicy.ShouldRenderDecoration(doc)
+            ? Task.Run(async () =>
+            {
+                var (cache, dir) = await baked;
+                // The map is built from the same cache meanwhile, and a fresh solution is stored in it.
+                var solution = ResolveDecoration(doc, cache?.Copy(), dir, hash, out var info, () => collision.Wait());
+                return new DecorAhead(solution, info, solution is null ? null : DecorPrepared.From(solution, doc));
+            })
+            : null);
+    }
+
+    private DecorSolution? ResolveDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir, string hash,
+        out DecorRuntimeResolveInfo info, Action? beforeSolving = null) => DecorRuntimePolicy.ResolveForRuntime(
+            doc,
+            GetOrLoadRuntimeDecorCatalog(),
+            out info,
+            bakedCache: baked,
+            cacheDir: cacheDir,
+            mapKey: _map,
+            populateCache: true,
+            warn: msg => Log.Warn($"[DecorRuntime] {msg}"),
+            documentHashBeforeCollision: hash,
+            beforeSolving: beforeSolving);
 
     private DecorThemeCatalog GetOrLoadRuntimeDecorCatalog()
     {
@@ -206,17 +249,15 @@ public partial class NetGame
             return;
 
         using var decor = LoadTimeline.Phase("decor.resolve+upload");
-        DecorThemeCatalog catalog = GetOrLoadRuntimeDecorCatalog();
-        DecorSolution? solution = DecorRuntimePolicy.ResolveForRuntime(
-            doc,
-            catalog,
-            out DecorRuntimeResolveInfo info,
-            bakedCache: baked,
-            cacheDir: cacheDir,
-            mapKey: _map,
-            populateCache: true,
-            warn: msg => Log.Warn($"[DecorRuntime] {msg}"),
-            documentHashBeforeCollision: documentHash);
+        DecorAhead read;
+        if (_ahead is { Decor: { } ahead } && ReferenceEquals(_ahead.Value.Doc, doc))
+            using (LoadTimeline.Phase("decor.wait"))
+                read = ahead.GetAwaiter().GetResult();
+        else
+            using (LoadTimeline.Phase("decor.resolve"))
+                read = new(ResolveDecoration(doc, baked, cacheDir, documentHash, out var resolved), resolved, null);
+        _ahead = null;
+        var (solution, info, prepared) = read;
 
         if (solution is null)
             return;
@@ -240,7 +281,8 @@ public partial class NetGame
             worldEnvironment: _worldEnv,
             sceneSun: null,
             keepCustomLights: doc.Decor.Recipe.KeepCustomLights,
-            baked: info.CacheHit ? baked : null);
+            baked: info.CacheHit ? baked : null,
+            prepared: prepared);
 
         Log.Info($"[DecorRuntime] '{_map}' decorated with '{solution.ThemeId}/{solution.VariantId}' " +
                  $"({solution.Pieces.Count} pieces, {solution.Lights.Count} lights, " +

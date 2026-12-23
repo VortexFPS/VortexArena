@@ -261,6 +261,43 @@ public sealed class DecorOrderTests(DressedMaps maps, ITestOutputHelper log) : I
         Assert.Equal([0, 1, 1, 1, 1, 1, 1], Paint(0, 1, 1));
     }
 
+    /// <summary>
+    /// A wall that turns a corner in short slanted steps is one wall, and a step must not show the paint of the room it is seen from.
+    /// A wall beyond a square corner, a wall of the next room, and a wall that is no scrap each keep theirs.
+    /// </summary>
+    [Fact]
+    public void StepsOfACornerWearThePaintOfTheirWall()
+    {
+        static InterpretedSurfaceRun Wall(int id, float x0, float y0, float x1, float y1, float height)
+        {
+            Vector3 a = new(x0, y0, 0), b = new(x1, y1, 0), up = new(0, 0, height);
+            return new()
+            {
+                Id = id, RoomId = id / 4, Class = SurfaceClass.Wall, Normal = Vector3.Normalize(Vector3.Cross(b - a, up)), Polygons = [new[] { a, b, b + up, a + up }],
+                Area = Vector3.Distance(a, b) * height, BoundsMin = Vector3.Min(a, b), BoundsMax = Vector3.Max(a, b) + up,
+            };
+        }
+        InterpretedSurfaceRun[] runs =
+        [
+            Wall(0, 0, 0, 600, 0, 128),             // A long wall,
+            Wall(1, 600, 0, 660, 60, 128),          // the slanted step at its corner,
+            Wall(2, 660, 60, 660, 560, 128),        // and the wall behind that.
+            Wall(3, 660, 560, 600, 560, 128),       // Round a square corner from it.
+            Wall(4, -60, -30, 0, 0, 128),           // The long wall runs on into the next room.
+        ];
+        int[] Paint(params int[] quarters)
+        {
+            DecorSolver.DistrictPlan.Mend(runs, quarters, [0, 1, 2]);
+            return quarters;
+        }
+        Assert.Equal([0, 0, 0, 1, 1], Paint(0, 1, 0, 1, 1));
+        Assert.Equal([0, 0, 0, 0, 1], Paint(0, 2, 0, 0, 1));
+        // Between two walls of different paint the step goes with one of them.
+        Assert.Contains(Paint(0, 2, 1, 1, 1)[1], new[] { 0, 1 });
+        // Two large walls keep what they have.
+        Assert.Equal([0, 0, 1], Paint(0, 0, 1, 1, 1)[..3]);
+    }
+
     /// <summary>Faces of different resolution share one texture, and each still finds its own light in it.</summary>
     [Fact]
     public void EveryFaceReadsItsOwnTileOfASharedPage()
@@ -445,7 +482,7 @@ public sealed class DecorOrderTests(DressedMaps maps, ITestOutputHelper log) : I
     {
         string[] service = ["pipe_single", "pipe_twin", "cable_bundle"];
         var packs = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]).Packs.Where(p => p.Id != "none").ToArray();
-        Assert.Equal(20, packs.Length);
+        Assert.Equal(40, packs.Length);
         Assert.All(packs, p =>
         {
             var heads = p.KitRules.Where(r => r.TargetClass == DecorTargetClass.WallHead && DecorKitGeometry.SweepProfileIds.Contains(r.ProfileOrModuleId)).Select(r => r.ProfileOrModuleId).ToArray();

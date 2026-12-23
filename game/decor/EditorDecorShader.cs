@@ -63,7 +63,7 @@ public enum EditorDecorOverlayMode
 ///
 /// All shader parameters are pre-cached <see cref="StringName"/> constants (zero XG0001 allocations).
 /// </summary>
-public static class EditorDecorShader
+public static partial class EditorDecorShader
 {
     public const int MaxOverlayLayers = DecorRoleMaterialSpec.MaxOverlayLayers;
 
@@ -187,6 +187,8 @@ public static class EditorDecorShader
         _flatShader?.Dispose();
         _doubleSidedLitShader?.Dispose();
         _translucentGlassShader?.Dispose();
+        foreach (var shader in ExactShaders.Values) shader.Dispose();
+        ExactShaders.Clear();
         _litShader = _fixedLitShader = _cutoutShadowShader = _atlasShader = _flatShader = _doubleSidedLitShader = _translucentGlassShader = null;
     }
 #endif
@@ -474,6 +476,7 @@ public static class EditorDecorShader
         float cutawayYMax = 1e9f)
     {
         ArgumentNullException.ThrowIfNull(mat);
+        Generalise(mat);
         mat.SetShaderParameter(OverlayModeParam, (int)overlayMode);
         mat.SetShaderParameter(ClassTintColorParam, new Vector4(tintColor.R, tintColor.G, tintColor.B, tintColor.A));
         mat.SetShaderParameter(CutawayEnabledParam, cutawayEnabled);
@@ -496,6 +499,7 @@ public static class EditorDecorShader
             mat.Shader = FixedLitInstance;
             mat.RemoveMeta(FixedMeta);
         }
+        if (!clip && mat.GetShaderParameter(OverlayModeParam).AsInt32() == 0) Specialise(mat);
     }
 
     private static readonly StringName FixedMeta = "decor_fixed";
@@ -507,6 +511,7 @@ public static class EditorDecorShader
     public static void ApplySplitWipe(ShaderMaterial mat, bool enabled, float splitX = 0.5f)
     {
         ArgumentNullException.ThrowIfNull(mat);
+        Generalise(mat);
         mat.SetShaderParameter(SplitWipeEnabledParam, enabled);
         mat.SetShaderParameter(SplitWipeXParam, DecorCompareState.ClampSplitX(splitX));
         SelectClipping(mat);
@@ -520,6 +525,7 @@ public static class EditorDecorShader
     // Convert only when the game uses its display-valued 3D buffer. Do not change
     // the whole environment's colour correction (shared with sky, effects and models).
     private const string LitOutput = @"
+    vec3 mirrored = vec3(0.);
     if (overlay_mode==0) {
         // Broaden only highlights whose normal varies within the pixel.
         // In particular, a nearly dry rim can otherwise flicker as the camera
@@ -536,14 +542,17 @@ public static class EditorDecorShader
         // shape of the surface, and only a little with its grain.
         vec3 even = normalize(mix((VIEW_MATRIX*vec4(wn,.0)).xyz,NORMAL,.24));
         vec3 ray = (INV_VIEW_MATRIX*vec4(reflect(-VIEW,even),.0)).xyz;
-        vec4 around = capture_count>0 ? decor_radiance(v_world_pos,ray,ROUGHNESS) : vec4(0);
+        // Rough stone shows no picture of the room, only its light.
+        float shine = max(1.-smoothstep(.62,.8,ROUGHNESS),smoothstep(.1,.3,METALLIC));
+        vec4 around = vec4(0);
+        if (capture_count>0 && shine>0.) around = decor_radiance(v_world_pos,ray,ROUGHNESS)*vec4(1.,1.,1.,shine);
         // A finite lamp has much higher radiance than the sky. Limit its peak
         // smoothly without desaturating the reflected hue.
         vec3 incoming = around.rgb/(1.+.19*max(max(around.r,around.g),around.b));
         vec3 nearby = min(irradiance,vec3(2.2))*.41+decor_bounce*(decor_map_lighting ? .9 : .5);
         vec3 room = mix(nearby,incoming,around.a)*mix(.45,1.,occlusion);
-        RADIANCE = vec4(decor_map_lighting && dp_framebuffer>.5 && !OUTPUT_IS_SRGB ? dp_display(room) : room,
-            mix(.86,.97,around.a));
+        mirrored = decor_map_lighting && dp_framebuffer>.5 && !OUTPUT_IS_SRGB ? dp_display(room) : room;
+        RADIANCE = vec4(mirrored,mix(.86,.97,around.a));
         if (around.a>0. && wn.y>.59) {
             float grazing = pow(1.-clamp(dot(NORMAL,VIEW),.0,1.),4.);
             float coat = (.018+.17*grazing+.071*wet+.012*METALLIC)*(1.-.83*ROUGHNESS);
@@ -586,6 +595,18 @@ public static class EditorDecorShader
         ALBEDO = dp_display(ALBEDO);
         glow = dp_display(glow);
     }
+#ifdef DECOR_MATT
+    if (overlay_mode==0) {
+        // All that the engine would add with every light in the bake: the constant light of the scene, and the
+        // room in the sheen of the surface. Its own code for that works through every kind of light and mirror.
+        vec4 fit = ROUGHNESS*vec4(-1.,-.0275,-.572,.022)+vec4(1.,.0425,1.04,-.04);
+        float facing = clamp(dot(NORMAL,VIEW),0.,1.);
+        float lobe = min(fit.x*fit.x,exp2(-9.28*facing))*fit.x+fit.y;
+        vec2 sheen = vec2(-1.04,1.04)*lobe+fit.zw;
+        vec3 f0 = mix(vec3(.16*SPECULAR*SPECULAR),ALBEDO,METALLIC);
+        glow += mirrored*(f0*sheen.x+sheen.y*clamp(50.*f0.g,METALLIC,1.)) + matt_ambient*ALBEDO*(1.-METALLIC)*AO;
+    }
+#endif
     EMISSION = glow + diag_emission;
 }
 ";
@@ -646,7 +667,7 @@ void fragment() {
                 ROUGHNESS = max(ROUGHNESS, (.24+.29*footprint)*polished);
             }
         }
-        NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal * (1.0 - wet*.86),
+        if (!baked_light) NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal * (1.0 - wet*.86),
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * (has_material_set ? 0.036 : 0.19) + relief) * (1.0 - wet));
         if (natural > 0) {
             NORMAL = normalize((VIEW_MATRIX * vec4(ground_normal, 0.0)).xyz);
@@ -689,7 +710,7 @@ void fragment() {
     AO = decor_map_lighting && !OUTPUT_IS_SRGB ? occlusion*(.14+.27*occlusion) : occlusion;
     AO_LIGHT_AFFECT = decor_map_lighting ? 0.08 : 0.48;
     if (overlay_mode == 0) {
-        NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal * (1.0 - wet*.86),
+        if (!baked_light) NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal * (1.0 - wet*.86),
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * (has_material_set ? 0.036 : 0.19) + relief) * (1.0 - wet));
     }
     vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy * (1.0-coverage) : vec3(0.0);
@@ -849,6 +870,8 @@ uniform vec4 jamb_axes[4];
 varying flat int pipe_axis;
 uniform sampler2D surroundings : filter_linear_mipmap, repeat_enable;
 uniform vec4 capture_centres[16];
+uniform bool baked_light = false;
+uniform vec3 matt_ambient = vec3(0.0);
 uniform int capture_count = 0;
 uniform bool surface_relief = false;
 uniform bool glazed = false;
@@ -1039,13 +1062,26 @@ vec2 decor_relief(vec2 uv, vec3 eye, vec3 n, float distance_to_eye) {
     return uv;
 }
 
-// Continuous, normalized three-plane sampling. Avoid the old 45-degree seam on vaults.
-vec4 decor_triplanar(sampler2D tex, vec3 p, vec3 n) {
+// Continuous, normalized three-plane sampling. Avoid the old 45-degree seam on vaults. A wall or a floor lies in
+// one of the planes, so it reads the texture once. The caller hands over the screen gradients of p, taken outside
+// of any branch.
+vec4 decor_triplanar(sampler2D tex, vec3 p, vec3 dx, vec3 dy, vec3 n) {
     vec3 w = n * n;
-    w *= w;
-    w /= max(dot(w, vec3(1.0)), 0.00001);
-    return texture(tex, vec2(p.z, -p.y)) * w.x + texture(tex, p.xz) * w.y
-        + texture(tex, vec2(p.x, -p.y)) * w.z;
+    w = max(w * w - .008, vec3(0.0));
+    w /= dot(w, vec3(1.0));
+    vec4 sum = vec4(0.0);
+    if (w.x > 0.0) sum += textureGrad(tex, vec2(p.z, -p.y), vec2(dx.z, -dx.y), vec2(dy.z, -dy.y)) * w.x;
+    if (w.y > 0.0) sum += textureGrad(tex, p.xz, dx.xz, dy.xz) * w.y;
+    if (w.z > 0.0) sum += textureGrad(tex, vec2(p.x, -p.y), vec2(dx.x, -dx.y), vec2(dy.x, -dy.y)) * w.z;
+    return sum;
+}
+
+// How much of a layer shows here. Where it is nothing, its textures are not read.
+float decor_layer_weight(vec4 mask_sample, vec4 channel_mask, float strength) {
+    float mask_sum = channel_mask.r + channel_mask.g + channel_mask.b + channel_mask.a;
+    float raw_w = mask_sum > 0.0 ? dot(mask_sample, channel_mask) : 1.0;
+    // A coat too thin to see is not worth its pictures.
+    return clamp(raw_w * clamp(strength, 0.0, 1.0) * 1.03 - .03, 0.0, 1.0);
 }
 
 float decor_hash(vec3 q) {
@@ -1056,13 +1092,19 @@ float decor_hash(vec3 q) {
 
 float decor_noise(vec3 p) {
     vec3 i = floor(p);
-    vec3 f = fract(p);
+    vec3 f = p - i;
     f = f * f * (3.0 - 2.0 * f);
-    vec3 dx = vec3(1,0,0), dy = vec3(0,1,0), dz = vec3(0,0,1);
-    return mix(mix(mix(decor_hash(i), decor_hash(i+dx), f.x),
-                   mix(decor_hash(i+dy), decor_hash(i+dx+dy), f.x), f.y),
-               mix(mix(decor_hash(i+dz), decor_hash(i+dz+dx), f.x),
-                   mix(decor_hash(i+dz+dy), decor_hash(i+vec3(1.0)), f.x), f.y), f.z);
+    // The eight corners of a cell are drawn together, in whole numbers. Hashing them one by one took
+    // three times the work, and a pixel asks for half a dozen of these.
+    uvec3 a = uvec3(ivec3(i)) * uvec3(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+    uvec3 b = a + uvec3(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+    uvec4 q = uvec4(a.x, b.x, a.x, b.x) ^ uvec4(a.y, a.y, b.y, b.y);
+    uvec4 lo = q ^ uvec4(a.z), hi = q ^ uvec4(b.z);
+    lo = (lo ^ (lo >> 15u)) * 0x27D4EB2Fu;
+    hi = (hi ^ (hi >> 15u)) * 0x27D4EB2Fu;
+    vec4 c = mix(uintBitsToFloat((lo >> 9u) | uvec4(0x3F800000u)), uintBitsToFloat((hi >> 9u) | uvec4(0x3F800000u)), f.z);
+    vec2 r = mix(c.xz, c.yw, f.x);
+    return mix(r.x, r.y, f.y) - 1.0;
 }
 
 // The grate casts its own shadows. The fuel bed has a fixed crust and
@@ -1378,7 +1420,10 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
         inout float relief, inout float water, inout vec3 emitted) {
     vec2 st = decor_box_uv(p,n,1.0);
     // Low-frequency domain warping keeps faults continuous over a full deck.
-    vec2 warp = vec2(macro-.5,decor_noise(p/117.0)-.5)*42.0;
+    // Damage gathers in a few places. Sound masonry between them keeps the joints and the paint legible.
+    float drift = decor_noise(p/173.+vec3(31.7,5.3,11.9));
+    float fault = broken < 0. ? smoothstep(.585,.70,drift) : broken;
+    vec2 warp = vec2(macro-.5,drift-.5)*42.0;
     float side = decor_wall_mix(n);
     bool bend = side > 0.0 && side < 1.0;
     if (bend) st = vec2(p.x,-p.y);
@@ -1393,24 +1438,25 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
     float etched = smoothstep(.47,.86,w.g + micro * .7);
     float grain_mix = (w.a-.5)*.53 + micro*.36 + (grain-.5)*.075;
     float exposed = smoothstep(.21,.62,macro + micro*.33);
-    // Damage gathers in a few places. Sound masonry between them keeps the joints and the paint legible.
-    float fault = broken < 0. ? smoothstep(.585,.70,decor_noise(p/173.+vec3(31.7,5.3,11.9))) : broken;
     float crack = min(.66,weather_amount.x * max(w.r, .4*fine.r) * (.4+exposed)) * fault;
     float wear = weather_amount.y * etched * (.22+.78*(1.0-abs(n.y)));
-    float up = smoothstep(.82,.998,n.y);
     float damp = clamp(.8*masks.b + .3*masks.r,0.0,1.0);
-    float bowl = decor_noise(p/42.+vec3(.86*macro));
-    float level = macro*.38 + bowl*.26 + w.a*.22 + damp*.37 + fine.a*.14;
-    float pooling = smoothstep(.595,.669,level);
-    // An exposed patch has a thin meniscus and a polished centre. Runoff stays
-    // on near-horizontal stone and collects in the low-frequency depressions.
-    water = smoothstep(.963,.999,n.y) * min(1.0,weather_amount.z*1.72) * pooling;
-    rough -= .046 * up * (.38+macro);
-    // Lift a dark meniscus and deposit a narrow tide mark above the water.
-    float tide = up*weather_amount.z*(1.-smoothstep(.003,.031,abs(level-.594)));
-    field *= 1.+.22*tide-.26*water;
-    relief += .083*tide;
-    relief -= .07 * water*(1.0-water);
+    water = 0.;
+    if (n.y > .82) {
+        float up = smoothstep(.82,.998,n.y);
+        float bowl = decor_noise(p/42.+vec3(.86*macro));
+        float level = macro*.38 + bowl*.26 + w.a*.22 + damp*.37 + fine.a*.14;
+        float pooling = smoothstep(.595,.669,level);
+        // An exposed patch has a thin meniscus and a polished centre. Runoff stays
+        // on near-horizontal stone and collects in the low-frequency depressions.
+        water = smoothstep(.963,.999,n.y) * min(1.0,weather_amount.z*1.72) * pooling;
+        rough -= .046 * up * (.38+macro);
+        // Lift a dark meniscus and deposit a narrow tide mark above the water.
+        float tide = up*weather_amount.z*(1.-smoothstep(.003,.031,abs(level-.594)));
+        field *= 1.+.22*tide-.26*water;
+        relief += .083*tide;
+        relief -= .07 * water*(1.0-water);
+    }
     float vertical = 1.0-smoothstep(.32,.65,abs(n.y));
     float runoff = max(w.b, fine.b*.56)*vertical;
     vec3 rust = vec3(.241,.054,.009);
@@ -1526,7 +1572,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
         rough = .59;
         relief += visible*louvre*.64;
     }
-    if (support_kind == 0 && order_rail <= 0. && vertical > .0 && (paint_style == 4 || paint_style == 6)) {
+    if (support_kind == 0 && order_rail == 0. && vertical > .0 && (paint_style == 4 || paint_style == 6)) {
         // One painted course per major landing, independent of brush cuts,
         // including the smooth return around columns. Use distance to the
         // nearest course so a mezzanine never doubles up the paint.
@@ -1546,7 +1592,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
         rough -= .17*vertical*band;
         relief += .054*vertical*band;
     }
-    if (paint_style == 8 && order_rail <= 0. && support_kind == 0 && vertical > 0.) {
+    if (paint_style == 8 && order_rail == 0. && support_kind == 0 && vertical > 0.) {
         // A cool lower course contrasts with the iron-rich limestone.
         // Adjacent wall pieces use the same floor datum.
         vec3 dy = abs(vec3(p.y-weather_seed.y-26.)-paint_levels);
@@ -1675,12 +1721,15 @@ void decor_material(vec2 uv, vec2 dx, vec2 dy, vec2 parallax, out vec4 pigment, 
     float half_id = step(1.0, f.x + f.y);
     vec2 t = mix(f, 1.0 - f, half_id);
     vec3 w = max(vec3(1.0 - t.x - t.y, t), vec3(0.0));
-    w *= w;
+    // Steep weights keep the contrast of the stone, and leave most pixels with two of the three taps.
+    w = w * w * w;
+    w = max(w - .045 * dot(w, vec3(1.0)), vec3(0.0));
     w /= max(0.00001, dot(w, vec3(1.0)));
     pigment = vec4(0.0);
     relief_data = vec4(0.0);
     detail = vec4(0.0);
     for (int i = 0; i < 3; i++) {
+        if (w[i] <= 0.0) continue;
         vec2 vertex = cell + vec2(half_id) + (1.0 - 2.0*half_id) *
             (i == 0 ? vec2(0.0) : (i == 1 ? vec2(1.0,0.0) : vec2(0.0,1.0)));
         vec2 phase = vec2(decor_hash(vec3(vertex, 1.7)), decor_hash(vec3(vertex, 8.2)));
@@ -1845,9 +1894,7 @@ vec3 decor_apply_layer(
     vec3 current_rgb,
     float base_luma,
     vec4 layer_sample,
-    vec4 mask_sample,
-    vec4 channel_mask,
-    float strength,
+    float scaled_w,
     float height_contrast,
     int blend_mode,
     vec3 g_tint,
@@ -1855,13 +1902,6 @@ vec3 decor_apply_layer(
     float g_sat,
     float g_contrast,
     float g_bright) {
-    float mask_sum = channel_mask.r + channel_mask.g + channel_mask.b + channel_mask.a;
-    float raw_w = mask_sum > 0.0 ? dot(mask_sample, channel_mask) : 1.0;
-    float scaled_w = clamp(raw_w * clamp(strength, 0.0, 1.0), 0.0, 1.0);
-    if (scaled_w <= 0.0001) {
-        return current_rgb;
-    }
-
     vec3 graded_layer = decor_apply_color_grade(
         layer_sample.rgb, g_tint, g_hue_deg, g_sat, g_contrast, g_bright);
     float layer_luma = clamp(dot(graded_layer, DECOR_LUMA_WEIGHTS), 0.0, 1.0);
@@ -2264,7 +2304,7 @@ void vertex() {
         // Fire or current runs where the work is open: along the joints of a floor and in the clefts of rock.
         bool lit = layer0_emissive || layer1_emissive || layer2_emissive;
         float hot = lit ? smoothstep(.47,.66,decor_noise(p*.0083+4.7)+.24*(macro-.5)) : 0.;
-        if (lit && order_rail <= 0.) {{
+        if (lit && order_rail == 0.) {{
             float vein = decor_noise(p * vec3(.031,.013,.031) + vec3(macro * 0.42 + grain * 0.04));
             float width = max(fwidth(vein), 0.008);
             seam = (1.0 - smoothstep(0.009, 0.015 + width, abs(vein - 0.5)))
@@ -2273,7 +2313,7 @@ void vertex() {
         if (paint_style == 5) seam *= .065;
         float side_weight = decor_wall_mix(wn);
         bool bend = side_weight > 0.0 && side_weight < 1.0;
-        bool paved = floor_plan && paving > 0 && abs(wn.y) > .99;
+        bool paved = floor_plan && paving > 0 && abs(wn.y) > .9;
         // A step, a sill or the lid of a crate is one block. Only a ramp still shows courses.
         float slabs = paved || (tile_pigment.r > 0. && abs(wn.y) > .985) ? 0. : 1.;
         if (natural > 0 && has_material_set && overlay_mode == 0) {{
@@ -2316,13 +2356,15 @@ void vertex() {
             material_normal = (nr.rg * 2.0 - 1.0) * material_weight * 1.32;
             material_rough = nr.a;
             material_metal = cm.a * material_weight;
+            // A small upright face that hangs between two parts of a ceiling is painted with them.
+            float turned = order_rail < 0. ? -1. : wn.y;
             // A continuous substrate suppresses baked seams in legacy diffuse maps.
             // Flat timber screens sit on pale plaster, with cedar reserved for the framing.
-            bool plaster = finish_family == 5 && abs(wn.y) < 0.58;
+            bool plaster = finish_family == 5 && abs(turned) < 0.58;
             vec3 pigment = mix(cm.rgb, vec3(0.70), 0.24);
-            if (wn.y > 0.65) pigment = mix(pigment, vec3(dot(pigment, DECOR_LUMA_WEIGHTS) * 0.25 + 0.33), 0.34);
+            if (turned > 0.65) pigment = mix(pigment, vec3(dot(pigment, DECOR_LUMA_WEIGHTS) * 0.25 + 0.33), 0.34);
             if (plaster) pigment = vec3(0.91,0.83,0.73) * (0.94 + 0.12*nr.b);
-            float reflectance = wn.y > 0.65 ? 0.33 : (wn.y < -0.65 ? 0.26 : 0.51);
+            float reflectance = turned > 0.65 ? 0.33 : (turned < -0.65 ? 0.26 : 0.51);
             if (finish_family == 2) pigment = mix(vec3(0.49,0.64,0.61),pigment,0.40);
             field_color = pigment * reflectance * mix(vec3(1.0), tint_rgb, 0.55)
                 * (0.94 + 0.12*macro + 0.05*(grain-0.5));
@@ -2332,11 +2374,11 @@ void vertex() {
                 float tone = dot(cm.rgb, DECOR_LUMA_WEIGHTS);
                 float mottling = 0.55 + 0.65*tone + 0.36*(macro-0.5) + 0.09*(grain-0.5);
                 vec3 painted = mix(vec3(1.0), tint_rgb, 0.20) * mottling;
-                if (wn.y > 0.65) {{
+                if (turned > 0.65) {{
                     field_color = mix(field_color, deck_pigment * painted, 0.95);
                     material_metal *= 0.28;
                     material_rough = clamp(nr.a * 0.78 + 0.21 * (macro-0.5), 0.32, 0.87);
-                }} else if (abs(wn.y) < 0.58) {{
+                }} else if (abs(turned) < 0.58) {{
                     vec3 dist = abs(landing_z - vec3(v_world_pos.y));
                     float base_dist = min(dist.x,min(dist.y,dist.z));
                     float foot = 1.0-smoothstep(0.0,60.0+macro*25.0,base_dist);
@@ -2352,7 +2394,7 @@ void vertex() {
                         material_metal = support_kind == 1 ? 0.26 : 0.09;
                     }}
                     if (plaster) material_normal *= 0.33;
-                }} else if (wn.y < -0.65) {{
+                }} else if (turned < -0.65) {{
                     field_color = mix(field_color,deck_pigment*painted,0.58);
                 }}
             }}
@@ -2378,7 +2420,7 @@ void vertex() {
                 mask_val.rg *= 1.-.8*open;
                 standing = mix(1.,.4,open);
             }}
-            if (wall_pigment.r + wall_pigment.g > .0 && abs(wn.y) < .58 && support_kind == 0) {{
+            if (wall_pigment.r + wall_pigment.g > .0 && abs(turned) < .58 && support_kind == 0) {{
                 float depth = dot(cm.rgb,DECOR_LUMA_WEIGHTS);
                 float variance = .78+.34*depth + .29*(macro-.5);
                 field_color = mix(field_color,wall_pigment*variance,.84);
@@ -2546,38 +2588,50 @@ void vertex() {
         composite *= (0.91 + 0.15 * macro + 0.03 * grain) * (1.0 - mask_val.r * (0.23 + 0.32 * splash));
     }}
 
+    vec3 layer_dx = vec3(0.0), layer_dy = vec3(0.0);
+    vec2 layer_du = dFdx(base_uv), layer_dv = dFdy(base_uv);
+    if (use_triplanar_overlays) {{
+        layer_dx = dFdx(v_world_pos) / 112.0;
+        layer_dy = dFdy(v_world_pos) / 112.0;
+    }}
     if (layer0_enabled) {{
-        vec4 l0_sample = use_triplanar_overlays
-            ? decor_triplanar(layer0_tex, v_world_pos * (layer0_uv_scale / 112.0), wn)
-            : texture(layer0_tex, base_uv * layer0_uv_scale);
-        if (layer0_emissive) l0_sample.rgb = decor_ember(layer0_tex,layer0_tint_rgb);
-        composite = decor_apply_layer(
-            composite, base_luma, l0_sample, layer0_emissive ? vec4(seam) : mask_val,
-            layer0_channel_mask, layer0_strength, layer0_height_contrast, layer0_blend_mode,
-            layer0_tint_rgb, layer0_hue_shift_deg, layer0_saturation, layer0_contrast, layer0_brightness);
-        if (layer0_emissive) layer_glow += l0_sample.rgb * layer0_tint_rgb * layer0_strength * seam * 2.8;
+        float share = decor_layer_weight(layer0_emissive ? vec4(seam) : mask_val, layer0_channel_mask, layer0_strength);
+        if (share > 0.0) {{
+            vec4 coat = use_triplanar_overlays
+                ? decor_triplanar(layer0_tex, v_world_pos * (layer0_uv_scale / 112.0),
+                    layer_dx * layer0_uv_scale, layer_dy * layer0_uv_scale, wn)
+                : textureGrad(layer0_tex, base_uv * layer0_uv_scale, layer_du * layer0_uv_scale, layer_dv * layer0_uv_scale);
+            if (layer0_emissive) coat.rgb = decor_ember(layer0_tex,layer0_tint_rgb);
+            composite = decor_apply_layer(composite, base_luma, coat, share, layer0_height_contrast, layer0_blend_mode,
+                layer0_tint_rgb, layer0_hue_shift_deg, layer0_saturation, layer0_contrast, layer0_brightness);
+            if (layer0_emissive) layer_glow += coat.rgb * layer0_tint_rgb * layer0_strength * seam * 2.8;
+        }}
     }}
     if (layer1_enabled) {{
-        vec4 l1_sample = use_triplanar_overlays
-            ? decor_triplanar(layer1_tex, v_world_pos * (layer1_uv_scale / 112.0), wn)
-            : texture(layer1_tex, base_uv * layer1_uv_scale);
-        if (layer1_emissive) l1_sample.rgb = decor_ember(layer1_tex,layer1_tint_rgb);
-        composite = decor_apply_layer(
-            composite, base_luma, l1_sample, layer1_emissive ? vec4(seam) : mask_val,
-            layer1_channel_mask, layer1_strength, layer1_height_contrast, layer1_blend_mode,
-            layer1_tint_rgb, layer1_hue_shift_deg, layer1_saturation, layer1_contrast, layer1_brightness);
-        if (layer1_emissive) layer_glow += l1_sample.rgb * layer1_tint_rgb * layer1_strength * seam * 2.8;
+        float share = decor_layer_weight(layer1_emissive ? vec4(seam) : mask_val, layer1_channel_mask, layer1_strength);
+        if (share > 0.0) {{
+            vec4 coat = use_triplanar_overlays
+                ? decor_triplanar(layer1_tex, v_world_pos * (layer1_uv_scale / 112.0),
+                    layer_dx * layer1_uv_scale, layer_dy * layer1_uv_scale, wn)
+                : textureGrad(layer1_tex, base_uv * layer1_uv_scale, layer_du * layer1_uv_scale, layer_dv * layer1_uv_scale);
+            if (layer1_emissive) coat.rgb = decor_ember(layer1_tex,layer1_tint_rgb);
+            composite = decor_apply_layer(composite, base_luma, coat, share, layer1_height_contrast, layer1_blend_mode,
+                layer1_tint_rgb, layer1_hue_shift_deg, layer1_saturation, layer1_contrast, layer1_brightness);
+            if (layer1_emissive) layer_glow += coat.rgb * layer1_tint_rgb * layer1_strength * seam * 2.8;
+        }}
     }}
     if (layer2_enabled) {{
-        vec4 l2_sample = use_triplanar_overlays
-            ? decor_triplanar(layer2_tex, v_world_pos * (layer2_uv_scale / 112.0), wn)
-            : texture(layer2_tex, base_uv * layer2_uv_scale);
-        if (layer2_emissive) l2_sample.rgb = decor_ember(layer2_tex,layer2_tint_rgb);
-        composite = decor_apply_layer(
-            composite, base_luma, l2_sample, layer2_emissive ? vec4(seam) : mask_val,
-            layer2_channel_mask, layer2_strength, layer2_height_contrast, layer2_blend_mode,
-            layer2_tint_rgb, layer2_hue_shift_deg, layer2_saturation, layer2_contrast, layer2_brightness);
-        if (layer2_emissive) layer_glow += l2_sample.rgb * layer2_tint_rgb * layer2_strength * seam * 2.8;
+        float share = decor_layer_weight(layer2_emissive ? vec4(seam) : mask_val, layer2_channel_mask, layer2_strength);
+        if (share > 0.0) {{
+            vec4 coat = use_triplanar_overlays
+                ? decor_triplanar(layer2_tex, v_world_pos * (layer2_uv_scale / 112.0),
+                    layer_dx * layer2_uv_scale, layer_dy * layer2_uv_scale, wn)
+                : textureGrad(layer2_tex, base_uv * layer2_uv_scale, layer_du * layer2_uv_scale, layer_dv * layer2_uv_scale);
+            if (layer2_emissive) coat.rgb = decor_ember(layer2_tex,layer2_tint_rgb);
+            composite = decor_apply_layer(composite, base_luma, coat, share, layer2_height_contrast, layer2_blend_mode,
+                layer2_tint_rgb, layer2_hue_shift_deg, layer2_saturation, layer2_contrast, layer2_brightness);
+            if (layer2_emissive) layer_glow += coat.rgb * layer2_tint_rgb * layer2_strength * seam * 2.8;
+        }}
     }}
 
     // The compatibility renderer works in display space. Keep headroom for direct lights.

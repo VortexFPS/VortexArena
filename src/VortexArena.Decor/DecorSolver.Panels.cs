@@ -315,7 +315,7 @@ public static partial class DecorSolver
         DecorFieldSampler sampler, IReadOnlyList<DecorPaintedMaskChannel> masks, OverrideIndex overrides,
         List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights)
     {
-        if (ctx.Theme.Id is not ("dojo" or "cathedral" or "canopy_lab")) return;
+        if (ctx.Theme.Joinery is not ("dojo" or "cathedral" or "canopy_lab")) return;
         const float projection=21;
         var seats = new List<(Vector3 A,Vector3 B,DecorModuleSpec Spec,DecorPieceAnchorId Anchor,
             DecorPieceOverride? Edit,bool Pinned)>();
@@ -334,7 +334,7 @@ public static partial class DecorSolver
             var n = wall.Normal;
             // Tall elevations have a deeper entablature terminating at the
             // display head. Refit the entire seat, including the lower edge.
-            float height = wall.Height >= 300 && ctx.Theme.Id is "dojo" or "cathedral" ? 50 : 26;
+            float height = wall.Height >= 300 && ctx.Theme.Joinery is "dojo" or "cathedral" ? 50 : 26;
             var z = wall.HeadStart.Z-height-1;
             var strips = height>26 ? DecorWallLayout.StackedStrips(wall,z,height) : DecorWallLayout.Strips(wall,z,height);
             for(int i=0;i<strips.Count;i++)
@@ -399,7 +399,7 @@ public static partial class DecorSolver
                 }
                 return null;
             }
-            var mesh=DecorKitGeometry.GenerateEaves(ctx.Theme.Id,spec,mat,grade,Join(a,-1),Join(b,1));
+            var mesh=DecorKitGeometry.GenerateEaves(ctx.Theme.Joinery,spec,mat,grade,Join(a,-1),Join(b,1));
             var center=spec.Origin+spec.Up*spec.Height*.5f;
             FinalizeAndAddPiece(ctx,rule,anchor,rule.ProfileOrModuleId,edit,pinned,false,mesh,
                 center,spec.Normal,pieces,lights);
@@ -500,7 +500,7 @@ public static partial class DecorSolver
                 p.Width, p.Height, p.Depth, p.Depth, 4, ResolveUvScale(ctx, role),
                 DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
             int portalSide=0;
-            if (p.Focal && ctx.Theme.Id is "dojo" or "canopy_lab" or "cathedral")
+            if (p.Focal && ctx.Theme.Joinery is "dojo" or "canopy_lab" or "cathedral")
                 foreach(var opening in fixtures)
                 {
                     if (opening.TargetClass!=DecorTargetClass.Doorway ||
@@ -516,7 +516,7 @@ public static partial class DecorSolver
             var mesh = run.Class == SurfaceClass.Wall && !swapped && p.Height >= 86 && p.Width >= 78
                 ? DecorKitGeometry.GenerateFeatureScreen(profile, spec, mat, grade, p.Focal,
                     sampler.Landmarks.Silhouette(ctx.Room.Id), rule.LightColor,
-                    FitPierDrops(p,ctx,sampler,masks,skirts,fixtures), ctx.Theme.Id,
+                    FitPierDrops(p,ctx,sampler,masks,skirts,fixtures), ctx.Theme.Joinery,
                     sampler.Landmarks.PrincipalRoom == ctx.Room.Id,portalSide)
                 : p.Bays > 1 ? DecorKitGeometry.GenerateArcade(profile, spec, Math.Min(4, p.Bays), mat, grade)
                 : DecorKitGeometry.GenerateModule(profile, spec, mat, grade);
@@ -530,7 +530,7 @@ public static partial class DecorSolver
             if (FinalizeAndAddPiece(ctx,rule,anchor,profile,ov,pinned,swapped,mesh,center,n,pieces,lights)!=null)
                 installed.Add(p);
         }
-        if (!ordered && ctx.Theme.Id is "dojo" or "canopy_lab" or "cathedral")
+        if (!ordered && ctx.Theme.Joinery is "dojo" or "canopy_lab" or "cathedral")
             CompleteElevation(ctx,rule,surfaces,sampler,masks,overrides,pieces,lights,skirts,fixtures,flights,installed);
     }
 
@@ -643,7 +643,7 @@ public static partial class DecorSolver
                 var spec=new DecorModuleSpec(center-Vector3.UnitZ*(height*.5f),r,Vector3.UnitZ,n,width,
                     height,depth,depth,UvScale:ResolveUvScale(ctx,rule.MaterialRole));
                 float axis=opening is Vector3 pointOnAxis ? Vector3.Dot(pointOnAxis-center,r) : 0;
-                var mesh=DecorKitGeometry.GenerateWallSupport(ctx.Theme.Id,kind,spec,mat,grade,hand,axis);
+                var mesh=DecorKitGeometry.GenerateWallSupport(ctx.Theme.Joinery,kind,spec,mat,grade,hand,axis);
                 if (FinalizeAndAddPiece(ctx,rule,anchor,profile,ov,pinned,false,mesh,center,n,pieces,lights)==null)
                     return false;
                 installed.Add(safe);
@@ -658,7 +658,7 @@ public static partial class DecorSolver
                 {
                     int side=Vector3.Dot(opening.AnchorPos-main.Center,r)>0 ? 1 : -1;
                     float top=main.Center.Z+main.Height*.5f;
-                    float high=Math.Min(ctx.Theme.Id=="cathedral" ? 152 : ctx.Theme.Id=="dojo" ? 124 : 94,
+                    float high=Math.Min(ctx.Theme.Joinery == "cathedral" ? 152 : ctx.Theme.Joinery == "dojo" ? 124 : 94,
                         top-opening.BoundsMax.Z-14);
                     if(high<50) continue;
                     var begin=(main.Center+r*(side*(main.Width*.5f+.2f))) with {Z=top-high};
@@ -684,7 +684,7 @@ public static partial class DecorSolver
             // A suspended gallery can have a single solid cheek, with an
             // open passage across the remainder. Use only the solid interval
             // beneath its fitted cornice, from the base to the underside.
-            if (ctx.Theme.Id is "dojo" or "cathedral" && wall.Height<300 && wall.SpanLength>420 &&
+            if (ctx.Theme.Joinery is "dojo" or "cathedral" && wall.Height<300 && wall.SpanLength>420 &&
                 mounts.All(m=>m.TargetClass==DecorTargetClass.Panel))
             {
                 var cornice=mounts[0];
@@ -723,7 +723,7 @@ public static partial class DecorSolver
                     if (Place("pier",slot,basePoint,available,height)) break;
                 }
                 if (height<126 || width<244 || width>700 || wall.Height>357) continue;
-                if (ctx.Theme.Id=="canopy_lab" && height>=160 && width>=212 &&
+                if (ctx.Theme.Joinery == "canopy_lab" && height>=160 && width>=212 &&
                     Place("pocket",slot,basePoint,width-16,Math.Min(height*.9f,205))) break;
                 if (Place("dado",slot,basePoint,width-16,Math.Min(height*.41f,78))) break;
             }

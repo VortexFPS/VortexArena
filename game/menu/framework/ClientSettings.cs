@@ -45,6 +45,31 @@ public static class ClientSettings
         RegisterParticleDefaults(MenuState.Cvars);
         Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);
         ApplyTextureCompression();
+        ApplyViewScale();
+    }
+
+    /// <summary>
+    /// <c>r_viewscale</c>: the size of the 3D picture relative to the window (DP r_viewscale, the "Resolution
+    /// scaling" slider). The HUD and the menu keep the window's own resolution. Takes effect at once.
+    /// </summary>
+    private static void ApplyViewScale()
+    {
+        CvarService c = MenuState.Cvars;
+        c.Register("r_viewscale", "1", CvarFlags.Save,
+            "scaling factor for the resolution of the 3D view: below 1 helps slow GPUs, above 1 is a costly antialiasing");
+        Push();
+        c.Changed += name => { if (name.Equals("r_viewscale", StringComparison.OrdinalIgnoreCase)) Push(); };
+
+        void Push()
+        {
+            if ((Godot.Engine.GetMainLoop() as SceneTree)?.Root is not { } root) return;
+            float scale = c.GetFloat("r_viewscale");
+            scale = float.IsFinite(scale) && scale > 0 ? Mathf.Clamp(scale, .25f, 2) : 1;
+            // FidelityFX Super Resolution keeps edges sharper than a plain enlargement, on the renderer that has it.
+            root.Scaling3DMode = scale < 1 && RenderingServer.GetCurrentRenderingMethod() == "forward_plus"
+                ? Viewport.Scaling3DModeEnum.Fsr : Viewport.Scaling3DModeEnum.Bilinear;
+            root.Scaling3DScale = scale;
+        }
     }
 
     /// <summary>

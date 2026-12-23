@@ -1,8 +1,8 @@
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Numerics;
-using System.Security.Cryptography;
 using System.Text;
+using VortexArena.Formats;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Decor;
@@ -13,6 +13,8 @@ public enum DecorLightSourceKind
     Fixture = 0,
     StainedGlass = 1,
     FairnessFill = 2,
+    /// <summary>The glow of water. It is always baked and never takes the place of a live lamp.</summary>
+    Liquid = 3,
 }
 
 /// <summary>
@@ -67,21 +69,21 @@ internal static class DecorDeterministicHash
         return bits * (1f / 16777216f);
     }
 
-    public static void WriteInt(IncrementalHash hasher, int value)
+    public static void WriteInt(BufferedHash hasher, int value)
     {
         Span<byte> b = stackalloc byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(b, value);
         hasher.AppendData(b);
     }
 
-    public static void WriteBool(IncrementalHash hasher, bool value)
+    public static void WriteBool(BufferedHash hasher, bool value)
     {
         Span<byte> b = stackalloc byte[1];
         b[0] = value ? (byte)1 : (byte)0;
         hasher.AppendData(b);
     }
 
-    public static void WriteFloat(IncrementalHash hasher, float value)
+    public static void WriteFloat(BufferedHash hasher, float value)
     {
         if (value == 0f)
             value = 0f; // normalize -0.0f -> +0.0f
@@ -90,20 +92,20 @@ internal static class DecorDeterministicHash
         hasher.AppendData(b);
     }
 
-    public static void WriteVec2(IncrementalHash hasher, Vector2 v)
+    public static void WriteVec2(BufferedHash hasher, Vector2 v)
     {
         WriteFloat(hasher, v.X);
         WriteFloat(hasher, v.Y);
     }
 
-    public static void WriteVec3(IncrementalHash hasher, Vector3 v)
+    public static void WriteVec3(BufferedHash hasher, Vector3 v)
     {
         WriteFloat(hasher, v.X);
         WriteFloat(hasher, v.Y);
         WriteFloat(hasher, v.Z);
     }
 
-    public static void WriteVec4(IncrementalHash hasher, Vector4 v)
+    public static void WriteVec4(BufferedHash hasher, Vector4 v)
     {
         WriteFloat(hasher, v.X);
         WriteFloat(hasher, v.Y);
@@ -111,7 +113,7 @@ internal static class DecorDeterministicHash
         WriteFloat(hasher, v.W);
     }
 
-    public static void WriteString(IncrementalHash hasher, string? text)
+    public static void WriteString(BufferedHash hasher, string? text)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(text ?? string.Empty);
         WriteInt(hasher, bytes.Length);
@@ -119,7 +121,7 @@ internal static class DecorDeterministicHash
             hasher.AppendData(bytes);
     }
 
-    public static void WriteGrade(IncrementalHash hasher, DecorColorGrade grade)
+    public static void WriteGrade(BufferedHash hasher, DecorColorGrade grade)
     {
         WriteVec3(hasher, grade.TintRgb);
         WriteFloat(hasher, grade.HueShiftDeg);
@@ -461,6 +463,9 @@ public sealed class DecorSolution
     public IReadOnlyList<DecorOrphanedOverride> OrphanedOverrides { get; init; } = Array.Empty<DecorOrphanedOverride>();
     public DecorFairnessReport Fairness { get; init; } = DecorFairnessReport.Clean();
     public DecorVariantSpec EffectiveVariant { get; init; } = new();
+    public DecorWaterSpec Water { get; init; } = new();
+    /// <summary>The built-in theme whose workshop made this decoration: the theme itself, or the one its file names. Shapes and light go by it.</summary>
+    public string Joinery { get; init; } = string.Empty;
     /// <summary>Distances to walls and drops, from which floors and ceilings get their borders.</summary>
     public DecorFloorPlan? FloorPlan { get; init; }
 
@@ -485,7 +490,7 @@ public sealed class DecorSolution
         DecorFairnessReport fairness,
         DecorFloorPlan? floorPlan = null)
     {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
 
         DecorDeterministicHash.WriteString(hasher, themeId);
         DecorDeterministicHash.WriteString(hasher, variantId);

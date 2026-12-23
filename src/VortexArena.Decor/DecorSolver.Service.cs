@@ -50,24 +50,47 @@ public static partial class DecorSolver
         return Backed(foot,width) ? (foot,width,null) : null;
     }
 
+    // The bare edge of a deck: one long, thin face with nothing of the same wall over or under it but the odd post.
+    private static (Vector3 A, Vector3 B, float Height)? Fascia(InterpretedSurfaceRun run, DecorFieldSampler sampler)
+    {
+        if (run.IsPatch || run.Class != SurfaceClass.Wall || run.SpanLength < 240 || Math.Abs(run.Normal.Z) >= .001f) return null;
+        var right = Vector3.Normalize(Vector3.Cross(Vector3.UnitZ,run.Normal));
+        foreach (var face in run.Polygons)
+        {
+            float lo = face.Min(v => v.Z), height = face.Max(v => v.Z)-lo;
+            if (height is < 12 or > 24 || face.Any(v => v.Z > lo+.05f && v.Z < lo+height-.05f)) continue;
+            float left = face.Min(v => Vector3.Dot(v,right)), length = face.Max(v => Vector3.Dot(v,right))-left;
+            if (length is < 240 or > 1536) continue;
+            float joined = run.Polygons.Where(q => q != face && q.Min(v => v.Z) < lo+height+1 && q.Max(v => v.Z) > lo-1)
+                .Sum(q => Math.Max(0,Math.Min(left+length,q.Max(v => Vector3.Dot(v,right)))-Math.Max(left,q.Min(v => Vector3.Dot(v,right)))));
+            if (joined > length*.15f) continue;
+            var a = face[0]+right*(left-Vector3.Dot(face[0],right));
+            a.Z = lo;
+            if (sampler.MaterialAt(run,a+right*(length*.5f)+Vector3.UnitZ*(height*.5f))?.Contains("trim-metalsupp",StringComparison.OrdinalIgnoreCase) == true)
+                return (a,a+right*length,height);
+        }
+        return null;
+    }
+
     private static void ApplyServiceDetails(RoomSolveContext ctx, DecorKitRule rule,
         List<InterpretedSurfaceRun> surfaces, DecorFieldSampler sampler,
         IReadOnlyList<DecorPaintedMaskChannel> masks, OverrideIndex overrides,
         List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights)
     {
-        string style = ctx.Theme.Id;
+        string style = ctx.Theme.Joinery;
         if (ctx.KeepCustomTextures || rule.Kind != DecorKitRuleKind.Module || rule.ReliefDepth < 7.5f ||
             !DecorKitGeometry.IsPanel(rule.ProfileOrModuleId) ||
             style is not ("brassworks" or "installation" or "stone_keep" or "infernal" or "sun_temple" or "deco_tower" or "hive")) return;
 
         ResolvePieceMaterial(ctx, rule.MaterialRole, out string material, out var grade);
-        bool Emit(string type, int id, string slot, Vector3 origin, Vector3 normal, Action<DecorMeshData, int> make)
+        bool Emit(string type, int id, string slot, Vector3 origin, Vector3 normal, Action<DecorMeshData, int> make,
+            bool connected = false)
         {
             var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, type, id, rule.ProfileOrModuleId, rule.Kind, slot);
             // A free-standing panel can't replace a fitted shell. As with
             // the doorway supports, suppress the fitting when it is swapped.
             if (!EvaluateCandidateDecision(ctx, rule, anchor, origin, masks, overrides, out var ov,
-                out var profile, out var pinned, out var swapped, 1.4f) || swapped) return false;
+                out var profile, out var pinned, out var swapped, 1.4f, connected) || swapped) return false;
             var mesh = new DecorMeshData { MaterialName = material, ColorGrade = grade };
             make(mesh, DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
             if (mesh.IsEmpty || (!pinned && masks.Count > 0 &&
@@ -89,34 +112,28 @@ public static partial class DecorSolver
             }
             // One protected light channel on the actual thin fascia. Require
             // both exposed wall and a continuous deck under the rear flange.
-            if (!run.IsPatch && run.Class == SurfaceClass.Wall && run.Height is >= 12 and <= 24 &&
-                run.SpanLength is >= 240 and <= 1536 && run.Polygons.Count == 1 &&
-                run.DominantMaterial.Contains("trim-metalsupp",StringComparison.OrdinalIgnoreCase) &&
-                Math.Abs(run.Normal.Z) < .001f)
+            if (Fascia(run,sampler) is { } fascia)
             {
-                foreach (var (a,b) in DecorWallLayout.Strips(run,run.FootStart.Z,run.Height))
+                var (a,b,height) = fascia;
+                float length = Vector3.Distance(a,b);
+                // A ramp ending flush with one end of the beam should
+                // truncate the rail, without silencing the entire deck.
+                int sections = (int)Math.Ceiling(length/12);
+                int start = 0, from = 0, to = 0;
+                for (int i=0; i<=sections; ++i)
                 {
-                    float length = Vector3.Distance(a,b);
-                    if (length < 240) continue;
-                    // A ramp ending flush with one end of the beam should
-                    // truncate the rail, without silencing the entire deck.
-                    int sections = (int)Math.Ceiling(length/12);
-                    int start = 0, from = 0, to = 0;
-                    for (int i=0; i<=sections; ++i)
-                    {
-                        var pt = Vector3.Lerp(a,b,(i+.5f)/sections);
-                        if (i<sections && sampler.HasBacking(pt+Vector3.UnitZ*3,run.Normal,7) &&
-                            sampler.HasBacking(pt+Vector3.UnitZ*(run.Height-3),run.Normal,7) &&
-                            sampler.HasBacking(pt+Vector3.UnitZ*run.Height-run.Normal*3,Vector3.UnitZ,4)) continue;
-                        if (i-start > to-from) (from,to) = (start,i);
-                        start = i+1;
-                    }
-                    var left = Vector3.Lerp(a,b,(from == 0 ? 0 : from+.5f)/sections);
-                    var right = Vector3.Lerp(a,b,(to == sections ? to : to-.5f)/sections);
-                    if (Vector3.Distance(left,right) >= 240)
-                        Emit("housing",run.Id,"beam",(left+right+Vector3.UnitZ*run.Height)*.5f,run.Normal,(mesh,_) =>
-                            DecorKitGeometry.AddServiceBeam(mesh,left,right,run.Normal,run.Height,style));
+                    var pt = Vector3.Lerp(a,b,(i+.5f)/sections);
+                    if (i<sections && sampler.HasBacking(pt+Vector3.UnitZ*3,run.Normal,7) &&
+                        sampler.HasBacking(pt+Vector3.UnitZ*(height-3),run.Normal,7) &&
+                        sampler.HasBacking(pt+Vector3.UnitZ*height-run.Normal*3,Vector3.UnitZ,4)) continue;
+                    if (i-start > to-from) (from,to) = (start,i);
+                    start = i+1;
                 }
+                var left = Vector3.Lerp(a,b,(from == 0 ? 0 : from+.5f)/sections);
+                var right = Vector3.Lerp(a,b,(to == sections ? to : to-.5f)/sections);
+                if (Vector3.Distance(left,right) >= 240)
+                    Emit("housing",run.Id,"beam",(left+right+Vector3.UnitZ*height)*.5f,run.Normal,(mesh,_) =>
+                        DecorKitGeometry.AddServiceBeam(mesh,left,right,run.Normal,height,style));
                 continue;
             }
             if (!run.IsPatch || !sampler.Patches.TryGetValue(run.SourceFaces[0].FaceIndex, out var patch) ||
@@ -170,14 +187,15 @@ public static partial class DecorSolver
                     break;
                 }
             }
-            Emit("fitting", patch.Id, "sleeve", center, normal, (mesh,seed) =>
+            bool sleeved = Emit("fitting", patch.Id, "sleeve", center, normal, (mesh,seed) =>
             {
                 if (style == "hive")
                     DecorKitGeometry.AddPipeGrowth(mesh,tube.Start,tube.Axis,tube.Ring,tube.Length,ctx.Greenery,seed);
                 else
                     DecorKitGeometry.AddServiceSleeve(mesh,tube,style,ctx.MapSeed,socket,top,facing,joint);
             });
-            if (ServiceLintel.TryFit(tube,surfaces,sampler,out var header) && lintels.Add(header.WallId))
+            // The header caps the sleeve: it comes and goes with it, never on a chance of its own.
+            if (sleeved && ServiceLintel.TryFit(tube,surfaces,sampler,out var header) && lintels.Add(header.WallId))
             {
                 var half = Vector3.Abs(header.Right)*(header.Width*.5f)+Vector3.Abs(header.Normal)*3.75f+
                     Vector3.UnitZ*(header.Height*.5f);
@@ -186,7 +204,7 @@ public static partial class DecorSolver
                     Vector3.Min(q.BoundsMax,position+half)-Vector3.Max(q.BoundsMin,position-half) is
                         { X: > .05f, Y: > .05f, Z: > .05f }))
                     Emit("housing",header.WallId,"header",header.Origin,header.Normal,(mesh,_) =>
-                        DecorKitGeometry.AddServiceLintel(mesh,header,style,ctx.Wear));
+                        DecorKitGeometry.AddServiceLintel(mesh,header,style,ctx.Wear), connected: true);
             }
             if (style == "hive" || tube.Axis.Z < .999f) continue;
             foreach (var wall in surfaces.Where(s => !s.IsPatch && s.Class == SurfaceClass.Wall &&

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Numerics;
+using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Engine.Collision;
@@ -131,6 +132,7 @@ public static class VmapCollisionBuilder
             }
 
             var brushes = new List<Brush>(e.BrushIds.Count);
+            var surfaces = new List<ModelSurface>();
             Vector3 mins = new(float.MaxValue), maxs = new(float.MinValue);
             bool any = false;
 
@@ -143,6 +145,7 @@ public static class VmapCollisionBuilder
                     continue;
                 if (!TryBuildBrush(vb, out Brush? built))
                     continue;
+                AppendSurfaces(vb, surfaces);
                 brushes.Add(built!);
                 mins = Vector3.Min(mins, built!.Mins);
                 maxs = Vector3.Max(maxs, built.Maxs);
@@ -186,10 +189,42 @@ public static class VmapCollisionBuilder
                 nextModelIndex++;
             }
 
-            submodels.Add(new BspCollisionBuilder.Submodel(name, mins, maxs, brushes.ToArray()));
+            submodels.Add(new BspCollisionBuilder.Submodel(name, mins, maxs, brushes.ToArray()) { Surfaces = surfaces });
         }
 
         return new BspCollisionBuilder.Result { World = world, Submodels = submodels };
+    }
+
+    /// <summary>
+    /// The drawn faces of an inline model's brush. A <c>trigger_warpzone</c> finds its plane from these; without them
+    /// it cannot, and the warpzone never opens.
+    /// </summary>
+    private static void AppendSurfaces(VmapBrush brush, List<ModelSurface> surfaces)
+    {
+        Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+        for (int f = 0; f < windings.Length; f++)
+        {
+            VmapFace face = brush.Faces[f];
+            Vector3[] points = windings[f];
+            if (points.Length < 3 || (face.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) != 0
+                || VmapBrush.IsToolMaterial(face.Material))
+                continue;
+
+            VmapTexProjection projection = face.Projection.IsValid
+                ? face.Projection : VmapTexProjection.AxialFor(face.Plane.Normal);
+            var triangles = new int[(points.Length - 2) * 3];
+            for (int t = 0; t < points.Length - 2; t++)
+                (triangles[t * 3], triangles[t * 3 + 1], triangles[t * 3 + 2]) = (0, t + 1, t + 2);
+            surfaces.Add(new ModelSurface
+            {
+                Points = points,
+                Normals = Enumerable.Repeat(face.Plane.Normal, points.Length).ToArray(),
+                TexCoords = points.Select(projection.Evaluate).ToArray(),
+                Triangles = triangles,
+                Texture = face.Material,
+                PlaneNormal = face.Plane.Normal,
+            });
+        }
     }
 
     /// <summary>Convenience mirror of <see cref="BspCollisionBuilder.BuildAndRegister"/>.</summary>
@@ -213,6 +248,7 @@ public static class VmapCollisionBuilder
         if (brush.Faces.Count < 4)
             return false;
 
+        // A new brush has no contents yet and is solid. One that the compiler left without any has VmapBrush.NoContents.
         int contents = SuperContents.FromQ3Native(brush.ContentFlags != 0 ? brush.ContentFlags : Q3Contents.Solid);
 
         // The brush-wide texture (DP colbrushf_t.texture->name) is what world.qc compares to "common/caulk";

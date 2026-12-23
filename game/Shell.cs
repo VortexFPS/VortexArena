@@ -821,6 +821,7 @@ public partial class Shell : Node
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
         Loaders.WorldMegaBatch.ReleaseStaticResources();
         Client.DisplayFramebuffer.ReleaseStaticResources();
+        Vmap.VmapLiquids.ReleaseStaticResources();
     }
 
     /// <summary>

@@ -44,11 +44,11 @@ public static partial class DecorSolver
                 ResolvePieceMaterial(ctx, rule.MaterialRole, out string material, out var grade);
                 bool own = profile == "ceiling_pendant" || !DecorKitGeometry.IsKnownProp(profile);
                 if (own) profile = "ceiling_pendant";
-                var mesh = own ? DecorKitGeometry.GenerateLamp(ctx.Theme.Id, lamp.Form, lamp.At, lamp.Along, lamp.Drop, material, grade)
+                var mesh = own ? DecorKitGeometry.GenerateLamp(ctx.Theme.LampStyle, lamp.Form, lamp.At, lamp.Along, lamp.Drop, material, grade)
                     : DecorKitGeometry.GenerateProp(profile, lamp.At, -Vector3.UnitZ, lamp.Along, ComputePropScale(ctx, rule, profile),
-                        DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey), material, grade, fixtureTheme: ctx.Theme.Id);
+                        DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey), material, grade, fixtureTheme: ctx.Theme.Joinery);
                 // Lamps further apart, or higher up, have to carry further: to the floor halfway to the next one and beyond.
-                float reach = 1.75f * new Vector2(lamp.Clear - lamp.Drop, LampPitch(ctx.Theme.Id, lamp.Clear) * .5f).Length();
+                float reach = 1.75f * new Vector2(lamp.Clear - lamp.Drop, LampPitch(ctx.Theme.LampStyle, lamp.Clear) * .5f).Length();
                 reach = Math.Clamp(reach, rule.LightRadius, Math.Max(rule.LightRadius, 680));
                 FinalizeAndAddPiece(ctx, rule, anchor, profile, edit, pinned, swapped, mesh, lamp.At, -Vector3.UnitZ, pieces, lights, reach: reach);
             }
@@ -62,7 +62,7 @@ public static partial class DecorSolver
     private static List<Lamp> SetOutLamps(InterpretedSurfaceRun[] runs, DecorPlanFrame frame, DecorFloorPlan plan, DecorFieldSampler sampler,
         RoomSolveContext ctx, DecorKitRule rule, List<Vector3> hung)
     {
-        string theme = ctx.Theme.Id;
+        string theme = ctx.Theme.LampStyle;
         bool panels = DecorKitGeometry.LampIsPanel(theme);
         // Lamps hang from beams, and lie in coffers and panels.
         Vector2 cell = ctx.District(ctx.DistrictOf(runs[0]))?.Soffit switch

@@ -1533,6 +1533,10 @@ public static class VmapOpWire
             sb.Append(' ').Append(Fmt(m.Radius))
               .Append(' ').Append(Fmt(m.Strength));
         }
+
+        // Last and named, and left out where nothing was chosen, so that older lines still read.
+        if (r.Districts != DecorDistrictMode.Auto || !DecorRoomOverride.FloatEquals(r.TeamColours, DecorRecipeState.DefaultTeamColours))
+            sb.Append(" districts ").Append((int)r.Districts).Append(' ').Append(Fmt(r.TeamColours));
     }
 
     private static SetDecorStateOp? TryReadDecorState(string[] tok)
@@ -1646,6 +1650,15 @@ public static class VmapOpWire
                 Radius = radius,
                 Strength = strength,
             });
+        }
+
+        if (at + 2 < tok.Length && tok[at] == "districts")
+        {
+            var mode = (DecorDistrictMode)int.Parse(tok[at + 1], CultureInfo.InvariantCulture);
+            if (!Enum.IsDefined(mode))
+                return null;
+            r.Districts = mode;
+            r.TeamColours = Math.Clamp(ReadFloat(tok[at + 2]), 0, 1);
         }
 
         return new SetDecorStateOp(state, label);

@@ -21,17 +21,23 @@ public sealed partial class WorldPvsCuller : Node
 {
     private readonly BspPvs _pvs;
     private readonly (MeshInstance3D Node, int[] Clusters)[] _cells;
+    // How each cell throws its shadow, for a world whose cells go on throwing it while out of sight. Null: hiding a
+    // cell hides its shadow too.
+    private readonly GeometryInstance3D.ShadowCastingSetting[]? _shadows;
     private readonly BspPvsIndexWorld? _indexWorld;
     private readonly List<int> _viewClusters = new();      // this frame's viewpoint clusters (main + portals)
     private readonly List<int> _lastClusters = new();      // last applied set (sorted); empty = first frame
     private int _mainCluster = -1;
     private bool _disabled;
 
-    public WorldPvsCuller(BspPvs pvs, List<(MeshInstance3D Node, int[] Clusters)> cells, BspPvsIndexWorld? indexWorld = null)
+    public WorldPvsCuller(BspPvs pvs, List<(MeshInstance3D Node, int[] Clusters)> cells, BspPvsIndexWorld? indexWorld = null,
+        bool keepShadows = false)
     {
         Name = "WorldPvsCuller";
         _pvs = pvs;
         _cells = cells.ToArray();
+        if (keepShadows)
+            _shadows = System.Array.ConvertAll(_cells, static c => c.Node.CastShadow);
         _indexWorld = indexWorld;
     }
 
@@ -81,6 +87,53 @@ public sealed partial class WorldPvsCuller : Node
         return false;
     }
 
+    /// <summary>
+    /// A culler for a world whose meshes were not cut along the faces of the compiled map: the cells of a
+    /// <c>.vmap</c> and its decoration. Each mesh gets the clusters its bounds reach into.
+    /// </summary>
+    /// <remarks>A mesh that throws a shadow of its own goes on doing so while it is out of sight. The shadow may fall
+    /// in a room that is seen.</remarks>
+    public static WorldPvsCuller ForMeshes(BspPvs pvs, IEnumerable<MeshInstance3D> meshes)
+    {
+        var cells = new List<(MeshInstance3D, int[])>();
+        foreach (MeshInstance3D mesh in meshes)
+        {
+            if (mesh.CastShadow == GeometryInstance3D.ShadowCastingSetting.ShadowsOnly || !mesh.Visible || mesh.Mesh is null)
+                continue;
+            Aabb box = mesh.GlobalTransform * mesh.GetAabb();
+            System.Numerics.Vector3 a = Coords.ToQuake(box.Position), b = Coords.ToQuake(box.End);
+            int[] clusters = pvs.BoxClusters(System.Numerics.Vector3.Min(a, b), System.Numerics.Vector3.Max(a, b));
+            if (clusters.Length > 0)
+                cells.Add((mesh, clusters));
+        }
+        return new WorldPvsCuller(pvs, cells, keepShadows: true);
+    }
+
+    private void Show(int cell, bool visible)
+    {
+        MeshInstance3D node = _cells[cell].Node;
+        if (!GodotObject.IsInstanceValid(node))
+            return;
+        if (_shadows is null || _shadows[cell] == GeometryInstance3D.ShadowCastingSetting.Off)
+            node.Visible = visible;
+        else
+            node.CastShadow = visible ? _shadows[cell] : GeometryInstance3D.ShadowCastingSetting.ShadowsOnly;
+    }
+
+    /// <summary>How many meshes this culler looks after, and how many of them it draws now.</summary>
+    public (int All, int Shown) Count
+    {
+        get
+        {
+            int shown = 0;
+            foreach ((MeshInstance3D node, _) in _cells)
+                if (GodotObject.IsInstanceValid(node) && node.Visible
+                    && node.CastShadow != GeometryInstance3D.ShadowCastingSetting.ShadowsOnly)
+                    shown++;
+            return (_cells.Length, shown);
+        }
+    }
+
     public override void _Ready()
     {
         // Escape hatch for A/B + safety. Deliberately NOT archived (no CvarFlags.Save): a `set r_pvs_cull 0`
@@ -105,9 +158,8 @@ public sealed partial class WorldPvsCuller : Node
             if (!_disabled)
             {
                 // Turned off: restore everything once, then idle until re-enabled.
-                foreach ((MeshInstance3D node, _) in _cells)
-                    if (GodotObject.IsInstanceValid(node))
-                        node.Visible = true;
+                for (int i = 0; i < _cells.Length; i++)
+                    Show(i, true);
                 _indexWorld?.ShowAll();
                 _disabled = true;
                 _lastClusters.Clear();
@@ -157,8 +209,9 @@ public sealed partial class WorldPvsCuller : Node
         _lastClusters.Clear();
         _lastClusters.AddRange(_viewClusters);
 
-        foreach ((MeshInstance3D node, int[] clusters) in _cells)
+        for (int cell = 0; cell < _cells.Length; cell++)
         {
+            int[] clusters = _cells[cell].Clusters;
             bool visible = showAll || clusters.Length == 0;
             if (!visible)
             {
@@ -170,8 +223,7 @@ public sealed partial class WorldPvsCuller : Node
                     if (visible) break;
                 }
             }
-            if (GodotObject.IsInstanceValid(node))
-                node.Visible = visible;
+            Show(cell, visible);
         }
     }
 }

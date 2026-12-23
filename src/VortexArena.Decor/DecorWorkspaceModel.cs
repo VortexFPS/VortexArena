@@ -460,6 +460,13 @@ public static class DecorWorkspaceModel
         ArgumentNullException.ThrowIfNull(theme);
         DecorVariantSpec? effVar = variant ?? theme.DefaultVariant;
 
+        // A style is painted in the colours of its districts. The first of them is the one a map shows most.
+        if (theme.DistrictsIn(effVar) is [var d, ..])
+        {
+            Vector3 Graded(Vector3 paint) => Shown(effVar?.GlobalGrade.ApplyToRgb(paint) ?? paint);
+            return new DecorThemePaletteSwatches(Graded(d.Floor), Graded(d.Wall), Graded(d.Frame), Graded(d.Accent), Shown(d.Light));
+        }
+
         Vector3 floor = ResolveRoleSwatch(theme, SurfaceRole.Floor, effVar, SampleFloorBase);
         Vector3 wall = ResolveRoleSwatch(theme, SurfaceRole.WallMain, effVar, SampleWallBase);
         Vector3 trim = ResolveRoleSwatch(theme, SurfaceRole.Trim, effVar, SampleTrimBase);
@@ -605,6 +612,16 @@ public static class DecorWorkspaceModel
         if (brightness.HasValue) r.Brightness = ClampBrightness(brightness.Value);
 
         return new SetDecorStateOp(next, "Adjust decoration dials");
+    }
+
+    /// <summary>Build one undoable op choosing how the map is divided into districts and how strongly its teams colour their sides.</summary>
+    public static SetDecorStateOp BuildSetDistrictsOp(VmapDocument doc, DecorDistrictMode? districts = null, float? teamColours = null)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        VmapDecorState next = doc.Decor.Clone();
+        if (districts is { } mode && Enum.IsDefined(mode)) next.Recipe.Districts = mode;
+        if (teamColours is { } tint) next.Recipe.TeamColours = ClampDial(tint);
+        return new SetDecorStateOp(next, districts is { } chosen ? $"Divide the map by {chosen.ToString().ToLowerInvariant()}" : "Adjust team colors");
     }
 
     /// <summary>Build one atomic undoable op changing the deterministic map decoration roll seed.</summary>
@@ -1549,6 +1566,13 @@ public static class DecorWorkspaceModel
     // =============================================================================================
     //  Internal Helpers
     // =============================================================================================
+
+    /// <summary>A linear colour as a screen shows it, no brighter than white.</summary>
+    private static Vector3 Shown(Vector3 linear)
+    {
+        linear /= Math.Max(1f, Math.Max(linear.X, Math.Max(linear.Y, linear.Z)));
+        return new Vector3(MathF.Pow(Math.Max(0f, linear.X), 1 / 2.2f), MathF.Pow(Math.Max(0f, linear.Y), 1 / 2.2f), MathF.Pow(Math.Max(0f, linear.Z), 1 / 2.2f));
+    }
 
     private static Vector3 ResolveRoleSwatch(
         DecorThemePack theme,

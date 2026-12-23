@@ -209,7 +209,9 @@ public sealed partial class DecorRenderer : Node3D
 
     public override void _ExitTree()
     {
+        _shading?.Cancel();
         RestoreAtmosphere();
+        VmapMapBuilder.ShowCoveredFaces(true);
     }
 
     // =============================================================================================
@@ -247,7 +249,8 @@ public sealed partial class DecorRenderer : Node3D
         int maxDynamicPreviewLights = DecorLightingPreviewConfig.DefaultMaxDynamicPreviewLights,
         IReadOnlySet<int>? authoredLightRoomIds = null,
         float previewBrightnessScale = 1f,
-        VmapBakedCache? baked = null)
+        VmapBakedCache? baked = null,
+        DecorPrepared? prepared = null)
     {
         EnsureContainerNodes();
 
@@ -281,6 +284,7 @@ public sealed partial class DecorRenderer : Node3D
             authoredLightRoomIds: authoredLightRoomIds,
             brightnessScale: previewBrightnessScale);
         _solidDiagnosticBuilt = false;
+        StyleLiquids();
 
         // Index pieces for O(1) highlight lookup.
         for (int i = 0; i < solution.Pieces.Count; i++)
@@ -293,13 +297,13 @@ public sealed partial class DecorRenderer : Node3D
         // Reuse the skin atlas for mounted objects before building their materials.
         DecorSkinBatch[] skins;
         using (LoadTimeline.Phase("decor.skin.atlas"))
-            skins = doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
+            skins = prepared?.Skins ?? (doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray());
         using (LoadTimeline.Phase("decor.contact"))
             if (Enhanced && skins.Length > 0 && solution.Pieces.Count != 0) PrepareContact(skins);
 
         // 1. Batched kit geometry meshes (1 draw call per unique material/grade/flags per room).
         using (LoadTimeline.Phase("decor.kit.batch"))
-            _batchResult = DecorMeshBatcher.BatchSolution(solution);
+            _batchResult = prepared?.Batches ?? DecorMeshBatcher.BatchSolution(solution);
         using (LoadTimeline.Phase("decor.kit.upload"))
             BuildKitGeometryNodes(_batchResult, assets);
         using (LoadTimeline.Phase("decor.scatter"))
@@ -318,11 +322,26 @@ public sealed partial class DecorRenderer : Node3D
             CaptureSurroundings(skins, baked);
         if (skins.Length > 0) BuildContactShadows();
 
+        // The faces behind the skins would be shaded only to be painted over.
+        VmapMapBuilder.CoverFaces(_skinnedFaces, visible: ShowsMapBehindSkins);
+
         // 4. Re-apply active compare mode, cutaway, and piece highlight cleanly.
-        ApplyCurrentCompareVisuals();
+        using (LoadTimeline.Phase("decor.shaders"))
+            ApplyCurrentCompareVisuals();
+        GD.Print($"[Decor] {_activeMaterials.Count} materials, {EditorDecorShader.ExactCount} shaders");
 
         if (!string.IsNullOrEmpty(_highlightedPieceId))
             HighlightPiece(_highlightedPieceId);
+    }
+
+    // The pools belong to the world mesh; only their colour and their sun come from the theme.
+    private void StyleLiquids()
+    {
+        if (_solution is not { } solution) return;
+        var travel = _lightingConfig.SunTravelDirectionGodot;
+        var sun = _lightingConfig.HasSun ? _lightingConfig.SunColorRgb * Math.Min(2f, _lightingConfig.SunEnergy) : default;
+        Vmap.VmapLiquids.Style(new(solution.Water.Body, solution.Water.Clarity),
+            new Vector3(travel.X, travel.Y, travel.Z), new Vector3(sun.X, sun.Y, sun.Z));
     }
 
     /// <summary>
@@ -332,8 +351,10 @@ public sealed partial class DecorRenderer : Node3D
     public void Clear()
     {
         RestoreAtmosphere();
+        Vmap.VmapLiquids.Style(null, Vector3.Zero, Vector3.Zero);
         ClearGeneratedNodesOnly();
         _solution = null;
+        VmapMapBuilder.CoverFaces(_skinnedFaces, visible: true);
         _document = null;
         _batchResult = DecorMeshBatchResult.Empty;
         _lightingConfig = DecorLightingPreviewConfig.Empty;
@@ -444,6 +465,7 @@ public sealed partial class DecorRenderer : Node3D
     {
         _cutawayEnabled = enabled;
         _cutawayYMax = float.IsFinite(cutawayZQuake) ? cutawayZQuake : 1e9f;
+        VmapMapBuilder.ShowCoveredFaces(ShowsMapBehindSkins);
 
         if (_compareState.ActiveMode != DecorCompareMode.SolidCollisionView)
         {
@@ -574,6 +596,9 @@ public sealed partial class DecorRenderer : Node3D
         return node;
     }
 
+    // Faces of the map that lie wholly behind an opaque skin.
+    private readonly HashSet<(int BrushId, int FaceIndex)> _skinnedFaces = new();
+
     private void ClearGeneratedNodesOnly()
     {
         if (_piecesRoot is not null && GodotObject.IsInstanceValid(_piecesRoot))
@@ -587,12 +612,15 @@ public sealed partial class DecorRenderer : Node3D
         if (_highlightRoot is not null && GodotObject.IsInstanceValid(_highlightRoot))
             ClearChildren(_highlightRoot);
 
+        _shading?.Cancel();
+        _sunlit.Clear();
         _contactLight = null;
         _contactShadows = null;
         _activeMaterials.Clear();
         _surfaceMaterials.Clear();
         _resolvedSurfaceMaterials.Clear();
         _resolvedFaceMaterials.Clear();
+        _skinnedFaces.Clear();
         _piecesById.Clear();
     }
 
@@ -615,7 +643,7 @@ public sealed partial class DecorRenderer : Node3D
         var roomNodes = new Dictionary<int, Node3D>();
         var finishes = new Dictionary<(int Room, int District), DecorFinish>();
         var districts = new Dictionary<int, DecorFinish>();
-        var casters = new Dictionary<Node3D, (List<Vector3> Points, List<int> Indices)>();
+        var casters = new Dictionary<(Node3D Room, bool Far, Vector3I Cell), (List<Vector3> Points, List<int> Indices)>();
         if (_solution != null)
         {
             foreach (var run in _solution.Surfaces)
@@ -662,13 +690,17 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
-            if (Enhanced) instance.Layers = EditorLighting.WorldLayerMask;
+            if (Enhanced)
+            {
+                instance.Layers = EditorLighting.WorldLayerMask;
+                var shape = batch.MergedMesh;
+                _sunlit.Add(new(instance, shape.Vertices, shape.Normals, shape.Indices, sways || batch.IsSoft || batch.IsGlass));
+            }
             roomNode.AddChild(instance);
             if (!Enhanced || batch.IsGlass) continue;
             if (!sways && !batch.IsSoft)
             {
-                if (!casters.TryGetValue(roomNode, out var caster)) casters[roomNode] = caster = ([], []);
-                CollectCasters(batch, caster.Points, caster.Indices);
+                CollectCasters(batch, roomNode, casters);
                 continue;
             }
             // Leaves move in the picture and rest in the shadow maps, so a lamp near them keeps its map.
@@ -687,9 +719,9 @@ public sealed partial class DecorRenderer : Node3D
             });
         }
 
-        // The sun redraws its casters in every frame, once for each cascade. One bare mesh for each room
-        // replaces a draw for each material.
-        foreach (var (room, (points, indices)) in casters)
+        // The sun redraws its casters in every frame, once for each cascade. Bare meshes for the blocks of each
+        // room replace a draw for each material, and a cascade leaves out the blocks it does not reach.
+        foreach (var ((room, far, _), (points, indices)) in casters)
         {
             if (indices.Count == 0) continue;
             using var arrays = new Godot.Collections.Array();
@@ -705,26 +737,38 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
                 Layers = EditorLighting.WorldLayerMask,
+                // The range is measured to the middle of the mesh.
+                VisibilityRangeEnd = far ? 0 : SlightShadowRange + mesh.GetAabb().Size.Length() * .5f,
             });
         }
     }
 
+    // How far away the shadow of a shallow piece is still wider than a few pixels.
+    private const float SlightShadowRange = 1024;
+
     /// <summary>Add the pieces of a batch that stand far enough off their surface to throw a visible shadow.
     /// The bake and the contact pass already shade the lines beside flatter ones.</summary>
-    private void CollectCasters(DecorMeshBatch batch, List<Vector3> points, List<int> indices)
+    private void CollectCasters(DecorMeshBatch batch, Node3D room,
+        Dictionary<(Node3D Room, bool Far, Vector3I Cell), (List<Vector3> Points, List<int> Indices)> casters)
     {
-        const float shallow = 2f;
+        const float shallow = 2f, slight = 12f, block = 768f;
         var source = batch.MergedMesh;
         foreach (var range in batch.PieceRanges)
         {
             int last = range.VertexStart + range.VertexCount;
+            bool far = true;
             if (_piecesById.TryGetValue(range.PieceId, out var piece) && piece.AnchorNormal.LengthSquared() > .5f)
             {
                 float depth = 0;
                 for (int i = range.VertexStart; i < last; i++)
                     depth = Math.Max(depth, Math.Abs(NVec3.Dot(source.Vertices[i] - piece.AnchorPos, piece.AnchorNormal)));
                 if (depth < shallow) continue;
+                far = depth > slight;
             }
+            var middle = (range.BoundsMinQuake + range.BoundsMaxQuake) * (.5f / block);
+            var key = (room, far, new Vector3I(Mathf.FloorToInt(middle.X), Mathf.FloorToInt(middle.Y), Mathf.FloorToInt(middle.Z)));
+            if (!casters.TryGetValue(key, out var caster)) casters[key] = caster = ([], []);
+            var (points, indices) = caster;
             int shift = points.Count - range.VertexStart;
             for (int i = range.VertexStart; i < last; i++) points.Add(Coords.ToGodot(source.Vertices[i]));
             for (int i = range.IndexStart; i < range.IndexStart + range.IndexCount; i++) indices.Add(source.Indices[i] + shift);
@@ -770,7 +814,7 @@ public sealed partial class DecorRenderer : Node3D
                 // Sub-half values mark rigid parts. Carry the finish through every
                 // miter, ramp and round, including a change of support polygon.
                 bool hearth = piece.AnchorKey.Contains(":hearth:",StringComparison.Ordinal);
-                bool clutch = _solution?.ThemeId == "hive" && piece.AnchorKey.Contains(":sleeve:",StringComparison.Ordinal);
+                bool clutch = _solution?.Joinery == "hive" && piece.AnchorKey.Contains(":sleeve:",StringComparison.Ordinal);
                 float trim = piece.TargetClass switch
                 {
                     DecorTargetClass.WallHead => -.25f,
@@ -835,7 +879,7 @@ public sealed partial class DecorRenderer : Node3D
                     }
                     if (MathF.Max(c.X, MathF.Max(c.Y, c.Z)) < 0.76f) continue;
                     var hue = piece.LightColor;
-                    if (piece.ProfileOrModuleId == "ceiling_pendant" && _solution?.ThemeId is
+                    if (piece.ProfileOrModuleId == "ceiling_pendant" && _solution?.Joinery is
                         "dojo" or "cathedral" or "stone_keep" or "infernal" or "sun_temple" or "brassworks")
                         hue *= new NVec3(1,.66f,.36f);
                     // Broad diffusers are painted darker than bare flames and bulbs, and glow less.
@@ -1100,6 +1144,12 @@ public sealed partial class DecorRenderer : Node3D
             ArrayMesh? skinMesh = UploadSurfaceSkinMesh(batch.Skin);
             if (skinMesh is null)
                 continue;
+            if (mat.GetShaderParameter(EditorDecorShader.AlphaCutoffParam).AsSingle() <= 0)
+                foreach (var run in batch.Runs)
+                {
+                    _skinnedFaces.UnionWith(run.SourceFaces);
+                    if (run.SourceFaces.Count == 0) _skinnedFaces.Add((run.BrushId, run.FaceIndex));
+                }
 
             // Render-only thin offset skin over brush faces — zero collision created (D14).
             var inst = new MeshInstance3D
@@ -1110,7 +1160,11 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
-            if (Enhanced) inst.Layers = EditorLighting.WorldLayerMask;
+            if (Enhanced)
+            {
+                inst.Layers = EditorLighting.WorldLayerMask;
+                _sunlit.Add(new(inst, batch.Skin.VerticesQuake, batch.Skin.NormalsQuake, batch.Skin.Indices, false));
+            }
             _surfacesRoot!.AddChild(inst);
         }
     }
@@ -1337,11 +1391,12 @@ public sealed partial class DecorRenderer : Node3D
             _lightsRoot!.AddChild(sun);
             ConfigureSun(sun, config);
             EnhancedShadows.Sun(sun, _mapLighting);
+            ShadeFromSun(config);
             FilterSkylights();
-            bool factory = _solution?.ThemeId is "brassworks" or "foundry" or "installation";
+            bool factory = _solution?.Joinery is "brassworks" or "foundry" or "installation";
             sun.LightSpecular = factory ? .22f : .34f;
             if (factory) sun.LightColor = sun.LightColor.Lerp(new Color(.82f,.91f,1),.32f);
-            sun.LightEnergy *= _solution?.ThemeId switch
+            sun.LightEnergy *= _solution?.Joinery switch
             {
                 "cathedral" => .65f,
                 "hive" or "stone_keep" => .81f,
@@ -1379,7 +1434,7 @@ public sealed partial class DecorRenderer : Node3D
                 // would extinguish a fixture well before the floor beneath it.
                 OmniAttenuation = shadow ? .19f : pl.Attenuation,
                 ShadowEnabled = shadow,
-                LightCullMask = Enhanced && !shadow ? 0xFFFFFu & ~EditorLighting.WorldLayerMask : 0xFFFFFu,
+                LightCullMask = Enhanced && !shadow ? 0xFFFFFu & ~EditorLighting.WorldLayers : 0xFFFFFu,
                 // A lamp set in a ceiling shines away from it. Its own ceiling must not mirror it at a grazing angle.
                 LightSpecular = pl.SourceKind == DecorLightSourceKind.FairnessFill ? 0.05f
                     : (pl.DirectionQuake.Z < -.7f ? .09f : .25f),
@@ -1472,6 +1527,9 @@ public sealed partial class DecorRenderer : Node3D
     //  Compare Mode & Atmosphere Application / Restoration
     // =============================================================================================
 
+    private bool ShowsMapBehindSkins => _cutawayEnabled || _solution is null || !_compareState.ShowsSurfaceOverlays
+        || _compareState.UsesSplitWipe || _compareState.ShowsSolidDiagnostic;
+
     private void ApplyCurrentCompareVisuals()
     {
         EnsureContainerNodes();
@@ -1485,6 +1543,7 @@ public sealed partial class DecorRenderer : Node3D
         _piecesRoot!.Visible = showDecor;
         _surfacesRoot!.Visible = showSurfaces;
         _lightsRoot!.Visible = showDecor;
+        VmapMapBuilder.ShowCoveredFaces(ShowsMapBehindSkins);
         // A depth pass cannot see the uncut geometry behind a split view.
         if (_contactShadows != null) _contactShadows.Visible = mode == DecorCompareMode.Decorated;
         _highlightRoot!.Visible = showDecor && !string.IsNullOrEmpty(_highlightedPieceId);
@@ -1550,7 +1609,9 @@ public sealed partial class DecorRenderer : Node3D
                 // on Stormkeep. Keep the limited, short-range term separate
                 // from the underlying lighting and occlusion buffers.
                 _targetEnv.SsaoEnabled = false;
-                if (Enhanced && _mapLighting.Quality > 0 && EnhancedShadows.Forward)
+                // The walls already carry baked reflections of their room. What the screen pass adds
+                // on top is hard to find in a picture and costs a tenth of a frame.
+                if (Enhanced && _mapLighting.Quality > 1 && EnhancedShadows.Forward)
                     _targetEnv.SsrEnabled = true;
                 else if (_savedEnv.HasValue) _targetEnv.SsrEnabled = _savedEnv.Value.Reflections;
             }
@@ -1589,7 +1650,7 @@ public sealed partial class DecorRenderer : Node3D
             if (Enhanced)
             {
                 _sceneSunLayers ??= _targetSun.LightCullMask;
-                _targetSun.LightCullMask &= ~EditorLighting.WorldLayerMask;
+                _targetSun.LightCullMask &= ~EditorLighting.WorldLayers;
             }
             else
             {
@@ -1599,11 +1660,38 @@ public sealed partial class DecorRenderer : Node3D
             }
         }
 
+        PassAmbient();
+        DepthFirst(Enhanced && EnhancedShadows.Forward);
         _atmosphereApplied = true;
+    }
+
+    private const string DepthFirstSetting = "rendering/driver/depth_prepass/enable";
+    private static int s_depthFirst;
+    private static bool s_depthFirstBefore;
+    private bool _depthFirst;
+
+    /// <summary>
+    /// Draws the depth of the solid scene before its colour while a decorated map is on the screen.
+    /// A pixel of a decorated wall costs far more than one of a lightmapped wall, and Godot sorts solid
+    /// meshes by material, so without this a wall hidden behind another one is often shaded in full.
+    /// The project leaves it off for ordinary maps, where the second submission costs more than it saves.
+    /// </summary>
+    private void DepthFirst(bool on)
+    {
+        if (on == _depthFirst) return;
+        _depthFirst = on;
+        if (on && s_depthFirst++ == 0)
+        {
+            s_depthFirstBefore = ProjectSettings.GetSetting(DepthFirstSetting, false).AsBool();
+            ProjectSettings.SetSetting(DepthFirstSetting, true);
+        }
+        else if (!on && --s_depthFirst == 0)
+            ProjectSettings.SetSetting(DepthFirstSetting, s_depthFirstBefore);
     }
 
     private void RestoreAtmosphere()
     {
+        DepthFirst(false);
         if (_sceneSunLayers is { } mask && _targetSun is not null && GodotObject.IsInstanceValid(_targetSun))
             _targetSun.LightCullMask = mask;
         _sceneSunLayers = null;

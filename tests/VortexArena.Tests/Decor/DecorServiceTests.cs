@@ -200,7 +200,10 @@ public sealed class DecorServiceTests
         var pump = Piece(":pump:");
         Assert.InRange(pump.BoundsMin.X,-1095.5f,-1094);
         // The first 24 units of the beam are obstructed by the ramp.
-        var beam = Piece(":beam:");
+        // Both long sides of the deck are bare, and each carries its own channel.
+        var beams = solved.Pieces.Where(p => p.PieceId.Contains(":beam:")).ToArray();
+        Assert.Equal(2,beams.Length);
+        var beam = Assert.Single(beams,p => p.AnchorNormal.Y > 0);
         Assert.InRange(beam.BoundsMin.X,-1640,-1628);
         Assert.InRange(beam.BoundsMax.X,-950,-944);
         Assert.InRange(beam.BoundsMax.Y,-496,-488.5f);

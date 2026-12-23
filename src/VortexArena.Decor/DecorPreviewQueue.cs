@@ -25,6 +25,7 @@ public sealed class DecorPreviewQueue
         // No mutable editor document, Godot object or live brush is touched from the worker.
         foreach (var b in source.Brushes) _snapshot.Brushes.Add(b.Clone());
         foreach (var p in source.Patches) _snapshot.Patches.Add(p.Clone());
+        foreach (var m in source.Meshes) _snapshot.Meshes.Add(m.Clone());
         foreach (var e in source.Entities) _snapshot.Entities.Add(e.Clone());
         if (source.Blocks.TotalBlockCount > 0)
         {

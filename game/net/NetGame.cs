@@ -135,6 +135,7 @@ public sealed partial class NetGame : Node3D
     // The editor renders the world from the EDITABLE document, not the compiled BSP. Without this the textured
     // geometry never reflects an edit: the overlay outline moves and the wall stays put.
     private Node3D? _editorMapRoot;
+    private Func<int, WarpzoneCamera.Pose?>? _monitorPose;
     private int _editorMapVersion = -1;
     private int _editorMapModeKey = -1;
     private int _editorMapGeometryVersion = -1;
@@ -1189,6 +1190,7 @@ public sealed partial class NetGame : Node3D
                     try
                     {
                         _preloadedEditorDoc = VortexArena.Formats.Vmap.VmapPackage.Read(saved);
+                        VortexArena.Formats.Vmap.BspToVmap.RestoreMeshes(_preloadedEditorDoc, bsp);
                         VortexArena.Common.Diagnostics.Log.Info($"editor: reopened {saved}");
                     }
                     catch (Exception ex)
@@ -1235,9 +1237,12 @@ public sealed partial class NetGame : Node3D
             // cache key away from the on-disk .vmap.
             _vmapDoc = vmapDoc;
             _resolvedVmap = resolvedVmap;
-            _vmapDocHash = VortexArena.Formats.Vmap.VmapBuildCache.ComputeDocumentHash(vmapDoc);
+            using (LoadTimeline.Phase("vmap.hash"))
+                _vmapDocHash = VortexArena.Formats.Vmap.VmapBuildCache.ComputeDocumentHash(vmapDoc);
+            RestoreVmapMeshes(vmapDoc);
             if (!string.IsNullOrEmpty(resolvedVmap.Stem))
                 _map = resolvedVmap.Stem;
+            ReadSourceVisibility(vmapDoc);
             if (!PrepareCompilerWorld()) return;
             _droppedSubmodels = GameMapView.ComputeDroppedSubmodels(vmapDoc, _gametype);
 
@@ -1252,8 +1257,14 @@ public sealed partial class NetGame : Node3D
             }
             else
             {
-                using (LoadTimeline.Phase("collision.build"))
-                    built = VmapCollisionBuilder.Build(vmapDoc, _droppedSubmodels);
+                var written = new TaskCompletionSource();
+                ReadStoredAhead(vmapDoc, _vmapDocHash, written.Task);
+                try
+                {
+                    using (LoadTimeline.Phase("collision.build"))
+                        built = VmapCollisionBuilder.Build(vmapDoc, _droppedSubmodels);
+                }
+                finally { written.SetResult(); }
                 collision = built.World;
                 VortexArena.Common.Diagnostics.Log.Info(
                     $"[NetGame] loaded .vmap '{resolvedVmap.Path}' for mode '{_gametype}' "
@@ -1344,6 +1355,8 @@ public sealed partial class NetGame : Node3D
             _sharedBspPvs ??= new VortexArena.Formats.Bsp.BspPvs(bsp);
             _serverWorld.Pvs = _sharedBspPvs;            // checkpvs culling (bot LOS / sound / net)
         }
+        else if (SourceVisibility is { } pvs)
+            _serverWorld.Pvs = pvs;
         if (_vfs is not null)
         {
             _serverWorld.Services.EntityTable.MeshModels = new ModelCollisionCache(_vfs);
@@ -1587,6 +1600,11 @@ public sealed partial class NetGame : Node3D
                 string advertisedGametype = _serverWorld.GameType?.RegistryName ?? "dm";
                 server.BakedWarpzoneCameras = BspWarpzoneViews.StaticCameras(bsp,
                     GameMapView.GametypeContext(bsp, advertisedGametype, embedded: true));
+            }
+            else if (_vmapDoc is not null && built is not null)
+            {
+                server.BakedWarpzoneCameras = BspWarpzoneViews.StaticCameras(WarpzoneMap.From(_vmapDoc, built.Submodels),
+                    GameMapView.GametypeContext(_vmapDoc, _serverWorld.GameType?.RegistryName ?? "dm"));
             }
         }
         _serverWorld.JoinWelcomeInSignon = true;
@@ -2802,15 +2820,7 @@ public sealed partial class NetGame : Node3D
                 brushes.Add(index, mesh);
         }
         AddChild(_mapRoot);
-        if (_client is not null && brushes.Count != 0)
-        {
-            _mapRoot.AddChild(brushes);
-            _client.BrushesChanged += brushes.Sync;
-            brushes.Sync(_client.BrushModels);
-            GD.Print($"[MapLoader] '{_map}' built {brushes.Count} inline meshes for snapshot rendering.");
-        }
-        else
-            brushes.Free();
+        AttachBrushModels(brushes);
         if (_bgmModels is not null)
             _mapRoot.AddChild(_bgmModels);
 
@@ -2829,6 +2839,23 @@ public sealed partial class NetGame : Node3D
             prewarmer?.WaitDecalGeometry();
             _render!.Effects.SetPreparedDecalGeometry(prewarmer?.PreloadedDecalGeometry, world);
         }
+    }
+
+    // Models restored at load are not in the file the hash was taken from, so the stored surfaces lack them.
+    private static string SurfaceHash(VmapDocument doc, string docHash) => doc.Meshes.Count == 0 ? docHash
+        : VmapPackage.HashBytes(System.Text.Encoding.UTF8.GetBytes($"{docHash} {doc.Meshes.Count} meshes"));
+
+    private void AttachBrushModels(MapBrushModels brushes)
+    {
+        if (_client is null || brushes.Count == 0)
+        {
+            brushes.Free();
+            return;
+        }
+        _mapRoot!.AddChild(brushes);
+        _client.BrushesChanged += brushes.Sync;
+        brushes.Sync(_client.BrushModels);
+        GD.Print($"[MapLoader] '{_map}' built {brushes.Count} inline meshes for snapshot rendering.");
     }
 
     private VmapBakedCache? LoadVmapBakedCache(string docHash, out string? cacheDir)
@@ -2894,13 +2921,31 @@ public sealed partial class NetGame : Node3D
                 VmapCollisionBuilder.Build(_vmapDoc, _droppedSubmodels).World);
             return;
         }
-        var baked = LoadVmapBakedCache(docHash, out string? cacheDir);
+        VmapBakedCache? baked;
+        string? cacheDir;
+        if (_ahead is { } ahead && ReferenceEquals(ahead.Doc, _vmapDoc))
+            (baked, cacheDir) = ahead.Baked.GetAwaiter().GetResult();
+        else
+            baked = LoadVmapBakedCache(docHash, out cacheDir);
         if (IsEditorGametype && !_resolvedVmap.IsFileSystemPath && MapLighting.Read(_vmapDoc).Path == LightingPath.Q3Map2)
             _openingCompilerCache = baked;
 
+        // Doors, lifts and glass are drawn at their entity's pose, as on a compiled map. The editor shows them
+        // in place instead: nothing moves there.
+        var (document, dropped) = (_vmapDoc, _droppedSubmodels);
+        var separate = IsEditorGametype ? new HashSet<int>()
+            : MapEntityFilter.SplitEntitySubmodels(_vmapDoc, _droppedSubmodels, BrushSnapshot.UsesPose);
+        IReadOnlySet<int>? hidden = _droppedSubmodels;
+        if (separate.Count > 0)
+        {
+            var all = new HashSet<int>(separate);
+            if (_droppedSubmodels is not null) all.UnionWith(_droppedSubmodels);
+            hidden = all;
+        }
         var surfaceOptions = new VortexArena.Formats.Vmap.VmapSurfaceOptions
         {
-            HiddenSubmodels = _droppedSubmodels,
+            HiddenSubmodels = hidden,
+            HiddenPatches = hidden is null ? null : VmapSubmodels.PatchIds(_vmapDoc, hidden),
             CullOccludedFaces = true,
         };
         var settings = IsEditorGametype ? default : MapLighting.Read(_vmapDoc);
@@ -2910,8 +2955,22 @@ public sealed partial class NetGame : Node3D
         using (LoadTimeline.Phase("map.build"))
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
                 _vmapDoc, _assets.Assets, surfaceOptions, lit: authored,
-                cacheDir: cacheDir, bakedCache: baked, documentHash: docHash, lightmapAtlas: atlas,
+                cacheDir: cacheDir, bakedCache: baked, documentHash: SurfaceHash(_vmapDoc, docHash), lightmapAtlas: atlas,
                 runtime: !IsEditorGametype);
+        if (separate.Count > 0)
+        {
+            var brushes = new MapBrushModels
+            {
+                Layers = authored ? Vmap.EditorLighting.WorldLayerMask : 1u,
+                CastShadow = authored ? GeometryInstance3D.ShadowCastingSetting.DoubleSided
+                    : GeometryInstance3D.ShadowCastingSetting.Off,
+            };
+            using (LoadTimeline.Phase("map.brushes"))
+                foreach (var (index, mesh) in Vmap.VmapMapBuilder.BuildSubmodels(_vmapDoc, _assets.Assets, separate,
+                    surfaceOptions with { LightmapAtlas = atlas }))
+                    brushes.Add(index, mesh);
+            AttachBrushModels(brushes);
+        }
         AddLiveLights(_mapRoot, _vmapDoc, settings);
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {
@@ -2920,6 +2979,8 @@ public sealed partial class NetGame : Node3D
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);
+        var effects = sharedEffectsWorld is null
+            ? Task.Run(() => VmapCollisionBuilder.Build(document, dropped).World) : Task.FromResult(sharedEffectsWorld);
         AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
@@ -2928,11 +2989,20 @@ public sealed partial class NetGame : Node3D
             vp.UseOcclusionCulling = true;
         }
 
-        _render.Pvs = null;
+        _render.Pvs = SourceVisibility;
+        if (SourceVisibility is { } sight)
+        {
+            using var phase = LoadTimeline.Phase("render.pvs");
+            var culler = WorldPvsCuller.ForMeshes(sight,
+                _mapRoot.FindChildren("*", nameof(MeshInstance3D), owned: false).OfType<MeshInstance3D>()
+                    .Where(static m => m.GetParent() is not (WaterRenderer or MapBrushModels) && !m.HasMeta("wz_origin") && !m.HasMeta("wz_camera_model")));
+            _mapRoot.AddChild(culler);
+            VortexArena.Common.Diagnostics.Log.Info($"[NetGame] '{_map}' uses the visibility of its compiled map for {culler.Count.All} meshes.");
+        }
 
         CollisionWorld effectsWorld;
         using (LoadTimeline.Phase("effects.collision"))
-            effectsWorld = sharedEffectsWorld ?? VmapCollisionBuilder.Build(_vmapDoc, _droppedSubmodels).World;
+            effectsWorld = effects.GetAwaiter().GetResult();
         _render.Effects.SetCollisionWorld(effectsWorld);
     }
 
@@ -10701,6 +10771,7 @@ public sealed partial class NetGame : Node3D
             else if (existing is not null)
             {
                 doc = VortexArena.Formats.Vmap.VmapPackage.Read(existing);
+                RestoreVmapMeshes(doc);
                 VortexArena.Common.Diagnostics.Log.Info($"editor: opened {existing}");
             }
             else if (_bsp is not null)
@@ -10818,7 +10889,7 @@ public sealed partial class NetGame : Node3D
                     _mapRoot.Visible = true;
                     // Hand the warpzone windows back to the compiled world's own portal nodes.
                     if (_portalRenderer is not null && _camera is not null)
-                        _portalRenderer.Rebind(_mapRoot, _camera);
+                        _portalRenderer.Rebind(_mapRoot, _camera, _view.MapWarpzones, _monitorPose);
                 }
             }
             return;
@@ -11126,7 +11197,7 @@ public sealed partial class NetGame : Node3D
         // The regenerated world carries its own "Portals" node, so the portal renderer has to be re-pointed at
         // it — including after every edit, since the rebuild frees the nodes it was holding.
         if (_portalRenderer is not null && _camera is not null)
-            _portalRenderer.Rebind(_editorMapRoot, _camera);
+            _portalRenderer.Rebind(_editorMapRoot, _camera, _view.MapWarpzones, _monitorPose);
 
         // Hide the compiled world rather than freeing it, so leaving the editor restores it instantly —
         // unless the mapper is holding the BSP-comparison view, which a rebuild must not silently exit.
@@ -16054,6 +16125,7 @@ public sealed partial class NetGame : Node3D
 
         try
         {
+            using var phase = LoadTimeline.Phase("vmap.read");
             return VortexArena.Formats.Vmap.VmapMapSource.Read(resolved, vfs);
         }
         catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException
@@ -16063,6 +16135,74 @@ public sealed partial class NetGame : Node3D
             resolved = default;
             return null;
         }
+    }
+
+    /// <summary>
+    /// Bring the compiled models back into a map saved before the converter kept them. Call it after hashing the
+    /// document: baked light and decoration were stored under the file's own hash and still fit.
+    /// </summary>
+    private void RestoreVmapMeshes(VortexArena.Formats.Vmap.VmapDocument doc)
+    {
+        if (_dedicatedSlim || !VortexArena.Formats.Vmap.BspToVmap.NeedsMeshes(doc) || (_assets?.Vfs ?? _vfs) is not { } vfs)
+            return;
+        if (SourceBsp(doc, vfs) is not { } name)
+            return;
+        try
+        {
+            using var phase = LoadTimeline.Phase("map.restore-models");
+            byte[] bytes = vfs.ReadBytes(name);
+            if (VortexArena.Formats.Vmap.BspToVmap.RestoreMeshes(doc, VortexArena.Formats.Bsp.BspReader.Read(bytes),
+                    VortexArena.Formats.Vmap.VmapPackage.HashBytes(bytes)))
+                VortexArena.Common.Diagnostics.Log.Info(
+                    $"[NetGame] '{_map}' was saved without its models; took {doc.Meshes.Count} from {name}. "
+                    + "Saving it once in the editor keeps them.");
+        }
+        catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"[NetGame] could not read the models of {name}: {ex.Message}");
+        }
+    }
+
+    // The command-line tools used to write down where on their own disk the file was, so its name is tried too.
+    private string? SourceBsp(VortexArena.Formats.Vmap.VmapDocument doc, VirtualFileSystem vfs)
+    {
+        string from = doc.Manifest.SourcePath.Replace('\\', '/');
+        string name = from.Length == 0 ? $"maps/{_map}.bsp" : from;
+        if (vfs.Exists(name))
+            return name;
+        name = $"maps/{from[(from.LastIndexOf('/') + 1)..]}";
+        return vfs.Exists(name) ? name : null;
+    }
+
+    private Task<VortexArena.Formats.Bsp.BspPvs?>? _sourceVisibility;
+
+    /// <summary>What can be seen from where, for a <c>.vmap</c> whose walls still stand where the compiled map it was
+    /// imported from had them. Null when they do not, or when that map is not here: then everything counts as visible.</summary>
+    private VortexArena.Formats.Bsp.BspPvs? SourceVisibility => _sourceVisibility?.Result;
+
+    /// <summary>
+    /// Start reading it beside the rest of the load. The editor does without: there the walls can move at any time.
+    /// </summary>
+    private void ReadSourceVisibility(VortexArena.Formats.Vmap.VmapDocument doc)
+    {
+        _sourceVisibility = null;
+        if (IsEditorGametype || !doc.Manifest.SourceKind.Equals("bsp", StringComparison.OrdinalIgnoreCase)
+            || (_assets?.Vfs ?? _vfs) is not { } vfs || SourceBsp(doc, vfs) is not { } name)
+            return;
+        _sourceVisibility = Task.Run(() =>
+        {
+            try
+            {
+                var bsp = VortexArena.Formats.Bsp.BspReader.Read(vfs.ReadBytes(name));
+                var pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
+                return pvs.HasVis && VortexArena.Formats.Vmap.VmapCompiledVisibility.StillHolds(doc, bsp) ? pvs : null;
+            }
+            catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
+            {
+                VortexArena.Common.Diagnostics.Log.Warn($"[NetGame] could not read the visibility of {name}: {ex.Message}");
+                return null;
+            }
+        });
     }
 
     private void AttachRemoteBrushCollision(VortexArena.Engine.Simulation.EngineServices es, BspCollisionBuilder.Result built)
@@ -16506,65 +16646,79 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[NetGame] map music: '{resolvedTrack}' (from mapinfo, client map load)");
             }
         }
-        // The movement predictor uses the mounted pairs only when the server confirms their geometry.
-        if (_mapRoot is not null && _camera is not null && _portalRenderer is null)
-        {
-            var context = GameMapView.GametypeContext(bsp, _gametype);
-            var bakedCameras = BspWarpzoneViews.StaticCameras(bsp, GameMapView.GametypeContext(bsp, _gametype, embedded: true));
-            if (Api.Services is VortexArena.Engine.Simulation.EngineServices clientServices
-                && bsp.Entities.Any(entity => entity.TryGetValue("classname", out string? classname)
-                    && classname == "trigger_warpzone"))
-            {
-                BspSurfaceBuilder.BuildAndAttach(bsp, clientServices.ModelsImpl);
-                _view.MapWarpzones = BspWarpzoneViews.StaticZones(bsp, context, clientServices.Surfaces);
-                _render.MapWarpzones = _view.MapWarpzones;
-                if (_movementStep is not null && _client is not null
-                    && BspWarpzoneViews.EnablePrediction(bsp, _view.MapWarpzones, _client.ServerWarpzonePredictionKey))
-                {
-                    _movementStep.MapWarpzones = _view.MapWarpzones;
-                    GD.Print($"[NetGame] verified warpzone prediction for '{_map}'.");
-                }
-            }
-
-            WarpzoneCamera.Pose? MonitorPose(int model)
-            {
-                return _client?.WarpzoneCameraPoses.TryGetValue(model, out var pose) == true
-                    ? pose : bakedCameras.GetValueOrDefault(model);
-            }
-
-            _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
-            AddChild(_portalRenderer);
-            // Publish this frame's exit views before world and entity visibility run.
-            MoveChild(_portalRenderer, 0);
-            // Control packets can straddle the map load. Adopt a complete set now
-            // or on delivery, before reconciliation reads it. Subsequent pose and
-            // link changes mutate the same zone objects without rebuilding viewports.
-            void AdoptPortals()
-            {
-                if (_client is null || !_client.MapPortals.Received) return;
-                var manager = _client.MapPortals.Manager;
-                foreach (var zone in manager.Zones)
-                    if (!BspWarpzoneViews.TryInlineModel(zone.Trigger!.Model, out int model)
-                        || model >= bsp.Models.Length || _droppedSubmodels?.Contains(model) == true)
-                        return;
-                _render.MapWarpzones = _view.MapWarpzones = manager;
-                if (_movementStep is not null) _movementStep.MapWarpzones = manager;
-                GD.Print($"[NetGame] adopted {manager.Zones.Count} authoritative map portals for '{_map}'.");
-            }
-
-            if (_client is not null)
-            {
-                AdoptPortals();
-                _client.MapPortals.MembershipChanged += () =>
-                {
-                    AdoptPortals();
-                    _portalRenderer.Rebind(_mapRoot, _camera, _view.MapWarpzones, MonitorPose);
-                };
-            }
-            _portalRenderer.Setup(_mapRoot, _camera, _view.MapWarpzones, MonitorPose);
-        }
+        var warpzoneMap = WarpzoneMap.From(bsp);
+        if (warpzoneMap.HasWarpzones && Api.Services is VortexArena.Engine.Simulation.EngineServices surfaceServices)
+            BspSurfaceBuilder.BuildAndAttach(bsp, surfaceServices.ModelsImpl);
+        AttachClientPortals(warpzoneMap, GameMapView.GametypeContext(bsp, _gametype),
+            GameMapView.GametypeContext(bsp, _gametype, embedded: true));
 
         GD.Print($"[NetGame] client loaded map '{_map}' ({_gametype}) for render + prediction collision.");
+    }
+
+    /// <summary>
+    /// A remote client's warpzones: where they lead, what is seen through them, and walking through them without
+    /// waiting for the server. The inline models and their surfaces must be registered first.
+    /// </summary>
+    private void AttachClientPortals(WarpzoneMap map, MapEntityFilter.GametypeContext context,
+        MapEntityFilter.GametypeContext embedded)
+    {
+        // The movement predictor uses the mounted pairs only when the server confirms their geometry.
+        if (_mapRoot is null || _camera is null || _portalRenderer is not null)
+            return;
+
+        var bakedCameras = BspWarpzoneViews.StaticCameras(map, embedded);
+        if (Api.Services is VortexArena.Engine.Simulation.EngineServices clientServices && map.HasWarpzones)
+        {
+            _view.MapWarpzones = BspWarpzoneViews.StaticZones(map, context, clientServices.Surfaces);
+            _render.MapWarpzones = _view.MapWarpzones;
+            if (_movementStep is not null && _client is not null
+                && BspWarpzoneViews.EnablePrediction(map.Entities, _view.MapWarpzones, _client.ServerWarpzonePredictionKey))
+            {
+                _movementStep.MapWarpzones = _view.MapWarpzones;
+                GD.Print($"[NetGame] verified warpzone prediction for '{_map}'.");
+            }
+        }
+
+        WarpzoneCamera.Pose? MonitorPose(int model)
+        {
+            return _client?.WarpzoneCameraPoses.TryGetValue(model, out var pose) == true
+                ? pose : bakedCameras.GetValueOrDefault(model);
+        }
+        _monitorPose = MonitorPose;
+
+        _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
+        AddChild(_portalRenderer);
+        // Publish this frame's exit views before world and entity visibility run.
+        MoveChild(_portalRenderer, 0);
+        // Control packets can straddle the map load. Adopt a complete set now
+        // or on delivery, before reconciliation reads it. Subsequent pose and
+        // link changes mutate the same zone objects without rebuilding viewports.
+        void AdoptPortals()
+        {
+            if (_client is null || !_client.MapPortals.Received) return;
+            var manager = _client.MapPortals.Manager;
+            foreach (var zone in manager.Zones)
+                if (!BspWarpzoneViews.TryInlineModel(zone.Trigger!.Model, out int model)
+                    || !map.Bounds.ContainsKey(model) || _droppedSubmodels?.Contains(model) == true)
+                    return;
+            _render.MapWarpzones = _view.MapWarpzones = manager;
+            if (_movementStep is not null) _movementStep.MapWarpzones = manager;
+            GD.Print($"[NetGame] adopted {manager.Zones.Count} authoritative map portals for '{_map}'.");
+        }
+
+        if (_client is not null)
+        {
+            AdoptPortals();
+            _client.MapPortals.MembershipChanged += () =>
+            {
+                AdoptPortals();
+                // While the editor is open its own world is the one on screen.
+                Node3D? shown = GodotObject.IsInstanceValid(_editorMapRoot) ? _editorMapRoot : _mapRoot;
+                if (shown is not null)
+                    _portalRenderer.Rebind(shown, _camera, _view.MapWarpzones, _monitorPose);
+            };
+        }
+        _portalRenderer.Setup(_mapRoot, _camera, _view.MapWarpzones, _monitorPose);
     }
 
     /// <summary>
@@ -16586,15 +16740,21 @@ public sealed partial class NetGame : Node3D
         _vmapDoc = doc;
         _resolvedVmap = resolvedVmap;
         _vmapDocHash = VortexArena.Formats.Vmap.VmapBuildCache.ComputeDocumentHash(doc);
+        RestoreVmapMeshes(doc);
+        ReadSourceVisibility(doc);
         if (!PrepareCompilerWorld()) return;
         _droppedSubmodels = GameMapView.ComputeDroppedSubmodels(doc, _gametype);
 
         // (1) Prediction/gameplay collision from VmapCollisionBuilder.
-        BspCollisionBuilder.Result built = VmapCollisionBuilder.Build(doc, _droppedSubmodels);
+        var written = new TaskCompletionSource();
+        ReadStoredAhead(doc, _vmapDocHash, written.Task);
+        BspCollisionBuilder.Result built;
+        try { built = VmapCollisionBuilder.Build(doc, _droppedSubmodels); }
+        finally { written.SetResult(); }
         if (Api.Services is VortexArena.Engine.Simulation.EngineServices es)
         {
             es.SetCollisionWorld(built.World);
-            es.Pvs = null;
+            es.Pvs = SourceVisibility;
             BspCollisionBuilder.RegisterSubmodels(built.Submodels, es.ModelsImpl);
             AttachRemoteBrushCollision(es, built);
         }
@@ -16637,14 +16797,8 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[NetGame] map music: '{resolvedTrack}' (from mapinfo/worldspawn, client .vmap load)");
             }
         }
-        if (_mapRoot is not null && _camera is not null && _portalRenderer is null)
-        {
-            _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
-            AddChild(_portalRenderer);
-            // Publish this frame's exit views before world and entity visibility run.
-            MoveChild(_portalRenderer, 0);
-            _portalRenderer.Setup(_mapRoot, _camera);
-        }
+        MapEntityFilter.GametypeContext vmapContext = GameMapView.GametypeContext(doc, _gametype);
+        AttachClientPortals(WarpzoneMap.From(doc, built.Submodels), vmapContext, vmapContext);
 
         GD.Print($"[NetGame] client loaded .vmap '{_map}' ({_gametype}) for render + prediction collision.");
     }

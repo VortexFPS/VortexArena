@@ -24,7 +24,7 @@ public static partial class DecorSolver
         OverrideIndex overrides, List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights)
     {
         bool planting = rule.Kind == DecorKitRuleKind.FoliageCluster;
-        bool greenhouse = planting && ctx.Theme.Id == "canopy_lab";
+        bool greenhouse = planting && ctx.Theme.Joinery == "canopy_lab";
         bool autumn = rule.ProfileOrModuleId == "autumn_drift";
         if ((ctx.Clutter == 0 && rule.ScaleDial == DecorDialKind.Clutter
             && overrides.Exact.Count == 0)) return;
@@ -170,7 +170,7 @@ public static partial class DecorSolver
                 ? DecorKitGeometry.GenerateThicket(center, forward, width, seed, mat, grade, Supported)
                 : planting ? DecorKitGeometry.GenerateProp(profile, center, forward, Vector3.UnitZ,
                     seed: seed, materialName: mat, colorGrade: grade)
-                : DecorKitGeometry.GenerateScatter(profile, center, forward, width, seed, mat, grade, Supported, ctx.Theme.Id);
+                : DecorKitGeometry.GenerateScatter(profile, center, forward, width, seed, mat, grade, Supported, ctx.Theme.Joinery);
             if (mesh.IsEmpty) return;
             // Very narrow channels between coplanar brushes can fit between
             // the coarse probes. Confirm the actual footprint before shipping it.

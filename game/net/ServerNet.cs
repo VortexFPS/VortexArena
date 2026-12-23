@@ -2097,7 +2097,7 @@ public sealed class ServerNet : IDisposable
     // nothing moved this tick. Encode once per change, including the final unlink.
     private void SendMapPortals(PeerState? joining = null)
     {
-        if (_world.MapBsp is null || _world.GameType is EditorMode
+        if (!_world.HasInlineModels || _world.GameType is EditorMode
             || (_world.Warpzones.Zones.Count == 0 && _lastPortals.Count == 0)) return;
         var zones = _world.Warpzones.Zones;
         _mapPortals.Clear();
@@ -2106,7 +2106,7 @@ public sealed class ServerNet : IDisposable
             var z = zones[i];
             if (z.Owner is not null || z.Trigger is not { IsFreed: false } brush) continue;
             if (!VortexArena.Engine.Collision.BspWarpzoneViews.TryInlineModel(brush.Model, out int model)
-                || model >= _world.MapBsp.Models.Length || model > ushort.MaxValue) continue;
+                || (_world.MapBsp is { } bsp && model >= bsp.Models.Length) || model > ushort.MaxValue) continue;
             int dest = 0;
             if (z.Linked && z.Partner is { Owner: null, Trigger: { IsFreed: false } exit })
                 VortexArena.Engine.Collision.BspWarpzoneViews.TryInlineModel(exit.Model, out dest);
@@ -2543,7 +2543,8 @@ public sealed class ServerNet : IDisposable
         // Presentation only, in the same per-peer reliable accept as the map and server name.
         WelcomeBriefing.Write(_scratchWriter, _world.BuildJoinWelcomeDetails());
         string warpzoneKey = _world.GameType is EditorMode ? ""
-            : VortexArena.Engine.Collision.BspWarpzoneViews.PredictionKey(_world.MapBsp, _world.Warpzones);
+            : VortexArena.Engine.Collision.BspWarpzoneViews.PredictionKey(
+                _world.HasInlineModels ? _world.MapBsp?.Entities ?? _world.MapEntityFields : null, _world.Warpzones);
         if (warpzoneKey.Length > 0)
             _scratchWriter.WriteString(warpzoneKey);
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);

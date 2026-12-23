@@ -42,6 +42,15 @@ public sealed class VmapBakedCache
     public Dictionary<string, byte[]> Blobs { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> BlobVersions { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>The same blobs in a cache of its own, which another thread may add to.</summary>
+    public VmapBakedCache Copy()
+    {
+        var copy = new VmapBakedCache { FormatVersion = FormatVersion, DocumentHash = DocumentHash, RecipeHash = RecipeHash };
+        foreach (var (name, data) in Blobs)
+            copy.SetBlob(name, data, GetBlobVersion(name));
+        return copy;
+    }
+
     /// <summary>Retrieve a named binary blob if present.</summary>
     public bool TryGetBlob(string name, [NotNullWhen(true)] out byte[]? data)
     {
@@ -85,7 +94,7 @@ public static class VmapBuildCache
     public const string DerivedFileName = "derived.vcache";
     public const string BakedFileName = "baked.vcache";
 
-    public const int DerivedFormatVersion = 1;
+    public const int DerivedFormatVersion = 3;
     public const int BakedFormatVersion = 1;
     public const int OccluderBlobVersion = 1;
 
@@ -120,7 +129,7 @@ public static class VmapBuildCache
     {
         ArgumentNullException.ThrowIfNull(doc);
 
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
 
         string canonicalText = VmapText.Write(doc, includeBlendMaps: false);
         byte[] textBytes = Utf8NoBom.GetBytes(canonicalText);
@@ -181,7 +190,7 @@ public static class VmapBuildCache
     {
         options ??= new VmapSurfaceOptions();
 
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
         Span<byte> buf = stackalloc byte[32];
 
         int atlasPageSize = options.BlendAtlasPageSize > 0
@@ -197,6 +206,7 @@ public static class VmapBuildCache
         hasher.AppendData(buf[..12]);
 
         AppendSortedIntSet(hasher, options.HiddenSubmodels);
+        AppendSortedIntSet(hasher, options.HiddenPatches);
 
         if (options.Visibility is { } vis)
         {
@@ -910,6 +920,14 @@ public static class VmapBuildCache
         w.Write(s.Indices.Count);
         for (int i = 0; i < s.Indices.Count; i++)
             w.Write(s.Indices[i]);
+
+        w.Write(s.Sources.Count);
+        foreach ((int first, int brush, int face) in s.Sources)
+        {
+            w.Write(first);
+            w.Write(brush);
+            w.Write(face);
+        }
     }
 
     private static bool TryReadSurface(BinaryReader r, out VmapSurface? surface)
@@ -1002,6 +1020,13 @@ public static class VmapBuildCache
                 return false;
             result.Indices.Add(idx);
         }
+
+        int runs = r.ReadInt32();
+        if (runs < 0 || runs > vCount || runs * 12L > stream.Length - stream.Position)
+            return false;
+        result.Sources.Capacity = runs;
+        for (int i = 0; i < runs; i++)
+            result.Sources.Add((r.ReadInt32(), r.ReadInt32(), r.ReadInt32()));
 
         surface = result;
         return true;
@@ -1110,7 +1135,7 @@ public static class VmapBuildCache
         BinaryPrimitives.WriteInt32LittleEndian(dst, BitConverter.SingleToInt32Bits(v));
     }
 
-    private static void AppendSortedIntSet(IncrementalHash hasher, IReadOnlySet<int>? set)
+    private static void AppendSortedIntSet(BufferedHash hasher, IReadOnlySet<int>? set)
     {
         Span<byte> intBuf = stackalloc byte[4];
         if (set is null || set.Count == 0)

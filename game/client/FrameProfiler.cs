@@ -104,6 +104,8 @@ public partial class FrameProfiler : CanvasLayer
           "worldlights",
           // r_water: the reflective water pass (one mirrored render per visible water plane).
           "water",
+          // The underwater view of an edited or decorated map: is any camera inside a pool?
+          "liquids",
           // r_debug_frustum_probe: the light-culler corner test over every current camera. Inert at the default
           // 0 (it early-outs before opening the scope), but scoped so a capture with it on shows its own cost.
           "frustumprobe",

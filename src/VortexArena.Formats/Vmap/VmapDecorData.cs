@@ -225,6 +225,30 @@ public sealed class DecorPaintedMaskChannel
 }
 
 /// <summary>
+/// What decides which district of a theme each room of a map belongs to. The names are saved in map files.
+/// </summary>
+public enum DecorDistrictMode
+{
+    /// <summary>By side on a map with teams, by area on any other.</summary>
+    Auto,
+    /// <summary>Rooms that open into each other form an area, and doors part them.</summary>
+    Area,
+    /// <summary>Every room for itself, unlike the one next door.</summary>
+    Room,
+    /// <summary>By the level of the floor: cellars, main floor, upper decks.</summary>
+    Floor,
+    /// <summary>By the height of the ceiling: low passages, rooms, halls.</summary>
+    Ceiling,
+    /// <summary>By the corner of the map a room lies in.</summary>
+    Quadrant,
+    /// <summary>Both bases alike, the middle of the map apart from them.</summary>
+    Side,
+    /// <summary>The first district everywhere.</summary>
+    Single,
+}
+
+
+/// <summary>
 /// Complete procedural decoration recipe persisted inside a <c>.vmap</c> file (plan §11.2, §11.3, §11.7).
 /// Consumed directly by the D13 solver and D15/D16 UI panels.
 /// </summary>
@@ -240,6 +264,7 @@ public sealed class DecorRecipeState
     public const bool DefaultKeepItems = true;
     public const bool DefaultKeepCustomTextures = false;
     public const bool DefaultKeepCustomLights = false;
+    public const float DefaultTeamColours = 0.6f;
 
     public string ThemeId { get; set; } = string.Empty;
     public string VariantId { get; set; } = string.Empty;
@@ -253,6 +278,10 @@ public sealed class DecorRecipeState
     public bool KeepItems { get; set; } = DefaultKeepItems;
     public bool KeepCustomTextures { get; set; } = DefaultKeepCustomTextures;
     public bool KeepCustomLights { get; set; } = DefaultKeepCustomLights;
+    /// <summary>What decides which district of the theme a room belongs to.</summary>
+    public DecorDistrictMode Districts { get; set; }
+    /// <summary>How strongly the sides of a team map wear the colours of their team, 0 to 1. Maps without teams ignore it.</summary>
+    public float TeamColours { get; set; } = DefaultTeamColours;
 
     public List<DecorRoomOverride> RoomOverrides { get; } = new();
     public List<DecorPieceOverride> PieceOverrides { get; } = new();
@@ -272,6 +301,8 @@ public sealed class DecorRecipeState
         && KeepItems == DefaultKeepItems
         && KeepCustomTextures == DefaultKeepCustomTextures
         && KeepCustomLights == DefaultKeepCustomLights
+        && Districts == DecorDistrictMode.Auto
+        && DecorRoomOverride.FloatEquals(TeamColours, DefaultTeamColours)
         && RoomOverrides.Count == 0
         && PieceOverrides.Count == 0
         && PaintedMasks.Count == 0;
@@ -290,6 +321,8 @@ public sealed class DecorRecipeState
         KeepItems = DefaultKeepItems;
         KeepCustomTextures = DefaultKeepCustomTextures;
         KeepCustomLights = DefaultKeepCustomLights;
+        Districts = DecorDistrictMode.Auto;
+        TeamColours = DefaultTeamColours;
         RoomOverrides.Clear();
         PieceOverrides.Clear();
         PaintedMasks.Clear();
@@ -311,6 +344,8 @@ public sealed class DecorRecipeState
             KeepItems = KeepItems,
             KeepCustomTextures = KeepCustomTextures,
             KeepCustomLights = KeepCustomLights,
+            Districts = Districts,
+            TeamColours = TeamColours,
         };
         for (int i = 0; i < RoomOverrides.Count; i++)
             copy.RoomOverrides.Add(RoomOverrides[i].Clone());
@@ -336,6 +371,8 @@ public sealed class DecorRecipeState
         KeepItems = source.KeepItems;
         KeepCustomTextures = source.KeepCustomTextures;
         KeepCustomLights = source.KeepCustomLights;
+        Districts = source.Districts;
+        TeamColours = source.TeamColours;
 
         RoomOverrides.Clear();
         for (int i = 0; i < source.RoomOverrides.Count; i++)
@@ -364,6 +401,8 @@ public sealed class DecorRecipeState
             || KeepItems != other.KeepItems
             || KeepCustomTextures != other.KeepCustomTextures
             || KeepCustomLights != other.KeepCustomLights
+            || Districts != other.Districts
+            || !DecorRoomOverride.FloatEquals(TeamColours, other.TeamColours)
             || RoomOverrides.Count != other.RoomOverrides.Count
             || PieceOverrides.Count != other.PieceOverrides.Count
             || PaintedMasks.Count != other.PaintedMasks.Count)

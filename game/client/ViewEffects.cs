@@ -477,7 +477,9 @@ public partial class ViewEffects : CanvasLayer
         float a = Mathf.Clamp(dt / Mathf.Max(0.0001f, fadeTime), 0f, 1f);
         _contentAvgAlpha = _contentAvgAlpha * (1f - a) + inContent * a;
 
-        SetAlpha(_contents, ref _visContents, ref _colContents, _liquidColorPrev, _contentAvgAlpha * _liquidAlphaPrev);
+        SetAlpha(_contents, ref _visContents, ref _colContents, _liquidColorPrev,
+            // Worlds that draw the depth of their own pools only need a hint of the flat tint. Lava stays blinding.
+            _contentAvgAlpha * _liquidAlphaPrev * (Vmap.VmapLiquids.DrawsDepth && _liquidColorPrev != LavaColor ? .25f : 1f));
     }
 
     public void UpdateFrozenOverlay(bool frozen, float reviveProgress)

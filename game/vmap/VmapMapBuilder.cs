@@ -21,7 +21,7 @@ namespace VortexArena.Game.Vmap;
 /// mapping is orientation-preserving (determinant +1), so the counter-clockwise-from-outside winding the
 /// geometry builder guarantees survives into Godot as correct front faces.
 /// </summary>
-public static class VmapMapBuilder
+public static partial class VmapMapBuilder
 {
     /// <summary>
     /// World-space cell edge in Quake units for the frustum-culling split. Mirrors
@@ -92,17 +92,7 @@ public static class VmapMapBuilder
         options ??= new VmapSurfaceOptions { CullOccludedFaces = true, LightmapAtlas = activeAtlas };
         VmapSurfaceOptions surfaceOptions = ReferenceEquals(options.LightmapAtlas, activeAtlas)
             ? options
-            : new VmapSurfaceOptions
-            {
-                IncludeSky = options.IncludeSky,
-                PatchSubdivisions = options.PatchSubdivisions,
-                HiddenSubmodels = options.HiddenSubmodels,
-                IncludeToolBrushes = options.IncludeToolBrushes,
-                CullOccludedFaces = options.CullOccludedFaces,
-                Visibility = options.Visibility,
-                BlendAtlasPageSize = options.BlendAtlasPageSize,
-                LightmapAtlas = activeAtlas,
-            };
+            : options with { LightmapAtlas = activeAtlas };
 
         var root = new Node3D { Name = "VmapWorld" };
         int blendPageSize = surfaceOptions.BlendAtlasPageSize > 0
@@ -110,6 +100,17 @@ public static class VmapMapBuilder
             : VmapBlendAtlas.DefaultPageSize;
         if (doc.BlendMaps.Count > 0 || _blendPages.Count > 0)
             UploadBlendAtlas(doc, blendPageSize);
+        // A warpzone's opening and a camera's screen belong to their own inline model, so they are drawn apart from
+        // the world: two can share a plane, and each has to know which entity it belongs to.
+        SortedDictionary<int, VmapEntity> openings = Openings(doc, surfaceOptions);
+        if (openings.Count > 0)
+        {
+            var apart = new HashSet<int>(openings.Keys);
+            var hiddenPatches = VmapSubmodels.PatchIds(doc, apart);
+            if (surfaceOptions.HiddenSubmodels is not null) apart.UnionWith(surfaceOptions.HiddenSubmodels);
+            if (surfaceOptions.HiddenPatches is not null) hiddenPatches.UnionWith(surfaceOptions.HiddenPatches);
+            surfaceOptions = surfaceOptions with { HiddenSubmodels = apart, HiddenPatches = hiddenPatches };
+        }
         IReadOnlyList<VmapSurface> surfaces;
         if (!string.IsNullOrEmpty(cacheDir) && activeAtlas is null)
         {
@@ -156,6 +157,7 @@ public static class VmapMapBuilder
 
         LiveCells.Clear();
         _liveCellNodes.Clear();
+        _coveredVisible = true;
         _livePortalCells.Clear();
         _liveWorldRoot = root;
         RecolorRemaining = 0;
@@ -179,6 +181,24 @@ public static class VmapMapBuilder
             }
 
             VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
+        }
+
+        foreach ((int submodel, VmapDocument part) in VmapSubmodels.Extract(doc, openings.Keys.ToHashSet()))
+        {
+            VmapEntity owner = openings[submodel];
+            bool screen = owner.ClassName != "trigger_warpzone";
+            foreach (VmapSurface surface in VmapGeometryBuilder.BuildSurfaces(part, surfaceOptions with
+                { HiddenSubmodels = null, HiddenPatches = null, CullOccludedFaces = false }))
+            {
+                bool decor = !screen && IsWarpzoneDecorShader(assets, surface.Material);
+                if (!screen && !decor && !IsPortalCameraShader(assets, surface.Material))
+                {
+                    VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
+                    continue;
+                }
+                RecordPortalCells(surface);
+                AppendPortalNodes(portalRoot, surface, assets, decor, submodel, owner);
+            }
         }
 
         // ---- phong: blend the LIGHTING normals across adjacent faces -----------------------------------
@@ -231,10 +251,59 @@ public static class VmapMapBuilder
         else
             portalRoot.QueueFree();
 
+        if (VmapLiquids.Volumes(doc, assets, surfaces) is { } liquids)
+            root.AddChild(liquids);
+
         if (bakedCache is not null && bakedCache.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? occluderBlob))
             TryAttachBakedOccluder(root, occluderBlob, doc.Manifest.Name);
 
         return root;
+    }
+
+    /// <summary>
+    /// One mesh per brush entity that has a pose of its own (doors, lifts, glass), in map coordinates like the
+    /// compiled inline models. Call after <see cref="BuildMap"/>, which sets up the lighting and atlas pages
+    /// these materials use, and leave the same entities out of the map itself.
+    /// </summary>
+    /// <remarks>No face is culled: whatever hides a door's edge today is elsewhere once the door has moved.</remarks>
+    public static IEnumerable<(int Submodel, ArrayMesh Mesh)> BuildSubmodels(VmapDocument doc, AssetSystem assets,
+        IReadOnlySet<int> submodels, VmapSurfaceOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(assets);
+        ArgumentNullException.ThrowIfNull(submodels);
+        ArgumentNullException.ThrowIfNull(options);
+
+        foreach ((int submodel, VmapDocument part) in VmapSubmodels.Extract(doc, submodels))
+        {
+            var byStack = new Dictionary<string, CellSurface>(StringComparer.OrdinalIgnoreCase);
+            foreach (VmapSurface surface in VmapGeometryBuilder.BuildSurfaces(part, options with
+                { HiddenSubmodels = null, HiddenPatches = null, CullOccludedFaces = false }))
+            {
+                var cell = new CellSurface(surface.Material, surface.StackKey, surface.ExtraLayers,
+                    surface.BlendAtlasPage, surface.LightmapAtlasPage);
+                if (EditorLightBake.Active && surface.LightmapAtlasPage < 0)
+                    cell.AlbedoAverage = AverageAlbedo(assets, surface.Material);
+                for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
+                    cell.AddTriangle(surface, surface.Indices[i], surface.Indices[i + 1], surface.Indices[i + 2]);
+                if (cell.Indices.Count == 0)
+                    continue;
+                if (EditorLightBake.Active && cell.LightmapAtlasPage < 0)
+                    cell.BakeColors();
+                byStack[surface.StackKey] = cell;
+            }
+
+            var mesh = new ArrayMesh();
+            foreach (string key in byStack.Keys.OrderBy(k => k, StringComparer.Ordinal))
+            {
+                CellSurface cell = byStack[key];
+                cell.Pack(mesh);
+                mesh.SurfaceSetMaterial(mesh.GetSurfaceCount() - 1, LayeredMaterial(assets, cell.Material,
+                    cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage, cell.LightmapAtlasPage));
+            }
+            if (mesh.GetSurfaceCount() > 0)
+                yield return (submodel, mesh);
+        }
     }
 
     private static void TryAttachBakedOccluder(Node3D root, byte[] occluderBlob, string mapName)
@@ -316,6 +385,9 @@ public static class VmapMapBuilder
             string mat = surfaces[i].Material;
             if (IsPortalCameraShader(assets, mat) || IsWarpzoneDecorShader(assets, mat))
                 return false;
+            // The light around a pool and the view inside it are built from the pool as a whole.
+            if (VmapLiquids.KindOf(assets, mat) != LiquidKind.None)
+                return false;
         }
 
         Lit = lit;
@@ -358,10 +430,10 @@ public static class VmapMapBuilder
         // (QueueFree alone defers detachment until end-of-frame and would auto-rename the replacement).
         foreach ((int X, int Y, int Z) key in dirtyCells)
         {
-            if (_liveCellNodes.Remove(key, out MeshInstance3D? oldNode) && GodotObject.IsInstanceValid(oldNode))
+            if (_liveCellNodes.Remove(key, out var old) && GodotObject.IsInstanceValid(old.Node))
             {
-                worldRoot.RemoveChild(oldNode);
-                oldNode.QueueFree();
+                worldRoot.RemoveChild(old.Node);
+                old.Node.QueueFree();
             }
         }
 
@@ -400,52 +472,236 @@ public static class VmapMapBuilder
         AssetSystem assets,
         bool lit)
     {
-        var mesh = new ArrayMesh();
-        var materials = new List<Material>(byStack.Count);
-        var packedCells = new List<CellSurface>(byStack.Count);
+        // Every material would throw its shadow in a draw of its own, in each cascade of the sun and each side of
+        // a lamp. Those that hide what lies behind them all throw the same one, so a single bare mesh does it.
+        var solid = new CellPart();
+        var pierced = new CellPart();
+        // What reads the picture behind it is kept to itself: the engine copies the whole screen for as long as
+        // one such mesh is in view, which must not be for the sake of a window beside a pool.
+        var liquid = new CellPart();
+        var points = new List<Vector3>();
+        var corners = new List<int>();
 
         foreach (string stackKey in byStack.Keys.OrderBy(k => k, StringComparer.Ordinal))
         {
             CellSurface cell = byStack[stackKey];
             if (cell.Indices.Count == 0)
                 continue;
-            cell.Pack(mesh);
-            materials.Add(LayeredMaterial(
-                assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage, cell.LightmapAtlasPage));
-            packedCells.Add(cell);
+            Material material = LayeredMaterial(
+                assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage, cell.LightmapAtlasPage);
+            bool plain = ThrowsWholeShadow(material);
+            CellPart part = plain ? solid : ReadsScreen(material) ? liquid : pierced;
+            part.Cells.Add(cell);
+            part.Materials.Add(material);
+            if (!plain)
+                continue;
+            int first = points.Count;
+            points.AddRange(cell.Positions);
+            foreach (int index in cell.Indices)
+                corners.Add(first + index);
         }
-
-        if (mesh.GetSurfaceCount() == 0)
+        if (solid.Cells.Count + pierced.Cells.Count + liquid.Cells.Count == 0)
             return;
+
+        string at = $"{key.X}_{key.Y}_{key.Z}";
+        var node = new Node3D { Name = $"VmapCell_{at}" };
+        // DOUBLE-SIDED shadows, though the materials are cull_back. The occlusion-culled world keeps
+        // only the visible skin, so a roof exists solely as its interior ceiling face — which, seen
+        // from the sun outside the map, is a backface. A one-sided shadow pass skips it and the sun
+        // pours straight through the roof, while walls whose exterior faces happened to survive DO
+        // block: exactly the "wrong geometry casts the shadow" symptom. Double-sided casting makes
+        // every kept face a blocker from both sides.
+        solid.Draw(node, "VmapSolid", GeometryInstance3D.ShadowCastingSetting.Off);
+        pierced.Draw(node, "VmapPierced", GeometryInstance3D.ShadowCastingSetting.DoubleSided);
+        liquid.Draw(node, "VmapLiquid", GeometryInstance3D.ShadowCastingSetting.Off);
+        if (corners.Count > 0)
+        {
+            using var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = points.ToArray();
+            arrays[(int)Mesh.ArrayType.Index] = corners.ToArray();
+            var mesh = new ArrayMesh();
+            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            node.AddChild(new MeshInstance3D
+            {
+                Name = "VmapShadow",
+                Mesh = mesh,
+                MaterialOverride = _shadowMaterial ??= new StandardMaterial3D
+                {
+                    ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                    CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+                },
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+                Layers = Lit ? EditorLighting.WorldLayerMask : 1u,
+            });
+        }
 
         // Retained for the post-bake recolour (see LiveCells): the same vertices, relit in place.
         if (lit)
-            LiveCells.Add((key, mesh, packedCells, materials));
+            foreach (CellPart part in (ReadOnlySpan<CellPart>)[solid, pierced, liquid])
+                if (part.Cells.Count > 0)
+                    LiveCells.Add((key, part));
 
-        var instance = new MeshInstance3D
-        {
-            Name = $"VmapCell_{key.X}_{key.Y}_{key.Z}",
-            Mesh = mesh,
-            // SDFGI only sees geometry that opts in. Static is right even though the map is being edited:
-            // it describes how the surface participates in GI, and a rebuild re-registers it anyway.
-            GIMode = GeometryInstance3D.GIModeEnum.Static,
-            // DOUBLE-SIDED shadows, though the materials are cull_back. The occlusion-culled world keeps
-            // only the visible skin, so a roof exists solely as its interior ceiling face — which, seen
-            // from the sun outside the map, is a backface. A one-sided shadow pass skips it and the sun
-            // pours straight through the roof, while walls whose exterior faces happened to survive DO
-            // block: exactly the "wrong geometry casts the shadow" symptom. Double-sided casting makes
-            // every kept face a blocker from both sides.
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.DoubleSided,
-            // Baked geometry sits on its own layer so real-time lights can skip it — its light is already
-            // in the vertex colours, and receiving the same sun again would double it.
-            Layers = Lit ? EditorLighting.WorldLayerMask : 1u,
-        };
-        for (int s = 0; s < materials.Count; s++)
-            instance.SetSurfaceOverrideMaterial(s, materials[s]);
-
-        root.AddChild(instance);
-        _liveCellNodes[key] = instance;
+        root.AddChild(node);
+        _liveCellNodes[key] = (node, [solid, pierced, liquid]);
     }
+
+    private static StandardMaterial3D? _shadowMaterial;
+    private static readonly Dictionary<ulong, bool> ShadowKinds = new();
+
+    /// <summary>Whether a surface of this material keeps out all light: it has no holes, is not see-through and is
+    /// drawn where its vertices are.</summary>
+    private static bool ThrowsWholeShadow(Material material)
+    {
+        if (material is BaseMaterial3D standard)
+            return standard.Transparency == BaseMaterial3D.TransparencyEnum.Disabled
+                && standard.BlendMode == BaseMaterial3D.BlendModeEnum.Mix && !standard.Grow
+                && standard.BillboardMode == BaseMaterial3D.BillboardModeEnum.Disabled;
+        if (material is not ShaderMaterial { Shader: { } shader })
+            return false;
+        ulong id = shader.GetInstanceId();
+        if (!ShadowKinds.TryGetValue(id, out bool whole))
+            ShadowKinds[id] = whole = !PiercedShader().IsMatch(shader.Code);
+        return whole;
+    }
+
+    /// <summary>Whether a surface of this material is drawn from a copy of what is behind it.</summary>
+    private static bool ReadsScreen(Material material)
+        => material is ShaderMaterial { Shader: { } shader }
+            && shader.Code.Contains("hint_screen_texture", StringComparison.Ordinal);
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"\bALPHA|\bdiscard\b|\bblend_(add|sub|mul|premul_alpha)\b|\bdepth_draw_never\b|\bshadows_disabled\b|\b(VERTEX|POSITION|MODELVIEW_MATRIX)(\.\w+)?\s*[-+*/]?=[^=]")]
+    private static partial System.Text.RegularExpressions.Regex PiercedShader();
+
+    /// <summary>The surfaces of a cell that throw their shadow in the same way, and the nodes that draw them.</summary>
+    private sealed class CellPart
+    {
+        public readonly List<CellSurface> Cells = new();
+        public readonly List<Material> Materials = new();
+        private MeshInstance3D? _shown, _covered;
+        private IReadOnlySet<(int BrushId, int FaceIndex)>? _faces;
+
+        public void Draw(Node3D cell, string name, GeometryInstance3D.ShadowCastingSetting shadow)
+        {
+            if (Cells.Count == 0)
+                return;
+            _shown = new MeshInstance3D
+            {
+                Name = name,
+                // SDFGI only sees geometry that opts in. Static is right even though the map is being edited:
+                // it describes how the surface participates in GI, and a rebuild re-registers it anyway.
+                GIMode = GeometryInstance3D.GIModeEnum.Static,
+                CastShadow = shadow,
+                // Baked geometry sits on its own layer so real-time lights can skip it — its light is already
+                // in the vertex colours, and receiving the same sun again would double it.
+                Layers = Lit ? EditorLighting.WorldLayerMask : 1u,
+            };
+            Fill(_shown, static (_, _) => true);
+            cell.AddChild(_shown);
+        }
+
+        /// <summary>Move the faces in <paramref name="faces"/> to a mesh of their own, which can be hidden.</summary>
+        public void Cover(IReadOnlySet<(int BrushId, int FaceIndex)> faces, bool visible)
+        {
+            if (_shown is null || !GodotObject.IsInstanceValid(_shown))
+                return;
+            _covered?.QueueFree();
+            _covered = null;
+            bool covers = faces.Count > 0 && Cells.Exists(c => c.Sources.Exists(s => faces.Contains((s.BrushId, s.FaceIndex))));
+            if (!covers && _faces is null)
+                return;
+            _faces = covers ? faces : null;
+            if (covers)
+            {
+                _covered = new MeshInstance3D
+                {
+                    Name = "VmapCovered",
+                    GIMode = _shown.GIMode,
+                    CastShadow = _shown.CastShadow,
+                    Layers = _shown.Layers,
+                };
+                _shown.GetParent().AddChild(_covered);
+                ShowCovered(visible);
+            }
+            Repack();
+        }
+
+        /// <summary>Upload the vertices again, after their colours have changed.</summary>
+        public void Repack()
+        {
+            if (_shown is null || !GodotObject.IsInstanceValid(_shown))
+                return;
+            bool Under(CellSurface cell, int vertex) => _faces?.Contains(cell.SourceOf(vertex)) == true;
+            if (_covered is not null && GodotObject.IsInstanceValid(_covered))
+                Fill(_covered, Under);
+            Fill(_shown, (cell, vertex) => !Under(cell, vertex));
+        }
+
+        public void ShowCovered(bool visible)
+        {
+            if (_covered is null || !GodotObject.IsInstanceValid(_covered) || _shown is null)
+                return;
+            // What stops light goes on doing so while it is out of sight.
+            bool throws = _shown.CastShadow != GeometryInstance3D.ShadowCastingSetting.Off;
+            _covered.Visible = visible || throws;
+            _covered.CastShadow = visible || !throws ? _shown.CastShadow : GeometryInstance3D.ShadowCastingSetting.ShadowsOnly;
+        }
+
+        private void Fill(MeshInstance3D node, Func<CellSurface, int, bool> wanted)
+        {
+            var mesh = new ArrayMesh();
+            var used = new List<Material>(Cells.Count);
+            for (int i = 0; i < Cells.Count; i++)
+            {
+                CellSurface cell = Cells[i];
+                List<int> kept = cell.Indices;
+                for (int t = 0; t < cell.Indices.Count; t += 3)
+                {
+                    bool keep = wanted(cell, cell.Indices[t]);
+                    if (!keep && ReferenceEquals(kept, cell.Indices))
+                        kept = cell.Indices.GetRange(0, t);
+                    else if (keep && !ReferenceEquals(kept, cell.Indices))
+                        kept.AddRange(cell.Indices.GetRange(t, 3));
+                }
+                if (kept.Count == 0)
+                    continue;
+                cell.Pack(mesh, kept);
+                used.Add(Materials[i]);
+            }
+            node.Mesh = mesh;
+            for (int i = 0; i < used.Count; i++)
+                node.SetSurfaceOverrideMaterial(i, used[i]);
+        }
+    }
+
+    /// <summary>
+    /// Say which faces of the world on screen lie wholly behind a decoration skin. They are kept apart and drawn
+    /// only while <paramref name="visible"/>, and go on throwing their shadow. An empty set undoes this. A cell that
+    /// is rebuilt after an edit draws all of its faces until this is called again: its skins are out of date too.
+    /// </summary>
+    public static void CoverFaces(IReadOnlySet<(int BrushId, int FaceIndex)> faces, bool visible)
+    {
+        ArgumentNullException.ThrowIfNull(faces);
+        _coveredVisible = visible;
+        foreach ((_, CellPart[] parts) in _liveCellNodes.Values)
+            foreach (CellPart part in parts)
+                part.Cover(faces, visible);
+    }
+
+    /// <summary>Draw or hide the faces named by <see cref="CoverFaces"/>, for a look at the map as it was.</summary>
+    public static void ShowCoveredFaces(bool visible)
+    {
+        if (_coveredVisible == visible)
+            return;
+        _coveredVisible = visible;
+        foreach ((_, CellPart[] parts) in _liveCellNodes.Values)
+            foreach (CellPart part in parts)
+                part.ShowCovered(visible);
+    }
+
+    private static bool _coveredVisible = true;
 
     private static bool IsBlendAtlasCompatible(VmapDocument doc, int blendPageSize)
     {
@@ -668,9 +924,25 @@ public static class VmapMapBuilder
         string n = name.ToLowerInvariant();
         // A single downloaded map can lack the shared pack containing dp_camera.
         // Match only the window, never its coplanar edge art or backdrop.
-        return n.EndsWith("/effects_warpzone/wavy", StringComparison.Ordinal)
+        return VmapBrush.IsWarpzoneWindow(n)
             || n.Contains("/portals/") || n.StartsWith("portals/", StringComparison.Ordinal)
             || n.Contains("portals_") || n.Contains("mirror");
+    }
+
+    /// <summary>
+    /// The entities of <paramref name="doc"/> that show another place on their own inline model, by its number.
+    /// One drawn in the editor and not built yet has no model; its opening is then drawn with the world.
+    /// </summary>
+    private static SortedDictionary<int, VmapEntity> Openings(VmapDocument doc, VmapSurfaceOptions options)
+    {
+        var openings = new SortedDictionary<int, VmapEntity>();
+        foreach (VmapEntity entity in doc.Entities)
+            if (entity.ClassName is "trigger_warpzone" or "func_camera" or "func_warpzone_camera"
+                && entity.Fields.TryGetValue("model", out string? model)
+                && Engine.Collision.BspWarpzoneViews.TryInlineModel(model, out int index)
+                && options.HiddenSubmodels?.Contains(index) != true)
+                openings[index] = entity;
+        return openings;
     }
 
     /// <summary>
@@ -695,7 +967,10 @@ public static class VmapMapBuilder
     /// this needs no plane quantisation to recover the grouping — a regenerated face already carries its exact
     /// plane — but the same 8-unit bucketing is kept so faces that differ by float noise still merge.
     /// </summary>
-    private static void AppendPortalNodes(Node3D portalRoot, VmapSurface surface, AssetSystem assets, bool decor)
+    /// <param name="submodel">The inline model the surface belongs to, or 0 for the world.</param>
+    /// <param name="owner">The entity with that model: a <c>trigger_warpzone</c>, or a camera whose view it shows.</param>
+    private static void AppendPortalNodes(Node3D portalRoot, VmapSurface surface, AssetSystem assets, bool decor,
+        int submodel = 0, VmapEntity? owner = null)
     {
         var groups = new Dictionary<(long, long, long, long), CellSurface>();
         var planes = new Dictionary<(long, long, long, long), (NVec3 NSum, NVec3 OSum, int N)>();
@@ -734,7 +1009,10 @@ public static class VmapMapBuilder
 
             var mesh = new ArrayMesh();
             group.Pack(mesh);
-            mesh.SurfaceSetMaterial(0, LayeredMaterial(assets, surface));
+            // A rim only adds light around the opening. Lit like a wall, its sheet would cover the view.
+            mesh.SurfaceSetMaterial(0, decor && UnlitOverlay(assets, surface.Material, rim: true) is { } rim
+                ? rim
+                : LayeredMaterial(assets, surface));
 
             (NVec3 NSum, NVec3 OSum, int N) acc = planes[key];
             NVec3 planeN = acc.NSum.LengthSquared() > 1e-9f ? NVec3.Normalize(acc.NSum) : new NVec3(0f, 0f, 1f);
@@ -757,6 +1035,19 @@ public static class VmapMapBuilder
                 // and matches them against WarpzoneManager's zones, which are also Quake. NOT Coords-converted.
                 mi.SetMeta("wz_origin", new Vector3(planeO.X, planeO.Y, planeO.Z));
                 mi.SetMeta("wz_normal", new Vector3(planeN.X, planeN.Y, planeN.Z));
+            }
+
+            if (owner is { ClassName: not "trigger_warpzone" })
+                mi.SetMeta("wz_camera_model", submodel);
+            else
+            {
+                if (!decor)
+                    MapLoader.SetWindowRefraction(mi, assets, surface.Material);
+                if (owner is not null)
+                {
+                    mi.SetMeta("wz_brush", "*" + submodel);
+                    MapLoader.SetWindowFade(mi, owner.Fields);
+                }
             }
 
             portalRoot.AddChild(mi);
@@ -856,12 +1147,12 @@ public static class VmapMapBuilder
     /// stays usable. Repacking vertex data skips tessellation, occlusion culling, material resolution and
     /// node creation entirely.
     /// </summary>
-    private static readonly List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)> LiveCells
+    private static readonly List<((int X, int Y, int Z) Key, CellPart Part)> LiveCells
         = new();
 
     /// <summary>Live root and per-cell node lookup from the latest <see cref="BuildMap"/> (zero-XG0001 O(1) swap for P7).</summary>
     private static Node3D? _liveWorldRoot;
-    private static readonly Dictionary<(int X, int Y, int Z), MeshInstance3D> _liveCellNodes = new();
+    private static readonly Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)> _liveCellNodes = new();
     private static readonly HashSet<(int X, int Y, int Z)> _livePortalCells = new();
 
     /// <summary>Surfaces still to recolour; 0 when idle.</summary>
@@ -888,14 +1179,12 @@ public static class VmapMapBuilder
             RecolorRemaining--;
             if ((uint)index >= (uint)LiveCells.Count)
                 continue;
-            (_, ArrayMesh mesh, List<CellSurface> cells, List<Material> materials) = LiveCells[index];
-            if (!GodotObject.IsInstanceValid(mesh))
-                continue;
+            CellPart part = LiveCells[index].Part;
 
             // A cell's mesh holds one surface per material, and surfaces are immutable — so the whole mesh
             // is repacked together and its materials reattached in the order they were built.
             bool anyResampled = false;
-            foreach (CellSurface cell in cells)
+            foreach (CellSurface cell in part.Cells)
             {
                 if (cell.LightmapAtlasPage >= 0 || cell.Colors.Count == 0)
                     continue;
@@ -905,11 +1194,7 @@ public static class VmapMapBuilder
             if (!anyResampled)
                 continue;
 
-            mesh.ClearSurfaces();
-            foreach (CellSurface cell in cells)
-                cell.Pack(mesh);
-            for (int m = 0; m < materials.Count && m < mesh.GetSurfaceCount(); m++)
-                mesh.SurfaceSetMaterial(m, materials[m]);
+            part.Repack();
         }
     }
 
@@ -1351,13 +1636,17 @@ public static class VmapMapBuilder
     // The editable world normally replaces the original shader with a lit
     // albedo. Doing this to a scorch mark or a scrolling glow paints an opaque
     // rectangle. These single-stage overlays composite over the lit surface.
-    private static Material? UnlitOverlay(AssetSystem assets, string name)
+    // A warpzone's rim is one too, though its shader does not say so.
+    private static Material? UnlitOverlay(AssetSystem assets, string name, bool rim = false)
     {
-        if (assets.GetShader(name) is not { Stages.Count: 1 } def || !def.SurfaceParms.Contains("trans")) return null;
+        if (assets.GetShader(name) is not { Stages.Count: 1 } def) return null;
         var stage = def.Stages[0];
+        // The one stage only adds light, so the surface can hide nothing: a light beam does not always say "trans".
+        bool beam = stage is { BlendSrc: BlendFactor.SrcAlpha or BlendFactor.One, BlendDst: BlendFactor.One } && !def.SurfaceParms.Contains("water");
+        if (!(rim || beam || def.SurfaceParms.Contains("trans"))) return null;
         if (stage is { BlendSrc: BlendFactor.One, BlendDst: BlendFactor.One, AnimMap: null } && !def.SurfaceParms.Contains("water") &&
             !string.IsNullOrEmpty(stage.MapTexture) && assets.LoadTexture(stage.MapTexture) is { } picture) return Additive(picture, def, stage);
-        if (!def.SurfaceParms.Contains("nolightmap")) return null;
+        if (!(rim || beam || def.SurfaceParms.Contains("nolightmap"))) return null;
         if (stage.BlendMode == BlendMode.Filter) return assets.ResolveMaterial(name);
         if (stage.BlendSrc != BlendFactor.SrcAlpha || stage.BlendDst != BlendFactor.One ||
             string.IsNullOrEmpty(stage.MapTexture) || stage.AnimMap != null ||
@@ -1409,6 +1698,11 @@ public static class VmapMapBuilder
             + (fill && extraPass ? "overlay:" : "") + shaderName;
         if (EditorMaterials.TryGetValue(key, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
+
+        // The compiled map's water shader needs the compiled map. Give liquids
+        // their own, in every lighting mode, instead of a still picture.
+        if (!extraPass && VmapLiquids.Material(assets, shaderName) is { } liquid)
+            return EditorMaterials[key] = liquid;
 
         // The legacy lit preview has the same unlit effect surfaces. Keep
         // offline compiler materials and the fullbright editor path separate.
@@ -1614,7 +1908,7 @@ public static class VmapMapBuilder
         if (cutout) material.SetShaderParameter(EditorWorldShader.AlphaCutoffParam, diffuse.AlphaCutoff);
         if (diffuse.Glow is not null || (emit > 0 && albedo is not null))
         {
-            material.SetShaderParameter(EditorWorldShader.GlowTexParam, diffuse.Glow ?? albedo);
+            material.SetShaderParameter(EditorWorldShader.GlowTexParam, (diffuse.Glow ?? albedo)!);
             material.SetShaderParameter(EditorWorldShader.GlowEnergyParam,
                 diffuse.Glow is not null ? 1.1f : Math.Clamp(emit / 1000, .3f, 1.5f));
         }
@@ -1761,6 +2055,11 @@ public static class VmapMapBuilder
         public List<Color> Colors { get; } = new();
         public List<int> Indices { get; } = new();
 
+        /// <summary>The face each run of vertices came from, as in <see cref="VmapSurface.Sources"/>.</summary>
+        public List<(int FirstVertex, int BrushId, int FaceIndex)> Sources { get; } = new();
+
+        public (int BrushId, int FaceIndex) SourceOf(int vertex) => VmapSurface.SourceOf(Sources, vertex);
+
         public void AddTriangle(VmapSurface source, int i0, int i1, int i2)
         {
             Indices.Add(Map(source, i0));
@@ -1797,6 +2096,9 @@ public static class VmapMapBuilder
 
             local = Positions.Count;
             _remap[sourceIndex] = local;
+            (int brush, int face) = source.SourceOf(sourceIndex);
+            if (Sources.Count == 0 || Sources[^1].BrushId != brush || Sources[^1].FaceIndex != face)
+                Sources.Add((local, brush, face));
 
             Positions.Add(Coords.ToGodot(source.Positions[sourceIndex]));
             Normals.Add(Coords.ToGodot(source.Normals[sourceIndex]));
@@ -1821,6 +2123,10 @@ public static class VmapMapBuilder
         /// </summary>
         public void BakeColors()
         {
+            // A face too big to cut up brings its corners without colours.
+            while (Colors.Count < Positions.Count)
+                Colors.Add(Godot.Colors.Black);
+
             // DEFERRED: hand these vertices to the background bake and show the retained lighting meanwhile.
             if (EditorLightBake.Deferred)
             {
@@ -1971,7 +2277,7 @@ public static class VmapMapBuilder
             return packed;
         }
 
-        public void Pack(ArrayMesh mesh)
+        public void Pack(ArrayMesh mesh, List<int>? indices = null)
         {
             _customFormat = 0;
             var arrays = new Godot.Collections.Array();
@@ -2052,7 +2358,7 @@ public static class VmapMapBuilder
                 // Real-time lit blend overlays sample NORMAL_MAP, so provide an orthonormal tangent frame.
                 arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
             }
-            arrays[(int)Mesh.ArrayType.Index] = Indices.ToArray();
+            arrays[(int)Mesh.ArrayType.Index] = (indices ?? Indices).ToArray();
             // The custom channel's FORMAT has to be declared in the surface flags or the attribute is
             // silently dropped — the mesh builds fine and the shader reads zeros.
             mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays,

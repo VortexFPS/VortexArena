@@ -24,9 +24,13 @@ public sealed partial class MenuStage
     private TextureRect? _stillFrom, _stillTo;
     private string _shot = "";
     private int _quality = -1;
-    private bool _built;
-    private (Viewport.Msaa Msaa, bool Taa, Viewport.ScreenSpaceAAEnum Fxaa, int Atlas, float Scale,
-        Viewport.Scaling3DModeEnum Mode, bool Disable3D)? _before;
+    private bool _built, _building, _released, _counted;
+    private float _reveal;                          // what is left of the picture fading off the live scene
+    // Shared by every stage: the menu can put up a new one in the frame the old one goes, and what is remembered
+    // here has to be the game's own settings, never those of another stage.
+    private static int s_alive;
+    private static (Viewport.Msaa Msaa, bool Taa, Viewport.ScreenSpaceAAEnum Fxaa, int Atlas, float Scale,
+        Viewport.Scaling3DModeEnum Mode, bool Disable3D)? s_before;
 
     private static int WantedQuality => Mathf.Clamp((int)MenuState.Cvars.GetFloat(QualityCvar), Still, High);
 
@@ -37,16 +41,17 @@ public sealed partial class MenuStage
             return;
         Viewport vp = GetViewport();
         // The match draws into this same viewport, so what it was set to is put back when the scene goes away.
-        _before ??= (vp.Msaa3D, vp.UseTaa, vp.ScreenSpaceAA, vp.PositionalShadowAtlasSize, vp.Scaling3DScale, vp.Scaling3DMode, vp.Disable3D);
+        s_before ??= (vp.Msaa3D, vp.UseTaa, vp.ScreenSpaceAA, vp.PositionalShadowAtlasSize, vp.Scaling3DScale, vp.Scaling3DMode, vp.Disable3D);
         if (q != Still && !_built)
         {
             BuildScene();
             if (_map is null && _def.Map.Length > 0)
                 q = Still;
         }
+        bool reveal = Background && _quality == Still && q != Still && _stills is not null;
         _quality = q;
         vp.Disable3D = q == Still;
-        ShowStill(q == Still);
+        if (reveal) _reveal = 1f; else ShowStill(q == Still);
         if (q == Still || _env is null)
             return;
 
@@ -71,28 +76,58 @@ public sealed partial class MenuStage
         GD.Print($"[MenuStage] quality {q}");
     }
 
-    public override void _ExitTree()
+    /// <summary>Set the size the world is drawn at (r_viewscale). While the scene is up that is what the viewport
+    /// goes back to afterwards: the scene has its own.</summary>
+    public static void WorldScale(Viewport vp, float scale)
     {
-        if (_before is not { } b)
+        if (s_before is { } b) s_before = b with { Scale = scale };
+        else vp.Scaling3DScale = scale;
+    }
+
+    public override void _ExitTree() => Release();
+
+    /// <summary>Stop drawing and give the viewport its own settings back, now rather than when the node is freed: a
+    /// match that starts loading this frame reads them.</summary>
+    public void Release()
+    {
+        if (_released)
+            return;
+        _released = true;
+        Visible = false;
+        DropStills();
+        SetProcess(false);
+        if (_counted) s_alive--;
+        if (s_alive > 0 || s_before is not { } b)
             return;
         Viewport vp = GetViewport();
         (vp.Msaa3D, vp.UseTaa, vp.ScreenSpaceAA, vp.PositionalShadowAtlasSize, vp.Scaling3DScale, vp.Scaling3DMode, vp.Disable3D)
             = (b.Msaa, b.Taa, b.Fxaa, b.Atlas, b.Scale, b.Mode, b.Disable3D);
-        _before = null;
+        s_before = null;
     }
 
     // --------------------------------------------------------------------------------------- still pictures
 
+    private void DropStills()
+    {
+        _reveal = 0f;
+        if (_stills is null) return;
+        // Pictures of 8 MB each: let go of them now instead of when the collector gets there.
+        foreach (TextureRect? r in new[] { _stillFrom, _stillTo })
+            if (r?.Texture is { } t) { r.Texture = null; if (IsInstanceValid(t)) t.Dispose(); }
+        _stills.QueueFree();
+        (_stills, _stillFrom, _stillTo) = (null, null, null);
+    }
+
     private void ShowStill(bool on)
     {
-        if (on && _stills is null)
+        if (!on) { DropStills(); return; }
+        if (_stills is null)
         {
             AddChild(_stills = new CanvasLayer { Name = "Stills", Layer = -10 });
             _stills.AddChild(_stillFrom = Picture());
             _stills.AddChild(_stillTo = Picture());
         }
-        if (_stills is not null) _stills.Visible = on;
-        if (on && _shot.Length > 0) StillShot(_shot, instant: true);
+        if (_shot.Length > 0) StillShot(_shot, instant: true);
     }
 
     private static TextureRect Picture() => new()
@@ -149,7 +184,8 @@ public sealed partial class MenuStage
             r.Size = size + extra;
             r.Position = extra * -0.5f - off * extra * 0.5f;
         }
-        _stillTo.Modulate = new Color(1f, 1f, 1f, fade);
+        _stillFrom.Visible = _reveal <= 0f;
+        _stillTo.Modulate = new Color(1f, 1f, 1f, _reveal > 0f ? _reveal : fade);
     }
 
     // ------------------------------------------------------------------------------------------ measurement

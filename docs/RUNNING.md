@@ -175,9 +175,20 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
 | `--check-models` | Build every shipped `.md3`, list any that would draw nothing, and exit (0 = all fine). Works headless; `ci/ci.sh` runs it |
 | `--model <name>` | Open the player-model viewer on `models/player/<name>.iqm` |
+| `--menu-script "<steps>"` | Press keys, click, change page and take pictures in the menu, then quit: `"wait 60; go settings/keys; press Down; shot keys.png"` (all steps: `game/MenuScript.cs`) |
 | `--menu-screen <id>` | Open a specific menu dialog for inspection (`settings:Audio`, `multiplayer`, `nexposee:Multiplayer:Create`, etc.) |
 
 > **Background windows and auto-pause:** Solo local matches pause automatically when the window loses focus (`sv_autopause 1`). Pass `--cvar sv_autopause 0` on scripted or unattended windowed runs so simulation and animations keep advancing.
+
+### The menu's own settings
+
+| Console variable | What it does |
+| --- | --- |
+| `menu_style` | `vortex` (default), or `classic` for Xonotic's fan of dialogs. Run `menu_restart` after changing it in the console |
+| `menu_size` | How large the Vortex menu is drawn, in percent: `85` large, `75` medium (default), `65` small |
+| `cl_menu_stage_quality` | The battle scene behind the menu: `0` still pictures, `1` low, `2` medium (default), `3` high |
+
+`--menu-stage measure` draws every camera position of that scene at every quality with no frame limit, prints the graphics card, processor and memory cost of each, and quits. It takes about 40 seconds. Only compare release builds.
 
 ---
 

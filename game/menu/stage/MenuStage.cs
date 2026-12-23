@@ -16,8 +16,8 @@ namespace VortexArena.Game.Menu.Stage;
 /// and debris hang in the air around them, moving so slowly that they read as stopped. Each menu tab has its own
 /// framed camera position (<see cref="ShowShot"/>), the camera glides between them, and the mouse nudges it.
 ///
-/// <para>PROTOTYPE. Reached with <c>--menu-stage [shot]</c>; the shipping menu does not use it yet. Keys 1-9
-/// switch shots, and <c>--menu-stage-capture &lt;dir&gt;</c> saves every shot as a PNG and quits. It is built from
+/// <para>The Vortex menu puts it behind its pages (<see cref="Background"/>). <c>--menu-stage [shot]</c> opens it on
+/// its own: keys 1-9 switch shots, and <c>--menu-stage-capture &lt;dir&gt;</c> saves every shot as a PNG and quits. It is built from
 /// <see cref="StageDef"/>, loads its map through the ordinary loader and swaps the materials for
 /// <see cref="StageShaders.Surface"/>, because the match renderer's baked look cannot be relit.</para>
 /// </summary>
@@ -33,6 +33,9 @@ public sealed partial class MenuStage : Node3D
     /// map instead.</summary>
     public string StartShot { get; set; } = "home";
     public string? CaptureDir { get; set; }
+    /// <summary>True behind the menu: the saved picture of the first shot is up at once, the live scene is built a
+    /// piece per frame beneath it, and the picture fades away when the scene is ready.</summary>
+    public bool Background { get; set; }
     /// <summary>A stage file on disk to use in place of the gamedir's (tuning without a rebuild).</summary>
     public string? DefFile { get; set; }
 
@@ -56,7 +59,9 @@ public sealed partial class MenuStage : Node3D
 
     public override void _Ready()
     {
-        GetTree().Root.FindChild("FrameProfiler", recursive: true, owned: false)?.QueueFree();
+        s_alive++;
+        _counted = true;
+        if (!Background) GetTree().Root.FindChild("FrameProfiler", recursive: true, owned: false)?.QueueFree();
         if (SharedVfs is null)
         {
             GD.PrintErr("[MenuStage] no game data mounted.");
@@ -68,7 +73,7 @@ public sealed partial class MenuStage : Node3D
             : System.Text.Encoding.UTF8.GetString(SharedVfs.ReadBytes(DefPath));
         _def = StageDef.Parse(json);
         _shotNames.AddRange(_def.Shots.Keys);
-        SetQuality(StartShot == "measure" ? Still : WantedQuality);
+        SetQuality(StartShot == "measure" || Background ? Still : WantedQuality);
         ShowShot(_def.Shots.ContainsKey(StartShot) ? StartShot : _shotNames[0], instant: true);
         CaptureGate.MarkReady();
         if (CaptureDir is not null || StartShot == "measure")
@@ -77,21 +82,57 @@ public sealed partial class MenuStage : Node3D
 
     private void BuildScene()
     {
-        _built = true;
-        _noise = BuildNoise();
-        AddChild(_camera = new Camera3D { Name = "StageCamera", Near = 0.05f, Far = 400f, Current = true, Attributes = _lens });
-
         ulong t = Time.GetTicksMsec();
-        BuildEnvironment();
-        BuildMap();
-        BuildFigures();
-        foreach (StageDef.Lamp l in _def.Lamps) AddLamp(l);
-        foreach (StageDef.Blast b in _def.Blasts) AddBlast(b);
-        foreach (StageDef.Rocket r in _def.Rockets) AddRocket(r);
-        foreach (StageDef.Beam b in _def.Beams) AddBeam(b);
-        foreach (StageDef.Burst b in _def.Sparks) AddSparks(b);
-        foreach (StageDef.Burst b in _def.Debris) AddDebris(b);
+        foreach (Action step in BuildSteps()) step();
+        _built = true;
         GD.Print($"[MenuStage] built in {Time.GetTicksMsec() - t} ms");
+    }
+
+    private IEnumerable<Action> BuildSteps()
+    {
+        yield return () => _noise = BuildNoise();
+        yield return () =>
+        {
+            AddChild(_camera = new Camera3D { Name = "StageCamera", Near = 0.05f, Far = 400f, Current = true, Attributes = _lens });
+            BuildEnvironment();
+        };
+        yield return BuildMap;
+        yield return () => AddFigure(_def.Hero);
+        foreach (StageDef.Figure f in _def.Figures) yield return () => AddFigure(f);
+        yield return () =>
+        {
+            foreach (StageDef.Lamp l in _def.Lamps) AddLamp(l);
+            foreach (StageDef.Blast b in _def.Blasts) AddBlast(b);
+        };
+        yield return () => { foreach (StageDef.Rocket r in _def.Rockets) AddRocket(r); };
+        yield return () =>
+        {
+            foreach (StageDef.Beam b in _def.Beams) AddBeam(b);
+            foreach (StageDef.Burst b in _def.Sparks) AddSparks(b);
+            foreach (StageDef.Burst b in _def.Debris) AddDebris(b);
+        };
+    }
+
+    /// <summary>Build the live scene a step per frame behind the picture, so the menu keeps answering.</summary>
+    private async void BuildLater()
+    {
+        _building = true;
+        for (int i = 0; i < 20; i++)        // let the menu itself come up first
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        ulong slowest = 0, total = 0;
+        foreach (Action step in BuildSteps())
+        {
+            if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
+            ulong t = Time.GetTicksMsec();
+            step();
+            t = Time.GetTicksMsec() - t;
+            (slowest, total) = (Math.Max(slowest, t), total + t);
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        }
+        if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
+        (_building, _built) = (false, true);
+        GD.Print($"[MenuStage] built in {total} ms over several frames, the longest {slowest} ms");
+        SetQuality(WantedQuality);
     }
 
     // ---------------------------------------------------------------------------------------------- camera
@@ -115,8 +156,11 @@ public sealed partial class MenuStage : Node3D
         if (_quality < 0)
             return;
         using var _ = Prof.Sample("menustage");
-        if (StartShot != "measure" && WantedQuality is var q && q != _wanted)
-            SetQuality(_wanted = q);
+        if (StartShot != "measure" && WantedQuality is var q && q != _wanted && !_building)
+        {
+            _wanted = q;
+            if (Background && q != Still && !_built) BuildLater(); else SetQuality(q);
+        }
         float dt = (float)delta;
         _clock += dt;
 
@@ -143,6 +187,12 @@ public sealed partial class MenuStage : Node3D
         {
             MoveStills(k);
             return;
+        }
+        if (_reveal > 0f)
+        {
+            _reveal = Mathf.Max(0f, _reveal - dt / 0.7f);
+            MoveStills(1f);
+            if (_reveal <= 0f) DropStills();
         }
 
         _camera.Position = _pos;
@@ -175,7 +225,7 @@ public sealed partial class MenuStage : Node3D
 
     public override void _UnhandledKeyInput(InputEvent e)
     {
-        if (e is InputEventKey { Pressed: true, Echo: false } key && key.Keycode is >= Key.Key1 and <= Key.Key9)
+        if (!Background && e is InputEventKey { Pressed: true, Echo: false } key && key.Keycode is >= Key.Key1 and <= Key.Key9)
         {
             int i = (int)(key.Keycode - Key.Key1);
             if (i < _shotNames.Count)
@@ -439,12 +489,6 @@ public sealed partial class MenuStage : Node3D
     }
 
     // --------------------------------------------------------------------------------------------- figures
-
-    private void BuildFigures()
-    {
-        AddFigure(_def.Hero);
-        foreach (StageDef.Figure f in _def.Figures) AddFigure(f);
-    }
 
     private void AddFigure(StageDef.Figure f)
     {

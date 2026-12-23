@@ -131,7 +131,7 @@ public static class MenuState
         // self-quit through the normal Shell teardown), --no-save-config = the explicit opt-out.
         foreach (string a in OS.GetCmdlineArgs())
         {
-            if (a is "--no-save-config" or "--quit-after-seconds" or "--camera-trace" or "--screenshot")
+            if (a is "--no-save-config" or "--quit-after-seconds" or "--camera-trace" or "--screenshot" or "--menu-script")
             {
                 ConfigSaveSuppressedBy = a;
                 VortexArena.Common.Diagnostics.Log.Info(

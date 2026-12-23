@@ -490,7 +490,7 @@ public partial class DialogMutatorsArenaRadio : CheckBox
     }
 
     /// <summary>Reset the mutually-exclusive arena/special cvars to their off values + the start-weapon multi.</summary>
-    private void ResetArenaCvars()
+    internal static void ResetArenaCvars()
     {
         foreach ((string cvar, string off) in ArenaCvars)
         {

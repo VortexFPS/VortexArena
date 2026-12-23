@@ -482,6 +482,8 @@ public partial class Main : Node
     /// </summary>
     private void MaybeCaptureScreenshot(string[] args)
     {
+        if (Array.IndexOf(args, "--menu-script") is >= 0 and var m && m + 1 < args.Length)
+            AddChild(new MenuScript { Name = "MenuScript", Steps = args[m + 1].Split(';') });
         int i = Array.IndexOf(args, "--screenshot");
         if (i < 0 || i + 1 >= args.Length)
             return;

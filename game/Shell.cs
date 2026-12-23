@@ -477,12 +477,22 @@ public partial class Shell : Node
             MainMenu.AutoOpen = ds["nexposee:".Length..];
             DebugScreen = null;
         }
+        // `--menu-screen vortex:<tab>[/<page>]` opens the Vortex menu on that page ("vortex:settings/audio").
+        if (DebugScreen is { } vs && vs.StartsWith("vortex:"))
+        {
+            Menu.Vortex.VortexMenu.OpenAt = vs["vortex:".Length..];
+            DebugScreen = null;
+            BootQuietMenu = true;
+        }
 
         // --- the front-end menu, on a CanvasLayer above any 3D match ---
         _menuLayer = new CanvasLayer { Name = "MenuLayer", Layer = 10 };
         AddChild(_menuLayer);
         _menu = new MenuRoot { Enabled = !VortexArena.Game.Net.NetGame.DedicatedRequested };
         _menu.ResumeRequested += Resume;
+        if (!s_isHeadless && _menu.Enabled)
+            AddChild(new Menu.Vortex.VxMusic(() => _menu.IsOpen && !MatchRunning && _legacyMenu is null
+                && (_windowFocused || MenuState.Cvars.GetFloat("snd_mutewhenidle") == 0f)));
         _menu.DisconnectRequested += ReturnToMainMenu;
         _menu.VisibilityChanged += () =>
         {
@@ -551,13 +561,16 @@ public partial class Shell : Node
             // …and, on this path only, the development-release disclaimer over the main menu. Deliberately NOT
             // on the boot-into-match / --menu-screen branches: automation and CI must never have a modal to
             // dismiss (see MaybeShowStartupDisclaimer).
-            MaybeShowStartupDisclaimer();
+            if (!BootQuietMenu) MaybeShowStartupDisclaimer();
         }
 
         // DP's `+command` command line, last: after every config, pin and registration above, so a launch-time
         // console command is the final word (and can act on the boot path chosen just now).
         RunBootCommands();
     }
+
+    // Set by `--menu-screen vortex:...`: a capture run must not have a notice over the page it asked for.
+    private bool BootQuietMenu;
 
     /// <summary>
     /// Push the development-release disclaimer (<see cref="Menu.DialogDisclaimer"/>) over the freshly-shown main
@@ -569,7 +582,10 @@ public partial class Shell : Node
     {
         if (MenuState.Cvars.GetFloat("cl_startup_disclaimer") == 0f)
             return;
-        _menu.Push(new DialogDisclaimer());
+        if (_menu.Current is Game.Menu.Vortex.VortexMenu vortex)
+            vortex.ShowNotice();        // in its own look, and only once the player is past the title screen
+        else
+            _menu.Push(new DialogDisclaimer());
     }
 
     /// <summary>
@@ -610,7 +626,7 @@ public partial class Shell : Node
             "create" => new CreateGameScreen(),
             "credits" => new CreditsScreen(),
             "quit" => new QuitDialog(),
-            "pause" => new PauseMenu(),
+            "pause" => Menu.Vortex.VxPauseMenu.Create(),
             "profile" => new DialogMultiplayerProfile(),
             "mutators" => new DialogMutators(),
             "serverinfo" => new DialogServerInfo(),
@@ -677,6 +693,8 @@ public partial class Shell : Node
         // like DP — no vid_restart needed for the non-window-mode video cvars. Wired after boot-config load so
         // the bulk cfg exec doesn't re-apply per line.
         ClientSettings.InstallLiveVideoCvars(MenuState.Cvars);
+        // ...and brightness, contrast, gamma, saturation, render resolution and texture filtering.
+        Client.PictureSettings.Install(GetTree().Root, MenuState.Cvars);
         // ...and the volumes (playtest #60): DP reads them every frame, so a slider is heard as it moves.
         ClientSettings.InstallLiveAudioCvars(MenuState.Cvars);
         // QC `map`/`devmap`: in a running match this is a changelevel (keep mode + bots); at the menu it starts a
@@ -766,9 +784,23 @@ public partial class Shell : Node
         {
             // QC keeps the match connected and shows the nexposee over it; ShowScreen replaces the stack with the
             // fan (Push'd dialogs from here layer on top, and Back collapses the fan — never tears the match down).
-            _menu.ShowScreen(new MainMenu());
+            _menu.ShowScreen(Menu.Vortex.VortexMenu.CreateMain());
             ShowInteractiveMenu();
             return;
+        }
+
+        // The Vortex menu, already open, turns to the page itself; a second one would lie on top of the first.
+        bool menuUp = !MatchRunning || _paused;
+        if (menuUp && _menu.Current is Menu.Vortex.VortexMenu open && Menu.Vortex.VortexMenu.PageFor(name) is { } at)
+        {
+            open.Go(at);
+            return;
+        }
+        if (name.Equals("quitdialog", StringComparison.OrdinalIgnoreCase) && Menu.Vortex.Vx.Enabled)
+        {
+            if (!menuUp) OpenPauseMenu();
+            if (_menu.Current is Menu.Vortex.VortexMenu main) { main.AskQuit(); return; }
+            if (_menu.Current is Menu.Vortex.VxPauseMenu pause) { pause.AskQuit(); return; }
         }
 
         Control? screen = MenuDialogRegistry.Create(name);
@@ -789,7 +821,7 @@ public partial class Shell : Node
             return;
         }
         if (MatchRunning && !_paused)
-            _menu.ShowScreen(new PauseMenu());
+            _menu.ShowScreen(Menu.Vortex.VxPauseMenu.Create());
         if (resumeOnClose) _menu.PushResumeOnClose(screen, name);
         else _menu.Push(screen, name);
         ShowInteractiveMenu();
@@ -1032,7 +1064,7 @@ public partial class Shell : Node
     /// solo local game (see <see cref="SyncAutoPause"/>); with remote clients connected it keeps running.</summary>
     private void OpenPauseMenu()
     {
-        _menu.ShowScreen(new PauseMenu());
+        _menu.ShowScreen(Menu.Vortex.VxPauseMenu.Create());
         ShowInteractiveMenu();
     }
 
@@ -1207,7 +1239,7 @@ public partial class Shell : Node
         // the shared cvar store is preserved so settings persist across the round-trip.
         Api.Services = new EngineServices(new CollisionWorld(), MenuState.Cvars);
 
-        _menu.ShowScreen(new MainMenu());
+        _menu.ShowScreen(Menu.Vortex.VortexMenu.CreateMain());
         _menu.Visible = true;
         _paused = false;
         SetTreePaused(false);
@@ -1277,6 +1309,7 @@ public partial class Shell : Node
             return;
         }
         Log.Info($"[Shell] connecting to {address}.");
+        Game.Menu.Vortex.VxServers.Remember(address);
         TeardownGame();
         ShowLoadingScreen(address);
 
@@ -1322,7 +1355,11 @@ public partial class Shell : Node
     /// <c>--legacy-data</c>). Without it the join fails here, immediately, with a message that names the
     /// setting - the same failure path a refused connection takes.</para>
     /// </summary>
-    public void ConnectToLegacyServer(string address) => StartLegacySession(address, null);
+    public void ConnectToLegacyServer(string address)
+    {
+        Game.Menu.Vortex.VxServers.Remember(address);
+        StartLegacySession(address, null);
+    }
 
     /// <summary>
     /// Start a LOCAL Xonotic game (planning/specs/legacy-compat.md LC-12): Xonotic's server program

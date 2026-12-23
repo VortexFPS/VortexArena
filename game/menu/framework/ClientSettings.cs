@@ -198,6 +198,8 @@ public static class ClientSettings
         c.Register("showfps", "0", save);
         c.Register("showping", "0", save);
         c.Register("showposition", "0", save);
+        // An engine cvar in DarkPlaces, so the shipped config only assigns it, which does not create one here.
+        c.Register("_cl_playermodel", "models/player/erebus.iqm", save);
         c.Register("cl_showfps", "0", save);
         c.Register("cl_showping", "0", save);
         c.Register("cl_showposition", "0", save);
@@ -493,6 +495,7 @@ public static class ClientSettings
         // the dialog's "Don't show this again" checkbox writes 0 and OK persists it — not a debug knob. Read
         // once by Shell on the plain-menu boot path; a --map/--host/--connect/--menu-screen boot never shows it.
         c.Register("cl_startup_disclaimer", "1", save);
+        Vortex.Vx.RegisterDefaults(c);
         c.Register("cl_menu_stage_quality", "2", save,
             "the battle scene behind the menu: 0 still pictures (loads no map), 1 low, 2 medium, 3 high");
         // Paint weapon PICKUPS with their weapon's registry color (a two-tone base/icon duotone) and dropped
@@ -1078,6 +1081,13 @@ public static class ClientSettings
         c.Register("snd_swapstereo", "0", save);
         c.Register("snd_spatialization_control", "0", save);
         c.Register("snd_mutewhenidle", "1", save);
+        // The menu's music (VxMusic). The index must exist: a missing one would read as 0, which means "playing".
+        c.Register("music_playlist_index", "-1", 0);
+        c.Register("music_playlist_list0", "", save);
+        c.Register("music_playlist_current0", "0", save);
+        c.Register("music_playlist_random0", "0", save);
+        c.Register("music_playlist_sampleposition0", "0", 0);
+        c.Register("menu_cdtrack", "rising-of-the-phoenix", save);
         // The rest of what DarkPlaces' mixer reads (snd_main.c defaults; Xonotic's own values where its
         // configuration sets an engine cvar by bare name, which a store that has not registered it yet drops).
         c.Register("snd_darkplaces", "1", save);   // 0 = the previous engine-node audio path (kept for one release)

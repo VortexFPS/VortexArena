@@ -31,9 +31,9 @@ public partial class QcKeyBinder : MenuListBox
     /// <summary>One row. <see cref="Func"/>: "" = a title or blank line, "*..." = a fixed shortcut shown greyed,
     /// ";func;other..." = binding it unbinds the others. <see cref="Descr"/>: "$userbindN" = a user bind.
     /// <see cref="Tree"/>: ' ', '+', 'T' or 'L' (the weapon-group tree line).</summary>
-    private sealed record Entry(string Func, string Descr, char Tree = ' ', Weapon? Icon = null);
+    internal sealed record Entry(string Func, string Descr, char Tree = ' ', Weapon? Icon = null);
 
-    private readonly List<Entry> _entries = new();
+    private readonly List<Entry> _entries;
     private int _previouslySelected = -1;
 
     /// <summary>"Change key...": held pressed while a key is awaited. "Clear": disabled meanwhile. "Edit...":
@@ -56,13 +56,13 @@ public partial class QcKeyBinder : MenuListBox
     public bool Grabbing { get; private set; }
 
     /// <summary>True while any binder waits for a key: a global hotkey (the screenshot key) yields to it.</summary>
-    public static bool AnyGrabbing { get; private set; }
+    public static bool AnyGrabbing { get; internal set; }
 
     public QcKeyBinder()
     {
         ItemHeight = MenuMetrics.FontNormalU; // rowsPerItem 1
         FocusMode = FocusModeEnum.All;
-        BuildList();
+        _entries = Functions();
         ItemCount = _entries.Count;
         ItemActivated += _ => Change(); // doubleClickListBoxItem
     }
@@ -82,8 +82,10 @@ public partial class QcKeyBinder : MenuListBox
         return null;
     }
 
-    private void BuildList()
+    /// <summary>KeyBinds_BuildList: every bindable function under its section title.</summary>
+    internal static List<Entry> Functions()
     {
+        var _entries = new List<Entry>();
         void Def(string func, string descr, char tree = ' ', Weapon? icon = null) => _entries.Add(new Entry(func, Localization.Tr(descr), tree, icon));
         void Header(string title) => Def("", title);
         void Empty() => _entries.Add(new Entry("", ""));
@@ -177,6 +179,7 @@ public partial class QcKeyBinder : MenuListBox
         Def("menu_showsandboxtools", "sandbox menu");
         Def("+button8", "drag object (sandbox)");
         Def("wpeditor_menu", "waypoint editor menu");
+        return _entries;
     }
 
     private static bool IsSpecial(string func) => func.StartsWith('*');
@@ -199,7 +202,7 @@ public partial class QcKeyBinder : MenuListBox
     private bool Unselectable(int i) => _entries[i].Func.Length == 0 || IsSpecial(_entries[i].Func);
 
     /// <summary>The function a row binds (an overrider's first part).</summary>
-    private static string BoundFunc(string func)
+    internal static string BoundFunc(string func)
     {
         if (!IsOverrider(func)) return func;
         string[] parts = func.Split(';');
@@ -271,8 +274,8 @@ public partial class QcKeyBinder : MenuListBox
         int i = SelectedItem;
         if (i < 0 || i >= _entries.Count || Unselectable(i)) return;
         SetSelected(i);
-        UnbindAll(KeysFor(BoundFunc(_entries[i].Func)));
-        Saved();
+        ClearFunction(_entries[i].Func);
+        QueueRedraw();
     }
 
     /// <summary>KeyBinder_Bind_Reset_All: <c>unbindall; exec binds-xonotic.cfg</c>.</summary>
@@ -310,7 +313,20 @@ public partial class QcKeyBinder : MenuListBox
         string? key = BindInput.EventKey(ev);
         int i = SelectedItem;
         if (key is null || i < 0 || i >= _entries.Count || Unselectable(i)) return;
-        string func = _entries[i].Func;
+        BindFunction(_entries[i].Func, key);
+        QueueRedraw();
+    }
+
+    /// <summary>Unbind every key of a function and save.</summary>
+    internal static void ClearFunction(string func)
+    {
+        UnbindAll(KeysFor(BoundFunc(func)));
+        MenuState.SaveUserConfig();
+    }
+
+    /// <summary>Bind a key to a function (which keeps at most two keys) and save.</summary>
+    internal static void BindFunction(string func, string key)
+    {
         if (IsOverrider(func))
         {
             string[] parts = func.Split(';');
@@ -322,7 +338,7 @@ public partial class QcKeyBinder : MenuListBox
         List<string> keys = KeysFor(func);
         if (keys.Count >= MaxKeysPerFunction) UnbindAll(keys);
         BindTable.Bind(key, func);
-        Saved();
+        MenuState.SaveUserConfig();
     }
 
     /// <summary>The binder is the key grabber while it waits: the next key or button press is the bind, whatever

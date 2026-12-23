@@ -115,7 +115,7 @@ public partial class SingleplayerScreen : MenuScreen, INexposeeDialog
     }
 
     /// <summary>All shipped campaign ids (QC search "maps/campaign*.txt"), for the &lt;&lt;/&gt;&gt; cycler.</summary>
-    private static List<string> CampaignIds()
+    internal static List<string> CampaignIds()
     {
         var ids = new List<string>();
         if (MenuState.Vfs is { } vfs)
@@ -180,9 +180,21 @@ public partial class SingleplayerScreen : MenuScreen, INexposeeDialog
     /// 10% ca, 10% ft, 5% kh, 5% one of lms/dom/ons/as), pick a random map and a bot count from the
     /// per-mode range, and start immediately (timelimit 10).
     /// </summary>
-    private void OnInstantAction()
+    private void OnInstantAction() => StartInstantAction(null);
+
+    /// <summary>Start a bot match at once. <paramref name="only"/> keeps the roll to those modes; null is QC's own table.
+    /// <paramref name="onMap"/> plays that map, in one of the modes it suits. False when no installed map suits the mode
+    /// that came up.</summary>
+    internal static bool StartInstantAction(IReadOnlyCollection<string>? only, string? onMap = null)
     {
         var rng = new Random();
+        if (onMap is not null)
+        {
+            only = (only is { Count: > 0 } ? only : new[] { "dm", "ctf", "tdm", "ca", "freezetag", "kh", "lms", "dom", "ons", "as" })
+                .Where(m => InstantMaps(m).Contains(onMap)).ToList();
+            if (only.Count == 0)
+                return false;
+        }
         float r = (float)rng.NextDouble();
         string gt; int pmin, pmax, pstep;
         if ((r -= 0.30f) < 0) { gt = "dm"; pmin = 2; pmax = 8; pstep = 1; }
@@ -201,19 +213,23 @@ public partial class SingleplayerScreen : MenuScreen, INexposeeDialog
                 case 3: gt = "as"; pmin = 4; pmax = 16; pstep = 2; break;
             }
         }
+        if (only is { Count: > 0 } && !only.Contains(gt))
+        {
+            gt = only.ElementAt(rng.Next(only.Count));
+            (pmin, pmax, pstep) = InstantRange(gt);
+        }
         if (GameTypes.ByName(gt) is null)
         {
             gt = "dm"; pmin = 2; pmax = 8; pstep = 1; // mode not registered in the port yet — QC dm weights
         }
 
-        IReadOnlyList<string> maps = MapList.ForGametype(gt, MenuState.Cvars, inMenu: true)
-            .Where(m => MenuState.Vfs?.Exists($"maps/{m}.waypoints") == true).ToList();
+        IReadOnlyList<string> maps = InstantMaps(gt);
         if (maps.Count == 0)
         {
             GD.PushWarning($"Instant action could not find a {gt} map with bot waypoints.");
-            return;
+            return false;
         }
-        string map = maps[rng.Next(maps.Count)];
+        string map = onMap ?? maps[rng.Next(maps.Count)];
 
         // QC: p = pmin + pstep*floor(random()*((pmax-pmin)/pstep+1)); bot_number = p - 1 (the human fills a slot).
         pmin = pstep * (int)Math.Ceiling(pmin / (double)pstep);
@@ -231,7 +247,18 @@ public partial class SingleplayerScreen : MenuScreen, INexposeeDialog
         };
         GD.Print($"[Menu] Instant action: {config}");
         CreateGameScreen.RaiseStartGame(config);
+        return true;
     }
+
+    /// <summary>The maps instant action may pick for a mode: the ones bots know their way around.</summary>
+    internal static IReadOnlyList<string> InstantMaps(string gametype) => MapList.ForGametype(gametype, MenuState.Cvars, inMenu: true)
+        .Where(m => MenuState.Vfs?.Exists($"maps/{m}.waypoints") == true).ToList();
+
+    internal static (int Min, int Max, int Step) InstantRange(string gametype) => gametype switch
+    {
+        "ctf" => (4, 12, 2), "tdm" or "ca" or "freezetag" => (4, 8, 2), "kh" => (6, 6, 6),
+        "lms" => (2, 6, 1), "dom" => (2, 8, 2), "ons" => (6, 16, 2), "as" => (4, 16, 2), _ => (2, 8, 1),
+    };
 }
 
 /// <summary>

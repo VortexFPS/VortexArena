@@ -4784,6 +4784,14 @@ public sealed partial class NetGame : Node3D
         FreeDeferredGpuWarmNodes();
         Vmap.EditorLightBake.Cancel();   // never tear the scene down with rays still in flight
         Shutdown();
+        _editorAutosave.WaitPending(2000);
+        if (_editorAutosave.TryTakeCompleted(out var autosaveDone))
+        {
+            if (autosaveDone.Error is null)
+                VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {autosaveDone.Path}");
+            else
+                VortexArena.Common.Diagnostics.Log.Warn($"editor autosave: {autosaveDone.Error.Message}");
+        }
         VortexArena.Game.Loaders.AssetSystem.FlushPendingDdsSaves();
     }
 
@@ -11321,6 +11329,8 @@ public sealed partial class NetGame : Node3D
     public const string CvarAutosave = "cl_editor_autosave";
 
     private double _nextAutosave;
+    private readonly VortexArena.Formats.Vmap.VmapAutosaveWorker _editorAutosave = new();
+    private (VortexArena.Formats.Vmap.VmapDocument? Doc, int Geom, uint SessionGeom, uint Blocks, uint Decor, int Blend) _lastAutosavedRev;
 
     /// <summary>
     /// Periodic autosave (design doc §11.8).
@@ -11329,12 +11339,22 @@ public sealed partial class NetGame : Node3D
     /// deliberate one — the whole value of the thing is that it costs nothing to have running, and a version
     /// that could overwrite good work would not be worth its risk.
     ///
-    /// Only fires when the session is actually dirty, so an editor left open overnight does not rewrite the
-    /// same bytes every minute.
+    /// Only fires when the session is actually dirty and its document revision moved since the last autosave,
+    /// so an editor left open overnight does not rewrite the same bytes every minute. Text serialization and
+    /// disk I/O run on a background worker via <see cref="VortexArena.Formats.Vmap.VmapAutosaveWorker"/> so
+    /// large maps never hitch the editor main thread.
     /// </summary>
     private void TickEditorAutosave(double now)
     {
-        if (_editor is not { Session: { IsDirty: true } } ed || string.IsNullOrEmpty(_map))
+        if (_editorAutosave.TryTakeCompleted(out var done))
+        {
+            if (done.Error is null)
+                VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {done.Path}");
+            else
+                VortexArena.Common.Diagnostics.Log.Warn($"editor autosave: {done.Error.Message}");
+        }
+
+        if (_editor is not { Session: { IsDirty: true } session, Document: { } doc } ed || string.IsNullOrEmpty(_map))
             return;
 
         float interval = Menu.MenuState.Cvars is { } cv
@@ -11351,16 +11371,23 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        if (now < _nextAutosave)
+        if (now < _nextAutosave || _editorAutosave.IsRunning)
             return;
-        _nextAutosave = now + interval;
 
+        var rev = (doc, ed.GeometryVersion, session.GeometryVersion, ed.BlockVersion, doc.Decor.DecorVersion, ed.BlendVersion);
+        if (ReferenceEquals(rev.doc, _lastAutosavedRev.Doc) && rev == _lastAutosavedRev)
+        {
+            _nextAutosave = now + interval;
+            return;
+        }
+
+        _nextAutosave = now + interval;
         try
         {
             string path = System.IO.Path.Combine(Vmap.VmapService.EditorOutputDirectory(),
                 _map + ".autosave" + VortexArena.Formats.Vmap.VmapPackage.Extension);
-            VortexArena.Formats.Vmap.VmapPackage.Write(ed.Session!.Document, path);
-            VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {path}");
+            if (_editorAutosave.TryStart(doc, path))
+                _lastAutosavedRev = rev;
         }
         catch (Exception ex)
         {

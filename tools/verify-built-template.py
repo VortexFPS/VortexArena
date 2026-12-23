@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assert a freshly-built engine template carries the patch markers its platform is supposed to have.
 
-Called by .github/workflows/build-engine-template.yml, one invocation per matrix leg. It lives in a file
+Called by the build-templates workflow in VortexFPS/VortexEngine, one invocation per matrix leg. It lives in a file
 rather than inline in the workflow because the check reads the marker list out of engine.lock.json — the
 same source release.yml's export-time check reads — so the two cannot drift apart. Inlining it would make
 a second copy of the marker list, and a second copy is how they stop agreeing.
@@ -12,9 +12,8 @@ Exit 0 on pass, 1 on a failed assertion, 2 on a usage/lockfile problem — the s
 tools/verify-engine-template.py uses, and for the same reason: exit 1 means the artifact is bad, exit 2
 means this script verified NOTHING, and a CI step must be able to tell those apart.
 
-NOT every platform has markers, and that is the point rather than an oversight. The current patch set
-touches platform/windows/ exclusively, so a Linux or macOS template legitimately contains none of it and
-is expected to be stock-equivalent. Asserting a Windows marker there would fail a perfectly good binary.
+NOT every platform has markers. Only the mouse-input backport (Windows) adds a string to the binary;
+asserting it elsewhere would fail a perfectly good template.
 So a leg with no entry reports "nothing to assert" out loud instead of skipping quietly — silence and
 success must not look the same.
 """
@@ -63,8 +62,8 @@ def main(argv: list[str]) -> int:
     key = LEG_TO_MARKER_KEY.get(leg)
 
     if key is None or key not in markers:
-        print(f"  {leg}: no binary_markers entry. The patch set touches platform/windows/ only, so this "
-              f"template is expected to be stock-equivalent — nothing to assert.")
+        print(f"  {leg}: no binary_markers entry. The patches in this template add no string to look for — "
+              f"nothing to assert.")
         print(f"  built: {size:,} bytes")
         return 0
 

@@ -6,7 +6,7 @@ REM THIS FILE IS A SHIM, NOT THE TOOL. It finds dotnet, builds tools\vx when it 
 REM hands over every argument. All real work lives in the C# tool - see the header of ./vx and
 REM planning\bootstrap-and-task-runner-2026-08-01.md.
 REM ---------------------------------------------------------------------------------------------------
-setlocal DisableDelayedExpansion
+setlocal EnableDelayedExpansion
 
 REM Every name here is VX_-prefixed on purpose. `set` in cmd creates an ENVIRONMENT variable, which every
 REM child inherits, and MSBuild reads the environment as properties (case-insensitively) — so a bare OUTDIR
@@ -16,12 +16,12 @@ REM exported, so it never had this hazard.
 set "VX_ROOT=%~dp0"
 if "%VX_ROOT:~-1%"=="\" set "VX_ROOT=%VX_ROOT:~0,-1%"
 set "VX_PROJ=%VX_ROOT%\tools\vx\Vx.csproj"
-set "VX_OUTDIR=%VX_ROOT%\tools\vx\bin\Release\net8.0"
+set "VX_OUTDIR=%VX_ROOT%\tools\vx\bin\Release\net10.0"
 set "VX_DLL=%VX_OUTDIR%\vx.dll"
 
-REM Every project in this tree targets net8.0, and a host that has only a NEWER .NET refuses to START a
-REM net8.0 app even though the build just succeeded ("Framework: 'Microsoft.NETCore.App', version '8.0.0' ...
-REM The following frameworks were found: 10.0.3"). global.json rolls the SDK forward; this rolls the RUNTIME
+REM Every project in this tree targets net10.0, and a host that has only a NEWER .NET refuses to START a
+REM net10.0 app even though the build just succeeded ("Framework: 'Microsoft.NETCore.App', version '10.0.0' ...
+REM The following frameworks were found: 11.0.0"). global.json rolls the SDK forward; this rolls the RUNTIME
 REM forward, for this dll and for every `dotnet` vx goes on to run. See ./vx for the full note - it is a
 REM Linux report, but the same policy gap exists wherever the installed runtime is newer than the target.
 REM Unlike the other names here it is NOT VX_-prefixed on purpose: the .NET host is the intended reader.
@@ -36,8 +36,8 @@ if errorlevel 1 (
     echo It is the one dependency vx cannot install for you, because it is what vx runs on.
     echo Everything else - Godot, the maps, the engine templates - vx handles once it can start.
     echo.
-    echo   Install 8.0 or newer:  https://dotnet.microsoft.com/download
-    echo   ^(global.json pins 8.0.0 with rollForward latestMajor^)
+    echo   Install 10.0 or newer:  https://dotnet.microsoft.com/download
+    echo   ^(global.json pins 10.0.100 with rollForward latestMajor^)
     echo.
     exit /b 1
 )
@@ -45,7 +45,8 @@ if errorlevel 1 (
 REM Rebuild when any source is newer than the dll - same rule as the sh side's `find -newer`. "Source" is
 REM every .cs and .csproj under tools\vx AND under the projects Vx.csproj references (VortexArena.Formats
 REM and VortexArena.Decor, and VortexArena.Common beneath both): their code is compiled into vx.dll too, so
-REM an edit there makes it just as stale. Keep VX_SRC_DIRS in step with the find list in ./vx and with
+REM an edit there makes it just as stale. Directory.Build.props counts too: it sets their target framework.
+REM Keep VX_SRC_DIRS in step with the find list in ./vx and with
 REM Vx.csproj's ProjectReferences.
 REM
 REM cmd has no `find -newer`, so one PowerShell call does the walk and the timestamp comparison and prints
@@ -80,9 +81,9 @@ where pwsh >nul 2>nul && set "VX_PS=pwsh"
 set "VX_STAMP=%VX_OUTDIR%\vx.built"
 if not exist "%VX_DLL%" set "VX_NEEDS_BUILD=1"
 if not exist "%VX_STAMP%" set "VX_NEEDS_BUILD=1"
-if "%VX_NEEDS_BUILD%"=="0" for /f "usebackq delims=" %%R in (`%VX_PS% -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { if (-not [IO.File]::Exists($env:VX_STAMP)) { throw 'no stamp' }; $built = [IO.File]::GetLastWriteTimeUtc($env:VX_STAMP); $hit = 0; $todo = New-Object Collections.Stack; foreach ($d in $env:VX_SRC_DIRS.Split(';')) { $todo.Push($d) }; while ($todo.Count -and -not $hit) { $d = $todo.Pop(); foreach ($s in [IO.Directory]::GetDirectories($d)) { $n = [IO.Path]::GetFileName($s); if ($n -ne 'obj' -and $n -ne 'bin') { $todo.Push($s) } }; foreach ($f in [IO.Directory]::GetFiles($d)) { if (($f.EndsWith('.cs') -or $f.EndsWith('.csproj')) -and [IO.File]::GetLastWriteTimeUtc($f) -gt $built) { $hit = 1; break } } }; $hit } catch { 1 }"`) do if "%%R"=="1" set "VX_NEEDS_BUILD=1"
+if "%VX_NEEDS_BUILD%"=="0" for /f "usebackq delims=" %%R in (`%VX_PS% -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { if (-not [IO.File]::Exists($env:VX_STAMP)) { throw 'no stamp' }; $built = [IO.File]::GetLastWriteTimeUtc($env:VX_STAMP); $hit = [int]([IO.File]::GetLastWriteTimeUtc($env:VX_ROOT + '\Directory.Build.props') -gt $built); $todo = New-Object Collections.Stack; foreach ($d in $env:VX_SRC_DIRS.Split(';')) { $todo.Push($d) }; while ($todo.Count -and -not $hit) { $d = $todo.Pop(); foreach ($s in [IO.Directory]::GetDirectories($d)) { $n = [IO.Path]::GetFileName($s); if ($n -ne 'obj' -and $n -ne 'bin') { $todo.Push($s) } }; foreach ($f in [IO.Directory]::GetFiles($d)) { if (($f.EndsWith('.cs') -or $f.EndsWith('.csproj')) -and [IO.File]::GetLastWriteTimeUtc($f) -gt $built) { $hit = 1; break } } }; $hit } catch { 1 }"`) do if "%%R"=="1" set "VX_NEEDS_BUILD=1"
 
-:build
+if "%VX_NEEDS_BUILD%"=="1" (
     echo vx: building the task runner ^(first run or sources changed^)... 1>&2
     REM -nodeReuse:false because vx is a short build run by other tools. MSBuild otherwise leaves worker
     REM nodes alive for ~15 minutes holding obj\...\vx.dll, and the next rebuild fails CS2012 "being used
@@ -99,6 +100,5 @@ if "%VX_NEEDS_BUILD%"=="0" for /f "usebackq delims=" %%R in (`%VX_PS% -NoLogo -N
     move /y "%VX_STAMP%.building" "%VX_STAMP%" >nul
 )
 
-:run
 dotnet "%VX_DLL%" %*
 exit /b %ERRORLEVEL%

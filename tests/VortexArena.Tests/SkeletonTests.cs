@@ -147,6 +147,65 @@ public class SkeletonTests
         Assert.True(fwd.X > 0.8f, $"expected forward still mostly +X, got {fwd}");
     }
 
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(-65f)]
+    public void AimBones_StayRigidWhileFarApartPosesBlend(float pitch)
+    {
+        string dir = Path.Combine(TestPaths.CorePk3Dir, "models", "player");
+        if (!Directory.Exists(dir)) return;
+        foreach (string info in Directory.GetFiles(dir, "*.iqm_0.txt"))
+        {
+            string path = info[..^6];
+            var iqm = IqmReader.Read(File.ReadAllBytes(path));
+            var model = new IqmSkeletalModel(iqm);
+            var mgr = new SkeletonManager();
+            var cfg = PlayerSkeletonConfig.FromModelInfo(
+                ModelInfoParser.Parse(File.ReadAllText(info)), mgr, mgr.Create(model));
+            var skeleton = new PlayerSkeleton(mgr, model, cfg);
+            int step = System.Math.Max(1, model.FrameCount / 24);
+            for (int from = 0; from < model.FrameCount; from += step)
+                for (int to = from + step; to < model.FrameCount; to += step)
+                {
+                    var anim = new SkeletonAnim(from, to, lerp: 0.5f);
+                    skeleton.FromLayers(anim, anim, pitch, false);
+                    foreach ((int bone, _) in cfg.AimBones)
+                        AssertRigid(skeleton.GetBoneRel(bone), $"{Path.GetFileName(path)} {from}/{to} bone {bone}");
+                }
+        }
+    }
+
+    [Fact]
+    public void BoneMatrix_ToRigid_MatchesTheAngleRoundTripAndSurvivesFlatAxes()
+    {
+        var random = new System.Random(7);
+        Vector3 Next() => new(random.NextSingle() * 2f - 1f, random.NextSingle() * 2f - 1f, random.NextSingle() * 2f - 1f);
+        for (int i = 0; i < 500; i++)
+        {
+            var skewed = new BoneMatrix(Vector3.Normalize(Next()), Next(), Vector3.Normalize(Next()), new Vector3(1, 2, 3));
+            BoneMatrix rigid = skewed.ToRigid();
+            AssertRigid(rigid, $"sample {i}");
+            Assert.Equal(skewed.Origin, rigid.Origin);
+            QMath.AngleVectors(skewed.ToAngles(), out Vector3 forward, out Vector3 right, out Vector3 up);
+            AssertVec(forward, rigid.Fwd, 2e-3f);
+            AssertVec(-right, rigid.Left, 2e-3f);
+            AssertVec(up, rigid.Up, 2e-3f);
+        }
+        // Up along forward leaves the roll to left, then to chance.
+        AssertRigid(new BoneMatrix(Vector3.UnitX, Vector3.UnitY, Vector3.UnitX, default).ToRigid(), "flat up");
+        AssertVec(Vector3.UnitY, new BoneMatrix(Vector3.UnitX, Vector3.UnitY, Vector3.UnitX, default).ToRigid().Left, 1e-6f);
+        AssertRigid(new BoneMatrix(Vector3.UnitZ, Vector3.UnitZ, Vector3.UnitZ, default).ToRigid(), "all one axis");
+    }
+
+    private static void AssertRigid(in BoneMatrix m, string what)
+    {
+        Assert.True(System.MathF.Abs(m.Fwd.Length() - 1f) < 1e-5f && System.MathF.Abs(m.Left.Length() - 1f) < 1e-5f
+            && System.MathF.Abs(m.Up.Length() - 1f) < 1e-5f, $"{what}: axes are not unit length: {m.Fwd} {m.Left} {m.Up}");
+        Assert.True(System.MathF.Abs(Vector3.Dot(m.Fwd, m.Left)) < 1e-5f && System.MathF.Abs(Vector3.Dot(m.Fwd, m.Up)) < 1e-5f
+            && System.MathF.Abs(Vector3.Dot(m.Left, m.Up)) < 1e-5f, $"{what}: axes are not square: {m.Fwd} {m.Left} {m.Up}");
+        Assert.True(Vector3.Dot(Vector3.Cross(m.Fwd, m.Left), m.Up) > 0.999f, $"{what}: mirrored");
+    }
+
     [Fact]
     public void Iqm_RealModel_Builds_A_Skeleton()
     {

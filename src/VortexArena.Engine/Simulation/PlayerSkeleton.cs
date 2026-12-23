@@ -213,6 +213,10 @@ public sealed class PlayerSkeleton
     /// QC <c>skel_set_boneabs</c> (player_skeleton.qc): set a bone's MODEL-SPACE transform by deriving the
     /// relative transform from its parent's current absolute transform — <c>rel = parentAbs⁻¹ · abs</c> (the
     /// matrix-native form of the QC's AnglesTransform left-divide). 1-based bonenum.
+    ///
+    /// The QC does the divide on angles, so both sides are pure rotations. A blended bone is not, and dividing by
+    /// its transpose then stretches the child. The aim bones form a chain down the spine and arms, so the stretch
+    /// multiplied: a player changing animation could show an arm many times too long for a moment.
     /// </summary>
     private void SetBoneAbs(int bonenum, in BoneMatrix abs)
     {
@@ -220,11 +224,11 @@ public sealed class PlayerSkeleton
         if (parent > 0)
         {
             BoneMatrix parentAbs = _mgr.GetBoneAbs(_skel, parent);
-            _mgr.SetBone(_skel, bonenum, BoneMatrix.Concat(parentAbs.InverseOrthonormal(), abs));
+            _mgr.SetBone(_skel, bonenum, BoneMatrix.Concat(parentAbs.ToRigid().InverseOrthonormal(), abs.ToRigid()));
         }
         else
         {
-            _mgr.SetBone(_skel, bonenum, abs);
+            _mgr.SetBone(_skel, bonenum, abs.ToRigid());
         }
     }
 }

@@ -13,6 +13,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/lib/run-timeout.sh"   # portable `timeout` (absent on macOS)
+. "$ROOT/tools/lib/game-processes.sh"
 LABEL="${1:-run}"; SECS="${2:-35}"; shift 2 || true
 
 # Named presets bundle the map, gametype, bot count, and rendering feature cvars that stress that map.
@@ -93,7 +94,9 @@ else
     EXTRA_ARGS+=(--data "$ROOT/data")
 fi
 
-powershell -NoProfile -Command "Get-Process Godot*,VortexArena* -ErrorAction SilentlyContinue | Stop-Process -Force" 2>/dev/null
+# A second game takes CPU and GPU time, so refuse to measure beside one. Never stop it: it may be the
+# developer's own match or another session's run.
+require_no_other_games || exit 1
 BEFORE=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
 echo ">>> [$LABEL] $MAP/$GAMETYPE + $BOTS bots, ${SECS}s  extra: ${PRESET_CVARS[*]+"${PRESET_CVARS[*]}"} $*"
 # Pinned capture profile (later --cvar wins, so caller flags override the pins — see perf-run.ps1

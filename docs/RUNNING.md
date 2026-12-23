@@ -14,7 +14,7 @@ For specialized topics, see:
 
 ## Toolchain Resolution
 
-You only need Git and the **.NET 8.0+ SDK** installed system-wide (`global.json` pins `8.0.0` with `rollForward: latestMajor`). Run `./vx setup` (`.\vx.cmd setup` on Windows) to download the pinned **Godot 4.6.3 (.NET)** editor into `.godot-bin/`, fetch compiled maps into `data/maps/`, and fetch the pinned export templates.
+You only need Git and the **.NET 10.0+ SDK** installed system-wide (`global.json` pins `10.0.100` with `rollForward: latestMajor`). Run `./vx setup` (`.\vx.cmd setup` on Windows) to download the pinned **Godot 4.6.3 (.NET)** editor into `.godot-bin/`, fetch compiled maps into `data/maps/`, and fetch the pinned export templates.
 
 Every script resolves Godot through `tools/lib/find-godot.sh` (and `tools/lib/Find-Godot.ps1` / `tools/vx/Env.cs`) in this order:
 
@@ -119,7 +119,7 @@ Normal development uses prebuilt binaries downloaded by `./vx setup` and `./vx e
 2. **You are modifying a patch** in `tools/engine-patches/` and testing it locally before CI.
 3. **You are rehearsing a Godot engine upgrade.**
 
-`./vx build-engine` mirrors `.github/workflows/build-engine-template.yml`—same upstream tag, patches, scons flags, and verification checks:
+`./vx build-engine` mirrors the `build-templates` workflow in [VortexEngine](https://github.com/VortexFPS/VortexEngine)—same upstream tag, patches, scons flags, and verification checks:
 
 ```bash
 ./vx build-engine --dry-run                    # inspect the plan without running anything

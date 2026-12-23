@@ -1,33 +1,32 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    ./vx targets net8.0 and directly references Formats and Decor for headless map tools.
-    The shims track these projects and Common beneath them, so keep their source lists in step.
-    The bootstrap scripts only decide when to build and hand off to the runner.
+    ./vx — the task runner:
+
+      * Uses $(VortexArenaTfm), the same .NET target as the game and libraries.
+      * Directly references Formats and Decor for headless map tools; the shims track these projects and
+        Common beneath them, so keep their source lists in step.
+      * NO PackageReference. Every dependency it takes is one a fresh clone must already have, and the whole
+        point of choosing C# was that .NET is the only unavoidable one. Adding a NuGet package here also
+        means a restore must succeed before the tool that diagnoses restore failures can run.
+      * The bootstrap scripts only decide when to build and hand off to the runner.
     See planning/bootstrap-and-task-runner-2026-08-01.md.
   -->
 
   <!--
-    RollForward is the RUNTIME half of what global.json already does for the SDK, and leaving it out cost a
-    contributor their first run (2026-08-03, Calculate Linux / Gentoo, dotnet-sdk-bin-10.0):
+    RollForward is the RUNTIME half of what global.json does for the SDK. global.json lets a newer SDK
+    BUILD this tool, but the .NET host by default refuses to START an app on a newer major than it targets,
+    so a machine that has only a newer .NET would build vx and then fail to launch it with "You must install
+    or update .NET to run this application". Leaving this out cost a contributor their first run
+    (2026-08-03, Gentoo, when the target was net8.0 and only 10.0 was installed). Distros that ship exactly
+    one .NET are the common case, so "install the older one as well" is the wrong thing to ask.
 
-        You must install or update .NET to run this application.
-        Framework: 'Microsoft.NETCore.App', version '8.0.0' (x64)
-        The following frameworks were found:  10.0.3 at [/opt/dotnet-sdk-bin-10.0/shared/...]
-
-    The BUILD succeeded — global.json's rollForward latestMajor let SDK 10 compile a net8.0 assembly. Only
-    the LAUNCH failed, because the host's default policy rolls forward on patch WITHIN a major and stops:
-    a net8.0 app will not start on a 10.x runtime unless it says so. Distros that ship exactly one .NET are
-    the common case, so "install 8.0 as well" is the wrong ask when the tool is version-agnostic anyway —
-    vx uses nothing newer than the BCL and has no PackageReference to constrain it.
-
-    LatestMajor rather than Major: pick the newest runtime present, not the oldest that satisfies us, so a
-    box with 8 and 10 behaves like a box with 10. Both shims also export DOTNET_ROLL_FORWARD as a belt —
-    this property only reaches a dll that has been REBUILT since, and the shim is what rebuilds it.
+    Both shims also export DOTNET_ROLL_FORWARD: this property only reaches a dll that has been rebuilt
+    since, and the shim is what rebuilds it.
   -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>$(VortexArenaTfm)</TargetFramework>
     <RollForward>LatestMajor</RollForward>
     <AssemblyName>vx</AssemblyName>
     <RootNamespace>Vx</RootNamespace>

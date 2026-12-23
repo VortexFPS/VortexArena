@@ -670,14 +670,40 @@ public static class MapLoader
     }
 
     /// <summary>
-    /// OFF-THREAD-SAFE: resolve one world <see cref="SurfaceKey"/> into <paramref name="geom"/>'s
-    /// <see cref="PreparedWorldGeometry.PrebuiltMaterials"/> dictionary after map textures are warm.
+    /// OFF-THREAD-SAFE: pre-warm the world textures and reflect cubemaps referenced by <paramref name="geom"/>'s
+    /// unique surfaces without constructing Godot <see cref="Material"/> / <see cref="Shader"/> resources off-thread
+    /// (which races on Godot 4.6's global MaterialStorage state under <c>thread_model=2</c>).
     /// </summary>
-    internal static void PrebuildWorldMaterialOffThread(BspData bsp, AssetSystem assets, string mapName,
+    internal static void WarmWorldSurfaceTexturesOffThread(BspData bsp, AssetSystem assets, PreparedWorldGeometry geom)
+    {
+        var textures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        var cubes = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        foreach (SurfaceKey key in CollectUniqueWorldMaterialKeys(bsp, assets, geom))
+        {
+            if (key.TextureIndex < 0 || key.TextureIndex >= bsp.Textures.Length)
+                continue;
+            string shaderName = bsp.Textures[key.TextureIndex].ShaderName ?? string.Empty;
+            bool lit = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
+            assets.CollectWorldSurfaceTextures(shaderName, lit, textures);
+            assets.CollectWorldSurfaceReflectCube(shaderName, cubes);
+        }
+        foreach (string tex in textures)
+            assets.WarmTextureOffThread(tex);
+        foreach (string cube in cubes)
+            assets.LoadReflectCubemap(cube);
+    }
+
+    /// <summary>
+    /// MAIN-THREAD ONLY: resolve one world <see cref="SurfaceKey"/> into <paramref name="geom"/>'s
+    /// <see cref="PreparedWorldGeometry.PrebuiltMaterials"/> dictionary so background scene builders such as
+    /// <see cref="Menu.Stage.MenuStage"/> can spread world material/shader construction across frames without ever
+    /// constructing Godot materials off-thread.
+    /// </summary>
+    internal static void PrebuildWorldMaterialOnMainThread(BspData bsp, AssetSystem assets, string mapName,
         PreparedWorldGeometry geom, SurfaceKey key)
     {
         if (key.LightmapIndex >= 0)
-            return; // per-page fallback cache is main-thread only
+            return; // per-page fallback cache is populated in BuildMap
         Material mat = key.LightmapIndex == AtlasLitKey
             ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, geom.Atlas!)
             : ResolveSurfaceMaterial(bsp, assets, key, mapName, geom.Deluxe);

@@ -90,7 +90,7 @@ public sealed partial class MenuStage : Node3D
         GD.Print($"[MenuStage] built in {Time.GetTicksMsec() - t} ms");
     }
 
-    /// <summary>What can be made away from the main thread: files read and parsed, geometry, textures and materials.</summary>
+    /// <summary>What can be made away from the main thread: files read and parsed, geometry, and textures.</summary>
     private sealed record Prepared(Godot.Collections.Array<Image> Noise, BspData? Bsp, MapLoader.PreparedLightmapPages? Light, MapLoader.PreparedWorldGeometry? World, float? Floor);
 
     /// <summary>Safe on any thread, as long as nothing else uses <see cref="_assets"/> meanwhile.</summary>
@@ -116,9 +116,10 @@ public sealed partial class MenuStage : Node3D
             MapLoader.ReadSubdivisionTolerance(), MapLoader.ReadCellSize(bsp), () => light, maxDop: 1, mergeBelow: MapLoader.ReadCellMergeTriangles());
         // One mesh per texture, not the match renderer's texture-array batches: the materials get swapped below.
         world.MegaBatchAttempted = true;
+        // Warm world surface textures and cubemaps off-thread; Godot Material/Shader construction stays on the
+        // main thread in BuildMap so worker threads never race on Godot 4.6's global MaterialStorage state.
         if (assets.SupportsParallelTextureUploads)
-            foreach (MapLoader.SurfaceKey key in MapLoader.CollectUniqueWorldMaterialKeys(bsp, assets, world))
-                MapLoader.PrebuildWorldMaterialOffThread(bsp, assets, path, world, key);
+            MapLoader.WarmWorldSurfaceTexturesOffThread(bsp, assets, world);
         return new Prepared(noise, bsp, light, world, FindFloor(bsp, StageDef_Origin()));
     }
 
@@ -127,10 +128,8 @@ public sealed partial class MenuStage : Node3D
         AssetSystem assets = _assets.Assets;
         if (!assets.SupportsParallelTextureUploads) return;
         foreach (string m in materials)
-        {
-            foreach (string t in assets.EnumerateMaterialTextureNames(m)) assets.WarmTextureOffThread(t);
-            assets.WithUploadGate(() => assets.ResolveMaterial(m));
-        }
+            foreach (string t in assets.EnumerateMaterialTextureNames(m))
+                assets.WarmTextureOffThread(t);
     }
 
     private void AddCamera()
@@ -147,6 +146,25 @@ public sealed partial class MenuStage : Node3D
             _noise = BuildNoise(set.Noise);
             _sky?.SetShaderParameter("noise_tex", _noise);
         };
+        if (set.Bsp is not null && set.World is not null)
+        {
+            string path = $"maps/{_def.Map}.bsp";
+            List<MapLoader.SurfaceKey> keys = MapLoader.CollectUniqueWorldMaterialKeys(set.Bsp, _assets.Assets, set.World);
+            int nextKey = 0;
+            while (nextKey < keys.Count)
+            {
+                yield return () =>
+                {
+                    ulong deadline = Time.GetTicksMsec() + 8;
+                    while (nextKey < keys.Count)
+                    {
+                        MapLoader.PrebuildWorldMaterialOnMainThread(set.Bsp, _assets.Assets, path, set.World, keys[nextKey++]);
+                        if (Time.GetTicksMsec() >= deadline)
+                            break;
+                    }
+                };
+            }
+        }
         yield return () => BuildMap(set);
         foreach (Action step in RelightMap()) yield return step;
         yield return () => AddFigure(_def.Hero);

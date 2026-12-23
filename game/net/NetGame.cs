@@ -4261,8 +4261,13 @@ public sealed partial class NetGame : Node3D
                     }
                     string m = materials[mi++];
                     _streamer.Request(
-                        () => { loader.Assets.WithUploadGate(() => loader.Assets.ResolveMaterial(m)); return m; },
-                        _ => NextMaterial(),
+                        () => m,
+                        matName =>
+                        {
+                            if (matName is not null)
+                                loader.Assets.ResolveMaterial(matName);
+                            NextMaterial();
+                        },
                         VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High, $"equip-warm mat {m}");
                 }
                 void NextTexture()
@@ -4918,23 +4923,49 @@ public sealed partial class NetGame : Node3D
                 return;
             }
             string m = modelQueue.Dequeue();
-            _streamer.Request<string>(
+            _streamer.Request<List<string>>(
                 () =>
                 {
                     AssetLoader.SkeletalModelParse? parse = loader.ParseSkeletalModel(m, 0);
-                    if (parse is not null)
-                    {
-                        List<string> mats = AssetLoader.EffectiveMaterials(parse);
-                        foreach (string mat in mats)
-                            foreach (string tex in loader.Assets.EnumerateMaterialTextureNames(mat))
-                                if (!loader.Assets.IsTextureCached(tex))
-                                    loader.Assets.WarmTextureOffThread(tex);
-                        foreach (string mat in mats)
-                            loader.Assets.WithUploadGate(() => loader.Assets.ResolveMaterial(mat));
-                    }
-                    return m;
+                    if (parse is null)
+                        return null;
+                    List<string> mats = AssetLoader.EffectiveMaterials(parse);
+                    foreach (string mat in mats)
+                        foreach (string tex in loader.Assets.EnumerateMaterialTextureNames(mat))
+                            if (!loader.Assets.IsTextureCached(tex))
+                                loader.Assets.WarmTextureOffThread(tex);
+                    return mats;
                 },
-                _ => PumpNextModel(),
+                mats =>
+                {
+                    if (mats is null || mats.Count == 0 || !IsInsideTree() || _streamer is null)
+                    {
+                        PumpNextModel();
+                        return;
+                    }
+                    int mi = 0;
+                    void PumpNextMaterial()
+                    {
+                        if (!IsInsideTree() || _streamer is null)
+                            return;
+                        if (mi >= mats.Count)
+                        {
+                            PumpNextModel();
+                            return;
+                        }
+                        string mat = mats[mi++];
+                        _streamer.Request(
+                            () => mat,
+                            matName =>
+                            {
+                                if (matName is not null)
+                                    loader.Assets.ResolveMaterial(matName);
+                                PumpNextMaterial();
+                            },
+                            VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle mat {mat}");
+                    }
+                    PumpNextMaterial();
+                },
                 VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle model {m}");
         }
 

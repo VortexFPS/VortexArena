@@ -311,6 +311,15 @@ public sealed partial class DecorRenderer : Node3D
         var skins = prepared.Skins;
         if (overFrames && _assets is { } assets)
         {
+            // Keep Shader creation on the main thread when the editor's load-time PSO warm did not already run.
+            if (!_shadersWarmed)
+            {
+                foreach (var shader in (ReadOnlySpan<Shader>)[EditorDecorShader.FixedLitInstance, EditorDecorShader.LitInstance,
+                    EditorDecorShader.DoubleSidedLitInstance, EditorDecorShader.TranslucentGlassInstance,
+                    EditorDecorShader.CutoutShadowInstance, ContactShadowShader, ScatterShadowShader, AirShader])
+                    shader.GetShaderUniformList();
+                _shadersWarmed = true;
+            }
             string skyId = _lightingConfig.SkyId ?? "";
             bool wantsSky = _compareState.UsesThemeAtmosphere && skyId.Length != 0 && !_skyCache.ContainsKey(skyId);
             var files = Task.Run(() => LoadFiles(prepared, assets, wantsSky ? skyId : null));
@@ -319,7 +328,7 @@ public sealed partial class DecorRenderer : Node3D
             if (files.Exception is { } problem)
                 GD.Print($"[Decor] could not load theme files ahead: {problem.InnerException?.Message}");
             else if (wantsSky)
-                _skyCache[skyId] = files.Result;
+                _skyCache[skyId] = files.Result is { } preparedSky ? SkyboxLoader.BuildFromPrepared(preparedSky) : null;
             yield return true;
         }
         if (prepared.Contact is { } contact)
@@ -373,20 +382,12 @@ public sealed partial class DecorRenderer : Node3D
     internal static bool MirrorsRooms(MapLighting lighting) =>
         lighting.Path == LightingPath.Enhanced && lighting.Quality > 0 && EnhancedShadows.Forward;
 
-    /// <summary>Prepare the theme's textures, patterns, shaders and sky on a worker, into the caches the steps use.</summary>
-    private static Sky? LoadFiles(Prepared prepared, AssetSystem assets, string? skyId)
+    /// <summary>Prepare the theme's textures, patterns and sky faces on a worker, into the caches the steps use.</summary>
+    private static SkyboxLoader.PreparedFaces? LoadFiles(Prepared prepared, AssetSystem assets, string? skyId)
     {
         foreach (var set in prepared.Materials.Keys) MaterialMapsOf(set, prepared);
         LoadSurfaces(prepared);
         WeatherAtlas();
-        // The first theme of a session compiles shaders if the editor's load-time PSO warm did not already run.
-        if (!_shadersWarmed)
-        {
-            foreach (var shader in (ReadOnlySpan<Shader>)[EditorDecorShader.FixedLitInstance, EditorDecorShader.LitInstance,
-                EditorDecorShader.DoubleSidedLitInstance, EditorDecorShader.TranslucentGlassInstance,
-                EditorDecorShader.CutoutShadowInstance, ContactShadowShader, ScatterShadowShader, AirShader])
-                shader.GetShaderUniformList();
-        }
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var batch in prepared.Kits.Batches) names.Add(batch.MaterialName ?? "");
         foreach (var run in prepared.Solution.Surfaces)
@@ -398,7 +399,7 @@ public sealed partial class DecorRenderer : Node3D
         foreach (string name in names)
             if (!name.StartsWith('$')) // engine images are made on the main thread
                 ResolveTextures(assets, name, out _, out _, out _, out _, out _);
-        return skyId is null ? null : SkyboxLoader.TryBuildByName(skyId, assets, maxDop: 2);
+        return skyId is null ? null : SkyboxLoader.PreloadFacesByName(skyId, assets, maxDop: 2);
     }
 
     private static volatile bool _shadersWarmed;

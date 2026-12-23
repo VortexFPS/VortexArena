@@ -1821,21 +1821,12 @@ public static class MapLoader
         {
             arrays[(int)Mesh.ArrayType.Custom0] = data.Custom0;
             arrays[(int)Mesh.ArrayType.Custom1] = data.Custom1;
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, (Mesh.ArrayFormat)MegaCustomFormatFlags);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, (Mesh.ArrayFormat)MegaCustomFormatFlags);
         }
         else
         {
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         }
-        // Keep `arrays` reachable until the engine has returned. The binding hands the engine the array's
-        // native handle WITHOUT taking a reference, then allocates its two default arguments (an empty
-        // blend-shape array and an empty LOD dictionary) before making the call. In optimised code `arrays`
-        // is already dead at that point, so a collection started by one of those allocations may finalize
-        // it — which frees the native array — while the engine is about to read it: the intermittent
-        // 'p_arrays.size() != ARRAY_MAX' at map load, after which the surface is missing and every later
-        // surface of that cell is drawn with its neighbour's material. (Never in a Debug build, where a
-        // local lives to the end of its method.)
-        GC.KeepAlive(arrays);
     }
 
     private static void PackSurface(ArrayMesh mesh, SurfaceBuilder sb, bool lightmapped,
@@ -3033,9 +3024,9 @@ public static class MapLoader
             // Build the full-capacity tier first to obtain exact bounds and index stride.
             var fullMesh = new ArrayMesh();
             if (extraFlags != 0)
-                fullMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays, null, null, extraFlags);
+                fullMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, surfaceArrays, extraFlags);
             else
-                fullMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays);
+                fullMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, surfaceArrays);
             fullMesh.SurfaceSetMaterial(0, mat);
             Aabb fullAabb = fullMesh.GetAabb();
 
@@ -3062,9 +3053,9 @@ public static class MapLoader
                 surfaceArrays[(int)Mesh.ArrayType.Index] = new int[capIndices];
                 var tierMesh = new ArrayMesh();
                 if (extraFlags != 0)
-                    tierMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays, null, null, extraFlags);
+                    tierMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, surfaceArrays, extraFlags);
                 else
-                    tierMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays);
+                    tierMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, surfaceArrays);
                 tierMesh.SurfaceSetMaterial(0, mat);
 
                 var tierNode = new MeshInstance3D
@@ -3098,7 +3089,6 @@ public static class MapLoader
             root.AddChild(fullNode);
             tiers.Add(new BspPvsIndexWorld.Tier(fullNode, fullMesh, flatArr.Length, initiallyVisible: true, initialActiveCount: flatArr.Length));
 
-            GC.KeepAlive(surfaceArrays);
             streams.Add(new BspPvsIndexWorld.SurfaceStream(tiers.ToArray(), flatArr, stride));
             drawSurfaces++;
         }

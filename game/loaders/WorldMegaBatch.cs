@@ -434,7 +434,7 @@ public static class WorldMegaBatch
     private static Texture2DArray? BuildArray(Godot.Collections.Array<Image> layers)
     {
         var arr = new Texture2DArray();
-        return arr.CreateFromImages(layers) == Error.Ok ? arr : null;
+        return arr.CreateFromImagesKept(layers) == Error.Ok ? arr : null;
     }
 
     private static readonly object s_gate = new();
@@ -454,7 +454,7 @@ public static class WorldMegaBatch
                 if (s_dummyBlackArr is not null) return s_dummyBlackArr;
                 using Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 0, 0, 0, 0 });
                 var arr = new Texture2DArray();
-                arr.CreateFromImages(new Godot.Collections.Array<Image> { img });
+                arr.CreateFromImagesKept(new Godot.Collections.Array<Image> { img });
                 return s_dummyBlackArr = arr;
             }
         }
@@ -469,7 +469,7 @@ public static class WorldMegaBatch
                 if (s_dummyNormalArr is not null) return s_dummyNormalArr;
                 using Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 128, 128, 255, 255 });
                 var arr = new Texture2DArray();
-                arr.CreateFromImages(new Godot.Collections.Array<Image> { img });
+                arr.CreateFromImagesKept(new Godot.Collections.Array<Image> { img });
                 return s_dummyNormalArr = arr;
             }
         }

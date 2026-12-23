@@ -2055,8 +2055,7 @@ public static class VmapMapBuilder
             arrays[(int)Mesh.ArrayType.Index] = Indices.ToArray();
             // The custom channel's FORMAT has to be declared in the surface flags or the attribute is
             // silently dropped — the mesh builds fine and the shader reads zeros.
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays,
-                null, null, (Mesh.ArrayFormat)_customFormat);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, (Mesh.ArrayFormat)_customFormat);
         }
     }
 }

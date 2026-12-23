@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using Godot;
 using VortexArena.Decor;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Vmap;
 
 namespace VortexArena.Game.Decor;
@@ -101,7 +102,7 @@ public sealed partial class DecorRenderer
             if (seats != null) arrays[(int)Mesh.ArrayType.TexUV2] = seats;
             arrays[(int)Mesh.ArrayType.Index] = indices;
             var surface = new ArrayMesh();
-            surface.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            surface.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
             var instance = new MeshInstance3D
             {
                 Name = "FloorContact", Mesh = surface, MaterialOverride = mat,

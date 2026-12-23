@@ -19,6 +19,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
 using GVec3 = Godot.Vector3;
 
@@ -259,7 +260,7 @@ public sealed partial class CylindricLine : Node3D
         arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
 
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 

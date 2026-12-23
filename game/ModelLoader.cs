@@ -134,7 +134,7 @@ public static class ModelLoader
             arrays[(int)Mesh.ArrayType.TexUV] = uvs;
             arrays[(int)Mesh.ArrayType.Index] = indices;
 
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
             if (material is not null)
                 mesh.SurfaceSetMaterial(surfaceIndex, material);
             surfaceIndex++;

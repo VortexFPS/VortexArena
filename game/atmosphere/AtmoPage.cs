@@ -119,6 +119,26 @@ internal sealed partial class AtmoPage : VBoxContainer
         BuildCards();
     }
 
+    /// <summary>Put another row of controls above the values.</summary>
+    public HFlowContainer AddRow()
+    {
+        var row = new HFlowContainer { MouseFilter = MouseFilterEnum.Ignore };
+        AddChild(row);
+        MoveChild(row, _nameRow.GetIndex());
+        return row;
+    }
+
+    /// <summary>The chosen look with some of its values replaced, or null when there is none.</summary>
+    public string? With(params ReadOnlySpan<(string Key, float Value)> changes)
+    {
+        if (_values is null || _preset is null)
+            return null;
+        AtmoValues next = _values.Clone();
+        foreach ((string key, float value) in changes)
+            next.Set(key, value);
+        return TextOf(next);
+    }
+
     private static ScrollContainer Scroll(Control content, float share)
     {
         var scroll = new ScrollContainer

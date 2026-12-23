@@ -23,19 +23,33 @@ or `editor_atmosphere time` in the console. A preset can follow, with values if 
 Point at a card to see it in the map before you choose it. Right-click a setting to return it to the preset's value.
 **Save as…** keeps a look for your other maps. Undo works as it does for any other edit.
 
-Choosing a sky does not change the map's baked light, and a new bake does not follow the sky either: it takes its sun
-from the map's own sky material. To make the two agree, set the sky's **Direction** and **Height** to match the shadows
-in the map.
+### Light and shadows in the map
+
+A map is lit by the sky it shows: the sun or moon gives direction, colour and shadows, and the rest of the sky gives the
+soft light around them. Change the sky and the map is baked again. How that looks depends on the map's lighting:
+
+| Lighting | What the sky does |
+|---|---|
+| Enhanced, and decoration themes | The bake uses the sky's sun and ambient light, in the editor and in a match. |
+| Original | A preview in the editor. The sun turns at once, the baked light follows with **Rebake**. |
+| Q3Map2 | Nothing. That program reads the sun from the map's own sky material. |
+
+Two controls on the Sky tab change this:
+
+- **Lights the map**, on by default. Turn it off to keep the light of the map's own sky material, whatever sky is shown.
+- **Match map shadows** does the opposite of a bake: it turns the sky's sun to where the map's own sun is, and keeps the
+  map's own light. Use it for a finished map whose shadows must stay as they are.
 
 ## In the map
 
-Three keys on `worldspawn`:
+Four keys on `worldspawn`:
 
 | Key | Example |
 |---|---|
 | `atmo_sky` | `alpine_ring` or `alpine_ring sun_el=12 cloud_cover=0.6` |
 | `atmo_weather` | `rain` or `rain amount=0.8 wind=12` |
 | `atmo_cycle` | `clear:120 rain:60 thunderstorm:90 fade:20` (seconds for each step, then the length of a change) |
+| `atmo_light` | `map` keeps the light of the map's own sky material. Without this key the sky lights the map. |
 
 A cycle wins over `atmo_weather`. Unknown settings are skipped, and values outside the allowed range are limited, so a
 map from a newer version still loads.
@@ -56,7 +70,9 @@ In the console of a player who hosts a match, write `sv_cmd` first: `sv_cmd weat
 
 The server decides what the weather is and sends it when it changes. Clients work out the rest from the server's
 clock, so all players see the same rain start and the same lightning strike. Weather is only a picture and a sound: it
-never changes movement or shots. Thick fog does make it harder to see, and a player who sets `r_weather 0` sees no fog.
+never changes movement or shots. Thick fog does make it harder to see, and a player who sets `r_weather 0`
+normally sees no fog. A server that finds this unfair sets `sv_weather_fog_required 1`. Everybody then sees at least the
+plain fog, also with `r_weather 0` or `r_weather_force`. It is off by default and takes effect at once.
 
 ## Settings for players
 
@@ -69,7 +85,7 @@ never changes movement or shots. Thick fog does make it harder to see, and a pla
 
 | `r_weather` | What is drawn |
 |---|---|
-| 0 | Nothing. The sky stays. |
+| 0 | Nothing, except plain fog on a server that requires it. The sky stays. |
 | 1 | Clouds, plain fog and up to 3,000 pieces of rain or snow. No puddles, no snow on the ground. |
 | 2 | Adds wet ground, puddles that mirror the sky and the outlines of walls, ripples, snow cover, splashes and up to 13,000 pieces. |
 | 3 | Puddles mirror everything in view. Ground fog drifts in banks. Up to 30,000 pieces. |
@@ -103,11 +119,15 @@ Both settings are also in the menu under Settings, Effects, and the quality pres
 **Sky.** `SkyBaker` runs the generator (`game/atmosphere/shaders/sky_*.glsl.inc`) once as a compute shader and stores
 the result as a cube of pictures. While you play, the sky costs a few texture reads. The parts that move are drawn
 live: drifting clouds, twinkling stars, the sun's disc, and lightning. A finished sky is kept in the user folder
-`atmosphere/`, so it is made once per computer. Until then, a small version that ships with the game is shown. At
-`r_sky_quality 1` the small version is all there is, and the computer does no work for a preset.
+`skycache/`, so it is made once per computer. Until then, a small version that ships with the game is shown. At
+`r_sky_quality 1` the small version is all there is, and the computer does no work for a preset. `SkyCube` hands a
+finished sky to the graphics card one side per frame, because all of it at once would hold up the game.
 
 **Shelter.** `SkyExposure` looks down on the map's collision brushes and stores the height of the topmost surface for
 each place. Everything asks that picture whether it is outdoors. This is why rain stops at a roof.
+
+**Light.** `SkyLighting` works out the lamps and the sky dome from the sky's settings alone, without its pictures, so a
+server or a build machine without a graphics card gets the same result. `SkyBake` hands them to the bakes.
 
 **What falls.** Each drop or flake is worked out from its number and the time in the vertex shader. Nothing is
 simulated and nothing is sent to the graphics card per frame.

@@ -5,6 +5,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using VortexArena.Common.Atmosphere;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
@@ -72,12 +73,15 @@ public partial class NetGame
                 VortexArena.Common.Diagnostics.Log.Warn($"[weather] no shelter map: {done.Exception?.GetBaseException().Message}");
         }
         bool editing = FollowEditedMap();
-        if (_client?.Weather is { } order && !ReferenceEquals(order, _serverWeather))
+        // Also when a playtest starts: the editor may have shown something the server never announced.
+        WeatherOrder? order = _client?.Weather;
+        if (!editing && (_editedShown || order is not null && !ReferenceEquals(order, _serverWeather)))
         {
             _serverWeather = order;
-            if (!editing)
-                _atmosphere.SetWeather(order);
+            _atmosphere.SetWeather(order ?? _editedWeather);
         }
+        _editedShown = editing;
+        _atmosphere.FogRequired = _client is { } c && (c.ServerFlags & Common.Gameplay.ServerFlags.RequireFog) != 0;
         CollisionWorld? world = AtmosphereCollision();
         if (world is null || ReferenceEquals(world, _exposureOf))
             return;
@@ -91,6 +95,7 @@ public partial class NetGame
 
     private (string? Sky, string? Weather, string? Cycle) _editedKeys;
     private WeatherOrder _editedWeather = WeatherOrder.None;
+    private bool _editedShown;
     private string? _previewWeather;
     private WeatherOrder _previewOrder = WeatherOrder.None;
 
@@ -110,7 +115,14 @@ public partial class NetGame
         string? sky = shell.AtmospherePanel.PreviewSky, weather = shell.AtmospherePanel.PreviewWeather;
         _atmosphere!.SetSky(sky ?? keys.Item1, editing: sky is not null);
         if (!shell.IsEditing)
+        {
+            // A playtest reads the document when it starts. This keeps up with edits made from the console meanwhile,
+            // so that a trigger which goes back to the map's own weather finds the present one.
+            if (_serverWorld is not null && MapWeather.FromMap != _editedWeather)
+                lock (_server?.SimGate ?? this)
+                    MapWeather.Load(world);
             return false;
+        }
         if (weather is not null && weather != _previewWeather)
         {
             _previewWeather = weather;

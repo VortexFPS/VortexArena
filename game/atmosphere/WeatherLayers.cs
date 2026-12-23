@@ -103,7 +103,7 @@ internal sealed class GroundPass
 {
     private static readonly StringName MirrorName = "mirror";
     private readonly AtmoMaterial _m = new(-128, "ground", "3:cover_tint", "3:water_tint", "3:glow_tint", "3:sky_light");
-    private Cubemap? _mirror;
+    private Texture? _mirror;
 
     public MeshInstance3D Node { get; }
 

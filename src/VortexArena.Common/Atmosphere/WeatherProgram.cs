@@ -18,6 +18,12 @@ public static class AtmoKeys
 
     /// <summary>"preset:seconds preset:seconds ... fade:seconds": weather that changes by itself, in a loop.</summary>
     public const string Cycle = "atmo_cycle";
+
+    /// <summary>
+    /// "map" keeps the light the map had before it got a sky. Anything else, or no key, lights the map with the sun
+    /// and the open sky of <see cref="Sky"/> when its lightmaps are made.
+    /// </summary>
+    public const string Light = "atmo_light";
 }
 
 /// <summary>A repeating list of weather presets.</summary>

@@ -26,6 +26,7 @@ public sealed partial class AtmosphereHost : Node3D
     public static AtmosphereHost? Current { get; private set; }
 
     private readonly WeatherClock _clock = new();
+    private readonly WeatherClock _ruled = new();   // the server's weather, for fog that a player cannot turn off
     private readonly FogLayer _fog = new();
     private SkyWorker? _worker;
     private Godot.Environment? _env;
@@ -36,6 +37,8 @@ public sealed partial class AtmosphereHost : Node3D
     private AtmoValues? _sky;
     private SkyLook? _look;           // what is on screen when it is ours
     private SkyLook? _wrapped;        // the map's own sky, able to show weather
+    private SkyPicture? _loading;     // on its way to the graphics card
+    private readonly List<(SkyLook Look, int Frames)> _retired = new();   // replaced, but a frame in flight may still draw it
     private Sky? _original;           // the sky the game put there
     private bool _originalKnown;
 
@@ -53,6 +56,10 @@ public sealed partial class AtmosphereHost : Node3D
 
     /// <summary>The server's time as the client shows it, in seconds.</summary>
     public Func<double>? ServerTime { get; set; }
+
+    /// <summary>The server insists on the fog of its weather (<c>sv_weather_fog_required</c>): it shows whatever the
+    /// player's own weather settings say.</summary>
+    public bool FogRequired { get; set; }
 
     public AtmoValues Weather { get; private set; } = new(WeatherSchema.Schema);
     public bool HasSky => _sky is not null;
@@ -96,6 +103,14 @@ public sealed partial class AtmosphereHost : Node3D
             _cvars.Changed -= OnCvar;
         _worker?.Dispose();
         _worker = null;
+        _loading?.Drop();
+        _loading = null;
+        if (_look is not null && _env is not null && IsInstanceValid(_env) && ReferenceEquals(_env.Sky, _look.Sky))
+            _env.Sky = _original;
+        Show(null);
+        foreach ((SkyLook old, _) in _retired)
+            old.Dispose();
+        _retired.Clear();
         AtmoShaders.PushGlobals(new Vector4(0, 0, 0, 1), default, default, default, default);
         WorldTint.SetWeather(Vector3.One, Vector3.One);
         if (_env is not null && IsInstanceValid(_env))
@@ -152,7 +167,7 @@ public sealed partial class AtmosphereHost : Node3D
             return;
         }
         _sky = null;
-        _look = null;
+        Show(null);
         Light = null;
         _cursor = 1f;
         Restore();
@@ -167,9 +182,12 @@ public sealed partial class AtmosphereHost : Node3D
 
     private void Restore()
     {
-        if (_env is null || !_originalKnown || _original is null)
+        if (_env is null)
             return;
-        Put(_original);
+        if (_original is not null)
+            Put(_original);
+        else if (SkyLook.IsOurs(_env.Sky))
+            _env.Sky = null;   // its pictures are about to go
     }
 
     private void Put(Sky sky)
@@ -214,19 +232,25 @@ public sealed partial class AtmosphereHost : Node3D
         if (_env is null || !IsInstanceValid(_env))
             return;
         PollCvars();
-        if (_worker?.Take() is { } picture && _sky is not null && picture.Values.Equals(_sky))
-        {
-            _look = SkyLook.From(picture);
-            Light = picture.Light;
-            _cursor = 1f;
-        }
+        LoadSky();
 
         double server = ServerTime?.Invoke() ?? _seconds;
         AtmoValues w = Weather = _clock.At(server);
         bool on = _weatherQuality > 0 && !_clock.Order.IsEmpty;
         float overcast = on ? w.Get(WeatherView.Overcast) : 0f, fog = on ? w.Get(WeatherView.Fog) : 0f;
         float low = on ? w.Get(WeatherView.FogLow) : 0f;
-        bool inSky = on && (overcast > 0f || fog > 0f || w.Get(WeatherView.Lightning) > 0f);
+        NVec3 fogTint = w.GetColor(WeatherView.FogTint);
+        if (FogRequired && (_weatherQuality == 0 || _forceWeather.Length > 0) && !_order.IsEmpty)
+        {
+            _ruled.Order = _order;
+            AtmoValues rule = _ruled.At(server);
+            if (rule.Get(WeatherView.Fog) > fog)
+            {
+                fog = rule.Get(WeatherView.Fog);
+                fogTint = rule.GetColor(WeatherView.FogTint);
+            }
+        }
+        bool inSky = fog > 0f || on && (overcast > 0f || w.Get(WeatherView.Lightning) > 0f);
         _cursor += (float)delta * 4f;
         if (_cursor >= 1f || inSky && _look is null && _wrapped is null)
         {
@@ -249,11 +273,11 @@ public sealed partial class AtmosphereHost : Node3D
         Lightning strike = on ? Lightning.At(server, w.Get(WeatherView.Lightning)) : default;
         Vector3 flash = Linear(w.GetColor(WeatherView.LightningTint)) * strike.Light * _flashes * 1.6f;
         // Night keeps its colour and loses its brightness.
-        Vector3 cloud = Linear(w.GetColor(WeatherView.OvercastTint)) * level, haze = Linear(w.GetColor(WeatherView.FogTint)) * MathF.Max(level, 0.12f);
+        Vector3 cloud = Linear(w.GetColor(WeatherView.OvercastTint)) * level, haze = Linear(fogTint) * MathF.Max(level, 0.12f);
         haze += flash * 0.25f;
         AtmoShaders.PushGlobals(new Vector4(t, (float)_windX, (float)_windZ, level),
             on ? new Vector4(cloud.X, cloud.Y, cloud.Z, overcast) : default,
-            on ? new Vector4(haze.X, haze.Y, haze.Z, fog) : default,
+            fog > 0f ? new Vector4(haze.X, haze.Y, haze.Z, fog) : default,
             new Vector4(flash.X, flash.Y, flash.Z, strike.Direction),
             new Vector4(strike.Seed, strike.Bolt * _flashes, strike.Distance, 0f));
 
@@ -263,6 +287,45 @@ public sealed partial class AtmosphereHost : Node3D
 
         _fog.Update(_env, fog, haze);
         _view?.Show(new WeatherFrame(w, on, _weatherQuality, server, t, dt, wind, level, look, strike, _volume, low));
+    }
+
+    private void LoadSky()
+    {
+        for (int i = _retired.Count - 1; i >= 0; i--)
+        {
+            (SkyLook old, int frames) = _retired[i];
+            _retired[i] = (old, frames - 1);
+            if (frames > 0)
+                continue;
+            _retired.RemoveAt(i);
+            old.Dispose();
+        }
+        if (_worker?.Take() is { } next)
+        {
+            _loading?.Drop();
+            _loading = next;
+        }
+        if (_loading is not { } picture)
+            return;
+        bool wanted = _sky is not null && picture.Values.Equals(_sky);
+        if (wanted && !picture.Step())
+            return;
+        _loading = null;
+        if (!wanted)
+        {
+            picture.Drop();
+            return;
+        }
+        Show(SkyLook.From(picture));
+        Light = picture.Light;
+        _cursor = 1f;
+    }
+
+    private void Show(SkyLook? look)
+    {
+        if (_look is not null)
+            _retired.Add((_look, 8));
+        _look = look;
     }
 
     private static double Wrap(double shift) => shift - Math.Floor(shift / WeatherView.WindRepeat) * WeatherView.WindRepeat;

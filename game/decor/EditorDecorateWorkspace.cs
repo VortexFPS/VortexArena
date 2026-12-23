@@ -83,6 +83,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     private VmapDocument? _solvedDoc;
     private string _solvedMapFp = string.Empty;
     private uint _solvedDecorVer = uint.MaxValue;
+    private string _solvedSky = string.Empty;   // the light the map's sky gives it, which a theme uses for its daylight
     private string _solvedDraftHash = string.Empty;
     private float _solvedReliefLimit = -1f;
     private int? _pendingRoomSolveId;
@@ -90,7 +91,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     internal bool MaintainLighting { get; set; }
     internal bool LightingPending => _interpreting != null || _preview?.Pending == true || _hiddenRefreshAt != 0;
     private ulong _hiddenRefreshAt;
-    private (int Geometry, uint Blocks, uint Decor) _hiddenRequest;
+    private (int Geometry, uint Blocks, uint Decor, string Sky) _hiddenRequest;
     private bool _wasMaintained;
 
     internal void OpenSavedLighting(EditorController controller, DecorSolution solution)
@@ -100,6 +101,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _interpretedGeomVer = controller.GeometryVersion;
         _interpretedBlockVer = doc.Blocks.BlockVersion;
         _solvedDecorVer = doc.Decor.DecorVersion;
+        _solvedSky = SkyBake.Signature(doc);
         _solution = solution;
         SolutionChanged?.Invoke(solution, null);
     }
@@ -709,7 +711,8 @@ public sealed partial class EditorDecorateWorkspace : Control
                 if (controller?.Document is { } current && ReferenceEquals(current, _solvedDoc)
                     && controller.GeometryVersion == _interpretedGeomVer
                     && current.Blocks.BlockVersion == _interpretedBlockVer
-                    && current.Decor.DecorVersion == _solvedDecorVer)
+                    && current.Decor.DecorVersion == _solvedDecorVer
+                    && SkyBake.Signature(current) == _solvedSky)
                     CollectPreview();
                 else
                 {
@@ -732,9 +735,9 @@ public sealed partial class EditorDecorateWorkspace : Control
             }
             // A saved lighting rig stays visible in Fly and Play. Debounce edits
             // outside F8 before re-interpreting or starting a background solve.
-            var key = (controller.GeometryVersion, doc.Blocks.BlockVersion, doc.Decor.DecorVersion);
+            var key = (controller.GeometryVersion, doc.Blocks.BlockVersion, doc.Decor.DecorVersion, SkyBake.Signature(doc));
             if (ReferenceEquals(doc, _solvedDoc) &&
-                key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer) && !_forceReinterpret &&
+                key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer, _solvedSky) && !_forceReinterpret &&
                 _interpreting == null)
             {
                 _hiddenRefreshAt = 0;
@@ -810,11 +813,13 @@ public sealed partial class EditorDecorateWorkspace : Control
         string mapFp = _interpretedMapFp;
         uint decorVer = doc.Decor.DecorVersion;
         string draftHash = _liveDraftHash;
+        string sky = SkyBake.Signature(doc);
 
         bool needSolve = _interpreting is null && (_forceResolve
             || !ReferenceEquals(doc, _solvedDoc)
             || !string.Equals(mapFp, _solvedMapFp, StringComparison.Ordinal)
             || decorVer != _solvedDecorVer
+            || sky != _solvedSky
             || !string.Equals(draftHash, _solvedDraftHash, StringComparison.Ordinal)
             || MathF.Abs(reliefLimit - _solvedReliefLimit) > 1e-3f);
 
@@ -840,6 +845,7 @@ public sealed partial class EditorDecorateWorkspace : Control
                     && ReferenceEquals(doc, _solvedDoc)
                     && string.Equals(mapFp, _solvedMapFp, StringComparison.Ordinal)
                     && string.Equals(draftHash, _solvedDraftHash, StringComparison.Ordinal)
+                    && sky == _solvedSky
                     && string.Equals(_solution.ThemeId, theme.Id, StringComparison.OrdinalIgnoreCase);
 
                 InterpretedMap interpreted = _interpretedMap!;
@@ -851,7 +857,8 @@ public sealed partial class EditorDecorateWorkspace : Control
                     bool reflections = EnhancedShadows.Forward && !doc.Decor.Recipe.KeepCustomLights;
                     _preview.Submit(doc.Decor.Recipe, theme, _catalog, settings,
                         canRoomSolve ? roomSolveId : null, canRoomSolve ? _solution : null,
-                        (map, solved) => DecorRenderer.Prepared.Build(solved, map, lighting, reflections, background: true));
+                        (map, solved) => DecorRenderer.Prepared.Build(solved, map, lighting, reflections, background: true),
+                        world: doc.Worldspawn());
                     // Retain the last frame visually, but don't let Refine/Finish use stale geometry.
                     _solution = null;
                 }
@@ -870,6 +877,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             _solvedDoc = doc;
             _solvedMapFp = mapFp;
             _solvedDecorVer = decorVer;
+            _solvedSky = sky;
             _solvedDraftHash = draftHash;
             _solvedReliefLimit = reliefLimit;
         }

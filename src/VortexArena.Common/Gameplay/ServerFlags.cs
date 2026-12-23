@@ -35,6 +35,10 @@ public static class ServerFlags
     /// <summary>QC <c>SERVERFLAG_FORBID_PICKUPTIMER = BIT(4)</c>: the server hides the HUD item-pickup timer.</summary>
     public const int ForbidPickupTimer = 1 << 4;
 
+    /// <summary>Not in QC: clients must draw the weather's fog, also with weather switched off (<c>sv_weather_fog_required</c>).
+    /// High up, clear of bits that Base may add.</summary>
+    public const int RequireFog = 1 << 16;
+
     /// <summary>
     /// The live server-flags bitfield (QC <c>serverflags</c>). Published by the world-rules layer at map init
     /// (and re-published on a level-cvar change). ServerNet sends it to native clients in ClientInit.

@@ -12,8 +12,10 @@ namespace VortexArena.Game.Atmosphere;
 /// <param name="Level">Brightness from 0 (black night) to 1 (day). Clouds and fog are never brighter than their sky.</param>
 /// <param name="Zenith">Linear colour overhead.</param>
 /// <param name="Horizon">Linear colour near the horizon.</param>
-internal sealed record SkyLook(Sky Sky, Cubemap Mirror, float Level, Vector3 Zenith, Vector3 Horizon)
+internal sealed record SkyLook(Sky Sky, Texture Mirror, float Level, Vector3 Zenith, Vector3 Horizon) : IDisposable
 {
+    private SkyCube? _scene, _clouds;
+
     private const float FlowSeconds = 60f;
     private static readonly StringName[] FaceNames = ["face_px", "face_nx", "face_py", "face_ny", "face_pz", "face_nz"];
 
@@ -21,15 +23,18 @@ internal sealed record SkyLook(Sky Sky, Cubemap Mirror, float Level, Vector3 Zen
     private const string OldCube = "#define SKY_BAKED 0\n#define SKY_CUBE 1\n#define SKY_SIX 0";
     private const string OldSix = "#define SKY_BAKED 0\n#define SKY_CUBE 0\n#define SKY_SIX 1";
 
+    /// <summary>For a picture that is on the graphics card. The look owns it from here on.</summary>
     public static SkyLook From(SkyPicture picture)
     {
+        SkyCube scene = picture.Scene.Step()!;
+        SkyCube? clouds = picture.Clouds?.Step();
         AtmoValues v = picture.Values;
         SkyLight light = picture.Light;
         var m = new ShaderMaterial { Shader = AtmoShaders.Get("sky_live", Baked) };
-        m.SetShaderParameter("scene", picture.Scene);
-        if (picture.Clouds is not null)
+        m.SetShaderParameter("scene", scene.Texture);
+        if (clouds is not null)
         {
-            m.SetShaderParameter("clouds", picture.Clouds);
+            m.SetShaderParameter("clouds", clouds.Texture);
             m.SetShaderParameter("has_clouds", 1f);
             m.SetShaderParameter("flow", Flow(v, light));
         }
@@ -41,7 +46,14 @@ internal sealed record SkyLook(Sky Sky, Cubemap Mirror, float Level, Vector3 Zen
         m.SetShaderParameter("sun2_color", v.Get("sun2_power") > 0f ? Glow(light.Sun2) : Vector3.Zero);
         m.SetShaderParameter("stars", new Vector2(v.Get("stars"), v.GetChoice("land") is 0 or 3 ? 1f : 0f));
         Vector3 up = G(light.Zenith), side = (G(light.HorizonSunward) + G(light.HorizonAway)) * 0.5f;
-        return new SkyLook(Wrap(m), picture.Scene, LevelOf(up * 0.5f + side * 0.5f), up, side);
+        return new SkyLook(Wrap(m), scene.Texture, LevelOf(up * 0.5f + side * 0.5f), up, side) { _scene = scene, _clouds = clouds };
+    }
+
+    /// <summary>Gives the pictures back. Only when nothing has shown this sky for a few frames.</summary>
+    public void Dispose()
+    {
+        _scene?.Dispose();
+        _clouds?.Dispose();
     }
 
     /// <summary>The same picture as a map's own sky, in a material that can also show the weather. Null for other kinds of sky.</summary>

@@ -7987,6 +7987,7 @@ public sealed partial class NetGame : Node3D
         RefreshEditorWorld();
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights) && _camera is not null)
         {
+            SyncSkySun();
             _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f);
             // Per-frame, not once at build: the environment is owned by the WorldEnvironment NODE (_worldEnv),
             // which may not exist yet when the first world is built, and the GI/ambient cvars are things a
@@ -8165,6 +8166,7 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.ReadGameFile ??= ReadAtmosphereFile;
             // A new sky or weather needs none of the rebuilding that other edits do.
             _editorHudShell.AtmospherePanel.CommitOp ??= op => _editor?.CommitOp(op) == true;
+            _editorHudShell.AtmospherePanel.MapSun ??= MapSunOfEditedMap;
             _editorHudShell.FocusSelectionCallback ??= FocusEditorSelection;
             _editorHudShell.ControllerProvider ??= () => _editor;
             _editorHudShell.FlyToCallback ??= (pos, lookAt) => MoveEditorCameraTo(pos, lookAt);
@@ -10112,7 +10114,8 @@ public sealed partial class NetGame : Node3D
             BakePhase = Vmap.EditorLightBake.ProgressPhase,
             ApplyRemaining = Vmap.VmapMapBuilder.RecolorRemaining,
             ApplyTotal = Vmap.VmapMapBuilder.RecolorTotal,
-            ShadowsStale = _lighting.Path == LightingPath.Legacy && _bakedShadowsStale,
+            ShadowsStale = _lighting.Path == LightingPath.Legacy
+                && (_bakedShadowsStale || baked && _editorLights!.SkySignature != _bakedSky),
 
             CanUndo = canUndo,
             UndoLabel = undoLabel,
@@ -11024,6 +11027,7 @@ public sealed partial class NetGame : Node3D
                         _pendingBounce = atlasBounce;
                         _pendingBounces = atlasBounces;
                         _atlasBakePending = true;
+                        _bakedSky = _editorLights.SkySignature;
                         _bakedShadowsStale = true;
                     }
 
@@ -11097,6 +11101,7 @@ public sealed partial class NetGame : Node3D
                 Vmap.EditorLightBake.Deferred = true;
                 Vmap.EditorLightBake.BeginCapture(1 << 20);
                 _bakePending = true;
+                _bakedSky = _editorLights.SkySignature;
             }
         }
 

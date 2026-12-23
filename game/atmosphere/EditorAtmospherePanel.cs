@@ -21,7 +21,9 @@ public sealed partial class EditorAtmospherePanel : EditorHudPanel
     private readonly AtmoPage _sky = null!, _weather = null!;
     private readonly AtmoCyclePage _time = null!;
     private readonly AtmoThumbs _thumbs = null!;
-    private readonly Label _note = null!;
+    private readonly Label _note = null!, _lightNote = null!;
+    private readonly HFlowContainer _lightRow = null!;
+    private readonly EditorHudButton _light = null!, _match = null!;
     private bool _open, _cycling;
     private string _tab = SkyTab;
 
@@ -53,6 +55,11 @@ public sealed partial class EditorAtmospherePanel : EditorHudPanel
         _sky = new AtmoPage("sky", AtmoCatalog.Skies, new AtmoMyPresets("skies", AtmoCatalog.Skies), _thumbs, columns: 2);
         _sky.Previewed += text => PreviewSky = text;
         _sky.Committed += text => Write((AtmoKeys.Sky, text));
+        _lightRow = _sky.AddRow();
+        _light = LightButton("Lights the map", "The sun and the open sky of this look light the map and cast its shadows.\nTurn it off to keep the light that the map had before.",
+            () => Write((AtmoKeys.Light, Value(AtmoKeys.Light) == SkyLighting.KeepMapLight ? "" : SkyLighting.KeepMapLight)));
+        _match = LightButton("Match map shadows", "Keep the light that the map had before, and move the sun of this look to where the existing shadows come from.", MatchShadows);
+        _lightRow.AddChild(_lightNote = new Label());
         _weather = new AtmoPage("weather", AtmoCatalog.Weathers, new AtmoMyPresets("weather", AtmoCatalog.Weathers), null, columns: 2);
         _weather.Previewed += text => PreviewWeather = text;
         _weather.Committed += text =>
@@ -71,6 +78,28 @@ public sealed partial class EditorAtmospherePanel : EditorHudPanel
         ShowTab(SkyTab);
         ApplyPanelChrome();
     }
+
+    private EditorHudButton LightButton(string label, string tip, Action run)
+    {
+        var b = new EditorHudButton(label, compact: true) { TooltipText = tip };
+        b.Pressed += run;
+        _lightRow.AddChild(b);
+        return b;
+    }
+
+    private void MatchShadows()
+    {
+        if (MapSun?.Invoke() is not { } sun)
+        {
+            _lightNote.Text = "This map's own sky has no sun.";
+            return;
+        }
+        if (_sky.With(("sun_az", Mathf.PosMod(sun.Azimuth, 360f)), ("sun_el", sun.Elevation)) is { } text)
+            Write((AtmoKeys.Sky, text), (AtmoKeys.Light, SkyLighting.KeepMapLight));
+    }
+
+    /// <summary>Where the sun of the map's own sky stands, or null when it has none. Set by the host.</summary>
+    public Func<(float Azimuth, float Elevation)?>? MapSun { get; set; }
 
     /// <summary>Applies an edit to the open map. Set by the host.</summary>
     public Func<IVmapOp, bool>? CommitOp { get; set; }
@@ -137,7 +166,7 @@ public sealed partial class EditorAtmospherePanel : EditorHudPanel
         var ops = new List<IVmapOp>();
         foreach ((string key, string value) in keys)
             ops.Add(new SetEntityKeyOp(_world.Id, key, value));
-        CommitOp(ops.Count == 1 ? ops[0] : new CompositeVmapOp("Change weather", ops));
+        CommitOp(ops.Count == 1 ? ops[0] : new CompositeVmapOp("Change sky or weather", ops));
     }
 
     /// <summary>Follow the open map. Called every frame; does nothing while the panel is closed.</summary>
@@ -156,6 +185,8 @@ public sealed partial class EditorAtmospherePanel : EditorHudPanel
         {
             _thumbs.Update();
             _sky.Show(Value(AtmoKeys.Sky));
+            _lightRow.Visible = Value(AtmoKeys.Sky).Length > 0;
+            _light.IsActive = !Value(AtmoKeys.Light).Trim().Equals(SkyLighting.KeepMapLight, StringComparison.OrdinalIgnoreCase);
             return;
         }
         string cycle = Value(AtmoKeys.Cycle);
@@ -186,6 +217,9 @@ public sealed partial class EditorAtmospherePanel : EditorHudPanel
         _note.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, s));
         _note.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Accent);
         _sky.ApplyScale(s);
+        _light.HudScale = _match.HudScale = s;
+        _lightNote.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, s));
+        _lightNote.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
         _weather.ApplyScale(s);
         _time.ApplyScale(s);
     }

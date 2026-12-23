@@ -111,8 +111,8 @@ public static class VmapBuildCache
     // =============================================================================================
 
     // The procedural sky and the weather are drawn over the finished map. Changing them must not throw away its
-    // baked light and geometry, so these lines stay out of the hash. The caches hold nothing
-    // that comes from them.
+    // geometry and baked light, so these lines stay out of the hash. The one thing the caches do hold from them is
+    // the light of the sky, which goes in as a rounded summary.
     internal const string AtmosphereKeyPrefix = "atmo_";
 
     private static string WithoutAtmosphere(string text)
@@ -147,6 +147,7 @@ public static class VmapBuildCache
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
         string canonicalText = WithoutAtmosphere(VmapText.Write(doc, includeBlendMaps: false));
+        canonicalText += Lighting.SkyBake.Signature(doc);
         byte[] textBytes = Utf8NoBom.GetBytes(canonicalText);
         hasher.AppendData(textBytes);
 

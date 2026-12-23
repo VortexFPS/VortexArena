@@ -7,8 +7,18 @@ using VortexArena.Common.Atmosphere;
 
 namespace VortexArena.Game.Atmosphere;
 
-/// <summary>A sky on the graphics card, ready to show.</summary>
-internal sealed record SkyPicture(AtmoValues Values, Cubemap Scene, Cubemap? Clouds, SkyLight Light, bool Final);
+/// <summary>A finished sky that still has to go to the graphics card.</summary>
+internal sealed record SkyPicture(AtmoValues Values, SkyCube.Load Scene, SkyCube.Load? Clouds, SkyLight Light)
+{
+    /// <summary>Call once per frame. True when all of it has arrived.</summary>
+    public bool Step() => Scene.Step() is not null && (Clouds is null || Clouds.Step() is not null);
+
+    public void Drop()
+    {
+        Scene.Drop();
+        Clouds?.Drop();
+    }
+}
 
 internal sealed class SkyWorker : IDisposable
 {
@@ -36,6 +46,7 @@ internal sealed class SkyWorker : IDisposable
             _cancel.Cancel();
             _cancel = new CancellationTokenSource();
             _next = new Request(values.Clone(), size, settle);
+            _done?.Drop();
             _done = null;
             if (_thread is null)
             {
@@ -71,6 +82,8 @@ internal sealed class SkyWorker : IDisposable
         _wake.Set();
         // A tile takes a few milliseconds, so this returns quickly. The device must be gone before the engine closes.
         thread?.Join(3000);
+        _done?.Drop();
+        _done = null;
     }
 
     private void Work()
@@ -104,19 +117,19 @@ internal sealed class SkyWorker : IDisposable
                 {
                     if (SkyStore.Cached(job.Values, job.Size) is { } kept)
                     {
-                        Publish(job, kept, true, cancel);
+                        Publish(job, kept, cancel);
                         continue;
                     }
                     if (SkyStore.Shipped(job.Values, _read) is { } shipped)
                     {
                         // The low setting takes the shipped picture as it is, so a weak computer does no work at all for a preset.
                         bool enough = job.Size == SkyBakeSize.Low || shipped.Scene[0].GetWidth() >= job.Size.Face;
-                        Publish(job, shipped, enough, cancel);
+                        Publish(job, shipped, cancel);
                         if (enough)
                             continue;
                     }
                     else if (!refused && (baker ??= SkyBaker.TryCreate()) is not null)
-                        Publish(job, baker!.Bake(job.Values, SkyBakeSize.Low, cancel), job.Size == SkyBakeSize.Low, cancel);
+                        Publish(job, baker!.Bake(job.Values, SkyBakeSize.Low, cancel), cancel);
                     if (refused || job.Size == SkyBakeSize.Low)
                         continue;
                     if (job.Settle && cancel.WaitHandle.WaitOne(SettleMs))
@@ -127,7 +140,7 @@ internal sealed class SkyWorker : IDisposable
                         continue;
                     }
                     SkyBake fine = baker!.Bake(job.Values, job.Size, cancel);
-                    Publish(job, fine, true, cancel);
+                    Publish(job, fine, cancel);
                     if (!job.Settle || !cancel.WaitHandle.WaitOne(SettleMs * 4))
                         SkyStore.Keep(job.Values, job.Size, fine);
                 }
@@ -149,19 +162,28 @@ internal sealed class SkyWorker : IDisposable
         }
     }
 
-    private void Publish(Request job, SkyBake bake, bool final, CancellationToken cancel)
+    private void Publish(Request job, SkyBake bake, CancellationToken cancel)
     {
-        // Uploading here rather than on the main thread keeps the frame it appears in short.
-        var picture = new SkyPicture(job.Values, Cube(bake.Scene), bake.Clouds is null ? null : Cube(bake.Clouds), bake.Light, final);
+        // The slow part of the hand-over happens here rather than on the main thread.
+        var scene = new SkyCube.Load(bake.Scene, cancel);
+        SkyCube.Load? clouds = null;
+        try
+        {
+            clouds = bake.Clouds is null ? null : new SkyCube.Load(bake.Clouds, cancel);
+        }
+        catch
+        {
+            scene.Drop();
+            throw;
+        }
+        var picture = new SkyPicture(job.Values, scene, clouds, bake.Light);
         lock (_gate)
             if (!cancel.IsCancellationRequested)
+            {
+                _done?.Drop();
                 _done = picture;
-    }
-
-    private static Cubemap Cube(Image[] faces)
-    {
-        var cube = new Cubemap();
-        Error error = cube.CreateFromImages(new Godot.Collections.Array<Image>(faces));
-        return error == Error.Ok ? cube : throw new InvalidOperationException($"cube map: {error}");
+                return;
+            }
+        picture.Drop();
     }
 }

@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
 using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Collision;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 using VortexArena.Net;
 using Xunit;
@@ -238,6 +240,36 @@ public class AtmosphereTests
     }
 
     [Fact]
+    public void Light_for_the_bake_agrees_with_the_finished_skies()
+    {
+        // The sky generator stored the sun and the open sky it measured on the graphics card.
+        string index = Path.Combine(TestPaths.Data, "core.pk3dir", "gfx", "atmosphere", "index.txt");
+        var wrong = new List<string>();
+        int read = 0;
+        foreach (string line in File.ReadLines(index))
+        {
+            string[] parts = line.Split('|');
+            if (parts.Length < 3 || AtmoCatalog.Skies.Find(parts[0]) is not { } preset)
+                continue;
+            float[] v = parts[2].Split(' ').Select(t => float.Parse(t, CultureInfo.InvariantCulture)).ToArray();
+            read++;
+            SkyRadiance r = SkyRadiance.Of(preset.Values);
+            static float Luma(Vector3 c) => c.X * 0.2126f + c.Y * 0.7152f + c.Z * 0.0722f;
+            float sun = Luma(r.Sun) * r.Exposure, sunWant = Luma(new(v[0], v[1], v[2])) * v[30];
+            float up = Luma(r.Up) * r.Exposure, upWant = Luma(new(v[6], v[7], v[8])) * v[30];
+            Assert.InRange(r.Exposure, v[30] - 0.001f, v[30] + 0.001f);
+            // Under broken clouds the generator says whether one of them covers the sun just now. A map is lit once.
+            float cover = preset.Values.Get("cloud_cover");
+            string found = FormattableString.Invariant($"{parts[0],-18} sun {sun:0.00} / {sunWant:0.00}  up {up:0.000} / {upWant:0.000}  seen {r.SunSeen:0.00} / {v[31]:0.00}");
+            if (MathF.Abs(sun - sunWant) > 0.05f + 0.25f * sunWant || up > upWant * 2.2f + 0.03f || up < upWant / 2.2f - 0.03f
+                || (cover is < 0.3f or > 0.65f) && MathF.Abs(r.SunSeen - v[31]) > 0.2f)
+                wrong.Add(found);
+        }
+        Assert.True(read >= 50, $"only {read} skies");
+        Assert.True(wrong.Count == 0, string.Join('\n', wrong));
+    }
+
+    [Fact]
     public void Sky_and_weather_do_not_throw_away_baked_light()
     {
         static VmapDocument Doc(params (string Key, string Value)[] keys)
@@ -250,8 +282,18 @@ public class AtmosphereTests
             return doc;
         }
         string plain = VmapBuildCache.ComputeDocumentHash(Doc(("message", "Test")));
-        Assert.Equal(plain, VmapBuildCache.ComputeDocumentHash(Doc(("message", "Test"), (AtmoKeys.Sky, "halo_day"), (AtmoKeys.Weather, "rain"), (AtmoKeys.Cycle, "clear:60 rain:60"))));
+        Assert.Equal(plain, VmapBuildCache.ComputeDocumentHash(Doc(("message", "Test"), (AtmoKeys.Weather, "rain"), (AtmoKeys.Cycle, "clear:60 rain:60"))));
         Assert.NotEqual(plain, VmapBuildCache.ComputeDocumentHash(Doc(("message", "Other"))));
+
+        // A sky lights the map, so the saved light goes with its sun and air, but not with its stars or mountains.
+        string lit = VmapBuildCache.ComputeDocumentHash(Doc(("message", "Test"), (AtmoKeys.Sky, "halo_day")));
+        Assert.NotEqual(plain, lit);
+        Assert.Equal(lit, VmapBuildCache.ComputeDocumentHash(Doc(("message", "Test"), (AtmoKeys.Sky, "halo_day stars=0.1 seed=7"), (AtmoKeys.Weather, "snow"))));
+        Assert.NotEqual(lit, VmapBuildCache.ComputeDocumentHash(Doc(("message", "Test"), (AtmoKeys.Sky, "halo_day sun_az=10"))));
+        Assert.Equal(plain, VmapBuildCache.ComputeDocumentHash(Doc(("message", "Test"), (AtmoKeys.Sky, "halo_day"), (AtmoKeys.Light, SkyLighting.KeepMapLight))));
+        // The external compiler does not know these skies.
+        Assert.Equal(VmapBuildCache.ComputeDocumentHash(Doc((MapLighting.Key, "q3map2"))),
+            VmapBuildCache.ComputeDocumentHash(Doc((MapLighting.Key, "q3map2"), (AtmoKeys.Sky, "halo_day"))));
     }
 
     [Fact]

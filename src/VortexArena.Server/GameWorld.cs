@@ -330,6 +330,12 @@ public sealed class GameWorld
     /// <summary>The current map name (set by the host before <see cref="Boot"/>); drives the rotation cursor.</summary>
     public string MapName { get; set; } = "";
 
+    /// <summary>[T63] Replay mode: the world hosts a demo playback rather than a live match. Match logic is inert
+    /// (no warmup, bots, rounds, damage, vote, end-of-match/intermission/map-rotation — see <see cref="OnStartFrame"/>
+    /// / <see cref="OnEndFrame"/>); the per-client observer movement step still runs so a viewer free-flies, and the
+    /// recorded entities are injected via <c>ServerNet.ReplaySource</c> instead of a live world scan.</summary>
+    public bool ReplayMode { get; set; }
+
     /// <summary>
     /// The map's background music track (QC cdtrack / worldspawn .music / worldspawn .noise). Populated by
     /// <see cref="ApplyWorldspawn"/> from the BSP entity lump, or set by the host from the mapinfo file before
@@ -1603,7 +1609,7 @@ public sealed class GameWorld
         // QC Join_Try play-ban gate (server/client.qc): a client on g_playban_list (forced-spectate, e.g. set by
         // the kick_teamkiller default branch or the `playban` command) may not join — so it can't press fire /
         // autojoin back into the match. Bans lives in the Server layer; ClientManager consults it via this seam.
-        Clients.ForcedSpectate = Bans.IsPlayBanned;
+        Clients.ForcedSpectate = p => ReplayMode || Bans.IsPlayBanned(p);   // whoever watches a recording stays a watcher
 
         // kick_teamkiller: the mutator detects on the Common PlayerDies path but its three punitive actions
         // (force-spectate, kick, IP-ban) live in the Server layer. Inject them like Minigames.ObserverForcer so
@@ -1743,7 +1749,7 @@ public sealed class GameWorld
         (GameType as Race)?.BindSpawnSelection();
 
         // Demo: drive the engine recorder via the host hooks (left null until a host wires them).
-        if (Cvars.Bool("sv_autodemo"))
+        if (!ReplayMode && (Cvars.Bool("sv_autodemo") || Demo.AlsoRecord))
             Demo.OnMatchStart(MapName, GameType?.NetName ?? DefaultGameType, Clients.Players);
 
         // Client lifecycle: feed the connect/spawn/disconnect hooks into the §5 systems.
@@ -2436,6 +2442,13 @@ public sealed class GameWorld
 
     private void OnStartFrame()
     {
+        // [T63] Replay: the recorded match is injected (ServerNet.ReplaySource), not simulated — no match logic
+        // runs here (warmup, bots, anticheat, contents/fall damage, vote, deferred cmds, mutator hooks, announcer).
+        // The per-client observer movement (the free-fly viewer) lives in the sim's per-client move step, not this
+        // start-of-frame hook, so it keeps running; snapshots are built in ServerNet. The world is a kinematic stage.
+        if (ReplayMode)
+            return;
+
         Commands.PumpMatrix();
 
         // Apply any runtime balance change (g_balance_* set via console/script/vote) before the tick reads weapon
@@ -3388,32 +3401,38 @@ public sealed class GameWorld
         VortexArena.Common.Gameplay.VehicleCommon.GameStopped = GameStopped;
         VortexArena.Common.Gameplay.Scoring.GameScores.GameStopped = GameStopped;
 
-        // 1) gametype per-frame step (QC the gametype's StartFrame/CheckRules slice). MatchController.Tick
-        //    respawns due players (off Player.RespawnTime, set by the gametype's obituary handler) and keeps
-        //    the leader/limit authoritative. We respawn through ClientManager so PlayerSpawn fires.
-        DriveGametypeFrame();
-
-        // 2) round flow (QC round_handler think) — only for round-based modes that called EnableRounds.
-        if (Rounds is not null)
+        // [T63] Replay: skip ALL match progression (respawns, round flow, end-of-match/intermission/map-rotation)
+        // so the recorded playback never tears itself down or rotates the map. Recorded entities are injected by
+        // ServerNet.ReplaySource; the observer's own movement + snapshots are unaffected (they run elsewhere).
+        if (!ReplayMode)
         {
-            Rounds.GameStartTime = GameStartTime;
-            Rounds.IntermissionRunning = Intermission.Running;
-            // QC: the round's canRoundStart/canRoundEnd callbacks (the gametype's CheckTeams/CheckWinner) read the
-            // live roster each frame — feed it to the active round-based gametype BEFORE the handler polls them.
-            _roundPrep?.Invoke();
-            Rounds.Think();
-            // QC Announcer_Countdown:62-69 — when the round can't start (round_starttime == -1) show "Round cannot
-            // start" once, then kill the countdown line + title. Detect the rising edge of the -1 state here (the
-            // announcer is server-side) and re-arm once the handler leaves it (a fresh countdown re-arms).
-            BroadcastRoundStop(Rounds.RoundStartTime == -1f);
-            // Mirror the live handler's round timing into the gametype's own RoundHandler so the gametype's
-            // CheckWinner / overtime reads (e.g. CA's round-timelimit stalemate, Onslaught's overtime decay) see
-            // the same round_endtime / rounds_played the live handler advanced (QC round_handler_GetEndTime()).
-            _roundSync?.Invoke();
-        }
+            // 1) gametype per-frame step (QC the gametype's StartFrame/CheckRules slice). MatchController.Tick
+            //    respawns due players (off Player.RespawnTime, set by the gametype's obituary handler) and keeps
+            //    the leader/limit authoritative. We respawn through ClientManager so PlayerSpawn fires.
+            DriveGametypeFrame();
 
-        // 3) end-of-match check + intermission (QC CheckRules_World → NextLevel, then IntermissionThink).
-        CheckRulesAndIntermission();
+            // 2) round flow (QC round_handler think) — only for round-based modes that called EnableRounds.
+            if (Rounds is not null)
+            {
+                Rounds.GameStartTime = GameStartTime;
+                Rounds.IntermissionRunning = Intermission.Running;
+                // QC: the round's canRoundStart/canRoundEnd callbacks (the gametype's CheckTeams/CheckWinner) read the
+                // live roster each frame — feed it to the active round-based gametype BEFORE the handler polls them.
+                _roundPrep?.Invoke();
+                Rounds.Think();
+                // QC Announcer_Countdown:62-69 — when the round can't start (round_starttime == -1) show "Round cannot
+                // start" once, then kill the countdown line + title. Detect the rising edge of the -1 state here (the
+                // announcer is server-side) and re-arm once the handler leaves it (a fresh countdown re-arms).
+                BroadcastRoundStop(Rounds.RoundStartTime == -1f);
+                // Mirror the live handler's round timing into the gametype's own RoundHandler so the gametype's
+                // CheckWinner / overtime reads (e.g. CA's round-timelimit stalemate, Onslaught's overtime decay) see
+                // the same round_endtime / rounds_played the live handler advanced (QC round_handler_GetEndTime()).
+                _roundSync?.Invoke();
+            }
+
+            // 3) end-of-match check + intermission (QC CheckRules_World → NextLevel, then IntermissionThink).
+            CheckRulesAndIntermission();
+        }
 
         // 4) QC anticheat_endframe: advance the global evade phase walk (server/anticheat.qc). Base's endframe
         // also runs FOREACH_CLIENT(it.fixangle, anticheat_fixangle(it)) as a catch-all for forced view changes,

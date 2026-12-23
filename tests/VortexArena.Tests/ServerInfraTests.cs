@@ -895,6 +895,21 @@ public class ServerInfraTests
         Assert.True(stopped);
     }
 
+    [Fact]
+    public void Demo_AlsoRecordNamesTheMatch()
+    {
+        Cvars.Set("sv_autodemo", "0");
+        var started = new System.Collections.Generic.List<string>();
+        var demo = new DemoControl { StartRecording = started.Add };
+        demo.OnMatchStart("boil", "dm", System.Array.Empty<Player>());
+        Assert.False(demo.Recording);               // neither the server nor the player asked for one
+
+        (demo.AlsoRecord, demo.NameMatch) = (true, map => $"auto/{map}");
+        demo.OnMatchStart("boil", "dm", System.Array.Empty<Player>());
+        Assert.True(demo.Recording);
+        Assert.Equal(new[] { "auto/boil" }, started);
+    }
+
     // ===================================================================================== map rotation
 
     [Fact]

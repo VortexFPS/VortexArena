@@ -30,9 +30,6 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         new("Settings", SettingsPage.Tabs()),
     };
 
-    /// <summary>A page with nothing to show yet is left out: there is no demo tab before there are demos.</summary>
-    private static bool Shown(int tab, int sub) => Tabs[tab].Pages[sub].Title != "Demos" || DemosPage.Any;
-
     /// <summary>Page to open on, as "tab" or "tab/page" ("settings/audio"); "title" for the title screen. Used once.</summary>
     public static string? OpenAt;
     private static bool _titleSeen;
@@ -277,7 +274,6 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         bar.AddChild(row);
         for (int i = 0; i < Tabs[_tab].Pages.Length; i++)
         {
-            if (!Shown(_tab, i)) continue;
             int at = i;
             string text = Localization.Tr(Tabs[_tab].Pages[i].Title);
             var t = new VxItem(0f, SubBar, x =>
@@ -326,7 +322,6 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     private void GoPage(int tab, int sub, bool instant = false)
     {
         _titleSeen = true;
-        for (int n = Tabs[tab].Pages.Length; n > 0 && !Shown(tab, sub); n--) sub = (sub + 1) % Tabs[tab].Pages.Length;
         if (tab == _tab && sub == _sub && _page is not null)
             return;
         (_tab, _sub, _lastSub[tab]) = (tab, sub, sub);
@@ -400,7 +395,6 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         if (pages && _tab >= 0 && Tabs[_tab].Pages.Length > 1)
         {
             int n = Tabs[_tab].Pages.Length, sub = Mathf.PosMod(_sub + by, n);
-            while (!Shown(_tab, sub)) sub = Mathf.PosMod(sub + by, n);
             GoPage(_tab, sub);
         }
         else

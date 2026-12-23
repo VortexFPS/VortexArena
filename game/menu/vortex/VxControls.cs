@@ -331,7 +331,7 @@ public partial class VxCheck : VxItem
         _text = translate ? Localization.Tr(text) : text;
         _icon = icon;
         On = on;
-        CustomMinimumSize = new Vector2(Vx.Width(_text, Vx.Face.Semi, 19f) + Vx.F(icon is null ? 34f : 62f), Vx.F(h));
+        CustomMinimumSize = new Vector2(Vx.Width(_text, Vx.Face.Semi, 19f) + Vx.F(icon is null ? 40f : 70f), Vx.F(h));
         OnPress = () => { On = !On; QueueRedraw(); changed(On); };
     }
 

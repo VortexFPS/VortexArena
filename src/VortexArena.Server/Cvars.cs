@@ -625,9 +625,12 @@ public static class Cvars
         new("timelimit_max", "60"),
 
         // ---- demo recording (engine sv_autodemo; host-driven) ----
-        new("sv_autodemo", "0", "record a server demo of the whole match"),
-        new("sv_autodemo_perclient", "0", "record a per-client demo (0=off,1=players,2=all)"),
-        new("sv_autodemo_perclient_discardable", "0", "per-client demos may be auto-deleted"),
+        // Off for servers, as in Xonotic: a dedicated server would fill its disk. A player's own hosted matches are
+        // recorded through cl_autodemo instead (DemoControl.AlsoRecord), which also deletes the oldest ones.
+        new("sv_autodemo", "0", Save, "record a server demo of every match to demos/ (nothing deletes them)"),
+        new("sv_autodemo_perclient", "0", Save, "record a per-client demo (0=off,1=players,2=all)"),
+        new("sv_autodemo_perclient_discardable", "0", Save, "per-client demos may be auto-deleted"),
+        new("demo_keyframe_interval", "144", Save, "demo keyframe cadence in ticks (~2s @ 72Hz) — file size vs seek latency"),
 
         // ---- world-item pickups (T35: common/items/* + server/items/items.qc; values from balance-xonotic.cfg
         //      + _all.cfg). Gametype item filters and the weapon-arena gate handle the default -1.

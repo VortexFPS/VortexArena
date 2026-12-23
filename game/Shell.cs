@@ -96,6 +96,9 @@ public partial class Shell : Node
     /// would make this flag inert here, so it follows the port's <c>--cvar</c> convention (CLI is the last word)
     /// instead. Deliberate divergence — see docs/RUNNING.md.</summary>
     public int BootMaxPlayers { get; set; }
+    /// <summary>[T63] <c>--playdemo &lt;path&gt;</c>: boot straight into a demo replay (a ReplayMode listen server +
+    /// free-fly observer), bypassing the menu. Path is a <c>.xgd</c> (OS path, or <c>user://[demos/]</c> relative).</summary>
+    public string? PlayDemoPath { get; set; }
 
 #if VA_BOTPLAYER
     /// <summary>Bot-player harness (CLI <c>--bot-player</c>): drive the LOCAL player from a bot brain so an
@@ -521,7 +524,9 @@ public partial class Shell : Node
             GD.Print("[bot-player] --bot-player: the local player will be driven by a bot brain.");
 #endif
 
-        if (!string.IsNullOrWhiteSpace(ConnectAddress))
+        if (!string.IsNullOrWhiteSpace(PlayDemoPath))
+            StartReplay(PlayDemoPath!);                     // --playdemo <path>: demo replay (ReplayMode + free-fly)
+        else if (!string.IsNullOrWhiteSpace(ConnectAddress))
             ConnectToServer(ConnectAddress!);               // --connect <addr>: join a real server
         else if (!string.IsNullOrWhiteSpace(LegacyConnectAddress))
         {
@@ -710,6 +715,7 @@ public partial class Shell : Node
         MenuCommand.Connect = OnConnect;
         MenuCommand.PlayDemo = (path, timedemo) =>
         {
+            if (path.EndsWith(Net.DemoFiles.Extension, StringComparison.OrdinalIgnoreCase)) { StartReplay(path); return; }
             if (MenuState.Vfs is { } files)
                 StartLegacySession(path, null, path, files, timedemo);
         };
@@ -1337,6 +1343,46 @@ public partial class Shell : Node
         _netGame = net;
 
         // Wait for the loading screen to actually be PAINTED before kicking off the blocking connect.
+        await WaitForFramePainted();
+        if (_netGame != net) return; // abandoned: TeardownGame was called while we awaited
+
+        AddChild(net);
+    }
+
+    /// <summary>
+    /// [T63] Boot a DEMO REPLAY: a <see cref="VortexArena.Server.GameWorld.ReplayMode"/> listen server playing back
+    /// <paramref name="demoPath"/>, with the local client self-connected as a free-flying observer
+    /// (demo-replay-and-spectator.md §10). The <c>--playdemo</c> entry; the Demos-menu Play button routes here too.
+    /// Map/gametype are read from the demo header inside <c>NetGame.ConfigureReplay</c>.
+    /// </summary>
+    public async void StartReplay(string demoPath)
+    {
+        Log.Info($"[Shell] replaying demo: {demoPath}");
+        TeardownGame();
+        ShowLoadingScreen("");
+
+        // Hide the menu (unfreeze + capture mouse) so the loading screen owns the screen during the blocking load.
+        EnterMatchView();
+
+        var net = new VortexArena.Game.Net.NetGame
+        {
+            Name = "Replay",
+            ProcessMode = ProcessModeEnum.Always, // the hosted replay server keeps ticking under the pause menu
+        };
+        // ConfigureReplay reads the demo header (map/gametype) up front and refuses an unreadable file —
+        // return to the menu instead of booting a broken session.
+        if (!net.ConfigureReplay(VortexArena.Game.Net.NetGame.ResolveDemoPath(demoPath),
+                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars))
+        {
+            net.QueueFree();
+            ReturnToMainMenu();
+            return;
+        }
+        net.LoadingScreen = _loadingScreen;
+        net.DismissLoadingScreen = DismissLoadingScreen;
+        WireConsoleToNet(net);
+        _netGame = net;
+
         await WaitForFramePainted();
         if (_netGame != net) return; // abandoned: TeardownGame was called while we awaited
 

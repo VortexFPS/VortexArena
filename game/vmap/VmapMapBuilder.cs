@@ -2205,7 +2205,9 @@ public static partial class VmapMapBuilder
             _cut.Clear();
             _cut.TrimExcess();
             _cutSource = _mapSource = null;
-            _tangents = null;
+            // A cell lit from the atlas is packed again when a decoration covers some of its faces, so it keeps them.
+            if (LightmapAtlasPage < 0)
+                _tangents = null;
             _remap.Clear();
             _remap.TrimExcess();
             Positions.TrimExcess();
@@ -2461,7 +2463,7 @@ public static partial class VmapMapBuilder
                 // Atlas-lit surfaces place lightmap/deluxemap coordinates in UV2 and, when painted with an F2
                 // blend map, carry blend-atlas UVs in CUSTOM1.xy so both atlases coexist cleanly.
                 arrays[(int)Mesh.ArrayType.TexUV2] = LightmapUvs.ToArray();
-                arrays[(int)Mesh.ArrayType.Tangent] = _tangents ?? BuildTangents();
+                arrays[(int)Mesh.ArrayType.Tangent] = _tangents ??= BuildTangents();
                 if (hasBlendUvs)
                 {
                     var blendCustom = new float[Positions.Count * 2];

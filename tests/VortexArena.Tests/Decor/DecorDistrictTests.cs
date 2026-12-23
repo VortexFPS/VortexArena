@@ -241,6 +241,41 @@ public sealed class DecorDistrictTests(ITestOutputHelper log)
         Assert.True(right > all * .9f, $"{right} of {all}");
     }
 
+    /// <summary>With four bases and two styles, a style says nothing about the side: a wall that changes style keeps its team's colour.</summary>
+    [Fact]
+    public void MoreTeamsThanStylesKeepEveryWallInItsOwnColour()
+    {
+        string pack = Path.Combine(TestPaths.Data, "maps", "runningmanctf.pk3");
+        if (!File.Exists(pack)) { log.WriteLine(TestPaths.NoMapsReason); return; }
+        using var archive = System.IO.Compression.ZipFile.OpenRead(pack);
+        using var file = archive.GetEntry("maps/runningmanctf.bsp")!.Open();
+        using var bytes = new MemoryStream();
+        file.CopyTo(bytes);
+        var doc = BspToVmap.Import(VortexArena.Formats.Bsp.BspReader.Read(bytes.ToArray()), "runningmanctf");
+        // Two more bases, each at the start point farthest from the ones there are.
+        var bases = DecorTeams.Find(doc).Select(b => b.Origin).ToList();
+        var starts = doc.Entities.Where(e => e.ClassName.StartsWith("info_player", StringComparison.Ordinal)).Select(e => e.Origin()).ToArray();
+        foreach (int team in new[] { 3, 4 })
+        {
+            var spot = starts.MaxBy(s => bases.Min(b => Vector3.Distance(b, s)));
+            bases.Add(spot);
+            Point(doc, $"item_flag_team{team}", spot);
+        }
+        var map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc, map);
+        var plan = new DecorSolver.DistrictPlan(fields, map.Rooms.Where(r => !r.Ignored).Select(r => r.Id).ToHashSet(), Three[..2], DecorDistrictMode.Side, .6f);
+        Assert.Equal(4, fields.Teams!.Teams.Count);
+        Assert.True(plan.Halves, $"mixed {plan.Mixed}");
+        int right = 0, all = 0;
+        foreach (var run in map.Surfaces.Where(r => !r.Ignored && r.Area > 4096))
+        {
+            all++;
+            if (plan.Of(run) / 2 == fields.Teams.HalfAt(run.Center + run.Normal * 24)) right++;
+        }
+        log.WriteLine($"{right} of {all}");
+        Assert.True(right > all * .98f, $"{right} of {all}");
+    }
+
     /// <summary>Players know such a map by heart from one side, and expect to find the same rooms on the other.</summary>
     [Theory]
     [InlineData(true)]

@@ -101,7 +101,8 @@ public static partial class DecorSolver
             for (int c = 0; c < _districts.Length; c++) _colour[own + c] = c;
             if (Mode is DecorDistrictMode.Area or DecorDistrictMode.Side) Match(items, paint, q => own + _count * side[q]);
             // On an open map the style is the side, so a wall that takes the style from across the line takes the team colour too.
-            if (_halves && _districts.Length > _count)
+            // With more teams than styles one style serves two sides, and then the wall keeps the colour of its own.
+            if (_halves && _districts.Length > _count && _districts.Length / _count - 2 <= _count)
                 foreach (var i in items)
                     if (i.Quarter >= own && (i.Quarter - own) % _count is var c) i.Quarter = own + c + _count * (c + 1);
             var quarters = items.Select(i => i.Quarter).ToArray();

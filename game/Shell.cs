@@ -1471,8 +1471,8 @@ public partial class Shell : Node
             ProcessMode = ProcessModeEnum.Always,
             Address = address,
             DataDirectory = dataDir,
-            // Read-only: the session copies the player's name, colours, sensitivity and fov out of it and
-            // keeps its own store for everything the server and its program set.
+            // Read-only: the session copies the player's own settings out of it (LegacyPlayerCvars), follows them
+            // while it runs, and keeps its own store for everything the server and its program set.
             PlayerCvars = MenuState.Cvars,
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,

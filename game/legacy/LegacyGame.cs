@@ -292,8 +292,8 @@ public partial class LegacyGame : Node
                 return;
             }
             SeedFromPlayer();
-            if (PlayerCvars is { } playerAudio)
-                playerAudio.Changed += OnPlayerAudioVolumeChanged;
+            if (PlayerCvars is { } playerSettings)
+                playerSettings.Changed += OnPlayerSettingChanged;
             Log($"data {DataDirectory}: {_vfs.MountedPaths.Count} packages mounted, {engineCvars} engine cvars, default.cfg executed ({_interpreter.FilesExecuted} files, {_interpreter.AliasesDefined} aliases)");
         }
         else
@@ -765,7 +765,7 @@ public partial class LegacyGame : Node
     {
         if (!ConsoleState.IsOpen || _server is null || _shutDown || _failed || _session is null) return;
         if (PlayerCvars is not { } player || _cvars is not { } cvars || !cvars.Has(name) || name.StartsWith("legacy_", StringComparison.Ordinal)) return;
-        if (_shared is null && LegacyAudioCvars.IsVolumeSetting(name)) return; // handled by the audio bridge
+        if (_shared is null && (LegacyAudioCvars.IsVolumeSetting(name) || LegacyPlayerCvars.IsPlayerSetting(name))) return; // OnPlayerSettingChanged has it
         string value = player.GetString(name);
         if (value.Length > 512) return;
         foreach (char c in value)
@@ -812,9 +812,10 @@ public partial class LegacyGame : Node
 
     /// <summary>
     /// What crosses from the player's real configuration into the session, all of it read-only and all of
-    /// it here: the name, the shirt and pants colours, the mouse sensitivity and pitch direction, and the
-    /// field of view and audio volume preferences. (Key binds are consulted live, also read-only: <see cref="KeyBinding"/> and the bind
-    /// table's held buttons.) Everything else in the session is Xonotic's default.
+    /// it here: the name, the audio volumes, and every setting <see cref="LegacyPlayerCvars"/> lets through
+    /// that the player has changed (colours, mouse, view, crosshair, HUD, chat, particles). The same settings
+    /// follow live: <see cref="OnPlayerSettingChanged"/>. (Key binds are consulted live, also read-only:
+    /// <see cref="KeyBinding"/> and the bind table's held buttons.) Everything else in the session is Xonotic's default.
     /// </summary>
     private void SeedFromPlayer()
     {
@@ -826,18 +827,23 @@ public partial class LegacyGame : Node
             session.Set("_cl_name", name);
             session.Set("name", name);
         }
+        // These always cross, changed or not.
         foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
-            if (player.Has(cvar) && player.GetString(cvar) is { Length: > 0 } value && float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float number) && float.IsFinite(number))
-                session.Set(cvar, value);
+            LegacyPlayerCvars.Copy(player, session, cvar);
+        int copied = 0;
         foreach (string cvar in player.Names)
+        {
             LegacyAudioCvars.Copy(player, session, cvar);
+            if (player.IsModified(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
+        }
+        Log($"{copied} of the player's own settings copied into the session");
     }
 
-    private void OnPlayerAudioVolumeChanged(string name)
+    private void OnPlayerSettingChanged(string name)
     {
         if (_shutDown || _failed || _shared is not null || PlayerCvars is not { } player || _cvars is not { } session)
             return;
-        LegacyAudioCvars.Copy(player, session, name);
+        if (!LegacyAudioCvars.Copy(player, session, name)) LegacyPlayerCvars.Copy(player, session, name);
     }
 
     /// <summary>"host" or "host:port" (the last colon, when a port number follows it).</summary>
@@ -2264,7 +2270,7 @@ public partial class LegacyGame : Node
             if (PlayerCvars is { } nativeCvars)
             {
                 nativeCvars.Changed -= OnNativeCvarTyped;
-                nativeCvars.Changed -= OnPlayerAudioVolumeChanged;
+                nativeCvars.Changed -= OnPlayerSettingChanged;
             }
             if (_server is { } server)
             {

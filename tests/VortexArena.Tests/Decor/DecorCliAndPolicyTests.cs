@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Text;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Decor;
 using VortexArena.Engine.Collision;
 using VortexArena.Formats.Vmap;
@@ -181,6 +182,59 @@ public sealed class DecorCliAndPolicyTests
         fields[MapLighting.Key] = "enhanced 32 3 2 1";
         doc.Brushes.RemoveAt(0);
         Assert.Null(Load());
+    }
+
+    // The two rooms with an opening to the sky over the side room.
+    private static VmapDocument BuildOpenArena(string sky)
+    {
+        var doc = BuildTwoRoomArena();
+        doc.Brushes.RemoveAll(b => b.Faces.Any(f => f.Plane.Normal.Z < 0 && f.Plane.Dist == -224f));
+        doc.Brushes.Add(MakeBox(doc.NextBrushId(), new(-32, -32, 224), new(416, 416, 256)));
+        var open = MakeBox(doc.NextBrushId(), new(416, -32, 224), new(800, 416, 256), "textures/skies/test");
+        foreach (var face in open.Faces) face.SurfaceFlags |= VmapGeometryBuilder.SurfaceSky;
+        doc.Brushes.Add(open);
+        doc.Worldspawn()!.Fields[AtmoKeys.Sky] = sky;
+        return doc;
+    }
+
+    [Fact]
+    public void MapLighting_SkyLightsOpenGroundAndCastsShadows()
+    {
+        // The sun stands to the east at half height, so the 224 unit wall shades the eastern half of the side room.
+        var doc = BuildOpenArena("clear_noon sun_az=0 sun_el=45");
+        var fields = doc.Worldspawn()!.Fields;
+        foreach (string settings in new[] { "enhanced 32 32 0 0", "enhanced 32 0 0 0 0" })
+        {
+            fields[MapLighting.Key] = settings;
+            var bake = new MapBake(doc);
+            float Floor(float x) => bake.Sample(new(x, 192, 0), Vector3.UnitZ).Light.X;
+            float sunny = Floor(480), shaded = Floor(700), indoors = Floor(96);
+            Assert.True(sunny > shaded * 1.4f && shaded > indoors * 2f, $"{settings}: {sunny} {shaded} {indoors}");
+            Assert.InRange(sunny, .3f, 1.2f);
+            fields[AtmoKeys.Light] = SkyLighting.KeepMapLight;
+            Assert.True(new MapBake(doc).Sample(new(480, 192, 0), Vector3.UnitZ).Light.X < shaded);
+            fields.Remove(AtmoKeys.Light);
+        }
+    }
+
+    [Fact]
+    public void DecorationTakesItsDaylightFromTheProceduralSky()
+    {
+        var doc = BuildOpenArena("clear_noon sun_az=0 sun_el=45");
+        var catalog = LoadShippedCatalog();
+        Assert.True(catalog.TryGetById("jungle_ruin", out var theme));
+        DecorReviewSettings.Configure(doc, theme);
+        var map = MapInterpreter.Interpret(doc);
+        var noon = DecorSolver.Solve(doc, map, theme!).EffectiveVariant;
+        Assert.InRange(Vector3.Distance(noon.SunDirection, SkyRadiance.Direction(0, 45)), 0, .001f);
+        doc.Worldspawn()!.Fields[AtmoKeys.Sky] = "clear_noon sun_az=0 sun_el=2";
+        var dusk = DecorSolver.Solve(doc, map, theme!).EffectiveVariant;
+        Assert.True(dusk.SunColor.X / dusk.SunColor.Z > noon.SunColor.X / noon.SunColor.Z);
+        doc.Worldspawn()!.Fields[AtmoKeys.Light] = SkyLighting.KeepMapLight;
+        var own = DecorSolver.Solve(doc, map, theme!).EffectiveVariant;
+        doc.Worldspawn()!.Fields.Remove(AtmoKeys.Sky);
+        Assert.Equal(DecorSolver.Solve(doc, map, theme!).EffectiveVariant.SunColor, own.SunColor);
+        Assert.NotEqual(noon.SunDirection, own.SunDirection);
     }
 
     [Fact]

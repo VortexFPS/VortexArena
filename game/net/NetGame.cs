@@ -4909,6 +4909,7 @@ public sealed partial class NetGame : Node3D
         if (_shutDown)
             return;
         _shutDown = true;
+        DetachAtmosphere();
         if (_worldEnv is not null)
             Client.SceneLightingSettings.Detach(_worldEnv);
 
@@ -5155,7 +5156,10 @@ public sealed partial class NetGame : Node3D
             return;
 
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.process")) // [profiling] whole-method cost
+        {
             ProcessNetGameCore(delta);
+            UpdateAtmosphere();
+        }
 
         if (!_shutDown && !_dedicatedNoClient && !_connectFailed)
             PumpManagedChildren(delta);
@@ -7996,6 +8000,7 @@ public sealed partial class NetGame : Node3D
         RefreshEditorWorld();
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights) && _camera is not null)
         {
+            SyncSkySun();
             _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f);
             // Per-frame, not once at build: the environment is owned by the WorldEnvironment NODE (_worldEnv),
             // which may not exist yet when the first world is built, and the GI/ambient cvars are things a
@@ -8171,6 +8176,10 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.CommandSink ??= line => Menu.MenuState.Interp?.ExecuteLine(line);
             _editorHudShell.ClearMeasureCallback ??= () => _editor?.ClearMeasurePoints();
             _editorHudShell.ApplyInspectorOp ??= ApplyEditorInspectorOp;
+            _editorHudShell.ReadGameFile ??= ReadAtmosphereFile;
+            // A new sky or weather needs none of the rebuilding that other edits do.
+            _editorHudShell.AtmospherePanel.CommitOp ??= op => _editor?.CommitOp(op) == true;
+            _editorHudShell.AtmospherePanel.MapSun ??= MapSunOfEditedMap;
             _editorHudShell.FocusSelectionCallback ??= FocusEditorSelection;
             _editorHudShell.ControllerProvider ??= () => _editor;
             _editorHudShell.FlyToCallback ??= (pos, lookAt) => MoveEditorCameraTo(pos, lookAt);
@@ -10118,7 +10127,8 @@ public sealed partial class NetGame : Node3D
             BakePhase = Vmap.EditorLightBake.ProgressPhase,
             ApplyRemaining = Vmap.VmapMapBuilder.RecolorRemaining,
             ApplyTotal = Vmap.VmapMapBuilder.RecolorTotal,
-            ShadowsStale = _lighting.Path == LightingPath.Legacy && _bakedShadowsStale,
+            ShadowsStale = _lighting.Path == LightingPath.Legacy
+                && (_bakedShadowsStale || baked && _editorLights!.SkySignature != _bakedSky),
 
             CanUndo = canUndo,
             UndoLabel = undoLabel,
@@ -11030,6 +11040,7 @@ public sealed partial class NetGame : Node3D
                         _pendingBounce = atlasBounce;
                         _pendingBounces = atlasBounces;
                         _atlasBakePending = true;
+                        _bakedSky = _editorLights.SkySignature;
                         _bakedShadowsStale = true;
                     }
 
@@ -11103,6 +11114,7 @@ public sealed partial class NetGame : Node3D
                 Vmap.EditorLightBake.Deferred = true;
                 Vmap.EditorLightBake.BeginCapture(1 << 20);
                 _bakePending = true;
+                _bakedSky = _editorLights.SkySignature;
             }
         }
 
@@ -11420,7 +11432,7 @@ public sealed partial class NetGame : Node3D
             }
 
             var defs = VortexArena.Formats.Vmap.EntityDefs.Parse(
-                _assets.Vfs.ReadText(VortexArena.Formats.Vmap.EntityDefs.VirtualPath));
+                _assets.Vfs.ReadText(VortexArena.Formats.Vmap.EntityDefs.VirtualPath)).WithOwnEntities();
             _editor.Defs = defs;
             VortexArena.Common.Diagnostics.Log.Info($"editor: {defs.Count} entity classes loaded");
         }
@@ -16279,6 +16291,7 @@ public sealed partial class NetGame : Node3D
 
         _worldEnv = env; // kept so a pure client can swap in the real map's sky/fog/tint once its BSP loads (ApplyMapSky)
         AddChild(new WorldEnvironment { Name = "WorldEnvironment", Environment = env });
+        AttachAtmosphere();
     }
 
     /// <summary>
@@ -16330,6 +16343,8 @@ public sealed partial class NetGame : Node3D
         // here (and a later r_sky 1 would restore the boot-time procedural sky instead of the map one).
         Client.SceneLightingSettings.NoteSkyChanged(_worldEnv.Sky);
         Client.SceneLightingSettings.NoteMapSettingsChanged(ResolveClientMapSettings(info, _gametype));
+        _atmosphere?.ReleaseFog();
+        ReadMapAtmosphere();
         if (LightingBsp is not null)
         {
             VortexArena.Game.MapLoader.ApplyMountedMapFog(_worldEnv, LightingBsp, info?.Fog);
@@ -16377,6 +16392,7 @@ public sealed partial class NetGame : Node3D
         _lastServerFog = client.ServerFog;
         if (!MapFogSettings.TryParse(client.ServerFog, out var fog))
             return;
+        _atmosphere?.ReleaseFog();
         VortexArena.Game.MapLoader.ApplyMapFog(_worldEnv, fog);
         Client.SceneLightingSettings.NoteMapFogChanged();
     }

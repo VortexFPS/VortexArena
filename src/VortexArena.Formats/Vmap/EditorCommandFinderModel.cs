@@ -351,6 +351,11 @@ public static class EditorCommandFinderModel
         Add("decor.compare", "Decorate: Compare Original Map", "Decorate", "Compare the decorated view against the original undecorated map geometry.", "editor_decor_compare", EditorIconId.ActionShowAll, "decorate compare original before after split c v");
         Add("decor.pin", "Decorate: Pin Selected Piece", "Decorate", "Pin or unpin the selected decoration piece so it survives seed re-rolls and style switches.", "editor_decor_pin", EditorIconId.ActionSnap, "decorate pin lock piece p");
 
+        // ---- Sky & Weather ----
+        Add("atmosphere.sky", "Sky & Weather: Choose a Sky", "Map", "Give the map a procedural sky and adjust its sun, clouds, landscape and planets.", "editor_atmosphere sky", EditorIconId.SkyWeather, "skybox sky sun clouds mountains island planet space nebula ring night day");
+        Add("atmosphere.weather", "Sky & Weather: Choose the Weather", "Map", "Add rain, snow, ash, fog or a storm to the map.", "editor_atmosphere weather", EditorIconId.SkyWeather, "weather rain snow ash fog storm lightning puddles wind acid dust");
+        Add("atmosphere.time", "Sky & Weather: Weather over Time", "Map", "Let the weather of the map change in a loop.", "editor_atmosphere time", EditorIconId.SkyWeather, "weather cycle change dynamic storm loop");
+
         // ---- Map & Playtest ----
         Add("map.check", "Check Map Problems", "Map", "Run the live map checker and toggle the clickable Problems panel.", "editor_check_map", EditorIconId.StatusWarning, "problems checker leaks spawns steps doorways lights jumppads");
         Add("map.save", "Save Map", "Map", "Save the current .vmap document to disk.", "editor_save", EditorIconId.ActionSave, "write disk ctrl+s");

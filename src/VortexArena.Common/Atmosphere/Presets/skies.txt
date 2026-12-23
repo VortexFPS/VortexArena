@@ -1,0 +1,209 @@
+# The shipped skies. [id] Title | Category | Description, then key=value pairs. SkySchema.cs lists every key.
+# "from=id" starts from an earlier preset. Yaw 20 to 40 is where a picture of the sky looks, so the main sight is there.
+
+# ---- Open skies --------------------------------------------------------------------------------------------
+[clear_noon] Clear Noon | Open skies | Deep blue sky with a few small clouds over rolling grassland.
+land=terrain relief=350 range_near=6 ridges=0.2 erosion=0.3 eye=70 sun_el=58 sun_az=95 cloud_cover=0.18 cloud_base=1.8 cloud_depth=0.9 cirrus=0.25 trees=0.35
+
+[fair_weather] Fair Weather | Open skies | Bright day with tall white cumulus clouds.
+from=clear_noon seed=4 sun_el=40 sun_az=110 cloud_cover=0.44 cloud_base=1.4 cloud_depth=2.4 cloud_scale=1.2 cirrus=0.15 green=0.85 trees=0.5
+
+[mares_tails] Mares' Tails | Open skies | Wide sky streaked with high ice clouds.
+from=clear_noon seed=9 sun_el=32 sun_az=70 cloud_cover=0.06 cirrus=0.85 haze=0.7
+
+[golden_hour] Golden Hour | Open skies | Low warm sun and long shadows under scattered cloud.
+from=clear_noon seed=12 relief=700 sun_el=7 sun_az=48 cloud_cover=0.34 cloud_depth=1.4 cirrus=0.4 haze=1.6 exposure=1.25 mist=0.25
+
+[crimson_sunset] Crimson Sunset | Open skies | Red light on the undersides of broken cloud.
+from=clear_noon seed=21 relief=900 range_near=8 air=1.5 sun_el=0.4 sun_az=28 cloud_cover=0.42 cloud_base=2.6 cloud_depth=0.8 cirrus=0.75 haze=1.4 exposure=1.9 saturation=1.15 mist=0.2
+
+[violet_dusk] Violet Dusk | Open skies | The sun is gone and the first stars are out.
+from=clear_noon seed=30 relief=1100 range_near=7 sun_el=-4 sun_az=24 sun_power=1.4 cloud_cover=0.14 cloud_base=3 cirrus=0.6 haze=0.9 exposure=6.5 stars=1 saturation=1.15 mist=0.3
+
+[pale_dawn] Pale Dawn | Open skies | Soft pink morning over a misty plain.
+from=clear_noon seed=33 relief=500 sun_el=4 sun_az=52 cloud_cover=0.22 cloud_base=3 cloud_depth=0.6 cirrus=0.5 haze=2.4 haze_tint=ffd9d2 exposure=1.45 mist=0.75 trees=0.6
+
+[grey_moor] Grey Moor | Open skies | Low grey cloud over dark hills.
+land=terrain relief=600 range_near=3 ridges=0.25 erosion=0.5 eye=60 seed=41 sun_el=38 sun_az=120 cloud_cover=0.93 cloud_base=0.9 cloud_depth=1.4 cloud_density=0.7 cloud_dark=0.35 cirrus=0 haze=3 haze_tint=dfe8f0 exposure=1.7 plants=4d5228 green=0.8 trees=0.15 mist=0.5 saturation=0.85
+
+[thunderheads] Thunderheads | Open skies | Black storm towers with a strip of light under them.
+land=terrain relief=300 range_near=6 ridges=0.3 eye=70 seed=47 sun_el=9 sun_az=60 cloud_cover=0.78 cloud_base=1.1 cloud_depth=5.5 cloud_scale=1.7 cloud_density=1.6 cloud_dark=0.75 cirrus=0.2 haze=1.8 exposure=1.35 wind=22 plants=5b6128
+
+[cloud_sea] Sea of Clouds | Open skies | The map floats high above an endless white cloud deck.
+eye=3000 cloud_base=-1.5 cloud_depth=1.1 cloud_cover=0.82 cloud_scale=1.1 cirrus=0.35 sun_el=30 sun_az=75 haze=0.6 stars=0.2 wind=14
+
+[cloud_sea_dusk] Cloud Sea at Dusk | Open skies | Orange light skims the top of the clouds.
+from=cloud_sea sun_el=3 sun_az=35 haze=1.2 cirrus=0.7 exposure=1.8 cloud_depth=1.4 saturation=1.12
+
+# ---- Worlds ------------------------------------------------------------------------------------------------
+[alpine_ring] Alpine Ring | Worlds | Snowy mountains surround a forested valley.
+land=terrain relief=3800 range_near=4.5 eye=220 snowline=1500 ridges=0.95 erosion=0.85 gap=0.15 trees=0.7 green=0.75 plants=3f5a2a rock=77746f rock2=8a8782 sun_el=34 sun_az=105 cloud_cover=0.28 cloud_base=3.4 cloud_depth=1.2 cirrus=0.3 haze=0.8 mist=0.2
+
+[alpine_dawn] Alpenglow | Worlds | First light turns the peaks pink above a dark valley.
+from=alpine_ring seed=7 sun_el=2.5 sun_az=140 exposure=2.1 haze=0.9 cirrus=0.5 cloud_cover=0.12 mist=0.6 saturation=1.15
+
+[winter_peaks] Winter Peaks | Worlds | Deep snow from the valley floor to the summits.
+from=alpine_ring seed=13 snowline=-150 sun_el=22 sun_az=95 trees=0.55 cloud_cover=0.2 haze=1 exposure=1.05 mist=0.25
+
+[pine_valley] Misty Pines | Worlds | Fog lies between forested hills.
+land=terrain relief=1100 range_near=1.2 land_scale=0.6 ridges=0.45 erosion=0.6 gap=0.1 eye=200 seed=18 green=1 trees=1 plants=33502a sun_el=22 sun_az=115 cloud_cover=0.3 cloud_base=2.2 haze=1.5 mist=0.6 exposure=1.25
+
+[green_highlands] Green Highlands | Worlds | Steep grassy mountains and a loch.
+land=terrain relief=1500 range_near=1.8 land_scale=0.8 ridges=0.6 erosion=0.9 eye=60 sea=8 seed=22 green=1 trees=0.12 plants=5a6e2c rock=5a5752 sun_el=36 sun_az=115 cloud_cover=0.5 cloud_base=1.5 cloud_depth=1.3 haze=1.3 waves=0.25 water=10303a mist=0.2
+
+[fjord] Fjord | Worlds | Cliffs drop straight into calm water.
+land=terrain relief=2300 range_near=2.6 land_scale=0.9 ridges=0.8 erosion=0.9 gap=0.35 eye=45 sea=190 seed=28 snowline=1500 green=0.75 trees=0.6 plants=3d5c2c rock=66625f sun_el=27 sun_az=100 cloud_cover=0.35 cloud_base=2.4 cloud_depth=0.9 waves=0.12 water=0a2f3a haze=1.1 mist=0.15
+
+[tropical_island] Tropical Island | Worlds | The map stands on a green island in a turquoise sea.
+land=terrain relief=950 range_near=0.7 land_scale=0.45 ridges=0.7 erosion=0.9 island=2.6 islets=0.55 sea=0 eye=80 seed=3 green=1 trees=0.75 plants=3f7a26 soil=e6d5a8 water=046474 rock=5c5048 sun_el=46 sun_az=110 cloud_cover=0.38 cloud_base=1.2 cloud_depth=1.6 haze=0.9 waves=0.3
+
+[island_sunset] Island Sunset | Worlds | The same kind of island with the sun on the water.
+from=tropical_island seed=6 sun_el=3 sun_az=30 cloud_cover=0.36 cloud_depth=1 cirrus=0.6 exposure=1.7 haze=1.5 saturation=1.1
+
+[archipelago] Archipelago | Worlds | Many rocky islands out to the horizon.
+from=tropical_island seed=15 island=1.1 relief=700 islets=1 eye=120 sun_el=32 sun_az=85 cloud_cover=0.3 plants=55702e soil=c9b58c
+
+[open_ocean] Open Ocean | Worlds | Nothing but water in every direction.
+land=terrain relief=0 island=0.02 sea=300 eye=50 seed=2 waves=0.45 water=06303f sun_el=38 sun_az=60 cloud_cover=0.4 cloud_base=1 cloud_depth=1.7 haze=1.1 mist=0
+
+[storm_ocean] Storm at Sea | Worlds | Heavy grey swell under a dark sky.
+from=open_ocean waves=1 water=0d2b30 sun_el=30 sun_az=80 cloud_cover=0.95 cloud_base=0.7 cloud_depth=3 cloud_dark=0.7 cirrus=0 haze=3.5 haze_tint=cfdce4 exposure=1.7 saturation=0.8 wind=30
+
+[red_canyon] Red Canyon | Worlds | Banded red mesas and buttes.
+land=terrain relief=900 range_near=1.4 land_scale=0.55 ridges=0.35 erosion=0.2 terraces=1 gap=0.4 eye=110 seed=26 rock=a4502c rock2=d08a58 soil=b8693e green=0.12 trees=0 plants=6a6a38 sun_el=24 sun_az=100 cloud_cover=0.16 cloud_base=2.8 cirrus=0.45 haze=1.1
+
+[great_dunes] Great Dunes | Worlds | Golden sand dunes to the horizon.
+land=terrain relief=250 range_near=9 dunes=1 eye=60 seed=31 soil=d8a566 rock=a8794c rock2=b98a5c green=0 trees=0 sun_el=18 sun_az=95 cloud_cover=0.03 cirrus=0.3 haze=1.7 haze_tint=ffe9cc
+
+[dune_dusk] Dune Dusk | Worlds | Red dunes in the last light.
+from=great_dunes seed=36 soil=c87a48 sun_el=4 sun_az=62 cirrus=0.7 cloud_cover=0.1 cloud_base=3.4 exposure=1.7 haze=1.5
+
+[stone_forest] Stone Forest | Worlds | Tall green rock pillars rise out of the fog.
+land=terrain relief=650 range_near=1.5 spires=0.9 ridges=0.4 erosion=0.6 eye=170 seed=38 green=1 trees=0.8 plants=3e6430 rock=7a756a rock2=948c7c sun_el=20 sun_az=95 cloud_cover=0.4 cloud_base=1.8 haze=1.6 mist=0.5 exposure=1.35
+
+[polar_lights] Polar Lights | Worlds | Green aurora over frozen mountains.
+land=terrain relief=1900 range_near=4 ridges=0.9 erosion=0.8 snowline=-150 trees=0.5 eye=90 seed=43 sun_kind=moon sun_power=0.03 sun_size=1.4 sun_color=c4d6ff sun_el=38 sun_az=130 exposure=3.4 aurora=1 stars=1.1 cloud_cover=0.05 cirrus=0 glow=0.12 haze=0.5
+
+[volcano_dusk] Volcano at Dusk | Worlds | A smoking volcano with lava on its slopes.
+land=terrain relief=1700 range_near=9 volcano=1 volcano_az=26 volcano_km=7.5 lava=0.35 eye=110 seed=50 green=0.1 trees=0 rock=2e2a29 rock2=3d3532 soil=3a3432 sun_el=1.5 sun_az=75 cloud_cover=0.18 cloud_base=4 cirrus=0.4 haze=1.7 exposure=1.9 wind=16 wind_az=100
+
+[volcanic_isle] Volcanic Isle | Worlds | A black island with an active crater in a warm sea.
+land=terrain relief=1100 range_near=3 volcano=1 volcano_az=32 volcano_km=3 lava=0.25 island=5 islets=0.3 sea=0 eye=60 seed=54 green=0.55 trees=0.5 plants=3f6a28 rock=33302e rock2=443d39 soil=2e2b2a water=07404c sun_el=30 sun_az=105 cloud_cover=0.25 cloud_base=2.4 haze=1.2 wind_az=110 wind=12
+
+[lava_fields] Lava Fields | Worlds | Cracked black crust with rivers of fire under ash cloud.
+land=terrain relief=1300 range_near=3.5 ridges=0.9 lava=1 eye=80 seed=57 green=0 trees=0 rock=231f1f rock2=332a28 soil=262120 sun_el=8 sun_az=70 sun_power=0.6 sun_color=ff9a60 cloud_cover=0.7 cloud_base=1.6 cloud_depth=1.8 cloud_dark=0.8 cloud_tint=9a8680 cloud_glow=8a2606 cirrus=0 haze=4 haze_tint=c8907a exposure=2.2 stars=0
+
+[sky_islands] Sky Islands | Worlds | Green islands float above the clouds.
+land=sky-islands eye=3000 cloud_base=-1.7 cloud_depth=1 cloud_cover=0.75 cirrus=0.3 sun_el=32 sun_az=110 green=1 trees=0.6 plants=4b7a2c rock=7a6654 rock2=96806a seed=5 haze=0.8
+
+[sky_islands_dusk] Sky Islands at Dusk | Worlds | Floating rock against a glowing horizon.
+from=sky_islands seed=14 sun_el=3 sun_az=48 exposure=1.8 cirrus=0.7 haze=1.3 saturation=1.12
+
+[frozen_isles] Frozen Isles | Worlds | Snow-capped floating islands in a pale sky.
+from=sky_islands seed=23 snowline=-50 rock=6a7280 rock2=8a94a4 green=0.2 sun_el=18 sun_az=80 cloud_cover=0.9 exposure=0.95 cirrus=0.6
+
+# ---- Cities ------------------------------------------------------------------------------------------------
+[neon_city] Neon City | Cities | The map stands among lit towers at night.
+land=city eye=190 tower=460 city=0.42 seed=8 sun_kind=moon sun_power=0.03 sun_size=1.6 sun_color=bcd0ff sun_el=42 sun_az=60 exposure=2 glow=0.5 glow_tint=3a3f66 haze=2.5 cloud_cover=0.45 cloud_base=1.8 cloud_glow=2a2030 stars=0.25 mist=0.3 city_tint=ffc27a neon=22c8ff
+
+[magenta_city] Magenta Nights | Cities | Pink and violet light in low cloud.
+from=neon_city seed=16 neon=ff2ea6 city_tint=ffb0c8 glow_tint=6a2a6a cloud_cover=0.45 cloud_base=1.1 cloud_glow=8a2464 haze_tint=ffb0e0 stars=0 mist=0.6 sun_power=0.05
+
+[city_dusk] City at Dusk | Cities | Towers against the last light.
+land=city eye=200 tower=420 city=0.38 seed=19 sun_el=-1.5 sun_az=32 sun_power=1.2 exposure=4.2 haze=1.8 cloud_cover=0.3 cloud_base=2.6 cirrus=0.7 neon=ff8a3a stars=0.4 mist=0.15
+
+[glass_city] Glass City | Cities | A clean business district by day.
+land=city eye=230 tower=520 city=0.06 seed=24 sun_el=36 sun_az=100 cloud_cover=0.35 cloud_base=1.8 haze=1.3 cirrus=0.3 mist=0.05
+
+[smog_city] Smog City | Cities | An orange industrial haze between grey towers.
+land=city eye=170 tower=380 city=0.3 seed=29 sun_el=16 sun_az=45 sun_color=ffd9a0 haze=8 haze_tint=e08a3a cloud_cover=0.85 cloud_base=1.4 cloud_tint=c0a080 cirrus=0 exposure=1.5 stars=0 mist=0.8 neon=ff5a28
+
+# ---- Night -------------------------------------------------------------------------------------------------
+[moonlit_clouds] Moonlit Clouds | Night | Silver edges on slow night clouds.
+from=fair_weather seed=11 sun_kind=moon sun_power=0.04 sun_size=1.8 sun_color=c8d8ff sun_el=36 sun_az=34 exposure=3 glow=0.16 stars=1 cloud_cover=0.36 cirrus=0.3
+
+[starry_desert] Starry Desert | Night | The Milky Way over dark dunes.
+from=great_dunes seed=44 sun_kind=moon sun_power=0.02 sun_size=1 sun_color=b8ccff sun_el=24 sun_az=160 exposure=5 glow=0.2 glow_tint=2a3c66 milkyway=1 milkyway_az=130 milkyway_tilt=70 stars=1.5 cirrus=0 cloud_cover=0 haze=0.5
+
+[moon_over_peaks] Moon over the Peaks | Night | A huge moon lights snowy mountains.
+from=alpine_ring seed=52 snowline=300 sun_kind=moon sun_power=0.1 sun_size=6 sun_color=d6e0ff sun_el=36 sun_az=30 exposure=2.6 glow=0.14 stars=1 cloud_cover=0.16 cirrus=0.2 mist=0.35 relief=3000
+
+[blood_moon] Blood Moon | Night | A red moon over bare hills.
+land=terrain relief=1100 range_near=3 ridges=0.8 eye=80 seed=59 green=0.1 trees=0.2 rock=3c3434 soil=443834 sun_kind=moon sun_power=0.09 sun_size=5 sun_color=ff5a38 sun_el=24 sun_az=28 exposure=3.4 glow=0.14 glow_tint=5a1c22 stars=0.8 cloud_cover=0.25 cloud_base=2 haze=2 mist=0.6
+
+# ---- Alien worlds ------------------------------------------------------------------------------------------
+[halo_day] Ring World | Alien worlds | The map stands inside a giant ring that arches over the sky.
+land=terrain relief=1100 range_near=2.5 land_scale=0.7 ridges=0.7 eye=60 sea=6 seed=10 green=0.9 trees=0.5 plants=4a6c30 halo=1 halo_az=26 halo_width=0.14 halo_lean=9 sun_el=40 sun_az=110 cloud_cover=0.24 cloud_base=1.8 haze=0.6 air=0.7 waves=0.2
+
+[halo_night] Ring World at Night | Alien worlds | The far side of the ring shines while the map is in the dark.
+from=halo_day seed=17 sun_el=-9 sun_az=165 sun_power=0.22 sun_size=0.8 exposure=5 glow=0.12 stars=1 milkyway=0.15 cloud_cover=0.12 haze=0.4
+
+[twin_suns] Twin Suns | Alien worlds | Two suns set over a sea of sand.
+from=great_dunes seed=20 sun_el=8 sun_az=22 sun_size=1.6 sun_color=ffe2b0 sun2_power=0.5 sun2_el=13 sun2_az=36 sun2_size=0.9 sun2_color=ff7a48 cirrus=0.5 exposure=1.05 haze=1.2 cloud_cover=0.08
+
+[red_planet] Red Planet | Alien worlds | Rust-coloured desert under a dusty pink sky.
+land=terrain relief=1200 range_near=3.5 ridges=0.45 terraces=0.4 craters=0.5 eye=70 seed=27 rock=7a4430 rock2=9c5c3e soil=a8603c green=0 trees=0 air=0.12 air_tint=c89a80 haze=5 haze_tint=e0a078 sun_el=24 sun_az=80 sun_size=0.4 sun_color=fff0e0 cloud_cover=0 cirrus=0.12 cloud_tint=f0c8a8 stars=0.1 exposure=1.1
+
+[acid_sea] Acid Sea | Alien worlds | A glowing green ocean under yellow cloud.
+land=terrain relief=1300 range_near=2.5 ridges=0.9 spires=0.35 island=3 islets=0.7 sea=0 eye=70 seed=34 water=5aa010 waves=0.35 rock=3a3c30 rock2=4c4e3a soil=5c6038 green=0 trees=0 air_tint=9ac060 haze=4 haze_tint=c8d870 sun_el=20 sun_az=48 sun_color=f4ffc0 cloud_cover=0.6 cloud_base=1.8 cloud_tint=c8d498 cirrus=0.2 exposure=1.15 mist=0.5
+
+[methane_lakes] Methane Lakes | Alien worlds | Dark lakes in thick orange air.
+land=terrain relief=700 range_near=2 ridges=0.4 eye=60 sea=16 seed=39 water=1c1208 waves=0.05 rock=5a4028 rock2=74542e soil=7c5a30 green=0 trees=0 air=0.5 air_tint=e0a050 haze=6 haze_tint=f0a848 sun_el=30 sun_az=50 sun_power=0.6 sun_size=0.3 cloud_cover=0.2 cloud_tint=f0c080 cirrus=0.3 exposure=1.9 mist=0.8 stars=0 p1_type=gas p1_size=20 p1_az=22 p1_el=32 p1_a=e0c090 p1_b=a07040 p1_ring=1 p1_tilt=16
+
+[crystal_valley] Crystal Valley | Alien worlds | Glowing crystals grow from dark ground at twilight.
+land=terrain relief=1500 range_near=3 ridges=0.95 crystals=0.9 crystal_tint=5a7cff eye=80 seed=45 rock=3a3648 rock2=4c465c soil=34303e green=0 trees=0 air_tint=9a80ff sun_el=6 sun_az=60 sun_color=ffc8e8 exposure=2 haze=1.4 haze_tint=d0b0ff cloud_cover=0.2 cloud_base=3 cirrus=0.6 stars=1 mist=0.5 p1_type=ice p1_size=13 p1_az=18 p1_el=33 p1_a=9ab8e0 p1_b=5a6ca0
+
+[giants_moon] Moon of a Giant | Alien worlds | A gas giant fills half the sky above a green moon.
+land=terrain relief=1500 range_near=2.8 land_scale=0.7 ridges=0.75 eye=70 sea=10 seed=53 green=1 trees=0.7 plants=2f6a50 sun_el=34 sun_az=95 air=0.6 haze=0.6 cloud_cover=0.22 cloud_base=2 p1_type=gas p1_size=62 p1_az=26 p1_el=27 p1_a=e8c8a0 p1_b=a8603c p1_tilt=14 p2_type=moon p2_size=3 p2_az=66 p2_el=34 waves=0.15 stars=0.3
+
+[ringed_sky] Ringed Sky | Alien worlds | A ringed planet over a violet jungle.
+land=terrain relief=1200 range_near=2 land_scale=0.6 ridges=0.7 spires=0.3 eye=110 seed=56 green=1 trees=0.9 plants=6a3c7c rock=4a4456 soil=6c5468 air_tint=6ac8d8 air=0.7 sun_el=26 sun_az=90 cloud_cover=0.25 cloud_tint=ffe0f4 haze=1 mist=0.5 p1_type=gas p1_size=34 p1_az=28 p1_el=36 p1_a=f0d8a8 p1_b=c88a5a p1_ring=1 p1_tilt=22 stars=0.3
+
+[pink_flats] Salt Flats | Alien worlds | White salt and shallow pink water under two moons.
+land=terrain relief=500 range_near=6 ridges=0.5 eye=50 sea=2 seed=61 soil=f0e4e4 rock=b08890 rock2=c8a0a4 green=0 trees=0 water=a85068 waves=0.03 air_tint=ff9ab0 air=0.8 sun_el=12 sun_az=70 haze=1.4 haze_tint=ffd0d8 cloud_cover=0.25 cloud_base=3.4 cloud_depth=0.7 cirrus=0.6 exposure=1.15 p1_type=moon p1_size=11 p1_az=20 p1_el=26 p1_a=e8c8c0 p1_b=a88080 p2_type=ice p2_size=4 p2_az=48 p2_el=35 p2_a=c0d8f0
+
+[ice_moon] Ice Moon | Alien worlds | An airless ice plain under a striped giant.
+land=terrain relief=600 range_near=3 ridges=1 erosion=0.2 craters=0.4 eye=60 seed=63 snowline=-200 snow=e4f0fa rock=8aa0b4 green=0 trees=0 air=0 haze=0 cloud_cover=0 cirrus=0 mist=0 sun_el=16 sun_az=130 sun_size=0.3 exposure=0.8 stars=1 milkyway=0.35 p1_type=gas p1_size=46 p1_az=24 p1_el=26 p1_a=e6d2b4 p1_b=a86a42 p1_tilt=12 p2_type=lava p2_size=3.5 p2_az=58 p2_el=30
+
+[lunar_plain] Lunar Plain | Alien worlds | Grey craters with the Earth in a black sky.
+land=terrain relief=900 range_near=4 ridges=0.15 erosion=0.1 craters=1 eye=50 seed=66 rock=6c6a68 rock2=7c7a76 soil=787470 green=0 trees=0 air=0 haze=0 cloud_cover=0 cirrus=0 mist=0 sun_el=18 sun_az=140 exposure=1.15 stars=0.9 milkyway=0.25 p1_type=earthlike p1_size=9 p1_az=24 p1_el=29 p1_a=4a6a30 p1_b=9a7c50 p1_tilt=23
+
+[molten_world] Molten World | Alien worlds | A newborn planet of lava under its broken moon.
+from=lava_fields seed=70 cloud_cover=0.35 cloud_base=3 haze=2.5 sun_power=0.6 sun_el=14 sun_az=80 stars=0.5 exposure=1.8 p1_type=lava p1_size=26 p1_az=26 p1_el=32 p1_a=ff5a14 p1_b=302422
+
+# ---- Space -------------------------------------------------------------------------------------------------
+[deep_space] Deep Space | Space | Stars and the band of the Milky Way.
+air=0 haze=0 cloud_cover=0 cirrus=0 sun_power=0.6 sun_el=30 sun_az=130 sun_size=0.3 stars=1.4 milkyway=1.3 milkyway_az=110 milkyway_tilt=55 nebula=0.35 nebula_a=5a4ac0 nebula_b=1f5a90
+
+[earth_orbit] Earth Orbit | Space | High above the Earth, with the Moon and the Sun.
+from=deep_space milkyway=0.35 sun_power=1 sun_el=24 sun_az=150 sun_size=0.55 p1_type=earthlike p1_size=105 p1_az=30 p1_el=-32 p1_a=3e5c28 p1_b=a48658 p1_tilt=23 p2_type=moon p2_size=5 p2_az=14 p2_el=36 p2_a=b0aca6 p2_b=6c6864 nebula=0
+
+[solar_system] Solar System | Space | The Sun with a banded giant, a ringed giant and a blue world.
+from=deep_space milkyway=0.5 sun_power=1.1 sun_size=3 sun_el=12 sun_az=62 sun_color=fff0d0 asteroids=0.35 asteroids_tilt=20 p1_type=gas p1_size=26 p1_az=4 p1_el=24 p1_a=e2c8a4 p1_b=a86840 p1_tilt=8 p2_type=gas p2_size=13 p2_az=38 p2_el=38 p2_a=ecd8a8 p2_b=c4a070 p2_ring=1 p2_tilt=26 p3_type=earthlike p3_size=7 p3_az=32 p3_el=9 p3_a=4a6a30 p3_b=9a7c50 nebula=0.15
+
+[alien_system] Alien Solar System | Space | A blue giant star with a lava world, an ice world and violet gas.
+from=deep_space nebula=0.7 nebula_a=6a3ad0 nebula_b=1a7ac0 milkyway=0.3 sun_color=a8c8ff sun_size=2.4 sun_power=1.3 sun_el=26 sun_az=72 sun2_power=0.25 sun2_color=ff6a38 sun2_size=1 sun2_el=6 sun2_az=60 p1_type=gas p1_size=30 p1_az=6 p1_el=16 p1_a=5ab0a8 p1_b=2c5c80 p1_ring=0.9 p1_tilt=-24 p2_type=lava p2_size=12 p2_az=40 p2_el=36 p3_type=ice p3_size=7 p3_az=44 p3_el=4 p3_a=a0c8e8 p3_b=5a7ca8
+
+[ringed_giant] Ringed Giant | Space | Close to a golden planet and its rings.
+from=deep_space milkyway=0.4 sun_power=1 sun_el=28 sun_az=120 p1_type=gas p1_size=46 p1_az=24 p1_el=16 p1_a=ecd6a4 p1_b=c09058 p1_ring=1 p1_tilt=20 p2_type=ice p2_size=3.5 p2_az=54 p2_el=34 p3_type=moon p3_size=2 p3_az=346 p3_el=30 nebula=0.1
+
+[asteroid_belt] Asteroid Belt | Space | Tumbling rock lit by a distant sun.
+from=deep_space milkyway=0.5 nebula=0.25 nebula_a=80502c nebula_b=2c4a78 asteroids=1 asteroids_tilt=12 rock=7a6a5c rock2=9a8670 sun_power=1.1 sun_el=24 sun_az=130 p1_type=rocky p1_size=12 p1_az=36 p1_el=32 p1_a=b89878 p1_b=6c4c38 exposure=1.7
+
+[black_hole] Black Hole | Space | Light bends round a black hole and its burning disc.
+from=deep_space milkyway=0.9 milkyway_tilt=30 milkyway_az=30 nebula=0.3 nebula_a=7a3a20 nebula_b=203a78 hole=36 hole_az=26 hole_el=17 sun_power=0.4 sun_az=250
+
+[rose_nebula] Rose Nebula | Space | Glowing pink hydrogen and dark dust.
+from=deep_space milkyway=0.25 nebula=1.4 nebula_a=e0406a nebula_b=5a50c8 nebula_dust=0.8 nebula_scale=1.2 sun_power=0.5 seed=4
+
+[emerald_nebula] Emerald Nebula | Space | Green and gold gas with bright young stars.
+from=deep_space milkyway=0.2 nebula=1.3 nebula_a=28b088 nebula_b=d09a3c nebula_dust=0.65 seed=15 sun_power=0.5 stars=1.6
+
+[star_forge] Star Forge | Space | Blue and orange clouds where stars are born, with a dark planet in front.
+from=deep_space milkyway=0.1 nebula=1.5 nebula_a=f07830 nebula_b=2c80d8 nebula_dust=0.9 nebula_scale=0.8 seed=26 sun_power=0.6 sun_az=100 sun_el=10 p1_type=rocky p1_size=18 p1_az=38 p1_el=8 p1_a=6c5c54 p1_b=382e2c
+
+[galaxy_rise] Galaxy Rise | Space | A spiral galaxy seen from outside it.
+from=deep_space milkyway=0 stars=0.5 galaxy=66 galaxy_az=26 galaxy_el=18 sun_power=0.25 sun_az=200 nebula=0
+
+[red_dwarf] Red Dwarf | Space | A small world close to a huge dim red star.
+from=deep_space sun_power=0.7 sun_size=11 sun_color=ff7a4a sun_el=26 sun_az=36 milkyway=0.5 p1_type=rocky p1_size=30 p1_az=6 p1_el=6 p1_a=9a7060 p1_b=503830 p2_type=lava p2_size=4 p2_az=58 p2_el=16 nebula=0.2 nebula_a=80301c

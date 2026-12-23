@@ -560,6 +560,7 @@ public static class Cvars
         //      client gates fullbright + the pickup timer off these). Defaults from xonotic-server.cfg:611/614. ----
         new("sv_allow_fullbright", "1", "allow clients to use r_fullbright without the night-vision overlay"),
         new("sv_forbid_pickuptimer", "0", "disallow clients from seeing item pickup timers"),
+        new("sv_weather_fog_required", "0", "clients draw the fog of the map's weather even with r_weather 0 or r_weather_force"),
         // The published serverflags bitfield (GameWorld.ReadLevelCvars mirrors ServerFlags.Value here); the
         // shared-store client reads it where QC reads the engine `serverflags` global.
         new("serverflags", "0", "computed server flags (SERVERFLAG_* bits); set by the server at map init"),

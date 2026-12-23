@@ -66,8 +66,10 @@ public sealed partial class DecorMaskFrame
         var authored = recipe.KeepCustomLights ? MapEmitter.Read(doc).ToArray() : [];
         var trace = new LightTrace(LightTrace.World(doc).Concat(Props()));
         Vector3 sun = config.SunDirectionToSunQuake;
-        bool daylight = !recipe.KeepCustomLights && config.HasSun;
-        var sky = daylight ? variant.AmbientColor * .65f : Vector3.Zero;
+        // A map that keeps its own lights still gets the light of a procedural sky, and all of it goes in the bake.
+        bool skyLit = SkyBake.Of(doc) != null;
+        bool daylight = config.HasSun && (skyLit || !recipe.KeepCustomLights);
+        var sky = daylight || skyLit ? variant.AmbientColor * .65f : Vector3.Zero;
         // Match the direct sun to the live rig. When shadows are disabled,
         // bake its visibility instead of letting daylight disappear or leak indoors.
         Vector3 Sunlight(Vector3 p, Vector3 normal, int taps)
@@ -147,7 +149,7 @@ public sealed partial class DecorMaskFrame
                     p = ShadowSample(patch, (i%size+.5f)/size, (i/size+.5f)/size);
                 p += normal * .4f;
                 var direct = Direct(p, normal, true);
-                if (settings.Shadows == 0) direct += Sunlight(p, normal, settings.AreaSamples);
+                if (settings.Shadows == 0 || recipe.KeepCustomLights) direct += Sunlight(p, normal, settings.AreaSamples);
                 var bounce = DiffuseGather.Sample(trace, p, normal, settings.Rays, reflect, out float visibility, sky);
                 result[i] = (direct + bounce, visibility);
             }

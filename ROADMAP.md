@@ -12,7 +12,7 @@ Vortex Arena is built in the open across three major release milestones—from a
 | Milestone | Status | Features | Checklist progress |
 |---|---|---|---|
 | [**Alpha**](#alpha) | In Progress | 7 (6 active, 0 complete) | 10/33 (30%) |
-| [**Beta**](#beta) | Planned | 11 (2 active, 0 complete) | 2/44 (5%) |
+| [**Beta**](#beta) | Planned | 11 (2 active, 0 complete) | 3/45 (7%) |
 | [**1.0**](#10) | Planned | 7 planned | 0/29 (0%) |
 
 ---
@@ -127,6 +127,7 @@ Mature the theme-driven procedural map decorator into a complete production syst
 
 - [x] Core room/architecture analyzer, deterministic solver, fairness checker, theme packs, and headless ./vx decorate CLI
 - [ ] Expand architectural kit geometry, surface weathering/overgrowth layers, lighting integration, and environmental detail across all themes
+- [x] Procedural skies (67 presets with whole landscapes and planets around the map) and changing weather, with presets and sliders in the editor
 - [ ] Refine competitive fairness and silhouette-clarity guarantees across rooms, doorways, and sightlines
 - [ ] Publish creator documentation and polished tools for authoring custom community themes
 

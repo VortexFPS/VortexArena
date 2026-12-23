@@ -454,6 +454,7 @@ public partial class Shell : Node
 
         // Editor view aids: the world-space alignment grid's cvars + its `editor_grid` / `editor_grid_size`
         // commands. Client-side and bindable; the grid node itself lives in the match scene (NetGame).
+        Atmosphere.AtmosphereHost.RegisterDefaults(MenuState.Cvars);
         Vmap.EditorGrid.RegisterDefaults(MenuState.Cvars);
         Vmap.EditorGrid.RegisterCommands(MenuState.Interp!, MenuState.Cvars);
         Vmap.EditorController.RegisterDefaults(MenuState.Cvars);
@@ -821,6 +822,7 @@ public partial class Shell : Node
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
         Loaders.WorldMegaBatch.ReleaseStaticResources();
         Client.DisplayFramebuffer.ReleaseStaticResources();
+        Atmosphere.AtmoShaders.Release();
     }
 
     /// <summary>

@@ -47,6 +47,8 @@ public sealed partial class EditorDecorateWorkspace : Control
     private readonly EditorHudButton _quickSplitBtn;
     private readonly EditorHudButton _quickSolidBtn;
     private readonly EditorHudButton _quickStyleEditorBtn;
+    private readonly EditorHudButton _atmosphereBtn;
+    private bool _atmosphereOpen;
 
     private Action<string>? _commandSink;
     private Func<IVmapOp, bool>? _applyOpSink;
@@ -81,6 +83,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     private VmapDocument? _solvedDoc;
     private string _solvedMapFp = string.Empty;
     private uint _solvedDecorVer = uint.MaxValue;
+    private string _solvedSky = string.Empty;   // the light the map's sky gives it, which a theme uses for its daylight
     private string _solvedDraftHash = string.Empty;
     private float _solvedReliefLimit = -1f;
     private int? _pendingRoomSolveId;
@@ -88,7 +91,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     internal bool MaintainLighting { get; set; }
     internal bool LightingPending => _interpreting != null || _preview?.Pending == true || _hiddenRefreshAt != 0;
     private ulong _hiddenRefreshAt;
-    private (int Geometry, uint Blocks, uint Decor) _hiddenRequest;
+    private (int Geometry, uint Blocks, uint Decor, string Sky) _hiddenRequest;
     private bool _wasMaintained;
 
     internal void OpenSavedLighting(EditorController controller, DecorSolution solution)
@@ -98,6 +101,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _interpretedGeomVer = controller.GeometryVersion;
         _interpretedBlockVer = doc.Blocks.BlockVersion;
         _solvedDecorVer = doc.Decor.DecorVersion;
+        _solvedSky = SkyBake.Signature(doc);
         _solution = solution;
         SolutionChanged?.Invoke(solution, null);
     }
@@ -208,6 +212,14 @@ public sealed partial class EditorDecorateWorkspace : Control
         };
         _quickStyleEditorBtn.Pressed += ToggleStyleEditor;
         _pipelineRow.AddChild(_quickStyleEditorBtn);
+
+        _atmosphereBtn = new EditorHudButton("Sky & Weather", EditorIconId.SkyWeather, compact: true, scale: _hudScale)
+        {
+            Name = "AtmosphereButton",
+            TooltipText = "Choose and adjust the sky and the weather of this map",
+        };
+        _atmosphereBtn.Pressed += () => CommandSink?.Invoke("editor_atmosphere");
+        _pipelineRow.AddChild(_atmosphereBtn);
 
         // =========================================================================
         //  Mounted Step 1–4 Panels + D21 Style Editor
@@ -699,7 +711,8 @@ public sealed partial class EditorDecorateWorkspace : Control
                 if (controller?.Document is { } current && ReferenceEquals(current, _solvedDoc)
                     && controller.GeometryVersion == _interpretedGeomVer
                     && current.Blocks.BlockVersion == _interpretedBlockVer
-                    && current.Decor.DecorVersion == _solvedDecorVer)
+                    && current.Decor.DecorVersion == _solvedDecorVer
+                    && SkyBake.Signature(current) == _solvedSky)
                     CollectPreview();
                 else
                 {
@@ -722,9 +735,9 @@ public sealed partial class EditorDecorateWorkspace : Control
             }
             // A saved lighting rig stays visible in Fly and Play. Debounce edits
             // outside F8 before re-interpreting or starting a background solve.
-            var key = (controller.GeometryVersion, doc.Blocks.BlockVersion, doc.Decor.DecorVersion);
+            var key = (controller.GeometryVersion, doc.Blocks.BlockVersion, doc.Decor.DecorVersion, SkyBake.Signature(doc));
             if (ReferenceEquals(doc, _solvedDoc) &&
-                key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer) && !_forceReinterpret &&
+                key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer, _solvedSky) && !_forceReinterpret &&
                 _interpreting == null)
             {
                 _hiddenRefreshAt = 0;
@@ -800,11 +813,13 @@ public sealed partial class EditorDecorateWorkspace : Control
         string mapFp = _interpretedMapFp;
         uint decorVer = doc.Decor.DecorVersion;
         string draftHash = _liveDraftHash;
+        string sky = SkyBake.Signature(doc);
 
         bool needSolve = _interpreting is null && (_forceResolve
             || !ReferenceEquals(doc, _solvedDoc)
             || !string.Equals(mapFp, _solvedMapFp, StringComparison.Ordinal)
             || decorVer != _solvedDecorVer
+            || sky != _solvedSky
             || !string.Equals(draftHash, _solvedDraftHash, StringComparison.Ordinal)
             || MathF.Abs(reliefLimit - _solvedReliefLimit) > 1e-3f);
 
@@ -830,6 +845,7 @@ public sealed partial class EditorDecorateWorkspace : Control
                     && ReferenceEquals(doc, _solvedDoc)
                     && string.Equals(mapFp, _solvedMapFp, StringComparison.Ordinal)
                     && string.Equals(draftHash, _solvedDraftHash, StringComparison.Ordinal)
+                    && sky == _solvedSky
                     && string.Equals(_solution.ThemeId, theme.Id, StringComparison.OrdinalIgnoreCase);
 
                 InterpretedMap interpreted = _interpretedMap!;
@@ -841,7 +857,8 @@ public sealed partial class EditorDecorateWorkspace : Control
                     bool reflections = EnhancedShadows.Forward && !doc.Decor.Recipe.KeepCustomLights;
                     _preview.Submit(doc.Decor.Recipe, theme, _catalog, settings,
                         canRoomSolve ? roomSolveId : null, canRoomSolve ? _solution : null,
-                        (map, solved) => DecorRenderer.Prepared.Build(solved, map, lighting, reflections, background: true));
+                        (map, solved) => DecorRenderer.Prepared.Build(solved, map, lighting, reflections, background: true),
+                        world: doc.Worldspawn());
                     // Retain the last frame visually, but don't let Refine/Finish use stale geometry.
                     _solution = null;
                 }
@@ -860,6 +877,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             _solvedDoc = doc;
             _solvedMapFp = mapFp;
             _solvedDecorVer = decorVer;
+            _solvedSky = sky;
             _solvedDraftHash = draftHash;
             _solvedReliefLimit = reliefLimit;
         }
@@ -922,6 +940,16 @@ public sealed partial class EditorDecorateWorkspace : Control
         return _catalog.TryGetById(themeId, out DecorThemePack pack) ? pack : null;
     }
 
+    /// <summary>The Sky and Weather panel takes the place of the step panels while it is open.</summary>
+    public void SetAtmosphereOpen(bool open)
+    {
+        if (_atmosphereOpen == open)
+            return;
+        _atmosphereOpen = open;
+        _atmosphereBtn.IsActive = open;
+        SyncVisiblePanels();
+    }
+
     private void SyncVisiblePanels()
     {
         if (!Visible)
@@ -930,14 +958,14 @@ public sealed partial class EditorDecorateWorkspace : Control
         DecorThemePack? activeTheme = ResolveActiveTheme();
         DecorateStep step = State.ActiveStep;
 
-        UnderstandPanel.Sync(_document, _interpretedMap, visible: step == DecorateStep.Understand);
+        UnderstandPanel.Sync(_document, _interpretedMap, visible: !_atmosphereOpen && step == DecorateStep.Understand);
         if (step == DecorateStep.Understand)
             UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, _hudScale);
 
-        StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: step == DecorateStep.Style,
+        StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: !_atmosphereOpen && step == DecorateStep.Style,
             generating: _interpreting != null || _preview?.Pending == true, failed: _previewFailed);
-        RefinePanel.Sync(_document, _interpretedMap, _catalog, activeTheme, _solution, State, visible: step == DecorateStep.Refine);
-        FinishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: step == DecorateStep.Finish);
+        RefinePanel.Sync(_document, _interpretedMap, _catalog, activeTheme, _solution, State, visible: !_atmosphereOpen && step == DecorateStep.Refine);
+        FinishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: !_atmosphereOpen && step == DecorateStep.Finish);
     }
 
     private void RefreshLiveIfVisible()
@@ -1051,6 +1079,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickSplitBtn.HudScale = s;
         _quickSolidBtn.HudScale = s;
         _quickStyleEditorBtn.HudScale = s;
+        _atmosphereBtn.HudScale = s;
         UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, s);
     }
 

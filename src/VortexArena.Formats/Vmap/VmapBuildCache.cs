@@ -110,6 +110,30 @@ public static class VmapBuildCache
     //  Canonical Document Hash & Cache Paths
     // =============================================================================================
 
+    // The procedural sky and the weather are drawn over the finished map. Changing them must not throw away its
+    // geometry and baked light, so these lines stay out of the hash. The one thing the caches do hold from them is
+    // the light of the sky, which goes in as a rounded summary.
+    internal const string AtmosphereKeyPrefix = "atmo_";
+
+    private static string WithoutAtmosphere(string text)
+    {
+        const string start = "k \"" + AtmosphereKeyPrefix;
+        if (!text.Contains(start, StringComparison.Ordinal))
+            return text;
+        var kept = new StringBuilder(text.Length);
+        int at = 0;
+        while (at < text.Length)
+        {
+            int end = text.IndexOf('\n', at);
+            end = end < 0 ? text.Length : end + 1;
+            ReadOnlySpan<char> line = text.AsSpan(at, end - at);
+            if (!line.TrimStart().StartsWith(start, StringComparison.Ordinal))
+                kept.Append(line);
+            at = end;
+        }
+        return kept.ToString();
+    }
+
     /// <summary>
     /// Compute the deterministic lowercase SHA-256 hex digest of <paramref name="doc"/> over its canonical
     /// <see cref="VmapText"/> representation plus sorted uncompressed blend-map payloads (if any).
@@ -122,7 +146,8 @@ public static class VmapBuildCache
 
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-        string canonicalText = VmapText.Write(doc, includeBlendMaps: false);
+        string canonicalText = WithoutAtmosphere(VmapText.Write(doc, includeBlendMaps: false));
+        canonicalText += Lighting.SkyBake.Signature(doc);
         byte[] textBytes = Utf8NoBom.GetBytes(canonicalText);
         hasher.AppendData(textBytes);
 

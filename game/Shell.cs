@@ -46,6 +46,9 @@ public partial class Shell : Node
     /// viewer on that hero model (windowed visual-QA capture; <c>tools/visual-qa.sh</c> drives the sweep).</summary>
     public string? BootModel { get; set; }
 
+    /// <summary>CLI <c>--check-models</c>: build every shipped .md3, report any that draw nothing, and exit.</summary>
+    public bool CheckModels { get; set; }
+
     /// <summary>If set at boot (CLI <c>--menu-stage [shot]</c>), open the prototype menu battle scene on that shot.</summary>
     public string? BootMenuStage { get; set; }
     public string? MenuStageCaptureDir { get; set; }
@@ -533,6 +536,8 @@ public partial class Shell : Node
             StartListenServer(new MatchConfig { Map = BootMap!, Gametype = BootGametype, BotCount = 0 });
         else if (!string.IsNullOrWhiteSpace(BootModel))
             StartModelViewer(BootModel!);                   // --model: no-net player-model viewer (visual QA)
+        else if (CheckModels)
+            GetTree().Quit(Loaders.Models.ModelMeshCheck.Run(MenuState.Vfs));
         else if (!string.IsNullOrWhiteSpace(BootMenuStage))
             StartMenuStage(BootMenuStage!);                 // --menu-stage: the menu's frozen battle scene (prototype)
         else if (!string.IsNullOrWhiteSpace(DebugScreen))

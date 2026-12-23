@@ -450,7 +450,7 @@ public sealed partial class MenuStage : Node3D
 
         if (f.Weapon.Length > 0)
         {
-            if (Prop($"models/weapons/{f.Weapon}.md3") is { } gun && pm.TagWeaponMarker is { } hand)
+            if (_assets.LoadModel($"models/weapons/{f.Weapon}.md3") is { } gun && pm.TagWeaponMarker is { } hand)
                 hand.AddChild(gun);
         }
 
@@ -469,14 +469,6 @@ public sealed partial class MenuStage : Node3D
                     mi.SetSurfaceOverrideMaterial(s, m);
                 }
         }
-    }
-
-    /// <summary>A still model. The frame is pinned because a one-frame MD3 is otherwise built without a mesh.</summary>
-    private Node3D? Prop(string path)
-    {
-        Node3D? n = _assets.LoadModel(path);
-        (n as Md3Morph)?.SetFrame(0);
-        return n;
     }
 
     private void PoseFigure(PlayerModel pm, Entity body, StageDef.Figure f, float dt)
@@ -547,7 +539,7 @@ public sealed partial class MenuStage : Node3D
         Vector3 side = dir.Cross(up).Normalized();
         var frame = new Basis(dir, side.Cross(dir), side);   // +X along the flight path
         Vector3 pos = StageDef.V(r.Pos);
-        if (Prop("models/rocket.md3") is { } model)
+        if (_assets.LoadModel("models/rocket.md3") is { } model)
         {
             model.Transform = new Transform3D(frame.Scaled(Vector3.One * Metres * r.Scale), pos);
             AddChild(model);

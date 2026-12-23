@@ -120,6 +120,7 @@ public partial class Main : Node
             int mdl = Array.IndexOf(args, "--model");
             if (mdl >= 0 && mdl + 1 < args.Length)
                 shell.BootModel = args[mdl + 1];
+            shell.CheckModels = Array.IndexOf(args, "--check-models") >= 0;
             // `--menu-stage [shot]`: the frozen battle scene planned for behind the main menu (prototype). Extra
             // flags: `--menu-stage-capture <dir>` saves every shot and quits, `--menu-stage-def <file>` reads the
             // scene description from disk instead of the gamedir.

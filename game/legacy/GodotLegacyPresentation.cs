@@ -386,7 +386,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
             eye = state.ViewEntityOrigin;
             eye.Z += state.Stats[StatViewHeight];
             angles = state.ViewAngles;
-            zoom = state.Stats[StatViewZoom] > 0 ? state.Stats[StatViewZoom] / 255f : 1;
+            zoom = state.ViewZoom > 0 ? state.ViewZoom : 1f;
         }
         float fov = _cvars.Has("fov") ? _cvars.GetFloat("fov") : 90;
         View.SetEngineView(pixelSize.X, pixelSize.Y, eye, angles, fov, zoom);

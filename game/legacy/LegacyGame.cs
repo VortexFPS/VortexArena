@@ -361,7 +361,6 @@ public partial class LegacyGame : Node
         _session = new LegacyClientSession(services, _interpreter, _presentation, _options) { EngineMessages = _presentation };
         // Every block of an in-band download is acknowledged, also after a long frame (see DpDownload.MaxPendingAcks).
         _session.Client.Download.MaxPendingAcks = 64;
-        if (_cvars.Has("cl_nettimesyncboundmode")) _session.Clock.BoundMode = (int)_cvars.GetFloat("cl_nettimesyncboundmode");
         _session.Event += text => Log("event: " + Printable(text, 600));
         // What is sent to the server as console commands, for the log file: each level's first commands in
         // full, then counted by name once a second (LegacyCommandLog; a chat line's words are never written).
@@ -1281,7 +1280,8 @@ public partial class LegacyGame : Node
         if (!CheckConnection(session, now, frameStartedAt)) return;
         LegacyPerfLog.Part(LegacyPerfLog.Send);
 
-        // --- draw: the engine's view for the frame, CSQC_UpdateView, then what it submitted ---
+        // --- world lerp + draw: CL_UpdateWorld, the engine's view for the frame, CSQC_UpdateView, then what it submitted ---
+        session.UpdateWorld();
         if (_timedemoStartedAt < 0 && _inGame && session.State.IsDemo && session.Clock.TimeDemo)
             _timedemoStartedAt = Now;
         presentation.BeginFrame(_viewSize, session.State.Time);
@@ -1294,7 +1294,8 @@ public partial class LegacyGame : Node
             builtinsBefore = frameProfile.BuiltinTicks;
             drawBegan = System.Diagnostics.Stopwatch.GetTimestamp();
         }
-        session.Draw(delta);
+        // cl_screen.c SCR_DrawScreen: CL_VM_UpdateView receives max(0.0, cl.time - cl.oldtime).
+        session.Draw(Math.Max(0.0, session.Clock.Time - session.Clock.OldTime));
         if (frameProfile is not null && System.Diagnostics.Stopwatch.GetElapsedTime(drawBegan).TotalMilliseconds >= 8) NoteSlowProgramFrame(session, frameProfile, drawBegan, builtinsBefore, profiled);
         LegacyPerfLog.Part(LegacyPerfLog.Program);
         presentation.AdvanceParticles(delta);
@@ -2034,7 +2035,7 @@ public partial class LegacyGame : Node
             else if (focus && delta != Vector2.Zero)
             {
                 host.InputEvent(2, delta.X, delta.Y);
-                float zoom = state.Stats[CsqcClientState.StatViewZoom] > 0 ? state.Stats[CsqcClientState.StatViewZoom] / 255f : 1;
+                float zoom = state.ViewZoom > 0 ? state.ViewZoom : 1f;
                 state.ViewAngles = LegacyInputMath.MouseLook(state.ViewAngles, delta.X, delta.Y,
                     Positive(cvars, "sensitivity", 3), float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
                     Number(cvars, "m_yaw", 0.022f), Number(cvars, "m_pitch", 0.022f), Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));

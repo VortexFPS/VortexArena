@@ -83,6 +83,7 @@ public sealed class LegacyClientSession : IDisposable
     private readonly Sink _sink;
     private bool _programPending;
     private bool _clockStarted;
+    private bool _worldUpdated;
     private double _lastFrame;
     private float _lastSentMoveTime;
     private byte _pendingImpulse;
@@ -97,13 +98,18 @@ public sealed class LegacyClientSession : IDisposable
         _sink = new Sink(this);
 
         Console = new CsqcConsole(interpreter, services) { SendToServer = text => Client!.SendStringCommand(text) };
-        Handler = new CsqcMessageHandler(State, Console, presentation) { Next = _sink };
+        Handler = new CsqcMessageHandler(State, Console, presentation) { Next = _sink, Clock = Clock };
         if (!_options.AlwaysDownloadProgram)
             _options.Client.Signon.HaveFile = (name, size, crc) => LocalProgram(name, size, crc) is not null;
         Client = new DpClient(Handler, _options.Client);
-        UpdateNetworkTimeout("net_connecttimeout");
-        UpdateNetworkTimeout("net_messagetimeout");
-        services.CvarChanged += UpdateNetworkTimeout;
+        UpdateEngineCvar("net_connecttimeout");
+        UpdateEngineCvar("net_messagetimeout");
+        UpdateEngineCvar("cl_nettimesyncboundmode");
+        UpdateEngineCvar("cl_nettimesyncfactor");
+        UpdateEngineCvar("cl_nettimesyncboundtolerance");
+        UpdateEngineCvar("cl_nolerp");
+        UpdateEngineCvar("cl_lerpexcess");
+        services.CvarChanged += UpdateEngineCvar;
         Client.MessageStarting += Handler.BeginMessage;
         Client.MessageFinished += OnMessageFinished;
         Client.Signon.Note += text =>
@@ -191,7 +197,6 @@ public sealed class LegacyClientSession : IDisposable
 
     private DpDemoReader? _demo;
     private Stream? _demoStream;
-    private Vector3 _demoAngles0, _demoAngles1;
 
     /// <summary>True while a recording is being played (cls.demoplayback).</summary>
     public bool DemoPlaying => _demo is not null;
@@ -215,10 +220,11 @@ public sealed class LegacyClientSession : IDisposable
         _demoStream = demo ?? throw new ArgumentNullException(nameof(demo));
         _demo = new DpDemoReader(demo);
         DemoMessages = 0;
-        _demoAngles0 = _demoAngles1 = default;
         State.IsDemo = true;
+        State.TimeDemo = timeDemo;
         _lastFrame = now;
         _clockStarted = false;
+        _worldUpdated = false;
         Clock.Reset();
         Clock.Demo = true;
         Clock.TimeDemo = timeDemo;
@@ -227,12 +233,13 @@ public sealed class LegacyClientSession : IDisposable
 
     /// <summary>
     /// CL_ReadDemoMessage: a timedemo reads one message per frame, including signon. Normal playback reads
-    /// through signon and then reads messages whose time has come. Recorded view angles interpolate between the last
-    /// two messages, as cl_main.c does "if playing a demo". Returns false once the recording has ended.
+    /// through signon and then reads messages whose time has come. Recorded view angles and client state
+    /// interpolate via <see cref="UpdateWorld"/>, as cl_main.c does. Returns false once the recording has ended.
     /// </summary>
     public bool ReadDemo()
     {
         if (_demo is not { } demo) return false;
+        _worldUpdated = false;
         if (DemoPaused) return true;   // "LadyHavoc: pausedemo"
         while (Client.State == DpClientState.Connected)
         {
@@ -245,8 +252,7 @@ public sealed class LegacyClientSession : IDisposable
                 break;
             }
             DemoMessages++;
-            _demoAngles1 = _demoAngles0;
-            _demoAngles0 = message.ViewAngles;
+            State.ApplyDemoAngles(new QcVector(message.ViewAngles.X, message.ViewAngles.Y, message.ViewAngles.Z));
             Client.ReceiveDemoMessage(message.Data);
             if (signedOn && DemoPauseAt >= 0 && Clock.ServerTime >= DemoPauseAt)
             {
@@ -262,20 +268,8 @@ public sealed class LegacyClientSession : IDisposable
             CloseDemo();
             return false;
         }
-        // CL_LerpPoint, then "interpolate the angles if playing a demo".
-        double span = Math.Min(Clock.ServerTime - Clock.ServerPrevTime, 0.1);
-        double frac = span <= 0 || Clock.TimeDemo ? 1 : Math.Clamp((Clock.Time - (Clock.ServerTime - span)) / span, 0, 1);
-        State.ViewAngles = new QcVector(LerpAngle(_demoAngles1.X, _demoAngles0.X, frac), LerpAngle(_demoAngles1.Y, _demoAngles0.Y, frac), LerpAngle(_demoAngles1.Z, _demoAngles0.Z, frac));
         if (State.Signon >= DpProtocol.Signons) State.Time = Clock.Time;
         return true;
-
-        static float LerpAngle(float from, float to, double frac)
-        {
-            float d = to - from;
-            if (d > 180) d -= 360;
-            else if (d < -180) d += 360;
-            return (float)(from + frac * d);
-        }
     }
 
     /// <summary>
@@ -288,6 +282,7 @@ public sealed class LegacyClientSession : IDisposable
         double frameTime = _clockStarted ? Math.Max(0, now - _lastFrame) : 0;
         _clockStarted = true;
         _lastFrame = now;
+        _worldUpdated = false;
         // Cbuf_Frame comes first in Host_Frame: deferred commands that are due, and the end of a "wait".
         Console.NewFrame(now);
         if (Client.State != DpClientState.Connected) return;
@@ -296,7 +291,28 @@ public sealed class LegacyClientSession : IDisposable
     }
 
     /// <summary>One datagram from the server.</summary>
-    public void Receive(ReadOnlySpan<byte> datagram, double now) => Client.Receive(datagram, now);
+    public void Receive(ReadOnlySpan<byte> datagram, double now)
+    {
+        _worldUpdated = false;
+        Client.Receive(datagram, now);
+    }
+
+    /// <summary>
+    /// CL_UpdateWorld (cl_main.c:2054-2090): computes the frame's interpolation point, interpolates
+    /// player state (view angles while spectating or playing a demo, punchangle, punchvector, velocity,
+    /// viewzoom), and updates the view entity's interpolated origin. Called before the presentation starts
+    /// the frame's view and before <see cref="Draw"/>; <see cref="Draw"/> calls it automatically if the
+    /// owner did not.
+    /// </summary>
+    public void UpdateWorld()
+    {
+        _worldUpdated = true;
+        if (Client.State != DpClientState.Connected || State.Signon < DpProtocol.Signons) return;
+        float frac = Clock.LerpPoint();
+        State.Time = Clock.Time;
+        State.LerpPlayer(frac);
+        State.UpdateViewEntityOrigin();
+    }
 
     /// <summary>
     /// The frame's send (CL_SendMove): the input becomes the command at the head of the history,
@@ -365,6 +381,7 @@ public sealed class LegacyClientSession : IDisposable
     /// </summary>
     public bool Draw(double frameTime)
     {
+        if (!_worldUpdated) UpdateWorld();
         if (Host is not { Initialized: true } host || State.Signon < DpProtocol.Signons) return true;
         // CL_Frame begins with CL_VM_PreventInformationLeaks.
         host.PreventInformationLeaks();
@@ -394,19 +411,30 @@ public sealed class LegacyClientSession : IDisposable
         return outgoing;
     }
 
-    private void UpdateNetworkTimeout(string name)
+    private void UpdateEngineCvar(string name)
     {
-        if (name.Equals("net_connecttimeout", StringComparison.OrdinalIgnoreCase) && _services.TryCvarFloat(name, out float connect))
-            _options.Client.ConnectTimeout = connect;
-        else if (name.Equals("net_messagetimeout", StringComparison.OrdinalIgnoreCase) && _services.TryCvarFloat(name, out float message))
-            _options.Client.Timeout = message;
+        if (!_services.TryCvarFloat(name, out float value) || !float.IsFinite(value)) return;
+        if (name.Equals("net_connecttimeout", StringComparison.OrdinalIgnoreCase))
+            _options.Client.ConnectTimeout = value;
+        else if (name.Equals("net_messagetimeout", StringComparison.OrdinalIgnoreCase))
+            _options.Client.Timeout = value;
+        else if (name.Equals("cl_nettimesyncboundmode", StringComparison.OrdinalIgnoreCase))
+            Clock.BoundMode = (int)value;
+        else if (name.Equals("cl_nettimesyncfactor", StringComparison.OrdinalIgnoreCase))
+            Clock.SyncFactor = value;
+        else if (name.Equals("cl_nettimesyncboundtolerance", StringComparison.OrdinalIgnoreCase))
+            Clock.BoundTolerance = value;
+        else if (name.Equals("cl_nolerp", StringComparison.OrdinalIgnoreCase))
+            State.NoLerp = value != 0;
+        else if (name.Equals("cl_lerpexcess", StringComparison.OrdinalIgnoreCase))
+            Clock.LerpExcess = State.LerpExcess = Math.Max(0f, value);
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        _services.CvarChanged -= UpdateNetworkTimeout;
+        _services.CvarChanged -= UpdateEngineCvar;
         CloseDemo();
         UnloadProgram();
         Console.Detach();
@@ -588,13 +616,9 @@ public sealed class LegacyClientSession : IDisposable
         private readonly LegacyClientSession _s;
         public Sink(LegacyClientSession session) => _s = session;
 
-        // CL_NetworkTimeReceived: the handler has stored the stamp; the clock decides what time it is.
-        public void OnTime(float time)
-        {
-            bool signedOn = _s.State.Signon >= DpProtocol.Signons;
-            _s.Clock.NetworkTimeReceived(time, signedOn);
-            _s.State.Time = _s.Clock.Time;
-        }
+        // CL_NetworkTimeReceived is run directly by CsqcMessageHandler via Handler.Clock so
+        // CSQC_UpdateNetworkTimes and svc_csqcentities see the exact clamped timestamps immediately.
+        public void OnTime(float time) { }
 
         public void OnEntityFrame(in DpEntityFrame frame, DpEntityTable entities)
         {

@@ -333,18 +333,19 @@ public sealed partial class CsqcBuiltins
         if (table is null || number < 0 || number >= table.Count) return;
 
         ref readonly EntityState state = ref table.Current(number);
-        QcVector origin = Q(state.Origin);
+        _state.GetNetworkEntityPose(number, out Vector3 interpOrigin, out Vector3 interpAngles);
+        QcVector origin = Q(interpOrigin);
         switch (ArgInt(1))
         {
             case 0: vm.ReturnFloat(state.IsActive ? 1 : 0); break;                 // active state
             case 1: vm.ReturnVector(origin); break;                                 // origin
-            case 2: Axes(state, out QcVector f, out _, out _); vm.ReturnVector(f); break;
-            case 3: Axes(state, out _, out QcVector r, out _); vm.ReturnVector(r); break;
-            case 4: Axes(state, out _, out _, out QcVector u); vm.ReturnVector(u); break;
+            case 2: Axes(interpAngles, out QcVector f, out _, out _); vm.ReturnVector(f); break;
+            case 3: Axes(interpAngles, out _, out QcVector r, out _); vm.ReturnVector(r); break;
+            case 4: Axes(interpAngles, out _, out _, out QcVector u); vm.ReturnVector(u); break;
             case 5: vm.ReturnFloat(state.Scale == 0 ? 1 : state.Scale * (1f / 16f)); break; // scale
             case 6: // origin + v_forward, v_right, v_up
             {
-                Axes(state, out QcVector forward, out QcVector right, out QcVector up);
+                Axes(interpAngles, out QcVector forward, out QcVector right, out QcVector up);
                 _host.SetVector(_g.VForward, forward);
                 _host.SetVector(_g.VRight, right);
                 _host.SetVector(_g.VUp, up);
@@ -374,7 +375,7 @@ public sealed partial class CsqcBuiltins
 
         // The entity's render matrix is built from its angles with the pitch negated for models
         // (CL_UpdateNetworkEntity); the model type is not known here, so it is not negated.
-        static void Axes(in EntityState s, out QcVector forward, out QcVector right, out QcVector up) =>
-            QcCoreBuiltins.AngleVectors(Q(s.Angles), out forward, out right, out up);
+        static void Axes(Vector3 angles, out QcVector forward, out QcVector right, out QcVector up) =>
+            QcCoreBuiltins.AngleVectors(Q(angles), out forward, out right, out up);
     }
 }

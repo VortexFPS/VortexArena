@@ -1,13 +1,53 @@
 # Menu and HUD directions, December 2026
 
-## Current direction: Breakwater II (`bw2`)
+## Current direction: Breakwater II, smaller (`bw3`)
 
-Breakwater's layout with more in every panel, over a frozen battle rendered by the game itself. 17 menu screens, first
-in `gallery.html`. The HUD pictures are still the earlier rounds'.
+The third round's controls were too large, like a phone game. The menu was redrawn at three smaller sizes. Open
+`gallery.html`; it starts on the recommended one.
+
+| Size | Share of the third round | Room for servers in the list | Files |
+|---|---|---|---|
+| Large | 85% | about 20 (was 12) | `renders/bw3L-*` |
+| **Medium** (recommended) | 75% | about 24 | `renders/bw3-*` |
+| Small | 65% | about 28 | `renders/bw3S-*` |
+
+- `compare/sizes-home.jpg` and `compare/sizes-servers.jpg` show the same corner of the screen at every size, pixel for pixel.
+- The menu keeps the same share of the screen on any display, so a 1440p screen shows the same layout with sharper text.
+  No text is under 12 pixels at 1080p. The size stays a setting whichever one is the default.
+- New at the medium size: host a match, the tournament list, setting up a tournament, a group page, demos,
+  screenshots, music, credits, and voice during a match.
+- **Home** has the release and news on the left, the player in the middle, and friends, events and one changing panel on
+  the right. That panel shows the first of these that has something to show: a pickup match that needs players, a match to
+  watch live, the busiest hours, your last match.
+- Title, singleplayer, pickup, calendar, bracket, friends, sign-in and account are still drawn at the old size (`bw2`).
+- `node source/render-sizes.mjs 0.75 home:pickup servers` draws screens again at any size.
+
+### Scene quality
+
+`cl_menu_stage_quality` picks how much work the moving background does: 3 high, 2 medium (default), 1 low, 0 still
+pictures. `scene/quality.jpg` shows high, medium and low side by side. Time the graphics card needs for one frame, on a release
+build with an RTX 3080, lightest to heaviest camera position (home in brackets):
+
+| | 1920×1080 | 2560×1440 | Video memory at 1080p |
+|---|---|---|---|
+| High | 2.9 to 11.1 ms (5.8 to 7.3) | 5.3 to 15.9 ms (9.9 to 10.0) | about 820 MB |
+| Medium | 2.5 to 7.8 ms (4.1 to 4.8) | 4.3 to 11.9 ms (7.9 to 8.0) | about 680 MB |
+| Low | 1.2 to 3.9 ms (1.8 to 2.4) | 2.0 to 5.2 ms (3.8) | about 480 MB |
+| Still | 0.1 ms | 0.1 ms | 134 MB |
+
+- Each size was run twice on a computer that was in use, so treat differences under about 25% as noise. The first
+  Low run at 1440p was left out: other work was slowing the card (home 6.3 ms), and the second run did not repeat it.
+- Single slow frames turned up in different places in three runs, on the still picture too, and not at all in the fourth, so they are not the scene's.
+- No slower graphics card has been measured. Repeat with `--menu-stage measure` on a release build.
+
+## The scene and the third round (`bw2`)
+
+Breakwater's layout with more in every panel, over a frozen battle rendered by the game itself. 17 menu screens. The HUD
+pictures are still the earlier rounds', and the HUD is on hold.
 
 - **The scene is real and runs now.** `scene/camera-tour.mp4` is a recording from the engine and `scene/shots.jpg`
   shows all twelve camera positions. To run it: `./vx build -c Debug`, then `./vx run debug --menu-stage`. It needs the `solarium` map
-  (`./vx maps`); without it only the player and the effects appear. In a worktree without maps, add `--data <a data folder that has
+  (`./vx maps`); without it the menu shows still pictures instead. In a worktree without maps, add `--data <a data folder that has
   them> --menu-stage-def data/core.pk3dir/menu/stage.json`. Number keys 1 to 9 slide between positions and the mouse moves the camera slightly.
   `--menu-stage tour` plays them all. Without the flag the game is unchanged.
 - **The screens over it are pictures.** No menu page is built in the game yet.
@@ -16,8 +56,6 @@ in `gallery.html`. The HUD pictures are still the earlier rounds'.
   `planning/community-platform-plan-2026-12-22.md`.
 - Player, server, group and event names are samples, and so are all counts. The release text, maps, modes, campaign
   levels and rule names are real.
-- Not drawn: the list of tournaments, setting up a tournament, group pages, host a match and media in this look, and the
-  voice display during a match.
 
 The rest of this file describes the earlier rounds.
 
@@ -26,7 +64,7 @@ Four looks that blend **Undertow** (from the first round) with the **August tabb
 VortexBranding menu lab). Each covers the menu, the HUD and the scoreboard: 40 pictures at 1920×1080 over real
 frames captured from the game. Nothing here is wired into the game yet.
 
-Open `gallery.html` to flip through them (Breakwater II opens first). `compare/blend-*.jpg` puts the same screen from all four side by side.
+Open `gallery.html` to flip through them (the smaller Breakwater II opens first). `compare/blend-*.jpg` puts the same screen from all four side by side.
 
 ## What all four share
 
@@ -122,8 +160,9 @@ accuracy already has code behind it.
 New work: the tab bar and page layouts (a skin can recolour the menu but not rearrange it), the segmented health
 and armor drawing, and a new layout mode in `ScoreboardPanel.cs` that keeps the current one as an option.
 
-**Font licence:** Rajdhani and Inter are open-licensed (SIL OFL). Vortexal comes from the private VortexBranding
-repository, so its licence for shipping inside the game should be confirmed first.
+**Font licence:** Rajdhani, Inter and Vortexal are all under the SIL Open Font License. Vortexal is Aldrich (© 2011
+Matthew Desmond) with five letters redrawn, renamed as that licence requires. Ship its `OFL.txt` beside it. The five letters
+follow a specimen picture in VortexBranding whose author is not recorded there; that is the one thing left to confirm.
 
 ## Files
 

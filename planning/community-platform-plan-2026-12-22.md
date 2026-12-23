@@ -69,9 +69,46 @@ password managers work, and Steam uses the same path. An in-game password form w
 Finding Steam friends who also play needs a Steam Web API key on the server, and only works when the player's friends list
 is public.
 
-The Steamworks library is a different matter. It is closed source, and the game is GPL, so shipping it needs a licence
-review; the roadmap lists one under `v1-steam-support`. `ADR-0014` also puts Steam distribution out of scope while the
-roadmap plans it for 1.0. One of them should be updated.
+**Decided 22 December 2026:** web sign-in goes in the first release. Native Steam features are wanted too, and come later
+through a separate program, for the reason below.
+
+### Native Steam features and the GPL
+
+*This is a reading of public sources by someone who is not a lawyer. Get a lawyer's opinion before anything ships on
+Steam.*
+
+**Do not link Valve's Steam library (`steam_api`) into the game.** The library is closed source. The game is GPL and
+contains work by many Xonotic contributors. Valve's own page says its SDK is incompatible with some open source licences,
+names the GPL as the best-known example, and says such an application must not be distributed on Steam unless the
+authors grant another licence. Vortex Arena cannot grant one for other people's code.
+
+**Use a separate helper program instead.** A small program with its own permissive licence loads Valve's library, starts
+the game and passes short messages to it over a pipe. The game contains no Valve code and runs the same without the
+helper. There is a working example: Ryan Gordon's `steamshim` does this for GPL games. Its description covers only
+statistics and achievements, so friends, invites and presence would be new work.
+
+| Feature | Through the helper? |
+|---|---|
+| Sign in without the browser (Steam session ticket) | Yes. The helper gets the ticket, Conductor checks it |
+| Steam friends who also play, "Join game", invites | Yes. Small messages in both directions |
+| Status shown in Steam ("CTF on Dance, 14 of 16") | Yes. One line of text |
+| Achievements and statistics | Yes. `steamshim` already does it |
+| The Steam overlay inside the game | Unknown. Needs a test with the game started by the helper |
+
+**What is not settled.** The GNU GPL FAQ says pipes and sockets are normally used between separate programs, but that a
+close enough exchange of complex data could still make them one work, and that judges decide in the end. So keep the
+messages few, simple and documented, and never require the helper. Valve's page does not discuss helper programs. Some
+GPL games are on Steam today, which shows it is done, not that it is right for this one.
+
+**Order:** web sign-in, then the helper as its own small repository, then the lawyer's opinion, then the store page.
+
+Sources, read 22 December 2026:
+
+- Valve, distributing open source applications: <https://partner.steamgames.com/doc/sdk/uploading/distributing_opensource>
+- GNU GPL FAQ: <https://www.gnu.org/licenses/gpl-faq.html>
+- steamshim: <https://github.com/icculus/steamshim>, and a fork of it:
+  <https://github.com/etfdevs/steamshim>
+- GPL games on Steam: <https://phoronix.com/news/MTQ4NTY>
 
 **Before public sign-up:** a privacy page, data download, account deletion, a minimum age, and a person who reads abuse
 reports. These are launch requirements, not extras. The legal parts need someone qualified to check them.
@@ -164,7 +201,8 @@ It runs today behind `--menu-stage`. Before it becomes the default menu:
 - Measure it on the release build. **No performance numbers exist yet.** Then add low, medium and still-image settings.
 - Pause it when a match starts, and slow it when the window is in the background.
 - Offer a "reduce motion" setting that cuts between shots.
-- Its map (`solarium`) comes from the map set, so either the menu ships with it or falls back to a still image.
+- Its map (`solarium`) comes from the map set. Without it the menu shows saved pictures of the same camera positions.
+- Quality is a setting, `cl_menu_stage_quality`: still pictures, low, medium or high.
 
 ## Risks
 
@@ -178,8 +216,8 @@ It runs today behind `--menu-stage`. Before it becomes the default menu:
 
 ## Decisions needed
 
-1. **Build order:** phase 0 first, or accounts first.
-2. **Steam in the first release:** web sign-in only (recommended), or wait for the full Steam library.
+1. ~~Build order.~~ **Decided:** phase 0, the new menu, first.
+2. ~~Steam in the first release.~~ **Decided:** web sign-in, with native features later through a helper program.
 3. **Email sender and domain** for confirmations and resets.
 4. **Who reviews events and abuse reports,** and how quickly.
 5. **Minimum age,** and who checks the privacy text.

@@ -68,6 +68,8 @@ public partial class Entity
 
     public EntFlags Flags;
     public Entity? GroundEntity;
+    /// <summary>Surface normal of the walkable floor underfoot when <see cref="OnGround"/> is set; zero otherwise.</summary>
+    public Vector3 GroundNormal;
     public bool TossSuspended; // last toss landing was on a brush mover
     public int WaterLevel;
     public int WaterType;

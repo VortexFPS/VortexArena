@@ -83,6 +83,45 @@ public struct MoveIntent
     /// </summary>
     public Vector3 HullMins, HullMaxs;
 
+    /// <summary>
+    /// True when the brain's 0.2 s ramp-jump latch (<c>_jumpTime</c>) is still holding jump down this think,
+    /// so the policy knows its effective jump button state matches physics.
+    /// </summary>
+    public bool EffectiveJumpHeld;
+
+    /// <summary>True when the active weapon slot is ready to fire (not switching, not reloading, past refire).</summary>
+    public bool WeaponFireReady;
+
+    /// <summary>True when a weapon drop/raise switch is currently pending or in flight.</summary>
+    public bool WeaponSwitchPending;
+
+    /// <summary>Seconds elapsed since <see cref="Route"/> was built (0 when freshly built).</summary>
+    public float RouteAgeSeconds;
+
+    /// <summary>
+    /// World-space evasion direction away from the highest-urgency incoming projectile or hazard, or zero
+    /// when no immediate danger is present.
+    /// </summary>
+    public Vector3 DangerDir;
+
+    /// <summary>0..1 urgency of the threat named by <see cref="DangerDir"/> (0 = no active danger).</summary>
+    public float DangerUrgency;
+
+    /// <summary>Estimated seconds until impact for the active danger (meaningful when <see cref="DangerUrgency"/> &gt; 0).</summary>
+    public float DangerTimeToImpact;
+
+    /// <summary>World-space velocity of a moving goal entity (flag carrier, enemy, mover), or zero for static goals.</summary>
+    public Vector3 GoalVelocity;
+
+    /// <summary>True when the tactician wants the bot to stop at <see cref="GoalPos"/> rather than carry speed through it.</summary>
+    public bool StopAtGoal;
+
+    /// <summary>
+    /// True during the short post-switch commit window (~0.45 s) after the policy switches to a movement
+    /// weapon so the tactician holds off overwriting it mid-prepare.
+    /// </summary>
+    public bool WeaponCommitActive;
+
     /// <summary>An intent with no goal, no aim requirement, and weapons released back to the policy.</summary>
     public static MoveIntent Idle(Vector3 at) => new()
     {

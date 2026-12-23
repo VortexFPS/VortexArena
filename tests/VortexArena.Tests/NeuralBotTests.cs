@@ -325,7 +325,10 @@ public class NeuralBotTests
         Assert.Equal(24, NeuralObservation.RouteFloats);
         Assert.Equal(64, MapFeatures.ObservationFloats);
         Assert.Equal(12, NeuralObservation.TraceFanFloats);
-        Assert.Equal(302, NeuralObservation.Size);
+        Assert.Equal(5, NeuralObservation.OrientationFloats);
+        Assert.Equal(7, NeuralObservation.PhysExtraFloats);
+        Assert.Equal(8, NeuralObservation.TacticalFloats);
+        Assert.Equal(322, NeuralObservation.Size);
 
         // Offsets are a prefix sum of the sections; a gap or an overlap means someone edited one and not
         // the other.
@@ -340,7 +343,10 @@ public class NeuralBotTests
         Assert.Equal(NeuralObservation.OffNavFieldUp + NavField.UpperProbeFloats, NeuralObservation.OffRoute);
         Assert.Equal(NeuralObservation.OffRoute + NeuralObservation.RouteFloats, NeuralObservation.OffFeatures);
         Assert.Equal(NeuralObservation.OffFeatures + MapFeatures.ObservationFloats, NeuralObservation.OffTraceFan);
-        Assert.Equal(NeuralObservation.OffTraceFan + NeuralObservation.TraceFanFloats, NeuralObservation.Size);
+        Assert.Equal(NeuralObservation.OffTraceFan + NeuralObservation.TraceFanFloats, NeuralObservation.OffOrientation);
+        Assert.Equal(NeuralObservation.OffOrientation + NeuralObservation.OrientationFloats, NeuralObservation.OffPhysExtra);
+        Assert.Equal(NeuralObservation.OffPhysExtra + NeuralObservation.PhysExtraFloats, NeuralObservation.OffTactical);
+        Assert.Equal(NeuralObservation.OffTactical + NeuralObservation.TacticalFloats, NeuralObservation.Size);
     }
 
     /// <summary>
@@ -361,7 +367,7 @@ public class NeuralBotTests
     {
         const string expected =
             "obs:proprio=15,weapon=12,goal=11,aim=4,history=8,prev_action=8,navfield=96,navfield_up=48," +
-            "route=24,features=64,trace_fan=12" +
+            "route=24,features=64,trace_fan=12,orientation=5,phys_extra=7,tactical=8" +
             "|act:move=9,jump=2,crouch=2,attack1=2,attack2=2,weapon=4,yaw=1,pitch=1" +
             "|wire=8";
 
@@ -369,8 +375,8 @@ public class NeuralBotTests
 
         // FNV-1a is hand-rolled in both languages precisely so this number is reproducible. If it drifts
         // while the descriptor above still matches, the hash implementations have diverged, not the layout.
-        Assert.Equal(0xeaa83a60e3c8703fUL, NeuralLayoutDescriptor.Fingerprint(expected));
-        Assert.Equal("eaa83a60e3c8703f", NeuralLayoutDescriptor.ShortForm);
+        Assert.Equal(0x0a87e28dc85c9e5eUL, NeuralLayoutDescriptor.Fingerprint(expected));
+        Assert.Equal("0a87e28dc85c9e5e", NeuralLayoutDescriptor.ShortForm);
     }
 
     /// <summary>
@@ -865,9 +871,9 @@ public class NeuralBotTests
             steps++;
 
             if (!env.AllDone()) continue;
-            (int a, _, _) = env.EpisodeSummary();
+            (int a, int completed, _, _) = env.DetailedEpisodeSummary();
             arrived += a;
-            agentEpisodes += cfg.Agents;
+            agentEpisodes += completed;
             episodes++;
             env.Reset(obs);
         }
@@ -1114,6 +1120,420 @@ public class NeuralBotTests
         Assert.True(dist.IsReachable(spawn), "the drawn origin cannot reach the drawn target");
         Assert.True(dist.DistanceAt(spawn) >= 700f, "the drawn route is shorter than the requested minimum");
         Assert.NotEqual(spawn, target);
+    }
+
+    // =============================================================================================
+    // Tier A & B correctness, SIMD parity, and performance regression guards
+    // =============================================================================================
+
+    [Fact]
+    public void DistanceField_VerticalReachRejectsImpossibleClimbAndAcceptsValidDrop()
+    {
+        // Two adjacent platforms with a 200 qu vertical cliff between them (no stairs, no jump pad).
+        // Forward jump height is ~48 qu so climbing 200 qu is impossible, while dropping 200 qu is valid.
+        var w = new CollisionWorld();
+        w.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -64f), new Vector3(0f, 192f, 0f), SuperContents.Solid));
+        w.AddBrush(Brush.FromBox(new Vector3(0f, -192f, -64f), new Vector3(256f, 192f, 200f), SuperContents.Solid));
+        w.BuildGrid();
+        Api.Services = new EngineServices(w);
+
+        NavField field = NavFieldBaker.Bake(w, "cliff", 1);
+        var lowPos = new Vector3(-128f, 0f, NavDistanceField.OriginAboveFloor);
+        var highPos = new Vector3(128f, 0f, 200f + NavDistanceField.OriginAboveFloor);
+
+        // Goal on upper ledge: lower deck cannot climb a 200 qu sheer cliff.
+        NavDistanceField toHigh = NavDistanceField.Build(field, highPos);
+        Assert.True(toHigh.DistanceAt(highPos) == 0f);
+        Assert.False(toHigh.IsReachable(lowPos), "200 qu sheer climb must be rejected by reverse Dijkstra");
+
+        // Goal on lower floor: upper ledge can validly drop 200 qu down toward the goal.
+        NavDistanceField toLow = NavDistanceField.Build(field, lowPos);
+        Assert.True(toLow.DistanceAt(lowPos) == 0f);
+        Assert.True(toLow.IsReachable(highPos), "200 qu drop down must be accepted by reverse Dijkstra");
+        Assert.True(toLow.DistanceAt(highPos) < NavDistanceField.Unreachable);
+    }
+
+    [Fact]
+    public void PointAlongRoute_FollowsParentPointersThroughJumpPadTransit()
+    {
+        // Two disconnected platforms separated by a 700 qu void, bridged solely by a jump pad.
+        var w = new CollisionWorld();
+        w.AddBrush(Brush.FromBox(new Vector3(-512f, -192f, -64f), new Vector3(0f, 192f, 0f), SuperContents.Solid));
+        w.AddBrush(Brush.FromBox(new Vector3(700f, -192f, -64f), new Vector3(1212f, 192f, 0f), SuperContents.Solid));
+        w.BuildGrid();
+
+        var es = new EngineServices(w);
+        Api.Services = es;
+        Cvars.RegisterDefaults();
+
+        Entity dest = es.EntityTable.Spawn();
+        dest.ClassName = "info_notnull";
+        dest.TargetName = "pad_landing";
+        dest.Origin = new Vector3(860f, 0f, 26f);
+        MapMover.IndexRegister(dest);
+
+        Entity pad = es.EntityTable.Spawn();
+        pad.ClassName = "trigger_push";
+        pad.Origin = new Vector3(-96f, 0f, 8f);
+        pad.Mins = new Vector3(-64f, -64f, 0f);
+        pad.Maxs = new Vector3(64f, 64f, 48f);
+        pad.AbsMin = pad.Origin + pad.Mins;
+        pad.AbsMax = pad.Origin + pad.Maxs;
+        pad.Target = "pad_landing";
+        pad.Height = 180f;
+        MapMover.IndexRegister(pad);
+
+        NavField field = NavFieldBaker.Bake(w, "padroute", 1, es.EntityTable.All);
+        var features = new MapFeatures();
+        features.Build(es.EntityTable.All);
+        NavDistanceField.RegisterWarps(field, features);
+
+        var start = new Vector3(-384f, 0f, NavDistanceField.OriginAboveFloor);
+        var goal = new Vector3(1088f, 0f, NavDistanceField.OriginAboveFloor);
+        NavDistanceField dist = NavDistanceField.Build(field, goal);
+
+        Assert.True(dist.IsReachable(start), "platform A should reach platform B via the jump pad");
+
+        Vector3 cur = start;
+        float prevDist = dist.DistanceAt(cur);
+        bool crossedVoid = false;
+        for (int i = 0; i < 20 && (cur - goal).Length() >= 64f; i++)
+        {
+            Vector3 next = dist.PointAlongRoute(cur, 160f);
+            float nextDist = dist.DistanceAt(next);
+            Assert.True(nextDist < prevDist, $"parent-pointer route must strictly descend: step {i} {prevDist} -> {nextDist}");
+            if (cur.X < 100f && next.X > 650f) crossedVoid = true;
+            cur = next;
+            prevDist = nextDist;
+        }
+
+        Assert.True(crossedVoid, "PointAlongRoute should traverse the jump-pad transit link across the void");
+        Assert.True((cur - goal).Length() < 64f, $"route failed to arrive at goal on platform B: ended at {cur}");
+    }
+
+    [Fact]
+    public void SampleRings_MatchesSeparateFloorAndOverheadSamplers()
+    {
+        var w = new CollisionWorld();
+        w.AddBrush(Brush.FromBox(new Vector3(-512f, -512f, -64f), new Vector3(512f, 512f, 0f), SuperContents.Solid));
+        w.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, 160f), new Vector3(256f, 256f, 192f), SuperContents.Solid));
+        w.BuildGrid();
+        Api.Services = new EngineServices(w);
+
+        NavField field = NavFieldBaker.Bake(w, "fused", 1);
+        var origin = new Vector3(-64f, 32f, 26f);
+        var goal = new Vector3(320f, -128f, 26f);
+        NavDistanceField route = NavDistanceField.Build(field, goal);
+        Vector3 fwd = Vector3.Normalize(new Vector3(goal.X - origin.X, goal.Y - origin.Y, 0f));
+
+        var floorRef = new float[NavField.ProbeFloats];
+        var upperRef = new float[NavField.UpperProbeFloats];
+        field.SampleRing(origin, fwd, floorRef, route, goal);
+        field.SampleRingAbove(origin, fwd, upperRef);
+
+        var floorFused = new float[NavField.ProbeFloats];
+        var upperFused = new float[NavField.UpperProbeFloats];
+        field.SampleRings(origin, fwd, floorFused, upperFused, route, goal, out bool routeValid);
+
+        Assert.True(routeValid);
+        for (int i = 0; i < floorRef.Length; i++)
+            Assert.Equal(floorRef[i], floorFused[i], 6);
+        for (int i = 0; i < upperRef.Length; i++)
+            Assert.Equal(upperRef[i], upperFused[i], 6);
+    }
+
+    [Fact]
+    public void NeuralObservation_PopulatesOrientationPhysExtraAndTacticalSections()
+    {
+        CollisionWorld world = Room(half: 512f);
+        Api.Services = new EngineServices(world);
+        Cvars.RegisterDefaults();
+        NavField field = NavFieldBaker.Bake(world, "tierb", 1);
+
+        var goal = new Vector3(300f, 0f, 24f); // frame forward = +X (frameYaw = 0 deg)
+        NavDistanceField route = NavDistanceField.Build(field, goal);
+
+        var bot = new Player
+        {
+            Origin = new Vector3(0f, 0f, 24f),
+            Velocity = new Vector3(0f, 200f, 0f), // velYaw = +90 deg
+            Flags = EntFlags.OnGround,
+            GroundNormal = Vector3.Normalize(new Vector3(0.2f, -0.3f, 0.93f)),
+            Health = 100f,
+            Mins = new Vector3(-16f, -16f, -24f),
+            Maxs = new Vector3(16f, 16f, 45f),
+        };
+
+        var intent = new MoveIntent
+        {
+            GoalPos = goal,
+            CorridorA = goal,
+            CorridorB = goal,
+            Urgency = 0.8f,
+            Route = route,
+            WeaponMovementAllowed = true,
+            HullMins = bot.Mins,
+            HullMaxs = bot.Maxs,
+            EffectiveJumpHeld = true,
+            WeaponFireReady = true,
+            WeaponSwitchPending = false,
+            RouteAgeSeconds = 1.0f,
+            DangerDir = new Vector3(0f, -1f, 0f), // pure right (+Y_right = (fy,-fx) = (0,-1)) -> local (0, 1)
+            DangerUrgency = 0.75f,
+            DangerTimeToImpact = 0.5f,
+            GoalVelocity = new Vector3(400f, -200f, 0f),
+            StopAtGoal = true,
+            WeaponCommitActive = true,
+        };
+
+        var obs = new NeuralObservation();
+        var buf = new float[NeuralObservation.Size];
+        // viewYaw = 90 deg, pitch = -45 deg
+        obs.Build(bot, intent, field, features: null, viewAngles: new Vector3(-45f, 90f, 0f),
+            now: 1.0f, traceFan: false, dest: buf);
+
+        // orientation (302..306): relViewYaw = 90 deg -> sin=1, cos=0; pitch = -45/90 = -0.5; velYaw-viewYaw = 0 -> sin=0, cos=1
+        int o = NeuralObservation.OffOrientation;
+        Assert.Equal(1f, buf[o + 0], 4);
+        Assert.Equal(0f, buf[o + 1], 4);
+        Assert.Equal(-0.5f, buf[o + 2], 4);
+        Assert.Equal(0f, buf[o + 3], 4);
+        Assert.Equal(1f, buf[o + 4], 4);
+
+        // phys_extra (307..313)
+        int pe = NeuralObservation.OffPhysExtra;
+        Assert.Equal(bot.GroundNormal.X, buf[pe + 0], 4);
+        Assert.Equal(-bot.GroundNormal.Y, buf[pe + 1], 4); // right = (fy, -fx) = (0, -1)
+        Assert.Equal(1f, buf[pe + 2]); // EffectiveJumpHeld
+        Assert.Equal(1f, buf[pe + 3]); // WeaponFireReady
+        Assert.Equal(0f, buf[pe + 4]); // WeaponSwitchPending
+        Assert.Equal(1f, buf[pe + 5]); // routeValid
+        Assert.Equal(0.5f, buf[pe + 6], 4); // RouteAgeSeconds / 2
+
+        // tactical (314..321)
+        int t = NeuralObservation.OffTactical;
+        Assert.Equal(0f, buf[t + 0], 4);
+        Assert.Equal(1f, buf[t + 1], 4);
+        Assert.Equal(0.75f, buf[t + 2], 4);
+        Assert.Equal(0.75f, buf[t + 3], 4); // 1 - 0.5 / 2
+        Assert.Equal(1f, buf[t + 4], 4);    // 400 / 400
+        Assert.Equal(0.5f, buf[t + 5], 4);  // -(-200) / 400
+        Assert.Equal(1f, buf[t + 6]);       // StopAtGoal
+        Assert.Equal(1f, buf[t + 7]);       // WeaponCommitActive
+    }
+
+    [Fact]
+    public void TrainingEnv_CadenceSyncAt64Hz_ConsumesEveryActionExactlyOnce()
+    {
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 4,
+            TicksPerStep = 4,
+            MaxSteps = 120,
+            Stage = CourseGenerator.Stage.Flat,
+            Seed = 4242,
+            WeaponChance = 0f,
+            PermitFlipChance = 0f,
+            AimConstraintChance = 0f,
+            TraceFan = false,
+        };
+        TrainingEnv.ExtraCvars["sys_ticrate"] = "0.015625"; // exact 64 Hz
+        try
+        {
+            var env = new TrainingEnv(cfg);
+            var obs = new float[cfg.Agents * TrainingEnv.ObservationSize];
+            var rew = new float[cfg.Agents];
+            var dones = new byte[cfg.Agents];
+            var trunc = new byte[cfg.Agents];
+            var acts = new float[cfg.Agents * ActionEncoding.Size];
+            for (int i = 0; i < cfg.Agents; i++) acts[i * ActionEncoding.Size] = 1f;
+
+            env.Reset(obs);
+            Assert.Equal(1f / 64f, env.TickSeconds, 6);
+
+            const int steps = 25;
+            for (int s = 0; s < steps; s++)
+                env.Step(acts, obs, rew, dones, trunc);
+
+            Assert.Equal(0, env.CadenceMismatches);
+            Assert.Equal(steps * cfg.Agents, env.CadenceConsumptions);
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("sys_ticrate");
+        }
+    }
+
+    [Fact]
+    public void TrainingEnv_AgentsStartAtValidatedRouteSpawns()
+    {
+        // Prefer real-map verification when stormkeep is installed; otherwise test generated stage.
+        string? dataRoot = null;
+        if (TestPaths.HasData && File.Exists(Path.Combine(TestPaths.Data, "maps", "stormkeep.pk3")))
+            dataRoot = TestPaths.Data;
+        if (dataRoot is null)
+        {
+            const string parityData = "/home/tasual/.tasual/worktrees/vortexarena/chore-xonotic-parity-review/data";
+            if (File.Exists(Path.Combine(parityData, "maps", "stormkeep.pk3"))) dataRoot = parityData;
+        }
+
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 4,
+            TicksPerStep = 4,
+            MaxSteps = 200,
+            Stage = dataRoot is not null ? CourseGenerator.Stage.RealMaps : CourseGenerator.Stage.Flat,
+            Seed = 9009,
+            DataRoot = dataRoot ?? "",
+            MapList = dataRoot is not null ? "stormkeep" : "",
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfg);
+        var obs = new float[cfg.Agents * TrainingEnv.ObservationSize];
+        env.Reset(obs);
+
+        var uniqueSpawns = new HashSet<(int, int)>();
+        for (int i = 0; i < cfg.Agents; i++)
+        {
+            Vector3 expected = env.AgentSpawn(i);
+            Vector3 actual = env.AgentOrigin(i);
+            float dx = actual.X - expected.X, dy = actual.Y - expected.Y;
+            float horizErr = MathF.Sqrt(dx * dx + dy * dy);
+            Assert.True(horizErr < 1f, $"agent {i} horizontal spawn drift {horizErr:F2} qu (expected {expected}, got {actual})");
+            Assert.True(MathF.Abs(actual.Z - expected.Z) <= 96f,
+                $"agent {i} vertical spawn drift {MathF.Abs(actual.Z - expected.Z):F1} qu (expected {expected}, got {actual})");
+            uniqueSpawns.Add(((int)MathF.Round(expected.X), (int)MathF.Round(expected.Y)));
+        }
+        if (dataRoot is not null)
+            Assert.True(uniqueSpawns.Count >= 2, "real-map agents should draw and start at distinct validated spawns");
+    }
+
+    [Theory]
+    [InlineData(128, 2)]
+    [InlineData(256, 2)]
+    [InlineData(256, 3)]
+    public void PolicyNetwork_SimdMatchesScalarReferenceAcrossArchitectures(int hiddenWidth, int hiddenLayers)
+    {
+        int obsSize = NeuralObservation.Size;
+        var mean = new float[obsSize];
+        var std = new float[obsSize];
+        for (int i = 0; i < obsSize; i++)
+        {
+            mean[i] = MathF.Sin(i * 0.23f) * 0.5f;
+            std[i] = 0.5f + ((i * 7) % 13) * 0.1f;
+        }
+
+        PolicyNetwork net = PolicyNetwork.CreateUntrained(
+            obsSize, ActionSpace.Size, hiddenWidth: hiddenWidth, hiddenLayers: hiddenLayers,
+            seed: 100 + hiddenWidth + hiddenLayers, obsMean: mean, obsStd: std);
+
+        var scratch = new PolicyNetwork.Scratch(net);
+        var simdOut = new float[ActionSpace.Size];
+        var scalarOut = new float[ActionSpace.Size];
+
+        for (int sample = 0; sample < 4; sample++)
+        {
+            var obs = new float[obsSize];
+            for (int i = 0; i < obsSize; i++)
+            {
+                obs[i] = sample switch
+                {
+                    0 => MathF.Sin(i * 0.37f),
+                    1 => -1.5f + MathF.Cos(i * 0.19f) * 2.5f,
+                    2 => (i % 2 == 0 ? 1f : -1f) * 50f, // exercises +/-10 sigma clamp
+                    _ => (i % 3 == 0) ? 0f : MathF.Sin(i * 1.1f) * 4f,
+                };
+            }
+
+            net.Evaluate(obs, scratch, simdOut);
+            net.EvaluateScalarReference(obs, scalarOut);
+
+            for (int k = 0; k < ActionSpace.Size; k++)
+            {
+                float diff = MathF.Abs(simdOut[k] - scalarOut[k]);
+                Assert.True(diff < 1e-5f,
+                    $"SIMD vs scalar drift {diff:E2} at arch {hiddenLayers}x{hiddenWidth}, sample {sample}, idx {k}");
+            }
+        }
+    }
+
+    [Fact]
+    public void NeuralBotService_BeginMap_RegistersWarpLinksOnBake()
+    {
+        var w = new CollisionWorld();
+        w.AddBrush(Brush.FromBox(new Vector3(-512f, -192f, -64f), new Vector3(0f, 192f, 0f), SuperContents.Solid));
+        w.AddBrush(Brush.FromBox(new Vector3(700f, -192f, -64f), new Vector3(1212f, 192f, 0f), SuperContents.Solid));
+        w.BuildGrid();
+
+        var es = new EngineServices(w);
+        Api.Services = es;
+        Cvars.RegisterDefaults();
+
+        Entity dest = es.EntityTable.Spawn();
+        dest.ClassName = "info_notnull";
+        dest.TargetName = "svc_pad_dest";
+        dest.Origin = new Vector3(860f, 0f, 26f);
+        MapMover.IndexRegister(dest);
+
+        Entity pad = es.EntityTable.Spawn();
+        pad.ClassName = "trigger_push";
+        pad.Origin = new Vector3(-96f, 0f, 8f);
+        pad.Mins = new Vector3(-64f, -64f, 0f);
+        pad.Maxs = new Vector3(64f, 64f, 48f);
+        pad.AbsMin = pad.Origin + pad.Mins;
+        pad.AbsMax = pad.Origin + pad.Maxs;
+        pad.Target = "svc_pad_dest";
+        pad.Height = 180f;
+        MapMover.IndexRegister(pad);
+
+        string weightsPath = Path.Combine(Path.GetTempPath(), $"nb-warp-svc-{Guid.NewGuid():N}.vxpw");
+        try
+        {
+            PolicyNetwork net = PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size, seed: 5);
+            using (FileStream fs = File.Create(weightsPath)) net.Write(fs);
+
+            var svc = new NeuralBotService();
+            svc.BeginMap($"warp_svc_test_{Guid.NewGuid():N}", w, es.EntityTable.All, weightsPath, allowBake: true);
+            svc.WaitForBake(TimeSpan.FromSeconds(15));
+
+            Assert.True(svc.Ready, $"service should be ready after bake: {svc.StatusLine}");
+            Assert.NotNull(svc.Field);
+
+            // Build distance field directly WITHOUT calling RegisterWarps manually: BeginMap must have done it.
+            NavDistanceField dist = NavDistanceField.Build(svc.Field!, new Vector3(1088f, 0f, NavDistanceField.OriginAboveFloor));
+            Assert.True(dist.IsReachable(new Vector3(-384f, 0f, NavDistanceField.OriginAboveFloor)),
+                "BeginMap must register jump-pad/teleporter/warpzone links on baked fields");
+        }
+        finally
+        {
+            if (File.Exists(weightsPath)) File.Delete(weightsPath);
+        }
+    }
+
+    [Fact]
+    public void Stage5_WeaponGaps_WideGapIsAtLeast500QuEdgeToEdge()
+    {
+        int wideGapCases = 0;
+        for (int seed = 0; seed < 40; seed++)
+        {
+            CourseGenerator.Course c = CourseGenerator.Generate(CourseGenerator.Stage.WeaponGaps, seed);
+            // Wide-gap courses keep both platforms at Z=0; high-ledge courses place Target at Z=276.
+            if (MathF.Abs(c.Target.Z - c.Spawn.Z) > 10f) continue;
+
+            wideGapCases++;
+            Assert.Equal(2, c.World.Brushes.Count);
+            Brush a = c.World.Brushes[0];
+            Brush b = c.World.Brushes[1];
+
+            // Axis-aligned horizontal gap between the two slab bounding boxes.
+            float gapX = MathF.Max(0f, MathF.Max(b.Mins.X - a.Maxs.X, a.Mins.X - b.Maxs.X));
+            float gapY = MathF.Max(0f, MathF.Max(b.Mins.Y - a.Maxs.Y, a.Mins.Y - b.Maxs.Y));
+            float edgeGap = MathF.Sqrt(gapX * gapX + gapY * gapY);
+
+            Assert.True(edgeGap >= 500f,
+                $"Stage 5 wide gap seed {seed} edge-to-edge distance is only {edgeGap:F1} qu (expected >= 500 qu)");
+        }
+        Assert.True(wideGapCases >= 8, $"expected wide-gap cases across 40 seeds, saw only {wideGapCases}");
     }
 
     private static CollisionWorld FlatFloorWorld()

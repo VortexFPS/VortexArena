@@ -84,6 +84,12 @@ public sealed class BotPopulation
     public Neural.NeuralBotService? Neural;
 
     /// <summary>
+    /// Set by <see cref="Neural.TrainingEnv"/> to skip classic waypoint loading, item-goal prewarming,
+    /// autoskill, and waypoint danger updates that neural training never reads (O1).
+    /// </summary>
+    public bool TrainingMode;
+
+    /// <summary>
     /// Attach or detach the learned locomotor across every live brain, following <c>bot_neural</c> and the
     /// service's readiness.
     ///
@@ -119,13 +125,17 @@ public sealed class BotPopulation
             if (brain.Locomotor is null) return;
             brain.Locomotor = null;
             brain.Neural = null;
+            brain.ResetNeuralCadence();
             return;
         }
 
         Neural.PolicyNetwork net = Neural!.Network!;
         brain.Neural = Neural;
         if (brain.Locomotor is null)
+        {
             brain.Locomotor = new Neural.NeuralLocomotor(net);
+            brain.ResetNeuralCadence();
+        }
         else if (generationChanged)
             brain.Locomotor.SetNetwork(net);   // a bot_neural_weights reload mid-match
     }
@@ -313,7 +323,7 @@ public sealed class BotPopulation
         {
             // A host expecting bots can spend the wait binding one static item
             // per tick. Allow dropped map items to settle before caching them.
-            if (time >= 0.5f && !_itemPrewarmDone)
+            if (!TrainingMode && time >= 0.5f && !_itemPrewarmDone)
                 PrewarmItemGoals(1);
             _currentBots = -1;
             return;
@@ -346,7 +356,7 @@ public sealed class BotPopulation
 
         // (e) autoskill (bot.qc:741-747): every 5 s, if skill_auto is set, retune the `skill` cvar toward the
         // best human's recent frag rate (the cvar resync above then writes it onto every bot next frame).
-        if (time > _autoskillNextThink)
+        if (!TrainingMode && time > _autoskillNextThink)
         {
             float a = Cvars.Float("skill_auto");
             if (a != 0f)
@@ -364,10 +374,13 @@ public sealed class BotPopulation
 
         // (g) Late bot adds still load on demand. Hosts with a configured
         // roster already loaded the same graph before starting simulation.
-        if (!_waypointsLoaded && _currentBots > 0)
-            EnsureWaypointNetwork();
-        if (!_itemPrewarmDone)
-            PrewarmItemGoals(3);
+        if (!TrainingMode)
+        {
+            if (!_waypointsLoaded && _currentBots > 0)
+                EnsureWaypointNetwork();
+            if (!_itemPrewarmDone)
+                PrewarmItemGoals(3);
+        }
 
         // (h) strategy token rotation (bot.qc:786-813): when the token was consumed, pass it to the next bot
         // WITHOUT a current goal (skipping dead bots); if none qualifies, simply the next one.
@@ -393,7 +406,7 @@ public sealed class BotPopulation
         // bot_ai_dangerdetectioninterval (0.25 s) recompute each waypoint's static .dmg danger bias from the
         // g_bot_dodge hazard list (in-flight rockets, turret beams). FindPath folds Waypoint.Danger into the A*
         // cost so bots route AROUND hazards, complementing the per-frame havocbot_checkdanger brake in BotBrain.
-        if (Network is not null && time >= _nextDangerTime)
+        if (!TrainingMode && Network is not null && time >= _nextDangerTime)
         {
             using var _dangerScope = Prof.Sample("bots.danger");
             float interval = Cvars.FloatOr("bot_ai_dangerdetectioninterval", 0.25f);

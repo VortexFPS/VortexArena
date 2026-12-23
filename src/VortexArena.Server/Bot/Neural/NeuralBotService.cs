@@ -30,6 +30,15 @@ public sealed class NeuralBotService
     private string? _loadedWeightsPath;
     private bool _loadFailureLogged;
     private string _mapName = "";
+    private float _lastFeatureRefreshTime = float.NaN;
+
+    /// <summary>Refresh dynamic mover bounds/phases at most once per simulation timestamp across all bots.</summary>
+    public void RefreshFeatures(float now)
+    {
+        if (_features is null || _lastFeatureRefreshTime == now) return;
+        _lastFeatureRefreshTime = now;
+        _features.RefreshState();
+    }
 
     /// <summary>Diagnostics for the <c>bot_neural_status</c> console command.</summary>
     public string StatusLine { get; private set; } = "not initialised";
@@ -71,6 +80,7 @@ public sealed class NeuralBotService
     /// </summary>
     public static NeuralBotService ForPreparedMap(PolicyNetwork net, NavField field, MapFeatures features, string mapName)
     {
+        NavDistanceField.RegisterWarps(field, features);
         var svc = new NeuralBotService
         {
             _net = net,
@@ -78,6 +88,7 @@ public sealed class NeuralBotService
             _features = features,
             _mapName = mapName,
             _loadedWeightsPath = "(supplied)",
+            _lastFeatureRefreshTime = float.NaN,
         };
         svc.UpdateStatus();
         return svc;
@@ -93,6 +104,7 @@ public sealed class NeuralBotService
         CancelBake();
         _mapName = mapName;
         _field = null;
+        _lastFeatureRefreshTime = float.NaN;
         FieldWasBaked = false;
         BakeMilliseconds = 0;
 
@@ -107,6 +119,7 @@ public sealed class NeuralBotService
         NavField? cached = TryReadCachedField(mapName);
         if (cached is not null && cached.GeometryHash == hash)
         {
+            NavDistanceField.RegisterWarps(cached, _features);
             _field = cached;
             UpdateStatus();
             return;
@@ -127,12 +140,14 @@ public sealed class NeuralBotService
         _bakeCancel = cts;
         // Snapshot the entity list: the bake threads must not walk a collection the sim is mutating.
         var snapshot = new List<Entity>(entities);
+        MapFeatures bakeFeatures = _features;
         _bakeTask = Task.Run(() =>
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             NavField baked = NavFieldBaker.BakeParallel(world, mapName, hash, snapshot);
             sw.Stop();
             if (cts.IsCancellationRequested) return;
+            NavDistanceField.RegisterWarps(baked, bakeFeatures);
             BakeMilliseconds = sw.Elapsed.TotalMilliseconds;
             FieldWasBaked = true;
             _field = baked;

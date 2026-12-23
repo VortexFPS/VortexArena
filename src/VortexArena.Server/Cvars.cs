@@ -411,7 +411,11 @@ public static class Cvars
         // different policy: measured 41.6% arrivals at ~34 Hz against 9.6% at 18 Hz on the same network.
         // This MUST match the rate the policy was trained at (the trainer's ticks-per-step), so changing it
         // without retraining changes what the network is.
-        new("bot_neural_hz", "18", "decision rate for the learned locomotor; must match the training rate"),
+        new("bot_neural_hz", "16", "decision rate for the learned locomotor; must match the training rate (16 Hz = 4 ticks at 64 Hz)"),
+        new("bot_neural_ticks_per_think", "0", "exact sim ticks per neural think; 0 = derive integer ticks from bot_neural_hz and tick rate"),
+        new("bot_neural_map_cache", "32", "maximum prepared real maps kept resident per neural training host"),
+        new("bot_neural_world_reuse", "4", "consecutive real-map episodes reused in-place via ResetMap before rebuilding the world (1 = always rebuild)"),
+        new("bot_neural_auto_reset", "1", "immediately respawn arrived/dead training agents onto fresh routes within a world episode (always off in --policy eval)"),
         new("bot_directed_weapon_movement", "0",
             "allow a HERE-directed bot's movement policy to spend weapons; combat logic always remains disabled"),
         // The shipped xonotic-server.cfg values, NOT empty strings. These are the fallbacks used when the cfg

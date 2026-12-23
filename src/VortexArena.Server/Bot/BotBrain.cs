@@ -93,6 +93,7 @@ public sealed partial class BotBrain
     private float _aimTime;
     private float _chooseWeaponTime;
     private float _nextThink;       // QC .bot_nextthink (think throttle)
+    private int _neuralTicksUntilThink; // integer-tick cadence counter for neural locomotion (eliminates float drift)
     private float _jumpTime;        // QC .bot_jump_time (jump stays held 0.2s for ramp jumps)
     private Entity? _ignoreGoal;    // QC .ignoregoal (a danger-unreachable goal, snubbed for a timeout)
     private float _ignoreGoalTime;  // QC .ignoregoaltime
@@ -432,12 +433,45 @@ public sealed partial class BotBrain
     /// (QC's CS(this).movement/buttons persist on the entity). Also writes the bot's own view angles onto the
     /// entity (bots steer by writing Angles; the server never clobbers a bot's aim from input).
     /// </summary>
+    /// <summary>Reset the neural integer-tick cadence so the very next tick thinks immediately.</summary>
+    internal void ResetNeuralCadence()
+    {
+        _neuralTicksUntilThink = 0;
+        _nextThink = 0f;
+    }
+
+    /// <summary>Reset per-episode brain latches when reusing a world or auto-resetting a training agent.</summary>
+    internal void ResetForNewEpisode(float now)
+    {
+        ResetNeuralCadence();
+        _jumpTime = float.NegativeInfinity;
+        _neuralPrevThink = 0f;
+        _neuralWeaponCommitUntil = 0f;
+        _lastAttackTime = 0f;
+        LastInput = default;
+    }
+
+    internal bool IsJumpHeld(float now) => !Bot.IsDead && now < _jumpTime + 0.2f;
+
+    internal bool IsWeaponCommitActive(float now) => now < _neuralWeaponCommitUntil;
+
     public MovementInput ThinkProduce(Player bot, float dt)
     {
         float now = Now;
+        bool isNeural = Locomotor is not null && Neural is { Ready: true };
 
-        // ---- think throttle (QC bot_think:62-75) ----
-        if (now < _nextThink)
+        // ---- think throttle (QC bot_think:62-75; exact integer-tick cadence for neural) ----
+        if (isNeural)
+        {
+            if (_neuralTicksUntilThink > 0)
+            {
+                _neuralTicksUntilThink--;
+                MovementInput repeat = LastInput;
+                repeat.FrameTime = dt;
+                return repeat;
+            }
+        }
+        else if (now < _nextThink)
         {
             MovementInput repeat = LastInput;
             repeat.FrameTime = dt;
@@ -470,10 +504,19 @@ public sealed partial class BotBrain
         // trainer steps at. Letting `skill` set the rate would silently change what the network is, and
         // would make every training number an over- or under-estimate depending on the server's skill cvar.
         // See planning/neural-bots-2026-08-07.md.
-        if (Locomotor is not null && Neural is { Ready: true })
+        if (isNeural)
         {
-            float hz = MathF.Max(1f, Cvars.FloatOr("bot_neural_hz", 18f));
-            _nextThink = MathF.Max(now, _nextThink) + 1f / hz;
+            // Exact integer-tick cadence: eliminates 18 Hz vs 64 Hz floating-point phase drift so live play
+            // (64 Hz / 4 ticks = 16 Hz) and training (TicksPerStep = 4) stay in 1:1 lockstep.
+            int ticks = (int)MathF.Round(Cvars.FloatOr("bot_neural_ticks_per_think", 0f));
+            if (ticks <= 0)
+            {
+                float hz = MathF.Max(1f, Cvars.FloatOr("bot_neural_hz", 16f));
+                float tickSec = dt > 1e-4f ? dt : Engine.Simulation.SimulationLoop.TicRate;
+                ticks = Math.Max(1, (int)MathF.Round(1f / (hz * tickSec)));
+            }
+            _neuralTicksUntilThink = ticks - 1;
+            _nextThink = now + ticks * dt;
         }
         // QC: SUPERBOT thinks at 0.005; others at bot_ai_thinkinterval * min(14/(skill+14), 1), floor 0.01.
         // (The per-bot bot_aiskill modifier rides on Skill here — the port folds bots.txt's "ai" column into it.)
@@ -554,6 +597,14 @@ public sealed partial class BotBrain
         if (DirectedGoalProvider is not null)
             return DirectedThinkProduce(bot, dt, now, jumpHeld);
 
+        // Training / eval override (O1): the environment supplies the complete MoveIntent directly, so skip
+        // all classic HavocBot tactician work (Nav.SetGoal, ChooseEnemy, ChooseWeapon, Unstuck, Role/SeedRoute).
+        if (IntentOverride is not null && isNeural)
+        {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            return NeuralThinkProduce(bot, dt, now, jumpHeld);
+        }
+
         // 0) deferred ROUTE BUILD from the last token frame's rating (see the _pendingSeeds field doc): runs
         // before steering so the fresh route applies this think. The IsFreed guard covers a goal item picked
         // up / entity removed during the one-think gap.
@@ -579,7 +630,9 @@ public sealed partial class BotBrain
             ChooseEnemy(now);
 
         // 1b) weapon selection: pick the best owned weapon for the enemy's range (QC havocbot_chooseweapon).
-        if (now >= _chooseWeaponTime)
+        // Hold off during a neural movement-weapon commit window so ChooseWeapon does not yank the gun back
+        // mid-prepare before the bot finishes its blaster/rocket jump.
+        if (now >= _chooseWeaponTime && (!isNeural || now >= _neuralWeaponCommitUntil))
         {
             _chooseWeaponTime = now + ChooseWeaponIntervalLive;
             ChooseWeapon(bot.Enemy);

@@ -770,6 +770,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                     player.Velocity = fwd * 50f;
                     player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, 310f);
                     player.Flags &= ~EntFlags.OnGround;
+                    player.GroundNormal = Vector3.Zero;
                     player.Flags &= ~EntFlags.JumpReleased; // SET_JUMP_HELD
                 }
             }
@@ -1194,6 +1195,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         player.Flags &= ~EntFlags.OnGround;     // UNSET_ONGROUND
         player.OnSlick = false;                 // UNSET_ONSLICK
         player.GroundEntity = null;
+        player.GroundNormal = Vector3.Zero;
         player.Flags &= ~EntFlags.JumpReleased; // SET_JUMP_HELD
         _ = move;
         return (true, doublejump);
@@ -1475,13 +1477,17 @@ public sealed class PlayerPhysics : IPlayerPhysics
             {
                 clip |= 1;
                 player.GroundEntity = tr.Ent;
+                player.GroundNormal = tr.PlaneNormal;
             }
         }
 
         // if the move did not hit the ground at any point, we're not on ground (walk.qc:57-58 — clear-only;
         // Base's `else` arm there is the dead sv_wallclip pm_time branch, not a SET_ONGROUND).
         if ((clip & 1) == 0)
+        {
             player.Flags &= ~EntFlags.OnGround;
+            player.GroundNormal = Vector3.Zero;
+        }
 
         if ((clip & 8) != 0) // teleport
             return;
@@ -1501,6 +1507,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         Vector3 originalVelocity = player.Velocity;
         EntFlags originalFlags = player.Flags;
         Entity? originalGround = player.GroundEntity;
+        Vector3 originalGroundNormal = player.GroundNormal;
 
         bool blockedStep = (clip & 2) != 0;
         if (blockedStep)
@@ -1537,6 +1544,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 player.Velocity = originalVelocity;
                 player.Flags = originalFlags;
                 player.GroundEntity = originalGround;
+                player.GroundNormal = originalGroundNormal;
                 return;
             }
 
@@ -1580,6 +1588,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             {
                 player.Flags |= EntFlags.OnGround;
                 player.GroundEntity = dtr.Ent;
+                player.GroundNormal = dtr.PlaneNormal;
             }
         }
         else
@@ -1589,6 +1598,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             player.Velocity = originalVelocity;
             player.Flags = originalFlags;
             player.GroundEntity = originalGround;
+            player.GroundNormal = originalGroundNormal;
         }
     }
 
@@ -1736,6 +1746,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                     blockedflag |= 1;
                     player.Flags |= EntFlags.OnGround;
                     player.GroundEntity = trace.Ent;
+                    player.GroundNormal = myPlaneNormal;
                 }
             }
             else if (stepheight != 0f)
@@ -1903,7 +1914,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     private static float ApplyEntGravity(Entity player, in MovementParameters mp)
         => (player.Gravity != 0f ? player.Gravity : 1f) * mp.Gravity;
 
-    private static void UnsetOnGround(Entity player) => player.Flags &= ~EntFlags.OnGround;
+    private static void UnsetOnGround(Entity player)
+    {
+        player.Flags &= ~EntFlags.OnGround;
+        player.GroundNormal = Vector3.Zero;
+    }
 
     private static bool IsJumpHeld(Entity player) => (player.Flags & EntFlags.JumpReleased) == 0;
     private static bool WasOnSlick(Entity player) => player.OnSlick; // FL_ONSLICK tracked as a bool

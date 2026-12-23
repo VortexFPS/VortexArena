@@ -297,6 +297,130 @@ public sealed class NavField
         }
     }
 
+    /// <summary>
+    /// Fused single-pass counterpart to <see cref="SampleRing"/> + <see cref="SampleRingAbove"/>: computes each
+    /// probe coordinate, cell lookup and column scan once across all 24 probes, writing both the floor ring and
+    /// the outer overhead ring with bit-identical results. Also reports <paramref name="routeValid"/> (true
+    /// when <paramref name="route"/> is non-null and <paramref name="origin"/> is reachable in it).
+    /// </summary>
+    public void SampleRings(Vector3 origin, Vector3 forward, Span<float> floorDest, Span<float> upperDest,
+        NavDistanceField? route, Vector3 goal, out bool routeValid)
+    {
+        if (floorDest.Length < ProbeFloats) throw new ArgumentException($"need {ProbeFloats} floats", nameof(floorDest));
+        if (upperDest.Length < UpperProbeFloats) throw new ArgumentException($"need {UpperProbeFloats} floats", nameof(upperDest));
+
+        float fx = forward.X, fy = forward.Y;
+        float flen = MathF.Sqrt(fx * fx + fy * fy);
+        if (flen < 1e-4f) { fx = 1f; fy = 0f; }
+        else { fx /= flen; fy /= flen; }
+
+        float dHere = route is not null ? route.DistanceAt(origin) : NavDistanceField.Unreachable;
+        bool useRoute = dHere < NavDistanceField.Unreachable;
+        routeValid = useRoute;
+        if (!useRoute) dHere = (origin - goal).Length();
+
+        float probeBelowZ = origin.Z + BotNavigation.StepHeight;
+        float probeAboveZ = origin.Z + BotNavigation.StepHeight * 2f;
+
+        int wf = 0;
+        int wu = 0;
+        for (int r = 0; r < ProbeRings; r++)
+        {
+            float radius = ProbeRadii[r];
+            bool sampleUpper = r >= UpperProbeRingStart;
+            for (int d = 0; d < ProbeDirections; d++)
+            {
+                float cs = RingCos[d], sn = RingSin[d];
+                float px = origin.X + (fx * cs - fy * sn) * radius;
+                float py = origin.Y + (fx * sn + fy * cs) * radius;
+                var probe = new Vector3(px, py, origin.Z);
+
+                if (TryCell(probe, out int cx, out int cy))
+                {
+                    ReadOnlySpan<FloorSpan> col = Column(cx, cy);
+
+                    float dProbe = useRoute
+                        ? route!.DistanceAtCell(cx, cy, col, origin.Z)
+                        : (probe - goal).Length();
+                    float delta = dProbe >= NavDistanceField.Unreachable
+                        ? 1.5f
+                        : Clamp((dProbe - dHere) / radius, -1.5f, 1.5f);
+
+                    bool hasBelow = false;
+                    FloorSpan below = default;
+                    bool hasAbove = false;
+                    FloorSpan above = default;
+
+                    for (int i = 0; i < col.Length; i++)
+                    {
+                        short fz = col[i].FloorZ;
+                        if (sampleUpper && fz > probeAboveZ)
+                        {
+                            above = col[i];
+                            hasAbove = true;
+                        }
+                        else if (fz <= probeBelowZ)
+                        {
+                            below = col[i];
+                            hasBelow = true;
+                            break;
+                        }
+                    }
+
+                    if (hasBelow)
+                    {
+                        floorDest[wf++] = Clamp((below.FloorZ - origin.Z) / BotNavigation.StepHeight, -8f, 8f);
+                        floorDest[wf++] = Clamp(below.Clearance / (float)MinStandClearance, 0f, 4f);
+                        floorDest[wf++] = HazardScore(below);
+                        floorDest[wf++] = delta;
+                    }
+                    else
+                    {
+                        floorDest[wf++] = -8f;
+                        floorDest[wf++] = 0f;
+                        floorDest[wf++] = 1f;
+                        floorDest[wf++] = delta;
+                    }
+
+                    if (sampleUpper)
+                    {
+                        if (hasAbove)
+                        {
+                            upperDest[wu++] = Clamp((above.FloorZ - origin.Z) / 128f, 0f, 4f);
+                            upperDest[wu++] = Clamp(above.Clearance / (float)MinStandClearance, 0f, 4f);
+                            upperDest[wu++] = HazardScore(above);
+                        }
+                        else
+                        {
+                            upperDest[wu++] = 4f;
+                            upperDest[wu++] = 0f;
+                            upperDest[wu++] = 0f;
+                        }
+                    }
+                }
+                else
+                {
+                    float dProbe = useRoute ? NavDistanceField.Unreachable : (probe - goal).Length();
+                    float delta = dProbe >= NavDistanceField.Unreachable
+                        ? 1.5f
+                        : Clamp((dProbe - dHere) / radius, -1.5f, 1.5f);
+
+                    floorDest[wf++] = -8f;
+                    floorDest[wf++] = 0f;
+                    floorDest[wf++] = 1f;
+                    floorDest[wf++] = delta;
+
+                    if (sampleUpper)
+                    {
+                        upperDest[wu++] = 4f;
+                        upperDest[wu++] = 0f;
+                        upperDest[wu++] = 0f;
+                    }
+                }
+            }
+        }
+    }
+
     /// <summary>First ring index <see cref="SampleRingAbove"/> reads: the outer two radii only.</summary>
     public const int UpperProbeRingStart = 1;
 

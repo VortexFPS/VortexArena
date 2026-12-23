@@ -280,26 +280,37 @@ public static class CourseGenerator
         var world = new CollisionWorld();
 
         var cursor = new Vector3(0f, 0f, FloorTop);
-        float heading = (float)(rng.NextDouble() * Math.Tau);
-        var dir = new Vector3(MathF.Cos(heading), MathF.Sin(heading), 0f);
+        // Axis-aligned 90-degree rotations keep the square slabs parallel so corners never overlap
+        // diagonally and the edge-to-edge gap is exact.
+        Vector3 dir = rng.Next(4) switch
+        {
+            1 => Vector3.UnitY,
+            2 => -Vector3.UnitX,
+            3 => -Vector3.UnitY,
+            _ => Vector3.UnitX,
+        };
 
-        AddSlab(world, cursor.X - 320f, cursor.Y - 320f, cursor.X + 320f, cursor.Y + 320f, cursor.Z);
+        const float startHalf = 320f;
+        AddSlab(world, cursor.X - startHalf, cursor.Y - startHalf, cursor.X + startHalf, cursor.Y + startHalf, cursor.Z);
         c.Spawn = cursor + new Vector3(0f, 0f, 26f);
 
         bool wideGap = rng.Next(2) == 0;
         if (wideGap)
         {
-            // 560 qu of nothing. A running jump clears ~320; a rocket jump clears this.
-            Vector3 far = cursor + dir * 880f;
-            AddSlab(world, far.X - 320f, far.Y - 320f, far.X + 320f, far.Y + 320f, cursor.Z);
+            // Genuine 560 qu edge-to-edge void: center distance = 320 + 560 + 320 = 1200 qu.
+            // A running jump clears ~320; a rocket or blaster+strafe jump clears 560.
+            const float farHalf = 320f;
+            Vector3 far = cursor + dir * (startHalf + 560f + farHalf);
+            AddSlab(world, far.X - farHalf, far.Y - farHalf, far.X + farHalf, far.Y + farHalf, cursor.Z);
             c.Target = far + new Vector3(0f, 0f, 26f);
         }
         else
         {
-            // A 250 qu ledge. Jump apex is about 105 qu at stock gravity, so this needs a blaster pop or a
-            // rocket under the feet.
-            Vector3 up = cursor + dir * 512f + new Vector3(0f, 0f, 250f);
-            AddSlab(world, up.X - 288f, up.Y - 288f, up.X + 288f, up.Y + 288f, up.Z);
+            // A 250 qu ledge with a clean 32 qu horizontal separation (320 + 32 + 288 = 640 qu center
+            // distance) so the upper slab never overhangs and blocks a rocket jump upward.
+            const float upHalf = 288f;
+            Vector3 up = cursor + dir * (startHalf + 32f + upHalf) + new Vector3(0f, 0f, 250f);
+            AddSlab(world, up.X - upHalf, up.Y - upHalf, up.X + upHalf, up.Y + upHalf, up.Z);
             c.Target = up + new Vector3(0f, 0f, 26f);
         }
 
@@ -307,7 +318,7 @@ public static class CourseGenerator
         // rather than nibble at the edge.
         Vector3 mid = (c.Spawn + c.Target) * 0.5f;
         c.Entities.Add(("trigger_hurt", new Vector3(mid.X, mid.Y, cursor.Z - 256f),
-            new Vector3(-1024f, -1024f, -128f), new Vector3(1024f, 1024f, 64f), "", ""));
+            new Vector3(-1400f, -1400f, -128f), new Vector3(1400f, 1400f, 64f), "", ""));
 
         world.BuildGrid();
         c.World = world;

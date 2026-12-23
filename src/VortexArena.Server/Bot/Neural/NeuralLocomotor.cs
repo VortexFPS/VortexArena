@@ -30,6 +30,9 @@ public sealed class NeuralLocomotor
     /// <summary>The last action, kept so a throttled think can repeat it and the emitter can smooth the view.</summary>
     public NeuralAction LastAction { get; private set; } = NeuralAction.Neutral;
 
+    /// <summary>Total number of <see cref="Think"/> invocations performed by this locomotor (for cadence verification).</summary>
+    public long ThinkCount { get; private set; }
+
     /// <summary>The goal-frame forward used for the last decision, needed to project the wishmove.</summary>
     private Vector3 _lastFrame = Vector3.UnitX;
 
@@ -174,9 +177,10 @@ public sealed class NeuralLocomotor
         {
             _net.Evaluate(_observation, _scratch, _output);
             for (int i = 0; i < _weaponReady.Length; i++)
-                _weaponReady[i] = NeuralObservation.MovementWeaponReady(bot, NeuralObservation.MovementWeapons[i]);
+                _weaponReady[i] = NeuralObservation.MovementWeaponReady(bot, i);
             action = ActionSpace.Decode(_output, intent.WeaponMovementAllowed, _weaponReady);
         }
+        ThinkCount++;
         LastAction = action;
         _obs.NoteAction(action);
 
@@ -206,10 +210,7 @@ public sealed class NeuralLocomotor
     /// The weapon the policy asked to hold this think, or null for "keep the current one". The caller
     /// performs the switch, because inventory changes belong to the brain rather than the locomotor.
     /// </summary>
-    public Weapon? RequestedWeapon()
-        => LastAction.WeaponSelect >= 0 && LastAction.WeaponSelect < NeuralObservation.MovementWeapons.Length
-            ? Weapons.ByName(NeuralObservation.MovementWeapons[LastAction.WeaponSelect])
-            : null;
+    public Weapon? RequestedWeapon() => NeuralObservation.MovementWeaponAt(LastAction.WeaponSelect);
 
     /// <summary>
     /// Move the observed goal toward the real one at a bounded rate. A goal further than one slew step away

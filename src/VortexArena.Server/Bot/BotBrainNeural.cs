@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
@@ -28,19 +29,19 @@ public sealed partial class BotBrain
     private float _neuralPrevThink;
 
     /// <summary>
+    /// Short post-switch commit window (~0.45 s) after the policy switches to a movement weapon so
+    /// <see cref="ChooseWeapon"/> does not immediately yank the weapon back mid-prepare.
+    /// </summary>
+    private float _neuralWeaponCommitUntil;
+    private const float WeaponCommitDuration = 0.45f;
+
+    /// <summary>
     /// TRAINING ONLY. Last chance to rewrite the intent before the policy sees it, so the training
     /// environment can substitute its own destination, weapon permit and aim constraint for the ones the
     /// tactician computed. Null on a live server, where the tactician's intent is the intent.
     /// </summary>
     public Func<MoveIntent, MoveIntent>? IntentOverride;
 
-    /// <summary>
-    /// Produce this tick's command from the learned policy.
-    ///
-    /// <para>Runs after the tactician has already chosen the goal, the enemy and the weapon. What is left is:
-    /// work out where combat wants the crosshair, decide whether the trigger may be pulled, package both into
-    /// a <see cref="MoveIntent"/>, and let the policy drive.</para>
-    /// </summary>
     /// <summary>
     /// Health plus armour at or below which the policy loses the weapon for movement.
     ///
@@ -55,8 +56,14 @@ public sealed partial class BotBrain
     // ---- the live route: a Dijkstra flood over the baked field, per goal ----
     private Vector3 _routeGoal;
     private NavDistanceField? _routeField;
+    private float _routeBuiltTime;
     private System.Threading.Tasks.Task? _routeBuild;
     private int _routeEpoch;
+
+    // ---- live geodesic no-progress watchdog (replaces stale _goals[0] Nav.CheckGoalProgress) ----
+    private Vector3 _neuralProgressGoal;
+    private float _neuralBestRouteDist = float.MaxValue;
+    private float _neuralNoProgressSince;
 
     /// <summary>Drop every neural routing artifact derived from a superseded directed destination.</summary>
     private void NeuralHardRetarget(Vector3 goal)
@@ -64,43 +71,195 @@ public sealed partial class BotBrain
         System.Threading.Interlocked.Increment(ref _routeEpoch);
         _routeGoal = goal;
         _routeField = null;
+        _routeBuiltTime = 0f;
         _routeBuild = null;
+        _neuralBestRouteDist = float.MaxValue;
+        _neuralNoProgressSince = 0f;
         Locomotor?.SnapGoal(goal);
     }
 
     /// <summary>
     /// The distance field for <paramref name="goal"/>, rebuilt asynchronously when the goal moves.
-    ///
-    /// <para>This replaces the waypoint graph as the neural bots' router. In training, the corridor
-    /// look-aheads and the observation's route channels all come from a Dijkstra flood over the baked
-    /// navigation field; at runtime they used to come from the classic waypoint route -- a different
-    /// generator for the same inputs, which is a train/deploy distribution gap, and a hard dependency on
-    /// authored waypoint data that many maps simply do not ship. Building the same flood live closes
-    /// both.</para>
-    ///
-    /// <para>The build is a few milliseconds, so it runs on the pool rather than the frame. Until it lands,
-    /// the previous goal's field keeps serving -- goals move gradually, so stale is close -- and before the
-    /// first build the observation's straight-line fallback covers it. The per-think reads sit inside the
-    /// existing <c>bot.think</c> profiler scope.</para>
     /// </summary>
-    private NavDistanceField? RouteFor(NavField field, Vector3 goal)
+    private NavDistanceField? RouteFor(NavField field, Vector3 goal, float now)
     {
         if (_routeField is not null && (goal - _routeGoal).LengthSquared() < 96f * 96f) return _routeField;
         if (_routeBuild is { IsCompleted: false }) return _routeField;
         Vector3 target = goal;
+        float requestTime = now;
         int epoch = System.Threading.Volatile.Read(ref _routeEpoch);
         _routeBuild = System.Threading.Tasks.Task.Run(() =>
         {
             NavDistanceField built = NavDistanceField.Build(field, target);
             if (epoch != System.Threading.Volatile.Read(ref _routeEpoch))
                 return; // a HERE retarget superseded this in-flight build
-            // Goal first, field second: a reader that sees the new field sees its goal too. The reverse
-            // order could pair the new field with the old goal for one think, and the 96 qu tolerance
-            // above would then skip the rebuild that fixes it.
+            // Goal + timestamp first, field second: a reader that sees the new field sees its goal and age too.
             _routeGoal = target;
+            _routeBuiltTime = requestTime;
             _routeField = built;
         });
         return _routeField;
+    }
+
+    /// <summary>
+    /// Read the active weapon slot's fire-ready and switch-pending flags from <see cref="WeaponSlotState"/>.
+    /// Shared with <see cref="TrainingEnv"/> so training and live play feed identical semantics.
+    /// </summary>
+    internal static void ReadWeaponSlotTiming(Player bot, float now, out bool fireReady, out bool switchPending)
+    {
+        WeaponSlotState st = bot.WeaponState(new WeaponSlot(0));
+        switchPending = st.State is WeaponFireState.Drop or WeaponFireState.Raise
+            || (bot.SwitchWeaponId >= 0 && st.CurrentWeaponId >= 0 && bot.SwitchWeaponId != st.CurrentWeaponId)
+            || (st.SwitchWeaponId >= 0 && st.CurrentWeaponId >= 0 && st.SwitchWeaponId != st.CurrentWeaponId);
+        fireReady = !switchPending
+            && !st.Reloading
+            && (st.State == WeaponFireState.Ready || (st.State == WeaponFireState.Clear && bot.ActiveWeaponId >= 0))
+            && now >= st.AttackFinished;
+    }
+
+    /// <summary>
+    /// Geodesic route-distance progress watchdog for live neural bots. Replaces <see cref="BotNavigation.CheckGoalProgress"/>
+    /// because neural bots never pop intermediate waypoint nodes via <see cref="BotNavigation.Steer"/>.
+    /// </summary>
+    private void UpdateNeuralGoalProgress(Player bot, float now)
+    {
+        if (!Nav.HasGoal)
+        {
+            _neuralBestRouteDist = float.MaxValue;
+            _neuralNoProgressSince = 0f;
+            if (!_pendingGoalSet && !_strategyForced)
+                _strategyForced = true;
+            return;
+        }
+
+        Vector3 finalGoal = Nav.FinalGoal ?? bot.Origin;
+
+        // Reached the final destination: clear route and force a fresh strategy rating immediately.
+        if ((bot.Origin - finalGoal).LengthSquared() <= 64f * 64f)
+        {
+            Nav.ClearRoute();
+            _strategyForced = true;
+            _neuralBestRouteDist = float.MaxValue;
+            _neuralNoProgressSince = 0f;
+            return;
+        }
+
+        if (Nav.StopMovingTimeout > now)
+            return;
+
+        if ((_neuralProgressGoal - finalGoal).LengthSquared() > 64f * 64f)
+        {
+            _neuralProgressGoal = finalGoal;
+            _neuralBestRouteDist = float.MaxValue;
+            _neuralNoProgressSince = 0f;
+        }
+
+        float dist = float.MaxValue;
+        NavDistanceField? rf = _routeField;
+        if (rf is not null && (_routeGoal - finalGoal).LengthSquared() < 96f * 96f)
+        {
+            float d = rf.DistanceAt(bot.Origin);
+            if (d < NavDistanceField.Unreachable)
+                dist = d;
+        }
+        if (dist >= NavDistanceField.Unreachable)
+            dist = (bot.Origin - finalGoal).Length();
+
+        if (dist < _neuralBestRouteDist - 16f || _neuralBestRouteDist == float.MaxValue)
+        {
+            _neuralBestRouteDist = dist;
+            _neuralNoProgressSince = 0f;
+        }
+        else if (_neuralNoProgressSince == 0f)
+        {
+            _neuralNoProgressSince = now;
+        }
+        else if (now - _neuralNoProgressSince > 1.2f)
+        {
+            Nav.ClearRoute();
+            _strategyForced = true;
+            _neuralBestRouteDist = float.MaxValue;
+            _neuralNoProgressSince = 0f;
+        }
+    }
+
+    /// <summary>
+    /// Scan incoming <see cref="Entity.BotDodge"/> projectiles/hazards (and hurt volumes if standing inside one)
+    /// to populate the tactical evasion vector, urgency, and time-to-impact for live play.
+    /// </summary>
+    private static void SampleLiveDanger(Player bot, MapFeatures? features,
+        out Vector3 dangerDir, out float urgency, out float timeToImpact)
+    {
+        dangerDir = Vector3.Zero;
+        urgency = 0f;
+        timeToImpact = 0f;
+
+        IReadOnlyList<Entity>? all = Api.Entities.All;
+        if (all is not null)
+        {
+            Vector3 origin = bot.Origin;
+            for (int i = 0; i < all.Count; i++)
+            {
+                Entity head = all[i];
+                if (head.IsFreed || !head.BotDodge) continue;
+                if (ReferenceEquals(head.Owner, bot)) continue;
+
+                float rating = head.BotDodgeRating > 0f ? head.BotDodgeRating : 100f;
+                float vl = head.Velocity.Length();
+                if (vl > 120f)
+                {
+                    Vector3 n = head.Velocity / vl;
+                    Vector3 toBot = origin - head.Origin;
+                    float along = Vector3.Dot(toBot, n);
+                    if (along <= -rating || along >= vl * 2.0f + rating) continue;
+
+                    Vector3 lateral = toBot - n * along;
+                    float latDist = lateral.Length();
+                    float radius = MathF.Max(rating, 120f);
+                    if (latDist >= radius) continue;
+
+                    float tti = MathF.Max(0f, along / vl);
+                    float prox = 1f - latDist / radius;
+                    float timeFactor = Math.Clamp(1f - tti / 2f, 0f, 1f);
+                    float u = Math.Clamp(prox * (0.35f + 0.65f * timeFactor) * MathF.Min(rating / 40f, 1.5f), 0f, 1f);
+                    if (u > urgency)
+                    {
+                        urgency = u;
+                        timeToImpact = tti;
+                        Vector3 evade = new(lateral.X, lateral.Y, 0f);
+                        dangerDir = evade.LengthSquared() > 1f
+                            ? Vector3.Normalize(evade)
+                            : new Vector3(-n.Y, n.X, 0f);
+                    }
+                }
+                else
+                {
+                    Vector3 away = origin - head.Origin;
+                    float dist = away.Length();
+                    float radius = MathF.Max(rating * 2f, 160f);
+                    if (dist >= radius) continue;
+
+                    float u = Math.Clamp(1f - dist / radius, 0f, 1f);
+                    if (u > urgency)
+                    {
+                        urgency = u;
+                        timeToImpact = 0.25f;
+                        Vector3 evade = new(away.X, away.Y, 0f);
+                        dangerDir = evade.LengthSquared() > 1e-4f ? Vector3.Normalize(evade) : Vector3.UnitX;
+                    }
+                }
+            }
+        }
+
+        // If no projectile threat is present, report immediate escape direction when inside a hurt volume.
+        if (urgency <= 0f && features is not null
+            && features.TryFind(bot.Origin, MapFeatureKind.Hurt, out MapFeature hurt))
+        {
+            Vector3 away = new(bot.Origin.X - hurt.Centre.X, bot.Origin.Y - hurt.Centre.Y, 0f);
+            dangerDir = away.LengthSquared() > 1e-4f ? Vector3.Normalize(away) : Vector3.UnitX;
+            urgency = 1f;
+            timeToImpact = 0f;
+        }
     }
 
     private MovementInput NeuralThinkProduce(Player bot, float dt, float now, bool jumpHeld)
@@ -110,29 +269,83 @@ public sealed partial class BotBrain
         NeuralLocomotor loco = Locomotor!;
         NeuralBotService svc = Neural!;
 
-        // The interval since this bot last thought, which is what the policy's view delta and the goal slew
-        // are calibrated in. The think throttle is skill-dependent and jittered per bot, so it is not dt.
+        // Refresh moving platform bounds/phases at most once per sim tick across all bots.
+        svc.RefreshFeatures(now);
+
         float thinkDt = _neuralPrevThink > 0f ? Math.Clamp(now - _neuralPrevThink, 1f / 144f, 0.5f) : dt;
         _neuralPrevThink = now;
 
-        // ---- 1. no-progress watchdog, same as the classic path ----
-        if (Nav.HasGoal && Nav.CheckGoalProgress(bot, now))
+        // ---- Fast path for training / eval (IntentOverride is set, O1) ----
+        // Skips RouteFor ThreadPool floods, discarded PointAlongRoute walks, live enemy/aim lead, and live
+        // danger scans because the environment supplies the authoritative MoveIntent directly.
+        if (IntentOverride is not null)
         {
-            Nav.ClearRoute();
-            _strategyForced = true;
+            ReadWeaponSlotTiming(bot, now, out bool trFireReady, out bool trSwitchPending);
+            var ovIntent = new MoveIntent
+            {
+                WeaponMovementAllowed = true,
+                HullMins = Nav.Mins,
+                HullMaxs = Nav.Maxs,
+                EffectiveJumpHeld = jumpHeld,
+                WeaponFireReady = trFireReady,
+                WeaponSwitchPending = trSwitchPending,
+                WeaponCommitActive = now < _neuralWeaponCommitUntil,
+            };
+            ovIntent = IntentOverride(ovIntent);
+
+            MovementInput ovInput = loco.Think(bot, ovIntent, svc.Field, svc.Features,
+                Aim.ViewAngles, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"));
+
+            bool ovWeaponRequested = false;
+            if (ovIntent.WeaponMovementAllowed && loco.RequestedWeapon() is { } ovWanted
+                && bot.OwnedWeaponSet.Has(ovWanted))
+            {
+                ovWeaponRequested = true;
+                _neuralWeaponCommitUntil = now + WeaponCommitDuration;
+                if (!ReferenceEquals(ovWanted, Inventory.CurrentWeapon(bot)))
+                {
+                    ChosenWeapon = ovWanted;
+                    Inventory.SwitchWeapon(bot, ovWanted);
+                }
+            }
+
+            Aim.ViewAngles = ovInput.ViewAngles;
+            bool ovAttack1 = false, ovAttack2 = false;
+            if (ovIntent.WeaponMovementAllowed
+                && (NeuralObservation.IsMovementWeapon(Inventory.CurrentWeapon(bot)) || ovWeaponRequested))
+            {
+                ovAttack1 = ovInput.ButtonAttack1;
+                ovAttack2 = ovInput.ButtonAttack2;
+            }
+
+            bool ovJump = ovInput.ButtonJump || jumpHeld;
+            if (ovInput.ButtonJump)
+                _jumpTime = now;
+            if (ovAttack1 || ovAttack2)
+            {
+                _lastAttackTime = now;
+                LastFiredWeapon = ChosenWeapon;
+            }
+
+            return Emit(bot, ovInput.MoveValues, ovJump, ovInput.ButtonCrouch, ovAttack1, ovAttack2, dt);
         }
-        if (!Nav.HasGoal && !_pendingGoalSet && !_strategyForced)
-            _strategyForced = true;
+
+        // ---- 1. geodesic no-progress watchdog (live play) ----
+        UpdateNeuralGoalProgress(bot, now);
 
         // ---- 2. where combat wants the crosshair, and may it shoot ----
-        // The deterministic side keeps ownership of WHERE to aim: projectile lead, ballistic arcs for lobbed
-        // weapons, and the per-bot skill error that makes a low-skill bot miss. The policy only decides the
-        // path the crosshair takes. That split is why aim skill never has to be learned.
+        ReadWeaponSlotTiming(bot, now, out bool fireReady, out bool switchPending);
         var intent = new MoveIntent
         {
             WeaponMovementAllowed = true,
             HullMins = Nav.Mins,
             HullMaxs = Nav.Maxs,
+            EffectiveJumpHeld = jumpHeld,
+            WeaponFireReady = fireReady,
+            WeaponSwitchPending = switchPending,
+            GoalVelocity = Nav.GoalEntity is { IsFreed: false } ge ? ge.Velocity : Vector3.Zero,
+            StopAtGoal = DirectedGoalProvider is not null || Nav.StopMovingTimeout > now,
+            WeaponCommitActive = now < _neuralWeaponCommitUntil,
         };
 
         Entity? enemy = bot.Enemy is { IsFreed: false } ? bot.Enemy : null;
@@ -160,53 +373,40 @@ public sealed partial class BotBrain
             maxDev = Aim.MaxFireDeviation(lead, Skill, ChosenWeapon?.BotAimAccurate() ?? true);
             intent.RequiredAimAngles = Aim.ComputeDesiredAngles(fireDir, Skill, now, hasEnemy: true);
             intent.AimRequired = true;
-            // A bot with an enemy in front of it needs the crosshair badly; one whose target is behind cover
-            // can afford to keep running. The line-of-fire test decides which, and it is the same test the
-            // classic path uses to gate the trigger, so the weight and the fire decision never disagree.
             losClear = lobbed || LineOfFireClear(enemyCenter, enemy);
             intent.AimWeight = losClear ? 1f : 0.35f;
-
-            // Combat has the weapon whenever it could actually take a shot. This is the toggle the brief
-            // asked for: while it is false the policy cannot fire at all (a hard mask in ActionSpace.Decode),
-            // and the instant combat releases it the policy may weapon-jump again.
             intent.WeaponMovementAllowed = !losClear;
+
+            // Combat has a clear shot: drop any movement-weapon commit so ChooseWeapon can reclaim immediately.
+            if (losClear)
+            {
+                _neuralWeaponCommitUntil = 0f;
+                intent.WeaponCommitActive = false;
+            }
         }
         else
         {
-            // No enemy: the tactician has no opinion about the crosshair, so the policy gets the mouse
-            // outright and the weapon with it.
             intent.AimRequired = false;
             intent.AimWeight = 0f;
             intent.WeaponMovementAllowed = DirectedGoalProvider is null
                 || Cvars.Bool("bot_directed_weapon_movement");
             if (DirectedGoalProvider is null)
-                IdleReload(bot, now);   // directed followers have no weapon-management logic
+                IdleReload(bot, now);
         }
 
-        // Hurt bots stop spending health on movement. Blaster and rocket jumps cost self-damage, which is a
-        // fine trade at full health and a way to die at low health, and the policy cannot make that call
-        // because it optimises arrival time and never has to survive the next fight.
-        //
-        // Applied AFTER the combat branches so it overrides both: whatever combat decided, a bot at or below
-        // this threshold does not get the weapon for movement. Withdrawing the permit is enough on its own --
-        // ActionSpace.Decode masks the attack and weapon-select heads off entirely, so there is nothing to
-        // penalise and nothing the policy can do about it. A reward penalty would only make firing
-        // expensive, and combat needs a guarantee rather than a price.
         if (Vitality(bot) <= WeaponMovementMinHealth)
             intent.WeaponMovementAllowed = false;
 
+        // ---- 2b. live tactical danger perception ----
+        SampleLiveDanger(bot, svc.Features, out intent.DangerDir, out intent.DangerUrgency, out intent.DangerTimeToImpact);
+
         // ---- 3. the destination ----
-        // The policy was trained against the episode's final destination. Intermediate authored waypoints are
-        // corridor hints, not replacement goals; using Nav.Current here could leave the neural distance field
-        // attached to a shared first route node after the real destination changed.
         Vector3 goal = Nav.FinalGoal ?? bot.Origin;
         intent.GoalPos = goal;
         intent.GoalEntity = Nav.GoalEntity;
-        // Corridor and route come from the baked field's distance transform -- the same source the trainer
-        // used -- with the classic waypoint route only as the fallback while the first flood builds. See
-        // RouteFor for why this replaces the waypoint graph rather than supplementing it.
-        NavDistanceField? route = svc.Field is { } fieldForRoute ? RouteFor(fieldForRoute, goal) : null;
+        NavDistanceField? route = svc.Field is { } fieldForRoute ? RouteFor(fieldForRoute, goal, now) : null;
         intent.Route = route;
+        intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
         if (route is not null)
         {
             intent.CorridorA = route.PointAlongRoute(bot.Origin, 320f);
@@ -219,30 +419,25 @@ public sealed partial class BotBrain
         }
         intent.Urgency = ResolveUrgency(enemy);
 
-        if (IntentOverride is not null)
-            intent = IntentOverride(intent);
-
         // ---- 4. run the policy ----
-        // The trace fan is cvar-gated rather than hardcoded on: it is the one part of perception that costs
-        // real traces (six box sweeps per think, about 5% of a core across 16 bots), so an operator chasing
-        // server CPU needs a way to turn it off. A registered cvar that nothing reads is worse than no cvar
-        // at all — see the parity report's list of exactly that.
         MovementInput input = loco.Think(bot, intent, svc.Field, svc.Features,
             Aim.ViewAngles, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"));
 
         // ---- 5. the policy's weapon request ----
-        // Only honoured while combat has released the weapon; ActionSpace.Decode already masked the request
-        // away otherwise, so this is belt and braces on the inventory side.
+        bool movementWeaponRequested = false;
         if (intent.WeaponMovementAllowed && loco.RequestedWeapon() is { } wanted
-            && bot.OwnedWeaponSet.Has(wanted) && !ReferenceEquals(wanted, Inventory.CurrentWeapon(bot)))
+            && bot.OwnedWeaponSet.Has(wanted))
         {
-            ChosenWeapon = wanted;
-            Inventory.SwitchWeapon(bot, wanted);
+            movementWeaponRequested = true;
+            _neuralWeaponCommitUntil = now + WeaponCommitDuration;
+            if (!ReferenceEquals(wanted, Inventory.CurrentWeapon(bot)))
+            {
+                ChosenWeapon = wanted;
+                Inventory.SwitchWeapon(bot, wanted);
+            }
         }
 
         // ---- 6. adopt the policy's view, then run the deterministic fire gate against it ----
-        // Order matters. The gate measures the deviation between the shot direction and where the view
-        // ACTUALLY points, so it has to see the policy's result, not the angle the policy was aiming for.
         Aim.ViewAngles = input.ViewAngles;
         bool wantAttack = false, wantAttack2 = false;
         if (enemy is not null)
@@ -278,9 +473,11 @@ public sealed partial class BotBrain
             }
         }
 
-        // The policy's own trigger presses (weapon-jumping) survive only where combat did not claim the
-        // weapon. Combat's decision wins on the same tick, because a frag beats a boost.
-        if (intent.WeaponMovementAllowed)
+        // Guard movement attacks: only pass through policy trigger presses when the currently held weapon
+        // is actually one of NeuralObservation.MovementWeapons (or a movement weapon switch was requested),
+        // preventing accidental floor-firing of a leftover combat gun (e.g. Vortex) when combat releases permit.
+        if (intent.WeaponMovementAllowed
+            && (NeuralObservation.IsMovementWeapon(Inventory.CurrentWeapon(bot)) || movementWeaponRequested))
         {
             wantAttack |= input.ButtonAttack1;
             wantAttack2 |= input.ButtonAttack2;
@@ -288,7 +485,7 @@ public sealed partial class BotBrain
 
         bool jump = input.ButtonJump || jumpHeld;
         if (input.ButtonJump)
-            _jumpTime = now;   // QC bot_jump_time: keep jump held ~0.2 s so ramp jumps register
+            _jumpTime = now;
         if (wantAttack || wantAttack2)
         {
             _lastAttackTime = now;
@@ -298,12 +495,6 @@ public sealed partial class BotBrain
         return Emit(bot, input.MoveValues, jump, input.ButtonCrouch, wantAttack, wantAttack2, dt);
     }
 
-    /// <summary>
-    /// QC bot_aim's line-of-fire test, lifted out of <see cref="AimAndDecideFire"/> so the neural path can
-    /// run it before the shot rather than after. Same hit-mask override and the same reasoning: without it
-    /// every <c>common/clip</c> brush reads as "blocked" and the bot holds fire at a visible enemy
-    /// (parity report F3).
-    /// </summary>
     private bool LineOfFireClear(Vector3 enemyCenter, Entity enemy)
     {
         int savedMask = Bot.DpHitContentsMask;
@@ -321,15 +512,11 @@ public sealed partial class BotBrain
                || (tr.Ent is not null && ShouldAttack(Bot, tr.Ent));
     }
 
-    /// <summary>
-    /// How hard the bot should push for its goal, 0..1. Chasing or fleeing a live player is urgent; walking
-    /// to an item that respawned thirty seconds ago is not. The policy trades speed against risk on this.
-    /// </summary>
     private float ResolveUrgency(Entity? enemy)
     {
-        if (Nav.GoalEntity is Player) return 1f;              // a player goal: intercept or escort
-        if (enemy is not null) return 0.75f;                  // in a fight, get where you are going
-        if (Nav.RouteLength > 6) return 0.6f;                 // a long route: worth carrying speed
+        if (Nav.GoalEntity is Player) return 1f;
+        if (enemy is not null) return 0.75f;
+        if (Nav.RouteLength > 6) return 0.6f;
         return 0.45f;
     }
 }

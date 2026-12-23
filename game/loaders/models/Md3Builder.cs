@@ -269,11 +269,14 @@ public partial class Md3Morph : Node3D
         RegisterClips(framegroups);
 
         // Default to the first registered clip if any (idle preferred), else hold frame 0.
-        // Static 1-frame MD3 models never animate — skip redundant Play() + ApplyFrame(0,0,0) and keep _Process off.
+        // Static 1-frame MD3 models never animate, so they start no clip and keep _Process off. Their one frame
+        // still has to be applied here: nothing else builds the mesh, and a model without it draws nothing
+        // (every single-frame view weapon, pickup and prop was invisible while this step was missing).
         // Avoid building frame 0 twice when Play() immediately applies the initial clip frame.
         if (_md3.FrameCount <= 1)
         {
             SetPlaying(false);
+            ApplyFrame(0, 0, 0f);
         }
         else if (_clips.TryGetValue("idle", out Clip idle))
             Play(idle.Name);

@@ -7,7 +7,8 @@ the map-decoration crash fix with garbage collection forced to run very often.
 **Conclusion:** it is a bookkeeping bug in Godot 4.6.3's C# module, not in the game. In the sequence reproduced here
 it only prints an error: the object survives while native code uses it and is freed correctly afterwards. It is
 unrelated to the crash fixed by `game/loaders/EngineCollections.cs`. The engine fix below
-is built and tested on Windows, but no published template contains it yet, so released games still log the error.
+ships in the `vortex5` engine template, which the game pins from 2026-12-23. A game exported with an older template
+still logs the error.
 
 ## What happens
 
@@ -69,12 +70,14 @@ Results of the reproduction above on Windows x86_64, 2026-12-22. Every run ended
 | Editor with this patch added | 5 | 0 |
 | Release template `vortex4` | 3 | 3 |
 | Release template with this patch added | 3 | 0 |
+| Published release template `vortex5` (2026-12-23) | 3 | 0 |
 
 The game itself also ran on the patched release template: 20 decoration theme changes on `atelier` with collections
 forced to run often, no errors, normal exit. The same run on `vortex4` was clean too, so it shows that the patch
 breaks nothing, not that it removes the error; the reproduction shows that.
 
-Players get the fix only from a new template: engine builds for every platform, then new pins in `engine.lock.json`.
+The `vortex5` templates for Windows, Linux (x86_64 and ARM64) and macOS were all built with the patch, and
+`engine.lock.json` pins them. Players get the fix with the next game release. The reproduction was run only on Windows.
 
 **Still open:** the same function empties the handle and refills it without holding a lock. Another thread using the
 object at that moment could see it empty. That was found by reading the code, not observed.

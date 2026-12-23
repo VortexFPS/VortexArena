@@ -95,6 +95,7 @@ uniform float heat = 1.0;
 uniform float thickness = 9.0;
 uniform float creep = 0.006;
 uniform float detail = 1.0;
+uniform int steps = 56;
 uniform vec3 hot : source_color = vec3(1.0, 0.86, 0.55);
 uniform vec3 mid : source_color = vec3(1.0, 0.36, 0.08);
 uniform vec3 smoke : source_color = vec3(0.10, 0.10, 0.12);
@@ -150,13 +151,12 @@ void fragment() {
     vec3 sp = (inverse(MODEL_MATRIX) * INV_VIEW_MATRIX * vec4(vp.xyz / vp.w, 1.0)).xyz;
     tf = min(tf, dot(sp - ocam, rd));
     if (tf <= tn) discard;
-    const int STEPS = 56;
-    float st = (tf - tn) / float(STEPS);
+    float st = (tf - tn) / float(steps);
     float jit = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
     float t = tn + st * jit;
     vec3 acc = vec3(0.0);
     float tr = 1.0;
-    for (int i = 0; i < STEPS; i++) {
+    for (int i = 0; i < steps; i++) {
         vec3 p = ocam + rd * t;
         vec2 f = field(p);
         if (f.x > 0.003) {

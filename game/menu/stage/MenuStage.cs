@@ -29,7 +29,8 @@ public sealed partial class MenuStage : Node3D
 
     public VirtualFileSystem? SharedVfs { get; set; }
     /// <summary>Shot to open on, "tour" to glide through all of them (needs a capture
-    /// folder), or "scout" to photograph every spawn point of the map instead.</summary>
+    /// folder), "measure" to time every shot at every quality, or "scout" to photograph every spawn point of the
+    /// map instead.</summary>
     public string StartShot { get; set; } = "home";
     public string? CaptureDir { get; set; }
     /// <summary>A stage file on disk to use in place of the gamedir's (tuning without a rebuild).</summary>
@@ -42,11 +43,12 @@ public sealed partial class MenuStage : Node3D
     private StageDef _def = new();
     private AssetLoader _assets = null!;
     private Texture3D _noise = null!;
-    private Camera3D _camera = null!;
-    private CameraAttributesPractical _lens = null!;
+    private Camera3D? _camera;
+    private readonly CameraAttributesPractical _lens = new() { DofBlurFarEnabled = true, DofBlurAmount = 0.04f };
     private Node3D? _map;
     private Vector3 _fromPos, _fromLook, _toPos, _toLook, _pos, _look;
     private float _fromFov = 40, _toFov = 40, _fov = 40, _fromFocus = 4, _toFocus = 4, _focus = 4, _roll, _fromRoll, _toRoll;
+    private int _wanted = -1;                       // last value read from the cvar; the scene may have had to settle for less
     private float _glide = 1f, _sway = 1f, _clock;
     private Vector2 _mouse;
 
@@ -65,11 +67,19 @@ public sealed partial class MenuStage : Node3D
         string json = DefFile is not null ? System.IO.File.ReadAllText(DefFile)
             : System.Text.Encoding.UTF8.GetString(SharedVfs.ReadBytes(DefPath));
         _def = StageDef.Parse(json);
-        _noise = BuildNoise();
+        _shotNames.AddRange(_def.Shots.Keys);
+        SetQuality(StartShot == "measure" ? Still : WantedQuality);
+        ShowShot(_def.Shots.ContainsKey(StartShot) ? StartShot : _shotNames[0], instant: true);
+        CaptureGate.MarkReady();
+        if (CaptureDir is not null || StartShot == "measure")
+            Capture();
+    }
 
-        _lens = new CameraAttributesPractical { DofBlurFarEnabled = true, DofBlurAmount = 0.04f };
-        _camera = new Camera3D { Name = "StageCamera", Near = 0.05f, Far = 400f, Current = true, Attributes = _lens };
-        AddChild(_camera);
+    private void BuildScene()
+    {
+        _built = true;
+        _noise = BuildNoise();
+        AddChild(_camera = new Camera3D { Name = "StageCamera", Near = 0.05f, Far = 400f, Current = true, Attributes = _lens });
 
         ulong t = Time.GetTicksMsec();
         BuildEnvironment();
@@ -82,12 +92,6 @@ public sealed partial class MenuStage : Node3D
         foreach (StageDef.Burst b in _def.Sparks) AddSparks(b);
         foreach (StageDef.Burst b in _def.Debris) AddDebris(b);
         GD.Print($"[MenuStage] built in {Time.GetTicksMsec() - t} ms");
-
-        _shotNames.AddRange(_def.Shots.Keys);
-        ShowShot(StartShot, instant: true);
-        CaptureGate.MarkReady();
-        if (CaptureDir is not null)
-            Capture();
     }
 
     // ---------------------------------------------------------------------------------------------- camera
@@ -102,13 +106,17 @@ public sealed partial class MenuStage : Node3D
         _sway = s.Sway;
         _lens.DofBlurAmount = s.Blur;
         _glide = instant ? 1f : 0f;
+        _shot = name;
+        if (_quality == Still) StillShot(name, instant);
     }
 
     public override void _Process(double delta)
     {
-        if (_camera is null)
+        if (_quality < 0)
             return;
         using var _ = Prof.Sample("menustage");
+        if (StartShot != "measure" && WantedQuality is var q && q != _wanted)
+            SetQuality(_wanted = q);
         float dt = (float)delta;
         _clock += dt;
 
@@ -130,6 +138,12 @@ public sealed partial class MenuStage : Node3D
             ? (GetViewport().GetMousePosition() / size * 2f - Vector2.One).Clamp(-Vector2.One, Vector2.One)
             : StartShot == "tour" ? new Vector2(Mathf.Sin(_clock * 1.3f), Mathf.Sin(_clock * 0.9f) * 0.6f) : Vector2.Zero;
         _mouse = _mouse.Lerp(want, 1f - Mathf.Exp(-dt * 3.5f));
+
+        if (_quality == Still || _camera is null)
+        {
+            MoveStills(k);
+            return;
+        }
 
         _camera.Position = _pos;
         _camera.LookAt(_look, Vector3.Up);
@@ -171,12 +185,16 @@ public sealed partial class MenuStage : Node3D
 
     private async void Capture()
     {
-        System.IO.Directory.CreateDirectory(CaptureDir!);
+        if (CaptureDir is not null) System.IO.Directory.CreateDirectory(CaptureDir);
         MenuState.Cvars.Set("cl_showfps", "1");   // a debug build shows the readout until the cvar has been touched
         MenuState.Cvars.Set("showfps", "0");
         foreach (Node n in GetTree().Root.FindChildren("*", "", recursive: true, owned: false))
             if (n is VortexArena.Game.Hud.EngineOverlay) n.QueueFree();
-        if (StartShot == "scout")
+        if (StartShot == "measure")
+        {
+            await Measure();
+        }
+        else if (StartShot == "scout")
         {
             await Scout();
         }
@@ -224,7 +242,7 @@ public sealed partial class MenuStage : Node3D
     private async System.Threading.Tasks.Task Scout()
     {
         BspData? bsp = _assets.ReadBsp($"maps/{_def.Map}.bsp");
-        if (bsp is null || _map is null) return;
+        if (bsp is null || _map is null || _camera is null) return;
         _camera.Position = new Vector3(-1.2f, 1.5f, 4.4f);
         int n = 0;
         foreach (var ent in bsp.Entities)
@@ -256,7 +274,7 @@ public sealed partial class MenuStage : Node3D
         AddChild(new WorldEnvironment
         {
             Name = "StageEnvironment",
-            Environment = new Godot.Environment
+            Environment = _env = new Godot.Environment
             {
                 BackgroundMode = Godot.Environment.BGMode.Sky,
                 Sky = new Sky { SkyMaterial = sky, RadianceSize = Sky.RadianceSizeEnum.Size128 },
@@ -287,15 +305,15 @@ public sealed partial class MenuStage : Node3D
                 VolumetricFogLength = 45f,
                 VolumetricFogAnisotropy = 0.35f,
                 VolumetricFogAmbientInject = 0.25f,
+                FogMode = Godot.Environment.FogModeEnum.Exponential,
+                FogDensity = _def.Fog * 0.8f,
+                FogLightColor = new Color(0.10f, 0.15f, 0.26f),
+                FogSkyAffect = 0f,
                 AdjustmentEnabled = true,
                 AdjustmentContrast = 1.06f,
                 AdjustmentSaturation = 1.05f,
             },
         });
-        Viewport vp = GetViewport();
-        vp.Msaa3D = Viewport.Msaa.Msaa4X;
-        vp.UseTaa = true;
-        vp.PositionalShadowAtlasSize = 4096;
     }
 
     private void BuildMap()
@@ -303,8 +321,10 @@ public sealed partial class MenuStage : Node3D
         if (_def.Map.Length == 0)
             return;
         // One mesh per texture, not the match renderer's texture-array batches: the materials get swapped below.
+        string batch = MenuState.Cvars.GetString("r_world_megabatch");
         MenuState.Cvars.Set("r_world_megabatch", "0");
         _map = _assets.LoadMap($"maps/{_def.Map}.bsp");
+        MenuState.Cvars.Set("r_world_megabatch", batch);     // a match loaded later still wants its batches
         if (_map is null)
         {
             GD.PrintErr($"[MenuStage] map '{_def.Map}' is not installed.");
@@ -491,6 +511,7 @@ public sealed partial class MenuStage : Node3D
         light.LightColor = StageDef.C(l.Color);
         light.LightEnergy = l.Energy;
         light.ShadowEnabled = l.Shadow;
+        if (l.Shadow) _shadowLamps.Add(light);
         light.ShadowBlur = 1.6f;
         light.LightSize = l.Size;
         light.LightVolumetricFogEnergy = l.Haze;
@@ -516,6 +537,7 @@ public sealed partial class MenuStage : Node3D
         m.SetShaderParameter("heat", heat);
         m.SetShaderParameter("thickness", thickness);
         m.SetShaderParameter("detail", detail);
+        _blasts.Add(m);
         return new MeshInstance3D
         {
             Mesh = new BoxMesh { Size = Vector3.One * 2f },

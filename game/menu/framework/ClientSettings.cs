@@ -493,6 +493,8 @@ public static class ClientSettings
         // the dialog's "Don't show this again" checkbox writes 0 and OK persists it — not a debug knob. Read
         // once by Shell on the plain-menu boot path; a --map/--host/--connect/--menu-screen boot never shows it.
         c.Register("cl_startup_disclaimer", "1", save);
+        c.Register("cl_menu_stage_quality", "2", save,
+            "the battle scene behind the menu: 0 still pictures (loads no map), 1 low, 2 medium, 3 high");
         // Paint weapon PICKUPS with their weapon's registry color (a two-tone base/icon duotone) and dropped
         // loot with the DROPPER's player colors (default ON). Port-only cosmetic: `set cl_weapon_item_colors 0`
         // restores the stock untinted item look. Read per frame by the ClientWorld item pass.

@@ -25,6 +25,7 @@ public sealed partial class MenuStage
     private string _shot = "";
     private int _quality = -1;
     private bool _built, _building, _released, _counted;
+    private readonly Queue<GeometryInstance3D> _waiting = new();
     private float _reveal;                          // what is left of the picture fading off the live scene
     // Shared by every stage: the menu can put up a new one in the frame the old one goes, and what is remembered
     // here has to be the game's own settings, never those of another stage.
@@ -51,7 +52,15 @@ public sealed partial class MenuStage
         bool reveal = Background && _quality == Still && q != Still && _stills is not null;
         _quality = q;
         vp.Disable3D = q == Still;
-        if (reveal) _reveal = 1f; else ShowStill(q == Still);
+        if (reveal)
+        {
+            _reveal = 1f;
+            // Drawing a thing for the first time makes the graphics driver build programs for it, which for the whole
+            // scene at once is most of a second. So put things up a few at a time while the picture still covers them.
+            foreach (GeometryInstance3D g in FindChildren("*", nameof(GeometryInstance3D), true, false).OfType<GeometryInstance3D>())
+                if (g.Visible) { g.Visible = false; _waiting.Enqueue(g); }
+        }
+        else ShowStill(q == Still);
         if (q == Still || _env is null)
             return;
 

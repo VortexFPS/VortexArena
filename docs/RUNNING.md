@@ -213,6 +213,22 @@ A healthy boot reports zero `ERROR:`, `SCRIPT ERROR`, or `Unhandled exception` l
 
 ## Visual QA
 
+### Silent pictures on a hidden desktop (`tools/quiet-run.sh`)
+
+Runs the working tree with no sound, on a screen nobody sees, so it neither shows a window nor takes the
+keyboard. On Windows that is a separate desktop (needs PowerShell 7), on Linux a virtual screen (needs `xvfb-run`).
+It waits while another copy of the game is running, and stops its own after `QUIET_LIMIT` seconds (300).
+
+```bash
+./vx build -c Debug              # it loads the editor project's build
+tools/quiet-run.sh --menu-script "wait 90; press Enter; go settings/video; wait 30; shot _scratch/video.png"
+QUIET_SIZE=1280x720 tools/quiet-run.sh --host stormkeep --bots 4 --menu-script "wait 900; shot _scratch/match.png"
+```
+
+`--menu-script` steps are separated by `;`: `wait FRAMES`, `press KEY`, `pad BUTTON`, `type TEXT`, `move X Y`,
+`click X Y`, `go TAB/PAGE`, `run CONSOLE COMMAND` and `shot FILE`. The game quits after the last one. Frames can be
+under a millisecond in the menu; add `--cvar cl_maxfps 60` when a wait has to mean a time.
+
 ### Native weapon effects
 
 Run `./vx run debug --host stormkeep --bots 0 --fx-demo shockwave_attack` to see Compression.

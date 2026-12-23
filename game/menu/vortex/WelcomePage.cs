@@ -27,7 +27,8 @@ public sealed partial class WelcomePage : VxPage
     /// <summary>Whether this player still has to be asked. Someone who already has a name has been here before.</summary>
     public static bool Due => MenuState.Cvars.GetFloat(DoneCvar) == 0f && NoName;
 
-    private static bool NoName => MenuColorCodes.Strip(MenuState.Cvars.GetString("_cl_name")).Trim().Length == 0;
+    // A name of nothing but color codes is somebody's choice, so only an empty one counts.
+    private static bool NoName => MenuState.Cvars.GetString("_cl_name").Trim().Length == 0;
 
     protected override void Build()
     {

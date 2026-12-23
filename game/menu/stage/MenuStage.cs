@@ -83,20 +83,65 @@ public sealed partial class MenuStage : Node3D
     private void BuildScene()
     {
         ulong t = Time.GetTicksMsec();
-        foreach (Action step in BuildSteps()) step();
+        Prepared set = Prepare();
+        foreach (Action step in BuildSteps(set)) step();
         _built = true;
         GD.Print($"[MenuStage] built in {Time.GetTicksMsec() - t} ms");
     }
 
-    private IEnumerable<Action> BuildSteps()
+    /// <summary>What can be made away from the main thread: files read and parsed, geometry, textures and materials.</summary>
+    private sealed record Prepared(Godot.Collections.Array<Image> Noise, BspData? Bsp, MapLoader.PreparedLightmapPages? Light, MapLoader.PreparedWorldGeometry? World, float? Floor);
+
+    /// <summary>Safe on any thread, as long as nothing else uses <see cref="_assets"/> meanwhile.</summary>
+    private Prepared Prepare()
     {
-        yield return () => _noise = BuildNoise();
+        Godot.Collections.Array<Image> noise = NoiseSlices();
+        // Figures, weapons and rockets come out of the loader's caches afterwards.
+        var figures = new List<StageDef.Figure> { _def.Hero };
+        figures.AddRange(_def.Figures);
+        foreach (StageDef.Figure f in figures)
+        {
+            if (_assets.ParseSkeletalModel($"models/player/{f.Model}.iqm", f.Skin) is { } parse) Warm(AssetLoader.EffectiveMaterials(parse));
+            if (f.Weapon.Length > 0) Warm(_assets.PrepareModel($"models/weapons/{f.Weapon}.md3"));
+        }
+        if (_def.Rockets.Count > 0) Warm(_assets.PrepareModel("models/rocket.md3"));
+
+        string path = $"maps/{_def.Map}.bsp";
+        BspData? bsp = _def.Map.Length == 0 ? null : _assets.ReadBsp(path);
+        if (bsp is null) return new Prepared(noise, null, null, null, null);
+        AssetSystem assets = _assets.Assets;
+        MapLoader.PreparedLightmapPages? light = MapLoader.PreloadExternalLightmaps(bsp, assets, path, maxDop: 2);
+        MapLoader.PreparedWorldGeometry world = MapLoader.PrepareWorldGeometry(bsp, assets, path, null, false,
+            MapLoader.ReadSubdivisionTolerance(), MapLoader.ReadCellSize(bsp), () => light, maxDop: 1, mergeBelow: MapLoader.ReadCellMergeTriangles());
+        // One mesh per texture, not the match renderer's texture-array batches: the materials get swapped below.
+        world.MegaBatchAttempted = true;
+        if (assets.SupportsParallelTextureUploads)
+            foreach (MapLoader.SurfaceKey key in MapLoader.CollectUniqueWorldMaterialKeys(bsp, assets, world))
+                MapLoader.PrebuildWorldMaterialOffThread(bsp, assets, path, world, key);
+        return new Prepared(noise, bsp, light, world, FindFloor(bsp, StageDef_Origin()));
+    }
+
+    private void Warm(IReadOnlyList<string> materials)
+    {
+        AssetSystem assets = _assets.Assets;
+        if (!assets.SupportsParallelTextureUploads) return;
+        foreach (string m in materials)
+        {
+            foreach (string t in assets.EnumerateMaterialTextureNames(m)) assets.WarmTextureOffThread(t);
+            assets.WithUploadGate(() => assets.ResolveMaterial(m));
+        }
+    }
+
+    private IEnumerable<Action> BuildSteps(Prepared set)
+    {
+        yield return () => _noise = BuildNoise(set.Noise);
         yield return () =>
         {
             AddChild(_camera = new Camera3D { Name = "StageCamera", Near = 0.05f, Far = 400f, Current = true, Attributes = _lens });
             BuildEnvironment();
         };
-        yield return BuildMap;
+        yield return () => BuildMap(set);
+        foreach (Action step in RelightMap()) yield return step;
         yield return () => AddFigure(_def.Hero);
         foreach (StageDef.Figure f in _def.Figures) yield return () => AddFigure(f);
         yield return () =>
@@ -109,18 +154,31 @@ public sealed partial class MenuStage : Node3D
         {
             foreach (StageDef.Beam b in _def.Beams) AddBeam(b);
             foreach (StageDef.Burst b in _def.Sparks) AddSparks(b);
-            foreach (StageDef.Burst b in _def.Debris) AddDebris(b);
         };
+        yield return () => { foreach (StageDef.Burst b in _def.Debris) AddDebris(b); };
     }
 
-    /// <summary>Build the live scene a step per frame behind the picture, so the menu keeps answering.</summary>
+    /// <summary>Build the live scene behind the picture so the menu keeps answering: most of it on another thread, then
+    /// what has to be done here a step per frame.</summary>
     private async void BuildLater()
     {
         _building = true;
         for (int i = 0; i < 20; i++)        // let the menu itself come up first
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-        ulong slowest = 0, total = 0;
-        foreach (Action step in BuildSteps())
+        ulong slowest = 0, total = 0, start = Time.GetTicksMsec();
+        System.Threading.Tasks.Task<Prepared> work = System.Threading.Tasks.Task.Run(Prepare);
+        while (!work.IsCompleted)
+        {
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
+        }
+        if (work.IsFaulted)
+        {
+            GD.PrintErr($"[MenuStage] the scene could not be loaded, keeping the picture: {work.Exception?.InnerException?.Message}");
+            return;
+        }
+        ulong prepared = Time.GetTicksMsec() - start;
+        foreach (Action step in BuildSteps(work.Result))
         {
             if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
             ulong t = Time.GetTicksMsec();
@@ -131,7 +189,7 @@ public sealed partial class MenuStage : Node3D
         }
         if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
         (_building, _built) = (false, true);
-        GD.Print($"[MenuStage] built in {total} ms over several frames, the longest {slowest} ms");
+        GD.Print($"[MenuStage] prepared in {prepared} ms on another thread, built in {total} ms over several frames, the longest {slowest} ms");
         SetQuality(WantedQuality);
     }
 
@@ -188,7 +246,13 @@ public sealed partial class MenuStage : Node3D
             MoveStills(k);
             return;
         }
-        if (_reveal > 0f)
+        if (_waiting.Count > 0)
+        {
+            for (int i = 0; i < 2 && _waiting.TryDequeue(out GeometryInstance3D? g); i++)
+                if (IsInstanceValid(g)) g.Visible = true;
+            MoveStills(1f);
+        }
+        else if (_reveal > 0f)
         {
             _reveal = Mathf.Max(0f, _reveal - dt / 0.7f);
             MoveStills(1f);
@@ -366,25 +430,45 @@ public sealed partial class MenuStage : Node3D
         });
     }
 
-    private void BuildMap()
+    private void BuildMap(Prepared set)
     {
         if (_def.Map.Length == 0)
             return;
-        // One mesh per texture, not the match renderer's texture-array batches: the materials get swapped below.
+        // For the case that the prepared geometry cannot be used and the loader starts over.
         string batch = MenuState.Cvars.GetString("r_world_megabatch");
         MenuState.Cvars.Set("r_world_megabatch", "0");
-        _map = _assets.LoadMap($"maps/{_def.Map}.bsp");
+        try
+        {
+            if (set.Bsp is not null)
+                _map = MapLoader.BuildMap(set.Bsp, _assets.Assets, $"maps/{_def.Map}.bsp", preloadedLightmaps: set.Light, preparedGeometry: set.World);
+        }
+        catch (Exception ex) { GD.PrintErr($"[MenuStage] map '{_def.Map}' build failed: {ex.Message}"); }
         MenuState.Cvars.Set("r_world_megabatch", batch);     // a match loaded later still wants its batches
         if (_map is null)
         {
             GD.PrintErr($"[MenuStage] map '{_def.Map}' is not installed.");
             return;
         }
+        PlaceMap(StageDef_Origin(), _def.Yaw, set.Floor);
         AddChild(_map);
-        PlaceMap(StageDef_Origin(), _def.Yaw);
+    }
+
+    /// <summary>Swaps the map's materials for ones that can be relit, a few meshes at a time.</summary>
+    private IEnumerable<Action> RelightMap()
+    {
+        if (_map is null) yield break;
         var swapped = new Dictionary<ulong, Material?>();
         int kept = 0;
-        foreach (MeshInstance3D mi in Meshes(_map))
+        var meshes = new List<MeshInstance3D>(Meshes(_map));
+        for (int at = 0; at < meshes.Count;)
+            yield return () =>
+            {
+                ulong until = Time.GetTicksUsec() + 3000;
+                do Swap(meshes[at++]); while (at < meshes.Count && Time.GetTicksUsec() < until);
+            };
+        GD.Print($"[MenuStage] {_def.Map}: {swapped.Count} materials relit, {kept} surfaces left as they were");
+
+        void Swap(MeshInstance3D mi)
         {
             mi.CastShadow = GeometryInstance3D.ShadowCastingSetting.On;
             for (int s = 0; s < (mi.Mesh?.GetSurfaceCount() ?? 0); s++)
@@ -397,20 +481,44 @@ public sealed partial class MenuStage : Node3D
                 else kept++;
             }
         }
-        GD.Print($"[MenuStage] {_def.Map}: {swapped.Count} materials relit, {kept} surfaces left as they were");
     }
 
     private System.Numerics.Vector3 StageDef_Origin() => new(_def.Origin[0], _def.Origin[1], _def.Origin[2]);
 
     /// <summary>Put the map around the stage so the player's spot is the origin and they face +Z.</summary>
-    private void PlaceMap(System.Numerics.Vector3 origin, float yaw)
+    private void PlaceMap(System.Numerics.Vector3 origin, float yaw, float? known = null)
     {
         float r = Mathf.DegToRad(yaw);
         var turn = new Basis(Vector3.Up, Mathf.Atan2(-Mathf.Cos(r), -Mathf.Sin(r)));
         Vector3 at = Coords.ToGodot(origin);
-        float floor = FindFloor(at);
+        float floor = known ?? FindFloor(at);
         at.Y = floor;
         _map!.Transform = new Transform3D(turn.Scaled(Vector3.One * Metres), turn * (at * -Metres));
+    }
+
+    /// <summary><see cref="FindFloor(Vector3)"/> from the map file, for before there are any meshes. Null when there is
+    /// only a curved surface below, which the meshes know about.</summary>
+    private static float? FindFloor(BspData bsp, System.Numerics.Vector3 at)
+    {
+        float best = float.NegativeInfinity;
+        foreach (BspFace f in bsp.Faces)
+        {
+            if (f.Type != BspFaceType.Flat && f.Type != BspFaceType.Mesh) continue;
+            for (int i = 0; i + 2 < f.IndexCount; i += 3)
+            {
+                var a = Corner(f, i); var b = Corner(f, i + 1); var c = Corner(f, i + 2);
+                // Where the point is in the triangle seen from above.
+                float d = (b.Y - c.Y) * (a.X - c.X) + (c.X - b.X) * (a.Y - c.Y);
+                if (Mathf.Abs(d) < 1e-4f) continue;
+                float u = ((b.Y - c.Y) * (at.X - c.X) + (c.X - b.X) * (at.Y - c.Y)) / d, v = ((c.Y - a.Y) * (at.X - c.X) + (a.X - c.X) * (at.Y - c.Y)) / d;
+                if (u < 0f || v < 0f || u + v > 1f) continue;
+                float z = u * a.Z + v * b.Z + (1f - u - v) * c.Z;
+                if (z <= at.Z + 8f) best = Mathf.Max(best, z);
+            }
+        }
+        return float.IsFinite(best) ? best : null;
+
+        System.Numerics.Vector3 Corner(in BspFace f, int i) => bsp.Vertices[f.FirstVertex + bsp.Triangles[f.FirstIndex + i]].Position;
     }
 
     /// <summary>Height of the floor under a point in map space (the map's own units).</summary>
@@ -785,15 +893,22 @@ public sealed partial class MenuStage : Node3D
         }
     }
 
-    private static Texture3D BuildNoise()
+    private const int NoiseSize = 64;
+
+    private static Godot.Collections.Array<Image> NoiseSlices()
     {
-        const int n = 64;
+        const int n = NoiseSize;
         var gen = new FastNoiseLite
         {
             NoiseType = FastNoiseLite.NoiseTypeEnum.SimplexSmooth, Seed = 7, Frequency = 0.045f,
             FractalType = FastNoiseLite.FractalTypeEnum.Fbm, FractalOctaves = 3,
         };
-        Godot.Collections.Array<Image> slices = gen.GetSeamlessImage3D(n, n, n);
+        return gen.GetSeamlessImage3D(n, n, n);
+    }
+
+    private static Texture3D BuildNoise(Godot.Collections.Array<Image> slices)
+    {
+        const int n = NoiseSize;
         var tex = new ImageTexture3D();
         tex.Create(slices[0].GetFormat(), n, n, slices.Count, false, slices);
         return tex;

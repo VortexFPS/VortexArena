@@ -16,7 +16,7 @@ namespace VortexArena.Decor;
 /// </summary>
 public static class DecorCacheCodec
 {
-    public const int FormatVersion = 17; // Broad walls, mitred floor borders.
+    public const int FormatVersion = 18; // Pieces moved and resized by hand.
 
     private static readonly byte[] Magic = "VDEC1"u8.ToArray();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -558,6 +558,10 @@ public static class DecorCacheCodec
         w.Write(ov.LightIntensityOverride.HasValue);
         if (ov.LightIntensityOverride.HasValue)
             WriteFloat(w, ov.LightIntensityOverride.Value);
+        w.Write(ov.MovedTo.HasValue);
+        WriteVec3(w, ov.MovedTo ?? default);
+        WriteVec3(w, ov.MovedNormal);
+        WriteFloat(w, ov.Scale);
     }
 
     private static void WriteFairness(BinaryWriter w, DecorFairnessReport f)
@@ -918,6 +922,10 @@ public static class DecorCacheCodec
         float yaw = ReadFloat(r);
         bool hasLight = r.ReadBoolean();
         float? lightOv = hasLight ? ReadFloat(r) : null;
+        bool moved = r.ReadBoolean();
+        Vector3 movedTo = ReadVec3(r);
+        Vector3 movedNormal = ReadVec3(r);
+        float scale = ReadFloat(r);
 
         orphan = new DecorOrphanedOverride
         {
@@ -932,6 +940,9 @@ public static class DecorCacheCodec
                 NudgeOffset = nudge,
                 YawOffsetDeg = yaw,
                 LightIntensityOverride = lightOv,
+                MovedTo = moved ? movedTo : null,
+                MovedNormal = movedNormal,
+                Scale = scale,
             },
         };
         return true;

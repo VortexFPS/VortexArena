@@ -35,7 +35,7 @@ public sealed class DecorSolverFairnessTests
         }
     }
 
-    private static DecorThemeCatalog LoadShippedCatalog()
+    internal static DecorThemeCatalog LoadShippedCatalog()
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
@@ -125,7 +125,7 @@ public sealed class DecorSolverFairnessTests
     /// - Room B (East Hall): X in [544, 960], Y in [0, 448], Z in [0, 256], with a glass window on the east wall &amp; spawn
     /// - Small recessed Alcove off Room A's south side: X in [192, 320], Y in [-128, 0], Z in [0, 160]
     /// </summary>
-    private static VmapDocument BuildMultiRoomArena(bool includeAuthoredLight = false)
+    internal static VmapDocument BuildMultiRoomArena(bool includeAuthoredLight = false)
     {
         const float wall = 32f;
         var doc = new VmapDocument { Manifest = new VmapManifest { Name = "test_decor_arena" } };

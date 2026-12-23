@@ -22,7 +22,7 @@ public static partial class DecorSolver
     private static readonly Vector3 WarmTint = new(1.24f, 0.96f, 0.70f);
     private static readonly Vector3 CoolTint = new(0.76f, 0.94f, 1.24f);
 
-    private sealed class RoomSolveContext
+    internal sealed class RoomSolveContext
     {
         public readonly Dictionary<(int Run, bool Start), Vector3> FittedEnds = new();
         public required InterpretedRoom Room { get; init; }
@@ -50,11 +50,13 @@ public static partial class DecorSolver
         public DecorDistrict? District(int index) => Districts?[index];
     }
 
-    private sealed class OverrideIndex
+    internal sealed class OverrideIndex
     {
         public readonly Dictionary<string, DecorPieceOverride> Exact = new(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, List<(DecorPieceOverride Override, DecorPieceAnchorId Parsed)>> ByAnchor = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> MatchedPieceIds = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Which override each generated piece took. After a style switch that can be the one of its predecessor.</summary>
+        public readonly Dictionary<string, string> Matches = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _consumedByAnchor = new(StringComparer.OrdinalIgnoreCase);
 
         public static OverrideIndex Build(IReadOnlyList<DecorPieceOverride> overrides)
@@ -95,6 +97,7 @@ public static partial class DecorSolver
             if (Exact.TryGetValue(pieceId, out DecorPieceOverride? exact))
             {
                 MatchedPieceIds.Add(exact.PieceId.Trim());
+                Matches[pieceId] = exact.PieceId.Trim();
                 matchedByAnchorOnly = false;
                 return exact;
             }
@@ -115,6 +118,7 @@ public static partial class DecorSolver
 
                     _consumedByAnchor.Add(ovId);
                     MatchedPieceIds.Add(ovId);
+                    Matches[pieceId] = ovId;
                     matchedByAnchorOnly = true;
                     return ov;
                 }
@@ -141,7 +145,8 @@ public static partial class DecorSolver
         DecorRecipeState? recipeOverride = null,
         DecorFieldSampler? fields = null,
         DecorThemeCatalog? themeCatalog = null,
-        DecorFairnessSettings? fairnessSettings = null)
+        DecorFairnessSettings? fairnessSettings = null,
+        bool keepEditable = false)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(map);
@@ -175,8 +180,9 @@ public static partial class DecorSolver
         LightPassages(map, sampler, contexts, recipe.PaintedMasks, overrides, pieces, lights);
 
         // Enforce D14 competitive fairness invariants across the whole map.
-        DecorFairnessReport fairness = DecorFairnessChecker.CheckAndRemediate(
-            map, pieces, lights, mapEffectiveVariant, doc, fairnessSettings, onlyRoomId: null);
+        var generated = new HandEditBase(doc, map, sampler, contexts, mapEffectiveVariant, theme, themeCatalog, fairnessSettings, overrides, recipe);
+        DecorFairnessReport fairness = generated.Settle(pieces, lights, onlyRoom: null, mapEffectiveVariant);
+        ApplyHandEdits(generated, recipe, pieces, lights, onlyRoom: null);
 
         DecorGround.Soften(map, surfaces);
         DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler);
@@ -197,7 +203,8 @@ public static partial class DecorSolver
             lights,
             orphans,
             fairness,
-            floorPlan);
+            floorPlan,
+            keepEditable ? generated : null);
     }
 
     /// <summary>Gives every flat floor and ceiling its place in the plan of the map.</summary>
@@ -224,7 +231,8 @@ public static partial class DecorSolver
         DecorFieldSampler? fields = null,
         DecorRecipeState? recipeOverride = null,
         DecorThemeCatalog? themeCatalog = null,
-        DecorFairnessSettings? fairnessSettings = null)
+        DecorFairnessSettings? fairnessSettings = null,
+        bool keepEditable = false)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(map);
@@ -236,8 +244,9 @@ public static partial class DecorSolver
         if (existing is null || Formats.Lighting.MapLighting.Read(doc).Path != Formats.Lighting.LightingPath.Legacy ||
             existing.ThemeId != theme.Id || existing.Seed != recipe.Seed ||
             existing.VariantId != ResolveVariant(theme, recipe.VariantId).Id ||
-            existing.ThemeContentHash != theme.ComputeContentHash())
-            return Solve(doc, map, theme, recipe, fields, themeCatalog, fairnessSettings);
+            existing.ThemeContentHash != theme.ComputeContentHash() ||
+            existing.HandBase is null && recipe.PlacedPieces.Count > 0)
+            return Solve(doc, map, theme, recipe, fields, themeCatalog, fairnessSettings, keepEditable);
 
         DecorFieldSampler sampler = fields ?? new DecorFieldSampler(doc, map);
         InterpretedRoom? targetRoom = map.FindRoom(roomId);
@@ -263,10 +272,10 @@ public static partial class DecorSolver
             ClampBrightness(recipe.Brightness), SkyBake.Of(doc));
 
         DecorVariantSpec roomEffectiveVariant = mapEffectiveVariant;
+        var contexts = BuildRoomContexts(sampler, recipe, theme, themeCatalog, authoredLightRooms, SkyBake.Of(doc));
         if (targetRoom is not null && !targetRoom.Ignored)
         {
             // Mouldings run on from room to room, so one room cannot settle its own.
-            var contexts = BuildRoomContexts(sampler, recipe, theme, themeCatalog, authoredLightRooms, SkyBake.Of(doc));
             var trim = new TrimPlan(sampler, contexts, recipe.PaintedMasks, overrides, doorways);
             RoomSolveContext ctx = contexts.First(c => c.Room.Id == roomId);
             roomEffectiveVariant = ctx.EffectiveVariant;
@@ -277,8 +286,12 @@ public static partial class DecorSolver
         }
 
         // Run fairness strictly on the updated room (avoiding re-evaluating untouched rooms).
-        DecorFairnessReport roomFairness = DecorFairnessChecker.CheckAndRemediate(
-            map, roomPieces, roomLights, roomEffectiveVariant, doc, fairnessSettings, onlyRoomId: roomId);
+        var generated = new HandEditBase(doc, map, sampler, contexts, mapEffectiveVariant, theme, themeCatalog, fairnessSettings, overrides, recipe);
+        DecorFairnessReport roomFairness = generated.Settle(roomPieces, roomLights, roomId, roomEffectiveVariant);
+        bool editable = keepEditable && existing.HandBase is not null;
+        // Before the edits: a copy placed in this room can take its shape from a piece in another.
+        if (existing.HandBase is { } before) generated.AdoptOtherRooms(before, roomId);
+        ApplyHandEdits(generated, recipe, roomPieces, roomLights, roomId);
 
         DecorGround.Soften(map, surfaces);
         DecorMaskFrame.FinishLighting(surfaces, roomLights, sampler);
@@ -340,7 +353,8 @@ public static partial class DecorSolver
             lights,
             orphans,
             mergedFairness,
-            existing.FloorPlan);
+            existing.FloorPlan,
+            editable ? generated : null);
     }
 
     // =============================================================================================
@@ -506,15 +520,21 @@ public static partial class DecorSolver
             || (ctx.KeepCustomTextures
                 && !string.IsNullOrWhiteSpace(run.DominantMaterial)
                 && !VmapBrush.IsToolMaterial(run.DominantMaterial));
+        DecorResolvedMaterial? Resolve(SurfaceRole role) => ctx.Theme.ResolveMaterial(role, ctx.BaseVariant)
+            ?? ctx.Theme.ResolveMaterial(SurfaceRole.WallMain, ctx.BaseVariant)
+            ?? ctx.Theme.ResolveMaterial(SurfaceRole.Floor, ctx.BaseVariant);
+        DecorRoleMaterialSpec Material(SurfaceRole role) => BuildDialAdjustedMaterialSpec(role, Resolve(role), ctx.Wear, ctx.Greenery);
         (DecorMaskFrame Frame, byte[] Mask) Probe(InterpretedSurfaceRun run)
         {
-            int res = FieldResolution(run, HasRelevantPaintedMask(paintedMasks, run, ctx.Room.Key));
+            float painted = SmallestPaintedMask(paintedMasks, run, ctx.Room.Key);
+            int res = FieldResolution(run, painted);
             var frame = new DecorMaskFrame(run, res);
             var (brush, face) = Source(run);
-            return (frame, GenerateSurfaceBlendMask(map, sampler, run, brush, face, ctx, paintedMasks, res, frame));
+            float worn = painted > 0 ? WearHeadroom(Material(MapSurfaceRole(run, ctx.Room.FloorZ))) : 1;
+            return (frame, GenerateSurfaceBlendMask(map, sampler, run, brush, face, ctx, paintedMasks, res, frame, worn));
         }
         bool Flat(InterpretedSurfaceRun run) => MapSurfaceRole(run, ctx.Room.FloorZ) == SurfaceRole.Floor && run.BoundsMax.Z - run.BoundsMin.Z < .01f
-            && !HasRelevantPaintedMask(paintedMasks, run, ctx.Room.Key);
+            && SmallestPaintedMask(paintedMasks, run, ctx.Room.Key) == 0;
         // The probes are most of the work of a room and do not depend on each other. Flat patches wait, since most of them share the
         // field of the floor they lie in.
         var probed = new (DecorMaskFrame Frame, byte[] Mask)?[roomSurfaces.Count];
@@ -563,11 +583,10 @@ public static partial class DecorSolver
                 continue;
             }
 
-            DecorResolvedMaterial? resolved = ctx.Theme.ResolveMaterial(role, ctx.BaseVariant)
-                ?? ctx.Theme.ResolveMaterial(SurfaceRole.WallMain, ctx.BaseVariant)
-                ?? ctx.Theme.ResolveMaterial(SurfaceRole.Floor, ctx.BaseVariant);
-
-            DecorRoleMaterialSpec matSpec = BuildDialAdjustedMaterialSpec(role, resolved, ctx.Wear, ctx.Greenery);
+            DecorResolvedMaterial? resolved = Resolve(role);
+            DecorRoleMaterialSpec matSpec = Material(role);
+            if (SmallestPaintedMask(paintedMasks, run, ctx.Room.Key) > 0 && WearStrength(matSpec) is var most and < PaintedWear)
+                matSpec = BuildDialAdjustedMaterialSpec(role, resolved, ctx.Wear, ctx.Greenery, most);
             DecorColorGrade effectiveGrade = resolved?.EffectiveBaseGrade ?? DecorColorGrade.Identity;
 
             byte[]? blendMask = null;
@@ -640,12 +659,16 @@ public static partial class DecorSolver
     /// How finely light and weather are sampled on a face. Ray probes go to broad faces: a fixed grid on a hall floor would leave one
     /// sample for every few metres, and the pool under a lamp would end at the seam with the next face. Hand-painted masks stay precise.
     /// </summary>
-    internal static int FieldResolution(InterpretedSurfaceRun run, bool painted)
+    /// <param name="painted">Radius of the smallest dab of paint on the surface, or zero.</param>
+    internal static int FieldResolution(InterpretedSurfaceRun run, float painted)
     {
-        if (!painted && run.Area < 16384) return run.Area < 4096 ? 2 : 4;
+        if (painted <= 0 && run.Area < 16384) return run.Area < 4096 ? 2 : 4;
         var span = run.BoundsMax - run.BoundsMin;
         float across = MathF.Abs(run.Normal.Z) > .7f ? MathF.Max(span.X, span.Y) : MathF.Max(new Vector2(span.X, span.Y).Length(), span.Z);
-        return Math.Clamp((int)MathF.Ceiling(across / 64), DefaultBlendMaskResolution, 3 * DefaultBlendMaskResolution);
+        // A dab has to span a few samples to keep its shape, also on a floor the size of a hall.
+        return painted > 0
+            ? Math.Clamp((int)MathF.Ceiling(across / MathF.Min(64, painted * .4f)), DefaultBlendMaskResolution, 12 * DefaultBlendMaskResolution)
+            : Math.Clamp((int)MathF.Ceiling(across / 64), DefaultBlendMaskResolution, 3 * DefaultBlendMaskResolution);
     }
 
     private static (int Brush, int Face) Source(InterpretedSurfaceRun run) => run.SourceFaces.Count > 0
@@ -710,7 +733,8 @@ public static partial class DecorSolver
         SurfaceRole role,
         DecorResolvedMaterial? resolved,
         float wearDial,
-        float greeneryDial)
+        float greeneryDial,
+        float? paintedOver = null)
     {
         if (resolved is null)
         {
@@ -739,6 +763,8 @@ public static partial class DecorSolver
             };
 
             float strength = Math.Clamp(layer.Strength * dialMul, 0f, 1f);
+            if (paintedOver is { } most && layer.Channel is (WeatheringChannel.Wear or WeatheringChannel.Rust))
+                strength = most > 0 ? strength * PaintedWear / most : PaintedWear;
             adjustedLayers.Add(new DecorMaterialLayerSpec
             {
                 Texture = layer.Texture,
@@ -763,6 +789,20 @@ public static partial class DecorSolver
         };
     }
 
+    // How far a painted surface can wear. Most styles stop at a hint of wear, which would leave the brush without effect.
+    private const float PaintedWear = .85f;
+
+    private static float WearStrength(DecorRoleMaterialSpec spec)
+    {
+        float most = 0;
+        foreach (var layer in spec.OverlayLayers)
+            if (layer.Channel is WeatheringChannel.Wear or WeatheringChannel.Rust) most = MathF.Max(most, layer.Strength);
+        return most;
+    }
+
+    /// <summary>What the generated wear of a painted surface is multiplied by, so that it looks as before under its stronger layer.</summary>
+    private static float WearHeadroom(DecorRoleMaterialSpec spec) => MathF.Min(1, WearStrength(spec) / PaintedWear);
+
     private static byte[] GenerateSurfaceBlendMask(
         InterpretedMap map,
         DecorFieldSampler sampler,
@@ -771,7 +811,7 @@ public static partial class DecorSolver
         int primaryFaceIdx,
         RoomSolveContext ctx,
         IReadOnlyList<DecorPaintedMaskChannel> paintedMasks,
-        int res, DecorMaskFrame frame)
+        int res, DecorMaskFrame frame, float worn)
     {
         byte[] texels;
         sampler.Brushes.TryGetValue(primaryBrushId, out var brush);
@@ -786,6 +826,8 @@ public static partial class DecorSolver
             texels = GenerateSyntheticRunBlendMask(sampler, run, ctx, res, frame);
         }
 
+        if (worn < 1)
+            for (int i = 1; i < texels.Length; i += 4) texels[i] = (byte)MathF.Round(texels[i] * worn);
         if (paintedMasks.Count > 0)
             ApplyPaintedMasksToSurfaceTexels(texels, res, frame, ctx.Room.Key, paintedMasks);
 
@@ -866,15 +908,17 @@ public static partial class DecorSolver
                     if (d2 >= radSq)
                         continue;
 
-                    float falloff = 1f - MathF.Sqrt(d2) / mask.Radius;
+                    // Full in the middle half, soft towards the edge.
+                    float falloff = MathF.Min(1f, 2f - 2f * MathF.Sqrt(d2) / mask.Radius);
                     float delta = mask.Strength * falloff * falloff;
                     int off = (ty * res + tx) * 4;
                     float cur = texels[off + channelIdx] / 255f;
                     texels[off + channelIdx] = ToByte(cur + delta);
-                    if (string.Equals(mask.Channel, "damage", StringComparison.OrdinalIgnoreCase))
+                    // Few styles have a layer for wear on every surface. Dirt shows on all of them.
+                    if (channelIdx == 1)
                     {
                         float curDirt = texels[off] / 255f;
-                        texels[off] = ToByte(curDirt + delta * 0.5f);
+                        texels[off] = ToByte(curDirt + delta);
                     }
                 }
             }
@@ -966,7 +1010,7 @@ public static partial class DecorSolver
                         if (!sampler.ClearDrop(origin, drop) || !sampler.ClearDrop(origin - edge * half, drop)
                             || !sampler.ClearDrop(origin + edge * half, drop)) continue;
                     }
-                    FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, mountPos, run.Normal, outPieces, outLights);
+                    FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, mountPos, run.Normal, outPieces, outLights);
                 }
             }
         }
@@ -1032,7 +1076,7 @@ public static partial class DecorSolver
                     Seed: DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
 
                 DecorMeshData mesh = DecorKitGeometry.GenerateModule(effProfile, spec, matName, grade);
-                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, bayCenterBottom, bay.FacingNormal, outPieces, outLights);
+                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, bayCenterBottom, bay.FacingNormal, outPieces, outLights);
             }
             else if (rule.Kind is DecorKitRuleKind.Prop or DecorKitRuleKind.LightFixture or DecorKitRuleKind.FoliageCluster)
             {
@@ -1059,7 +1103,7 @@ public static partial class DecorSolver
                 DecorMeshData mesh = DecorKitGeometry.GenerateProp(
                     effProfile, mountPos, bay.FacingNormal, Vector3.UnitZ, scale, pieceSeed, matName, grade, fixtureTheme: ctx.Theme.Id);
 
-                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, mountPos, bay.FacingNormal, outPieces, outLights);
+                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, mountPos, bay.FacingNormal, outPieces, outLights);
             }
         }
     }
@@ -1167,7 +1211,7 @@ public static partial class DecorSolver
                 uvScale: ResolveUvScale(ctx, rule.MaterialRole),
                 profileUpHint: sideHint);
 
-            FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, mid, inward, outPieces, outLights);
+            FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, mid, inward, outPieces, outLights);
         }
     }
 
@@ -1280,7 +1324,7 @@ public static partial class DecorSolver
                     mesh = DecorKitGeometry.GenerateModule(effProfile, spec, matName, grade);
                 }
 
-                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, origin, -Vector3.UnitZ, outPieces, outLights);
+                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, origin, -Vector3.UnitZ, outPieces, outLights);
             }
         }
     }
@@ -1340,7 +1384,7 @@ public static partial class DecorSolver
                 DecorMeshData mesh = DecorKitGeometry.GenerateProp(
                     effProfile, pos, fwd, up, scale, pieceSeed, matName, grade, fixtureTheme: ctx.Theme.Id);
 
-                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, pos, -Vector3.UnitZ, outPieces, outLights);
+                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, pos, -Vector3.UnitZ, outPieces, outLights);
             }
         }
     }
@@ -1418,7 +1462,7 @@ public static partial class DecorSolver
                     Seed: DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
 
                 DecorMeshData mesh = DecorKitGeometry.GenerateModule(effProfile, spec, matName, grade);
-                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, baseCenter, spec.Normal, outPieces, outLights);
+                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, baseCenter, spec.Normal, outPieces, outLights);
             }
             else if (rule.Kind is DecorKitRuleKind.LightFixture or DecorKitRuleKind.Prop)
             {
@@ -1461,7 +1505,7 @@ public static partial class DecorSolver
                     DecorMeshData mesh = DecorKitGeometry.GenerateProp(
                         effProfile, mountPos, dir, Vector3.UnitZ, scale, pieceSeed, matName, grade, fixtureTheme: ctx.Theme.Id);
 
-                    FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, mountPos, dir, outPieces, outLights);
+                    FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, mountPos, dir, outPieces, outLights);
                     placedOnPillar++;
                 }
             }
@@ -1503,8 +1547,12 @@ public static partial class DecorSolver
                     out DecorPieceOverride? ov, out string effProfile, out bool isPinned, out bool isSwapped))
                 continue;
 
-            if (!DecorKitGeometry.IsKnownModule(effProfile))
+            // A swap to something that would fill the opening leaves the frame as it was.
+            if (!DecorKitGeometry.IsKnownModule(effProfile) || isSwapped && !DecorKitGeometry.IsDoorFrame(effProfile))
+            {
                 effProfile = rule.ProfileOrModuleId;
+                isSwapped = false;
+            }
 
             ResolvePieceMaterial(ctx, rule.MaterialRole, out string matName, out DecorColorGrade grade);
             float relief = MathF.Min(rule.ReliefDepth, 8f);
@@ -1524,7 +1572,7 @@ public static partial class DecorSolver
                 Seed: DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
 
             DecorMeshData mesh = DecorKitGeometry.GenerateModule(effProfile, spec, matName, grade);
-            FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, origin, intoRoom, outPieces, outLights);
+            FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, origin, intoRoom, outPieces, outLights);
         }
     }
 
@@ -1591,7 +1639,7 @@ public static partial class DecorSolver
                 Seed: DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
 
             DecorMeshData mesh = DecorKitGeometry.GenerateModule(effProfile, spec, matName, grade);
-            DecorSolvedPiece? added = FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, origin, intoRoom, outPieces, outLights);
+            DecorSolvedPiece? added = FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, origin, intoRoom, outPieces, outLights);
 
             // Stained-glass transmitted light: coloured light shaft entering the room through stained glass!
             if (added is not null && added.IsGlass && !ShouldSuppressThemeLights(ctx))
@@ -1603,7 +1651,7 @@ public static partial class DecorSolver
                     : new Vector3(0.95f, 0.88f, 0.78f);
                 Vector3 transmittedColor = ApplyWarmthToColor(glassTint * sunSrc, ctx.LightWarmth);
                 float baseIntensity = (0.75f + 0.65f * Math.Clamp(fSample.SkyExposure, 0.25f, 1f)) * ctx.EffectiveVariant.Brightness;
-                float intensity = ov?.LightIntensityOverride ?? Math.Clamp(baseIntensity, 0.2f, 3.0f);
+                float intensity = Math.Clamp(baseIntensity, 0.2f, 3.0f);
                 float radius = MathF.Max(224f, MathF.Max(win.Width, win.Height) * 2.4f);
 
                 outLights.Add(new DecorSolvedLight
@@ -1713,7 +1761,7 @@ public static partial class DecorSolver
                     uvScale: ResolveUvScale(ctx, rule.MaterialRole),
                     profileUpHint: Vector3.UnitZ, verticalSection: true);
 
-                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, mid, inwardNormal, outPieces, outLights);
+                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, mid, inwardNormal, outPieces, outLights);
             }
         }
     }
@@ -1798,7 +1846,7 @@ public static partial class DecorSolver
                 DecorMeshData mesh = DecorKitGeometry.GenerateProp(
                     effProfile, pos, run.Normal, Vector3.UnitZ, scale, pieceSeed, matName, grade, fixtureTheme: ctx.Theme.Id);
 
-                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, pos, run.Normal, outPieces, outLights);
+                FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, pos, run.Normal, outPieces, outLights);
             }
         }
     }
@@ -1866,7 +1914,7 @@ public static partial class DecorSolver
             DecorMeshData mesh = DecorKitGeometry.GenerateProp(
                 effProfile, pos, normal, Vector3.UnitZ, scale, pieceSeed, matName, grade, fixtureTheme: ctx.Theme.Id);
 
-            FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, pos, normal, outPieces, outLights);
+            FinalizeAndAddPiece(ctx, rule, anchor, effProfile, isPinned, isSwapped, mesh, pos, normal, outPieces, outLights);
         }
     }
 
@@ -1875,11 +1923,18 @@ public static partial class DecorSolver
     // =============================================================================================
 
     private static DecorSolvedPiece? FinalizeAndAddPiece(
+        RoomSolveContext ctx, DecorKitRule rule, DecorPieceAnchorId anchor, string effProfile, bool isPinned, bool isSwapped,
+        DecorMeshData mesh, Vector3 anchorPos, Vector3 anchorNormal, List<DecorSolvedPiece> outPieces, List<DecorSolvedLight> outLights,
+        int? district = null, float reach = 0)
+        => FinalizeAndAddPiece(ctx, rule, anchor.PieceId, anchor.AnchorKey, effProfile, isPinned, isSwapped, mesh, anchorPos, anchorNormal,
+            outPieces, outLights, district, reach);
+
+    private static DecorSolvedPiece? FinalizeAndAddPiece(
         RoomSolveContext ctx,
         DecorKitRule rule,
-        DecorPieceAnchorId anchor,
+        string pieceId,
+        string anchorKey,
         string effProfile,
-        DecorPieceOverride? ov,
         bool isPinned,
         bool isSwapped,
         DecorMeshData mesh,
@@ -1887,32 +1942,14 @@ public static partial class DecorSolver
         Vector3 anchorNormal,
         List<DecorSolvedPiece> outPieces,
         List<DecorSolvedLight> outLights,
-        int? district = null, float reach = 0)
+        int? district = null, float reach = 0, bool isWorn = false)
     {
         if (mesh.IsEmpty)
             return null;
 
-        // Apply per-piece user nudge and yaw offset if present.
+        // Moves, turns, sizes and lamp brightness set by hand come later, in ApplyHandEdits.
         Vector3 finalAnchorPos = anchorPos;
         Vector3 finalNormal = DecorKitGeometry.SafeNormalize(anchorNormal, Vector3.UnitY);
-
-        if (ov is not null)
-        {
-            if (MathF.Abs(ov.YawOffsetDeg) > 1e-3f)
-            {
-                float rad = ov.YawOffsetDeg * (MathF.PI / 180f);
-                Matrix4x4 rot = Matrix4x4.CreateTranslation(-anchorPos)
-                    * Matrix4x4.CreateRotationZ(rad)
-                    * Matrix4x4.CreateTranslation(anchorPos);
-                mesh.Transform(rot);
-                finalNormal = DecorKitGeometry.SafeNormalize(Vector3.TransformNormal(finalNormal, Matrix4x4.CreateRotationZ(rad)), finalNormal);
-            }
-            if (ov.NudgeOffset != Vector3.Zero)
-            {
-                mesh.Transform(Matrix4x4.CreateTranslation(ov.NudgeOffset));
-                finalAnchorPos += ov.NudgeOffset;
-            }
-        }
 
         int quarter = district ?? ctx.DistrictAt(finalAnchorPos + finalNormal * 24);
         // Beams and handrails belong to the frame of the hall they cross, so they take its paint.
@@ -1927,7 +1964,7 @@ public static partial class DecorSolver
         }
 
         // Apply subtle deterministic wear patina to vertex colours so Wear visibly tones kit pieces too.
-        if (ctx.Wear > 0.01f && !mesh.IsGlass)
+        if (ctx.Wear > 0.01f && !mesh.IsGlass && !isWorn)
         {
             float shade = Math.Clamp(1f - ctx.Wear * 0.14f, 0.78f, 1f);
             for (int i = 0; i < mesh.Colors.Count; i++)
@@ -1952,14 +1989,12 @@ public static partial class DecorSolver
             lightPos = ComputeLightPosition(effProfile, finalAnchorPos, finalNormal, mesh);
             lightColor = ApplyWarmthToColor(rule.LightColor, ctx.LightWarmth) * (ctx.District(quarter)?.Light ?? Vector3.One);
             float baseIntensity = rule.LightIntensity > 0f ? rule.LightIntensity : 1f;
-            lightIntensity = ov?.LightIntensityOverride is { } ovInt
-                ? MathF.Max(0f, ovInt)
-                : Math.Clamp(baseIntensity * ctx.EffectiveVariant.Brightness, 0.05f, 6f);
+            lightIntensity = Math.Clamp(baseIntensity * ctx.EffectiveVariant.Brightness, 0.05f, 6f);
             lightRadius = rule.LightRadius > 0f ? rule.LightRadius : 256f;
             if (reach > lightRadius)
             {
                 // The same lamp seen from further away, not a stronger one.
-                if (ov?.LightIntensityOverride is null) lightIntensity *= MathF.Sqrt(lightRadius / reach);
+                lightIntensity *= MathF.Sqrt(lightRadius / reach);
                 lightRadius = reach;
             }
         }
@@ -1968,14 +2003,14 @@ public static partial class DecorSolver
             ? $"Placed '{effProfile}' by rule '{rule.RuleId}' on {rule.TargetClass}."
             : rule.PlainReason;
         if (isPinned)
-            reason += " (Pinned by user.)";
+            reason += PinnedNote;
         if (isSwapped)
-            reason += $" (Swapped to '{effProfile}'.)";
+            reason += $" (Swapped to {DecorWorkspaceModel.FormatKitIdDisplayName(effProfile)}.)";
 
         var piece = new DecorSolvedPiece
         {
-            PieceId = anchor.PieceId,
-            AnchorKey = anchor.AnchorKey,
+            PieceId = pieceId,
+            AnchorKey = anchorKey,
             RoomId = ctx.Room.Id,
             District = quarter,
             RuleId = rule.RuleId,
@@ -2047,11 +2082,15 @@ public static partial class DecorSolver
 
         if (matchedOverride is not null)
         {
-            if (matchedOverride.Removed)
+            // Its neighbours close up around a missing moulding or module. A free-standing piece leaves nothing to close,
+            // so it is generated all the same and ApplyHandEdits takes it out. That way nothing else moves. The same goes
+            // for a module that became brushes, which still fill its place.
+            if (matchedOverride.Removed && !matchedOverride.BecameBrushes && rule.Kind is (DecorKitRuleKind.Sweep or DecorKitRuleKind.Module))
                 return false;
 
             isPinned = matchedOverride.Pinned;
-            if (!string.IsNullOrWhiteSpace(matchedOverride.SwapModuleOrPropId)
+            // A free-standing piece is swapped afterwards too, in ApplyHandEdits.
+            if (!IsFreeStanding(rule.Kind) && !string.IsNullOrWhiteSpace(matchedOverride.SwapModuleOrPropId)
                 && DecorKitGeometry.IsKnownKitId(rule.Kind, matchedOverride.SwapModuleOrPropId))
             {
                 effectiveProfile = matchedOverride.SwapModuleOrPropId.Trim().ToLowerInvariant();
@@ -2059,12 +2098,14 @@ public static partial class DecorSolver
             }
 
             // Pinned pieces always survive seed re-rolls, dial tweaks, style switches, and NoDecoration masks.
-            if (isPinned)
+            // So do pieces that somebody moved, turned or resized, though these still have to fit where they were generated.
+            if ((isPinned || matchedOverride.IsPlacedByHand) && !matchedOverride.Removed || matchedOverride.BecameBrushes)
                 return true;
         }
 
-        // Painted NoDecoration / Clear mask suppresses procedural placement at this point.
-        if (EvaluateNoDecorationMask(paintedMasks, worldPos, ctx.Room.Key) >= 0.35f)
+        // Painted NoDecoration / Clear mask suppresses procedural placement at this point. Free-standing pieces are taken out in
+        // ApplyHandEdits, so that nothing else moves.
+        if (!IsFreeStanding(rule.Kind) && EvaluateNoDecorationMask(paintedMasks, worldPos, ctx.Room.Key) >= 0.35f)
             return false;
 
         // A connector inherits the two adjacent runs' decisions.
@@ -2259,15 +2300,21 @@ public static partial class DecorSolver
         };
     }
 
-    private static bool HasRelevantPaintedMask(
+    /// <summary>Radius of the smallest dab that reaches a surface, or zero when none does.</summary>
+    private static float SmallestPaintedMask(
         IReadOnlyList<DecorPaintedMaskChannel> masks,
         InterpretedSurfaceRun run,
         string roomKey)
     {
-        for (int i = 0; i < masks.Count; i++)
-            if (ResolveSurfaceMaskChannel(masks[i].Channel) >= 0 && MaskTargetsSurface(masks[i], run, roomKey))
-                return true;
-        return false;
+        float smallest = 0;
+        foreach (var mask in masks)
+        {
+            if (mask.Radius <= 1e-3f || smallest > 0 && mask.Radius >= smallest || ResolveSurfaceMaskChannel(mask.Channel) < 0
+                || !MaskTargetsSurface(mask, run, roomKey)) continue;
+            var near = Vector3.Clamp(mask.Center, run.BoundsMin, run.BoundsMax);
+            if (Vector3.DistanceSquared(near, mask.Center) < mask.Radius * mask.Radius) smallest = mask.Radius;
+        }
+        return smallest;
     }
 
     private static bool MaskTargetsRoom(DecorPaintedMaskChannel mask, string roomKey)
@@ -2286,6 +2333,10 @@ public static partial class DecorSolver
         string tk = mask.TargetKey.Trim();
         if (string.Equals(tk, roomKey, StringComparison.OrdinalIgnoreCase)
             || string.Equals(tk, run.TargetKey, StringComparison.OrdinalIgnoreCase))
+            return true;
+        // A floor can run through several rooms and belong to only one of them. The surface under the brush always takes the paint.
+        if (tk.StartsWith("room:", StringComparison.OrdinalIgnoreCase)
+            && Vector3.DistanceSquared(Vector3.Clamp(mask.Center, run.BoundsMin, run.BoundsMax), mask.Center) < 1f)
             return true;
         if (tk.StartsWith("face:", StringComparison.OrdinalIgnoreCase))
         {
@@ -2644,7 +2695,8 @@ public static partial class DecorSolver
         List<DecorSolvedLight> lights,
         List<DecorOrphanedOverride> orphans,
         DecorFairnessReport fairness,
-        DecorFloorPlan? floorPlan)
+        DecorFloorPlan? floorPlan,
+        HandEditBase? handBase)
     {
         surfaces.Sort(static (a, b) =>
         {
@@ -2692,6 +2744,7 @@ public static partial class DecorSolver
             EffectiveVariant = effectiveVariant,
             SolutionFingerprint = fingerprint,
             FloorPlan = floorPlan,
+            HandBase = handBase,
         };
     }
 

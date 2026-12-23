@@ -602,6 +602,31 @@ server-bake vs. client-regen interchangeable (§11.7) and makes bakes content-ad
       IDs: rule id + surface id + sequence).</li>
 </ul>
 
+<h3 id="generate-then-edit">7.1 · Generate, then edit <span class="pill rec">built</span></h3>
+
+<p>The first editor asked the user to confirm what the map contains before it decorated anything. That stage is gone. Detection
+runs by itself, a style decorates the whole map in one click, and everything after that is direct editing. How other tools
+do it decided the shape:</p>
+
+<table>
+  <tr><th>Seen in</th><th>What it does well or badly</th><th>What Vortex does</th></tr>
+  <tr><td>Fortnite Creative, Halo Forge</td><td>Point at a thing, grab it, and it follows the view along surfaces. Copying is the main way to build.</td>
+      <td>One Select tool: click, drag along surfaces, Alt+drag for a copy, wheel to turn, Ctrl+wheel for size.</td></tr>
+  <tr><td><a href="https://dev.epicgames.com/documentation/en-us/unreal-engine/foliage-mode-in-unreal-engine">Unreal Foliage Mode</a></td>
+      <td>A brush places many plants, and each one stays selectable.</td>
+      <td>Add with <b>Spread</b>. What it paints are ordinary pieces, not a density map.</td></tr>
+  <tr><td><a href="https://bugnet.io/blog/fix-unreal-pcg-graph-rebuild-loses-author-overrides">Unreal PCG</a></td>
+      <td>Rebuilding the graph can lose the changes made by hand.</td>
+      <td>The generator settles every free-standing piece as if nobody had edited it. A last step lays the edits on top.</td></tr>
+  <tr><td>Ivy tools such as <a href="https://github.com/radiatoryang/hedera">Hedera</a></td><td>A plant is grown where the user points, then grown again until it looks right.</td>
+      <td>The new piece hangs at the mouse before the click, and R grows another shape.</td></tr>
+</table>
+
+<p>Because the edits are a separate last step (<code>DecorSolver.HandEdits.cs</code>), removing one vine never moves another, and an
+edit can be shown at once by repeating only that step. A full solve in the background then brings light and shadow up to date.
+Mouldings and wall modules are cut to fit their neighbours, so they can be swapped and removed but not dragged. Edits by hand
+win over the fairness check: a piece somebody placed stays where it is.</p>
+
 <!-- ══════════════════════════ 8 · PROPS ══════════════════════════ -->
 <h2 id="props"><span class="secno">8</span>Detail geometry, props, terrain &amp; foliage</h2>
 

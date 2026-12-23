@@ -574,4 +574,73 @@ public class VmapIncrementalRebuildTests
         Assert.Equal(EditorCvarControlKind.Toggle, spec.ControlKind);
         Assert.Equal("1", spec.DefaultValue);
     }
+
+    [Fact]
+    public void VmapMapCheckJob_MatchesDirectCheckAndSupportsCancellation()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(new Vector3(-256, -256, -16), new Vector3(256, 256, 0), id: 1, "textures/test/floor"));
+        doc.Brushes.Add(Box(new Vector3(0, 0, 0), new Vector3(64, 64, 48), id: 2, "textures/test/step"));
+        doc.Entities.Add(new VmapEntity { Id = 10, ClassName = "info_player_deathmatch", Fields = { ["classname"] = "info_player_deathmatch", ["origin"] = "-128 0 32" } });
+
+        IReadOnlyList<MapCheckIssue> direct = VmapMapChecker.Check(doc);
+        var job = new VmapMapCheckJob(doc);
+        // Mutating the live document after starting the job must not affect its snapshot.
+        doc.Entities.Clear();
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!job.IsCompleted && DateTime.UtcNow < deadline)
+            Thread.Sleep(5);
+
+        Assert.True(job.IsCompleted);
+        Assert.True(job.TryTake(out IReadOnlyList<MapCheckIssue> background));
+        Assert.Equal(direct.Select(i => (i.Severity, i.Category, i.Id)), background.Select(i => (i.Severity, i.Category, i.Id)));
+
+        var canceledJob = new VmapMapCheckJob(doc);
+        canceledJob.Cancel();
+        while (!canceledJob.IsCompleted && DateTime.UtcNow < deadline)
+            Thread.Sleep(5);
+        Assert.True(canceledJob.IsCanceled);
+        Assert.False(canceledJob.TryTake(out _));
+    }
+
+    [Fact]
+    public void VmapSurfaceSnapshot_ProducesIdenticalSurfacesAndIsolatesMutations()
+    {
+        var doc = new VmapDocument();
+        VmapBrush floor = Box(new Vector3(0, 0, 0), new Vector3(512, 512, 16), id: 1, "textures/test/floor");
+        floor.Faces[0].Layers.Add(new VmapFaceLayer
+        {
+            Material = "textures/test/moss",
+            Projection = VmapTexProjection.AxialFor(floor.Faces[0].Plane.Normal),
+            Blend = VmapBlend.Vertex,
+            WeightChannel = 0,
+        });
+        doc.Brushes.Add(floor);
+        doc.Brushes.Add(Box(new Vector3(64, 64, 16), new Vector3(192, 192, 144), id: 2, "textures/test/pillar"));
+
+        var options = new VmapSurfaceOptions { CullOccludedFaces = true };
+        IReadOnlyList<VmapSurface> expected = VmapGeometryBuilder.BuildSurfaces(doc, options);
+
+        VmapSurfaceSnapshot snap = VmapSurfaceSnapshot.Capture(doc, options);
+        // Mutating live doc after capture must not affect hydrated surfaces.
+        doc.Brushes.Clear();
+
+        VmapDocument hydrated = snap.Hydrate();
+        IReadOnlyList<VmapSurface> actual = VmapGeometryBuilder.BuildSurfaces(hydrated, new VmapSurfaceOptions
+        {
+            IncludeSky = options.IncludeSky,
+            PatchSubdivisions = options.PatchSubdivisions,
+            IncludeToolBrushes = true,
+            CullOccludedFaces = options.CullOccludedFaces,
+            BlendAtlasPageSize = options.BlendAtlasPageSize,
+        });
+
+        Assert.Equal(expected.Count, actual.Count);
+        for (int i = 0; i < expected.Count; i++)
+        {
+            Assert.Equal(expected[i].StackKey, actual[i].StackKey);
+            Assert.Equal(expected[i].TriangleCount, actual[i].TriangleCount);
+        }
+    }
 }

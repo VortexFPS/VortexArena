@@ -102,18 +102,26 @@ public static class VmapMapChecker
         VmapDocument doc,
         EntityDefs? defs = null,
         int maxIssuesPerCategory = DefaultMaxIssuesPerCategory)
+        => Check(doc, defs, maxIssuesPerCategory, CancellationToken.None);
+
+    /// <summary>
+    /// Run all eight T10 map checks against <paramref name="doc"/> with cooperative cancellation for background
+    /// editor runs.
+    /// </summary>
+    public static IReadOnlyList<MapCheckIssue> Check(
+        VmapDocument doc,
+        EntityDefs? defs,
+        int maxIssuesPerCategory,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(doc);
         int cap = Math.Max(1, maxIssuesPerCategory);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // Identify brush entities that are non-solid volumes (triggers, etc.) so they don't count as solid architecture.
         var nonSolidBrushIds = CollectNonSolidEntityBrushIds(doc);
 
-        var solids = new List<SolidBrushInfo>(doc.Brushes.Count);
-        Vector3 worldMin = new(float.MaxValue);
-        Vector3 worldMax = new(float.MinValue);
-        bool hasWorldBounds = false;
-
+        var candidates = new List<VmapBrush>(doc.Brushes.Count);
         for (int i = 0; i < doc.Brushes.Count; i++)
         {
             VmapBrush b = doc.Brushes[i];
@@ -121,52 +129,83 @@ public static class VmapMapChecker
                 continue;
             if (!IsSolidBrush(b))
                 continue;
+            candidates.Add(b);
+        }
 
+        // Building windings for every solid brush is independent per brush and dominates the check on large maps.
+        var built = new (bool Ok, SolidBrushInfo Info)[candidates.Count];
+        Parallel.For(0, candidates.Count, new ParallelOptions { CancellationToken = cancellationToken }, i =>
+        {
+            VmapBrush b = candidates[i];
             Vector3[][] windings = VmapWinding.BuildBrushWindings(b);
             if (!TryComputeBoundsFromWindings(windings, out Vector3 lo, out Vector3 hi))
-                continue;
+                return;
 
             var planes = new VmapPlane[b.Faces.Count];
             for (int f = 0; f < b.Faces.Count; f++)
                 planes[f] = b.Faces[f].Plane;
 
             bool isOpaque = !b.IsToolBrush && (b.ContentFlags & ContentsTranslucent) == 0;
-            solids.Add(new SolidBrushInfo(b, planes, windings, lo, hi, isOpaque));
+            built[i] = (true, new SolidBrushInfo(b, planes, windings, lo, hi, isOpaque));
+        });
 
-            worldMin = Vector3.Min(worldMin, lo);
-            worldMax = Vector3.Max(worldMax, hi);
+        var solids = new List<SolidBrushInfo>(candidates.Count);
+        var opaqueOccluders = new List<(VmapBrush Brush, VmapPlane[] Planes, Vector3 Min, Vector3 Max)>(candidates.Count);
+        Vector3 worldMin = new(float.MaxValue);
+        Vector3 worldMax = new(float.MinValue);
+        bool hasWorldBounds = false;
+
+        for (int i = 0; i < built.Length; i++)
+        {
+            if (!built[i].Ok)
+                continue;
+            SolidBrushInfo info = built[i].Info;
+            solids.Add(info);
+            if (info.IsOpaque)
+                opaqueOccluders.Add((info.Brush, info.Planes, info.Mins, info.Maxs));
+            worldMin = Vector3.Min(worldMin, info.Mins);
+            worldMax = Vector3.Max(worldMax, info.Maxs);
             hasWorldBounds = true;
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         // Build spatial grid over solid brushes for fast ray, point, and overlap queries.
         var solidGrid = new SpatialGrid3D(solids);
 
-        // Build face culler once for Check 8 (and reuse to skip buried faces in Checks 3 & 4).
-        var culler = new VmapFaceCulling(doc, b => !nonSolidBrushIds.Contains(b.Id));
+        // Reuse the already-computed opaque brush bounds and planes for the face culler instead of re-winding.
+        var culler = new VmapFaceCulling(opaqueOccluders);
 
         var issues = new List<MapCheckIssue>();
 
         // 1. No player spawns
         var spawns = CollectSpawns(doc);
         CheckMissingSpawns(spawns, hasWorldBounds, worldMin, worldMax, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 2. Open void leaks
         CheckVoidLeaks(doc, spawns, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 3. Steps over 31 units
         CheckTallSteps(solids, solidGrid, culler, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 4. Doorways / gaps narrower than a player
         CheckNarrowDoorways(solids, solidGrid, culler, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 5. Floating or buried items / spawns
         CheckFloatingOrBuriedEntities(doc, defs, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 6. Lights inside solids
         CheckLightsInSolids(doc, solids, solidGrid, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 7. Jump pads that miss
         CheckJumpPads(doc, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 8. Buried / unseen textured faces
         CheckBuriedTexturedFaces(doc, solids, culler, cap, issues);

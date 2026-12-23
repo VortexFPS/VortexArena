@@ -307,12 +307,22 @@ public static class VmapGeometryBuilder
 
         VmapLightmapAtlas? lightmapAtlas = options.LightmapAtlas is { IsEmpty: false } lm ? lm : null;
 
+        // Cutting the faces is nearly all of the work and independent per brush, so it runs on every core. The
+        // pieces are then appended in document order, which keeps the output identical to a serial build.
+        var brushes = new List<VmapBrush>(doc.Brushes.Count);
         foreach (VmapBrush brush in doc.Brushes)
+            if (Visible(brush))
+                brushes.Add(brush);
+        var pieces = new List<(int Face, IReadOnlyList<Vector3> Polygon)>[brushes.Count];
+        Parallel.For(0, brushes.Count, () => culling?.Fork(), (i, _, own) =>
         {
-            if (!Visible(brush))
-                continue;
-            AppendBrush(brush, byMaterial, options.IncludeSky, culling, atlas, blendMapsById, lightmapAtlas, trace);
-        }
+            pieces[i] = CutBrush(brushes[i], options.IncludeSky, own, trace);
+            return own;
+        }, static _ => { });
+        for (int i = 0; i < brushes.Count; i++)
+            foreach ((int face, IReadOnlyList<Vector3> polygon) in pieces[i])
+                AppendPolygon(byMaterial, brushes[i].Id, face, brushes[i].Faces[face], polygon, atlas, blendMapsById,
+                    lightmapAtlas);
 
         foreach (VmapPatch patch in doc.Patches)
         {
@@ -392,10 +402,8 @@ public static class VmapGeometryBuilder
 
         bool Visible(VmapBrush b) => options.IsBrushVisible(b);
 
-        // 2. Pre-filter visible brushes overlapping targetCells and cache their windings + occlusion clusters.
-        var candidateBrushes = new List<(VmapBrush Brush, Vector3[][] Windings)>();
-        var occluderRegions = new List<VmapDirtyRegion>(8);
-
+        // 2. Pre-filter visible brushes overlapping targetCells and build their windings in parallel.
+        var passedBox = new List<VmapBrush>();
         foreach (VmapBrush brush in doc.Brushes)
         {
             if (!Visible(brush))
@@ -418,19 +426,58 @@ public static class VmapGeometryBuilder
                     continue;
             }
 
-            Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
-            if (!TryGetWindingsBounds(windings, out Vector3 bMin, out Vector3 bMax))
-                continue;
-            if (!OverlapsAnyTargetCell(bMin, bMax, targetCells, cellSize, eps: 0.05f))
-                continue;
-
-            candidateBrushes.Add((brush, windings));
-            MergeOccluderRegion(occluderRegions, new VmapDirtyRegion(bMin, bMax));
+            passedBox.Add(brush);
         }
 
-        // 3. Build occlusion culler scoped to all solids overlapping the candidate brushes' bounds.
+        var builtCandidates = new (bool Ok, Vector3[][] Windings, Vector3 Min, Vector3 Max, VmapDirtyRegion FaceRegion)[passedBox.Count];
+        if (passedBox.Count >= 32)
+        {
+            Parallel.For(0, passedBox.Count, i =>
+            {
+                VmapBrush brush = passedBox[i];
+                Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+                if (!TryGetWindingsBounds(windings, out Vector3 bMin, out Vector3 bMax))
+                    return;
+                if (!OverlapsAnyTargetCell(bMin, bMax, targetCells, cellSize, eps: 0.05f))
+                    return;
+                if (!TryGetTargetFacesBounds(brush, windings, options.IncludeSky, targetCells, cellSize, out Vector3 fMin, out Vector3 fMax))
+                    return;
+                builtCandidates[i] = (true, windings, bMin, bMax, new VmapDirtyRegion(fMin, fMax));
+            });
+        }
+        else
+        {
+            for (int i = 0; i < passedBox.Count; i++)
+            {
+                VmapBrush brush = passedBox[i];
+                Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+                if (!TryGetWindingsBounds(windings, out Vector3 bMin, out Vector3 bMax))
+                    continue;
+                if (!OverlapsAnyTargetCell(bMin, bMax, targetCells, cellSize, eps: 0.05f))
+                    continue;
+                if (!TryGetTargetFacesBounds(brush, windings, options.IncludeSky, targetCells, cellSize, out Vector3 fMin, out Vector3 fMax))
+                    continue;
+                builtCandidates[i] = (true, windings, bMin, bMax, new VmapDirtyRegion(fMin, fMax));
+            }
+        }
+
+        var candidateBrushes = new List<(VmapBrush Brush, Vector3[][] Windings)>(passedBox.Count);
+        var candidateBounds = new Dictionary<VmapBrush, (Vector3 Min, Vector3 Max)>(passedBox.Count, ReferenceEqualityComparer.Instance);
+        var occluderRegions = new List<VmapDirtyRegion>(8);
+        for (int i = 0; i < passedBox.Count; i++)
+        {
+            if (!builtCandidates[i].Ok)
+                continue;
+            VmapBrush brush = passedBox[i];
+            candidateBrushes.Add((brush, builtCandidates[i].Windings));
+            candidateBounds[brush] = (builtCandidates[i].Min, builtCandidates[i].Max);
+            MergeOccluderRegion(occluderRegions, builtCandidates[i].FaceRegion);
+        }
+
+        // 3. Build occlusion culler scoped to all solids overlapping the candidate brushes' bounds,
+        // reusing already-computed candidate bounds so those brushes are not wound a second time.
         VmapFaceCulling? culling = options.CullOccludedFaces && candidateBrushes.Count > 0
-            ? new VmapFaceCulling(doc, Visible, occluderRegions)
+            ? new VmapFaceCulling(doc, Visible, occluderRegions, candidateBounds)
             : null;
 
         // 4. Build the full blend atlas so atlas pages and UV2 slots match BuildSurfaces verbatim.
@@ -451,13 +498,35 @@ public static class VmapGeometryBuilder
 
         var byMaterial = new Dictionary<string, Builder>(StringComparer.OrdinalIgnoreCase);
 
-        // 5. Emit candidate brush faces whose triangle centroids land in targetCells.
-        for (int bIdx = 0; bIdx < candidateBrushes.Count; bIdx++)
+        // 5. Cut candidate brush faces in parallel (identical order to serial), skipping faces whose winding
+        // AABB cannot reach targetCells, then emit those whose triangle centroids land in targetCells.
+        if (culling is not null && candidateBrushes.Count >= 32)
         {
-            (VmapBrush brush, Vector3[][] windings) = candidateBrushes[bIdx];
-            AppendBrushWindingsForCells(
-                brush, windings, byMaterial, options.IncludeSky, culling, atlas, blendMapsById,
-                targetCells, cellSize);
+            var cutPieces = new List<(int Face, IReadOnlyList<Vector3> Polygon)>[candidateBrushes.Count];
+            Parallel.For(0, candidateBrushes.Count, () => culling.Fork(), (bIdx, _, own) =>
+            {
+                (VmapBrush brush, Vector3[][] windings) = candidateBrushes[bIdx];
+                cutPieces[bIdx] = CutBrushWindings(brush, windings, options.IncludeSky, own, targetCells, cellSize);
+                return own;
+            }, static _ => { });
+
+            for (int bIdx = 0; bIdx < candidateBrushes.Count; bIdx++)
+            {
+                VmapBrush brush = candidateBrushes[bIdx].Brush;
+                foreach ((int face, IReadOnlyList<Vector3> polygon) in cutPieces[bIdx])
+                    AppendPolygonForCells(byMaterial, brush.Id, face, brush.Faces[face], polygon, atlas, blendMapsById,
+                        targetCells, cellSize);
+            }
+        }
+        else
+        {
+            for (int bIdx = 0; bIdx < candidateBrushes.Count; bIdx++)
+            {
+                (VmapBrush brush, Vector3[][] windings) = candidateBrushes[bIdx];
+                AppendBrushWindingsForCells(
+                    brush, windings, byMaterial, options.IncludeSky, culling, atlas, blendMapsById,
+                    targetCells, cellSize);
+            }
         }
 
         // 6. Pre-filter and emit visible patches overlapping targetCells.
@@ -589,6 +658,95 @@ public static class VmapGeometryBuilder
         clusters.Add(all);
     }
 
+    private static bool TryGetFaceBounds(Vector3[] winding, out Vector3 min, out Vector3 max)
+    {
+        if (winding.Length < 3)
+        {
+            min = max = Vector3.Zero;
+            return false;
+        }
+        Vector3 lo = winding[0], hi = winding[0];
+        for (int v = 1; v < winding.Length; v++)
+        {
+            Vector3 p = winding[v];
+            lo = Vector3.Min(lo, p);
+            hi = Vector3.Max(hi, p);
+        }
+        min = lo;
+        max = hi;
+        return true;
+    }
+
+    private static bool TryGetTargetFacesBounds(
+        VmapBrush brush,
+        Vector3[][] windings,
+        bool includeSky,
+        IReadOnlySet<(int X, int Y, int Z)> targetCells,
+        float cellSize,
+        out Vector3 min,
+        out Vector3 max)
+    {
+        bool any = false;
+        Vector3 lo = default, hi = default;
+        for (int i = 0; i < windings.Length; i++)
+        {
+            Vector3[] w = windings[i];
+            if (w.Length < 3)
+                continue;
+            VmapFace face = brush.Faces[i];
+            if (!IsDrawable(face.SurfaceFlags, includeSky) || VmapBrush.IsToolMaterial(face.Material))
+                continue;
+            if (!TryGetFaceBounds(w, out Vector3 fMin, out Vector3 fMax))
+                continue;
+            if (!OverlapsAnyTargetCell(fMin, fMax, targetCells, cellSize, eps: 0.05f))
+                continue;
+            if (!any)
+            {
+                lo = fMin;
+                hi = fMax;
+                any = true;
+            }
+            else
+            {
+                lo = Vector3.Min(lo, fMin);
+                hi = Vector3.Max(hi, fMax);
+            }
+        }
+        min = lo;
+        max = hi;
+        return any;
+    }
+
+    private static List<(int Face, IReadOnlyList<Vector3> Polygon)> CutBrushWindings(
+        VmapBrush brush,
+        Vector3[][] windings,
+        bool includeSky,
+        VmapFaceCulling culling,
+        IReadOnlySet<(int X, int Y, int Z)> targetCells,
+        float cellSize)
+    {
+        var result = new List<(int Face, IReadOnlyList<Vector3> Polygon)>(windings.Length);
+        for (int i = 0; i < windings.Length; i++)
+        {
+            Vector3[] w = windings[i];
+            if (w.Length < 3)
+                continue;
+
+            VmapFace face = brush.Faces[i];
+            if (!IsDrawable(face.SurfaceFlags, includeSky))
+                continue;
+            if (VmapBrush.IsToolMaterial(face.Material))
+                continue;
+            if (TryGetFaceBounds(w, out Vector3 fMin, out Vector3 fMax)
+                && !OverlapsAnyTargetCell(fMin, fMax, targetCells, cellSize, eps: 0.05f))
+                continue;
+
+            foreach (List<Vector3> fragment in culling.Subtract(brush, face.Plane, w))
+                result.Add((i, fragment.ToArray()));
+        }
+        return result;
+    }
+
     private static void AppendBrushWindingsForCells(
         VmapBrush brush,
         Vector3[][] windings,
@@ -610,6 +768,9 @@ public static class VmapGeometryBuilder
             if (!IsDrawable(face.SurfaceFlags, includeSky))
                 continue;
             if (VmapBrush.IsToolMaterial(face.Material))
+                continue;
+            if (TryGetFaceBounds(w, out Vector3 fMin, out Vector3 fMax)
+                && !OverlapsAnyTargetCell(fMin, fMax, targetCells, cellSize, eps: 0.05f))
                 continue;
 
             if (culling is null)
@@ -834,10 +995,11 @@ public static class VmapGeometryBuilder
         return dst;
     }
 
-    private static void AppendBrush(
-        VmapBrush brush, Dictionary<string, Builder> byMaterial, bool includeSky, VmapFaceCulling? culling,
-        VmapBlendAtlas? atlas, Dictionary<int, VmapBlendMap>? blendMapsById, VmapLightmapAtlas? lightmapAtlas, bool trace)
+    /// <summary>The visible pieces of every drawable face of a brush, with the face each belongs to.</summary>
+    private static List<(int Face, IReadOnlyList<Vector3> Polygon)> CutBrush(
+        VmapBrush brush, bool includeSky, VmapFaceCulling? culling, bool trace)
     {
+        var pieces = new List<(int, IReadOnlyList<Vector3>)>();
         Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
         for (int i = 0; i < windings.Length; i++)
         {
@@ -857,13 +1019,15 @@ public static class VmapGeometryBuilder
 
             if (culling is null)
             {
-                AppendPolygon(byMaterial, brush.Id, i, face, w, atlas, blendMapsById, lightmapAtlas);
+                pieces.Add((i, w));
                 continue;
             }
 
+            // The culler reuses the list it returns, but not the polygons in it.
             foreach (List<Vector3> fragment in culling.Subtract(brush, face.Plane, w))
-                AppendPolygon(byMaterial, brush.Id, i, face, fragment, atlas, blendMapsById, lightmapAtlas);
+                pieces.Add((i, fragment));
         }
+        return pieces;
     }
 
     /// <summary>Emit one convex polygon of a face as a fan-triangulated run of vertices.</summary>

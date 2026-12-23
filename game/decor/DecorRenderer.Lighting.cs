@@ -27,13 +27,17 @@ public sealed partial class DecorRenderer
             var v = site.Position;
             sites[i] = new Vector4(v.X,v.Y,v.Z,site.Extents.X);
         }
-        foreach (var mat in _surfaceMaterials)
-        {
-            mat.SetShaderParameter("surroundings",texture);
-            mat.SetShaderParameter("capture_centres",sites);
-            mat.SetShaderParameter("capture_count",n);
-        }
+        _surroundings = (texture,sites,n);
+        foreach (var mat in _surfaceMaterials) ReflectSurroundings(mat);
         GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
+    }
+
+    private void ReflectSurroundings(ShaderMaterial mat)
+    {
+        if (_surroundings is not { } around) return;
+        mat.SetShaderParameter("surroundings",around.Texture);
+        mat.SetShaderParameter("capture_centres",around.Sites);
+        mat.SetShaderParameter("capture_count",around.Count);
     }
 
     // Look for a clear route to an actual floor across the room. A steep fixed
@@ -41,7 +45,7 @@ public sealed partial class DecorRenderer
     private Vector3 WindowDirection(DecorWindowCast cast, IReadOnlyList<DecorSkinBatch> skins)
     {
         if (_document == null) return Coords.ToGodot(cast.Travel);
-        var trace = _airTrace ??= new LightTrace(LightTrace.World(_document));
+        var trace = WorldTrace(_document);
         Vector3 best = Coords.ToGodot(cast.Travel);
         Vector3 axis = best;
         float high = 0;

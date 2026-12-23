@@ -126,6 +126,7 @@ Let modified or newer servers safely push client-side UI, HUD, and presentation 
 Mature the theme-driven procedural map decorator into a complete production system that dresses blockouts into detailed, competitively readable arenas.
 
 - [x] Core room/architecture analyzer, deterministic solver, fairness checker, theme packs, and headless ./vx decorate CLI
+- [x] Generate-then-edit workflow (automatic detection, then click, drag, add, erase and paint single decorations)
 - [ ] Expand architectural kit geometry, surface weathering/overgrowth layers, lighting integration, and environmental detail across all themes
 - [x] Procedural skies (67 presets with whole landscapes and planets around the map) and changing weather, with presets and sliders in the editor
 - [ ] Refine competitive fairness and silhouette-clarity guarantees across rooms, doorways, and sightlines

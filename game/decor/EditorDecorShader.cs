@@ -2385,7 +2385,8 @@ void vertex() {
                 }}
                 // Dirt and rust gather along walls and in corners. People keep the middle of a floor clean.
                 float open = smoothstep(18.,120.,survey.r*127.5);
-                mask_val.rg *= 1.-.8*open;
+                // Paint by hand is near full, and stays wherever it was put.
+                mask_val.rg *= 1.-.8*open*(1.-smoothstep(.4,.7,mask_val.rg));
                 standing = mix(1.,.4,open);
             }}
             if (wall_pigment.r + wall_pigment.g > .0 && abs(wn.y) < .58 && support_kind == 0) {{

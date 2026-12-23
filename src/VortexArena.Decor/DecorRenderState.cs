@@ -1246,6 +1246,40 @@ public readonly record struct DecorPiecePickHit(
     Vector3 HitPosQuake,
     Vector3 HitNormalQuake);
 
+/// <summary>The bounds of all pieces packed together, to find the few near a ray without visiting every piece.</summary>
+public sealed class DecorPieceBounds
+{
+    private readonly IReadOnlyList<DecorSolvedPiece> _pieces;
+    private readonly (Vector3 Middle, float Radius)[] _balls;
+
+    public DecorPieceBounds(IReadOnlyList<DecorSolvedPiece> pieces)
+    {
+        _pieces = pieces;
+        _balls = new (Vector3, float)[pieces.Count];
+        for (int i = 0; i < _balls.Length; i++)
+            _balls[i] = ((pieces[i].BoundsMin + pieces[i].BoundsMax) / 2, Vector3.Distance(pieces[i].BoundsMin, pieces[i].BoundsMax) / 2 + 1);
+    }
+
+    /// <summary>
+    /// Fills <paramref name="near"/> with every piece that a ray could hit within <paramref name="reach"/>, and with those
+    /// it misses by less than <paramref name="slope"/> times the distance.
+    /// </summary>
+    public void NearRay(Vector3 origin, Vector3 direction, float reach, float slope, List<DecorSolvedPiece> near)
+    {
+        near.Clear();
+        var dir = Vector3.Normalize(direction);
+        for (int i = 0; i < _balls.Length; i++)
+        {
+            var (middle, radius) = _balls[i];
+            var to = middle - origin;
+            float along = Vector3.Dot(to, dir);
+            if (along < -radius || along > reach + radius) continue;
+            float wide = radius + slope * (MathF.Max(along, 0) + radius);
+            if (to.LengthSquared() - along * along <= wide * wide) near.Add(_pieces[i]);
+        }
+    }
+}
+
 /// <summary>Exact AABB + Möller–Trumbore ray-triangle picker over solved decoration pieces.</summary>
 public static class DecorPiecePicker
 {
@@ -1494,6 +1528,7 @@ public static class DecorCacheHelper
             DecorDeterministicHash.WriteString(hasher, po.PieceId);
             DecorDeterministicHash.WriteBool(hasher, po.Pinned);
             DecorDeterministicHash.WriteBool(hasher, po.Removed);
+            if (po.BecameBrushes) DecorDeterministicHash.WriteBool(hasher, true);
             DecorDeterministicHash.WriteString(hasher, po.SwapModuleOrPropId);
             DecorDeterministicHash.WriteVec3(hasher, po.NudgeOffset);
             DecorDeterministicHash.WriteFloat(hasher, po.YawOffsetDeg);
@@ -1535,7 +1570,34 @@ public static class DecorCacheHelper
             DecorDeterministicHash.WriteInt(hasher, 0);
         }
 
+        WriteHandPlacement(hasher, r);
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    // Written only when there is something, so recipes without hand placement keep the hash they were cached under.
+    internal static void WriteHandPlacement(IncrementalHash hasher, DecorRecipeState r)
+    {
+        foreach (DecorPieceOverride po in r.PieceOverrides
+            .Where(static x => x is not null && (x.MovedTo is not null || x.Scale != 1f))
+            .OrderBy(static x => x.PieceId, StringComparer.Ordinal))
+        {
+            DecorDeterministicHash.WriteString(hasher, po.PieceId);
+            DecorDeterministicHash.WriteBool(hasher, po.MovedTo.HasValue);
+            DecorDeterministicHash.WriteVec3(hasher, po.MovedTo ?? default);
+            DecorDeterministicHash.WriteVec3(hasher, po.MovedNormal);
+            DecorDeterministicHash.WriteFloat(hasher, po.Scale);
+        }
+        foreach (DecorPlacedPiece pp in r.PlacedPieces)
+        {
+            DecorDeterministicHash.WriteString(hasher, pp.Id);
+            DecorDeterministicHash.WriteString(hasher, pp.KitId);
+            DecorDeterministicHash.WriteVec3(hasher, pp.Position);
+            DecorDeterministicHash.WriteVec3(hasher, pp.Normal);
+            DecorDeterministicHash.WriteFloat(hasher, pp.YawDeg);
+            DecorDeterministicHash.WriteFloat(hasher, pp.Scale);
+            DecorDeterministicHash.WriteInt(hasher, pp.Seed);
+            WriteNullableFloat(hasher, pp.LightIntensity);
+        }
     }
 
     /// <summary>

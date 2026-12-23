@@ -21,7 +21,7 @@ namespace VortexArena.Game.Vmap;
 /// mapping is orientation-preserving (determinant +1), so the counter-clockwise-from-outside winding the
 /// geometry builder guarantees survives into Godot as correct front faces.
 /// </summary>
-public static class VmapMapBuilder
+public static partial class VmapMapBuilder
 {
     /// <summary>
     /// World-space cell edge in Quake units for the frustum-culling split. Mirrors
@@ -144,7 +144,7 @@ public static class VmapMapBuilder
                 if (cell.LightmapAtlasPage >= 0)
                     cell.AddTriangle(s, i0, i1, i2);
                 else
-                    AppendBakedTriangle(cell, s, i0, i1, i2);
+                    cell.Uncut.Add((s, i0, i1, i2));
             }
             : static (cell, s, i0, i1, i2) => cell.AddTriangle(s, i0, i1, i2);
 
@@ -181,6 +181,20 @@ public static class VmapMapBuilder
             VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
         }
 
+        // Cutting the triangles to the light grid is most of the work, and each cell only fills its own lists.
+        if (baked)
+        {
+            CellSurface[] uncut = [.. cells.Values.SelectMany(static c => c.Values).Where(static c => c.Uncut.Count > 0)];
+            System.Threading.Tasks.Parallel.For(0, uncut.Length, i =>
+            {
+                CellSurface cell = uncut[i];
+                foreach ((VmapSurface s, int i0, int i1, int i2) in cell.Uncut)
+                    AppendBakedTriangle(cell, s, i0, i1, i2);
+                cell.Uncut = [];
+                cell.PrepareTangents();
+            });
+        }
+
         // ---- phong: blend the LIGHTING normals across adjacent faces -----------------------------------
         // q3map_shadeAngle. The mesh stays faceted — this only changes the normal the bake shades with, which
         // is what stops a curved run of brushes from lighting as a row of flat panels. Done before the bake
@@ -203,6 +217,8 @@ public static class VmapMapBuilder
             if (bakeCells.Count > 0)
             {
                 bool wasResampled = EditorLightBake.Resampling || EditorLightBake.Deferred;
+                if (EditorLightBake.Deferred)
+                    EditorLightBake.CaptureLater(set => { foreach (CellSurface cs in bakeCells) cs.Capture(set); });
                 EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
 
                 // Radiosity's shoot/gather, once: what the direct pass RECEIVED becomes virtual emitters, and a
@@ -224,7 +240,7 @@ public static class VmapMapBuilder
 
         // Deterministic node order so two builds of the same document produce an identical tree.
         foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
-            BuildAndAttachCellNode(root, key, cells[key], assets, lit);
+            BuildAndAttachCellNode(root, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
 
         if (portalRoot.GetChildCount() > 0)
             root.AddChild(portalRoot);
@@ -330,13 +346,29 @@ public static class VmapMapBuilder
             return cell;
         };
         Action<CellSurface, VmapSurface, int, int, int> addTriangle = baked
-            ? AppendBakedTriangle
+            ? static (cell, s, i0, i1, i2) => cell.Uncut.Add((s, i0, i1, i2))
             : static (cell, s, i0, i1, i2) => cell.AddTriangle(s, i0, i1, i2);
 
         bool repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
         for (int i = 0; i < surfaces.Count; i++)
             if (!repainted || !MapInterpreter.IsPaintedMark(surfaces[i].Material))
                 VmapGeometryBuilder.BucketSurfaceTriangles(cells, surfaces[i], CellSize, createCell, addTriangle);
+
+        if (baked)
+        {
+            CellSurface[] uncut = [.. cells.Values.SelectMany(static c => c.Values).Where(static c => c.Uncut.Count > 0)];
+            if (uncut.Length > 0)
+            {
+                System.Threading.Tasks.Parallel.For(0, uncut.Length, i =>
+                {
+                    CellSurface cell = uncut[i];
+                    foreach ((VmapSurface s, int i0, int i1, int i2) in cell.Uncut)
+                        AppendBakedTriangle(cell, s, i0, i1, i2);
+                    cell.Uncut = [];
+                    cell.PrepareTangents();
+                });
+            }
+        }
 
         if (baked && PhongShading && cells.Count > 0)
             SmoothShadingNormals(cells, assets);
@@ -372,7 +404,7 @@ public static class VmapMapBuilder
         {
             if (!dirtyCells.Contains(key))
                 continue;
-            BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit);
+            BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
         }
 
         // Keep an in-progress post-bake recolor valid after LiveCells changed.
@@ -398,7 +430,9 @@ public static class VmapMapBuilder
         (int X, int Y, int Z) key,
         Dictionary<string, CellSurface> byStack,
         AssetSystem assets,
-        bool lit)
+        bool lit,
+        List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)> liveCells,
+        Dictionary<(int X, int Y, int Z), MeshInstance3D> liveCellNodes)
     {
         var mesh = new ArrayMesh();
         var materials = new List<Material>(byStack.Count);
@@ -413,6 +447,7 @@ public static class VmapMapBuilder
             materials.Add(LayeredMaterial(
                 assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage, cell.LightmapAtlasPage));
             packedCells.Add(cell);
+            cell.Trim();
         }
 
         if (mesh.GetSurfaceCount() == 0)
@@ -420,7 +455,7 @@ public static class VmapMapBuilder
 
         // Retained for the post-bake recolour (see LiveCells): the same vertices, relit in place.
         if (lit)
-            LiveCells.Add((key, mesh, packedCells, materials));
+            liveCells.Add((key, mesh, packedCells, materials));
 
         var instance = new MeshInstance3D
         {
@@ -444,7 +479,7 @@ public static class VmapMapBuilder
             instance.SetSurfaceOverrideMaterial(s, materials[s]);
 
         root.AddChild(instance);
-        _liveCellNodes[key] = instance;
+        liveCellNodes[key] = instance;
     }
 
     private static bool IsBlendAtlasCompatible(VmapDocument doc, int blendPageSize)
@@ -470,8 +505,9 @@ public static class VmapMapBuilder
         return true;
     }
 
-    private static void RecordPortalCells(VmapSurface surface)
+    private static void RecordPortalCells(VmapSurface surface, HashSet<(int X, int Y, int Z)>? target = null)
     {
+        HashSet<(int X, int Y, int Z)> dst = target ?? _livePortalCells;
         for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
         {
             NVec3 p0 = surface.Positions[surface.Indices[i]];
@@ -480,7 +516,7 @@ public static class VmapMapBuilder
             NVec3 lo = NVec3.Min(p0, NVec3.Min(p1, p2));
             NVec3 hi = NVec3.Max(p0, NVec3.Max(p1, p2));
             var region = new VmapDirtyRegion(lo, hi);
-            region.TryAddCells(_livePortalCells, CellSize, VmapIncrementalTracker.BoundaryPadding);
+            region.TryAddCells(dst, CellSize, VmapIncrementalTracker.BoundaryPadding);
         }
     }
 
@@ -495,7 +531,7 @@ public static class VmapMapBuilder
     /// square pieces whose vertices sit where a lightmap's luxels would, and because the planes are the same
     /// for every face, samples agree along shared edges.
     /// </summary>
-    private static void AppendBakedTriangle(CellSurface cell, VmapSurface surface, int i0, int i1, int i2)
+    private static void AppendBakedTriangle(CellSurface cell, VmapSurface surface, int i0, int i1, int i2, float sampleSpacing = 0f)
     {
         NVec3 a = surface.Positions[i0], b = surface.Positions[i1], c = surface.Positions[i2];
         NVec2 ua = surface.Uvs[i0], ub = surface.Uvs[i1], uc = surface.Uvs[i2];
@@ -519,6 +555,7 @@ public static class VmapMapBuilder
         float e2u = Axis(c, axisU) - Axis(a, axisU), e2v = Axis(c, axisV) - Axis(a, axisV);
         float det = e1u * e2v - e2u * e1v;
         bool canInterp = MathF.Abs(det) > 1e-6f;
+        cell.BeginCut(surface, (ub.X - ua.X) * (uc.Y - ua.Y) - (uc.X - ua.X) * (ub.Y - ua.Y) < 0f);
 
         float minU = MathF.Min(Axis(a, axisU), MathF.Min(Axis(b, axisU), Axis(c, axisU)));
         float maxU = MathF.Max(Axis(a, axisU), MathF.Max(Axis(b, axisU), Axis(c, axisU)));
@@ -536,8 +573,9 @@ public static class VmapMapBuilder
         //
         // A shared grid cannot produce them: neighbours are cut on the same planes, so their new vertices
         // coincide instead of splitting an edge.
-        float spacingU = EditorLightBake.SampleSpacing;
-        float spacingV = EditorLightBake.SampleSpacing;
+        float spacing = sampleSpacing > 0f ? sampleSpacing : EditorLightBake.SampleSpacing;
+        float spacingU = spacing;
+        float spacingV = spacing;
 
         // The cost guard that the adaptive spacing used to provide, without breaking the shared grid: a face
         // big enough to explode into thousands of pieces is emitted WHOLE. It loses lighting detail, not
@@ -785,20 +823,34 @@ public static class VmapMapBuilder
     private static void SmoothShadingNormals(
         Dictionary<(int, int, int), Dictionary<string, CellSurface>> cells, AssetSystem assets)
     {
-        var meeting = new Dictionary<(int, int, int), List<NVec3>>();
-
+        // Only surfaces whose shader asks for smoothing need anything here: every other cell keeps no shading
+        // normals and lights with its own (CellSurface.ShadeNormal).
+        var smoothed = new List<(CellSurface Cell, float CosLimit)>();
+        var all = new List<CellSurface>();
         foreach (Dictionary<string, CellSurface> byMat in cells.Values)
         foreach (CellSurface cell in byMat.Values)
         {
             if (cell.LightmapAtlasPage >= 0)
                 continue;
+            all.Add(cell);
+            if (assets.GetShader(cell.Material.Replace('\\', '/')) is { ShadeAngle: > 0f } sh)
+                smoothed.Add((cell, MathF.Cos(Mathf.DegToRad(Math.Clamp(sh.ShadeAngle, 0f, 180f)))));
+        }
+        if (smoothed.Count == 0)
+            return;
+
+        // The normals of ALL surfaces that meet at the corners of a smoothed one, including surfaces that are not.
+        var meeting = new Dictionary<(int, int, int), List<NVec3>>();
+        foreach ((CellSurface cell, _) in smoothed)
+            foreach (Vector3 p in cell.Positions)
+                meeting.TryAdd(SmoothKey(Coords.ToQuake(p)), new List<NVec3>(2));
+        foreach (CellSurface cell in all)
+        {
             for (int i = 0; i < cell.Positions.Count; i++)
             {
+                if (!meeting.TryGetValue(SmoothKey(Coords.ToQuake(cell.Positions[i])), out List<NVec3>? list))
+                    continue;
                 NVec3 n = Coords.ToQuake(cell.Normals[i]);
-                (int, int, int) key = SmoothKey(Coords.ToQuake(cell.Positions[i]));
-                if (!meeting.TryGetValue(key, out List<NVec3>? list))
-                    meeting[key] = list = new List<NVec3>(4);
-
                 bool seen = false;
                 foreach (NVec3 have in list)
                     if (NVec3.Dot(have, n) > 0.999f)
@@ -811,24 +863,14 @@ public static class VmapMapBuilder
             }
         }
 
-        foreach (Dictionary<string, CellSurface> byMat in cells.Values)
-        foreach (CellSurface cell in byMat.Values)
+        foreach ((CellSurface cell, float cosLimit) in smoothed)
         {
-            if (cell.LightmapAtlasPage >= 0)
-                continue;
-            float angle = 0f;
-            if (assets.GetShader(cell.Material.Replace('\\', '/')) is { ShadeAngle: > 0f } sh)
-                angle = sh.ShadeAngle;
-
             cell.ShadeNormals.Clear();
-            float cosLimit = MathF.Cos(Mathf.DegToRad(Math.Clamp(angle, 0f, 180f)));
-
             for (int i = 0; i < cell.Positions.Count; i++)
             {
                 NVec3 own = Coords.ToQuake(cell.Normals[i]);
-                if (angle <= 0f
-                    || !meeting.TryGetValue(SmoothKey(Coords.ToQuake(cell.Positions[i])), out List<NVec3>? list)
-                    || list.Count < 2)
+                List<NVec3> list = meeting[SmoothKey(Coords.ToQuake(cell.Positions[i]))];
+                if (list.Count < 2)
                 {
                     cell.ShadeNormals.Add(own);
                     continue;
@@ -1768,6 +1810,51 @@ public static class VmapMapBuilder
             Indices.Add(Map(source, i2));
         }
 
+        /// <summary>Triangles waiting to be cut to the light grid.</summary>
+        public List<(VmapSurface Source, int I0, int I1, int I2)> Uncut = [];
+
+        private float[]? _tangents;
+
+        /// <summary>Work the tangents out ahead of <see cref="Pack"/>, which runs on the main thread.</summary>
+        public void PrepareTangents() => _tangents = BuildTangents();
+
+        // Vertices already made for the source surface being cut. A grid corner is reached by about six triangles,
+        // and one vertex for all of them is what keeps a large map's build time and memory in hand.
+        private readonly Dictionary<(int, int, int, int, int, int, int), int> _cut = new();
+        private VmapSurface? _cutSource;
+        private bool _cutMirrored;
+
+        /// <summary>Begin a source triangle: its cut corners are shared with earlier triangles of the same surface,
+        /// but never across a mirrored texture, where one tangent cannot serve both sides.</summary>
+        public void BeginCut(VmapSurface source, bool mirrored)
+        {
+            if (!ReferenceEquals(source, _cutSource))
+                _cut.Clear();
+            _cutSource = source;
+            _cutMirrored = mirrored;
+        }
+
+        /// <summary>Forget the build's lookup tables and spare list capacity: the cell lives as long as the world.</summary>
+        public void Trim()
+        {
+            _cut.Clear();
+            _cut.TrimExcess();
+            _cutSource = null;
+            _tangents = null;
+            _remap.Clear();
+            _remap.TrimExcess();
+            Positions.TrimExcess();
+            Normals.TrimExcess();
+            Uvs.TrimExcess();
+            BlendUvs.TrimExcess();
+            LightmapUvs.TrimExcess();
+            Colors.TrimExcess();
+            Indices.TrimExcess();
+            ShadeNormals.TrimExcess();
+            Deluxe.TrimExcess();
+            Dirt.TrimExcess();
+        }
+
         /// <summary>
         /// Append one already-subdivided triangle with its own positions — the baked path, where vertices are
         /// generated rather than referenced, so they cannot be shared through the source index remap.
@@ -1780,6 +1867,16 @@ public static class VmapMapBuilder
         {
             foreach ((Vector3 P, Vector3 N, Vector2 Uv, Vector2 BlendUv, Color C) v in stackalloc[] { a, b, c })
             {
+                var key = ((int)MathF.Round(v.P.X * 256f), (int)MathF.Round(v.P.Y * 256f),
+                    (int)MathF.Round(v.P.Z * 256f), (int)MathF.Round(v.Uv.X * 4096f), (int)MathF.Round(v.Uv.Y * 4096f),
+                    HashCode.Combine(MathF.Round(v.N.X * 256f), MathF.Round(v.N.Y * 256f), MathF.Round(v.N.Z * 256f)),
+                    _cutMirrored ? 1 : 0);
+                if (_cut.TryGetValue(key, out int shared))
+                {
+                    Indices.Add(shared);
+                    continue;
+                }
+                _cut[key] = Positions.Count;
                 Indices.Add(Positions.Count);
                 Positions.Add(v.P);
                 Normals.Add(v.N);
@@ -1822,21 +1919,14 @@ public static class VmapMapBuilder
         public void BakeColors()
         {
             // DEFERRED: hand these vertices to the background bake and show the retained lighting meanwhile.
-            if (EditorLightBake.Deferred)
+            // The background bake reads them itself (Capture).
+            if (EditorLightBake.Deferred || EditorLightBake.Resampling)
             {
-                bool haveRetained = EditorLightBake.CacheReady;
                 EnsureDeluxe();
-                for (int i = 0; i < Positions.Count; i++)
-                {
-                    NVec3 dp = Coords.ToQuake(Positions[i]);
-                    NVec3 dn = ShadeNormal(i);
-                    NVec3 ld;
-                    Colors[i] = haveRetained
-                        ? EditorLightBake.Resample(dp, out ld)
-                        : EditorLightBake.Preview(dp, dn, out ld);
-                    Deluxe[i] = ld.LengthSquared() > 1e-8f ? ld : dn;
-                    EditorLightBake.Capture(dp, dn, Coords.ToQuake(Normals[i]), AlbedoAverage);
-                }
+                // Before the first bake finishes there is no light to read: the world is shown fully lit
+                // (EditorLightBake.WorldUnlit) and these colours are filled when the bake lands.
+                if (EditorLightBake.CacheReady)
+                    ResampleColors();
                 return;
             }
 
@@ -1860,6 +1950,15 @@ public static class VmapMapBuilder
             }
         }
 
+        /// <summary>Hand every vertex to the background bake. Runs on its worker: the lists it reads are final once
+        /// the world is built.</summary>
+        public void Capture(EditorLightBake.SampleSet set)
+        {
+            for (int i = 0; i < Positions.Count; i++)
+                EditorLightBake.Capture(set,
+                    Coords.ToQuake(Positions[i]), ShadeNormal(i), Coords.ToQuake(Normals[i]), AlbedoAverage);
+        }
+
         /// <summary>Per-vertex openness from the direct pass, reused so the bounce is occluded the same way.</summary>
         public readonly List<float> Dirt = new();
 
@@ -1875,7 +1974,7 @@ public static class VmapMapBuilder
         /// </summary>
         public readonly List<NVec3> Deluxe = new();
 
-        private void EnsureDeluxe()
+        internal void EnsureDeluxe()
         {
             if (Deluxe.Count == Positions.Count)
                 return;
@@ -1988,7 +2087,7 @@ public static class VmapMapBuilder
                 // Atlas-lit surfaces place lightmap/deluxemap coordinates in UV2 and, when painted with an F2
                 // blend map, carry blend-atlas UVs in CUSTOM1.xy so both atlases coexist cleanly.
                 arrays[(int)Mesh.ArrayType.TexUV2] = LightmapUvs.ToArray();
-                arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
+                arrays[(int)Mesh.ArrayType.Tangent] = _tangents ?? BuildTangents();
                 if (hasBlendUvs)
                 {
                     var blendCustom = new float[Positions.Count * 2];
@@ -2045,7 +2144,8 @@ public static class VmapMapBuilder
 
                 // Tangents, because a normal map without them has no frame to be expressed in — the deluxe
                 // term would then shade every pixel against the flat normal and change nothing.
-                arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
+                arrays[(int)Mesh.ArrayType.Tangent] = _tangents ?? BuildTangents();
+                _tangents = null;
             }
             else if (!hasLightmapUvs && Lit && hasBlendUvs)
             {

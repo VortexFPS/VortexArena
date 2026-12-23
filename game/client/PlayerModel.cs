@@ -240,7 +240,7 @@ public partial class PlayerModel : Node3D
         // never passed through that choke point, so its pitch still rides Angles.X and ViewPitch is 0; fall back to
         // Angles.X there. The two are never both non-zero, so this can't double-count.
         float aimPitch = e.ViewPitch != 0f ? e.ViewPitch : e.Angles.X;
-        _player.FromLayers(lower, upper, aimPitch, dead);
+        _player.FromLayers(lower, upper, aimPitch, dead, FrozenHold ? default : e.LeanAngles);
 
         // Clear _forcePush only after a successful push, so a regain that lands on an off-screen-again frame
         // still pushes once it's actually drawn.

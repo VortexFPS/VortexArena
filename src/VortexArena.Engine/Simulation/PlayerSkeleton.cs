@@ -139,7 +139,7 @@ public sealed class PlayerSkeleton
     }
 
     /// <summary>Build independently interpolated layers, then apply the live player's aim.</summary>
-    public void FromLayers(SkeletonAnim lower, SkeletonAnim upper, float viewPitch, bool isDead)
+    public void FromLayers(SkeletonAnim lower, SkeletonAnim upper, float viewPitch, bool isDead, Vector3 lean = default)
     {
         EnsureCreated();
         if (_skel == 0) return;
@@ -156,19 +156,27 @@ public sealed class PlayerSkeleton
 
         if (!isDead)
         {
+            // Lean about the waist in model space. Tilting the entity root would swing the
+            // feet through the floor and apply the alias model's reversed pitch convention.
+            if (_cfg.BoneUpperBody > 0 && lean != Vector3.Zero)
+                RotateAboutJoint(_cfg.BoneUpperBody, lean);
+
             float pitch = QMath.Bound(-90f, viewPitch, 90f);
             foreach ((int aimBone, float weight) in _cfg.AimBones)
             {
                 if (aimBone <= 0) continue;
-                BoneMatrix curAbs = _mgr.GetBoneAbs(_skel, aimBone);
-                // an extra pitch*weight rotation about the bone's left/right axis (QC AnglesTransform_Multiply
-                // of aim=(pitch*weight,0,0) onto the bone's current orientation), keeping the bone's origin.
-                QMath.AngleVectors(new Vector3(pitch * weight, 0f, 0f), out Vector3 f, out Vector3 r, out Vector3 u);
-                BoneMatrix aim = BoneMatrix.FromVectors(f, -r, u, Vector3.Zero);
-                BoneMatrix newAbs = new(aim.Rotate(curAbs.Fwd), aim.Rotate(curAbs.Left), aim.Rotate(curAbs.Up), curAbs.Origin);
-                SetBoneAbs(aimBone, newAbs);
+                RotateAboutJoint(aimBone, new Vector3(pitch * weight, 0f, 0f));
             }
         }
+    }
+
+    private void RotateAboutJoint(int bone, Vector3 angles)
+    {
+        BoneMatrix current = _mgr.GetBoneAbs(_skel, bone);
+        QMath.AngleVectors(angles, out Vector3 f, out Vector3 r, out Vector3 u);
+        BoneMatrix rotation = new(f, -r, u, Vector3.Zero);
+        SetBoneAbs(bone, new BoneMatrix(rotation.Rotate(current.Fwd), rotation.Rotate(current.Left),
+            rotation.Rotate(current.Up), current.Origin));
     }
 
     private void BuildSplit(SkeletonAnim lower, SkeletonAnim upper)

@@ -893,12 +893,14 @@ public partial class Shell : Node
         {
             _windowFocused = false;
             MouseCapture.SetFocused(false);
+            ClientSettings.SetIdle(MenuState.Cvars, true);
             SyncAutoPause();   // #19: freeze a solo local game when the window loses focus / is minimized
         }
         else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
         {
             _windowFocused = true;
             MouseCapture.SetFocused(true);
+            ClientSettings.SetIdle(MenuState.Cvars, false);
             SyncAutoPause();   // ...and resume it on regaining focus
         }
     }

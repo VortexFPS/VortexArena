@@ -742,6 +742,16 @@ public static class ClientSettings
             $"[video] vid_vsync {mode} → requested {vsync}, actual {DisplayServer.WindowGetVsyncMode()} ({meaning})");
     }
 
+    private static bool s_idle;
+
+    /// <summary>The game's window lost or got back the player's attention: <c>cl_maxidlefps</c> applies meanwhile.</summary>
+    public static void SetIdle(CvarService c, bool idle)
+    {
+        if (s_idle == idle) return;
+        s_idle = idle;
+        ApplyMaxFps(c);
+    }
+
     /// <summary>Apply <c>cl_maxfps</c> onto <see cref="Godot.Engine.MaxFps"/> (DP applies this live too).</summary>
     public static void ApplyMaxFps(CvarService c)
     {
@@ -766,6 +776,9 @@ public static class ClientSettings
         int appliedFps = chosen
             ? maxFps
             : System.Math.Max(144, (int)DisplayServer.ScreenGetRefreshRate());
+        // host.c: a lower cap while another window has the player's attention.
+        int idle = (int)c.GetFloat("cl_maxidlefps");
+        if (s_idle && idle > 0) appliedFps = appliedFps > 0 ? System.Math.Min(appliedFps, idle) : idle;
         Godot.Engine.MaxFps = appliedFps;
         VortexArena.Common.Diagnostics.Log.Info(
             $"[video] cl_maxfps {maxFps} -> Engine.MaxFps {appliedFps} "
@@ -825,7 +838,7 @@ public static class ClientSettings
         c.Changed += name =>
         {
             if (string.Equals(name, "vid_vsync", StringComparison.Ordinal)) ApplyVsync(c);
-            else if (string.Equals(name, "cl_maxfps", StringComparison.Ordinal)) ApplyMaxFps(c);
+            else if (name is "cl_maxfps" or "cl_maxidlefps") ApplyMaxFps(c);
             // The wobble A/B has to be togglable mid-match to be feel-testable at all (see ApplyEngineTiming).
             else if (string.Equals(name, "cl_engine_jitterfix", StringComparison.Ordinal)) ApplyEngineTiming(c);
         };
@@ -975,6 +988,7 @@ public static class ClientSettings
         // (§12.7) AboveNormal process priority by default — see ApplyVideo's priority block. 0 = stock priority.
         c.Register("sys_priority_boost", "1", save);
         // Applied live by PictureSettings. DarkPlaces' own default is 1; 4 is what this game has always drawn with.
+        c.Register("cl_maxidlefps", "32", save, "frame rate limit while another window is in front, 0 for none");
         c.Register("vid_samples", "4", save,
             "anti-aliasing: how many samples each pixel of the world gets, 1 (off), 2, 4 or 8. Applies at once");
     }

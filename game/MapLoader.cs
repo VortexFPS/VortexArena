@@ -1061,33 +1061,38 @@ public static class MapLoader
                     missingKeys.Add(key);
             }
 
-            // Resolving a missing material can itself create textures, including cubemaps.
+            // Prewarm missing surface textures and reflect cubemaps in parallel (pure CPU decode/compression +
+            // upload-gated GPU transfer), then construct Godot Material/Shader resources sequentially on the main
+            // thread. Creating BaseMaterial3D / ShaderMaterial concurrently across worker threads races on Godot
+            // 4.6's global MaterialStorage / BaseMaterial3D::dirty_materials state under thread_model=2 and can
+            // flood `RendererRD::MaterialStorage::material_set_shader: Parameter "material" is null.`
             if (missingKeys.Count >= 8 && assets.SupportsParallelTextureUploads)
             {
-                var parallelMats = new Material?[missingKeys.Count];
-                System.Threading.Tasks.Parallel.For(0, missingKeys.Count, i =>
-                {
-                    SurfaceKey key = missingKeys[i];
-                    if (key.LightmapIndex >= 0)
-                        return; // per-page fallback cache is main-thread only
-                    parallelMats[i] = key.LightmapIndex == AtlasLitKey
-                        ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, atlas!)
-                        : ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe);
-                });
+                var missingTextures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+                var missingCubes = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < missingKeys.Count; i++)
                 {
                     SurfaceKey key = missingKeys[i];
-                    if (parallelMats[i] is { } prebuiltMat)
-                        RegisterResolvedMaterial(key, prebuiltMat);
-                    else
-                        _ = MaterialFor(key);
+                    if (key.TextureIndex < 0 || key.TextureIndex >= bsp.Textures.Length)
+                        continue;
+                    string shaderName = bsp.Textures[key.TextureIndex].ShaderName ?? string.Empty;
+                    bool lit = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
+                    assets.CollectWorldSurfaceTextures(shaderName, lit, missingTextures);
+                    assets.CollectWorldSurfaceReflectCube(shaderName, missingCubes);
+                }
+                if (missingTextures.Count > 0)
+                {
+                    string[] texArr = System.Linq.Enumerable.ToArray(missingTextures);
+                    System.Threading.Tasks.Parallel.For(0, texArr.Length, i => assets.WarmTextureForLoad(texArr[i]));
+                }
+                if (missingCubes.Count > 0)
+                {
+                    string[] cubeArr = System.Linq.Enumerable.ToArray(missingCubes);
+                    System.Threading.Tasks.Parallel.For(0, cubeArr.Length, i => assets.LoadReflectCubemap(cubeArr[i]));
                 }
             }
-            else
-            {
-                for (int i = 0; i < missingKeys.Count; i++)
-                    _ = MaterialFor(missingKeys[i]);
-            }
+            for (int i = 0; i < missingKeys.Count; i++)
+                _ = MaterialFor(missingKeys[i]);
         }
 
         // Per-leaf BSP PVS + frustum + front-to-back dynamic index streaming for opaque world surfaces:

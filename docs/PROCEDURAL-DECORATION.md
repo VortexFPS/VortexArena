@@ -284,7 +284,7 @@ The generator knows geometry and not intent. Rooms of the source map that are on
   --out greenhouse.vmap --bake-cache greenhouse.vmap.cache
 ```
 
-The generated geometry, masks, projections and lighting are derived from the recipe. Version 23 of the decoration cache stores the room finish and material set, fitting directions, portal reveal coordinates, generated meshes and masks. It uses Brotli compression and a SHA-256 checksum. A cache miss, including an older blob, regenerates decoration from the saved map. The cache accepts up to 256 MiB of decoded decoration. Larger solutions can still render from the recipe. `--bake-materials` writes material layers onto brush faces. Preserve the recipe to retain curved skins and props.
+The generated geometry, masks, projections and lighting are derived from the recipe. Version 24 of the decoration cache stores the room finish and material set, fitting directions, portal reveal coordinates, generated meshes and masks. It uses Brotli compression and a SHA-256 checksum. A cache miss, including an older blob, regenerates decoration from the saved map. The cache accepts up to 256 MiB of decoded decoration. Larger solutions can still render from the recipe. `--bake-materials` writes material layers onto brush faces. Preserve the recipe to retain curved skins and props.
 
 Add `--districts <choice>`, `--team-colors <0–1>` or `--lighting "enhanced 24 8 6 0 0"` to save those choices too. The last one selects Fast lighting, which draws a decorated map quickest. See [What a decorated map costs](LIGHTING-QUALITY.md#what-a-decorated-map-costs).
 

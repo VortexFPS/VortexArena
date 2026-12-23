@@ -353,6 +353,9 @@ public partial class NetGame
     /// </summary>
     private void AttachVmapRuntimeDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir, string documentHash)
     {
+        // The metal and the water of the map before this one: a map without decoration keeps its own colours.
+        Vmap.VmapMapBuilder.StyleMetal(Vector3.Zero);
+        Vmap.VmapLiquids.Style(null, Vector3.Zero, Vector3.Zero);
         if (_mapRoot is null || _assets?.Assets is null || MapLighting.Read(doc).Path == LightingPath.Q3Map2 ||
             !DecorRuntimePolicy.ShouldRenderDecoration(doc))
             return;

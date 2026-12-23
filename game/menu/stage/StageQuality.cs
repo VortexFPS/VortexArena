@@ -32,6 +32,8 @@ public sealed partial class MenuStage
     private static (Viewport.Msaa Msaa, bool Taa, Viewport.ScreenSpaceAAEnum Fxaa, int Atlas, float Scale,
         Viewport.Scaling3DModeEnum Mode, bool Disable3D)? s_before;
 
+    private static int s_live;                      // the quality the live scene was last set to
+
     private static int WantedQuality => Mathf.Clamp((int)MenuState.Cvars.GetFloat(QualityCvar), Still, High);
 
     /// <summary>Switch the scene to a quality, building it first if this is the first time it is drawn live.</summary>
@@ -55,7 +57,8 @@ public sealed partial class MenuStage
         if (q == Still || _env is null)
             return;
 
-        vp.Msaa3D = q == High ? Viewport.Msaa.Msaa4X : Viewport.Msaa.Msaa2X;
+        vp.Msaa3D = SceneSamples(q, s_before.Value.Msaa);
+        s_live = q;
         vp.UseTaa = q >= Medium;
         vp.ScreenSpaceAA = q == Low ? Viewport.ScreenSpaceAAEnum.Fxaa : Viewport.ScreenSpaceAAEnum.Disabled;
         vp.PositionalShadowAtlasSize = q == Low ? 2048 : 4096;
@@ -83,6 +86,18 @@ public sealed partial class MenuStage
         if (s_before is { } b) s_before = b with { Scale = scale };
         else vp.Scaling3DScale = scale;
     }
+
+    /// <summary>Set the anti-aliasing of the world (vid_samples). The scene never uses more than its quality is
+    /// meant to cost, and none when the player turned it off.</summary>
+    public static void WorldSamples(Viewport vp, Viewport.Msaa samples)
+    {
+        if (s_before is not { } b) { vp.Msaa3D = samples; return; }
+        s_before = b with { Msaa = samples };
+        vp.Msaa3D = SceneSamples(s_live, samples);
+    }
+
+    private static Viewport.Msaa SceneSamples(int quality, Viewport.Msaa chosen) =>
+        quality == High || chosen < Viewport.Msaa.Msaa2X ? chosen : Viewport.Msaa.Msaa2X;
 
     public override void _ExitTree() => Release();
 

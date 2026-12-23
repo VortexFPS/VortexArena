@@ -974,6 +974,9 @@ public static class ClientSettings
         c.Register("vid_borderless", "0", save);
         // (§12.7) AboveNormal process priority by default — see ApplyVideo's priority block. 0 = stock priority.
         c.Register("sys_priority_boost", "1", save);
+        // Applied live by PictureSettings. DarkPlaces' own default is 1; 4 is what this game has always drawn with.
+        c.Register("vid_samples", "4", save,
+            "anti-aliasing: how many samples each pixel of the world gets, 1 (off), 2, 4 or 8. Applies at once");
     }
 
     /// <summary>

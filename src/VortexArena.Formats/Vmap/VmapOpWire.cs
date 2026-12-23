@@ -1533,6 +1533,36 @@ public static class VmapOpWire
             sb.Append(' ').Append(Fmt(m.Radius))
               .Append(' ').Append(Fmt(m.Strength));
         }
+
+        // Hand placement follows everything else, and only when there is any, so the message stays the one
+        // earlier builds send and read for a recipe without it.
+        int moved = r.PieceOverrides.Count(static po => po.MovedTo is not null || po.Scale != 1f);
+        if (moved == 0 && r.PlacedPieces.Count == 0)
+            return;
+        sb.Append(' ').Append(moved);
+        for (int i = 0; i < r.PieceOverrides.Count; i++)
+        {
+            DecorPieceOverride po = r.PieceOverrides[i];
+            if (po.MovedTo is null && po.Scale == 1f)
+                continue;
+            sb.Append(' ').Append(i).Append(' ').Append(po.MovedTo.HasValue ? 1 : 0).Append(' ');
+            AppendVec(sb, po.MovedTo ?? Vector3.Zero);
+            sb.Append(' ');
+            AppendVec(sb, po.MovedNormal);
+            sb.Append(' ').Append(Fmt(po.Scale));
+        }
+        sb.Append(' ').Append(r.PlacedPieces.Count);
+        for (int i = 0; i < r.PlacedPieces.Count; i++)
+        {
+            DecorPlacedPiece pp = r.PlacedPieces[i];
+            sb.Append(' ').Append(Escape(pp.Id)).Append(' ').Append(Escape(pp.KitId)).Append(' ');
+            AppendVec(sb, pp.Position);
+            sb.Append(' ');
+            AppendVec(sb, pp.Normal);
+            sb.Append(' ').Append(Fmt(pp.YawDeg)).Append(' ').Append(Fmt(pp.Scale)).Append(' ')
+              .Append(pp.Seed.ToString(CultureInfo.InvariantCulture)).Append(' ')
+              .Append(pp.LightIntensity.HasValue ? Fmt(pp.LightIntensity.Value) : "-");
+        }
     }
 
     private static SetDecorStateOp? TryReadDecorState(string[] tok)
@@ -1646,6 +1676,46 @@ public static class VmapOpWire
                 Radius = radius,
                 Strength = strength,
             });
+        }
+
+        if (at < tok.Length)
+        {
+            if (!TryCount(tok, ref at, out int movedCount) || movedCount > r.PieceOverrides.Count
+                || !Fits(tok, at, movedCount, stride: 9, trailing: 1))
+                return null;
+            for (int i = 0; i < movedCount; i++)
+            {
+                int index = int.Parse(tok[at++], CultureInfo.InvariantCulture);
+                if (index < 0 || index >= r.PieceOverrides.Count)
+                    return null;
+                DecorPieceOverride po = r.PieceOverrides[index];
+                bool hasPosition = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0;
+                if (hasPosition)
+                    po.MovedTo = ReadVec(tok, at);
+                at += 3;
+                po.MovedNormal = ReadVec(tok, at);
+                at += 3;
+                po.Scale = ReadFloat(tok[at++]);
+            }
+
+            if (!TryCount(tok, ref at, out int placedCount) || placedCount > MaxDecorWireEntries
+                || !Fits(tok, at, placedCount, stride: 12))
+                return null;
+            for (int i = 0; i < placedCount; i++)
+            {
+                r.PlacedPieces.Add(new DecorPlacedPiece
+                {
+                    Id = Unescape(tok[at]),
+                    KitId = Unescape(tok[at + 1]),
+                    Position = ReadVec(tok, at + 2),
+                    Normal = ReadVec(tok, at + 5),
+                    YawDeg = ReadFloat(tok[at + 8]),
+                    Scale = ReadFloat(tok[at + 9]),
+                    Seed = int.Parse(tok[at + 10], CultureInfo.InvariantCulture),
+                    LightIntensity = tok[at + 11] == "-" ? null : ReadFloat(tok[at + 11]),
+                });
+                at += 12;
+            }
         }
 
         return new SetDecorStateOp(state, label);

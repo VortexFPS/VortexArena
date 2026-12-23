@@ -145,13 +145,27 @@ public sealed class DecorPieceOverride
     public bool Removed { get; set; }
     public string SwapModuleOrPropId { get; set; } = string.Empty;
     public Vector3 NudgeOffset { get; set; }
+
+    /// <summary>Turn in degrees: around the surface normal on a wall, around the vertical on a floor or ceiling.</summary>
     public float YawOffsetDeg { get; set; }
     public float? LightIntensityOverride { get; set; }
 
+    /// <summary>Where a person put the piece. Null leaves it where the generator put it.</summary>
+    public Vector3? MovedTo { get; set; }
+
+    /// <summary>Outward normal of the surface at <see cref="MovedTo"/>.</summary>
+    public Vector3 MovedNormal { get; set; }
+
+    /// <summary>Uniform size relative to the generated piece.</summary>
+    public float Scale { get; set; } = 1f;
+
+    /// <summary>True when the piece keeps its shape but stands elsewhere, turned or resized.</summary>
+    public bool IsPlacedByHand =>
+        MovedTo is not null || Scale != 1f || NudgeOffset != Vector3.Zero || YawOffsetDeg != 0f;
+
     public bool IsDefault =>
         !Pinned && !Removed && SwapModuleOrPropId.Length == 0
-        && NudgeOffset == Vector3.Zero && YawOffsetDeg == 0f
-        && LightIntensityOverride is null;
+        && !IsPlacedByHand && LightIntensityOverride is null;
 
     public DecorPieceOverride Clone() => new()
     {
@@ -162,6 +176,9 @@ public sealed class DecorPieceOverride
         NudgeOffset = NudgeOffset,
         YawOffsetDeg = YawOffsetDeg,
         LightIntensityOverride = LightIntensityOverride,
+        MovedTo = MovedTo,
+        MovedNormal = MovedNormal,
+        Scale = Scale,
     };
 
     public bool ContentEquals(DecorPieceOverride? other)
@@ -176,8 +193,56 @@ public sealed class DecorPieceOverride
             && DecorRoomOverride.FloatEquals(NudgeOffset.Y, other.NudgeOffset.Y)
             && DecorRoomOverride.FloatEquals(NudgeOffset.Z, other.NudgeOffset.Z)
             && DecorRoomOverride.FloatEquals(YawOffsetDeg, other.YawOffsetDeg)
-            && DecorRoomOverride.NullableFloatEquals(LightIntensityOverride, other.LightIntensityOverride);
+            && DecorRoomOverride.NullableFloatEquals(LightIntensityOverride, other.LightIntensityOverride)
+            && MovedTo == other.MovedTo
+            && MovedNormal == other.MovedNormal
+            && DecorRoomOverride.FloatEquals(Scale, other.Scale);
     }
+}
+
+/// <summary>
+/// One decoration a person added by hand. It belongs to no generated anchor, so seeds, dials and style switches
+/// leave it where it is; the style in force only decides its material.
+/// </summary>
+public sealed class DecorPlacedPiece
+{
+    /// <summary>Prefix of every <see cref="Id"/>, which generated piece ids never use.</summary>
+    public const string IdPrefix = "hand:";
+
+    public string Id { get; set; } = string.Empty;
+
+    /// <summary>Kit prop id, such as <c>hanging_vines</c>.</summary>
+    public string KitId { get; set; } = string.Empty;
+    public Vector3 Position { get; set; }
+
+    /// <summary>Outward normal of the surface it sits on.</summary>
+    public Vector3 Normal { get; set; } = Vector3.UnitZ;
+
+    /// <summary>Turn in degrees: around the surface normal on a wall, around the vertical on a floor or ceiling.</summary>
+    public float YawDeg { get; set; }
+    public float Scale { get; set; } = 1f;
+
+    /// <summary>Chooses the individual shape: another seed grows another vine.</summary>
+    public int Seed { get; set; }
+
+    /// <summary>Brightness of a lamp. Null takes the one the style gives it.</summary>
+    public float? LightIntensity { get; set; }
+
+    public static bool IsPlacedId(string? pieceId)
+        => pieceId is not null && pieceId.StartsWith(IdPrefix, StringComparison.OrdinalIgnoreCase);
+
+    public DecorPlacedPiece Clone() => (DecorPlacedPiece)MemberwiseClone();
+
+    public bool ContentEquals(DecorPlacedPiece? other)
+        => other is not null
+            && string.Equals(Id, other.Id, StringComparison.Ordinal)
+            && string.Equals(KitId, other.KitId, StringComparison.Ordinal)
+            && Position == other.Position
+            && Normal == other.Normal
+            && DecorRoomOverride.FloatEquals(YawDeg, other.YawDeg)
+            && DecorRoomOverride.FloatEquals(Scale, other.Scale)
+            && Seed == other.Seed
+            && DecorRoomOverride.NullableFloatEquals(LightIntensity, other.LightIntensity);
 }
 
 /// <summary>
@@ -258,6 +323,9 @@ public sealed class DecorRecipeState
     public List<DecorPieceOverride> PieceOverrides { get; } = new();
     public List<DecorPaintedMaskChannel> PaintedMasks { get; } = new();
 
+    /// <summary>Decorations added by hand, in the order they were added.</summary>
+    public List<DecorPlacedPiece> PlacedPieces { get; } = new();
+
     /// <summary>True when every field is at its factory default and all override lists are empty.</summary>
     public bool IsDefault =>
         ThemeId.Length == 0
@@ -274,7 +342,8 @@ public sealed class DecorRecipeState
         && KeepCustomLights == DefaultKeepCustomLights
         && RoomOverrides.Count == 0
         && PieceOverrides.Count == 0
-        && PaintedMasks.Count == 0;
+        && PaintedMasks.Count == 0
+        && PlacedPieces.Count == 0;
 
     public void ResetToDefaults()
     {
@@ -293,6 +362,7 @@ public sealed class DecorRecipeState
         RoomOverrides.Clear();
         PieceOverrides.Clear();
         PaintedMasks.Clear();
+        PlacedPieces.Clear();
     }
 
     public DecorRecipeState Clone()
@@ -318,6 +388,8 @@ public sealed class DecorRecipeState
             copy.PieceOverrides.Add(PieceOverrides[i].Clone());
         for (int i = 0; i < PaintedMasks.Count; i++)
             copy.PaintedMasks.Add(PaintedMasks[i].Clone());
+        for (int i = 0; i < PlacedPieces.Count; i++)
+            copy.PlacedPieces.Add(PlacedPieces[i].Clone());
         return copy;
     }
 
@@ -346,6 +418,9 @@ public sealed class DecorRecipeState
         PaintedMasks.Clear();
         for (int i = 0; i < source.PaintedMasks.Count; i++)
             PaintedMasks.Add(source.PaintedMasks[i].Clone());
+        PlacedPieces.Clear();
+        for (int i = 0; i < source.PlacedPieces.Count; i++)
+            PlacedPieces.Add(source.PlacedPieces[i].Clone());
     }
 
     public bool ContentEquals(DecorRecipeState? other)
@@ -366,7 +441,8 @@ public sealed class DecorRecipeState
             || KeepCustomLights != other.KeepCustomLights
             || RoomOverrides.Count != other.RoomOverrides.Count
             || PieceOverrides.Count != other.PieceOverrides.Count
-            || PaintedMasks.Count != other.PaintedMasks.Count)
+            || PaintedMasks.Count != other.PaintedMasks.Count
+            || PlacedPieces.Count != other.PlacedPieces.Count)
             return false;
 
         if (RoomOverrides.Count > 0)
@@ -387,6 +463,9 @@ public sealed class DecorRecipeState
         }
         for (int i = 0; i < PaintedMasks.Count; i++)
             if (!PaintedMasks[i].ContentEquals(other.PaintedMasks[i]))
+                return false;
+        for (int i = 0; i < PlacedPieces.Count; i++)
+            if (!PlacedPieces[i].ContentEquals(other.PlacedPieces[i]))
                 return false;
         return true;
     }

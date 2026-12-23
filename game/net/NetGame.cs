@@ -418,6 +418,7 @@ public sealed partial class NetGame : Node3D
     // teardown frees this node, so clearing it would let a second OnConnectionFailed reach a Shell that has
     // already torn the match down and moved on.
     private ulong _connectDeadlineMsec;
+    private ulong _connectCheckedMsec;      // when the deadline was last looked at, to notice a frame that blocked
     private bool _connectFailed;
 
     /// <summary>True when this node is hosting a listen server (vs a pure remote <c>--connect</c> client).</summary>
@@ -1010,12 +1011,20 @@ public sealed partial class NetGame : Node3D
             // past and be failed instantly, before its first packet. Clearing it here means the next
             // not-yet-accepted frame arms a fresh one and the watchdog measures the handshake actually in
             // flight, with no coordination needed from whoever triggers the reconnect.
-            _connectDeadlineMsec = 0UL;
+            _connectDeadlineMsec = _connectCheckedMsec = 0UL;
             return;
         }
+        // One long frame is this side being busy, not the server being silent. The first lit build of a large map in
+        // the editor can hold a frame for 20 to 45 seconds, and the answer of a listen server waits behind it, so such
+        // a frame moves the deadline instead of using it up.
+        ulong now = Time.GetTicksMsec();
+        ulong blocked = _connectCheckedMsec == 0UL ? 0UL : now - _connectCheckedMsec;
+        _connectCheckedMsec = now;
         if (_connectDeadlineMsec == 0UL)
-            _connectDeadlineMsec = Time.GetTicksMsec() + (ulong)(ConnectTimeoutSeconds * 1000f);
-        else if (Time.GetTicksMsec() >= _connectDeadlineMsec)
+            _connectDeadlineMsec = now + (ulong)(ConnectTimeoutSeconds * 1000f);
+        else if (blocked > 1000UL)
+            _connectDeadlineMsec += blocked;
+        else if (now >= _connectDeadlineMsec)
             FailConnection("Couldn't connect to the server.");
     }
 
@@ -8154,7 +8163,10 @@ public sealed partial class NetGame : Node3D
 
             Vmap.EditorBinds.ActiveWorkspace = _editorHudShell.ActiveWorkspace;
             if (_editor is not null)
+            {
                 _editor.BlocksWorkspaceActive = _editorHudShell.IsBlocksActive;
+                _editor.DecorateWorkspaceActive = _editorHudShell.IsDecorateActive;
+            }
 
             if (IsEditorGametype && editorFreeFly)
             {
@@ -9481,6 +9493,9 @@ public sealed partial class NetGame : Node3D
             }
         }
 
+        if (!editorModalOpen && HandleDecorateInput(@event))
+            return true;
+
         // (H1) While cursor mode (or a temporary RMB peek from cursor mode) is active:
         // - Holding RMB over empty viewport space looks around temporarily; releasing restores the free cursor.
         // - While the pointer is visible, panel clicks have already been handled by Godot's GUI pass;
@@ -9505,9 +9520,12 @@ public sealed partial class NetGame : Node3D
                     }
                     else if (_editorHudShell.HandleRightMouse(pressed: false, pointerOverUi: false))
                     {
-                        BindTable.ReleaseAll();
+                        if (!FliesWithPointer)
+                            BindTable.ReleaseAll();
                         if (!GetTree().Paused && !ConsoleState.IsOpen)
                             MouseCapture.SetWantCapture(!UiOwnsCursor);
+                        if (_editorHudShell.IsDecorateActive)
+                            GetViewport().WarpMouse(_decoratePointer);
                         return true;
                     }
 
@@ -9897,7 +9915,8 @@ public sealed partial class NetGame : Node3D
     {
         if (_editorHudShell is { PointerVisible: true } or { IsAnyOverlayOpen: true })
         {
-            BindTable.ReleaseAll();
+            if (!FliesWithPointer)
+                BindTable.ReleaseAll();
             _rightPressArmedMenu = false;
         }
         if (IsInsideTree() && !GetTree().Paused && !ConsoleState.IsOpen)
@@ -11011,6 +11030,8 @@ public sealed partial class NetGame : Node3D
                         Vmap.EditorLightBake.BeginCached();
                         _editorLights.SuppressBakeLights();
                     }
+                    else
+                        Vmap.EditorLightBake.End();   // a first bake that still runs lights nothing here
                     goto builtLights;
                 }
 
@@ -13842,7 +13863,10 @@ public sealed partial class NetGame : Node3D
             return false;
         if (!_editor.LastOpDeferred)
         {
-            _editor.BumpGeometryVersion();
+            // Decoration is drawn by its own renderer. Counting such an edit as new geometry would read
+            // the whole map again for every plant that moves.
+            if (op is not VortexArena.Formats.Vmap.IVmapDecorOp || _editor.Session is { LastTransitionTouchedBrushes: true })
+                _editor.BumpGeometryVersion();
             RefreshEditorWorld();
         }
         return true;
@@ -14482,11 +14506,14 @@ public sealed partial class NetGame : Node3D
     /// needs an actual visible pointer for hover/click selection, just like the other HUD
     /// menus. Without this check the FPS mouse capture is reasserted on every frame of
     /// voting and its mouse navigation becomes effectively invisible (issue #38).</summary>
-    private bool UiOwnsCursor => _fullHud?.MapVote.Visible == true
+    private bool UiOwnsCursor => UiOwnsInput || (_editorHudShell?.PointerVisible ?? false);
+
+    /// <summary>Whether an in-world HUD UI also takes the movement keys. The map editor's free pointer is told apart,
+    /// because the Decorate workspace keeps flying under it (<see cref="FliesWithPointer"/>).</summary>
+    private bool UiOwnsInput => _fullHud?.MapVote.Visible == true
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
-                                 || (_editorHudShell?.PointerVisible ?? false)
                                  || (_editorHudShell?.IsAnyOverlayOpen ?? false);
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
@@ -14506,7 +14533,8 @@ public sealed partial class NetGame : Node3D
     /// movement/fire suspended while typing), or a cursor-owning HUD UI (minigame/quickmenu/maximized radar). The
     /// single source of truth for the input-active gate (SampleInput + the fire-feedback edge).</summary>
     private bool GameplayInputActive =>
-        !GetTree().Paused && !ConsoleState.IsOpen && !VortexArena.Game.Hud.ChatPrompt.IsOpen && !UiOwnsCursor
+        !GetTree().Paused && !ConsoleState.IsOpen && !VortexArena.Game.Hud.ChatPrompt.IsOpen
+        && !UiOwnsInput && (_editorHudShell is not { PointerVisible: true } || FliesWithPointer)
         && _scoreboard is not { UiInputActive: true };
 
     /// <summary>

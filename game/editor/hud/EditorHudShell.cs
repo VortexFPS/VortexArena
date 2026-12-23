@@ -1043,6 +1043,8 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         bool returningFromPlaytest = IsEditorSession && !IsEditing;
         bool changed = _activeEditWorkspace != workspace;
+        if (changed && IsEditorSession && IsEditing)
+            FreeCursorForDecorate(workspace == EditorWorkspace.Decorate);
         _activeEditWorkspace = workspace;
         _topBar.SetActiveWorkspace(workspace);
         Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
@@ -1081,6 +1083,19 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         return true;
     }
+
+    /// <summary>
+    /// Decorations are picked with a visible pointer, so entering Decorate frees it. Tab still takes it back. Leaving
+    /// returns the pointer to how the other workspace had it.
+    /// </summary>
+    private void FreeCursorForDecorate(bool entering)
+    {
+        bool leaving = !entering && _activeEditWorkspace == EditorWorkspace.Decorate;
+        if (entering) _cursorFreeOutsideDecorate = Cursor.CursorFree;
+        if (entering || leaving) Cursor.SetCursorFree(entering || _cursorFreeOutsideDecorate);
+    }
+
+    private bool _cursorFreeOutsideDecorate;
 
     /// <summary>Display a transient click-through confirmation toast in the stacked toast list beneath <see cref="TopBar"/>.</summary>
     public void ShowStatusToast(
@@ -1348,6 +1363,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _topBar.SetActiveWorkspace(_activeEditWorkspace);
             Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
             Cursor.WorkspaceForcesFreeCursor = EditorWorkspaceInfo.ForcesFreeCursor(_activeEditWorkspace);
+            FreeCursorForDecorate(_activeEditWorkspace == EditorWorkspace.Decorate);
         }
 
         if (!wasActive || bannerSuppressedChanged)
@@ -2075,7 +2091,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!_built)
             return;
 
-        bool raiseForHints = _hintStrip is not null && _hintStrip.Visible;
+        bool raiseForHints = _hintStrip is not null && _hintStrip.Visible || IsDecorateActive && DecorateWorkspace.ShowsHints;
         if (raiseForHints != _cursorBannerRaisedForHints)
         {
             _cursorBannerRaisedForHints = raiseForHints;

@@ -139,6 +139,12 @@ public sealed partial class EditorGizmos : Node3D
             return;
         }
 
+        if (c.DecorateWorkspaceActive)
+        {
+            EmitOverlaySurfaces();
+            return;
+        }
+
         // --- selection (or start-origin faint wireframe ghost while dragging, H9) ---
         if (c.Session is { } session)
         {

@@ -225,14 +225,17 @@ public sealed class FreezeDecorPieceOp : IVmapDecorOp
             _createdLightEntityId = entId;
         }
 
-        // Mark piece removed in the recipe so subsequent solves never regenerate a duplicate.
+        // Mark piece removed in the recipe so subsequent solves never regenerate a duplicate. A piece added by hand just goes.
+        bool placed = DecorPlacedPiece.IsPlacedId(_piece.PieceId);
+        if (placed)
+            doc.Decor.Recipe.PlacedPieces.RemoveAll(p => p.Id.Equals(_piece.PieceId, StringComparison.OrdinalIgnoreCase));
         DecorPieceOverride? existing = doc.Decor.FindPieceOverride(_piece.PieceId);
         if (existing is not null)
         {
             existing.Removed = true;
             existing.Pinned = false;
         }
-        else
+        else if (!placed)
         {
             doc.Decor.Recipe.PieceOverrides.Add(new DecorPieceOverride
             {

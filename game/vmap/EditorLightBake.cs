@@ -1154,7 +1154,7 @@ public static class EditorLightBake
     public static void Begin(IReadOnlyList<BakedLight> lights, EditorShadowTrace? shadows = null, bool bounce = true,
         int bounces = 8)
     {
-        _cacheMode = false;
+        _cacheMode = _workerOnly = false;
         _grid = new Grid(lights);
         _shadows = shadows;
         // bounces <= 0 means NO bounce at all, exactly like q3map2's -bounce 0 — the earlier clamp to a
@@ -1166,10 +1166,17 @@ public static class EditorLightBake
         _bounceAccum.Clear();
     }
 
+    /// <summary>
+    /// The indices are kept for the worker alone. A world that is built meanwhile must not light itself with them: when a
+    /// rebuild came during the first bake, that traced every shadow of the map on the main thread, which took minutes.
+    /// </summary>
+    private static bool _workerOnly;
+
     /// <summary>Release every index.</summary>
     public static void End()
     {
-        if (BakeRunning)
+        _workerOnly = BakeRunning;
+        if (_workerOnly)
             return;     // the worker still owns these; the poll calls End() again once it finishes
         _grid = null;
         _bounceGrid = null;
@@ -1178,7 +1185,7 @@ public static class EditorLightBake
     }
 
     /// <summary>True when the builder should write baked vertex colours — computing them or resampling them.</summary>
-    public static bool Active => _cacheMode || _grid is { Lights.Count: > 0 };
+    public static bool Active => _cacheMode || !_workerOnly && _grid is { Lights.Count: > 0 };
 
     /// <summary>True when the armed bake wants the bounce pass. Never in resample mode: it is already in there.</summary>
     public static bool BounceActive => !_cacheMode && _grid is { Lights.Count: > 0 } && _bounceWanted;

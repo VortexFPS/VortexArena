@@ -168,6 +168,7 @@ public static class DecorRuntimePolicy
             DecorDeterministicHash.WriteBool(hasher, c.Ignore);
         }
 
+        DecorCacheHelper.WriteHandPlacement(hasher, r);
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
     }
 

@@ -150,23 +150,20 @@ public sealed class DecorUiModelTests
     }
 
     // =============================================================================================
-    //  1. Four-Step Transitions & Workspace State
+    //  1. Page Transitions & Workspace State
     // =============================================================================================
 
     [Fact]
-    public void FourStepTransitions_NavigateCleanlyAndResetRefineBrush()
+    public void Pages_StartAtStyle_AndDetectionIsOnlyVisitedOnRequest()
     {
         var state = new DecorWorkspaceState();
-        Assert.Equal(DecorateStep.Understand, state.ActiveStep);
-        Assert.False(state.PreviousStep());
-
-        Assert.True(state.NextStep());
         Assert.Equal(DecorateStep.Style, state.ActiveStep);
+        Assert.False(state.PreviousStep());
 
         Assert.True(state.NextStep());
         Assert.Equal(DecorateStep.Refine, state.ActiveStep);
 
-        // Engage mask paint brush in Step 3, then leave Step 3 -> brush clears automatically.
+        // A brush does not stay on when its page closes.
         state.SetMaskBrush(DecorMaskBrushKind.Moss, radius: 96f, strength: 0.8f);
         Assert.Equal(DecorMaskBrushKind.Moss, state.ActiveMaskBrush);
         Assert.Equal(96f, state.MaskBrushRadius);
@@ -177,15 +174,17 @@ public sealed class DecorUiModelTests
         Assert.Equal(DecorMaskBrushKind.None, state.ActiveMaskBrush);
         Assert.False(state.NextStep());
 
-        // Token parsing works with digits and step names.
-        Assert.True(state.TrySetStepFromToken("1"));
-        Assert.Equal(DecorateStep.Understand, state.ActiveStep);
-        Assert.True(state.TrySetStepFromToken("style"));
-        Assert.Equal(DecorateStep.Style, state.ActiveStep);
-        Assert.True(state.TrySetStepFromToken("REFINE"));
-        Assert.Equal(DecorateStep.Refine, state.ActiveStep);
-        Assert.True(state.TrySetStepFromToken("4"));
-        Assert.Equal(DecorateStep.Finish, state.ActiveStep);
+        foreach (var (token, step) in new[]
+        {
+            ("1", DecorateStep.Style), ("2", DecorateStep.Refine), ("3", DecorateStep.Finish),
+            ("style", DecorateStep.Style), ("edit", DecorateStep.Refine), ("REFINE", DecorateStep.Refine),
+            ("finish", DecorateStep.Finish), ("understand", DecorateStep.Understand),
+        })
+        {
+            Assert.True(state.TrySetStepFromToken(token), token);
+            Assert.Equal(step, state.ActiveStep);
+        }
+        Assert.False(state.TrySetStepFromToken("4"));
         Assert.False(state.TrySetStepFromToken("unknown_step"));
 
         // Compare mode precedence: HoldOriginal > SplitWipe > Decorated
@@ -423,7 +422,7 @@ public sealed class DecorUiModelTests
     {
         (VmapDocument doc, VmapEditSession session, InterpretedMap map, DecorThemeCatalog catalog, DecorThemePack cathedral) = CreateSolvedFixture();
         DecorSolution initial = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog);
-        DecorSolvedPiece target = FindMultiRoomRulePiece(initial);
+        DecorSolvedPiece target = FindMultiRoomRulePiece(initial, swappable: true);
 
         IReadOnlyList<string> compatible = DecorWorkspaceModel.GetCompatibleSwapIds(target.LayerKind, target.ProfileOrModuleId);
         string altId = compatible.First(id => !string.Equals(id, target.ProfileOrModuleId, StringComparison.OrdinalIgnoreCase));
@@ -733,7 +732,8 @@ public sealed class DecorUiModelTests
         string[] panelFiles =
         {
             Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorStylePanel.cs"),
-            Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorRefinePanel.cs"),
+            Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorRoomPanel.cs"),
+            Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorEditPanel.cs"),
             Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorFinishPanel.cs"),
             Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorateWorkspace.cs"),
         };
@@ -762,10 +762,11 @@ public sealed class DecorUiModelTests
         Assert.True(float.IsFinite(c.Z) && c.Z is >= 0f and <= 1f, $"Invalid B: {c.Z}");
     }
 
-    private static DecorSolvedPiece FindMultiRoomRulePiece(DecorSolution sol)
+    private static DecorSolvedPiece FindMultiRoomRulePiece(DecorSolution sol, bool swappable = false)
     {
         var byRule = sol.Pieces
             .Where(static p => !string.IsNullOrWhiteSpace(p.RuleId))
+            .Where(p => !swappable || DecorSolver.IsFreeStanding(p.LayerKind) && DecorWorkspaceModel.GetCompatibleSwapIds(p.LayerKind, p.ProfileOrModuleId).Count > 1)
             .GroupBy(static p => p.RuleId, StringComparer.OrdinalIgnoreCase)
             .FirstOrDefault(g => g.Select(static p => p.RoomId).Distinct().Count() >= 2);
 

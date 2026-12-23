@@ -33,6 +33,8 @@ public partial class NetGame
     private ulong _snapshotAt;
     private bool _ignoreLightCache;
     private int _lightingGeneration;
+    private bool _themeReplacedLights;
+    private bool _decorEditedSincePreview;   // the baked light still fits, only the document's hash moved on
     private string? _beforeCollisionHash, _afterCollisionHash;
 
     private BspCollisionBuilder.Result BuildInitialEditorCollision(VmapDocument doc)
@@ -89,6 +91,7 @@ public partial class NetGame
         _lightingDoc = null;
         _mapAtlas = null;
         _previewHash = null;
+        _decorEditedSincePreview = false;
         if (_editorCompiler != null)
         {
             _editorCompiler = null;
@@ -128,6 +131,17 @@ public partial class NetGame
 
         bool wasAuthored = _lighting.Path != LightingPath.Legacy;
         var settings = lit ? MapLighting.Read(doc) : default;
+        bool themeReplaces = ThemeReplacesLights(doc, settings);
+        // The map's own light is baked without the decoration, so moving a plant leaves it valid. Without this
+        // every such edit would throw it away and build the whole world again.
+        if (ReferenceEquals(doc, _lightingDoc) && settings.Path == LightingPath.Enhanced && settings.Equals(_lighting) &&
+            themeReplaces == _themeReplacedLights && !_ignoreLightCache &&
+            revision == _lightingRevision with { Item4 = revision.DecorVersion })
+        {
+            _lightingRevision = revision;
+            _decorEditedSincePreview = true;
+            return;
+        }
         if (!wasAuthored && settings.Path == LightingPath.Legacy)
         {
             _lightingDoc = doc;
@@ -138,6 +152,7 @@ public partial class NetGame
         _lightingDoc = doc;
         _lightingRevision = revision;
         _lighting = settings;
+        _themeReplacedLights = themeReplaces;
         _editorLightmapAtlas = null;
         _bakeAtlasNextBuild = _bakeShadowsNextBuild = false;
         if (!wasAuthored)
@@ -148,7 +163,7 @@ public partial class NetGame
             EditorLightBake.TakeFinishedAtlas();
             EditorLightBake.CacheReset();
         }
-        if (settings.Path == LightingPath.Legacy || ThemeReplacesLights(doc, settings))
+        if (settings.Path == LightingPath.Legacy || themeReplaces)
         {
             _ignoreLightCache = false;
             return;
@@ -170,6 +185,7 @@ public partial class NetGame
     private void StartMapLightingJob(VmapDocument doc)
     {
         _snapshotAt = 0;
+        _decorEditedSincePreview = false;
         var settings = _lighting;
         bool force = _ignoreLightCache;
         _ignoreLightCache = false;
@@ -220,7 +236,7 @@ public partial class NetGame
         bool compatibility = MapLighting.Read(doc).Path == LightingPath.Q3Map2;
         if (!compatibility && _mapAtlas is not { HasLightmapPages: true }) return true;
         string hash = VmapBuildCache.ComputeDocumentHash(doc);
-        bool current = hash == _previewHash && ReferenceEquals(doc, _lightingDoc) && _editor != null &&
+        bool current = (hash == _previewHash || _decorEditedSincePreview) && ReferenceEquals(doc, _lightingDoc) && _editor != null &&
             _lightingRevision == (_editor.GeometryVersion, _editor.Session?.GeometryVersion ?? 0,
                 _editor.BlockVersion, doc.Decor.DecorVersion, _editor.BlendVersion, true);
         var compiler = current ? _editorCompiler : null;

@@ -65,9 +65,9 @@ public sealed class DecorPreviewQueue
                 _fields ??= new DecorFieldSampler(_snapshot, _map);
                 var solution = request.Room is int room && request.Existing != null
                     ? DecorSolver.SolveRoom(_snapshot, _map, room, request.Theme, request.Existing,
-                        _fields, request.Recipe, request.Catalog, request.Settings)
+                        _fields, request.Recipe, request.Catalog, request.Settings, keepEditable: true)
                     : DecorSolver.Solve(_snapshot, _map, request.Theme, request.Recipe,
-                        _fields, request.Catalog, request.Settings);
+                        _fields, request.Catalog, request.Settings, keepEditable: true);
                 return new Result(solution, null);
             }
             catch (Exception error)

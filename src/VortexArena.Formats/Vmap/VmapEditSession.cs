@@ -223,9 +223,11 @@ public sealed class VmapEditSession
                 entityBefore[owner.Id] = owner.Clone();
         }
 
-        var idsBefore = new HashSet<int>(Document.Brushes.Select(b => b.Id));
-        var patchIdsBefore = new HashSet<int>(Document.Patches.Select(p => p.Id));
-        var entityIdsBefore = new HashSet<int>(Document.Entities.Select(e => e.Id));
+        // These two write only the decoration. On a large map listing every brush twice was a third of such an edit.
+        bool listsAll = op is not (SetDecorStateOp or SetDecorCorrectionOp);
+        HashSet<int> idsBefore = listsAll ? [.. Document.Brushes.Select(b => b.Id)] : [];
+        HashSet<int> patchIdsBefore = listsAll ? [.. Document.Patches.Select(p => p.Id)] : [];
+        HashSet<int> entityIdsBefore = listsAll ? [.. Document.Entities.Select(e => e.Id)] : [];
         List<(int Id, int Width, int Height)>? blendLayoutBefore = CaptureBlendLayout(Document);
         List<(int Id, string Name, bool Hidden)>? groupLayoutBefore = CaptureGroupLayout(Document);
 
@@ -242,32 +244,36 @@ public sealed class VmapEditSession
 
         bool unsnapshottedRemoval = false;
 
-        // Fold in anything the op created or removed that its declared set did not cover.
-        foreach (VmapBrush b in Document.Brushes)
-            if (!idsBefore.Contains(b.Id))
-                before[b.Id] = null;                       // created: undo removes it
+        // Fold in anything the op created or removed that its declared set did not cover. "Is it still there" asks
+        // a set, not FindBrush: that scans the list, and once per brush it took 20 seconds per edit on a large map.
+        HashSet<int> idsAfter = listsAll ? [.. Document.Brushes.Select(b => b.Id)] : [];
+        HashSet<int> patchIdsAfter = listsAll ? [.. Document.Patches.Select(p => p.Id)] : [];
+        HashSet<int> entityIdsAfter = listsAll ? [.. Document.Entities.Select(e => e.Id)] : [];
+        foreach (int id in idsAfter)
+            if (!idsBefore.Contains(id))
+                before[id] = null;                          // created: undo removes it
         foreach (int id in idsBefore)
-            if (Document.FindBrush(id) is null && !before.ContainsKey(id))
+            if (!idsAfter.Contains(id) && !before.ContainsKey(id))
             {
                 before[id] = null;                          // removed but unsnapshotted: cannot restore
                 unsnapshottedRemoval = true;
             }
 
-        foreach (VmapPatch p in Document.Patches)
-            if (!patchIdsBefore.Contains(p.Id))
-                patchBefore[p.Id] = null;
+        foreach (int id in patchIdsAfter)
+            if (!patchIdsBefore.Contains(id))
+                patchBefore[id] = null;
         foreach (int id in patchIdsBefore)
-            if (Document.FindPatch(id) is null && !patchBefore.ContainsKey(id))
+            if (!patchIdsAfter.Contains(id) && !patchBefore.ContainsKey(id))
             {
                 patchBefore[id] = null;
                 unsnapshottedRemoval = true;
             }
 
-        foreach (VmapEntity e in Document.Entities)
-            if (!entityIdsBefore.Contains(e.Id))
-                entityBefore[e.Id] = null;
+        foreach (int id in entityIdsAfter)
+            if (!entityIdsBefore.Contains(id))
+                entityBefore[id] = null;
         foreach (int id in entityIdsBefore)
-            if (Document.FindEntity(id) is null && !entityBefore.ContainsKey(id))
+            if (!entityIdsAfter.Contains(id) && !entityBefore.ContainsKey(id))
                 entityBefore[id] = null;
 
         Dictionary<int, VmapBrush?> after = Snapshot(before.Keys.ToList());

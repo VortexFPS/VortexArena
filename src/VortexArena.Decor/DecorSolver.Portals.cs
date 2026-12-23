@@ -122,9 +122,8 @@ public static partial class DecorSolver
                 }
                 var mesh = DecorKitGeometry.GeneratePortal(profile, threshold, right, n, path, miters, width,
                     depth, ResolveUvScale(ctx, rule.MaterialRole), material, grade,swapped ? "" : ctx.Theme.Id, reveal);
-                var frame = FinalizeAndAddPiece(ctx, rule, anchor, profile, ov, pinned, swapped, mesh, crown, n, pieces, lights);
-                if (frame != null && reveal >= 8 && (ov == null ||
-                    (ov.NudgeOffset == Vector3.Zero && Math.Abs(ov.YawOffsetDeg) <= .001f)))
+                var frame = FinalizeAndAddPiece(ctx, rule, anchor, profile, pinned, swapped, mesh, crown, n, pieces, lights);
+                if (frame != null && reveal >= 8)
                     frame.PortalReveal = new(gap*.5f, crown.Z-Math.Max(path[0].Z,path[^1].Z), reveal);
             }
         }

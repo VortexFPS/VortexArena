@@ -72,7 +72,7 @@ public static partial class DecorSolver
             make(mesh, DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
             if (mesh.IsEmpty || (!pinned && masks.Count > 0 &&
                 mesh.Vertices.Any(p => EvaluateNoDecorationMask(masks,p,ctx.Room.Key) >= .35f))) return false;
-            return FinalizeAndAddPiece(ctx, rule, anchor, profile, ov, pinned, false, mesh, origin, normal, pieces, lights) != null;
+            return FinalizeAndAddPiece(ctx, rule, anchor, profile, pinned, false, mesh, origin, normal, pieces, lights) != null;
         }
 
         var lintels = new HashSet<int>();

@@ -1,6 +1,6 @@
 # Procedural decoration in Vortex Arena
 
-Open an editable map, press **F8**, and choose **Style**. The editor reads the layout automatically. Any questions in **Understand** are optional corrections. Save the map as a `.vmap` to keep the recipe, room edits and painted masks. The source map packs stay unchanged.
+Open an editable map, press **F8**, and choose a style. The editor reads the layout by itself and decorates the whole map. Then change what you don't like on the **Edit** page: [click, drag, add and remove single decorations](#editing-decorations-by-hand). Save the map as a `.vmap` to keep the recipe, the edits and the paint. The source map packs stay unchanged.
 
 [How a map is composed](#how-a-map-is-composed) describes what the generator decides and in which order. See the [decoration quality study](DECORATION-QUALITY.md) for design references, measured changes and the limits of automatic fitting.
 
@@ -11,7 +11,7 @@ Open an editable map, press **F8**, and choose **Style**. The editor reads the l
 1. Choose a card in the gallery. It contains 20 themes with three variants apiece and a separate **None (Greybox)** option. The [theme inventory](../data/licenses/decor-themes.txt) lists their IDs, variants and texture sets.
 2. Enter a signed integer in **Seed** and click **Pristine** or **Reclaimed**. Both choose a variant and all six controls in one undoable edit. Pristine favours clean, sparsely furnished spaces. Reclaimed adds wear, vegetation and clutter where the theme has rules for them. An empty seed field generates a new number. Copy the displayed seed to repeat a roll with the same generator, theme and map.
 3. Press Enter in the seed field to change placement, material phase and ornamental variation without resetting the dials. **Shuffle** and the numbered rolls also preserve the current dials. The slider readout follows a drag and the editor regenerates on release.
-4. In **Refine**, control individual rooms, pin or omit pieces, or paint local variation. **Finish** shows the result of the fairness checks. Hold **C** for the source map, press **V** for a split comparison, or use **Solid** to inspect collision.
+4. On the **Edit** page, change single decorations or whole rooms. **Finish** shows the result of the fairness checks. Hold **C** for the source map, press **V** for a split comparison, or use **Solid** to inspect collision.
 
 | Control | What changes |
 |---|---|
@@ -22,7 +22,29 @@ Open an editable map, press **F8**, and choose **Style**. The editor reads the l
 | Light warmth | Hue of generated light |
 | Brightness | Lighting intensity |
 
-Keep switches can preserve existing textures and lighting. Generated detail is visual. Collision stays locked, and the solver can adjust or remove geometry around movement routes and gameplay entities. Inspect the result after a major layout change. Changing the geometry can also change room and anchor IDs. Review orphaned overrides in Refine.
+Keep switches can preserve existing textures and lighting. Generated detail is visual. Collision stays locked, and the solver can adjust or remove geometry around movement routes and gameplay entities. Inspect the result after a major layout change. Changing the geometry can also change room and anchor IDs. An edit whose decoration no longer exists waits in the map until the decoration returns. **Edit → Drop all edits by hand** removes every edit.
+
+## Editing decorations by hand
+
+The **Edit** page works on what the generator made and on what you add in the same way. The mouse cursor is free: fly with WASD, hold the right mouse button to look around, or press Tab to aim with the crosshair instead. Every action is one undo step, and Escape backs out one step at a time.
+
+| Tool | Key | What the mouse does |
+|---|---|---|
+| **Select** | 1 | Click a decoration, or Ctrl+click several. Double-click selects all of that kind in the room. Drag moves the selection along walls, floors and ceilings, and Alt+drag leaves a copy. The wheel turns, Ctrl+wheel resizes, Delete removes. |
+| **Add** | 2 | Pick a plant, lamp, object or remains on the right. It follows the mouse, and a click places it. Hold and drag for a row. Raise **Spread** and sweep to fill a whole area with separate pieces. |
+| **Erase** | 3 | Hold and sweep. **Only the kind I start on** limits it, for example to vines. |
+| **Paint** | 4 | **Wear** makes surfaces worn and dirty. **Keep clear** takes decorations away and keeps new ones out. **Unpaint** takes paint away. |
+
+With a selection the panel also offers another shape (R), another kind (**Swap for**: things that go on the same sort of surface; they fill the space the old one had), lamp brightness, **Pin** (P), **Reset**, and for solid pieces **Turn into brushes**. Ctrl+D holds another one of the same kind at the mouse, ready to place.
+
+- **Edits survive a new seed, new dials and most changes of style.** An edit belongs to the place the decoration was made for. A removed vine stays away, a moved lamp stays where you put it, and pieces you added stay as they are. When a new roll has nothing at that place, the edit waits there without effect.
+- **Panels and mouldings can be selected, swapped and removed, but not moved.** They are cut to fit their wall, and their neighbours close up around a missing one.
+- **Edits show at once, light a moment later.** When you pause, the style is generated again in the background so that shadows and bounced light fit the edits. You can go on working meanwhile.
+- **What you place by hand is not checked for fairness.** The generator keeps plants and objects out of routes and away from hiding places. A piece that you moved or added stands where you put it, even there. Decorations never block movement.
+- **The room panel on the left** has the style, the dials and the layers of the room you look at.
+- **Fix detection** is optional. Open it from the room panel when a room or surface was read wrongly, for example a pillar taken for a wall.
+
+In files, `piece` records of the recipe hold moves, turns, sizes, swaps and removals, `placed` records hold added pieces, and `mask` records hold paint. Older maps load unchanged.
 
 ## Audit the installed maps
 
@@ -99,7 +121,7 @@ Sky, triggers, clips and no-draw faces are hidden in the diagnostic view. Small 
 
 ## How the editor identifies an opening
 
-The interpreter checks connections between rooms and looks under horizontal lintels, including ones on diagonal walls and within a single room. It measures the opening from the floor and side walls. When several brushes form one lintel, the reader measures the full depth between the two mounting faces and checks that the sides and underside continue between them. The three outcomes appear separately in **Understand** and the map audit.
+The interpreter checks connections between rooms and looks under horizontal lintels, including ones on diagonal walls and within a single room. It measures the opening from the floor and side walls. When several brushes form one lintel, the reader measures the full depth between the two mounting faces and checks that the sides and underside continue between them. The three outcomes appear separately under **Fix detection** and in the map audit.
 
 | Result | Evidence and effect |
 |---|---|
@@ -185,7 +207,7 @@ The generator knows geometry and not intent. Rooms of the source map that are on
 * **Mounting.** The solver finds the visible corner when a brush extends behind its neighbour. It checks that the hidden tail is covered, then fits panels and trim to the same intersection. The solver cuts trim around doors and open passages and joins matching profiles with bounded miters. Joined lengths share a texture phase, including an integral repeat count around closed loops. Sweep ends retain caps so a neighbour can be removed by the fairness pass. Support probes reject unsupported pieces. Raised openings alone cannot receive panes or bars. Explicit glazing and semantic window blocks are eligible.
 * **Relief.** A higher Detail value keeps the pieces of a lower one and adds to them. A moulding that was pinned or edited by hand stays when a lower value removes the rest of its circuit. Explicit floor inlays rise at most 0.84 units. Relief stays within 8 units at the height of a player and 24 units above. The same override, clear-mask, batching and fairness paths apply to all pieces.
 * **Joints.** Wall sections, piers and mouldings that meet are mitred at their real corner. Triangles without area and slivers that turned over at the joint of a curve are removed before a piece is stored. The tests check every piece of four maps for faults of this kind.
-* **Pillars.** The reader measures a column along its broadest upright face and checks all eight corners of the fitted box against the original brush planes. Thin diagonal walls and tapered pieces cannot receive a rectangular wrap. Short, ambiguous blocks stay bare unless confirmed as pillars in Understand.
+* **Pillars.** The reader measures a column along its broadest upright face and checks all eight corners of the fitted box against the original brush planes. Thin diagonal walls and tapered pieces cannot receive a rectangular wrap. Short, ambiguous blocks stay bare unless confirmed as pillars under **Fix detection**.
 * **Surfaces.** Patch skins follow the map tessellator. Surface probes use the corresponding quadratic patch or planar projection. Weather, painted marks and local lighting share this frame. Two padded atlases carry weather weights and local light with ambient visibility. Large faces have more samples than small ones, and faces of one room and material share a page and a draw whatever their resolution. Each run stays addressable.
 * **Finish.** The six panel profiles are `lancet`, `lattice`, `sunburst`, `heat_sink`, `conduit` and `carapace`. The rule's `width` sets the size of the panel. Its `secondary_role` supplies the second texture and `light_color` supplies the inlay colour. The inlays share the frame's draw call and emit without allocating a light per panel. `emits_light` controls fixture placement separately. Broad courses use derivative-filtered joints. Rust, wear and damp follow edges, joints and the foot of a wall. The secondary texture adds fine grain. The seed changes colour, wear and fine detail. Edges affect the normal, metallic and roughness response.
 * **Original materials.** [DecorMaterials](../src/VortexArena.Decor/DecorMaterials.cs) generates milled alloy, oxidised brass, travertine, slate, ice, cedar, porcelain and chitin. The renderer creates a pair of 512 × 512 textures on first use and shares them across rooms. One stores linear colour and metalness. The other stores two normal components derived from wrapped height differences, height and roughness. The textures occupy about 2.7 MiB per set with mipmaps. The cache stores the choice of set.

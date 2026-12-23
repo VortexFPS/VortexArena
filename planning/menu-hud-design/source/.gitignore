@@ -1,0 +1,4 @@
+# Vortexal belongs to the private VortexBranding repository. Keep it out of commits here.
+fonts/vortexal.woff2
+out/
+node_modules/

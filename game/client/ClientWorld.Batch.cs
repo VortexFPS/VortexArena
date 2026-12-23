@@ -115,7 +115,7 @@ public partial class ClientWorld
         for (int idx = 0; idx < _liveEntityScratch.Count; idx++)
         {
             (EntityNode node, Entity e) = _liveEntityScratch[idx];
-            if (!node.EffectiveVisible)
+            if (!node.EffectiveVisible || node.HoldStill)
                 continue;
             if (!_csqc.TryGetValue(e.Index, out CsqcState? st))
                 continue;

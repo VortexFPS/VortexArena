@@ -105,7 +105,7 @@ evidence from a live process (procedure documented in ../../docs/RUNNING.md).
 - **macOS export:** sanctioned by ADR-0012 but gated on signing/notarization — revisit at release.
 - **Code signing (all platforms):** same gate; presets carry no credentials (those live in Godot's
   separate `export_credentials.cfg`, which stays untracked).
-- **Steam/itch distribution:** out of scope.
+- **Steam/itch distribution:** out of scope. *(Superseded for Steam — see the 2026-12-22 amendment.)*
 - **Per-run CI asset download:** ~960 MB + multi-GB clones per run; real-data tests skip by design.
   A cache-warmed nightly real-data job is the follow-up shape.
 - **BenchmarkDotNet:** rejected — the zero-dependency bench-as-test pattern (BotPerfBench) already
@@ -175,3 +175,20 @@ Two statements in this ADR are no longer true, and one was never a good idea.
 
 Unchanged: the native-runner-per-platform topology (no cross-export), the perf-baseline gate, and the
 `VA_DATA_DIR` override — though that env var is spelled `VA_DATA_DIR` now, not `XG_DATA_DIR`.
+
+---
+
+## Amendment — 2026-12-22 (Steam)
+
+**Steam is no longer out of scope.** The roadmap plans it for 1.0 (`v1-steam-support`), and native Steam features are
+wanted. Two limits apply:
+
+- **The game never links or ships inside itself Valve's `steam_api` library.** It is closed source, the game is GPL with
+  many copyright holders, and Valve's own guidance names the GPL as incompatible with its SDK.
+- **Native features go through a separate, optional helper program** that talks to the game over a pipe. The game must
+  build, start and play fully without it.
+
+Get a lawyer's opinion before publishing on Steam. Reasoning, open questions and sources:
+[community-platform-plan-2026-12-22.md](../community-platform-plan-2026-12-22.md), "Native Steam features and the GPL".
+
+Unchanged: itch.io distribution stays out of scope.

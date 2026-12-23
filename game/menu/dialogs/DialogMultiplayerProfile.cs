@@ -22,7 +22,7 @@ namespace VortexArena.Game.Menu;
 public partial class DialogMultiplayerProfile : MenuScreen, INexposeeDialog
 {
     // QC profileApplyButton: makeXonoticCommandButton(_("Apply immediately"), ..., COMMANDBUTTON_APPLY).
-    private const string ApplyCommand =
+    internal const string ApplyCommand =
         "color -1 -1; name \"$_cl_name\"; playermodel $_cl_playermodel; playerskin $_cl_playerskin";
 
     public bool Embedded { get; set; }

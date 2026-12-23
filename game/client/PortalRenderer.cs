@@ -425,6 +425,7 @@ public partial class PortalRenderer : Node3D
                 vp.ScreenSpaceAA = mainVp.ScreenSpaceAA;
                 vp.UseDebanding = mainVp.UseDebanding;
                 vp.AnisotropicFilteringLevel = mainVp.AnisotropicFilteringLevel;
+                PictureSettings.Follow(vp, samples: inheritMsaa);
             }
             else
             {

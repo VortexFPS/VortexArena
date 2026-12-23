@@ -102,6 +102,14 @@ public partial class FrameProfiler : CanvasLayer
           "motionblur",
           // (F4) r_shadow_realtime_world: the per-frame gate + light-style animation over world lights.
           "worldlights",
+          // The frozen battle behind the main menu (menu only; never alive during a match).
+          "menustage",
+          // The Vortex menu's own frame: page polling (servers, music) and the hint bar. Menu only as well.
+          "vortexmenu", "menumusic", "replaybar",
+          // The gamepad: the movement stick into the bind table, once a frame, menu or match.
+          "gamepad",
+          // The Vortex scoreboard: measuring its sheet when something on it changes, and drawing it.
+          "scoreboard",
           // r_water: the reflective water pass (one mirrored render per visible water plane).
           "water",
           // r_debug_frustum_probe: the light-culler corner test over every current camera. Inert at the default

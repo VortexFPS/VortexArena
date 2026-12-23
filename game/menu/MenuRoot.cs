@@ -104,7 +104,7 @@ public partial class MenuRoot : Control
 
     private void SyncSnapping()
     {
-        if (IsInsideTree()) GetViewport().GuiSnapControlsToPixels = !IsVisibleInTree();
+        if (IsInsideTree()) GetViewport().GuiSnapControlsToPixels = !IsVisibleInTree() || Current is Vortex.VortexMenu or Vortex.VxPauseMenu;
     }
 
     // Whether keyboard focus lights a widget depends on whether the keyboard is what is moving it (QcLook).
@@ -172,12 +172,13 @@ public partial class MenuRoot : Control
         LayoutScreenHost();
 
         // Boot straight into the main menu, behind menu.qc's one-time intro.
-        ShowScreen(new MainMenu());
+        ShowScreen(Vortex.VortexMenu.CreateMain());
         if (!Visible)
             return;
         // A scripted capture (--screenshot) shoots after a fixed ~90 frames, about the length of the intro, so it
         // would catch the menu half faded in; those runs start with the menu already up.
-        if (Array.IndexOf(OS.GetCmdlineArgs(), "--screenshot") >= 0)
+        // The Vortex menu has a title screen with an entrance of its own.
+        if (Current is Vortex.VortexMenu || Array.IndexOf(OS.GetCmdlineArgs(), "--screenshot") >= 0)
             SetMenuAlpha(1f);
         else
             PlayIntro();
@@ -343,7 +344,8 @@ public partial class MenuRoot : Control
         // whole window pixels (MenuTextSnap). Cheap type test first; the ancestor walk only for those.
         if (node is Label or BaseButton or LineEdit or RichTextLabel or ItemList or Tree or TabBar or TextEdit or MenuListBox or PickerGrid)
         {
-            for (Node? p = node.GetParent(); p is not null; p = p.GetParent())
+            // (The Vortex menu draws real vector fonts in window pixels and has nothing to snap.)
+            for (Node? p = node.GetParent(); p is not null and not Vortex.VortexMenu and not Vortex.VxPauseMenu; p = p.GetParent())
                 if (ReferenceEquals(p, this)) { MenuTextSnap.Apply(node); break; }
         }
         if (node is not (ItemList or Tree or ScrollContainer))
@@ -403,6 +405,7 @@ public partial class MenuRoot : Control
         if (!Enabled)
             return;
         MenuSkin.Reload();
+        Vortex.Vx.Reset();
         Theme = MenuSkin.Theme; // re-built lazily from the (possibly new) skin; cascades to all descendants
 
         ApplySkinCursor();
@@ -419,7 +422,7 @@ public partial class MenuRoot : Control
         if (_background is not null)
             MoveChild(_background, 0);
 
-        ShowScreen(new MainMenu());
+        ShowScreen(Vortex.VortexMenu.CreateMain());
     }
 
     /// <summary>Match the menu's rect to the current viewport size (called on ready + every window resize).</summary>
@@ -591,9 +594,11 @@ public partial class MenuRoot : Control
         if (_background is null)
             return;
         bool inMatch = MenuCommand.InMatch?.Invoke() == true;
-        _background.Visible = !inMatch;
+        // The Vortex menu brings its own background, the battle scene, which this picture would cover.
+        bool vortex = _stack.Exists(e => e.Screen is Vortex.VortexMenu);
+        _background.Visible = !inMatch && !vortex;
         if (_ingameBackground is not null)
-            _ingameBackground.Visible = inMatch && NexposeeShown();
+            _ingameBackground.Visible = inMatch && !vortex && NexposeeShown();
         // The skin's later layers (luma's background_ingame_l2 is the logo) are what the main menu draws as its own
         // brand logo while the fan is on screen; drawing both would stack two logos. With the fan hidden (a dialog
         // opened over it, or a nexposee dialog opened on its own from the Game menu) the backdrop draws them.
@@ -772,6 +777,7 @@ public partial class MenuRoot : Control
         _screenHost.AddChild(host);
         host.Visible = true;
         SyncBackdrop();
+        SyncSnapping();
         // A screen opened while the menu fades out (Esc pressed again at once) takes the menu back.
         if (_closing)
             FadeIn();
@@ -789,7 +795,7 @@ public partial class MenuRoot : Control
             // top-level dialogs live inside the nexposee, not on the stack, so there's nothing to pop).
             if (Current is MainMenu nexposee)
                 nexposee.CloseActivePanel();
-            else if (Current is PauseMenu || (_stack.Count == 1 && _stack[0].ResumeOnClose))
+            else if (Current is IPauseMenu || (_stack.Count == 1 && _stack[0].ResumeOnClose))
                 RequestResume(); // the Game menu's close button closes the menu, back to the match
             return; // never pop the root screen away
         }
@@ -809,6 +815,7 @@ public partial class MenuRoot : Control
             _stack[^1].Host.Modulate = Colors.White;
         }
         SyncBackdrop();
+        SyncSnapping();
 
         // QC m_goto(name, true): a directmenu-opened dialog hides the whole menu on close, dropping the player
         // back into the live match. The Shell's ResumeRequested handler no-ops when no match is running, so this

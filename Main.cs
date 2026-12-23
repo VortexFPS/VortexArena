@@ -127,6 +127,23 @@ public partial class Main : Node
             int mdl = Array.IndexOf(args, "--model");
             if (mdl >= 0 && mdl + 1 < args.Length)
                 shell.BootModel = args[mdl + 1];
+            shell.CheckModels = Array.IndexOf(args, "--check-models") >= 0;
+            // `--menu-stage [shot]`: the frozen battle scene planned for behind the main menu (prototype). Extra
+            // flags: `--menu-stage-capture <dir>` saves every shot and quits, `--menu-stage-def <file>` reads the
+            // scene description from disk instead of the gamedir.
+            int mst = Array.IndexOf(args, "--menu-stage");
+            if (mst >= 0)
+            {
+                shell.BootMenuStage = mst + 1 < args.Length && !args[mst + 1].StartsWith("--") ? args[mst + 1] : "home";
+                int msc = Array.IndexOf(args, "--menu-stage-capture"), msd = Array.IndexOf(args, "--menu-stage-def");
+                if (msc >= 0 && msc + 1 < args.Length) shell.MenuStageCaptureDir = args[msc + 1];
+                if (msd >= 0 && msd + 1 < args.Length) shell.MenuStageDefFile = args[msd + 1];
+            }
+            // `--playdemo <path>` boots straight into a demo replay (a ReplayMode listen server + free-fly
+            // observer), bypassing the menu — the .xgd path is an OS path or a user://[demos/] relative name.
+            int pd = Array.IndexOf(args, "--playdemo");
+            if (pd >= 0 && pd + 1 < args.Length)
+                shell.PlayDemoPath = args[pd + 1];
             int gt = Array.IndexOf(args, "--gametype");
             if (gt >= 0 && gt + 1 < args.Length)
                 shell.BootGametype = args[gt + 1];
@@ -470,6 +487,8 @@ public partial class Main : Node
     /// </summary>
     private void MaybeCaptureScreenshot(string[] args)
     {
+        if (Array.IndexOf(args, "--menu-script") is >= 0 and var m && m + 1 < args.Length)
+            AddChild(new MenuScript { Name = "MenuScript", Steps = args[m + 1].Split(';') });
         int i = Array.IndexOf(args, "--screenshot");
         if (i < 0 || i + 1 >= args.Length)
             return;

@@ -21,7 +21,7 @@ namespace VortexArena.Game.Menu;
 public partial class DialogMediaGuide : QcTab, INexposeeDialog
 {
     /// <summary>TOPICS(X) in guide/guide.qh: name and icon.</summary>
-    private static readonly (string Name, string Icon)[] Topics =
+    internal static readonly (string Name, string Icon)[] Topics =
     {
         ("Introduction", "gametype_tdm"), ("Movement", "gametype_inv"), ("Gametypes", "gametype_dm"),
         ("Weapons", "gametype_duel"), ("Items", "gametype_kh"), ("Powerups", "gametype_dom"), ("Buffs", "gametype_ka"),
@@ -149,7 +149,7 @@ public partial class DialogMediaGuide : QcTab, INexposeeDialog
     private void UpdateDescription() => _description.SetDescription(_entryList.SelectedEntry?.Describe() ?? "");
 
     /// <summary>The topic's DataSource reload(filter): entries whose name holds the filter, case-insensitively.</summary>
-    private static IReadOnlyList<GuideEntry> Source(string topic, string? filter)
+    internal static IReadOnlyList<GuideEntry> Source(string topic, string? filter)
     {
         IEnumerable<GuideEntry> entries = topic switch
         {

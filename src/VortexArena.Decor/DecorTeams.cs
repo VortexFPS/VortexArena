@@ -225,6 +225,19 @@ public static class DecorTeams
         return new(Vector3.Lerp(c, own * share, Math.Clamp(d.Lamp.W * 1.5f, 0, 1)), colour.W);
     }
 
+    /// <summary>
+    /// The cloth of a banner in a district. A banner is red or blue in the drawing of its theme, and on a team map that names a side.
+    /// There it takes the strong colour of the ground it hangs on, also between the bases. Without teams it stays as drawn.
+    /// </summary>
+    internal static Vector4 Cloth(Vector4 colour, DecorDistrict? d)
+    {
+        if (d == null || d.Lamp == default || d.Accent == Vector3.Zero || colour.W is 0 or .5f) return colour;
+        var c = new Vector3(colour.X, colour.Y, colour.Z);
+        if (MathF.Max(Claims(c, 1), Claims(c, 2)) < .5f) return colour;
+        var own = d.Accent / MathF.Max(d.Accent.X, MathF.Max(d.Accent.Y, d.Accent.Z));
+        return new(own * Math.Clamp(Luma(c) / MathF.Max(Luma(own), .01f), .2f, .9f), colour.W);
+    }
+
     /// <summary>The colour of a lamp in a district: tinted glass keeps the lamp as bright as it was.</summary>
     internal static Vector3 LampColour(Vector3 colour, DecorDistrict? d)
     {

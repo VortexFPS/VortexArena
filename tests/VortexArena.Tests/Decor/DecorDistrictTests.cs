@@ -310,6 +310,23 @@ public sealed class DecorDistrictTests(ITestOutputHelper log)
             Assert.Equal(other, DecorTeams.Enamel(other, sides[2 * Three.Length]));
     }
 
+    [Fact]
+    public void BannersNeverNameTheOtherSide()
+    {
+        var sides = DecorTeams.Paint(Three, [1, 2], .6f);
+        var red = new Vector4(.76f, .20f, .22f, 1);
+        Assert.Equal(red, DecorTeams.Cloth(red, sides[0]));
+        for (int i = 0; i < Three.Length; i++)
+        {
+            Vector3 On(int side) { var c = DecorTeams.Cloth(red, sides[side * Three.Length + i]); return new(c.X, c.Y, c.Z); }
+            Assert.True(On(1).X > On(1).Z * 1.5f, $"red base {On(1)}");
+            Assert.True(On(2).Z > On(2).X * 1.5f, $"blue base {On(2)}");
+            Assert.True(MathF.Max(DecorTeams.Claims(On(3), 1), DecorTeams.Claims(On(3), 2)) < .5f, $"between {On(3)}");
+        }
+        var rod = new Vector4(.44f, .36f, .26f, 1);
+        Assert.Equal(rod, DecorTeams.Cloth(rod, sides[2 * Three.Length]));
+    }
+
     public static IEnumerable<object[]> Themes => DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")])
         .Packs.Where(p => p.Districts.Count > 0).Select(p => new object[] { p.Id });
 

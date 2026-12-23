@@ -538,6 +538,7 @@ public static partial class DecorSolver
     // lacquer, inlays and glass keep the colour they were drawn in, and light stays light beside dark.
     private static void Dress(DecorMeshData mesh, DecorDistrict area)
     {
+        for (int i = 0; i < mesh.Colors.Count; i++) mesh.Colors[i] = DecorTeams.Cloth(mesh.Colors[i], area);
         static float Luma(Vector3 c) => Vector3.Dot(c, new(.2126f, .7152f, .0722f));
         static Vector3 Hue(Vector3 c) => c / MathF.Max(.01f, c.X + c.Y + c.Z);
         void Recolour(Func<float, bool> stock, Vector3 pigment, float near)

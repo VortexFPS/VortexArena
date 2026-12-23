@@ -2082,6 +2082,11 @@ public static partial class DecorSolver
             var ground = ctx.District(quarter);
             for (int i = 0; i < mesh.Colors.Count; i++) mesh.Colors[i] = DecorTeams.Enamel(mesh.Colors[i], ground);
         }
+        if (effProfile == "wall_banner")
+        {
+            var ground = ctx.District(quarter);
+            for (int i = 0; i < mesh.Colors.Count; i++) mesh.Colors[i] = DecorTeams.Cloth(mesh.Colors[i], ground);
+        }
 
         // Apply subtle deterministic wear patina to vertex colours so Wear visibly tones kit pieces too.
         if (ctx.Wear > 0.01f && !mesh.IsGlass && !isWorn)

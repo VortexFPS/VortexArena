@@ -362,18 +362,18 @@ theme "elder_runic" {
     grade {
       tint 0.98 0.96 0.86
       hue_shift 4
-      saturation 1.02
-      contrast 1.08
-      brightness 0.94
+      saturation 0.918
+      contrast 0.983
+      brightness 1.062
     }
     dirt_bias 1.35
     wear_bias 1.25
     greenery_bias 1.55
     light_warmth 0.25
     brightness 0.92
-    sun_color 0.9 0.86 0.62
+    sun_color 0.888 0.858 0.677
     sun_direction 0.48 -0.32 0.82
-    ambient_color 0.1 0.11 0.08
+    ambient_color 0.225 0.237 0.202
     fog_color 0.1 0.11 0.07
     fog_density 0.0008
     sky "textures/skies/polluted_earth"
@@ -384,18 +384,18 @@ theme "elder_runic" {
     grade {
       tint 0.86 0.84 1.12
       hue_shift -24
-      saturation 1.18
-      contrast 1.14
-      brightness 0.92
+      saturation 1.062
+      contrast 1.037
+      brightness 1.04
     }
     dirt_bias 0.9
     wear_bias 1.05
     greenery_bias 0.95
     light_warmth -0.35
     brightness 0.9
-    sun_color 0.76 0.68 1.14
+    sun_color 0.748 0.699 0.982
     sun_direction -0.44 0.34 0.83
-    ambient_color 0.08 0.07 0.14
+    ambient_color 0.18 0.174 0.221
     fog_color 0.07 0.06 0.13
     fog_density 0.00075
     sky "textures/skies/purple_nebulae"
@@ -406,24 +406,120 @@ theme "elder_runic" {
     grade {
       tint 1.18 0.82 0.74
       hue_shift -8
-      saturation 1.16
-      contrast 1.16
-      brightness 0.92
+      saturation 1.044
+      contrast 1.056
+      brightness 1.04
     }
     dirt_bias 1.2
     wear_bias 1.35
     greenery_bias 0.65
     light_warmth 0.75
     brightness 0.9
-    sun_color 1.22 0.46 0.36
+    sun_color 0.867 0.55 0.508
     sun_direction 0.62 -0.22 0.75
-    ambient_color 0.14 0.06 0.06
+    ambient_color 0.218 0.168 0.168
     fog_color 0.15 0.06 0.05
     fog_density 0.00085
     sky "textures/skies/distant_sunset"
   }
 
+  ground {
+    rock 0.135 0.14 0.155
+    soil 0.085 0.105 0.06
+    cover 0.6
+    grain 0.45
+  }
+
+  district "rune_hall" {
+    display_name "Rune Hall"
+    wall 0.27 0.265 0.26
+    dado 0.054 0.057 0.07
+    frame 0.4 0.385 0.355
+    metal 0.35 0.17 0.05
+    accent 0.02 0.3 0.34
+    light 0.9 1 1.1
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.15 0.15 0.155
+    tile 0.1 0.1 0.108
+    soffit Coffer
+  }
+
+  district "ember_vault" {
+    display_name "Ember Vault"
+    wall 0.32 0.16 0.095
+    dado 0.05 0.04 0.038
+    frame 0.225 0.205 0.188
+    metal 0.4 0.19 0.05
+    accent 0.55 0.12 0.02
+    light 0.973 0.874 0.739
+    bays 1.1
+    motif 1
+    paving Hex
+    floor 0.16 0.14 0.126
+    tile 0.085 0.072 0.068
+    soffit Coffer
+  }
+
+  district "moss_court" {
+    display_name "Moss Court"
+    wall 0.3 0.3 0.24
+    dado 0.04 0.07 0.04
+    frame 0.2 0.19 0.17
+    metal 0.35 0.17 0.05
+    accent 0.08 0.35 0.12
+    light 0.95 1.08 0.9
+    bays 0.92
+    motif 2
+    paving Cobble
+    floor 0.165 0.16 0.136
+    tile 0.115 0.115 0.096
+    soffit Coffer
+  }
+
   kit {
+    rule "elder_runic_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role MetalAccent
+      secondary_role WallUpper
+      relief_depth 7.5
+      width 146
+      height 200
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.35 1 0.48
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "elder_runic_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "eld_skirting" {
       kind Sweep
       target WallFoot
@@ -582,7 +678,7 @@ theme "elder_runic" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 1.24 0.78 0.34
+      light_color 1.012 0.825 0.567
       light_intensity 1.4
       light_radius 300
       reason "Flickering iron torches light dark mossy corridors with Quake-style amber pools."
@@ -605,7 +701,7 @@ theme "elder_runic" {
       dial_sensitivity 0.9
       soft false
       emits_light true
-      light_color 1.26 0.74 0.3
+      light_color 0.979 0.798 0.548
       light_intensity 1.6
       light_radius 340
       reason "Iron altar brazier marks recessed alcoves with warm firelight."
@@ -632,6 +728,29 @@ theme "elder_runic" {
       light_intensity 1.15
       light_radius 240
       reason "Arcane elder rune glows with eldritch jade energy on dungeon bays."
+    }
+    rule "eld_ceiling_crystal" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 100
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 0.62 1.12 0.78
+      light_intensity 1.5
+      light_radius 380
+      reason "A cut crystal in an iron cage hangs from the coffers and lights the halls green."
     }
     rule "eld_tablet" {
       kind Prop
@@ -700,18 +819,58 @@ theme "elder_runic" {
       material_role Detail
       secondary_role WallUpper
       relief_depth 8
-      width 36
-      height 72
+      width 122
+      height 112
       spacing 224
       min_span 96
       max_span 0
       min_height 112
-      density_weight 0.8
+      density_weight 0.5
       dial Greenery
       dial_sensitivity 1.45
       soft true
       emits_light false
       reason "Creeping dungeon vines drape from high arches without blocking movement."
+    }
+    rule "elder_runic_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.18
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone and fine chips gather at the foot of weathered masonry."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_masonry"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 200
+      height 48
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dressed granite piers and coursed lower walls frame the carved fields."
     }
   }
 }

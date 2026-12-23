@@ -14,6 +14,7 @@ public enum DecorFairnessRuleKind
     SoftConcealment = 4,
     PlayableLaneObstruction = 5,
     MinimumRoomBrightness = 6,
+    ConnectedTrim = 7,
 }
 
 /// <summary>Remediation action taken by <see cref="DecorFairnessChecker"/> when a piece or room violates a rule.</summary>
@@ -180,6 +181,8 @@ public static class DecorFairnessChecker
     private static readonly HashSet<string> LiftableHangingProps = new(StringComparer.OrdinalIgnoreCase)
     {
         "hanging_vines",
+        "alien_tendrils",
+        "spider_web",
         "wall_banner",
         "ceiling_pendant",
     };
@@ -220,6 +223,7 @@ public static class DecorFairnessChecker
             switch (f.Kind)
             {
                 case InterpretedFeatureKind.Doorway:
+                case InterpretedFeatureKind.Passage:
                     doorways.Add(f);
                     break;
                 case InterpretedFeatureKind.Pillar:
@@ -250,8 +254,7 @@ public static class DecorFairnessChecker
                 }
                 bucket.Add((e.Origin, lightVal));
             }
-            else if (e.Kind is GameplayEntityKind.Spawn or GameplayEntityKind.Weapon or GameplayEntityKind.Item
-                     or GameplayEntityKind.Flag or GameplayEntityKind.JumpPad or GameplayEntityKind.Teleporter)
+            else if (NeedsClearance(e))
             {
                 gameplayEntities.Add(e);
             }
@@ -350,7 +353,7 @@ public static class DecorFairnessChecker
 
                 if (piece.TargetClass == DecorTargetClass.Pillar && piece.LayerKind == DecorKitRuleKind.Module)
                 {
-                    InterpretedFeature? hostPillar = FindNearestFeature(pillarsByRoom, piece.RoomId, piece.AnchorPos);
+                    InterpretedFeature? hostPillar = FindPillar(pillarsByRoom, piece);
                     if (hostPillar is not null)
                     {
                         float maxRel = MeasurePillarRelief(piece.Mesh, hostPillar);
@@ -384,7 +387,7 @@ public static class DecorFairnessChecker
                 else
                 {
                     Vector3 normal = DecorKitGeometry.SafeNormalize(piece.AnchorNormal, Vector3.UnitY);
-                    float maxRel = MeasureSurfaceRelief(piece.Mesh, piece.AnchorPos, normal);
+                    float maxRel = piece.Relief > 0 ? piece.Relief : MeasureSurfaceRelief(piece.Mesh, piece.AnchorPos, normal);
                     if (maxRel > limit + 0.05f)
                     {
                         if (ClampSurfaceRelief(piece, normal, limit))
@@ -426,9 +429,13 @@ public static class DecorFairnessChecker
                     {
                         float neededLift = headZ - piece.BoundsMin.Z;
                         float ceilLimit = room is not null ? room.CeilingZ - 2f : piece.BoundsMax.Z + neededLift;
+                        // A wall-rooted curtain cannot be translated to the ceiling of
+                        // a multilevel room. Shorten it from the tip or omit it entirely.
+                        bool rooted = DecorKitGeometry.IsOrganicProp(piece.ProfileOrModuleId);
+                        if (rooted) ceilLimit = piece.BoundsMax.Z;
                         float availHeadroom = ceilLimit - piece.BoundsMax.Z;
 
-                        if (availHeadroom >= neededLift - 0.5f)
+                        if (!rooted && availHeadroom >= neededLift - 0.5f)
                         {
                             TranslatePieceZ(piece, neededLift);
                             findings.Add(new DecorFairnessFinding(
@@ -564,13 +571,27 @@ public static class DecorFairnessChecker
             }
         }
 
-        // Update pieces list and remove lights belonging to any dropped piece, syncing adjusted LightPos for kept pieces.
+        // A pickup or doorway can invalidate just one chord of a round. Keep the
+        // straight ends capped and omit the entire connector before reconciling lights.
+        var keptById = new Dictionary<string, DecorSolvedPiece>(keptPieces.Count, StringComparer.Ordinal);
+        foreach (var piece in keptPieces) keptById[piece.PieceId] = piece;
+        keptPieces.RemoveAll(piece =>
+        {
+            if (piece.RoundSupports is not { } supports) return false;
+            piece.RoundSupports = null;
+            foreach (var id in supports)
+            {
+                if (keptById.ContainsKey(id)) continue;
+                droppedPieceIds.Add(piece.PieceId);
+                findings.Add(new DecorFairnessFinding(DecorFairnessRuleKind.ConnectedTrim,
+                    DecorFairnessAction.Dropped, piece.PieceId, piece.RoomId, piece.AnchorPos,
+                    $"Removed incomplete trim because '{id}' was unavailable."));
+                return true;
+            }
+            return false;
+        });
         pieces.Clear();
         pieces.AddRange(keptPieces);
-
-        var keptById = new Dictionary<string, DecorSolvedPiece>(keptPieces.Count, StringComparer.Ordinal);
-        for (int i = 0; i < keptPieces.Count; i++)
-            keptById[keptPieces[i].PieceId] = keptPieces[i];
 
         for (int i = lights.Count - 1; i >= 0; i--)
         {
@@ -763,9 +784,9 @@ public static class DecorFairnessChecker
         float maxRel = 0f;
         for (int i = 0; i < mesh.Vertices.Count; i++)
         {
-            Vector3 v = mesh.Vertices[i];
-            float rx = MathF.Max(pillar.BoundsMin.X - v.X, v.X - pillar.BoundsMax.X);
-            float ry = MathF.Max(pillar.BoundsMin.Y - v.Y, v.Y - pillar.BoundsMax.Y);
+            Vector3 v = mesh.Vertices[i] - pillar.Center;
+            float rx = MathF.Abs(Vector3.Dot(v, pillar.TangentRight)) - pillar.Width * 0.5f;
+            float ry = MathF.Abs(Vector3.Dot(v, pillar.FacingNormal)) - pillar.Depth * 0.5f;
             float r = MathF.Max(rx, ry);
             if (r > maxRel)
                 maxRel = r;
@@ -786,22 +807,16 @@ public static class DecorFairnessChecker
         if (scale < 0.12f)
             return false;
 
+        // Compress only the material outside the actual column, in its local frame.
+        // World-axis clamping would shear diagonal wraps and miss their inner corners.
         for (int i = 0; i < mesh.Vertices.Count; i++)
         {
-            Vector3 v = mesh.Vertices[i];
-            float x = v.X;
-            float y = v.Y;
-            if (x < pillar.BoundsMin.X)
-                x = pillar.BoundsMin.X - (pillar.BoundsMin.X - x) * scale;
-            else if (x > pillar.BoundsMax.X)
-                x = pillar.BoundsMax.X + (x - pillar.BoundsMax.X) * scale;
-
-            if (y < pillar.BoundsMin.Y)
-                y = pillar.BoundsMin.Y - (pillar.BoundsMin.Y - y) * scale;
-            else if (y > pillar.BoundsMax.Y)
-                y = pillar.BoundsMax.Y + (y - pillar.BoundsMax.Y) * scale;
-
-            mesh.Vertices[i] = new Vector3(x, y, v.Z);
+            Vector3 v = mesh.Vertices[i] - pillar.Center;
+            float x = Vector3.Dot(v, pillar.TangentRight);
+            float y = Vector3.Dot(v, pillar.FacingNormal);
+            float dx = x - Math.Clamp(x, -pillar.Width * 0.5f, pillar.Width * 0.5f);
+            float dy = y - Math.Clamp(y, -pillar.Depth * 0.5f, pillar.Depth * 0.5f);
+            mesh.Vertices[i] -= (1 - scale) * (dx * pillar.TangentRight + dy * pillar.FacingNormal);
         }
 
         mesh.RecalculateBounds();
@@ -892,6 +907,46 @@ public static class DecorFairnessChecker
         return tMin <= tMax;
     }
 
+    internal static bool NeedsClearance(InterpretedEntityAttachment e) =>
+        e.Kind is GameplayEntityKind.Spawn or GameplayEntityKind.Weapon or GameplayEntityKind.Item
+            or GameplayEntityKind.Flag or GameplayEntityKind.JumpPad or GameplayEntityKind.Teleporter;
+
+    /// <summary>
+    /// The part of a wall moulding that would run through a pickup or spawn, as distances from <paramref name="start"/>
+    /// along it, or null when the moulding clears it. A moulding hugs the wall. Behind an item that floats in front of it
+    /// it stays whole, for a notch in a skirting draws more attention than the skirting does.
+    /// </summary>
+    internal static (float From, float To)? PickupSpan(InterpretedEntityAttachment e, Vector3 start, Vector3 normal,
+        Vector3 along, float relief)
+    {
+        float radius = MathF.Min(e.ClearanceRadius > 0f ? e.ClearanceRadius : 32f, 5f);
+        float flat = MathF.Sqrt(along.X * along.X + along.Y * along.Y);
+        if (flat < 0.01f) return null;
+        float x = e.Origin.X - start.X, y = e.Origin.Y - start.Y;
+        float off = x * normal.X + y * normal.Y;
+        off = off < 0 ? -off : MathF.Max(0, off - relief);
+        if (off >= radius) return null;
+        float half = MathF.Sqrt(radius * radius - off * off);
+        float at = (x * along.X + y * along.Y) / flat;
+        return ((at - half) / flat, (at + half) / flat);
+    }
+
+    /// <summary>Whether a rigid fitting in this box would stand in a doorway, or in the space of a spawn, an item or a flag.</summary>
+    internal static bool Crowds(InterpretedMap map, Vector3 min, Vector3 max)
+    {
+        foreach (var f in map.Features)
+            if (!f.Ignored && f.Kind is InterpretedFeatureKind.Doorway or InterpretedFeatureKind.Passage && max.X > f.ClearMin.X && min.X < f.ClearMax.X && max.Y > f.ClearMin.Y && min.Y < f.ClearMax.Y
+                && max.Z > f.ClearMin.Z && min.Z < f.ClearMax.Z) return true;
+        foreach (var e in map.Entities)
+        {
+            if (!NeedsClearance(e) || max.Z < e.Origin.Z - 24 || min.Z > e.Origin.Z + 72) continue;
+            float r = e.ClearanceRadius > 0 ? e.ClearanceRadius : 32;
+            var gap = new Vector2(e.Origin.X - Math.Clamp(e.Origin.X, min.X, max.X), e.Origin.Y - Math.Clamp(e.Origin.Y, min.Y, max.Y));
+            if (gap.LengthSquared() < r * r) return true;
+        }
+        return false;
+    }
+
     private static bool ViolatesGameplayEntity(
         DecorSolvedPiece piece,
         List<InterpretedEntityAttachment> entities,
@@ -903,12 +958,23 @@ public static class DecorFairnessChecker
         {
             InterpretedEntityAttachment ent = entities[i];
             float rawRadius = ent.ClearanceRadius > 0f ? ent.ClearanceRadius : 32f;
-            float checkRadius = isFlushWallTrim ? MathF.Min(rawRadius, 18f) : rawRadius;
+            // A field and its piers stand no further out than the skirting below them.
+            float checkRadius = piece.TargetClass == DecorTargetClass.WallField ? MathF.Min(rawRadius, 8f)
+                : isFlushWallTrim ? MathF.Min(rawRadius, 18f) : rawRadius;
 
             float zLo = ent.Origin.Z - 24f;
             float zHi = ent.Origin.Z + 72f;
             if (piece.BoundsMax.Z < zLo || piece.BoundsMin.Z > zHi)
                 continue;
+
+            // The box round a long moulding on a diagonal wall covers most of the room in front of it.
+            if (piece.Trim is { } trim)
+            {
+                if (PickupSpan(ent, trim.A, trim.Normal, trim.Along, trim.Relief) is not { } hole ||
+                    hole.To < 0.05f || hole.From > trim.Length - 0.05f) continue;
+                hitEntity = ent;
+                return true;
+            }
 
             float cx = Math.Clamp(ent.Origin.X, piece.BoundsMin.X, piece.BoundsMax.X);
             float cy = Math.Clamp(ent.Origin.Y, piece.BoundsMin.Y, piece.BoundsMax.Y);
@@ -916,12 +982,29 @@ public static class DecorFairnessChecker
             float dy = ent.Origin.Y - cy;
             if (dx * dx + dy * dy < checkRadius * checkRadius)
             {
+                // The box round a panel on a diagonal or a curved wall covers floor that the panel is nowhere near.
+                if (piece.TargetClass is DecorTargetClass.WallField or DecorTargetClass.Panel && !Reaches(piece.Mesh, ent.Origin, checkRadius, zLo, zHi)) continue;
                 hitEntity = ent;
                 return true;
             }
         }
 
         hitEntity = null;
+        return false;
+    }
+
+    private static bool Reaches(DecorMeshData mesh, Vector3 centre, float radius, float zLo, float zHi)
+    {
+        var at = new Vector2(centre.X, centre.Y);
+        for (int i = 0; i + 2 < mesh.Indices.Count; i += 3)
+            for (int k = 0; k < 3; k++)
+            {
+                Vector3 a = mesh.Vertices[mesh.Indices[i + k]], b = mesh.Vertices[mesh.Indices[i + (k + 1) % 3]];
+                if (Math.Max(a.Z, b.Z) < zLo || Math.Min(a.Z, b.Z) > zHi) continue;
+                Vector2 p = new(a.X, a.Y), d = new Vector2(b.X, b.Y) - p;
+                float t = Math.Clamp(Vector2.Dot(at - p, d) / Math.Max(1e-4f, d.LengthSquared()), 0, 1);
+                if (Vector2.DistanceSquared(at, p + d * t) < radius * radius) return true;
+            }
         return false;
     }
 
@@ -1078,10 +1161,35 @@ public static class DecorFairnessChecker
             mesh.Normals[i] = DecorKitGeometry.SafeNormalize(new Vector3(n.X, n.Y, n.Z * invScaleZ), n);
         }
 
+        bool rooted = DecorKitGeometry.IsOrganicProp(piece.ProfileOrModuleId);
+        if (rooted)
+        {
+            // A smooth leaf normal can cross the tangent plane when a folded
+            // blade is compressed in Z. Split only the affected triangle so
+            // correcting its shading leaves its neighbours' shared normals intact.
+            for (int i = 0; i < mesh.Indices.Count; i += 3)
+            {
+                int a = mesh.Indices[i], b = mesh.Indices[i+1], c = mesh.Indices[i+2];
+                var face = Vector3.Cross(mesh.Vertices[c]-mesh.Vertices[a], mesh.Vertices[b]-mesh.Vertices[a]);
+                var shade = mesh.Normals[a] + mesh.Normals[b] + mesh.Normals[c];
+                if (Vector3.Dot(face,shade) > 0) continue;
+                var n = DecorKitGeometry.SafeNormalize(face, mesh.Normals[a]);
+                for (int j = i; j < i + 3; j++)
+                {
+                    int src = mesh.Indices[j];
+                    mesh.Indices[j] = mesh.Vertices.Count;
+                    mesh.Vertices.Add(mesh.Vertices[src]);
+                    mesh.Normals.Add(n);
+                    mesh.Colors.Add(mesh.Colors[src]);
+                    mesh.Uvs.Add(mesh.Uvs[src]);
+                }
+            }
+        }
         mesh.RecalculateBounds();
         piece.BoundsMin = mesh.BoundsMin;
         piece.BoundsMax = mesh.BoundsMax;
-        piece.AnchorPos = new Vector3(piece.AnchorPos.X, piece.AnchorPos.Y, Math.Clamp(piece.AnchorPos.Z, targetMinZ, targetMaxZ));
+        if (!rooted)
+            piece.AnchorPos = new Vector3(piece.AnchorPos.X, piece.AnchorPos.Y, Math.Clamp(piece.AnchorPos.Z, targetMinZ, targetMaxZ));
         if (piece.EmitsLight)
             piece.LightPos = new Vector3(piece.LightPos.X, piece.LightPos.Y, Math.Clamp(piece.LightPos.Z, targetMinZ, targetMaxZ));
     }
@@ -1254,13 +1362,17 @@ public static class DecorFairnessChecker
         list.Add(f);
     }
 
-    private static InterpretedFeature? FindNearestFeature(
+    private static InterpretedFeature? FindPillar(
         Dictionary<int, List<InterpretedFeature>> byRoom,
-        int roomId,
-        Vector3 pos)
+        DecorSolvedPiece piece)
     {
-        if (!byRoom.TryGetValue(roomId, out List<InterpretedFeature>? list) || list.Count == 0)
+        if (!byRoom.TryGetValue(piece.RoomId, out List<InterpretedFeature>? list) || list.Count == 0)
             return null;
+        // The closest centre to a tall column's base can belong to an adjacent short block.
+        if (DecorPieceAnchorId.TryParse(piece.PieceId, out var anchor))
+            foreach (var candidate in list)
+                if (candidate.Id == anchor.AnchorIndex) return candidate;
+        Vector3 pos = piece.AnchorPos;
         InterpretedFeature best = list[0];
         float bestD2 = Vector3.DistanceSquared(best.Center, pos);
         for (int i = 1; i < list.Count; i++)

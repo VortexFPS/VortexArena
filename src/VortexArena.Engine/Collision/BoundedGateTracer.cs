@@ -16,8 +16,8 @@ namespace VortexArena.Engine.Collision;
 /// singles: same gate, different caller).</para>
 ///
 /// <para><b>The fix.</b> Bound the wait: try the LIVE gated tracer for at most <see cref="TimeoutMs"/>; under
-/// contention fall back to a gate-free STATIC-WORLD twin (same immutable <see cref="CollisionWorld"/>, no
-/// entity provider, no gate — the FaithfulParticleBackend tracer's construction). The fallback is not an
+/// contention fall back to a gate-free STATIC-WORLD twin (same immutable geometry, independent collision
+/// queries, no entity provider, no gate). The fallback is not an
 /// approximation invented here: DarkPlaces' own client prediction traces the client-known world WITHOUT
 /// live-entity access (<c>CL_ClientMovement</c>: hitnetworkplayers=false), so a contended frame simply
 /// degrades to DP-classic prediction — a mover/player mispredict for one trace, corrected by the next
@@ -80,7 +80,10 @@ public sealed class BoundedGateTracer : ITraceService
     public BoundedGateTracer(ITraceService live, CollisionWorld staticWorld, object gate)
     {
         _live = live;
-        _staticOnly = new TraceService(staticWorld);   // entities=null, gate=null — the particle-tracer shape
+        // Constructed before the server worker starts. Separate TraceServices alone still race on the
+        // world's BIH walker, leaf list and grid marks (e.g. a particle stain ray during a server sweep).
+        // Give the main thread its own query scratch once, while following copy-on-write block edits.
+        _staticOnly = new TraceService(staticWorld.ShareForThread(followChunkUpdates: true));
         // The twin must answer a world trace exactly as the live tracer would, now that world-only traces
         // go to it as a matter of course (below) and not only under contention.
         if (live is TraceService liveService)
@@ -139,7 +142,12 @@ public sealed class BoundedGateTracer : ITraceService
         BudgetedWaitsSinceReset++;
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         bool got = Monitor.TryEnter(_gate, wait);
-        _waitTicksThisFrame += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+        long waited = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+        // Windows may end a timed wait a fraction early. Charge a timed-out wait in full, or a budget of one
+        // timeout is left with a sliver and the next trace waits all over again.
+        if (!got)
+            waited = System.Math.Max(waited, wait * System.Diagnostics.Stopwatch.Frequency / 1000);
+        _waitTicksThisFrame += waited;
         return got;
     }
 

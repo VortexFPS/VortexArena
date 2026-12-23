@@ -35,10 +35,18 @@ public partial class BenchCounter : Node
     private long _last;
     private long _firstCounted, _lastCounted;
     private int _count;
+    // Native load can outlast --bench-after on a cold system. Keep that original
+    // measurement intact. A second range starts at the first actual game frame,
+    // even when it precedes the settling threshold.
+    internal static long PlayableTicks { get; private set; }
+    internal static void MarkPlayable() => PlayableTicks = Stopwatch.GetTimestamp();
+    private long _firstPlayable;
+    private int _playStart = -1, _settledStart = -1;
 
     public BenchCounter(double afterSeconds, string? outPath)
     {
         Name = "BenchCounter";
+        PlayableTicks = 0;
         ProcessMode = ProcessModeEnum.Always;   // a paused tree still draws frames, and still quits
         _afterTicks = (long)(Math.Max(0.0, afterSeconds) * Stopwatch.Frequency);
         _outPath = string.IsNullOrWhiteSpace(outPath)
@@ -67,19 +75,20 @@ public partial class BenchCounter : Node
         long now = Stopwatch.GetTimestamp();
         long last = _last;
         _last = now;
-        // The first frame after the settling time only opens the window: its own length began before it.
-        if (last == 0 || now - _began < _afterTicks)
-            return;
-        if (_firstCounted == 0)
+        if (last == 0 || _count >= Capacity) return;
+        if (PlayableTicks > 0 && _firstPlayable == 0)
+        {
+            _firstPlayable = now;
+            _playStart = _count + 1;
+        }
+        if (now - _began >= _afterTicks && _firstCounted == 0)
         {
             _firstCounted = now;
-            return;
+            _settledStart = _count + 1;
         }
-        if (_count < Capacity)
-        {
-            _ms[_count++] = (float)((now - last) * _msPerTick);
-            _lastCounted = now;
-        }
+        // Each range excludes the interval straddling its first timestamp.
+        _ms[_count++] = (float)((now - last) * _msPerTick);
+        _lastCounted = now;
     }
 
     /// <summary>Writes the summary. Call it before the tree quits; safe to call when nothing was counted.</summary>
@@ -87,12 +96,18 @@ public partial class BenchCounter : Node
     {
         try
         {
-            string line = Summarise();
+            string line = Summarise(_settledStart, _firstCounted);
             string? dir = System.IO.Path.GetDirectoryName(_outPath);
             if (!string.IsNullOrEmpty(dir))
                 System.IO.Directory.CreateDirectory(dir);
             System.IO.File.WriteAllText(_outPath, line + "\n");
             GD.Print("[bench] " + line);
+            if (_playStart >= 0)
+            {
+                string play = Summarise(_playStart, _firstPlayable);
+                GD.Print(FormattableString.Invariant($"[bench] first-playable={(_firstPlayable - _began) * _msPerTick:F1}ms {play}"));
+                System.IO.File.WriteAllText(_outPath + ".play", play + "\n");
+            }
         }
         catch (Exception e)
         {
@@ -100,15 +115,15 @@ public partial class BenchCounter : Node
         }
     }
 
-    private string Summarise()
+    private string Summarise(int start, long first)
     {
-        int n = _count;
-        if (n == 0)
+        int n = _count - start;
+        if (start < 0 || n <= 0)
             return "frames=0";
         float[] sorted = new float[n];
-        Array.Copy(_ms, sorted, n);
+        Array.Copy(_ms, start, sorted, 0, n);
         Array.Sort(sorted);
-        double seconds = (_lastCounted - _firstCounted) / (double)Stopwatch.Frequency;
+        double seconds = (_lastCounted - first) / (double)Stopwatch.Frequency;
         double mean = seconds * 1000.0 / n;
         float At(double q) => sorted[Math.Min(n - 1, (int)(q * n))];
         // "1% low": the mean rate of the slowest hundredth of the frames, the figure players quote.

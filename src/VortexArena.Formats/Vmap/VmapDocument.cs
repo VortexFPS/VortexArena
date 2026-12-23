@@ -84,7 +84,7 @@ public sealed class VmapDocument
     /// and omitted completely from <see cref="VmapText"/> output when empty so blockless maps serialize
     /// byte-identically to before.
     /// </summary>
-    public VmapBlockLayer Blocks { get; } = new();
+    public VmapBlockLayer Blocks { get; init; } = new();
 
     /// <summary>
     /// Procedural decoration recipe and persistent D9 map-reading corrections (backlog D9 / D13, plan §11.7).
@@ -515,10 +515,40 @@ public sealed class VmapFaceLayer
 }
 
 /// <summary>
+/// Original q3map2 inputs retained for lighting-only edits. Classic rows are
+/// (shiftU, shiftV, rotation) and (scaleU, scaleV, 0). Primitive rows are the
+/// two rows of the brushDef matrix. Never use them over an edited projection.
+/// </summary>
+internal sealed record Q3FaceSource(Vector3 A, Vector3 B, Vector3 C, bool Classic, Vector3 U, Vector3 V,
+    int Width = MapSourceReader.DefaultTextureSize, int Height = MapSourceReader.DefaultTextureSize)
+{
+    // A parallel move can keep the exact classic texdef and the map's brush
+    // format. Only reuse translated points if they reconstruct the saved plane
+    // exactly. Other geometry or texture edits use the canonical projection.
+    internal Q3FaceSource? ForFace(VmapFace face)
+    {
+        if (!VmapPlane.TryFromPoints(A, B, C, out var plane) || plane.Normal != face.Plane.Normal) return null;
+        var projection = Classic
+            ? MapSourceReader.ClassicProjection(plane.Normal, U.X, U.Y, U.Z, V.X, V.Y, Width, Height)
+            : MapSourceReader.PrimitiveProjection(plane.Normal, U, V);
+        var current = face.Projection;
+        if (projection.AxisU != current.AxisU || projection.AxisV != current.AxisV ||
+            projection.OffsetU != current.OffsetU || projection.OffsetV != current.OffsetV) return null;
+        if (plane == face.Plane) return this;
+        var shift = plane.Normal * (face.Plane.Dist - plane.Dist);
+        return VmapPlane.TryFromPoints(A + shift, B + shift, C + shift, out var moved) && moved == face.Plane
+            ? this with { A = A + shift, B = B + shift, C = C + shift }
+            : null;
+    }
+}
+
+/// <summary>
 /// One bounding face of a convex brush: its outward plane, its stack of textured layers, and its Q3 flags.
 /// </summary>
 public sealed class VmapFace
 {
+    internal Q3FaceSource? CompilerSource { get; set; }
+
     /// <summary>Outward-facing plane; the brush interior is <c>Dot(Normal, p) &lt;= Dist</c>.</summary>
     public VmapPlane Plane { get; set; }
 
@@ -582,6 +612,7 @@ public sealed class VmapFace
         var copy = new VmapFace
         {
             Plane = Plane,
+            CompilerSource = CompilerSource,
             SurfaceFlags = SurfaceFlags,
             ContentFlags = ContentFlags,
             BlendMapId = BlendMapId,

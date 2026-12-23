@@ -76,7 +76,7 @@ public static class ModelLighting
         for (int i = 0; i < 3; i++)
             slices.Add(Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 0, 0, 0, 255 }));
         var t = new ImageTexture3D();
-        t.Create(Image.Format.Rgba8, 1, 1, 3, useMipmaps: false, slices);
+        t.CreateKept(Image.Format.Rgba8, 1, 1, 3, useMipmaps: false, slices);
         return _dummy = t;
     }
 

@@ -89,6 +89,7 @@ public static class BspToVmap
 
         // ----- patches: one VmapPatch per BSP patch face (control points live in the vertex lump) -----
         int nextPatchId = 1;
+        var patchByFace = new Dictionary<int, int>();
         for (int fi = 0; fi < bsp.Faces.Length; fi++)
         {
             BspFace face = bsp.Faces[fi];
@@ -98,11 +99,12 @@ public static class BspToVmap
             if (patch is not null)
             {
                 doc.Patches.Add(patch);
+                patchByFace.Add(fi, patch.Id);
                 nextPatchId++;
             }
         }
 
-        ImportEntities(bsp, doc);
+        ImportEntities(bsp, doc, patchByFace);
         return doc;
     }
 
@@ -236,7 +238,7 @@ public static class BspToVmap
     //  Entities
     // =============================================================================================
 
-    private static void ImportEntities(BspData bsp, VmapDocument doc)
+    private static void ImportEntities(BspData bsp, VmapDocument doc, Dictionary<int, int> patchByFace)
     {
         int nextId = 1;
         foreach (IReadOnlyDictionary<string, string> raw in bsp.Entities)
@@ -253,6 +255,11 @@ public static class BspToVmap
                 && submodel > 0 && submodel < bsp.Models.Length)
             {
                 BspModel m = bsp.Models[submodel];
+                // Keep curved surfaces attached to their mover. A static skin here would
+                // remain in the doorway after the door opens.
+                for (int i = 0; i < m.FaceCount; i++)
+                    if (patchByFace.TryGetValue(m.FirstFace + i, out int patchId))
+                        ent.PatchIds.Add(patchId);
                 for (int i = 0; i < m.BrushCount; i++)
                 {
                     int brushIndex = m.FirstBrush + i;

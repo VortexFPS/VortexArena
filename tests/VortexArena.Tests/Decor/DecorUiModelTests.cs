@@ -1,3 +1,4 @@
+using System.Threading.Tasks;
 using System.Numerics;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
@@ -141,6 +142,7 @@ public sealed class DecorUiModelTests
         Assert.True(catalog.TryGetById("cathedral", out DecorThemePack cathedral));
 
         Assert.True(session.Apply(DecorWorkspaceModel.BuildSelectThemeOp(doc, cathedral.Id, cathedral.DefaultVariant?.Id, cathedral)));
+        Assert.True(session.LastTransitionWasDecorOnly);
         Assert.True(session.Apply(DecorWorkspaceModel.BuildSetDialsOp(doc, detail: 0.9f, wear: 0.45f, clutter: 0.8f, greenery: 0.65f)));
 
         InterpretedMap map = MapInterpreter.Interpret(doc);
@@ -205,13 +207,13 @@ public sealed class DecorUiModelTests
     // =============================================================================================
 
     [Fact]
-    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll18ShippedThemes()
+    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll21ShippedThemes()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
 
         IReadOnlyList<DecorThemePack> all = DecorWorkspaceModel.FilterThemes(catalog);
-        Assert.Equal(18, all.Count);
+        Assert.Equal(21, all.Count);
 
         // Plain-word search
         IReadOnlyList<DecorThemePack> gothicMatches = DecorWorkspaceModel.FilterThemes(catalog, search: "gothic");
@@ -386,7 +388,7 @@ public sealed class DecorUiModelTests
         Assert.False(string.IsNullOrWhiteSpace(exp.AnchorSummary));
         Assert.Contains(exp.RoomName, exp.AnchorSummary);
         Assert.False(string.IsNullOrWhiteSpace(exp.DialSummary));
-        Assert.Contains("collision", exp.FairnessStatement, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("render-only", exp.FairnessStatement, StringComparison.OrdinalIgnoreCase);
         Assert.NotEmpty(exp.CompatibleSwapIds);
         Assert.Equal(1, exp.ScopeThisOneCount);
         Assert.True(exp.ScopeLikeItHereCount >= 1);
@@ -501,6 +503,8 @@ public sealed class DecorUiModelTests
         FreezeDecorPieceOp freezeOp = DecorWorkspaceModel.BuildMakeItMineOp(doc, piece);
         Assert.True(session.Apply(freezeOp));
         Assert.True(doc.Brushes.Count > brushesBefore);
+        // It made real brushes, so the editor must still rebuild the map for it.
+        Assert.False(session.LastTransitionWasDecorOnly);
         Assert.NotEmpty(freezeOp.CreatedBrushIds);
 
         // Piece is suppressed from subsequent solves so it never duplicates.
@@ -770,5 +774,132 @@ public sealed class DecorUiModelTests
 
         Assert.NotNull(byRule);
         return byRule!.OrderBy(static p => p.RoomId).ThenBy(static p => p.PieceId, StringComparer.Ordinal).First();
+    }
+
+    [Fact]
+    public void StyleGeneratorsAreRepeatableUndoableAndPreserveHandEdits()
+    {
+        var (doc, session, _, _, theme) = CreateSolvedFixture();
+        doc.Decor.Recipe.KeepCustomTextures = true;
+        var original = doc.Decor.Recipe.Clone();
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, true)));
+        var aged = doc.Decor.Recipe.Clone();
+        Assert.True(aged.KeepCustomTextures);
+        Assert.Equal(-451, aged.Seed);
+        Assert.True(aged.Greenery > 0.7f && aged.Wear > 0.6f);
+        Assert.Contains(theme.Variants, v => v.Id == aged.VariantId);
+        Assert.True(session.Undo());
+        Assert.Equal(original.Seed, doc.Decor.Recipe.Seed);
+        Assert.Equal(original.Wear, doc.Decor.Recipe.Wear);
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, false)));
+        Assert.True(doc.Decor.Recipe.Greenery < 0.15f && doc.Decor.Recipe.Wear < 0.33f);
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, true)));
+        var r = doc.Decor.Recipe;
+        Assert.Equal((aged.VariantId, aged.Greenery, aged.Detail, aged.Clutter, aged.Wear, aged.LightWarmth, aged.Brightness),
+            (r.VariantId, r.Greenery, r.Detail, r.Clutter, r.Wear, r.LightWarmth, r.Brightness));
+    }
+
+    [Fact]
+    public async Task PreviewQueueCoalescesEditsAndNeverReadsTheMutableDocument()
+    {
+        var (doc, _, map, catalog, theme) = CreateSolvedFixture();
+        var queue = new DecorPreviewQueue(doc, map);
+        var settings = new DecorFairnessSettings();
+        foreach (int seed in new[] { 1, 2, 3 })
+        {
+            doc.Decor.Recipe.Seed = seed;
+            queue.Submit(doc.Decor.Recipe, theme, catalog, settings);
+        }
+        var expected = DecorSolver.Solve(doc, map, theme, themeCatalog: catalog, fairnessSettings: settings);
+        doc.Decor.Recipe.Seed = 4;
+        doc.Brushes.Clear();
+        DecorPreviewQueue.Result? result;
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while ((result = queue.TryTake()) == null) await Task.Delay(5, timeout.Token);
+        Assert.Null(result.Error);
+        Assert.Equal(expected.SolutionFingerprint, result.Solution!.SolutionFingerprint);
+        Assert.False(queue.Pending);
+    }
+
+    private static async Task<DecorPreviewQueue.Result> Finished(DecorPreviewQueue queue)
+    {
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
+        DecorPreviewQueue.Result? result;
+        while ((result = queue.TryTake()) == null) await Task.Delay(5, timeout.Token);
+        return result;
+    }
+
+    [Fact]
+    public async Task BackgroundInterpretationMatchesADirectOneAndIgnoresLaterEdits()
+    {
+        var (doc, _, _, catalog, theme) = CreateSolvedFixture();
+        var direct = MapInterpreter.Interpret(doc);
+        var settings = new DecorFairnessSettings();
+        var expected = DecorSolver.Solve(doc, direct, theme, themeCatalog: catalog, fairnessSettings: settings);
+        var recipe = doc.Decor.Recipe.Clone();
+
+        var job = new DecorInterpretJob(doc);
+        doc.Brushes.Clear();
+        doc.Entities.Clear();
+        var read = job.Take();
+
+        Assert.Null(read.Error);
+        Assert.NotEmpty(read.Map.Surfaces);
+        Assert.Equal(direct.ComputeFingerprint(), read.Fingerprint);
+
+        // The queue solves against the copy the job made, not the emptied document.
+        var queue = new DecorPreviewQueue(read);
+        queue.Submit(recipe, theme, catalog, settings);
+        var result = await Finished(queue);
+        Assert.Null(result.Error);
+        Assert.Equal(expected.SolutionFingerprint, result.Solution!.SolutionFingerprint);
+    }
+
+    [Fact]
+    public async Task PreviewQueuePreparesOnlyTheRequestThatWillBeShown()
+    {
+        var (doc, _, map, catalog, theme) = CreateSolvedFixture();
+        var queue = new DecorPreviewQueue(doc, map);
+        var settings = new DecorFairnessSettings();
+        using var started = new System.Threading.ManualResetEventSlim();
+        using var release = new System.Threading.ManualResetEventSlim();
+        int caller = Environment.CurrentManagedThreadId, worker = caller, skipped = 0;
+
+        queue.Submit(doc.Decor.Recipe, theme, catalog, settings, prepare: (_, _) =>
+        {
+            started.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return "outdated";
+        });
+        Assert.True(started.Wait(TimeSpan.FromSeconds(30)));
+        queue.Submit(doc.Decor.Recipe, theme, catalog, settings, prepare: (_, _) => { skipped++; return null; });
+        queue.Submit(doc.Decor.Recipe, theme, catalog, settings, prepare: (copy, solution) =>
+        {
+            worker = Environment.CurrentManagedThreadId;
+            Assert.NotSame(doc, copy);
+            Assert.Equal(doc.Brushes.Count, copy.Brushes.Count);
+            return solution;
+        });
+        release.Set();
+
+        var result = await Finished(queue);
+        Assert.Null(result.PrepareError);
+        Assert.Same(result.Solution, result.Prepared);
+        Assert.NotEqual(caller, worker);
+        Assert.Equal(0, skipped);
+    }
+
+    [Fact]
+    public async Task PreviewQueueKeepsTheSolutionWhenPreparationFails()
+    {
+        var (doc, _, map, catalog, theme) = CreateSolvedFixture();
+        var queue = new DecorPreviewQueue(doc, map);
+        queue.Submit(doc.Decor.Recipe, theme, catalog, new DecorFairnessSettings(),
+            prepare: (_, _) => throw new InvalidOperationException("no"));
+        var result = await Finished(queue);
+        Assert.NotNull(result.Solution);
+        Assert.Null(result.Error);
+        Assert.Null(result.Prepared);
+        Assert.IsType<InvalidOperationException>(result.PrepareError);
     }
 }

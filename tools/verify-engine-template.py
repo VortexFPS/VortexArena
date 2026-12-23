@@ -34,29 +34,20 @@ WHY --preset-config CHECKS THE FILE'S FORM AND NOT JUST ITS HASH:
 
 A sha256 says the bytes are the ones we published. It does not say Godot can use them. The macOS
 exporter takes a ZIP (`macos.zip`: a zip with `macos_template.app/` inside) while Windows and Linux take
-the template binary directly, and our published macOS asset is the raw lipo output — a Mach-O fat
-binary. Pinned as-is it hashes correctly, exists, and then aborts the export at "Creating app bundle".
-That is worse than an empty field on a `continue-on-error` job: the build disappears from the release
-without turning anything red. So the form is pinned in the lockfile and asserted here.
+the template binary directly. A raw Mach-O pinned for macOS hashes correctly, exists, and then aborts the
+export at "Creating app bundle". So the form is pinned in the lockfile and asserted here.
 
 WHAT --binary CAN AND CANNOT PROVE, because getting this wrong is worse than not checking:
 
-Only windows-client has a REQUIRED marker, and that is a fact about the patch set, not an unfinished
-job. The patches touch platform/windows/ exclusively, so the Linux and macOS templates we publish are
-built from stock sources for their platform and are byte-equivalent in behaviour to the official ones.
-No marker can tell "our" Linux template from a stock one, because there is nothing different to find,
-and inventing a required marker there would fail a perfectly good binary — the RAWINPUTHEADER mistake
-recorded in engine.lock.json, in its worst form.
+Only the Windows presets have a REQUIRED marker: the mouse-input backport is the one patch that adds a
+string to the binary. The Linux and macOS templates carry patches too, but nothing a search can find, and
+inventing a required marker there would fail a perfectly good binary — the RAWINPUTHEADER mistake recorded
+in engine.lock.json, in its worst form.
 
 So on Linux and macOS this mode asserts only the contamination canary (no dev material in the pck),
 which is real but says NOTHING about which engine went in. It prints that gap out loud and the final
-line reports content verification as PARTIAL rather than "passed". A verification that reports success
-without testing anything is worse than none, because it retires the suspicion. What actually guards
-Linux is --preset-config plus Godot's hard abort on a populated-but-missing template path.
-
-macOS currently has neither: it exports from the STOCK template because the published macOS artifact is
-not in a form the exporter can open (engine.lock.json → unpinned_presets.macos-client). That is a
-declared gap rather than an accident, and --preset-config macos-client prints it as KNOWN GAP.
+line reports content verification as PARTIAL rather than "passed". What actually guards those platforms is
+--preset-config plus Godot's hard abort on a populated-but-missing template path.
 
 Exit 0 on pass, 1 on any failure, 2 on a usage or lockfile problem. Never exits 0 having checked nothing:
 an empty patch list or an unknown preset is an error, not a pass.
@@ -70,6 +61,8 @@ import json
 import re
 import sys
 from pathlib import Path
+
+from lib.web_engine import WEB_LOCK, build_marker, wasm_has_marker
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -111,7 +104,7 @@ def sha256_of(path: Path) -> str:
 # raw ELF are correct. macOS does not: export_plugin.cpp calls unzOpen2() on custom_template/release and
 # reads `macos_template.app/` entries out of it. Verified against the 4.6.3 editor binary, which carries
 # "macos.zip", "macos_template.app/" and 'Could not find template app to export: "%s".' in that order.
-REQUIRED_FORM_BY_PLATFORM = {"windows": "pe", "linux": "elf", "macos": "macos_app_zip"}
+REQUIRED_FORM_BY_PLATFORM = {"windows": "pe", "linux": "elf", "linux-arm64": "elf", "macos": "macos_app_zip"}
 
 FORM_DESCRIPTION = {
     "pe": "a Windows PE executable",
@@ -362,7 +355,7 @@ def check_preset_config(lock: dict, preset: str, presets_path: Path) -> tuple[li
     if form_failures:
         return form_failures, True
 
-    patched = " (patched)" if entry.get("patched") else " (stock-equivalent: patches are windows-only)"
+    patched = " (patched)" if entry.get("patched") else " (carries no patch)"
     print(f"  ok: {preset} -> {rel}{patched}")
     print(f"      sha256 {actual[:16]}… matches engine.lock.json")
     print(f"      form {entry['template_form']} — {FORM_DESCRIPTION[entry['template_form']]}")
@@ -622,8 +615,7 @@ def check_binary(lock: dict, binary: Path, preset: str) -> tuple[list[str], bool
         # for proof the right engine went in. It is not, and cannot be — see the module docstring.
         print(f"  NOT CONTENT-VERIFIED: binary_markers['{preset}'] has no required marker, so nothing "
               f"above proves which engine template this binary was built from. None is possible: the "
-              f"patch set touches platform/windows/ only, so a patched and a stock template for this "
-              f"platform contain the same engine code.")
+              f"patches in this platform's template add no symbol or string that a stock one lacks.")
         print(f"      What covers this preset instead: --preset-config (the pinned template is configured "
               f"and its sha256 matches) plus Godot's hard abort on a missing template path.")
 
@@ -639,13 +631,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preset-config", action="append", metavar="PRESET", default=None,
                     help="verify a preset's custom_template/release points at the pinned template (repeatable)")
     ap.add_argument("--binary", type=Path, metavar="EXE", help="verify an exported binary carries the patch markers")
+    ap.add_argument("--web-wasm", type=Path, metavar="WASM", help="verify the linked browser module carries the engine marker")
     ap.add_argument("--preset", default="windows-client", help="which preset's markers to apply (default: windows-client)")
     ap.add_argument("--lockfile", type=Path, default=LOCKFILE)
     ap.add_argument("--export-presets", type=Path, default=EXPORT_PRESETS)
     args = ap.parse_args(argv)
 
-    if not args.patches and not args.audit_presets and not args.preset_config and args.binary is None:
-        ap.error("nothing to do: pass --patches, --audit-presets, --preset-config PRESET and/or --binary EXE")
+    if not (args.patches or args.audit_presets or args.preset_config or args.binary or args.web_wasm):
+        ap.error("nothing to do: pass --patches, --audit-presets, --preset-config PRESET, --binary EXE or --web-wasm WASM")
 
     lock = load_lock(args.lockfile)
     failures: list[str] = []
@@ -674,6 +667,21 @@ def main(argv: list[str] | None = None) -> int:
         binary_failures, content_verified = check_binary(lock, args.binary, args.preset)
         failures += binary_failures
         ran.append("binary content" if content_verified else "binary canary only")
+
+    if args.web_wasm is not None:
+        web_lock = load_lock(WEB_LOCK)
+        failures += check_patches(web_lock, WEB_LOCK.parent)
+        marker = build_marker(web_lock).encode("ascii")
+        try:
+            blob = args.web_wasm.read_bytes()
+        except OSError as exc:
+            failures.append(f"{args.web_wasm}: {exc}")
+        else:
+            if not wasm_has_marker(blob, marker):
+                failures.append(f"{args.web_wasm}: missing pinned engine marker in the WebAssembly data section")
+            if b"engine.lock.json" in blob:
+                failures.append(f"{args.web_wasm}: engine lockfile contamination canary found")
+        ran.append("web engine patches and linked Wasm marker")
 
     if failures:
         print()

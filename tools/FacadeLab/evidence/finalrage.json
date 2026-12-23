@@ -1,0 +1,311 @@
+{
+  "name": "finalrage",
+  "theme": "tideglass",
+  "variant": "lagoon",
+  "seed": 47,
+  "collisionHash": "852DDD536311C1212F26A1B7E01B2A9EB6631A97C388C146A026D8DBC62F4212",
+  "brushes": 34409,
+  "runs": 3331,
+  "rooms": 26,
+  "shellMs": 499.8646,
+  "Planes": 474,
+  "Windings": 1391,
+  "Covered": 33830,
+  "NotNearAir": 1434,
+  "Reserved": 9098,
+  "Obstructed": 27,
+  "MissingFace": 28,
+  "Small": 4885,
+  "sightOrEntityRejected": 24,
+  "quietSkipped": 46,
+  "accentCount": 26,
+  "OpeningsTested": 2,
+  "OpeningsClear": 2,
+  "routes": 26,
+  "rays": 234,
+  "spans": 144,
+  "multiSource": 30,
+  "bays": 300,
+  "singleton": 60,
+  "edit": {
+    "Key": "reef/-65536/0/-7168/-640/400/496/208",
+    "Radius": 18,
+    "preserved": 142,
+    "lost": 2,
+    "lostOutsideMask": 1,
+    "added": 3,
+    "accentChanges": 2
+  },
+  "baseline": {
+    "solveMs": 3491.0551,
+    "SolutionFingerprint": "26a4e497f369d12e23d955dc165c72a46d1f5fd98d2a00eab05735ed8bf143f7",
+    "wallPanels": 147,
+    "triangles": 90688,
+    "SummaryBadge": "Fair \u00B7 13 adjusted, 23 removed",
+    "sharedPieces": 660,
+    "sharedTriangles": 90923
+  },
+  "grammar": {
+    "choice": {
+      "medianMs": 0.024371875,
+      "medianBytes": 13680,
+      "times": [
+        0.0252,
+        0.024275,
+        0.404221875,
+        0.024371875,
+        0.024090625
+      ]
+    },
+    "geometry": {
+      "medianMs": 24.7627,
+      "medianBytes": 14678144,
+      "times": [
+        22.6108,
+        25.0714,
+        8.1952,
+        27.6469,
+        24.7627
+      ]
+    },
+    "digest": "D54ECFCC4DD43324C457124C7C7C8677A5BFA3707E32C154DE6D3F42ECB26168",
+    "triangles": 44854,
+    "distinct": 22,
+    "repeated": 0.09391996891996891,
+    "pairedArches": 39,
+    "dials": 32,
+    "tries": 252,
+    "misses": 20,
+    "changedOthers": 233,
+    "otherBays": 394,
+    "localRepair": {
+      "repaired": 252,
+      "repairChanges": 208,
+      "repairNeighbors": 468
+    },
+    "SummaryBadge": "Fair \u00B7 0 issues"
+  },
+  "wfc": {
+    "choice": {
+      "medianMs": 0.20081875,
+      "medianBytes": 34424,
+      "times": [
+        0.233453125,
+        0.04419375,
+        0.20081875,
+        0.05361875,
+        0.326565625
+      ]
+    },
+    "geometry": {
+      "medianMs": 29.142,
+      "medianBytes": 15137472,
+      "times": [
+        29.4859,
+        27.5994,
+        32.3566,
+        29.142,
+        20.115
+      ]
+    },
+    "digest": "40C65A5E9D3BFA05D16785D058F8E98A5B3914B2542F64204F4C8799B2F5E435",
+    "triangles": 45848,
+    "distinct": 35,
+    "repeated": 0.07420357420357421,
+    "pairedArches": 31,
+    "dials": 48,
+    "tries": 252,
+    "misses": 0,
+    "changedOthers": 342,
+    "otherBays": 468,
+    "localRepair": null,
+    "SummaryBadge": "Fair \u00B7 0 issues"
+  },
+  "cameras": [
+    {
+      "Kind": "door",
+      "Source": "feature 294",
+      "Eye": {
+        "X": 641.6,
+        "Y": 1098,
+        "Z": 170
+      },
+      "Target": {
+        "X": 608,
+        "Y": 888,
+        "Z": 179.2
+      },
+      "stats": {
+        "baseline": {
+          "visible": 11910,
+          "closer": 557
+        },
+        "grammar": {
+          "visible": 69940,
+          "closer": 615
+        },
+        "wfc": {
+          "visible": 69940,
+          "closer": 615
+        },
+        "dense": {
+          "visible": 79037,
+          "closer": 615
+        },
+        "edit": {
+          "visible": 69940,
+          "closer": 615
+        },
+        "unguarded": null
+      }
+    },
+    {
+      "Kind": "stairs",
+      "Source": "feature 20",
+      "Eye": {
+        "X": 953.92,
+        "Y": 466,
+        "Z": 110
+      },
+      "Target": {
+        "X": 928,
+        "Y": 304,
+        "Z": 114
+      },
+      "stats": {
+        "baseline": {
+          "visible": 59602,
+          "closer": 161
+        },
+        "grammar": {
+          "visible": 6715,
+          "closer": 0
+        },
+        "wfc": {
+          "visible": 6715,
+          "closer": 0
+        },
+        "dense": {
+          "visible": 22023,
+          "closer": 0
+        },
+        "edit": {
+          "visible": 6715,
+          "closer": 0
+        },
+        "unguarded": null
+      }
+    },
+    {
+      "Kind": "corner",
+      "Source": "walls 444 and 443",
+      "Eye": {
+        "X": 368.15982,
+        "Y": -131.64928,
+        "Z": 430
+      },
+      "Target": {
+        "X": 443,
+        "Y": -235,
+        "Z": 424
+      },
+      "stats": {
+        "baseline": {
+          "visible": 79681,
+          "closer": 0
+        },
+        "grammar": {
+          "visible": 245675,
+          "closer": 0
+        },
+        "wfc": {
+          "visible": 245675,
+          "closer": 0
+        },
+        "dense": {
+          "visible": 245675,
+          "closer": 0
+        },
+        "edit": {
+          "visible": 245675,
+          "closer": 0
+        },
+        "unguarded": null
+      }
+    },
+    {
+      "Kind": "room",
+      "Source": "room 1",
+      "Eye": {
+        "X": 312,
+        "Y": 312,
+        "Z": 430
+      },
+      "Target": {
+        "X": 398.80347,
+        "Y": -236.05518,
+        "Z": 399.48123
+      },
+      "stats": {
+        "baseline": {
+          "visible": 72178,
+          "closer": 183
+        },
+        "grammar": {
+          "visible": 139950,
+          "closer": 395
+        },
+        "wfc": {
+          "visible": 139950,
+          "closer": 395
+        },
+        "dense": {
+          "visible": 148647,
+          "closer": 395
+        },
+        "edit": {
+          "visible": 135646,
+          "closer": 395
+        },
+        "unguarded": null
+      }
+    },
+    {
+      "Kind": "detail",
+      "Source": "reef/-65536/0/-7168/-640/400/496/208",
+      "Eye": {
+        "X": 110.72,
+        "Y": 292.8,
+        "Z": 504
+      },
+      "Target": {
+        "X": 448,
+        "Y": 392,
+        "Z": 504
+      },
+      "stats": {
+        "baseline": {
+          "visible": 142984,
+          "closer": 0
+        },
+        "grammar": {
+          "visible": 288279,
+          "closer": 0
+        },
+        "wfc": {
+          "visible": 288279,
+          "closer": 0
+        },
+        "dense": {
+          "visible": 288279,
+          "closer": 0
+        },
+        "edit": {
+          "visible": 268300,
+          "closer": 0
+        },
+        "unguarded": null
+      }
+    }
+  ]
+}

@@ -58,6 +58,8 @@ public partial class EffectSystem : Node3D
     // Cache the name->class resolution so repeated emissions of the same effect don't re-run the classifier.
     private readonly Dictionary<string, EffectClass> _classCache = new(StringComparer.OrdinalIgnoreCase);
 
+    internal NativeWeaponFx? WeaponsFx { get; init; }
+
     /// <summary>Optional beam renderer: beam-class effects (lightning/arc/laser/pass) draw as a real beam
     /// between origin and the velocity end-point instead of a particle burst when this is set.</summary>
     public BeamRenderer? Beams { get; set; }
@@ -604,6 +606,7 @@ public partial class EffectSystem : Node3D
         // without this the first machinegun/shotgun/vortex shot compiles SYNC[surface+1 draw+1] mid-fight.
         if (Beams is not null)
             list.Add(Beams.BuildWarmupInstance());
+        WeaponsFx?.Warmup(list);
 
         // (engine-perf 2026-06-16) The gib limbs + brass casings render via the entity feed (cev.process) and are
         // otherwise un-warmed: the first combat death/shot first-instances their (mesh,material) pipeline mid-match
@@ -712,9 +715,14 @@ public partial class EffectSystem : Node3D
     /// <paramref name="color"/> tints the particles (QC eent_net_color override).
     /// Returns the created node (already added to the tree), or null if the name is empty/Null.
     /// </summary>
-    public Node3D? Spawn(string effectName, NVec3 origin, NVec3 velocity = default, float count = 1f, Color? color = null)
+    public Node3D? Spawn(string effectName, NVec3 origin, NVec3 velocity = default, float count = 1f, Color? color = null, ArcPath? path = null)
     {
+        using var spawnScope = VortexArena.Common.Diagnostics.Prof.Sample("effects.spawn");
         if (string.IsNullOrEmpty(effectName))
+            return null;
+
+        // Only ClientWorld installs this renderer. Legacy presentation uses its own effectinfo unmodified.
+        if (WeaponsFx?.Receive(effectName, origin, velocity, color, path) == true)
             return null;
 
         // (F9 wiring) cl_spawn_event_particles: the Base gate over the spawn-in flash (client/spawnpoints.qc
@@ -947,7 +955,7 @@ public partial class EffectSystem : Node3D
             tint = new Color(mid.X, mid.Y, mid.Z);
         }
         string name = request.Effect?.Name ?? request.EffectName;
-        return Spawn(name, request.Origin, request.Velocity, request.Count, tint);
+        return Spawn(name, request.Origin, request.Velocity, request.Count, tint, request.ArcPath);
     }
 
     /// <summary>Convenience: explosion at a Quake-space point (te_explosion analogue).</summary>

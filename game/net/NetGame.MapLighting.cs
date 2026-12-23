@@ -1,0 +1,356 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Godot;
+using VortexArena.Common.Diagnostics;
+using VortexArena.Decor;
+using VortexArena.Engine.Collision;
+using VortexArena.Formats.Lighting;
+using BspData = VortexArena.Formats.Bsp.BspData;
+using VortexArena.Formats.Vmap;
+using VortexArena.Game.Decor;
+using VortexArena.Game.Vmap;
+
+namespace VortexArena.Game.Net;
+
+public partial class NetGame
+{
+    private MapLighting _lighting;
+    private VmapLightmapAtlas? _mapAtlas;
+    private VmapDocument? _lightingDoc;
+    private (int Geometry, uint Session, uint Blocks, uint Decor, int Blend, bool Lit) _lightingRevision;
+    private CancellationTokenSource? _cancelLighting;
+    private Task<(VmapLightmapAtlas? Atlas, CompiledLight? Compiler, string Hash, string Message)>? _lightingJob;
+    private CompiledLight? _editorCompiler;
+    private VmapBakedCache? _openingCompilerCache;
+    private string? _previewHash;
+    private BspData? _runtimeCompilerWorld;
+    private BspData? LightingBsp => _editorCompiler?.World ?? _runtimeCompilerWorld ?? _bsp;
+    private bool _compilerRejected;
+    private ulong _snapshotAt;
+    private bool _ignoreLightCache;
+    private int _lightingGeneration;
+    private bool _themeLit;
+    private string? _beforeCollisionHash, _afterCollisionHash;
+
+    private BspCollisionBuilder.Result BuildInitialEditorCollision(VmapDocument doc)
+    {
+        // Collision can mint "*N" model keys. Accept the disk key only for the
+        // exact post-collision snapshot. Any later edit gets its own hash.
+        bool check = MapLighting.Read(doc).Path != LightingPath.Legacy;
+        _beforeCollisionHash = check ? (ReferenceEquals(doc, _vmapDoc) ? _vmapDocHash : null) ??
+            VmapBuildCache.ComputeDocumentHash(doc) : null;
+        var collision = EditorWorldCollision.Build(doc, _droppedSubmodels);
+        _afterCollisionHash = check ? VmapBuildCache.ComputeDocumentHash(doc) : null;
+        return collision;
+    }
+
+    private void CmdEditorLighting(IReadOnlyList<string> args)
+    {
+        if (_editor is not { Active: true, Document: { } doc } || doc.Worldspawn() is not { } world)
+        {
+            Log.Warn("editor_lighting requires an active editor with a worldspawn");
+            return;
+        }
+        string value = string.Join(" ", args.Skip(1));
+        if (!MapLighting.TryParse(value, out _))
+        {
+            Log.Info($"editor_lighting {MapLighting.Usage} (current {MapLighting.Read(doc)})");
+            return;
+        }
+        if (_editor.CommitOp(new SetEntityKeyOp(world.Id, MapLighting.Key, value)))
+        {
+            if (!_editor.LastOpDeferred) _editor.BumpGeometryVersion();
+            Log.Info($"[MapLighting] requested {value}. Save the map to keep the setting.");
+        }
+    }
+
+    private void BindModelGrid()
+    {
+        var grid = LightingBsp?.LightGrid;
+        // The prewarmed texture was built from the shipped .bsp, so it only fits that map's own grid.
+        _loadPrewarmer?.WaitLightGrid();
+        Client.ModelLighting.ApplyMap(grid,
+            grid is not null && ReferenceEquals(grid, _bsp?.LightGrid) ? _loadPrewarmer?.PreloadedLightGrid : null);
+        if (_render is not null && GodotObject.IsInstanceValid(_render) && _render.FakeShadows is not null)
+            _render.FakeShadows.Grid = grid;
+    }
+
+    private void ResetMapLighting()
+    {
+        CaptureGate.AtlasPending = false;
+        _cancelLighting?.Cancel();
+        _cancelLighting?.Dispose();
+        _cancelLighting = null;
+        _lightingJob = null;
+        _snapshotAt = 0;
+        _lightingDoc = null;
+        _mapAtlas = null;
+        _previewHash = null;
+        if (_editorCompiler != null)
+        {
+            _editorCompiler = null;
+            BindModelGrid();
+        }
+        _lighting = default;
+        _themeLit = false;
+        _lightingGeneration++;
+    }
+
+    // Polled inside the existing editor tick. A job never touches a mutable document,
+    // a Godot resource or the legacy global bake. Only the current job can publish.
+    private void SyncMapLighting(bool lit)
+    {
+        if (_editor?.Document is not { } doc) return;
+        var revision = (_editor.GeometryVersion, _editor.Session?.GeometryVersion ?? 0,
+            _editor.BlockVersion, doc.Decor.DecorVersion, _editor.BlendVersion, lit);
+        if (ReferenceEquals(doc, _lightingDoc) && revision == _lightingRevision)
+        {
+            if (_snapshotAt != 0 && Godot.Time.GetTicksMsec() >= _snapshotAt)
+                StartMapLightingJob(doc);
+            if (_lightingJob is { IsCompleted: true } done)
+            {
+                var result = done.GetAwaiter().GetResult();
+                _lightingJob = null;
+                _mapAtlas = result.Atlas;
+                _editorCompiler = result.Compiler;
+                _previewHash = result.Hash;
+                if (_editorCompiler != null)
+                    BindModelGrid();
+                else if (_lighting.Path == LightingPath.Q3Map2)
+                    _editorHudShell?.ShowStatusToast(result.Message, Editor.Hud.EditorTone.Warn, 7);
+                _lightingGeneration++;
+                Log.Info($"[MapLighting] {result.Message}");
+            }
+            return;
+        }
+
+        bool wasAuthored = _lighting.Path != LightingPath.Legacy;
+        var settings = lit ? MapLighting.Read(doc) : default;
+        if (!wasAuthored && settings.Path == LightingPath.Legacy)
+        {
+            _lightingDoc = doc;
+            _lightingRevision = revision;
+            return;
+        }
+        // Going from one theme to another: the theme supplied every light before and still does, so there is no
+        // baked atlas or job to discard. Resetting anyway would rebuild every map mesh on each theme click.
+        bool themeLit = ThemeReplacesLights(doc, settings);
+        var decorOnly = _lightingRevision;
+        decorOnly.Decor = revision.DecorVersion;
+        if (_themeLit && themeLit && settings == _lighting && ReferenceEquals(doc, _lightingDoc) && revision == decorOnly)
+        {
+            _lightingRevision = revision;
+            return;
+        }
+        ResetMapLighting();
+        _themeLit = themeLit;
+        _lightingDoc = doc;
+        _lightingRevision = revision;
+        _lighting = settings;
+        _editorLightmapAtlas = null;
+        _bakeAtlasNextBuild = _bakeShadowsNextBuild = false;
+        if (!wasAuthored)
+        {
+            EditorLightBake.Cancel();
+            EditorLightBake.End();
+            EditorLightBake.ClearFinished();
+            EditorLightBake.TakeFinishedAtlas();
+            EditorLightBake.CacheReset();
+        }
+        if (settings.Path == LightingPath.Legacy || themeLit)
+        {
+            _ignoreLightCache = false;
+            return;
+        }
+        if (settings.Path == LightingPath.Q3Map2)
+        {
+            _editorDecorRenderer?.Clear();
+            if (DecorRuntimePolicy.ShouldRenderDecoration(doc))
+            {
+                _editorHudShell?.ShowStatusToast("Generated decoration requires Enhanced or Original lighting.",
+                    Editor.Hud.EditorTone.Warn, 7);
+                return;
+            }
+        }
+        // Coalesce a drag before serializing a potentially large editable map.
+        _snapshotAt = Godot.Time.GetTicksMsec() + 240;
+    }
+
+    private void StartMapLightingJob(VmapDocument doc)
+    {
+        _snapshotAt = 0;
+        var settings = _lighting;
+        bool force = _ignoreLightCache;
+        _ignoreLightCache = false;
+        string? path = EditorBakePath();
+        string? diskHash = ReferenceEquals(doc, _preloadedEditorDoc) ? _beforeCollisionHash : null;
+        string? loadedHash = _afterCollisionHash;
+        var packaged = _openingCompilerCache;
+        string snapshot = VmapText.Write(doc);
+        _cancelLighting = new();
+        var token = _cancelLighting.Token;
+        Log.Info($"[MapLighting] {settings.Path} preview at {settings.Luxel} units");
+        _lightingJob = Task.Run<(VmapLightmapAtlas?, CompiledLight?, string, string)>(() =>
+        {
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                var copy = VmapText.Read(snapshot);
+                string current = VmapBuildCache.ComputeDocumentHash(copy);
+                string hash = diskHash != null && current == loadedHash ? diskHash : current;
+                VmapBakedCache? cached = null;
+                if (path != null && (!force || settings.Path == LightingPath.Q3Map2))
+                    VmapBuildCache.TryLoadBaked(VmapBuildCache.CacheDirFor(path), hash, out cached, out _);
+                if (settings.Path == LightingPath.Q3Map2)
+                {
+                    var compiler = CompiledLight.Load(copy, cached ?? packaged, hash);
+                    return (null, compiler, current, $"editor loaded q3map2 ({compiler.World.Faces.Length} faces)");
+                }
+                if (MapBake.Cached(cached, hash, settings) is { } atlas)
+                    return (atlas, null, current, "loaded native Enhanced atlas");
+                token.ThrowIfCancellationRequested();
+                var baked = new MapBake(copy).Bake(copy, token);
+                return (baked, null, current, $"native Enhanced preview, {baked.Charts.Count} charts");
+            }
+            catch (OperationCanceledException) { return (null, null, "", "cancelled"); }
+            catch (Exception e)
+            {
+                return (null, null, "", settings.Path == LightingPath.Q3Map2
+                    ? $"q3map2 unavailable. {e.Message}" : $"live fallback, bake failed. {e.Message}");
+            }
+        });
+    }
+
+    private string? EditorBakePath() => _resolvedVmap.IsFileSystemPath ? _resolvedVmap.Path : VmapService.FindPackage(_map);
+
+    // Returns false only when the saved document still needs a q3map2 bake.
+    private bool SaveMapLighting(VmapDocument doc, string path)
+    {
+        bool compatibility = MapLighting.Read(doc).Path == LightingPath.Q3Map2;
+        if (!compatibility && _mapAtlas is not { HasLightmapPages: true }) return true;
+        string hash = VmapBuildCache.ComputeDocumentHash(doc);
+        bool current = hash == _previewHash && ReferenceEquals(doc, _lightingDoc) && _editor != null &&
+            _lightingRevision == (_editor.GeometryVersion, _editor.Session?.GeometryVersion ?? 0,
+                _editor.BlockVersion, doc.Decor.DecorVersion, _editor.BlendVersion, true);
+        var compiler = current ? _editorCompiler : null;
+        if (compatibility && compiler == null)
+        {
+            // Save As must carry an unchanged bake even with preview turned off
+            // or while the editor's background reader is still pending.
+            if (!ReferenceEquals(doc, _preloadedEditorDoc) || hash != _afterCollisionHash ||
+                _beforeCollisionHash == null || DecorRuntimePolicy.ShouldRenderDecoration(doc)) return false;
+            VmapBakedCache? original = null;
+            if (EditorBakePath() is { } source)
+                VmapBuildCache.TryLoadBaked(VmapBuildCache.CacheDirFor(source), _beforeCollisionHash, out original, out _);
+            try { compiler = CompiledLight.Load(doc, original ?? _openingCompilerCache, _beforeCollisionHash); }
+            catch (Exception e)
+            {
+                Log.Warn($"[MapLighting] Could not transfer the original cache. {e.Message}");
+                return false;
+            }
+        }
+        else if (!current) return true;
+        string dir = VmapBuildCache.CacheDirFor(path);
+        VmapBuildCache.TryLoadBaked(dir, hash, out var existing, out _);
+        var cache = existing ?? new VmapBakedCache();
+        if (compiler != null) compiler.Store(cache);
+        else cache.SetBlob(VmapBakedCache.LightmapsBlob, _mapAtlas!.Serialize(), MapBake.BlobVersion);
+        VmapBuildCache.SaveBaked(dir, hash, cache);
+        return true;
+    }
+
+    // Reject stale or incomplete compiler assets before joining a match. Keep
+    // the editor usable so the author can repair and export an unfinished map.
+    private bool PrepareCompilerWorld()
+    {
+        _runtimeCompilerWorld = null;
+        if (_vmapDoc == null || IsEditorGametype || _dedicatedSlim ||
+            MapLighting.Read(_vmapDoc).Path != LightingPath.Q3Map2) return true;
+        try
+        {
+            if (DecorRuntimePolicy.ShouldRenderDecoration(_vmapDoc))
+                throw new InvalidDataException("Generated decoration requires Enhanced or Original lighting.");
+            var cache = LoadVmapBakedCache(_vmapDocHash!, out _);
+            _runtimeCompilerWorld = CompiledLight.Load(_vmapDoc, cache, _vmapDocHash!).World;
+            Log.Info($"[MapLighting] q3map2 compiler HIT ({_runtimeCompilerWorld.Faces.Length} faces, " +
+                $"{_runtimeCompilerWorld.Lightmaps.Length} pages, {_runtimeCompilerWorld.LightGrid?.CellCount ?? 0} probes)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _compilerRejected = true;
+            GD.PrintErr($"[MapLighting] Cannot play '{_map}' in q3map2 mode. {ex.Message}");
+            Callable.From(() =>
+            {
+                if (!IsInsideTree()) return;
+                if (_isHeadless || Menu.MenuCommand.Disconnect == null) GetTree()?.Quit(ExitMapNotFound);
+                else Menu.MenuCommand.Disconnect.Invoke();
+            }).CallDeferred();
+            return false;
+        }
+    }
+
+    private bool EditorSurfaceFilterActive() => _editor == null || _editor.IncludeToolBrushes ||
+        _editor.Visibility.HasKindFilters || _editor.Visibility.HiddenGroups.Count != 0 ||
+        _editor.Visibility.HasRegion || _editor.Visibility.ExplicitHiddenCount != 0;
+
+    private static bool ThemeReplacesLights(VmapDocument doc, MapLighting settings)
+        => settings.Path == LightingPath.Enhanced && DecorRuntimePolicy.ShouldRenderDecoration(doc)
+            && !doc.Decor.Recipe.KeepCustomLights;
+
+    private bool _hasRuntimeAtlas;
+
+    private VmapLightmapAtlas? RuntimeAtlas(VmapDocument doc, VmapBakedCache? cache, string hash, MapLighting settings)
+    {
+        if (settings.Path != LightingPath.Enhanced || ThemeReplacesLights(doc, settings)) return null;
+        if (MapBake.Cached(cache, hash, settings) is { } atlas)
+        {
+            Log.Info($"[MapLighting] native {settings.Path} atlas HIT ({atlas.Charts.Count} charts)");
+            return atlas;
+        }
+        Log.Warn($"[MapLighting] {settings.Path} cache miss, using native bake without compiler inputs");
+        try { return new MapBake(doc).Bake(doc, onLoad: true); }
+        catch (InvalidDataException e)
+        {
+            Log.Warn($"[MapLighting] live fallback. {e.Message}");
+            return null;
+        }
+    }
+
+    private void BindRuntimeLighting()
+    {
+        if (_mapRoot == null || _vmapDoc == null || IsEditorGametype ||
+            MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy) return;
+        var sun = GetNodeOrNull<DirectionalLight3D>("Sun");
+        if (sun != null && _hasRuntimeAtlas)
+            sun.LightCullMask &= ~EditorLighting.WorldLayerMask;
+        _mapRoot.GetNodeOrNull<DecorRenderer>("VmapRuntimeDecorRenderer")?.BindSceneAtmosphere(_worldEnv, sun);
+    }
+
+    private static void AddLiveLights(Node3D root, VmapDocument doc, MapLighting settings)
+    {
+        if (settings.Path != LightingPath.Enhanced || ThemeReplacesLights(doc, settings)) return;
+        int index = 0;
+        foreach (var e in MapEmitter.Read(doc).Where(e => e.LiveOmni).Take(settings.Lights))
+        {
+            bool shadow = index++ < settings.Shadows;
+            var light = new OmniLight3D
+            {
+                Position = new(e.Origin.X, e.Origin.Z, -e.Origin.Y),
+                LightColor = new Color(e.Color.X, e.Color.Y, e.Color.Z).LinearToSrgb(),
+                LightEnergy = .4f, LightSpecular = .35f,
+                OmniRange = Math.Clamp(MathF.Sqrt(e.Photons) * .36f, 48, 1200),
+                OmniAttenuation = 1.65f, ShadowEnabled = shadow,
+                // Lights outside the shadow budget illuminate models only.
+                LightCullMask = shadow ? 0xFFFFFu : 0xFFFFFu & ~EditorLighting.WorldLayerMask,
+                DistanceFadeEnabled = true, DistanceFadeBegin = 1800, DistanceFadeLength = 600,
+            };
+            if (shadow) EnhancedShadows.Local(light, settings);
+            root.AddChild(light);
+        }
+    }
+}

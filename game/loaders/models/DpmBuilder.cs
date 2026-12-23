@@ -253,8 +253,7 @@ public static class DpmBuilder
                 arrays[(int)Mesh.ArrayType.Index] = pm.Indices;
 
                 var arrayMesh = new ArrayMesh();
-                arrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-                GC.KeepAlive(arrays);
+                arrayMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
 
                 Material? material = assets?.ResolveModelMaterial(pm.ShaderName);
                 if (material is not null)
@@ -519,8 +518,7 @@ public static class DpmBuilder
         arrays[(int)Mesh.ArrayType.Index] = indices;
 
         var arrayMesh = new ArrayMesh();
-        arrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-        GC.KeepAlive(arrays);
+        arrayMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
 
         Material? material = assets?.ResolveModelMaterial(mesh.ShaderName);
         if (material is not null)

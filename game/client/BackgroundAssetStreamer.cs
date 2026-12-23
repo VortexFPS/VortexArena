@@ -322,7 +322,13 @@ public partial class BackgroundAssetStreamer : Node
             Monitor.PulseAll(WorkGate);
         }
         foreach (Thread worker in workers)
-            worker.Join();
+        {
+            // With thread_model=1 (--render-thread safe, --no-render-thread) this thread is the one that runs
+            // queued RenderingServer calls. A worker that needs an answer from one waits for us, so a plain
+            // Join would hang the exit. Keep the queue moving while the job finishes.
+            while (!worker.Join(1))
+                RenderingServer.ForceSync();
+        }
         if (workers.Length != 0)
             GD.Print($"[Streamer] joined {workers.Length} workers ({active} active at shutdown)");
     }

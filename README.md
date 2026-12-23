@@ -31,7 +31,7 @@ Download a complete `.zip` for your platform from **[GitHub Releases](https://gi
 
 ### 3. Build and Run from Source with `./vx`
 
-If you want to run the latest code or build on an unsupported architecture (such as `ppc64le`), the repository includes **`./vx`** (`vx.cmd` on Windows) to set everything up for you. You only need Git and the **[.NET 8+ SDK](https://dotnet.microsoft.com/download)** installed first.
+If you want to run the latest code or build on an unsupported architecture (such as `ppc64le`), the repository includes **`./vx`** (`vx.cmd` on Windows) to set everything up for you. You only need Git and the **[.NET 10+ SDK](https://dotnet.microsoft.com/download)** installed first.
 
 ```bash
 git clone --filter=blob:none https://github.com/VortexFPS/VortexArena.git

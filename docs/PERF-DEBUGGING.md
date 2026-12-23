@@ -6,6 +6,8 @@ For movement or networking symptoms, see **[NET-DEBUGGING.md](NET-DEBUGGING.md)*
 
 ---
 
+For paired runs on maps saved by the editor, see [Profile the Windows release](PROCEDURAL-DECORATION.md#profile-the-windows-release). Use explicit `.vmap` paths and the `Original` or `Themed` value of `-MapArm`. An ordinary map name can resolve to the original compiled BSP.
+
 ## Quickstart
 
 Always capture performance measurements on a **release export** (`./vx export` + `tools/perf-run.*`), never on a Debug editor run—debug builds have different JIT/assertion overhead and are watermarked `DEBUG-BUILD`.
@@ -25,7 +27,7 @@ python tools\perf-report.py                                # re-print summary fo
 
 ```bash
 ./vx setup --profile dev
-./vx engine --editor                 # needed for macos-client stock templates only
+./vx engine                          # the pinned export templates
 ./vx export --preset linux-client    # or macos-client
 PERF_MAP=stormkeep PERF_BOTS=2 tools/perf-run.sh baseline 35
 PERF_PRESET=space-elevator tools/perf-run.sh se 40
@@ -113,6 +115,7 @@ Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `c
 5. **Never compare captures across different machines:** `tools/perf-baselines/` is recorded on the reference Windows RTX 3080 machine. On Linux/macOS, capture both baseline and candidate arms locally instead (`tools/perf-smoke.sh` enforces this).
 6. **Headless Linux `xvfb-run` readback overhead:** On display-less NVIDIA Linux hosts, `xvfb-run` copies every presented frame back to X11 (~6 ms at 1080p vs near-zero at 320×180). Measure CPU work at `--cvar vid_width 320 --cvar vid_height 180` and GPU cost from the `gpu` column at 1080p.
 7. **Smoothness / wobble vs. hitches:** Use `cl_motion_trace 1` + `tools/wobble-detect.py` (or `./vx wobble`) to detect frame-pacing wobble by comparing engine-reported `delta` against independent wall-clock QPC timestamps (Windows also joins PresentMon display timestamps).
+8. **A shader can keep lamp shadows from being reused:** If `TIME` appears in a shader together with a write to `VERTEX` or a `discard`, Godot redraws the shadow map of every lamp that reaches the mesh in every frame. See [what keeps the live shadows cheap](LIGHTING-QUALITY.md#what-keeps-the-live-shadows-cheap).
 
 ---
 
@@ -126,6 +129,20 @@ Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `c
 | `./vx perf-smoke` (`tools/perf-smoke.*`) | Pre-merge perf gate: headless `ServerTickPerfBench` budgets + optional `--live` (`catharsis`) and `--heavy` (`space-elevator` + `solarium`, 10 bots) captures |
 | `dotnet test --filter PerfBench` | Headless micro-benchmarks (`NetSnapshotPerfBench`, `TracePerfBench`, `ServerTickPerfBench`, `BotPerfBench`) |
 | `dotnet-counters` | Live managed allocation rate & GC monitoring on a running Godot PID |
+
+### Measuring the first bot spawn
+
+In the frame CSV, find the first row with a positive `bot_spawn_ms` and check the following
+rows for `bot_think_ms`. This works even when the frame is below the hitch threshold. The
+roster update (`bot_roster_ms`) includes automatic spawning. Spawning includes player
+creation, joining the match, and registering the bot brain (`bot_connect_ms`). The first
+decision runs during movement. Its navigation time includes the initial search for
+reachable waypoints (`bot_seed_ms`). These times overlap, so compare them individually.
+
+Release exports precompile the simulation libraries together in `VortexArena.r2r.dll`
+on ReadyToRun targets. Keep the native image and its component assemblies from the
+same build when comparing exports. A runtime trace can reveal first-use compilation
+in `ClientManager.Spawn` and `BotBrain.ThinkProduce` if the image is missing or stale.
 
 ### Sampling managed stacks on release exports (.NET EventPipe)
 

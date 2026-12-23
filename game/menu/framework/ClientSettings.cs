@@ -508,6 +508,8 @@ public static class ClientSettings
         // calls/frame and distant on-screen ones refresh at half rate; the local player is never culled and
         // the locomotion clock always runs (fresh pose on re-entry). `cl_pose_cull 0` restores full-rate.
         c.Register("cl_pose_cull", "1");
+        c.Register("cl_player_locomotion_blend", "0.11", CvarFlags.None,
+            "Seconds to blend player movement changes (0 to 0.3). Weapon actions keep their shorter transition.");
         // (perf 2026-11-19) The HUD's redraw cap - see HudManager.RedrawIntervalTicks.
         c.Register("hud_redraw_maxfps", "0", CvarFlags.None,
             "how often a HUD panel may be redrawn per second when the game renders faster than that: 0 follows the display's refresh rate, a negative value redraws every frame; the crosshair is never capped");

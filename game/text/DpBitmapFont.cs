@@ -251,5 +251,6 @@ public static class DpBitmapFont
         Godot.Collections.Array<Font> fallbacks = new();
         foreach (FontFile face in faces) fallbacks.Add(face);
         font.Fallbacks = fallbacks;
+        GC.KeepAlive(fallbacks);   // see EngineCollections
     }
 }

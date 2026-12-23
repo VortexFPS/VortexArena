@@ -8,9 +8,9 @@ namespace VortexArena.Common;
 /// What this build calls itself — the one place the game's version string is derived.
 ///
 /// <para>Stamped from the assembly's <see cref="AssemblyInformationalVersionAttribute"/>, which SourceLink
-/// fills with <c>&lt;version&gt;+&lt;commit sha&gt;</c> and which CI can override wholesale
-/// (<c>-p:InformationalVersion=…</c>) with no new plumbing. A local build therefore reports its actual
-/// commit rather than pretending to be a release.</para>
+/// fills with <c>&lt;version&gt;+&lt;commit sha&gt;</c>. The version is <c>0.0.0-dev</c> unless
+/// <c>tools/stamp-version.py</c> wrote a real one before the build, which the release workflow does. A local
+/// build therefore reports its actual commit rather than pretending to be a release.</para>
 ///
 /// <para>Upstream's counterpart is the <c>g_xonoticversion</c> cvar, whose shipped value is the literal
 /// string <c>git</c> — a placeholder their release tooling substitutes at package time. That is no use as a
@@ -20,7 +20,7 @@ namespace VortexArena.Common;
 public static class BuildInfo
 {
     /// <summary>
-    /// The build string, e.g. <c>1.0.0+a3c3c25a</c> (release builds: just <c>1.2.3</c>). Safe to embed in a
+    /// The build string, e.g. <c>0.0.0-dev+a3c3c25a</c>, or <c>0.2.0-alpha+a3c3c25a</c> in a release. Safe to embed in a
     /// Darkplaces infostring and in the colon-separated <c>qcstatus</c> line — see <see cref="Sanitize"/>.
     /// </summary>
     public static string Version { get; } = Resolve();

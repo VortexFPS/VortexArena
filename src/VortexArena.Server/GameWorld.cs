@@ -1537,7 +1537,7 @@ public sealed class GameWorld
         }
 
         // Voting: a passed vote runs its command back through the command bus; voter count = connected humans.
-        Voting.SetVoterCountSource(() => Clients.PlayerCount);
+        Voting.SetVoterCountSource(() => Clients.HumanCount);
         Voting.VotePassed = cmd => Commands.Execute(cmd, isServerConsole: true);
         Voting.Roster = () => Clients.Players;
         Voting.FindPlayer = FindPlayerByNameOrIndex;
@@ -3097,6 +3097,11 @@ public sealed class GameWorld
         // (or is force-respawned with g_forced_respawn). The input was already dequeued/acked above.
         if (p.IsDead && !p.IsObserver)
         {
+            // Playermodel lean: a corpse carries no lean (QC lean_players: "Don't lean dead players, which
+            // causes them to spin all over the place"). Dead players never reach OnPlayerPostThink's lean
+            // step, so clear the networked offset + working state here.
+            p.LeanAngles = Vector3.Zero;
+            p.LeanDmgForce = Vector3.Zero;
             if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandbox)
                 sandbox.DriveDrag(p, held: false, Simulation.FrameTime);
             // SimulationLoop excludes clients from its MOVETYPE pass. Advance the corpse here
@@ -3209,6 +3214,11 @@ public sealed class GameWorld
             OnPlayerPostThink(p, input);
     }
 
+    /// <summary>The g_leanplayer_* cvar pack, re-read once per tick (guarded by <see cref="_leanCfgTime"/>)
+    /// instead of six facade lookups per player per tick.</summary>
+    private PlayerLean.Config _leanCfg;
+    private float _leanCfgTime = -1f;
+
     /// <summary>
     /// QC <c>PlayerPostThink</c> + <c>player_regen</c> (the Godot-free slice): per-player post-move
     /// bookkeeping run every tick — drowning (air timer + drown damage), health/armor/fuel regen+rot,
@@ -3232,6 +3242,31 @@ public sealed class GameWorld
 
         ServerPlayerState st = PlayerStates.Of(p);
         bool gameStopped = GameStopped || Time < GameStartTime;
+
+        // Playermodel lean (the recovered mirceakitsune/lean_players branch — see PlayerLean.cs): recompute
+        // the render-only lean offset from this tick's velocity + damage state. Runs for humans AND bots
+        // (both funnel through PostThink); the offset is networked via EntityField.Lean and composed onto the
+        // body basis client-side — never fed back into aim/physics (the original's dead-spin feedback bug).
+        using (Prof.Sample("mp.lean"))
+        {
+            if (_leanCfgTime != Time)
+            {
+                _leanCfgTime = Time;
+                _leanCfg = new PlayerLean.Config(
+                    Api.Cvars.GetFloat("g_leanplayer_acceleration"),
+                    Api.Cvars.GetFloat("g_leanplayer_acceleration_fade"),
+                    Api.Cvars.GetFloat("g_leanplayer_acceleration_max"),
+                    Api.Cvars.GetFloat("g_leanplayer_damage"),
+                    Api.Cvars.GetFloat("g_leanplayer_damage_fade"),
+                    Api.Cvars.GetFloat("g_leanplayer_damage_max"));
+            }
+            var lean = PlayerLean.Step(
+                p.Velocity, p.Angles.Y, p.LeanAvgVel, p.LeanDmgLoc, p.LeanDmgForce, p.IsDead, _leanCfg,
+                Simulation.FrameTime);
+            p.LeanAngles = lean.Offset;
+            p.LeanAvgVel = lean.AvgVel;
+            p.LeanDmgForce = lean.DmgForce;
+        }
 
         // QC GetPressedKeys (server/client.qc:1767), called from PlayerPostThink: compute the player's held-button
         // bitset from this tick's move command and store it in the networked PRESSED_KEYS stat (Player.PressedKeys)
@@ -5043,10 +5078,11 @@ public sealed class GameWorld
 
             // QC MapVote_Think → GameTypeVote_Start: when sv_vote_gametype is set, run a pre-map gametype
             // ballot before starting the map vote. (sv_vote_gametype defaults to 0, so this is opt-in.)
-            if (Cvars.Bool("sv_vote_gametype") && Clients.PlayerCount > 0 && !_gametypeVoteApplied)
+            // Only real (non-bot) clients can vote (QC FOREACH_CLIENT(IS_REAL_CLIENT(it))).
+            if (Cvars.Bool("sv_vote_gametype") && Clients.HumanCount > 0 && !_gametypeVoteApplied)
             {
                 string currentGt = GameType?.NetName ?? DefaultGameType;
-                MapVote.StartGametype(Clients.PlayerCount, currentGt);
+                MapVote.StartGametype(Clients.HumanCount, currentGt);
                 if (MapVote.Finished)
                 {
                     // Degenerate: 0 or 1 available gametypes — apply immediately and fall through to map vote.
@@ -5065,7 +5101,7 @@ public sealed class GameWorld
         // ---- a vote is running: tick it and apply when it finishes ----
         if (MapVote.Running)
         {
-            MapVote.Tick();
+            MapVote.Tick(Clients.HumanCount);
             return;
         }
         if (MapVote.Finished && !_mapChangeApplied)
@@ -5155,7 +5191,7 @@ public sealed class GameWorld
     private void StartMapVoteOrRotation()
     {
         int requestedMaps = Cvars.Int("g_maplist_votable");
-        if (requestedMaps > 0 && Clients.PlayerCount > 0)
+        if (requestedMaps > 0 && Clients.HumanCount > 0)
         {
             Rotation.Init(MapName);
             var ballot = Rotation.BuildBallot(MapVoting.MapSlotLimit(requestedMaps, Cvars.Bool("g_maplist_votable_abstain")));
@@ -5167,7 +5203,7 @@ public sealed class GameWorld
                 var suggestions = Commands.MapSuggestions
                     .Select(s => (s.Map, s.Suggester))
                     .ToList();
-                MapVote.Start(ballot, Clients.PlayerCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
+                MapVote.Start(ballot, Clients.HumanCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
                 return; // the vote runs; Tick resolves it on the next frame
             }
             // a degenerate ballot (0/1 candidate) — fall through to the rotation pick.
@@ -5962,7 +5998,7 @@ public sealed class GameWorld
     /// GET_GAMETYPE_EXTENSION, waypoints.qc:1314), falling back to the base name; same fallback for the
     /// <c>.cache</c> (skips the O(N²) AutoLink) and <c>.hardwired</c> companions. With no file (or no
     /// ConfigReader at all) <see cref="Bot.WaypointNetwork.ForMap"/> auto-generates a graph from the spawned
-    /// map entities so bots still roam. Called ONCE by the population on the first frame with bots present.
+    /// map entities so bots still roam. Called once per map at host startup or on first demand.
     /// </summary>
     internal Bot.WaypointNetwork LoadWaypointNetwork()
     {

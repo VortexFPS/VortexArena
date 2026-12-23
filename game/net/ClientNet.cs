@@ -112,6 +112,9 @@ public sealed class ClientNet : IDisposable
     public WarpFrame ViewFrame => UseClientMovement ? _reconciler.Predicted.WarpFrame : _serverState.WarpFrame;
     public bool NoLerp;
     public float RenderNow;
+    // Positions, body angles, lean and action clips share one presentation time.
+    // Sampling at LatestServerTime always returns the newest endpoint.
+    public float PlayerRenderTime => NoLerp ? LatestServerTime : RenderNow;
     private NVec3 _ownerOrigin, _ownerVelocity;
     private float _ownerTime = -1f;
 
@@ -324,12 +327,13 @@ public sealed class ClientNet : IDisposable
         public readonly NVec3 ColorMin;
         public readonly NVec3 ColorMax;
         public readonly bool FirstPersonCasing;
+        public readonly ArcPath? ArcPath;
         public readonly MuzzleFlashSource Flash;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
 
         public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
-            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default)
+            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default, ArcPath? arcPath = null)
         {
             Effect = effect;
             EffectName = effectName;
@@ -339,6 +343,7 @@ public sealed class ClientNet : IDisposable
             ColorMin = colorMin;
             ColorMax = colorMax;
             FirstPersonCasing = firstPersonCasing;
+            ArcPath = arcPath;
             Flash = flash;
         }
     }
@@ -1809,7 +1814,7 @@ public sealed class ClientNet : IDisposable
             RemoteEntity re = GetOrCreateRemote(netId);
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
-            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles };
+            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles, Lean = s.Lean };
             re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager);
             re.LastServerTime = serverTime;
         }
@@ -1862,15 +1867,20 @@ public sealed class ClientNet : IDisposable
     /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false when interpolation is disabled
     /// or there is no sample.
     /// Interpolate slightly behind the latest server time for smoothness; here <paramref name="now"/> is
-    /// typically <see cref="LatestServerTime"/> (a one-snapshot delay falls out of the two-snapshot lerp).
+    /// typically <see cref="RenderNow"/>. Passing <see cref="LatestServerTime"/> selects the newest pose.
     /// </summary>
     public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles)
+        => SampleRemote(netId, now, out origin, out angles, out _);
+
+    /// <inheritdoc cref="SampleRemote(int, float, out NVec3, out NVec3)"/>
+    public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles, out NVec3 lean)
     {
         if (NoLerp)
         {
             // DP cl_nolerp 1: no two-snapshot interpolation — callers fall back to the raw newest state.
             origin = default;
             angles = default;
+            lean = default;
             return false;
         }
         if (_remotes.TryGetValue(netId, out RemoteEntity? re) && re.Interp.HasData)
@@ -1878,10 +1888,12 @@ public sealed class ClientNet : IDisposable
             Snapshot s = re.Interp.Sample(now);
             origin = s.Origin;
             angles = s.Angles;
+            lean = s.Lean;
             return true;
         }
         origin = default;
         angles = default;
+        lean = default;
         return false;
     }
 
@@ -2020,9 +2032,11 @@ public sealed class ClientNet : IDisposable
         if (br.BadRead)
             return;
 
+        ArcPath? path = (flags & ArcPathWire.Flag) != 0 && trail
+            ? ArcPathWire.Read(ref br, origin, velocity) : null;
         bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
         EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
-            colorMin, colorMax, firstPersonCasing, flash));
+            colorMin, colorMax, firstPersonCasing, flash, path));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.

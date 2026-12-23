@@ -14,7 +14,7 @@ For specialized topics, see:
 
 ## Toolchain Resolution
 
-You only need Git and the **.NET 8.0+ SDK** installed system-wide (`global.json` pins `8.0.0` with `rollForward: latestMajor`). Run `./vx setup` (`.\vx.cmd setup` on Windows) to download the pinned **Godot 4.6.3 (.NET)** editor into `.godot-bin/`, fetch compiled maps into `data/maps/`, and fetch the pinned export templates.
+You only need Git and the **.NET 10.0+ SDK** installed system-wide (`global.json` pins `10.0.100` with `rollForward: latestMajor`). Run `./vx setup` (`.\vx.cmd setup` on Windows) to download the pinned **Godot 4.6.3 (.NET)** editor into `.godot-bin/`, fetch compiled maps into `data/maps/`, and fetch the pinned export templates.
 
 Every script resolves Godot through `tools/lib/find-godot.sh` (and `tools/lib/Find-Godot.ps1` / `tools/vx/Env.cs`) in this order:
 
@@ -119,7 +119,7 @@ Normal development uses prebuilt binaries downloaded by `./vx setup` and `./vx e
 2. **You are modifying a patch** in `tools/engine-patches/` and testing it locally before CI.
 3. **You are rehearsing a Godot engine upgrade.**
 
-`./vx build-engine` mirrors `.github/workflows/build-engine-template.yml`—same upstream tag, patches, scons flags, and verification checks:
+`./vx build-engine` mirrors the `build-templates` workflow in [VortexEngine](https://github.com/VortexFPS/VortexEngine)—same upstream tag, patches, scons flags, and verification checks:
 
 ```bash
 ./vx build-engine --dry-run                    # inspect the plan without running anything
@@ -170,6 +170,7 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `--quit-after-seconds <s>` | Auto-quit after `s` seconds; implies `--no-save-config` and writes frame-time stats to `logs/bench-last.txt` |
 | `--no-save-config` | Prevent saving `~/XonData/config.cfg` on exit |
 | `+<command> [args]` | Execute a console command at boot (runs last; e.g. `+toggleconsole`, `+exec test.cfg`) |
+| `--fx-demo shockwave_attack` | Preview the native Compression pulse along the aim line on a local map. The separate Shockwave weapon is reserved for future use. |
 | `--screenshot <path>` | Capture a windowed frame PNG after settling (`--screenshot-frames N`, default 90) and quit |
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
 | `--check-models` | Build every shipped `.md3`, list any that would draw nothing, and exit (0 = all fine). Works headless; `ci/ci.sh` runs it |
@@ -200,6 +201,24 @@ A healthy boot reports zero `ERROR:`, `SCRIPT ERROR`, or `Unhandled exception` l
 ---
 
 ## Visual QA
+
+### Native weapon effects
+
+Run `./vx run debug --host stormkeep --bots 0 --fx-demo shockwave_attack` to see Compression.
+The pulse travels for 150 milliseconds, stops at the first wall within 970 units, and repeats every
+850 milliseconds. This demo leaves the Shotgun and its damage unchanged.
+
+For a gameplay check, fire Arc at a distant surface and turn back and forth. Its core follows the
+server trace. The trace moves by up to 1.8 units under steady aim and retains the previous sweep
+distance in turns. Extra strands and forks are decorative. Fire Vortex for an instant rail and Electro
+for the bolt, orb and combo. Hold Crylink primary to spread the spikes, then release before they
+hit a wall. A confirmed join produces a single violet crystal burst at convergence. A secondary
+hit that triggers chain detonation flashes pink between the participating spikes.
+
+These effects run in native matches. Their lights follow `r_shadow_realtime_dlight` and the
+dynamic light budget. Legacy mode keeps its original effects.
+
+### General visual checks
 
 Godot's headless renderer produces blank images, so rendering verification is split into two layers:
 

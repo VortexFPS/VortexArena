@@ -457,7 +457,9 @@ public sealed class Crylink : Weapon
                 // join, then a separate sparkle at the meeting point scaled by n/shots.
                 EmitImpact(head, info.Secondary, info.Bal.JoinExplodeForce == 0f
                     ? head.Origin + 2f * Vector3.UnitZ : WeaponSplash.ImpactOrigin(head));
-                EffectEmitter.Emit("CRYLINK_JOINEXPLODE", self.Origin, Vector3.Zero, (int)MathF.Round(scale));
+                // This is one confirmed join, even when fewer than half of the volley survived.
+                // Its damage still scales with the number of live spikes.
+                EffectEmitter.Emit("CRYLINK_JOINEXPLODE", self.Origin);
             }
             Api.Entities.Remove(self);
         };
@@ -554,6 +556,9 @@ public sealed class Crylink : Weapon
             // attacker and the original toucher as directhitentity.
             WeaponSplash.RadiusDamage(e, e.Origin, a * damage, a * edge, radius, realOwner, RegistryId, a * force,
                 directHit: directHit, accuracyWeapon: this, deathTag: deathType);
+            // Only actual chain members get a bridge. Send the two live positions before
+            // removal using the by-name event, without changing the sorted effect registry.
+            EffectEmitter.EmitByEffectInfoName("crylink_linkexplode", except.Origin, e.Origin);
             EmitImpact(e, secondary, WeaponSplash.ImpactOrigin(e));
             e.Touch = null; e.Think = null;
             Api.Entities.Remove(e);

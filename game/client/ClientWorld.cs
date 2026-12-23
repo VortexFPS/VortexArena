@@ -432,7 +432,7 @@ public partial class ClientWorld : Node3D
     /// model/colors (overrides inert). NetGame wires it; a pure demo leaves it null.</summary>
     public Func<AppearanceContext?>? AppearanceProvider { get; set; }
 
-    /// <summary>[W14b LI3] Host-set accessor for the current SERVER clock time (<see cref="ClientNet.LatestServerTime"/>)
+    /// <summary>[W14b LI3] Host-set accessor for the player render time (<see cref="ClientNet.PlayerRenderTime"/>)
     /// — the clock the networked <c>Entity.AnimActionTime</c> (the upper-body action start) is stamped on, so the
     /// torso-action overlay computes the right play phase (<c>now − start</c>). NetGame wires it; null (a pure demo /
     /// the smoke harness) uses the local locomotion and death clocks.</summary>
@@ -469,7 +469,9 @@ public partial class ClientWorld : Node3D
 
     public override void _Ready()
     {
-        Effects = new EffectSystem { Name = "Effects" };
+        var weapons = new NativeWeaponFx { Name = "NativeWeaponFx" };
+        AddChild(weapons);
+        Effects = new EffectSystem { Name = "Effects", WeaponsFx = weapons };
         AddChild(Effects);
         // The host set Assets before AddChild (so before this _Ready), when Effects was still null; now that it
         // exists, push the particlefont/effectinfo loaders into it so the real sprites/decals are used.
@@ -583,7 +585,7 @@ public partial class ClientWorld : Node3D
         _frustumProbe = new FrustumProbe { Name = "FrustumProbe" };
         AddChild(_frustumProbe);
 
-        // Central C# frame pump for all 16 child renderers (exact tree order, zero per-child Godot _Process
+        // Central C# frame pump for all 17 child renderers (exact tree order, zero per-child Godot _Process
         // native->managed crossings, and ticked AFTER cw.process closes so FrameProfiler stays non-overlapping).
         Effects.SetProcess(false);
         Projectiles.SetProcess(false);
@@ -652,9 +654,9 @@ public partial class ClientWorld : Node3D
     // =================================================================================================
 
     /// <summary>A networked particle effect fired at a point (Send_Effect). Names are EFFECT_* or effectinfo.</summary>
-    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null)
+    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null, ArcPath? path = null)
     {
-        Effects.Spawn(name, origin, velocity, count, color);
+        Effects.Spawn(name, origin, velocity, count, color, path);
     }
 
     /// <summary>Effect fired from a decoded <see cref="EffectRequest"/> (the wire form).</summary>
@@ -860,6 +862,10 @@ public partial class ClientWorld : Node3D
             return node;
         return null;
     }
+
+    internal bool DrivesWeaponSwitch(int ownerIndex) =>
+        _playerModels.TryGetValue(ownerIndex, out var player) && GodotObject.IsInstanceValid(player)
+        && player.DrivesWeaponSwitch;
 
     /// <summary>Invalidate the cached mesh list for <paramref name="entityIndex"/> so newly attached or swapped
     /// child models (such as a third-person held weapon under <c>tag_weapon</c>) join the lighting, tint, and
@@ -1460,6 +1466,7 @@ public partial class ClientWorld : Node3D
         // live action overlay in a demo without snapshots.
         float serverNow = ServerTimeProvider?.Invoke() ?? float.NaN;
         float blendTime = CvarF("cl_nolerp", 0f) != 0f ? 0f : CvarF("cl_lerpanim_maxdelta_framegroups", 0.05f);
+        float moveBlend = Mathf.Clamp(CvarF("cl_player_locomotion_blend", 0.11f), 0f, 0.3f);
         Godot.Vector3 viewG = ListenerPos();
         using (FrameProfiler.Scope("cw.players"))
         foreach (PlayerModel pm in _playerModels.Values)
@@ -1479,7 +1486,7 @@ public partial class ClientWorld : Node3D
                 float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                 pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
                 pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow,
-                    hidden: !wantVisible || !pvsVisible || frustumHidden, blendTime: blendTime);
+                    hidden: !wantVisible || !pvsVisible || frustumHidden, blendTime: blendTime, moveBlend: moveBlend);
                 _cosmetics.Drive(e, pm);
             }
         }
@@ -1533,12 +1540,13 @@ public partial class ClientWorld : Node3D
         }
         } // cw.process
 
-        // Pump DpFrame + ClientWorld's 16 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
+        // Pump DpFrame + ClientWorld's 17 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
         // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
         if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
         Effects.TickFrame(delta);
         Effects.TickChildren(delta);
         Projectiles.TickFrame(delta);
+        Effects.WeaponsFx?.TickFrame(delta);
         Lasers.TickFrame(delta);
         _lightBudget.TickFrame(delta);
         DynamicLights.TickFrame(delta);
@@ -3154,6 +3162,7 @@ public partial class ClientWorld : Node3D
             string name = request.Effect?.Name ?? request.EffectName;
             NVec3 origin = request.Origin;
             NVec3 velocity = request.Velocity;
+            ArcPath? path = request.ArcPath;
             int count = request.Count;
             Color? tint = null;
             if (request.ColorMin != default || request.ColorMax != default)
@@ -3166,7 +3175,7 @@ public partial class ClientWorld : Node3D
             Callable.From(() =>
             {
                 if (GodotObject.IsInstanceValid(world))
-                    world.Effects.Spawn(name, origin, velocity, count, tint);
+                    world.Effects.Spawn(name, origin, velocity, count, tint, path);
             }).CallDeferred();
         }
     }

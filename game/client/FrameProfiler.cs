@@ -87,7 +87,7 @@ public partial class FrameProfiler : CanvasLayer
           "portal.render", "cw.warpmodels",
           // (M2/M3) the newer client render nodes: nade-orb followers + dynamic-light spawns — scoped so their
           // per-frame CPU is attributed instead of leaking into proc:other.
-          "nadeorbs", "dynlights",
+          "nadeorbs", "dynlights", "weapon.fx",
           // (N6) the light budget: the per-frame rank+grant pass over every registered dynamic/world light.
           // Scoped because it is the one place that can make lights expensive on the CPU, so if it ever does
           // it should show as its own line rather than as proc:other.
@@ -502,6 +502,7 @@ public partial class FrameProfiler : CanvasLayer
         if (s_gpuPasses) PollGpuPassDump();
         TryRegisterDefaults();
         int mode = Mode();
+        bool hadFrameStart = Prof.Enabled;
         Prof.Enabled = mode >= 1;
         bool wantRenderTime = RenderTimeEnabled();
 
@@ -627,13 +628,19 @@ public partial class FrameProfiler : CanvasLayer
             if (_sessionLog.Active)
             {
                 string? topName = null; double topMs = 0.0;
+                MovementProfile movement = default;
+                StreamingProfile streaming = default;
                 foreach (ScopeRow row in fin.Scopes)
+                {
                     if (row.Ms > topMs) { topMs = row.Ms; topName = row.Name; }
+                    movement.Add(row.Name, row.Ms, row.Calls, row.MaxMs);
+                    streaming.Add(row.Name, row.Ms, row.Calls, row.MaxMs);
+                }
                 double restCsv = Math.Max(0.0, ms - fin.ProcMs - fin.RcpuMs);
                 _sessionLog.WriteFrame(new FrameSample(
                     (long)fin.FrameId, SessionSeconds, ms, fin.ProcMs, fin.RcpuMs, fin.GpuMs, fin.PhysMs, restCsv,
                     fin.AllocBytes, fin.G0, fin.G1, fin.G2, fin.GcPauseMs, fin.DrawCalls, fin.PipeCompiles,
-                    fin.PipeCompilesUber, topName, topMs, fin.LateMs));
+                    fin.PipeCompilesUber, topName, topMs, fin.LateMs, movement, streaming));
             }
 
             // ---- hitch detection + classification + collapse (on the coherent record) ------------------------
@@ -648,6 +655,15 @@ public partial class FrameProfiler : CanvasLayer
 
         // ---- start THIS iteration's pending record: drain the scopes its process phase produced ----------------
         Prof.SnapshotAndReset(_lastScopes, _lastCounters, _allocScratch, _lastSelf, _lastParent, _lastCalls, _lastMax);
+
+        // The collector enables profiling after the frame-start node has run.
+        // Seed the counters above but wait for a complete frame. Subtracting a
+        // zero or stale timestamp would charge uptime to the first sample.
+        if (!hadFrameStart)
+        {
+            Prof.MarkCollectorEnd();
+            return;
+        }
 
         // The true process span of THIS iteration (fence → here). NOT clamped against `ms` — that is the
         // PREVIOUS iteration's time, and the old clamp destroyed exactly the evidence an isolated CPU spike

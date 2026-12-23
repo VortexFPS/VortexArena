@@ -36,7 +36,7 @@ public class CsqcRealDataProbeTests
     public void CsqcInit_AgainstRealXonoticData()
     {
         string repo = RepoRoot();
-        string baseData = Path.GetFullPath(Path.Combine(repo, "..", "Base", "data"));
+        string baseData = TestPaths.BaseData;
         string csprogs = Path.Combine(baseData, "xonotic-data.pk3dir", "csprogs.dat");
         if (!File.Exists(csprogs)) return;
 

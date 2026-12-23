@@ -240,4 +240,92 @@ public class BoundedGateTracerTests
         Assert.Equal(0.123f, tr.Fraction);
         Assert.Equal(1, live.Calls);
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ConcurrentStainRaysAndFallbacks_KeepSeparateWorldQueries(bool bih)
+    {
+        // Two stacks give the server sweep and the client's stain rays very different leaf counts.
+        // Separate TraceServices over ONE CollisionWorld used to corrupt both results and list indices.
+        var world = new CollisionWorld { UseBih = bih };
+        for (int i = 0; i < 64; i++)
+        {
+            world.AddBrush(Brush.FromBox(new(48, -16, i * 4), new(80, 16, i * 4 + 2), SuperContents.Solid));
+            if (i < 7)
+                world.AddBrush(Brush.FromBox(new(-80, -16, i * 4), new(-48, 16, i * 4 + 2), SuperContents.Solid));
+        }
+        var gate = new object();
+        var live = new TraceService(world) { ConcurrencyGate = gate };
+        var client = new BoundedGateTracer(live, world, gate) { TimeoutMs = 0 };
+        static Vector3 Hit(ITraceService tracer, int x, MoveFilter filter)
+        {
+            Vector3 box = filter == MoveFilter.WorldOnly ? Vector3.Zero : new(12, 12, 16);
+            return tracer.Trace(new(x, 0, 300), -box, box, new(x, 0, -10), filter, null).EndPos;
+        }
+        // The prediction-side CheckSlick path is a one-unit player-box sweep under a busy gate.
+        static float Ground(ITraceService tracer) =>
+            tracer.Trace(new(-64, 0, 42.5f), new(-12, -12, -16), new(12, 12, 16),
+                new(-64, 0, 41.5f), MoveFilter.NoMonsters, null).Fraction;
+        Vector3 serverHit = Hit(live, 64, MoveFilter.Normal);
+        Vector3 clientHit = Hit(live, -64, MoveFilter.WorldOnly);
+        float ground = Ground(live);
+        Assert.InRange(ground, 0.4f, 0.6f);
+        Assert.True(serverHit.Z > clientHit.Z && clientHit.Z > 0);
+
+        using var held = new ManualResetEventSlim(false);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Exception? failure = null;
+        var worker = new Thread(() =>
+        {
+            lock (gate)
+            {
+                held.Set();
+                try
+                {
+                    while (!stop.IsCancellationRequested)
+                        Assert.Equal(serverHit, Hit(live, 64, MoveFilter.Normal));
+                }
+                catch (Exception error) { failure = error; }
+            }
+        });
+        int before = BoundedGateTracer.FallbacksSinceRead;
+        worker.Start();
+        held.Wait();
+        try
+        {
+            for (int i = 0; i < 64; i++)
+            {
+                for (int ray = 0; ray < 32; ray++)
+                    Assert.Equal(clientHit, Hit(client, -64, MoveFilter.WorldOnly));
+                Assert.Equal(ground, Ground(client));
+                Assert.Equal(SuperContents.Solid, client.PointContents(new(-64, 0, 1)));
+            }
+            Assert.Equal(before + 128, BoundedGateTracer.FallbacksSinceRead);
+        }
+        finally
+        {
+            stop.Cancel();
+            worker.Join();
+            BoundedGateTracer.FallbacksSinceRead = before;
+        }
+        Assert.Null(failure);
+    }
+
+    [Fact]
+    public void PredictionFollowsBlockEdits_WhileParticleWorkerKeepsItsSnapshot()
+    {
+        var world = FloorWorld();
+        var client = new BoundedGateTracer(new TraceService(world), world, new object());
+        static float Height(ITraceService tracer) =>
+            tracer.Trace(new(32, 32, 80), Vector3.Zero, Vector3.Zero, new(32, 32, 4), MoveFilter.WorldOnly, null).EndPos.Z;
+        Assert.Equal(4f, Height(client));
+        world.SetChunkBrushes(0, 0, 0, 128,
+            [Brush.FromBox(new(0, 0, 32), new(64, 64, 40), SuperContents.Solid)]);
+        var worker = new TraceService(world.ShareForThread());
+        Assert.InRange(Height(client), 40f, 41f);
+        world.ClearChunkBrushes();
+        Assert.Equal(4f, Height(client));
+        Assert.InRange(Height(worker), 40f, 41f);
+    }
 }

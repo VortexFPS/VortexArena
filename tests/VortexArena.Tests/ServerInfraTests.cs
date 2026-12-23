@@ -1200,6 +1200,222 @@ public class ServerInfraTests
         Assert.Contains(map, world.Commands.Execute("lsmaps", isServerConsole: true).Output);
     }
 
+    [Fact]
+    public void GameWorld_MapVote_SoloHumanWithBotsFinishesImmediatelyOnVote()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        string? changedTo = null;
+        world.Boot("dm");
+        Cvars.Set("g_maplist", "boil dance stormkeep");
+        Cvars.Set("g_maplist_shuffle", "0");
+        Cvars.Set("g_maplist_votable", "6");
+        Cvars.Set("g_maplist_votable_timeout", "30");
+        Cvars.Set("g_maplist_mostrecent", "");
+        Cvars.Set("sv_mapchange_delay", "0");
+        world.Commands.ChangeLevelHandler = m => changedTo = m;
+        world.Commands.AddBotHandler = (_, _) => true;
+
+        Player human = world.Clients.ClientConnect(isBot: false, netName: "Solo").Player;
+        world.Clients.ClientConnect(isBot: true, netName: "bot1");
+        world.Clients.ClientConnect(isBot: true, netName: "bot2");
+        world.Clients.ClientConnect(isBot: true, netName: "bot3");
+        world.EndMatch();
+        world.Intermission.RequestExit();
+
+        // Advance until the end-of-match map vote opens.
+        for (int i = 0; i < 20 && !world.MapVote.Running; i++)
+            world.Frame(0.1f);
+
+        Assert.True(world.MapVote.Running);
+        Assert.Equal(1, world.MapVote.ExpectedVoters); // only the human counts, not the 3 bots
+
+        int targetIdx = -1;
+        for (int i = 0; i < world.MapVote.Candidates.Count; i++)
+            if (world.MapVote.Candidates[i].MapName == "stormkeep") { targetIdx = i; break; }
+        Assert.True(targetIdx >= 0);
+
+        // Human votes for stormkeep via the 1-based impulse command.
+        float voteCastAt = world.Time;
+        world.Commands.Execute($"impulse {targetIdx + 1}", isServerConsole: false, caller: human);
+
+        // Must finish on the next think (~0.5 s) + 1 s winner-reveal delay, well before the 30 s timeout.
+        for (int i = 0; i < 30 && changedTo is null; i++)
+            world.Frame(0.1f);
+
+        Assert.True(world.MapVote.Finished);
+        Assert.Equal("stormkeep", changedTo);
+        Assert.True(world.Time - voteCastAt < 5f, $"Solo vote should not wait for timeout; elapsed={world.Time - voteCastAt:0.0}s");
+    }
+
+    [Fact]
+    public void GameWorld_GametypeVote_SoloHumanWithBotsFinishesImmediatelyOnVote()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        world.Boot("dm");
+        Cvars.Set("sv_vote_gametype", "1");
+        Cvars.Set("sv_vote_gametype_options", "dm ctf");
+        Cvars.Set("sv_vote_gametype_timeout", "20");
+        Cvars.Set("g_maplist", "boil dance");
+        Cvars.Set("g_maplist_votable", "0");
+        Cvars.Set("sv_mapchange_delay", "0");
+        world.HasMapsForGametype = _ => true;
+        world.Rotation.AllowedMaps = () => new[] { "boil", "dance" };
+        world.Rotation.MapSupportsGametype = _ => true;
+
+        Player human = world.Clients.ClientConnect(isBot: false, netName: "Solo").Player;
+        world.Clients.ClientConnect(isBot: true, netName: "bot1");
+        world.Clients.ClientConnect(isBot: true, netName: "bot2");
+        world.EndMatch();
+        world.Intermission.RequestExit();
+
+        for (int i = 0; i < 20 && !world.MapVote.Running; i++)
+            world.Frame(0.1f);
+
+        Assert.True(world.MapVote.Running);
+        Assert.True(world.MapVote.IsGametypeVote);
+        Assert.Equal(1, world.MapVote.ExpectedVoters);
+
+        int ctfIdx = -1;
+        for (int i = 0; i < world.MapVote.Candidates.Count; i++)
+            if (world.MapVote.Candidates[i].MapName == "ctf") { ctfIdx = i; break; }
+        Assert.True(ctfIdx >= 0);
+
+        float voteCastAt = world.Time;
+        world.Commands.Execute($"impulse {ctfIdx + 1}", isServerConsole: false, caller: human);
+
+        for (int i = 0; i < 30 && world.SelectedNextMap == ""; i++)
+            world.Frame(0.1f);
+
+        Assert.Equal("ctf", world.CatalogGametype);
+        Assert.NotEqual("", world.SelectedNextMap);
+        Assert.True(world.Time - voteCastAt < 5f, $"Solo gametype vote should not wait for timeout; elapsed={world.Time - voteCastAt:0.0}s");
+    }
+
+    [Fact]
+    public void GameWorld_MapVote_BotsOnlySkipsVoteAndRotates()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        string? changedTo = null;
+        world.Boot("dm");
+        Cvars.Set("g_maplist", "boil dance stormkeep");
+        Cvars.Set("g_maplist_shuffle", "0");
+        Cvars.Set("g_maplist_votable", "6"); // enabled, but no human voters
+        Cvars.Set("g_maplist_votable_timeout", "30");
+        Cvars.Set("g_maplist_mostrecent", "");
+        Cvars.Set("sv_mapchange_delay", "0");
+        world.Commands.ChangeLevelHandler = m => changedTo = m;
+
+        world.Clients.ClientConnect(isBot: true, netName: "bot1");
+        world.Clients.ClientConnect(isBot: true, netName: "bot2");
+        world.EndMatch();
+        world.Intermission.RequestExit();
+
+        for (int i = 0; i < 20 && changedTo is null; i++)
+            world.Frame(0.1f);
+
+        Assert.False(world.MapVote.Running);
+        Assert.Equal("dance", changedTo);
+    }
+
+    [Fact]
+    public void GameWorld_MapVote_MidVoteHumanDisconnectUpdatesVoterCountAndFinishes()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        string? changedTo = null;
+        world.Boot("dm");
+        Cvars.Set("g_maplist", "boil dance stormkeep");
+        Cvars.Set("g_maplist_shuffle", "0");
+        Cvars.Set("g_maplist_votable", "6");
+        Cvars.Set("g_maplist_votable_timeout", "30");
+        Cvars.Set("g_maplist_mostrecent", "");
+        Cvars.Set("sv_mapchange_delay", "0");
+        world.Commands.ChangeLevelHandler = m => changedTo = m;
+
+        Player alice = world.Clients.ClientConnect(isBot: false, netName: "Alice").Player;
+        Player bob = world.Clients.ClientConnect(isBot: false, netName: "Bob").Player;
+        world.Clients.ClientConnect(isBot: true, netName: "bot1");
+        world.EndMatch();
+        world.Intermission.RequestExit();
+
+        for (int i = 0; i < 20 && !world.MapVote.Running; i++)
+            world.Frame(0.1f);
+
+        Assert.True(world.MapVote.Running);
+        Assert.Equal(2, world.MapVote.ExpectedVoters);
+
+        int targetIdx = -1;
+        for (int i = 0; i < world.MapVote.Candidates.Count; i++)
+            if (world.MapVote.Candidates[i].MapName == "stormkeep") { targetIdx = i; break; }
+        Assert.True(targetIdx >= 0);
+
+        // Alice votes while Bob is still connected: 1 of 2 humans → must wait for Bob.
+        world.Commands.Execute($"impulse {targetIdx + 1}", isServerConsole: false, caller: alice);
+        for (int i = 0; i < 10; i++)
+            world.Frame(0.1f);
+        Assert.True(world.MapVote.Running);
+        Assert.False(world.MapVote.Finished);
+
+        // Bob disconnects: Alice is now the sole human → vote finishes promptly with her pick.
+        float disconnectedAt = world.Time;
+        world.Clients.ClientDisconnect(bob);
+
+        for (int i = 0; i < 30 && changedTo is null; i++)
+            world.Frame(0.1f);
+
+        Assert.Equal(1, world.MapVote.ExpectedVoters);
+        Assert.True(world.MapVote.Finished);
+        Assert.Equal("stormkeep", changedTo);
+        Assert.True(world.Time - disconnectedAt < 5f);
+    }
+
+    [Fact]
+    public void MapVoting_ReduceDropsVotesForEliminatedCandidates()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        world.Boot("dm");
+        Cvars.Set("g_maplist_votable", "6");
+        Cvars.Set("g_maplist_votable_abstain", "0");
+        Cvars.Set("g_maplist_votable_reduce_time", "1");
+        Cvars.Set("g_maplist_votable_reduce_count", "2");
+
+        var mv = new MapVoting(seed: 42);
+        mv.Start(new[] { "m1", "m2", "m3" }, expectedVoters: 4, voteDurationSeconds: 30f);
+
+        var a = new object();
+        var b = new object();
+        var c = new object();
+        var d = new object();
+        // Split 1-1-1 across 3 maps (4 expected voters): reduce prunes the 3rd-ranked map by Rng.
+        Assert.True(mv.CastVote(a, 0));
+        Assert.True(mv.CastVote(b, 1));
+        Assert.True(mv.CastVote(c, 2));
+
+        // Advance past reduce_time (1 s) and tick so reduce prunes the 3rd-ranked map.
+        for (int i = 0; i < 15; i++)
+            world.Frame(0.1f);
+        mv.Tick();
+
+        Assert.True(mv.Running);
+        int eliminatedIdx = -1;
+        for (int i = 0; i < mv.Candidates.Count; i++)
+            if (!mv.Candidates[i].Available) { eliminatedIdx = i; break; }
+        Assert.True(eliminatedIdx >= 0);
+
+        object eliminatedVoter = eliminatedIdx switch { 0 => a, 1 => b, _ => c };
+        Assert.Equal(-1, mv.SelectionOf(eliminatedVoter));
+        Assert.Equal(2, mv.VotesCast);
+
+        // The 4th voter casts for one of the surviving maps: only 3 of 4 voters hold valid ballots,
+        // so the eliminated voter still gets a chance to re-vote instead of prematurely triggering allVoted.
+        int survivingIdx = eliminatedIdx == 0 ? 1 : 0;
+        Assert.True(mv.CastVote(d, survivingIdx));
+        for (int i = 0; i < 6; i++)
+            world.Frame(0.1f);
+        mv.Tick();
+        Assert.True(mv.Running);
+        Assert.False(mv.Finished);
+    }
+
     // ====================================================================== console chat / bot host sinks
 
     [Fact]

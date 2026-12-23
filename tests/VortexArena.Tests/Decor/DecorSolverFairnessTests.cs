@@ -12,7 +12,7 @@ namespace VortexArena.Tests.Decor;
 
 /// <summary>
 /// Comprehensive test suite for Phase 4 D13 (Deterministic Decoration Solver, Freeze Ops, P6 Cache Codec)
-/// and D14 (Fairness Checker), including an end-to-end smoke pass across all 18 shipped <c>.vtheme</c> packs.
+/// and D14 (Fairness Checker), including an end-to-end smoke pass across all 21 shipped <c>.vtheme</c> packs.
 /// </summary>
 public sealed class DecorSolverFairnessTests
 {
@@ -39,7 +39,7 @@ public sealed class DecorSolverFairnessTests
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
         return catalog;
     }
 
@@ -309,6 +309,35 @@ public sealed class DecorSolverFairnessTests
         Assert.Empty(switched.OrphanedOverrides);
     }
 
+    [Theory]
+    [InlineData(.05f)]
+    [InlineData(0f)]
+    public void PieceOverrides_OnMouldings_SurviveWhenTheDialDropsTheWholeCircuit(float detail)
+    {
+        DecorThemeCatalog catalog = LoadShippedCatalog();
+        Assert.True(catalog.TryGetById("cathedral", out DecorThemePack theme));
+        VmapDocument doc = BuildMultiRoomArena();
+        InterpretedMap map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc, map);
+        doc.Decor.Recipe.ThemeId = "cathedral";
+        doc.Decor.Recipe.Seed = 1;
+        doc.Decor.Recipe.Detail = 1;
+        var mouldings = DecorSolver.Solve(doc, map, theme, fields: fields).Pieces
+            .Where(p => p.Trim != null).ToArray();
+        Assert.True(mouldings.Length > 8);
+
+        // Pin every third length and remove the others.
+        for (int i = 0; i < mouldings.Length; i++)
+            doc.Decor.Recipe.PieceOverrides.Add(new DecorPieceOverride { PieceId = mouldings[i].PieceId, Pinned = i % 3 == 0, Removed = i % 3 != 0 });
+        doc.Decor.Recipe.Seed = 98765;
+        doc.Decor.Recipe.Detail = detail;
+        DecorSolution sparse = DecorSolver.Solve(doc, map, theme, fields: fields);
+
+        Assert.Empty(sparse.OrphanedOverrides);
+        for (int i = 0; i < mouldings.Length; i++)
+            Assert.Equal(i % 3 == 0, sparse.Pieces.Any(p => p.PieceId == mouldings[i].PieceId && p.IsPinned));
+    }
+
     // =============================================================================================
     //  3. Per-Room Incremental SolveRoom Preserves Untouched Rooms Identically
     // =============================================================================================
@@ -328,6 +357,9 @@ public sealed class DecorSolverFairnessTests
         doc.Decor.Recipe.ThemeId = "cathedral";
         doc.Decor.Recipe.Detail = 0.8f;
         doc.Decor.Recipe.Clutter = 0.6f;
+
+        // The bounced light of the usual path crosses from room to room. Only the old one can keep a room as it was.
+        doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "legacy";
 
         DecorSolution baseline = DecorSolver.Solve(doc, map, cathedral, fields: fields, themeCatalog: catalog);
 
@@ -643,6 +675,17 @@ public sealed class DecorSolverFairnessTests
         byte[] encodedB = DecorCacheCodec.Encode(original);
         Assert.Equal(encodedA, encodedB); // Byte-identical deterministic encoding!
         Assert.Equal("VDEC1"u8.ToArray(), encodedA[..5]);
+        // Header = magic + version + decoded byte count. Reject dishonest bounds even
+        // if a cache writer recomputes the checksum.
+        int decodedSize = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(encodedA.AsSpan(9));
+        Assert.True(encodedA.Length < decodedSize);
+        foreach (int size in new[] { -1, int.MaxValue, decodedSize - 1, decodedSize + 1 })
+        {
+            byte[] invalid = encodedA.ToArray();
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(invalid.AsSpan(9), size);
+            System.Security.Cryptography.SHA256.HashData(invalid.AsSpan(..^32), invalid.AsSpan(^32..));
+            Assert.False(DecorCacheCodec.TryDecode(invalid, out _, out _));
+        }
 
         // Store inside Tier 2 VmapBakedCache under VmapBakedCache.DecorBlob and save/load on disk.
         string tempDir = Path.Combine(Path.GetTempPath(), "va-d13-cache-" + Guid.NewGuid().ToString("N"));
@@ -882,14 +925,14 @@ public sealed class DecorSolverFairnessTests
     }
 
     // =============================================================================================
-    //  9. End-to-End Smoke Across ALL 18 Shipped .vtheme Packs
+    //  9. End-to-End Smoke Across ALL 21 Shipped .vtheme Packs
     // =============================================================================================
 
     [Fact]
-    public void EndToEndSmoke_All18ShippedThemesSolveDeterministicallyAndPassFairness()
+    public void EndToEndSmoke_All21ShippedThemesSolveDeterministicallyAndPassFairness()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
 
         VmapDocument doc = BuildMultiRoomArena();
         InterpretedMap map = MapInterpreter.Interpret(doc);

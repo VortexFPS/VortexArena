@@ -3,12 +3,12 @@
 ## Current direction: Breakwater II, smaller (`bw3`)
 
 The third round's controls were too large, like a phone game. The menu was redrawn at three smaller sizes. Open
-`gallery.html`; it starts on the recommended one.
+`gallery.html`; it starts on the chosen one.
 
 | Size | Share of the third round | Room for servers in the list | Files |
 |---|---|---|---|
 | Large | 85% | about 20 (was 12) | `renders/bw3L-*` |
-| **Medium** (recommended) | 75% | about 24 | `renders/bw3-*` |
+| **Medium** (chosen) | 75% | about 24 | `renders/bw3-*` |
 | Small | 65% | about 28 | `renders/bw3S-*` |
 
 - `compare/sizes-home.jpg` and `compare/sizes-servers.jpg` show the same corner of the screen at every size, pixel for pixel.
@@ -19,7 +19,8 @@ The third round's controls were too large, like a phone game. The menu was redra
 - **Home** has the release and news on the left, the player in the middle, and friends, events and one changing panel on
   the right. That panel shows the first of these that has something to show: a pickup match that needs players, a match to
   watch live, the busiest hours, your last match.
-- Title, singleplayer, pickup, calendar, bracket, friends, sign-in and account are still drawn at the old size (`bw2`).
+- Every page is now drawn at the medium size. The bracket shows all four rounds at once, the calendar six weeks with times,
+  and the review page draws the evening so an overlap is easy to see. Only the launcher window stays in `bw2`.
 - `node source/render-sizes.mjs 0.75 home:pickup servers` draws screens again at any size.
 
 ### Scene quality
@@ -162,7 +163,7 @@ and armor drawing, and a new layout mode in `ScoreboardPanel.cs` that keeps the 
 
 **Font licence:** Rajdhani, Inter and Vortexal are all under the SIL Open Font License. Vortexal is Aldrich (© 2011
 Matthew Desmond) with five letters redrawn, renamed as that licence requires. Ship its `OFL.txt` beside it. The five letters
-follow a specimen picture in VortexBranding whose author is not recorded there; that is the one thing left to confirm.
+follow a specimen picture in VortexBranding that was made for Vortex (confirmed by the project owner, 22 December 2026).
 
 ## Files
 

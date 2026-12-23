@@ -100,7 +100,8 @@ close enough exchange of complex data could still make them one work, and that j
 messages few, simple and documented, and never require the helper. Valve's page does not discuss helper programs. Some
 GPL games are on Steam today, which shows it is done, not that it is right for this one.
 
-**Order:** web sign-in, then the helper as its own small repository, then the lawyer's opinion, then the store page.
+**Order:** the new menu, then accounts with web sign-in, then a small test of the helper (decided 22 December 2026: sign-in ticket,
+friends list and whether the overlay works), then the helper as its own small repository, then the lawyer's opinion, then the store page.
 
 Sources, read 22 December 2026:
 

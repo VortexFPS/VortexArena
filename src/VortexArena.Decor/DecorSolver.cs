@@ -170,11 +170,14 @@ public static partial class DecorSolver
         var (floorPlan, frames) = DrawPlan(map, sampler, contexts);
         foreach (var ctx in contexts)
             SolveSingleRoomInternal(doc, map, sampler, ctx, trim, recipe.PaintedMasks, overrides, doorways, surfaces, pieces, lights);
+        DecorSolvedPiece[] built = [.. pieces];
+        DecorSolvedLight[] builtLights = [.. lights];
         ApplyOrders(sampler, contexts, trim, recipe.PaintedMasks, overrides, doorways, pieces, pieces, lights);
         HangLamps(map, sampler, contexts, floorPlan, frames, recipe.PaintedMasks, overrides, pieces, lights);
         var sheets = FindSheets(doc);
         var falls = FindFalls(doc);
         ClearSheets(sheets, falls, pieces, lights);
+        var draft = new DecorDraft(built, builtLights, [.. pieces], [.. lights]);
         LightPassages(map, sampler, contexts, recipe.PaintedMasks, overrides, pieces, lights);
         ClearSheets(sheets, falls, pieces, lights);
         LightWater(doc, map, sampler, contexts, sheets, lights);
@@ -184,7 +187,7 @@ public static partial class DecorSolver
             map, pieces, lights, mapEffectiveVariant, doc, fairnessSettings, onlyRoomId: null);
 
         DecorGround.Soften(map, surfaces);
-        DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler);
+        var samples = DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler);
         foreach (var s in surfaces)
             if (s.Finish.Paving != DecorPaving.None && frames.TryGetValue(s.SurfaceRunId, out var frame)) s.Plan = frame;
 
@@ -202,7 +205,9 @@ public static partial class DecorSolver
             lights,
             orphans,
             fairness,
-            floorPlan);
+            floorPlan,
+            samples,
+            draft);
     }
 
     /// <summary>Gives every flat floor and ceiling its place in the plan of the map.</summary>
@@ -235,10 +240,10 @@ public static partial class DecorSolver
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(theme);
 
-       DecorRecipeState recipe = recipeOverride ?? doc.Decor.Recipe;
-        // Bounced light can change across room boundaries. Even legacy lighting
-        // can reuse neighbouring meshes only within the same map-wide style.
-        if (existing is null || Formats.Lighting.MapLighting.Read(doc).Path != Formats.Lighting.LightingPath.Legacy ||
+        DecorRecipeState recipe = recipeOverride ?? doc.Decor.Recipe;
+        // Neighbouring rooms can stay as they are only within the same map-wide style and lighting.
+        var lighting = Formats.Lighting.MapLighting.Read(doc);
+        if (existing?.Draft is not { } before || lighting.Path != Formats.Lighting.LightingPath.Legacy && existing.Samples?.Settings != lighting ||
             existing.ThemeId != theme.Id || existing.Seed != recipe.Seed ||
             existing.VariantId != ResolveVariant(theme, recipe.VariantId).Id ||
             existing.ThemeContentHash != theme.ComputeContentHash())
@@ -260,6 +265,9 @@ public static partial class DecorSolver
 
         var roomPieces = new List<DecorSolvedPiece>();
         var roomLights = new List<DecorSolvedLight>();
+        var draft = before;
+        List<T> Among<T>(IEnumerable<T> old, List<T> own, Func<T, int> room)
+            => [.. old.Where(x => room(x) != roomId).Concat(own).OrderBy(room)];
 
         DecorVariantSpec mapBaseVariant = ResolveVariant(theme, recipe.VariantId);
         DecorVariantSpec mapEffectiveVariant = BuildEffectiveVariant(
@@ -267,35 +275,55 @@ public static partial class DecorSolver
             ClampWarmth(recipe.LightWarmth),
             ClampBrightness(recipe.Brightness), SkyBake.Of(doc));
 
-        DecorVariantSpec roomEffectiveVariant = mapEffectiveVariant;
         if (targetRoom is not null && !targetRoom.Ignored)
         {
             // Mouldings run on from room to room, so one room cannot settle its own.
             var contexts = BuildRoomContexts(sampler, recipe, theme, themeCatalog, authoredLightRooms, SkyBake.Of(doc));
             var trim = new TrimPlan(sampler, contexts, recipe.PaintedMasks, overrides, doorways);
             RoomSolveContext ctx = contexts.First(c => c.Room.Id == roomId);
-            roomEffectiveVariant = ctx.EffectiveVariant;
             SolveSingleRoomInternal(doc, map, sampler, ctx, trim, recipe.PaintedMasks, overrides, doorways, surfaces, roomPieces, roomLights);
-            ApplyOrders(sampler, contexts, trim, recipe.PaintedMasks, overrides, doorways, [.. pieces, .. roomPieces], roomPieces, roomLights, roomId);
+            // The walls and the dark places are laid out from what the other rooms held at the same stage, so that a room that did
+            // not change comes out as it was.
+            var (all, allLights) = (Among(before.Built, roomPieces, p => p.RoomId), Among(before.BuiltLights, roomLights, l => l.RoomId));
+            draft = draft with { Built = [.. all], BuiltLights = [.. allLights] };
+            ApplyOrders(sampler, contexts, trim, recipe.PaintedMasks, overrides, doorways, all, all, allLights, roomId);
+            (roomPieces, roomLights) = (all.Where(p => p.RoomId == roomId).ToList(), allLights.Where(l => l.RoomId == roomId).ToList());
             HangLamps(map, sampler, contexts, existing.FloorPlan, plans, recipe.PaintedMasks, overrides, roomPieces, roomLights, roomId);
             var sheets = FindSheets(doc);
             var falls = FindFalls(doc);
             ClearSheets(sheets, falls, roomPieces, roomLights);
-            LightPassages(map, sampler, contexts, recipe.PaintedMasks, overrides, roomPieces, roomLights, roomId);
+            (all, allLights) = (Among(before.Lit, roomPieces, p => p.RoomId), Among(before.LitLights, roomLights, l => l.RoomId));
+            draft = draft with { Lit = [.. all], LitLights = [.. allLights] };
+            LightPassages(map, sampler, contexts, recipe.PaintedMasks, overrides, all, allLights);
+            (roomPieces, roomLights) = (all.Where(p => p.RoomId == roomId).ToList(), allLights.Where(l => l.RoomId == roomId).ToList());
             ClearSheets(sheets, falls, roomPieces, roomLights);
             LightWater(doc, map, sampler, contexts, sheets, roomLights, roomId);
         }
 
-        // Run fairness strictly on the updated room (avoiding re-evaluating untouched rooms).
+        // Run fairness strictly on the updated room. The lamps of the other rooms count towards how bright it is.
+        lights.AddRange(roomLights);
         DecorFairnessReport roomFairness = DecorFairnessChecker.CheckAndRemediate(
-            map, roomPieces, roomLights, roomEffectiveVariant, doc, fairnessSettings, onlyRoomId: roomId);
+            map, roomPieces, lights, mapEffectiveVariant, doc, fairnessSettings, onlyRoomId: roomId,
+            elsewhere: pieces.Select(static p => p.PieceId).ToHashSet(StringComparer.Ordinal));
+        roomLights = lights.Where(l => l.RoomId == roomId).ToList();
 
         DecorGround.Soften(map, surfaces);
-        DecorMaskFrame.FinishLighting(surfaces, roomLights, sampler);
+        if (lighting.Path == Formats.Lighting.LightingPath.Legacy) DecorMaskFrame.FinishLighting(surfaces, roomLights, sampler);
         foreach (var s in surfaces)
             if (s.RoomId == roomId && s.Finish.Paving != DecorPaving.None) s.Plan = plans.GetValueOrDefault(s.SurfaceRunId);
         pieces.AddRange(roomPieces);
-        lights.AddRange(roomLights);
+        DecorLightSamples? samples = null;
+        if (lighting.Path != Formats.Lighting.LightingPath.Legacy)
+        {
+            // Light passes through doors, so measure the rooms next door again, and what a lamp of this room reaches further away.
+            var near = map.Features.Where(f => !f.Ignored && f.SecondaryRoomId > 0 && (f.RoomId == roomId || f.SecondaryRoomId == roomId))
+                .SelectMany(f => new[] { f.RoomId, f.SecondaryRoomId }).ToHashSet();
+            var own = existing.Lights.Where(l => l.RoomId == roomId).Concat(roomLights).ToArray();
+            var others = lights.Where(l => l.RoomId != roomId).ToLookup(l => l.LightId);
+            samples = DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler, existing.Samples,
+                (surface, frame, switched) => near.Contains(surface.RoomId) || own.Concat(switched.SelectMany(id => others[id])).Any(l =>
+                    Vector3.DistanceSquared(l.Position, Vector3.Clamp(l.Position, frame.Run.BoundsMin, frame.Run.BoundsMax)) < l.Radius * l.Radius));
+        }
 
         var mergedFindings = new List<DecorFairnessFinding>(preservedFindings.Count + roomFairness.Findings.Count);
         mergedFindings.AddRange(preservedFindings);
@@ -350,7 +378,9 @@ public static partial class DecorSolver
             lights,
             orphans,
             mergedFairness,
-            existing.FloorPlan);
+            existing.FloorPlan,
+            samples,
+            draft);
     }
 
     // =============================================================================================
@@ -389,7 +419,7 @@ public static partial class DecorSolver
             .OrderBy(static s => s.Id)
             .ToList();
 
- SolveRoomSurfaces(doc, map, sampler, ctx, roomSurfaces, paintedMasks, outSurfaces);
+        SolveRoomSurfaces(doc, map, sampler, ctx, roomSurfaces, paintedMasks, outSurfaces);
 
         // 2. Collect room features deterministically.
         List<InterpretedFeature> roomFeatures = map.Features
@@ -2739,7 +2769,9 @@ public static partial class DecorSolver
         List<DecorSolvedLight> lights,
         List<DecorOrphanedOverride> orphans,
         DecorFairnessReport fairness,
-        DecorFloorPlan? floorPlan)
+        DecorFloorPlan? floorPlan,
+        DecorLightSamples? samples,
+        DecorDraft draft)
     {
         surfaces.Sort(static (a, b) =>
         {
@@ -2774,6 +2806,8 @@ public static partial class DecorSolver
 
         return new DecorSolution
         {
+            Samples = samples,
+            Draft = draft,
             ThemeId = theme.Id,
             VariantId = effectiveVariant.Id,
             Seed = seed,

@@ -408,7 +408,15 @@ public sealed class DecorSolvedSurface
     public int MaskRes { get; init; }
     internal DecorMaskFrame? Probes { get; set; }
     /// <summary>Compressed local irradiance (RGB) and ambient visibility (A), aligned with the weather mask.</summary>
-    public byte[]? LightingRgba { get; init; }
+    public byte[]? LightingRgba { get => _lighting; init => _lighting = value; }
+    private byte[]? _lighting;
+    /// <summary>The same surface under other light.</summary>
+    internal DecorSolvedSurface Relit(byte[] lighting)
+    {
+        var copy = (DecorSolvedSurface)MemberwiseClone();
+        copy._lighting = lighting;
+        return copy;
+    }
     public VmapTexProjection MaskProjection { get; init; }
     public bool PreservedCustomTexture { get; init; }
     public string OriginalMaterial { get; init; } = string.Empty;
@@ -470,6 +478,11 @@ public sealed class DecorSolution
     public string Joinery { get; init; } = string.Empty;
     /// <summary>Distances to walls and drops, from which floors and ceilings get their borders.</summary>
     public DecorFloorPlan? FloorPlan { get; init; }
+    /// <summary>What the light bake measured, for <see cref="DecorSolver.SolveRoom"/>. A solution read from a cache has none.</summary>
+    internal DecorLightSamples? Samples { get; init; }
+
+    /// <summary>What stood at the two stages that look beyond one room, for a later solve of one room.</summary>
+    internal DecorDraft? Draft { get; init; }
 
     /// <summary>
     /// Deterministic lowercase SHA-256 hex digest over sorted surfaces, pieces (including full mesh buffers),
@@ -713,3 +726,6 @@ public sealed class DecorSolution
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
     }
 }
+
+/// <summary>The pieces and lamps of all rooms before the walls were set out, and before the dark places got their lamps.</summary>
+internal sealed record DecorDraft(DecorSolvedPiece[] Built, DecorSolvedLight[] BuiltLights, DecorSolvedPiece[] Lit, DecorSolvedLight[] LitLights);

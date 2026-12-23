@@ -358,7 +358,7 @@ public sealed class DecorSolverFairnessTests
         doc.Decor.Recipe.Detail = 0.8f;
         doc.Decor.Recipe.Clutter = 0.6f;
 
-        // The bounced light of the usual path crosses from room to room. Only the old one can keep a room as it was.
+        // The bounced light of the usual path crosses from room to room. The test after this one covers that.
         doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "legacy";
 
         DecorSolution baseline = DecorSolver.Solve(doc, map, cathedral, fields: fields, themeCatalog: catalog);
@@ -408,6 +408,50 @@ public sealed class DecorSolverFairnessTests
                 s.ResolvedMaterial.BaseTexture != baseRoom2Surfs[idx].ResolvedMaterial.BaseTexture
                 || s.EffectiveGrade != baseRoom2Surfs[idx].EffectiveGrade).Any(),
             "Expected Room 2 surfaces to reflect the overridden Foundry theme.");
+    }
+
+    [Fact]
+    public void SolveRoom_InBouncedLightMatchesAFullSolve()
+    {
+        DecorThemeCatalog catalog = LoadShippedCatalog();
+        Assert.True(catalog.TryGetById("stone_keep", out DecorThemePack keep));
+        VmapDocument doc = BuildMultiRoomArena();
+        InterpretedMap map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc, map);
+        doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "enhanced 24 8 6 2 1";
+        DecorSolution Full() => DecorSolver.Solve(doc, map, keep, fields: fields, themeCatalog: catalog);
+        DecorSolution baseline = Full();
+        var before = baseline.Surfaces.Select(s => (byte[])s.LightingRgba!.Clone()).ToList();
+
+        // A room that did not change comes out as it was.
+        foreach (var room in map.Rooms)
+            Same(baseline, DecorSolver.SolveRoom(doc, map, room.Id, keep, existing: baseline, fields: fields, themeCatalog: catalog), 4);
+
+        // And an edited one as a solve of the whole map would have it, also a second time from the result.
+        var edited = baseline;
+        foreach (float brightness in new[] { .5f, 1.4f })
+        {
+            doc.Decor.Recipe.RoomOverrides.Clear();
+            doc.Decor.Recipe.RoomOverrides.Add(new DecorRoomOverride { RoomKey = map.Rooms[1].Key, Clutter = 0, Brightness = brightness });
+            edited = DecorSolver.SolveRoom(doc, map, map.Rooms[1].Id, keep, existing: edited, fields: fields, themeCatalog: catalog);
+            Same(Full(), edited, 8);
+        }
+
+        // The light still on show may not change under the renderer.
+        for (int i = 0; i < before.Count; i++) Assert.Equal(before[i], baseline.Surfaces[i].LightingRgba);
+
+        static void Same(DecorSolution whole, DecorSolution one, int tolerance)
+        {
+            Assert.Equal(whole.Pieces.Select(p => (p.PieceId, p.Mesh.ComputeGeometryHash())), one.Pieces.Select(p => (p.PieceId, p.Mesh.ComputeGeometryHash())));
+            string[] Lamps(DecorSolution s) => [.. s.Lights.Select(l => $"{l.LightId} {l.Position} {l.Intensity} {l.Radius}")];
+            Assert.Empty(Lamps(whole).Except(Lamps(one)).Select(l => "- " + l).Concat(Lamps(one).Except(Lamps(whole)).Select(l => "+ " + l)));
+            foreach (var (a, b) in whole.Surfaces.Zip(one.Surfaces))
+            {
+                Assert.Equal(a.SurfaceRunId, b.SurfaceRunId);
+                Assert.Equal(a.LightingRgba!.Length, b.LightingRgba!.Length);
+                Assert.True(a.LightingRgba.Zip(b.LightingRgba).All(c => Math.Abs(c.First - c.Second) <= tolerance), $"Light differs on surface {a.SurfaceRunId}.");
+            }
+        }
     }
 
     // =============================================================================================

@@ -4,6 +4,14 @@ using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Decor;
 
+/// <summary>What the light bake measured before it evened out and rounded the light, kept so that the next bake can start from it.</summary>
+/// <param name="Live">The lamps that shine in the scene as well as in the bake.</param>
+internal sealed record DecorLightSamples(MapLighting Settings, HashSet<string> Live, Dictionary<int, DecorLightSamples.Face> Faces)
+{
+    /// <param name="Ambient">Visibility of the open air per texel, 0 to 255.</param>
+    internal sealed record Face(DecorMaskFrame Frame, byte[] Ambient, (Vector3 Light, float Visible)[] Samples);
+}
+
 public sealed partial class DecorMaskFrame
 {
     // Place the emitter-side sample on the actual shadow triangle. On
@@ -26,15 +34,19 @@ public sealed partial class DecorMaskFrame
 
     // Evaluate after fairness, so removed pieces cannot cast shadows. The same
     // deterministic budget selection is used by the renderer and by this bake.
-    internal static void BakeLighting(VmapDocument doc, DecorRecipeState recipe, DecorVariantSpec variant,
-        IReadOnlyList<DecorSolvedSurface> surfaces, IReadOnlyList<DecorSolvedPiece> pieces,
-        IReadOnlyList<DecorSolvedLight> lights, DecorFieldSampler fields)
+    /// <param name="before">An earlier bake of the same map. Surfaces without <see cref="DecorSolvedSurface.Probes"/> come from it.</param>
+    /// <param name="stale">With <paramref name="before"/>: whether the light on a surface may have changed since, given the lamps that did.
+    /// The others keep what they had, though the brightness of the whole map is balanced again.</param>
+    internal static DecorLightSamples? BakeLighting(VmapDocument doc, DecorRecipeState recipe, DecorVariantSpec variant,
+        IList<DecorSolvedSurface> surfaces, IReadOnlyList<DecorSolvedPiece> pieces,
+        IReadOnlyList<DecorSolvedLight> lights, DecorFieldSampler fields,
+        DecorLightSamples? before = null, Func<DecorSolvedSurface, DecorMaskFrame, IReadOnlySet<string>, bool>? stale = null)
     {
         var settings = MapLighting.Read(doc);
         if (settings.Path != LightingPath.Enhanced)
         {
             FinishLighting(surfaces, lights, fields);
-            return;
+            return null;
         }
 
         var config = DecorLightingPreviewConfig.Build(new() { EffectiveVariant = variant, Lights = lights },
@@ -134,10 +146,18 @@ public sealed partial class DecorMaskFrame
 
         DiffuseGather.Incident reflect = Reflect;
         var results = new (Vector3 Light, float Visible)[surfaces.Count][];
+        var frames = surfaces.Select(s => s.Probes ?? before?.Faces.GetValueOrDefault(s.SurfaceRunId)?.Frame).ToArray();
+        // A lamp that begins or stops to shine in the scene leaves a different share for the bake.
+        var switched = before == null ? [] : live.Where(l => !before.Live.Contains(l)).Concat(before.Live.Where(l => !live.Contains(l))).ToHashSet();
         Parallel.For(0, surfaces.Count, index =>
         {
             var surface = surfaces[index];
-            if (surface.Probes is not { } frame) return;
+            if (frames[index] is not { } frame) return;
+            if (surface.Probes == null && before!.Faces[surface.SurfaceRunId] is var kept && !stale!(surface, frame, switched))
+            {
+                results[index] = kept.Samples;
+                return;
+            }
             var patch = Patch(frame);
             int size = surface.MaskRes;
             var result = results[index] = new (Vector3, float)[frame._samples.Length];
@@ -163,7 +183,7 @@ public sealed partial class DecorMaskFrame
         for (int s = 0; s < surfaces.Count; s++)
         {
             if (results[s] is not { } result) continue;
-            var frame = surfaces[s].Probes!;
+            var frame = frames[s]!;
             float weight = MathF.Max(1, frame.Run.Area) / result.Length;
             for (int i = 0; i < result.Length; i++)
             {
@@ -207,8 +227,8 @@ public sealed partial class DecorMaskFrame
         var joins = new List<(int Room, Vector3 Min, Vector3 Max)>[surfaces.Count];
         foreach (var plane in Enumerable.Range(0, surfaces.Count).Where(i => results[i] != null).GroupBy(i =>
         {
-            var n = surfaces[i].Probes!.Run.Normal;
-            return ((int)MathF.Round(n.X * 64), (int)MathF.Round(n.Y * 64), (int)MathF.Round(n.Z * 64), (int)MathF.Round(Vector3.Dot(n, surfaces[i].Probes!.Run.BoundsMin) / 2));
+            var n = frames[i]!.Run.Normal;
+            return ((int)MathF.Round(n.X * 64), (int)MathF.Round(n.Y * 64), (int)MathF.Round(n.Z * 64), (int)MathF.Round(Vector3.Dot(n, frames[i]!.Run.BoundsMin) / 2));
         }))
         {
             var level = plane.ToArray();
@@ -217,8 +237,9 @@ public sealed partial class DecorMaskFrame
                 {
                     var (one, two) = (surfaces[level[a]], surfaces[level[b]]);
                     if (one.RoomId == two.RoomId) continue;
-                    var lo = Vector3.Max(one.Probes!.Run.BoundsMin, two.Probes!.Run.BoundsMin);
-                    var hi = Vector3.Min(one.Probes.Run.BoundsMax, two.Probes.Run.BoundsMax);
+                    var (first, second) = (frames[level[a]]!.Run, frames[level[b]]!.Run);
+                    var lo = Vector3.Max(first.BoundsMin, second.BoundsMin);
+                    var hi = Vector3.Min(first.BoundsMax, second.BoundsMax);
                     if (lo.X > hi.X + 1 || lo.Y > hi.Y + 1 || lo.Z > hi.Z + 1) continue;
                     (joins[level[a]] ??= []).Add((two.RoomId, Vector3.Min(lo, hi), Vector3.Max(lo, hi)));
                     (joins[level[b]] ??= []).Add((one.RoomId, Vector3.Min(lo, hi), Vector3.Max(lo, hi)));
@@ -240,17 +261,25 @@ public sealed partial class DecorMaskFrame
             return sum / total;
         }
 
-        var frames = surfaces.Select(s => s.Probes).ToArray();
+        var faces = new Dictionary<int, DecorLightSamples.Face>(surfaces.Count);
         var final = new Vector4[]?[surfaces.Count];
         for (int s = 0; s < surfaces.Count; s++)
         {
             if (results[s] is not { } result) continue;
             var frame = frames[s]!;
+            byte[] open;
+            if (surfaces[s].Probes == null) open = before!.Faces[surfaces[s].SurfaceRunId].Ambient;
+            else
+            {
+                open = new byte[result.Length];
+                for (int i = 0; i < open.Length; i++) open[i] = frame.LightingRgba[i * 4 + 3];
+            }
+            faces[surfaces[s].SurfaceRunId] = new(frame, open, result);
             var lit = final[s] = new Vector4[result.Length];
             for (int i = 0; i < result.Length; i++)
             {
                 var (light, visibility) = result[i];
-                float ambient = frame.LightingRgba[i * 4 + 3] / 255f;
+                float ambient = open[i] / 255f;
                 // Occlusion belongs to ambient light. The explicit source and bounce
                 // segments already tested visibility. Keep their energy and hue.
                 var rgb = light + Fill(s, frame._samples[i].Position, frame._samples[i].Normal) * (.38f * visibility);
@@ -263,13 +292,16 @@ public sealed partial class DecorMaskFrame
         for (int s = 0; s < surfaces.Count; s++)
         {
             if (final[s] is not { } lit) continue;
-            var rgba = frames[s]!.LightingRgba;
+            // A surface of the earlier bake may be on show. Leave its picture alone and make another.
+            var rgba = surfaces[s].Probes != null ? frames[s]!.LightingRgba : new byte[lit.Length * 4];
             for (int i = 0; i < lit.Length; i++)
                 for (int c = 0; c < 4; c++)
                     rgba[i * 4 + c] = (byte)Math.Clamp(MathF.Round(255 * lit[i][c]), 0, 255);
             frames[s]!.Fill(rgba);
+            if (surfaces[s].Probes == null && !rgba.AsSpan().SequenceEqual(surfaces[s].LightingRgba)) surfaces[s] = surfaces[s].Relit(rgba);
         }
         foreach (var surface in surfaces) if (surface.Probes != null) surface.Probes = null;
+        return new(settings, live, faces);
     }
 
     /// <summary>

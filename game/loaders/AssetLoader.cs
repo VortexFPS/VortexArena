@@ -151,6 +151,31 @@ public sealed class AssetLoader
     /// <summary>The material/texture resolver shared with the model/map builders.</summary>
     public AssetSystem Assets => _assets;
 
+    /// <summary>
+    /// Empties the caches that hold engine resources and adds them to <paramref name="into"/>, for the owner of a
+    /// private loader that is about to free it all (see <see cref="AssetSystem.ReleaseResources"/>).
+    /// </summary>
+    internal void ReleaseResources(ICollection<Resource> into)
+    {
+        foreach (IqmBuilder.SharedSkinnedGeometry g in _skeletalGeometryCache.Values)
+            foreach (Resource? r in new Resource?[] { g.Mesh, g.Skin })
+            {
+                if (r is null || !GodotObject.IsInstanceValid(r)) continue;
+                IqmBuilder.UnmarkShared(r);
+                into.Add(r);
+            }
+        _skeletalGeometryCache.Clear();
+        lock (_skeletalCacheGate)
+        {
+            foreach (var parse in _skeletalParseCache.Values)
+                if (parse.Anims is not null) into.Add(parse.Anims);
+            _skeletalParseCache.Clear();
+        }
+        _skeletalSkinCache.Clear();
+        lock (_modelCacheGate) _modelCache.Clear();
+        _assets.ReleaseResources(into);
+    }
+
     private VortexArena.Formats.Images.QuakePalette? _quakePalette;
     // Main thread only (an MDL is never prepared off it).
     private readonly Dictionary<string, MdlShared> _mdlShared = new(StringComparer.Ordinal);

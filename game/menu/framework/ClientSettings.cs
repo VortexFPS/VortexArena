@@ -776,6 +776,16 @@ public static class ClientSettings
         ApplyMaxFps(c);
     }
 
+    private static bool s_menuScene;
+
+    /// <summary>The live scene behind the menu came up or went away: <c>cl_menu_maxfps</c> applies meanwhile.</summary>
+    public static void SetMenuScene(CvarService c, bool shown)
+    {
+        if (s_menuScene == shown) return;
+        s_menuScene = shown;
+        ApplyMaxFps(c);
+    }
+
     /// <summary>Apply <c>cl_maxfps</c> onto <see cref="Godot.Engine.MaxFps"/> (DP applies this live too).</summary>
     public static void ApplyMaxFps(CvarService c)
     {
@@ -803,10 +813,16 @@ public static class ClientSettings
         // host.c: a lower cap while another window has the player's attention.
         int idle = (int)c.GetFloat("cl_maxidlefps");
         if (s_idle && idle > 0) appliedFps = appliedFps > 0 ? System.Math.Min(appliedFps, idle) : idle;
+        // Behind the menu "unlimited" only burns power: the scene has every effect on and nobody is
+        // aiming, so without a limit it keeps the graphics card at full load for as long as the menu is open.
+        int menu = (int)c.GetFloat("cl_menu_maxfps");
+        bool menuLimits = s_menuScene && menu > 0 && (appliedFps <= 0 || menu < appliedFps);
+        if (menuLimits) appliedFps = menu;
         Godot.Engine.MaxFps = appliedFps;
         VortexArena.Common.Diagnostics.Log.Info(
             $"[video] cl_maxfps {maxFps} -> Engine.MaxFps {appliedFps} "
             + $"({(chosen ? "your setting" : $"auto: nothing set a cap, using max(144, refresh)")}; "
+            + (menuLimits ? "limited by cl_menu_maxfps while the menu's scene is up; " : "")
             + $"refresh {DisplayServer.ScreenGetRefreshRate():0}Hz)");
     }
 
@@ -862,7 +878,7 @@ public static class ClientSettings
         c.Changed += name =>
         {
             if (string.Equals(name, "vid_vsync", StringComparison.Ordinal)) ApplyVsync(c);
-            else if (name is "cl_maxfps" or "cl_maxidlefps") ApplyMaxFps(c);
+            else if (name is "cl_maxfps" or "cl_maxidlefps" or "cl_menu_maxfps") ApplyMaxFps(c);
             // The wobble A/B has to be togglable mid-match to be feel-testable at all (see ApplyEngineTiming).
             else if (string.Equals(name, "cl_engine_jitterfix", StringComparison.Ordinal)) ApplyEngineTiming(c);
         };
@@ -1013,6 +1029,7 @@ public static class ClientSettings
         c.Register("sys_priority_boost", "1", save);
         // Applied live by PictureSettings. DarkPlaces' own default is 1; 4 is what this game has always drawn with.
         c.Register("cl_maxidlefps", "32", save, "frame rate limit while another window is in front, 0 for none");
+        c.Register("cl_menu_maxfps", "120", save, "frame rate limit while the menu's scene is up, 0 for none. cl_maxfps still applies");
         c.Register("vid_samples", "4", save,
             "anti-aliasing: how many samples each pixel of the world gets, 1 (off), 2, 4 or 8. Applies at once");
     }

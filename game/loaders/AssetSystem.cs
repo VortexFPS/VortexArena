@@ -277,6 +277,61 @@ public sealed class AssetSystem
         return (forgotten, bytes);
     }
 
+    /// <summary>
+    /// Empties every cache and adds what was in them to <paramref name="into"/>, for the owner of a private asset
+    /// system that is about to free it all. Never call this on the shared one: other scenes use its resources.
+    /// Shaders are not included, because they are kept for the life of the process. Frame thread, with nothing else
+    /// using this instance.
+    /// </summary>
+    internal void ReleaseResources(ICollection<Resource> into)
+    {
+        void Take(Resource? r) { if (r is not null) into.Add(r); }
+        lock (_materialCacheGate)
+        {
+            foreach (Material m in _materialCache.Values) Take(m);
+            _materialCache.Clear();
+        }
+        lock (_autospriteCacheGate)
+        {
+            foreach (ShaderMaterial? m in _autospriteCache.Values) Take(m);
+            _autospriteCache.Clear();
+        }
+        lock (_staticMd3MeshGate)
+        {
+            foreach (ArrayMesh m in _staticMd3MeshCache.Values)
+            {
+                if (!GodotObject.IsInstanceValid(m)) continue;
+                Models.IqmBuilder.UnmarkShared(m);
+                Take(m);
+            }
+            _staticMd3MeshCache.Clear();
+        }
+        lock (_textureCacheGate)
+        {
+            foreach (Texture2D? t in _textureCache.Values)
+            {
+                if (t is null || !GodotObject.IsInstanceValid(t)) continue;
+                lock (_texMetaGate) _texMeta.Remove(t.GetInstanceId());
+                Take(t);
+            }
+            _textureCache.Clear();
+        }
+        lock (_reflectCubes)
+        {
+            foreach (Cubemap? c in _reflectCubes.Values) Take(c);
+            _reflectCubes.Clear();
+        }
+        Take(_defaultReflectCube);
+        Take(_whiteCube);
+        Take(_fallbackMaterial);
+        Take(_fallbackTexture);
+        Take(_whiteTexture);
+        Take(_blackTexture);
+        (_defaultReflectCube, _defaultReflectCubeTried, _whiteCube) = (null, false, null);
+        (_fallbackMaterial, _fallbackTexture, _whiteTexture, _blackTexture) = (null, null, null, null);
+        ClearPredecodedImages();
+    }
+
     // -------------------------------------------------------------------------------------------------
     //  VRAM census (`r_vram_census`, perf 2026-08-02)
     // -------------------------------------------------------------------------------------------------

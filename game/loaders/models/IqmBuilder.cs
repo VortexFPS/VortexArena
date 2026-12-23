@@ -208,6 +208,9 @@ public static class IqmBuilder
             _sharedResourceIds.Add(r.GetInstanceId());
     }
 
+    /// <summary>Forget a shared resource whose owner is about to free it.</summary>
+    internal static void UnmarkShared(Resource r) => _sharedResourceIds.Remove(r.GetInstanceId());
+
     /// <summary>True when this resource is shared across instances, so a single instance's teardown must not
     /// dispose it. Cheap enough for the per-mesh teardown walk. Safe on an already-disposed wrapper (answers
     /// false) — teardown paths run during shutdown and must never throw.</summary>

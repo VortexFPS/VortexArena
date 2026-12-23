@@ -62,6 +62,7 @@ public sealed partial class MenuStage : Node3D
     {
         s_alive++;
         _counted = true;
+        if (Background) ClientSettings.SetMenuScene(MenuState.Cvars, true);
         if (!Background) GetTree().Root.FindChild("FrameProfiler", recursive: true, owned: false)?.QueueFree();
         if (SharedVfs is null)
         {
@@ -85,6 +86,7 @@ public sealed partial class MenuStage : Node3D
     {
         ulong t = Time.GetTicksMsec();
         Prepared set = Prepare();
+        _work = System.Threading.Tasks.Task.FromResult(set);
         foreach (Action step in BuildSteps(set)) step();
         _built = true;
         GD.Print($"[MenuStage] built in {Time.GetTicksMsec() - t} ms");
@@ -143,7 +145,7 @@ public sealed partial class MenuStage : Node3D
         if (_camera is null) yield return AddCamera;
         yield return () =>
         {
-            _noise = BuildNoise(set.Noise);
+            _noise = Own(BuildNoise(set.Noise));
             _sky?.SetShaderParameter("noise_tex", _noise);
         };
         if (set.Bsp is not null && set.World is not null)
@@ -198,7 +200,7 @@ public sealed partial class MenuStage : Node3D
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
         ulong slowest = 0, total = 0, start = Time.GetTicksMsec();
-        System.Threading.Tasks.Task<Prepared> work = System.Threading.Tasks.Task.Run(Prepare);
+        System.Threading.Tasks.Task<Prepared> work = _work = System.Threading.Tasks.Task.Run(Prepare);
         while (!work.IsCompleted)
         {
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
@@ -419,17 +421,19 @@ public sealed partial class MenuStage : Node3D
 
     // ------------------------------------------------------------------------------------------------- set
 
+    private static Shader? _skyShader;
+
     private void BuildEnvironment()
     {
-        var sky = new ShaderMaterial { Shader = new Shader { Code = StageShaders.Sky } };
+        ShaderMaterial sky = Own(new ShaderMaterial { Shader = _skyShader ??= new Shader { Code = StageShaders.Sky } });
         _sky = sky;
         AddChild(new WorldEnvironment
         {
             Name = "StageEnvironment",
-            Environment = _env = new Godot.Environment
+            Environment = _env = Own(new Godot.Environment
             {
                 BackgroundMode = Godot.Environment.BGMode.Sky,
-                Sky = new Sky { SkyMaterial = sky, RadianceSize = Sky.RadianceSizeEnum.Size128 },
+                Sky = Own(new Sky { SkyMaterial = sky, RadianceSize = Sky.RadianceSizeEnum.Size128 }),
                 AmbientLightSource = Godot.Environment.AmbientSource.Sky,
                 AmbientLightEnergy = 0.7f,
                 ReflectedLightSource = Godot.Environment.ReflectionSource.Sky,
@@ -464,7 +468,7 @@ public sealed partial class MenuStage : Node3D
                 AdjustmentEnabled = true,
                 AdjustmentContrast = 1.06f,
                 AdjustmentSaturation = 1.05f,
-            },
+            }),
         });
     }
 
@@ -628,7 +632,7 @@ public sealed partial class MenuStage : Node3D
     private static Shader? _surfaceShader;
     private ShaderMaterial NewSurface(float wetness, Vector3 bake)
     {
-        var m = new ShaderMaterial { Shader = _surfaceShader ??= new Shader { Code = StageShaders.Surface } };
+        ShaderMaterial m = Own(new ShaderMaterial { Shader = _surfaceShader ??= new Shader { Code = StageShaders.Surface } });
         m.SetShaderParameter("noise_tex", _noise);
         m.SetShaderParameter("wetness", wetness);
         m.SetShaderParameter("bake_tint", bake);
@@ -847,17 +851,17 @@ public sealed partial class MenuStage : Node3D
 
     private void AddSparks(StageDef.Burst b)
     {
-        var m = new ShaderMaterial { Shader = _sparkShader ??= new Shader { Code = StageShaders.Spark } };
+        ShaderMaterial m = Own(new ShaderMaterial { Shader = _sparkShader ??= new Shader { Code = StageShaders.Spark } });
         m.SetShaderParameter("rate", b.Rate);
         m.SetShaderParameter("stretch", b.Stretch);
         m.SetShaderParameter("gravity", b.Gravity);
         m.SetShaderParameter("energy", b.Energy);
         var rng = new Random(b.Seed);
-        var mm = new MultiMesh
+        MultiMesh mm = Own(new MultiMesh
         {
             TransformFormat = MultiMesh.TransformFormatEnum.Transform3D, UseColors = true, UseCustomData = true,
-            Mesh = new QuadMesh { Size = Vector2.One }, InstanceCount = b.Count,
-        };
+            Mesh = Own(new QuadMesh { Size = Vector2.One }), InstanceCount = b.Count,
+        });
         Color tint = StageDef.C(b.Color);
         for (int i = 0; i < b.Count; i++)
         {
@@ -884,7 +888,7 @@ public sealed partial class MenuStage : Node3D
         for (int k = 0; k < kinds; k++)
         {
             int n = b.Count / kinds;
-            var mm = new MultiMesh { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D, Mesh = Rock(rng), InstanceCount = n };
+            MultiMesh mm = Own(new MultiMesh { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D, Mesh = Own(Rock(rng)), InstanceCount = n });
             var rest = new Transform3D[n];
             var spin = new Vector3[n];
             var drift = new Vector3[n];
@@ -964,7 +968,7 @@ public sealed partial class MenuStage : Node3D
     {
         const int n = NoiseSize;
         var tex = new ImageTexture3D();
-        tex.Create(slices[0].GetFormat(), n, n, slices.Count, false, slices);
+        tex.CreateKept(slices[0].GetFormat(), n, n, slices.Count, false, slices);
         return tex;
     }
 }

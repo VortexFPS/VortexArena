@@ -3452,6 +3452,36 @@ public static class MapLoader
     }
 
     /// <summary>
+    /// Adds every image, texture and material made for one map to <paramref name="into"/> and forgets the lightmap pages,
+    /// for an owner that is about to free them all. Meshes are the caller's: it has the nodes.
+    /// </summary>
+    internal static void CollectResources(BspData? bsp, PreparedLightmapPages? light, PreparedWorldGeometry? world, ICollection<Resource> into)
+    {
+        void Take(Resource? r) { if (r is not null) into.Add(r); }
+        if (light is not null)
+        {
+            foreach (Image i in light.Pages.Values) Take(i);
+            foreach (Image i in light.DeluxePages.Values) Take(i);
+            Take(light.PackedAtlasImage);
+            Take(light.PackedDeluxeImage);
+            Take(light.PackedAtlasTexture);
+            Take(light.PackedDeluxeTexture);
+        }
+        if (world is not null)
+        {
+            foreach (Material m in world.PrebuiltMaterials.Values) Take(m);
+            Take(world.Atlas?.Lightmap);
+            Take(world.Atlas?.Deluxe);
+            Take(world.Atlas?.DeluxeTangent);
+        }
+        if (bsp is null) return;
+        foreach (Dictionary<(BspData, int), Texture2D?> cache in new[] { _lightmapCache, _deluxemapCache })
+            foreach (KeyValuePair<(BspData, int), Texture2D?> entry in cache)
+                if (ReferenceEquals(entry.Key.Item1, bsp)) Take(entry.Value);
+        ReleaseLightmaps(bsp);
+    }
+
+    /// <summary>
     /// The effective "is this map deluxemapped" decision, refined for external-lightmap maps that
     /// <see cref="VortexArena.Formats.Bsp.BspReader"/> could not resolve at parse time (no VFS there, so it can't
     /// probe the external pages). DP detects deluxemapping on the external set the same way as the internal

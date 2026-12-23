@@ -62,8 +62,12 @@ public partial class DialogSettingsEffects : QcTab
             TD(1, 2, Qc.Mixed("gl_texturecompression").Add("Fast", 1).Add("Good", 2).Add("None", 0).Done())
                 .Dep("r_showsurfaces", 0, 0);
         TR();
-            TDempty(0.2f);
-            TD(1, 2.8f, Qc.CheckEx(1, 0, "r_sky", "Show sky", "Disable sky for performance and visibility"));
+            // The two cells after "Show sky" and the weather row below are this port's own: procedural skies and
+            // weather (docs/ATMOSPHERE.md) are not in the QC dialog.
+            TD(1, 1, Qc.CheckEx(1, 0, "r_sky", "Show sky", "Disable sky for performance and visibility"));
+            TD(1, 2, Qc.Mixed("r_sky_quality", "Detail of procedural skies. Low uses small ready-made pictures")
+                .Add("Low", 1).Add("Medium", 2).Add("High", 3).Done())
+                .Dep("r_sky", 1, 1);
         TR();
             TD(1, 1, Qc.Check(1, "mod_q3bsp_nolightmaps", "Use lightmaps",
                 "Use high resolution lightmaps, which will look pretty but use up some extra video memory"));
@@ -142,6 +146,9 @@ public partial class DialogSettingsEffects : QcTab
             TD(1, 1, new QcSliderCheckBox(0, true, blur, "Motion blur:", savedDefault: 0.4f));
             TD(1, 2, blur);
         TR();
+            TD(1, 1, Qc.Label("Weather:"));
+            TD(1, 2, Qc.Mixed("r_weather", "Rain, snow, puddles and other weather on maps that have it")
+                .Add("Off", 0).Add("Low", 1).Add("Medium", 2).Add("High", 3).Done());
         TR();
             TD(1, 1, Qc.Check(0, "cl_particles", "Particles"));
             TD(1, 2, Qc.Check(0, "cl_spawn_point_particles", "Spawnpoint effects",

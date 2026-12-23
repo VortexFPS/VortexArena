@@ -1,6 +1,8 @@
 using Godot;
 using VortexArena.Formats.Materials;
 using VortexArena.Engine.Simulation;
+using VortexArena.Common.Atmosphere;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
@@ -778,7 +780,7 @@ public sealed partial class EditorLighting : Node3D
     /// is — it was missing entirely, which is why our open areas read as lit from one direction only while
     /// the compiled map has light coming from the whole opening.
     /// </summary>
-    private void AddBakedSkyLight(SkyLightParms sky, float brightness)
+    private void AddBakedSkyLight(SkyLightParms sky, float brightness, Color color)
     {
         if (sky.Amount <= 0f || sky.Iterations < 2)
             return;
@@ -790,9 +792,7 @@ public sealed partial class EditorLighting : Node3D
         int numSuns = angleSteps * elevationSteps + 1;
         float photons = sky.Amount * brightness / numSuns;
 
-        // q3map2 passes the shader's own colour, which is white unless the shader sets q3map_lightRGB.
-        Color color = Colors.White;
-
+        // For a shader the caller passes white, which is q3map2's colour unless q3map_lightRGB is set.
         float elevation = elevationStep * 0.5f;
         float angle = 0f;
         for (int i = 0; i < elevationSteps; i++)
@@ -887,7 +887,8 @@ public sealed partial class EditorLighting : Node3D
         return null;
     }
 
-    private void BuildSun(VmapDocument doc, AssetSystem assets, float brightness, CvarService? cvars)
+    /// <summary>The sun and the sky light written in the shader of the map's own sky, or null for each.</summary>
+    public static (SunParms? Sun, SkyLightParms? Sky) MapSun(VmapDocument doc, AssetSystem assets)
     {
         SunParms? sun = null;
         SkyLightParms? skyLight = null;
@@ -909,17 +910,60 @@ public sealed partial class EditorLighting : Node3D
             if (sun is not null || skyLight is not null)
                 break;
         }
+        return (sun, skyLight);
+    }
+
+    /// <summary>The light of the procedural sky this rig was made for. Empty when the map keeps its own.</summary>
+    public string SkySignature { get; private set; } = "";
+
+    /// <summary>Turn the real-time sun to the map's present sky. The baked world waits for the next rebake.</summary>
+    public void UpdateSun(VmapDocument doc, AssetSystem assets, CvarService? cvars)
+    {
+        if (_sun is not null && IsInstanceValid(_sun))
+            _sun.QueueFree();
+        _sun = null;
+        BuildSun(doc, assets, 1f, cvars, bake: false);
+    }
+
+    // A procedural sky's sun in the form of a shader's. Shader colours are sRGB with the strength beside them.
+    private static SunParms? Parms(SkyLamp? lamp)
+    {
+        if (lamp is null)
+            return null;
+        NVec3 c = lamp.Photons / lamp.Strength;
+        return new SunParms
+        {
+            Red = MapEmitter.Srgb(c.X), Green = MapEmitter.Srgb(c.Y), Blue = MapEmitter.Srgb(c.Z),
+            Intensity = lamp.Strength, Degrees = lamp.Azimuth, Elevation = lamp.Elevation,
+            Deviance = lamp.Spread, Samples = 6,
+        };
+    }
+
+    private void BuildSun(VmapDocument doc, AssetSystem assets, float brightness, CvarService? cvars, bool bake = true)
+    {
+        SkyLighting? own = SkyBake.Of(doc);
+        SkySignature = own?.Signature ?? "";
+        (SunParms? sun, SkyLightParms? skyLight) = own is null ? MapSun(doc, assets) : (Parms(own.Sun), null);
 
         HasMapSun = sun is not null;
-        HasSkyLight = skyLight is not null;
+        HasSkyLight = skyLight is not null || own is not null;
 
         // ---- BAKED: emit the sun and the sky dome as real lights, the way q3map2 does ----------------
-        if (Baking)
+        if (Baking && bake)
         {
             if (sun is not null)
                 AddBakedSun(sun, brightness);
+            if (Parms(own?.Sun2) is { } second)
+                AddBakedSun(second, brightness);
+            if (own is not null)
+            {
+                // Three steps give seventeen weak suns, which is enough for a light without edges.
+                float amount = MathF.Max(own.Dome.X, MathF.Max(own.Dome.Y, own.Dome.Z));
+                AddBakedSkyLight(new SkyLightParms { Amount = amount, Iterations = 3 }, brightness,
+                    new Color(own.Dome.X / amount, own.Dome.Y / amount, own.Dome.Z / amount));
+            }
             if (skyLight is not null)
-                AddBakedSkyLight(skyLight, brightness);
+                AddBakedSkyLight(skyLight, brightness, Colors.White);
             // ...and fall through to build the real-time sun anyway, restricted to the MODEL layer. The
             // world has the sun baked in and must not receive it twice, but players, weapons and items are
             // not in the bake at all and would otherwise be pitch black during a playtest.
@@ -944,7 +988,7 @@ public sealed partial class EditorLighting : Node3D
             // q3map_sun intensity is in bake units (typically 50-300); map it into a sane real-time energy
             // rather than passing it through, which would blow the exposure out entirely.
             LightEnergy = ReadFloat(cvars, CvarSunScale, 1f)
-                * (sun is not null ? Math.Clamp(sun.Intensity / 150f, 0.15f, 2f) : 0.6f),
+                * (sun is not null ? Math.Clamp(sun.Intensity / 150f, 0.15f, 2f) : own is not null ? 0.15f : 0.6f),
             ShadowEnabled = true,
             // Baked world excluded: it already carries this sun in its vertex colours.
             LightCullMask = Baking ? WorldLayerMask ^ 0xFFFFF : 0xFFFFF,

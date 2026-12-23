@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Numerics;
+using VortexArena.Common.Atmosphere;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Decor;
@@ -152,7 +154,7 @@ public static partial class DecorSolver
         DecorVariantSpec mapEffectiveVariant = BuildEffectiveVariant(
             mapBaseVariant,
             ClampWarmth(recipe.LightWarmth),
-            ClampBrightness(recipe.Brightness));
+            ClampBrightness(recipe.Brightness), SkyBake.Of(doc));
 
         var authoredLightRooms = CollectRoomsWithAuthoredLights(map);
         var overrides = OverrideIndex.Build(recipe.PieceOverrides);
@@ -163,7 +165,7 @@ public static partial class DecorSolver
         var lights = new List<DecorSolvedLight>();
 
         // Deterministic room order (ascending Room.Id)
-        var contexts = BuildRoomContexts(sampler, recipe, theme, themeCatalog, authoredLightRooms);
+        var contexts = BuildRoomContexts(sampler, recipe, theme, themeCatalog, authoredLightRooms, SkyBake.Of(doc));
         var trim = new TrimPlan(sampler, contexts, recipe.PaintedMasks, overrides, doorways);
         var (floorPlan, frames) = DrawPlan(map, sampler, contexts);
         foreach (var ctx in contexts)
@@ -258,13 +260,13 @@ public static partial class DecorSolver
         DecorVariantSpec mapEffectiveVariant = BuildEffectiveVariant(
             mapBaseVariant,
             ClampWarmth(recipe.LightWarmth),
-            ClampBrightness(recipe.Brightness));
+            ClampBrightness(recipe.Brightness), SkyBake.Of(doc));
 
         DecorVariantSpec roomEffectiveVariant = mapEffectiveVariant;
         if (targetRoom is not null && !targetRoom.Ignored)
         {
             // Mouldings run on from room to room, so one room cannot settle its own.
-            var contexts = BuildRoomContexts(sampler, recipe, theme, themeCatalog, authoredLightRooms);
+            var contexts = BuildRoomContexts(sampler, recipe, theme, themeCatalog, authoredLightRooms, SkyBake.Of(doc));
             var trim = new TrimPlan(sampler, contexts, recipe.PaintedMasks, overrides, doorways);
             RoomSolveContext ctx = contexts.First(c => c.Room.Id == roomId);
             roomEffectiveVariant = ctx.EffectiveVariant;
@@ -346,10 +348,10 @@ public static partial class DecorSolver
     // =============================================================================================
 
     private static List<RoomSolveContext> BuildRoomContexts(DecorFieldSampler sampler, DecorRecipeState recipe, DecorThemePack theme,
-        DecorThemeCatalog? catalog, HashSet<int> authoredLightRooms)
+        DecorThemeCatalog? catalog, HashSet<int> authoredLightRooms, SkyLighting? sky)
     {
         var rooms = sampler.Map.Rooms.Where(static r => !r.Ignored).OrderBy(static r => r.Id)
-            .Select(r => BuildRoomContext(r, recipe, theme, catalog, authoredLightRooms)).ToList();
+            .Select(r => BuildRoomContext(r, recipe, theme, catalog, authoredLightRooms, sky)).ToList();
         AssignDistricts(sampler, rooms);
         return rooms;
     }
@@ -2387,7 +2389,8 @@ public static partial class DecorSolver
         DecorRecipeState recipe,
         DecorThemePack mapTheme,
         DecorThemeCatalog? catalog,
-        HashSet<int> authoredLightRooms)
+        HashSet<int> authoredLightRooms,
+        SkyLighting? sky)
     {
         DecorRoomOverride? roomOv = FindRoomOverride(recipe, room);
 
@@ -2410,7 +2413,7 @@ public static partial class DecorSolver
         float warmth = ClampWarmth(roomOv?.LightWarmth ?? recipe.LightWarmth);
         float brightness = ClampBrightness(roomOv?.Brightness ?? recipe.Brightness);
 
-        DecorVariantSpec effVariant = BuildEffectiveVariant(baseVariant, warmth, brightness);
+        DecorVariantSpec effVariant = BuildEffectiveVariant(baseVariant, warmth, brightness, sky);
 
         var hidden = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (roomOv is not null)
@@ -2470,8 +2473,17 @@ public static partial class DecorSolver
             DisplayName = "Default",
         };
 
-    private static DecorVariantSpec BuildEffectiveVariant(DecorVariantSpec baseVariant, float lightWarmthDial, float brightnessDial)
+    // A map with a procedural sky takes its daylight from what the player sees overhead, in place of the theme's own
+    // sun. The scales put a clear noon at the strength themes use for theirs. The warmth dial stays with the lamps.
+    private static (Vector3 Sun, Vector3 ToSun, Vector3 Ambient) Daylight(DecorVariantSpec v, float warmth, SkyLighting? sky)
+        => sky is null
+            ? (ApplyWarmthToColor(v.SunColor, warmth), v.SunDirection, ApplyWarmthToColor(v.AmbientColor, warmth * 0.5f))
+            : (sky.Sun is { } sun ? sun.Photons / 165f : Vector3.Zero, sky.Sun?.ToLight ?? v.SunDirection, sky.Dome / 330f);
+
+    private static DecorVariantSpec BuildEffectiveVariant(DecorVariantSpec baseVariant, float lightWarmthDial, float brightnessDial,
+        SkyLighting? sky)
     {
+        var (sun, toSun, ambient) = Daylight(baseVariant, lightWarmthDial, sky);
         float effWarmth = Math.Clamp(baseVariant.LightWarmth + lightWarmthDial, -1f, 1f);
         float effBrightness = Math.Clamp(baseVariant.Brightness * brightnessDial, 0.1f, 3.0f);
 
@@ -2485,9 +2497,9 @@ public static partial class DecorSolver
             GreeneryBias = baseVariant.GreeneryBias,
             LightWarmth = effWarmth,
             Brightness = effBrightness,
-            SunColor = ApplyWarmthToColor(baseVariant.SunColor, lightWarmthDial) * brightnessDial,
-            SunDirection = baseVariant.SunDirection,
-            AmbientColor = ApplyWarmthToColor(baseVariant.AmbientColor, lightWarmthDial * 0.5f) * brightnessDial,
+            SunColor = sun * brightnessDial,
+            SunDirection = toSun,
+            AmbientColor = ambient * brightnessDial,
             FogColor = baseVariant.FogColor,
             FogDensity = baseVariant.FogDensity,
             SkyId = baseVariant.SkyId,

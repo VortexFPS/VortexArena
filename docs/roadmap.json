@@ -15,9 +15,9 @@
       "total": 25
     },
     "details": {
-      "done": 12,
-      "total": 106,
-      "percent": 11
+      "done": 13,
+      "total": 107,
+      "percent": 12
     }
   },
   "milestones": [
@@ -339,9 +339,9 @@
           "total": 11
         },
         "details": {
-          "done": 2,
-          "total": 44,
-          "percent": 5
+          "done": 3,
+          "total": 45,
+          "percent": 7
         }
       },
       "items": [
@@ -363,6 +363,10 @@
               "done": false
             },
             {
+              "text": "Procedural skies (67 presets with whole landscapes and planets around the map) and changing weather, with presets and sliders in the editor",
+              "done": true
+            },
+            {
               "text": "Refine competitive fairness and silhouette-clarity guarantees across rooms, doorways, and sightlines",
               "done": false
             },
@@ -373,9 +377,9 @@
           ],
           "links": [],
           "progress": {
-            "done": 1,
-            "total": 4,
-            "percent": 25
+            "done": 2,
+            "total": 5,
+            "percent": 40
           }
         },
         {

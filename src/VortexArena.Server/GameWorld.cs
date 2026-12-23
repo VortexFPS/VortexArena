@@ -2301,7 +2301,7 @@ public sealed class GameWorld
             _weaponBalanceDirty = true;
         // QC: the engine doesn't clear serverflags on map change, but readlevelcvars re-derives the two
         // world-rules bits every level; re-publish them when an admin toggles either source cvar mid-session.
-        else if (name == "sv_allow_fullbright" || name == "sv_forbid_pickuptimer")
+        else if (name is "sv_allow_fullbright" or "sv_forbid_pickuptimer" or "sv_weather_fog_required")
             ReadLevelCvars();
     }
 
@@ -2325,6 +2325,9 @@ public sealed class GameWorld
         flags &= ~ServerFlags.ForbidPickupTimer;
         if (Cvars.Bool("sv_forbid_pickuptimer"))
             flags |= ServerFlags.ForbidPickupTimer;
+        flags &= ~ServerFlags.RequireFog;
+        if (Cvars.Bool("sv_weather_fog_required"))
+            flags |= ServerFlags.RequireFog;
 
         ServerFlags.Value = flags;
         // Mirror onto the cvar so the (shared-store) client reads the engine-networked QC `serverflags` global.
@@ -5349,6 +5352,7 @@ public sealed class GameWorld
         LogicGates.MagicEars = null;
         _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
+        MapWeather.Load(null);
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
         (GameType as Race)?.ClearMapSpawns();
@@ -5702,6 +5706,7 @@ public sealed class GameWorld
         // QC world.qc: a mapinfo fog value overrides worldspawn, including an explicit "none".
         if (AuthoredMapInfo?.Fog is null && f.TryGetValue("fog", out var fog) && MapFogSettings.TryParse(fog, out _))
             MapFog = fog;
+        MapWeather.Load(f);
         if (f.TryGetValue("message", out var title)) Cvars.Set("sv_worldmessage", title);
         if (f.TryGetValue("author", out var author)) Cvars.Set("sv_worldauthor", author);
 

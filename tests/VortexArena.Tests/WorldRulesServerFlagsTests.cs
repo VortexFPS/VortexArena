@@ -9,6 +9,7 @@ namespace VortexArena.Tests;
 /// animated-lightstyle table (QC spawnfunc(worldspawn), server/world.qc:882-920). Both are pure/static, so they
 /// are exercised directly without the full GameWorld boot.
 /// </summary>
+[Collection("GlobalState")]
 public class WorldRulesServerFlagsTests
 {
     [Fact]
@@ -20,6 +21,26 @@ public class WorldRulesServerFlagsTests
         Assert.Equal(1 << 2, ServerFlags.PlayerStats);
         Assert.Equal(1 << 3, ServerFlags.PlayerStatsCustom);
         Assert.Equal(1 << 4, ServerFlags.ForbidPickupTimer);
+    }
+
+    [Fact]
+    public void ServerFlags_RequireFog_FollowsItsSetting_AtOnce()
+    {
+        var world = new VortexArena.Server.GameWorld(new VortexArena.Engine.Collision.CollisionWorld());
+        world.Boot("dm");
+        try
+        {
+            Assert.Equal(0, ServerFlags.Value & ServerFlags.RequireFog);
+            world.Services.Cvars.Set("sv_weather_fog_required", "1");
+            Assert.NotEqual(0, ServerFlags.Value & ServerFlags.RequireFog);
+            Assert.NotEqual(0, ServerFlags.Value & ServerFlags.AllowFullbright);
+            world.Services.Cvars.Set("sv_weather_fog_required", "0");
+            Assert.Equal(0, ServerFlags.Value & ServerFlags.RequireFog);
+        }
+        finally
+        {
+            ServerFlags.Value &= ~ServerFlags.RequireFog;
+        }
     }
 
     [Fact]

@@ -6,7 +6,7 @@ using Xunit;
 namespace VortexArena.Tests;
 
 /// <summary>
-/// Mesh and layered-texture uploads must go through <c>game/loaders/EngineCollections.cs</c>. Called directly,
+/// Mesh, layered-texture and rendering-device uploads must go through <c>game/loaders/EngineCollections.cs</c>. Called directly,
 /// the generated Godot binding lets a garbage collection free the array while the engine is reading it, and
 /// the client dies with an access violation (2026-12-22, picking a decoration theme in the map editor). That
 /// happens only in a release build and only rarely, so no ordinary run catches a new direct call; this does.
@@ -14,7 +14,7 @@ namespace VortexArena.Tests;
 public sealed class EngineCollectionLifetimeTests
 {
     private static readonly Regex DirectUpload = new(
-        @"\.\s*(AddSurfaceFromArrays|CreateFromImages)\s*\(|\.\s*Create\s*\(\s*(Godot\.)?(Image\.Format\.|SdfTextureFormat)",
+        @"\.\s*(AddSurfaceFromArrays|CreateFromImages|UniformSetCreate|TextureCreate)\s*\(|\.\s*Create\s*\(\s*(Godot\.)?(Image\.Format\.|SdfTextureFormat)",
         RegexOptions.Compiled);
 
     private static readonly Regex LineComment = new(@"//[^\n]*", RegexOptions.Compiled);
@@ -24,6 +24,9 @@ public sealed class EngineCollectionLifetimeTests
     [InlineData("mesh\n    .AddSurfaceFromArrays(primitive, arrays, null, null, flags);", true)]
     [InlineData("cube.CreateFromImages(faces);", true)]
     [InlineData("tex.Create(Image.Format.Rgba8, 1, 1, 3, false, slices);", true)]
+    [InlineData("device.UniformSetCreate(uniforms, shader, 0);", true)]
+    [InlineData("device.TextureCreate(format, view);", true)]
+    [InlineData("device.TextureCreateKept(format, view);", false)]
     [InlineData("mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);", false)]
     [InlineData("// used to call mesh.AddSurfaceFromArrays(primitive, arrays)", false)]
     public void Detector_RecognisesDirectUploads(string source, bool expected)
@@ -47,7 +50,7 @@ public sealed class EngineCollectionLifetimeTests
 
         Assert.True(scanned > 100, $"only {scanned} source files found under {game}");
         Assert.True(offenders.Count == 0,
-            "use AddSurfaceKept / CreateFromImagesKept / CreateKept (game/loaders/EngineCollections.cs) at: "
+            "use the matching method that ends in Kept (game/loaders/EngineCollections.cs) at: "
                 + string.Join(", ", offenders));
     }
 

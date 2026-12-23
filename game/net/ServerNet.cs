@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Reflection;
 using Godot;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
@@ -257,6 +258,7 @@ public sealed class ServerNet : IDisposable
         // Session-owned and naturally ordered by effect index. Reused after each send.
         public List<CasingDelivery>? CasingDeliveries;
         public int LastServerFlags;
+        public WeatherOrder? LastWeather;
         public bool AcceptsMapVisualSuggestions;
         public float? JoinNoticeAt;
         public OnslaughtDestruction? LastOnslaughtDestruction;
@@ -926,6 +928,7 @@ public sealed class ServerNet : IDisposable
         SendMapPortals();
         BroadcastSnapshots();
         SendChangedServerFlags();
+        SendChangedWeather();
         SendScoreboardIgnores();
         SendMinigameState(); // [T38] push per-peer minigame session snapshots (reliable channel)
         SendMatchState();    // global match clock (GAMESTARTTIME/TIMELIMIT/warmup) → TIMER panel
@@ -2008,6 +2011,21 @@ public sealed class ServerNet : IDisposable
 
         peer.AcceptsMapVisualSuggestions = choice == 1;
         SendClientInit(peer);
+    }
+
+    private void SendChangedWeather()
+    {
+        WeatherOrder order = VortexArena.Common.Gameplay.MapWeather.Order;
+        foreach (PeerState peer in _peers.Values)
+        {
+            if (!peer.Accepted || ReferenceEquals(peer.LastWeather, order) || peer.LastWeather is null && order.IsEmpty)
+                continue;
+            peer.LastWeather = order;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.Weather);
+            WeatherWire.Write(_scratchWriter, order);
+            SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
     }
 
     private void SendChangedServerFlags()

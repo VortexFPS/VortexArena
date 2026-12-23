@@ -222,18 +222,32 @@ public sealed class VmapEditSession
         // delete unhooks the brush from it — and an op cannot name those entities up front because it has no
         // document until Apply. Deriving them here is what stops undo leaving an entity pointing at a brush that
         // no longer exists.
-        foreach (VmapEntity owner in Document.Entities)
+        if (op.TouchedBrushIds.Count > 0 || op.TouchedPatchIds.Count > 0)
         {
-            if (entityBefore.ContainsKey(owner.Id))
-                continue;
-            if (owner.BrushIds.Exists(op.TouchedBrushIds.Contains)
-                || owner.PatchIds.Exists(op.TouchedPatchIds.Contains))
-                entityBefore[owner.Id] = owner.Clone();
+            HashSet<int>? touchedBrushesSet = op.TouchedBrushIds.Count > 4 ? new HashSet<int>(op.TouchedBrushIds) : null;
+            HashSet<int>? touchedPatchesSet = op.TouchedPatchIds.Count > 4 ? new HashSet<int>(op.TouchedPatchIds) : null;
+            foreach (VmapEntity owner in Document.Entities)
+            {
+                if (entityBefore.ContainsKey(owner.Id))
+                    continue;
+                bool ownsBrush = op.TouchedBrushIds.Count > 0 && owner.BrushIds.Exists(
+                    id => touchedBrushesSet is not null ? touchedBrushesSet.Contains(id) : op.TouchedBrushIds.Contains(id));
+                bool ownsPatch = !ownsBrush && op.TouchedPatchIds.Count > 0 && owner.PatchIds.Exists(
+                    id => touchedPatchesSet is not null ? touchedPatchesSet.Contains(id) : op.TouchedPatchIds.Contains(id));
+                if (ownsBrush || ownsPatch)
+                    entityBefore[owner.Id] = owner.Clone();
+            }
         }
 
-        var idsBefore = new HashSet<int>(Document.Brushes.Select(b => b.Id));
-        var patchIdsBefore = new HashSet<int>(Document.Patches.Select(p => p.Id));
-        var entityIdsBefore = new HashSet<int>(Document.Entities.Select(e => e.Id));
+        var idsBefore = new HashSet<int>(Document.Brushes.Count);
+        for (int i = 0; i < Document.Brushes.Count; i++)
+            idsBefore.Add(Document.Brushes[i].Id);
+        var patchIdsBefore = new HashSet<int>(Document.Patches.Count);
+        for (int i = 0; i < Document.Patches.Count; i++)
+            patchIdsBefore.Add(Document.Patches[i].Id);
+        var entityIdsBefore = new HashSet<int>(Document.Entities.Count);
+        for (int i = 0; i < Document.Entities.Count; i++)
+            entityIdsBefore.Add(Document.Entities[i].Id);
         List<(int Id, int Width, int Height)>? blendLayoutBefore = CaptureBlendLayout(Document);
         List<(int Id, string Name, bool Hidden)>? groupLayoutBefore = CaptureGroupLayout(Document);
 
@@ -251,36 +265,37 @@ public sealed class VmapEditSession
         bool unsnapshottedRemoval = false;
 
         // Fold in anything the op created or removed that its declared set did not cover.
+        // Removing surviving ids from *IdsBefore leaves exactly the removed ids in O(N) instead of O(N^2) Find* scans.
         foreach (VmapBrush b in Document.Brushes)
-            if (!idsBefore.Contains(b.Id))
+            if (!idsBefore.Remove(b.Id))
                 before[b.Id] = null;                       // created: undo removes it
         foreach (int id in idsBefore)
-            if (Document.FindBrush(id) is null && !before.ContainsKey(id))
+            if (!before.ContainsKey(id))
             {
                 before[id] = null;                          // removed but unsnapshotted: cannot restore
                 unsnapshottedRemoval = true;
             }
 
         foreach (VmapPatch p in Document.Patches)
-            if (!patchIdsBefore.Contains(p.Id))
+            if (!patchIdsBefore.Remove(p.Id))
                 patchBefore[p.Id] = null;
         foreach (int id in patchIdsBefore)
-            if (Document.FindPatch(id) is null && !patchBefore.ContainsKey(id))
+            if (!patchBefore.ContainsKey(id))
             {
                 patchBefore[id] = null;
                 unsnapshottedRemoval = true;
             }
 
         foreach (VmapEntity e in Document.Entities)
-            if (!entityIdsBefore.Contains(e.Id))
+            if (!entityIdsBefore.Remove(e.Id))
                 entityBefore[e.Id] = null;
         foreach (int id in entityIdsBefore)
-            if (Document.FindEntity(id) is null && !entityBefore.ContainsKey(id))
+            if (!entityBefore.ContainsKey(id))
                 entityBefore[id] = null;
 
-        Dictionary<int, VmapBrush?> after = Snapshot(before.Keys.ToList());
-        Dictionary<int, VmapPatch?> patchAfter = SnapshotPatches(patchBefore.Keys.ToList());
-        Dictionary<int, VmapEntity?> entityAfter = SnapshotEntities(entityBefore.Keys.ToList());
+        Dictionary<int, VmapBrush?> after = before.Count == 0 ? new() : Snapshot(before.Keys.ToList());
+        Dictionary<int, VmapPatch?> patchAfter = patchBefore.Count == 0 ? new() : SnapshotPatches(patchBefore.Keys.ToList());
+        Dictionary<int, VmapEntity?> entityAfter = entityBefore.Count == 0 ? new() : SnapshotEntities(entityBefore.Keys.ToList());
         List<BlendPatch> blendAfter = SnapshotBlend(op.TouchedBlendRegions);
 
         bool requiresFullRebuild = unsnapshottedRemoval
@@ -292,6 +307,11 @@ public sealed class VmapEditSession
             || before.Count > 0 || after.Count > 0
             || patchBefore.Count > 0 || patchAfter.Count > 0
             || entityBefore.Count > 0 || entityAfter.Count > 0;
+        if (!unsnapshottedRemoval && before.Count == 0 && patchBefore.Count == 0
+            && blendBefore.Count == 0 && blendAfter.Count == 0
+            && BlendLayoutsEqual(blendLayoutBefore, Document) && GroupLayoutsEqual(groupLayoutBefore, Document)
+            && OnlyAtmosphereChanged(entityBefore, entityAfter))
+            requiresFullRebuild = touchedBrushes = false;
 
         if (touchedBrushes)
         {
@@ -478,6 +498,8 @@ public sealed class VmapEditSession
             || e.Before.Count > 0 || e.After.Count > 0
             || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
             || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+        if (IsAtmosphereOnly(e))
+            requiresFull = touchedBrushes = false;
         if (touchedBrushes)
         {
             RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
@@ -524,6 +546,8 @@ public sealed class VmapEditSession
             || e.Before.Count > 0 || e.After.Count > 0
             || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
             || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+        if (IsAtmosphereOnly(e))
+            requiresFull = touchedBrushes = false;
         if (touchedBrushes)
         {
             RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
@@ -1042,6 +1066,47 @@ public sealed class VmapEditSession
         return false;
     }
 
+    // Applying the op already sorted out layout changes and unsnapshotted removals: those leave the entry's
+    // full-rebuild flag set, and an atmosphere-only op leaves it clear.
+    private static bool IsAtmosphereOnly(in Entry e)
+        => !e.RequiresFullRebuild
+            && e.Before.Count == 0 && e.PatchesBefore.Count == 0
+            && e.BlendBefore.Count == 0 && e.BlendAfter.Count == 0
+            && OnlyAtmosphereChanged(e.EntitiesBefore, e.EntitiesAfter);
+
+    /// <summary>
+    /// True when the entities differ, and only in their sky and weather keys. Those are drawn over the finished
+    /// map, so such a step must not rebuild the world or mark its baked light as out of date.
+    /// </summary>
+    private static bool OnlyAtmosphereChanged(
+        Dictionary<int, VmapEntity?> before,
+        Dictionary<int, VmapEntity?> after)
+    {
+        bool changed = false;
+        foreach ((int id, VmapEntity? a) in before)
+        {
+            after.TryGetValue(id, out VmapEntity? b);
+            if (a is null && b is null)
+                continue;
+            if (a is null || b is null
+                || !string.Equals(a.ClassName, b.ClassName, StringComparison.OrdinalIgnoreCase)
+                || a.GroupId != b.GroupId
+                || !a.BrushIds.SequenceEqual(b.BrushIds) || !a.PatchIds.SequenceEqual(b.PatchIds))
+                return false;
+            foreach (string key in a.Fields.Keys.Union(b.Fields.Keys))
+            {
+                a.Fields.TryGetValue(key, out string? av);
+                b.Fields.TryGetValue(key, out string? bv);
+                if (string.Equals(av, bv, StringComparison.Ordinal))
+                    continue;
+                if (!key.StartsWith(VmapBuildCache.AtmosphereKeyPrefix, StringComparison.Ordinal))
+                    return false;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     /// <summary>
     /// A rectangle of one blend map's texels, before or after an op (backlog F2).
     ///
@@ -1084,7 +1149,18 @@ public sealed class VmapEditSession
     /// <summary>Clone the given brushes; a null value records "did not exist".</summary>
     private Dictionary<int, VmapBrush?> Snapshot(IReadOnlyList<int> ids)
     {
-        var map = new Dictionary<int, VmapBrush?>();
+        if (ids.Count == 0)
+            return new Dictionary<int, VmapBrush?>();
+        var map = new Dictionary<int, VmapBrush?>(ids.Count);
+        if (ids.Count > 8)
+        {
+            var byId = new Dictionary<int, VmapBrush>(Document.Brushes.Count);
+            for (int i = 0; i < Document.Brushes.Count; i++)
+                byId[Document.Brushes[i].Id] = Document.Brushes[i];
+            foreach (int id in ids)
+                map[id] = byId.TryGetValue(id, out VmapBrush? b) ? b.Clone() : null;
+            return map;
+        }
         foreach (int id in ids)
             map[id] = Document.FindBrush(id)?.Clone();
         return map;
@@ -1093,7 +1169,18 @@ public sealed class VmapEditSession
     /// <summary>Clone the given patches; a null value records "did not exist".</summary>
     private Dictionary<int, VmapPatch?> SnapshotPatches(IReadOnlyList<int> ids)
     {
-        var map = new Dictionary<int, VmapPatch?>();
+        if (ids.Count == 0)
+            return new Dictionary<int, VmapPatch?>();
+        var map = new Dictionary<int, VmapPatch?>(ids.Count);
+        if (ids.Count > 8)
+        {
+            var byId = new Dictionary<int, VmapPatch>(Document.Patches.Count);
+            for (int i = 0; i < Document.Patches.Count; i++)
+                byId[Document.Patches[i].Id] = Document.Patches[i];
+            foreach (int id in ids)
+                map[id] = byId.TryGetValue(id, out VmapPatch? p) ? p.Clone() : null;
+            return map;
+        }
         foreach (int id in ids)
             map[id] = Document.FindPatch(id)?.Clone();
         return map;
@@ -1102,7 +1189,18 @@ public sealed class VmapEditSession
     /// <summary>Clone the given entities; a null value records "did not exist".</summary>
     private Dictionary<int, VmapEntity?> SnapshotEntities(IReadOnlyList<int> ids)
     {
-        var map = new Dictionary<int, VmapEntity?>();
+        if (ids.Count == 0)
+            return new Dictionary<int, VmapEntity?>();
+        var map = new Dictionary<int, VmapEntity?>(ids.Count);
+        if (ids.Count > 8)
+        {
+            var byId = new Dictionary<int, VmapEntity>(Document.Entities.Count);
+            for (int i = 0; i < Document.Entities.Count; i++)
+                byId[Document.Entities[i].Id] = Document.Entities[i];
+            foreach (int id in ids)
+                map[id] = byId.TryGetValue(id, out VmapEntity? e) ? e.Clone() : null;
+            return map;
+        }
         foreach (int id in ids)
             map[id] = Document.FindEntity(id)?.Clone();
         return map;

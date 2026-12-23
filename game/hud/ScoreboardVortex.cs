@@ -95,6 +95,7 @@ public partial class ScoreboardPanel
         public readonly List<RowView> Rows = new();
         public Vector2 At;
         public float Height;
+        public int BestScore;
         public string Name = "", Score = "", Players = "";
     }
 
@@ -116,13 +117,14 @@ public partial class ScoreboardPanel
     private readonly List<int> _left = new();       // columns that did not fit, shown under one row
     private readonly List<(string Title, string Text, float X, int Line)> _strip = new();
     private RowView? _stripRow;
-    private float _nameRoom;
+    private float _nameRoom, _standingExtra;
     private readonly List<Block> _blocks = new();
     private readonly List<(Rect2 Area, Hit Kind, int Id)> _hits = new();
     private Vector2 _pointer = new(-1f, -1f);    // screen position; the hit list changes under it as scores move
     private bool Hot(Rect2 area) => WantsCursor && area.HasPoint(_pointer - Position);
     private string _title = "", _subtitle = "", _standing = "", _standingNote = "";
     private bool _won;
+    private Texture2D? _banner;
 
     private float Px(float units) => Mathf.Round(units * _u);
     private float Hair => Mathf.Max(1f, Mathf.Round(_u));
@@ -158,6 +160,7 @@ public partial class ScoreboardPanel
         // Below about 780 lines the text would drop under 11 pixels: it stops shrinking there and columns make room.
         _u = Mathf.Max(view.Y / 1080f, 0.72f) * size;
 
+        _banner = Vx.MapPicture(MapName);
         BuildTables(view);
         BuildHeader();
 
@@ -170,6 +173,20 @@ public partial class ScoreboardPanel
         _headPx = TeamPlay ? Px(58) : 0f;
         _titlePx = Px(30);
         _stripPx = _stripLines * Px(28) + (_stripLines > 0 ? Px(8) : 0f);
+        // In a split free-for-all the standing line has room for the local overflow stats.
+        // Keep them under the row when browsing other players or when the text needs more room.
+        _standingExtra = 0f;
+        if (!browsing && !picking && _standing.Length > 0 && _across > 1 && _stripLines == 1 && _stripRow?.Row.IsLocal == true)
+        {
+            var last = _strip[^1];
+            float used = last.X + Wide(last.Title, Face.Medium, 19) + Px(7) + Wide(last.Text, Face.Bold, 20);
+            float room = 2f * _tableW + Px(Gap) - used - Px(14);
+            if (room >= Wide(_standing, Face.Bold, 22) + Wide(_standingNote, Face.Medium, 21) + Px(38))
+            {
+                _standingExtra = room;
+                _stripPx = 0f;
+            }
+        }
         float fixedPx = Px(HeaderUnits) + (_standing.Length > 0 ? Px(42) : 0f) + Px(8);
         int bands = Math.Max(1, (_tables.Count + _across - 1) / _across);
         fixedPx += bands * (_headPx + _titlePx) + (bands - 1) * Px(10) + _stripPx + _leadPx;
@@ -189,6 +206,13 @@ public partial class ScoreboardPanel
             (row, most) = ScoreboardFit.Rows(counts, _across, cap - fixedPx - blocks, Px(attempt == 0 ? 25 : 22), Px(36));
             fixedPx += attempt == 1 || most == int.MaxValue ? blocks : 0f;
             if (most == int.MaxValue) break;
+        }
+        int align = (int)CvarF("align", 0f);
+        if (align is < 1 or > 3) align = TeamPlay || MatchIntermission || _across > 1 ? 2 : 1;
+        if (align == 2 && !picking && !browsing && !MatchIntermission)
+        {
+            float room = view.Y * 0.47f - top - fixedPx;
+            row = ScoreboardFit.AboveAim(row, Px(22), room, ScoreboardFit.Stacked(counts, _across, most));
         }
         _rowPx = row;
 
@@ -213,8 +237,6 @@ public partial class ScoreboardPanel
         foreach (Block b in _blocks) y += b.Height;
 
         float width = _across * _tableW + (_across - 1) * Px(Gap) + 2f * Px(Side);
-        int align = (int)CvarF("align", 0f);
-        if (align is < 1 or > 3) align = TeamPlay || MatchIntermission || _across > 1 ? 2 : 1;
         float x = align switch { 1 => Px(40), 3 => view.X - width - Px(40), _ => (view.X - width) * 0.5f };
         if (MatchIntermission) top = Mathf.Max(top, (view.Y - y) * 0.35f);
         _sheet = new Rect2(Mathf.Round(Mathf.Max(0f, x)), Mathf.Round(top), width, y);
@@ -271,6 +293,8 @@ public partial class ScoreboardPanel
             if (TeamPlay)
                 foreach (Table any in _tables) if (any.Team == v.Row.Team) { t = any; break; }
             t.Rows.Add(v);
+            if (GameScores.Primary is { } metric && (metric.Flags & (ScoreFlags.Time | ScoreFlags.Rank | ScoreFlags.LowerIsBetter)) == 0 && v.Row.Columns is not null)
+                t.BestScore = Math.Max(t.BestScore, v.Row.Col(metric));
             v.Rank = (t.Rows.Count + t.Offset).ToString();
             for (int c = 0; c < n; c++)
             {
@@ -313,6 +337,9 @@ public partial class ScoreboardPanel
         for (int c = 0; c < n; c++) if (width[c] >= 0f && !keep[c]) _left.Add(c);
 
         BuildStrip();
+        // Two halves of one free-for-all share a single scale.
+        if (!TeamPlay && _tables.Count == 2)
+            _tables[1].BestScore = _tables[0].BestScore = Math.Max(_tables[0].BestScore, _tables[1].BestScore);
         _leadPx = 0f;
         foreach (Table t in _tables) if (HasLeader(t)) _leadPx = Px(12);
     }
@@ -839,9 +866,16 @@ public partial class ScoreboardPanel
 
         Color back = new(Vx.Pane.R, Vx.Pane.G, Vx.Pane.B, Mathf.Clamp(CvarF("opacity", 0.88f), 0.3f, 1f));
         Vx.Cut(GetCanvasItem(), new Rect2(o, _sheet.Size), back, Px(22));
-        float tip = Px(44), line = Mathf.Max(2f, Px(3));
-        DrawRect(new Rect2(o, new Vector2(tip, line)), Vx.Blue);
-        DrawRect(new Rect2(o.X + tip, o.Y, _sheet.Size.X - tip, line), Vx.Light(0.16f));
+        var header = new Rect2(o, new Vector2(_sheet.Size.X, Px(HeaderUnits)));
+        DrawRect(header, Vx.A(Vx.Ink, 0.68f));
+        if (_banner is not null)
+        {
+            var crop = new Rect2(o.X + header.Size.X * 0.32f, o.Y, header.Size.X * 0.68f, header.Size.Y);
+            VxPaint.Cover(this, _banner, crop, new Color(1f, 1f, 1f, 0.55f));
+            Vx.GradientFill(this, crop, Vx.Ink, Vx.A(Vx.Ink, 0.20f));
+            Vx.GradientFill(this, crop, Vx.A(Vx.Ink, 0.10f), Vx.A(Vx.Ink, 0.9f), vertical: true);
+        }
+        Vx.GradientFill(this, new Rect2(o, new Vector2(header.Size.X, Mathf.Max(2f, Px(3)))), Vx.Blue, Vx.Cyan);
 
         DrawHeader(o);
         foreach (Table t in _tables) DrawTable(t, o + t.At);
@@ -863,23 +897,28 @@ public partial class ScoreboardPanel
             Color c = _clockRemaining && _clockSeconds < 60 ? Vx.Red : _clockRemaining && _clockSeconds < 300 ? Vx.Amber : Vx.Frost;
             string note = Localization.Tr(_clockNote.Length > 0 ? _clockNote : _clockRemaining ? "Time left" : "Played");
             clock = Mathf.Max(Wide(_clockText, Face.Display, 40), Wide(note, Face.Medium, 19)) + Px(24);
+            var clockBox = new Rect2(right - clock + Px(10), o.Y + Px(9), clock + Px(6), Px(75));
+            Vx.Cut(GetCanvasItem(), clockBox, Vx.A(Vx.Ink, 0.82f), Px(12));
+            DrawRect(new Rect2(clockBox.Position, new Vector2(Px(3), clockBox.Size.Y)), c == Vx.Frost ? Vx.Cyan : c);
             PutRight(right, o.Y + Px(38), _clockText, Face.Display, 40, c);
             PutRight(right, o.Y + Px(71), note, Face.Medium, 19, _clockNote.Length > 0 ? Vx.Amber : Vx.Muted);
         }
         if (Vx.ModeIcon(GameScores.Gametype) is { } icon)
         {
-            DrawTextureRect(icon, new Rect2(x, o.Y + Px(19), Px(54), Px(54)), false, Vx.Frost);
+            DrawTextureRect(icon, new Rect2(x, o.Y + Px(19), Px(54), Px(54)), false, Vx.Cyan);
             x += Px(70);
         }
         float room = right - x - clock;
         Put(x, o.Y + Px(35), _title, Face.Display, 32, _won ? Vx.Amber : Vx.Frost, room);
-        Put(x, o.Y + Px(69), _subtitle, Face.Medium, 20, Vx.Muted, room);
+        Put(x, o.Y + Px(69), _subtitle, Face.Semi, 20, Vx.ChipText, room);
 
         if (_standing.Length == 0) return;
         var band = new Rect2(o.X + Px(Side), o.Y + Px(HeaderUnits), _sheet.Size.X - 2f * Px(Side), Px(36));
-        DrawRect(band, Vx.Fill);
+        Vx.GradientFill(this, band, Vx.A(Vx.Blue, 0.29f), Vx.A(Vx.Blue, 0.04f));
+        DrawRect(new Rect2(band.Position, new Vector2(Px(4), band.Size.Y)), Vx.Cyan);
         float w = Put(band.Position.X + Px(12), band.GetCenter().Y, _standing, Face.Bold, 22, Vx.Frost);
-        Put(band.Position.X + Px(12) + w + Px(14), band.GetCenter().Y, _standingNote, Face.Medium, 21, Vx.Muted, band.Size.X - w - Px(38));
+        Put(band.Position.X + Px(12) + w + Px(14), band.GetCenter().Y, _standingNote, Face.Medium, 21, Vx.ChipText, band.Size.X - w - Px(38));
+        if (_standingExtra > 0f) DrawStrip(band.Position.X + _standingExtra, band.Position.Y, false);
     }
 
     private static Color TeamTone(int team) => team switch
@@ -914,19 +953,28 @@ public partial class ScoreboardPanel
                 DrawRect(new Rect2(at, new Vector2(_tableW, t.Height)), Vx.A(tone, 0.14f));
                 DrawRect(new Rect2(at, new Vector2(_tableW, t.Height)), Vx.Frost, false, Mathf.Max(2f, Px(2)));
             }
-            DrawRect(head, Vx.A(tone, 0.16f));
+            Vx.GradientFill(this, head, Vx.A(tone, 0.34f), Vx.A(tone, 0.07f));
             DrawRect(new Rect2(at, new Vector2(_tableW, Mathf.Max(2f, Px(3)))), tone);
             float cy = head.GetCenter().Y + Px(1);
-            DrawTeamMark(t.Team, new Vector2(at.X + Px(22), cy), Px(10), tone);
-            float x = at.X + Px(42);
-            x += Put(x, cy, t.Name, Face.Display, 25, tone) + Px(14);
-            Put(x, cy + Px(1), t.Players, Face.Medium, 19, Vx.Muted);
-            PutRight(at.X + _tableW - Px(10), cy, t.Score, Face.Display, 42, tone);
+            DrawTeamMark(t.Team, new Vector2(at.X + Px(24), cy), Px(11), tone);
+            float scoreWidth = t.Score.Length == 0 ? 0f : Mathf.Min(_tableW * 0.54f, Mathf.Max(Px(88), Wide(t.Score, Face.Display, 38) + Px(38)));
+            if (scoreWidth > 0f)
+            {
+                float edge = head.End.X - scoreWidth;
+                DrawColoredPolygon(new[] { new Vector2(edge, head.End.Y), new Vector2(edge + Px(16), at.Y),
+                    new Vector2(head.End.X, at.Y), head.End }, tone);
+                Put(edge + Px(12), cy, t.Score, Face.Display, 38, new Color("08101b"), scoreWidth - Px(16), 0);
+            }
+            float x = at.X + Px(46), room = head.End.X - scoreWidth - x - Px(8);
+            x += Put(x, cy, t.Name, Face.Display, 25, Vx.Frost, Mathf.Max(0f, room)) + Px(14);
+            Put(x, cy + Px(1), t.Players, Face.Semi, 19, Vx.ChipText, Mathf.Max(0f, head.End.X - scoreWidth - x - Px(6)));
             y += _headPx;
         }
 
         float ty = y + _titlePx * 0.5f;
-        foreach (Col c in _cols) PutRight(at.X + c.Right, ty, c.Title, Face.Medium, 18, Vx.Muted);
+        DrawRect(new Rect2(at.X, y, _tableW, _titlePx), Vx.Light(0.06f));
+        foreach (Col c in _cols) PutRight(at.X + c.Right, ty, c.Title, Face.Medium, 18, c.Main ? Vx.Cyan : Vx.ChipText);
+        Put(at.X, ty, "#", Face.Medium, 18, Vx.Muted, Px(34), 0);
         Put(at.X + Px(34), ty, Localization.Tr("Name"), Face.Medium, 18, Vx.Muted);
         y += _titlePx;
 
@@ -949,9 +997,15 @@ public partial class ScoreboardPanel
             if (Hot(box) && !picked && !light) DrawRect(box, Vx.Light(0.14f));
             _hits.Add((box, Hit.Row, v.Row.NetId));
         }
-        if (picked) DrawRect(box, Vx.A(Vx.Blue, 0.55f));
-        else if (light) DrawRect(box, Vx.Frost);
-        else if (leader) DrawRect(box, Vx.A(Vx.Amber, 0.13f));
+        Color accent = t.Team == Teams.None ? Vx.Cyan : TeamTone(t.Team);
+        if (picked) DrawRect(box, Vx.A(Vx.Blue, 0.40f));
+        else if (light)
+        {
+            Vx.Cut(GetCanvasItem(), box, Vx.Frost, Px(8));
+            DrawRect(new Rect2(x, y, Px(5), h), accent);
+        }
+        else if (leader) Vx.GradientFill(this, box, Vx.A(Vx.Amber, 0.22f), Vx.A(Vx.Amber, 0.04f));
+        else if ((i & 1) != 0) DrawRect(box, Vx.Light(0.045f));
         if (leader) DrawRect(new Rect2(x, y, Mathf.Max(3f, Px(4)), h), Vx.Amber);
         if (!light && !picked) DrawRect(new Rect2(x, y + h - Hair, _tableW, Hair), Vx.Light(0.08f));
 
@@ -973,21 +1027,33 @@ public partial class ScoreboardPanel
         foreach (Col c in _cols)
         {
             Color tone = light ? v.OnLight[c.Index] : v.OnDark[c.Index];
+            if (c.Main && t.BestScore > 0 && GameScores.Primary is { } metric && v.Row.Columns is not null)
+            {
+                float fraction = Mathf.Clamp(v.Row.Col(metric) / (float)t.BestScore, 0f, 1f);
+                float width = Px(28) * fraction;
+                if (width > 0f) DrawRect(new Rect2(x + c.Right - width, y + h - 2f * Hair, width, 2f * Hair),
+                    light ? Vx.Ink : leader ? Vx.Amber : accent);
+            }
             if (picked && !c.Main) tone = Vx.Frost;
             if (c.Main && leader && !light) tone = Vx.Amber;
             PutRight(x + c.Right, cy, v.Text[c.Index], c.Main ? Face.Bold : Face.Semi, (c.Main ? leader ? 33 : 29 : 24) * k, Vx.A(tone, alpha));
         }
         y += h;
 
-        if (v != _stripRow) return;
+        if (v != _stripRow || _standingExtra > 0f) return;
         DrawRect(new Rect2(x, y, _tableW, _stripPx), light ? Vx.A(Vx.Frost, 0.8f) : Vx.A(Vx.Blue, 0.3f));
+        DrawStrip(x, y, light);
+        y += _stripPx;
+    }
+
+    private void DrawStrip(float x, float y, bool light)
+    {
         foreach ((string title, string text, float sx, int line) in _strip)
         {
             float sy = y + Px(4) + (line + 0.5f) * Px(28);
             float w = Put(x + sx, sy, title, Face.Medium, 19, light ? Vx.MutedInk : Vx.Muted);
             Put(x + sx + w + Px(7), sy, text, Face.Bold, 20, light ? Vx.Ink : Vx.Frost);
         }
-        y += _stripPx;
     }
 
     // A name in its colours, cut off with "…" where the room ends. Positions were measured at 24 units.

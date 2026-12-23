@@ -252,7 +252,14 @@ public partial class VxButton : VxItem
         if (primary && Hot) fill = fill.Lightened(0.18f);
         if (Down) fill = fill.Darkened(0.15f);
         if (Disabled) fill = Vx.Light(0.07f);
-        Vx.Cut(GetCanvasItem(), Box, fill, Vx.F(_cut));
+        if (primary && !Disabled && Vx.Look == Vx.Finish.Aurora)
+            Vx.GradientFill(this, Box, fill, Vx.Cyan);
+        else if (primary && !Disabled && Vx.Look == Vx.Finish.Afterburn)
+        {
+            DrawRect(Box, fill);
+            DrawRect(new Rect2(0f, 0f, Vx.L(6), Size.Y), Vx.Cyan);
+        }
+        else Vx.Cut(GetCanvasItem(), Box, fill, Vx.F(_cut));
         Color ink = Disabled ? Vx.A(Vx.Muted, 0.6f) : primary ? Vx.OnBlue : Vx.Frost;
         Put(0f, Size.Y * 0.5f, _text, Vx.Face.Display, _font, ink, Size.X, 0);
     }
@@ -307,7 +314,7 @@ public partial class VxSegment : HBoxContainer
             string text = Localization.Tr(labels[i]);
             var it = new VxItem(0f, size * 2f, x =>
             {
-                x.DrawRect(x.Box, x.Selected ? Vx.Frost : Vx.Light(x.Hot ? 0.2f : 0.09f));
+                x.DrawRect(x.Box, x.Selected ? Vx.Look == Vx.Finish.Slipstream ? Vx.Frost : Vx.Blue : Vx.Light(x.Hot ? 0.2f : 0.09f));
                 x.Put(0f, x.Size.Y * 0.5f, text, Vx.Face.Semi, size, null, x.Size.X, 0);
             }, () => Choose(at)) { Selected = i == index };
             it.CustomMinimumSize = new Vector2(Vx.Width(text, Vx.Face.Semi, size) + Vx.F(pad * 2f), Vx.F(size * 2f));

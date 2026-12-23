@@ -48,6 +48,13 @@ public static class ScoreboardFit
         return (min, cap);
     }
 
+    /// <summary>
+    /// When a quick look would cover the crosshair, tighten the rows to leave a clearance above it.
+    /// Keep the full list and the player's text size if the roster cannot fit in the upper half.
+    /// </summary>
+    public static float AboveAim(float row, float min, float space, int lines) =>
+        lines > 0 && space >= lines * min ? MathF.Min(row, MathF.Floor(space / lines)) : row;
+
     /// <summary>Rows from top to bottom: each band of tables is as tall as its longest one.</summary>
     public static int Stacked(ReadOnlySpan<int> counts, int across, int cap)
     {

@@ -38,6 +38,7 @@ public sealed partial class SettingsPage
             Options = Sizes(), Get = () => $"{WantedSize.X} {WantedSize.Y}", Set = v => { string[] t = v.Split(' '); s_size = new Vector2I(int.Parse(t[0]), int.Parse(t[1])); }, When = () => WantedMode < 2 },
         S.Slide("Resolution scaling", "r_viewscale", 0.5f, 2f, 0.25f, "How finely the world is drawn, against the size of the window. Below 1x is faster and softer. Above 1x is smoother and costs a lot. Menus and text stay sharp.", Times),
         S.Choice("Menu size", Vx.SizeCvar, "How large the menus are drawn. It changes nothing in a match.", ("Small", "65"), ("Medium", "75"), ("Large", "85")),
+        S.Choice("Menu finish", Vx.FinishCvar, "Changes the menus, loading screen and Vortex scoreboard.", ("Slipstream", "0"), ("Afterburn", "1"), ("Aurora", "2")),
         S.Choice("Vertical sync", "vid_vsync", "Stops the picture tearing across the middle. On holds the frame rate to the screen's. Mailbox does not, and adds the least delay.", ("Off", "0"), ("On", "1"), ("Mailbox", "2"), ("Adaptive", "3")),
 
         S.Group("Picture"),

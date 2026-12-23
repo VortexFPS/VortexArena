@@ -327,7 +327,11 @@ public partial class VxSettingRow : VxItem
 
     protected override void Paint()
     {
-        if (Selected) DrawRect(Box, Vx.Frost);
+        if (Selected)
+        {
+            DrawRect(Box, Vx.Look == Vx.Finish.Afterburn ? Vx.Cyan : Vx.Frost);
+            DrawRect(new Rect2(0f, 0f, Vx.L(5), Size.Y), Vx.Blue);
+        }
         else DrawRect(new Rect2(0f, Size.Y - 1f, Size.X, 1f), Vx.Line);
         float cy = Size.Y * 0.5f, x = ControlX, end = ControlEnd;
         // A small mark on every line that is not as it came.
@@ -360,7 +364,7 @@ public partial class VxSettingRow : VxItem
                 }
                 break;
             case VxSetting.Kind.Slide:
-                VxBlocks.Paint(this, x, cy, BlockW, BlockGap, (It.Amount - It.Min) / (It.Max - It.Min), Text);
+                VxBlocks.Paint(this, x, cy, BlockW, BlockGap, (It.Amount - It.Min) / (It.Max - It.Min), Selected || Disabled ? Text : Vx.Blue);
                 Put(x + BlocksW + Vx.F(4), cy, It.Text(It.Value), Vx.Face.Semi, 21f, null, end - x - BlocksW - Vx.F(4), 1);
                 break;
             case VxSetting.Kind.Toggle:

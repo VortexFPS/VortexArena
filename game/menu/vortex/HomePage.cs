@@ -112,7 +112,7 @@ public sealed partial class HomePage : VxPage
 
         _rejoin = new VxItem(500f, 88f, PaintRejoin, () => { if (_last is { } s) VxServers.Join(Host, s.Address); });
         _quick = new VxItem(330f, 88f, PaintQuick, () => Host.Go("multiplayer/quickplay"));
-        AddChild(_play = Vx.Row(10f, _rejoin, _quick).At(48f, null, null, Bottom + 32f, h: 88f));
+        AddChild(_play = Vx.Row(10f, _rejoin, _quick).At(48f, null, null, Bottom + 8f, h: 88f));
         First = _quick;
 
         VBoxContainer right = Vx.Col(18f).At(null, VortexMenu.TopBar + 32f, 48f, null, 430f);
@@ -132,7 +132,7 @@ public sealed partial class HomePage : VxPage
         var all = new VxButton("All servers", VxButton.Kind.Plain, 3, () => Host.Go("multiplayer/servers")) { SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
         _playing.Body.AddChild(Vx.Pad(all, 0f, 14f, 0f, 0f));
 
-        AddChild(_slot = Vx.Col(0f).At(null, null, 48f, Bottom + 32f, 430f));
+        AddChild(_slot = Vx.Col(0f).At(null, null, 48f, Bottom + 8f, 430f));
         _servers = -1;
         UpdateServers();
     }

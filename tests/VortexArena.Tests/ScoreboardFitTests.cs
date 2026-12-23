@@ -40,6 +40,14 @@ public class ScoreboardFitTests
         Assert.Equal((22f, 18), ScoreboardFit.Rows([32], 1, 400f, 22f, 36f));
     }
 
+    [Theory]
+    [InlineData(290f, 10, 29f)] // crowded but fits
+    [InlineData(290f, 5, 36f)]  // already clear
+    [InlineData(210f, 10, 36f)] // keep the readable roster
+    [InlineData(100f, 0, 36f)]
+    public void QuickLookKeepsRoomAboveAimWhenPossible(float space, int lines, float height) =>
+        Assert.Equal(height, ScoreboardFit.AboveAim(36f, 22f, space, lines));
+
     [Fact]
     public void UnevenTablesAreCappedTogether()
     {

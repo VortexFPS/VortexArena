@@ -48,7 +48,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     private Control? _focusBefore;
     private MenuStage? _stage;
     private Vector2 _window;
-    private float _sizeSetting;
+    private float _sizeSetting, _finishSetting;
     private bool _swallowEscape;
     private Tween? _slide;
 
@@ -123,6 +123,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     {
         _window = FitPixels(this, _root);
         _sizeSetting = MenuState.Cvars.GetFloat(Vx.SizeCvar);
+        _finishSetting = MenuState.Cvars.GetFloat(Vx.FinishCvar);
     }
 
     /// <summary>Undo the scaling MenuRoot gives a screen, so what is under <paramref name="root"/> is laid out in window
@@ -186,10 +187,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             if (word is not null) x.DrawTexture(word, new Vector2(ew + Vx.F(12), Mathf.Round((x.Size.Y - word.GetHeight()) * 0.5f)));
         };
         row.AddChild(brand);
-        // The tabs stand in the middle of the window, or right after the logo when there is no room for that.
-        Control lead = Vx.Gap(40f);
-        row.AddChild(lead);
-        float across = 0f;
+        row.AddChild(Vx.Gap(40f));
         _tabItems.Clear();
         for (int i = 0; i < Tabs.Length; i++)
         {
@@ -198,16 +196,14 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             var t = new VxItem(0f, TopBar + 5f, x =>
             {
                 float bar = Vx.F(TopBar);
-                if (x.Selected) Vx.Cut(x.GetCanvasItem(), x.Box, Vx.Frost, Vx.F(12));
+                if (x.Selected) Vx.PaintSelection(x, x.Box);
                 else if (x.Hot) x.DrawRect(new Rect2(0f, 0f, x.Size.X, bar - Vx.L(2)), Vx.Light(0.10f));
-                x.Put(0f, bar * 0.5f, text, Vx.Face.Display, 18f, null, x.Size.X, 0);
+                x.Put(0f, bar * 0.5f, text, Vx.Face.Display, 18f, x.Selected ? Vx.SelectionText : null, x.Size.X, 0);
             }, () => GoTab(at)) { Selected = i == _tab };
             t.CustomMinimumSize = new Vector2(Vx.Width(text, Vx.Face.Display, 18f) + Vx.F(40), Vx.F(TopBar + 5f));
             _tabItems.Add(t);
             row.AddChild(t);
-            across += t.CustomMinimumSize.X;
         }
-        lead.CustomMinimumSize = new Vector2(Mathf.Max(Vx.F(40), Mathf.Round((_window.X - across) * 0.5f) - Vx.F(48) - brand.CustomMinimumSize.X), 0f);
         row.AddChild(Vx.Spring());
         _profileOf = ProfileKey();
         row.AddChild(_profile = BuildProfile());
@@ -280,16 +276,14 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     {
         if (_chrome.FindChild("SubBar", false, false) is { } old) { _chrome.RemoveChild(old); old.QueueFree(); }
         _subItems.Clear();
-        if (_tab < 0 || Tabs[_tab].Pages.Length < 2)
+        if (_tab < 0 || _page is SettingsPage || Tabs[_tab].Pages.Length < 2)
             return;
         var bar = new Panel { Name = "SubBar", MouseFilter = MouseFilterEnum.Stop }.At(0f, TopBar, 0f, null, h: SubBar);
-        bar.AddThemeStyleboxOverride("panel", new CutBox { Fill = new Color(14 / 255f, 19 / 255f, 26 / 255f, 0.92f) });
+        bar.AddThemeStyleboxOverride("panel", new CutBox { Fill = Vx.Side });
         _chrome.AddChild(bar);
         _chrome.MoveChild(bar, 0);          // under the active tab, which hangs over it
         var row = Vx.Row(32f).At(48f, 0f, 48f, null, h: SubBar);
         bar.AddChild(row);
-        Control lead = new() { MouseFilter = MouseFilterEnum.Ignore };
-        float across = -Vx.F(32);
         for (int i = 0; i < Tabs[_tab].Pages.Length; i++)
         {
             int at = i;
@@ -303,18 +297,10 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             t.CustomMinimumSize = new Vector2(Vx.Width(text, Vx.Face.Semi, 21f), Vx.F(SubBar));
             _subItems.Add(t);
             row.AddChild(t);
-            across += t.CustomMinimumSize.X + Vx.F(32);
         }
         row.AddChild(Vx.Spring());
         Control? tools = _page?.BarTools();
         if (tools is not null) row.AddChild(tools);
-        // In the middle like the tabs above, but never so far along that the search box is pushed out.
-        float room = _window.X - Vx.F(96) - across - (tools is null ? 0f : tools.GetCombinedMinimumSize().X + Vx.F(64)) - Vx.F(32);
-        float gap = Mathf.Min(Mathf.Round((_window.X - across) * 0.5f) - Vx.F(48 + 32), room);
-        if (gap <= 0f) { lead.Free(); return; }
-        lead.CustomMinimumSize = new Vector2(gap, 0f);
-        row.AddChild(lead);
-        row.MoveChild(lead, 0);
     }
 
     // -------------------------------------------------------------------------------------------- navigation
@@ -648,7 +634,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public override void _Process(double delta)
     {
         using var _ = Prof.Sample("vortexmenu");
-        if (MenuState.Cvars.GetFloat(Vx.SizeCvar) is var want && want != _sizeSetting)
+        if (MenuState.Cvars.GetFloat(Vx.SizeCvar) != _sizeSetting || MenuState.Cvars.GetFloat(Vx.FinishCvar) != _finishSetting)
         {
             FitWindow();
             Rebuild();
@@ -815,8 +801,10 @@ public abstract partial class VxPage : Control
     /// <summary>Controls for the right end of the page bar (a search box).</summary>
     public virtual Control? BarTools() => null;
 
-    protected static float Top => VortexMenu.TopBar + VortexMenu.SubBar;
-    protected static float Bottom => VortexMenu.BottomBar;
+    protected const float Inset = 24f;
+    protected static float SingleTop => VortexMenu.TopBar + Inset;
+    protected static float Top => SingleTop + VortexMenu.SubBar;
+    protected static float Bottom => VortexMenu.BottomBar + Inset;
     /// <summary>The page's width in design units.</summary>
     protected float Wide => Host.Window.X / Vx.S;
     protected float High => Host.Window.Y / Vx.S;
@@ -828,7 +816,7 @@ public abstract partial class VxPage : Control
     protected Control Area(Control inner, float? left, float top, float? right, float bottom, float w = 0f, Color? fill = null)
     {
         var p = new PanelContainer { MouseFilter = MouseFilterEnum.Stop }.At(left, top, right, bottom, w: w);
-        p.AddThemeStyleboxOverride("panel", new CutBox { Fill = fill ?? Vx.Pane });
+        p.AddThemeStyleboxOverride("panel", new CutBox { Fill = fill ?? Vx.Pane, Edge = Vx.Light(0.10f), Corner = 12f });
         p.AddChild(inner);
         AddChild(p);
         return p;

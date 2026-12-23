@@ -181,6 +181,8 @@ public partial class TimerPanel : HudPanel
     /// <summary>Hide the round subtimer (QC: round not running).</summary>
     public void ClearRound() => _roundActive = false;
 
+    internal bool HasRoundClock => _roundActive;
+
     /// <summary>
     /// Register the behavior cvar defaults (QC timer.qh autocvars). Invoked once at boot by
     /// <c>HudConfig.RegisterDefaults</c> via reflection; <c>Register</c> is idempotent so re-running is safe.

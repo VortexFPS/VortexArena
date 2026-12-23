@@ -49,7 +49,7 @@ public sealed partial class SignInPage : VxPage
             col.AddChild(Vx.Pad(buttons, 0f, 14f, 0f, 0f));
         }
 
-        var centre = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore }.At(0f, VortexMenu.TopBar, 0f, Bottom);
+        var centre = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore }.At(0f, SingleTop, 0f, Bottom);
         var panel = new VxPanel(fill: Vx.Side, pad: 48f) { CustomMinimumSize = new Vector2(Vx.F(PanelW), 0f) };
         panel.Body.AddChild(Vx.Pad(col, 0f, 16f, 0f, 20f));
         centre.AddChild(panel);

@@ -65,7 +65,7 @@ public sealed partial class AccountPage : VxPage
             Vx.Pad(Vx.T("Both open in your browser.", Vx.Face.Body, 18f, Vx.Muted), 10f, 0f, 0f, 0f)), 0f, 26f, 0f, 0f));
 
         float w = Mathf.Min(PageW, Wide - 60f);
-        Area(Vx.Scroll(Vx.Pad(col, 48f, 36f, 48f, 24f)), (Wide - w) * 0.5f, VortexMenu.TopBar, null, Bottom, w: w, fill: Vx.Side);
+        Area(Vx.Scroll(Vx.Pad(col, 48f, 36f, 48f, 24f)), (Wide - w) * 0.5f, SingleTop, null, Bottom, w: w, fill: Vx.Side);
     }
 
     private static void Line(VBoxContainer col, string title, string note, Control? end, bool translate = true)

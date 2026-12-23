@@ -8,7 +8,7 @@ using VortexArena.Game.Menu.Vortex;
 namespace VortexArena.Game;
 
 /// <summary>
-/// What is on screen while a match loads: the map's own picture over the whole window, and across its lower part a band
+/// What is on screen while a match loads: the menu scene behind a centered band with the map preview
 /// that says where you are going (map, mode, server), how far along it is, what wins the mode, and a tip.
 ///
 /// <para>Created by <see cref="Shell"/> before a match enters the tree, and passed to
@@ -19,7 +19,6 @@ public sealed partial class LoadingScreen : Control
 {
     private const int Blocks = 40;
 
-    private TextureRect _picture = null!;
     private Control _band = null!;
     private string _map = "", _gametype = "", _server = "";
     private int _shownBlocks = -1, _shownPercent = -1;
@@ -129,40 +128,40 @@ public sealed partial class LoadingScreen : Control
         Theme = Vx.Theme;
 
         AddChild(new ColorRect { Color = Vx.Ink, MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f));
-        // The map's own picture; for one that is not here yet, the title picture.
         Texture2D? map = Vx.MapPicture(_map);
-        AddChild(_picture = new TextureRect
+        AddChild(new TextureRect
         {
-            Texture = map ?? MenuSkin.Image("menu/stage/title"), StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered,
-            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, MouseFilter = MouseFilterEnum.Ignore, Modulate = new Color(1f, 1f, 1f, map is null ? 0.7f : 0.9f),
+            Texture = MenuSkin.Image("menu/stage/pickup"), StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered,
+            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, MouseFilter = MouseFilterEnum.Ignore, Modulate = new Color(0.67f, 0.67f, 0.72f),
         }.At(0f, 0f, 0f, 0f));
 
-        float wide = window.X / Vx.S, inner = Mathf.Min(1560f, wide - 128f), side = (wide - inner) * 0.5f;
-        var logo = Vx.Row(12f, Mark("emblem", 46f), Mark("wordmark", 42f));
-        logo.Position = new Vector2(Vx.F(side), Vx.F(40f));
-        AddChild(logo);
+        float wide = window.X / Vx.S, inner = Mathf.Min(1600f, wide - 128f), side = (wide - inner) * 0.5f;
+        var logo = Vx.Row(12f, Mark("emblem", 40f), Mark("wordmark", 34f));
+        var top = new ColorRect { Color = Vx.A(Vx.Ink, 0.96f) }.At(0f, 0f, 0f, null, h: VortexMenu.TopBar);
+        top.AddChild(logo.At(48f, 0f, null, 0f));
+        AddChild(top);
 
         string title = VxServers.MapTitle(_map), mode = VxServers.ModeName(_gametype), below = string.Join(", ", new[] { title.Length > 0 ? mode : "", _server }.Where(x => x.Length > 0));
         if (title.Length == 0) title = mode.Length > 0 ? mode : Localization.Tr("Loading");
         Texture2D? icon = _gametype.Length > 0 ? Vx.ModeIcon(_gametype) : null;
 
-        const float head = 188f;
+        const float head = 206f;
         _band = new Control { CustomMinimumSize = new Vector2(0f, Vx.F(head)), MouseFilter = MouseFilterEnum.Ignore };
         _band.Draw += () =>
         {
-            float x = 0f, end = _band.Size.X, cy = Vx.F(74);
+            float x = 0f, end = _band.Size.X, cy = Vx.F(90);
             if (icon is not null)
             {
-                float size = Vx.F(84);
+                float size = Vx.F(78);
                 _band.DrawTextureRect(icon, new Rect2(0f, Mathf.Round(cy - size * 0.5f), size, size), false, Vx.Frost);
                 x = size + Vx.F(26);
             }
-            float right = Mathf.Max(Vx.F(150), Vx.F(420));
+            float right = Vx.F(480);
             Vx.Text(_band, x, below.Length > 0 ? cy - Vx.F(19) : cy, title, Vx.Face.Display, 50f, Vx.Frost, end - x - right);
             Vx.Text(_band, x, cy + Vx.F(32), below, Vx.Face.Semi, 23f, Vx.ChipText, end - x - right);
-            Vx.Text(_band, end - right, cy - Vx.F(19), $"{_shownPercent}%", Vx.Face.Display, 50f, Vx.Frost, right, 1);
-            Vx.Text(_band, end - right, cy + Vx.F(32), _shownStatus, Vx.Face.Semi, 23f, Vx.ChipText, right, 1);
-            float gap = Vx.L(4), w = (end + gap) / Blocks, y = Vx.F(144), h = Vx.F(14);
+            Vx.Text(_band, end - right, cy - Vx.F(19), $"{_shownPercent}%", Vx.Face.Display, 60f, Vx.Frost, right, 1);
+            Vx.Text(_band, end - right, cy + Vx.F(36), _shownStatus, Vx.Face.Semi, 23f, Vx.ChipText, right, 1);
+            float gap = Vx.L(4), w = (end + gap) / Blocks, y = Vx.F(162), h = Vx.F(12);
             for (int i = 0; i < Blocks; i++)
             {
                 float a = Mathf.Round(i * w), b = Mathf.Round((i + 1) * w - gap);
@@ -175,11 +174,24 @@ public sealed partial class LoadingScreen : Control
         VBoxContainer col = Vx.Col(0f, _band, words);
         MarginContainer pad = Vx.Pad(col, side, 0f, side, 52f);
 
-        var back = new PanelContainer { MouseFilter = MouseFilterEnum.Ignore, AnchorLeft = 0f, AnchorRight = 1f, AnchorTop = 1f, AnchorBottom = 1f, GrowVertical = GrowDirection.Begin };
-        back.AddThemeStyleboxOverride("panel", new StyleBoxFlat { BgColor = Vx.A(Vx.Ink, 0.88f), BorderColor = Vx.Blue, BorderWidthTop = Mathf.Max(2, Vx.P(4)) });
+        var back = new PanelContainer { MouseFilter = MouseFilterEnum.Ignore };
+        back.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
+        back.Draw += () =>
+        {
+            var area = new Rect2(Vector2.Zero, back.Size);
+            back.DrawRect(area, Vx.A(Vx.Ink, 0.97f));
+            if (map is not null)
+            {
+                var preview = new Rect2(area.Size.X * 0.49f, 0f, area.Size.X * 0.51f, area.Size.Y);
+                VxPaint.Cover(back, map, preview);
+                Vx.GradientFill(back, preview, Vx.Ink, Vx.A(Vx.Ink, 0.45f));
+                Vx.GradientFill(back, preview, Vx.A(Vx.Ink, 0.02f), Vx.A(Vx.Ink, 0.94f), vertical: true);
+            }
+            back.DrawRect(new Rect2(0f, 0f, area.Size.X, Vx.L(4)), Vx.Blue);
+            back.DrawRect(new Rect2(0f, area.Size.Y - 1f, area.Size.X, 1f), Vx.Line);
+        };
         back.AddChild(pad);
-        AddChild(back);
-        back.OffsetTop = back.OffsetBottom = -Vx.F(72f);
+        AddChild(Vx.Col(0f, Vx.Spring(), back, Vx.Spring()).At(0f, 0f, 0f, 0f));
         _shownBlocks = _shownPercent = -1;
         ApplyProgress();
     }
@@ -194,7 +206,7 @@ public sealed partial class LoadingScreen : Control
         Label body = Vx.Data(text, Vx.Face.Body, 21f, Vx.ChipText, wrap: true);
         body.VerticalAlignment = VerticalAlignment.Top;
         body.CustomMinimumSize = new Vector2(0f, Vx.F(62));       // two lines, so nothing moves when a text is short
-        VBoxContainer c = Vx.Col(6f, Vx.T(label, Vx.Face.Display, 21f, Vx.Frost), body);
+        VBoxContainer c = Vx.Col(6f, Vx.T(label, Vx.Face.Display, 22f, Vx.Cyan), body);
         c.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         return c;
     }

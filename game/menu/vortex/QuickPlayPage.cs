@@ -18,7 +18,7 @@ public sealed partial class QuickPlayPage : VxPage
     private readonly Dictionary<string, int> _playing = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<VxItem> _rows = new();
     private HashSet<string> _modes = new(StringComparer.OrdinalIgnoreCase);
-    private Control _hero = null!, _find = null!;
+    private Control _hero = null!;
     private VxButton _go = null!;
     private Label _picked = null!, _open = null!, _hint = null!;
     private int _servers = -1;
@@ -27,51 +27,56 @@ public sealed partial class QuickPlayPage : VxPage
     protected override void Build()
     {
         _modes = VxServers.QuickModes();
-        VBoxContainer col = Vx.Col(0f);
-        float width = 1200f - 96f, hero = Mathf.Clamp(High - 1000f, 210f, 440f);
-
-        // ---- what the button would do right now
-        _hero = new Control { CustomMinimumSize = new Vector2(Vx.F(width), Vx.F(hero)), MouseFilter = MouseFilterEnum.Ignore, ClipContents = true };
+        float total = Mathf.Min(Wide - 96f, 2140f), left = Mid(total);
+        float results = Mathf.Round(total * 0.56f), preferences = total - results - 20f;
+        float available = High - Top - Bottom;
+        float hero = Mathf.Clamp(available * 0.43f, 300f, 540f);
+        var col = Vx.Col(0f);
+        _hero = new Control { CustomMinimumSize = new Vector2(0f, Vx.F(hero)), MouseFilter = MouseFilterEnum.Ignore, ClipContents = true };
         _hero.Draw += PaintHero;
         _go = new VxButton("Find match", VxButton.Kind.Primary, 1, Find, 250f);
-        _hero.AddChild(_find = _go.At(28f, null, null, 26f, 250f, 54f));
+        _hero.AddChild(_go.At(36f, null, null, 34f, 290f, 58f));
         col.AddChild(_hero);
         First = _go;
 
-        col.AddChild(Vx.Gap(h: 26f));
-        col.AddChild(VxPanel.Heading("Modes you would play", "", out _picked));
-        var grid = new GridContainer { Columns = 4, MouseFilter = MouseFilterEnum.Ignore };
+        var filters = Vx.Col(0f);
+        filters.AddChild(VxPanel.Heading("Game modes", "", out _picked, 28f));
+        var grid = new GridContainer { Columns = 2, MouseFilter = MouseFilterEnum.Ignore };
+        float tile = Mathf.Clamp((available - 440f) / 6f, 70f, 124f);
         grid.AddThemeConstantOverride("h_separation", Vx.P(9));
         grid.AddThemeConstantOverride("v_separation", Vx.P(9));
         foreach (string m in Modes)
         {
             string mode = m, name = VxServers.ModeName(m);
-            grid.AddChild(new VxItem((width - 27f) / 4f, 66f, x => PaintMode(x, mode, name)) { Selected = _modes.Contains(m), SizeFlagsHorizontal = SizeFlags.ExpandFill }.With(x => x.OnPress = () => Toggle(x, mode)));
+            grid.AddChild(new VxItem(0f, tile, x => PaintMode(x, mode, name)) { Selected = _modes.Contains(m), SizeFlagsHorizontal = SizeFlags.ExpandFill }.With(x => x.OnPress = () => Toggle(x, mode)));
         }
-        col.AddChild(grid);
-
-        col.AddChild(Vx.Gap(h: 22f));
+        filters.AddChild(grid);
+        filters.AddChild(Vx.Gap(h: 34f));
+        filters.AddChild(VxPanel.Heading("Match preferences", null, out _, 24f));
         int ping = Array.IndexOf(Pings, MenuState.Cvars.GetFloat(VxServers.PingCvar));
-        col.AddChild(Vx.Row(44f,
-            Choice("Highest ping", new[] { "60", "120", "200", "Any" }, ping, i => VxServers.Save(VxServers.PingCvar, ((int)Pings[i]).ToString())),
-            Choice("Rules", new[] { "Stock only", "Allow mods" }, On(VxServers.StockCvar) ? 0 : 1, i => VxServers.Save(VxServers.StockCvar, i == 0 ? "1" : "0")),
-            Choice("Only bots there", new[] { "Fine", "Skip" }, On(VxServers.BotsCvar) ? 0 : 1, i => VxServers.Save(VxServers.BotsCvar, i == 0 ? "1" : "0")),
-            Choice("Servers", new[] { "All", "Vortex only" }, On(VxServers.XonoticCvar) ? 0 : 1, i => VxServers.Save(VxServers.XonoticCvar, i == 0 ? "1" : "0"))));
+        var choices = new GridContainer { Columns = 2 };
+        choices.AddThemeConstantOverride("h_separation", Vx.P(24));
+        choices.AddThemeConstantOverride("v_separation", Vx.P(20));
+        choices.AddChild(Choice("Maximum ping (ms)", new[] { "60", "120", "200", "Any" }, ping, i => VxServers.Save(VxServers.PingCvar, ((int)Pings[i]).ToString())));
+        choices.AddChild(Choice("Rules", new[] { "Stock only", "Allow mods" }, On(VxServers.StockCvar) ? 0 : 1, i => VxServers.Save(VxServers.StockCvar, i == 0 ? "1" : "0")));
+        choices.AddChild(Choice("Bot-only matches", new[] { "Include", "Skip" }, On(VxServers.BotsCvar) ? 0 : 1, i => VxServers.Save(VxServers.BotsCvar, i == 0 ? "1" : "0")));
+        choices.AddChild(Choice("Servers", new[] { "All", "Vortex only" }, On(VxServers.XonoticCvar) ? 0 : 1, i => VxServers.Save(VxServers.XonoticCvar, i == 0 ? "1" : "0")));
+        filters.AddChild(choices);
 
-        col.AddChild(Vx.Gap(h: 24f));
-        col.AddChild(VxPanel.Heading("Servers that fit", "", out _open));
+        var servers = Vx.Col(0f, VxPanel.Heading("Matching servers", "", out _open, 25f));
         _rows.Clear();
-        int most = Mathf.Clamp((int)((High - 178f - hero - 560f) / 48f), 3, 8);
+        int most = Mathf.Clamp((int)((available - hero - 154f) / 64f), 3, 10);
         for (int i = 0; i < most; i++)
         {
             int at = i;
-            var row = new VxItem(width, 46f, x => PaintServer(x, at), () => { if (at < _fit.Count) VxServers.Join(Host, _fit[at].Address); });
+            var row = new VxItem(0f, 64f, x => PaintServer(x, at), () => { if (at < _fit.Count) VxServers.Join(Host, _fit[at].Address); });
             _rows.Add(row);
-            col.AddChild(row);
+            servers.AddChild(row);
         }
-        col.AddChild(Vx.Pad(_hint = Vx.Data("", Vx.Face.Body, 18f, Vx.Muted, wrap: true), 0f, 16f, 0f, 24f));
-
-        Area(Vx.Scroll(Vx.Pad(col, 48f, 28f, 48f, 0f)), Mid(1200f), Top, null, Bottom, w: 1200f);
+        servers.AddChild(Vx.Pad(_hint = Vx.Data("", Vx.Face.Body, 18f, Vx.Muted, wrap: true), 0f, 18f, 0f, 18f));
+        col.AddChild(Vx.Pad(servers, 32f, 28f, 32f, 0f));
+        Area(Vx.Scroll(col), left, Top, null, Bottom, w: results);
+        Area(Vx.Scroll(Vx.Pad(filters, 32f, 32f, 32f, 30f)), left + results + 20f, Top, null, Bottom, w: preferences, fill: Vx.Side);
         _servers = -1;
         Update();
     }
@@ -79,7 +84,7 @@ public sealed partial class QuickPlayPage : VxPage
     private static bool On(string cvar) => MenuState.Cvars.GetFloat(cvar) != 0f;
 
     private Control Choice(string label, string[] options, int at, Action<int> set) =>
-        Vx.Col(8f, Vx.T(label, Vx.Face.Medium, 18f, Vx.Muted), new VxSegment(options, at, i => { set(i); Update(); }));
+        Vx.Col(8f, Vx.T(label, Vx.Face.Medium, 18f, Vx.Muted), new VxSegment(options, at, i => { set(i); Update(); }, stretch: true)).With(c => c.SizeFlagsHorizontal = SizeFlags.ExpandFill);
 
     private void Toggle(VxItem x, string mode)
     {
@@ -123,7 +128,7 @@ public sealed partial class QuickPlayPage : VxPage
         for (int i = 0; i < _rows.Count; i++) { _rows[i].Visible = i < _fit.Count; _rows[i].QueueRedraw(); }
         _hint.Text = Localization.Tr(_modes.Count == 0 ? "Pick at least one mode."
             : _fit.Count == 0 ? "Nobody is playing those modes within your limits right now. Pick more modes, or play the same ones against bots."
-            : "Find match joins the first of these. The fullest server with a short way there comes first.");
+            : "Find match joins the first server. More players and lower ping move a server up the list.");
         _go.Caption = Localization.Tr(_fit.Count > 0 ? "Find match" : "Play with bots");
         _go.Disabled = _modes.Count == 0;
         _go.QueueRedraw();
@@ -140,57 +145,55 @@ public sealed partial class QuickPlayPage : VxPage
         var r = new Rect2(Vector2.Zero, _hero.Size);
         ServerEntry? best = _fit.Count > 0 ? _fit[0] : null;
         string mode = best is not null ? best.Gametype : "";
-        VxPaint.Cover(_hero, (best is not null ? Vx.MapPicture(best.Map) : null) ?? MenuSkin.Image("maps/stormkeep") ?? MenuSkin.Image("menu/stage/play"), r);
-        // Dark to the left, where the text is; the picture is left alone on the right.
-        Color ink = Vx.A(Vx.Ink, 0.93f), clear = Vx.A(Vx.Ink, 0.15f);
-        _hero.DrawPolygon(new Vector2[] { r.Position, new(r.End.X, 0f), r.End, new(0f, r.End.Y) }, new[] { ink, clear, clear, ink });
-
-        float x = Vx.F(28), base_ = r.End.Y - Vx.F(26 + 54 + 26);      // everything sits above the button
-        bool room = r.Size.Y > Vx.F(200);
-        var tags = new List<(string, VxPaint.Tone)>();
+        VxPaint.Cover(_hero, (best is not null ? Vx.MapPicture(best.Map) : null) ?? MenuSkin.Image("menu/stage/pickup"), r);
+        Vx.GradientFill(_hero, r, Vx.A(Vx.Ink, 0.15f), Vx.A(Vx.Ink, 0.99f), vertical: true);
+        Vx.GradientFill(_hero, r, Vx.A(Vx.Ink, 0.64f), Vx.A(Vx.Ink, 0f));
+        float x = Vx.F(36), w = r.Size.X - x * 2, y = r.End.Y - Vx.F(132);
+        string title = best is not null ? VxServers.ModeName(mode) : _modes.Count == 0 ? Localization.Tr("Pick a game mode") : Localization.Tr("Practice with bots");
+        string line = best is not null ? VxServers.Name(best)
+            : _modes.Count == 0 ? Localization.Tr("Select the modes you want to play.") : Localization.Tr("Start a local match with your selected modes.");
         if (best is not null)
         {
-            int lo = int.MaxValue, hi = 0;
-            foreach (ServerEntry s in _fit)
-            {
-                if (s.Gametype != mode) continue;
-                (lo, hi) = (Math.Min(lo, s.Ping), Math.Max(hi, s.Ping));
-                string map = VxServers.MapTitle(s.Map);
-                if (tags.Count < 3 && map.Length > 0 && !tags.Contains((map, VxPaint.Tone.Plain))) tags.Add((map, VxPaint.Tone.Plain));
-            }
-            tags.Add((lo == hi ? $"{lo} ms" : $"{lo} {Localization.Tr("to")} {hi} ms", hi < 100 ? VxPaint.Tone.Green : VxPaint.Tone.Amber));
+            float cy = y - Vx.F(119);
+            if (Vx.ModeIcon(mode) is { } icon)
+                _hero.DrawTextureRect(icon, new Rect2(x, cy - Vx.F(20), Vx.F(40), Vx.F(40)), false, Vx.Cyan);
+            string details = $"{VxServers.MapTitle(best.Map)}    /    {best.PlayersText}    /    {best.PingText} ms";
+            Vx.Text(_hero, x + Vx.F(54), cy, details, Vx.Face.Bold, 25f, Vx.Cyan, w - Vx.F(54));
         }
-        if (room && tags.Count > 0)
-        {
-            float tx = x;
-            foreach ((string text, VxPaint.Tone tone) in tags) tx += VxPaint.Chip(_hero, tx, base_, text, tone, size: 18f) + Vx.F(9);
-            base_ -= Vx.F(46);
-        }
-        float left = x + Vx.F(76);
-        string title = best is not null ? VxServers.ModeName(mode) : _modes.Count == 0 ? Localization.Tr("What would you play?") : Localization.Tr("No open match fits");
-        string line = best is not null ? $"{VxServers.Name(best)}, {best.Humans} {Localization.Tr("of")} {best.MaxPlayers} {Localization.Tr("playing")}"
-            : _modes.Count == 0 ? Localization.Tr("Pick your modes below.") : VxServers.Totals().Servers == 0 ? VxServers.TotalsText() : Localization.Tr("You can start one with bots straight away.");
-        Texture2D? icon = Vx.ModeIcon(best is not null ? mode : "dm");
-        if (icon is not null)
-        {
-            float s = Vx.F(58);
-            _hero.DrawTextureRect(icon, new Rect2(x, Mathf.Round(base_ - Vx.F(22) - s * 0.5f), s, s), false, Vx.Frost);
-        }
-        Vx.Text(_hero, left, base_ - Vx.F(40), title, Vx.Face.Display, 35f, Vx.Frost, r.Size.X - left - x);
-        Vx.Text(_hero, left, base_, line, Vx.Face.Body, 19f, Vx.Frost, r.Size.X - left - x);
+        Vx.Text(_hero, x, y - Vx.F(58), title, Vx.Face.Display, 48f, Vx.Frost, w);
+        Vx.Text(_hero, x, y, line, Vx.Face.Body, 21f, Vx.ChipText, w);
+        Vx.GradientFill(_hero, new Rect2(0, r.End.Y - Vx.L(4), r.Size.X, Vx.L(4)), Vx.Blue, Vx.A(Vx.Cyan, 0.15f));
     }
 
     private void PaintMode(VxItem x, string mode, string name)
     {
         int n = _playing.GetValueOrDefault(mode);
-        Vx.Cut(x.GetCanvasItem(), x.Box, x.Selected ? Vx.Frost : Vx.Light(x.Hot ? 0.18f : 0.09f), Vx.F(11));
-        bool faint = n == 0 && !x.Selected && !x.Hot;
-        Color ink = faint ? Vx.Muted : x.Text;
-        float cy = x.Size.Y * 0.5f, left = Vx.F(60), w = x.Size.X - left - Vx.F(46);
-        x.Icon(Vx.ModeIcon(mode), Vx.F(15), cy, 32f, ink);
-        x.Put(left, cy - Vx.F(12), name, Vx.Face.Bold, 19f, ink, w);
-        x.Put(left, cy + Vx.F(12), n == 0 ? Localization.Tr("Nobody now") : $"{n} {Localization.Tr("playing")}", Vx.Face.Semi, 18f, x.Dim, w);
-        x.Tick(x.Size.X - Vx.F(34), cy, x.Selected);
+        if (x.Selected) Vx.PaintSelection(x, x.Box);
+        else if (Vx.Look == Vx.Finish.Aurora)
+        {
+            Vx.GradientFill(x, x.Box, Vx.A(Vx.Blue, x.Hot ? 0.25f : 0.12f), Vx.Light(0.03f));
+            x.DrawRect(x.Box.Grow(-0.5f), Vx.Light(x.Hot ? 0.46f : 0.17f), false);
+        }
+        else Vx.Cut(x.GetCanvasItem(), x.Box, Vx.Light(x.Hot ? 0.18f : 0.06f), Vx.F(11));
+        Color ink = x.Selected ? Vx.SelectionText : x.Hot || n > 0 ? Vx.Frost : Vx.ChipText;
+        float cy = x.Size.Y * 0.5f, left = Vx.F(82), w = x.Size.X - left - Vx.F(52);
+        if (Vx.Look == Vx.Finish.Afterburn)
+        {
+            x.DrawColoredPolygon(new[] { Vector2.Zero, new Vector2(Vx.F(86), 0f), new Vector2(Vx.F(62), x.Size.Y), new Vector2(0f, x.Size.Y) },
+                x.Selected ? Vx.A(Vx.Ink, 0.15f) : Vx.Light(0.08f));
+        }
+        else if (Vx.Look == Vx.Finish.Aurora)
+            x.DrawCircle(new Vector2(Vx.F(41), cy), Vx.F(29), Vx.A(x.Selected ? Vx.Cyan : Vx.Blue, 0.16f), true, -1, true);
+        x.Icon(Vx.ModeIcon(mode), Vx.F(18), cy, 46f, x.Selected || x.Hot ? ink : Vx.Muted);
+        x.Put(left, cy - Vx.F(13), name, Vx.Face.Bold, 24f, ink, w);
+        x.Put(left, cy + Vx.F(15), n == 0 ? Localization.Tr("No players") : $"{n} {Localization.Tr("playing")}", Vx.Face.Semi, 18f,
+            x.Selected ? Vx.A(ink, 0.78f) : n > 0 ? Vx.Green : Vx.Muted, w);
+        float right = x.Size.X - Vx.F(34);
+        if (!x.Selected) x.Tick(right, cy, false);
+        else
+        {
+            x.DrawPolyline(new[] { new Vector2(right, cy), new Vector2(right + Vx.F(6), cy + Vx.F(6)), new Vector2(right + Vx.F(18), cy - Vx.F(8)) }, ink, Vx.L(3), true);
+        }
     }
 
     private void PaintServer(VxItem x, int i)
@@ -198,11 +201,12 @@ public sealed partial class QuickPlayPage : VxPage
         if (i >= _fit.Count) return;
         ServerEntry s = _fit[i];
         x.RowBack();
-        float cy = x.Size.Y * 0.5f, end = x.Size.X, map = end - Vx.F(585);
+        if (i == 0) x.DrawRect(x.Box, Vx.A(Vx.Blue, 0.12f));
+        float cy = x.Size.Y * 0.5f, end = x.Size.X, map = end - Vx.F(620);
         x.Icon(Vx.ModeIcon(s.Gametype), Vx.F(4), cy, 26f);
         x.Put(Vx.F(48), cy, VxServers.Name(s), Vx.Face.Bold, 20f, null, map - Vx.F(62));
         if (Vx.MapThumb(s.Map) is { } shot) x.Cover(shot, new Rect2(map, Mathf.Round(cy - Vx.F(16)), Vx.F(52), Vx.F(32)));
-        x.Put(map + Vx.F(64), cy, VxServers.MapTitle(s.Map), Vx.Face.Semi, 20f, null, Vx.F(180));
+        x.Put(map + Vx.F(64), cy, VxServers.MapTitle(s.Map), Vx.Face.Semi, 20f, null, Vx.F(215));
         VxPaint.Players(x, end - Vx.F(325), cy, s, Vx.Frost);
         x.Put(end - Vx.F(170), cy, $"{s.PingText} ms", Vx.Face.Semi, 20f, VxServers.PingColor(s.Ping));
         var b = new Rect2(end - Vx.F(74), Mathf.Round(cy - Vx.F(15)), Vx.F(70), Vx.F(30));

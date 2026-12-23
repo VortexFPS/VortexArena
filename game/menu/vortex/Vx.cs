@@ -18,18 +18,69 @@ public static class Vx
     public const string StyleCvar = "menu_style";       // "vortex" or "classic"
     public const string SizeCvar = "menu_size";         // percent: 85, 75 or 65
 
-    public static readonly Color Ink = new("0b0e13"), Frost = new("f1f5f9"), Blue = new("1d9bf0"), Cyan = new("22d3ee"),
-        Orange = new("ff5a3c"), Amber = new("ffc046"), Green = new("38e08a"), Red = new("ff6a61"), BlueTeam = new("55adff"),
+    public const string FinishCvar = "menu_finish";
+    // These values are saved in player profiles. Keep them stable when adding finishes.
+    public enum Finish { Slipstream = 0, Afterburn = 1, Aurora = 2 }
+    public static Finish Look { get; private set; }
+
+    private sealed record Palette(Color Ink, Color Accent, Color Highlight, Color Pane, Color Solid, Color Side);
+    private static readonly Palette[] Finishes =
+    {
+        new(new("071323"), new("39bcff"), new("6deaff"), new("081726e8"), new("091827f9"), new("0b1d30f5")),
+        new(new("151210"), new("ff7942"), new("ffb867"), new("181514f5"), new("191716fd"), new("221f1cfb")),
+        new(new("100e24"), new("b8a0ff"), new("75ffdf"), new("13132bd9"), new("191734eb"), new("181431ee")),
+    };
+    private static Palette ColorsForMenu => Finishes[(int)Look];
+    public static Color Ink => ColorsForMenu.Ink;
+    public static Color Blue => ColorsForMenu.Accent;
+    public static Color Cyan => ColorsForMenu.Highlight;
+    public static Color Pane => ColorsForMenu.Pane;
+    public static Color Solid => ColorsForMenu.Solid;
+    public static Color Side => ColorsForMenu.Side;
+
+    public static readonly Color Frost = new("f1f5f9"), Orange = new("ff5a3c"), Amber = new("ffc046"), Green = new("38e08a"), Red = new("ff6a61"), BlueTeam = new("55adff"),
         Muted = new("a9b5c2"), OnBlue = new("04121f"), MutedInk = new("42505f"), ServerBlue = new("7fb4ff"),
         ChipText = new("dbe3eb"), White = Colors.White;
 
-    public static readonly Color Pane = new(8 / 255f, 11 / 255f, 16 / 255f, 0.9f), Solid = new(11 / 255f, 14 / 255f, 19 / 255f, 0.95f),
-        Side = new(9 / 255f, 12 / 255f, 17 / 255f, 0.95f), Line = Light(0.17f), Fill = Light(0.09f), Button = Light(0.15f);
+    public static readonly Color Line = Light(0.17f), Fill = Light(0.09f), Button = Light(0.15f);
 
     /// <summary>The design's light grey at a given strength, for fills and lines over a dark panel.</summary>
     public static Color Light(float a) => new(226 / 255f, 234 / 255f, 242 / 255f, a);
 
     public static Color A(Color c, float a) => new(c.R, c.G, c.B, c.A * a);
+
+    public static Color SelectionText => Look == Finish.Aurora ? Cyan : Ink;
+
+    /// <summary>One selection treatment for tabs, categories and mode tiles.</summary>
+    public static void PaintSelection(Control on, Rect2 r)
+    {
+        switch (Look)
+        {
+            case Finish.Afterburn:
+                on.DrawRect(r, Blue);
+                for (int i = 0; i < 3; i++)
+                {
+                    Vector2 bottom = r.End - new Vector2(F(30 - 9 * i), F(4));
+                    on.DrawLine(bottom, bottom + new Vector2(F(6), -F(11)), A(Ink, 0.42f), L(4), true);
+                }
+                break;
+            case Finish.Aurora:
+                GradientFill(on, r, A(Blue, 0.32f), A(Cyan, 0.08f));
+                on.DrawRect(r.Grow(-0.5f), A(Cyan, 0.5f), false, 1f);
+                on.DrawRect(new Rect2(r.Position.X, r.End.Y - L(3), r.Size.X, L(3)), Cyan);
+                break;
+            default:
+                Cut(on.GetCanvasItem(), r, Frost, F(13));
+                on.DrawRect(new Rect2(r.Position, new Vector2(L(5), r.Size.Y)), Blue);
+                break;
+        }
+    }
+
+    public static void GradientFill(CanvasItem on, Rect2 r, Color start, Color end, bool vertical = false)
+    {
+        on.DrawPolygon(new[] { r.Position, new Vector2(r.End.X, r.Position.Y), r.End, new Vector2(r.Position.X, r.End.Y) },
+            vertical ? new[] { start, start, end, end } : new[] { start, end, end, start });
+    }
 
     // ------------------------------------------------------------------------------------------------- size
 
@@ -59,6 +110,8 @@ public static class Vx
     {
         c.Register(StyleCvar, "vortex", CvarFlags.Save, "which menu to show: \"vortex\", or \"classic\" for Xonotic's fan of dialogs");
         c.Register(SizeCvar, "75", CvarFlags.Save, "how large the Vortex menu is drawn, in percent of full size: 85 large, 75 medium, 65 small");
+        c.Register(FinishCvar, ((int)Finish.Slipstream).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            CvarFlags.Save, "menu and scoreboard finish: 0 Slipstream, 1 Afterburn, 2 Aurora");
         VxServers.RegisterDefaults(c);
         VxNews.RegisterDefaults(c);
         WelcomePage.RegisterDefaults(c);
@@ -68,8 +121,10 @@ public static class Vx
     public static bool Fit(Vector2 window)
     {
         float s = SizeFor(window, MenuState.Cvars.GetFloat(SizeCvar));
-        if (Mathf.IsEqualApprox(s, S))
+        var finish = (Finish)Mathf.Clamp((int)MenuState.Cvars.GetFloat(FinishCvar), 0, Finishes.Length - 1);
+        if (Look == finish && Mathf.IsEqualApprox(s, S))
             return false;
+        Look = finish;
         S = s;
         _theme = null;
         return true;

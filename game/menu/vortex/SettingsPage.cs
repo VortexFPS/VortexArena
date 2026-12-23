@@ -10,22 +10,23 @@ using S = VortexArena.Game.Menu.Vortex.VxSetting;
 namespace VortexArena.Game.Menu.Vortex;
 
 /// <summary>
-/// One tab of the settings: its sections at the left to jump to, the lines in the middle, and at the right what the
+/// The settings categories and sections sit beside the options. The panel on the right explains what the
 /// current one means. Everything takes effect as it is changed, except the shape of the window (which asks to be kept)
 /// and what is built into a map.
 /// </summary>
 public sealed partial class SettingsPage : VxPage
 {
-    private const float RailW = 270f, ListW = 1020f, HelpW = 480f, Space = 24f;
+    private const float CategoryW = 264f, RailW = 276f, Space = 20f;
 
     public static (string, Func<VxPage>)[] Tabs() => Pages.Select((p, i) => (p.Title, (Func<VxPage>)(() => new SettingsPage(i)))).ToArray();
 
     private readonly int _at;
+    private readonly List<VxItem> _categories = new();
     private readonly List<VxSettingRow> _rows = new();
     private VxSettingRow? _cur;
     private string _curLabel = "", _find = "";
     private VBoxContainer _list = null!, _help = null!, _apply = null!;
-    private VBoxContainer? _rail;
+    private VBoxContainer _rail = null!;
     private ScrollContainer _scroll = null!;
     private readonly List<(Control Head, VxItem Jump, VxSettingRow? First)> _parts = new();
     private Label? _value;
@@ -40,13 +41,41 @@ public sealed partial class SettingsPage : VxPage
     protected override void Build()
     {
         _list = Vx.Col(0f);
-        bool rail = Wide >= RailW + ListW + Space + HelpW + 48f;
-        float side = rail ? RailW : 0f, list = Mathf.Min(ListW, Wide - side - Space * 2f - HelpW), left = Mid(side + list + Space + HelpW);
-        _rail = null;
-        if (rail) Area(Vx.Scroll(_rail = Vx.Col(0f)), left, Top, null, Bottom, w: RailW, fill: Vx.Solid);
-        Area(_scroll = Vx.Scroll(_list), left + side, Top, null, Bottom, w: list, fill: Vx.Side);
+        float total = Mathf.Min(2220f, Wide - 80f), left = Mid(total);
+        float help = Mathf.Min(452f, total * 0.21f), list = total - CategoryW - RailW - help - Space;
+        _categories.Clear();
+        var categories = Vx.Col(4f);
+        var search = VxControl.Search(_find, "Find a setting", 0f, t => { _find = t; Fill(); });
+        search.ClearButtonEnabled = true;
+        categories.AddChild(Vx.Pad(search, 16f, 20f, 16f, 18f));
+        for (int i = 0; i < Pages.Length; i++)
+        {
+            int category = i;
+            string name = Localization.Tr(Pages[i].Title);
+            string number = (i + 1).ToString("00");
+            var button = new VxItem(0f, 62f, x =>
+            {
+                if (x.Selected) Vx.PaintSelection(x, x.Box);
+                else if (x.Hot) x.DrawRect(x.Box, Vx.Light(0.1f));
+                float cy = x.Size.Y * 0.5f;
+                Color ink = x.Selected ? Vx.SelectionText : x.Hot ? Vx.Frost : Vx.ChipText;
+                x.Put(Vx.F(20), cy, number, Vx.Face.Semi, 18f, x.Selected ? ink : Vx.Blue);
+                x.Put(Vx.F(60), cy, name, Vx.Face.Display, 21f, ink, x.Size.X - Vx.F(74));
+            }, () =>
+            {
+                if (category == _at) { search.Clear(); _find = _curLabel = ""; Fill(); }
+                else Host.Go("settings/" + Pages[category].Title);
+            });
+            _categories.Add(button);
+            categories.AddChild(button);
+        }
+        Area(Vx.Scroll(categories), left, SingleTop, null, Bottom, w: CategoryW, fill: Vx.Solid);
+        left += CategoryW;
+        Area(Vx.Scroll(_rail = Vx.Col(0f)), left, SingleTop, null, Bottom, w: RailW);
+        left += RailW;
+        Area(_scroll = Vx.Scroll(_list), left, SingleTop, null, Bottom, w: list, fill: Vx.Side);
         VBoxContainer right = Vx.Col(18f, _apply = Vx.Col(0f), _help = Vx.Col(0f));
-        AddChild(right.At(left + side + list + Space, Top + Space, null, null, w: HelpW));
+        AddChild(Vx.Scroll(right).At(left + list + Space, SingleTop, null, Bottom, w: help));
         _apply.Visible = false;
         _seen = _pending = "";
         Fill();
@@ -58,8 +87,11 @@ public sealed partial class SettingsPage : VxPage
         foreach (Node n in _list.GetChildren()) { _list.RemoveChild(n); n.QueueFree(); }
         _rows.Clear();
         _parts.Clear();
-        if (_rail is not null) foreach (Node n in _rail.GetChildren()) { _rail.RemoveChild(n); n.QueueFree(); }
-        _rail?.AddChild(Vx.Gap(h: 24f));
+        foreach (Node n in _rail.GetChildren()) { _rail.RemoveChild(n); n.QueueFree(); }
+        _categories[_at].Selected = _find.Length == 0;
+        _scroll.ScrollVertical = 0;
+        if (_find.Length > 0) _curLabel = "";
+        _rail.AddChild(Vx.Pad(Vx.T(_find.Length > 0 ? "Results" : Pages[_at].Title, Vx.Face.Display, 23f, Vx.Cyan), 28f, 25f, 12f, 22f));
         _cur = null;
         if (_find.Length == 0)
         {
@@ -83,7 +115,7 @@ public sealed partial class SettingsPage : VxPage
             if (_rows.Count == 0) _list.AddChild(Vx.Pad(Vx.T("Nothing here goes by that name.", Vx.Face.Body, 19f, Vx.Muted), 48f, 32f, 28f, 0f));
         }
         _list.AddChild(Vx.Gap(h: 24f));
-        if (_rail is not null && _rows.Any(r => r.It.CanReset && r.It.Type != S.Kind.Key))
+        if (_rows.Any(r => r.It.CanReset && r.It.Type != S.Kind.Key))
         {
             _rail.AddChild(Vx.Gap(h: 20f));
             _rail.AddChild(Vx.Pad(new VxButton("Reset this page", VxButton.Kind.Plain, 3, ResetPage) { SizeFlagsHorizontal = SizeFlags.ShrinkBegin }, 28f, 0f, 20f, 24f));
@@ -99,20 +131,19 @@ public sealed partial class SettingsPage : VxPage
     {
         if (s.Type == S.Kind.Group)
         {
-            Control head = Vx.Pad(Vx.T(label, Vx.Face.Display, 21f, Vx.Frost), 36f, _list.GetChildCount() == 0 ? 24f : 38f, 28f, 12f);
+            Control head = Vx.Pad(Vx.T(label, Vx.Face.Display, 22f, Vx.Cyan).Clip(), 36f, _list.GetChildCount() == 0 ? 24f : 38f, 28f, 12f);
             _list.AddChild(head);
             _list.AddChild(Vx.Rule());
             string name = Localization.Tr(label);
             int part = _parts.Count;
-            var jump = new VxItem(0f, 46f, x =>
+            var jump = new VxItem(0f, 52f, x =>
             {
                 if (x.Selected) { x.DrawRect(x.Box, Vx.Light(0.10f)); x.DrawRect(new Rect2(0f, 0f, Vx.L(4), x.Size.Y), Vx.Blue); }
                 else if (x.Hot) x.DrawRect(x.Box, Vx.Light(0.07f));
                 x.Put(Vx.F(28), x.Size.Y * 0.5f, name, Vx.Face.Semi, 20f, x.Selected || x.Hot ? Vx.Frost : Vx.Muted, x.Size.X - Vx.F(40));
             }, () => Jump(part));
             _parts.Add((head, jump, null));
-            _rail?.AddChild(jump);
-            if (_rail is null) jump.QueueFree();
+            _rail.AddChild(jump);
             return;
         }
         if (_list.GetChildCount() == 0) _list.AddChild(Vx.Gap(h: 24f));
@@ -136,8 +167,6 @@ public sealed partial class SettingsPage : VxPage
     private void ResetPage() => Host.Ask("Reset this page?", "Every setting in this list goes back to how it came. The other pages stay as they are.",
         ("Reset", () => { foreach (VxSettingRow r in _rows) if (r.It.Type != S.Kind.Key && r.It.CanReset) r.It.Reset(); Changed(); ShowHelp(); }), ("Keep mine", () => { }));
 
-    public override Control BarTools() => VxControl.Search(_find, "Find a setting", 280f, t => { _find = t; Fill(); });
-
     // ------------------------------------------------------------------------------------------ the current row
 
     private void Current(VxSettingRow row)
@@ -149,7 +178,7 @@ public sealed partial class SettingsPage : VxPage
         row.Selected = true;
         First = row;
         int at = _rows.IndexOf(row), part = _parts.FindLastIndex(p => p.First is not null && _rows.IndexOf(p.First) <= at);
-        if (_rail is not null) for (int i = 0; i < _parts.Count; i++) _parts[i].Jump.Selected = i == part;
+        for (int i = 0; i < _parts.Count; i++) _parts[i].Jump.Selected = i == part;
         ShowHelp();
         Host.RefreshHints();
     }

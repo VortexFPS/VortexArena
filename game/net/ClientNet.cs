@@ -112,6 +112,9 @@ public sealed class ClientNet : IDisposable
     public WarpFrame ViewFrame => UseClientMovement ? _reconciler.Predicted.WarpFrame : _serverState.WarpFrame;
     public bool NoLerp;
     public float RenderNow;
+    // Positions, body angles, lean and action clips share one presentation time.
+    // Sampling at LatestServerTime always returns the newest endpoint.
+    public float PlayerRenderTime => NoLerp ? LatestServerTime : RenderNow;
     private NVec3 _ownerOrigin, _ownerVelocity;
     private float _ownerTime = -1f;
 
@@ -1864,7 +1867,7 @@ public sealed class ClientNet : IDisposable
     /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false when interpolation is disabled
     /// or there is no sample.
     /// Interpolate slightly behind the latest server time for smoothness; here <paramref name="now"/> is
-    /// typically <see cref="LatestServerTime"/> (a one-snapshot delay falls out of the two-snapshot lerp).
+    /// typically <see cref="RenderNow"/>. Passing <see cref="LatestServerTime"/> selects the newest pose.
     /// </summary>
     public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles)
         => SampleRemote(netId, now, out origin, out angles, out _);

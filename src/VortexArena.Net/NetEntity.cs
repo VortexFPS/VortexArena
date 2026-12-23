@@ -469,8 +469,13 @@ public struct NetEntityState
         // [W-vehicleview] per-player vehicle HUD view-state — re-send when ANY field differs. None (VehKind 0 =
         // on-foot/observing) keeps the bit clear so a non-pilot costs nothing.
         if (!baseline.VehicleView.Equals(current.VehicleView)) m |= EntityField.VehicleView;
-        // [lean] playermodel lean offset — re-send when it changes; Zero-vs-Zero keeps the bit clear.
-        if (baseline.Lean != current.Lean) m |= EntityField.Lean;
+        // The server's exponential decay keeps changing after the wire value has
+        // settled. Compare at the actual wire precision so the tail costs no bytes.
+        if (baseline.Lean != current.Lean
+            && (Quantize.EncodeAngle8(baseline.Lean.X) != Quantize.EncodeAngle8(current.Lean.X)
+                || Quantize.EncodeAngle8(baseline.Lean.Y) != Quantize.EncodeAngle8(current.Lean.Y)
+                || Quantize.EncodeAngle8(baseline.Lean.Z) != Quantize.EncodeAngle8(current.Lean.Z)))
+            m |= EntityField.Lean;
         return m;
     }
 

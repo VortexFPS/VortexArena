@@ -1,5 +1,7 @@
+using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Math;
 using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Sidecars;
 using A = VortexArena.Common.Gameplay.AnimDecide.AnimUpperAction;
@@ -17,52 +19,158 @@ public sealed class PlayerAnimation
     private float _legsTime;
 
     private Track _lower, _upper;
+    private readonly float[] _strideOffsets = new float[(int)L.DuckJump + 1];
+    private float _fallSpeed, _impact, _landingTime;
+    public float Compression { get; private set; }
+    public Vector3 Lean { get; private set; }
+
+    private static bool Striding(L l) => l is >= L.Run and <= L.BackRight
+        or >= L.DuckWalk and <= L.DuckWalkBackLeft;
+
+    // Runs even on culled frames. A short critically damped response absorbs a landing
+    // once, with peak compression at 60 ms. No accumulated forces across lives or freezes.
+    private void UpdateMotion(Entity e, float dt, bool reset, bool interpolate)
+    {
+        if (reset)
+        {
+            _fallSpeed = _impact = Compression = 0;
+            Lean = default;
+            return;
+        }
+
+        Vector3 target = QMath.AnglesTransformNormalize(e.LeanAngles);
+        Lean = interpolate ? Vector3.Lerp(Lean, target, 1f - MathF.Exp(-24f * dt)) : target;
+        if (Lean.LengthSquared() < 0.0001f) Lean = default;
+
+        if (!e.OnGround)
+            _fallSpeed = MathF.Max(0, -e.Velocity.Z);
+        else if (_fallSpeed > 0)
+        {
+            _impact = Math.Clamp((_fallSpeed - 100f) / 150f, 0f, 3.5f);
+            _landingTime = 0;
+            _fallSpeed = 0;
+        }
+
+        if (_impact == 0)
+        {
+            Compression = 0;
+            return;
+        }
+        _landingTime += dt;
+        float t = _landingTime / 0.06f;
+        if (t >= 10f)
+            _impact = Compression = 0;
+        else
+            Compression = _impact * t * MathF.Exp(1f - t);
+    }
+
+    // Stock rigs animate the two ankle controls relative to the same root. Find the
+    // phase of the left-foot lift relative to the right, once per clip. Backward and
+    // strafe clips often start half a stride apart even when they share the same fps.
+    private void FindStrideOffsets(IqmData iqm)
+    {
+        int left = Array.FindIndex(iqm.Joints, j => j.Name == "leg_L");
+        int right = Array.FindIndex(iqm.Joints, j => j.Name == "leg_R");
+        if (left < 0 || right < 0 || iqm.Joints[left].Parent != iqm.Joints[right].Parent) return;
+        int root = iqm.Joints[left].Parent;
+        if (root < 0 || iqm.Joints[root].Parent >= 0) return;
+        for (int i = 0; i < _legClips.Length; i++)
+        {
+            FrameGroup clip = _legClips[i];
+            if (!Striding((L)i) || !clip.Loop || clip.FirstFrame < 0 || clip.FirstFrame > iqm.Frames.Length - clip.FrameCount)
+                continue;
+            Vector2 lift = default;
+            for (int j = 0; j < clip.FrameCount; j++)
+            {
+                var bones = iqm.Frames[clip.FirstFrame + j].Bones;
+                if (bones.Length <= Math.Max(left, right)) continue;
+                var (sin, cos) = MathF.SinCos(MathF.Tau * j / clip.FrameCount);
+                // The master bone is rotated on export. Measure height in model space.
+                Vector3 delta = (bones[left].Translate - bones[right].Translate) * bones[root].Scale;
+                lift += new Vector2(cos, sin) * Vector3.Transform(delta, bones[root].Rotate).Z;
+            }
+            if (lift.LengthSquared() > 1f)
+                _strideOffsets[i] = MathF.Atan2(lift.Y, lift.X) / MathF.Tau;
+        }
+    }
 
     // CSQCModel_InterpolateAnimation_2To4_Do keeps the previous clip running during
     // a transition. Each track needs two samples per clip for sub-frame interpolation.
     private struct Track
     {
         private FrameGroup _current, _previous;
-        private float _time, _previousTime;
+        private float _time, _previousTime, _elapsed, _duration;
+        private bool _action;
 
-        public SkeletonAnim Sample(FrameGroup clip, float time, float dt, float blendTime)
+        public SkeletonAnim Sample(FrameGroup clip, float time, float dt, float blendTime, float moveBlend, bool timed = false)
         {
-            if (clip != _current || time < _time)
+            if (clip != _current || time < _time || timed != _action)
             {
-                _previous = _current;
-                _previousTime = _time;
+                // A one-frame direction change should not promote a barely visible
+                // incoming clip to full weight when the next snapshot reverses it.
+                if (_previous.FrameCount == 0 || _elapsed >= _duration * 0.5f)
+                {
+                    _previous = _current;
+                    _previousTime = _time;
+                }
+                // Give locomotion its own window. A longer direction change must
+                // never delay a shot, action recovery or a death animation.
+                _duration = timed || _action ? blendTime : moveBlend;
+                _action = timed;
                 _current = clip;
+                // The locomotion clock may already be seconds into a loop when an
+                // action expires. Its phase says nothing about the age of this fade.
+                _elapsed = timed ? time : MathF.Min(dt, time);
             }
+            else
+                _elapsed += dt;
             _time = time;
             var (a, b, t) = LocomotionBlend.SampleClip(clip, time);
-            if (_previous.FrameCount == 0 || time >= blendTime)
+            if (_previous.FrameCount == 0 || blendTime <= 0 || _elapsed >= _duration)
             {
                 _previous = default;
                 return new SkeletonAnim(a, b, lerp: t);
             }
             _previousTime += dt;
             var (c, d, u) = LocomotionBlend.SampleClip(_previous, _previousTime);
-            float f = time / blendTime;
+            float f = _elapsed / _duration;
+            f = f * f * (3f - 2f * f);
             return new SkeletonAnim(a, b, c, d, t * f, (1f - u) * (1f - f), u * (1f - f));
         }
     }
 
     public (SkeletonAnim Lower, SkeletonAnim Upper) Pose(Entity e, bool dead, bool frozen,
-        float dt, float serverNow, float blendTime = 0.05f)
+        float dt, float serverNow, float blendTime = 0.05f, float moveBlend = 0.11f)
     {
+        dt = MathF.Max(0f, dt);
         bool clone = !dead && e.ClassName == PlayerBody.ClassName;
         L loco = dead ? L.Dead : frozen ? L.Idle
             : clone ? (L)System.Math.Clamp((int)e.Frame, (int)L.Idle, (int)L.DuckJump)
             : LocomotionBlend.SelectLegsDirectional(e.Velocity, e.Angles, e.OnGround, e.IsDucked, false);
         // Changing crouch in midair changes the clip but does not restart the jump.
         bool sameJump = (loco is L.Jump or L.DuckJump) && (_lastLoco is L.Jump or L.DuckJump);
-        _legsTime = clone || frozen || (loco != _lastLoco && !sameJump) ? 0f : _legsTime + dt;
+        UpdateMotion(e, dt, dead || frozen || clone || _lastLoco == L.Dead, blendTime > 0);
+        if (clone || frozen)
+            _legsTime = 0;
+        else if (loco == _lastLoco || sameJump)
+            _legsTime += dt;
+        else if (Striding(loco) && Striding(_lastLoco)
+            && _legClips[(int)_lastLoco] is { Loop: true, FrameCount: > 0, Fps: > 0 }
+            && _legClips[(int)loco] is { Loop: true, FrameCount: > 0, Fps: > 0 })
+        {
+            FrameGroup old = _legClips[(int)_lastLoco], next = _legClips[(int)loco];
+            float cycle = (_legsTime + dt) * old.Fps / old.FrameCount
+                + _strideOffsets[(int)loco] - _strideOffsets[(int)_lastLoco];
+            _legsTime = (cycle - MathF.Floor(cycle)) * next.FrameCount / next.Fps;
+        }
+        else
+            _legsTime = 0;
         if (clone || frozen || (_lastLoco == L.Dead && !dead))
             blendTime = 0f; // no blending a dead pose into a new life
         _lastLoco = loco;
 
-        (SkeletonAnim, SkeletonAnim) Whole(FrameGroup clip, float time)
-            => (_lower.Sample(clip, time, dt, blendTime), _upper.Sample(clip, time, dt, blendTime));
+        (SkeletonAnim, SkeletonAnim) Whole(FrameGroup clip, float time, bool timed = false)
+            => (_lower.Sample(clip, time, dt, blendTime, moveBlend, timed), _upper.Sample(clip, time, dt, blendTime, moveBlend, timed));
 
         A action = (A)e.UpperAction;
         float phase = clone ? e.AnimActionTime : serverNow - e.AnimActionTime;
@@ -71,7 +179,7 @@ public sealed class PlayerAnimation
             // Death is one full-body state. Missing action data (e.g. a local demo) uses the local clock.
             bool timed = (action is A.Die1 or A.Die2) && float.IsFinite(phase);
             FrameGroup death = _actionClips[(int)(action == A.Die2 ? A.Die2 : A.Die1)] with { Loop = false };
-            return Whole(death, timed ? MathF.Max(0f, phase) : _legsTime);
+            return Whole(death, timed ? MathF.Max(0f, phase) : _legsTime, timed: true);
         }
 
         FrameGroup legs = _legClips[(int)loco];
@@ -87,9 +195,9 @@ public sealed class PlayerAnimation
             {
                 upper = upper with { Loop = false };
                 if (loco == L.Idle || (!_splitBody && loco < L.DuckIdle))
-                    return Whole(upper, phase);
+                    return Whole(upper, phase, timed: true);
                 if (_splitBody)
-                    return (_lower.Sample(legs, _legsTime, dt, blendTime), _upper.Sample(upper, phase, dt, blendTime));
+                    return (_lower.Sample(legs, _legsTime, dt, blendTime, moveBlend), _upper.Sample(upper, phase, dt, blendTime, moveBlend, timed: true));
             }
         }
         return Whole(legs, _legsTime);
@@ -193,6 +301,8 @@ public sealed class PlayerAnimation
         _legClips[(int)L.DuckWalkBackLeft] = Pick(Slot.DuckWalkBackLeft, Slot.DuckWalk, "duckwalkbackleft", "duckwalk", "duck");
         _legClips[(int)L.DuckWalkBackRight] = Pick(Slot.DuckWalkBackRight, Slot.DuckWalk, "duckwalkbackright", "duckwalk", "duck");
         _legClips[(int)L.DuckJump] = Pick(Slot.DuckJump, Slot.Jump, "duckjump", "jump");
+
+        FindStrideOffsets(iqm);
 
         // animfixfps uses the model's actual duration. The ANIM_VEC rates are only defaults.
         _actionClips[(int)A.Draw] = Pick(Slot.Draw, Slot.Draw, "draw", "raise");

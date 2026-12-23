@@ -67,6 +67,8 @@ public sealed class PlayerSkeleton
 
     private int _skel;
     private int _numBones;
+    private int _pelvis;
+    private PlayerLegIk _left, _right;
     private int[] _boneType = System.Array.Empty<int>();   // per bone (0-based)
     private int[] _fixBoneChain = System.Array.Empty<int>(); // root->BoneUpperBody 0-based ancestor chain
 
@@ -87,6 +89,12 @@ public sealed class PlayerSkeleton
         if (_skel != 0) return;
         _skel = _mgr.Create(_model);
         MarkBones();
+        _pelvis = _mgr.FindBone(_skel, "spine1");
+        if (_pelvis != 0)
+        {
+            _left = PlayerLegIk.Resolve(_mgr, _skel, _model, _pelvis, "_L");
+            _right = PlayerLegIk.Resolve(_mgr, _skel, _model, _pelvis, "_R");
+        }
     }
 
     /// <summary>QC <c>skeleton_markbones</c>: a bone is UPPER iff it is (a descendant of) the split bone.</summary>
@@ -139,7 +147,8 @@ public sealed class PlayerSkeleton
     }
 
     /// <summary>Build independently interpolated layers, then apply the live player's aim.</summary>
-    public void FromLayers(SkeletonAnim lower, SkeletonAnim upper, float viewPitch, bool isDead, Vector3 lean = default)
+    public void FromLayers(SkeletonAnim lower, SkeletonAnim upper, float viewPitch, bool isDead,
+        Vector3 lean = default, float compression = 0f)
     {
         EnsureCreated();
         if (_skel == 0) return;
@@ -156,12 +165,31 @@ public sealed class PlayerSkeleton
 
         if (!isDead)
         {
+            if (_left.Thigh != 0 && _right.Thigh != 0)
+            {
+                if (compression > 0)
+                {
+                    // The root also owns the foot controls. Lower just the pelvis in
+                    // model space so the targets stay on their original trajectories.
+                    var root = GetBoneAbs(_mgr.GetBoneParent(_skel, _pelvis));
+                    var pelvis = GetBoneRel(_pelvis);
+                    float scale = root.Up.Length();
+                    Vector3 down = scale > 1e-5f
+                        ? root.ToRigid().InverseOrthonormal().Rotate(-Vector3.UnitZ * (compression / scale))
+                        : Vector3.Zero;
+                    _mgr.SetBone(_skel, _pelvis, new(pelvis.Fwd, pelvis.Left, pelvis.Up, pelvis.Origin + down));
+                }
+                SolveLeg(_left);
+                SolveLeg(_right);
+            }
+
             // Lean about the waist in model space. Tilting the entity root would swing the
             // feet through the floor and apply the alias model's reversed pitch convention.
             if (_cfg.BoneUpperBody > 0 && lean != Vector3.Zero)
                 RotateAboutJoint(_cfg.BoneUpperBody, lean);
 
             float pitch = QMath.Bound(-90f, viewPitch, 90f);
+            if (pitch == 0) return;
             foreach ((int aimBone, float weight) in _cfg.AimBones)
             {
                 if (aimBone <= 0) continue;
@@ -170,12 +198,21 @@ public sealed class PlayerSkeleton
         }
     }
 
+    private void SolveLeg(in PlayerLegIk leg)
+    {
+        var thigh = GetBoneAbs(leg.Thigh);
+        var shin = GetBoneAbs(leg.Shin);
+        if (!leg.Solve(ref thigh, ref shin, GetBoneAbs(leg.Foot).Origin)) return;
+        SetJointOrientation(leg.Thigh, thigh);
+        SetJointOrientation(leg.Shin, shin);
+    }
+
     private void RotateAboutJoint(int bone, Vector3 angles)
     {
         BoneMatrix current = _mgr.GetBoneAbs(_skel, bone);
         QMath.AngleVectors(angles, out Vector3 f, out Vector3 r, out Vector3 u);
         BoneMatrix rotation = new(f, -r, u, Vector3.Zero);
-        SetBoneAbs(bone, new BoneMatrix(rotation.Rotate(current.Fwd), rotation.Rotate(current.Left),
+        SetJointOrientation(bone, new BoneMatrix(rotation.Rotate(current.Fwd), rotation.Rotate(current.Left),
             rotation.Rotate(current.Up), current.Origin));
     }
 
@@ -202,9 +239,7 @@ public sealed class PlayerSkeleton
 
         if (fix)
         {
-            BoneMatrix cur = _mgr.GetBoneAbs(_skel, _cfg.BoneUpperBody);
-            SetBoneAbs(_cfg.BoneUpperBody,
-                new BoneMatrix(orientation.Fwd, orientation.Left, orientation.Up, cur.Origin));
+            SetJointOrientation(_cfg.BoneUpperBody, orientation);
         }
     }
 
@@ -217,26 +252,17 @@ public sealed class PlayerSkeleton
     /// <summary>The bone's local (relative-to-parent) transform after posing. 1-based bonenum.</summary>
     public BoneMatrix GetBoneRel(int bonenum) => _mgr.GetBoneRel(_skel, bonenum);
 
-    /// <summary>
-    /// QC <c>skel_set_boneabs</c> (player_skeleton.qc): set a bone's MODEL-SPACE transform by deriving the
-    /// relative transform from its parent's current absolute transform — <c>rel = parentAbs⁻¹ · abs</c> (the
-    /// matrix-native form of the QC's AnglesTransform left-divide). 1-based bonenum.
-    ///
-    /// The QC does the divide on angles, so both sides are pure rotations. A blended bone is not, and dividing by
-    /// its transpose then stretches the child. The aim bones form a chain down the spine and arms, so the stretch
-    /// multiplied: a player changing animation could show an arm many times too long for a moment.
-    /// </summary>
-    private void SetBoneAbs(int bonenum, in BoneMatrix abs)
+    // Aim, lean and the split adjust orientation only. Preserve the authored local
+    // offset and scale, even under a scaled root (e.g. Gak). Inverting a normalised
+    // parent to recover the offset would compound the scale down the arm chain.
+    private void SetJointOrientation(int bonenum, in BoneMatrix abs)
     {
-        int parent = _mgr.GetBoneParent(_skel, bonenum); // 1-based parent, 0 if root
+        int parent = _mgr.GetBoneParent(_skel, bonenum);
+        BoneMatrix local = _mgr.GetBoneRel(_skel, bonenum);
+        BoneMatrix rotation = abs.ToRigid();
         if (parent > 0)
-        {
-            BoneMatrix parentAbs = _mgr.GetBoneAbs(_skel, parent);
-            _mgr.SetBone(_skel, bonenum, BoneMatrix.Concat(parentAbs.ToRigid().InverseOrthonormal(), abs.ToRigid()));
-        }
-        else
-        {
-            _mgr.SetBone(_skel, bonenum, abs.ToRigid());
-        }
+            rotation = BoneMatrix.Concat(_mgr.GetBoneAbs(_skel, parent).ToRigid().InverseOrthonormal(), rotation);
+        _mgr.SetBone(_skel, bonenum, new BoneMatrix(rotation.Fwd * local.Fwd.Length(),
+            rotation.Left * local.Left.Length(), rotation.Up * local.Up.Length(), local.Origin));
     }
 }

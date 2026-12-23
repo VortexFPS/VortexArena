@@ -432,7 +432,7 @@ public partial class ClientWorld : Node3D
     /// model/colors (overrides inert). NetGame wires it; a pure demo leaves it null.</summary>
     public Func<AppearanceContext?>? AppearanceProvider { get; set; }
 
-    /// <summary>[W14b LI3] Host-set accessor for the current SERVER clock time (<see cref="ClientNet.LatestServerTime"/>)
+    /// <summary>[W14b LI3] Host-set accessor for the player render time (<see cref="ClientNet.PlayerRenderTime"/>)
     /// — the clock the networked <c>Entity.AnimActionTime</c> (the upper-body action start) is stamped on, so the
     /// torso-action overlay computes the right play phase (<c>now − start</c>). NetGame wires it; null (a pure demo /
     /// the smoke harness) uses the local locomotion and death clocks.</summary>
@@ -1462,6 +1462,7 @@ public partial class ClientWorld : Node3D
         // live action overlay in a demo without snapshots.
         float serverNow = ServerTimeProvider?.Invoke() ?? float.NaN;
         float blendTime = CvarF("cl_nolerp", 0f) != 0f ? 0f : CvarF("cl_lerpanim_maxdelta_framegroups", 0.05f);
+        float moveBlend = Mathf.Clamp(CvarF("cl_player_locomotion_blend", 0.11f), 0f, 0.3f);
         Godot.Vector3 viewG = ListenerPos();
         using (FrameProfiler.Scope("cw.players"))
         foreach (PlayerModel pm in _playerModels.Values)
@@ -1481,7 +1482,7 @@ public partial class ClientWorld : Node3D
                 float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                 pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
                 pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow,
-                    hidden: !wantVisible || !pvsVisible || frustumHidden, blendTime: blendTime);
+                    hidden: !wantVisible || !pvsVisible || frustumHidden, blendTime: blendTime, moveBlend: moveBlend);
                 _cosmetics.Drive(e, pm);
             }
         }

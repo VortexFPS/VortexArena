@@ -2624,9 +2624,9 @@ public sealed partial class NetGame : Node3D
         // CSQC appearance context (FORCEMODEL/FORCECOLORS need the local player + gametype): read live each frame.
         _render.AppearanceProvider = BuildAppearanceContext;
 
-        // [W14b LI3] the server clock for the remote torso-action overlay — the networked Entity.AnimActionTime is
-        // stamped on this clock, so the client derives the action play phase as LatestServerTime − start.
-        _render.ServerTimeProvider = () => _client?.LatestServerTime ?? 0f;
+        // Action timestamps are in server seconds. Advance their phase between
+        // snapshots on the same clock ClientEntityView uses for player transforms.
+        _render.ServerTimeProvider = () => _client?.PlayerRenderTime ?? 0f;
 
         // Render the world geometry + PVS entity-cull + client particle/decal collision from the loaded BSP.
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and

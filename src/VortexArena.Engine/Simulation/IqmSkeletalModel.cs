@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Numerics;
 using VortexArena.Formats.Iqm;
 using VortexArena.Common.Math;
 
@@ -17,6 +18,7 @@ public sealed class IqmSkeletalModel : ISkeletalModel
         public readonly BoneMatrix[]?[] Frames;
         public readonly BoneMatrix[] Bind;
         public readonly int[] Parents;
+        public readonly IqmBonePose[] Rest;
 
         public FrameCache(IqmData iqm)
         {
@@ -24,10 +26,12 @@ public sealed class IqmSkeletalModel : ISkeletalModel
             Frames = new BoneMatrix[iqm.Frames.Length][];
             Bind = new BoneMatrix[n];
             Parents = new int[n];
+            Rest = new IqmBonePose[n];
             for (int i = 0; i < n; i++)
             {
                 IqmJoint j = iqm.Joints[i];
                 Parents[i] = j.Parent;
+                Rest[i] = j.Local;
                 Bind[i] = BoneMatrix.FromTRS(j.Translate, j.Rotate, j.Scale);
             }
         }
@@ -78,6 +82,55 @@ public sealed class IqmSkeletalModel : ISkeletalModel
         _cache.Frames[f] = arr;
         return arr;
     }
+
+    // The feet and hands can turn through nearly 180 degrees in a single transition.
+    // Averaging matrix columns collapses those axes. Interpolate each adjacent pair on
+    // the short quaternion arc first, then crossfade the two sampled clips the same way.
+    internal readonly struct Blend
+    {
+        private readonly IqmBonePose[] _a, _b, _c, _d, _rest;
+        private readonly float _current, _previous, _fade;
+        private readonly BoneMatrix[]? _single;
+
+        public Blend(IqmSkeletalModel model, in SkeletonAnim anim)
+        {
+            _rest = model._cache.Rest;
+            float w1 = MathF.Max(0, anim.Lerp), w2 = MathF.Max(0, anim.Lerp3), w3 = MathF.Max(0, anim.Lerp4);
+            float w0 = MathF.Max(0, 1 - w1 - w2 - w3);
+            _current = w1 > 0 ? w1 / (w0 + w1) : 0;
+            _previous = w3 > 0 ? w3 / (w2 + w3) : 0;
+            _fade = (w2 + w3) / (w0 + w1 + w2 + w3);
+            if (_fade == 0 && _current == 0)
+                _single = model.GetFrameMatrices(anim.Frame);
+
+            _a = model.Poses(anim.Frame);
+            _b = model.Poses(anim.Frame2);
+            _c = model.Poses(anim.Frame3);
+            _d = model.Poses(anim.Frame4);
+        }
+
+        public BoneMatrix At(int bone)
+        {
+            if (_single is not null) return _single[bone];
+            IqmBonePose p = _fade >= 1 ? Pair(_c, _d, bone, _previous) : Pair(_a, _b, bone, _current);
+            if (_fade > 0 && _fade < 1)
+                p = Mix(p, Pair(_c, _d, bone, _previous), _fade);
+            return BoneMatrix.FromTRS(p.Translate, p.Rotate, p.Scale);
+        }
+
+        private IqmBonePose Pair(IqmBonePose[] a, IqmBonePose[] b, int i, float t)
+        {
+            var first = i < a.Length ? a[i] : _rest[i];
+            return t == 0 ? first : Mix(first, i < b.Length ? b[i] : _rest[i], t);
+        }
+
+        private static IqmBonePose Mix(in IqmBonePose a, in IqmBonePose b, float t)
+            => new(Vector3.Lerp(a.Translate, b.Translate, t), Quaternion.Lerp(a.Rotate, b.Rotate, t),
+                Vector3.Lerp(a.Scale, b.Scale, t));
+    }
+
+    private IqmBonePose[] Poses(int frame) => FrameCount == 0 ? _cache.Rest
+        : _iqm.Frames[System.Math.Clamp(frame, 0, FrameCount - 1)].Bones;
 
     public BoneMatrix FrameRelative(int frame, int bone)
     {

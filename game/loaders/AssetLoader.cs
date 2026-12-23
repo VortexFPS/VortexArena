@@ -673,6 +673,9 @@ public sealed class AssetLoader
         string key = AssetPaths.Normalize(vpath);
         if (key.Length == 0) return null;
         string sidecar = $"{key}_{skinIndex}.txt";
+        // Alternate skins share the same rig unless they provide their own overrides.
+        if (skinIndex != 0 && !_vfs.Exists(sidecar))
+            sidecar = $"{key}_0.txt";
         if (!_vfs.Exists(sidecar)) return null;
         try { return ModelInfoParser.Parse(_vfs.ReadText(sidecar)); }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] modelinfo '{sidecar}' failed: {ex.Message}"); return null; }

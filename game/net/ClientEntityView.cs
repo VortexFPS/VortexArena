@@ -150,8 +150,10 @@ public sealed partial class ClientEntityView : Node
             _attachedDamageMatchStart = _net.MatchStartTime;
         }
 
-        // Interpolate remote entities at the latest server time (a one-snapshot delay falls out of the lerp).
-        float now = _net.LatestServerTime;
+        // Player poses move between snapshots on the same clock as their action clips.
+        // Keep non-player entities on their original snapshot timing.
+        float PoseTime(NetEntityKind kind) => kind is NetEntityKind.Player or NetEntityKind.Body
+            ? _net.PlayerRenderTime : _net.LatestServerTime;
         float animationDelta = ClientRenderTime.ScaleDelta((float)delta);
         _iconTime += animationDelta;
 
@@ -179,7 +181,7 @@ public sealed partial class ClientEntityView : Node
                 if (LocalBgmModel?.Invoke(id) == true || !_net.TryGetRemoteState(id, out NetEntityState s))
                     continue;
 
-                if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles, out NVec3 lean))
+                if (!_net.SampleRemote(id, PoseTime(s.Kind), out NVec3 origin, out NVec3 angles, out NVec3 lean))
                 {
                     origin = s.Origin;
                     angles = s.Angles;
@@ -221,7 +223,7 @@ public sealed partial class ClientEntityView : Node
                 int id = _dynamicIds[i];
                 if (!_net.TryGetRemoteState(id, out NetEntityState s))
                     continue;
-                if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles, out NVec3 lean))
+                if (!_net.SampleRemote(id, PoseTime(s.Kind), out NVec3 origin, out NVec3 angles, out NVec3 lean))
                 {
                     origin = s.Origin;
                     angles = s.Angles;

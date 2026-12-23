@@ -209,7 +209,7 @@ public partial class PlayerModel : Node3D
     /// pose is neither synthesised nor sent - see the note where the push is decided.</param>
     public void Pose(Entity e, float dt, bool cullEnabled = false, bool isLocal = false,
         float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN,
-        bool hidden = false, float blendTime = 0.05f)
+        bool hidden = false, float blendTime = 0.05f, float moveBlend = 0.11f)
     {
         // Render the networked per-entity alpha (Cloaked / fades) when visible, before the skeletal early-out so
         // a non-skeletal static prop / streaming placeholder also fades. Skipped while hidden (PVS-culled or
@@ -222,7 +222,7 @@ public partial class PlayerModel : Node3D
         bool dead = e.DeadState is DeadFlag.Dying or DeadFlag.Dead || (e.Health <= 0f && e.MaxHealth > 0f);
         // Resolve the animation tracks even when culled so the next visible pose has current
         // clip times and transitions. Skip the skeleton build and upload when nothing is drawn.
-        var (lower, upper) = _animation.Pose(e, dead, FrozenHold, dt, serverNow, blendTime);
+        var (lower, upper) = _animation.Pose(e, dead, FrozenHold, dt, serverNow, blendTime, moveBlend);
         bool doPush;
         if (hidden) doPush = false;
         else if (!cullEnabled || isLocal) doPush = true;
@@ -240,7 +240,8 @@ public partial class PlayerModel : Node3D
         // never passed through that choke point, so its pitch still rides Angles.X and ViewPitch is 0; fall back to
         // Angles.X there. The two are never both non-zero, so this can't double-count.
         float aimPitch = e.ViewPitch != 0f ? e.ViewPitch : e.Angles.X;
-        _player.FromLayers(lower, upper, aimPitch, dead, FrozenHold ? default : e.LeanAngles);
+        using (FrameProfiler.Scope("cw.player.pose"))
+            _player.FromLayers(lower, upper, aimPitch, dead, _animation.Lean, _animation.Compression);
 
         // Clear _forcePush only after a successful push, so a regain that lands on an off-screen-again frame
         // still pushes once it's actually drawn.
@@ -602,6 +603,7 @@ public partial class PlayerModel : Node3D
             Transform3D[] pushed = _bonePushed!;
             Span<Transform3D> worldInv = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
             Span<bool> hasInv = n <= 256 ? stackalloc bool[n] : new bool[n];
+            hasInv.Clear(); // Stack storage can contain stale flags from a previous pose.
             for (int i = 0; i < n; i++)
             {
                 Transform3D wg = worldGodot[i];

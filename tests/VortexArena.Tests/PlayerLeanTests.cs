@@ -341,6 +341,18 @@ public class PlayerLeanTests
         Assert.False(mask.HasFlag(EntityField.Lean));
     }
 
+    [Fact]
+    public void LeanDeltaIgnoresSubByteDecayButSendsReturnToRest()
+    {
+        var baseline = NetEntityState.Empty(9);
+        baseline.Lean = new Vector3(-1.5f, 0, 0);
+        var current = baseline;
+        current.Lean.X = -1.4f;
+        Assert.False(EntityStateCodec.WriteDelta(new BitWriter(), baseline, current).HasFlag(EntityField.Lean));
+        current.Lean = default;
+        Assert.True(EntityStateCodec.WriteDelta(new BitWriter(), baseline, current).HasFlag(EntityField.Lean));
+    }
+
     // ---- the new QMath primitive ----------------------------------------------------------------------------
 
     [Theory]

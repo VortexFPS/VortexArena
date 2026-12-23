@@ -101,9 +101,9 @@ public sealed class DecorPreviewQueue
                 Put(doc, AtmoKeys.Light, request.SkyLight);
                 var solution = request.Room is int room && request.Existing != null
                     ? DecorSolver.SolveRoom(doc, _map, room, request.Theme, request.Existing,
-                        _fields, request.Recipe, request.Catalog, request.Settings)
+                        _fields, request.Recipe, request.Catalog, request.Settings, keepEditable: true)
                     : DecorSolver.Solve(doc, _map, request.Theme, request.Recipe,
-                        _fields, request.Catalog, request.Settings);
+                        _fields, request.Catalog, request.Settings, keepEditable: true);
                 if (request.Prepare is null || _latest != null) return new Result(solution, null);
                 try
                 {

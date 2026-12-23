@@ -142,9 +142,17 @@ public sealed partial class EditorHudShell : CanvasLayer
     private int _lastInspectorSelCount;
     private int _lastInspectorSelHash;
     private bool _lastInspectorTexLock;
+    private const ulong MapCheckDebounceMs = 600;
     private VmapDocument? _lastCheckedDoc;
     private int _lastCheckedGeomVersion = -1;
     private uint _lastCheckedBlockVersion = uint.MaxValue;
+    private VmapMapCheckJob? _mapCheckJob;
+    private VmapDocument? _mapCheckJobDoc;
+    private int _mapCheckJobGeomVersion = -1;
+    private uint _mapCheckJobBlockVersion = uint.MaxValue;
+    private ulong _mapCheckDueMs;
+    private bool _mapCheckDirty;
+    private bool _mapCheckLogOnComplete;
     private IReadOnlyList<MapCheckIssue> _cachedProblems = Array.Empty<MapCheckIssue>();
     private int _cachedProblemCount;
     private int _cachedErrorCount;
@@ -1044,6 +1052,7 @@ public sealed partial class EditorHudShell : CanvasLayer
 
     public override void _ExitTree()
     {
+        CancelMapCheckJob();
         Cursor.StateChanged -= OnCursorStateChanged;
         base._ExitTree();
     }
@@ -1080,6 +1089,8 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         bool returningFromPlaytest = IsEditorSession && !IsEditing;
         bool changed = _activeEditWorkspace != workspace;
+        if (changed && IsEditorSession && IsEditing)
+            FreeCursorForDecorate(workspace == EditorWorkspace.Decorate);
         _activeEditWorkspace = workspace;
         _topBar.SetActiveWorkspace(workspace);
         Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
@@ -1118,6 +1129,19 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         return true;
     }
+
+    /// <summary>
+    /// Decorations are picked with a visible pointer, so entering Decorate frees it. Tab still takes it back. Leaving
+    /// returns the pointer to how the other workspace had it.
+    /// </summary>
+    private void FreeCursorForDecorate(bool entering)
+    {
+        bool leaving = !entering && _activeEditWorkspace == EditorWorkspace.Decorate;
+        if (entering) _cursorFreeOutsideDecorate = Cursor.CursorFree;
+        if (entering || leaving) Cursor.SetCursorFree(entering || _cursorFreeOutsideDecorate);
+    }
+
+    private bool _cursorFreeOutsideDecorate;
 
     /// <summary>Display a transient click-through confirmation toast in the stacked toast list beneath <see cref="TopBar"/>.</summary>
     public void ShowStatusToast(
@@ -1386,6 +1410,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _topBar.SetActiveWorkspace(_activeEditWorkspace);
             Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
             Cursor.WorkspaceForcesFreeCursor = EditorWorkspaceInfo.ForcesFreeCursor(_activeEditWorkspace);
+            FreeCursorForDecorate(_activeEditWorkspace == EditorWorkspace.Decorate);
         }
 
         if (!wasActive || bannerSuppressedChanged)
@@ -1577,24 +1602,30 @@ public sealed partial class EditorHudShell : CanvasLayer
             CloseProblemsPanel();
         else
         {
-            ForceRefreshMapCheck(logSummary: false);
+            if (_mapCheckDirty || _lastCheckedDoc is null)
+                ForceRefreshMapCheck(logSummary: false);
             OpenProblemsPanel();
         }
     }
 
     /// <summary>
-    /// Incrementally refresh the T10 live map checker whenever the edited document or
-    /// <see cref="Vmap.EditorController.GeometryVersion"/> changes. Steady frames do zero work.
+    /// Refresh the T10 live map checker whenever the edited document or
+    /// <see cref="Vmap.EditorController.GeometryVersion"/> changes. Large maps are debounced and checked on a
+    /// background worker so brush edits never freeze the editor; steady frames do zero work.
     /// </summary>
-    public void SyncMapChecker(Vmap.EditorController? controller, bool force = false)
+    public void SyncMapChecker(Vmap.EditorController? controller, bool force = false, bool logSummary = false)
     {
         EnsureBuilt();
         if (!IsEditorSession || !IsEditing || controller is not { Document: { } doc })
         {
+            CancelMapCheckJob();
+            _mapCheckDirty = false;
+            _mapCheckLogOnComplete = false;
             if (_lastCheckedDoc is not null)
             {
                 _lastCheckedDoc = null;
                 _lastCheckedGeomVersion = -1;
+                _lastCheckedBlockVersion = uint.MaxValue;
                 _cachedProblems = Array.Empty<MapCheckIssue>();
                 _cachedProblemCount = 0;
                 _cachedErrorCount = 0;
@@ -1605,32 +1636,127 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         int geomVer = controller.GeometryVersion;
         uint blockVer = doc.Blocks.BlockVersion;
-        if (!force && ReferenceEquals(doc, _lastCheckedDoc) && geomVer == _lastCheckedGeomVersion && blockVer == _lastCheckedBlockVersion)
+
+        // Collect a finished background check before checking for new edits so a completed run still publishes.
+        if (_mapCheckJob is { IsCompleted: true } finished)
+        {
+            bool sameVersion = ReferenceEquals(doc, _mapCheckJobDoc)
+                && geomVer == _mapCheckJobGeomVersion
+                && blockVer == _mapCheckJobBlockVersion;
+            _mapCheckJob = null;
+            _mapCheckJobDoc = null;
+            if (finished.TryTake(out IReadOnlyList<MapCheckIssue> issues) && sameVersion)
+            {
+                ApplyMapCheckResult(issues);
+                _mapCheckDirty = false;
+                if (_mapCheckLogOnComplete)
+                {
+                    _mapCheckLogOnComplete = false;
+                    LogMapCheckSummary();
+                }
+            }
+        }
+
+        bool changed = !ReferenceEquals(doc, _lastCheckedDoc)
+            || geomVer != _lastCheckedGeomVersion
+            || blockVer != _lastCheckedBlockVersion;
+
+        if (changed)
+        {
+            _lastCheckedDoc = doc;
+            _lastCheckedGeomVersion = geomVer;
+            _lastCheckedBlockVersion = blockVer;
+            CancelMapCheckJob();
+            _mapCheckDirty = true;
+            _mapCheckDueMs = Godot.Time.GetTicksMsec() + MapCheckDebounceMs;
+
+            if (_findReplaceDialog.IsOpen)
+                _findReplaceDialog.RefreshLive();
+        }
+
+        if (force)
+        {
+            if (logSummary)
+                _mapCheckLogOnComplete = true;
+
+            if (!VmapMapCheckJob.ShouldRunInBackground(doc))
+            {
+                CancelMapCheckJob();
+                ApplyMapCheckResult(VmapMapChecker.Check(doc, controller.Defs));
+                _mapCheckDirty = false;
+                if (_mapCheckLogOnComplete)
+                {
+                    _mapCheckLogOnComplete = false;
+                    LogMapCheckSummary();
+                }
+                return;
+            }
+
+            // Already checking this exact revision in the background — let it finish and log if asked.
+            if (_mapCheckJob is not null
+                && ReferenceEquals(doc, _mapCheckJobDoc)
+                && geomVer == _mapCheckJobGeomVersion
+                && blockVer == _mapCheckJobBlockVersion)
+                return;
+
+            StartMapCheckJob(doc, controller.Defs, geomVer, blockVer);
+            return;
+        }
+
+        if (!_mapCheckDirty || _mapCheckJob is not null)
             return;
 
-        _lastCheckedDoc = doc;
-        _lastCheckedGeomVersion = geomVer;
-        _lastCheckedBlockVersion = blockVer;
+        if (!VmapMapCheckJob.ShouldRunInBackground(doc))
+        {
+            ApplyMapCheckResult(VmapMapChecker.Check(doc, controller.Defs));
+            _mapCheckDirty = false;
+            return;
+        }
 
-        _cachedProblems = VmapMapChecker.Check(doc, controller.Defs);
+        if (Godot.Time.GetTicksMsec() >= _mapCheckDueMs)
+            StartMapCheckJob(doc, controller.Defs, geomVer, blockVer);
+    }
+
+    private void StartMapCheckJob(VmapDocument doc, EntityDefs? defs, int geomVer, uint blockVer)
+    {
+        CancelMapCheckJob();
+        _mapCheckJobDoc = doc;
+        _mapCheckJobGeomVersion = geomVer;
+        _mapCheckJobBlockVersion = blockVer;
+        _mapCheckJob = new VmapMapCheckJob(doc, defs);
+    }
+
+    private void CancelMapCheckJob()
+    {
+        if (_mapCheckJob is not null)
+        {
+            _mapCheckJob.Cancel();
+            _mapCheckJob = null;
+        }
+        _mapCheckJobDoc = null;
+        _mapCheckJobGeomVersion = -1;
+        _mapCheckJobBlockVersion = uint.MaxValue;
+    }
+
+    private void ApplyMapCheckResult(IReadOnlyList<MapCheckIssue> issues)
+    {
+        _cachedProblems = issues;
         VmapMapChecker.CountBySeverity(_cachedProblems, out _cachedErrorCount, out _, out _);
         _cachedProblemCount = _cachedProblems.Count;
         _problemsPanel.SetIssues(_cachedProblems);
+    }
 
-        if (_findReplaceDialog.IsOpen)
-            _findReplaceDialog.RefreshLive();
+    private void LogMapCheckSummary()
+    {
+        VmapMapChecker.CountBySeverity(_cachedProblems, out int errs, out int warns, out int infos);
+        Log.Info($"editor map check: {_cachedProblemCount} problem(s) ({errs} error(s), {warns} warning(s), {infos} info)");
     }
 
     /// <summary>Force an immediate map check right now (used by Refresh button and <c>editor_check_map</c>).</summary>
     public void ForceRefreshMapCheck(bool logSummary = false)
     {
         Vmap.EditorController? controller = _controllerProvider?.Invoke();
-        SyncMapChecker(controller, force: true);
-        if (logSummary)
-        {
-            VmapMapChecker.CountBySeverity(_cachedProblems, out int errs, out int warns, out int infos);
-            Log.Info($"editor map check: {_cachedProblemCount} problem(s) ({errs} error(s), {warns} warning(s), {infos} info)");
-        }
+        SyncMapChecker(controller, force: true, logSummary: logSummary);
     }
 
     /// <summary>
@@ -2121,7 +2247,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!_built)
             return;
 
-        bool raiseForHints = _hintStrip is not null && _hintStrip.Visible;
+        bool raiseForHints = _hintStrip is not null && _hintStrip.Visible || IsDecorateActive && DecorateWorkspace.ShowsHints;
         if (raiseForHints != _cursorBannerRaisedForHints)
         {
             _cursorBannerRaisedForHints = raiseForHints;

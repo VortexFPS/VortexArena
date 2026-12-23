@@ -313,6 +313,36 @@ public static class BindTable
         }
     }
 
+    /// <summary>
+    /// Lets one key be both "fly down" and the Shift of the map editor's shortcuts. Shift is <c>+crouch</c> by
+    /// default, so Ctrl+Shift+Z and Shift+click also sank the camera. Once Shift has been part of a shortcut it
+    /// stays out of the flying until it is let go, so a row of Shift+clicks does not sink between the clicks.
+    /// Shift goes down before the key or button it belongs to, so while a click is likely the flying waits a moment.
+    /// </summary>
+    public sealed class ShiftFlyGuard
+    {
+        /// <summary>How long Shift alone has to be down before it flies, in seconds, when it can also start a shortcut.</summary>
+        public const double Wait = .3;
+
+        private bool _shortcut;
+        private double? _since;
+
+        /// <summary>True when Shift means "with Shift" now, not "fly down".</summary>
+        /// <param name="cursorFree">The mouse points at things instead of looking around, so a click may follow.</param>
+        /// <param name="now">The time in seconds.</param>
+        public bool Sample(bool shiftHeld, bool ctrlHeld, bool clicking, bool cursorFree, double now)
+        {
+            if (!shiftHeld || Get("SHIFT").ToLowerInvariant() is not ("+crouch" or "+movedown"))
+            {
+                (_shortcut, _since) = (false, null);
+                return false;
+            }
+            _since ??= now;
+            _shortcut |= ctrlHeld || clicking;
+            return _shortcut || cursorFree && now - _since < Wait;
+        }
+    }
+
     // =============================================================================================
     //  sampled state (read by NetGame.SampleInput; consumer assembles InputButtons from the *Held bools)
     // =============================================================================================

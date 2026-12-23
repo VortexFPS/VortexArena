@@ -2002,7 +2002,9 @@ public static class MapInterpreter
                 || cn.Equals("worldspawn", StringComparison.OrdinalIgnoreCase)
                 || cn.Equals("func_group", StringComparison.OrdinalIgnoreCase)
                 || cn.Equals("info_null", StringComparison.OrdinalIgnoreCase)
-                || cn.Equals("info_notnull", StringComparison.OrdinalIgnoreCase))
+                || cn.Equals("info_notnull", StringComparison.OrdinalIgnoreCase)
+                // The light of a former decoration, which is left out like its brushes.
+                || e.Fields.ContainsKey(FreezeDecorPieceOp.LightSourceField))
                 continue;
 
             GameplayEntityKind kind = ClassifyEntityKind(cn, out float clearance);

@@ -50,7 +50,7 @@ public static partial class DecorSolver
                 // Lamps further apart, or higher up, have to carry further: to the floor halfway to the next one and beyond.
                 float reach = 1.75f * new Vector2(lamp.Clear - lamp.Drop, LampPitch(ctx.Theme.Id, lamp.Clear) * .5f).Length();
                 reach = Math.Clamp(reach, rule.LightRadius, Math.Max(rule.LightRadius, 680));
-                FinalizeAndAddPiece(ctx, rule, anchor, profile, edit, pinned, swapped, mesh, lamp.At, -Vector3.UnitZ, pieces, lights, reach: reach);
+                FinalizeAndAddPiece(ctx, rule, anchor, profile, pinned, swapped, mesh, lamp.At, -Vector3.UnitZ, pieces, lights, reach: reach);
             }
         }
     }

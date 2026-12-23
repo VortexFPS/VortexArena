@@ -447,13 +447,34 @@ public static class VmapText
                 sb.Append("  piece ")
                     .Append(Quote(po.PieceId)).Append(' ')
                     .Append(po.Pinned ? 1 : 0).Append(' ')
-                    .Append(po.Removed ? 1 : 0).Append(' ')
+                    .Append(po.RemovedCode).Append(' ')
                     .Append(Quote(po.SwapModuleOrPropId)).Append(' ');
                 Vec3(sb, po.NudgeOffset);
                 sb.Append(' ').Append(F(po.YawOffsetDeg)).Append(' ')
                     .Append(po.LightIntensityOverride.HasValue ? F(po.LightIntensityOverride.Value) : "-")
                     .Append('\n');
+                // Only moved or resized pieces have this line. It adds to the 'piece' line above it.
+                if (po.MovedTo is null && po.Scale == 1f)
+                    continue;
+                sb.Append("  moved ").Append(Quote(po.PieceId)).Append(' ')
+                    .Append(po.MovedTo.HasValue ? 1 : 0).Append(' ');
+                Vec3(sb, po.MovedTo ?? Vector3.Zero);
+                sb.Append(' ');
+                Vec3(sb, po.MovedNormal);
+                sb.Append(' ').Append(F(po.Scale)).Append('\n');
             }
+        }
+
+        for (int i = 0; i < r.PlacedPieces.Count; i++)
+        {
+            DecorPlacedPiece pp = r.PlacedPieces[i];
+            sb.Append("  placed ").Append(Quote(pp.Id)).Append(' ').Append(Quote(pp.KitId)).Append(' ');
+            Vec3(sb, pp.Position);
+            sb.Append(' ');
+            Vec3(sb, pp.Normal);
+            sb.Append(' ').Append(F(pp.YawDeg)).Append(' ').Append(F(pp.Scale)).Append(' ')
+                .Append(pp.Seed.ToString(CultureInfo.InvariantCulture)).Append(' ')
+                .Append(pp.LightIntensity.HasValue ? F(pp.LightIntensity.Value) : "-").Append('\n');
         }
 
         for (int i = 0; i < r.PaintedMasks.Count; i++)
@@ -1159,7 +1180,7 @@ public static class VmapText
                         {
                             PieceId = tokens[i + 1],
                             Pinned = Int(tokens[i + 2], lineNumber) != 0,
-                            Removed = Int(tokens[i + 3], lineNumber) != 0,
+                            RemovedCode = Int(tokens[i + 3], lineNumber),
                             SwapModuleOrPropId = tokens[i + 4],
                             NudgeOffset = new Vector3(
                                 Float(tokens[i + 5], lineNumber),
@@ -1169,6 +1190,47 @@ public static class VmapText
                             LightIntensityOverride = tokens[i + 9] == "-" ? null : Float(tokens[i + 9], lineNumber),
                         });
                         i += 10;
+                    }
+                    else if (t == "moved")
+                    {
+                        if (i + 9 >= tokens.Length)
+                            throw Fail(lineNumber, "'moved' needs pieceId, hasPosition, x, y, z, nx, ny, nz, scale");
+                        DecorPieceOverride moved = doc.Decor.FindPieceOverride(tokens[i + 1])
+                            ?? throw Fail(lineNumber, $"'moved' names '{tokens[i + 1]}', which has no 'piece' line");
+                        if (Int(tokens[i + 2], lineNumber) != 0)
+                            moved.MovedTo = new Vector3(
+                                Float(tokens[i + 3], lineNumber),
+                                Float(tokens[i + 4], lineNumber),
+                                Float(tokens[i + 5], lineNumber));
+                        moved.MovedNormal = new Vector3(
+                            Float(tokens[i + 6], lineNumber),
+                            Float(tokens[i + 7], lineNumber),
+                            Float(tokens[i + 8], lineNumber));
+                        moved.Scale = Float(tokens[i + 9], lineNumber);
+                        i += 10;
+                    }
+                    else if (t == "placed")
+                    {
+                        if (i + 12 >= tokens.Length)
+                            throw Fail(lineNumber, "'placed' needs id, kitId, x, y, z, nx, ny, nz, yaw, scale, seed, light");
+                        doc.Decor.Recipe.PlacedPieces.Add(new DecorPlacedPiece
+                        {
+                            Id = tokens[i + 1],
+                            KitId = tokens[i + 2],
+                            Position = new Vector3(
+                                Float(tokens[i + 3], lineNumber),
+                                Float(tokens[i + 4], lineNumber),
+                                Float(tokens[i + 5], lineNumber)),
+                            Normal = new Vector3(
+                                Float(tokens[i + 6], lineNumber),
+                                Float(tokens[i + 7], lineNumber),
+                                Float(tokens[i + 8], lineNumber)),
+                            YawDeg = Float(tokens[i + 9], lineNumber),
+                            Scale = Float(tokens[i + 10], lineNumber),
+                            Seed = Int(tokens[i + 11], lineNumber),
+                            LightIntensity = tokens[i + 12] == "-" ? null : Float(tokens[i + 12], lineNumber),
+                        });
+                        i += 13;
                     }
                     else if (t == "mask")
                     {

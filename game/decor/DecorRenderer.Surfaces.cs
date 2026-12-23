@@ -26,6 +26,8 @@ public sealed partial class DecorRenderer
         MaterialMaps.Clear();
         _weatherAtlas?.Dispose();
         _weatherAtlas = null;
+        foreach (var shader in OwnShaders.Values) shader.Dispose();
+        OwnShaders.Clear();
         _airShader?.Dispose();
         _airShader = null;
         _contactShadowShader?.Dispose();
@@ -93,7 +95,7 @@ public sealed partial class DecorRenderer
         var ids = new HashSet<string>();
         foreach (var run in prepared.Solution.Surfaces)
             if (run.Finish.Detail > 0) ids.Add(DetailOf(run.Finish, fitting: false));
-        foreach (var finish in prepared.Finishes)
+        foreach (var finish in prepared.Kits.Finishes)
         {
             if (finish.Detail <= 0) continue;
             ids.Add(DetailOf(finish, fitting: true));

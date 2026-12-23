@@ -136,8 +136,9 @@ public sealed class DecorScatterTests
         Assert.Equal("workshop_spill", swap.ProfileOrModuleId);
         Assert.Equal(pinned.AnchorPos, swap.AnchorPos);
 
-        // Keep edited profiles subject to the same support checks as unpinned debris.
+        // Where a person puts it is where it stays, even without a floor beneath it.
         doc.Decor.Recipe.PieceOverrides[0].NudgeOffset = Vector3.UnitZ * 17;
-        Assert.Empty(DecorSolver.Solve(doc, map, theme).Pieces);
+        var raised = Assert.Single(DecorSolver.Solve(doc, map, theme).Pieces);
+        Assert.Equal(swap.AnchorPos + Vector3.UnitZ * 17, raised.AnchorPos);
     }
 }

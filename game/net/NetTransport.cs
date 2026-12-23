@@ -252,13 +252,23 @@ public abstract class NetTransport : IDisposable
     private const int ThrottleAccel = 32;                                // ENET_PEER_PACKET_THROTTLE_SCALE → max in one interval
     private const int ThrottleDecel = 4;                                 // still backs off on real congestion
 
+    // ENet peer timeout: default minimum is 5 s, which drops a remote co-editor while it imports/builds a large
+    // map right after handshake. Give peers 15 s minimum / 45 s maximum before declaring the link dead.
+    private const int PeerTimeoutLimit = 32;
+    private const int PeerTimeoutMinMs = 15000;
+    private const int PeerTimeoutMaxMs = 45000;
+
     protected void HookSignals()
     {
         if (Peer is not { } peer)
             return;
         peer.PeerConnected += id =>
         {
-            peer.GetPeer((int)id)?.ThrottleConfigure(ThrottleIntervalMs, ThrottleAccel, ThrottleDecel);
+            if (peer.GetPeer((int)id) is { } enetPeer)
+            {
+                enetPeer.ThrottleConfigure(ThrottleIntervalMs, ThrottleAccel, ThrottleDecel);
+                enetPeer.SetTimeout(PeerTimeoutLimit, PeerTimeoutMinMs, PeerTimeoutMaxMs);
+            }
             _pendingConnects.Add((int)id);
         };
         peer.PeerDisconnected += id => _pendingDisconnects.Add((int)id);

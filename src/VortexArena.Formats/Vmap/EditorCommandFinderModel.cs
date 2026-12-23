@@ -345,11 +345,13 @@ public static class EditorCommandFinderModel
         Add("blocks.save_build", "Save Build Stamp (.vbuild)", "Blocks", "Save the recent fill box or block build as a reusable .vbuild stamp.", "editor_block_save_build custom_build", EditorIconId.ActionSave, "blocks save build stamp prefab vbuild");
 
         // ---- Decorate Workspace (D10, D15, D16, D3, D21) ----
-        Add("decor.open", "Open Decorate Workspace", "Decorate", "Switch to the procedural Decorate workspace (Steps 1–4: Understand, Style, Refine, Finish).", "editor_decorate", EditorIconId.WorkspaceDecorate, "decorate style theme understand refine finish f8");
+        Add("decor.open", "Open Decorate Workspace", "Decorate", "Decorate the map with a style, then move, add or remove single pieces with the mouse.", "editor_decorate", EditorIconId.WorkspaceDecorate, "decorate style theme understand refine finish f8");
+        Add("decor.edit", "Edit Decorations by Hand", "Decorate", "Click, drag, add, erase and paint the generated decorations: vines, plants, props, lamps.", "editor_decorate edit", EditorIconId.ToolSelect, "decorate edit vines ivy plants props move remove delete add erase paint brush");
+        Add("decor.detection", "Fix Room Detection", "Decorate", "Correct what the decorator thinks a room, wall or doorway is. Only for a map that was read wrong.", "editor_decorate understand", EditorIconId.WorkspaceDecorate, "decorate understand detection rooms walls classify");
         Add("decor.style_editor", "Open Style Editor (Make Your Own Style)", "Decorate", "Clone or create a custom .vtheme procedural decoration style pack with live preview.", "editor_style_editor", EditorIconId.ModeCreate, "decorate style theme editor custom vtheme make your own d21");
         Add("decor.reroll", "Decorate: Re-roll Style Seed", "Decorate", "Try a fresh deterministic seed roll for the active decoration style or selected room.", "editor_decor_reroll", EditorIconId.WorkspaceDecorate, "decorate roll seed shuffle r");
         Add("decor.compare", "Decorate: Compare Original Map", "Decorate", "Compare the decorated view against the original undecorated map geometry.", "editor_decor_compare", EditorIconId.ActionShowAll, "decorate compare original before after split c v");
-        Add("decor.pin", "Decorate: Pin Selected Piece", "Decorate", "Pin or unpin the selected decoration piece so it survives seed re-rolls and style switches.", "editor_decor_pin", EditorIconId.ActionSnap, "decorate pin lock piece p");
+        Add("decor.pin", "Decorate: Pin Selected Piece", "Decorate", "Pin or unpin the selected decoration pieces so they survive seed re-rolls and style switches.", "editor_decor_pin", EditorIconId.ActionSnap, "decorate pin lock piece p");
 
         // ---- Sky & Weather ----
         Add("atmosphere.sky", "Sky & Weather: Choose a Sky", "Map", "Give the map a procedural sky and adjust its sun, clouds, landscape and planets.", "editor_atmosphere sky", EditorIconId.SkyWeather, "skybox sky sun clouds mountains island planet space nebula ring night day");

@@ -169,6 +169,9 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>The editor's live light rig (design doc §10.1 rung 1); null when lighting is off.</summary>
     private Vmap.EditorLighting? _editorLights;
+    private Vmap.VmapMapBuilder.BackgroundWorldBuild? _bgWorldBuild;
+    private Vmap.EditorLighting? _bgWorldLights;
+    private const double EditorWorldUploadBudgetMs = 6.0;
 
     /// <summary>Wall clock at bake start, for the timing line (ms since engine start).</summary>
     private ulong _bakeClock;
@@ -316,6 +319,7 @@ public sealed partial class NetGame : Node3D
     // DP's impulse-down bit for every move button (BindTable.TapLatch): a press since the last sampled command is
     // in that command even when the key is already up again — a +jump on the mouse wheel, a short side-button click.
     private readonly BindTable.TapLatch _tapLatch = new();
+    private readonly BindTable.ShiftFlyGuard _shiftFly = new();
 
     // Local fire prediction (cl_predictfire, default on): a client-side refire clock that fires the view-model
     // muzzle flash + a local fire SOUND on every shot the moment the player fires (not just the first), so
@@ -434,6 +438,7 @@ public sealed partial class NetGame : Node3D
     // teardown frees this node, so clearing it would let a second OnConnectionFailed reach a Shell that has
     // already torn the match down and moved on.
     private ulong _connectDeadlineMsec;
+    private ulong _connectCheckedMsec;      // when the deadline was last looked at, to notice a frame that blocked
     private bool _connectFailed;
 
     /// <summary>True when this node is hosting a listen server (vs a pure remote <c>--connect</c> client).</summary>
@@ -1073,12 +1078,20 @@ public sealed partial class NetGame : Node3D
             // past and be failed instantly, before its first packet. Clearing it here means the next
             // not-yet-accepted frame arms a fresh one and the watchdog measures the handshake actually in
             // flight, with no coordination needed from whoever triggers the reconnect.
-            _connectDeadlineMsec = 0UL;
+            _connectDeadlineMsec = _connectCheckedMsec = 0UL;
             return;
         }
+        // One long frame is this side being busy, not the server being silent. The first lit build of a large map in
+        // the editor can hold a frame for 20 to 45 seconds, and the answer of a listen server waits behind it, so such
+        // a frame moves the deadline instead of using it up.
+        ulong now = Time.GetTicksMsec();
+        ulong blocked = _connectCheckedMsec == 0UL ? 0UL : now - _connectCheckedMsec;
+        _connectCheckedMsec = now;
         if (_connectDeadlineMsec == 0UL)
-            _connectDeadlineMsec = Time.GetTicksMsec() + (ulong)(ConnectTimeoutSeconds * 1000f);
-        else if (Time.GetTicksMsec() >= _connectDeadlineMsec)
+            _connectDeadlineMsec = now + (ulong)(ConnectTimeoutSeconds * 1000f);
+        else if (blocked > 1000UL)
+            _connectDeadlineMsec += blocked;
+        else if (now >= _connectDeadlineMsec)
             FailConnection("Couldn't connect to the server.");
     }
 
@@ -2994,31 +3007,38 @@ public sealed partial class NetGame : Node3D
         }
 
         // Editor nodes are only instantiated in the editor gametype (all references in NetGame are null-safe).
-        if (IsEditorGametype)
-        {
-            LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
-            var editorGrid = new Vmap.EditorGrid();
-            AddChild(editorGrid);
-
-            _editor = new Vmap.EditorController();
-            _editor.Attach(_camera);
-            AddChild(_editor);
-
-            _editorGizmos = new Vmap.EditorGizmos();
-            _editorGizmos.Attach(_editor);
-            AddChild(_editorGizmos);
-
-            _editorOrtho = new Vmap.EditorOrthoView { Name = "EditorOrtho" };
-            _editorOrtho.Attach(_camera, _editor, _editorGizmos);
-            AddChild(_editorOrtho);
-            _editor.Ortho = _editorOrtho;
-            editorGrid.Attach(_editor);
-            editorNodes.Close();
-        }
+        // Pure --connect guests learn the server's gametype after handshake, so EnsureEditorNodes() is also
+        // called once IsEditorGametype becomes true on the client.
+        EnsureEditorNodes();
 
         using (LoadTimeline.Phase("light"))
             AddLight();
         BindRuntimeLighting();
+    }
+
+    private void EnsureEditorNodes()
+    {
+        if (!IsEditorGametype || _editor is not null || _camera is null)
+            return;
+
+        LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
+        var editorGrid = new Vmap.EditorGrid();
+        AddChild(editorGrid);
+
+        _editor = new Vmap.EditorController();
+        _editor.Attach(_camera);
+        AddChild(_editor);
+
+        _editorGizmos = new Vmap.EditorGizmos();
+        _editorGizmos.Attach(_editor);
+        AddChild(_editorGizmos);
+
+        _editorOrtho = new Vmap.EditorOrthoView { Name = "EditorOrtho" };
+        _editorOrtho.Attach(_camera, _editor, _editorGizmos);
+        AddChild(_editorOrtho);
+        _editor.Ortho = _editorOrtho;
+        editorGrid.Attach(_editor);
+        editorNodes.Close();
     }
 
     /// <summary>
@@ -5109,6 +5129,7 @@ public sealed partial class NetGame : Node3D
     {
         ConsoleState.Opened -= ReleaseRadarBind;
         PadInput.WantsKeys = null;
+        CancelBackgroundWorldBuild();
         ResetMapLighting();
         CaptureGate.DecorPending = false;
         _loadPrewarmer?.Dispose();
@@ -8276,6 +8297,8 @@ public sealed partial class NetGame : Node3D
         if (editorSession || _editorWasActive)
         {
             _editorWasActive = editorSession;
+            if (editorSession)
+                EnsureEditorNodes();
             bool editorFreeFly = editorSession && (_client?.IsObserving ?? true);
             if (_editor is not null)
             {
@@ -8365,6 +8388,12 @@ public sealed partial class NetGame : Node3D
             panOrtho.PanByAxes(BindTable.Forward, BindTable.Side, (float)GetProcessDeltaTime());
 
         RefreshEditorWorld();
+        SyncBakeUniforms();
+        // A style brings its own lights once generated, and a map view rebuilding in the background may still hold
+        // a theme-lit world without editor lights until the swap lands.
+        bool needsFullLight = (_themeLit || (_bgWorldBuild is not null && _editorLights is null))
+            && _editorDecorRenderer?.ControlsSceneLighting != true;
+        Vmap.EditorLighting.ShowAtFullLight(_worldEnv, needsFullLight);
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights) && _camera is not null)
         {
             SyncSkySun();
@@ -8414,46 +8443,9 @@ public sealed partial class NetGame : Node3D
             // Compare and Clear restore the editor's saved atmosphere. While a theme is
             // active, leave its ambient, fog and shadow-casting sun in control.
             bool themeLighting = _editorDecorRenderer?.ControlsSceneLighting == true;
-            if (!themeLighting && _lighting.Path != LightingPath.Q3Map2 && _worldEnv is not null)
+            if (!themeLighting && !needsFullLight && _lighting.Path != LightingPath.Q3Map2 && _worldEnv is not null)
                 Vmap.EditorLighting.ApplyEnvironment(_worldEnv, Menu.MenuState.Cvars);
 
-            // The baked-light controls are GLOBAL shader uniforms fed from cvars every frame, changed-gated.
-            // Their first incarnation was per-material uniforms, frozen into the material cache at build
-            // time — which is why "_scale and _ambient don't appear to do anything" was literally true.
-            if (Menu.MenuState.Cvars is { } lc)
-            {
-                // The editor's baked-light globals live with the other world globals; an editor session can
-                // reach this before anything else has caused them to be registered.
-                WorldTint.EnsureRegistered();
-                // Clamped to the range these knobs MEAN, because their meaning changed: cl_editor_light_ambient
-                // used to be a Godot environment energy (where 10 was merely strong) and is now an in-shader
-                // floor (where 10 is an opaque white wash). A value saved under the old semantics must not be
-                // able to flatten the world — clamp it rather than let a stale config outrank every default.
-                float sc2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarBakeScale, 0.0043f), 0f, 2f);
-                float am2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarAmbient, 0.004f), 0f, 1f);
-                float gm2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarBakeGamma, 1.05f), 0.25f, 4f);
-                float dx2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarDeluxe, 1f), 0f, 1f);
-                if (dx2 != _bakeUniformDeluxe)
-                {
-                    _bakeUniformDeluxe = dx2;
-                    RenderingServer.GlobalShaderParameterSet("editor_deluxe", dx2);
-
-                }
-                if (sc2 != _bakeUniformScale || am2 != _bakeUniformAmbient || gm2 != _bakeUniformGamma)
-                {
-                    _bakeUniformScale = sc2;
-                    _bakeUniformAmbient = am2;
-                    _bakeUniformGamma = gm2;
-                    RenderingServer.GlobalShaderParameterSet("editor_bake_scale", sc2);
-                    RenderingServer.GlobalShaderParameterSet("editor_bake_ambient", am2);
-                    RenderingServer.GlobalShaderParameterSet("editor_bake_gamma", gm2);
-                }
-                if (_bakeUniformRange != Vmap.EditorLightBake.EncodeRange)
-                {
-                    _bakeUniformRange = Vmap.EditorLightBake.EncodeRange;
-                    RenderingServer.GlobalShaderParameterSet("editor_bake_range", _bakeUniformRange);
-                }
-            }
             if (!themeLighting && _lighting.Path != LightingPath.Q3Map2) Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
         }
@@ -8565,7 +8557,10 @@ public sealed partial class NetGame : Node3D
 
             Vmap.EditorBinds.ActiveWorkspace = _editorHudShell.ActiveWorkspace;
             if (_editor is not null)
+            {
                 _editor.BlocksWorkspaceActive = _editorHudShell.IsBlocksActive;
+                _editor.DecorateWorkspaceActive = _editorHudShell.IsDecorateActive;
+            }
 
             if (IsEditorGametype && editorFreeFly)
             {
@@ -8582,6 +8577,9 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
                 SyncEditorDecorateIntegration();
+            bool needsFullLightAfterDecor = (_themeLit || (_bgWorldBuild is not null && _editorLights is null))
+                && _editorDecorRenderer?.ControlsSceneLighting != true;
+            Vmap.EditorLighting.ShowAtFullLight(_worldEnv, needsFullLightAfterDecor);
         }
         }
 
@@ -9922,6 +9920,9 @@ public sealed partial class NetGame : Node3D
             }
         }
 
+        if (!editorModalOpen && HandleDecorateInput(@event))
+            return true;
+
         // (H1) While cursor mode (or a temporary RMB peek from cursor mode) is active:
         // - Holding RMB over empty viewport space looks around temporarily; releasing restores the free cursor.
         // - While the pointer is visible, panel clicks have already been handled by Godot's GUI pass;
@@ -9946,9 +9947,12 @@ public sealed partial class NetGame : Node3D
                     }
                     else if (_editorHudShell.HandleRightMouse(pressed: false, pointerOverUi: false))
                     {
-                        BindTable.ReleaseAll();
+                        if (!FliesWithPointer)
+                            BindTable.ReleaseAll();
                         if (!GetTree().Paused && !ConsoleState.IsOpen)
                             MouseCapture.SetWantCapture(!UiOwnsCursor);
+                        if (_editorHudShell.IsDecorateActive)
+                            GetViewport().WarpMouse(_decoratePointer);
                         return true;
                     }
 
@@ -10338,7 +10342,8 @@ public sealed partial class NetGame : Node3D
     {
         if (_editorHudShell is { PointerVisible: true } or { IsAnyOverlayOpen: true })
         {
-            BindTable.ReleaseAll();
+            if (!FliesWithPointer)
+                BindTable.ReleaseAll();
             _rightPressArmedMenu = false;
         }
         if (IsInsideTree() && !GetTree().Paused && !ConsoleState.IsOpen)
@@ -10891,6 +10896,7 @@ public sealed partial class NetGame : Node3D
             // goes out is the state it put back. Without this, Ctrl+Z on the host is invisible everywhere else.
             session.Restored += OnEditorStateRestored;
             session.BlocksRestored += OnEditorBlocksRestored;
+            session.DecorRestored += OnEditorDecorRestored;
             return;
         }
 
@@ -10973,6 +10979,7 @@ public sealed partial class NetGame : Node3D
                 session.Applied -= OnEditorOpApplied;
                 session.Restored -= OnEditorStateRestored;
                 session.BlocksRestored -= OnEditorBlocksRestored;
+                session.DecorRestored -= OnEditorDecorRestored;
             }
         }
         if (_client is not null)
@@ -11058,6 +11065,17 @@ public sealed partial class NetGame : Node3D
 
         var batch = VortexArena.Formats.Vmap.SetBlocksBatchOp.Capture(session.Document, delta);
         if (!batch.IsEmpty && VortexArena.Formats.Vmap.VmapOpWire.Serialize(batch) is { } line)
+            BroadcastEditorOpGated(line);
+    }
+
+    /// <summary>Send the decoration an undo or redo put back to every connected editor.</summary>
+    private void OnEditorDecorRestored(VortexArena.Formats.Vmap.VmapDecorDelta delta)
+    {
+        if (_server is null || _editor?.Session is not { } session)
+            return;
+
+        var state = new VortexArena.Formats.Vmap.SetDecorStateOp(session.Document.Decor);
+        if (VortexArena.Formats.Vmap.VmapOpWire.Serialize(state) is { } line)
             BroadcastEditorOpGated(line);
     }
 
@@ -11189,6 +11207,51 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private bool IsEditorGametype => string.Equals(_gametype, "editor", StringComparison.OrdinalIgnoreCase);
 
+    private void SyncBakeUniforms()
+    {
+        // The baked-light controls are GLOBAL shader uniforms fed from cvars every frame, changed-gated.
+        // Their first incarnation was per-material uniforms, frozen into the material cache at build
+        // time — which is why "_scale and _ambient don't appear to do anything" was literally true.
+        if (Menu.MenuState.Cvars is { } lc)
+        {
+            // The editor's baked-light globals live with the other world globals; an editor session can
+            // reach this before anything else has caused them to be registered.
+            WorldTint.EnsureRegistered();
+            // Clamped to the range these knobs MEAN, because their meaning changed: cl_editor_light_ambient
+            // used to be a Godot environment energy (where 10 was merely strong) and is now an in-shader
+            // floor (where 10 is an opaque white wash). A value saved under the old semantics must not be
+            // able to flatten the world — clamp it rather than let a stale config outrank every default.
+            float sc2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarBakeScale, 0.0043f), 0f, 2f);
+            float am2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarAmbient, 0.004f), 0f, 1f);
+            float gm2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarBakeGamma, 1.05f), 0.25f, 4f);
+            float dx2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarDeluxe, 1f), 0f, 1f);
+            // No baked light to show yet: the textures at full light, until the first bake is on the world.
+            Vmap.EditorLightBake.UpdateWorldUnlit();
+            if (Vmap.EditorLightBake.WorldUnlit)
+                (sc2, am2) = (0f, Vmap.EditorLighting.FullLight);
+            if (dx2 != _bakeUniformDeluxe)
+            {
+                _bakeUniformDeluxe = dx2;
+                RenderingServer.GlobalShaderParameterSet("editor_deluxe", dx2);
+
+            }
+            if (sc2 != _bakeUniformScale || am2 != _bakeUniformAmbient || gm2 != _bakeUniformGamma)
+            {
+                _bakeUniformScale = sc2;
+                _bakeUniformAmbient = am2;
+                _bakeUniformGamma = gm2;
+                RenderingServer.GlobalShaderParameterSet("editor_bake_scale", sc2);
+                RenderingServer.GlobalShaderParameterSet("editor_bake_ambient", am2);
+                RenderingServer.GlobalShaderParameterSet("editor_bake_gamma", gm2);
+            }
+            if (_bakeUniformRange != Vmap.EditorLightBake.EncodeRange)
+            {
+                _bakeUniformRange = Vmap.EditorLightBake.EncodeRange;
+                RenderingServer.GlobalShaderParameterSet("editor_bake_range", _bakeUniformRange);
+            }
+        }
+    }
+
     /// <summary>
     /// Diagnostic for the "floating brushes" hunt: report how many brush FACES survive the visible-surface
     /// filter, and the material histogram of the survivors. Kept deliberately — it is the measurement that
@@ -11221,6 +11284,7 @@ public sealed partial class NetGame : Node3D
 
         if (!wantEditorWorld)
         {
+            CancelBackgroundWorldBuild();
             // Left the editor: restore the compiled world.
             if (_editorMapRoot is not null)
             {
@@ -11253,8 +11317,11 @@ public sealed partial class NetGame : Node3D
                 }
                 _editorBlockWorldDocument = null;
                 _lastEditorBlockRenderVersion = 0;
+                Vmap.EditorLighting.ShowAtFullLight(_worldEnv, false);
                 Vmap.EditorLighting.RestoreEnvironment();
                 Vmap.EditorLighting.SuppressSceneSun(this, false);
+                Vmap.EditorLightBake.NoteWorldBuilt(false);
+                SyncBakeUniforms();
                 if (_mapRoot is not null && GodotObject.IsInstanceValid(_mapRoot))
                 {
                     _mapRoot.Visible = true;
@@ -11277,7 +11344,7 @@ public sealed partial class NetGame : Node3D
             || bakeCv.GetFloat(Vmap.EditorLighting.CvarBakeLights) != 0f);
         using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
             SyncMapLighting(lit);
-        CaptureGate.AtlasPending = _snapshotAt != 0 || _lightingJob != null;
+        CaptureGate.AtlasPending = _snapshotAt != 0 || _lightingJob != null || _bgWorldBuild != null;
         bool authored = _lighting.Path != LightingPath.Legacy;
         bool wantAtlas = lit && !authored && Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars);
         int modeKey = HashCode.Combine(
@@ -11288,6 +11355,7 @@ public sealed partial class NetGame : Node3D
         int viewKey = HashCode.Combine(_editor.GeometryVersion, modeKey);
         if (_editorMapVersion == viewKey)
         {
+            CancelBackgroundWorldBuild();
             SyncEditorBlockWorld(lit);
             if (_editor.BlendVersion == _lastEditorBlendVersion)
                 return;
@@ -11317,6 +11385,21 @@ public sealed partial class NetGame : Node3D
             PatchSubdivisions = patchSubdiv,
         };
 
+        // If a background world build is already in flight for this exact viewKey, advance it instead of restarting.
+        if (_bgWorldBuild is not null)
+        {
+            if (_bgWorldBuild.ViewKey != viewKey || !ReferenceEquals(_bgWorldBuild.Document, _editor.Document))
+            {
+                CancelBackgroundWorldBuild();
+            }
+            else if (TryAdvanceBackgroundWorldBuild(authored, lit, wantAtlas, surfaceOptions))
+            {
+                CaptureGate.AtlasPending = _snapshotAt != 0 || _lightingJob != null || _bgWorldBuild != null;
+                return;
+            }
+            // Fallback requested (e.g. lighting state changed mid-flight): fall through to synchronous rebuild.
+        }
+
         // P7 incremental world rebuild: when the world root already exists, only GeometryVersion changed (not
         // gametype/visibility/lighting/show-tool-brushes mode), and the session's dirty cell set is bounded,
         // swap ONLY the touched VmapCell_X_Y_Z meshes instead of tearing down and rebuilding the entire map.
@@ -11324,14 +11407,14 @@ public sealed partial class NetGame : Node3D
             || CvarOr(incCv, VortexArena.Formats.Vmap.EditorCvarRegistry.CvarIncrementalRebuild, 1f) != 0f;
         bool needsInitialBake = lit && _editorLights is { Baking: true }
             && !Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeRunning;
-        bool onlyGeometryChanged = !authored && _editorMapVersion != -1
+        bool onlyGeometryChanged = (!authored || _themeLit) && _editorMapVersion != -1
             && _editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot)
             && ReferenceEquals(_editorMapDocument, _editor.Document)
             && _editorMapModeKey == modeKey
             && _editorMapGeometryVersion != _editor.GeometryVersion
             && (!_bakeShadowsNextBuild)
             && !needsInitialBake
-            && (!lit || (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights)));
+            && (!lit || authored || (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights)));
 
         if (onlyGeometryChanged && incrementalEnabled && _editor.Session is { } incSession)
         {
@@ -11368,6 +11451,61 @@ public sealed partial class NetGame : Node3D
         // Full rebuild path: drain any accumulated dirty regions so subsequent edits start clean.
         _editor.Session?.ConsumeDirtyCells(Vmap.VmapMapBuilder.CellSize, out _);
 
+        // When a large map already has a world on screen (e.g. undoing a style or switching lighting/visibility),
+        // keep the old view live while building the replacement in the background and streaming GPU uploads.
+        bool canBuildInBackground = _editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot)
+            && (_editorCompiler is null || EditorSurfaceFilterActive())
+            && _editor.Document!.Brushes.Count >= Vmap.VmapMapBuilder.BackgroundBuildBrushThreshold;
+        if (canBuildInBackground)
+        {
+            VmapLightmapAtlas? bgAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
+                ? _editorLightmapAtlas
+                : _mapAtlas;
+            bool bgAtlasOnItsWay = bgAtlas is null && (authored
+                ? _snapshotAt != 0 || _lightingJob != null
+                : wantAtlas && !Vmap.EditorLightBake.Active && (_atlasBakePending || Vmap.EditorLightBake.BakeRunning
+                    || _bakeAtlasNextBuild || _editorLightmapAtlas is null));
+            bool bgEffectiveLit = lit && _lighting.Path != LightingPath.Q3Map2 && !bgAtlasOnItsWay;
+            bool bgWillVertexBake = !authored && lit && bakeEnabled
+                && (!wantAtlas || (bgAtlas is null && Vmap.EditorLightBake.CacheReady));
+            float bgSampleSpacing = Menu.MenuState.Cvars is { } luxCv
+                ? Math.Clamp(CvarOr(luxCv, Vmap.EditorLighting.CvarLuxel, 24f), 16f, 256f)
+                : 24f;
+            bool bgPhong = Menu.MenuState.Cvars is not { } phCv
+                || CvarOr(phCv, Vmap.EditorLighting.CvarBakePhong, 1f) != 0f;
+            bool bgShadowsWanted = Menu.MenuState.Cvars is not { } shCv
+                || string.IsNullOrEmpty(shCv.GetString(Vmap.EditorLighting.CvarBakeShadows))
+                || shCv.GetFloat(Vmap.EditorLighting.CvarBakeShadows) != 0f;
+            bool bgWillDoBake = !authored && lit && bakeEnabled && !Vmap.EditorLightBake.BakeRunning
+                && (wantAtlas
+                    ? (_bakeAtlasNextBuild || _editorLightmapAtlas is null)
+                    : (_bakeShadowsNextBuild || !Vmap.EditorLightBake.CacheReady));
+            bool hasVisFilter = _editor.Visibility.ExplicitHiddenCount > 0
+                || _editor.Visibility.HiddenGroups.Count > 0
+                || _editor.Visibility.HasRegion
+                || _editor.Visibility.HasKindFilters;
+            bool bgBuildShadowTrace = bgWillDoBake && bgShadowsWanted && !hasVisFilter;
+            if (bgBuildShadowTrace && Menu.MenuState.Cvars is { } stCv)
+            {
+                Vmap.EditorShadowTrace.PatchShadows = CvarOr(stCv, Vmap.EditorLighting.CvarPatchShadows, 1f) != 0f;
+                Vmap.EditorShadowTrace.PatchThickness = Math.Clamp(
+                    CvarOr(stCv, Vmap.EditorLighting.CvarPatchThickness, 0.1f), 0.01f, 8f);
+                Vmap.EditorShadowTrace.SurfaceBias = Math.Clamp(
+                    CvarOr(stCv, Vmap.EditorLighting.CvarSampleOffset, 1f), 0.05f, 8f);
+            }
+            bool bgResampleCached = bgWillVertexBake && !bgWillDoBake
+                && Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeRunning;
+
+            _bgWorldBuild = Vmap.VmapMapBuilder.BeginBackgroundBuild(
+                _editor.Document!, _assets.Assets, surfaceOptions, bgEffectiveLit, bgAtlas,
+                bgWillVertexBake, bgPhong, bgSampleSpacing,
+                viewKey, modeKey, _editor.GeometryVersion, _editor.BlendVersion,
+                buildShadowTrace: bgBuildShadowTrace,
+                resampleCached: bgResampleCached);
+            CaptureGate.AtlasPending = true;
+            return;
+        }
+
         if (_editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot))
             _editorMapRoot.QueueFree();
 
@@ -11376,7 +11514,107 @@ public sealed partial class NetGame : Node3D
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
             _editorLights.QueueFree();
         _editorLights = null;
-        VmapLightmapAtlas? activeAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
+        PrepareEditorLightsForBuild(authored, lit, wantAtlas, surfaceOptions,
+            out VmapLightmapAtlas? activeAtlas, out bool atlasOnItsWay, out _editorLights);
+        if (_editorLights is not null)
+            AddChild(_editorLights);
+
+        if (_editorCompiler is { } preview && !EditorSurfaceFilterActive())
+        {
+            Vmap.VmapMapBuilder.ClearLiveWorld();
+            _editorMapRoot = MapLoader.BuildMap(preview.World, _assets.Assets, _map, surfaceOptions.HiddenSubmodels);
+        }
+        else
+        {
+            // A compiler mesh can combine many brushes. Hide/isolate needs editable
+            // geometry, which must never be presented as a valid q3map2 bake.
+            _editorMapRoot = Vmap.VmapMapBuilder.BuildMap(_editor.Document!, _assets.Assets,
+                surfaceOptions, lit && _lighting.Path != LightingPath.Q3Map2 && !atlasOnItsWay,
+                lightmapAtlas: activeAtlas);
+        }
+        FinishEditorWorldBuild(lit, wantAtlas, viewKey, modeKey, _editor.GeometryVersion, _editor.BlendVersion);
+    }
+
+    private void CancelBackgroundWorldBuild()
+    {
+        if (_bgWorldBuild is null)
+            return;
+        bool wasPrepared = _bgWorldBuild.IsPrepared;
+        _bgWorldBuild.Cancel();
+        _bgWorldBuild = null;
+        if (_bgWorldLights is not null && GodotObject.IsInstanceValid(_bgWorldLights) && _bgWorldLights.GetParent() is null)
+            _bgWorldLights.QueueFree();
+        _bgWorldLights = null;
+        if (wasPrepared && (_bakePending || _atlasBakePending))
+        {
+            _bakePending = false;
+            _atlasBakePending = false;
+            _pendingAtlas = null;
+            _pendingAtlasAlbedos = null;
+            _pendingTrace = null;
+            Vmap.EditorLightBake.Deferred = false;
+            Vmap.EditorLightBake.End();
+        }
+    }
+
+    /// <summary>
+    /// Advance an in-flight background world build by one frame. Returns <c>true</c> if handled (still building,
+    /// streaming uploads, or just swapped in); returns <c>false</c> to fall back to synchronous <c>BuildMap</c>.
+    /// </summary>
+    private bool TryAdvanceBackgroundWorldBuild(
+        bool authored, bool lit, bool wantAtlas, VmapSurfaceOptions surfaceOptions)
+    {
+        if (_bgWorldBuild is null)
+            return false;
+        if (!_bgWorldBuild.IsWorkerCompleted)
+            return true;
+
+        if (!_bgWorldBuild.IsPrepared)
+        {
+            Vmap.EditorShadowTrace? precomputedTrace = _bgWorldBuild.TakeShadowTrace();
+            PrepareEditorLightsForBuild(authored, lit, wantAtlas, surfaceOptions,
+                out _, out _, out _bgWorldLights, precomputedTrace);
+            if (!_bgWorldBuild.PrepareForUpload(_editor!.Document!, out bool fallbackToSync))
+            {
+                CancelBackgroundWorldBuild();
+                return !fallbackToSync;
+            }
+        }
+
+        if (!_bgWorldBuild.StepUpload(EditorWorldUploadBudgetMs))
+            return true;
+
+        Vmap.VmapMapBuilder.BackgroundWorldBuild finished = _bgWorldBuild;
+        _bgWorldBuild = null;
+
+        if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
+            _editorLights.QueueFree();
+        _editorLights = _bgWorldLights;
+        _bgWorldLights = null;
+        if (_editorLights is not null)
+            AddChild(_editorLights);
+
+        if (_editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot))
+            _editorMapRoot.QueueFree();
+        _editorMapRoot = finished.CommitStagedWorld();
+
+        FinishEditorWorldBuild(lit, wantAtlas, finished.ViewKey, finished.ModeKey,
+            finished.GeometryVersion, finished.BlendVersion);
+        return true;
+    }
+
+    private void PrepareEditorLightsForBuild(
+        bool authored,
+        bool lit,
+        bool wantAtlas,
+        VmapSurfaceOptions surfaceOptions,
+        out VmapLightmapAtlas? activeAtlas,
+        out bool atlasOnItsWay,
+        out Vmap.EditorLighting? newLights,
+        Vmap.EditorShadowTrace? precomputedTrace = null)
+    {
+        newLights = null;
+        activeAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
             ? _editorLightmapAtlas
             : _mapAtlas;
         if (authored)
@@ -11389,9 +11627,8 @@ public sealed partial class NetGame : Node3D
         }
         else if (lit)
         {
-            _editorLights = Vmap.EditorLighting.Build(_editor.Document!, _assets.Assets, Menu.MenuState.Cvars);
-            AddChild(_editorLights);
-            if (_editorLights.Baking)
+            newLights = Vmap.EditorLighting.Build(_editor!.Document!, _assets!.Assets, Menu.MenuState.Cvars);
+            if (newLights.Baking)
             {
                 bool shadowsWanted = Menu.MenuState.Cvars is not { } sc
                     || string.IsNullOrEmpty(sc.GetString(Vmap.EditorLighting.CvarBakeShadows))
@@ -11431,13 +11668,13 @@ public sealed partial class NetGame : Node3D
                         _pendingAtlas = VmapLightmapAtlas.BuildCharts(_editor.Document!, surfaceOptions, luxelSize);
                         _pendingAtlasAlbedos = CollectChartAlbedos(_editor.Document!, _pendingAtlas, _assets.Assets);
                         _pendingTrace = shadowsWanted
-                            ? new Vmap.EditorShadowTrace(_editor.Document!,
+                            ? precomputedTrace ?? new Vmap.EditorShadowTrace(_editor.Document!,
                                 b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
                             : null;
                         _pendingBounce = atlasBounce;
                         _pendingBounces = atlasBounces;
                         _atlasBakePending = true;
-                        _bakedSky = _editorLights.SkySignature;
+                        _bakedSky = newLights.SkySignature;
                         _bakedShadowsStale = true;
                     }
 
@@ -11447,13 +11684,15 @@ public sealed partial class NetGame : Node3D
                             Vmap.EditorLightBake.BeginCached();
                         else
                             Vmap.EditorLightBake.End();
-                        _editorLights.SuppressBakeLights();
+                        newLights.SuppressBakeLights();
                     }
                     else if (Vmap.EditorLightBake.CacheReady)
                     {
                         Vmap.EditorLightBake.BeginCached();
-                        _editorLights.SuppressBakeLights();
+                        newLights.SuppressBakeLights();
                     }
+                    else
+                        Vmap.EditorLightBake.End();   // a first bake that still runs lights nothing here
                     goto builtLights;
                 }
 
@@ -11468,7 +11707,7 @@ public sealed partial class NetGame : Node3D
                 if (!doBake)
                 {
                     Vmap.EditorLightBake.BeginCached();
-                    _editorLights.SuppressBakeLights();
+                    newLights.SuppressBakeLights();
                     goto builtLights;
                 }
                 Vmap.EditorShadowTrace.PatchShadows =
@@ -11480,7 +11719,7 @@ public sealed partial class NetGame : Node3D
                 Vmap.VmapMapBuilder.PhongShading =
                     CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarBakePhong, 1f) != 0f;
                 var shadowTrace = tracedShadows
-                    ? new Vmap.EditorShadowTrace(_editor.Document!,
+                    ? precomputedTrace ?? new Vmap.EditorShadowTrace(_editor.Document!,
                         b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
                     : null;
                 Vmap.EditorLightBake.RaysTraced = 0;
@@ -11500,7 +11739,7 @@ public sealed partial class NetGame : Node3D
                     bounces = (int)bn.GetFloat(Vmap.EditorLighting.CvarBakeBounces);
                 // Armed WITHOUT the occluder index for the preview pass the build itself does: the preview
                 // must cost no rays. RunBackground re-arms with the real trace below.
-                Vmap.EditorLightBake.Begin(_editorLights.BakeLights, null, false, bounces);
+                Vmap.EditorLightBake.Begin(newLights.BakeLights, null, false, bounces);
                 _pendingTrace = shadowTrace;
                 _pendingBounce = bounce;
                 _pendingBounces = bounces;
@@ -11511,23 +11750,23 @@ public sealed partial class NetGame : Node3D
                 Vmap.EditorLightBake.Deferred = true;
                 Vmap.EditorLightBake.BeginCapture(1 << 20);
                 _bakePending = true;
-                _bakedSky = _editorLights.SkySignature;
+                _bakedSky = newLights.SkySignature;
             }
         }
 
         builtLights:
-        if (_editorCompiler is { } preview && !EditorSurfaceFilterActive())
-        {
-            Vmap.VmapMapBuilder.ClearLiveWorld();
-            _editorMapRoot = MapLoader.BuildMap(preview.World, _assets.Assets, _map, surfaceOptions.HiddenSubmodels);
-        }
-        else
-        {
-            // A compiler mesh can combine many brushes. Hide/isolate needs editable
-            // geometry, which must never be presented as a valid q3map2 bake.
-            _editorMapRoot = Vmap.VmapMapBuilder.BuildMap(_editor.Document!, _assets.Assets,
-                surfaceOptions, lit && _lighting.Path != LightingPath.Q3Map2, lightmapAtlas: activeAtlas);
-        }
+        // Light that is still being worked out must not leave the map black: until it is here, the textures are
+        // drawn at full light. An atlas arrives with a rebuild, so its first build can simply be an unlit one. The
+        // vertex bake recolours this same world, so there the shader is told instead (EditorLightBake.WorldUnlit).
+        atlasOnItsWay = activeAtlas is null && (authored
+            ? _snapshotAt != 0 || _lightingJob != null
+            : wantAtlas && !Vmap.EditorLightBake.Active && (_atlasBakePending || Vmap.EditorLightBake.BakeRunning));
+    }
+
+    private void FinishEditorWorldBuild(
+        bool lit, bool wantAtlas, int viewKey, int modeKey, int geomVersion, int blendVersion)
+    {
+        Vmap.EditorLightBake.NoteWorldBuilt(_editorLights is { Baking: true } && !wantAtlas);
         if (_editorLights is { Baking: true } && !_atlasBakePending)
             GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} shadow rays in "
                 + $"{Time.GetTicksMsec() - _bakeClock} ms");
@@ -11559,18 +11798,18 @@ public sealed partial class NetGame : Node3D
         {
             Vmap.EditorLightBake.End();
         }
-        AddLiveLights(_editorMapRoot, _editor.Document!, _lighting);
+        AddLiveLights(_editorMapRoot!, _editor!.Document!, _lighting);
         AddChild(_editorMapRoot);
         _editorMapVersion = viewKey;
         _editorMapModeKey = modeKey;
-        _editorMapGeometryVersion = _editor.GeometryVersion;
+        _editorMapGeometryVersion = geomVersion;
         _editorMapDocument = _editor.Document;
-        _lastEditorBlendVersion = _editor.BlendVersion;
+        _lastEditorBlendVersion = blendVersion;
 
         // The regenerated world carries its own "Portals" node, so the portal renderer has to be re-pointed at
         // it — including after every edit, since the rebuild frees the nodes it was holding.
         if (_portalRenderer is not null && _camera is not null)
-            _portalRenderer.Rebind(_editorMapRoot, _camera);
+            _portalRenderer.Rebind(_editorMapRoot!, _camera);
 
         // Hide the compiled world rather than freeing it, so leaving the editor restores it instantly —
         // unless the mapper is holding the BSP-comparison view, which a rebuild must not silently exit.
@@ -14313,7 +14552,10 @@ public sealed partial class NetGame : Node3D
         // for it stalled the editor on each click; the Decorate workspace re-solves from the new decoration version.
         if (!_editor.LastOpDeferred && _editor.Session is not { LastTransitionWasDecorOnly: true })
         {
-            _editor.BumpGeometryVersion();
+            // Decoration is drawn by its own renderer. Counting such an edit as new geometry would read
+            // the whole map again for every plant that moves.
+            if (op is not VortexArena.Formats.Vmap.IVmapDecorOp || _editor.Session is { LastTransitionTouchedBrushes: true })
+                _editor.BumpGeometryVersion();
             RefreshEditorWorld();
         }
         return true;
@@ -14953,12 +15195,15 @@ public sealed partial class NetGame : Node3D
     /// needs an actual visible pointer for hover/click selection, just like the other HUD
     /// menus. Without this check the FPS mouse capture is reasserted on every frame of
     /// voting and its mouse navigation becomes effectively invisible (issue #38).</summary>
-    private bool UiOwnsCursor => _replayBar is { WantsCursor: true } || _fullHud?.MapVote.Visible == true
+    private bool UiOwnsCursor => UiOwnsInput || (_editorHudShell?.PointerVisible ?? false);
+
+    /// <summary>Whether an in-world HUD UI also takes the movement keys. The map editor's free pointer is told apart,
+    /// because the Decorate workspace keeps flying under it (<see cref="FliesWithPointer"/>).</summary>
+    private bool UiOwnsInput => _replayBar is { WantsCursor: true } || _fullHud?.MapVote.Visible == true
                                  || _scoreboard is { WantsCursor: true }
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
-                                 || (_editorHudShell?.PointerVisible ?? false)
                                  || (_editorHudShell?.IsAnyOverlayOpen ?? false);
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
@@ -14978,7 +15223,8 @@ public sealed partial class NetGame : Node3D
     /// movement/fire suspended while typing), or a cursor-owning HUD UI (minigame/quickmenu/maximized radar). The
     /// single source of truth for the input-active gate (SampleInput + the fire-feedback edge).</summary>
     private bool GameplayInputActive =>
-        !GetTree().Paused && !ConsoleState.IsOpen && !VortexArena.Game.Hud.ChatPrompt.IsOpen && !UiOwnsCursor
+        !GetTree().Paused && !ConsoleState.IsOpen && !VortexArena.Game.Hud.ChatPrompt.IsOpen
+        && !UiOwnsInput && (_editorHudShell is not { PointerVisible: true } || FliesWithPointer)
         && _scoreboard is not { UiInputActive: true };
 
     /// <summary>
@@ -15578,6 +15824,13 @@ public sealed partial class NetGame : Node3D
             if (_tapLatch.Sample(BindTable.MoveButton.Crouch)) buttons |= InputButtons.Crouch;
             if (_tapLatch.Sample(BindTable.MoveButton.Zoom)) buttons |= InputButtons.Zoom;
             if (_tapLatch.Sample(BindTable.MoveButton.Use)) buttons |= InputButtons.Use;
+            if (IsEditorFreeFly && _shiftFly.Sample(Input.IsKeyPressed(Key.Shift), Input.IsKeyPressed(Key.Ctrl),
+                    Input.IsMouseButtonPressed(MouseButton.Left), Input.MouseMode == Input.MouseModeEnum.Visible,
+                    Time.GetTicksMsec() / 1000.0))
+            {
+                up = Math.Max(up, 0f);
+                buttons &= ~InputButtons.Crouch;
+            }
             // PHYS_INPUT_BUTTON_HOOK (+hook): the offhand-fire button — grapple hook / offhand blaster / nade.
             if (_tapLatch.Sample(BindTable.MoveButton.Hook)) buttons |= InputButtons.Hook;
             if (_tapLatch.Sample(BindTable.MoveButton.Drag)) buttons |= InputButtons.Drag;

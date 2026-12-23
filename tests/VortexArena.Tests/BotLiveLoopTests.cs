@@ -684,8 +684,10 @@ public class BotLiveLoopTests
     // waypoint load-once via the ConfigReader (QC waypoint_loadall + waypoint_load_links)
     // =============================================================================================
 
-    [Fact]
-    public void Waypoints_LoadOnce_FromConfigReader_WithCache()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Waypoints_LoadOnce_FromConfigReader_WithCache(bool preload)
     {
         // two waypoints + a precompiled 2-link cache (the vtos single-quote vector form the real files use).
         const string wpText = "'-64 0 32'\n'-64 0 32'\n0\n'192 0 32'\n'192 0 32'\n0\n";
@@ -705,13 +707,36 @@ public class BotLiveLoopTests
         world.Boot("dm");
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "1");
+        var early = preload ? world.Bots.EnsureWaypointNetwork() : null;
+        RunTo(world, 2.4f);
+        Assert.Equal(0, world.Clients.BotCount);
+        Assert.Equal(preload, reads.Contains("maps/testmap.waypoints"));
         RunTo(world, 3.5f);
+        var brain = Assert.Single(world.Bots.Brains);
+        Assert.Same(world.Bots.Network, brain.Network);
+        if (preload) Assert.Same(early, brain.Network);
 
         Assert.NotNull(world.Bots.Network);
         Assert.Equal(2, world.Bots.Network!.Count);                       // the file's nodes, not an auto-graph
         Assert.Contains("maps/testmap.waypoints", reads);
         Assert.Contains("maps/testmap.waypoints.cache", reads);
         Assert.Equal(1, reads.FindAll(r => r == "maps/testmap.waypoints").Count); // loaded ONCE
+    }
+
+    [Fact]
+    public void DangerScanSkipsInactiveEntitiesAndClearsOnlyTheRequestedNodes()
+    {
+        var net = new WaypointNetwork();
+        var a = net.Add(Vector3.Zero);
+        var b = net.Add(Vector3.UnitX);
+        var rocket = new Entity { BotDodge = true, BotDodgeRating = 100 };
+        var entities = new[] { new Entity(), rocket };
+        net.UpdateDangerousObjects(entities, 2);
+        Assert.True(a.Danger > 0 && b.Danger > 0);
+        rocket.BotDodge = false;
+        net.UpdateDangerousObjects(entities, 1);
+        Assert.Equal(0, a.Danger);
+        Assert.True(b.Danger > 0);
     }
 
     [Fact]

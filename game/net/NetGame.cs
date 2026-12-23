@@ -1562,6 +1562,14 @@ public sealed partial class NetGame : Node3D
         int slots = VortexArena.Common.Config.ServerSlots.Adopt();
         _serverWorld.Bots.MaxClients = slots;
 
+        // Bake route costs after launch and map skill overrides, before the
+        // server worker starts. Leave bot-free servers on the lazy path.
+        if (_serverWorld.Services.Cvars.GetFloat("bot_number") >= 1f)
+        {
+            using (LoadTimeline.Phase("bots.navigation"))
+                _serverWorld.Bots.EnsureWaypointNetwork();
+        }
+
         ServerNet? server;
         using (LoadTimeline.Phase("server.net"))
         {

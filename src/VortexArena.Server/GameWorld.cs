@@ -5998,7 +5998,7 @@ public sealed class GameWorld
     /// GET_GAMETYPE_EXTENSION, waypoints.qc:1314), falling back to the base name; same fallback for the
     /// <c>.cache</c> (skips the O(N²) AutoLink) and <c>.hardwired</c> companions. With no file (or no
     /// ConfigReader at all) <see cref="Bot.WaypointNetwork.ForMap"/> auto-generates a graph from the spawned
-    /// map entities so bots still roam. Called ONCE by the population on the first frame with bots present.
+    /// map entities so bots still roam. Called once per map at host startup or on first demand.
     /// </summary>
     internal Bot.WaypointNetwork LoadWaypointNetwork()
     {

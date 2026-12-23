@@ -14,7 +14,7 @@ namespace VortexArena.Server.Bot;
 /// <summary>
 /// The live bot population manager — the C# port of QC <c>bot_serverframe</c>: it keeps the roster converged
 /// on the configured fill (<c>bot_number</c> / <c>minplayers</c> / <c>bot_vs_human</c>, one add per frame,
-/// remove-newest above target), loads the map's waypoint graph once when the first bot appears, rotates the
+/// remove-newest above target), shares one waypoint graph per map, rotates the
 /// strategy token (exactly one bot per frame may run goal rating), resyncs the live <c>skill</c> cvar onto
 /// every brain, auto-readies bots during warmup, and — the input seam — hands GameWorld each bot's per-tick
 /// <see cref="MovementInput"/> from its <see cref="BotBrain.ThinkProduce"/>, cached per sim tick so the
@@ -46,7 +46,7 @@ public sealed class BotPopulation
     /// </summary>
     public int BotsWouldLeave { get; private set; }
 
-    /// <summary>The shared map waypoint graph (QC g_waypoints), loaded once on the first frame with bots.</summary>
+    /// <summary>The shared map waypoint graph (QC g_waypoints), loaded once at host startup or on demand.</summary>
     public WaypointNetwork? Network { get; private set; }
 
     /// <summary>
@@ -62,8 +62,9 @@ public sealed class BotPopulation
         if (_waypointsLoaded)
             return Network;
 
+        using (Prof.Sample("bots.waypoints"))
+            Network = _world.LoadWaypointNetwork();
         _waypointsLoaded = true;
-        Network = _world.LoadWaypointNetwork();
         foreach (BotBrain b in _brains)
             b.Network = Network;
         _itemPrewarmCursor = 0;
@@ -142,7 +143,7 @@ public sealed class BotPopulation
 
     private float _nextThink;            // QC botframe_nextthink (fixcount backoff on spawn failure)
     private bool _waypointsLoaded;       // QC botframe_spawnedwaypoints (load-once latch)
-    private int _itemPrewarmCursor;      // (perf) staggered item→waypoint cache prewarm — see block (g2)
+    private int _itemPrewarmCursor;      // (perf) staggered item→waypoint cache prewarm — see PrewarmItemGoals
     private bool _itemPrewarmDone = true;
     private float _lastSkillCvar = float.NaN; // QC the `skill` global resync (bot.qc:725-736)
     private int _tokenIndex;             // QC bot_strategytoken (index into _brains)
@@ -251,6 +252,26 @@ public sealed class BotPopulation
     // the per-frame loop (QC bot_serverframe)
     // =============================================================================================
 
+    private void PrewarmItemGoals(int limit)
+    {
+        // Fill the strategy cache incrementally. Late joins and maps with
+        // many items continue from the same cursor after the spawn gate.
+        if (Network is not { } net) return;
+        using var scope = Prof.Sample("bots.prewarm");
+        var all = Common.Services.Api.Entities.All;
+        if (all is null) return;
+        while (_itemPrewarmCursor < all.Count && limit > 0)
+        {
+            Entity e = all[_itemPrewarmCursor++];
+            if (e is { IsFreed: false } && (e.Flags & EntFlags.Item) != 0)
+            {
+                net.NearestForGoal(e, e.Origin);
+                limit--;
+            }
+        }
+        _itemPrewarmDone = _itemPrewarmCursor >= all.Count;
+    }
+
     /// <summary>
     /// QC <c>bot_serverframe()</c> — called once per tick from GameWorld.OnStartFrame, at main.qc:372's
     /// position (after the warmup check, before the SV_StartFrame hooks).
@@ -290,6 +311,10 @@ public sealed class BotPopulation
         // (bots may persist across a map change on a long-lived host).
         if (time < 2.5f)
         {
+            // A host expecting bots can spend the wait binding one static item
+            // per tick. Allow dropped map items to settle before caching them.
+            if (time >= 0.5f && !_itemPrewarmDone)
+                PrewarmItemGoals(1);
             _currentBots = -1;
             return;
         }
@@ -337,47 +362,12 @@ public sealed class BotPopulation
                     _nextThink = time + 10f;
         }
 
-        // (g) waypoint load-once (bot.qc:761-784): the first frame with bots present loads the map graph
-        // (.waypoints + .cache + .hardwired via the world's ConfigReader, else entity auto-generation).
+        // (g) Late bot adds still load on demand. Hosts with a configured
+        // roster already loaded the same graph before starting simulation.
         if (!_waypointsLoaded && _currentBots > 0)
-        {
-            _waypointsLoaded = true;
-            Network = _world.LoadWaypointNetwork();
-            foreach (BotBrain b in _brains)
-                b.Network = Network;
-            _itemPrewarmCursor = 0;          // arm the staggered item→waypoint prewarm below
-            _itemPrewarmDone = Network is null;
-        }
-
-        // (g2) (perf 2026-07-03) Staggered item→waypoint prewarm: the FIRST strategy pass per bot used to pay
-        // the whole QC .nearestwaypoint cache fill in one tick (~every rateable item × a tracewalk-verified
-        // Nearest each — the 80-115ms join-window CPU-LOGIC hitches on a debug build, stormkeep census). Bind a
-        // few items per frame here instead — the SAME cache with the SAME position-derived values
-        // (WaypointNetwork.NearestForGoal), just filled off the strategy hot path. Static items bind once per
-        // match; the cursor walks the entity list once per graph load.
-        if (Network is { } net && !_itemPrewarmDone)
-        {
-            using var _prewarmScope = Prof.Sample("bots.prewarm");
-            var all = Common.Services.Api.Entities.All;
-            if (all is null)
-                _itemPrewarmDone = true;
-            else
-            {
-                const int PerFrame = 3;   // ~1-3 tracewalks each — a sub-millisecond-scale slice per tick
-                int bound = 0;
-                while (_itemPrewarmCursor < all.Count && bound < PerFrame)
-                {
-                    Entity e = all[_itemPrewarmCursor++];
-                    if (e is { IsFreed: false } && (e.Flags & EntFlags.Item) != 0)
-                    {
-                        net.NearestForGoal(e, e.Origin);
-                        bound++;
-                    }
-                }
-                if (_itemPrewarmCursor >= all.Count)
-                    _itemPrewarmDone = true;
-            }
-        }
+            EnsureWaypointNetwork();
+        if (!_itemPrewarmDone)
+            PrewarmItemGoals(3);
 
         // (h) strategy token rotation (bot.qc:786-813): when the token was consumed, pass it to the next bot
         // WITHOUT a current goal (skipping dead bots); if none qualifies, simply the next one.

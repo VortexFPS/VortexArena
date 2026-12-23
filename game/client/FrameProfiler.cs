@@ -108,6 +108,8 @@ public partial class FrameProfiler : CanvasLayer
           "vortexmenu", "menumusic", "replaybar",
           // The gamepad: the movement stick into the bind table, once a frame, menu or match.
           "gamepad",
+          // The Vortex scoreboard: measuring its sheet when something on it changes, and drawing it.
+          "scoreboard",
           // r_water: the reflective water pass (one mirrored render per visible water plane).
           "water",
           // r_debug_frustum_probe: the light-culler corner test over every current camera. Inert at the default

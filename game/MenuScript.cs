@@ -9,6 +9,7 @@ namespace VortexArena.Game;
 /// type fps; shot b.png"</c>. One launch can so check many pages, and that keys and clicks do what they should.
 ///
 /// <para>Steps, separated by semicolons: <c>wait N</c> (frames), <c>press KEY</c> (Godot's key name),
+/// <c>hold KEY</c> and <c>release KEY</c>,
 /// <c>pad BUTTON</c> (a gamepad's: A, B, DpadDown, LeftShoulder, or LeftTrigger; <c>pad +A</c> only presses it,
 /// <c>pad -A</c> lets it go), <c>axis AXIS VALUE</c> (a stick: LeftX, LeftY, RightX, RightY; -1 to 1, until changed), <c>type TEXT</c>, <c>move X Y</c>, <c>click X Y</c> (window pixels), <c>go TAB/PAGE</c> (the Vortex menu),
 /// <c>run COMMAND</c> (the console), <c>shot FILE</c>. The game quits after the last one.</para>
@@ -29,6 +30,8 @@ public sealed partial class MenuScript : Node
                 case "": continue;
                 case "wait": await Frames(int.TryParse(rest, out int n) ? n : 30); continue;
                 case "press": Press(OS.FindKeycodeFromString(rest), '\0'); break;
+                case "hold": Hold(OS.FindKeycodeFromString(rest), true); break;
+                case "release": Hold(OS.FindKeycodeFromString(rest), false); break;
                 case "pad": Pad(rest); break;
                 case "axis":
                     string[] a = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -65,6 +68,9 @@ public sealed partial class MenuScript : Node
         foreach (bool down in new[] { true, false })
             Input.ParseInputEvent(new InputEventKey { Keycode = key, PhysicalKeycode = key, Unicode = c, Pressed = down });
     }
+
+    private static void Hold(Key key, bool down) =>
+        Input.ParseInputEvent(new InputEventKey { Keycode = key, PhysicalKeycode = key, Pressed = down });
 
     private static void Pad(string button)
     {

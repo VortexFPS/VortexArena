@@ -284,6 +284,17 @@ public partial class TimerPanel : HudPanel
         return FormatSeconds(v);
     }
 
+    /// <summary>For the scoreboard: whole seconds left when there is a time limit, else played, and the note shown
+    /// under the clock ("Warmup", "Overtime"). -1 before the match clock is known.</summary>
+    public int ClockSeconds(out bool remaining, out string note)
+    {
+        float limit = ActiveTimeLimit();
+        remaining = limit > 0f;
+        note = ResolveSubtext();
+        if (!_fed) return -1;
+        return (int)(remaining ? TimeLeft(CurrentTime(), MatchStartTime, limit, false) : TimeElapsed(CurrentTime(), MatchStartTime, false));
+    }
+
     /// <summary>QC timelimit selection: warmup uses WARMUP_TIMELIMIT, otherwise TIMELIMIT*60 (seconds).</summary>
     private float ActiveTimeLimit() => WarmupStage ? WarmupTimeLimitSeconds : TimeLimitSeconds;
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Decor;
+using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Decor;
@@ -812,7 +813,7 @@ public sealed partial class EditorDecorUnderstandOverlay : Node3D
         arrays.Resize((int)Mesh.ArrayType.Max);
         arrays[(int)Mesh.ArrayType.Vertex] = verts.ToArray();
         arrays[(int)Mesh.ArrayType.Color] = colors.ToArray();
-        mesh.AddSurfaceFromArrays(primitive, arrays);
+        mesh.AddSurfaceKept(primitive, arrays);
     }
 
     private static StandardMaterial3D CreateUnshadedMaterial(bool depthTest, bool isFill) => new()

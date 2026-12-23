@@ -6,13 +6,14 @@ using System.Numerics;
 using VortexArena.Decor;
 using VortexArena.Formats.Materials;
 using VortexArena.Formats.Vfs;
+using VortexArena.Formats.Vmap;
 using Xunit;
 using Xunit.Abstractions;
 
 namespace VortexArena.Tests.Decor;
 
 /// <summary>
-/// Comprehensive validation suite for all 18 shipped procedural decoration <c>.vtheme</c> packs
+/// Comprehensive validation suite for all 21 shipped procedural decoration <c>.vtheme</c> packs
 /// under <c>data/decor/themes/</c> (backlog D18 &amp; D19, plan §15 decision O3-A):
 /// catalog loading, strict validator hygiene (zero errors, zero warnings), canonical round-trip
 /// serialization, material resolution across all 17 surface roles &amp; variants, real kit geometry
@@ -51,6 +52,9 @@ public sealed class DecorThemePackCatalogTests
             ["jungle_ruin"] = ["canopy", "monsoon", "dusk"],
             ["undercity"] = ["drain", "toxic", "substation"],
             ["dojo"] = ["autumn", "lantern", "mist"],
+            ["tideglass"] = ["lagoon", "abyss", "salvage"],
+            ["canopy_lab"] = ["sprout", "orchid", "quarantine"],
+            ["salt_palace"] = ["alabaster", "rose", "geode"],
             ["deco_tower"] = ["gilded", "noir", "emerald"],
         };
 
@@ -66,7 +70,36 @@ public sealed class DecorThemePackCatalogTests
     }
 
     [Fact]
-    public void ShippedCatalog_LoadsAll18ThemesCleanlyWithExpectedVariants()
+    public void ReviewCycle_UsesEveryStyleAndOneConsistentSeededRecipe()
+    {
+        var catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
+        var styles = DecorReviewSettings.Cycle(catalog);
+        Assert.Equal(ExpectedThemesAndVariants.Keys.Where(id => id != "none").Order(StringComparer.Ordinal),
+            styles.Select(theme => theme.Id));
+        var doc = new VmapDocument();
+        foreach (var theme in styles)
+        {
+            DecorReviewSettings.Configure(doc, theme);
+            var recipe = doc.Decor.Recipe;
+            Assert.Equal(theme.Id, recipe.ThemeId);
+            Assert.Equal(theme.DefaultVariant!.Id, recipe.VariantId);
+            Assert.Equal(3, theme.Variants.Count);
+            var panel = Assert.Single(theme.KitRules, r => r.TargetClass == DecorTargetClass.Panel);
+            Assert.True(DecorKitGeometry.IsPanel(panel.ProfileOrModuleId));
+            Assert.NotEqual(DecorMaterialSet.None, DecorMaterials.Select(theme.Id,SurfaceRole.WallMain));
+            Assert.NotEqual(DecorMaterialSet.None, DecorMaterials.Select(theme.Id,SurfaceRole.Floor));
+            Assert.Equal(DecorDialKind.Detail, panel.ScaleDial);
+            Assert.True(panel.LightColor.Length() > .5f);
+            foreach (var variant in theme.Variants)
+                Assert.NotEmpty(theme.ResolveMaterial(panel.SecondaryRole, variant)!.BaseTexture);
+            Assert.Equal(47, recipe.Seed);
+            Assert.False(recipe.KeepCustomTextures);
+            Assert.False(recipe.KeepCustomLights);
+        }
+    }
+
+    [Fact]
+    public void ShippedCatalog_LoadsAll21ThemesCleanlyWithExpectedVariants()
     {
         Assert.True(Directory.Exists(ShippedThemesDir), $"Expected shipped themes directory at {ShippedThemesDir}");
 
@@ -76,7 +109,7 @@ public sealed class DecorThemePackCatalogTests
             catalog.LoadErrors.Count == 0,
             "Theme catalog reported load errors:\n" + string.Join("\n", catalog.LoadErrors.Select(e => $"  {e.SourcePath}: {e.Reason}")));
 
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
 
         foreach ((string themeId, string[] expectedVariants) in ExpectedThemesAndVariants)
         {
@@ -99,7 +132,7 @@ public sealed class DecorThemePackCatalogTests
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
 
         foreach (DecorThemePack pack in catalog.Packs)
         {
@@ -121,7 +154,7 @@ public sealed class DecorThemePackCatalogTests
     public void ShippedCatalog_EveryPackRoundTripsThroughParserWithIdenticalContentHash()
     {
         string[] files = Directory.GetFiles(ShippedThemesDir, "*.vtheme", SearchOption.TopDirectoryOnly);
-        Assert.Equal(18, files.Length);
+        Assert.Equal(21, files.Length);
 
         foreach (string file in files)
         {
@@ -244,6 +277,8 @@ public sealed class DecorThemePackCatalogTests
                     case DecorKitRuleKind.Module:
                     {
                         usedModules.Add(rule.ProfileOrModuleId);
+                        // The wainscot is laid by the wall order, which gives it its section.
+                        if (DecorKitGeometry.IsOrder(rule.ProfileOrModuleId)) usedSweeps.Add(DecorKitGeometry.WainscotProfile);
                         float w = MathF.Max(rule.Width, 32f);
                         float h = MathF.Max(rule.Height, 24f);
                         float relief = MathF.Max(rule.ReliefDepth, 2f);
@@ -302,7 +337,7 @@ public sealed class DecorThemePackCatalogTests
             }
         }
 
-        // Verify the 18-theme catalog exercises every single registered sweep, module, and prop in DecorKitGeometry
+        // Verify the 21-theme catalog exercises every single registered sweep, module, and prop in DecorKitGeometry
         Assert.Equal(DecorKitGeometry.SweepProfileIds.Count, usedSweeps.Count);
         Assert.Equal(DecorKitGeometry.ModuleIds.Count, usedModules.Count);
         Assert.Equal(DecorKitGeometry.PropIds.Count, usedProps.Count);
@@ -344,7 +379,7 @@ public sealed class DecorThemePackCatalogTests
 
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir], availableTextures);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
 
         var missingTextures = new List<string>();
         var brokenSkies = new List<string>();
@@ -449,13 +484,13 @@ public sealed class DecorThemePackCatalogTests
             brokenSkies.Count == 0,
             "Broken skybox references in shipped .vtheme packs:\n" + string.Join("\n", brokenSkies));
 
-        Assert.True(texturesChecked >= 18 * 17, $"Expected at least {18 * 17} texture checks, ran {texturesChecked}.");
+        Assert.True(texturesChecked >= 21 * 17, $"Expected at least {21 * 17} texture checks, ran {texturesChecked}.");
         Assert.True(skiesChecked >= 50, $"Expected at least 50 variant sky checks, ran {skiesChecked}.");
-        _output.WriteLine($"Verified {texturesChecked} texture references and {skiesChecked} 6-face skyboxes across all 18 packs against {sharedPk3}.");
+        _output.WriteLine($"Verified {texturesChecked} texture references and {skiesChecked} 6-face skyboxes across all 21 packs against {sharedPk3}.");
     }
 
     [Fact]
-    public void ProvenanceDoc_ExistsAndDocumentsAll18ThemesAndCc0OverridePath()
+    public void ProvenanceDoc_ExistsAndDocumentsAll21ThemesAndCc0OverridePath()
     {
         string docPath = Path.Combine(TestPaths.RepoRoot, "data", "licenses", "decor-themes.txt");
         Assert.True(File.Exists(docPath), $"Missing provenance doc at {docPath}");

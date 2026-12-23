@@ -36,18 +36,13 @@ public static class VmapCollisionBuilder
     /// </summary>
     public static BspCollisionBuilder.Result Build(VmapDocument doc) => Build(doc, droppedSubmodels: null);
 
-    /// <summary>
-    /// Build the static world plus submodels, skipping any brushes or brush entities belonging to
-    /// <paramref name="droppedSubmodels"/> (the gametype-conditional <c>"*N"</c> set from
-    /// <see cref="MapEntityFilter.DroppedSubmodels(VmapDocument, MapEntityFilter.GametypeContext)"/>).
-    /// </summary>
-    public static BspCollisionBuilder.Result Build(VmapDocument doc, IReadOnlySet<int>? droppedSubmodels)
+    /// <summary>Build only static collision for a read-only geometric query. Uses the
+    /// gameplay patch slabs and block shapes without assigning model names to entities.</summary>
+    public static CollisionWorld BuildStaticWorld(VmapDocument doc, IReadOnlySet<int>? droppedSubmodels = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
-
         bool hasDropped = droppedSubmodels is { Count: > 0 };
         var world = new CollisionWorld();
-        var submodels = new List<BspCollisionBuilder.Submodel>();
 
         // Brushes and patches claimed by a brush entity belong to that entity's inline model, not the world.
         var claimedBrushes = new HashSet<int>();
@@ -94,6 +89,22 @@ public static class VmapCollisionBuilder
                     world.SetChunkBrushes(coord.Cx, coord.Cy, coord.Cz, chunkWorldSize, chunkBrushes.ToArray());
             }
         }
+
+        return world;
+    }
+
+    /// <summary>
+    /// Build the static world plus submodels, skipping any brushes or brush entities belonging to
+    /// <paramref name="droppedSubmodels"/> (the gametype-conditional <c>"*N"</c> set from
+    /// <see cref="MapEntityFilter.DroppedSubmodels(VmapDocument, MapEntityFilter.GametypeContext)"/>).
+    /// </summary>
+    public static BspCollisionBuilder.Result Build(VmapDocument doc, IReadOnlySet<int>? droppedSubmodels)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+
+        bool hasDropped = droppedSubmodels is { Count: > 0 };
+        var world = BuildStaticWorld(doc, droppedSubmodels);
+        var submodels = new List<BspCollisionBuilder.Submodel>();
 
         // Names already spoken for by imported entities. Minting positionally is not enough on a document a
         // mapper has edited: dissolve an entity that held "*2" and assign a new one, and the counter hands the

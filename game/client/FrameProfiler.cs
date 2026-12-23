@@ -626,13 +626,19 @@ public partial class FrameProfiler : CanvasLayer
             if (_sessionLog.Active)
             {
                 string? topName = null; double topMs = 0.0;
+                MovementProfile movement = default;
+                StreamingProfile streaming = default;
                 foreach (ScopeRow row in fin.Scopes)
+                {
                     if (row.Ms > topMs) { topMs = row.Ms; topName = row.Name; }
+                    movement.Add(row.Name, row.Ms, row.Calls, row.MaxMs);
+                    streaming.Add(row.Name, row.Ms, row.Calls, row.MaxMs);
+                }
                 double restCsv = Math.Max(0.0, ms - fin.ProcMs - fin.RcpuMs);
                 _sessionLog.WriteFrame(new FrameSample(
                     (long)fin.FrameId, SessionSeconds, ms, fin.ProcMs, fin.RcpuMs, fin.GpuMs, fin.PhysMs, restCsv,
                     fin.AllocBytes, fin.G0, fin.G1, fin.G2, fin.GcPauseMs, fin.DrawCalls, fin.PipeCompiles,
-                    fin.PipeCompilesUber, topName, topMs, fin.LateMs));
+                    fin.PipeCompilesUber, topName, topMs, fin.LateMs, movement, streaming));
             }
 
             // ---- hitch detection + classification + collapse (on the coherent record) ------------------------

@@ -712,6 +712,19 @@ internal static class Wrappers
         return File.Exists(Path.Combine(Env.RepoRoot, rel.Replace('/', Path.DirectorySeparatorChar)));
     }
 
+    /// <summary>
+    /// The message when <paramref name="line"/> is Godot reporting that the .NET half of an export failed
+    /// ("ERROR: Export .NET Project: Failed to build project. ..."), else null. Deliberately not "any ERROR
+    /// line": good exports print harmless ones. ANSI colours are stripped first because Godot adds them.
+    /// </summary>
+    internal static string? DotnetExportError(string line)
+    {
+        const string marker = "ERROR: Export .NET Project:";
+        string plain = System.Text.RegularExpressions.Regex.Replace(line, @"\x1b\[[0-9;]*m", "");
+        int at = plain.IndexOf(marker, StringComparison.Ordinal);
+        return at < 0 ? null : plain[(at + marker.Length)..].Trim();
+    }
+
     internal static int Export(string[] args)
     {
         string? godot = Env.FindGodot();
@@ -766,10 +779,17 @@ internal static class Wrappers
             // signal N") while the process can still exit with a code that looks like any other failure.
             // Watched for here because the artifact check below cannot tell WHY the pck is missing, and
             // "the export crashed" is a materially better message than "the file is incomplete".
+            //
+            // The C# half is watched for too, because its failure leaves NO other trace: when `dotnet
+            // publish` fails, Godot reports it as one error line, skips the assemblies, and goes on to write
+            // a complete-looking binary with its pck. That build starts and then dies for want of its game
+            // code, or runs whatever stale assemblies an earlier export left beside it.
             bool crashed = false;
+            string? dotnetError = null;
             int RunExportOnce(IReadOnlyDictionary<string, string>? extraEnv)
             {
                 crashed = false;
+                dotnetError = null;
                 return Env.ExecUntilDone(godot,
                     ["--headless", "--path", Env.RepoRoot, "--export-release", preset, outPath],
                     doneMarker: @"DONE.*savepack",
@@ -780,6 +800,7 @@ internal static class Wrappers
                         if (line.Contains("handle_crash:", StringComparison.Ordinal)
                             || line.Contains("Program crashed with signal", StringComparison.Ordinal))
                             crashed = true;
+                        dotnetError ??= DotnetExportError(line);
                     });
             }
 
@@ -812,6 +833,15 @@ internal static class Wrappers
                 Console.Error.WriteLine();
                 rc = RunExportOnce(new Dictionary<string, string> { ["MONO_ENV_OPTIONS"] = "--interp" });
                 retriedInterp = true;
+            }
+
+            if (dotnetError is not null)
+            {
+                Console.Error.WriteLine($"vx export: {preset} FAILED - the C# game code did not build, so "
+                                        + $"{outRel} has missing or out-of-date game code. Do not ship or launch it.");
+                Console.Error.WriteLine($"           Godot said: {dotnetError}");
+                Console.Error.WriteLine("           Godot hides the compiler's own errors; `./vx build` shows them.");
+                return 1;
             }
 
             // Godot's headless export exits NON-ZERO on a fully successful export often enough that

@@ -286,9 +286,9 @@ theme "orbital_station" {
     greenery_bias 0.05
     light_warmth -0.2
     brightness 1.12
-    sun_color 1 1.02 1.08
+    sun_color 1.001 1.02 1.076
     sun_direction 0.55 -0.28 0.79
-    ambient_color 0.16 0.19 0.24
+    ambient_color 0.138 0.149 0.167
     fog_color 0.06 0.09 0.14
     fog_density 0.00018
     sky "textures/skies/extragalactic_planets"
@@ -308,9 +308,9 @@ theme "orbital_station" {
     greenery_bias 0
     light_warmth -0.65
     brightness 0.84
-    sun_color 0.76 0.9 1.14
+    sun_color 0.798 0.896 1.064
     sun_direction -0.48 0.36 0.8
-    ambient_color 0.06 0.09 0.14
+    ambient_color 0.091 0.102 0.119
     fog_color 0.05 0.08 0.14
     fog_density 0.00045
     sky "textures/skies/extragalactic_asteroids"
@@ -377,9 +377,9 @@ theme "orbital_station" {
     greenery_bias 0
     light_warmth 0.75
     brightness 0.96
-    sun_color 1.26 0.42 0.32
+    sun_color 0.85 0.525 0.487
     sun_direction 0.5 -0.3 0.81
-    ambient_color 0.16 0.06 0.06
+    ambient_color 0.108 0.082 0.082
     fog_color 0.14 0.04 0.04
     fog_density 0.0005
     sky "textures/skies/exosystem2"
@@ -409,7 +409,103 @@ theme "orbital_station" {
     }
   }
 
+  ground {
+    rock 0.215 0.205 0.215
+    soil 0.3 0.285 0.285
+    cover 0.55
+    grain 0.22
+  }
+
+  district "ring" {
+    display_name "Main Ring"
+    wall 0.58 0.59 0.6
+    dado 0.034 0.058 0.13
+    frame 0.15 0.176 0.222
+    metal 0.4 0.42 0.45
+    accent 0.8 0.26 0.02
+    light 0.9 0.98 1.12
+    bays 1
+    motif 0
+    paving Checker
+    floor 0.17 0.184 0.205
+    tile 0.115 0.13 0.155
+    soffit Panel
+  }
+
+  district "reactor" {
+    display_name "Reactor"
+    wall 0.145 0.155 0.17
+    dado 0.02 0.074 0.22
+    frame 0.5 0.51 0.52
+    metal 0.4 0.42 0.45
+    accent 0.05 0.5 0.75
+    light 0.7 0.95 1.25
+    bays 1.1
+    motif 1
+    paving Plate
+    floor 0.085 0.092 0.1
+    tile 0.12 0.128 0.138
+    soffit Panel
+  }
+
+  district "habitat" {
+    display_name "Habitat"
+    wall 0.55 0.49 0.39
+    dado 0.14 0.075 0.04
+    frame 0.4 0.39 0.37
+    metal 0.42 0.38 0.31
+    accent 0.03 0.28 0.24
+    light 1.082 0.973 0.822
+    bays 0.88
+    motif 2
+    paving Hex
+    floor 0.26 0.225 0.175
+    tile 0.19 0.17 0.14
+    soffit Panel
+  }
+
   kit {
+    rule "orbital_station_panels" {
+      kind Module
+      target Panel
+      profile "conduit"
+      material_role MetalAccent
+      secondary_role WallUpper
+      relief_depth 7.5
+      width 182
+      height 136
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.32 0.68 1
+      reason "Folded service lines, valve covers and inset indicator slots."
+    }
+    rule "orbital_station_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "orb_skirting" {
       kind Sweep
       target WallFoot
@@ -678,6 +774,46 @@ theme "orbital_station" {
       soft false
       emits_light false
       reason "Pressurized cargo container sits out of traffic along deck edges."
+    }
+    rule "orbital_station_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "workshop_spill"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 95
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.86
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dropped fasteners, washers and grit collect outside the traffic lanes."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_module"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 204
+      height 42
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pressed ribs and recessed hull panels keep the station on one module."
     }
   }
 }

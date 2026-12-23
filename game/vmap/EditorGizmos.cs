@@ -1,6 +1,7 @@
 using Godot;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Editor.Hud;
+using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Vmap;
@@ -990,7 +991,7 @@ public sealed partial class EditorGizmos : Node3D
         arrays[(int)Mesh.ArrayType.Color] = colors;
 
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Lines, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, arrays);
         _wireframe.Mesh = mesh;
     }
 

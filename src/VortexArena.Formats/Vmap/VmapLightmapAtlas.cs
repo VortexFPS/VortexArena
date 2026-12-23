@@ -176,7 +176,8 @@ public sealed class VmapLightmapAtlas
         VmapDocument doc,
         VmapSurfaceOptions? options = null,
         float luxelSize = DefaultLuxelSize,
-        int pageSize = DefaultPageSize)
+        int pageSize = DefaultPageSize,
+        bool includeEndSample = false)
     {
         ArgumentNullException.ThrowIfNull(doc);
         if (!float.IsFinite(luxelSize) || luxelSize <= 0f)
@@ -231,7 +232,7 @@ public sealed class VmapLightmapAtlas
                     pts = scratchVerts;
                 }
 
-                if (TryCreateChart(brush.Id, i, face.Plane, pts, luxelSize, out VmapLightmapChart? chart))
+                if (TryCreateChart(brush.Id, i, face.Plane, pts, luxelSize, includeEndSample, out VmapLightmapChart? chart))
                     charts.Add(chart!);
             }
         }
@@ -839,6 +840,7 @@ public sealed class VmapLightmapAtlas
         VmapPlane plane,
         IReadOnlyList<Vector3> pts,
         float luxelSize,
+        bool includeEndSample,
         out VmapLightmapChart? chart)
     {
         chart = null;
@@ -891,8 +893,8 @@ public sealed class VmapLightmapAtlas
         if (spanU < 1e-4f || spanV < 1e-4f)
             return false;
 
-        int width = Math.Clamp((int)MathF.Ceiling(spanU / luxelSize - 1e-4f), MinChartSide, MaxChartSide);
-        int height = Math.Clamp((int)MathF.Ceiling(spanV / luxelSize - 1e-4f), MinChartSide, MaxChartSide);
+        int width = Math.Clamp((int)MathF.Ceiling(spanU / luxelSize - 1e-4f) + (includeEndSample ? 1 : 0), MinChartSide, MaxChartSide);
+        int height = Math.Clamp((int)MathF.Ceiling(spanV / luxelSize - 1e-4f) + (includeEndSample ? 1 : 0), MinChartSide, MaxChartSide);
 
         float planeDist = (float)(planeDistSum / pts.Count);
         Vector3 origin = n * planeDist + unitU * minU + unitV * minV;

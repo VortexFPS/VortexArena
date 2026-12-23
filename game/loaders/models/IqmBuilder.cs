@@ -431,8 +431,7 @@ public static class IqmBuilder
             }
             arrays[(int)Mesh.ArrayType.Index] = s.Indices;
 
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-            GC.KeepAlive(arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
 
             Material? material;
             using (Prof.Sample("iqm.materials"))
@@ -533,8 +532,7 @@ public static class IqmBuilder
             }
             arrays[(int)Mesh.ArrayType.Index] = indices;
 
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-            GC.KeepAlive(arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
 
             // Resolve and attach the surface material from the (possibly skin-remapped) shader name. If a
             // remap resolved to the magenta fallback (a variant-only name with no shader/texture), keep the

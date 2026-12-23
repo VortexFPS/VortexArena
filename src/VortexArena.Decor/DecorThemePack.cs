@@ -96,6 +96,9 @@ public enum DecorTargetClass
     FloorMargin = 9,
     Alcove = 10,
     CeilingCenter = 11,
+    Panel = 12,
+    /// <summary>The whole open face of a wall: piers, rail, wainscot and field panels laid out together.</summary>
+    WallField = 13,
 }
 
 /// <summary>Which user dial in Step 2 (D15) scales a <see cref="DecorKitRule"/>.</summary>
@@ -272,7 +275,7 @@ public sealed class DecorKitRule
     /// <summary>True when this piece emits a theme light in D17.</summary>
     public bool EmitsLight { get; init; }
 
-    /// <summary>Light RGB colour when <see cref="EmitsLight"/> is true.</summary>
+    /// <summary>RGB colour of a panel inlay or emitted light.</summary>
     public Vector3 LightColor { get; init; } = Vector3.One;
 
     /// <summary>Light intensity when <see cref="EmitsLight"/> is true.</summary>
@@ -283,6 +286,78 @@ public sealed class DecorKitRule
 
     /// <summary>Plain-language explanation displayed by D16's "Why is this here" panel.</summary>
     public string PlainReason { get; init; } = string.Empty;
+}
+
+/// <summary>
+/// One quarter of a map. Every district of a theme shares its materials and its kit, and differs in pigment,
+/// lamp colour and wall rhythm, so neighbouring areas can be told apart without leaving the style.
+/// A colour of zero keeps the stock colour of the theme.
+/// </summary>
+public sealed record DecorDistrict
+{
+    public string Id { get; init; } = string.Empty;
+    public string DisplayName { get; init; } = string.Empty;
+    /// <summary>Linear reflectance of the wall above the rail.</summary>
+    public Vector3 Wall { get; init; }
+    /// <summary>Wainscot below the rail.</summary>
+    public Vector3 Dado { get; init; }
+    /// <summary>Piers, posts and frames.</summary>
+    public Vector3 Frame { get; init; }
+    /// <summary>Caps, studs, fillets and other fittings.</summary>
+    public Vector3 Metal { get; init; }
+    /// <summary>The one strong colour. Used sparingly on inlays and painted courses.</summary>
+    public Vector3 Accent { get; init; }
+    /// <summary>Multiplies the colour of every lamp in the district.</summary>
+    public Vector3 Light { get; init; } = Vector3.One;
+    /// <summary>Scales the distance between piers.</summary>
+    public float Bays { get; init; } = 1;
+    /// <summary>Which of the wall patterns of the theme's order to use.</summary>
+    public int Motif { get; init; }
+    /// <summary>How the floors are laid.</summary>
+    public DecorPaving Paving { get; init; }
+    public Vector3 Floor { get; init; }
+    /// <summary>The second colour of the paving.</summary>
+    public Vector3 Tile { get; init; }
+    /// <summary>How the ceilings are built.</summary>
+    public DecorPaving Soffit { get; init; }
+}
+
+/// <summary>
+/// The natural ground of a theme: the rock of its cliffs and what lies loose on top of it. It is the same all over the map,
+/// whatever district borders on it. Colours of zero are derived from the principal district.
+/// </summary>
+public sealed record DecorGroundSpec
+{
+    /// <summary>Linear reflectance of bare rock.</summary>
+    public Vector3 Rock { get; init; }
+    /// <summary>Sand, snow, moss, ash or whatever else gathers where the rock is level.</summary>
+    public Vector3 Soil { get; init; }
+    /// <summary>How far up a slope it lies: 0 for level ground only, 1 for all but the steepest faces.</summary>
+    public float Cover { get; init; } = .4f;
+    /// <summary>From 0, smooth as snow, to 1, coarse gravel.</summary>
+    public float Grain { get; init; } = .5f;
+
+    /// <summary>The same ground with its open colours filled in from <paramref name="paint"/>.</summary>
+    internal DecorGroundSpec For(DecorDistrict? paint)
+    {
+        if (paint == null || Rock != default && Soil != default) return this;
+        float grey = Vector3.Dot(paint.Wall, new Vector3(.2126f, .7152f, .0722f));
+        return this with
+        {
+            Rock = Rock != default ? Rock : Vector3.Lerp(new(grey), paint.Wall, .55f) * .62f,
+            Soil = Soil != default ? Soil : paint.Floor,
+        };
+    }
+}
+
+/// <summary>Pattern of a floor or a ceiling, laid out from the middle of each space and bordered along its walls.</summary>
+public enum DecorPaving : byte
+{
+    None,
+    // Floors
+    Flag, Checker, Hex, Herringbone, Parquet, Tatami, Plate, Octagon, Cobble, Lozenge, Plank,
+    // Ceilings
+    Coffer, Panel, Board,
 }
 
 /// <summary>
@@ -344,6 +419,11 @@ public sealed class DecorThemePack
     public IReadOnlyList<DecorVariantSpec> Variants { get; init; } = Array.Empty<DecorVariantSpec>();
 
     public IReadOnlyList<DecorKitRule> KitRules { get; init; } = Array.Empty<DecorKitRule>();
+
+    /// <summary>Colour and rhythm of the areas of a map, the principal area first. Empty for one uniform style.</summary>
+    public IReadOnlyList<DecorDistrict> Districts { get; init; } = Array.Empty<DecorDistrict>();
+
+    public DecorGroundSpec Ground { get; init; } = new();
 
     public DecorGameplayKeepDefaults GameplayKeep { get; init; } = DecorGameplayKeepDefaults.Default;
 

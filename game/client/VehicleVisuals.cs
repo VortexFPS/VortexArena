@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Md3;
+using VortexArena.Game.Loaders;
 using VKind = VortexArena.Game.Client.VehicleCatalog.VehicleKind;
 using NVec3 = System.Numerics.Vector3;
 
@@ -480,7 +481,7 @@ public partial class VehicleVisuals : Node3D
         arrays[(int)Mesh.ArrayType.TexUV] = uvs;
         arrays[(int)Mesh.ArrayType.Index] = idx;
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 

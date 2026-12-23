@@ -66,6 +66,61 @@ public class BotLiveLoopTests
         }
     }
 
+    // Keep the real world and bot loop. Observe the parameters at the engine
+    // boundary, where accidentally moving the endpoint to mins is expensive
+    // but often invisible in gameplay (NoMonsters skips player bodies).
+    private sealed class CombatTrace(GameWorld world) : IEngineServices, ITraceService
+    {
+        private IEngineServices Inner => world.ServerServices;
+        public ITraceService Trace => this;
+        public IEntityService Entities => Inner.Entities;
+        public ICvarService Cvars => Inner.Cvars;
+        public IGameClock Clock => Inner.Clock;
+        public IModelService Models => Inner.Models;
+        public ISoundService Sound => Inner.Sound;
+        public ISurfaceService Surfaces => Inner.Surfaces;
+        public bool CheckPvs(Vector3 from, Vector3 to) => Inner.Trace.CheckPvs(from, to);
+        public int PointContents(Vector3 point) => Inner.Trace.PointContents(point);
+        public bool BoxTouchesBrushModel(Entity model, Entity toucher, Vector3 mins, Vector3 maxs, bool compat)
+            => Inner.Trace.BoxTouchesBrushModel(model, toucher, mins, maxs, compat);
+        public int EnemyRays { get; private set; }
+
+        TraceResult ITraceService.Trace(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end,
+            MoveFilter filter, Entity? ignore)
+        {
+            if (filter == MoveFilter.NoMonsters && ignore is null)
+                foreach (var brain in world.Bots.Brains)
+                    if (start == brain.Bot.Origin && brain.Enemy is { } enemy)
+                    {
+                        var center = (enemy.AbsMin + enemy.AbsMax) * .5f;
+                        if (end != center && mins != center) continue;
+                        Assert.Equal(Vector3.Zero, mins);
+                        Assert.Equal(Vector3.Zero, maxs);
+                        Assert.Equal(center, end);
+                        EnemyRays++;
+                    }
+            return Inner.Trace.Trace(start, mins, maxs, end, filter, ignore);
+        }
+    }
+
+    [Fact]
+    public void CombatDodgeUsesAPointTraceToTheEnemyCenterFarFromWorldZero()
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(
+            new(-1940, -1120, 32), new(-1350, -1120, 32), new(-1680, -900, 32)));
+        world.Boot("dm");
+        Cvars.Set("bot_join_empty", "1");
+        Cvars.Set("bot_number", "2");
+        var observer = new CombatTrace(world);
+        Api.Services = observer;
+        try
+        {
+            RunTo(world, 6f);
+            Assert.True(observer.EnemyRays > 0);
+        }
+        finally { Api.Services = world.ServerServices; }
+    }
+
     [Fact]
     public void BotScript_LoadRoutesNamesAndRunsTimedSynchronizedInput()
     {

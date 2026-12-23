@@ -66,8 +66,15 @@ without the launcher, unzip the pack and start the game with `--data <folder>/as
 | Package | `tools/package.sh` | content is missing or a zip is too large |
 | Start test | `tools/boot-package.py` | the unpacked zip does not play a match with two bots, logs an error, or reports another version |
 
-The macOS job does not hold back the others when it fails or when GitHub has no Mac free. The release then has no macOS
-download, and the run shows a warning.
+### When the macOS download is missing
+
+The macOS job does not hold back the others when it fails or when GitHub has no Mac free. The release then goes out
+without a macOS download, and the run shows a warning. To add it, open the run and choose **Re-run failed jobs** within
+three days, while the run's files still exist. When the Mac build passes, `tools/publish-release.py` adds the macOS zips
+to the release and then replaces the checksums, `latest.json` and its signature.
+
+It never replaces a published zip. **Re-run all jobs** builds everything anew, so it stops there without changing
+anything. Release a new version instead.
 
 ---
 
@@ -139,9 +146,12 @@ The push needs no secret of ours, because the workflow's own GitHub token may wr
 ## Signing the Update Feed
 
 The launcher can check a [minisign](https://jedisct1.github.io/minisign/) signature on `latest.json`. That file holds
-the checksum of every zip, so one signature covers the whole release. **Releases are not signed yet.**
+the checksum of every zip, so one signature covers the whole release. **Every release after v0.2.0-alpha is signed.**
 
-The order matters. A launcher that has no key for a signature refuses the release, and no launcher up to v0.1.3 has one.
+A launcher that has no key for a signature refuses the release. Launchers up to v0.1.3 have none, so their players must
+update the launcher first. To stop signing, delete the Actions secret `MINISIGN_SECRET_KEY`.
+
+How it was set up, finished on 2026-12-22. A new key would need the same steps in this order:
 
 1. Make the private key. It is one generated password, kept in the Bitwarden item `Vortex Arena release signing key`.
    `tools/release-signing-key.py` works out the minisign key pair from it, so the private key is never a file. **Never
@@ -149,7 +159,7 @@ The order matters. A launcher that has no key for a signature refuses the releas
 2. Add the public key to the launcher (`TrustedKeyLines`), release the launcher, and give players time to update.
 3. Commit the public key here as `tools/release-signing.pub`.
 4. Save the private key as the Actions secret `MINISIGN_SECRET_KEY`, by piping the password through the script:
-   `python tools/release-signing-key.py --secret | gh secret set MINISIGN_SECRET_KEY`. The next release is signed, and
+   `python tools/release-signing-key.py --secret | gh secret set MINISIGN_SECRET_KEY`. From then on releases are signed, and
    the workflow checks the signature against the public key before publishing.
 
 On its default beta channel the launcher reads GitHub's release list, which cannot be signed. A launcher with the

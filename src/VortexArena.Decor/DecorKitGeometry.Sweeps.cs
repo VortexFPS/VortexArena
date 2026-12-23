@@ -7,6 +7,12 @@ public static partial class DecorKitGeometry
     private readonly record struct SweepProfileLoop(Vector2[] Points, bool SmoothNormals);
 
     /// <summary>
+    /// A section drawn for one wall, in place of a stock profile. Depth and height run from 0 to 1, counter-clockwise,
+    /// and <paramref name="Paint"/> colours the strip between two neighbouring points.
+    /// </summary>
+    internal sealed record DecorSweepSection(Vector2[] Points, float Relief, Func<Vector2, Vector2, Vector4> Paint);
+
+    /// <summary>
     /// Extrude a named 2D cross-section profile cleanly along a 3D polyline run with mitered corners,
     /// ear-clipped end caps, outward-wound triangles, and continuous world-unit UVs.
     /// </summary>
@@ -21,6 +27,15 @@ public static partial class DecorKitGeometry
     /// <param name="closedLoop">True to miter-join the last point back to the first point.</param>
     /// <param name="capEnds">True to emit start and end caps on open polylines.</param>
     /// <param name="profileUpHint">Optional reference up axis for orienting profile height (defaults to world +Z).</param>
+    /// <param name="startJoin">Optional adjacent wall normal at a supported start joint.</param>
+    /// <param name="endJoin">Optional adjacent wall normal at a supported end joint.</param>
+    /// <param name="textureOffset">World distance already covered by adjoining trim.</param>
+    /// <param name="verticalSection">On a ramp fascia, keep the cut plumb to meet level trim.</param>
+    /// <param name="startOut">Exact mitre at the start, in place of <paramref name="startJoin"/>.</param>
+    /// <param name="endOut">Exact mitre at the end, in place of <paramref name="endJoin"/>.</param>
+    /// <param name="returnStart">Turn the section back into the wall at the start.</param>
+    /// <param name="returnEnd">Turn the section back into the wall at the end.</param>
+    /// <param name="skirt">How far the front face continues below the lower edge, to close over stair treads.</param>
     public static DecorMeshData GenerateSweep(
         string profileId,
         IReadOnlyList<Vector3> polyline,
@@ -32,7 +47,28 @@ public static partial class DecorKitGeometry
         float uvScale = 1f / 64f,
         bool closedLoop = false,
         bool capEnds = true,
-        Vector3? profileUpHint = null)
+        Vector3? profileUpHint = null,
+        Vector3? startJoin = null, Vector3? endJoin = null, float textureOffset = 0,
+        bool verticalSection = false,
+        Vector3? startOut = null, Vector3? endOut = null, bool returnStart = false, bool returnEnd = false,
+        float skirt = 0) => Sweep(profileId, polyline, wallNormal, reliefDepth, height, materialName, colorGrade, uvScale, closedLoop,
+            capEnds, profileUpHint, startJoin, endJoin, textureOffset, verticalSection, startOut, endOut, returnStart, returnEnd, skirt, null);
+
+    /// <summary>The same sweep with a section of its own.</summary>
+    internal static DecorMeshData GenerateSweep(DecorSweepSection section, Vector3 a, Vector3 b, Vector3 wallNormal, float height,
+        string materialName, DecorColorGrade colorGrade, float uvScale, float textureOffset, bool verticalSection,
+        Vector3? startOut, Vector3? endOut, bool returnStart, bool returnEnd) =>
+        Sweep(WainscotProfile, [a, b], wallNormal, section.Relief, height, materialName, colorGrade, uvScale, false, true, Vector3.UnitZ,
+            null, null, textureOffset, verticalSection, startOut, endOut, returnStart, returnEnd, 0, section);
+
+    /// <summary>Stock name of the wainscot. Its real section depends on the wall order.</summary>
+    internal const string WainscotProfile = "wainscot";
+
+    private static DecorMeshData Sweep(
+        string profileId, IReadOnlyList<Vector3> polyline, Vector3 wallNormal, float reliefDepth, float height,
+        string materialName, DecorColorGrade? colorGrade, float uvScale, bool closedLoop, bool capEnds, Vector3? profileUpHint,
+        Vector3? startJoin, Vector3? endJoin, float textureOffset, bool verticalSection, Vector3? startOut, Vector3? endOut,
+        bool returnStart, bool returnEnd, float skirt, DecorSweepSection? section)
     {
         ArgumentNullException.ThrowIfNull(polyline);
         if (!IsKnownSweepProfile(profileId))
@@ -68,6 +104,26 @@ public static partial class DecorKitGeometry
 
         if (pts.Count < 2 || (closedLoop && pts.Count < 3))
             return mesh;
+
+        // A return is one more outside corner, set back from the end by the depth of the section.
+        Vector3 startTurn = Vector3.Zero, endTurn = Vector3.Zero;
+        if (closedLoop) returnStart = returnEnd = false;
+        if (returnStart && Turn(pts[0] - pts[1]) is { } st && Vector3.Distance(pts[0], pts[1]) > st.Length() * reliefDepth * 1.05f)
+        {
+            startTurn = st;
+            pts[0] -= st * reliefDepth;
+            textureOffset += st.Length() * reliefDepth;
+        }
+        if (returnEnd && Turn(pts[^1] - pts[^2]) is { } et && Vector3.Distance(pts[^1], pts[^2]) > et.Length() * reliefDepth * 1.05f)
+        {
+            endTurn = et;
+            pts[^1] -= et * reliefDepth;
+        }
+        static Vector3? Turn(Vector3 d)
+        {
+            float flat = MathF.Sqrt(d.X * d.X + d.Y * d.Y);
+            return flat < .01f ? null : d / flat;
+        }
 
         int stationCount = pts.Count;
         int segCount = closedLoop ? stationCount : stationCount - 1;
@@ -120,14 +176,14 @@ public static partial class DecorKitGeometry
         var stationUp = new Vector3[stationCount];
         for (int i = 0; i < stationCount; i++)
         {
-            stationUp[i] = upAxis;
+            stationUp[i] = verticalSection ? Vector3.UnitZ : upAxis;
             if (!closedLoop && i == 0)
             {
-                stationOut[i] = segNormals[0];
+                stationOut[i] = startTurn != Vector3.Zero ? segNormals[0] + startTurn : startOut is { } cut ? cut : startJoin is { } first ? DecorWallLayout.Miter(wallNormal, first, reliefDepth, arcLengths[1]) : segNormals[0];
             }
             else if (!closedLoop && i == stationCount - 1)
             {
-                stationOut[i] = segNormals[segCount - 1];
+                stationOut[i] = endTurn != Vector3.Zero ? segNormals[^1] + endTurn : endOut is { } cut ? cut : endJoin is { } last ? DecorWallLayout.Miter(segCount == 1 ? wallNormal : segNormals[^1], last, reliefDepth, arcLengths[^1] - arcLengths[^2]) : segNormals[^1];
             }
             else
             {
@@ -149,12 +205,15 @@ public static partial class DecorKitGeometry
         }
 
         bool isBio = string.Equals(profileId, "bio_tendril", StringComparison.OrdinalIgnoreCase);
-        SweepProfileLoop[] loops = BuildSweepProfile(profileId);
+        SweepProfileLoop[] loops = section is { } own ? [new(own.Points, false)] : BuildSweepProfile(profileId);
 
         for (int l = 0; l < loops.Length; l++)
         {
             SweepProfileLoop loop = loops[l];
-            Vector2[] profile = loop.Points;
+            if (skirt > .01f && loop.Points.Count(p => p.Y < .001f) >= 2)
+                loop = loop with { Points = Array.ConvertAll(loop.Points, p => p.Y < .001f ? p with { Y = -skirt / height } : p) };
+            Vector2[] profile = loop.SmoothNormals || section != null ? loop.Points :
+                RoundOutline(loop.Points, new(reliefDepth,height), .76f, molding: true);
             int pCount = profile.Length;
 
             // Precompute profile perimeter arc coordinates & 2D outward edge/vertex normals
@@ -186,7 +245,7 @@ public static partial class DecorKitGeometry
                 if (isBio && pNorm.X > 0.05f)
                 {
                     // Gentle deterministic organic rib undulation strictly within [0.82, 1.0] * reliefDepth
-                    depthMod = 0.91f + 0.09f * MathF.Sin(arcPos * 0.14f);
+                    depthMod = 0.91f + 0.09f * MathF.Sin(Vector3.Dot(pts[stIdx], new Vector3(.14f, .12f, .09f)));
                 }
                 float d = pNorm.X * reliefDepth * depthMod;
                 float h = pNorm.Y * height;
@@ -198,10 +257,11 @@ public static partial class DecorKitGeometry
             {
                 int i0 = s;
                 int i1 = (s + 1) % stationCount;
-                float u0 = arcLengths[s] * uvScale;
-                float u1 = arcLengths[s + 1] * uvScale;
+                float u0 = (textureOffset + arcLengths[s]) * uvScale;
+                float u1 = (textureOffset + arcLengths[s + 1]) * uvScale;
                 Vector3 segN = segNormals[s];
-                Vector3 segU = upAxis;
+                // Dual basis for the sheared cross section on a sloped wall.
+                Vector3 segU = verticalSection ? upAxis / Math.Max(.01f, upAxis.Z) : upAxis;
 
                 for (int k = 0; k < pCount; k++)
                 {
@@ -227,23 +287,63 @@ public static partial class DecorKitGeometry
                     {
                         Vector2 en = edgeNormals2D[k];
                         Vector3 faceHint = SafeNormalize(segN * en.X + segU * en.Y, segN);
+                        // Dark coves under a projecting lip and bright upper arrises. Each
+                        // edge follows the same endpoint miter as the main sweep.
+                        float depth = (profile[k].X + profile[kNext].X) * .5f;
+                        float tone = Math.Clamp(.25f + depth * .57f + en.Y * .32f, .14f, 1);
+                        var tint = section?.Paint(profile[k], profile[kNext]) ?? new Vector4(tone, tone, tone, 1);
                         AddFlatQuad(mesh, a0, a1, b1, b0, faceHint,
-                            new(u0, v0), new(u1, v0), new(u1, v1), new(u0, v1), White);
+                            new(u0, v0), new(u1, v0), new(u1, v1), new(u0, v1), tint);
+                    }
+                }
+            }
+
+            // The turned ends, each a short length of the same section at right angles.
+            for (int end = 0; end < 2; end++)
+            {
+                var turn = end == 0 ? startTurn : endTurn;
+                if (turn == Vector3.Zero) continue;
+                int at = end == 0 ? 0 : stationCount - 1;
+                float side = end == 0 ? -1 : 1, u = (textureOffset + arcLengths[at]) * uvScale;
+                var outward = turn with { Z = 0 };
+                Vector3 OnWall(Vector2 q) => pts[at] + turn * (q.X * reliefDepth) + stationUp[at] * (q.Y * height);
+                for (int k = 0; k < pCount; k++)
+                {
+                    Vector2 a = profile[k], b = profile[(k + 1) % pCount];
+                    if (a.X < .001f && b.X < .001f) continue;
+                    Vector3 a0 = EvalPoint(at, 0, a), b0 = EvalPoint(at, 0, b), a1 = OnWall(a), b1 = OnWall(b);
+                    float ua = u + side * a.X * reliefDepth * uvScale, ub = u + side * b.X * reliefDepth * uvScale;
+                    float v0 = profArc[k] * uvScale, v1 = profArc[k + 1] * uvScale;
+                    if (loop.SmoothNormals)
+                    {
+                        Vector2 va = vertNormals2D[k], vb = vertNormals2D[(k + 1) % pCount];
+                        Vector3 nA = SafeNormalize(outward * va.X + stationUp[at] * va.Y, outward);
+                        Vector3 nB = SafeNormalize(outward * vb.X + stationUp[at] * vb.Y, outward);
+                        AddTriangle(mesh, a0, a1, b1, nA, nA, nB, new(u, v0), new(ua, v0), new(ub, v1), White, White, White);
+                        AddTriangle(mesh, a0, b1, b0, nA, nB, nB, new(u, v0), new(ub, v1), new(u, v1), White, White, White);
+                    }
+                    else
+                    {
+                        Vector2 en = edgeNormals2D[k];
+                        float tone = Math.Clamp(.25f + (a.X + b.X) * .285f + en.Y * .32f, .14f, 1);
+                        AddFlatQuad(mesh, a0, a1, b1, b0, SafeNormalize(outward * en.X + stationUp[at] * en.Y, outward),
+                            new(u, v0), new(ua, v0), new(ub, v1), new(u, v1), section?.Paint(a, b) ?? new(tone, tone, tone, 1));
                     }
                 }
             }
 
             // Start & end caps for open sweeps
-            if (!closedLoop && capEnds)
+            if (!closedLoop && capEnds && (startTurn == Vector3.Zero || endTurn == Vector3.Zero))
             {
                 var scaled2D = new Vector2[pCount];
                 for (int k = 0; k < pCount; k++)
                     scaled2D[k] = new Vector2(profile[k].X * reliefDepth, profile[k].Y * height);
 
                 List<(int A, int B, int C)> capTris = TriangulateSimplePolygon2D(scaled2D);
+                var face = section?.Paint(profile[^2], profile[^1]) ?? White;
 
-                Vector3 startNormal = -segDirs[0];
-                Vector3 endNormal = segDirs[segCount - 1];
+                Vector3 startNormal = SafeNormalize(Vector3.Cross(stationUp[0], stationOut[0]) * sideSign, -segDirs[0]);
+                Vector3 endNormal = SafeNormalize(Vector3.Cross(stationOut[^1], stationUp[^1]) * sideSign, segDirs[^1]);
                 int lastStation = stationCount - 1;
 
                 for (int t = 0; t < capTris.Count; t++)
@@ -253,19 +353,19 @@ public static partial class DecorKitGeometry
                     Vector2 uvb = scaled2D[ib] * uvScale;
                     Vector2 uvc = scaled2D[ic] * uvScale;
 
-                    AddTriangle(mesh,
+                    if (startTurn == Vector3.Zero) AddTriangle(mesh,
                         EvalPoint(0, arcLengths[0], profile[ia]),
                         EvalPoint(0, arcLengths[0], profile[ib]),
                         EvalPoint(0, arcLengths[0], profile[ic]),
                         startNormal, startNormal, startNormal,
-                        uva, uvb, uvc, White, White, White);
+                        uva, uvb, uvc, face, face, face);
 
-                    AddTriangle(mesh,
+                    if (endTurn == Vector3.Zero) AddTriangle(mesh,
                         EvalPoint(lastStation, arcLengths[lastStation], profile[ia]),
                         EvalPoint(lastStation, arcLengths[lastStation], profile[ic]),
                         EvalPoint(lastStation, arcLengths[lastStation], profile[ib]),
                         endNormal, endNormal, endNormal,
-                        uva, uvc, uvb, White, White, White);
+                        uva, uvc, uvb, face, face, face);
                 }
             }
         }
@@ -282,7 +382,11 @@ public static partial class DecorKitGeometry
             {
                 new(0.00f, 0.00f),
                 new(1.00f, 0.00f),
-                new(1.00f, 0.72f),
+                new(1.00f, 0.13f), new(0.83f, 0.20f),
+                new(0.83f, 0.25f), new(0.96f, 0.30f),
+                new(0.96f, 0.64f), new(0.86f, 0.68f),
+                new(0.75f, 0.68f), new(0.75f, 0.78f),
+                new(0.89f, 0.82f), new(0.89f, 0.89f),
                 new(0.55f, 1.00f),
                 new(0.00f, 1.00f),
             }, SmoothNormals: false),
@@ -294,8 +398,11 @@ public static partial class DecorKitGeometry
             {
                 new(0.00f, 0.00f),
                 new(1.00f, 0.00f),
-                new(1.00f, 0.45f),
-                new(0.72f, 0.54f),
+                new(1.00f, 0.10f), new(0.81f, 0.17f),
+                new(0.81f, 0.23f), new(0.94f, 0.27f),
+                new(1.00f, 0.32f), new(1.00f, 0.45f),
+                new(0.72f, 0.54f), new(0.72f, 0.68f),
+                new(0.58f, 0.70f), new(0.58f, 0.74f), new(0.72f, 0.77f),
                 new(0.72f, 0.84f),
                 new(0.36f, 1.00f),
                 new(0.00f, 1.00f),
@@ -310,8 +417,11 @@ public static partial class DecorKitGeometry
                 new(0.34f, 0.00f),
                 new(0.34f, 0.28f),
                 new(0.68f, 0.34f),
-                new(0.68f, 0.66f),
-                new(1.00f, 0.72f),
+                new(0.68f, 0.41f), new(0.54f, 0.46f),
+                new(0.54f, 0.55f), new(0.78f, 0.61f),
+                new(0.78f, 0.66f), new(1.00f, 0.72f),
+                new(1.00f, 0.79f), new(0.86f, 0.82f),
+                new(0.86f, 0.88f), new(1.00f, 0.91f),
                 new(1.00f, 1.00f),
                 new(0.00f, 1.00f),
             }, SmoothNormals: false),
@@ -355,14 +465,21 @@ public static partial class DecorKitGeometry
             }, SmoothNormals: false),
         },
 
+        // The plain form, for the kit browser. A solved wall brings its own section.
+        "wainscot" => new[]
+        {
+            new SweepProfileLoop([new(0, 0), new(.28f, 0), new(.28f, .8f), new(.85f, .84f), new(.85f, .95f), new(.3f, 1), new(0, 1)], SmoothNormals: false),
+        },
+
         "trim_strip" => new[]
         {
             new SweepProfileLoop(new Vector2[]
             {
                 new(0.00f, 0.00f),
                 new(0.84f, 0.00f),
-                new(1.00f, 0.18f),
-                new(1.00f, 0.82f),
+                new(1.00f, 0.18f), new(1.00f, 0.33f),
+                new(0.77f, 0.41f), new(0.77f, 0.59f),
+                new(1.00f, 0.67f), new(1.00f, 0.82f),
                 new(0.84f, 1.00f),
                 new(0.00f, 1.00f),
             }, SmoothNormals: false),

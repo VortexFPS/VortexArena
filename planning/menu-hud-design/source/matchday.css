@@ -1,0 +1,33 @@
+.matchday{--ink:#0b0e13;--pap:#eef1f3;--pap2:#dde2e6;--org:#ff5a3c;--red:#d92f3a;--blu:#1767c9;--good:#157347;--warn:#b45309;--bad:#c02626;font-family:SofiaSC;font-weight:560;color:var(--ink);font-size:22px;background:var(--pap)}
+.matchday .x{font-family:SofiaXC;font-weight:830;text-transform:uppercase;line-height:.86;letter-spacing:-.005em}
+.matchday .nav{left:0;top:236px;width:560px}
+.matchday .nav div{height:112px;display:flex;align-items:center;padding-left:56px;font-size:100px;border-bottom:2px solid var(--pap2)}
+.matchday .nav .on{background:var(--org)}
+.matchday .top{left:0;top:0;right:0;height:92px;background:var(--ink);color:#fff;display:flex;align-items:stretch}
+.matchday .top .t{font-size:42px;display:flex;align-items:center;padding:4px 34px 0;color:#aeb8c2}
+.matchday .top .on{background:var(--org);color:var(--ink)}
+.matchday .fx{position:absolute;background-size:cover;background-position:center}
+.matchday .cap{position:absolute;left:0;right:0;bottom:0;background:var(--ink);color:#fff;padding:18px 22px 16px}
+.matchday .srv{display:grid;grid-template-columns:1fr 210px 230px 120px 90px;height:67px;align-items:center;padding:0 28px 0 56px;border-bottom:2px solid var(--pap2)}
+.matchday .srv .n{font-size:38px;white-space:nowrap;padding-top:4px}
+.matchday .srv.h{height:52px;font-size:20px;color:#55606c}
+.matchday .srv.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.matchday .r{text-align:right}
+.matchday .chip{height:52px;padding:0 20px;display:inline-flex;align-items:center;background:var(--pap2);font-size:22px}
+.matchday .chip.on{background:var(--ink);color:#fff}
+.matchday .seg{display:flex;height:52px}.matchday .seg span{padding:0 22px;display:flex;align-items:center;background:var(--pap2);border-right:2px solid var(--pap)}.matchday .seg .on{background:var(--ink);color:#fff}
+.matchday .opt{display:grid;grid-template-columns:1fr auto;align-items:center;height:86px;border-bottom:2px solid var(--pap2);font-size:25px}
+.matchday .sl{width:330px;height:26px;background:var(--pap2);position:relative}.matchday .sl i{position:absolute;left:0;top:0;bottom:0;background:var(--ink)}
+/* hud */
+.matchday .bk{position:absolute;background:var(--pap)}
+.matchday .ik{background:var(--ink);color:#fff}
+.matchday .tag{display:flex;height:40px;font-size:23px;font-weight:680}.matchday .tag>*{display:flex;align-items:center;padding:0 12px}
+.matchday .tag .k{background:var(--ink);color:#fff;gap:12px}.matchday .tag .v{background:var(--pap)}
+.matchday .tag.me .k{background:var(--org);color:var(--ink)}
+.matchday .wp{width:78px;height:54px;background:rgba(11,14,19,.86);color:#fff;display:flex;align-items:center;justify-content:center;position:relative}
+.matchday .wp b{position:absolute;left:6px;top:3px;font-size:16px;font-weight:650}
+.matchday .wp.on{background:var(--pap);color:var(--ink);width:112px;height:74px}
+.matchday .wp.no{background:rgba(11,14,19,.5);color:rgba(255,255,255,.4)}
+/* transposed board */
+.matchday .tb{display:grid;position:absolute;top:0;left:0}
+.matchday .tb>div{display:flex;align-items:center;justify-content:center;height:31px;font-size:23px;font-weight:620;font-variant-numeric:tabular-nums}

@@ -120,6 +120,17 @@ public partial class Main : Node
             int mdl = Array.IndexOf(args, "--model");
             if (mdl >= 0 && mdl + 1 < args.Length)
                 shell.BootModel = args[mdl + 1];
+            // `--menu-stage [shot]`: the frozen battle scene planned for behind the main menu (prototype). Extra
+            // flags: `--menu-stage-capture <dir>` saves every shot and quits, `--menu-stage-def <file>` reads the
+            // scene description from disk instead of the gamedir.
+            int mst = Array.IndexOf(args, "--menu-stage");
+            if (mst >= 0)
+            {
+                shell.BootMenuStage = mst + 1 < args.Length && !args[mst + 1].StartsWith("--") ? args[mst + 1] : "home";
+                int msc = Array.IndexOf(args, "--menu-stage-capture"), msd = Array.IndexOf(args, "--menu-stage-def");
+                if (msc >= 0 && msc + 1 < args.Length) shell.MenuStageCaptureDir = args[msc + 1];
+                if (msd >= 0 && msd + 1 < args.Length) shell.MenuStageDefFile = args[msd + 1];
+            }
             int gt = Array.IndexOf(args, "--gametype");
             if (gt >= 0 && gt + 1 < args.Length)
                 shell.BootGametype = args[gt + 1];

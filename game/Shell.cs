@@ -46,6 +46,11 @@ public partial class Shell : Node
     /// viewer on that hero model (windowed visual-QA capture; <c>tools/visual-qa.sh</c> drives the sweep).</summary>
     public string? BootModel { get; set; }
 
+    /// <summary>If set at boot (CLI <c>--menu-stage [shot]</c>), open the prototype menu battle scene on that shot.</summary>
+    public string? BootMenuStage { get; set; }
+    public string? MenuStageCaptureDir { get; set; }
+    public string? MenuStageDefFile { get; set; }
+
     /// <summary>The gametype short code to boot <see cref="BootMap"/> with (drives the per-gametype map-entity
     /// filter — which conditional walls appear). Defaults to Deathmatch.</summary>
     public string BootGametype { get; set; } = "dm";
@@ -131,6 +136,7 @@ public partial class Shell : Node
     private CanvasLayer _menuLayer = null!;
     private MenuRoot _menu = null!;
     private ModelViewer? _viewer;
+    private Menu.Stage.MenuStage? _menuStage;
     private VortexArena.Game.Net.NetGame? _netGame;
     // A session on a stock Xonotic server (legacy compatibility mode): the sibling of _netGame. At most one
     // of the two exists at a time; TeardownGame clears both.
@@ -527,6 +533,8 @@ public partial class Shell : Node
             StartListenServer(new MatchConfig { Map = BootMap!, Gametype = BootGametype, BotCount = 0 });
         else if (!string.IsNullOrWhiteSpace(BootModel))
             StartModelViewer(BootModel!);                   // --model: no-net player-model viewer (visual QA)
+        else if (!string.IsNullOrWhiteSpace(BootMenuStage))
+            StartMenuStage(BootMenuStage!);                 // --menu-stage: the menu's frozen battle scene (prototype)
         else if (!string.IsNullOrWhiteSpace(DebugScreen))
             OpenDebugScreen(DebugScreen!);
         else
@@ -996,6 +1004,25 @@ public partial class Shell : Node
         MouseCapture.SetWantCapture(false);
     }
 
+    /// <summary>Open the prototype menu battle scene on its own, with no menu over it (CLI <c>--menu-stage</c>).</summary>
+    public void StartMenuStage(string shot)
+    {
+        TeardownGame();
+        _menuStage = new Menu.Stage.MenuStage
+        {
+            Name = "MenuStage",
+            SharedVfs = MenuState.Vfs,
+            StartShot = shot,
+            CaptureDir = MenuStageCaptureDir,
+            DefFile = MenuStageDefFile,
+        };
+        AddChild(_menuStage);
+        _menu.Visible = false;
+        _paused = false;
+        SetTreePaused(false);
+        MouseCapture.SetWantCapture(false);
+    }
+
     /// <summary>Open the in-game menu: show the pause screen and free the mouse. The match freezes ONLY for a
     /// solo local game (see <see cref="SyncAutoPause"/>); with remote clients connected it keeps running.</summary>
     private void OpenPauseMenu()
@@ -1192,6 +1219,11 @@ public partial class Shell : Node
         {
             _viewer.QueueFree();
             _viewer = null;
+        }
+        if (_menuStage is not null)
+        {
+            _menuStage.QueueFree();
+            _menuStage = null;
         }
         if (_netGame is not null)
         {

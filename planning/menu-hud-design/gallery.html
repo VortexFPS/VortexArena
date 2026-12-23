@@ -1,0 +1,31 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Vortex Arena menu and HUD directions</title>
+<style>
+*{box-sizing:border-box;margin:0}body{background:#111418;color:#e8ecef;font:16px/1.45 system-ui,sans-serif;height:100vh;display:grid;grid-template-rows:auto 1fr auto;overflow:hidden}
+nav{display:flex;align-items:center;gap:4px;padding:10px 16px;background:#191d22}button{font:inherit;white-space:nowrap;color:#c3cbd2;background:none;border:0;padding:9px 16px;cursor:pointer;border-radius:4px}
+button:hover{background:#262c33}button.on{background:#e8ecef;color:#111418;font-weight:600}button:focus-visible{outline:2px solid #4aa3ff}
+main{display:flex;min-height:0;align-items:center;justify-content:center;padding:12px}main img{max-width:100%;max-height:100%;cursor:pointer}
+footer{background:#191d22;padding:10px 16px 14px}#d{margin-bottom:6px;max-width:120ch}#s{display:flex;flex-wrap:wrap;gap:4px}.k{margin-left:auto;color:#98a3ad;font-size:15px}
+</style><nav id="t"></nav><main><img id="i" alt=""></main><footer><p id="d"></p><div id="s"></div></footer>
+<script>
+const N={title:'Title screen',home2:'Home, second layout',play:'Quick play',pickup:'Pickup',ready:'Match ready',calendar:'Event calendar',post:'Post an event',review:'Admin review',bracket:'Tournament bracket',friends:'Friends',signin:'Sign in',account:'Account',single:'Singleplayer',desktop:'Launcher call',home:'Main menu',servers:'Servers',settings:'Settings',pause:'Pause menu',vote:'Map vote',host:'Host a match',binds:'Key bindings',combat:'Combat',objective:'Flag match, low health',quick:'Team messages',dead:'Fragged',board:'Team scoreboard',boardFFA:'Deathmatch scoreboard',duel:'Duel scoreboard',states:'Health and armor states'};
+const T={
+bw2:['Breakwater II','title home home2 play servers pickup ready calendar post review bracket friends signin account single settings desktop','Breakwater\u2019s two dark bars over the frozen battle scene, with a new camera position for each page. Every background is a picture from the game engine. This is the current direction.'],
+breakwater:['A Breakwater','home servers settings pause combat objective dead board boardFFA states','Two dark bars with Undertow\u2019s plain list on the game between them. Corner numbers with ten blocks underneath. The scoreboard is a sheet on the left.'],
+riptide:['B Riptide','home servers settings pause combat objective dead board boardFFA states','Centred tabs, and a tall bottom bar that holds the choices so the game picture stays clear. Health and armor are ten upright bars in a full-width bar. The scoreboard drops from the top edge.'],
+whitecap:['C Whitecap','home servers settings pause combat objective dead board boardFFA states','White top bar and blue bottom bar, with map pictures on the servers. Health and armor are ten square cubes. The scoreboard splits left and right and leaves the middle open.'],
+slipstream:['D Slipstream','home servers settings pause combat objective dead board boardFFA states','Angled bars with the logo in the middle and every page listed under its tab. Health and armor meet at bottom centre in quarters of 25. The scoreboard rises from the bottom.'],
+undertow:['Undertow (round 1)','home servers settings pause combat objective dead board boardFFA','The live map is the menu. In a match, big plain numbers sit in the corners with no boxes. The scoreboard is a sheet on the left.'],
+matchday:['Matchday','home servers settings vote combat objective dead board boardFFA','Printed sports broadcast: light paper, black ink, one orange. The scoreboard hangs from the top with players as columns.'],
+bulkhead:['Bulkhead','home servers settings host combat objective dead board boardFFA','Made from the game\u2019s own steel textures. Everything you need in a fight is in one bar, and the scoreboard rises out of it.'],
+iris:['Iris','home servers settings combat objective quick dead board boardFFA','Built on a circle. Health and ammo curve around the crosshair, and the scoreboard splits to leave that circle open.'],
+ledger:['Ledger','home settings binds combat objective dead board duel','For competitive players: dense, plain, quick to scan. Opens straight into the server list.']};
+let t='bw2',s='home';const $=i=>document.getElementById(i);
+const K=()=>T[t][1].split(' ');
+function go(a,b){t=a;s=K().includes(b)?b:'home';draw()}
+function btn(p,label,on,f){const b=document.createElement('button');b.textContent=label;if(on)b.className='on';if(b.textContent=='Undertow (round 1)')b.style.marginLeft='22px';b.onclick=f;p.append(b)}
+function draw(){$('t').textContent='';for(const k in T)btn($('t'),T[k][0],k==t,()=>go(k,s));const h=document.createElement('span');h.className='k';h.textContent='Arrow keys: left and right for screens, up and down for looks. Click for full size.';$('t').append(h);
+$('s').textContent='';for(const k of K())btn($('s'),N[k],k==s,()=>go(t,k));$('d').textContent=T[t][2];$('i').src=`renders/${t}-${s}.webp`;$('i').alt=`${T[t][0]}: ${N[s]}`;location.replace('#'+t+'-'+s)}
+$('i').onclick=()=>open($('i').src);
+addEventListener('keydown',e=>{const k=K(),i=k.indexOf(s),a=Object.keys(T),j=a.indexOf(t);if(e.key=='ArrowRight')go(t,k[(i+1)%k.length]);else if(e.key=='ArrowLeft')go(t,k[(i+k.length-1)%k.length]);else if(e.key=='ArrowDown')go(a[(j+1)%a.length],s);else if(e.key=='ArrowUp')go(a[(j+a.length-1)%a.length],s);else return;e.preventDefault()});
+const m=location.hash.slice(1).split('-');if(T[m[0]])go(m[0],m[1]);else draw();
+</script></html>

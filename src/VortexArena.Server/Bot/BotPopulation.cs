@@ -611,12 +611,15 @@ public sealed class BotPopulation
     /// The brain is created by the ClientManager OnBotConnected hook → <see cref="RegisterBot"/>.</summary>
     private BotBrain? SpawnBot(string? name, float? skill)
     {
+        using var spawn = Prof.Sample("bots.spawn");
         (string botName, string model, string skin, int forcedTeam, int color, BotSkills skills)
             = string.IsNullOrWhiteSpace(name)
                 ? PickNameAndModel()
                 : (name!, "", "", 0, -1, default(BotSkills));
 
-        ClientManager.ClientInfo info = _world.Clients.ClientConnect(isBot: true, netName: botName);
+        ClientManager.ClientInfo info;
+        using (Prof.Sample("bots.connect"))
+            info = _world.Clients.ClientConnect(isBot: true, netName: botName);
         Player p = info.Player;
         p.BotSkill = skill ?? Cvars.Skill;                  // QC the global `skill` cvar seeds new bots
         // QC the bots.txt per-bot fire-skill modifiers (bot.qc:282/285): carried so the aim fire decision +

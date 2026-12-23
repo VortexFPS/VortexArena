@@ -245,7 +245,7 @@ public static class EditorSettingsPageInfo
         EditorSettingsPage.Blocks => "Block grid cell size and building reach for the Minecraft-style Blocks workspace.",
         EditorSettingsPage.Fly => "First-person Fly editing defaults including blend-map painting resolution and brush feel.",
         EditorSettingsPage.Radiant => "Four-view pane layout, classic Shift+Click vs plain-click selection, and orthographic wireframe defaults.",
-        EditorSettingsPage.Decorate => "Editor-only procedural decoration preview detail, roll thumbnail count, classification prompts, and fairness relief limit. Under decision O5-B, the map's saved recipe decides in gameplay with no player override.",
+        EditorSettingsPage.Decorate => "Editor-only procedural decoration preview detail, roll thumbnail count, and fairness relief limit. Under decision O5-B, the map's saved recipe decides in gameplay with no player override.",
         EditorSettingsPage.CoEdit => "Multiplayer co-editing visibility for peer cursors, active selections, and nameplates.",
         EditorSettingsPage.Help => "Contextual input hint strip fading, learned-hint reset, tool rail descriptions, and first-run tour.",
         EditorSettingsPage.Accessibility => "HUD panel scale, high-contrast outlines, colour-blind-friendly axis colours, reduced motion, and hold-vs-toggle.",
@@ -320,7 +320,6 @@ public static class EditorCvarRegistry
     public const string CvarHudVisible = "cl_editor_hud_visible";
     public const string CvarDecorPreviewDetail = "cl_editor_decor_preview_detail";
     public const string CvarDecorRolls = "cl_editor_decor_rolls";
-    public const string CvarDecorAskUnsure = "cl_editor_decor_ask_unsure";
     public const string CvarDecorReliefLimit = "cl_editor_decor_relief_limit";
     public const string CvarBlockSize = "cl_editor_block_size";
     public const string CvarBlockReach = "cl_editor_block_reach";
@@ -1149,13 +1148,6 @@ public static class EditorCvarRegistry
             Min: 2f,
             Max: 8f,
             Step: 1f),
-        new(
-            Name: CvarDecorAskUnsure,
-            Label: "Ask when map analysis is unsure",
-            Help: "Editor-only prompt setting: show plain-English confirmation questions during Understand when a room feature could be classified more than one way.",
-            Page: EditorSettingsPage.Decorate,
-            ControlKind: EditorCvarControlKind.Toggle,
-            DefaultValue: "1"),
         new(
             Name: CvarDecorReliefLimit,
             Label: "Fairness relief depth limit",

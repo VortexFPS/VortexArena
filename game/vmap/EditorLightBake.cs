@@ -463,42 +463,58 @@ public static class EditorLightBake
     /// <summary>The vertices captured by the last deferred build.</summary>
     public static SampleSet? Captured { get; private set; }
 
-    /// <summary>Begin a capture for a build of roughly <paramref name="capacity"/> vertices.</summary>
-    public static void BeginCapture(int capacity) => Captured = new SampleSet(capacity);
+    private static Action<SampleSet>? _capture;
 
-    /// <summary>Record one vertex for the background bake.</summary>
-    public static void Capture(NVec3 position, NVec3 normal, Color albedo) =>
-        Capture(position, normal, normal, albedo);
+    /// <summary>Begin a capture for a build of roughly <paramref name="capacity"/> vertices.</summary>
+    public static void BeginCapture(int capacity)
+    {
+        Captured = new SampleSet(capacity);
+        _capture = null;
+    }
+
+    /// <summary>Leave the capture itself to the bake's worker: <paramref name="capture"/> calls
+    /// <see cref="Capture"/> for every vertex of the finished build.</summary>
+    public static void CaptureLater(Action<SampleSet> capture) => _capture = capture;
+
+    /// <summary>
+    /// True while the world has no light of its own yet, because its first bake still runs. The world shader then
+    /// shows plain textures at full light instead of black. It ends when that bake has been put on the world.
+    /// </summary>
+    public static bool WorldUnlit { get; private set; }
+
+    /// <summary>A world was just built from the bake: note whether there was any light to build it with.</summary>
+    public static void NoteWorldBuilt(bool baking) => WorldUnlit = baking && !CacheReady;
+
+    /// <summary>Polled each frame: the finished bake is on the world, so its light may show.</summary>
+    public static void UpdateWorldUnlit()
+    {
+        if (WorldUnlit && CacheReady && !BakeRunning && !BakeFinished && VmapMapBuilder.RecolorRemaining == 0)
+            WorldUnlit = false;
+    }
 
     /// <summary>Record one vertex for the background bake, with both of its normals.</summary>
-    public static void Capture(NVec3 position, NVec3 shadeNormal, NVec3 geoNormal, Color albedo)
+    public static void Capture(SampleSet set, NVec3 position, NVec3 shadeNormal, NVec3 geoNormal, Color albedo)
     {
-        SampleSet? set = Captured;
-        if (set is null)
+        set.Offered++;
+
+        // DEDUPE, and it is nearly free information: a finished bake is read back out of a cache keyed
+        // by quarter-unit POSITION (see CacheStore/ExactKey), so two captured vertices at the same point
+        // can only ever yield one answer — but without this each was first traced against every light in
+        // the map. The luxel clipper fans every grid piece independently, so a large face emits about six
+        // copies of each of its grid corners. On stormkeep that was 163.6M shadow rays to compute a
+        // result that a fraction of them determines.
+        //
+        // Coincident vertices with DIFFERENT normals (a wall meeting a floor) collapse to one sample,
+        // which is what already happened: they both wrote the same cache key and the last one won. This
+        // picks the first instead of the last — the same arbitrary choice, made once instead of twice.
+        // Keying the cache by position AND normal would fix that properly; it is a separate change.
+        if (!set.Seen.Add(ExactKey(position)))
             return;
-        lock (set)
-        {
-            set.Offered++;
 
-            // DEDUPE, and it is nearly free information: a finished bake is read back out of a cache keyed
-            // by quarter-unit POSITION (see CacheStore/ExactKey), so two captured vertices at the same point
-            // can only ever yield one answer — but without this each was first traced against every light in
-            // the map. The luxel clipper fans every grid piece independently, so a large face emits about six
-            // copies of each of its grid corners. On stormkeep that was 163.6M shadow rays to compute a
-            // result that a fraction of them determines.
-            //
-            // Coincident vertices with DIFFERENT normals (a wall meeting a floor) collapse to one sample,
-            // which is what already happened: they both wrote the same cache key and the last one won. This
-            // picks the first instead of the last — the same arbitrary choice, made once instead of twice.
-            // Keying the cache by position AND normal would fix that properly; it is a separate change.
-            if (!set.Seen.Add(ExactKey(position)))
-                return;
-
-            set.Positions.Add(position);
-            set.Normals.Add(shadeNormal);
-            set.GeoNormals.Add(geoNormal);
-            set.Albedos.Add(albedo);
-        }
+        set.Positions.Add(position);
+        set.Normals.Add(shadeNormal);
+        set.GeoNormals.Add(geoNormal);
+        set.Albedos.Add(albedo);
     }
 
     /// <summary>Vertices offered to the last capture, before dedupe (diagnostics).</summary>
@@ -882,7 +898,10 @@ public static class EditorLightBake
     public static async System.Threading.Tasks.Task RunBackground()
     {
         SampleSet? set = Captured;
-        if (set is null || set.Count == 0 || _grid is null)
+        Action<SampleSet>? capture = _capture;
+        Captured = null;
+        _capture = null;
+        if (set is null || (set.Count == 0 && capture is null) || _grid is null)
         {
             Volatile.Write(ref _finished, 1);
             return;
@@ -892,27 +911,37 @@ public static class EditorLightBake
         Volatile.Write(ref _running, 1);
         Volatile.Write(ref _progress, 0);
         Volatile.Write(ref _cancel, 0);
-        // The bar covers EVERYTHING the worker does. Counting only the direct pass made it hit 100% and
-        // then sit there through the whole bounce gather and finalize — a full bar that is still working is
-        // indistinguishable from a hang, which is the exact confusion a progress bar exists to remove.
-        ProgressTotal = set.Count * (_bounceWanted ? 2 : 1);
-        CapturedOffered = set.Offered;
-        CapturedUnique = set.Count;
+        ProgressTotal = 0;
         _phase = "direct";
 
         try
         {
-            NVec3[] pos = set.Positions.ToArray();
-            NVec3[] nrm = set.Normals.ToArray();
-            NVec3[] geo = set.GeoNormals.Count == set.Normals.Count ? set.GeoNormals.ToArray() : nrm;
-            Color[] alb = set.Albedos.ToArray();
-            var result = new Color[pos.Length];
-            var dirt = new float[pos.Length];
-            var dirs = new NVec3[pos.Length];
-            var buried = new bool[pos.Length];
+            NVec3[] pos = [], nrm = [], geo = [];
+            Color[] alb = [], result = [];
+            float[] dirt = [];
+            NVec3[] dirs = [];
+            bool[] buried = [];
 
             await System.Threading.Tasks.Task.Run(() =>
             {
+                capture?.Invoke(set);
+                CapturedOffered = set.Offered;
+                CapturedUnique = set.Count;
+                // The bar covers EVERYTHING the worker does. Counting only the direct pass made it hit 100% and
+                // then sit there through the whole bounce gather and finalize — a full bar that is still working
+                // is indistinguishable from a hang, which is the exact confusion a progress bar exists to remove.
+                ProgressTotal = set.Count * (_bounceWanted ? 2 : 1);
+
+                pos = set.Positions.ToArray();
+                nrm = set.Normals.ToArray();
+                geo = set.GeoNormals.Count == set.Normals.Count ? set.GeoNormals.ToArray() : nrm;
+                alb = set.Albedos.ToArray();
+                result = new Color[pos.Length];
+                dirt = new float[pos.Length];
+                dirs = new NVec3[pos.Length];
+                buried = new bool[pos.Length];
+                set = null;     // copied; a large map's lists need not live as long as the bake
+
                 // Direct + dirt, in chunks so the progress counter moves without an interlock per vertex.
                 // RunBudgeted owns its threads: see its note for why Parallel.For could not hold the budget.
                 RunBudgeted((pos.Length + ChunkSize - 1) / ChunkSize, chunk =>
@@ -981,7 +1010,6 @@ public static class EditorLightBake
         {
             Volatile.Write(ref _running, 0);
             Volatile.Write(ref _finished, 1);
-            Captured = null;
         }
     }
 
@@ -1240,15 +1268,6 @@ public static class EditorLightBake
     /// <see cref="Sample"/> so that a main-thread rebuild flipping into resample mode mid-bake cannot
     /// silently turn the worker's own output into a copy of the bake it is replacing.
     /// </summary>
-    /// <summary>
-    /// Cheap preview light for a build that has no retained bake to resample: the direct term only, with
-    /// whatever occluder index is currently armed (none, on the preview pass). Without this the very first
-    /// build of a session renders BLACK for as long as the background bake takes, which reads as a broken
-    /// editor rather than a working one.
-    /// </summary>
-    public static Color Preview(NVec3 position, NVec3 normal, out NVec3 lightDir) =>
-        SampleDirect(position, normal, normal, _greyAlbedo, out _, out lightDir, out _);
-
     private static Color SampleDirect(
         NVec3 position, NVec3 shadeNormal, NVec3 geoNormal, Color albedo,
         out float dirt, out NVec3 lightDir, out bool buried, float bounceAreaScale = 1f)

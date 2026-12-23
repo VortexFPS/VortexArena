@@ -35,7 +35,7 @@ public sealed class DecorSolverFairnessTests
         }
     }
 
-    private static DecorThemeCatalog LoadShippedCatalog()
+    internal static DecorThemeCatalog LoadShippedCatalog()
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
@@ -125,7 +125,7 @@ public sealed class DecorSolverFairnessTests
     /// - Room B (East Hall): X in [544, 960], Y in [0, 448], Z in [0, 256], with a glass window on the east wall &amp; spawn
     /// - Small recessed Alcove off Room A's south side: X in [192, 320], Y in [-128, 0], Z in [0, 160]
     /// </summary>
-    private static VmapDocument BuildMultiRoomArena(bool includeAuthoredLight = false)
+    internal static VmapDocument BuildMultiRoomArena(bool includeAuthoredLight = false)
     {
         const float wall = 32f;
         var doc = new VmapDocument { Manifest = new VmapManifest { Name = "test_decor_arena" } };
@@ -361,7 +361,7 @@ public sealed class DecorSolverFairnessTests
         // The bounced light of the usual path crosses from room to room. The test after this one covers that.
         doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "legacy";
 
-        DecorSolution baseline = DecorSolver.Solve(doc, map, cathedral, fields: fields, themeCatalog: catalog);
+        DecorSolution baseline = DecorSolver.Solve(doc, map, cathedral, fields: fields, themeCatalog: catalog, keepEditable: true);
 
         int room1Id = map.Rooms[0].Id;
         int room2Id = map.Rooms[1].Id;
@@ -378,7 +378,7 @@ public sealed class DecorSolverFairnessTests
         });
 
         DecorSolution incremental = DecorSolver.SolveRoom(
-            doc, map, room2Id, cathedral, existing: baseline, fields: fields, themeCatalog: catalog);
+            doc, map, room2Id, cathedral, existing: baseline, fields: fields, themeCatalog: catalog, keepEditable: true);
 
         Assert.True(incremental.Fairness.Passed);
         Assert.NotEqual(baseline.SolutionFingerprint, incremental.SolutionFingerprint);
@@ -419,13 +419,13 @@ public sealed class DecorSolverFairnessTests
         InterpretedMap map = MapInterpreter.Interpret(doc);
         var fields = new DecorFieldSampler(doc, map);
         doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "enhanced 24 8 6 2 1";
-        DecorSolution Full() => DecorSolver.Solve(doc, map, keep, fields: fields, themeCatalog: catalog);
+        DecorSolution Full() => DecorSolver.Solve(doc, map, keep, fields: fields, themeCatalog: catalog, keepEditable: true);
         DecorSolution baseline = Full();
         var before = baseline.Surfaces.Select(s => (byte[])s.LightingRgba!.Clone()).ToList();
 
         // A room that did not change comes out as it was.
         foreach (var room in map.Rooms)
-            Same(baseline, DecorSolver.SolveRoom(doc, map, room.Id, keep, existing: baseline, fields: fields, themeCatalog: catalog), 4);
+            Same(baseline, DecorSolver.SolveRoom(doc, map, room.Id, keep, existing: baseline, fields: fields, themeCatalog: catalog, keepEditable: true), 4);
 
         // And an edited one as a solve of the whole map would have it, also a second time from the result.
         var edited = baseline;
@@ -433,7 +433,7 @@ public sealed class DecorSolverFairnessTests
         {
             doc.Decor.Recipe.RoomOverrides.Clear();
             doc.Decor.Recipe.RoomOverrides.Add(new DecorRoomOverride { RoomKey = map.Rooms[1].Key, Clutter = 0, Brightness = brightness });
-            edited = DecorSolver.SolveRoom(doc, map, map.Rooms[1].Id, keep, existing: edited, fields: fields, themeCatalog: catalog);
+            edited = DecorSolver.SolveRoom(doc, map, map.Rooms[1].Id, keep, existing: edited, fields: fields, themeCatalog: catalog, keepEditable: true);
             Same(Full(), edited, 8);
         }
 

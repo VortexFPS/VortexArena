@@ -34,6 +34,7 @@ public partial class NetGame
     private bool _ignoreLightCache;
     private int _lightingGeneration;
     private bool _themeLit;
+    private bool _decorEditedSincePreview;   // the baked light still fits, only the document's hash moved on
     private string _litSky = "";      // the light of the procedural sky that the preview shows or is making
     private string _bakedSky = "";    // the same for the retained bake of Original lighting
     private string? _beforeCollisionHash, _afterCollisionHash;
@@ -92,6 +93,7 @@ public partial class NetGame
         _lightingDoc = null;
         _mapAtlas = null;
         _previewHash = null;
+        _decorEditedSincePreview = false;
         if (_editorCompiler != null)
         {
             _editorCompiler = null;
@@ -146,20 +148,28 @@ public partial class NetGame
 
         _litSky = sky;
         bool wasAuthored = _lighting.Path != LightingPath.Legacy;
+        bool sameMap = ReferenceEquals(doc, _lightingDoc);
         var settings = lit ? MapLighting.Read(doc) : default;
-        if (!wasAuthored && settings.Path == LightingPath.Legacy)
+        bool themeLit = ThemeReplacesLights(doc, settings);
+        // A theme that supplies every light leaves nothing to bake, so building goes on in the world that is on screen.
+        if (sameMap && themeLit && _themeLit && settings.Equals(_lighting) && !_ignoreLightCache)
         {
-            _lightingDoc = doc;
             _lightingRevision = revision;
             return;
         }
-        // Going from one theme to another: the theme supplied every light before and still does, so there is no
-        // baked atlas or job to discard. Resetting anyway would rebuild every map mesh on each theme click.
-        bool themeLit = ThemeReplacesLights(doc, settings);
-        var decorOnly = _lightingRevision;
-        decorOnly.Decor = revision.DecorVersion;
-        if (_themeLit && themeLit && settings == _lighting && ReferenceEquals(doc, _lightingDoc) && revision == decorOnly)
+        // The map's own light is baked without the decoration, so moving a plant or going from one theme that supplies
+        // every light to another leaves it valid. Without this every such edit would build the whole world again.
+        if (ReferenceEquals(doc, _lightingDoc) && settings.Path == LightingPath.Enhanced && settings.Equals(_lighting) &&
+            themeLit == _themeLit && !_ignoreLightCache &&
+            revision == _lightingRevision with { Item4 = revision.DecorVersion })
         {
+            _lightingRevision = revision;
+            _decorEditedSincePreview = true;
+            return;
+        }
+        if (!wasAuthored && settings.Path == LightingPath.Legacy)
+        {
+            _lightingDoc = doc;
             _lightingRevision = revision;
             return;
         }
@@ -176,7 +186,9 @@ public partial class NetGame
             EditorLightBake.End();
             EditorLightBake.ClearFinished();
             EditorLightBake.TakeFinishedAtlas();
-            EditorLightBake.CacheReset();
+            // A finished bake outlives a style that brings its own lights: removing the style shows it again.
+            if (!sameMap)
+                EditorLightBake.CacheReset();
         }
         if (settings.Path == LightingPath.Legacy || themeLit)
         {
@@ -214,6 +226,7 @@ public partial class NetGame
     private void StartMapLightingJob(VmapDocument doc)
     {
         _snapshotAt = 0;
+        _decorEditedSincePreview = false;
         var settings = _lighting;
         bool force = _ignoreLightCache;
         _ignoreLightCache = false;
@@ -264,7 +277,7 @@ public partial class NetGame
         bool compatibility = MapLighting.Read(doc).Path == LightingPath.Q3Map2;
         if (!compatibility && _mapAtlas is not { HasLightmapPages: true }) return true;
         string hash = VmapBuildCache.ComputeDocumentHash(doc);
-        bool current = hash == _previewHash && ReferenceEquals(doc, _lightingDoc) && _editor != null &&
+        bool current = (hash == _previewHash || _decorEditedSincePreview) && ReferenceEquals(doc, _lightingDoc) && _editor != null &&
             _lightingRevision == (_editor.GeometryVersion, _editor.Session?.GeometryVersion ?? 0,
                 _editor.BlockVersion, doc.Decor.DecorVersion, _editor.BlendVersion, true);
         var compiler = current ? _editorCompiler : null;

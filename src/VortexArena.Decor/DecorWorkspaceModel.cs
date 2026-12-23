@@ -5,8 +5,8 @@ using VortexArena.Formats.Vmap;
 namespace VortexArena.Decor;
 
 /// <summary>
-/// The four sequential steps shown in the top pipeline bar of the Decorate workspace
-/// (backlog D10 / D15 / D16, overhaul plan §11, Mockups 7–10).
+/// The pages of the Decorate workspace: style the map, edit the result, finish. What the map contains is detected without
+/// asking. <see cref="Understand"/> is no step of its own, but a page to correct that detection when it got something wrong.
 /// </summary>
 public enum DecorateStep
 {
@@ -166,7 +166,7 @@ public sealed class DecorWorkspaceState
     private float _maskBrushStrength = DecorWorkspaceModel.DefaultMaskStrength;
     private float _splitCompareX = 0.5f;
 
-    public DecorateStep ActiveStep { get; private set; } = DecorateStep.Understand;
+    public DecorateStep ActiveStep { get; private set; } = DecorateStep.Style;
 
     public string SearchQuery { get; set; } = string.Empty;
 
@@ -235,7 +235,7 @@ public sealed class DecorWorkspaceState
         return true;
     }
 
-    /// <summary>Parse a step name or digit (<c>1..4</c>, <c>understand|style|refine|finish</c>) and switch to it.</summary>
+    /// <summary>Parse a step name or digit (<c>1..3</c>, <c>style|edit|finish|understand</c>) and switch to it.</summary>
     public bool TrySetStepFromToken(string? token)
     {
         if (!DecorWorkspaceModel.TryParseStep(token, out DecorateStep parsed))
@@ -247,8 +247,8 @@ public sealed class DecorWorkspaceState
     /// <summary>Advance to the next pipeline step if not already on <see cref="DecorateStep.Finish"/>.</summary>
     public bool NextStep() => ActiveStep < DecorateStep.Finish && SetStep(ActiveStep + 1);
 
-    /// <summary>Move back to the previous pipeline step if not already on <see cref="DecorateStep.Understand"/>.</summary>
-    public bool PreviousStep() => ActiveStep > DecorateStep.Understand && SetStep(ActiveStep - 1);
+    /// <summary>Move back to the previous pipeline step if not already on <see cref="DecorateStep.Style"/>.</summary>
+    public bool PreviousStep() => ActiveStep > DecorateStep.Style && SetStep(ActiveStep - 1);
 
     /// <summary>Configure the D3 mask paint brush kind and optional radius/strength.</summary>
     public void SetMaskBrush(DecorMaskBrushKind kind, float? radius = null, float? strength = null)
@@ -315,7 +315,7 @@ public static class DecorWorkspaceModel
         DecorMaskBrushKind.Erase,
     };
 
-    private static readonly string[] LightFixtureKitIds =
+    internal static readonly string[] LightFixtureKitIds =
     {
         "bio_pod_lamp",
         "brazier",
@@ -358,46 +358,44 @@ public static class DecorWorkspaceModel
 
     public static string StepLabel(DecorateStep step) => step switch
     {
-        DecorateStep.Understand => "1 Understand",
-        DecorateStep.Style => "2 Style",
-        DecorateStep.Refine => "3 Refine",
-        DecorateStep.Finish => "4 Finish",
-        _ => "1 Understand",
+        DecorateStep.Understand => "Fix detection",
+        DecorateStep.Refine => "2 Edit",
+        DecorateStep.Finish => "3 Finish",
+        _ => "1 Style",
     };
 
     public static string StepToken(DecorateStep step) => step switch
     {
         DecorateStep.Understand => "understand",
-        DecorateStep.Style => "style",
-        DecorateStep.Refine => "refine",
+        DecorateStep.Refine => "edit",
         DecorateStep.Finish => "finish",
-        _ => "understand",
+        _ => "style",
     };
 
     public static bool TryParseStep(string? token, out DecorateStep step)
     {
         if (string.IsNullOrWhiteSpace(token))
         {
-            step = DecorateStep.Understand;
+            step = DecorateStep.Style;
             return false;
         }
 
         switch (token.Trim().ToLowerInvariant())
         {
-            case "1" or "understand" or "read" or "map":
+            case "understand" or "read" or "map" or "rooms" or "detection":
                 step = DecorateStep.Understand;
                 return true;
-            case "2" or "style" or "theme" or "gallery":
+            case "1" or "style" or "theme" or "gallery":
                 step = DecorateStep.Style;
                 return true;
-            case "3" or "refine" or "piece" or "room" or "paint":
+            case "2" or "edit" or "refine" or "piece" or "room" or "paint":
                 step = DecorateStep.Refine;
                 return true;
-            case "4" or "finish" or "compare" or "done":
+            case "3" or "finish" or "compare" or "done":
                 step = DecorateStep.Finish;
                 return true;
             default:
-                step = DecorateStep.Understand;
+                step = DecorateStep.Style;
                 return false;
         }
     }
@@ -660,10 +658,31 @@ public static class DecorWorkspaceModel
     // =============================================================================================
 
     /// <summary>
-    /// Return all compatible kit profile/module/prop IDs from <see cref="DecorKitGeometry"/> for swapping
-    /// a piece of <paramref name="kind"/>. Always includes <paramref name="currentProfileId"/> if known.
+    /// True when <paramref name="piece"/> is a portal architrave traced directly along the map's own faceted
+    /// opening (<c>ApplyPortalFrames</c>), whose shape always follows that opening instead of a swappable module.
     /// </summary>
-    public static IReadOnlyList<string> GetCompatibleSwapIds(DecorKitRuleKind kind, string? currentProfileId = null)
+    public static bool IsFixedShapePortalArch(DecorSolvedPiece? piece)
+        => piece is not null
+            && piece.TargetClass == DecorTargetClass.Doorway
+            && piece.AnchorKey.Contains(":portal:", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Return compatible swap kit IDs for <paramref name="piece"/>, returning an empty list for fixed-shape
+    /// portal architraves whose geometry follows the map's own opening regardless of frame choice.
+    /// </summary>
+    public static IReadOnlyList<string> GetCompatibleSwapIds(DecorSolvedPiece piece)
+    {
+        ArgumentNullException.ThrowIfNull(piece);
+        if (IsFixedShapePortalArch(piece))
+            return Array.Empty<string>();
+        return GetCompatibleSwapIds(piece.LayerKind, piece.ProfileOrModuleId, piece.TargetClass);
+    }
+
+    /// <summary>
+    /// Return all compatible kit profile/module/prop IDs from <see cref="DecorKitGeometry"/> for swapping
+    /// a piece of <paramref name="kind"/>, limited to what goes on the same sort of surface (<paramref name="target"/>). Always includes <paramref name="currentProfileId"/> if known.
+    /// </summary>
+    public static IReadOnlyList<string> GetCompatibleSwapIds(DecorKitRuleKind kind, string? currentProfileId = null, DecorTargetClass? target = null)
     {
         IReadOnlyList<string> baseList = kind switch
         {
@@ -676,10 +695,16 @@ public static class DecorWorkspaceModel
             _ => DecorKitGeometry.PropIds,
         };
 
+        if (kind == DecorKitRuleKind.Module && target == DecorTargetClass.Doorway)
+            baseList = baseList.Where(DecorKitGeometry.IsDoorFrame).ToArray();
+
         if (string.IsNullOrWhiteSpace(currentProfileId))
             return baseList;
 
         string current = currentProfileId.Trim().ToLowerInvariant();
+        // Something on the ground cannot stand in for something high on a wall, or the other way round.
+        if (DecorKitGeometry.IsKnownProp(current))
+            baseList = baseList.Where(id => DecorSolver.MountOf(id) == DecorSolver.MountOf(current)).ToArray();
         for (int i = 0; i < baseList.Count; i++)
         {
             if (string.Equals(baseList[i], current, StringComparison.OrdinalIgnoreCase))
@@ -784,7 +809,7 @@ public static class DecorWorkspaceModel
             allCount = Math.Max(1, ResolveScopedPieces(solution, piece.PieceId, DecorRefineScope.All).Count);
         }
 
-        IReadOnlyList<string> swaps = GetCompatibleSwapIds(piece.LayerKind, piece.ProfileOrModuleId);
+        IReadOnlyList<string> swaps = GetCompatibleSwapIds(piece);
 
         return new DecorPieceExplanation(
             PieceId: piece.PieceId,
@@ -1271,7 +1296,7 @@ public static class DecorWorkspaceModel
         DecorMaskBrushKind.Wear => "Wear",
         DecorMaskBrushKind.Moss => "Moss",
         DecorMaskBrushKind.Damage => "Damage",
-        DecorMaskBrushKind.NoDecoration => "No decor",
+        DecorMaskBrushKind.NoDecoration => "Keep clear",
         DecorMaskBrushKind.Erase => "Erase",
         _ => kind.ToString(),
     };
@@ -1293,55 +1318,60 @@ public static class DecorWorkspaceModel
     {
         ArgumentNullException.ThrowIfNull(doc);
 
+        return BuildPaintDecorStrokeOp(doc, brushKind, [(worldCenter, roomId)], radius, strength, targetKey);
+    }
+
+    /// <summary>One brush stroke as one undoable op, however many stamps it left on the way.</summary>
+    public static SetDecorStateOp BuildPaintDecorStrokeOp(
+        VmapDocument doc,
+        DecorMaskBrushKind brushKind,
+        IReadOnlyList<(Vector3 Center, int? RoomId)> stamps,
+        float radius = DefaultMaskRadius,
+        float strength = DefaultMaskStrength,
+        string? targetKey = null)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(stamps);
+
         VmapDecorState next = doc.Decor.Clone();
-        if (brushKind == DecorMaskBrushKind.None || !IsFinite(worldCenter))
+        if (brushKind == DecorMaskBrushKind.None)
             return new SetDecorStateOp(next, "Paint decoration mask");
 
         float clampedRadius = float.IsFinite(radius) ? Math.Clamp(radius, MinMaskRadius, MaxMaskRadius) : DefaultMaskRadius;
         float clampedStrength = float.IsFinite(strength) ? Math.Clamp(strength, MinMaskStrength, MaxMaskStrength) : DefaultMaskStrength;
-        string resolvedTarget = !string.IsNullOrWhiteSpace(targetKey)
-            ? targetKey.Trim()
-            : roomId.HasValue && roomId.Value > 0
-                ? RoomKeyFor(roomId.Value)
-                : "world";
-
-        if (brushKind == DecorMaskBrushKind.Erase)
+        var masks = next.Recipe.PaintedMasks;
+        foreach (var (center, roomId) in stamps)
         {
-            bool erasedExisting = EraseOverlappingMaskStamps(next.Recipe.PaintedMasks, worldCenter, clampedRadius, clampedStrength, resolvedTarget);
-            if (!erasedExisting)
+            if (!IsFinite(center)) continue;
+            string resolvedTarget = !string.IsNullOrWhiteSpace(targetKey)
+                ? targetKey.Trim()
+                : roomId is > 0 ? RoomKeyFor(roomId.Value) : "world";
+
+            void Stamp(string channel, float amount) => masks.Add(new DecorPaintedMaskChannel
+            {
+                TargetKey = resolvedTarget,
+                Channel = channel,
+                Center = center,
+                Radius = clampedRadius,
+                Strength = amount,
+            });
+
+            if (brushKind != DecorMaskBrushKind.Erase)
+                Stamp(MaskChannelToken(brushKind), clampedStrength);
+            else if (!EraseOverlappingMaskStamps(masks, center, clampedRadius, clampedStrength, resolvedTarget))
             {
                 // No user-painted stamp overlapped: write negative wear & moss stamps so procedural weathering also clears.
-                next.Recipe.PaintedMasks.Add(new DecorPaintedMaskChannel
-                {
-                    TargetKey = resolvedTarget,
-                    Channel = "wear",
-                    Center = worldCenter,
-                    Radius = clampedRadius,
-                    Strength = -clampedStrength,
-                });
-                next.Recipe.PaintedMasks.Add(new DecorPaintedMaskChannel
-                {
-                    TargetKey = resolvedTarget,
-                    Channel = "moss",
-                    Center = worldCenter,
-                    Radius = clampedRadius,
-                    Strength = -clampedStrength,
-                });
+                Stamp("wear", -clampedStrength);
+                Stamp("moss", -clampedStrength);
             }
-            return new SetDecorStateOp(next, "Erase decoration mask");
         }
 
-        string channel = MaskChannelToken(brushKind);
-        next.Recipe.PaintedMasks.Add(new DecorPaintedMaskChannel
+        return new SetDecorStateOp(next, brushKind switch
         {
-            TargetKey = resolvedTarget,
-            Channel = channel,
-            Center = worldCenter,
-            Radius = clampedRadius,
-            Strength = clampedStrength,
+            DecorMaskBrushKind.Erase => "Unpaint",
+            DecorMaskBrushKind.NoDecoration => "Keep a place clear",
+            _ => $"Paint {MaskBrushLabel(brushKind).ToLowerInvariant()}",
         });
-
-        return new SetDecorStateOp(next, $"Paint {MaskBrushLabel(brushKind).ToLowerInvariant()} mask");
     }
 
     /// <summary>Build one atomic undoable op clearing painted masks (whole map or one room).</summary>
@@ -1354,11 +1384,11 @@ public static class DecorWorkspaceModel
         {
             string roomKey = RoomKeyFor(onlyRoomId.Value);
             next.Recipe.PaintedMasks.RemoveAll(m => string.Equals(m.TargetKey, roomKey, StringComparison.OrdinalIgnoreCase));
-            return new SetDecorStateOp(next, $"Clear painted masks in '{roomKey}'");
+            return new SetDecorStateOp(next, "Clear paint in the room");
         }
 
         next.Recipe.PaintedMasks.Clear();
-        return new SetDecorStateOp(next, "Clear all painted decoration masks");
+        return new SetDecorStateOp(next, "Clear all paint");
     }
 
     // =============================================================================================

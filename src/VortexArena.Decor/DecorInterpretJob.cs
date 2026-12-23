@@ -52,4 +52,22 @@ public sealed class DecorInterpretJob
         copy.Decor.CopyFrom(source.Decor);
         return copy;
     }
+
+    /// <summary>
+    /// A new copy after nothing but brushes and lights made from decorations changed. It shares the building with
+    /// <paramref name="earlier"/>, because copying a large map stops the editor for seconds.
+    /// </summary>
+    public static VmapDocument Recapture(VmapDocument earlier, VmapDocument source)
+    {
+        var known = new Dictionary<int, VmapBrush>(earlier.Brushes.Count);
+        foreach (var b in earlier.Brushes)
+            if (!b.IsFromDecoration) known[b.Id] = b;
+        var copy = new VmapDocument { Blocks = earlier.Blocks };
+        foreach (var b in source.Brushes)
+            copy.Brushes.Add(!b.IsFromDecoration && known.TryGetValue(b.Id, out var same) ? same : b.Clone());
+        copy.Patches.AddRange(earlier.Patches);
+        foreach (var e in source.Entities) copy.Entities.Add(e.Clone());
+        copy.Decor.CopyFrom(source.Decor);
+        return copy;
+    }
 }

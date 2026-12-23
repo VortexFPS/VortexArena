@@ -492,6 +492,19 @@ public sealed partial class EditorLighting : Node3D
             if (brush.IsToolBrush)
                 continue;
 
+            // Fast pre-check: 99%+ of brushes on large maps have no emissive faces, so avoid winding them.
+            bool hasEmissive = false;
+            for (int f = 0; f < brush.Faces.Count; f++)
+            {
+                if (VmapMapBuilder.SurfaceEmit(assets, brush.Faces[f].Material) > 0f)
+                {
+                    hasEmissive = true;
+                    break;
+                }
+            }
+            if (!hasEmissive)
+                continue;
+
             NVec3[][] windings = VmapWinding.BuildBrushWindings(brush);
             for (int i = 0; i < windings.Length && i < brush.Faces.Count; i++)
             {
@@ -1215,6 +1228,46 @@ public sealed partial class EditorLighting : Node3D
 
     private static bool _sunSuppressed;
     private static float _savedSceneSunEnergy = 1f;
+
+    /// <summary>How brightly a world without light of its own is shown. Quake textures are painted dark, for light brighter than white.</summary>
+    public const float FullLight = 3f;
+
+    private static (Godot.Environment Env, Godot.Environment.AmbientSource Source, Color Colour, float Energy, bool Ssao, bool Sdfgi)? _beforeFullLight;
+
+    /// <summary>
+    /// Show a world that waits for a style's lights (or a background world swap) at full light instead of black.
+    /// SSAO and SDFGI are paused alongside the ambient lift because the editor's indoor SSAO preset crushes
+    /// ambient-only PBR surfaces to black. The style takes over an untouched environment, so this has to be off
+    /// before it applies or restores its atmosphere.
+    /// </summary>
+    public static void ShowAtFullLight(Godot.Environment? env, bool on)
+    {
+        if (_beforeFullLight is { } was && (!on || was.Env != env))
+        {
+            _beforeFullLight = null;
+            if (GodotObject.IsInstanceValid(was.Env))
+            {
+                was.Env.AmbientLightSource = was.Source;
+                was.Env.AmbientLightColor = was.Colour;
+                was.Env.AmbientLightEnergy = was.Energy;
+                was.Env.SsaoEnabled = was.Ssao;
+                was.Env.SdfgiEnabled = was.Sdfgi;
+            }
+        }
+        if (!on || env is null) return;
+        if (!_beforeFullLight.HasValue)
+            _beforeFullLight = (env, env.AmbientLightSource, env.AmbientLightColor, env.AmbientLightEnergy, env.SsaoEnabled, env.SdfgiEnabled);
+        if (env.AmbientLightSource != Godot.Environment.AmbientSource.Color)
+            env.AmbientLightSource = Godot.Environment.AmbientSource.Color;
+        if (env.AmbientLightColor != Colors.White)
+            env.AmbientLightColor = Colors.White;
+        if (!Mathf.IsEqualApprox(env.AmbientLightEnergy, FullLight))
+            env.AmbientLightEnergy = FullLight;
+        if (env.SsaoEnabled)
+            env.SsaoEnabled = false;
+        if (env.SdfgiEnabled)
+            env.SdfgiEnabled = false;
+    }
 
     /// <summary>Put back the environment the match had before the editor imposed its own preset.</summary>
     public static void RestoreEnvironment()

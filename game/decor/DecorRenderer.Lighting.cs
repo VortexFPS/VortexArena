@@ -27,29 +27,47 @@ public sealed partial class DecorRenderer
             var v = site.Position;
             sites[i] = new Vector4(v.X,v.Y,v.Z,site.Extents.X);
         }
-        foreach (var mat in _surfaceMaterials)
-        {
-            mat.SetShaderParameter("surroundings",texture);
-            mat.SetShaderParameter("capture_centres",sites);
-            mat.SetShaderParameter("capture_count",n);
-        }
+        _surroundings = (texture,sites,n);
         GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
     }
 
     // Only the screen-space mirror of High needs the engine's own ambient pass.
     private bool OwnAmbient => Enhanced && EnhancedShadows.Forward && _mapLighting.Quality <= 1;
 
-    // A surface that leaves out the engine's constant light adds it itself.
+    /// <summary>The engine's constant light, for surfaces that leave it out and add it themselves.</summary>
+    private Vector3 AmbientLight()
+    {
+        if (_targetEnv is not { AmbientLightSource: Godot.Environment.AmbientSource.Color } env) return Vector3.Zero;
+        var c = env.AmbientLightColor.SrgbToLinear();
+        return new Vector3(c.R,c.G,c.B)*env.AmbientLightEnergy;
+    }
+
     private void PassAmbient()
     {
         if (!OwnAmbient) return;
-        var light = Vector3.Zero;
-        if (_targetEnv is { AmbientLightSource: Godot.Environment.AmbientSource.Color } env)
-        {
-            var c = env.AmbientLightColor.SrgbToLinear();
-            light = new Vector3(c.R,c.G,c.B)*env.AmbientLightEnergy;
-        }
+        var light = AmbientLight();
         foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("own_ambient_light", light);
+    }
+
+    /// <summary>Tells a surface how this map's lighting reaches it.</summary>
+    private void LightSurface(ShaderMaterial mat)
+    {
+        ReflectSurroundings(mat);
+        if (!Enhanced || !EnhancedShadows.Forward || _lightingConfig.PreserveOriginalMapLights) return;
+        // Fast: with every light in the bake there is no highlight for the grain of a surface to move,
+        // and the room is not mirrored in it.
+        if (!MirrorsRooms(_mapLighting)) mat.SetShaderParameter("baked_light", _mapLighting.Shadows == 0);
+        if (!OwnAmbient) return;
+        mat.SetShaderParameter("own_ambient", true);
+        mat.SetShaderParameter("own_ambient_light", AmbientLight());
+    }
+
+    private void ReflectSurroundings(ShaderMaterial mat)
+    {
+        if (_surroundings is not { } around) return;
+        mat.SetShaderParameter("surroundings",around.Texture);
+        mat.SetShaderParameter("capture_centres",around.Sites);
+        mat.SetShaderParameter("capture_count",around.Count);
     }
 
     // Look for a clear route to an actual floor across the room. A steep fixed
@@ -57,7 +75,7 @@ public sealed partial class DecorRenderer
     private Vector3 WindowDirection(DecorWindowCast cast, IReadOnlyList<DecorSkinBatch> skins)
     {
         if (_document == null) return Coords.ToGodot(cast.Travel);
-        var trace = _airTrace ??= new LightTrace(LightTrace.World(_document));
+        var trace = WorldTrace(_document);
         Vector3 best = Coords.ToGodot(cast.Travel);
         Vector3 axis = best;
         float high = 0;

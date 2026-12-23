@@ -359,6 +359,10 @@
               "done": true
             },
             {
+              "text": "Generate-then-edit workflow (automatic detection, then click, drag, add, erase and paint single decorations)",
+              "done": true
+            },
+            {
               "text": "Expand architectural kit geometry, surface weathering/overgrowth layers, lighting integration, and environmental detail across all themes",
               "done": false
             },

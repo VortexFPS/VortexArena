@@ -401,7 +401,7 @@ public static partial class DecorSolver
             }
             var mesh=DecorKitGeometry.GenerateEaves(ctx.Theme.Joinery,spec,mat,grade,Join(a,-1),Join(b,1));
             var center=spec.Origin+spec.Up*spec.Height*.5f;
-            FinalizeAndAddPiece(ctx,rule,anchor,rule.ProfileOrModuleId,edit,pinned,false,mesh,
+            FinalizeAndAddPiece(ctx,rule,anchor,rule.ProfileOrModuleId,pinned,false,mesh,
                 center,spec.Normal,pieces,lights);
         }
     }
@@ -527,7 +527,7 @@ public static partial class DecorSolver
             for (int i = 0; i < mesh.Colors.Count; i++)
                 if (mesh.Colors[i].W == 0) mesh.Colors[i] = new(rule.LightColor, 0);
             if (ordered && ctx.District(ctx.DistrictOf(run)) is { } area) Dress(mesh, area);
-            if (FinalizeAndAddPiece(ctx,rule,anchor,profile,ov,pinned,swapped,mesh,center,n,pieces,lights)!=null)
+            if (FinalizeAndAddPiece(ctx,rule,anchor,profile,pinned,swapped,mesh,center,n,pieces,lights)!=null)
                 installed.Add(p);
         }
         if (!ordered && ctx.Theme.Joinery is "dojo" or "canopy_lab" or "cathedral")
@@ -644,7 +644,7 @@ public static partial class DecorSolver
                     height,depth,depth,UvScale:ResolveUvScale(ctx,rule.MaterialRole));
                 float axis=opening is Vector3 pointOnAxis ? Vector3.Dot(pointOnAxis-center,r) : 0;
                 var mesh=DecorKitGeometry.GenerateWallSupport(ctx.Theme.Joinery,kind,spec,mat,grade,hand,axis);
-                if (FinalizeAndAddPiece(ctx,rule,anchor,profile,ov,pinned,false,mesh,center,n,pieces,lights)==null)
+                if (FinalizeAndAddPiece(ctx,rule,anchor,profile,pinned,false,mesh,center,n,pieces,lights)==null)
                     return false;
                 installed.Add(safe);
                 return true;

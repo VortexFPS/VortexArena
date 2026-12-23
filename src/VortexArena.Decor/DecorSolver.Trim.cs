@@ -689,7 +689,7 @@ public static partial class DecorSolver
                     uvScale: p.Scale, profileUpHint: Vector3.UnitZ, textureOffset: p.Offset, verticalSection: p.Line.Raking,
                     startOut: startOut, endOut: endOut, returnStart: p.ReturnA, returnEnd: p.ReturnB, skirt: p.Line.Riser);
             if (p.Line.Patch != 0) DecorKitGeometry.RoundSweep(mesh, p.A, p.B, p.Normal, Facing(p, prev), Facing(p, next));
-            var piece = FinalizeAndAddPiece(ctx, rule, p.Anchor, p.Profile, p.Override, p.Pinned, p.Swapped, mesh,
+            var piece = FinalizeAndAddPiece(ctx, rule, p.Anchor, p.Profile, p.Pinned, p.Swapped, mesh,
                 (p.A + p.B) * .5f, p.Normal, pieces, lights, ctx.DistrictOf(p.Line.Run));
             if (piece == null) continue;
             var supports = Supports(p, prev, next);

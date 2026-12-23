@@ -240,15 +240,20 @@ public sealed class VmapEditSession
             }
         }
 
-        var idsBefore = new HashSet<int>(Document.Brushes.Count);
-        for (int i = 0; i < Document.Brushes.Count; i++)
-            idsBefore.Add(Document.Brushes[i].Id);
-        var patchIdsBefore = new HashSet<int>(Document.Patches.Count);
-        for (int i = 0; i < Document.Patches.Count; i++)
-            patchIdsBefore.Add(Document.Patches[i].Id);
-        var entityIdsBefore = new HashSet<int>(Document.Entities.Count);
-        for (int i = 0; i < Document.Entities.Count; i++)
-            entityIdsBefore.Add(Document.Entities[i].Id);
+        // These two write only the decoration. On a large map listing every brush twice was a third of such an edit.
+        bool listsAll = op is not (SetDecorStateOp or SetDecorCorrectionOp);
+        var idsBefore = listsAll ? new HashSet<int>(Document.Brushes.Count) : null;
+        var patchIdsBefore = listsAll ? new HashSet<int>(Document.Patches.Count) : null;
+        var entityIdsBefore = listsAll ? new HashSet<int>(Document.Entities.Count) : null;
+        if (listsAll)
+        {
+            for (int i = 0; i < Document.Brushes.Count; i++)
+                idsBefore!.Add(Document.Brushes[i].Id);
+            for (int i = 0; i < Document.Patches.Count; i++)
+                patchIdsBefore!.Add(Document.Patches[i].Id);
+            for (int i = 0; i < Document.Entities.Count; i++)
+                entityIdsBefore!.Add(Document.Entities[i].Id);
+        }
         List<(int Id, int Width, int Height)>? blendLayoutBefore = CaptureBlendLayout(Document);
         List<(int Id, string Name, bool Hidden)>? groupLayoutBefore = CaptureGroupLayout(Document);
 
@@ -267,32 +272,35 @@ public sealed class VmapEditSession
 
         // Fold in anything the op created or removed that its declared set did not cover.
         // Removing surviving ids from *IdsBefore leaves exactly the removed ids in O(N) instead of O(N^2) Find* scans.
-        foreach (VmapBrush b in Document.Brushes)
-            if (!idsBefore.Remove(b.Id))
-                before[b.Id] = null;                       // created: undo removes it
-        foreach (int id in idsBefore)
-            if (!before.ContainsKey(id))
-            {
-                before[id] = null;                          // removed but unsnapshotted: cannot restore
-                unsnapshottedRemoval = true;
-            }
+        if (listsAll)
+        {
+            foreach (VmapBrush b in Document.Brushes)
+                if (!idsBefore!.Remove(b.Id))
+                    before[b.Id] = null;                       // created: undo removes it
+            foreach (int id in idsBefore!)
+                if (!before.ContainsKey(id))
+                {
+                    before[id] = null;                          // removed but unsnapshotted: cannot restore
+                    unsnapshottedRemoval = true;
+                }
 
-        foreach (VmapPatch p in Document.Patches)
-            if (!patchIdsBefore.Remove(p.Id))
-                patchBefore[p.Id] = null;
-        foreach (int id in patchIdsBefore)
-            if (!patchBefore.ContainsKey(id))
-            {
-                patchBefore[id] = null;
-                unsnapshottedRemoval = true;
-            }
+            foreach (VmapPatch p in Document.Patches)
+                if (!patchIdsBefore!.Remove(p.Id))
+                    patchBefore[p.Id] = null;
+            foreach (int id in patchIdsBefore!)
+                if (!patchBefore.ContainsKey(id))
+                {
+                    patchBefore[id] = null;
+                    unsnapshottedRemoval = true;
+                }
 
-        foreach (VmapEntity e in Document.Entities)
-            if (!entityIdsBefore.Remove(e.Id))
-                entityBefore[e.Id] = null;
-        foreach (int id in entityIdsBefore)
-            if (!entityBefore.ContainsKey(id))
-                entityBefore[id] = null;
+            foreach (VmapEntity e in Document.Entities)
+                if (!entityIdsBefore!.Remove(e.Id))
+                    entityBefore[e.Id] = null;
+            foreach (int id in entityIdsBefore!)
+                if (!entityBefore.ContainsKey(id))
+                    entityBefore[id] = null;
+        }
 
         Dictionary<int, VmapBrush?> after = before.Count == 0 ? new() : Snapshot(before.Keys.ToList());
         Dictionary<int, VmapPatch?> patchAfter = patchBefore.Count == 0 ? new() : SnapshotPatches(patchBefore.Keys.ToList());

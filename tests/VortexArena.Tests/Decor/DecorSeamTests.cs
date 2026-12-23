@@ -71,7 +71,7 @@ public sealed class DecorSeamTests
     public void LargeFacesAreSampledMoreFinely(float width, float depth, int samples)
     {
         InterpretedSurfaceRun run = new() { Normal = Vector3.UnitZ, BoundsMax = new(width, depth, 0), Area = width * depth };
-        Assert.Equal(samples, DecorSolver.FieldResolution(run, false));
-        Assert.True(DecorSolver.FieldResolution(run, true) >= 8);
+        Assert.Equal(samples, DecorSolver.FieldResolution(run, 0));
+        Assert.True(DecorSolver.FieldResolution(run, 64) >= 8);
     }
 }

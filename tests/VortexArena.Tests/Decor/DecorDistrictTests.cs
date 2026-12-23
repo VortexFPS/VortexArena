@@ -317,4 +317,27 @@ public sealed class DecorDistrictTests(ITestOutputHelper log)
         Assert.DoesNotContain("teamtint", text);
         Assert.Equal(DecorRecipeState.DefaultTeamColours, VmapText.Read(text).Decor.Recipe.TeamColours);
     }
+
+    /// <summary>Hand placement and the way a map is divided are both optional parts of one line.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void TheRecipeCrossesTheWireWithAnyOfItsOptionalParts(bool placed, bool divided)
+    {
+        var state = new VmapDecorState();
+        state.Recipe.ThemeId = "foundry";
+        if (placed)
+            state.Recipe.PlacedPieces.Add(DecorHandEdits.NewPlaced("crate_box", new(80, 100, 0), Vector3.UnitZ));
+        if (divided)
+            (state.Recipe.Districts, state.Recipe.TeamColours) = (DecorDistrictMode.Ceiling, .25f);
+        string line = Assert.IsType<string>(VmapOpWire.Serialize(new SetDecorStateOp(state)));
+        Assert.Equal(divided, line.Contains(" districts ", StringComparison.Ordinal));
+        var other = Rooms(1, 1);
+        Assert.True(Assert.IsAssignableFrom<IVmapOp>(VmapOpWire.Deserialize(line)).Apply(other));
+        Assert.True(other.Decor.ContentEquals(state));
+        Assert.Equal(state.Recipe.Districts, other.Decor.Recipe.Districts);
+        Assert.Equal(state.Recipe.PlacedPieces.Count, other.Decor.Recipe.PlacedPieces.Count);
+    }
 }

@@ -44,8 +44,6 @@ public sealed partial class DecorRenderer : Node3D
 {
     private static readonly Color SolidCollisionTint = new(0.68f, 0.77f, 0.86f, 1f);
     private static readonly Color GhostDecorWireColor = new(0.95f, 0.65f, 0.22f, 0.28f);
-    private static readonly Color HighlightBoxColor = new(1.00f, 0.76f, 0.14f, 0.96f);
-    private static readonly Color HighlightFillColor = new(1.00f, 0.72f, 0.12f, 0.24f);
 
     private readonly struct SavedEnvironmentState
     {
@@ -150,13 +148,9 @@ public sealed partial class DecorRenderer : Node3D
 
     private bool _cutawayEnabled;
     private float _cutawayYMax = 1e9f;
-    private string _highlightedPieceId = string.Empty;
 
     /// <summary>Current rendered <see cref="DecorSolution"/>, or null when cleared.</summary>
     public DecorSolution? CurrentSolution => _solution;
-
-    /// <summary>Current batched draw-call layout produced by <see cref="DecorMeshBatcher"/>.</summary>
-    public DecorMeshBatchResult BatchResult => _batchResult;
 
     /// <summary>Current deterministic preview/bake lighting configuration derived from <see cref="CurrentSolution"/>.</summary>
     public DecorLightingPreviewConfig LightingConfig => _lightingConfig;
@@ -169,9 +163,6 @@ public sealed partial class DecorRenderer : Node3D
 
     /// <summary>Current horizontal split-wipe coordinate in <c>[0.02, 0.98]</c>.</summary>
     public float SplitWipeX => _compareState.SplitX;
-
-    /// <summary>Currently highlighted piece ID (empty when no piece is highlighted).</summary>
-    public string HighlightedPieceId => _highlightedPieceId;
 
     /// <summary>Resolved per-<see cref="DecorSolvedSurface.SurfaceRunId"/> <see cref="ShaderMaterial"/>s with D2 blend masks.</summary>
     public IReadOnlyDictionary<int, ShaderMaterial> ResolvedSurfaceMaterials => _resolvedSurfaceMaterials;
@@ -279,12 +270,13 @@ public sealed partial class DecorRenderer : Node3D
         bool enhanced = lighting.Path == LightingPath.Enhanced;
         if (enhanced)
             maxDynamicPreviewLights = keepCustomLights ? 0 : Math.Min(maxDynamicPreviewLights, lighting.Lights);
-        var config = DecorLightingPreviewConfig.Build(
-            solution,
+        Func<DecorSolution, DecorLightingPreviewConfig> lightingFor = shown => DecorLightingPreviewConfig.Build(
+            shown,
             keepCustomLights: keepCustomLights,
             maxDynamicPreviewLights: maxDynamicPreviewLights,
             authoredLightRoomIds: authoredLightRoomIds,
             brightnessScale: previewBrightnessScale);
+        var config = lightingFor(solution);
 
         // The map's lighting settings can change while a preview is being prepared.
         bool surroundings = MirrorsRooms(lighting) && !config.PreserveOriginalMapLights;
@@ -299,9 +291,14 @@ public sealed partial class DecorRenderer : Node3D
             Assets = assets,
             MapLighting = lighting,
             LightingConfig = config,
+            LightingFor = lightingFor,
             Prepared = prepared,
+            Finishes = prepared.Walls,
+            Skins = prepared.Skins,
+            Former = prepared.Former,
+            Skylights = prepared.Skylights,
         };
-        foreach (var (id, piece) in PiecesById(solution)) next.PiecesById[id] = piece;
+        foreach (var (id, piece) in PiecesById(solution.Pieces.Concat(prepared.Former))) next.PiecesById[id] = piece;
         Begin(next, surroundings, overFrames);
     }
 
@@ -332,11 +329,10 @@ public sealed partial class DecorRenderer : Node3D
         }
 
         // 1. Batched kit geometry meshes (1 draw call per unique material/grade/flags per room).
-        _batchResult = prepared.Batches;
         using (LoadTimeline.Phase("decor.kit.upload"))
-            foreach (bool step in BuildKitGeometryNodes(prepared, _assets)) yield return step;
+            foreach (bool step in BuildKitGeometryNodes(prepared.Kits, _assets, prepared.Keys)) yield return step;
         using (LoadTimeline.Phase("decor.scatter.upload"))
-            BuildScatterContacts(prepared);
+            BuildScatterContacts(prepared.Solution, prepared.Scatter);
         yield return true;
 
         // 2. Surface material / weathering overlays + ResolvedSurfaceMaterials dictionary.
@@ -345,10 +341,10 @@ public sealed partial class DecorRenderer : Node3D
                 yield return step;
 
         // 3. Budgeted dynamic preview lights + complete P3 bake light config.
-        _airTrace = prepared.Air;
+        _airTrace ??= prepared.Air;
         using (LoadTimeline.Phase("decor.lighting"))
             BuildDynamicPreviewLights(_lightingConfig, skins);
-        _airTrace = null;
+        if (!prepared.Solution.CanBeEdited) _airTrace = null;
         yield return true;
         if (surroundings)
         {
@@ -356,12 +352,7 @@ public sealed partial class DecorRenderer : Node3D
                 ShowSurroundings(prepared);
             yield return true;
         }
-        else if (Enhanced && EnhancedShadows.Forward && !_lightingConfig.PreserveOriginalMapLights)
-            // Fast: with every light in the bake there is no highlight for the grain of a surface to move,
-            // and the room is not mirrored in it.
-            foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("baked_light", _mapLighting.Shadows == 0);
-        if (OwnAmbient && !_lightingConfig.PreserveOriginalMapLights)
-            foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("own_ambient", true);
+        foreach (var mat in _surfaceMaterials) LightSurface(mat);
         if (skins.Length > 0) BuildContactShadows();
         // Every switch of a material is set now, so it can get the shader for exactly those.
         if (_compareState.ActiveMode == DecorCompareMode.Decorated)
@@ -397,7 +388,7 @@ public sealed partial class DecorRenderer : Node3D
                 shader.GetShaderUniformList();
         }
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var batch in prepared.Batches.Batches) names.Add(batch.MaterialName ?? "");
+        foreach (var batch in prepared.Kits.Batches) names.Add(batch.MaterialName ?? "");
         foreach (var run in prepared.Solution.Surfaces)
         {
             names.Add(run.ResolvedMaterial.BaseTexture ?? "");
@@ -531,7 +522,6 @@ public sealed partial class DecorRenderer : Node3D
         VmapMapBuilder.StyleMetal(Vector3.Zero);
         Replace(new Picture());
         VmapMapBuilder.CoverFaces(_skinnedFaces, visible: true);
-        _highlightedPieceId = string.Empty;
         _compareState.Reset();
     }
 
@@ -651,102 +641,6 @@ public sealed partial class DecorRenderer : Node3D
     }
 
     // =============================================================================================
-    //  Public API — Step 3 Refine Piece Highlighting & Ray-Picking
-    // =============================================================================================
-
-    /// <summary>
-    /// Highlight a single selected decoration piece by <paramref name="pieceId"/> with an amber bounding box
-    /// and subtle emissive frame. Pass null or empty to clear the selection highlight.
-    /// </summary>
-    public void HighlightPiece(string? pieceId)
-    {
-        EnsureContainerNodes();
-        ClearChildren(_highlightRoot!);
-        _highlightedPieceId = pieceId?.Trim() ?? string.Empty;
-
-        if (string.IsNullOrEmpty(_highlightedPieceId)
-            || !_piecesById.TryGetValue(_highlightedPieceId, out DecorSolvedPiece? piece))
-        {
-            return;
-        }
-
-        NVec3 bMin = NVec3.Min(piece.BoundsMin, piece.BoundsMax);
-        NVec3 bMax = NVec3.Max(piece.BoundsMin, piece.BoundsMax);
-        // Inflate slightly so the amber frame sits cleanly around thin sweeps and panels.
-        NVec3 pad = new(1.25f, 1.25f, 1.25f);
-        bMin -= pad;
-        bMax += pad;
-
-        ArrayMesh wireMesh = BuildWireBoxMesh(bMin, bMax, HighlightBoxColor);
-        var wireMat = new StandardMaterial3D
-        {
-            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-            VertexColorUseAsAlbedo = true,
-            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-            NoDepthTest = true,
-            CullMode = BaseMaterial3D.CullModeEnum.Disabled,
-        };
-        _highlightRoot!.AddChild(new MeshInstance3D
-        {
-            Name = "SelectedPieceWire",
-            Mesh = wireMesh,
-            MaterialOverride = wireMat,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-            GIMode = GeometryInstance3D.GIModeEnum.Disabled,
-        });
-
-        // Subtle emissive highlight shell over the piece's actual mesh (when available).
-        if (piece.Mesh is { IsEmpty: false } meshData)
-        {
-            ArrayMesh? pieceMesh = BuildPieceHighlightMesh(meshData);
-            if (pieceMesh is not null)
-            {
-                var shellMat = new StandardMaterial3D
-                {
-                    ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-                    AlbedoColor = HighlightFillColor,
-                    Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-                    CullMode = BaseMaterial3D.CullModeEnum.Disabled,
-                    DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.Disabled,
-                };
-                _highlightRoot.AddChild(new MeshInstance3D
-                {
-                    Name = "SelectedPieceGlow",
-                    Mesh = pieceMesh,
-                    MaterialOverride = shellMat,
-                    CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-                    GIMode = GeometryInstance3D.GIModeEnum.Disabled,
-                });
-            }
-        }
-
-        _highlightRoot.Visible = _compareState.ShowsDecorGeometry;
-    }
-
-    /// <summary>
-    /// Pick the closest rendered <see cref="DecorSolvedPiece"/> intersected by a Quake-space ray
-    /// (for Step 3 Refine clicks). Returns null if no piece is hit or decoration is hidden.
-    /// </summary>
-    public DecorSolvedPiece? PickPiece(NVec3 rayOriginQuake, NVec3 rayDirQuake, float maxDist = 4096f)
-    {
-        if (_solution is null || !_compareState.ShowsDecorGeometry)
-            return null;
-        return DecorPiecePicker.PickPiece(_solution.Pieces, rayOriginQuake, rayDirQuake, maxDist);
-    }
-
-    /// <summary>Detailed ray-pick returning piece, distance, hit position, and surface normal in Quake space.</summary>
-    public DecorPiecePickHit? PickPieceHit(NVec3 rayOriginQuake, NVec3 rayDirQuake, float maxDist = 4096f)
-    {
-        if (_solution is null || !_compareState.ShowsDecorGeometry)
-            return null;
-        return DecorPiecePicker.PickClosest(_solution.Pieces, rayOriginQuake, rayDirQuake, maxDist);
-    }
-
-    /// <summary>Godot-space convenience overload converting ray origin and direction through <see cref="Coords.ToQuake"/>.</summary>
-    public DecorSolvedPiece? PickPieceGodot(Vector3 rayOriginGodot, Vector3 rayDirGodot, float maxDist = 4096f)
-        => PickPiece(Coords.ToQuake(rayOriginGodot), Coords.ToQuake(rayDirGodot), maxDist);
-
-    // =============================================================================================
     //  Internal Builders — Kit Geometry, Surface Overlays, Preview Lights, Solid Diagnostic
     // =============================================================================================
 
@@ -779,42 +673,62 @@ public sealed partial class DecorRenderer : Node3D
         }
     }
 
-    private IEnumerable<bool> BuildKitGeometryNodes(Prepared prepared, AssetSystem? assets)
+    private IEnumerable<bool> BuildKitGeometryNodes(Kits source, AssetSystem? assets, ContentKeys? keys = null)
     {
-        var batchResult = prepared.Batches;
-        var roomNodes = new Dictionary<int, Node3D>();
-        var casters = new Dictionary<(Node3D Room, CasterBlock Block), (List<Vector3> Points, List<int> Indices)>();
-        for (int i = 0; i < batchResult.Batches.Count; i++)
+        if (source.Batches.Count == 0)
+            yield break;
+
+        var casters = new Dictionary<(RoomKit Room, CasterBlock Block), List<(KitArrays Owner, CasterPart Part)>>();
+        for (int i = 0; i < source.Batches.Count; i++)
         {
-            if (prepared.KitMeshes[i] is not { } kit)
+            if (source.Meshes[i] is not { } mesh)
                 continue;
-            BuildBatch(i, batchResult.Batches[i], kit);
+            BuildBatch(i, source.Batches[i], mesh);
             yield return true;
         }
 
         // The sun redraws its casters in every frame, once for each cascade. Bare meshes for the blocks of each
         // room replace a draw for each material, and a cascade leaves out the blocks it does not reach.
-        foreach (var ((room, block), (points, indices)) in casters)
+        foreach (var ((room, block), parts) in casters)
         {
-            if (indices.Count == 0) continue;
-            BuildRoomShadow(room, block.Far, points, indices);
+            var shadow = Reuse(keys == null ? null : () => ContentKeys.Join(parts.Select(p => keys[p.Owner]).Append(KeyOf(block))),
+                () => UploadCasters(parts));
+            int shift = 0;
+            foreach (var (_, part) in parts)
+            {
+                foreach (var (id, start, count) in part.Ranges) room.Drawn.Add((id, shadow, start + shift, count));
+                shift += part.Points.Count;
+            }
+            room.Node.AddChild(new MeshInstance3D
+            {
+                Name = "RoomShadow",
+                Mesh = shadow,
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+                Layers = EditorLighting.WorldLayerMask,
+                // The range is measured to the middle of the mesh.
+                VisibilityRangeEnd = block.Far ? 0 : SlightShadowRange + shadow.GetAabb().Size.Length() * .5f,
+            });
             yield return true;
         }
 
-        void BuildBatch(int i, DecorMeshBatch batch, KitArrays kit)
+        void BuildBatch(int i, DecorMeshBatch batch, KitArrays mesh)
         {
-            if (!roomNodes.TryGetValue(batch.RoomId, out Node3D? roomNode))
+            if (!_rooms.TryGetValue(batch.RoomId, out RoomKit? kit))
             {
-                roomNode = new Node3D { Name = $"DecorRoom_{batch.RoomId}" };
-                _piecesRoot!.AddChild(roomNode);
-                roomNodes[batch.RoomId] = roomNode;
+                kit = new RoomKit(new Node3D { Name = $"DecorRoom_{batch.RoomId}" });
+                _piecesRoot!.AddChild(kit.Node);
+                _rooms[batch.RoomId] = kit;
             }
+            Node3D roomNode = kit.Node;
 
-            ArrayMesh arrayMesh = UploadKitMesh(kit);
-            bool sways = kit.Sways;
-            ShaderMaterial material = CreateBatchMaterial(batch, assets, prepared.Finishes[i]);
+            ArrayMesh arrayMesh = Reuse(keys == null ? null : () => keys[mesh], () => UploadKitMesh(mesh));
+            bool sways = mesh.Sways;
+            ShaderMaterial material = CreateBatchMaterial(batch, assets, source.Finishes[i]);
             if (sways && material.Shader == EditorDecorShader.FixedLitInstance) material.Shader = EditorDecorShader.LitInstance;
             _activeMaterials.Add(material);
+            kit.Materials.Add(material);
+            foreach (var range in batch.PieceRanges) kit.Drawn.Add((range.PieceId, arrayMesh, range.VertexStart, range.VertexCount));
             if (!batch.IsGlass) _surfaceMaterials.Add(material);
 
             // Render-only MeshInstance3D — strictly ZERO StaticBody3D / CollisionShape3D (D14 parity).
@@ -836,13 +750,10 @@ public sealed partial class DecorRenderer : Node3D
             if (!Enhanced || batch.IsGlass) return;
             if (!sways && !batch.IsSoft)
             {
-                foreach (var (block, part) in kit.Casters)
+                foreach (var (block, part) in mesh.Casters)
                 {
-                    var key = (roomNode, block);
-                    if (!casters.TryGetValue(key, out var caster)) casters[key] = caster = ([], []);
-                    int shift = caster.Points.Count;
-                    caster.Points.AddRange(part.Points);
-                    foreach (int index in part.Indices) caster.Indices.Add(index + shift);
+                    if (!casters.TryGetValue((kit, block), out var parts)) casters[(kit, block)] = parts = [];
+                    parts.Add((mesh, part));
                 }
                 return;
             }
@@ -866,24 +777,27 @@ public sealed partial class DecorRenderer : Node3D
     // How far away the shadow of a shallow piece is still wider than a few pixels.
     private const float SlightShadowRange = 1024;
 
-    private static void BuildRoomShadow(Node3D room, bool far, List<Vector3> points, List<int> indices)
+    // The key of a batch covers all of its blocks, so each block has to be told apart.
+    private static UInt128 KeyOf(CasterBlock block) => new((block.Far ? 1ul << 32 : 0) | (uint)block.Cell.X,
+        (ulong)(uint)block.Cell.Y << 32 | (uint)block.Cell.Z);
+
+    private static ArrayMesh UploadCasters(List<(KitArrays Owner, CasterPart Part)> parts)
     {
+        var points = new List<Vector3>();
+        var indices = new List<int>();
+        foreach (var (_, part) in parts)
+        {
+            int shift = points.Count;
+            points.AddRange(part.Points);
+            foreach (int index in part.Indices) indices.Add(index + shift);
+        }
         using var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
         arrays[(int)Mesh.ArrayType.Vertex] = points.ToArray();
         arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
         var mesh = new ArrayMesh();
         mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
-        room.AddChild(new MeshInstance3D
-        {
-            Name = "RoomShadow",
-            Mesh = mesh,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
-            GIMode = GeometryInstance3D.GIModeEnum.Disabled,
-            Layers = EditorLighting.WorldLayerMask,
-            // The range is measured to the middle of the mesh.
-            VisibilityRangeEnd = far ? 0 : SlightShadowRange + mesh.GetAabb().Size.Length() * .5f,
-        });
+        return mesh;
     }
 
     private static ArrayMesh UploadKitMesh(KitArrays kit)
@@ -1034,7 +948,7 @@ public sealed partial class DecorRenderer : Node3D
         {
             var batch = skins[page];
             var surface = batch.Runs[0];
-            var mat = CreateSurfaceMaterial(surface, assets, batch.Atlas, batch.Size);
+            var mat = CreateSurfaceMaterial(surface, assets, batch.Atlas, batch.Size, prepared.Keys);
             if (courses is { } z && surface.Finish.Palette is
                 "brassworks" or "foundry" or "undercity" or "installation" or "orbital_station")
                 mat.SetShaderParameter("paint_levels", new Vector3(z.X,z.Y,z.Z));
@@ -1044,7 +958,7 @@ public sealed partial class DecorRenderer : Node3D
                 mat.SetShaderParameter(EditorDecorShader.NormalStrengthParam, 0f);
                 mat.SetShaderParameter("floor_plan", true);
             }
-            if (CreateAtlasTexture(batch.LightingRgba, batch.Size) is { } lighting)
+            if (CreateAtlasTexture(batch.LightingRgba, batch.Size, prepared.Keys) is { } lighting)
                 mat.SetShaderParameter(EditorDecorShader.LightingTexParam, lighting);
             RegisterMaterial(batch.Runs, mat);
             _surfaceMaterials.Add(mat);
@@ -1053,7 +967,7 @@ public sealed partial class DecorRenderer : Node3D
                 BindPortalPaint(mat, batch.Skin, returns);
             if (prepared.SkinMeshes[page] is not { } arrays)
                 return;
-            ArrayMesh skinMesh = UploadSurfaceSkinMesh(arrays);
+            ArrayMesh skinMesh = Reuse(prepared.Keys is { } keys ? () => keys[arrays] : null, () => UploadSurfaceSkinMesh(arrays));
             if (mat.GetShaderParameter(EditorDecorShader.AlphaCutoffParam).AsSingle() <= 0)
                 foreach (var run in batch.Runs)
                 {
@@ -1144,7 +1058,8 @@ public sealed partial class DecorRenderer : Node3D
         "lattice" => 3, _ => 4,
     };
 
-    private ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets, byte[]? mask, int size)
+    private ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets, byte[]? mask, int size,
+        ContentKeys? keys = null)
     {
         DecorRoleMaterialSpec spec = surface.ResolvedMaterial;
         ResolveTextures(assets, spec.BaseTexture, out Texture2D? baseTex, out Texture2D? normalTex,
@@ -1162,7 +1077,7 @@ public sealed partial class DecorRenderer : Node3D
             }
         }
 
-        Texture2D? blendMaskTex = CreateAtlasTexture(mask, size);
+        Texture2D? blendMaskTex = CreateAtlasTexture(mask, size, keys);
 
         var mat = EditorDecorShader.CreateMaterial(
             roleSpec: spec,
@@ -1230,13 +1145,16 @@ public sealed partial class DecorRenderer : Node3D
             new Vector3(seed & 1023, (seed >> 10) & 1023, (seed >> 20) & 1023) * 3.73f);
     }
 
-    private static ImageTexture? CreateAtlasTexture(byte[]? rgba, int res)
+    private ImageTexture? CreateAtlasTexture(byte[]? rgba, int res, ContentKeys? keys)
     {
         if (rgba is null || res < 2 || rgba.Length != res * res * 4)
             return null;
 
-        using Image img = Image.CreateFromData(res, res, useMipmaps: false, Image.Format.Rgba8, rgba);
-        return ImageTexture.CreateFromImage(img);
+        return Reuse(keys == null ? null : () => keys[rgba], () =>
+        {
+            using Image img = Image.CreateFromData(res, res, useMipmaps: false, Image.Format.Rgba8, rgba);
+            return ImageTexture.CreateFromImage(img);
+        });
     }
 
     private static ArrayMesh UploadSurfaceSkinMesh(SkinArrays skin)
@@ -1432,7 +1350,7 @@ public sealed partial class DecorRenderer : Node3D
         VmapMapBuilder.ShowCoveredFaces(ShowsMapBehindSkins);
         // A depth pass cannot see the uncut geometry behind a split view.
         if (_contactShadows != null) _contactShadows.Visible = mode == DecorCompareMode.Decorated;
-        _highlightRoot!.Visible = showDecor && !string.IsNullOrEmpty(_highlightedPieceId);
+        _highlightRoot!.Visible = showDecor;
 
         if (solidDiag)
         {
@@ -1478,6 +1396,7 @@ public sealed partial class DecorRenderer : Node3D
 
         if (_targetEnv is not null && GodotObject.IsInstanceValid(_targetEnv))
         {
+            EditorLighting.ShowAtFullLight(_targetEnv, false);
             if (!_savedEnv.HasValue || !ReferenceEquals(_savedEnv.Value.Env, _targetEnv))
             {
                 Atmosphere.AtmosphereHost.Current?.ReleaseFog();   // the weather's fog is not part of the original scene
@@ -1589,6 +1508,7 @@ public sealed partial class DecorRenderer : Node3D
 
         if (_savedEnv.HasValue)
         {
+            EditorLighting.ShowAtFullLight(_savedEnv.Value.Env, false);
             Atmosphere.AtmosphereHost.Current?.ReleaseFog();
             _savedEnv.Value.Restore();
             _savedEnv = null;
@@ -1793,33 +1713,6 @@ public sealed partial class DecorRenderer : Node3D
 
         var mesh = new ArrayMesh();
         mesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, arrays);
-        return mesh;
-    }
-
-    private static ArrayMesh? BuildPieceHighlightMesh(DecorMeshData data)
-    {
-        int vc = data.Vertices.Count;
-        int ic = data.Indices.Count;
-        if (vc == 0 || ic < 3)
-            return null;
-
-        var gPos = new Vector3[vc];
-        var indices = new int[ic];
-        for (int i = 0; i < vc; i++)
-        {
-            NVec3 n = i < data.Normals.Count ? data.Normals[i] : NVec3.UnitZ;
-            gPos[i] = Coords.ToGodot(data.Vertices[i] + n * 0.6f);
-        }
-        for (int i = 0; i < ic; i++)
-            indices[i] = data.Indices[i];
-
-        using var arrays = new Godot.Collections.Array();
-        arrays.Resize((int)Mesh.ArrayType.Max);
-        arrays[(int)Mesh.ArrayType.Vertex] = gPos;
-        arrays[(int)Mesh.ArrayType.Index] = indices;
-
-        var mesh = new ArrayMesh();
-        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 

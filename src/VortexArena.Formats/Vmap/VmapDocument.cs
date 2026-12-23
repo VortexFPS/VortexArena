@@ -707,6 +707,32 @@ public sealed class VmapBrush
     /// <summary>Stable identifier, unique within the document.</summary>
     public int Id { get; set; }
 
+    /// <summary>Cached exact winding bounds keyed by a 64-bit hash of the face planes (thread-safe reference swap).</summary>
+    internal BoundsCacheEntry? CachedBounds;
+
+    internal sealed record BoundsCacheEntry(ulong PlaneHash, bool Ok, Vector3 Mins, Vector3 Maxs);
+
+    /// <summary>
+    /// Fast 64-bit FNV-1a hash over this brush's face count and face planes. Used to validate cached bounds
+    /// and picking windings across edits without requiring manual invalidation at every plane mutation site.
+    /// </summary>
+    internal ulong ComputePlaneHash()
+    {
+        const ulong offsetBasis = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        ulong h = offsetBasis ^ (uint)Faces.Count;
+        h *= prime;
+        for (int i = 0; i < Faces.Count; i++)
+        {
+            VmapPlane p = Faces[i].Plane;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.X)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Y)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Z)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Dist)) * prime;
+        }
+        return h;
+    }
+
     /// <summary>The bounding faces (>= 4 for a closed volume).</summary>
     public List<VmapFace> Faces { get; }
 
@@ -781,6 +807,18 @@ public sealed class VmapBrush
     /// would make "which group does clicking this select" a question with several answers.
     /// </summary>
     public int GroupId { get; set; }
+
+    /// <summary>
+    /// A surface flag of our own, above the ones Quake 3 uses: the face belongs to a brush that was made from a
+    /// decoration. As a face flag it is saved, sent to co-editors, copied and cut like the rest of the face.
+    /// </summary>
+    public const int SurfaceFromDecoration = 0x01000000;
+
+    /// <summary>
+    /// True for a brush made from a decoration. It is an ornament and not part of the building, so the generator
+    /// leaves it out: otherwise the decorations around it would change to fit it.
+    /// </summary>
+    public bool IsFromDecoration => Faces.Exists(static f => (f.SurfaceFlags & SurfaceFromDecoration) != 0);
 
     /// <summary>
     /// Classify from the faces: every face draws nothing (Q3 SURF_NODRAW) or names a <c>common/</c> tool

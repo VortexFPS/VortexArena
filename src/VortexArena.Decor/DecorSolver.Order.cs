@@ -983,7 +983,7 @@ public static partial class DecorSolver
             if (!EvaluateCandidateDecision(ctx, rule, anchor, at, masks, overrides, out var edit, out var profile, out bool pinned, out bool swapped, connected: true)) return null;
             if (!DecorKitGeometry.IsOrder(profile)) (profile, swapped) = (rule.ProfileOrModuleId, false);
             ResolvePieceMaterial(ctx, rule.MaterialRole, out string material, out var grade);
-            var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, edit, pinned, swapped,
+            var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, pinned, swapped,
                 DecorKitGeometry.DropSlivers(make(profile, material, grade, ResolveUvScale(ctx, rule.MaterialRole), PaintOf(ctx.District(district)))),
                 at, normal, pieces, lights, district);
             if (piece != null && shaped) piece.Relief = 4;
@@ -1015,7 +1015,7 @@ public static partial class DecorSolver
                     ? DecorKitGeometry.GenerateWallLamp(profile, f.Ctx.Theme.LampStyle, at, normal, f.Scale, f.Panel, material, grade, seed + slot)
                     : DecorKitGeometry.GenerateProp(profile, at, normal, Vector3.UnitZ, ComputePropScale(f.Ctx, rule, profile), seed, material, grade);
             }
-            FinalizeAndAddPiece(f.Ctx, rule, anchor, profile, edit, pinned, swapped, mesh, at, normal, pieces, lights, wall.District);
+            FinalizeAndAddPiece(f.Ctx, rule, anchor, profile, pinned, swapped, mesh, at, normal, pieces, lights, wall.District);
         }
     }
 

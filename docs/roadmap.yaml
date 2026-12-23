@@ -219,6 +219,8 @@ milestones:
         details:
           - text: Core room/architecture analyzer, deterministic solver, fairness checker, theme packs, and headless ./vx decorate CLI
             done: true
+          - text: Generate-then-edit workflow (automatic detection, then click, drag, add, erase and paint single decorations)
+            done: true
           - text: Expand architectural kit geometry, surface weathering/overgrowth layers, lighting integration, and environmental detail across all themes
             done: false
           - text: Procedural skies (67 presets with whole landscapes and planets around the map) and changing weather, with presets and sliders in the editor

@@ -131,7 +131,7 @@ public sealed class DecorServiceTests
         var theme = catalog.Packs.Single(t => t.Id == "brassworks");
         DecorReviewSettings.Configure(doc,theme);
         var recipe = doc.Decor.Recipe;
-        var solved = DecorSolver.Solve(doc,map,theme,fields: fields);
+        var solved = DecorSolver.Solve(doc,map,theme,fields: fields,keepEditable: true);
         Assert.True(solved.Fairness.Passed);
         DecorSolvedPiece Piece(string key) => Assert.Single(solved.Pieces,p => p.PieceId.Contains(key));
 
@@ -223,7 +223,7 @@ public sealed class DecorServiceTests
         recipe.RoomOverrides.Add(new(){ RoomKey = map.Rooms.Single(r => r.Id==5).Key, Seed = 987654 });
         recipe.PieceOverrides.Add(new(){ PieceId = shoe.PieceId, Removed = true });
         recipe.PaintedMasks.Add(new(){ Channel="clear", TargetKey="world", Center=curb.Mesh.Vertices[^1], Radius=4, Strength=1 });
-        solved = DecorSolver.SolveRoom(doc,map,5,theme,solved,fields);
+        solved = DecorSolver.SolveRoom(doc,map,5,theme,solved,fields,keepEditable: true);
         Assert.DoesNotContain(solved.Pieces,p => p.PieceId == shoe.PieceId || p.PieceId == curb.PieceId);
         Assert.True(old.SequenceEqual(Piece(":fitting:138:").Mesh.Vertices));
         CheckTube(429,0);

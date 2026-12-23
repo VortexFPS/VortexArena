@@ -10,7 +10,7 @@ using NVec3 = System.Numerics.Vector3;
 namespace VortexArena.Game.Decor;
 
 /// <summary>
-/// Right-docked HUD panel for Phase 4 D10 — Step 1 ("Understand the map") of the Decorate workspace
+/// Right-docked HUD panel "Fix detection" of the Decorate workspace. Only for a map that was read wrong: nothing here has to be confirmed
 /// (overhaul plan §11.1, Mockup 8).
 ///
 /// <para>Built on <see cref="EditorHudPanel"/> and <see cref="EditorHudStyle"/> with zero <c>_Process</c>
@@ -83,7 +83,7 @@ public sealed partial class EditorDecorUnderstandPanel : EditorHudPanel
     private readonly Label _quickBarHintLabel;
     private readonly HFlowContainer _quickChoicesFlow;
 
-    // Footer CTA ("Looks right — choose a style")
+    // Footer: back to the page this one was opened from
     private readonly EditorHudButton _proceedBtn;
 
     private VmapDocument? _document;
@@ -331,7 +331,7 @@ public sealed partial class EditorDecorUnderstandPanel : EditorHudPanel
         _quickBarCol.AddChild(_quickChoicesFlow);
 
         // ---- 6. Step progression CTA (matching Mockup 8) ----
-        _proceedBtn = new EditorHudButton("Looks right — choose a style ›", icon: null, compact: false, scale: HudScale)
+        _proceedBtn = new EditorHudButton("‹ Done, back to decorating", icon: null, compact: false, scale: HudScale)
         {
             Name = "ProceedToStyleButton",
             IsActive = true,
@@ -381,7 +381,7 @@ public sealed partial class EditorDecorUnderstandPanel : EditorHudPanel
     /// <summary>Raised when a room, question, or 3D target becomes highlighted (or null when cleared).</summary>
     public event Action<string?>? HighlightChanged;
 
-    /// <summary>Raised when the user clicks "Looks right — choose a style ›".</summary>
+    /// <summary>Raised when the user is done here.</summary>
     public event Action? ProceedToStyleRequested;
 
     /// <summary>True when horizontal cutaway ceiling slicing is currently enabled.</summary>

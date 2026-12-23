@@ -11,7 +11,7 @@ using NVec3 = System.Numerics.Vector3;
 namespace VortexArena.Game.Decor;
 
 /// <summary>
-/// Step 2 ("Choose a style") panel host for the Decorate workspace (backlog D15, overhaul plan §11.2, Mockup 7).
+/// The first page ("Style"): panel host for the Decorate workspace (backlog D15, overhaul plan §11.2, Mockup 7).
 ///
 /// <para>Hosts two cleanly docked <see cref="EditorHudPanel"/> cards over the live 3D preview:</para>
 /// <list type="bullet">
@@ -526,12 +526,12 @@ public sealed partial class EditorDecorStylePanel : Control
         _makeOwnStyleBtn.Pressed += () => OpenStyleEditorRequested?.Invoke(_activeTheme);
         _inspectorPanel.Body.AddChild(_makeOwnStyleBtn);
 
-        _proceedBtn = new EditorHudButton("Refine rooms & pieces ›", icon: null, compact: false, scale: _hudScale)
+        _proceedBtn = new EditorHudButton("Edit the result ›", icon: null, compact: false, scale: _hudScale)
         {
             Name = "ProceedToRefineButton",
             IsActive = true,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            TooltipText = "Advance to Step 3 — Refine individual pieces, rooms, and painted masks",
+            TooltipText = "Move, add or remove single pieces with the mouse. Clicking a decoration in the view does the same.",
         };
         _proceedBtn.Pressed += () => ProceedToRefineRequested?.Invoke();
         _inspectorPanel.Body.AddChild(_proceedBtn);

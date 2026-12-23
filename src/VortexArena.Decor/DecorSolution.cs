@@ -370,6 +370,39 @@ public sealed class DecorSolvedPiece
     // Zero if a return is masked, too thin or missing on any facet.
     public Vector3 PortalReveal { get; set; }
     public string PlainReason { get; init; } = string.Empty;
+
+    /// <summary>A copy that can be moved without disturbing this piece.</summary>
+    internal DecorSolvedPiece Copy(DecorMeshData mesh, bool pinned, string reason) => new()
+    {
+        PieceId = PieceId,
+        AnchorKey = AnchorKey,
+        RoomId = RoomId,
+        District = District,
+        RuleId = RuleId,
+        LayerKind = LayerKind,
+        TargetClass = TargetClass,
+        ProfileOrModuleId = ProfileOrModuleId,
+        MaterialRole = MaterialRole,
+        Mesh = mesh,
+        AnchorPos = AnchorPos,
+        AnchorNormal = AnchorNormal,
+        BoundsMin = BoundsMin,
+        BoundsMax = BoundsMax,
+        IsSoft = IsSoft,
+        IsGlass = IsGlass,
+        IsPinned = pinned,
+        IsUserSwapped = IsUserSwapped,
+        Emblem = Emblem,
+        Trim = Trim,
+        Relief = Relief,
+        EmitsLight = EmitsLight,
+        LightPos = LightPos,
+        LightColor = LightColor,
+        LightIntensity = LightIntensity,
+        LightRadius = LightRadius,
+        PortalReveal = PortalReveal,
+        PlainReason = reason,
+    };
 }
 
 /// <summary>Surface insets share their rhythm and enamel colour with the room's architectural kit.</summary>
@@ -483,6 +516,12 @@ public sealed class DecorSolution
 
     /// <summary>What stood at the two stages that look beyond one room, for a later solve of one room.</summary>
     internal DecorDraft? Draft { get; init; }
+
+    /// <summary>What the generator made before the edits by hand, for changing those edits without a new solve. Editor only.</summary>
+    internal DecorSolver.HandEditBase? HandBase { get; init; }
+
+    /// <summary>True for a solution made in the editor, whose pieces can be edited one by one.</summary>
+    public bool CanBeEdited => HandBase != null;
 
     /// <summary>
     /// Deterministic lowercase SHA-256 hex digest over sorted surfaces, pieces (including full mesh buffers),

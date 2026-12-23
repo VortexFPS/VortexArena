@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Decor;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Vmap;
@@ -73,19 +75,21 @@ public sealed partial class DecorRenderer
         }
         """;
 
-    private void FilterSkylights()
-    {
-        if (_document == null || _mapLighting.Quality == 0 || !EnhancedShadows.Forward) return;
-        var roof = _solution?.Joinery switch
+    /// <summary>The leaf pattern above a theme's open sky, or 0 when the theme has none.</summary>
+    private static int SkylightRoof(DecorSolution solution, VmapDocument? doc, MapLighting lighting) =>
+        doc == null || lighting.Quality == 0 || doc.Decor.Recipe.KeepCustomTextures ? 0 : solution.Joinery switch
         {
             "dojo" => 1,
             "canopy_lab" or "jungle_ruin" => 2,
             _ => 0
         };
-        if (roof == 0 || _document.Decor.Recipe.KeepCustomTextures) return;
+
+    /// <summary>The sky faces that look down, in the engine's axes. Finding them reads every brush of the map.</summary>
+    private static (Vector3[] Points, int[] Indices) SkylightFaces(VmapDocument doc)
+    {
         var points = new List<Vector3>();
         var indices = new List<int>();
-        foreach (var b in _document.Brushes)
+        foreach (var b in doc.Brushes)
         {
             if (points.Count >= 8192) break;
             for (int i=0; i<b.Faces.Count; i++)
@@ -105,15 +109,20 @@ public sealed partial class DecorRenderer
                 }
             }
         }
-        if (indices.Count == 0) return;
+        return (points.ToArray(), indices.ToArray());
+    }
+
+    private void FilterSkylights()
+    {
+        if (!EnhancedShadows.Forward || _skylights is not { Indices.Length: > 0 } faces) return;
         using var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
-        arrays[(int)Mesh.ArrayType.Vertex] = points.ToArray();
-        arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
+        arrays[(int)Mesh.ArrayType.Vertex] = faces.Points;
+        arrays[(int)Mesh.ArrayType.Index] = faces.Indices;
         var mesh = new ArrayMesh();
         mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles,arrays);
-        var mat = new ShaderMaterial { Shader = new Shader { Code = Skylight } };
-        mat.SetShaderParameter("roof",roof);
+        var mat = new ShaderMaterial { Shader = OwnShader(Skylight) };
+        mat.SetShaderParameter("roof",SkylightRoof(_solution!, _document, _mapLighting));
         mat.SetShaderParameter("phase",(float)(_solution!.Seed & 1023));
         _lightsRoot!.AddChild(new MeshInstance3D
         {

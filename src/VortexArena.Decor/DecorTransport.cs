@@ -5,9 +5,11 @@ using VortexArena.Formats.Vmap;
 namespace VortexArena.Decor;
 
 /// <summary>What the light bake measured before it evened out and rounded the light, kept so that the next bake can start from it.</summary>
-/// <param name="Live">The lamps that shine in the scene as well as in the bake.</param>
-internal sealed record DecorLightSamples(MapLighting Settings, HashSet<string> Live, Dictionary<int, DecorLightSamples.Face> Faces)
+/// <param name="Sources">Every lamp and glowing strip, and whether it shines in the scene as well as in the bake.</param>
+internal sealed record DecorLightSamples(MapLighting Settings, HashSet<DecorLightSamples.Source> Sources, Dictionary<int, DecorLightSamples.Face> Faces)
 {
+    internal readonly record struct Source(Vector3 Position, Vector3 Color, float Intensity, float Radius, bool Live);
+
     /// <param name="Ambient">Visibility of the open air per texel, 0 to 255.</param>
     internal sealed record Face(DecorMaskFrame Frame, byte[] Ambient, (Vector3 Light, float Visible)[] Samples);
 }
@@ -35,12 +37,12 @@ public sealed partial class DecorMaskFrame
     // Evaluate after fairness, so removed pieces cannot cast shadows. The same
     // deterministic budget selection is used by the renderer and by this bake.
     /// <param name="before">An earlier bake of the same map. Surfaces without <see cref="DecorSolvedSurface.Probes"/> come from it.</param>
-    /// <param name="stale">With <paramref name="before"/>: whether the light on a surface may have changed since, given the lamps that did.
+    /// <param name="near">With <paramref name="before"/>: the rooms to measure again. So are all surfaces in reach of a lamp that has changed.
     /// The others keep what they had, though the brightness of the whole map is balanced again.</param>
     internal static DecorLightSamples? BakeLighting(VmapDocument doc, DecorRecipeState recipe, DecorVariantSpec variant,
         IList<DecorSolvedSurface> surfaces, IReadOnlyList<DecorSolvedPiece> pieces,
         IReadOnlyList<DecorSolvedLight> lights, DecorFieldSampler fields,
-        DecorLightSamples? before = null, Func<DecorSolvedSurface, DecorMaskFrame, IReadOnlySet<string>, bool>? stale = null)
+        DecorLightSamples? before = null, IReadOnlySet<int>? near = null)
     {
         var settings = MapLighting.Read(doc);
         if (settings.Path != LightingPath.Enhanced)
@@ -59,7 +61,7 @@ public sealed partial class DecorMaskFrame
         var sources = recipe.KeepCustomLights ? [] :
             lights.Where(l => l.SourceKind != DecorLightSourceKind.FairnessFill && l.Intensity > 0 && l.Radius > 1)
                 .Concat(DecorRoomLight.Spill(pieces)).Concat(DecorRoomLight.Strips(pieces)).ToArray();
-        var near = new Dictionary<(int, int, int), List<DecorSolvedLight>>();
+        var nearby = new Dictionary<(int, int, int), List<DecorSolvedLight>>();
         static (int X, int Y, int Z) Cell(Vector3 p, float size)
             => ((int)MathF.Floor(p.X / size), (int)MathF.Floor(p.Y / size), (int)MathF.Floor(p.Z / size));
         const float Reach = 256;
@@ -71,7 +73,7 @@ public sealed partial class DecorMaskFrame
             for (int y = lo.Y; y <= hi.Y; y++)
             for (int z = lo.Z; z <= hi.Z; z++)
             {
-                if (!near.TryGetValue((x, y, z), out var list)) near[(x, y, z)] = list = [];
+                if (!nearby.TryGetValue((x, y, z), out var list)) nearby[(x, y, z)] = list = [];
                 list.Add(light);
             }
         }
@@ -115,7 +117,7 @@ public sealed partial class DecorMaskFrame
             foreach (var e in authored) rgb += e.Sample(p, normal, trace, ref direction, primary ? settings.AreaSamples : 1);
             // No room-id cutoff. Visibility decides whether a light reaches
             // around a doorway or across a seam in the interpreted layout.
-            if (near.TryGetValue(Cell(p, Reach), out var lamps)) foreach (var light in lamps)
+            if (nearby.TryGetValue(Cell(p, Reach), out var lamps)) foreach (var light in lamps)
             {
                 Vector3 delta = light.Position - p;
                 float d2 = delta.LengthSquared(), radius2 = light.Radius * light.Radius;
@@ -148,12 +150,15 @@ public sealed partial class DecorMaskFrame
         var results = new (Vector3 Light, float Visible)[surfaces.Count][];
         var frames = surfaces.Select(s => s.Probes ?? before?.Faces.GetValueOrDefault(s.SurfaceRunId)?.Frame).ToArray();
         // A lamp that begins or stops to shine in the scene leaves a different share for the bake.
-        var switched = before == null ? [] : live.Where(l => !before.Live.Contains(l)).Concat(before.Live.Where(l => !live.Contains(l))).ToHashSet();
+        var shining = sources.Select(l => new DecorLightSamples.Source(l.Position, l.Color, l.Intensity, l.Radius, live.Contains(l.LightId))).ToHashSet();
+        var changed = before == null ? [] : shining.Except(before.Sources).Concat(before.Sources.Except(shining)).ToArray();
+        bool Stale(DecorSolvedSurface surface, InterpretedSurfaceRun run) => near?.Contains(surface.RoomId) == true || Array.Exists(changed, l =>
+            Vector3.DistanceSquared(l.Position, Vector3.Clamp(l.Position, run.BoundsMin, run.BoundsMax)) < l.Radius * l.Radius);
         Parallel.For(0, surfaces.Count, index =>
         {
             var surface = surfaces[index];
             if (frames[index] is not { } frame) return;
-            if (surface.Probes == null && before!.Faces[surface.SurfaceRunId] is var kept && !stale!(surface, frame, switched))
+            if (surface.Probes == null && before!.Faces[surface.SurfaceRunId] is var kept && !Stale(surface, frame.Run))
             {
                 results[index] = kept.Samples;
                 return;
@@ -301,7 +306,7 @@ public sealed partial class DecorMaskFrame
             if (surfaces[s].Probes == null && !rgba.AsSpan().SequenceEqual(surfaces[s].LightingRgba)) surfaces[s] = surfaces[s].Relit(rgba);
         }
         foreach (var surface in surfaces) if (surface.Probes != null) surface.Probes = null;
-        return new(settings, live, faces);
+        return new(settings, shining, faces);
     }
 
     /// <summary>

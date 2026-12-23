@@ -149,7 +149,7 @@ public static partial class DecorSolver
             if (!EvaluateCandidateDecision(ctx, rule, anchor, at, masks, overrides, out var edit, out _, out bool pinned, out _, connected: true)) return null;
             ResolvePieceMaterial(ctx, rule.MaterialRole, out string material, out var grade);
             int before = lights.Count;
-            var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, edit, pinned, false, make(material, grade, DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, rule.RuleId) + slot),
+            var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, pinned, false, make(material, grade, DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, rule.RuleId) + slot),
                 at, normal, pieces, lights, ctx.DistrictOf(run), Math.Clamp(1.9f * height, Math.Max(rule.LightRadius, 300), 680));
             return lights.Count > before ? piece : null;
         }

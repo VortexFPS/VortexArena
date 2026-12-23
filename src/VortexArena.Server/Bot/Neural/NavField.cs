@@ -256,6 +256,7 @@ public sealed class NavField
         bool useRoute = dHere < NavDistanceField.Unreachable;
         if (!useRoute) dHere = (origin - goal).Length();
 
+        float feetZ = NavDistanceField.FeetResolution ? origin.Z - NavDistanceField.OriginAboveFloor : origin.Z;
         int w = 0;
         for (int r = 0; r < ProbeRings; r++)
         {
@@ -273,7 +274,7 @@ public sealed class NavField
                     ? 1.5f
                     : Clamp((dProbe - dHere) / radius, -1.5f, 1.5f);
 
-                if (TrySampleBelow(probe, out FloorSpan s))
+                if (TrySampleBelow(new Vector3(probe.X, probe.Y, feetZ), out FloorSpan s))
                 {
                     // Floor height relative to the bot's own feet, in step-heights. Positive = a step up.
                     // Scaled by StepHeight rather than normalised over the map, so "one step" is always 1.0
@@ -319,7 +320,8 @@ public sealed class NavField
         routeValid = useRoute;
         if (!useRoute) dHere = (origin - goal).Length();
 
-        float probeBelowZ = origin.Z + BotNavigation.StepHeight;
+        float feetZ = NavDistanceField.FeetResolution ? origin.Z - NavDistanceField.OriginAboveFloor : origin.Z;
+        float probeBelowZ = feetZ + BotNavigation.StepHeight;
         float probeAboveZ = origin.Z + BotNavigation.StepHeight * 2f;
 
         int wf = 0;

@@ -181,6 +181,7 @@ public sealed class NavDistanceField
 
                         int nStart = Start[ny * w + nx];
                         bool foundSameLevel = false;
+                        bool foundDropInCol = false;
 
                         for (int t = 0; t < col.Length; t++)
                         {
@@ -203,9 +204,10 @@ public sealed class NavDistanceField
                             costs.Add(horiz + climb + gap + hazard);
 
                             if (isSameLevel) foundSameLevel = true;
-                            else addedDrop = true;
+                            else foundDropInCol = true;
                         }
 
+                        if (foundDropInCol) addedDrop = true;
                         if (foundSameLevel) break;
                     }
                 }

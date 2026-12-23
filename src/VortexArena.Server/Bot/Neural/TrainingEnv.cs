@@ -455,7 +455,9 @@ public sealed class TrainingEnv
         (int warpDests, int warpSources) = NavDistanceField.RegisterWarps(_field, _features);
         if (_cfg.StuckReport)
             Log?.Invoke($"[warps] map={map.Name} destSpans={warpDests} ridingSpans={warpSources}");
-        _distance = dist;
+        // Astra #2: If this map has jump pads/teleporters/warpzones, rebuild agent 0's distance field AFTER
+        // RegisterWarps so agent 0 and fallback routes include warp transits just like agents 1..N.
+        _distance = warpSources > 0 ? NavDistanceField.Build(_field, target) : dist;
 
         _course = new CourseGenerator.Course { World = map.World, Spawn = spawn, Target = target };
 
@@ -776,7 +778,7 @@ public sealed class TrainingEnv
         {
             if (e.IsFreed || e is Player) continue;
             if (!GameWorld.IsProjectileClass(e.ClassName)) continue;
-            if (ReferenceEquals(e.Owner, owner))
+            if (ReferenceEquals(e.Owner, owner) || ReferenceEquals(e.ProjectileFirer, owner))
                 Api.Entities.Remove(e);
         }
     }
@@ -837,13 +839,16 @@ public sealed class TrainingEnv
         }
         if (!placed)
         {
-            // Last resort: place at episode course spawn and link cleanly.
+            // Last resort: validate and ground-settle at episode course spawn; link only if fallback settles cleanly.
             a.Spawn = _course.Spawn;
             a.Target = _course.Target;
             a.Distance = _distance;
-            a.Player.Origin = a.Spawn;
-            a.Player.OldOrigin = a.Spawn;
-            _world.ServerServices.ServerEntities.LinkPlayer(a.Player);
+            if (!PlaceAtSpawn(a.Player, a.Spawn, a.Target))
+            {
+                a.Player.Origin = a.Spawn;
+                a.Player.OldOrigin = a.Spawn;
+                _world.ServerServices.ServerEntities.LinkPlayer(a.Player);
+            }
         }
 
         a.Brain.Aim.ViewAngles = a.Player.ViewAngles;
@@ -1008,6 +1013,10 @@ public sealed class TrainingEnv
         bool checkStrictCadence = _evalPolicy is null && !ExtraCvars.ContainsKey("bot_neural_ticks_per_think");
         bool atWorldBoundary = _autoReset && _worldStep >= _cfg.MaxSteps;
 
+        // Astra #1/#6: in O5 auto-reset mode, perform terminal respawns for ALL agents first (pass 1) before
+        // building post-step/post-reset observations (pass 2), so no agent's trace fan sees a peer before respawn.
+        Span<bool> emitObs = stackalloc bool[_agents.Count];
+
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
@@ -1017,6 +1026,7 @@ public sealed class TrainingEnv
                 dones[i] = 1;
                 truncated[i] = 0;
                 observations.Slice(i * ObservationSize, ObservationSize).Clear();
+                emitObs[i] = false;
                 continue;
             }
 
@@ -1057,14 +1067,8 @@ public sealed class TrainingEnv
                     a.Done = true;
                     RecordCompletedAgent(a);
                     LogReachIfNeeded(a);
-
-                    // Astra #6: refresh corridor AFTER physics before building the emitted observation.
                     RefreshCorridor(a);
-                    // Emit true post-step observation for PPO timeout bootstrapping on truncated agents.
-                    if (_evalPolicy is null)
-                        a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
-                            a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
-                    a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
+                    emitObs[i] = true;
                 }
                 else if (terminal)
                 {
@@ -1075,22 +1079,15 @@ public sealed class TrainingEnv
                     truncated[i] = 0;
                     RecordCompletedAgent(a);
                     LogReachIfNeeded(a);
-
                     ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: _currentMap is null, respawnPlayer: true);
-                    a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
-                        a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
-                    a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
+                    emitObs[i] = true;
                 }
                 else
                 {
                     dones[i] = 0;
                     truncated[i] = 0;
-                    // Astra #6: refresh corridor AFTER physics so CorridorA/B match post-step origin & ribbon.
                     RefreshCorridor(a);
-                    if (_evalPolicy is null)
-                        a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
-                            a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
-                    a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
+                    emitObs[i] = true;
                 }
                 continue;
             }
@@ -1105,8 +1102,15 @@ public sealed class TrainingEnv
                 LogReachIfNeeded(a);
             }
 
-            // Astra #6: refresh corridor AFTER physics so emitted observations and next eval think stay in sync.
             RefreshCorridor(a);
+            emitObs[i] = true;
+        }
+
+        // Pass 2: build and emit observations once every resetting agent is at its final spawn.
+        for (int i = 0; i < _agents.Count; i++)
+        {
+            if (!emitObs[i]) continue;
+            Agent a = _agents[i];
             if (_evalPolicy is null)
                 a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
                     a.Player.ViewAngles, _world.Time, _cfg.TraceFan);

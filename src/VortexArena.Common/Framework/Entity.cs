@@ -92,6 +92,8 @@ public partial class Entity
     public DamageMode TakeDamage;
     public DeadFlag DeadState;
     public Entity? Owner, Enemy, GoalEntity, Aiment, Chain, DmgInflictor;
+    /// <summary>Immutable firer attribution retained even if <see cref="Owner"/> is cleared on projectile bounce.</summary>
+    public Entity? ProjectileFirer;
     public string Model = "", NetName = "", Target = "", Target2 = "", TargetName = "", Message = "";
     public int SpawnFlags, Items;
     public float Team, Frags;

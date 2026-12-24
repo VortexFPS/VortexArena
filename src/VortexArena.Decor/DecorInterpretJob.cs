@@ -17,10 +17,16 @@ public sealed class DecorInterpretJob
     public sealed record Result(VmapDocument Snapshot, InterpretedMap Map, string Fingerprint, Exception? Error);
 
     public DecorInterpretJob(VmapDocument source)
+        : this(VmapDocumentSnapshot.Capture(source))
     {
-        var snapshot = Capture(source);
+    }
+
+    public DecorInterpretJob(VmapDocumentSnapshot flat)
+    {
+        ArgumentNullException.ThrowIfNull(flat);
         _task = Task.Run(() =>
         {
+            VmapDocument snapshot = flat.Hydrate();
             try
             {
                 var map = MapInterpreter.Interpret(snapshot);
@@ -43,14 +49,7 @@ public sealed class DecorInterpretJob
 
     /// <summary>Copy the parts of a document that decoration reads. No live brush reaches a worker.</summary>
     internal static VmapDocument Capture(VmapDocument source)
-    {
-        var copy = new VmapDocument { Blocks = source.Blocks.Clone() };
-        foreach (var b in source.Brushes) copy.Brushes.Add(b.Clone());
-        foreach (var p in source.Patches) copy.Patches.Add(p.Clone());
-        foreach (var e in source.Entities) copy.Entities.Add(e.Clone());
-        copy.Decor.CopyFrom(source.Decor);
-        return copy;
-    }
+        => VmapDocumentSnapshot.Capture(source).Hydrate();
 
     /// <summary>
     /// A new copy after nothing but brushes and lights made from decorations changed. It shares the building with
@@ -61,11 +60,18 @@ public sealed class DecorInterpretJob
         var known = new Dictionary<int, VmapBrush>(earlier.Brushes.Count);
         foreach (var b in earlier.Brushes)
             if (!b.IsFromDecoration) known[b.Id] = b;
-        var copy = new VmapDocument { Blocks = earlier.Blocks };
+        var copy = new VmapDocument
+        {
+            FormatVersion = source.FormatVersion,
+            Manifest = source.Manifest.Clone(),
+            Blocks = earlier.Blocks,
+        };
         foreach (var b in source.Brushes)
             copy.Brushes.Add(!b.IsFromDecoration && known.TryGetValue(b.Id, out var same) ? same : b.Clone());
         copy.Patches.AddRange(earlier.Patches);
         foreach (var e in source.Entities) copy.Entities.Add(e.Clone());
+        foreach (var m in source.BlendMaps) copy.BlendMaps.Add(m.Clone());
+        foreach (var g in source.Groups) copy.Groups.Add(g.Clone());
         copy.Decor.CopyFrom(source.Decor);
         return copy;
     }

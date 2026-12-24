@@ -34,8 +34,13 @@ internal sealed partial class WeatherView : Node3D
     private readonly SplashLayer _splash = new();
     private readonly WeatherSound _sound = new();
     private int _ready, _readyFrames;
+    private bool _wasPreparing;
     private SkyExposure? _map;
     private ShelterTextures _shelter;
+
+    /// <summary>True while the load-time weather shader warmup frames (or the cleanup frame that hides
+    /// prepared layers when weather is off) are still pending.</summary>
+    public bool Preparing => _readyFrames > 0 || _wasPreparing;
 
     public override void _Ready()
     {
@@ -65,6 +70,7 @@ internal sealed partial class WeatherView : Node3D
         if (_ready != f.Quality)
             (_ready, _readyFrames) = (f.Quality, 3);
         bool prepare = f.Quality > 0 && _readyFrames > 0;
+        _wasPreparing = prepare;
         if (prepare)
         {
             _readyFrames--;

@@ -147,34 +147,109 @@ public partial class RadarPanel : HudPanel
 
     private bool HasMapBounds => MapMaxXY.X > MapMinXY.X && MapMaxXY.Y > MapMinXY.Y;
 
-    // DRAWFLAG_SCREEN uses (ONE_MINUS_DST_COLOR, ONE). RGB carries the radar foreground setting.
-    private const string MinimapShader = """
+    // DRAWFLAG_SCREEN uses (ONE_MINUS_DST_COLOR, ONE): out = dst + src * (1 - dst) = src + (1 - src) * dst.
+    // Implemented as two zero-copy hardware-blend quads inside the single 2D pass — eliminating BackBufferCopy
+    // and hint_screen_texture (which forced a full-screen Vulkan backbuffer copy + render-pass split every frame
+    // on all teamplay modes):
+    //   Pass 1 (blend_mul): output (1 - src, a = 1) -> dst' = (1 - src) * dst
+    //   Pass 2 (blend_add): output (src,     a = 1) -> dst'' = src + (1 - src) * dst = dst + src * (1 - dst).
+    private const string MinimapMulShader = """
         shader_type canvas_item;
-        render_mode blend_disabled, unshaded;
-        uniform sampler2D backdrop : hint_screen_texture, filter_nearest, repeat_disable;
+        render_mode blend_mul, unshaded;
         void fragment() {
-            vec3 dst = texture(backdrop, SCREEN_UV).rgb;
-            COLOR = vec4(dst + COLOR.rgb * (1.0 - dst), 1.0);
+            COLOR = vec4(1.0 - COLOR.rgb, 1.0);
         }
         """;
 
-    private static ShaderMaterial? s_minimapMaterial;
+    private const string MinimapAddShader = """
+        shader_type canvas_item;
+        render_mode blend_add, unshaded;
+        void fragment() {
+            COLOR = vec4(COLOR.rgb, 1.0);
+        }
+        """;
 
-    private static ShaderMaterial SharedMinimapMaterial()
-        => s_minimapMaterial ??= new ShaderMaterial { Shader = _sharedMinimapShader ??= new Shader { Code = MinimapShader } };
+    private static Shader? _sharedMinimapMulShader;
+    private static Shader? _sharedMinimapAddShader;
+    private static ShaderMaterial? s_minimapMulMaterial;
+    private static ShaderMaterial? s_minimapAddMaterial;
+
+    private static ShaderMaterial SharedMinimapMulMaterial()
+        => s_minimapMulMaterial ??= new ShaderMaterial { Shader = _sharedMinimapMulShader ??= new Shader { Code = MinimapMulShader } };
+
+    private static ShaderMaterial SharedMinimapAddMaterial()
+        => s_minimapAddMaterial ??= new ShaderMaterial { Shader = _sharedMinimapAddShader ??= new Shader { Code = MinimapAddShader } };
 
     private Control _minimapBackdrop = null!;
-    private BackBufferCopy _minimapCopy = null!;
+    private Control _minimapMulLayer = null!;
     private Control _minimapLayer = null!;
     private bool _showBackdrop;
-    private (Texture2D Texture, Vector2[] Points, Vector2[] Uvs, float Shade)? _minimapDraw;
+    private Vector2 _lastBackdropSize = new(-1f, -1f);
+    private float _lastBackdropAlpha = -1f;
+    private bool _lastBackdropMax;
+    private string? _lastBackdropBg;
+    private Color _lastBackdropColor;
 
-    private static Shader? _sharedMinimapShader;
+    private Texture2D? _minimapTex;
+    private float _minimapShade;
+    private bool _hasMinimapDraw;
+    private readonly Vector2[] _miniPts = new Vector2[4];
+    private readonly Vector2[] _miniUvs = new Vector2[4];
+    private readonly Color[] _miniCols = new Color[4];
+    // Batched triangle scratch for all Onslaught links (1 call) and all player arrows (22 DrawColoredPolygon -> 1 call).
+    private readonly System.Collections.Generic.List<Vector2> _polyVerts = new(128);
+    private readonly System.Collections.Generic.List<Color> _polyCols = new(128);
+    private readonly System.Collections.Generic.List<int> _polyIdx = new(192);
+
+    // Cached cvars refreshed only when MenuState.Cvars.ChangeVersion ticks.
+    private int _radarCvarVer = int.MinValue;
+    private int _cvRadarEnable = 1;
+    private float _cvVidConHeight = 600f;
+    private float _cvFgAlpha = 0.8f;
+    private int _cvRotation;
+    private int _cvMaxRotation = 1;
+    private bool _cvVFlipped;
+    private float _cvScale = 4096f;
+    private float _cvMaxScale = 8192f;
+    private int _cvZoomMode;
+    private int _cvMaxZoomMode = 3;
+
+    // Cached static radar textures (invalidated on map change / invalid GodotObject).
+    private string? _cachedMiniMapName;
+    private Texture2D? _cachedMiniTex;
+    private Texture2D? _cachedIcon1;
+    private Texture2D? _cachedIconGlow;
+    private Texture2D? _cachedPingTex;
+
+    private void RefreshRadarCvars()
+    {
+        int ver = Menu.MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _radarCvarVer)
+            return;
+        _radarCvarVer = ver;
+        _cvRadarEnable = Mathf.RoundToInt(GlobalF("hud_panel_radar", 1f));
+        _cvVidConHeight = GlobalF("vid_conheight", 600f);
+        float fg = CvarF("foreground_alpha", 1f);
+        _cvFgAlpha = (!float.IsFinite(fg) || fg <= 0f) ? 0.8f : fg;
+        float rot = CvarF("rotation", 0f);
+        _cvRotation = float.IsFinite(rot) ? (int)rot : 0;
+        float mrot = CvarF("maximized_rotation", 1f);
+        _cvMaxRotation = float.IsFinite(mrot) ? (int)mrot : 1;
+        _cvVFlipped = GlobalF("v_flipped", 0f) != 0f;
+        float sc = CvarF("scale", 4096f);
+        _cvScale = (float.IsFinite(sc) && sc > 0f) ? sc : 4096f;
+        float msc = CvarF("maximized_scale", 8192f);
+        _cvMaxScale = (float.IsFinite(msc) && msc > 0f) ? msc : _cvScale;
+        float zm = CvarF("zoommode", 0f);
+        _cvZoomMode = float.IsFinite(zm) ? (int)zm : 0;
+        float mzm = CvarF("maximized_zoommode", 3f);
+        _cvMaxZoomMode = float.IsFinite(mzm) ? (int)mzm : 3;
+    }
+
     internal static void PrimeShader()
     {
-        Shader s = _sharedMinimapShader ??= new Shader { Code = MinimapShader };
-        using var mat = new ShaderMaterial { Shader = s };
-        mat.SetShaderParameter("backdrop", default);
+        _ = SharedMinimapMulMaterial();
+        _ = SharedMinimapAddMaterial();
     }
     private Control _pingLayer = null!;
     private readonly System.Collections.Generic.List<(Rect2 Rect, Color Color)> _pingDraws = new();
@@ -191,16 +266,21 @@ public partial class RadarPanel : HudPanel
                     _maximized ? "border_default" : null);
         };
         AddChild(_minimapBackdrop);
-        _minimapCopy = new BackBufferCopy { ShowBehindParent = true, Visible = false };
-        AddChild(_minimapCopy);
+        _minimapMulLayer = new Control
+        {
+            MouseFilter = MouseFilterEnum.Ignore,
+            ShowBehindParent = true,
+            Visible = false,
+            Material = SharedMinimapMulMaterial(),
+        };
+        _minimapMulLayer.Draw += DrawMinimapMul;
+        AddChild(_minimapMulLayer);
         _minimapLayer = new Control
         {
             MouseFilter = MouseFilterEnum.Ignore,
             ShowBehindParent = true,
             Visible = false,
-            // Material (which declares hint_screen_texture) is attached only while visible so Godot's 2D
-            // renderer does not pay a full-screen backbuffer copy every frame when radar is hidden.
-            Material = null,
+            Material = SharedMinimapAddMaterial(),
         };
         _minimapLayer.Draw += DrawMinimap;
         AddChild(_minimapLayer);
@@ -280,7 +360,8 @@ public partial class RadarPanel : HudPanel
             return false;
         if (_maximized || IsConfiguring)
             return true;
-        int enable = Mathf.RoundToInt(GlobalF("hud_panel_radar", 1f));
+        RefreshRadarCvars();
+        int enable = _cvRadarEnable;
         return enable == 2 || (enable != 0 && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay);
     }
 
@@ -288,25 +369,47 @@ public partial class RadarPanel : HudPanel
     {
         using var scope = Client.FrameProfiler.Scope("hud.radar");
         _showBackdrop = false;
-        _minimapDraw = null;
+        _hasMinimapDraw = false;
         _pingDraws.Clear();
         _clickValid = false;
         DrawRadar();
 
-        // Keep child layers in sync even on early exits. Avoid detaching a live shader every frame.
-        _minimapBackdrop.Visible = _showBackdrop;
-        if (_showBackdrop) _minimapBackdrop.QueueRedraw();
-        _minimapCopy.Visible = _minimapLayer.Visible = _minimapDraw.HasValue;
-        if (_minimapDraw.HasValue)
+        // Keep child layers in sync even on early exits. Only redraw the static backdrop when its
+        // geometry, alpha, skin background, or color actually changed.
+        if (_minimapBackdrop.Visible != _showBackdrop)
         {
-            _minimapCopy.Rect = new Rect2(Vector2.Zero, Size);
-            _minimapLayer.Material ??= SharedMinimapMaterial();
+            _minimapBackdrop.Visible = _showBackdrop;
+            _lastBackdropAlpha = -1f;
+        }
+        if (_showBackdrop)
+        {
+            string bg = _maximized ? "border_default" : Cfg.Bg;
+            if (_lastBackdropSize != Size || MathF.Abs(_lastBackdropAlpha - LiveBgAlpha) > 0.001f
+                || _lastBackdropMax != _maximized || !string.Equals(_lastBackdropBg, bg, System.StringComparison.Ordinal)
+                || _lastBackdropColor != Cfg.BgColor)
+            {
+                _lastBackdropSize = Size;
+                _lastBackdropAlpha = LiveBgAlpha;
+                _lastBackdropMax = _maximized;
+                _lastBackdropBg = bg;
+                _lastBackdropColor = Cfg.BgColor;
+                _minimapBackdrop.QueueRedraw();
+            }
+        }
+        if (_minimapMulLayer.Visible != _hasMinimapDraw)
+            _minimapMulLayer.Visible = _hasMinimapDraw;
+        if (_minimapLayer.Visible != _hasMinimapDraw)
+            _minimapLayer.Visible = _hasMinimapDraw;
+        if (_hasMinimapDraw)
+        {
+            _minimapMulLayer.QueueRedraw();
             _minimapLayer.QueueRedraw();
         }
-        else if (_minimapLayer.Material is not null)
-            _minimapLayer.Material = null;
-        _pingLayer.Visible = _pingDraws.Count > 0;
-        if (_pingLayer.Visible) _pingLayer.QueueRedraw();
+        bool hasPings = _pingDraws.Count > 0;
+        if (_pingLayer.Visible != hasPings)
+            _pingLayer.Visible = hasPings;
+        if (hasPings)
+            _pingLayer.QueueRedraw();
     }
 
     private void DrawRadar()
@@ -315,13 +418,24 @@ public partial class RadarPanel : HudPanel
         if (net is null || !ShouldDrawInCurrentMode())
             return;
 
-        // Missing art suppresses the whole panel in play. The editor still shows its frame.
-        Texture2D? mini = string.IsNullOrEmpty(MapName) ? null
-            : TextureCache.Get(_radarPath) ?? TextureCache.Get(_miniPath);
-        if (!string.IsNullOrEmpty(MapName) && (mini is null || !HasMapBounds))
-            return;
+        RefreshRadarCvars();
 
-        float unit = Client.ShowNamesLayer.PixelsPerVirtualUnit(GetViewportRect().Size.Y, GlobalF("vid_conheight", 600f));
+        // Missing art suppresses the whole panel in play. The editor still shows its frame.
+        Texture2D? mini = null;
+        if (!string.IsNullOrEmpty(MapName))
+        {
+            if (!string.Equals(_cachedMiniMapName, MapName, System.StringComparison.Ordinal)
+                || (_cachedMiniTex is not null && !GodotObject.IsInstanceValid(_cachedMiniTex)))
+            {
+                _cachedMiniMapName = MapName;
+                _cachedMiniTex = TextureCache.Get(_radarPath) ?? TextureCache.Get(_miniPath);
+            }
+            mini = _cachedMiniTex;
+            if (mini is null || !HasMapBounds)
+                return;
+        }
+
+        float unit = Client.ShowNamesLayer.PixelsPerVirtualUnit(GetViewportRect().Size.Y, _cvVidConHeight);
         Vector2 center = Size * 0.5f;
         Vector2 size = Size - Vector2.One * (2f * Cfg.Padding * unit);
 
@@ -332,54 +446,23 @@ public partial class RadarPanel : HudPanel
         // ---- skin border frame (QC HUD_Panel_DrawBg → draw_BorderPicture). No-op when the panel's bg is "0". ----
         _showBackdrop = !IsConfiguring;
 
-        // QC teamradar_loadcvars: a foreground_alpha of 0 (or unset) defaults to 0.8 — match that faithfully so a
-        // skin that zeroes it still shows the radar rather than blanking. NaN/Inf cvars collapse to the default.
-        float fgCvar = CvarF("foreground_alpha", 1f);
-        if (!float.IsFinite(fgCvar) || fgCvar <= 0f)
-            fgCvar = 0.8f;
         float panelAlpha = Mathf.Clamp(LiveFgAlpha, 0f, 1f);
-        float fgAlpha = Mathf.Clamp(fgCvar, 0f, 1f) * panelAlpha;
+        float fgAlpha = Mathf.Clamp(_cvFgAlpha, 0f, 1f) * panelAlpha;
         if (panelAlpha <= 0.001f)
             return;
 
-        // ---- rotation (QC HUD_Radar_GetAngle) ----
-        // _rotation 0  → player-aligned: counter-rotate by the player's yaw so facing points up. QC returns
-        //                (view_angles.y - 90)·DEG2RAD — the -90 makes a player facing north (Quake yaw 90)
-        //                leave the map un-rotated, so their facing ends up "up" after the screen-Y flip below.
-        // _rotation !0 → fixed: lock the map to a cardinal (90°·rotation), independent of the player's facing.
-        // The view yaw is host-supplied each frame and could be uninitialised / NaN before the first net update;
-        // a NaN yaw would poison cos/sin and turn every blip into NaN. Sanitise it to a finite angle.
         float localYaw = float.IsFinite(LocalYawDegrees) ? LocalYawDegrees : 0f;
-        // QC teamradar_loadcvars: the maximized radar reads its own _maximized_rotation/_scale/_zoommode overrides.
-        float rotationCvar = _maximized ? CvarF("maximized_rotation", 1f) : CvarF("rotation", 0f);
-        int rotation = float.IsFinite(rotationCvar) ? (int)rotationCvar : 0;
+        int rotation = _maximized ? _cvMaxRotation : _cvRotation;
         float radarYawDeg = rotation != 0 ? 90f * rotation : localYaw - 90f;
 
-        // QC v_flipped (mirrored view): the radar X axis is mirrored too (teamradar_texcoord_to_2dcoord:
-        // `if(v_flipped) out.x = -out.x`, and draw_teamradar_player flips forward.x/right.x). We fold it into a
-        // ±1 X sign applied after the screen-Y flip so the map + every blip + every arrow stay consistent.
-        bool vFlipped = GlobalF("v_flipped", 0f) != 0f;
+        bool vFlipped = _cvVFlipped;
         float flipX = vFlipped ? -1f : 1f;
         float yawRad = Mathf.DegToRad(radarYawDeg);
         float cos = Mathf.Cos(-yawRad);
         float sin = Mathf.Sin(-yawRad);
 
-        // ---- zoom / scale (QC HUD_Radar_GetZoomFactor + teamradar_size blend, radar.qc:260-294) ----
-        // Base blends teamradar_size (PIXELS per world unit) between a "big" size (fit the whole arena in the
-        // radar) and a "normal" size (a fixed scale) by the zoom factor. Our world→screen transform multiplies
-        // the rotated world delta by `worldToPixels`, which IS Base's `teamradar_size`, so we reproduce the
-        // bigsize/normalsize math directly in px-per-unit rather than the old RangeUnits heuristic.
-        // QC teamradar_loadcvars maximized overrides: _maximized_scale / _maximized_zoommode replace the small ones.
-        float scale = CvarF("scale", 4096f);
-        if (_maximized)
-        {
-            float maximizedScale = CvarF("maximized_scale", 8192f);
-            if (float.IsFinite(maximizedScale) && maximizedScale > 0f)
-                scale = maximizedScale;
-        }
-        if (!float.IsFinite(scale) || scale <= 0f) scale = 4096f;
-        float zoomCvar = _maximized ? CvarF("maximized_zoommode", 3f) : CvarF("zoommode", 0f);
-        int zoommode = float.IsFinite(zoomCvar) ? (int)zoomCvar : 0;
+        float scale = _maximized ? _cvMaxScale : _cvScale;
+        int zoommode = _maximized ? _cvMaxZoomMode : _cvZoomMode;
         float zoomFactor = Mathf.Clamp(GetZoomFactor(zoommode), 0f, 1f);
         // QC HUD_Radar: the clickable spawn-selector forces the fit-arena view so the whole map is reachable and the
         // click→world inverse is well-defined (no per-player pan/zoom). Override after the zoommode resolve.
@@ -446,23 +529,27 @@ public partial class RadarPanel : HudPanel
         {
             // Draw just the raw map rectangle using its cropped UVs in the padded square image.
             Vector2 margin = (Vector2.One - mapSpan / pictureSpan) * 0.5f;
-            var pts = new[]
-            {
-                WorldToScreen(MapMinXY.X, MapMinXY.Y), WorldToScreen(MapMaxXY.X, MapMinXY.Y),
-                WorldToScreen(MapMaxXY.X, MapMaxXY.Y), WorldToScreen(MapMinXY.X, MapMaxXY.Y),
-            };
-            var uvs = new[]
-            {
-                new Vector2(margin.X, 1f - margin.Y), Vector2.One - margin,
-                new Vector2(1f - margin.X, margin.Y), margin,
-            };
+            _miniPts[0] = WorldToScreen(MapMinXY.X, MapMinXY.Y);
+            _miniPts[1] = WorldToScreen(MapMaxXY.X, MapMinXY.Y);
+            _miniPts[2] = WorldToScreen(MapMaxXY.X, MapMaxXY.Y);
+            _miniPts[3] = WorldToScreen(MapMinXY.X, MapMaxXY.Y);
+            _miniUvs[0] = new Vector2(margin.X, 1f - margin.Y);
+            _miniUvs[1] = Vector2.One - margin;
+            _miniUvs[2] = new Vector2(1f - margin.X, margin.Y);
+            _miniUvs[3] = margin;
             if (vFlipped)
             {
-                System.Array.Reverse(pts);
-                System.Array.Reverse(uvs);
+                (_miniPts[0], _miniPts[3]) = (_miniPts[3], _miniPts[0]);
+                (_miniPts[1], _miniPts[2]) = (_miniPts[2], _miniPts[1]);
+                (_miniUvs[0], _miniUvs[3]) = (_miniUvs[3], _miniUvs[0]);
+                (_miniUvs[1], _miniUvs[2]) = (_miniUvs[2], _miniUvs[1]);
             }
-            if (AllFinite(pts))
-                _minimapDraw = (mini, pts, uvs, fgAlpha);
+            if (AllFinite(_miniPts))
+            {
+                _minimapTex = mini;
+                _minimapShade = fgAlpha;
+                _hasMinimapDraw = true;
+            }
         }
         else
         {
@@ -473,8 +560,11 @@ public partial class RadarPanel : HudPanel
         // generator power-connection lines, drawn UNDER the player blips + objective icons (QC draws links before
         // the entcs players + icons). Each link is a quad between the two endpoints, colored at each end by that
         // end's palette color. ----
-        if (selfFinite)
+        if (selfFinite && net.RadarLinks.Count > 0)
         {
+            _polyVerts.Clear();
+            _polyCols.Clear();
+            _polyIdx.Clear();
             foreach (ClientNet.RadarLink link in net.RadarLinks)
             {
                 if (!float.IsFinite(link.A.X) || !float.IsFinite(link.A.Y) ||
@@ -488,8 +578,9 @@ public partial class RadarPanel : HudPanel
                 NVec3 end = Teams.ColormapPaletteColor(link.TeamB, now);
                 Color ca = new(start.X, start.Y, start.Z, panelAlpha);
                 Color cb = new(end.X, end.Y, end.Z, panelAlpha);
-                DrawLinkQuad(a, b, ca, cb, unit);
+                AppendLinkQuad(a, b, ca, cb, unit);
             }
+            FlushPolyBatch(ref _linkIdxBuf, ref _linkVertsBuf, ref _linkColsBuf);
         }
 
         if (selfFinite)
@@ -502,9 +593,17 @@ public partial class RadarPanel : HudPanel
             // Every core REGISTER_RADARICON resolves m_radaricon to 0/1, so the only sprite Base ever draws is
             // gfx/teamradar_icon_1 — there is no id-2 sprite. Size is NOT radius-relative.
             float iconPx = 8f * unit;
-            Texture2D? glow = Clickable ? TextureCache.Get("gfx/teamradar_icon_glow") : null;
+            Texture2D? glow = null;
+            if (Clickable)
+            {
+                if (_cachedIconGlow is null || !GodotObject.IsInstanceValid(_cachedIconGlow))
+                    _cachedIconGlow = TextureCache.Get("gfx/teamradar_icon_glow");
+                glow = _cachedIconGlow;
+            }
             float pulseSize = HasMapBounds ? worldToPixels * pictureSpan : iconPx;
-            Texture2D? icon = TextureCache.Get("gfx/teamradar_icon_1");
+            if (_cachedIcon1 is null || !GodotObject.IsInstanceValid(_cachedIcon1))
+                _cachedIcon1 = TextureCache.Get("gfx/teamradar_icon_1");
+            Texture2D? icon = _cachedIcon1;
             foreach (VortexArena.Common.Gameplay.Waypoints.WaypointNet wp in net.Waypoints)
             {
                 if (wp.RadarIcon <= 0)
@@ -521,11 +620,11 @@ public partial class RadarPanel : HudPanel
                     && _mousePanelPos.DistanceTo(op) < iconPx)
                 {
                     var gc = new Color(Mathf.Min(oc.R * 1.5f, 1f), Mathf.Min(oc.G * 1.5f, 1f), Mathf.Min(oc.B * 1.5f, 1f), panelAlpha);
-                    DrawTextureRect(glow, new Rect2(op - Vector2.One * iconPx, Vector2.One * (2f * iconPx)), false, gc);
+                    HudIconAtlas.DrawPic(this, glow, new Rect2(op - Vector2.One * iconPx, Vector2.One * (2f * iconPx)), gc);
                 }
                 var orect = new Rect2(op - new Vector2(iconPx, iconPx) * 0.5f, new Vector2(iconPx, iconPx));
                 if (icon is not null)
-                    DrawTextureRect(icon, orect, false, oc);
+                    HudIconAtlas.DrawPic(this, icon, orect, oc);
                 else
                     DrawRect(orect, oc); // fallback marker if the teamradar sprite is missing
 
@@ -540,7 +639,11 @@ public partial class RadarPanel : HudPanel
             }
         }
 
-        // Draw players over the objectives, and only when the server supplied private radar data.
+        // Draw all player arrows (remote contacts + local arrow on top) in ONE batched triangle array call
+        // instead of 2*N DrawColoredPolygon calls (22 Vulkan draws -> 1 draw in a 10-bot match).
+        _polyVerts.Clear();
+        _polyCols.Clear();
+        _polyIdx.Clear();
         if (selfFinite)
         {
             foreach (int id in net.RemoteIdKeys)
@@ -553,15 +656,9 @@ public partial class RadarPanel : HudPanel
                     origin = state.Origin;
                     angles = state.Angles;
                 }
-                DrawPlayerArrow(WorldToScreen(origin.X, origin.Y), angles.Y, radarYawDeg,
+                AppendPlayerArrow(WorldToScreen(origin.X, origin.Y), angles.Y, radarYawDeg,
                     TeamColor(state.Colormap), panelAlpha, unit, flipX);
             }
-        }
-
-        if (Clickable && selfFinite)
-        {
-            string prompt = net.Health <= 0 ? "Click to select spawn location" : "Click to select teleport destination";
-            DrawTextCentered(new Vector2(0, 4f), Size.X, prompt, new Color(1f, 1f, 1f, fgAlpha));
         }
 
         // Cache the live WorldToScreen parameters so HandleClick can invert the exact transform the user sees.
@@ -580,10 +677,7 @@ public partial class RadarPanel : HudPanel
             _clickValid = false;
         }
 
-        // Local player last, on top: a facing arrow (QC draws own player white at view_angles). QC draws it at the
-        // player's WORLD origin through the same transform, so once the big-zoom recentres on the map center the
-        // own arrow drifts off the panel center too. WorldToScreen(viewOrigin) reproduces that; with no
-        // recentering it lands exactly on center. Fall back to the panel center if the origin is non-finite.
+        // Local player last, on top: a facing arrow (QC draws own player white at view_angles).
         NVec3 playerOrigin = net.PredictedOrigin;
         if (net.SpectatingNetId != 0 && net.SampleRemote(net.SpectatingNetId, now, out NVec3 spectated, out _))
             playerOrigin = spectated;
@@ -594,48 +688,94 @@ public partial class RadarPanel : HudPanel
             if (float.IsFinite(lp.X) && float.IsFinite(lp.Y))
                 localPos = lp;
         }
-        DrawPlayerArrow(localPos, localYaw, radarYawDeg, LocalColorTint, panelAlpha, unit, flipX);
+        AppendPlayerArrow(localPos, localYaw, radarYawDeg, LocalColorTint, panelAlpha, unit, flipX);
+        FlushPolyBatch(ref _arrowIdxBuf, ref _arrowVertsBuf, ref _arrowColsBuf);
+
+        if (Clickable && selfFinite)
+        {
+            string prompt = net.Health <= 0 ? "Click to select spawn location" : "Click to select teleport destination";
+            DrawTextCentered(new Vector2(0, 4f), Size.X, prompt, new Color(1f, 1f, 1f, fgAlpha));
+        }
     }
 
     private void DrawRadarFallback(Vector2 size, float alpha)
     {
-        DrawRect(new Rect2(Vector2.Zero, size), WithAlpha(BackgroundColor, BackgroundColor.A * alpha / 0.9f));
+        HudIconAtlas.DrawSolidRect(this, new Rect2(Vector2.Zero, size), WithAlpha(BackgroundColor, BackgroundColor.A * alpha / 0.9f));
+    }
+
+    private void DrawMinimapMul()
+    {
+        if (!_hasMinimapDraw || _minimapTex is null)
+            return;
+        Color shade = new(_minimapShade, _minimapShade, _minimapShade, 1f);
+        _miniCols[0] = _miniCols[1] = _miniCols[2] = _miniCols[3] = shade;
+        _minimapMulLayer.DrawPolygon(_miniPts, _miniCols, _miniUvs, _minimapTex);
     }
 
     private void DrawMinimap()
     {
-        if (_minimapDraw is not { } draw)
+        if (!_hasMinimapDraw || _minimapTex is null)
             return;
-        Color shade = new(draw.Shade, draw.Shade, draw.Shade);
-        _minimapLayer.DrawPolygon(draw.Points, new[] { shade, shade, shade, shade }, draw.Uvs, draw.Texture);
+        Color shade = new(_minimapShade, _minimapShade, _minimapShade, 1f);
+        _miniCols[0] = _miniCols[1] = _miniCols[2] = _miniCols[3] = shade;
+        _minimapLayer.DrawPolygon(_miniPts, _miniCols, _miniUvs, _minimapTex);
     }
 
     private void DrawPingPulses()
     {
-        if (_pingDraws.Count == 0 || TextureCache.Get("gfx/teamradar_ping") is not { } texture)
+        if (_pingDraws.Count == 0)
+            return;
+        if (_cachedPingTex is null || !GodotObject.IsInstanceValid(_cachedPingTex))
+            _cachedPingTex = TextureCache.Get("gfx/teamradar_ping");
+        if (_cachedPingTex is not { } texture)
             return;
         foreach (var (rect, color) in _pingDraws)
-            _pingLayer.DrawTextureRect(texture, rect, false, color);
+            HudIconAtlas.DrawPic(_pingLayer, texture, rect, color);
     }
 
-    /// <summary>QC draw_teamradar_link: a connection line between two radar points as a thin 4-vertex quad, each
-    /// END tinted by its own team color (QC builds the quad with the two per-end colors). A ~2px-wide band along
-    /// the A→B direction so it reads on the rotated minimap; degenerate (zero-length) links are skipped.</summary>
-    private void DrawLinkQuad(Vector2 a, Vector2 b, Color colorA, Color colorB, float unit)
+    private int[] _linkIdxBuf = System.Array.Empty<int>();
+    private Vector2[] _linkVertsBuf = System.Array.Empty<Vector2>();
+    private Color[] _linkColsBuf = System.Array.Empty<Color>();
+    private int[] _arrowIdxBuf = System.Array.Empty<int>();
+    private Vector2[] _arrowVertsBuf = System.Array.Empty<Vector2>();
+    private Color[] _arrowColsBuf = System.Array.Empty<Color>();
+
+    private void FlushPolyBatch(ref int[] idxBuf, ref Vector2[] vertsBuf, ref Color[] colsBuf)
+    {
+        int ic = _polyIdx.Count;
+        int vc = _polyVerts.Count;
+        if (ic == 0 || vc == 0)
+            return;
+        if (idxBuf.Length != ic) idxBuf = new int[ic];
+        if (vertsBuf.Length != vc) vertsBuf = new Vector2[vc];
+        if (colsBuf.Length != vc) colsBuf = new Color[vc];
+        _polyIdx.CopyTo(idxBuf);
+        _polyVerts.CopyTo(vertsBuf);
+        _polyCols.CopyTo(colsBuf);
+        RenderingServer.CanvasItemAddTriangleArray(GetCanvasItem(), idxBuf, vertsBuf, colsBuf);
+        _polyVerts.Clear();
+        _polyCols.Clear();
+        _polyIdx.Clear();
+    }
+
+    private void AppendLinkQuad(Vector2 a, Vector2 b, Color colorA, Color colorB, float unit)
     {
         Vector2 dir = b - a;
         float len = dir.Length();
         if (len < 0.001f)
             return;
         Vector2 perp = new Vector2(-dir.Y, dir.X) * (unit / len); // half-width 1px → ~2px band (QC link thickness)
-        var pts = new Vector2[]
-        {
-            a - perp, b - perp, b + perp, a + perp,
-        };
-        // Two verts per end carry that end's color so the line gradients between the two team colors, like QC's
-        // per-end colormapPaletteColor quad.
-        var cols = new Color[] { colorA, colorB, colorB, colorA };
-        DrawPolygon(pts, cols);
+        int v = _polyVerts.Count;
+        _polyVerts.Add(a - perp);
+        _polyVerts.Add(b - perp);
+        _polyVerts.Add(b + perp);
+        _polyVerts.Add(a + perp);
+        _polyCols.Add(colorA);
+        _polyCols.Add(colorB);
+        _polyCols.Add(colorB);
+        _polyCols.Add(colorA);
+        _polyIdx.Add(v); _polyIdx.Add(v + 1); _polyIdx.Add(v + 2);
+        _polyIdx.Add(v); _polyIdx.Add(v + 2); _polyIdx.Add(v + 3);
     }
 
     /// <summary>True when every point is finite (guards the textured-quad / polygon draw against a NaN vertex).</summary>
@@ -668,59 +808,46 @@ public partial class RadarPanel : HudPanel
     /// angle. <paramref name="yawDeg"/> is the entity's Quake yaw; <paramref name="radarYawDeg"/> is the radar's
     /// rotation so the arrow points the right way on a rotated map.
     /// </summary>
-    private void DrawPlayerArrow(Vector2 pos, float yawDeg, float radarYawDeg, Color color, float alpha, float unit, float flipX)
+    private void AppendPlayerArrow(Vector2 pos, float yawDeg, float radarYawDeg, Color color, float alpha, float unit, float flipX)
     {
         if (alpha <= 0.001f)
             return;
-        // Defensive: the marker origin and the entity yaw both originate from interpolated net state and could be
-        // non-finite; either would feed NaN into the polygon vertices below and corrupt the draw call.
         if (!float.IsFinite(pos.X) || !float.IsFinite(pos.Y))
             return;
         if (!float.IsFinite(yawDeg)) yawDeg = 0f;
         if (!float.IsFinite(radarYawDeg)) radarYawDeg = 0f;
 
-        // QC draw_teamradar_player: MAKE_VECTORS(pangles - radar_angle), then forward.y *= -1 (screen-Y flip)
-        // and right = (-forward.y, forward.x). With Quake yaw 0 = +X (east) and pitch 0, AngleVectors gives
-        // forward = (cos(eyaw), sin(eyaw)); after the y-flip → (cos(eyaw), -sin(eyaw)) and right = (sin(eyaw),
-        // cos(eyaw)). eyaw = entity yaw minus the radar angle. The local player (yaw - radarYaw == 90) thus
-        // points straight up, exactly as QC draws own-player at view_angles on a (yaw-90)-rotated map.
         float screenYaw = Mathf.DegToRad(yawDeg - radarYawDeg);
         float c = Mathf.Cos(screenYaw), sn = Mathf.Sin(screenYaw);
         var forward = new Vector2(c, -sn);
         var right = new Vector2(sn, c);
-        // QC v_flipped: draw_teamradar_player negates forward.x and right.x (the X axis is mirrored).
         if (flipX < 0f) { forward.X = -forward.X; right.X = -right.X; }
 
-        // QC draws every player (incl. the local one) at the SAME fixed pixel size — no per-player scaling.
-        // Contrast backing quad (QC rgb2: white behind a colored arrow, black behind the white own-player), then
-        // the colored arrow on top. Exact QC vertex offsets: backing (3, 4, 2.5, 2), colored (2, 3, 2, 1).
         forward *= unit;
         right *= unit;
         Color contrast = IsNearWhite(color)
             ? new Color(0f, 0f, 0f, alpha)
             : new Color(1f, 1f, 1f, alpha);
-        DrawArrowQuad(pos, forward, right, 3f, 4f, 2.5f, 2f, contrast);
-        DrawArrowQuad(pos, forward, right, 2f, 3f, 2f, 1f, WithAlpha(color, alpha));
+        AppendArrowQuad(pos, forward, right, 3f, 4f, 2.5f, 2f, contrast);
+        AppendArrowQuad(pos, forward, right, 2f, 3f, 2f, 1f, WithAlpha(color, alpha));
     }
 
     /// <summary>The four-vertex kite the QC builds for a radar player: tip ahead, two wings to the sides-back, a
     /// tail behind — a chevron/arrowhead pointing along <paramref name="forward"/>.</summary>
-    private void DrawArrowQuad(Vector2 c, Vector2 forward, Vector2 right,
+    private void AppendArrowQuad(Vector2 c, Vector2 forward, Vector2 right,
         float tip, float wing, float wingBack, float tail, Color color)
     {
-        // Mirrors draw_teamradar_player's 4 R_PolygonVertex calls:
-        //   coord + forward*tip            (front tip)
-        //   coord + right*wing - forward*wingBack   (right wing, set back)
-        //   coord - forward*tail           (tail)
-        //   coord - right*wing - forward*wingBack   (left wing, set back)
-        var pts = new Vector2[]
-        {
-            c + forward * tip,
-            c + right * wing - forward * wingBack,
-            c - forward * tail,
-            c - right * wing - forward * wingBack,
-        };
-        DrawColoredPolygon(pts, color);
+        // Note: the kite is concave at the tail (p2 = c - forward*tail lies strictly inside the triangle
+        // (tip, rightWing, leftWing) when tail < wingBack), so split along the symmetry axis (p0 -> p2):
+        // (p0, p1, p2) + (p0, p2, p3) — exact match for Godot's ear-clipped concave polygon!
+        int v = _polyVerts.Count;
+        _polyVerts.Add(c + forward * tip);
+        _polyVerts.Add(c + right * wing - forward * wingBack);
+        _polyVerts.Add(c - forward * tail);
+        _polyVerts.Add(c - right * wing - forward * wingBack);
+        _polyCols.Add(color); _polyCols.Add(color); _polyCols.Add(color); _polyCols.Add(color);
+        _polyIdx.Add(v); _polyIdx.Add(v + 1); _polyIdx.Add(v + 2);
+        _polyIdx.Add(v); _polyIdx.Add(v + 2); _polyIdx.Add(v + 3);
     }
 
     private static Color TeamColor(int colormap)

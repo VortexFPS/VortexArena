@@ -198,6 +198,30 @@ public partial class Md3Morph : Node3D
     private MeshInstance3D _mesh = null!;
     private Node3D _tagsRoot = null!;
     private Md3Builder.SharedFrame0Geometry? _sharedFrame0;
+    private bool _surfaceOverridesActive;
+    private bool _surfacesMerged;
+
+    // GPU vertex-morph bracket cache for animated Md3Morph props (misc_gamemodel like runningmanctf's
+    // spinning relic.md3): eliminates 500x/sec ArrayMesh + 64KB vertex-array allocations and per-frame
+    // Vulkan buffer churn by caching immutable (frameA, frameB) bracket meshes and updating only morph_amount.
+    private sealed class GpuMorphSurface
+    {
+        public required Md3Surface Surface;
+        public required Vector3[] Positions;
+        public required Vector3[] Normals;
+        public required float[] CustomB0;
+        public required float[] CustomB1;
+        public required Godot.Collections.Array Arrays;
+        public ShaderMaterial? MorphMaterial;
+    }
+    private bool _gpuMorphChecked;
+    private bool _gpuMorphEnabled;
+    private List<GpuMorphSurface>? _gpuSurfaces;
+    private Dictionary<long, ArrayMesh>? _gpuBracketCache;
+    private ArrayMesh? _gpuScratchMesh;
+    private int _gpuLastBracketA = int.MinValue;
+    private int _gpuLastBracketB = int.MinValue;
+    private ArrayMesh? _privateCpuMesh;
 
     // Resolved per-surface materials (null = hidden via skin nodraw, surface skipped).
     // autospriteAxial: null = ordinary surface; false/true = the shader carries deformVertexes
@@ -476,14 +500,18 @@ public partial class Md3Morph : Node3D
     {
         if ((uint)surface >= (uint)_surfaces.Count)
             return;
+        _surfaceOverridesActive = true;
+        DisposeGpuMorphState();
         (Md3Surface s, Material? _, bool visible, bool? autosprite) = _surfaces[surface];
         _surfaces[surface] = (s, material, visible, autosprite);
         if (!visible || _mesh?.Mesh is not ArrayMesh mesh)
             return;
-        // Never mutate a shared cached frame-0 ArrayMesh; materialize a private mesh on first override.
-        if (_sharedFrame0 is not null && ReferenceEquals(mesh, _sharedFrame0.Mesh))
+        // Never mutate a shared or merged ArrayMesh; materialize a private per-surface mesh on first override.
+        if (_surfacesMerged || IqmBuilder.IsShared(mesh)
+            || (_sharedFrame0 is not null && ReferenceEquals(mesh, _sharedFrame0.Mesh)))
         {
             _sharedFrame0 = null;
+            _surfacesMerged = false;
             ApplyFrame(0, 0, 0f);
             return;
         }
@@ -503,7 +531,53 @@ public partial class Md3Morph : Node3D
     /// A statically-posed model (the common case) therefore never enters the process list at all.</summary>
     public override void _Ready() => SetProcess(_playing);
 
-    public override void _Process(double delta) => Advance(VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta));
+    public override void _ExitTree()
+    {
+        if (GodotObject.IsInstanceValid(_mesh) && _mesh.Mesh is { } cur && !IqmBuilder.IsShared(cur))
+            _mesh.Mesh = null;
+        DisposeGpuMorphState();
+        if (_privateCpuMesh is not null)
+        {
+            if (!IqmBuilder.IsShared(_privateCpuMesh))
+                _privateCpuMesh.Dispose();
+            _privateCpuMesh = null;
+        }
+    }
+
+    private void DisposeGpuMorphState()
+    {
+        if (_gpuBracketCache is not null)
+        {
+            foreach (ArrayMesh m in _gpuBracketCache.Values)
+                if (!ReferenceEquals(m, _gpuScratchMesh))
+                    m.Dispose();
+            _gpuBracketCache.Clear();
+            _gpuBracketCache = null;
+        }
+        _gpuScratchMesh?.Dispose();
+        _gpuScratchMesh = null;
+        if (_gpuSurfaces is not null)
+        {
+            for (int i = 0; i < _gpuSurfaces.Count; i++)
+            {
+                _gpuSurfaces[i].MorphMaterial?.Dispose();
+                _gpuSurfaces[i].MorphMaterial = null;
+                _gpuSurfaces[i].Arrays.Dispose();
+            }
+            _gpuSurfaces.Clear();
+            _gpuSurfaces = null;
+        }
+        _gpuMorphChecked = false;
+        _gpuMorphEnabled = false;
+        _gpuLastBracketA = int.MinValue;
+        _gpuLastBracketB = int.MinValue;
+    }
+
+    public override void _Process(double delta)
+    {
+        using (VortexArena.Game.Client.FrameProfiler.Scope("md3.morph"))
+            Advance(VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta));
+    }
 
     /// <summary>Advance the current clip's playhead and rebuild the morph mesh (call once per frame).</summary>
     public void Advance(float delta)
@@ -513,6 +587,7 @@ public partial class Md3Morph : Node3D
 
         _playhead += delta * _current.Fps * Math.Max(0f, TimeScale);
 
+        bool finishedNow = false;
         float span = _current.FrameCount;
         if (_playhead >= span)
         {
@@ -522,8 +597,13 @@ public partial class Md3Morph : Node3D
             {
                 _playhead = span - 0.0001f;
                 SetPlaying(false);
+                finishedNow = true;
             }
         }
+
+        // Apply the terminal pose of a non-looping clip once even while off-screen so it never freezes mid-clip.
+        if (!finishedNow && IsInsideTree() && !IsVisibleInTree())
+            return;
 
         int local0 = (int)MathF.Floor(_playhead);
         int local1 = _current.Loop ? (local0 + 1) % _current.FrameCount : Math.Min(local0 + 1, _current.FrameCount - 1);
@@ -589,77 +669,596 @@ public partial class Md3Morph : Node3D
         {
             if (shared.Mesh is { } cached && GodotObject.IsInstanceValid(cached))
             {
+                _gpuLastBracketA = int.MinValue;
+                _gpuLastBracketB = int.MinValue;
                 _mesh.Mesh = cached;
                 PoseTags(0, 0, 0f);
                 return;
             }
             if (shared.Surfaces is { } prepacked)
             {
-                var fastMesh = new ArrayMesh();
-                int sIdx = 0;
-                for (int i = 0; i < prepacked.Length; i++)
-                {
-                    Md3Builder.PreparedSurface ps = prepacked[i];
-                    if ((uint)ps.SurfaceIndex >= (uint)_surfaces.Count)
-                        continue;
-                    var (_, mat, vis, asAxial) = _surfaces[ps.SurfaceIndex];
-                    if (!vis)
-                        continue;
-
-                    var arrays = new Godot.Collections.Array();
-                    arrays.Resize((int)Mesh.ArrayType.Max);
-                    arrays[(int)Mesh.ArrayType.Vertex] = ps.Positions;
-                    arrays[(int)Mesh.ArrayType.Normal] = ps.Normals;
-                    arrays[(int)Mesh.ArrayType.TexUV] = ps.Uvs;
-                    arrays[(int)Mesh.ArrayType.Index] = ps.Indices;
-                    Mesh.ArrayFormat flags = 0;
-                    if (asAxial.HasValue && ps.Custom0 is not null && ps.Custom1 is not null)
-                    {
-                        arrays[(int)Mesh.ArrayType.Custom0] = ps.Custom0;
-                        arrays[(int)Mesh.ArrayType.Custom1] = ps.Custom1;
-                        flags = ps.Flags;
-                    }
-                    fastMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, flags);
-                    if (mat is not null)
-                        fastMesh.SurfaceSetMaterial(sIdx, mat);
-                    sIdx++;
-                }
+                var fastMesh = BuildPrepackedMesh(prepacked);
                 IqmBuilder.MarkShared(fastMesh);
                 shared.Mesh = fastMesh;
+                _gpuLastBracketA = int.MinValue;
+                _gpuLastBracketB = int.MinValue;
                 _mesh.Mesh = fastMesh;
                 PoseTags(0, 0, 0f);
                 return;
             }
         }
 
-        if (frameA == frameB && t <= 0f && _assets is not null)
+        if (frameA == frameB && t <= 0f && _assets is not null && !_surfaceOverridesActive)
         {
             ArrayMesh cachedMesh = _assets.GetOrBuildStaticMd3Mesh(_md3, _skin, frameA, withAutosprite: true,
                 () => BuildFrameMesh(frameA, frameA, 0f));
+            IqmBuilder.MarkShared(cachedMesh);
             if (frameA == 0 && _sharedFrame0 is { } shareTarget0)
-            {
-                IqmBuilder.MarkShared(cachedMesh);
                 shareTarget0.Mesh = cachedMesh;
-            }
+            _gpuLastBracketA = int.MinValue;
+            _gpuLastBracketB = int.MinValue;
             _mesh.Mesh = cachedMesh;
+        }
+        else if (TryApplyFrameGpu(frameA, frameB, t))
+        {
+            // GPU vertex-morph updated morph_amount (and cached bracket mesh on frame transitions).
         }
         else
         {
+            _gpuLastBracketA = int.MinValue;
+            _gpuLastBracketB = int.MinValue;
             ArrayMesh built = BuildFrameMesh(frameA, frameB, t);
-            if (frameA == 0 && frameB == 0 && t == 0f && _sharedFrame0 is { } shareTarget)
+            if (frameA == 0 && frameB == 0 && t == 0f && _sharedFrame0 is { } shareTarget && !_surfaceOverridesActive)
             {
                 IqmBuilder.MarkShared(built);
                 shareTarget.Mesh = built;
+                _mesh.Mesh = built;
             }
-            _mesh.Mesh = built;
+            else
+            {
+                ArrayMesh? prev = _privateCpuMesh;
+                _privateCpuMesh = built;
+                _mesh.Mesh = built;
+                if (prev is not null && !ReferenceEquals(prev, built) && !IqmBuilder.IsShared(prev))
+                    prev.Dispose();
+            }
         }
 
         PoseTags(frameA, frameB, t);
     }
 
+    private bool TryApplyFrameGpu(int frameA, int frameB, float t)
+    {
+        if (_surfaceOverridesActive)
+            return false;
+        if (!_gpuMorphChecked)
+        {
+            _gpuMorphChecked = true;
+            _gpuMorphEnabled = InitGpuMorphSurfaces();
+        }
+        if (!_gpuMorphEnabled || _gpuSurfaces is null || _gpuSurfaces.Count == 0)
+            return false;
+
+        const int MaxCachedBrackets = 16;
+        bool bracketChanged = _gpuLastBracketA != frameA || _gpuLastBracketB != frameB;
+        if (bracketChanged)
+        {
+            long key = ((long)frameA << 32) | (uint)frameB;
+            _gpuBracketCache ??= new Dictionary<long, ArrayMesh>(Math.Clamp(_md3.FrameCount, 4, MaxCachedBrackets));
+            if (!_gpuBracketCache.TryGetValue(key, out ArrayMesh? bracketMesh) || !GodotObject.IsInstanceValid(bracketMesh))
+            {
+                if (_gpuBracketCache.Count < MaxCachedBrackets)
+                {
+                    bracketMesh = new ArrayMesh { ResourceName = $"Md3MorphProp_{frameA}_{frameB}" };
+                    _gpuBracketCache[key] = bracketMesh;
+                }
+                else
+                {
+                    _gpuScratchMesh ??= new ArrayMesh { ResourceName = "Md3MorphPropScratch" };
+                    bracketMesh = _gpuScratchMesh;
+                    bracketMesh.ClearSurfaces();
+                }
+
+                const uint customFmt =
+                    ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+                    | (uint)Mesh.ArrayFormat.FormatCustom0
+                    | ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+                    | (uint)Mesh.ArrayFormat.FormatCustom1;
+
+                int surfaceIndex = 0;
+                for (int i = 0; i < _gpuSurfaces.Count; i++)
+                {
+                    GpuMorphSurface sb = _gpuSurfaces[i];
+                    Md3Surface surface = sb.Surface;
+                    int vcount = surface.VertexCount;
+                    int fa = Math.Clamp(frameA, 0, surface.FrameVertices.Length - 1);
+                    int fb = Math.Clamp(frameB, 0, surface.FrameVertices.Length - 1);
+                    Md3Vertex[] va = surface.FrameVertices[fa];
+                    Md3Vertex[] vb = surface.FrameVertices[fb];
+                    if (va.Length < vcount || vb.Length < vcount)
+                        continue;
+
+                    Vector3[] positions = sb.Positions;
+                    Vector3[] normals = sb.Normals;
+                    float[] cb0 = sb.CustomB0;
+                    float[] cb1 = sb.CustomB1;
+                    for (int v = 0; v < vcount; v++)
+                    {
+                        positions[v] = Coords.ToGodot(va[v].Position);
+                        Vector3 gnA = Coords.ToGodot(va[v].Normal);
+                        normals[v] = gnA.LengthSquared() > 1e-8f ? gnA.Normalized() : Vector3.Up;
+
+                        Vector3 pB = Coords.ToGodot(vb[v].Position);
+                        Vector3 gnB = Coords.ToGodot(vb[v].Normal);
+                        Vector3 nB = gnB.LengthSquared() > 1e-8f ? gnB.Normalized() : Vector3.Up;
+                        int o = v * 4;
+                        cb0[o] = pB.X; cb0[o + 1] = pB.Y; cb0[o + 2] = pB.Z; cb0[o + 3] = 0f;
+                        cb1[o] = nB.X; cb1[o + 1] = nB.Y; cb1[o + 2] = nB.Z; cb1[o + 3] = 0f;
+                    }
+
+                    sb.Arrays[(int)Mesh.ArrayType.Vertex] = positions;
+                    sb.Arrays[(int)Mesh.ArrayType.Normal] = normals;
+                    sb.Arrays[(int)Mesh.ArrayType.Custom0] = cb0;
+                    sb.Arrays[(int)Mesh.ArrayType.Custom1] = cb1;
+
+                    bracketMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, sb.Arrays, (Mesh.ArrayFormat)customFmt);
+                    if (sb.MorphMaterial is not null)
+                        bracketMesh.SurfaceSetMaterial(surfaceIndex, sb.MorphMaterial);
+                    surfaceIndex++;
+                }
+            }
+
+            if (!ReferenceEquals(_mesh.Mesh, bracketMesh))
+                _mesh.Mesh = bracketMesh;
+            _gpuLastBracketA = frameA;
+            _gpuLastBracketB = frameB;
+        }
+
+        for (int i = 0; i < _gpuSurfaces.Count; i++)
+            _gpuSurfaces[i].MorphMaterial?.SetShaderParameter(Md3MorphShader.MorphAmountUniform, t);
+        return true;
+    }
+
+    private bool InitGpuMorphSurfaces()
+    {
+        if (DisplayServer.GetName() == "headless")
+            return false;
+        if (VortexArena.Common.Services.Api.Services is not null)
+        {
+            string raw = VortexArena.Common.Services.Api.Cvars.GetString("cl_gpu_morph");
+            if (!string.IsNullOrWhiteSpace(raw) && VortexArena.Common.Services.Api.Cvars.GetFloat("cl_gpu_morph") == 0f)
+                return false;
+        }
+
+        int drawableCount = 0;
+        for (int i = 0; i < _surfaces.Count; i++)
+        {
+            var (surface, material, visible, autospriteAxial) = _surfaces[i];
+            if (!visible || surface.VertexCount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0)
+                continue;
+            if (autospriteAxial.HasValue)
+                return false;
+            if (material is null)
+            {
+                drawableCount++;
+                continue;
+            }
+            if (material is StandardMaterial3D std && IsGpuMorphCompatibleStandardMaterial(std))
+            {
+                drawableCount++;
+                continue;
+            }
+            if (material is ShaderMaterial sm && sm.Shader is Shader sh && ShaderCompiler.HasMorphAmount(sh))
+            {
+                drawableCount++;
+                continue;
+            }
+            return false;
+        }
+        if (drawableCount == 0)
+            return false;
+
+        _gpuSurfaces = new List<GpuMorphSurface>(drawableCount);
+        for (int i = 0; i < _surfaces.Count; i++)
+        {
+            var (surface, material, visible, _) = _surfaces[i];
+            if (!visible || surface.VertexCount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0)
+                continue;
+
+            int vcount = surface.VertexCount;
+            var uvs = new Vector2[vcount];
+            for (int v = 0; v < vcount; v++)
+                uvs[v] = v < surface.TexCoords.Length
+                    ? new Vector2(surface.TexCoords[v].X, surface.TexCoords[v].Y)
+                    : Vector2.Zero;
+
+            var indices = new int[surface.Triangles.Length];
+            for (int k = 0; k < surface.Triangles.Length; k++)
+            {
+                int idx = surface.Triangles[k];
+                indices[k] = (idx >= 0 && idx < vcount) ? idx : 0;
+            }
+
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.TexUV] = uvs;
+            arrays[(int)Mesh.ArrayType.Index] = indices;
+
+            ShaderMaterial morphMat = material is ShaderMaterial existingSm
+                ? (ShaderMaterial)existingSm.Duplicate()
+                : WrapStandardMorphMaterial(material as StandardMaterial3D);
+
+            _gpuSurfaces.Add(new GpuMorphSurface
+            {
+                Surface = surface,
+                Positions = new Vector3[vcount],
+                Normals = new Vector3[vcount],
+                CustomB0 = new float[vcount * 4],
+                CustomB1 = new float[vcount * 4],
+                Arrays = arrays,
+                MorphMaterial = morphMat,
+            });
+        }
+        return true;
+    }
+
+    /// <summary>Only wrap <see cref="StandardMaterial3D"/> into <see cref="Md3MorphShader"/> when every
+    /// configured material feature is faithfully represented by the morph shader (preserving normal maps,
+    /// transparency, tint, metallic, unshaded, and custom culling on the fallback path).</summary>
+    private static bool IsGpuMorphCompatibleStandardMaterial(StandardMaterial3D s)
+        => s.NormalEnabled == false
+        && s.NormalTexture is null
+        && s.Transparency == BaseMaterial3D.TransparencyEnum.Disabled
+        && s.BlendMode == BaseMaterial3D.BlendModeEnum.Mix
+        && s.CullMode == BaseMaterial3D.CullModeEnum.Back
+        && s.ShadingMode == BaseMaterial3D.ShadingModeEnum.PerPixel
+        && s.Metallic <= 0.001f
+        && s.AlbedoColor == Colors.White
+        && !s.VertexColorUseAsAlbedo
+        && !s.NoDepthTest;
+
+    private static ShaderMaterial WrapStandardMorphMaterial(StandardMaterial3D? source)
+    {
+        var mat = new ShaderMaterial { Shader = Md3MorphShader.Shader };
+        if (source is not null)
+        {
+            mat.SetShaderParameter(Md3MorphShader.AlbedoUniform, source.AlbedoTexture);
+            if (source.RoughnessTexture is not null)
+            {
+                mat.SetShaderParameter(Md3MorphShader.GlossUniform, source.RoughnessTexture);
+                mat.SetShaderParameter(Md3MorphShader.HasGlossUniform, true);
+            }
+            if (source.EmissionEnabled && source.EmissionTexture is not null)
+            {
+                mat.SetShaderParameter(Md3MorphShader.GlowUniform, source.EmissionTexture);
+                mat.SetShaderParameter(Md3MorphShader.HasGlowUniform, true);
+            }
+        }
+        return mat;
+    }
+
+    private ArrayMesh BuildPrepackedMesh(Md3Builder.PreparedSurface[] prepacked)
+    {
+        var fastMesh = new ArrayMesh();
+        // Merge duplicate (Material, Flags) surfaces when textured and not per-surface overridden.
+        bool canMerge = _assets is not null && !_surfaceOverridesActive && prepacked.Length > 1;
+        bool hasDup = false;
+        if (canMerge)
+        {
+            for (int i = 0; i < prepacked.Length && !hasDup; i++)
+            {
+                Md3Builder.PreparedSurface pi = prepacked[i];
+                if ((uint)pi.SurfaceIndex >= (uint)_surfaces.Count) continue;
+                var (_, mi, vi, asI) = _surfaces[pi.SurfaceIndex];
+                if (!vi || mi is null) continue;
+                Mesh.ArrayFormat fi = (asI.HasValue && pi.Custom0 is not null && pi.Custom1 is not null) ? pi.Flags : 0;
+                for (int j = i + 1; j < prepacked.Length; j++)
+                {
+                    Md3Builder.PreparedSurface pj = prepacked[j];
+                    if ((uint)pj.SurfaceIndex >= (uint)_surfaces.Count) continue;
+                    var (_, mj, vj, asJ) = _surfaces[pj.SurfaceIndex];
+                    if (!vj || !ReferenceEquals(mi, mj)) continue;
+                    Mesh.ArrayFormat fj = (asJ.HasValue && pj.Custom0 is not null && pj.Custom1 is not null) ? pj.Flags : 0;
+                    if (fi == fj) { hasDup = true; break; }
+                }
+            }
+        }
+
+        if (hasDup)
+        {
+            _surfacesMerged = true;
+            var emitted = new bool[prepacked.Length];
+            int sIdx = 0;
+            for (int i = 0; i < prepacked.Length; i++)
+            {
+                if (emitted[i]) continue;
+                Md3Builder.PreparedSurface pi = prepacked[i];
+                if ((uint)pi.SurfaceIndex >= (uint)_surfaces.Count) continue;
+                var (_, mat, vis, asI) = _surfaces[pi.SurfaceIndex];
+                if (!vis) continue;
+                emitted[i] = true;
+                bool hasCustom = asI.HasValue && pi.Custom0 is not null && pi.Custom1 is not null;
+                Mesh.ArrayFormat flags = hasCustom ? pi.Flags : 0;
+
+                int totalV = pi.Positions.Length;
+                int totalI = pi.Indices.Length;
+                int groupCount = 1;
+                if (mat is not null)
+                {
+                    for (int j = i + 1; j < prepacked.Length; j++)
+                    {
+                        if (emitted[j]) continue;
+                        Md3Builder.PreparedSurface pj = prepacked[j];
+                        if ((uint)pj.SurfaceIndex >= (uint)_surfaces.Count) continue;
+                        var (_, mj, vj, asJ) = _surfaces[pj.SurfaceIndex];
+                        if (!vj || !ReferenceEquals(mat, mj)) continue;
+                        Mesh.ArrayFormat fj = (asJ.HasValue && pj.Custom0 is not null && pj.Custom1 is not null) ? pj.Flags : 0;
+                        if (fj != flags) continue;
+                        totalV += pj.Positions.Length;
+                        totalI += pj.Indices.Length;
+                        groupCount++;
+                    }
+                }
+
+                var arrays = new Godot.Collections.Array();
+                arrays.Resize((int)Mesh.ArrayType.Max);
+                if (groupCount == 1)
+                {
+                    arrays[(int)Mesh.ArrayType.Vertex] = pi.Positions;
+                    arrays[(int)Mesh.ArrayType.Normal] = pi.Normals;
+                    arrays[(int)Mesh.ArrayType.TexUV] = pi.Uvs;
+                    arrays[(int)Mesh.ArrayType.Index] = pi.Indices;
+                    if (hasCustom)
+                    {
+                        arrays[(int)Mesh.ArrayType.Custom0] = pi.Custom0!;
+                        arrays[(int)Mesh.ArrayType.Custom1] = pi.Custom1!;
+                    }
+                }
+                else
+                {
+                    var positions = new Vector3[totalV];
+                    var normals = new Vector3[totalV];
+                    var uvs = new Vector2[totalV];
+                    var indices = new int[totalI];
+                    float[]? c0 = hasCustom ? new float[totalV * 4] : null;
+                    float[]? c1 = hasCustom ? new float[totalV * 4] : null;
+                    int vBase = 0;
+                    int iBase = 0;
+                    for (int j = i; j < prepacked.Length; j++)
+                    {
+                        Md3Builder.PreparedSurface pj = prepacked[j];
+                        if (j != i)
+                        {
+                            if (emitted[j] || (uint)pj.SurfaceIndex >= (uint)_surfaces.Count) continue;
+                            var (_, mj, vj, asJ) = _surfaces[pj.SurfaceIndex];
+                            if (!vj || !ReferenceEquals(mat, mj)) continue;
+                            Mesh.ArrayFormat fj = (asJ.HasValue && pj.Custom0 is not null && pj.Custom1 is not null) ? pj.Flags : 0;
+                            if (fj != flags) continue;
+                            emitted[j] = true;
+                        }
+                        Array.Copy(pj.Positions, 0, positions, vBase, pj.Positions.Length);
+                        Array.Copy(pj.Normals, 0, normals, vBase, pj.Normals.Length);
+                        Array.Copy(pj.Uvs, 0, uvs, vBase, pj.Uvs.Length);
+                        int[] pIdx = pj.Indices;
+                        for (int k = 0; k < pIdx.Length; k++)
+                            indices[iBase + k] = vBase + pIdx[k];
+                        if (hasCustom)
+                        {
+                            Array.Copy(pj.Custom0!, 0, c0!, vBase * 4, pj.Positions.Length * 4);
+                            Array.Copy(pj.Custom1!, 0, c1!, vBase * 4, pj.Positions.Length * 4);
+                        }
+                        vBase += pj.Positions.Length;
+                        iBase += pIdx.Length;
+                    }
+                    arrays[(int)Mesh.ArrayType.Vertex] = positions;
+                    arrays[(int)Mesh.ArrayType.Normal] = normals;
+                    arrays[(int)Mesh.ArrayType.TexUV] = uvs;
+                    arrays[(int)Mesh.ArrayType.Index] = indices;
+                    if (hasCustom)
+                    {
+                        arrays[(int)Mesh.ArrayType.Custom0] = c0!;
+                        arrays[(int)Mesh.ArrayType.Custom1] = c1!;
+                    }
+                }
+                fastMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, flags);
+                if (mat is not null)
+                    fastMesh.SurfaceSetMaterial(sIdx, mat);
+                sIdx++;
+            }
+            return fastMesh;
+        }
+
+        int sIdxSingle = 0;
+        for (int i = 0; i < prepacked.Length; i++)
+        {
+            Md3Builder.PreparedSurface ps = prepacked[i];
+            if ((uint)ps.SurfaceIndex >= (uint)_surfaces.Count)
+                continue;
+            var (_, mat, vis, asAxial) = _surfaces[ps.SurfaceIndex];
+            if (!vis)
+                continue;
+
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = ps.Positions;
+            arrays[(int)Mesh.ArrayType.Normal] = ps.Normals;
+            arrays[(int)Mesh.ArrayType.TexUV] = ps.Uvs;
+            arrays[(int)Mesh.ArrayType.Index] = ps.Indices;
+            Mesh.ArrayFormat flags = 0;
+            if (asAxial.HasValue && ps.Custom0 is not null && ps.Custom1 is not null)
+            {
+                arrays[(int)Mesh.ArrayType.Custom0] = ps.Custom0;
+                arrays[(int)Mesh.ArrayType.Custom1] = ps.Custom1;
+                flags = ps.Flags;
+            }
+            fastMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, flags);
+            if (mat is not null)
+                fastMesh.SurfaceSetMaterial(sIdxSingle, mat);
+            sIdxSingle++;
+        }
+        return fastMesh;
+    }
+
     private ArrayMesh BuildFrameMesh(int frameA, int frameB, float t)
     {
         var mesh = new ArrayMesh();
+        // Fast check for duplicate (Material, autospriteAxial) surfaces when textured and not overridden.
+        if (_assets is not null && !_surfaceOverridesActive && _surfaces.Count > 1)
+        {
+            bool hasDup = false;
+            for (int i = 0; i < _surfaces.Count && !hasDup; i++)
+            {
+                var (si, mi, vi, asI) = _surfaces[i];
+                if (!vi || mi is null || si.VertexCount <= 0 || si.Triangles.Length == 0 || si.FrameVertices.Length == 0)
+                    continue;
+                for (int j = i + 1; j < _surfaces.Count; j++)
+                {
+                    var (sj, mj, vj, asJ) = _surfaces[j];
+                    if (!vj || !ReferenceEquals(mi, mj) || asI != asJ
+                        || sj.VertexCount <= 0 || sj.Triangles.Length == 0 || sj.FrameVertices.Length == 0)
+                        continue;
+                    hasDup = true;
+                    break;
+                }
+            }
+
+            if (hasDup)
+            {
+                _surfacesMerged = true;
+                var built = new List<(Vector3[] Pos, Vector3[] Norm, Vector2[] Uv, int[] Idx, float[]? C0, float[]? C1, Mesh.ArrayFormat Flags, Material? Mat)>(_surfaces.Count);
+                foreach ((Md3Surface surface, Material? material, bool visible, bool? autospriteAxial) in _surfaces)
+                {
+                    if (!visible) continue;
+                    int vcount = surface.VertexCount;
+                    if (vcount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0) continue;
+                    int fa = Math.Clamp(frameA, 0, surface.FrameVertices.Length - 1);
+                    int fb = Math.Clamp(frameB, 0, surface.FrameVertices.Length - 1);
+                    Md3Vertex[] va = surface.FrameVertices[fa];
+                    Md3Vertex[] vb = surface.FrameVertices[fb];
+                    if (va.Length < vcount || vb.Length < vcount) continue;
+
+                    var positions = new Vector3[vcount];
+                    var normals = new Vector3[vcount];
+                    var uvs = new Vector2[vcount];
+                    System.Numerics.Vector3[]? qpos = autospriteAxial != null ? new System.Numerics.Vector3[vcount] : null;
+                    bool morph = fa != fb && t > 0f;
+                    for (int v = 0; v < vcount; v++)
+                    {
+                        System.Numerics.Vector3 p = morph ? System.Numerics.Vector3.Lerp(va[v].Position, vb[v].Position, t) : va[v].Position;
+                        System.Numerics.Vector3 nrm = morph ? System.Numerics.Vector3.Lerp(va[v].Normal, vb[v].Normal, t) : va[v].Normal;
+                        if (qpos != null) qpos[v] = p;
+                        positions[v] = Coords.ToGodot(p);
+                        Vector3 gn = Coords.ToGodot(nrm);
+                        normals[v] = gn.LengthSquared() > 1e-8f ? gn.Normalized() : Vector3.Up;
+                        uvs[v] = v < surface.TexCoords.Length
+                            ? new Vector2(surface.TexCoords[v].X, surface.TexCoords[v].Y)
+                            : Vector2.Zero;
+                    }
+                    var indices = new int[surface.Triangles.Length];
+                    for (int i = 0; i < surface.Triangles.Length; i++)
+                    {
+                        int idx = surface.Triangles[i];
+                        indices[i] = (idx >= 0 && idx < vcount) ? idx : 0;
+                    }
+                    float[]? c0 = null, c1 = null;
+                    Mesh.ArrayFormat flags = 0;
+                    if (qpos != null && BakeAutospriteCustoms(surface, qpos, autospriteAxial!.Value) is (float[] bc0, float[] bc1))
+                    {
+                        c0 = bc0;
+                        c1 = bc1;
+                        flags = (Mesh.ArrayFormat)(
+                            ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift) |
+                            ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift));
+                    }
+                    built.Add((positions, normals, uvs, indices, c0, c1, flags, material));
+                }
+
+                var emitted = new bool[built.Count];
+                int mergedIndex = 0;
+                for (int i = 0; i < built.Count; i++)
+                {
+                    if (emitted[i]) continue;
+                    emitted[i] = true;
+                    var bi = built[i];
+                    int totalV = bi.Pos.Length;
+                    int totalI = bi.Idx.Length;
+                    int groupCount = 1;
+                    if (bi.Mat is not null)
+                    {
+                        for (int j = i + 1; j < built.Count; j++)
+                        {
+                            if (!emitted[j] && ReferenceEquals(built[j].Mat, bi.Mat) && built[j].Flags == bi.Flags)
+                            {
+                                totalV += built[j].Pos.Length;
+                                totalI += built[j].Idx.Length;
+                                groupCount++;
+                            }
+                        }
+                    }
+
+                    var arrays = new Godot.Collections.Array();
+                    arrays.Resize((int)Mesh.ArrayType.Max);
+                    if (groupCount == 1)
+                    {
+                        arrays[(int)Mesh.ArrayType.Vertex] = bi.Pos;
+                        arrays[(int)Mesh.ArrayType.Normal] = bi.Norm;
+                        arrays[(int)Mesh.ArrayType.TexUV] = bi.Uv;
+                        arrays[(int)Mesh.ArrayType.Index] = bi.Idx;
+                        if (bi.C0 is not null && bi.C1 is not null)
+                        {
+                            arrays[(int)Mesh.ArrayType.Custom0] = bi.C0;
+                            arrays[(int)Mesh.ArrayType.Custom1] = bi.C1;
+                        }
+                    }
+                    else
+                    {
+                        bool hasCustom = bi.C0 is not null && bi.C1 is not null;
+                        var positions = new Vector3[totalV];
+                        var normals = new Vector3[totalV];
+                        var uvs = new Vector2[totalV];
+                        var indices = new int[totalI];
+                        float[]? c0 = hasCustom ? new float[totalV * 4] : null;
+                        float[]? c1 = hasCustom ? new float[totalV * 4] : null;
+                        int vBase = 0;
+                        int iBase = 0;
+                        for (int j = i; j < built.Count; j++)
+                        {
+                            if (j != i && (emitted[j] || !ReferenceEquals(built[j].Mat, bi.Mat) || built[j].Flags != bi.Flags))
+                                continue;
+                            emitted[j] = true;
+                            var bj = built[j];
+                            Array.Copy(bj.Pos, 0, positions, vBase, bj.Pos.Length);
+                            Array.Copy(bj.Norm, 0, normals, vBase, bj.Norm.Length);
+                            Array.Copy(bj.Uv, 0, uvs, vBase, bj.Uv.Length);
+                            for (int k = 0; k < bj.Idx.Length; k++)
+                                indices[iBase + k] = vBase + bj.Idx[k];
+                            if (hasCustom)
+                            {
+                                Array.Copy(bj.C0!, 0, c0!, vBase * 4, bj.Pos.Length * 4);
+                                Array.Copy(bj.C1!, 0, c1!, vBase * 4, bj.Pos.Length * 4);
+                            }
+                            vBase += bj.Pos.Length;
+                            iBase += bj.Idx.Length;
+                        }
+                        arrays[(int)Mesh.ArrayType.Vertex] = positions;
+                        arrays[(int)Mesh.ArrayType.Normal] = normals;
+                        arrays[(int)Mesh.ArrayType.TexUV] = uvs;
+                        arrays[(int)Mesh.ArrayType.Index] = indices;
+                        if (hasCustom)
+                        {
+                            arrays[(int)Mesh.ArrayType.Custom0] = c0!;
+                            arrays[(int)Mesh.ArrayType.Custom1] = c1!;
+                        }
+                    }
+                    mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, bi.Flags);
+                    if (bi.Mat is not null)
+                        mesh.SurfaceSetMaterial(mergedIndex, bi.Mat);
+                    mergedIndex++;
+                }
+                return mesh;
+            }
+        }
+
         int surfaceIndex = 0;
 
         foreach ((Md3Surface surface, Material? material, bool visible, bool? autospriteAxial) in _surfaces)

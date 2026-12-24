@@ -45,6 +45,12 @@ public sealed partial class EditorDecorStylePanel : Control
     private readonly ScrollContainer _galleryScroll;
     private readonly VBoxContainer _galleryList;
     private readonly List<StyleCardView> _cardViews = new();
+    private readonly List<DecorThemePack> _pendingCardPacks = new();
+    private int _pendingCardIndex;
+    private string _pendingActiveId = string.Empty;
+    private string _pendingActiveVarId = string.Empty;
+    private const int ImmediateGalleryCards = 6;
+    private const int GalleryCardsPerFrame = 3;
     private readonly Label _galleryEmptyLabel;
 
     private readonly EditorHudPanel _inspectorPanel;
@@ -587,6 +593,9 @@ public sealed partial class EditorDecorStylePanel : Control
         else if (selectionChanged)
             UpdateGalleryCardSelection(activeThemeId, activeVariantId);
 
+        if (_pendingCardIndex < _pendingCardPacks.Count)
+            PumpPendingGalleryCards(GalleryCardsPerFrame);
+
         if (inspectorChanged)
         {
             RefreshInspector();
@@ -790,21 +799,37 @@ public sealed partial class EditorDecorStylePanel : Control
             }
         }
         _cardViews.Clear();
+        _pendingCardPacks.Clear();
+        _pendingCardIndex = 0;
 
         IReadOnlyList<DecorThemePack> filtered = DecorWorkspaceModel.FilterThemes(_catalog, _searchQuery, _categoryFilter);
         _galleryPanel.SetHeaderTitle(string.Create(CultureInfo.InvariantCulture, $"Styles ({filtered.Count})"));
         _galleryEmptyLabel.Visible = filtered.Count == 0;
 
-        string activeId = _document?.Decor.Recipe.ThemeId ?? string.Empty;
-        string activeVarId = _document?.Decor.Recipe.VariantId ?? string.Empty;
+        _pendingActiveId = _document?.Decor.Recipe.ThemeId ?? string.Empty;
+        _pendingActiveVarId = _document?.Decor.Recipe.VariantId ?? string.Empty;
 
         for (int i = 0; i < filtered.Count; i++)
-        {
-            DecorThemePack pack = filtered[i];
-            bool isSelected = string.Equals(pack.Id, activeId, StringComparison.OrdinalIgnoreCase);
+            _pendingCardPacks.Add(filtered[i]);
 
-            string previewVarId = isSelected && !string.IsNullOrWhiteSpace(activeVarId)
-                ? activeVarId
+        // Populate the first screenful immediately so the scroll viewport looks complete on frame 0, then
+        // stream remaining below-the-fold cards 3/frame to eliminate the 60-170 ms TextServer shaping spike.
+        PumpPendingGalleryCards(ImmediateGalleryCards);
+    }
+
+    private void PumpPendingGalleryCards(int maxCount)
+    {
+        if (_pendingCardIndex >= _pendingCardPacks.Count)
+            return;
+
+        int end = Math.Min(_pendingCardPacks.Count, _pendingCardIndex + maxCount);
+        for (int i = _pendingCardIndex; i < end; i++)
+        {
+            DecorThemePack pack = _pendingCardPacks[i];
+            bool isSelected = string.Equals(pack.Id, _pendingActiveId, StringComparison.OrdinalIgnoreCase);
+
+            string previewVarId = isSelected && !string.IsNullOrWhiteSpace(_pendingActiveVarId)
+                ? _pendingActiveVarId
                 : (_cardPreviewVariants.TryGetValue(pack.Id, out string? saved)
                     ? saved
                     : pack.DefaultVariant?.Id ?? string.Empty);
@@ -820,10 +845,15 @@ public sealed partial class EditorDecorStylePanel : Control
             _galleryList.AddChild(card);
             _cardViews.Add(card);
         }
+        _pendingCardIndex = end;
+        if (_pendingCardIndex >= _pendingCardPacks.Count)
+            SetInteractive(_interactive);
     }
 
     private void UpdateGalleryCardSelection(string activeId, string activeVarId)
     {
+        _pendingActiveId = activeId;
+        _pendingActiveVarId = activeVarId;
         for (int i = 0; i < _cardViews.Count; i++)
         {
             StyleCardView card = _cardViews[i];
@@ -1202,20 +1232,29 @@ public sealed partial class EditorDecorStylePanel : Control
             ApplyVisuals();
         }
 
+        private static readonly Dictionary<int, (StyleBoxFlat Normal, StyleBoxFlat Hovered, StyleBoxFlat Selected)> s_cardBoxes = new();
+
+        private static StyleBoxFlat GetCardBox(float scale, bool selected, bool hovered)
+        {
+            int key = (int)MathF.Round(scale * 100f);
+            if (!s_cardBoxes.TryGetValue(key, out var set))
+            {
+                StyleBoxFlat normal = EditorHudStyle.MakePanelBox(scale, raised: false, padH: 7f, padV: 5f);
+                StyleBoxFlat hov = EditorHudStyle.MakePanelBox(scale, raised: true, padH: 7f, padV: 5f);
+                hov.BorderColor = EditorHudPalette.BorderBright;
+                StyleBoxFlat sel = EditorHudStyle.MakePanelBox(scale, raised: true, padH: 7f, padV: 5f);
+                sel.BorderColor = EditorHudPalette.Accent;
+                sel.BorderWidthLeft = EditorHudStyle.Px(3, scale);
+                sel.BgColor = EditorHudPalette.SurfaceRaised.Lerp(EditorHudPalette.Accent, 0.14f);
+                set = (normal, hov, sel);
+                s_cardBoxes[key] = set;
+            }
+            return selected ? set.Selected : hovered ? set.Hovered : set.Normal;
+        }
+
         private void ApplyVisuals()
         {
-            StyleBoxFlat box = EditorHudStyle.MakePanelBox(_scale, raised: _selected || _hovered, padH: 7f, padV: 5f);
-            if (_selected)
-            {
-                box.BorderColor = EditorHudPalette.Accent;
-                box.BorderWidthLeft = EditorHudStyle.Px(3, _scale);
-                box.BgColor = EditorHudPalette.SurfaceRaised.Lerp(EditorHudPalette.Accent, 0.14f);
-            }
-            else if (_hovered)
-            {
-                box.BorderColor = EditorHudPalette.BorderBright;
-            }
-            AddThemeStyleboxOverride(EditorHudStyle.PropPanel, box);
+            AddThemeStyleboxOverride(EditorHudStyle.PropPanel, GetCardBox(_scale, _selected, _hovered));
 
             _col.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(3, _scale));
             _swatchStrip.CustomMinimumSize = new Vector2(0f, EditorHudStyle.Px(10, _scale));

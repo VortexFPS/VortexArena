@@ -15,9 +15,9 @@
       "total": 25
     },
     "details": {
-      "done": 13,
-      "total": 107,
-      "percent": 12
+      "done": 14,
+      "total": 108,
+      "percent": 13
     }
   },
   "milestones": [
@@ -339,9 +339,9 @@
           "total": 11
         },
         "details": {
-          "done": 3,
-          "total": 45,
-          "percent": 7
+          "done": 4,
+          "total": 46,
+          "percent": 9
         }
       },
       "items": [
@@ -381,9 +381,9 @@
           ],
           "links": [],
           "progress": {
-            "done": 2,
-            "total": 5,
-            "percent": 40
+            "done": 3,
+            "total": 6,
+            "percent": 50
           }
         },
         {

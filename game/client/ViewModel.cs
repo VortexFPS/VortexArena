@@ -177,6 +177,8 @@ public partial class ViewModel : Node3D
 
     private ModelAnimator? _animator;           // optional MD3 vertex-morph animated weapon model
     private AnimationPlayer? _iqmAnimPlayer;    // optional IQM/DPM skeletal AnimationPlayer (h_* rigs); mutually exclusive with _animator — only one is set at a time
+    private Skeleton3D? _iqmSkeleton;           // companion Skeleton3D for _iqmAnimPlayer (internal-process gated on visibility)
+    private bool _internalProcessActive = true;
     private Node3D _modelRoot = null!;     // holds the weapon mesh (+ its tags), under the Quake->camera basis
     private Marker3D? _muzzleMarker;       // muzzle socket on the model (from tags)
     private bool _surfaceFxApplied;        // viewmodel surface state (short-depth-range / legacy fallback) applied to the current model
@@ -281,6 +283,7 @@ public partial class ViewModel : Node3D
             c.QueueFree();
         _animator = null;
         _iqmAnimPlayer = null;
+        _iqmSkeleton = null;
         _muzzleMarker = null;
         ResetModelFx();
 
@@ -341,6 +344,7 @@ public partial class ViewModel : Node3D
         }
         _animator = null;
         _iqmAnimPlayer = null;
+        _iqmSkeleton = null;
         _muzzleMarker = null;   // may live inside the released tree — never dereference it detached
         ResetModelFx();
         return released;
@@ -356,6 +360,7 @@ public partial class ViewModel : Node3D
             c.QueueFree();
         _animator = null;
         _iqmAnimPlayer = null;
+        _iqmSkeleton = null;
         ResetModelFx();
 
         // The placeholder is authored in Quake view space too (a barrel a few units long forward of the eye),
@@ -412,6 +417,7 @@ public partial class ViewModel : Node3D
             c.QueueFree();
         _animator = null;
         _iqmAnimPlayer = null;
+        _iqmSkeleton = null;
         _lastAnimTimeScale = float.NaN;
         _lastNetAnimFrame = -1;  // reset so the first networked frame fires on a rising edge after the model swap
         ResetModelFx();
@@ -436,6 +442,8 @@ public partial class ViewModel : Node3D
         // brings its own EMPTY player — FindChild's first match grabbed that one and every clip lookup found an
         // empty list ([dbg9]-probe confirmed). Prefer the player that actually HAS clips.
         _iqmAnimPlayer = FindAnimationPlayerWithClips(model);
+        _iqmSkeleton = VortexArena.Game.Loaders.Models.IqmBuilder.FindSkeleton(model);
+        SyncRigInternalProcess(Visible);
 
         // Capture the resolved shot tag's authored side offset (Base `vecs.y`) so cl_gunalign moves THIS gun by
         // its own per-model amount. CaptureAuthoredShotSide composes the marker relative to _modelRoot, so it
@@ -937,10 +945,33 @@ public partial class ViewModel : Node3D
 
     private float _lastAnimTimeScale = float.NaN;
 
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationVisibilityChanged)
+            SyncRigInternalProcess(Visible);
+    }
+
+    private void SyncRigInternalProcess(bool active)
+    {
+        _internalProcessActive = active;
+        if (_iqmAnimPlayer is not null && GodotObject.IsInstanceValid(_iqmAnimPlayer))
+            _iqmAnimPlayer.SetProcessInternal(active);
+        if (_iqmSkeleton is not null && GodotObject.IsInstanceValid(_iqmSkeleton))
+            _iqmSkeleton.SetProcessInternal(active);
+    }
+
     public override void _Process(double delta) => TickFrame(delta);
 
     public void TickFrame(double delta)
     {
+        if (!Visible)
+        {
+            if (_internalProcessActive)
+                SyncRigInternalProcess(false);
+            return;
+        }
+        if (!_internalProcessActive)
+            SyncRigInternalProcess(true);
         using var _vmScope = VortexArena.Game.Client.FrameProfiler.Scope("viewmodel"); // [profiling] viewmodel sway/anim
         // #30 slowmo/pause: the whole viewmodel animation set (recoil recovery, switch slide, sway,
         // fire/reload clips) advances on the slowmo-scaled delta — Base's viewmodel_draw runs on CSQC frametime,

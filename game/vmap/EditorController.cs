@@ -1562,7 +1562,7 @@ public sealed partial class EditorController : Node3D
         float curLo = Comp(movedLo, comp);
         float curHi = Comp(movedHi, comp);
 
-        List<int> excluded = _session.SelectedBrushIds();
+        var excluded = new HashSet<int>(_session.SelectedBrushIds());
         PickIndex.EnsureBuilt(_document, GeometryVersion, IncludeToolBrushes);
 
         float bestDist = radius + 0.001f;
@@ -2851,9 +2851,24 @@ public sealed partial class EditorController : Node3D
         var ids = new List<int>();
         if (_session is null)
             return ids;
-        foreach (VmapSelection s in _session.Selection)
-            if (s.Kind == VmapSelectionKind.Entity && !ids.Contains(s.EntityId))
+        int n = _session.Selection.Count;
+        if (n <= 8)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                VmapSelection s = _session.Selection[i];
+                if (s.Kind == VmapSelectionKind.Entity && !ids.Contains(s.EntityId))
+                    ids.Add(s.EntityId);
+            }
+            return ids;
+        }
+        var seen = new HashSet<int>(n);
+        for (int i = 0; i < n; i++)
+        {
+            VmapSelection s = _session.Selection[i];
+            if (s.Kind == VmapSelectionKind.Entity && seen.Add(s.EntityId))
                 ids.Add(s.EntityId);
+        }
         return ids;
     }
 
@@ -2900,9 +2915,24 @@ public sealed partial class EditorController : Node3D
         var ids = new List<int>();
         if (_session is null)
             return ids;
-        foreach (VmapSelection s in _session.Selection)
-            if (s.Kind == VmapSelectionKind.Patch && !ids.Contains(s.PatchId))
+        int n = _session.Selection.Count;
+        if (n <= 8)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                VmapSelection s = _session.Selection[i];
+                if (s.Kind == VmapSelectionKind.Patch && !ids.Contains(s.PatchId))
+                    ids.Add(s.PatchId);
+            }
+            return ids;
+        }
+        var seen = new HashSet<int>(n);
+        for (int i = 0; i < n; i++)
+        {
+            VmapSelection s = _session.Selection[i];
+            if (s.Kind == VmapSelectionKind.Patch && seen.Add(s.PatchId))
                 ids.Add(s.PatchId);
+        }
         return ids;
     }
 

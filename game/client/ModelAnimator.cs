@@ -83,6 +83,10 @@ public partial class ModelAnimator : Node3D
     private bool _gpuMorph;
     private bool _gpuSurfacesUploaded;
     private int _lastBracketA = int.MinValue, _lastBracketB = int.MinValue;
+    // Cache built immutable ArrayMeshes per (frameA, frameB) bracket so GPU-morph playback never calls
+    // ClearSurfaces() + AddSurfaceKept() (which destroys/reallocates Vulkan vertex buffers and stalls the
+    // render thread for 5-7 ms on CTF flags and animated map props). Disposed deterministically in _ExitTree.
+    private Dictionary<long, ArrayMesh>? _gpuBracketCache;
 
     // The morph output (surface buffers + tag poses) is a pure function of (frameA, frameB, t), so when those
     // inputs are byte-identical to the last applied frame — a static pickup, a weapon at rest, a clip parked on
@@ -146,6 +150,14 @@ public partial class ModelAnimator : Node3D
     {
         if (GodotObject.IsInstanceValid(_mesh))
             _mesh.Mesh = null;
+        if (_gpuBracketCache is not null)
+        {
+            foreach (ArrayMesh cached in _gpuBracketCache.Values)
+                if (!ReferenceEquals(cached, _morphMesh))
+                    cached.Dispose();
+            _gpuBracketCache.Clear();
+            _gpuBracketCache = null;
+        }
         _morphMesh?.Dispose();
         _morphMesh = null;
         foreach (SurfaceBuffers sb in _surfaceBuffers)
@@ -328,8 +340,10 @@ public partial class ModelAnimator : Node3D
         Advance((float)delta);
     }
 
-    /// <summary>Advance the playhead and rebuild the morph mesh for this frame (call once per frame).</summary>
-    public void Advance(float delta)
+    /// <summary>Advance the playhead and rebuild the morph mesh for this frame (call once per frame).
+    /// When <paramref name="visible"/> is false (PVS- or frustum-culled), the playhead still advances cleanly
+    /// while skipping GPU mesh/material updates until visible again.</summary>
+    public void Advance(float delta, bool visible = true)
     {
         if (_md3.FrameCount <= 1)
             return;
@@ -338,6 +352,8 @@ public partial class ModelAnimator : Node3D
         // Entity-frame-driven mode: take the raw networked frame as the playhead directly.
         if (FollowEntityFrame && Entity is not null)
         {
+            if (!visible)
+                return;
             float ef = Entity.Frame;
             int f0 = (int)MathF.Floor(ef);
             int f1 = f0 + 1;
@@ -359,6 +375,7 @@ public partial class ModelAnimator : Node3D
 
         _playhead += delta * _current.Fps * Math.Max(0f, TimeScale);
 
+        bool finishedNow = false;
         float span = _current.FrameCount;
         if (_playhead >= span)
         {
@@ -368,8 +385,13 @@ public partial class ModelAnimator : Node3D
             {
                 _playhead = span - 0.0001f;
                 _playing = false;
+                finishedNow = true;
             }
         }
+
+        // Apply the terminal pose of a non-looping clip once even while hidden so it never freezes mid-clip.
+        if (!visible && !finishedNow)
+            return;
 
         // Bracket the two frames inside the clip and the interpolation weight between them.
         int local0 = (int)MathF.Floor(_playhead);
@@ -682,78 +704,87 @@ public partial class ModelAnimator : Node3D
     /// </summary>
     private void ApplyFrameGpu(int frameA, int frameB, float t)
     {
-        // The streams (frameA + the frameB customs) only depend on the bracket; refresh them when it moves. The
-        // model is all-or-nothing GPU, so a full ClearSurfaces + re-add is safe here (no CPU surface to preserve).
         bool bracketChanged = !_gpuSurfacesUploaded || frameA != _lastBracketA || frameB != _lastBracketB;
         if (bracketChanged)
         {
-            _morphMesh!.ClearSurfaces();
-            int surfaceIndex = 0;
-            foreach (SurfaceBuffers sb in _surfaceBuffers)
+            long key = ((long)frameA << 32) | (uint)frameB;
+            _gpuBracketCache ??= new Dictionary<long, ArrayMesh>(Math.Clamp(_md3.FrameCount, 4, 64));
+            if (!_gpuBracketCache.TryGetValue(key, out ArrayMesh? bracketMesh) || !GodotObject.IsInstanceValid(bracketMesh))
             {
-                Md3Surface surface = sb.Surface;
-                int vcount = surface.VertexCount;
-                int fa = Math.Clamp(frameA, 0, surface.FrameVertices.Length - 1);
-                int fb = Math.Clamp(frameB, 0, surface.FrameVertices.Length - 1);
-                Md3Vertex[] va = surface.FrameVertices[fa];
-                Md3Vertex[] vb = surface.FrameVertices[fb];
-                if (va.Length < vcount || vb.Length < vcount)
-                    continue;
-
-                Vector3[] positions = sb.Positions; // ARRAY_VERTEX = frameA (Godot space)
-                Vector3[] normals = sb.Normals;      // ARRAY_NORMAL = frameA (Godot space)
-                float[] cb0 = sb.CustomB0!;          // CUSTOM0 = frameB position, RgbaFloat (4 floats/vertex)
-                float[] cb1 = sb.CustomB1!;          // CUSTOM1 = frameB normal,   RgbaFloat (4 floats/vertex)
-                for (int v = 0; v < vcount; v++)
+                // Cap cached bracket meshes to bound GPU memory on huge multi-clip models while covering all
+                // normal looping props/CTF flags (10-48 frames) permanently with zero ClearSurfaces stalls.
+                const int MaxCachedBrackets = 64;
+                if (_gpuBracketCache.Count < MaxCachedBrackets)
                 {
-                    // frameA into the standard streams (same Quake->Godot conversion as the CPU path).
-                    positions[v] = Coords.ToGodot(va[v].Position);
-                    Vector3 gnA = Coords.ToGodot(va[v].Normal);
-                    normals[v] = gnA.LengthSquared() > 1e-8f ? gnA.Normalized() : Vector3.Up;
-
-                    // frameB into the custom channels (already Godot space; the shader mixes A->B by morph_amount,
-                    // equivalent to lerping Quake values then converting — see Md3MorphShader). Normalize to match.
-                    Vector3 pB = Coords.ToGodot(vb[v].Position);
-                    Vector3 gnB = Coords.ToGodot(vb[v].Normal);
-                    Vector3 nB = gnB.LengthSquared() > 1e-8f ? gnB.Normalized() : Vector3.Up;
-                    int o = v * 4;
-                    cb0[o] = pB.X; cb0[o + 1] = pB.Y; cb0[o + 2] = pB.Z; cb0[o + 3] = 0f;
-                    cb1[o] = nB.X; cb1[o + 1] = nB.Y; cb1[o + 2] = nB.Z; cb1[o + 3] = 0f;
+                    bracketMesh = new ArrayMesh { ResourceName = $"Md3Morph_{frameA}_{frameB}" };
+                    _gpuBracketCache[key] = bracketMesh;
+                }
+                else
+                {
+                    bracketMesh = _morphMesh!;
+                    bracketMesh.ClearSurfaces();
                 }
 
-                sb.Arrays[(int)Mesh.ArrayType.Vertex] = positions;
-                sb.Arrays[(int)Mesh.ArrayType.Normal] = normals;
-                sb.Arrays[(int)Mesh.ArrayType.Custom0] = cb0;
-                sb.Arrays[(int)Mesh.ArrayType.Custom1] = cb1;
-
-                // Declare the two custom channels' format in the surface flags: one ArrayCustomFormat code per
-                // channel, left-shifted into that channel's FormatCustomN shift, OR'd with the channel presence
-                // bit. RgbaFloat => the Custom array is a float[] of 4 floats/vertex (verified against the Godot
-                // 4.6 GodotSharp.xml docs for AddSurfaceFromArrays / ArrayType.Custom0/Custom1).
                 const uint customFmt =
                     ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
                     | (uint)Mesh.ArrayFormat.FormatCustom0
                     | ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift)
                     | (uint)Mesh.ArrayFormat.FormatCustom1;
 
-                // Pass blendShapes/lods explicitly null (positional) so the custom-format flags reach the 5th
-                // arg regardless of the binding's parameter naming.
-                _morphMesh.AddSurfaceKept(
-                    Mesh.PrimitiveType.Triangles, sb.Arrays, (Mesh.ArrayFormat)customFmt);
-                if (sb.MorphMaterial is not null)
+                int surfaceIndex = 0;
+                foreach (SurfaceBuffers sb in _surfaceBuffers)
                 {
-                    sb.MorphMaterial.SetShaderParameter(Md3MorphShader.MorphAmountUniform, t);
-                    _morphMesh.SurfaceSetMaterial(surfaceIndex, sb.MorphMaterial);
+                    Md3Surface surface = sb.Surface;
+                    int vcount = surface.VertexCount;
+                    int fa = Math.Clamp(frameA, 0, surface.FrameVertices.Length - 1);
+                    int fb = Math.Clamp(frameB, 0, surface.FrameVertices.Length - 1);
+                    Md3Vertex[] va = surface.FrameVertices[fa];
+                    Md3Vertex[] vb = surface.FrameVertices[fb];
+                    if (va.Length < vcount || vb.Length < vcount)
+                        continue;
+
+                    Vector3[] positions = sb.Positions; // ARRAY_VERTEX = frameA (Godot space)
+                    Vector3[] normals = sb.Normals;      // ARRAY_NORMAL = frameA (Godot space)
+                    float[] cb0 = sb.CustomB0!;          // CUSTOM0 = frameB position, RgbaFloat (4 floats/vertex)
+                    float[] cb1 = sb.CustomB1!;          // CUSTOM1 = frameB normal,   RgbaFloat (4 floats/vertex)
+                    for (int v = 0; v < vcount; v++)
+                    {
+                        positions[v] = Coords.ToGodot(va[v].Position);
+                        Vector3 gnA = Coords.ToGodot(va[v].Normal);
+                        normals[v] = gnA.LengthSquared() > 1e-8f ? gnA.Normalized() : Vector3.Up;
+
+                        Vector3 pB = Coords.ToGodot(vb[v].Position);
+                        Vector3 gnB = Coords.ToGodot(vb[v].Normal);
+                        Vector3 nB = gnB.LengthSquared() > 1e-8f ? gnB.Normalized() : Vector3.Up;
+                        int o = v * 4;
+                        cb0[o] = pB.X; cb0[o + 1] = pB.Y; cb0[o + 2] = pB.Z; cb0[o + 3] = 0f;
+                        cb1[o] = nB.X; cb1[o + 1] = nB.Y; cb1[o + 2] = nB.Z; cb1[o + 3] = 0f;
+                    }
+
+                    sb.Arrays[(int)Mesh.ArrayType.Vertex] = positions;
+                    sb.Arrays[(int)Mesh.ArrayType.Normal] = normals;
+                    sb.Arrays[(int)Mesh.ArrayType.Custom0] = cb0;
+                    sb.Arrays[(int)Mesh.ArrayType.Custom1] = cb1;
+
+                    bracketMesh.AddSurfaceKept(
+                        Mesh.PrimitiveType.Triangles, sb.Arrays, (Mesh.ArrayFormat)customFmt);
+                    if (sb.MorphMaterial is not null)
+                        bracketMesh.SurfaceSetMaterial(surfaceIndex, sb.MorphMaterial);
+                    surfaceIndex++;
                 }
-                surfaceIndex++;
             }
+
+            if (!ReferenceEquals(_mesh.Mesh, bracketMesh))
+                _mesh.Mesh = bracketMesh;
+            foreach (SurfaceBuffers sb in _surfaceBuffers)
+                sb.MorphMaterial?.SetShaderParameter(Md3MorphShader.MorphAmountUniform, t);
             _gpuSurfacesUploaded = true;
             _lastBracketA = frameA;
             _lastBracketB = frameB;
         }
         else
         {
-            // Steady state: same bracket, only t moved. The single cheap interop call per surface (the win).
+            // Steady state: same bracket, only t moved.
             foreach (SurfaceBuffers sb in _surfaceBuffers)
                 sb.MorphMaterial?.SetShaderParameter(Md3MorphShader.MorphAmountUniform, t);
         }

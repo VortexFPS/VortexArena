@@ -46,6 +46,8 @@ public static class CsqcModelEffects
         public string LastTrail = "";  // the trail name currently applied (so we only re-route on change)
         public int LastEffects;        // last frame's effect bits + ghost — so the caller re-runs once to RESET
                                        // render-flags (additive/fullbright/depthhack/shadow/visibility) on clear
+        public int LastAppliedRenderFlags; // bitmask of (EF_ADDITIVE|EF_FULLBRIGHT|EF_NODEPTHTEST|EF_NOSHADOW|EF_NODRAW|RESPAWNGHOST) last written
+        public bool HasAppliedRenderFlags;
 
         // Cached flattened MeshInstance3D list for the current model node (3.2-2). The per-frame render-flag
         // passes (ResetRenderFlags + each set-bit setter) used to each re-walk the tree via GetChildren(), which
@@ -99,13 +101,36 @@ public static class CsqcModelEffects
         int eff = effectsBits & ~EFlags.CSQCMODEL_EF_RESPAWNGHOST;
         NVec3 origin = e.Origin;
 
-        // The model's flattened mesh list, cached on State and reused across frames (3.2-2) so the render-flag
-        // passes below don't each re-walk the tree via GetChildren().
-        List<MeshInstance3D> meshes = EnsureMeshCache(st, root);
+        // Render-flag bits that actually touch Godot mesh properties or visibility.
+        // Network hints like EF_LOWPRECISION (set on every misc_gamemodel prop/jumppad) are render no-ops;
+        // skipping ResetRenderFlags when neither the previous frame nor this frame has any render-flag bits
+        // eliminates thousands of wasted Godot interop calls per second on prop-heavy maps.
+        const int RenderFlagMask =
+            EFlags.EF_ADDITIVE | EFlags.EF_FULLBRIGHT | EFlags.EF_NODEPTHTEST
+            | EFlags.EF_NOSHADOW | EFlags.EF_NODRAW | EFlags.CSQCMODEL_EF_RESPAWNGHOST;
+        int wantRenderFlags = (eff & (RenderFlagMask & ~EFlags.CSQCMODEL_EF_RESPAWNGHOST))
+            | (isRespawnGhost ? EFlags.CSQCMODEL_EF_RESPAWNGHOST : 0);
+        bool hidden = (wantRenderFlags & EFlags.EF_NODRAW) != 0;
 
-        // QC clears renderflags/effects/traileffect FIRST each frame — reset our Godot equivalents so flags
-        // don't accumulate (additive/fullbright/depthtest/noshadow visibility all back to the model defaults).
-        ResetRenderFlags(meshes);
+        if (wantRenderFlags != st.LastAppliedRenderFlags || (!st.HasAppliedRenderFlags && wantRenderFlags != 0))
+        {
+            List<MeshInstance3D> meshes = EnsureMeshCache(st, root);
+            if (st.HasAppliedRenderFlags && (st.LastAppliedRenderFlags & ~EFlags.EF_NODRAW) != 0)
+                ResetRenderFlags(meshes);
+            if ((wantRenderFlags & (EFlags.EF_ADDITIVE | EFlags.CSQCMODEL_EF_RESPAWNGHOST)) != 0)
+                SetAdditive(meshes, true);
+            if ((wantRenderFlags & EFlags.EF_FULLBRIGHT) != 0)
+                SetFullbright(meshes, true);
+            if ((wantRenderFlags & EFlags.EF_NOSHADOW) != 0)
+                SetCastShadow(meshes, false);
+            if ((wantRenderFlags & EFlags.EF_NODEPTHTEST) != 0)
+                SetNoDepthTest(meshes, true);
+            if (root.Visible != !hidden)
+                root.Visible = !hidden;
+            st.LastAppliedRenderFlags = wantRenderFlags;
+            st.HasAppliedRenderFlags = wantRenderFlags != 0;
+        }
+
         // QC spawns an INDEPENDENT adddynamiclight per set light bit (csqcmodel_hooks.qc:557-593), so accumulate
         // one LightSpec per bit (not a single overwriting light) and drive N pooled lights below. Reuses the
         // shared scratch buffer (consumed by DriveLights before this returns) — no per-entity-per-frame alloc.
@@ -119,13 +144,9 @@ public static class CsqcModelEffects
         // EF_MUZZLEFLASH ignored.
         if ((eff & EFlags.EF_BRIGHTLIGHT) != 0) lights.Add(new LightSpec(400f, new Color(3f, 3f, 3f), NVec3.Zero));
         if ((eff & EFlags.EF_DIMLIGHT) != 0)    lights.Add(new LightSpec(200f, new Color(1.5f, 1.5f, 1.5f), NVec3.Zero));
-        // EF_NODRAW or alpha<0 → drawmask 0 (hide). (The port has no per-entity alpha < 0; NODRAW is networked.)
-        bool hidden = (eff & EFlags.EF_NODRAW) != 0;
-        if ((eff & EFlags.EF_ADDITIVE) != 0) SetAdditive(meshes, true);
         if ((eff & EFlags.EF_BLUE) != 0) lights.Add(new LightSpec(200f, new Color(0.15f, 0.15f, 1.5f), NVec3.Zero));
         if ((eff & EFlags.EF_RED) != 0)  lights.Add(new LightSpec(200f, new Color(1.5f, 0.15f, 0.15f), NVec3.Zero));
         // EF_NOGUNBOB ignored.
-        if ((eff & EFlags.EF_FULLBRIGHT) != 0) SetFullbright(meshes, true);
         // QC emits the EF_FLAME/EF_SHOCK/EF_STARDUST particles via boxparticles with dt = bound(0, frametime, 0.1);
         // a zero dt (paused frame) emits nothing, so gate the per-frame burst on frameTime > 0.
         bool emit = frameTime > 0f;
@@ -144,8 +165,6 @@ public static class CsqcModelEffects
         }
         if ((eff & EFlags.EF_STARDUST) != 0 && emit)
             fx?.Spawn("EF_STARDUST", origin, e.Velocity, 1);
-        if ((eff & EFlags.EF_NOSHADOW) != 0) SetCastShadow(meshes, false);
-        if ((eff & EFlags.EF_NODEPTHTEST) != 0) SetNoDepthTest(meshes, true);
         // EF_DOUBLESIDED / EF_NOSELFSHADOW / EF_DYNAMICMODELLIGHT: engine passthroughs (no port material analog).
 
         // MF_* → trail (csqcmodel_hooks.qc:611-632): the last matching flag wins. MF_ROTATE has no trail.
@@ -155,15 +174,8 @@ public static class CsqcModelEffects
 
         // Drive the pooled dynamic lights — one per accumulated spec this frame (DP's N independent lights).
         // A hidden model (EF_NODRAW) spawns none.
-        DriveLights(root, st, hidden ? System.Array.Empty<LightSpec>() : (IReadOnlyList<LightSpec>)lights, origin);
-
-        // EF_NODRAW (or alpha<0) → drawmask 0 in QC; here, hide/show the model node. (NODRAW is an EF bit, so
-        // LastEffects below captures it — the caller re-runs once after it clears to restore Visible=true.)
-        root.Visible = !hidden;
-
-        // RESPAWNGHOST → additive (csqcmodel_hooks.qc:641-642). Also handled in the glow path (ModelTint).
-        if (isRespawnGhost)
-            SetAdditive(meshes, true);
+        if (lights.Count > 0 || st.Lights.Count > 0)
+            DriveLights(root, st, hidden ? System.Array.Empty<LightSpec>() : (IReadOnlyList<LightSpec>)lights, origin);
 
         // Jetpack loop (csqcmodel_hooks.qc:645-660): MF_ROCKET on → start SND_JETPACK_FLY loop on CH_TRIGGER_SINGLE
         // once; off → stop it. Only reachable when modelFlags carries MF_ROCKET (the local jetpack), since MF_* is
@@ -230,6 +242,8 @@ public static class CsqcModelEffects
         st.CachedMeshesRoot = null;
         st.CachedMeshesRootId = 0;
         st.Tint.Valid = false;
+        st.LastAppliedRenderFlags = 0;
+        st.HasAppliedRenderFlags = false;
     }
 
     /// <summary>

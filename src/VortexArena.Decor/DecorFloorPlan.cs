@@ -70,7 +70,9 @@ public sealed record DecorFloorPlan(int Width, int Height, byte[] Rgba)
 
         var lines = fields.TrimLines.Where(l => !l.Raking && l.Length > 1 && l.Edge is TrimEdge.Floor or TrimEdge.Ledge or TrimEdge.Ceiling
             && Circuit(l) >= 200).ToLookup(l => (l.Head, (int)MathF.Floor(l.A.Z / 4)));
-        Parallel.ForEach(regions, region => Survey(region, shapes, lines, fields));
+        Parallel.ForEach(regions,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) },
+            region => Survey(region, shapes, lines, fields));
 
         var kept = regions.Where(r => r.Kept).ToArray();
         if (kept.Length == 0) return (null, []);

@@ -89,6 +89,17 @@ public static class TextureCache
     /// <summary>Whether <paramref name="path"/> resolves to a real texture (cached).</summary>
     public static bool Has(string? path) => Get(path) is not null;
 
+    /// <summary>Monotonic invalidation counter bumped on every <see cref="Clear"/> so dependent skin/icon
+    /// caches (<see cref="HudSkin"/>, <see cref="WeaponHud"/>, <see cref="NotifyPanel"/>) automatically drop
+    /// stale entries on same-name skin reloads.</summary>
+    public static int Generation { get; private set; }
+
     /// <summary>Drop the cache (e.g. on a HUD-skin change or art hot-reload).</summary>
-    public static void Clear() => _cache.Clear();
+    public static void Clear()
+    {
+        Generation++;
+        _cache.Clear();
+        HudIconAtlas.Clear();
+        WeaponHud.ClearCache();
+    }
 }

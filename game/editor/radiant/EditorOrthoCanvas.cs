@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Godot;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Editor.Hud;
@@ -22,6 +23,7 @@ public sealed class RadiantDocumentRenderCache
         NVec3 Mins,
         NVec3 Maxs,
         NVec3[][] Windings,
+        NVec3[] EdgePairs,
         bool IsTrigger,
         bool IsEntityBrush);
 
@@ -30,6 +32,28 @@ public sealed class RadiantDocumentRenderCache
     private VmapDocument? _doc;
     private int _geomVersion = -1;
 
+    private const int AsyncBrushThreshold = 4096;
+    private readonly record struct AsyncBrushInput(
+        VmapBrush Brush,
+        CachedBrushGeom? Cached,
+        ulong PlaneHash,
+        int PlaneStart,
+        int PlaneCount,
+        bool IsTrigger,
+        bool IsEntityBrush);
+
+    private sealed record AsyncBuildOutput(
+        List<CachedBrush> Brushes,
+        List<(VmapBrush Brush, CachedBrushGeom Geom)> NewGeoms,
+        List<CachedPatch> Patches,
+        List<VmapEntityLink> Links,
+        List<JumpPadArc> JumpPadArcs);
+
+    private VmapDocument? _pendingDoc;
+    private int _pendingGeomVersion = -1;
+    private System.Threading.CancellationTokenSource? _pendingCts;
+    private System.Threading.Tasks.Task<AsyncBuildOutput?>? _pendingTask;
+
     public List<CachedBrush> Brushes { get; } = new();
     public List<CachedPatch> Patches { get; } = new();
     public List<VmapEntityLink> Links { get; } = new();
@@ -37,6 +61,7 @@ public sealed class RadiantDocumentRenderCache
 
     public void Clear()
     {
+        CancelPending();
         _doc = null;
         _geomVersion = -1;
         Brushes.Clear();
@@ -45,19 +70,378 @@ public sealed class RadiantDocumentRenderCache
         JumpPadArcs.Clear();
     }
 
+    private void CancelPending()
+    {
+        if (_pendingCts is not null)
+        {
+            try { _pendingCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            _pendingCts.Dispose();
+            _pendingCts = null;
+        }
+        _pendingTask = null;
+        _pendingDoc = null;
+        _pendingGeomVersion = -1;
+    }
+
+    private sealed class CachedBrushGeom
+    {
+        public ulong PlaneHash;
+        public bool Valid;
+        public NVec3 Mins;
+        public NVec3 Maxs;
+        public NVec3[][] Windings = Array.Empty<NVec3[]>();
+        public NVec3[] EdgePairs = Array.Empty<NVec3>();
+    }
+
+    private static readonly ConditionalWeakTable<VmapBrush, CachedBrushGeom> s_brushGeomCache = new();
+
+    private static ulong ComputeBrushPlaneHash(VmapBrush b)
+    {
+        ulong h = 14695981039346656037UL ^ (uint)b.Faces.Count;
+        h *= 1099511628211UL;
+        for (int i = 0; i < b.Faces.Count; i++)
+        {
+            VmapPlane p = b.Faces[i].Plane;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.X)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Y)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Z)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Dist)) * 1099511628211UL;
+        }
+        return h;
+    }
+
+    private static CachedBrushGeom BuildBrushGeomFromPlanes(VmapPlane[] planes, int start, int count, ulong sig)
+    {
+        var temp = new VmapBrush();
+        temp.Faces.Capacity = count;
+        for (int f = 0; f < count; f++)
+            temp.Faces.Add(new VmapFace { Plane = planes[start + f] });
+
+        NVec3[][] windings = VmapWinding.BuildBrushWindings(temp);
+        NVec3 lo = new(float.MaxValue), hi = new(float.MinValue);
+        bool any = false;
+        for (int f = 0; f < windings.Length; f++)
+        {
+            NVec3[] w = windings[f];
+            for (int v = 0; v < w.Length; v++)
+            {
+                lo = NVec3.Min(lo, w[v]);
+                hi = NVec3.Max(hi, w[v]);
+                any = true;
+            }
+        }
+        return any
+            ? new CachedBrushGeom
+            {
+                PlaneHash = sig,
+                Valid = true,
+                Mins = lo,
+                Maxs = hi,
+                Windings = windings,
+                EdgePairs = BuildUniqueEdgePairs(windings),
+            }
+            : new CachedBrushGeom { PlaneHash = sig, Valid = false };
+    }
+
+    private static CachedBrushGeom GetOrBuildBrushGeom(VmapBrush b)
+    {
+        ulong sig = ComputeBrushPlaneHash(b);
+        if (s_brushGeomCache.TryGetValue(b, out CachedBrushGeom? cached) && cached.PlaneHash == sig)
+            return cached;
+
+        NVec3[][] windings = VmapWinding.BuildBrushWindings(b);
+        NVec3 lo = new(float.MaxValue), hi = new(float.MinValue);
+        bool any = false;
+        for (int f = 0; f < windings.Length; f++)
+        {
+            NVec3[] w = windings[f];
+            for (int v = 0; v < w.Length; v++)
+            {
+                lo = NVec3.Min(lo, w[v]);
+                hi = NVec3.Max(hi, w[v]);
+                any = true;
+            }
+        }
+        var entry = any
+            ? new CachedBrushGeom
+            {
+                PlaneHash = sig,
+                Valid = true,
+                Mins = lo,
+                Maxs = hi,
+                Windings = windings,
+                EdgePairs = BuildUniqueEdgePairs(windings),
+            }
+            : new CachedBrushGeom { PlaneHash = sig, Valid = false };
+        s_brushGeomCache.AddOrUpdate(b, entry);
+        return entry;
+    }
+
+    private static NVec3[] BuildUniqueEdgePairs(NVec3[][] windings)
+    {
+        int totalEdges = 0;
+        for (int f = 0; f < windings.Length; f++)
+            if (windings[f].Length >= 3)
+                totalEdges += windings[f].Length;
+        if (totalEdges == 0)
+            return Array.Empty<NVec3>();
+
+        // Fast zero-HashSet path for typical convex brushes (<= 64 half-edges, e.g. 6-face boxes have 24).
+        if (totalEdges <= 64)
+        {
+            Span<ulong> keysA = stackalloc ulong[totalEdges];
+            Span<ulong> keysB = stackalloc ulong[totalEdges];
+            int unique = 0;
+            var pairsBuf = new NVec3[totalEdges * 2];
+            for (int f = 0; f < windings.Length; f++)
+            {
+                NVec3[] w = windings[f];
+                if (w.Length < 3)
+                    continue;
+                NVec3 prev = w[w.Length - 1];
+                for (int v = 0; v < w.Length; v++)
+                {
+                    NVec3 cur = w[v];
+                    if ((cur - prev).LengthSquared() >= 1e-4f)
+                    {
+                        long ax = (long)MathF.Round(prev.X * 16f), ay = (long)MathF.Round(prev.Y * 16f), az = (long)MathF.Round(prev.Z * 16f);
+                        long bx = (long)MathF.Round(cur.X * 16f), by = (long)MathF.Round(cur.Y * 16f), bz = (long)MathF.Round(cur.Z * 16f);
+                        bool flip = ax > bx || (ax == bx && (ay > by || (ay == by && az > bz)));
+                        ulong k1 = flip
+                            ? (unchecked((ulong)bx) * 73856093UL) ^ (unchecked((ulong)by) * 19349663UL) ^ (unchecked((ulong)bz) * 83492791UL)
+                            : (unchecked((ulong)ax) * 73856093UL) ^ (unchecked((ulong)ay) * 19349663UL) ^ (unchecked((ulong)az) * 83492791UL);
+                        ulong k2 = flip
+                            ? (unchecked((ulong)ax) * 2654435761UL) ^ (unchecked((ulong)ay) * 2246822519UL) ^ (unchecked((ulong)az) * 3266489917UL)
+                            : (unchecked((ulong)bx) * 2654435761UL) ^ (unchecked((ulong)by) * 2246822519UL) ^ (unchecked((ulong)bz) * 3266489917UL);
+                        bool dup = false;
+                        for (int k = 0; k < unique; k++)
+                        {
+                            if (keysA[k] == k1 && keysB[k] == k2)
+                            {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup)
+                        {
+                            keysA[unique] = k1;
+                            keysB[unique] = k2;
+                            pairsBuf[unique * 2] = prev;
+                            pairsBuf[unique * 2 + 1] = cur;
+                            unique++;
+                        }
+                    }
+                    prev = cur;
+                }
+            }
+            if (unique == 0)
+                return Array.Empty<NVec3>();
+            int outLen = unique * 2;
+            if (outLen == pairsBuf.Length)
+                return pairsBuf;
+            var trimmed = new NVec3[outLen];
+            Array.Copy(pairsBuf, trimmed, outLen);
+            return trimmed;
+        }
+
+        var seen = new HashSet<(long, long, long, long, long, long)>(totalEdges);
+        var pairs = new List<NVec3>(totalEdges);
+        for (int f = 0; f < windings.Length; f++)
+        {
+            NVec3[] w = windings[f];
+            if (w.Length < 3)
+                continue;
+            NVec3 prev = w[w.Length - 1];
+            for (int v = 0; v < w.Length; v++)
+            {
+                NVec3 cur = w[v];
+                if ((cur - prev).LengthSquared() >= 1e-4f)
+                {
+                    long ax = (long)MathF.Round(prev.X * 16f), ay = (long)MathF.Round(prev.Y * 16f), az = (long)MathF.Round(prev.Z * 16f);
+                    long bx = (long)MathF.Round(cur.X * 16f), by = (long)MathF.Round(cur.Y * 16f), bz = (long)MathF.Round(cur.Z * 16f);
+                    bool flip = ax > bx || (ax == bx && (ay > by || (ay == by && az > bz)));
+                    var key = flip ? (bx, by, bz, ax, ay, az) : (ax, ay, az, bx, by, bz);
+                    if (seen.Add(key))
+                    {
+                        pairs.Add(prev);
+                        pairs.Add(cur);
+                    }
+                }
+                prev = cur;
+            }
+        }
+        return pairs.ToArray();
+    }
+
     public bool EnsureFresh(VmapDocument? doc, int geometryVersion, VmapVisibility? visibility)
     {
         if (doc is null)
         {
-            if (_doc is null)
+            if (_doc is null && _pendingTask is null)
                 return false;
             Clear();
             return true;
         }
 
         if (ReferenceEquals(doc, _doc) && geometryVersion == _geomVersion)
+        {
+            CancelPending();
             return false;
+        }
 
+        // For huge maps (e.g. catharsis with 75k+ brushes), evaluate brush windings and edge pairs on a
+        // worker thread so opening the Radiant workspace or editing a brush never freezes the main thread.
+        int brushCount = doc.Brushes.Count;
+        if (brushCount >= AsyncBrushThreshold)
+        {
+            if (_pendingTask is not null && ReferenceEquals(_pendingDoc, doc) && _pendingGeomVersion == geometryVersion)
+            {
+                if (!_pendingTask.IsCompleted)
+                    return false;
+
+                AsyncBuildOutput? built = null;
+                try { built = _pendingTask.GetAwaiter().GetResult(); }
+                catch (OperationCanceledException) { }
+                catch (Exception) { }
+                CancelPending();
+                if (built is null)
+                    return false;
+
+                _doc = doc;
+                _geomVersion = geometryVersion;
+                for (int i = 0; i < built.NewGeoms.Count; i++)
+                {
+                    (VmapBrush brush, CachedBrushGeom geom) = built.NewGeoms[i];
+                    if (ComputeBrushPlaneHash(brush) == geom.PlaneHash)
+                        s_brushGeomCache.AddOrUpdate(brush, geom);
+                }
+                Brushes.Clear();
+                Brushes.AddRange(built.Brushes);
+                Patches.Clear();
+                Patches.AddRange(built.Patches);
+                Links.Clear();
+                Links.AddRange(built.Links);
+                JumpPadArcs.Clear();
+                JumpPadArcs.AddRange(built.JumpPadArcs);
+                return true;
+            }
+
+            CancelPending();
+            visibility?.SyncDocumentKinds(doc);
+
+            var asyncEntityIds = new HashSet<int>();
+            var asyncTriggerIds = new HashSet<int>();
+            foreach (VmapEntity e in doc.Entities)
+            {
+                if (!e.IsBrushEntity || string.Equals(e.ClassName, "worldspawn", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                bool isTrigger = VmapVisibility.IsTriggerEntity(e);
+                foreach (int bid in e.BrushIds)
+                {
+                    asyncEntityIds.Add(bid);
+                    if (isTrigger)
+                        asyncTriggerIds.Add(bid);
+                }
+            }
+
+            // Capture immutable plane snapshots for any uncached brush and immutable patch bounds on the main
+            // thread so the worker never reads mutable live VmapBrush.Faces or VmapPatch.Controls.
+            var brushInputs = new AsyncBrushInput[brushCount];
+            var flatPlanes = new List<VmapPlane>();
+            for (int i = 0; i < brushCount; i++)
+            {
+                VmapBrush b = doc.Brushes[i];
+                bool isTrig = asyncTriggerIds.Contains(b.Id) || (visibility?.IsTriggerBrush(b) ?? false);
+                bool isEnt = b.SubmodelIndex != 0 || asyncEntityIds.Contains(b.Id);
+                ulong sig = ComputeBrushPlaneHash(b);
+                if (s_brushGeomCache.TryGetValue(b, out CachedBrushGeom? cached) && cached.PlaneHash == sig)
+                {
+                    brushInputs[i] = new AsyncBrushInput(b, cached, sig, 0, 0, isTrig, isEnt);
+                }
+                else
+                {
+                    int start = flatPlanes.Count;
+                    int count = b.Faces.Count;
+                    for (int f = 0; f < count; f++)
+                        flatPlanes.Add(b.Faces[f].Plane);
+                    brushInputs[i] = new AsyncBrushInput(b, null, sig, start, count, isTrig, isEnt);
+                }
+            }
+            VmapPlane[] planeSnap = flatPlanes.Count > 0 ? flatPlanes.ToArray() : Array.Empty<VmapPlane>();
+
+            var patchSnap = new List<CachedPatch>(doc.Patches.Count);
+            for (int i = 0; i < doc.Patches.Count; i++)
+            {
+                VmapPatch p = doc.Patches[i];
+                if (p.Controls.Count == 0)
+                    continue;
+                NVec3 lo = p.Controls[0], hi = p.Controls[0];
+                for (int k = 1; k < p.Controls.Count; k++)
+                {
+                    lo = NVec3.Min(lo, p.Controls[k]);
+                    hi = NVec3.Max(hi, p.Controls[k]);
+                }
+                patchSnap.Add(new CachedPatch(p, lo, hi));
+            }
+            var linksSnap = new List<VmapEntityLink>(VmapEntityLinks.ResolveLinks(doc));
+            List<JumpPadArc> arcsSnap = VmapEntityLinks.ComputeAllJumpPadArcs(doc);
+
+            var cts = new System.Threading.CancellationTokenSource();
+            System.Threading.CancellationToken token = cts.Token;
+            _pendingCts = cts;
+            _pendingDoc = doc;
+            _pendingGeomVersion = geometryVersion;
+            _pendingTask = System.Threading.Tasks.Task.Run<AsyncBuildOutput?>(() =>
+            {
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    var builtBrushes = new CachedBrush?[brushInputs.Length];
+                    var builtGeoms = new CachedBrushGeom?[brushInputs.Length];
+                    var opts = new System.Threading.Tasks.ParallelOptions
+                    {
+                        CancellationToken = token,
+                        MaxDegreeOfParallelism = Math.Max(1, Math.Min(System.Environment.ProcessorCount - 1, 4)),
+                    };
+                    System.Threading.Tasks.Parallel.For(0, brushInputs.Length, opts, i =>
+                    {
+                        AsyncBrushInput inp = brushInputs[i];
+                        CachedBrushGeom geom;
+                        if (inp.Cached is not null)
+                        {
+                            geom = inp.Cached;
+                        }
+                        else
+                        {
+                            geom = BuildBrushGeomFromPlanes(planeSnap, inp.PlaneStart, inp.PlaneCount, inp.PlaneHash);
+                            builtGeoms[i] = geom;
+                        }
+                        if (!geom.Valid)
+                            return;
+                        builtBrushes[i] = new CachedBrush(inp.Brush, geom.Mins, geom.Maxs, geom.Windings, geom.EdgePairs, inp.IsTrigger, inp.IsEntityBrush);
+                    });
+                    token.ThrowIfCancellationRequested();
+                    var brushList = new List<CachedBrush>(brushInputs.Length);
+                    var newGeoms = new List<(VmapBrush, CachedBrushGeom)>();
+                    for (int i = 0; i < builtBrushes.Length; i++)
+                    {
+                        if (builtBrushes[i] is { } cb)
+                            brushList.Add(cb);
+                        if (builtGeoms[i] is { } bg)
+                            newGeoms.Add((brushInputs[i].Brush, bg));
+                    }
+                    return new AsyncBuildOutput(brushList, newGeoms, patchSnap, linksSnap, arcsSnap);
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;
+                }
+            });
+            return false;
+        }
+
+        CancelPending();
         _doc = doc;
         _geomVersion = geometryVersion;
 
@@ -83,27 +467,40 @@ public sealed class RadiantDocumentRenderCache
             }
         }
 
-        foreach (VmapBrush b in doc.Brushes)
+        if (brushCount >= 64)
         {
-            NVec3[][] windings = VmapWinding.BuildBrushWindings(b);
-            NVec3 lo = new(float.MaxValue), hi = new(float.MinValue);
-            bool any = false;
-            for (int f = 0; f < windings.Length; f++)
+            var built = new CachedBrush?[brushCount];
+            var opts = new System.Threading.Tasks.ParallelOptions
             {
-                NVec3[] w = windings[f];
-                for (int v = 0; v < w.Length; v++)
-                {
-                    lo = NVec3.Min(lo, w[v]);
-                    hi = NVec3.Max(hi, w[v]);
-                    any = true;
-                }
+                MaxDegreeOfParallelism = Math.Max(1, Math.Min(System.Environment.ProcessorCount, 8)),
+            };
+            System.Threading.Tasks.Parallel.For(0, brushCount, opts, i =>
+            {
+                VmapBrush b = doc.Brushes[i];
+                CachedBrushGeom geom = GetOrBuildBrushGeom(b);
+                if (!geom.Valid)
+                    return;
+                bool isTrig = triggerBrushIds.Contains(b.Id) || (visibility?.IsTriggerBrush(b) ?? false);
+                bool isEnt = b.SubmodelIndex != 0 || entityBrushIds.Contains(b.Id);
+                built[i] = new CachedBrush(b, geom.Mins, geom.Maxs, geom.Windings, geom.EdgePairs, isTrig, isEnt);
+            });
+            Brushes.Capacity = Math.Max(Brushes.Capacity, brushCount);
+            for (int i = 0; i < brushCount; i++)
+                if (built[i] is { } cb)
+                    Brushes.Add(cb);
+        }
+        else
+        {
+            for (int i = 0; i < brushCount; i++)
+            {
+                VmapBrush b = doc.Brushes[i];
+                CachedBrushGeom geom = GetOrBuildBrushGeom(b);
+                if (!geom.Valid)
+                    continue;
+                bool isTrig = triggerBrushIds.Contains(b.Id) || (visibility?.IsTriggerBrush(b) ?? false);
+                bool isEnt = b.SubmodelIndex != 0 || entityBrushIds.Contains(b.Id);
+                Brushes.Add(new CachedBrush(b, geom.Mins, geom.Maxs, geom.Windings, geom.EdgePairs, isTrig, isEnt));
             }
-            if (!any)
-                continue;
-
-            bool isTrig = triggerBrushIds.Contains(b.Id) || (visibility?.IsTriggerBrush(b) ?? false);
-            bool isEnt = b.SubmodelIndex != 0 || entityBrushIds.Contains(b.Id);
-            Brushes.Add(new CachedBrush(b, lo, hi, windings, isTrig, isEnt));
         }
 
         foreach (VmapPatch p in doc.Patches)
@@ -120,13 +517,7 @@ public sealed class RadiantDocumentRenderCache
         }
 
         Links.AddRange(VmapEntityLinks.ResolveLinks(doc));
-        foreach (VmapEntity e in doc.Entities)
-        {
-            if (!VmapEntityLinks.IsJumpPad(e))
-                continue;
-            if (VmapEntityLinks.ComputeJumpPadArc(doc, e) is { } arc)
-                JumpPadArcs.Add(arc);
-        }
+        JumpPadArcs.AddRange(VmapEntityLinks.ComputeAllJumpPadArcs(doc));
 
         return true;
     }
@@ -478,6 +869,23 @@ public sealed partial class EditorOrthoCanvas : Control
         DrawRect(new Rect2(0.5f, 0.5f, Size.X - 1f, Size.Y - 1f), borderColor, filled: false, width: 1f);
     }
 
+    private readonly List<Vector2> _gridMinorSegs = new(256);
+    private readonly List<Vector2> _gridMajorSegs = new(64);
+    private readonly List<Vector2> _segStructural = new(4096);
+    private readonly List<Vector2> _segDetail = new(1024);
+    private readonly List<Vector2> _segEntity = new(1024);
+    private readonly List<Vector2> _segTrigger = new(512);
+    private readonly List<Vector2> _segTool = new(512);
+    private readonly List<Vector2> _segSelected = new(1024);
+    private readonly List<Vector2> _segPatch = new(512);
+    private readonly List<Vector2> _segPatchSelected = new(256);
+
+    private void FlushMultiline(List<Vector2> segs, Color color, float width)
+    {
+        if (segs.Count >= 2)
+            DrawMultiline(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(segs), color, width);
+    }
+
     private void DrawGrid(Rect2D canvas)
     {
         (NVec2 minUV, NVec2 maxUV) = Viewport.GetVisibleWorldBounds(canvas);
@@ -487,6 +895,9 @@ public sealed partial class EditorOrthoCanvas : Control
         float x0 = canvas.X, x1 = canvas.Right;
         float y0 = canvas.Y, y1 = canvas.Bottom;
 
+        _gridMinorSegs.Clear();
+        _gridMajorSegs.Clear();
+
         // Vertical lines (constant U)
         float firstU = MathF.Floor(minUV.X / minorStep) * minorStep;
         int safetyU = 0;
@@ -495,8 +906,9 @@ public sealed partial class EditorOrthoCanvas : Control
             float sx = Viewport.World2DToScreen(new NVec2(u, 0f), canvas).X;
             if (sx < x0 || sx > x1)
                 continue;
-            bool isMajor = IsMultiple(u, majorStep);
-            DrawLine(new Vector2(sx, y0), new Vector2(sx, y1), isMajor ? GridMajorColor : GridMinorColor, isMajor ? 1.2f : 1f);
+            List<Vector2> bucket = IsMultiple(u, majorStep) ? _gridMajorSegs : _gridMinorSegs;
+            bucket.Add(new Vector2(sx, y0));
+            bucket.Add(new Vector2(sx, y1));
         }
 
         // Horizontal lines (constant V)
@@ -507,9 +919,13 @@ public sealed partial class EditorOrthoCanvas : Control
             float sy = Viewport.World2DToScreen(new NVec2(0f, v), canvas).Y;
             if (sy < y0 || sy > y1)
                 continue;
-            bool isMajor = IsMultiple(v, majorStep);
-            DrawLine(new Vector2(x0, sy), new Vector2(x1, sy), isMajor ? GridMajorColor : GridMinorColor, isMajor ? 1.2f : 1f);
+            List<Vector2> bucket = IsMultiple(v, majorStep) ? _gridMajorSegs : _gridMinorSegs;
+            bucket.Add(new Vector2(x0, sy));
+            bucket.Add(new Vector2(x1, sy));
         }
+
+        FlushMultiline(_gridMinorSegs, GridMinorColor, 1f);
+        FlushMultiline(_gridMajorSegs, GridMajorColor, 1.2f);
 
         // World origin axes tinted with X/Y/Z axis palette
         (Color colX, Color colY, Color colZ) = EditorHudPalette.AxisColors(_viewState.ColorblindAxes);
@@ -530,66 +946,70 @@ public sealed partial class EditorOrthoCanvas : Control
         Color selFill = EditorHudPalette.WithAlpha(EditorHudPalette.Accent, 0.18f);
         Color selLine = EditorHudPalette.Accent;
 
-        // Pass 1: unselected brushes first, selected brushes on top
-        for (int pass = 0; pass < 2; pass++)
+        _segStructural.Clear();
+        _segDetail.Clear();
+        _segEntity.Clear();
+        _segTrigger.Clear();
+        _segTool.Clear();
+        _segSelected.Clear();
+        _segPatch.Clear();
+        _segPatchSelected.Clear();
+
+        for (int i = 0; i < RenderCache.Brushes.Count; i++)
         {
-            bool drawSelectedPass = pass == 1;
-            for (int i = 0; i < RenderCache.Brushes.Count; i++)
+            RadiantDocumentRenderCache.CachedBrush cb = RenderCache.Brushes[i];
+            if (!visibility.IsBrushVisible(cb.Brush))
+                continue;
+
+            float dLo = RadiantPaneAxisInfo.Depth(Viewport.Axis, cb.Mins);
+            float dHi = RadiantPaneAxisInfo.Depth(Viewport.Axis, cb.Maxs);
+            if (!Viewport.IsDepthInSlab(MathF.Min(dLo, dHi), MathF.Max(dLo, dHi)))
+                continue;
+
+            NVec2 bLo = RadiantPaneAxisInfo.Project2D(Viewport.Axis, cb.Mins);
+            NVec2 bHi = RadiantPaneAxisInfo.Project2D(Viewport.Axis, cb.Maxs);
+            if (bHi.X < minUV.X || bLo.X > maxUV.X || bHi.Y < minUV.Y || bLo.Y > maxUV.Y)
+                continue;
+
+            bool isSel = _selBrushSet.Contains(cb.Brush.Id);
+            if (isSel)
             {
-                RadiantDocumentRenderCache.CachedBrush cb = RenderCache.Brushes[i];
-                bool isSel = _selBrushSet.Contains(cb.Brush.Id);
-                if (isSel != drawSelectedPass)
-                    continue;
-                if (!visibility.IsBrushVisible(cb.Brush))
-                    continue;
+                Rect2D r = EditorRadiantInteraction.ProjectBoundsToScreenRect(Viewport, canvas, cb.Mins, cb.Maxs);
+                DrawRect(new Rect2(r.X, r.Y, r.Width, r.Height), selFill, filled: true);
+            }
 
-                float dLo = RadiantPaneAxisInfo.Depth(Viewport.Axis, cb.Mins);
-                float dHi = RadiantPaneAxisInfo.Depth(Viewport.Axis, cb.Maxs);
-                if (!Viewport.IsDepthInSlab(MathF.Min(dLo, dHi), MathF.Max(dLo, dHi)))
-                    continue;
+            List<Vector2> bucket = isSel
+                ? _segSelected
+                : cb.IsTrigger
+                    ? _segTrigger
+                    : cb.Brush.IsToolBrush
+                        ? _segTool
+                        : cb.Brush.IsDetail
+                            ? _segDetail
+                            : cb.IsEntityBrush
+                                ? _segEntity
+                                : _segStructural;
 
-                NVec2 bLo = RadiantPaneAxisInfo.Project2D(Viewport.Axis, cb.Mins);
-                NVec2 bHi = RadiantPaneAxisInfo.Project2D(Viewport.Axis, cb.Maxs);
-                if (bHi.X < minUV.X || bLo.X > maxUV.X || bHi.Y < minUV.Y || bLo.Y > maxUV.Y)
-                    continue;
-
-                if (isSel)
+            NVec3[] pairs = cb.EdgePairs;
+            for (int e = 0; e + 1 < pairs.Length; e += 2)
+            {
+                Vector2 a = ToGodot(Viewport.WorldToScreen(pairs[e], canvas));
+                Vector2 b = ToGodot(Viewport.WorldToScreen(pairs[e + 1], canvas));
+                if ((b - a).LengthSquared() >= 0.25f)
                 {
-                    Rect2D r = EditorRadiantInteraction.ProjectBoundsToScreenRect(Viewport, canvas, cb.Mins, cb.Maxs);
-                    DrawRect(new Rect2(r.X, r.Y, r.Width, r.Height), selFill, filled: true);
-                }
-
-                Color stroke = isSel
-                    ? selLine
-                    : cb.IsTrigger
-                        ? EditorHudPalette.WithAlpha(TriggerBrushColor, TriggerBrushColor.A * alphaScale)
-                        : cb.Brush.IsToolBrush
-                            ? EditorHudPalette.WithAlpha(ToolBrushColor, ToolBrushColor.A * alphaScale)
-                            : cb.Brush.IsDetail
-                                ? EditorHudPalette.WithAlpha(DetailBrushColor, DetailBrushColor.A * alphaScale)
-                                : cb.IsEntityBrush
-                                    ? EditorHudPalette.WithAlpha(EntityBrushColor, EntityBrushColor.A * alphaScale)
-                                    : EditorHudPalette.WithAlpha(StructuralBrushColor, StructuralBrushColor.A * alphaScale);
-
-                float lineWidth = isSel ? 2.0f : 1.0f;
-                NVec3[][] windings = cb.Windings;
-                for (int f = 0; f < windings.Length; f++)
-                {
-                    NVec3[] w = windings[f];
-                    if (w.Length < 3)
-                        continue;
-
-                    Vector2 prev = ToGodot(Viewport.WorldToScreen(w[w.Length - 1], canvas));
-                    for (int v = 0; v < w.Length; v++)
-                    {
-                        Vector2 cur = ToGodot(Viewport.WorldToScreen(w[v], canvas));
-                        if ((cur - prev).LengthSquared() >= 0.25f)
-                            DrawLine(prev, cur, stroke, lineWidth);
-                        prev = cur;
-                    }
+                    bucket.Add(a);
+                    bucket.Add(b);
                 }
             }
         }
+
+        // Flush unselected brush buckets first, then selected brushes on top (single DrawMultiline per color bucket).
+        FlushMultiline(_segStructural, EditorHudPalette.WithAlpha(StructuralBrushColor, StructuralBrushColor.A * alphaScale), 1.0f);
+        FlushMultiline(_segDetail, EditorHudPalette.WithAlpha(DetailBrushColor, DetailBrushColor.A * alphaScale), 1.0f);
+        FlushMultiline(_segEntity, EditorHudPalette.WithAlpha(EntityBrushColor, EntityBrushColor.A * alphaScale), 1.0f);
+        FlushMultiline(_segTrigger, EditorHudPalette.WithAlpha(TriggerBrushColor, TriggerBrushColor.A * alphaScale), 1.0f);
+        FlushMultiline(_segTool, EditorHudPalette.WithAlpha(ToolBrushColor, ToolBrushColor.A * alphaScale), 1.0f);
+        FlushMultiline(_segSelected, selLine, 2.0f);
 
         // Bezier patches (control grid wireframe)
         for (int i = 0; i < RenderCache.Patches.Count; i++)
@@ -609,8 +1029,7 @@ public sealed partial class EditorOrthoCanvas : Control
                 continue;
 
             bool isSel = _selPatchSet.Contains(cp.Patch.Id);
-            Color stroke = isSel ? selLine : EditorHudPalette.WithAlpha(PatchWireColor, PatchWireColor.A * alphaScale);
-            float width = isSel ? 2.0f : 1.0f;
+            List<Vector2> bucket = isSel ? _segPatchSelected : _segPatch;
 
             VmapPatch patch = cp.Patch;
             int w = patch.Width;
@@ -625,17 +1044,20 @@ public sealed partial class EditorOrthoCanvas : Control
                     Vector2 p0 = ToGodot(Viewport.WorldToScreen(patch.Controls[r * w + c], canvas));
                     if (c + 1 < w)
                     {
-                        Vector2 px = ToGodot(Viewport.WorldToScreen(patch.Controls[r * w + c + 1], canvas));
-                        DrawLine(p0, px, stroke, width);
+                        bucket.Add(p0);
+                        bucket.Add(ToGodot(Viewport.WorldToScreen(patch.Controls[r * w + c + 1], canvas)));
                     }
                     if (r + 1 < h)
                     {
-                        Vector2 py = ToGodot(Viewport.WorldToScreen(patch.Controls[(r + 1) * w + c], canvas));
-                        DrawLine(p0, py, stroke, width);
+                        bucket.Add(p0);
+                        bucket.Add(ToGodot(Viewport.WorldToScreen(patch.Controls[(r + 1) * w + c], canvas)));
                     }
                 }
             }
         }
+
+        FlushMultiline(_segPatch, EditorHudPalette.WithAlpha(PatchWireColor, PatchWireColor.A * alphaScale), 1.0f);
+        FlushMultiline(_segPatchSelected, selLine, 2.0f);
 
         _ = doc;
     }

@@ -538,7 +538,9 @@ public static partial class DecorSolver
         // The probes are most of the work of a room and do not depend on each other. Flat patches wait, since most of them share the
         // field of the floor they lie in.
         var probed = new (DecorMaskFrame Frame, byte[] Mask)?[roomSurfaces.Count];
-        Parallel.For(0, roomSurfaces.Count, i =>
+        Parallel.For(0, roomSurfaces.Count,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) },
+            i =>
         {
             if (!Preserved(roomSurfaces[i]) && !(roomSurfaces[i].IsPatch && Flat(roomSurfaces[i]))) probed[i] = Probe(roomSurfaces[i]);
         });

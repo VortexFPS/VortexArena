@@ -128,7 +128,9 @@ public sealed partial class DecorFieldSampler
             var runs = fields.Map.Surfaces.Where(run => run.Class == SurfaceClass.Wall && !run.IsPatch && Math.Abs(run.Normal.Z) < .001f
                 && run.SpanLength >= 1 && run.Height >= 8 && run.Polygons.Count > 0).ToArray();
             var parts = new TrimTracer[runs.Length];
-            Parallel.For(0, runs.Length, i =>
+            Parallel.For(0, runs.Length,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) },
+                i =>
             {
                 parts[i] = new TrimTracer(fields) { _planes = _planes };
                 parts[i].TraceRun(runs[i]);

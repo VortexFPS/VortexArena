@@ -45,8 +45,15 @@ public sealed partial class WorldPvsCuller : Node
     /// false as "show everything" (cull disabled, camera in solid, or no probe yet).</summary>
     public bool CullActive { get; private set; }
 
+    /// <summary>Main camera's current visibility cluster (−1 when outside/solid or inactive).</summary>
+    public int LastMainCluster => _mainCluster;
+
     /// <summary>The visibility cluster of a Quake-space position (−1 = solid/outside).</summary>
     public int ClusterAt(System.Numerics.Vector3 quakePos) => _pvs.LeafCluster(_pvs.FindLeaf(quakePos));
+
+    /// <summary>Collect unique materials from the consolidated <see cref="BspPvsIndexWorld"/> streams for GPU warming.</summary>
+    public void CollectIndexWorldMaterials(List<(Material Mat, GeometryInstance3D.ShadowCastingSetting CastShadow)> dst)
+        => _indexWorld?.CollectMaterials(dst);
 
     /// <summary>Any of this frame's viewpoints (main camera + active portal exits) sees <paramref name="cluster"/>.
     /// Conservative: true when the cull is inactive or the cluster is unknown.</summary>

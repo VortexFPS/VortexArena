@@ -233,7 +233,12 @@ public sealed partial class ModelGibs : Node3D
         if (_pool.IsEmpty && _shellfrags.IsEmpty)
         {
             for (int b = 0; b < _batches.Count; b++)
-                if (_batches[b].Visible != 0) { _batches[b].Mesh.VisibleInstanceCount = 0; _batches[b].Visible = 0; }
+                if (_batches[b].Visible != 0)
+                {
+                    _batches[b].Mesh.VisibleInstanceCount = 0;
+                    _batches[b].Visible = 0;
+                    _batches[b].Node.Visible = false;
+                }
             return;
         }
 
@@ -250,7 +255,15 @@ public sealed partial class ModelGibs : Node3D
         for (int b = 0; b < _batches.Count; b++)
         {
             int want = _packCounts[b];
-            if (_batches[b].Visible != want) { _batches[b].Mesh.VisibleInstanceCount = want; _batches[b].Visible = want; }
+            if (_batches[b].Visible != want)
+            {
+                bool wasVis = _batches[b].Visible > 0;
+                bool nowVis = want > 0;
+                _batches[b].Mesh.VisibleInstanceCount = want;
+                _batches[b].Visible = want;
+                if (wasVis != nowVis)
+                    _batches[b].Node.Visible = nowVis;
+            }
         }
     }
 
@@ -328,6 +341,9 @@ public sealed partial class ModelGibs : Node3D
             GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             // Instances scatter across the map inside one batch — never cull the lot on a stale AABB.
             ExtraCullMargin = 16384f,
+            // Start hidden until at least 1 gib is active so Godot Forward+ never submits an empty
+            // draw call per viewport (Main + Portals + WaterReflections) for idle pre-created gib batches.
+            Visible = false,
         };
         AddChild(node);
         _batches.Add(new Batch { Node = node, Mesh = mm, BaseXform = baseXf });
@@ -377,12 +393,15 @@ public sealed partial class ModelGibs : Node3D
     public List<Node3D> BuildWarmupInstances()
     {
         var list = new List<Node3D>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string mdl in AllModelPaths)
+        var seen = new HashSet<(string Model, int Skin)>();
+        void AddWarm(string mdl, int skin)
         {
-            if (!seen.Add(mdl))
-                continue;
-            (Mesh mesh, Material? mat, Transform3D baseXf) = ResolveMesh(mdl);
+            if (!seen.Add((mdl.ToLowerInvariant(), skin)))
+                return;
+            // Pre-create the live fixed-capacity MultiMesh batch during load so the first mid-match gib
+            // spawn never stalls allocating a 128-instance GPU buffer or adding a scene node mid-fight.
+            EnsureBatch(mdl, skin);
+            (Mesh mesh, Material? mat, Transform3D baseXf) = ResolveMesh(mdl, skin);
             var mm = new MultiMesh
             {
                 TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
@@ -393,13 +412,31 @@ public sealed partial class ModelGibs : Node3D
             mm.SetInstanceTransform(0, baseXf);
             list.Add(new MultiMeshInstance3D
             {
-                Name = "gib_warm_" + System.IO.Path.GetFileNameWithoutExtension(mdl),
+                Name = $"gib_warm_{System.IO.Path.GetFileNameWithoutExtension(mdl)}_s{skin}",
                 Multimesh = mm,
                 MaterialOverride = mat,
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             });
         }
+
+        // Warm all stock species skins (Human=0, RobotSolid=1, Alien=2, Animal=3; RobotRusty=0/RobotShiny=1 on robo*)
+        // plus Raptor clusterbomb_fragment.md3 so non-human gibs never trigger mid-match SYNC[surface+1] compiles.
+        foreach (string mdl in AllModelPaths)
+        {
+            AddWarm(mdl, 0);
+            if (mdl.Contains("robo", StringComparison.OrdinalIgnoreCase))
+            {
+                AddWarm(mdl, 1); // RobotShiny
+            }
+            else
+            {
+                AddWarm(mdl, (int)ModelSpecies.RobotSolid);
+                AddWarm(mdl, (int)ModelSpecies.Alien);
+                AddWarm(mdl, (int)ModelSpecies.Animal);
+            }
+        }
+        AddWarm("models/vehicles/clusterbomb_fragment.md3", 0);
         return list;
     }
 

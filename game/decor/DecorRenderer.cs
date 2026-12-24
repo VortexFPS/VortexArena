@@ -60,6 +60,7 @@ public sealed partial class DecorRenderer : Node3D
         public readonly Godot.Environment.ToneMapper Tonemapper;
         public readonly bool AmbientOcclusionEnabled;
         public readonly bool Reflections;
+        public readonly bool SdfgiEnabled;
 
         public SavedEnvironmentState(Godot.Environment env)
         {
@@ -76,6 +77,7 @@ public sealed partial class DecorRenderer : Node3D
             Tonemapper = env.TonemapMode;
             AmbientOcclusionEnabled = env.SsaoEnabled;
             Reflections = env.SsrEnabled;
+            SdfgiEnabled = env.SdfgiEnabled;
         }
 
         public void Restore()
@@ -94,6 +96,7 @@ public sealed partial class DecorRenderer : Node3D
             Env.TonemapMode = Tonemapper;
             Env.SsaoEnabled = AmbientOcclusionEnabled;
             Env.SsrEnabled = Reflections;
+            Env.SdfgiEnabled = SdfgiEnabled;
         }
     }
 
@@ -441,6 +444,8 @@ public sealed partial class DecorRenderer : Node3D
         Add("WarmDecorFixedSkinAttrPlan", skinAttrPlanTri, fixedLitMat);
         Add("WarmDecorLitKit", kitTri, litMat);
         Add("WarmDecorLitSkin", skinTri, litMat);
+        Add("WarmDecorLitSkinPlan", skinPlanTri, litMat);
+        Add("WarmDecorLitSkinAttrPlan", skinAttrPlanTri, litMat);
         Add("WarmDecorDoubleLit", kitTri, doubleLitMat);
         Add("WarmDecorGlass", kitTri, glassMat);
         Add("WarmDecorCutoutShadow", kitTri, cutoutShadowMat, GeometryInstance3D.ShadowCastingSetting.ShadowsOnly);
@@ -1380,6 +1385,8 @@ public sealed partial class DecorRenderer : Node3D
                 // on Stormkeep. Keep the limited, short-range term separate
                 // from the underlying lighting and occlusion buffers.
                 _targetEnv.SsaoEnabled = false;
+                if (Enhanced)
+                    _targetEnv.SdfgiEnabled = false;
                 if (Enhanced && _mapLighting.Quality > 0 && EnhancedShadows.Forward)
                     _targetEnv.SsrEnabled = true;
                 else if (_savedEnv.HasValue) _targetEnv.SsrEnabled = _savedEnv.Value.Reflections;

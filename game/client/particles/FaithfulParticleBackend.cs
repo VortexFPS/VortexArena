@@ -531,8 +531,30 @@ public sealed partial class FaithfulParticleBackend : Node3D
             _runner.Flush();
             _runner.Threaded = UseWorker;
         }
-        if (!UseWorker)
+        // Zero-particle inline fast path: when no particles are live, no spawns are queued, and no GPU tier
+        // needs clearing, update the sim clock inline in <1 µs instead of waking the worker thread and
+        // blocking FramePreDraw's particles.join (which stalled 39-56 ms under heavy background light bakes).
+        if (_runner.PendingSpawns == 0 && _sim.HighWater == 0 && !_renderer.HasActiveVisuals)
         {
+            _sim.Update(_clientTime, updateSettings);
+            return;
+        }
+        // Adaptive inline path for light/typical combat frames: waking a sleeping worker via futex and then
+        // blocking FramePreDraw's Join() adds 0.5-1.2 ms of kernel scheduler latency per frame, whereas
+        // stepping + packing <384 particles inline takes ~0.02-0.06 ms with 0 futex syscalls and 0% worker CPU.
+        // Heavy bursts (>=384 active, >=16 pending requests, >=48 estimated emitted particles, or recent
+        // inline step >=0.35 ms) offload to the worker thread so explosions never spike 1% lows.
+        const int InlineHighWaterThreshold = 384;
+        const int InlinePendingThreshold = 16;
+        const float InlineEstimatedEmitThreshold = 48f;
+        const double InlineMaxRecentMs = 0.35;
+        if (!UseWorker || (_sim.HighWater < InlineHighWaterThreshold
+            && _runner.PendingSpawns < InlinePendingThreshold
+            && _runner.PendingParticleEstimate < InlineEstimatedEmitThreshold
+            && _lastInlineMs < InlineMaxRecentMs))
+        {
+            _runner.Flush();
+            long inlineStart = System.Diagnostics.Stopwatch.GetTimestamp();
             long began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
             using (VortexArena.Common.Diagnostics.Prof.Sample("particles.sim"))
                 _sim.Update(_clientTime, updateSettings);
@@ -542,8 +564,10 @@ public sealed partial class FaithfulParticleBackend : Node3D
                 _renderer.Sync(_sim.Pool, _sim.HighWater, viewOrigin, viewForward, _clientTime,
                     _packPortalViews.AsSpan(0, _packPortalViewCount), cam);
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSync, began);
+            _lastInlineMs = System.Diagnostics.Stopwatch.GetElapsedTime(inlineStart).TotalMilliseconds;
             return;
         }
+        _lastInlineMs = 0.0;
 
         // The worker takes it from here: the update, then the cull, sort and pack into the renderer's buffers.
         // The main thread comes back for the result in Finish - when the frame is about to be drawn, or sooner
@@ -557,4 +581,5 @@ public sealed partial class FaithfulParticleBackend : Node3D
     }
 
     private float _clientTime;   // accumulating client render clock driving the sim
+    private double _lastInlineMs; // duration of the most recent inline step+pack; guards against burst spikes
 }

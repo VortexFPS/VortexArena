@@ -228,21 +228,24 @@ public sealed class VmapVisibility
         if (HiddenBrushIds.Contains(brush.Id))
             return false;
 
-        // Kind-level filters (backlog T14)
-        bool isTrigger = IsTriggerBrush(brush);
-        bool isEntityBrush = brush.SubmodelIndex != 0 || EntityOwnedBrushIds.Contains(brush.Id);
-        bool isBlock = BlockBrushIds.Contains(brush.Id);
+        // Kind-level filters (backlog T14) — skip all per-face trigger scans and HashSet lookups when none are active.
+        if (_hideTriggers || _hideBlocks || _hideEntities || _hideDetail || _hideWorld)
+        {
+            bool isTrigger = IsTriggerBrush(brush);
+            bool isEntityBrush = brush.SubmodelIndex != 0 || EntityOwnedBrushIds.Contains(brush.Id);
+            bool isBlock = BlockBrushIds.Contains(brush.Id);
 
-        if (_hideTriggers && isTrigger)
-            return false;
-        if (_hideBlocks && isBlock)
-            return false;
-        if (_hideEntities && isEntityBrush)
-            return false;
-        if (_hideDetail && brush.IsDetail)
-            return false;
-        if (_hideWorld && !brush.IsDetail && !isEntityBrush && !isTrigger && !isBlock)
-            return false;
+            if (_hideTriggers && isTrigger)
+                return false;
+            if (_hideBlocks && isBlock)
+                return false;
+            if (_hideEntities && isEntityBrush)
+                return false;
+            if (_hideDetail && brush.IsDetail)
+                return false;
+            if (_hideWorld && !brush.IsDetail && !isEntityBrush && !isTrigger && !isBlock)
+                return false;
+        }
 
         if (!HasRegion)
             return true;

@@ -1530,13 +1530,13 @@ public partial class CrosshairPanel : HudPanel
                 for (int j = -2; j <= 2; j++)
                 {
                     var off = new Vector2(i * spread, j * spread);
-                    DrawTextureRect(pic, new Rect2(center - s * 0.5f + off, s), false, bc);
+                    HudIconAtlas.DrawPic(this, pic, new Rect2(center - s * 0.5f + off, s), bc);
                 }
             return;
         }
 
         var at = new Rect2(center - s * 0.5f, s);
-        DrawTextureRect(pic, at, false, c);
+        HudIconAtlas.DrawPic(this, pic, at, c);
     }
 
     /// <summary>Draw the center dot (QC autocvar_crosshair_dot, gfx/crosshairdot at crosshair_dot_size).</summary>
@@ -1557,7 +1557,7 @@ public partial class CrosshairPanel : HudPanel
         {
             Vector2 s = dotPic.GetSize() * drawScale * dotSize;
             if (s.X <= 0f || s.Y <= 0f) return;
-            DrawTextureRect(dotPic, new Rect2(center - s * 0.5f, s), false, dotColor);
+            HudIconAtlas.DrawPic(this, dotPic, new Rect2(center - s * 0.5f, s), dotColor);
         }
         else if (DotRadius > 0f)
         {
@@ -1575,10 +1575,10 @@ public partial class CrosshairPanel : HudPanel
         float half = thick * 0.5f;
 
         // Four ticks (left, right, up, down), leaving GapPixels of empty space at the center.
-        DrawRect(new Rect2(center.X - g - t, center.Y - half, t, thick), c); // left
-        DrawRect(new Rect2(center.X + g, center.Y - half, t, thick), c);     // right
-        DrawRect(new Rect2(center.X - half, center.Y - g - t, thick, t), c); // up
-        DrawRect(new Rect2(center.X - half, center.Y + g, thick, t), c);     // down
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - g - t, center.Y - half, t, thick), c); // left
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X + g, center.Y - half, t, thick), c);     // right
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - half, center.Y - g - t, thick, t), c); // up
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - half, center.Y + g, thick, t), c);     // down
 
         if (DotRadius > 0f)
             DrawCircle(center, DotRadius * s, c);

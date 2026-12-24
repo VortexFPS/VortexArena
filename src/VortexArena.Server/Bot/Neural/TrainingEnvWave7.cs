@@ -505,11 +505,13 @@ public sealed partial class TrainingEnv
         navPoint = flagOrigin;
         distanceField = null!;
 
-        // 1. Direct query (and floor-snapped directly below flagOrigin).
-        if (field.TrySampleBelow(flagOrigin + new Vector3(0f, 0f, 48f), out FloorSpan directSpan))
+        // 1. Floor-snapped query directly below flagOrigin, enforcing standability and full 3D <= 128 qu cap.
+        if (field.TrySampleBelow(flagOrigin + new Vector3(0f, 0f, 48f), out FloorSpan directSpan)
+            && ((NavContent)directSpan.Content & NavContent.Standable) != 0
+            && ((NavContent)directSpan.Content & NavContent.Harmful) == 0)
         {
             Vector3 floored = new(flagOrigin.X, flagOrigin.Y, directSpan.FloorZ + NavDistanceField.OriginAboveFloor);
-            if (MathF.Abs(floored.Z - flagOrigin.Z) <= 128f)
+            if ((floored - flagOrigin).LengthSquared() <= 128f * 128f)
             {
                 NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(field, floored);
                 if (df.ReachedSpans >= 32)
@@ -521,28 +523,19 @@ public sealed partial class TrainingEnv
             }
         }
 
-        NavDistanceField rawDf = _mapSource!.GetOrBuildCachedDistanceField(field, flagOrigin);
-        if (rawDf.ReachedSpans >= 32)
-        {
-            navPoint = flagOrigin;
-            distanceField = rawDf;
-            return true;
-        }
-
-        // 2. Search nearby cells within 128 qu (4 nav cells) sorted by increasing XY distance.
+        // 2. Search nearby cells enforcing full 3D Euclidean distance <= 128 qu and standability (Astra #5).
         const int maxCellRadius = 4;
         if (!field.TryCell(flagOrigin, out int baseCx, out int baseCy))
             return false;
 
         Vector3 bestPt = Vector3.Zero;
         NavDistanceField? bestDf = null;
-        float bestDistSq = float.MaxValue;
+        float bestDistSq = 128f * 128f + 1e-3f;
 
         for (int dy = -maxCellRadius; dy <= maxCellRadius; dy++)
         {
             for (int dx = -maxCellRadius; dx <= maxCellRadius; dx++)
             {
-                if (dx == 0 && dy == 0) continue;
                 int cx = baseCx + dx;
                 int cy = baseCy + dy;
                 if (cx < 0 || cy < 0 || cx >= field.Width || cy >= field.Height) continue;
@@ -558,9 +551,8 @@ public sealed partial class TrainingEnv
                     if (((NavContent)col[s].Content & NavContent.Harmful) != 0) continue;
                     float z = col[s].FloorZ + NavDistanceField.OriginAboveFloor;
                     float dz = z - flagOrigin.Z;
-                    if (MathF.Abs(dz) > 128f) continue;
                     float dSq = xySq + dz * dz;
-                    if (dSq >= bestDistSq) continue;
+                    if (dSq > 128f * 128f || dSq >= bestDistSq) continue;
 
                     Vector3 cand = new(centre.X, centre.Y, z);
                     NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(field, cand);
@@ -1106,45 +1098,118 @@ public sealed partial class TrainingEnv
     private void SetupStage12ArrivalHoldAgent(Agent a, bool useSharedEpisodeRoute)
     {
         MapCourseSource.PreparedMap map = _currentMap!;
-        (Vector3 spawn, Vector3 stopTarget, NavDistanceField stopDist) = DrawAgentRoute(
-            a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
+        Vector3 bestSpawn = Vector3.Zero;
+        Vector3 bestStop = Vector3.Zero;
+        NavDistanceField? bestStopDist = null;
+        Vector3 bestRelease = Vector3.Zero;
+        NavDistanceField? bestReleaseDist = null;
 
-        // Snap stop target to exact standable floor height so the bot can settle cleanly within 32 qu.
-        if (map.Field.TrySampleBelow(stopTarget + new Vector3(0f, 0f, 48f), out FloorSpan span))
+        // Validate stop post with real player-hull + solid-floor collision AND verify a finite release
+        // return route from the settled stop origin (Astra #1, #2). Redraw up to 16 times if invalid.
+        for (int routeAttempt = 0; routeAttempt < 16; routeAttempt++)
         {
-            Vector3 floored = new(stopTarget.X, stopTarget.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
-            NavDistanceField flooredField = _mapSource!.GetOrBuildCachedDistanceField(map.Field, floored);
-            if (flooredField.DistanceAt(spawn) < NavDistanceField.Unreachable)
+            (Vector3 spawn, Vector3 stopTarget, NavDistanceField stopDist) = DrawAgentRoute(
+                a.Index, useSharedEpisodeRoute && routeAttempt == 0, a.DistBuffer, a.NextBuffer);
+
+            Vector3 settledStop = stopTarget;
+            if (Api.Services is not null)
             {
-                stopTarget = floored;
-                stopDist = flooredField;
+                Vector3 probe = stopTarget;
+                if (map.Field.TrySampleBelow(stopTarget + new Vector3(0f, 0f, 48f), out FloorSpan span))
+                    probe = new Vector3(stopTarget.X, stopTarget.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+                if (!TryValidatePlayerHullAndFloor(probe, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
+                        null, out settledStop))
+                {
+                    if (!TryValidatePlayerHullAndFloor(stopTarget, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
+                            null, out settledStop))
+                        continue;
+                }
+                // Reject stop posts on harmful surfaces.
+                if (map.Field.TrySampleBelow(settledStop + new Vector3(0f, 0f, 16f), out FloorSpan stopUnder)
+                    && ((NavContent)stopUnder.Content & NavContent.Harmful) != 0)
+                    continue;
             }
+            else if (map.Field.TrySampleBelow(stopTarget + new Vector3(0f, 0f, 48f), out FloorSpan span))
+            {
+                settledStop = new Vector3(stopTarget.X, stopTarget.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+            }
+
+            NavDistanceField settledStopDist = _mapSource!.GetOrBuildCachedDistanceField(map.Field, settledStop);
+            if (settledStopDist.DistanceAt(spawn) >= NavDistanceField.Unreachable)
+                continue;
+
+            // Find a verified finite release target from the settled stop origin (prefer 500..1800 qu,
+            // fallback to any finite reachable anchor or spawn — NEVER accept Unreachable).
+            Vector3 releaseTarget = Vector3.Zero;
+            NavDistanceField? releaseDist = null;
+            for (int attempt = 0; attempt < 24; attempt++)
+            {
+                Vector3 cand = map.Anchors[_rng.Next(map.Anchors.Count)];
+                if (!MapCourseSource.TargetIsTouchable(map.Field, cand)) continue;
+                NavDistanceField df = _mapSource.GetOrBuildCachedDistanceField(map.Field, cand);
+                float d = df.DistanceAt(settledStop);
+                if (d >= 500f && d <= 1800f && d < NavDistanceField.Unreachable)
+                {
+                    releaseTarget = cand;
+                    releaseDist = df;
+                    break;
+                }
+            }
+            if (releaseDist is null)
+            {
+                NavDistanceField spawnDf = _mapSource.GetOrBuildCachedDistanceField(map.Field, spawn);
+                if (spawnDf.DistanceAt(settledStop) < NavDistanceField.Unreachable)
+                {
+                    releaseTarget = spawn;
+                    releaseDist = spawnDf;
+                }
+                else
+                {
+                    // Scan anchors for any finite reachable release target from settledStop.
+                    for (int ai = 0; ai < map.Anchors.Count; ai++)
+                    {
+                        Vector3 cand = map.Anchors[ai];
+                        if ((cand - settledStop).LengthSquared() < 256f * 256f) continue;
+                        NavDistanceField df = _mapSource.GetOrBuildCachedDistanceField(map.Field, cand);
+                        if (df.DistanceAt(settledStop) < NavDistanceField.Unreachable)
+                        {
+                            releaseTarget = cand;
+                            releaseDist = df;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (releaseDist is null)
+                continue;
+
+            bestSpawn = spawn;
+            bestStop = settledStop;
+            bestStopDist = settledStopDist;
+            bestRelease = releaseTarget;
+            bestReleaseDist = releaseDist;
+            break;
         }
 
-        // Pick a verified reachable release target 500..1800 qu from the stop post.
-        Vector3 releaseTarget = spawn;
-        NavDistanceField releaseDist = _mapSource!.GetOrBuildCachedDistanceField(map.Field, spawn);
-        for (int attempt = 0; attempt < 24; attempt++)
+        if (bestStopDist is null || bestReleaseDist is null)
         {
-            Vector3 cand = map.Anchors[_rng.Next(map.Anchors.Count)];
-            if (!MapCourseSource.TargetIsTouchable(map.Field, cand)) continue;
-            NavDistanceField df = _mapSource.GetOrBuildCachedDistanceField(map.Field, cand);
-            float d = df.DistanceAt(stopTarget);
-            if (d >= 500f && d <= 1800f && d < NavDistanceField.Unreachable)
-            {
-                releaseTarget = cand;
-                releaseDist = df;
-                break;
-            }
+            (Vector3 spawn, Vector3 stopTarget, NavDistanceField stopDist) = DrawAgentRoute(
+                a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
+            bestSpawn = spawn;
+            bestStop = stopTarget;
+            bestStopDist = stopDist;
+            bestRelease = spawn;
+            bestReleaseDist = _mapSource!.GetOrBuildCachedDistanceField(map.Field, spawn);
         }
 
-        a.Spawn = spawn;
-        a.StopTarget = stopTarget;
-        a.StopDistance = stopDist;
-        a.ReleaseTarget = releaseTarget;
-        a.ReleaseDistance = releaseDist;
-        a.Target = stopTarget;
-        a.Distance = stopDist;
+        a.Spawn = bestSpawn;
+        a.StopTarget = bestStop;
+        a.StopDistance = bestStopDist;
+        a.ReleaseTarget = bestRelease;
+        a.ReleaseDistance = bestReleaseDist;
+        a.Target = bestStop;
+        a.Distance = bestStopDist;
         a.NextDistance = null; // Stop objective never looks past the stop post.
 
         a.Phase = HoldPhase.Approach;
@@ -2083,8 +2148,31 @@ public sealed partial class TrainingEnv
                 continue;
             }
 
-            Vector3 closest = ClosestPointOnSegment(checkpoint, segA, segB);
-            if (PointReachesGate(closest))
+            // Clip segment to the vertical floor slab [cp.Z - 48, cp.Z + 48] BEFORE finding the closest
+            // point so a segment that enters/leaves the slab isn't rejected just because its unrestricted
+            // closest point sits outside ±48 qu (Astra #4).
+            float zMin = checkpoint.Z - CircuitMaxVerticalDelta;
+            float zMax = checkpoint.Z + CircuitMaxVerticalDelta;
+            float dz = segB.Z - segA.Z;
+            float tLo = 0f, tHi = 1f;
+            if (MathF.Abs(dz) < 1e-6f)
+            {
+                if (segA.Z < zMin || segA.Z > zMax) continue;
+            }
+            else
+            {
+                float t0 = (zMin - segA.Z) / dz;
+                float t1 = (zMax - segA.Z) / dz;
+                if (t0 > t1) (t0, t1) = (t1, t0);
+                tLo = MathF.Max(0f, t0);
+                tHi = MathF.Min(1f, t1);
+                if (tLo > tHi) continue;
+            }
+
+            Vector3 clipA = segA + (segB - segA) * tLo;
+            Vector3 clipB = segA + (segB - segA) * tHi;
+            Vector3 closest = ClosestPointOnSegment(checkpoint, clipA, clipB);
+            if (PointReachesGate(closest) || PointReachesGate(clipA) || PointReachesGate(clipB))
                 return true;
         }
 
@@ -2175,11 +2263,13 @@ public sealed partial class TrainingEnv
             if (horizTr.StartSolid || horizTr.AllSolid || horizTr.Fraction < 0.99f)
                 continue;
 
-            // Verify solid standable floor at both midpoint (80 qu) and endpoint (160 qu) to reject ledges/pits.
+            // Verify continuous solid standable non-harmful floor along the ENTIRE [0..160] path in
+            // 24-qu increments so narrow pits/gaps inside the first 80 qu cannot be stepped over (Astra #3).
             bool floorOk = true;
-            for (int f = 1; f <= 2; f++)
+            for (float d = 24f; d <= probeDist + 0.1f; d += 24f)
             {
-                Vector3 sample = start + dir * (probeDist * 0.5f * f);
+                float distSample = MathF.Min(d, probeDist);
+                Vector3 sample = start + dir * distSample;
                 TraceResult floorTr = Api.Trace.Trace(sample, mins, maxs,
                     sample - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, p);
                 if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)

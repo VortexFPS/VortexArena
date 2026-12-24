@@ -43,6 +43,9 @@ public sealed class NavDistanceField
     /// <summary>Spans that Dijkstra actually reached. Low coverage means the goal is walled off.</summary>
     public int ReachedSpans { get; private set; }
 
+    /// <summary>True 3D goal position this distance field was built toward.</summary>
+    public Vector3 Goal { get; private set; }
+
     /// <summary>True when this field lives in a shared read-only cache whose buffers must never be reused/overwritten.</summary>
     internal bool IsSharedImmutable { get; set; }
 
@@ -81,6 +84,7 @@ public sealed class NavDistanceField
         return new NavDistanceField(_field, _index, distCopy, nextCopy)
         {
             ReachedSpans = ReachedSpans,
+            Goal = Goal,
         };
     }
 
@@ -451,7 +455,7 @@ public sealed class NavDistanceField
             nextSpan.AsSpan(0, total).Fill(-1);
         }
 
-        var result = new NavDistanceField(field, index, dist, nextSpan);
+        var result = new NavDistanceField(field, index, dist, nextSpan) { Goal = goal };
         if (total == 0) return result;
 
         if (!field.TryCell(goal, out int gx, out int gy)) return result;
@@ -786,10 +790,13 @@ public sealed class NavDistanceField
 
         while (travelled < maxTarget && steps++ < 256)
         {
-            // Transition smoothly into nextRoute as soon as we enter the physical checkpoint touch radius
-            // (or reach the leg's seed span), avoiding sharp hairpin detours to the exact seed center.
-            if (!switched && !ReferenceEquals(active, nextRoute)
-                && (active._nextSpan[curIdx] < 0 || active._dist[curIdx] <= transitionRadius))
+            // Transition smoothly into nextRoute only once the trace actually reaches the geometric
+            // checkpoint touch volume (true 3D Euclidean radius + vertical floor match) or the seed span,
+            // never prematurely on cell-quantized Dijkstra cost before physical touch (Astra #4).
+            bool atGoalTouch = active._nextSpan[curIdx] < 0
+                || ((cur - active.Goal).LengthSquared() <= transitionRadius * transitionRadius
+                    && MathF.Abs(cur.Z - active.Goal.Z) <= 48f);
+            if (!switched && !ReferenceEquals(active, nextRoute) && atGoalTouch)
             {
                 if (TrySwitchCompositeField(nextRoute, cur, out int switchedIdx))
                 {

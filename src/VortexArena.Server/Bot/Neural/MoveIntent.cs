@@ -122,6 +122,13 @@ public struct MoveIntent
     /// </summary>
     public bool WeaponCommitActive;
 
+    /// <summary>Optional pre-walked route ribbon points/hazards and geodesic distance at origin (populated by
+    /// <see cref="TrainingEnv"/> when fusing corridor + ribbon walks; null/NaN for live callers).</summary>
+    internal Vector3[]? PrecomputedRibbonPoints;
+    internal float[]? PrecomputedRibbonHazards;
+    internal float PrecomputedDistanceHere;
+    internal bool HasPrecomputedDistanceHere;
+
     /// <summary>An intent with no goal, no aim requirement, and weapons released back to the policy.</summary>
     public static MoveIntent Idle(Vector3 at) => new()
     {

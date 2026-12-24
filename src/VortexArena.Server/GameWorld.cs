@@ -604,6 +604,17 @@ public sealed class GameWorld
     public bool Booted { get; private set; }
 
     /// <summary>
+    /// Headless RL training mode: bypasses server-only/presentation-only per-tick bookkeeping (chat/matrix,
+    /// anticheat, warmup/voting/announcer/idle-kick, HUD hit-sound stats, render-only player lean, pressed-keys
+    /// HUD stat, voice scripts, minigames, waypoint sprites) while preserving 100% identical player physics,
+    /// collision, movers, triggers, warpzones, hazards, and weapons.
+    /// </summary>
+    public bool TrainingMode { get; set; }
+
+    private SandboxMutator? _sandboxMutator;
+    private Vortex? _vortexWeapon;
+
+    /// <summary>
     /// True once the active gametype's win condition has tripped (QC the gametype's checkrules latch). Wired
     /// across the gametypes that expose a <c>MatchEnded</c> latch. Survival's round handler resolves rounds
     /// and <see cref="RunCheckRulesWorld"/> resolves the match directly into intermission.
@@ -1267,6 +1278,9 @@ public sealed class GameWorld
         Commands.NeuralStatusHandler = () => NeuralBots?.StatusLine;
 
         Commands.Replies.BuildCvarChanges();
+
+        _sandboxMutator = Mutators.ByName("sandbox") as SandboxMutator;
+        _vortexWeapon = Weapons.ByName("vortex") as Vortex;
 
         // S5: the two-world prediction split wants the MAIN thread's ambient left untouched — restore the value
         // we captured before GameInit.Boot clobbered it. No-op for every current caller (installAmbient defaults
@@ -2336,6 +2350,9 @@ public sealed class GameWorld
     /// </summary>
     public void Shutdown()
     {
+        if (TrainingMode)
+            PlayerPhysics.SuppressMovementSounds = false;
+
         Commands?.ShutdownMatrix();
         _hitPlots?.Dispose();
         _hitPlots = null;
@@ -2436,6 +2453,30 @@ public sealed class GameWorld
 
     private void OnStartFrame()
     {
+        if (TrainingMode)
+        {
+            if (_weaponBalanceDirty)
+            {
+                _weaponBalanceDirty = false;
+                Weapons.ConfigureAll();
+            }
+            using (Prof.Sample("start.bots"))
+                Bots.ServerFrame();
+            if (Warpzones.Zones.Count > 0)
+            {
+                Warpzones.ThinkMovingZones();
+                Warpzones.ExpirePortals();
+            }
+            if (!GameStopped && Time >= GameStartTime)
+                CreatureFrameAll();
+            using (Prof.Sample("start.hooks"))
+            {
+                ServerHooks.FireStartFrame(Time);
+                VortexArena.Common.Gameplay.MutatorHooks.FireStartFrame(Time);
+            }
+            return;
+        }
+
         Commands.PumpMatrix();
 
         // Apply any runtime balance change (g_balance_* set via console/script/vote) before the tick reads weapon
@@ -2886,17 +2927,19 @@ public sealed class GameWorld
 
         // QC CreatureFrame_All also sweeps the g_damagedbycontents PROJECTILES (an electro orb when
         // g_balance_electro_secondary_damagedbycontents is on, default 1): a projectile resting in lava/slime
-        // takes content damage and detonates. The port has no intrusive list, so scan the non-client entity
-        // table for the flag (set in W_Electro_Attack_Orb). MOVETYPE_NOCLIP projectiles are skipped (main.qc:190).
-        var all = Services.Entities.All;
-        if (all is not null)
+        // takes content damage and detonates. On maps without liquid brushes no projectile can enter a liquid.
+        if (Services.TraceImpl.HasLiquidBrushes)
         {
-            for (int i = 0; i < all.Count; i++)
+            var all = Services.Entities.All;
+            if (all is not null)
             {
-                Entity e = all[i];
-                if (e.IsFreed || !e.DamagedByContents) continue;
-                if (e.MoveType == MoveType.Noclip) continue;
-                PlayerFrameLogic.ProjectileContentsDamage(e);
+                for (int i = 0; i < all.Count; i++)
+                {
+                    Entity e = all[i];
+                    if (e.IsFreed || !e.DamagedByContents) continue;
+                    if (e.MoveType == MoveType.Noclip) continue;
+                    PlayerFrameLogic.ProjectileContentsDamage(e);
+                }
             }
         }
     }
@@ -2983,7 +3026,8 @@ public sealed class GameWorld
         // QC UpdateChatBubble (client.qc:1377, called from PlayerPreThink): the floating "typing" sprite over a
         // chatting player's head, visible to every client. Runs for bots too (they never set ButtonChat — a
         // cheap no-op) so the state machine lives in one place. (playtest #35c)
-        UpdateChatBubble(p);
+        if (!TrainingMode)
+            UpdateChatBubble(p);
 
         // ---- PlayerPreThink (QC client.qc PlayerPreThink) ----
         // QC PlayerPreThink (client.qc:2880) calls anticheat_prethink EVERY frame to zero the div0_evade offset,
@@ -3102,7 +3146,7 @@ public sealed class GameWorld
             // step, so clear the networked offset + working state here.
             p.LeanAngles = Vector3.Zero;
             p.LeanDmgForce = Vector3.Zero;
-            if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandbox)
+            if (_sandboxMutator is { Added: true } sandbox)
                 sandbox.DriveDrag(p, held: false, Simulation.FrameTime);
             // SimulationLoop excludes clients from its MOVETYPE pass. Advance the corpse here
             // even when round rules deny respawn, without applying movement commands or tossing
@@ -3131,7 +3175,7 @@ public sealed class GameWorld
             p.ViewAngles = input.ViewAngles;
         }
 
-        if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandboxDrag)
+        if (_sandboxMutator is { Added: true } sandboxDrag)
             sandboxDrag.DriveDrag(p, !p.IsBot && !p.IsObserver && canMove && p.Vehicle is null && input.ButtonDrag,
                 Simulation.FrameTime);
 
@@ -3203,7 +3247,8 @@ public sealed class GameWorld
                 // stay correct under slowmo.
                 var start = p.Origin;
                 Movement.Move(p, input);
-                Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
+                if (Warpzones.Zones.Count != 0)
+                    Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
                 if (!p.IsBot)
                     AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
             }
@@ -3243,35 +3288,35 @@ public sealed class GameWorld
         ServerPlayerState st = PlayerStates.Of(p);
         bool gameStopped = GameStopped || Time < GameStartTime;
 
-        // Playermodel lean (the recovered mirceakitsune/lean_players branch — see PlayerLean.cs): recompute
-        // the render-only lean offset from this tick's velocity + damage state. Runs for humans AND bots
-        // (both funnel through PostThink); the offset is networked via EntityField.Lean and composed onto the
-        // body basis client-side — never fed back into aim/physics (the original's dead-spin feedback bug).
-        using (Prof.Sample("mp.lean"))
+        // Playermodel lean + PRESSED_KEYS HUD stat are render/spectator-only (never read by physics or neural obs).
+        if (!TrainingMode)
         {
-            if (_leanCfgTime != Time)
+            using (Prof.Sample("mp.lean"))
             {
-                _leanCfgTime = Time;
-                _leanCfg = new PlayerLean.Config(
-                    Api.Cvars.GetFloat("g_leanplayer_acceleration"),
-                    Api.Cvars.GetFloat("g_leanplayer_acceleration_fade"),
-                    Api.Cvars.GetFloat("g_leanplayer_acceleration_max"),
-                    Api.Cvars.GetFloat("g_leanplayer_damage"),
-                    Api.Cvars.GetFloat("g_leanplayer_damage_fade"),
-                    Api.Cvars.GetFloat("g_leanplayer_damage_max"));
+                if (_leanCfgTime != Time)
+                {
+                    _leanCfgTime = Time;
+                    _leanCfg = new PlayerLean.Config(
+                        Api.Cvars.GetFloat("g_leanplayer_acceleration"),
+                        Api.Cvars.GetFloat("g_leanplayer_acceleration_fade"),
+                        Api.Cvars.GetFloat("g_leanplayer_acceleration_max"),
+                        Api.Cvars.GetFloat("g_leanplayer_damage"),
+                        Api.Cvars.GetFloat("g_leanplayer_damage_fade"),
+                        Api.Cvars.GetFloat("g_leanplayer_damage_max"));
+                }
+                var lean = PlayerLean.Step(
+                    p.Velocity, p.Angles.Y, p.LeanAvgVel, p.LeanDmgLoc, p.LeanDmgForce, p.IsDead, _leanCfg,
+                    Simulation.FrameTime);
+                p.LeanAngles = lean.Offset;
+                p.LeanAvgVel = lean.AvgVel;
+                p.LeanDmgForce = lean.DmgForce;
             }
-            var lean = PlayerLean.Step(
-                p.Velocity, p.Angles.Y, p.LeanAvgVel, p.LeanDmgLoc, p.LeanDmgForce, p.IsDead, _leanCfg,
-                Simulation.FrameTime);
-            p.LeanAngles = lean.Offset;
-            p.LeanAvgVel = lean.AvgVel;
-            p.LeanDmgForce = lean.DmgForce;
-        }
 
-        // QC GetPressedKeys (server/client.qc:1767), called from PlayerPostThink: compute the player's held-button
-        // bitset from this tick's move command and store it in the networked PRESSED_KEYS stat (Player.PressedKeys)
-        // so the pressed-keys / strafe HUD can show a SPECTATED player's held keys.
-        PlayerFrameLogic.GetPressedKeys(p, input, gameStopped);
+            // QC GetPressedKeys (server/client.qc:1767), called from PlayerPostThink: compute the player's held-button
+            // bitset from this tick's move command and store it in the networked PRESSED_KEYS stat (Player.PressedKeys)
+            // so the pressed-keys / strafe HUD can show a SPECTATED player's held keys.
+            PlayerFrameLogic.GetPressedKeys(p, input, gameStopped);
+        }
 
         // QC DrownPlayer: maintain the air timer and deal drown damage when submerged too long.
         PlayerFrameLogic.DrownPlayer(p, st, gameStopped);
@@ -3290,7 +3335,7 @@ public sealed class GameWorld
             // the effect is dropped the instant the shield lapses or is consumed — firing / first-damage zero
             // SpawnShieldExpire (remove branch). CLEAR removal so no spurious sound (the OnRemove still clears
             // the EF bits). This closes the player-shimmer gap without diverging from the single timer source.
-            if (StatusEffectsCatalog.SpawnShield is { } shieldDef)
+            if (StatusEffectsCatalog.SpawnShield is { } shieldDef && (p.SpawnShieldExpire > Time || p.HasStatusEffectStore))
             {
                 bool shielded = p.SpawnShieldExpire > Time;
                 bool hasEffect = StatusEffectsCatalog.Has(p, shieldDef);
@@ -3301,15 +3346,12 @@ public sealed class GameWorld
             }
 
             // QC StatusEffects tick: expire timed effects and apply periodic burn damage.
-            using (Prof.Sample("mp.fx"))
-                StatusEffectsCatalog.Tick(p, Time);
+            if (p.HasStatusEffectStore)
+                using (Prof.Sample("mp.fx"))
+                    StatusEffectsCatalog.Tick(p, Time);
 
             // QC PlayerThink `if (frametime) { for(slot) { if (charge_always) W_Vortex_Charge(...); W_WeaponFrame(...); } ... }`
-            // (server/client.qc). The Vortex's always-on charge regen runs BEFORE the weapon frame: with
-            // g_balance_vortex_charge_always set, wr_think's per-tick regen is gated off and THIS path charges the
-            // held Vortex every frame instead. Stock charge_always 0 → no-op. The single active weapon lives on
-            // slot 0 (WeaponFireDriver populatedSlots == 1), so we drive the held Vortex's slot-0 charge here.
-            if (Weapons.ByName("vortex") is Vortex vortexWep)
+            if (_vortexWeapon is { } vortexWep)
             {
                 var vortexSlot = new WeaponSlot(0);
                 bool vortexEquipped = p.ActiveWeaponId == vortexWep.RegistryId;
@@ -3320,10 +3362,7 @@ public sealed class GameWorld
                 using (Prof.Sample("mp.weapon"))
                     WeaponThink(p);
 
-                // QC PlayerThink's second slot loop ("rot vortex charge to the charge limit"): decay vortex_charge
-                // back DOWN toward charge_limit (held) or charge_rot_unequipped_limit (stowed) after its rot pause.
-                // Runs regardless of the held weapon — that is how a stowed, overcharged Vortex bleeds back down.
-                // Stock all rot cvars 0 → inert. Matches QC order (rot AFTER W_WeaponFrame).
+                // QC PlayerThink's second slot loop ("rot vortex charge to the charge limit").
                 vortexWep.RotCharge(p, vortexSlot, vortexEquipped, Simulation.FrameTime);
             }
             else
@@ -3334,20 +3373,13 @@ public sealed class GameWorld
             }
         }
 
-        // QC player_powerups() (client.qc:2356): called in PlayerThink AFTER the game_stopped early-out but
-        // OUTSIDE the dead branch — it runs for a dead player too (it strips powerups + plays the power-off sound
-        // on death, and clears the EF_NODEPTHTEST debug flag every frame). Its own dead/gibbed early-outs gate the
-        // powerup-flag application, so driving it for any non-observer live-or-dead player here matches QC.
+        // QC player_powerups() (client.qc:2356).
         if (!gameStopped)
             PlayerFrameLogic.PlayerPowerups(p);
 
-        // QC PlayerPreThink tail (client.qc:2762): target_voicescript_next(this) — advance the player's active
-        // scripted voice-line sequence one step per tick (play the next line, schedule the following). QC calls
-        // this unconditionally at the end of the per-client frame; VoiceScript.Next carries its own IS_PLAYER /
-        // game_stopped / voiceend gates, so it is safe to drive here regardless of the dead/gameStopped state
-        // above (a latched script on a now-dead player simply no-ops until it re-arms). Without this pump a
-        // target_voicescript latches on .use (first line plays) but never advances — the feature was dead.
-        VoiceScript.Next(p);
+        // QC PlayerPreThink tail (client.qc:2762): target_voicescript_next(this) — cosmetic scripted voice lines.
+        if (!TrainingMode)
+            VoiceScript.Next(p);
     }
 
     /// <summary>
@@ -3387,6 +3419,20 @@ public sealed class GameWorld
         // so vehicles park and score additions drop during intermission/match-end/timeout.
         VortexArena.Common.Gameplay.VehicleCommon.GameStopped = GameStopped;
         VortexArena.Common.Gameplay.Scoring.GameScores.GameStopped = GameStopped;
+
+        if (TrainingMode)
+        {
+            RespawnDuePlayers();
+            var trainingPlayers = Clients.Players;
+            for (int i = 0; i < trainingPlayers.Count; i++)
+            {
+                Player p = trainingPlayers[i];
+                if (p.IsDead)
+                    PlayerBody.FinishDeathFrame(p);
+            }
+            ServerHooks.FireEndFrame(Time);
+            return;
+        }
 
         // 1) gametype per-frame step (QC the gametype's StartFrame/CheckRules slice). MatchController.Tick
         //    respawns due players (off Player.RespawnTime, set by the gametype's obituary handler) and keeps

@@ -95,6 +95,8 @@ public sealed class TrainingEnv
     // O2 world reuse state (real maps): reuse the booted GameWorld via ResetMap for K consecutive episodes.
     private int _worldReuseCount;
     private bool _autoReset;
+    private bool _hasCustomTicksPerThink;
+    private SpawnSystem.FastTrainingSpawnConfig? _fastSpawnCfg;
     private int _worldStep;
 
     // Per-world-cycle cumulative episode counters (covers both auto-reset episodes and final batch).
@@ -206,6 +208,10 @@ public sealed class TrainingEnv
 
         public Vector3 CorridorNear;
         public Vector3 CorridorFar;
+        public readonly Vector3[] RibbonPoints = new Vector3[NeuralObservation.RouteSamples];
+        public readonly float[] RibbonHazards = new float[NeuralObservation.RouteSamples];
+        public float LastDistanceHere = NavDistanceField.Unreachable;
+        public bool HasPrecomputedRibbon;
     }
 
     public TrainingEnv(Config cfg)
@@ -321,6 +327,8 @@ public sealed class TrainingEnv
 
     private static void BootTrainingWorld(GameWorld world)
     {
+        world.TrainingMode = true;
+        VortexArena.Common.Physics.PlayerPhysics.SuppressMovementSounds = true;
         world.Boot("dm", applyStartupOverrides: static cv =>
         {
             cv.Set("bot_neural", "0");
@@ -330,6 +338,20 @@ public sealed class TrainingEnv
             cv.Set("timelimit_override", "0");
             cv.Set("fraglimit", "0");
             cv.Set("fraglimit_override", "0");
+            // Explicit stock-off defaults for ExprEvaluate()-gated mutators: on generated stages without
+            // mutators.cfg loaded, an unset cvar evaluates expr_evaluate("") == true and would silently turn on
+            // Piñata (dropping 2 weapons per death), Grappling Hook, SpawnNearTeammate, etc.
+            cv.Set("g_pinata", "0");
+            cv.Set("g_campcheck", "0");
+            cv.Set("g_spawn_near_teammate", "0");
+            cv.Set("g_grappling_hook", "0");
+            cv.Set("g_vampirehook", "0");
+            cv.Set("g_spawn_unique", "0");
+            cv.Set("g_rocket_flying", "0");
+            cv.Set("g_melee_only", "0");
+            cv.Set("g_superspectate", "0");
+            // Spectator HUD item-timer panel: zero gameplay/physics effect, avoids per-tick full-entity scan.
+            cv.Set("sv_itemstime", "0");
             foreach (KeyValuePair<string, string> kv in ExtraCvars)
                 if (!string.Equals(kv.Key, "bot_neural", StringComparison.OrdinalIgnoreCase))
                     cv.Set(kv.Key, kv.Value);
@@ -364,6 +386,12 @@ public sealed class TrainingEnv
         Cvars.Set("fraglimit", "0");
         Cvars.Set("fraglimit_override", "0");
 
+        // Prevent dead training bots from littering the shared arena with dropped weapon pickups (which
+        // otherwise stack up during high-death stages like Stage 5 WeaponGaps and contaminate peers).
+        Cvars.Set("g_balance_crylink_weaponthrowable", "0");
+        Cvars.Set("g_balance_devastator_weaponthrowable", "0");
+        Cvars.Set("g_balance_shotgun_weaponthrowable", "0");
+
         // Exact integer-tick cadence matching TicksPerStep and the world's real sys_ticrate (A2).
         float tickSec = TickSeconds > 1e-4f ? TickSeconds : SimulationLoop.TicRate;
         Cvars.Set("bot_neural_ticks_per_think", _cfg.TicksPerStep.ToString(CultureInfo.InvariantCulture));
@@ -372,7 +400,10 @@ public sealed class TrainingEnv
         foreach (KeyValuePair<string, string> kv in ExtraCvars)
             Cvars.Set(kv.Key, kv.Value);
 
+        _world.Bots.MaxClients = Math.Max(_world.Bots.MaxClients, _cfg.Agents);
+        _hasCustomTicksPerThink = ExtraCvars.ContainsKey("bot_neural_ticks_per_think");
         _autoReset = _evalPolicy is null && ReadTrainingCvar("bot_neural_auto_reset", 1f) != 0f;
+        _fastSpawnCfg = SpawnSystem.FastTrainingSpawnConfig.Capture();
     }
 
     /// <summary>
@@ -773,9 +804,12 @@ public sealed class TrainingEnv
     private void RemoveOwnedProjectiles(Player owner)
     {
         if (_world is null || Api.Services is null) return;
-        var snapshot = new List<Entity>(_world.ServerServices.ServerEntities.Inner.All);
-        foreach (Entity e in snapshot)
+        // EntityService.Remove marks IsFreed=true in place without shrinking _all, so iterating backwards
+        // directly over Inner.All avoids allocating a snapshot copy on every O5 respawn.
+        IReadOnlyList<Entity> all = _world.ServerServices.ServerEntities.Inner.All;
+        for (int i = all.Count - 1; i >= 0; i--)
         {
+            Entity e = all[i];
             if (e.IsFreed || e is Player) continue;
             if (!GameWorld.IsProjectileClass(e.ClassName)) continue;
             if (ReferenceEquals(e.Owner, owner) || ReferenceEquals(e.ProjectileFirer, owner))
@@ -789,29 +823,22 @@ public sealed class TrainingEnv
         // an old rocket/spike/blasterbolt kill or boost the newly respawned agent or its neighbors.
         RemoveOwnedProjectiles(a.Player);
 
+        AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute);
+
         if (respawnPlayer)
         {
-            // Respawn cleanly without spawning a leftover corpse entity into the training world.
-            a.Player.IsCorpse = false;
-            bool spawned = _world.Clients.Spawn(a.Player, clanArenaRoundReset: true);
-            if (!spawned)
-            {
-                // Fallback when all map spawnpoints are transiently occupied: force-revive the player
-                // directly at its validated course spawn so the bot is never left dead or observer.
-                StatusEffectsCatalog.ClearAll(a.Player);
-                SpawnSystem.PutPlayerInServer(a.Player, new SpawnPoint(a.Spawn, Vector3.Zero),
-                    warmup: false, restartAfterCountdown: false);
-                a.Player.RespawnTime = 0f;
-                a.Player.RespawnTimeMax = 0f;
-                a.Player.RespawnFlags = RespawnFlag.None;
-                a.Player.RespawnTimeStat = 0f;
-                a.Player.CanPickupItems = true;
-                a.Player.IsObserver = false;
-                _world.ServerServices.ServerEntities.LinkPlayer(a.Player);
-            }
+            // Fast parity-identical training respawn: resets every physics, damage, status-effect, weapon,
+            // and timer field identically to Clients.Spawn + PutPlayerInServer without running SelectSpawnPoint's
+            // O(N_agents) LOS scan or VFS model-species reads (FinalizeAgentPlacementAndState places the agent
+            // directly at its validated route spawn a.Spawn right below).
+            StatusEffectsCatalog.ClearAll(a.Player);
+            VortexArena.Common.Gameplay.Nades.NadesMutator.OnPutClientInServer(a.Player);
+            _fastSpawnCfg ??= SpawnSystem.FastTrainingSpawnConfig.Capture();
+            SpawnSystem.PutPlayerInServerFast(a.Player, a.Spawn, _fastSpawnCfg);
+            _world.PlayerStates.Of(a.Player).OnSpawn();
+            VortexArena.Common.Gameplay.Handicap.Initialize(a.Player);
+            _world.PlayerStats.BeginAlivetime(a.Player, _world.Time);
         }
-
-        AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute);
 
         // Reset weapon slot timers/state cleanly and grant movement weapons if permitted.
         WeaponSlotState st = a.Player.WeaponState(new WeaponSlot(0));
@@ -859,7 +886,9 @@ public sealed class TrainingEnv
         a.EpisodeStartTime = _world.Time;
         a.RouteStartTime = _world.Time;
         RefreshCorridor(a);
-        a.PrevPotential = Potential(a, a.Player.Origin);
+        a.PrevPotential = a.LastDistanceHere >= NavDistanceField.Unreachable
+            ? (a.Player.Origin - a.Target).Length() * 1.5f
+            : a.LastDistanceHere;
         a.StartPotential = a.PrevPotential;
         a.PrevHealth = Vitality(a.Player);
         a.RecentAnchor = a.Player.Origin;
@@ -883,12 +912,14 @@ public sealed class TrainingEnv
         p.JumpPadCount = 0;
         p.AntilagNeedsClear = true;
 
-        // Ground-settle with the real player hull so the bot starts resting cleanly on the standable floor.
+        // Ground-settle with the real player hull against world/brush-model geometry (NoMonsters, matching
+        // SpawnSystem.CanPlaceSpawn so stacked spawns on generated stages settle onto the floor rather than
+        // colliding with peer players).
         Vector3 start = spawn + new Vector3(0f, 0f, 8f);
         Vector3 end = spawn - new Vector3(0f, 0f, 128f);
-        TraceResult tr = Api.Trace.Trace(start, p.Mins, p.Maxs, end, MoveFilter.Normal, p);
+        TraceResult tr = Api.Trace.Trace(start, p.Mins, p.Maxs, end, MoveFilter.NoMonsters, p);
         if (tr.StartSolid)
-            tr = Api.Trace.Trace(spawn, p.Mins, p.Maxs, end, MoveFilter.Normal, p);
+            tr = Api.Trace.Trace(spawn, p.Mins, p.Maxs, end, MoveFilter.NoMonsters, p);
         if (tr.StartSolid || tr.AllSolid)
             return false;
 
@@ -925,8 +956,11 @@ public sealed class TrainingEnv
 
     private void RefreshCorridor(Agent a)
     {
-        a.CorridorNear = a.Distance.PointAlongRoute(a.Player.Origin, 320f);
-        a.CorridorFar = a.Distance.PointAlongRoute(a.CorridorNear, 320f);
+        a.Distance.SampleCorridorAndRibbon(
+            a.Player.Origin, 320f, NeuralObservation.RouteSpacing,
+            a.RibbonPoints, a.RibbonHazards,
+            out a.CorridorNear, out a.CorridorFar, out a.LastDistanceHere);
+        a.HasPrecomputedRibbon = true;
     }
 
     private MoveIntent BuildIntent(Agent a)
@@ -969,6 +1003,10 @@ public sealed class TrainingEnv
             GoalVelocity = a.GoalVelocity,
             StopAtGoal = a.StopAtGoal,
             WeaponCommitActive = a.Brain.IsWeaponCommitActive(now),
+            PrecomputedRibbonPoints = a.HasPrecomputedRibbon ? a.RibbonPoints : null,
+            PrecomputedRibbonHazards = a.HasPrecomputedRibbon ? a.RibbonHazards : null,
+            PrecomputedDistanceHere = a.LastDistanceHere,
+            HasPrecomputedDistanceHere = a.HasPrecomputedRibbon,
         };
     }
 
@@ -1010,7 +1048,7 @@ public sealed class TrainingEnv
         // Refresh moving platform bounds/phases once per step before reading observations (A6).
         _service.RefreshFeatures(_world.Time);
 
-        bool checkStrictCadence = _evalPolicy is null && !ExtraCvars.ContainsKey("bot_neural_ticks_per_think");
+        bool checkStrictCadence = _evalPolicy is null && !_hasCustomTicksPerThink;
         bool atWorldBoundary = _autoReset && _worldStep >= _cfg.MaxSteps;
 
         // Astra #1/#6: in O5 auto-reset mode, perform terminal respawns for ALL agents first (pass 1) before
@@ -1415,7 +1453,7 @@ public sealed class TrainingEnv
             return r;
         }
 
-        if ((p.Origin - a.Target).Length() <= ArriveRadius)
+        if ((p.Origin - a.Target).LengthSquared() <= ArriveRadius * ArriveRadius)
         {
             a.Arrived = true;
             a.Outcome = 1;

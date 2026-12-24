@@ -141,6 +141,13 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// </summary>
     public static System.Func<Entity, bool>? RoundMoveForbidden { get; set; }
 
+    /// <summary>
+    /// Suppress cosmetic server-side movement audio probes (<c>UpdateMovementSounds</c>: <c>IsFlying</c>
+    /// clearance trace + <c>TraceSteps</c> footstep trace) during headless RL training. Neither
+    /// <see cref="Entity.WasFlying"/> nor <see cref="Entity.LastFootstepTime"/> affects physics or gameplay.
+    /// </summary>
+    public static bool SuppressMovementSounds { get; set; }
+
     public void Move(Entity player, IMovementInput input)
     {
         float dt = input.FrameTime;
@@ -196,8 +203,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // nudges. Running the nudge anyway shoves the mover back out of any wall it enters, which is
         // indistinguishable from collision: it is what made the editor's free-fly camera still feel solid even
         // though its movetype was right and Integrate was correctly skipping the trace.
-        if (player.MoveType != MoveType.Noclip
-            && Api.Cvars.GetString("sv_gameplayfix_nudgeoutofsolid") != "0")
+        if (player.MoveType != MoveType.Noclip && mp.NudgeOutOfSolid)
             NudgeOutOfSolid(player);
 
         // ----- per-frame water detection (QC _Movetype_CheckWater) -----
@@ -1252,6 +1258,13 @@ public sealed class PlayerPhysics : IPlayerPhysics
             return;
         }
 
+        if (!Api.Trace.HasLiquidBrushes)
+        {
+            player.WaterLevel = WaterLevelNone;
+            player.WaterType = (int)Contents.Empty;
+            return;
+        }
+
         Vector3 point = player.Origin;
         // feet
         point.Z = player.Origin.Z + player.Mins.Z + 1f;
@@ -1283,6 +1296,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     {
         if ((player.Flags & EntFlags.OnGround) == 0)
             return;
+        if (!Api.Trace.HasSlickSurfaces)
+        {
+            player.OnSlick = false;
+            return;
+        }
         Vector3 down = player.Origin - new Vector3(0f, 0f, 1f);
         TraceResult tr = Api.Trace.Trace(player.Origin, player.Mins, player.Maxs, down, MoveFilter.NoMonsters, player);
         player.OnSlick = (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlagSlick) != 0;
@@ -1313,8 +1331,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // have_hook: a grappling hook held in ANY weapon slot forces standing (so a hooked player isn't stuck
         // ducked). QC loops weaponentities[slot] and checks .hook; the port stores the hook on the per-slot
         // WeaponSlotState, so walk the populated slots.
-        bool haveHook = false;
-        player.ForEachWeaponSlot(s => { if (s.Hook is not null) haveHook = true; });
+        bool haveHook = player.HasActiveHook();
 
         if (haveHook)
             doCrouch = false;
@@ -1444,7 +1461,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// <summary>True when the player's hull is embedded in solid at <paramref name="pos"/> (a zero-extent box
     /// trace there reports startsolid). Uses MOVE_NOMONSTERS so only the world / brush models count.</summary>
     private static bool IsStuckAt(Entity player, Vector3 pos)
-        => Api.Trace.Trace(pos, player.Mins, player.Maxs, pos, MoveFilter.NoMonsters, player).StartSolid;
+        => Api.Trace.TestBoxStartSolid(pos, player.Mins, player.Maxs, MoveFilter.NoMonsters, player);
 
     // ===============================================================================================
     //  WalkMove / FlyMove — SV_WalkMove + SV_FlyMove slide-and-step (movetypes.qc / walk.qc)
@@ -1972,7 +1989,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
     private static void UpdateMovementSounds(Entity player, in MovementParameters mp, bool predicted, float priorLastGroundTime)
     {
-        if (Api.Services is null)
+        if (SuppressMovementSounds || Api.Services is null)
             return;
         // QC plays footsteps/landing only under #ifdef SVQC — the authoritative server tick. Suppress them on
         // client-side prediction (and its reconciliation replays) so a predicted landing doesn't double up with
@@ -2017,9 +2034,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // same field UpdateCrouch's have_hook reads), so walk the populated slots like the QC loop.
         if (player.LadderEntity is not null)
             return;
-        bool haveHook = false;
-        player.ForEachWeaponSlot(s => { if (s.Hook is not null) haveHook = true; });
-        if (haveHook)
+        if (player.HasActiveHook())
             return;
         // QC nextstep = time + 0.3 + random()*0.1: jittered suppression window after landing.
         player.LastFootstepTime = Now() + FootstepIntervalBase + FootstepJitter();

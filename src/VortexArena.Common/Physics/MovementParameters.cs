@@ -151,8 +151,29 @@ public struct MovementParameters
             ? full
             : _cvarNameCache.GetOrAdd((prefix, name), static k => k.Prefix + k.Name);
 
+    private struct CachedFromCvars
+    {
+        public ICvarService? Store;
+        public string? Prefix;
+        public int Version;
+        public MovementParameters Value;
+    }
+
+    [System.ThreadStatic]
+    private static CachedFromCvars t_fromCvarsCache;
+
     public static MovementParameters FromCvars(string prefix = "sv_")
     {
+        ICvarService? cvars = Api.Services?.Cvars;
+        int version = cvars?.ChangeVersion ?? 0;
+        if (version != 0
+            && ReferenceEquals(t_fromCvarsCache.Store, cvars)
+            && t_fromCvarsCache.Version == version
+            && string.Equals(t_fromCvarsCache.Prefix, prefix, System.StringComparison.Ordinal))
+        {
+            return t_fromCvarsCache.Value;
+        }
+
         MovementParameters p = Defaults;
 
         // Floats: read the cvar, keep the Xonotic default if the cvar is unset (GetFloat -> 0).
@@ -225,6 +246,17 @@ public struct MovementParameters
         // cvar accessor on the facade, so the Xonotic hull is taken from Defaults. A host that wants to
         // override the hull can set the fields after FromCvars().
         // (PlayerMins/PlayerMaxs already carry the Xonotic defaults via `Defaults`.)
+
+        if (version != 0 && cvars is not null && cvars.ChangeVersion == version)
+        {
+            t_fromCvarsCache = new CachedFromCvars
+            {
+                Store = cvars,
+                Prefix = prefix,
+                Version = version,
+                Value = p,
+            };
+        }
 
         return p;
     }

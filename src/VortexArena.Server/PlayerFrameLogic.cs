@@ -32,6 +32,68 @@ public static class PlayerFrameLogic
     private const int WaterLevelSwimming = 2;
     private const int WaterLevelSubmerged = 3;
 
+    // Versioned per-thread cvar caches for Regen + FallDamage (skips ~20 dictionary lookups/player/tick
+    // whenever ICvarService.ChangeVersion is unchanged; falls back cleanly when ChangeVersion == 0).
+    private struct FrameCvarCache
+    {
+        public ICvarService? Store;
+        public int Version;
+        public float HealthRegen, HealthRegenLinear, HealthRot, HealthRotLinear, HealthRegenStable, HealthRotStable;
+        public float ArmorRegen, ArmorRegenLinear, ArmorRot, ArmorRotLinear, ArmorRegenStable, ArmorRotStable;
+        public float FuelRegen, FuelRegenLinear, FuelRot, FuelRotLinear, FuelRegenStable, FuelRotStable;
+        public float TeamDamageResetSpeed;
+        public bool FallOnlyVertical;
+        public float FallDeadMinSpeed, FallMinSpeed, FallFactor, FallMaxDamage, MaxSpeed;
+        public bool NodepthTestPlayers, FullbrightPlayers;
+    }
+
+    [System.ThreadStatic]
+    private static FrameCvarCache t_frameCvars;
+
+    private static ref readonly FrameCvarCache GetFrameCvars()
+    {
+        ICvarService? cvars = Api.Services?.Cvars;
+        int version = cvars?.ChangeVersion ?? 0;
+        if (version != 0 && ReferenceEquals(t_frameCvars.Store, cvars) && t_frameCvars.Version == version)
+            return ref t_frameCvars;
+
+        t_frameCvars = new FrameCvarCache
+        {
+            Store = cvars,
+            Version = version,
+            HealthRegen          = Cvars.Float("g_balance_health_regen"),
+            HealthRegenLinear    = Cvars.Float("g_balance_health_regenlinear"),
+            HealthRot            = Cvars.Float("g_balance_health_rot"),
+            HealthRotLinear      = Cvars.Float("g_balance_health_rotlinear"),
+            HealthRegenStable    = Cvars.Float("g_balance_health_regenstable"),
+            HealthRotStable      = Cvars.Float("g_balance_health_rotstable"),
+            ArmorRegen           = Cvars.Float("g_balance_armor_regen"),
+            ArmorRegenLinear     = Cvars.Float("g_balance_armor_regenlinear"),
+            ArmorRot             = Cvars.Float("g_balance_armor_rot"),
+            ArmorRotLinear       = Cvars.Float("g_balance_armor_rotlinear"),
+            ArmorRegenStable     = Cvars.Float("g_balance_armor_regenstable"),
+            ArmorRotStable       = Cvars.Float("g_balance_armor_rotstable"),
+            FuelRegen            = Cvars.Float("g_balance_fuel_regen"),
+            FuelRegenLinear      = Cvars.Float("g_balance_fuel_regenlinear"),
+            FuelRot              = Cvars.Float("g_balance_fuel_rot"),
+            FuelRotLinear        = Cvars.Float("g_balance_fuel_rotlinear"),
+            FuelRegenStable      = Cvars.Float("g_balance_fuel_regenstable"),
+            FuelRotStable        = Cvars.Float("g_balance_fuel_rotstable"),
+            TeamDamageResetSpeed = Cvars.FloatOr("g_teamdamage_resetspeed", 20f),
+            FallOnlyVertical     = Cvars.Bool("g_balance_falldamage_onlyvertical"),
+            FallDeadMinSpeed     = Cvars.Float("g_balance_falldamage_deadminspeed"),
+            FallMinSpeed         = Cvars.Float("g_balance_falldamage_minspeed"),
+            FallFactor           = Cvars.Float("g_balance_falldamage_factor"),
+            FallMaxDamage        = Cvars.Float("g_balance_falldamage_maxdamage"),
+            MaxSpeed             = Cvars.Float("g_maxspeed"),
+            NodepthTestPlayers   = Cvars.Bool("g_nodepthtestplayers"),
+            FullbrightPlayers    = Cvars.Bool("g_fullbrightplayers"),
+        };
+        return ref t_frameCvars;
+    }
+
+    private static MutatorBase? _instagibMutator;
+
     /// <summary>
     /// QC <c>player_regen</c>: regenerate/rot the player's health, armor, and fuel toward their stable
     /// values, gated by the damage-pause timers, and kill a player who rotted below 1 HP. Fires
@@ -41,18 +103,20 @@ public static class PlayerFrameLogic
     /// </summary>
     public static void Regen(Player p, ServerPlayerState st, float frameTime)
     {
+        ref readonly FrameCvarCache fc = ref GetFrameCvars();
+
         // QC: MUTATOR_CALLHOOK(PlayerRegen, this, max_mod, regen_mod, rot_mod, limit_mod, regen_health,
         // regen_health_linear, regen_health_rot, regen_health_rotlinear, regen_health_stable,
         // regen_health_rotstable) — all 10 in/out tuning slots are seeded from cvars and passed through the
         // hook so mutators (handicap, buffs, etc.) may rewrite them. A true return disables health+armor regen.
         var regenArgs = new MutatorHooks.PlayerRegenArgs(
             player:               p,
-            regenHealth:          Cvars.Float("g_balance_health_regen"),
-            regenHealthLinear:    Cvars.Float("g_balance_health_regenlinear"),
-            regenHealthRot:       Cvars.Float("g_balance_health_rot"),
-            regenHealthRotLinear: Cvars.Float("g_balance_health_rotlinear"),
-            regenHealthStable:    Cvars.Float("g_balance_health_regenstable"),
-            regenHealthRotStable: Cvars.Float("g_balance_health_rotstable"));
+            regenHealth:          fc.HealthRegen,
+            regenHealthLinear:    fc.HealthRegenLinear,
+            regenHealthRot:       fc.HealthRot,
+            regenHealthRotLinear: fc.HealthRotLinear,
+            regenHealthStable:    fc.HealthRegenStable,
+            regenHealthRotStable: fc.HealthRotStable);
         bool regenDisabled = MutatorHooks.PlayerRegen.Call(ref regenArgs);
 
         // Read back the (possibly mutator-rewritten) tuning mods + health values.
@@ -65,19 +129,12 @@ public static class PlayerFrameLogic
 
         if (!regenDisabled)
         {
-            // The regen/rot pause timers live on the Entity (DamageEntityState) so the damage path (which sets
-            // PauseRegenFinished on a hit) and the pickup path (GiveResource sets PauseRot*Finished) and this
-            // tick all share ONE storage. They were previously split across a separate ServerPlayerState copy
-            // that the damage/pickup paths never wrote — so getting hit never paused regen and over-stacked
-            // health/armor rotted with no grace (REGEN1/REGEN2).
             // ----- armor (QC RES_ARMOR; no max_mod applied to armor, per QC comment client.qc:1724) -----
-            float armorRegenStable = Cvars.Float("g_balance_armor_regenstable");
-            float armorRotStable = Cvars.Float("g_balance_armor_rotstable");
             float armorRegenFt = now > p.PauseRegenFinished ? regenMod * frameTime : 0f;
             float armorRotFt = now > p.PauseRotArmorFinished ? rotMod * frameTime : 0f;
             RotRegen(p, ResourceType.Armor, limitMod,
-                armorRegenStable, Cvars.Float("g_balance_armor_regen"), Cvars.Float("g_balance_armor_regenlinear"), armorRegenFt,
-                armorRotStable, Cvars.Float("g_balance_armor_rot"), Cvars.Float("g_balance_armor_rotlinear"), armorRotFt);
+                fc.ArmorRegenStable, fc.ArmorRegen, fc.ArmorRegenLinear, armorRegenFt,
+                fc.ArmorRotStable, fc.ArmorRot, fc.ArmorRotLinear, armorRotFt);
 
             // ----- health (QC RES_HEALTH; max_mod scales stable set-points, per client.qc:1725-1726) -----
             float healthRegenStable = regenArgs.RegenHealthStable * maxMod;
@@ -101,29 +158,19 @@ public static class PlayerFrameLogic
         }
 
         // ----- fuel (QC RES_FUEL) -----
-        // QC client.qc:1744-1753: the ENTIRE fuel block (regen AND rot) is skipped under IT_UNLIMITED_AMMO. Fuel
-        // REGEN frametime is gated on BOTH (time > pauseregen_finished) — fuel shares the health/armor regen
-        // counter, which the jetpack/hook write — AND ownership of ITEM_FuelRegen (the jetpack/fuel-regen pickup):
-        // a player who never picked up fuel regen does not regenerate fuel. Fuel ROT keeps its own pause timer.
         if ((p.Items & (int)ItemFlag.UnlimitedAmmo) == 0)
         {
             bool ownsFuelRegen = (p.Items & (int)ItemFlag.FuelRegen) != 0;
-            float fuelRegenStable = Cvars.Float("g_balance_fuel_regenstable");
-            float fuelRotStable = Cvars.Float("g_balance_fuel_rotstable");
-            // QC: fuel regen/rot frametime uses raw frametime (no regen_mod/rot_mod), and limit_mod = 1 (QC
-            // client.qc:1750: `RotRegen(this, RES_FUEL, 1, ...)` — the four mods don't apply to fuel).
             float fuelRegenFt = (now > p.PauseRegenFinished && ownsFuelRegen) ? frameTime : 0f;
             float fuelRotFt = now > p.PauseRotFuelFinished ? frameTime : 0f;
             RotRegen(p, ResourceType.Fuel, 1f,
-                fuelRegenStable, Cvars.Float("g_balance_fuel_regen"), Cvars.Float("g_balance_fuel_regenlinear"), fuelRegenFt,
-                fuelRotStable, Cvars.Float("g_balance_fuel_rot"), Cvars.Float("g_balance_fuel_rotlinear"), fuelRotFt);
+                fc.FuelRegenStable, fc.FuelRegen, fc.FuelRegenLinear, fuelRegenFt,
+                fc.FuelRotStable, fc.FuelRot, fc.FuelRotLinear, fuelRotFt);
         }
 
         // QC client.qc:2491: this.dmg_team = max(0, this.dmg_team - g_teamdamage_resetspeed * frametime).
-        // Bleed off accumulated team damage so repeated single hits don't permanently lock in mirror punishment.
-        float resetSpeed = Cvars.FloatOr("g_teamdamage_resetspeed", 20f);
         if (p.DmgTeam > 0f)
-            p.DmgTeam = MathF.Max(0f, p.DmgTeam - resetSpeed * frameTime);
+            p.DmgTeam = MathF.Max(0f, p.DmgTeam - fc.TeamDamageResetSpeed * frameTime);
 
         // QC client.qc:2745-2753: deferred teamkill complaint voice (CS(attacker).teamkill_soundtime / teamkill_soundsource).
         // After teamplay_mode 4 friendly-fire, the offender's victim plays the "teamshoot" voice 0.4s later.
@@ -219,8 +266,8 @@ public static class PlayerFrameLogic
     /// </summary>
     public static void DrownPlayer(Player p, ServerPlayerState st, bool gameStopped)
     {
-        bool frozen = StatusEffectsCatalog.Frozen is { } f && StatusEffectsCatalog.Has(p, f);
-        if (p.IsDead || gameStopped || frozen || p.WaterType != ContentWater)
+        if (p.IsDead || gameStopped || p.WaterType != ContentWater
+            || (StatusEffectsCatalog.Frozen is { } f && StatusEffectsCatalog.Has(p, f)))
         {
             st.AirFinished = 0f;
             return;
@@ -441,25 +488,27 @@ public static class PlayerFrameLogic
             return;
         }
 
+        ref readonly FrameCvarCache fc = ref GetFrameCvars();
+
         float dm; // velocity DECREASE; an increase never causes damage.
-        if (Cvars.Bool("g_balance_falldamage_onlyvertical"))
+        if (fc.FallOnlyVertical)
             dm = MathF.Abs(oldVel.Z) - vel.Length();
         else
             dm = oldVel.Length() - vel.Length();
 
         if (p.IsDead)
-            dm = (dm - Cvars.Float("g_balance_falldamage_deadminspeed")) * Cvars.Float("g_balance_falldamage_factor");
+            dm = (dm - fc.FallDeadMinSpeed) * fc.FallFactor;
         else
             dm = System.Math.Min(
-                (dm - Cvars.Float("g_balance_falldamage_minspeed")) * Cvars.Float("g_balance_falldamage_factor"),
-                Cvars.Float("g_balance_falldamage_maxdamage"));
+                (dm - fc.FallMinSpeed) * fc.FallFactor,
+                fc.FallMaxDamage);
 
         if (dm > 0f)
             Combat.Damage(p, null, null, dm, DeathTypes.Fall, p.Origin, Vector3.Zero);
 
         // QC shooting-star: moving faster than g_maxspeed is lethal (anticheat-ish guard); 0 = off.
         // server/main.qc:180: `Damage(this, NULL, NULL, 100000, DEATH_SHOOTING_STAR.m_id, DMG_NOWEP, this.origin, '0 0 0')`
-        float maxSpeed = Cvars.Float("g_maxspeed");
+        float maxSpeed = fc.MaxSpeed;
         if (maxSpeed > 0f && vel.Length() > maxSpeed)
             Combat.Damage(p, null, null, 100000f, DeathTypes.ShootingStar, p.Origin, Vector3.Zero);
 
@@ -499,13 +548,15 @@ public static class PlayerFrameLogic
         // pre-pass bitmask.
         int itemsPrev = p.Items;
 
-        if (Mutators.ByName("instagib") is not { IsEnabled: true })
+        MutatorBase? instagib = _instagibMutator ??= Mutators.ByName("instagib");
+        if (instagib is not { IsEnabled: true })
             SuperweaponPass(p);
 
         // QC client.qc:1628-1632: draw-through-walls / fullbright debug toggles, OR'd in after the powerup block.
-        if (Cvars.Bool("g_nodepthtestplayers"))
+        ref readonly FrameCvarCache fc = ref GetFrameCvars();
+        if (fc.NodepthTestPlayers)
             p.Effects |= EffectFlags.NoDepthTest;
-        if (Cvars.Bool("g_fullbrightplayers"))
+        if (fc.FullbrightPlayers)
             p.Effects |= EffectFlags.FullBright;
 
         // QC tail: MUTATOR_CALLHOOK(PlayerPowerups, this, items_prev).

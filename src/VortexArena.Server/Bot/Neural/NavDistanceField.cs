@@ -57,6 +57,8 @@ public sealed class NavDistanceField
     /// <summary>The next-hop parent buffer, so a probing caller can hand it back to the next <see cref="Build"/>.</summary>
     public int[] NextBuffer => _nextSpan;
 
+    internal int[] ColumnStarts => _index.Start;
+
     /// <summary>
     /// A copy that owns its distance and parent buffers (or writes into caller-supplied reusable buffers),
     /// so a shared probe buffer can keep being reused without LOH churn.
@@ -467,9 +469,171 @@ public sealed class NavDistanceField
         int curIdx = SpanIndexUnder(cx, cy, from.Z);
         if (curIdx < 0 || _dist[curIdx] >= Unreachable) return from;
 
+        return WalkFromSpan(from, curIdx, lookahead, out _);
+    }
+
+    /// <summary>
+    /// Fused corridor + route ribbon walk: resolves <c>TryCell</c>/<c>SpanIndexUnder</c> once at
+    /// <paramref name="origin"/>, shares the initial walk prefix between the first ribbon sample and
+    /// <paramref name="corridorNear"/>, and chains subsequent hops directly from cached span indices
+    /// with exact multi-span equivalence to repeated <see cref="PointAlongRoute"/> calls.
+    /// </summary>
+    public void SampleCorridorAndRibbon(Vector3 origin, float corridorDist, float ribbonSpacing,
+        Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
+        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere)
+    {
+        if (!_field.TryCell(origin, out int cx, out int cy))
+        {
+            distanceHere = Unreachable;
+            corridorNear = origin;
+            corridorFar = origin;
+            float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
+            ribbonPoints.Fill(origin);
+            ribbonHazards.Fill(h0);
+            return;
+        }
+
+        int startIdx = SpanIndexUnder(cx, cy, origin.Z);
+        if (startIdx < 0 || _dist[startIdx] >= Unreachable)
+        {
+            distanceHere = Unreachable;
+            corridorNear = origin;
+            corridorFar = origin;
+            float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
+            ribbonPoints.Fill(origin);
+            ribbonHazards.Fill(h0);
+            return;
+        }
+
+        distanceHere = _dist[startIdx];
+
+        // Shared first walk: capture Ribbon[0] at ribbonSpacing and CorridorNear at corridorDist in one pass.
         int w = _field.Width;
         int[] flatToCell = _index.FlatToCell;
         short[] flatFloorZ = _index.FlatFloorZ;
+        int[] nextSpan = _nextSpan;
+
+        float maxWalk = MathF.Max(corridorDist, ribbonSpacing);
+        float travelled = 0f;
+        Vector3 cur = origin;
+        int curIdx = startIdx;
+        int steps = 0;
+
+        bool gotR0 = false;
+        Vector3 r0 = origin;
+        int r0Idx = startIdx;
+        bool gotNear = false;
+        Vector3 near = origin;
+        int nearIdx = startIdx;
+
+        while (travelled < maxWalk && steps++ < 96)
+        {
+            int nxt = nextSpan[curIdx];
+            if (nxt < 0) break;
+
+            int cell = flatToCell[nxt];
+            Vector3 next = _field.CellCentre(cell % w, cell / w);
+            next.Z = flatFloorZ[nxt] + OriginAboveFloor;
+
+            float stepSq = (next - cur).LengthSquared();
+            if (travelled > 0f && stepSq > TransitHopDistSq) break;
+
+            travelled += MathF.Sqrt(stepSq);
+            cur = next;
+            curIdx = nxt;
+
+            if (!gotR0 && travelled >= ribbonSpacing)
+            {
+                r0 = cur;
+                r0Idx = curIdx;
+                gotR0 = true;
+            }
+            if (!gotNear && travelled >= corridorDist)
+            {
+                near = cur;
+                nearIdx = curIdx;
+                gotNear = true;
+            }
+        }
+
+        if (!gotR0) { r0 = cur; r0Idx = curIdx; }
+        if (!gotNear) { near = cur; nearIdx = curIdx; }
+
+        corridorNear = near;
+        int nearResolved = ResolveChainedSpan(nearIdx, near);
+        corridorFar = nearResolved >= 0 && _dist[nearResolved] < Unreachable
+            ? WalkFromSpan(near, nearResolved, corridorDist, out _)
+            : near;
+
+        if (ribbonPoints.Length > 0)
+        {
+            ribbonPoints[0] = r0;
+            ribbonHazards[0] = HazardAtSample(r0, r0Idx);
+            Vector3 rp = r0;
+            int rIdx = r0Idx;
+            for (int i = 1; i < ribbonPoints.Length; i++)
+            {
+                int resolved = ResolveChainedSpan(rIdx, rp);
+                if (resolved >= 0 && _dist[resolved] < Unreachable)
+                    rp = WalkFromSpan(rp, resolved, ribbonSpacing, out rIdx);
+                ribbonPoints[i] = rp;
+                ribbonHazards[i] = HazardAtSample(rp, rIdx);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fused route-ribbon sampler for callers that did not precompute the ribbon alongside the corridor
+    /// (e.g. live match play). Resolves <c>TryCell</c>/<c>SpanIndexUnder</c> once at <paramref name="origin"/>.
+    /// </summary>
+    public void SampleRouteRibbon(Vector3 origin, float spacing, Span<Vector3> ribbonPoints, Span<float> ribbonHazards)
+    {
+        if (ribbonPoints.Length == 0) return;
+        if (!_field.TryCell(origin, out int cx, out int cy))
+        {
+            float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
+            ribbonPoints.Fill(origin);
+            ribbonHazards.Fill(h0);
+            return;
+        }
+        int curIdx = SpanIndexUnder(cx, cy, origin.Z);
+        if (curIdx < 0 || _dist[curIdx] >= Unreachable)
+        {
+            float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
+            ribbonPoints.Fill(origin);
+            ribbonHazards.Fill(h0);
+            return;
+        }
+
+        Vector3 rp = origin;
+        for (int i = 0; i < ribbonPoints.Length; i++)
+        {
+            if (i > 0)
+            {
+                curIdx = ResolveChainedSpan(curIdx, rp);
+                if (curIdx < 0 || _dist[curIdx] >= Unreachable)
+                {
+                    float h = _field.TrySampleBelow(rp, out FloorSpan s) ? NavField.HazardScore(s) : 0f;
+                    for (int j = i; j < ribbonPoints.Length; j++)
+                    {
+                        ribbonPoints[j] = rp;
+                        ribbonHazards[j] = h;
+                    }
+                    return;
+                }
+            }
+            rp = WalkFromSpan(rp, curIdx, spacing, out curIdx);
+            ribbonPoints[i] = rp;
+            ribbonHazards[i] = HazardAtSample(rp, curIdx);
+        }
+    }
+
+    private Vector3 WalkFromSpan(Vector3 from, int curIdx, float lookahead, out int endIdx)
+    {
+        int w = _field.Width;
+        int[] flatToCell = _index.FlatToCell;
+        short[] flatFloorZ = _index.FlatFloorZ;
+        int[] nextSpan = _nextSpan;
 
         float travelled = 0f;
         Vector3 cur = from;
@@ -477,7 +641,7 @@ public sealed class NavDistanceField
 
         while (travelled < lookahead && steps++ < 96)
         {
-            int nxt = _nextSpan[curIdx];
+            int nxt = nextSpan[curIdx];
             if (nxt < 0) break;
 
             int cell = flatToCell[nxt];
@@ -493,7 +657,35 @@ public sealed class NavDistanceField
             cur = next;
             curIdx = nxt;
         }
+        endIdx = curIdx;
         return cur;
+    }
+
+    // Replicate SpanIndexUnder(cellOf(idx), pos.Z) in O(1) when idx is already the highest matching span.
+    private int ResolveChainedSpan(int idx, Vector3 pos)
+    {
+        int cell = _index.FlatToCell[idx];
+        int colStart = _index.Start[cell];
+        float feet = FeetResolution ? pos.Z - OriginAboveFloor : pos.Z;
+        float probe = feet + BotNavigation.StepHeight;
+        short[] floorZ = _index.FlatFloorZ;
+        if (idx == colStart)
+            return floorZ[idx] <= probe ? idx : -1;
+        if (floorZ[idx - 1] > probe && floorZ[idx] <= probe)
+            return idx;
+        int colEnd = colStart + _index.Count[cell];
+        for (int i = colStart; i < colEnd; i++)
+            if (floorZ[i] <= probe) return i;
+        return -1;
+    }
+
+    // Replicate _field.TrySampleBelow(p, out s) ? HazardScore(s) : 0f in O(1) when spanIdx is the top span.
+    private float HazardAtSample(Vector3 p, int spanIdx)
+    {
+        int cell = _index.FlatToCell[spanIdx];
+        if (spanIdx == _index.Start[cell] && _index.FlatFloorZ[spanIdx] <= p.Z + BotNavigation.StepHeight)
+            return NavField.HazardScore(_field.SpanAt(spanIdx));
+        return _field.TrySampleBelow(p, out FloorSpan s) ? NavField.HazardScore(s) : 0f;
     }
 
     /// <summary>

@@ -231,7 +231,6 @@ public sealed class NeuralObservation
         // ---- weapon state ----
         w = OffWeapon;
         int weaponSlot = WeaponIndex(bot);
-        for (int i = 0; i < 8; i++) dest[w + i] = 0f;
         if (weaponSlot >= 0 && weaponSlot < 8) dest[w + weaponSlot] = 1f;
         w += 8;
         for (int i = 0; i < MovementWeapons.Length; i++)
@@ -278,26 +277,28 @@ public sealed class NeuralObservation
 
         // ---- baked geometry & surfaces overhead (fused single-pass 24-probe lookup) ----
         bool routeValid;
+        float preDHere = intent.HasPrecomputedDistanceHere ? intent.PrecomputedDistanceHere : float.NaN;
         if (field is not null)
         {
-            field.SampleRings(bot.Origin, new Vector3(fx, fy, 0f),
+            field.SampleRingsPreNormalized(bot.Origin, fx, fy,
                 dest.Slice(OffNavField, NavField.ProbeFloats),
                 dest.Slice(OffNavFieldUp, NavField.UpperProbeFloats),
-                intent.Route, intent.GoalPos, out routeValid);
+                intent.Route, intent.GoalPos, preDHere, out routeValid);
         }
         else
         {
             FillNoField(dest.Slice(OffNavField, NavField.ProbeFloats));
             FillNoFieldAbove(dest.Slice(OffNavFieldUp, NavField.UpperProbeFloats));
-            routeValid = intent.Route is not null && intent.Route.DistanceAt(bot.Origin) < NavDistanceField.Unreachable;
+            routeValid = intent.Route is not null
+                && (intent.HasPrecomputedDistanceHere ? preDHere : intent.Route.DistanceAt(bot.Origin)) < NavDistanceField.Unreachable;
         }
 
         // ---- the route ribbon ----
         WriteRouteRibbon(bot.Origin, in intent, field, fx, fy, dest.Slice(OffRoute, RouteFloats));
 
         // ---- map furniture ----
-        features?.WriteObservation(bot.Origin, new Vector3(fx, fy, 0f),
-            dest.Slice(OffFeatures, MapFeatures.ObservationFloats));
+        features?.WriteObservationNormalized(bot.Origin, fx, fy,
+            dest.Slice(OffFeatures, MapFeatures.ObservationFloats), alreadyCleared: true);
 
         // ---- the live trace fan ----
         if (traceFan)
@@ -410,30 +411,57 @@ public sealed class NeuralObservation
     private void WriteRouteRibbon(Vector3 origin, in MoveIntent intent, NavField? field,
         float fx, float fy, Span<float> dest)
     {
-        NavDistanceField? route = intent.Route;
-        Vector3 p = origin;
         int w = 0;
+        if (intent.PrecomputedRibbonPoints is { Length: >= RouteSamples } prePts
+            && intent.PrecomputedRibbonHazards is { Length: >= RouteSamples } preHaz)
+        {
+            for (int i = 0; i < RouteSamples; i++)
+            {
+                Vector3 p = prePts[i];
+                Vector3 rel = ToFrame(p - origin, fx, fy);
+                float norm = 1f / (RouteSpacing * (i + 1));
+                dest[w++] = Math.Clamp(rel.X * norm, -2f, 2f);
+                dest[w++] = Math.Clamp(rel.Y * norm, -2f, 2f);
+                dest[w++] = Math.Clamp((p.Z - origin.Z) / 128f, -4f, 4f);
+                dest[w++] = field is not null ? preHaz[i] : 0f;
+            }
+            return;
+        }
+
+        NavDistanceField? route = intent.Route;
+        if (route is not null)
+        {
+            Span<Vector3> pts = stackalloc Vector3[RouteSamples];
+            Span<float> haz = stackalloc float[RouteSamples];
+            route.SampleRouteRibbon(origin, RouteSpacing, pts, haz);
+            for (int i = 0; i < RouteSamples; i++)
+            {
+                Vector3 p = pts[i];
+                Vector3 rel = ToFrame(p - origin, fx, fy);
+                float norm = 1f / (RouteSpacing * (i + 1));
+                dest[w++] = Math.Clamp(rel.X * norm, -2f, 2f);
+                dest[w++] = Math.Clamp(rel.Y * norm, -2f, 2f);
+                dest[w++] = Math.Clamp((p.Z - origin.Z) / 128f, -4f, 4f);
+                dest[w++] = field is not null ? haz[i] : 0f;
+            }
+            return;
+        }
+
+        Vector3 cur = origin;
         for (int i = 0; i < RouteSamples; i++)
         {
-            if (route is not null)
-            {
-                p = route.PointAlongRoute(p, RouteSpacing);
-            }
-            else
-            {
-                // Degraded but truthful: march the straight line toward the goal and stop there. The same
-                // fallback the probe deltas use, so the two sections never disagree about the world.
-                Vector3 to = intent.GoalPos - p;
-                float len = to.Length();
-                p = len <= RouteSpacing ? intent.GoalPos : p + to * (RouteSpacing / len);
-            }
+            // Degraded but truthful: march the straight line toward the goal and stop there. The same
+            // fallback the probe deltas use, so the two sections never disagree about the world.
+            Vector3 to = intent.GoalPos - cur;
+            float len = to.Length();
+            cur = len <= RouteSpacing ? intent.GoalPos : cur + to * (RouteSpacing / len);
 
-            Vector3 rel = ToFrame(p - origin, fx, fy);
+            Vector3 rel = ToFrame(cur - origin, fx, fy);
             float norm = 1f / (RouteSpacing * (i + 1));
             dest[w++] = Math.Clamp(rel.X * norm, -2f, 2f);
             dest[w++] = Math.Clamp(rel.Y * norm, -2f, 2f);
-            dest[w++] = Math.Clamp((p.Z - origin.Z) / 128f, -4f, 4f);
-            dest[w++] = field is not null && field.TrySampleBelow(p, out FloorSpan s)
+            dest[w++] = Math.Clamp((cur.Z - origin.Z) / 128f, -4f, 4f);
+            dest[w++] = field is not null && field.TrySampleBelow(cur, out FloorSpan s)
                 ? NavField.HazardScore(s) : 0f;
         }
     }
@@ -457,6 +485,10 @@ public sealed class NeuralObservation
         maxs = new Vector3(maxs.X * 0.6f, maxs.Y * 0.6f, maxs.Z * 0.5f);
 
         Vector3 eye = bot.Origin + new Vector3(0f, 0f, 8f);
+        Span<Vector3> ends = stackalloc Vector3[TraceFanRays];
+        Span<float> fracs = stackalloc float[TraceFanRays];
+        Span<float> normalZs = stackalloc float[TraceFanRays];
+
         for (int i = 0; i < TraceFanRays; i++)
         {
             float cs = TraceFanCos[i], sn = TraceFanSin[i];
@@ -467,10 +499,15 @@ public sealed class NeuralObservation
             Vector3 dir = i == TraceFanRays - 1
                 ? new Vector3(dx * LedgeInvLen, dy * LedgeInvLen, LedgeZ)
                 : new Vector3(dx, dy, 0f);
+            ends[i] = eye + dir * reach;
+        }
 
-            TraceResult tr = Api.Trace.Trace(eye, mins, maxs, eye + dir * reach, MoveFilter.Normal, bot);
-            dest[i * 2] = tr.Fraction;
-            dest[i * 2 + 1] = tr.Fraction >= 1f ? 0f : tr.PlaneNormal.Z;
+        Api.Trace.TraceBatchFromOrigin(eye, mins, maxs, ends, MoveFilter.Normal, bot, fracs, normalZs);
+
+        for (int i = 0; i < TraceFanRays; i++)
+        {
+            dest[i * 2] = fracs[i];
+            dest[i * 2 + 1] = normalZs[i];
         }
     }
 

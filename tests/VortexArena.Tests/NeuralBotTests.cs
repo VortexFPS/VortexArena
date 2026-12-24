@@ -1576,6 +1576,328 @@ public class NeuralBotTests
         Assert.False(GameWorld.IsProjectileClass("trigger_push"));
     }
 
+    [Fact]
+    public void FusedCorridorAndRibbon_MatchesChainedPointAlongRouteBitForBit()
+    {
+        // Multi-level geometry with a jump pad so both multi-span columns and warp pauses are exercised.
+        var w = new CollisionWorld();
+        w.AddBrush(Brush.FromBox(new Vector3(-512f, -256f, -64f), new Vector3(128f, 256f, 0f), SuperContents.Solid));
+        w.AddBrush(Brush.FromBox(new Vector3(-128f, -128f, 96f), new Vector3(128f, 128f, 120f), SuperContents.Solid));
+        w.AddBrush(Brush.FromBox(new Vector3(512f, -256f, 128f), new Vector3(1152f, 256f, 192f), SuperContents.Solid));
+        w.BuildGrid();
+
+        var es = new EngineServices(w);
+        Api.Services = es;
+        Cvars.RegisterDefaults();
+
+        Entity dest = es.EntityTable.Spawn();
+        dest.ClassName = "info_notnull";
+        dest.TargetName = "fused_pad_dest";
+        dest.Origin = new Vector3(640f, 0f, 218f);
+        MapMover.IndexRegister(dest);
+
+        Entity pad = es.EntityTable.Spawn();
+        pad.ClassName = "trigger_push";
+        pad.Origin = new Vector3(0f, 0f, 8f);
+        pad.Mins = new Vector3(-64f, -64f, 0f);
+        pad.Maxs = new Vector3(64f, 64f, 48f);
+        pad.AbsMin = pad.Origin + pad.Mins;
+        pad.AbsMax = pad.Origin + pad.Maxs;
+        pad.Target = "fused_pad_dest";
+        pad.Height = 160f;
+        MapMover.IndexRegister(pad);
+
+        NavField field = NavFieldBaker.Bake(w, "fused_test", 12345UL, es.EntityTable.All);
+        var features = new MapFeatures();
+        features.Build(es.EntityTable.All);
+        NavDistanceField.RegisterWarps(field, features);
+
+        Vector3 goal = new(1024f, 0f, 192f + NavDistanceField.OriginAboveFloor);
+        NavDistanceField dist = NavDistanceField.Build(field, goal);
+
+        Vector3[] probes =
+        {
+            new(-384f, 0f, NavDistanceField.OriginAboveFloor),
+            new(-64f, 0f, NavDistanceField.OriginAboveFloor),
+            new(0f, 0f, 120f + NavDistanceField.OriginAboveFloor),
+            new(640f, 0f, 192f + NavDistanceField.OriginAboveFloor),
+            new(2000f, 2000f, 0f), // off-field
+        };
+
+        var fusedPts = new Vector3[NeuralObservation.RouteSamples];
+        var fusedHaz = new float[NeuralObservation.RouteSamples];
+        var ribPts = new Vector3[NeuralObservation.RouteSamples];
+        var ribHaz = new float[NeuralObservation.RouteSamples];
+
+        foreach (Vector3 origin in probes)
+        {
+            dist.SampleCorridorAndRibbon(origin, 320f, NeuralObservation.RouteSpacing,
+                fusedPts, fusedHaz, out Vector3 near, out Vector3 far, out float dHere);
+            dist.SampleRouteRibbon(origin, NeuralObservation.RouteSpacing, ribPts, ribHaz);
+
+            Vector3 refNear = dist.PointAlongRoute(origin, 320f);
+            Vector3 refFar = dist.PointAlongRoute(refNear, 320f);
+            Assert.Equal(dist.DistanceAt(origin), dHere);
+            Assert.Equal(refNear, near);
+            Assert.Equal(refFar, far);
+
+            Vector3 p = origin;
+            for (int i = 0; i < NeuralObservation.RouteSamples; i++)
+            {
+                p = dist.PointAlongRoute(p, NeuralObservation.RouteSpacing);
+                float refH = field.TrySampleBelow(p, out FloorSpan s) ? NavField.HazardScore(s) : 0f;
+                Assert.Equal(p, fusedPts[i]);
+                Assert.Equal(refH, fusedHaz[i]);
+                Assert.Equal(p, ribPts[i]);
+                Assert.Equal(refH, ribHaz[i]);
+            }
+        }
+    }
+
+    [Fact]
+    public void MapFeatures_SpatialBuckets_MatchBruteForceWithTiesAndMovers()
+    {
+        var w = FlatFloorWorld();
+        var es = new EngineServices(w);
+        Api.Services = es;
+        Cvars.RegisterDefaults();
+
+        var rng = new Random(1337);
+        // Spawn > 16 features to engage spatial buckets, plus overlapping ties and a mover.
+        for (int i = 0; i < 40; i++)
+        {
+            Entity e = es.EntityTable.Spawn();
+            e.ClassName = (i % 5) switch
+            {
+                0 => "trigger_push",
+                1 => "trigger_teleport",
+                2 => "trigger_hurt",
+                3 => "func_plat",
+                _ => "func_ladder",
+            };
+            Vector3 pos = i < 6
+                ? new Vector3(100f, 100f, 0f) // exact tie cluster
+                : new Vector3((float)(rng.NextDouble() * 3200 - 1600), (float)(rng.NextDouble() * 3200 - 1600), 0f);
+            e.Origin = pos;
+            e.Mins = new Vector3(-48f, -48f, 0f);
+            e.Maxs = new Vector3(48f, 48f, 64f);
+            e.Pos1 = pos;
+            e.Pos2 = pos + new Vector3(0f, 0f, 128f);
+            e.Dmg = 50f;
+            es.EntityTable.LinkEdict(e);
+        }
+
+        var mf = new MapFeatures();
+        mf.Build(es.EntityTable.All);
+        mf.RefreshState();
+        Assert.Equal(40, mf.Count);
+
+        var actual = new float[MapFeatures.ObservationFloats];
+        var expected = new float[MapFeatures.ObservationFloats];
+
+        for (int q = 0; q < 25; q++)
+        {
+            Vector3 origin = q == 0
+                ? new Vector3(100f, 100f, 16f) // inside the tie cluster
+                : new Vector3((float)(rng.NextDouble() * 3200 - 1600), (float)(rng.NextDouble() * 3200 - 1600), 24f);
+            Vector3 fwd = new(MathF.Cos(q * 0.4f), MathF.Sin(q * 0.4f), 0f);
+
+            mf.WriteObservation(origin, fwd, actual);
+
+            // Reference linear scan
+            Array.Clear(expected);
+            var idxs = new int[MapFeatures.ObservedCount];
+            var dists = new float[MapFeatures.ObservedCount];
+            Array.Fill(idxs, -1);
+            Array.Fill(dists, float.MaxValue);
+            float maxSq = MapFeatures.RelevanceRadius * MapFeatures.RelevanceRadius;
+            for (int i = 0; i < mf.All.Count; i++)
+            {
+                float d = mf.All[i].DistanceSquared(origin);
+                if (d > maxSq) continue;
+                for (int k = 0; k < MapFeatures.ObservedCount; k++)
+                {
+                    if (d >= dists[k]) continue;
+                    for (int j = MapFeatures.ObservedCount - 1; j > k; j--) { dists[j] = dists[j - 1]; idxs[j] = idxs[j - 1]; }
+                    dists[k] = d;
+                    idxs[k] = i;
+                    break;
+                }
+            }
+            float fx = fwd.X, fy = fwd.Y;
+            float flen = MathF.Sqrt(fx * fx + fy * fy);
+            fx /= flen; fy /= flen;
+            for (int k = 0; k < MapFeatures.ObservedCount; k++)
+            {
+                if (idxs[k] < 0) continue;
+                MapFeature f = mf.All[idxs[k]];
+                int o = k * MapFeatures.FloatsPerFeature;
+                Vector3 dC = f.Centre - origin;
+                expected[o++] = Math.Clamp((dC.X * fx + dC.Y * fy) / 512f, -4f, 4f);
+                expected[o++] = Math.Clamp((dC.X * fy - dC.Y * fx) / 512f, -4f, 4f);
+                expected[o++] = Math.Clamp(dC.Z / 512f, -4f, 4f);
+                expected[o++] = MathF.Log(1f + MathF.Sqrt(dists[k])) * 0.2f;
+                expected[o + (int)f.Kind] = 1f;
+                o += 7;
+                Vector3 dE = f.Exit - origin;
+                expected[o++] = Math.Clamp((dE.X * fx + dE.Y * fy) / 512f, -4f, 4f);
+                expected[o++] = Math.Clamp((dE.X * fy - dE.Y * fx) / 512f, -4f, 4f);
+                expected[o++] = Math.Clamp(dE.Z / 512f, -4f, 4f);
+                expected[o++] = MathF.Min(f.TransitTime, 8f) * 0.25f;
+                expected[o++] = f.Kind == MapFeatureKind.Hurt ? MathF.Min(f.Damage / 100f, 2f) : f.State;
+            }
+
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    [Fact]
+    public void TraceService_TestBoxStartSolidAndBatch_MatchIndividualTraceBitForBit()
+    {
+        var w = new CollisionWorld { UseBih = true };
+        w.AddBrush(Brush.FromBox(new Vector3(-512f, -512f, -64f), new Vector3(512f, 512f, 0f), SuperContents.Solid));
+        w.AddBrush(Brush.FromBox(new Vector3(120f, -64f, 0f), new Vector3(184f, 64f, 128f), SuperContents.Solid));
+        w.AddBrush(Brush.FromBox(new Vector3(-200f, 140f, 0f), new Vector3(-80f, 220f, 96f), SuperContents.Solid));
+        Brush? tri = DarkPlacesPatchCollision.TriangleBrush(
+            new Vector3(40f, -80f, 0f), new Vector3(110f, 80f, 96f), new Vector3(40f, 80f, 0f),
+            SuperContents.Solid, 0, "textures/test");
+        if (tri is not null) w.AddBrush(tri);
+        w.BuildBroadphase();
+
+        var es = new EngineServices(w);
+        es.TraceImpl.DarkPlacesArithmetic = true;
+        Entity blocker = es.EntityTable.Spawn();
+        blocker.Solid = Solid.BBox;
+        es.EntityTable.SetSize(blocker, new Vector3(-16, -16, -24), new Vector3(16, 16, 45));
+        es.EntityTable.SetOrigin(blocker, new Vector3(0f, 120f, 24f));
+
+        Entity mover = es.EntityTable.Spawn();
+        mover.Solid = Solid.SlideBox;
+        Vector3 mins = new(-16f, -16f, -24f), maxs = new(16f, 16f, 45f);
+
+        Vector3[] positions =
+        {
+            new(0f, 0f, 24f),
+            new(120f, 0f, 24f),   // embedded in wall
+            new(150f, 0f, 24f),   // deep inside wall
+            new(-140f, 180f, 24f), // inside second brush
+            new(0f, 0f, 100f),    // clear
+        };
+        foreach (Vector3 pos in positions)
+        {
+            bool fast = es.TraceImpl.TestBoxStartSolid(pos, mins, maxs, MoveFilter.NoMonsters, mover);
+            bool exact = es.TraceImpl.Trace(pos, mins, maxs, pos, MoveFilter.NoMonsters, mover).StartSolid;
+            Assert.Equal(exact, fast);
+        }
+
+        Vector3 eye = new(0f, 0f, 32f);
+        Vector3[] ends =
+        {
+            eye + new Vector3(224f, 0f, 0f),
+            eye + new Vector3(0f, 224f, 0f),
+            eye + new Vector3(-224f, 160f, 0f),
+            eye + new Vector3(0f, -224f, 0f),
+            eye + new Vector3(150f, 150f, -100f),
+            eye + new Vector3(140f, 0f, -180f),
+        };
+        var batchFracs = new float[ends.Length];
+        var batchNormZ = new float[ends.Length];
+        Vector3 fanMins = new(mins.X * 0.6f, mins.Y * 0.6f, mins.Z * 0.5f);
+        Vector3 fanMaxs = new(maxs.X * 0.6f, maxs.Y * 0.6f, maxs.Z * 0.5f);
+        es.TraceImpl.TraceBatchFromOrigin(eye, fanMins, fanMaxs, ends, MoveFilter.Normal, mover, batchFracs, batchNormZ);
+
+        for (int i = 0; i < ends.Length; i++)
+        {
+            TraceResult tr = es.TraceImpl.Trace(eye, fanMins, fanMaxs, ends[i], MoveFilter.Normal, mover);
+            Assert.Equal(tr.Fraction, batchFracs[i]);
+            Assert.Equal(tr.Fraction >= 1f ? 0f : tr.PlaneNormal.Z, batchNormZ[i]);
+        }
+    }
+
+    [Fact]
+    public void Stage5_AggressiveFireRespawnStorm_NoEntityLeakOrCadenceMismatch()
+    {
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 16,
+            TicksPerStep = 4,
+            MaxSteps = 900,
+            Stage = CourseGenerator.Stage.WeaponGaps,
+            Seed = 505,
+            WeaponChance = 1f,
+            TraceFan = true,
+        };
+        var env = new TrainingEnv(cfg);
+        var obs = new float[cfg.Agents * TrainingEnv.ObservationSize];
+        var rew = new float[cfg.Agents];
+        var dones = new byte[cfg.Agents];
+        var trunc = new byte[cfg.Agents];
+        var acts = new float[cfg.Agents * ActionEncoding.Size];
+        var rng = new Random(42);
+
+        env.Reset(obs);
+        int totalDones = 0;
+        for (int s = 0; s < 120; s++)
+        {
+            for (int i = 0; i < cfg.Agents; i++)
+            {
+                int o = i * ActionEncoding.Size;
+                acts[o + 0] = rng.Next(0, 9);
+                acts[o + 1] = rng.Next(0, 2);
+                acts[o + 2] = 0f;
+                acts[o + 3] = rng.NextDouble() < 0.5 ? 1f : 0f;
+                acts[o + 4] = rng.NextDouble() < 0.2 ? 1f : 0f;
+                acts[o + 5] = rng.Next(1, 4);
+                acts[o + 6] = (float)(rng.NextDouble() * 2.0 - 1.0);
+                acts[o + 7] = (float)(rng.NextDouble() * 1.6 - 0.3);
+            }
+            env.Step(acts, obs, rew, dones, trunc);
+            for (int i = 0; i < cfg.Agents; i++) totalDones += dones[i];
+            if (env.AllDone()) env.Reset(obs);
+        }
+
+        Assert.Equal(0, env.CadenceMismatches);
+        Assert.True(totalDones > 50, $"expected frequent O5 void respawns, saw {totalDones}");
+        // Verify no weapon-drop entity pileup occurred in the entity table.
+        int droppedWeapons = 0;
+        foreach (Entity e in Api.Entities.All!)
+            if (!e.IsFreed && e.ClassName.StartsWith("weapon_", StringComparison.Ordinal))
+                droppedWeapons++;
+        Assert.Equal(0, droppedWeapons);
+    }
+
+    [Fact]
+    public void TrainingEnv_48Agents_MaintainsExactCadencePast2Point5Seconds()
+    {
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 48,
+            TicksPerStep = 4,
+            MaxSteps = 900,
+            Stage = CourseGenerator.Stage.Flat,
+            Seed = 4800,
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfg);
+        var obs = new float[cfg.Agents * TrainingEnv.ObservationSize];
+        var rew = new float[cfg.Agents];
+        var dones = new byte[cfg.Agents];
+        var trunc = new byte[cfg.Agents];
+        var acts = new float[cfg.Agents * ActionEncoding.Size];
+        env.Reset(obs);
+
+        // 60 steps x 4 ticks at 64-72 Hz crosses t = 2.5s where BotPopulation.FixCount previously disconnected agents >= 32.
+        for (int s = 0; s < 60; s++)
+        {
+            for (int i = 0; i < cfg.Agents; i++) acts[i * ActionEncoding.Size] = 1f;
+            env.Step(acts, obs, rew, dones, trunc);
+            if (env.AllDone()) env.Reset(obs);
+        }
+
+        Assert.Equal(0, env.CadenceMismatches);
+        Assert.True(env.CadenceConsumptions >= 48 * 50);
+    }
+
     private static CollisionWorld FlatFloorWorld()
     {
         var w = new CollisionWorld();

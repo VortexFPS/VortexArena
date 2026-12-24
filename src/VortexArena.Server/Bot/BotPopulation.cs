@@ -97,8 +97,26 @@ public sealed class BotPopulation
     /// asynchronously: a bot that spawned during the bake starts on the classic steer and picks up the
     /// policy the moment the field lands, with no respawn and no reconnect.</para>
     /// </summary>
+    private int _syncedNeuralCvarVersion = -1;
+    private int _syncedNeuralBrainCount = -1;
+    private Neural.NeuralBotService? _syncedNeuralService;
+
     private void SyncNeuralLocomotors()
     {
+        if (TrainingMode)
+        {
+            int cvVer = Common.Services.Api.Services is not null ? Common.Services.Api.Cvars.ChangeVersion : 0;
+            if (cvVer > 0
+                && cvVer == _syncedNeuralCvarVersion
+                && _brains.Count == _syncedNeuralBrainCount
+                && ReferenceEquals(Neural, _syncedNeuralService)
+                && ReferenceEquals(_neuralGeneration, Neural?.Network))
+                return;
+            _syncedNeuralCvarVersion = cvVer;
+            _syncedNeuralBrainCount = _brains.Count;
+            _syncedNeuralService = Neural;
+        }
+
         bool want = Neural is { Ready: true } && Cvars.Bool("bot_neural");
         Neural.PolicyNetwork? desired = want ? Neural!.Network : null;
         bool generationChanged = !ReferenceEquals(_neuralGeneration, desired);
@@ -288,6 +306,16 @@ public sealed class BotPopulation
     /// </summary>
     public void ServerFrame()
     {
+        // In neural TrainingMode, TrainingEnv owns the exact bot roster (up to 64 agents) and supplies
+        // MoveIntent directly, so classic HavocBot strategy tokens, FixCount roster trimming (which would
+        // disconnect agents >= maxplayers at t=2.5s), skill resync, autoskill, warmup auto-ready, and
+        // waypoint danger updates are bypassed completely.
+        if (TrainingMode)
+        {
+            SyncNeuralLocomotors();
+            return;
+        }
+
         float time = _world.Time;
 
         // Variance program 2026-07-11: re-arm the per-tick STRATEGY tracewalk budget (see BotTracewalk).

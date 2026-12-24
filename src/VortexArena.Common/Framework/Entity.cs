@@ -45,7 +45,26 @@ public partial class Entity
 
     // --- movement / physics ---
     public MoveType MoveType;
-    public Solid Solid;
+    private Solid _solid;
+
+    /// <summary>Bumped whenever any entity's <see cref="Solid"/> changes, so broadphase partitions
+    /// (solid-only / trigger-only / BSP-only) stay exact even when gameplay mutates <see cref="Solid"/>
+    /// without calling <c>LinkEdict</c>.</summary>
+    public static int SolidMutationEpoch => System.Threading.Volatile.Read(ref _solidMutationEpoch);
+    private static int _solidMutationEpoch = 1;
+
+    public Solid Solid
+    {
+        get => _solid;
+        set
+        {
+            if (_solid != value)
+            {
+                _solid = value;
+                System.Threading.Interlocked.Increment(ref _solidMutationEpoch);
+            }
+        }
+    }
 
     /// <summary>
     /// DP <c>.dphitcontentsmask</c> (Base/darkplaces/sv_phys.c SV_GenericHitSuperContentsMask): when nonzero,

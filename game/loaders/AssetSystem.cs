@@ -478,8 +478,8 @@ public sealed class AssetSystem
         var list = new List<string>();
         foreach (string p in vfs.Find("scripts/", "shader"))
             list.Add(p);
-        list.Sort(StringComparer.Ordinal);
-        return list;
+        // The first definition of a shader wins, so a mod pack's scripts go last whatever they are called.
+        return list.OrderBy(vfs.IsModPackFile).ThenBy(p => p, StringComparer.Ordinal).ToList();
     }
 
     /// <summary>

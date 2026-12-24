@@ -221,7 +221,12 @@ public sealed class BotPopulation
     public IReadOnlyList<BotBrain> Brains => _brains;
 
     /// <summary>The brain driving <paramref name="p"/>, or null if it isn't a managed bot.</summary>
-    public BotBrain? BrainOf(Player p) => _byPlayer.TryGetValue(p, out BotBrain? b) ? b : null;
+    public BotBrain? BrainOf(Player p)
+    {
+        if (p.BotBrainSlot is BotBrain cached && ReferenceEquals(cached.OwnerPopulation, this))
+            return cached;
+        return _byPlayer.TryGetValue(p, out BotBrain? b) ? b : null;
+    }
 
     internal float ScriptBarrierTime { get; private set; }
 
@@ -457,14 +462,30 @@ public sealed class BotPopulation
     /// </summary>
     public IMovementInput InputFor(Player p, float dt)
     {
-        if (!_byPlayer.TryGetValue(p, out BotBrain? brain))
+        BotBrain? brain;
+        if (p.BotBrainSlot is BotBrain cachedBrain && ReferenceEquals(cachedBrain.OwnerPopulation, this))
+        {
+            brain = cachedBrain;
+        }
+        else if (_byPlayer.TryGetValue(p, out brain))
+        {
+            brain.OwnerPopulation = this;
+            p.BotBrainSlot = brain;
+        }
+        else
         {
             if (ZeroInput.FrameTime != _world.Simulation.TickSeconds)  // follow the live tick (sys_ticrate)
                 ZeroInput = new MovementInput { FrameTime = _world.Simulation.TickSeconds };
             return ZeroInput;
         }
-        if (!_tickInputs.TryGetValue(p, out TickInput? cache))
-            _tickInputs[p] = cache = new TickInput();
+
+        if (brain.TickInputCache is not TickInput cache)
+        {
+            if (!_tickInputs.TryGetValue(p, out TickInput? existing))
+                _tickInputs[p] = existing = new TickInput();
+            cache = existing;
+            brain.TickInputCache = cache;
+        }
         float now = _world.Time;
         if (cache.Time != now)
         {
@@ -790,6 +811,8 @@ public sealed class BotPopulation
             if (ReferenceEquals(_unstuckQueueOwner, b))
                 _unstuckQueueOwner = null;
         };
+        brain.OwnerPopulation = this;
+        p.BotBrainSlot = brain;
         _brains.Add(brain);
         _byPlayer[p] = brain;
         if (_currentBots >= 0)
@@ -802,6 +825,10 @@ public sealed class BotPopulation
     {
         if (_byPlayer.Remove(p, out BotBrain? brain))
         {
+            if (ReferenceEquals(p.BotBrainSlot, brain))
+                p.BotBrainSlot = null;
+            brain.OwnerPopulation = null;
+            brain.TickInputCache = null;
             int idx = _brains.IndexOf(brain);
             if (idx >= 0)
             {

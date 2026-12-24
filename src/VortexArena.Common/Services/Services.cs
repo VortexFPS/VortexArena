@@ -63,6 +63,10 @@ public interface ITraceService
     /// Callers may skip liquid probes when false. Defaults to true for minimal fakes.</summary>
     bool HasLiquidBrushes => true;
 
+    /// <summary>Fast-path liquid-only point contents query equivalent to
+    /// <c>PointContents(point) &amp; (Water | Slime | Lava)</c>.</summary>
+    int PointLiquidContents(Vector3 point) => PointContents(point) & 0x00000070;
+
     /// <summary>Fast-path stationary start-solid probe equivalent to
     /// <c>Trace(pos, mins, maxs, pos, filter, ignore).StartSolid</c> without computing swept impact state.</summary>
     bool TestBoxStartSolid(Vector3 pos, Vector3 mins, Vector3 maxs, MoveFilter filter, Entity? ignore)

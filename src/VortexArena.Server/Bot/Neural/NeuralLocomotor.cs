@@ -176,8 +176,16 @@ public sealed class NeuralLocomotor
         else
         {
             _net.Evaluate(_observation, _scratch, _output);
-            for (int i = 0; i < _weaponReady.Length; i++)
-                _weaponReady[i] = NeuralObservation.MovementWeaponReady(bot, i);
+            if (!DeferObservationBuild)
+            {
+                for (int i = 0; i < _weaponReady.Length; i++)
+                    _weaponReady[i] = _observation[NeuralObservation.OffWeapon + 8 + i] > 0.5f;
+            }
+            else
+            {
+                for (int i = 0; i < _weaponReady.Length; i++)
+                    _weaponReady[i] = NeuralObservation.MovementWeaponReady(bot, i);
+            }
             action = ActionSpace.Decode(_output, intent.WeaponMovementAllowed, _weaponReady);
         }
         ThinkCount++;

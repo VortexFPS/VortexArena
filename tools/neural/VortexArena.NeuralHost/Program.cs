@@ -357,14 +357,30 @@ public static class Program
                         if (opts.Debug)
                             Console.Error.WriteLine($"[neural-host] reset {resets} begin, " +
                                                     $"{GC.GetTotalMemory(false) / (1024 * 1024)} MB managed");
-                        env.Reset(observations);
-                        double resetMs = (Stopwatch.GetTimestamp() - resetStart) * 1000.0 / Stopwatch.Frequency;
-                        if (opts.Debug)
-                            Console.Error.WriteLine($"[neural-host] reset {resets} ok in {resetMs:F0} ms");
-                        else if (resetMs > 3000)
-                            Console.Error.WriteLine($"[neural-host] reset {resets} took {resetMs / 1000.0:F1} s " +
-                                                    $"-- that is slow enough to look like a hang; run with --debug");
-                        frames.Write(OpCode.Observation, AsBytes(observations));
+                        int obsBytesLen = agents * obsSize * sizeof(float);
+                        if (BitConverter.IsLittleEndian)
+                        {
+                            Span<byte> dst = frames.ReserveSendPayload(obsBytesLen);
+                            env.Reset(MemoryMarshal.Cast<byte, float>(dst));
+                            double resetMs = (Stopwatch.GetTimestamp() - resetStart) * 1000.0 / Stopwatch.Frequency;
+                            if (opts.Debug)
+                                Console.Error.WriteLine($"[neural-host] reset {resets} ok in {resetMs:F0} ms");
+                            else if (resetMs > 3000)
+                                Console.Error.WriteLine($"[neural-host] reset {resets} took {resetMs / 1000.0:F1} s " +
+                                                        $"-- that is slow enough to look like a hang; run with --debug");
+                            frames.CommitSend(OpCode.Observation, obsBytesLen);
+                        }
+                        else
+                        {
+                            env.Reset(observations);
+                            double resetMs = (Stopwatch.GetTimestamp() - resetStart) * 1000.0 / Stopwatch.Frequency;
+                            if (opts.Debug)
+                                Console.Error.WriteLine($"[neural-host] reset {resets} ok in {resetMs:F0} ms");
+                            else if (resetMs > 3000)
+                                Console.Error.WriteLine($"[neural-host] reset {resets} took {resetMs / 1000.0:F1} s " +
+                                                        $"-- that is slow enough to look like a hang; run with --debug");
+                            frames.Write(OpCode.Observation, AsBytes(observations));
+                        }
                         break;
                     }
 
@@ -377,25 +393,41 @@ public static class Program
                             SendError(frames, $"step payload is {body.Length} bytes, expected {expect}");
                             return 2;
                         }
-                        CopyToFloats(body, actions);
                         stepCount++;
                         if (opts.Debug && stepCount % 100 == 0)
                             Console.Error.WriteLine($"[neural-host] step {stepCount}");
-                        env.Step(actions, observations, rewards, dones, truncated);
 
-                        // O7-C#: flat reusable send buffer + bulk Span.CopyTo + single Stream.Write syscall.
-                        // Astra #9: append exact completed agent-episodes count (4 bytes) after meanRemaining
-                        // using DetailedEpisodeSummary() so O5 auto-reset never rounds or inflates arrival rates.
-                        ReadOnlySpan<byte> obsBytes = AsBytes(observations);
-                        ReadOnlySpan<byte> rewBytes = AsBytes(rewards);
-                        int stepPayloadLen = obsBytes.Length + rewBytes.Length + dones.Length + truncated.Length + 17;
+                        // Zero-copy wire path on little-endian hosts: decode actions straight from the read buffer
+                        // and write observations/rewards/dones/truncated directly into the 8-byte aligned send buffer,
+                        // eliminating ~64 KB of redundant copies per step while emitting byte-identical frames.
+                        int obsBytesLen = agents * obsSize * sizeof(float);
+                        int rewBytesLen = agents * sizeof(float);
+                        int stepPayloadLen = obsBytesLen + rewBytesLen + agents + agents + 17;
                         Span<byte> dst = frames.ReserveSendPayload(stepPayloadLen);
 
-                        int off = 0;
-                        obsBytes.CopyTo(dst[off..]); off += obsBytes.Length;
-                        rewBytes.CopyTo(dst[off..]); off += rewBytes.Length;
-                        dones.CopyTo(dst[off..]); off += dones.Length;
-                        truncated.CopyTo(dst[off..]); off += truncated.Length;
+                        int off;
+                        if (BitConverter.IsLittleEndian)
+                        {
+                            ReadOnlySpan<float> actSpan = MemoryMarshal.Cast<byte, float>(body);
+                            Span<float> obsSpan = MemoryMarshal.Cast<byte, float>(dst.Slice(0, obsBytesLen));
+                            Span<float> rewSpan = MemoryMarshal.Cast<byte, float>(dst.Slice(obsBytesLen, rewBytesLen));
+                            Span<byte> doneSpan = dst.Slice(obsBytesLen + rewBytesLen, agents);
+                            Span<byte> truncSpan = dst.Slice(obsBytesLen + rewBytesLen + agents, agents);
+                            env.Step(actSpan, obsSpan, rewSpan, doneSpan, truncSpan);
+                            off = obsBytesLen + rewBytesLen + agents + agents;
+                        }
+                        else
+                        {
+                            CopyToFloats(body, actions);
+                            env.Step(actions, observations, rewards, dones, truncated);
+                            ReadOnlySpan<byte> obsBytes = AsBytes(observations);
+                            ReadOnlySpan<byte> rewBytes = AsBytes(rewards);
+                            off = 0;
+                            obsBytes.CopyTo(dst[off..]); off += obsBytes.Length;
+                            rewBytes.CopyTo(dst[off..]); off += rewBytes.Length;
+                            dones.CopyTo(dst[off..]); off += dones.Length;
+                            truncated.CopyTo(dst[off..]); off += truncated.Length;
+                        }
 
                         bool episodeOver = env.AllDone();
                         dst[off++] = (byte)(episodeOver ? 1 : 0);

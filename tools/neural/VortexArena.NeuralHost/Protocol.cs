@@ -51,6 +51,9 @@ public sealed class Frames
     /// </summary>
     public const int MaxFrame = 64 * 1024 * 1024;
     private const int HeaderSize = 5;
+    // Place the 5-byte wire header at [3..8) so the payload starts at byte offset 8 (8-byte aligned for zero-copy float spans).
+    private const int HeaderOffset = 3;
+    private const int PayloadOffset = HeaderOffset + HeaderSize;
 
     private readonly Stream _stream;
     private readonly byte[] _readHeader = new byte[HeaderSize];
@@ -61,23 +64,23 @@ public sealed class Frames
 
     /// <summary>
     /// Reserve <paramref name="payloadLen"/> bytes inside the flat reusable send buffer directly after the
-    /// 5-byte frame header so callers can bulk-copy payloads in place and flush with one syscall via
-    /// <see cref="CommitSend"/>.
+    /// 5-byte frame header (at an 8-byte aligned offset) so callers can write payloads directly in place and
+    /// flush with one syscall via <see cref="CommitSend"/>.
     /// </summary>
     public Span<byte> ReserveSendPayload(int payloadLen)
     {
-        int total = HeaderSize + payloadLen;
+        int total = PayloadOffset + payloadLen;
         if (_sendBuffer.Length < total)
             _sendBuffer = new byte[Math.Max(total, _sendBuffer.Length * 2)];
-        return _sendBuffer.AsSpan(HeaderSize, payloadLen);
+        return _sendBuffer.AsSpan(PayloadOffset, payloadLen);
     }
 
     /// <summary>Stamp the frame header and send header + payload in one single <see cref="Stream.Write"/> call.</summary>
     public void CommitSend(OpCode op, int payloadLen)
     {
-        _sendBuffer[0] = (byte)op;
-        BinaryPrimitives.WriteUInt32LittleEndian(_sendBuffer.AsSpan(1, 4), (uint)payloadLen);
-        _stream.Write(_sendBuffer, 0, HeaderSize + payloadLen);
+        _sendBuffer[HeaderOffset] = (byte)op;
+        BinaryPrimitives.WriteUInt32LittleEndian(_sendBuffer.AsSpan(HeaderOffset + 1, 4), (uint)payloadLen);
+        _stream.Write(_sendBuffer, HeaderOffset, HeaderSize + payloadLen);
     }
 
     public void Write(OpCode op, ReadOnlySpan<byte> payload)

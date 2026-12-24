@@ -704,7 +704,7 @@ public sealed class TrainingEnv
         a.Spawn = spawn;
         a.Target = target;
         a.Distance = dist;
-        if (!ReferenceEquals(dist, _distance))
+        if (!ReferenceEquals(dist, _distance) && !dist.IsSharedImmutable)
         {
             a.DistBuffer = dist.Buffer;
             a.NextBuffer = dist.NextBuffer;

@@ -526,9 +526,7 @@ public sealed class MapCourseSource
             // F1: unwinnable however well it navigates.
             if (FiltersEnabled && testTouchable && !TargetIsTouchable(map.Field, target))
             { RejectedUntouchable++; continue; }
-            NavDistanceField probe = NavDistanceField.Build(map.Field, target, _probeBuffer, _probeNextBuffer);
-            _probeBuffer = probe.Buffer;
-            _probeNextBuffer = probe.NextBuffer;
+            NavDistanceField probe = GetOrBuildDistanceField(map.Field, target, out bool cached);
             if (probe.ReachedSpans < 32) continue;   // the target sits somewhere the field cannot route to
 
             for (int pick = 0; pick < 24; pick++)
@@ -543,7 +541,7 @@ public sealed class MapCourseSource
                     if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
                 }
                 AcceptedRoutes++;
-                return (map, spawn, target, probe.DetachCopy());
+                return (map, spawn, target, cached ? probe : probe.DetachCopy());
             }
         }
         return null;
@@ -568,6 +566,62 @@ public sealed class MapCourseSource
     private float[]? _probeBuffer;
     private int[]? _probeNextBuffer;
 
+    // Bounded per-active-map immutable NavDistanceField cache (~32 MB cap, cleared on map switch or warp-table
+    // registration). Targets are drawn repeatedly from the active map's anchors across episodes and O5 per-agent
+    // auto-resets; caching immutable distance fields turns repeated ~1 ms Dijkstra floods + 200 KB DetachCopy
+    // operations into O(1) dictionary hits with 100% bit-exact distance/parent arrays.
+    private const int DistCacheMaxBytes = 32 * 1024 * 1024;
+    private const int DistCacheMinEntries = 8;
+    private const int DistCacheMaxEntries = 128;
+    private NavField? _distCacheField;
+    private object? _distCacheWarpToken;
+    private readonly Dictionary<int, NavDistanceField> _distCache = new();
+
+    private NavDistanceField GetOrBuildDistanceField(NavField field, Vector3 target, out bool fromCache)
+    {
+        if (NavDistanceField.TryResolveCacheKey(field, target, out int seedSpan, out object? warpToken, out int totalSpans))
+        {
+            if (!ReferenceEquals(_distCacheField, field) || !ReferenceEquals(_distCacheWarpToken, warpToken))
+            {
+                _distCache.Clear();
+                _distCacheField = field;
+                _distCacheWarpToken = warpToken;
+            }
+            if (_distCache.TryGetValue(seedSpan, out NavDistanceField? hit))
+            {
+                fromCache = true;
+                return hit;
+            }
+
+            NavDistanceField built = NavDistanceField.Build(field, target, _probeBuffer, _probeNextBuffer);
+            _probeBuffer = built.Buffer;
+            _probeNextBuffer = built.NextBuffer;
+
+            if (built.ReachedSpans >= 32)
+            {
+                int bytesPerEntry = Math.Max(1, totalSpans * (sizeof(float) + sizeof(int)));
+                int maxEntries = Math.Clamp(DistCacheMaxBytes / bytesPerEntry, DistCacheMinEntries, DistCacheMaxEntries);
+                if (_distCache.Count < maxEntries)
+                {
+                    NavDistanceField immutable = built.DetachCopy();
+                    immutable.IsSharedImmutable = true;
+                    _distCache[seedSpan] = immutable;
+                    fromCache = true;
+                    return immutable;
+                }
+            }
+
+            fromCache = false;
+            return built;
+        }
+
+        fromCache = false;
+        NavDistanceField probe = NavDistanceField.Build(field, target, _probeBuffer, _probeNextBuffer);
+        _probeBuffer = probe.Buffer;
+        _probeNextBuffer = probe.NextBuffer;
+        return probe;
+    }
+
     public (Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? NextRouteOn(
         PreparedMap map, Random rng, float minRouteLength = 700f,
         float maxRouteLength = float.PositiveInfinity,
@@ -579,9 +633,7 @@ public sealed class MapCourseSource
         {
             Vector3 target = map.Anchors[rng.Next(map.Anchors.Count)];
             if (FiltersEnabled && !TargetIsTouchable(map.Field, target)) { RejectedUntouchable++; continue; }
-            NavDistanceField probe = NavDistanceField.Build(map.Field, target, _probeBuffer, _probeNextBuffer);
-            _probeBuffer = probe.Buffer;
-            _probeNextBuffer = probe.NextBuffer;
+            NavDistanceField probe = GetOrBuildDistanceField(map.Field, target, out bool cached);
             if (probe.ReachedSpans < 32) continue;
 
             for (int pick = 0; pick < 24; pick++)
@@ -596,7 +648,7 @@ public sealed class MapCourseSource
                     if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
                 }
                 AcceptedRoutes++;
-                return (spawn, target, probe.DetachCopy(destDistBuffer, destNextBuffer));
+                return (spawn, target, cached ? probe : probe.DetachCopy(destDistBuffer, destNextBuffer));
             }
         }
         return null;

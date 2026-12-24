@@ -109,21 +109,41 @@ public static class PlayerFrameLogic
         // regen_health_linear, regen_health_rot, regen_health_rotlinear, regen_health_stable,
         // regen_health_rotstable) — all 10 in/out tuning slots are seeded from cvars and passed through the
         // hook so mutators (handicap, buffs, etc.) may rewrite them. A true return disables health+armor regen.
-        var regenArgs = new MutatorHooks.PlayerRegenArgs(
-            player:               p,
-            regenHealth:          fc.HealthRegen,
-            regenHealthLinear:    fc.HealthRegenLinear,
-            regenHealthRot:       fc.HealthRot,
-            regenHealthRotLinear: fc.HealthRotLinear,
-            regenHealthStable:    fc.HealthRegenStable,
-            regenHealthRotStable: fc.HealthRotStable);
-        bool regenDisabled = MutatorHooks.PlayerRegen.Call(ref regenArgs);
+        bool regenDisabled = false;
+        float maxMod = 1f;
+        float regenMod = 1f;
+        float rotMod = 1f;
+        float limitMod = 1f;
+        float regenHealth = fc.HealthRegen;
+        float regenHealthLinear = fc.HealthRegenLinear;
+        float regenHealthRot = fc.HealthRot;
+        float regenHealthRotLinear = fc.HealthRotLinear;
+        float regenHealthStable = fc.HealthRegenStable;
+        float regenHealthRotStable = fc.HealthRotStable;
 
-        // Read back the (possibly mutator-rewritten) tuning mods + health values.
-        float maxMod    = regenArgs.MaxMod;
-        float regenMod  = regenArgs.RegenMod;
-        float rotMod    = regenArgs.RotMod;
-        float limitMod  = regenArgs.LimitMod;
+        if (MutatorHooks.PlayerRegen.Count > 0)
+        {
+            var regenArgs = new MutatorHooks.PlayerRegenArgs(
+                player:               p,
+                regenHealth:          regenHealth,
+                regenHealthLinear:    regenHealthLinear,
+                regenHealthRot:       regenHealthRot,
+                regenHealthRotLinear: regenHealthRotLinear,
+                regenHealthStable:    regenHealthStable,
+                regenHealthRotStable: regenHealthRotStable);
+            regenDisabled = MutatorHooks.PlayerRegen.Call(ref regenArgs);
+
+            maxMod               = regenArgs.MaxMod;
+            regenMod             = regenArgs.RegenMod;
+            rotMod               = regenArgs.RotMod;
+            limitMod             = regenArgs.LimitMod;
+            regenHealth          = regenArgs.RegenHealth;
+            regenHealthLinear    = regenArgs.RegenHealthLinear;
+            regenHealthRot       = regenArgs.RegenHealthRot;
+            regenHealthRotLinear = regenArgs.RegenHealthRotLinear;
+            regenHealthStable    = regenArgs.RegenHealthStable;
+            regenHealthRotStable = regenArgs.RegenHealthRotStable;
+        }
 
         float now = Now;
 
@@ -137,13 +157,13 @@ public static class PlayerFrameLogic
                 fc.ArmorRotStable, fc.ArmorRot, fc.ArmorRotLinear, armorRotFt);
 
             // ----- health (QC RES_HEALTH; max_mod scales stable set-points, per client.qc:1725-1726) -----
-            float healthRegenStable = regenArgs.RegenHealthStable * maxMod;
-            float healthRotStable   = regenArgs.RegenHealthRotStable * maxMod;
+            float healthRegenStable = regenHealthStable * maxMod;
+            float healthRotStable   = regenHealthRotStable * maxMod;
             float healthRegenFt = now > p.PauseRegenFinished ? regenMod * frameTime : 0f;
             float healthRotFt = now > p.PauseRotHealthFinished ? rotMod * frameTime : 0f;
             RotRegen(p, ResourceType.Health, limitMod,
-                healthRegenStable, regenArgs.RegenHealth, regenArgs.RegenHealthLinear, healthRegenFt,
-                healthRotStable, regenArgs.RegenHealthRot, regenArgs.RegenHealthRotLinear, healthRotFt);
+                healthRegenStable, regenHealth, regenHealthLinear, healthRegenFt,
+                healthRotStable, regenHealthRot, regenHealthRotLinear, healthRotFt);
         }
 
         // QC: "if player rotted to death... die!" — checked even when regen was disabled.
@@ -267,7 +287,7 @@ public static class PlayerFrameLogic
     public static void DrownPlayer(Player p, ServerPlayerState st, bool gameStopped)
     {
         if (p.IsDead || gameStopped || p.WaterType != ContentWater
-            || (StatusEffectsCatalog.Frozen is { } f && StatusEffectsCatalog.Has(p, f)))
+            || (p.HasStatusEffectStore && StatusEffectsCatalog.Frozen is { } f && StatusEffectsCatalog.Has(p, f)))
         {
             st.AirFinished = 0f;
             return;
@@ -560,8 +580,11 @@ public static class PlayerFrameLogic
             p.Effects |= EffectFlags.FullBright;
 
         // QC tail: MUTATOR_CALLHOOK(PlayerPowerups, this, items_prev).
-        var args = new MutatorHooks.PlayerPowerupsArgs(p, itemsPrev);
-        MutatorHooks.PlayerPowerups.Call(ref args);
+        if (MutatorHooks.PlayerPowerups.Count > 0)
+        {
+            var args = new MutatorHooks.PlayerPowerupsArgs(p, itemsPrev);
+            MutatorHooks.PlayerPowerups.Call(ref args);
+        }
     }
 
     /// <summary>QC <c>!g_cts</c> for the broadcast superweapon-pickup INFO line: a CTS map suppresses the
@@ -678,7 +701,7 @@ public static class PlayerFrameLogic
                 StripOwnedSuperweapons(p);
             }
         }
-        else if (StatusEffectsCatalog.Has(p, sw))
+        else if (p.HasStatusEffectStore && StatusEffectsCatalog.Has(p, sw))
         {
             // QC: a stray Superweapon effect with no superweapon owned → clear it.
             StatusEffectsCatalog.Remove(p, sw, StatusEffectRemoval.Clear);

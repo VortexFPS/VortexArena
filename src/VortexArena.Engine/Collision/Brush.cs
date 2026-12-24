@@ -212,6 +212,71 @@ public sealed class Brush
         return BuildAabbSatPlanes();
     }
 
+    internal void AppendAabbSatPlanes(List<AabbSatPlane> dest)
+    {
+        BrushPlane[] sides = Sides;
+        Vector3[] pts = Points;
+        if (pts.Length == 0) return;
+
+        static float FurthestDist(Vector3[] points, float nx, float ny, float nz)
+        {
+            float best = points[0].X * nx + points[0].Y * ny + points[0].Z * nz;
+            for (int i = 1; i < points.Length; i++)
+            {
+                float d = points[i].X * nx + points[i].Y * ny + points[i].Z * nz;
+                if (best < d) best = d;
+            }
+            return best;
+        }
+
+        if (IsAabb || HasAabbPlanes)
+        {
+            for (int n = 0; n < sides.Length; n++)
+            {
+                ref readonly BrushPlane sp = ref sides[n];
+                Vector3 pn = sp.Normal;
+                dest.Add(new AabbSatPlane(pn.X, pn.Y, pn.Z, FurthestDist(pts, pn.X, pn.Y, pn.Z), sp.SurfaceFlags, sp.Texture));
+            }
+            return;
+        }
+
+        for (int n = 0; n < sides.Length; n++)
+        {
+            ref readonly BrushPlane sp = ref sides[n];
+            Vector3 pn = sp.Normal;
+            dest.Add(new AabbSatPlane(pn.X, pn.Y, pn.Z, FurthestDist(pts, pn.X, pn.Y, pn.Z), sp.SurfaceFlags, sp.Texture));
+        }
+
+        dest.Add(new AabbSatPlane(-1f,  0f,  0f, FurthestDist(pts, -1f,  0f,  0f), 0, null));
+        dest.Add(new AabbSatPlane( 1f,  0f,  0f, FurthestDist(pts,  1f,  0f,  0f), 0, null));
+        dest.Add(new AabbSatPlane( 0f, -1f,  0f, FurthestDist(pts,  0f, -1f,  0f), 0, null));
+        dest.Add(new AabbSatPlane( 0f,  1f,  0f, FurthestDist(pts,  0f,  1f,  0f), 0, null));
+        dest.Add(new AabbSatPlane( 0f,  0f, -1f, FurthestDist(pts,  0f,  0f, -1f), 0, null));
+        dest.Add(new AabbSatPlane( 0f,  0f,  1f, FurthestDist(pts,  0f,  0f,  1f), 0, null));
+
+        Vector3[] edges = EdgeDirs;
+        Vector3[] boxEdges = BoxEdgeDirs;
+        int totalCross = 3 * edges.Length * 2;
+        int surf = SurfaceFlags;
+        string? tex = Texture;
+        for (int nplane2 = 0; nplane2 < totalCross; nplane2++)
+        {
+            int nedge1 = nplane2 >> 1;
+            int nedge2 = nedge1 / 3;
+            nedge1 -= nedge2 * 3;
+            Vector3 a = (nplane2 & 1) != 0 ? boxEdges[nedge1] : edges[nedge2];
+            Vector3 b = (nplane2 & 1) != 0 ? edges[nedge2] : boxEdges[nedge1];
+            float px = a.Y * b.Z - a.Z * b.Y;
+            float py = a.Z * b.X - a.X * b.Z;
+            float pz = a.X * b.Y - a.Y * b.X;
+            float length2 = px * px + py * py + pz * pz;
+            if (length2 < ExactEdgeCrossMinLength2) continue;
+            float ilength = (float)(1.0 / Math.Sqrt(length2));
+            px *= ilength; py *= ilength; pz *= ilength;
+            dest.Add(new AabbSatPlane(px, py, pz, FurthestDist(pts, px, py, pz), surf, tex));
+        }
+    }
+
     private AabbSatPlane[] BuildAabbSatPlanes()
     {
         BrushPlane[] sides = Sides;
@@ -561,6 +626,7 @@ public sealed class CollisionWorld
     // main-thread client prediction, effects/decals, fake shadows) can safely query one immutable CollisionWorld
     // without racing on shared scratch buffers.
     private volatile CollisionBih? _bih;
+    private volatile PackedBih? _packedBih;
     private readonly object _bihLock = new();
     private Brush[]? _bihBrushes;
     private bool _useBih;
@@ -568,6 +634,9 @@ public sealed class CollisionWorld
     private bool _flagsComputed;
     private bool _hasSlickSurfaces;
     private bool _hasLiquidBrushes;
+    private Brush[] _liquidBrushes = Array.Empty<Brush>();
+    private Vector3 _liquidMins;
+    private Vector3 _liquidMaxs;
     [ThreadStatic] private static CollisionBih.Walker? t_bihWalker;
     [ThreadStatic] private static List<int>? t_bihLeaves;
 
@@ -621,7 +690,11 @@ public sealed class CollisionWorld
         _flagsComputed = source._flagsComputed;
         _hasSlickSurfaces = source._hasSlickSurfaces;
         _hasLiquidBrushes = source._hasLiquidBrushes;
+        _liquidBrushes = source._liquidBrushes;
+        _liquidMins = source._liquidMins;
+        _liquidMaxs = source._liquidMaxs;
         _bih = source._bih;
+        _packedBih = source._packedBih;
         _bihBrushes = source._bihBrushes;
         _useBih = source._useBih;
         DarkPlacesArithmetic = source.DarkPlacesArithmetic;
@@ -672,6 +745,7 @@ public sealed class CollisionWorld
         _flagsComputed = false;
         _gridBuilt = false;
         _bih = bih;
+        _packedBih = null;
         _bihBrushes = bih is not null ? brushes : null;
         if (bih is not null)
             _useBih = true;
@@ -744,15 +818,57 @@ public sealed class CollisionWorld
         }
     }
 
+    /// <summary>Fast liquid-only point contents query against world brushes (avoids walking solid brushes).</summary>
+    internal int PointLiquidContents(Vector3 point)
+    {
+        if (_chunkSource is { } owner) return owner.PointLiquidContents(point);
+        if (!_flagsComputed) ComputeBrushFlags();
+        if (!_hasLiquidBrushes && Hulls is null) return 0;
+
+        int contents = 0;
+        Brush[] liquids = _liquidBrushes;
+        if (liquids.Length > 0
+            && point.X >= _liquidMins.X && point.X <= _liquidMaxs.X
+            && point.Y >= _liquidMins.Y && point.Y <= _liquidMaxs.Y
+            && point.Z >= _liquidMins.Z && point.Z <= _liquidMaxs.Z)
+        {
+            for (int i = 0; i < liquids.Length; i++)
+            {
+                Brush b = liquids[i];
+                if (point.X >= b.Mins.X - 1f && point.X <= b.Maxs.X + 1f
+                    && point.Y >= b.Mins.Y - 1f && point.Y <= b.Maxs.Y + 1f
+                    && point.Z >= b.Mins.Z - 1f && point.Z <= b.Maxs.Z + 1f
+                    && b.ContainsPoint(point))
+                {
+                    contents |= b.Contents & SuperContents.LiquidsMask;
+                }
+            }
+        }
+        if (Hulls is { } h)
+            contents |= h.PointContents(0, point) & SuperContents.LiquidsMask;
+        return contents;
+    }
+
     private void ComputeBrushFlags()
     {
         bool slick = false;
         bool liquid = false;
-        for (int i = 0; i < _brushes.Count && !(slick && liquid); i++)
+        List<Brush>? liquidList = null;
+        Vector3 liqMin = new(float.PositiveInfinity);
+        Vector3 liqMax = new(float.NegativeInfinity);
+        for (int i = 0; i < _brushes.Count; i++)
         {
             Brush b = _brushes[i];
-            if (!liquid && (b.Contents & SuperContents.LiquidsMask) != 0)
+            if ((b.Contents & SuperContents.LiquidsMask) != 0)
+            {
                 liquid = true;
+                if (!b.IsTriangle)
+                {
+                    (liquidList ??= new List<Brush>(8)).Add(b);
+                    liqMin = Vector3.Min(liqMin, b.Mins);
+                    liqMax = Vector3.Max(liqMax, b.Maxs);
+                }
+            }
             if (!slick)
             {
                 if ((b.SurfaceFlags & Q3SurfaceFlags.Slick) != 0)
@@ -772,16 +888,24 @@ public sealed class CollisionWorld
             }
         }
         Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = _chunkBrushes;
-        if (chunks is not null && !(slick && liquid))
+        if (chunks is not null)
         {
             foreach (ChunkBucket bucket in chunks.Values)
             {
                 Brush[] list = bucket.Brushes;
-                for (int i = 0; i < list.Length && !(slick && liquid); i++)
+                for (int i = 0; i < list.Length; i++)
                 {
                     Brush b = list[i];
-                    if (!liquid && (b.Contents & SuperContents.LiquidsMask) != 0)
+                    if ((b.Contents & SuperContents.LiquidsMask) != 0)
+                    {
                         liquid = true;
+                        if (!b.IsTriangle)
+                        {
+                            (liquidList ??= new List<Brush>(8)).Add(b);
+                            liqMin = Vector3.Min(liqMin, b.Mins);
+                            liqMax = Vector3.Max(liqMax, b.Maxs);
+                        }
+                    }
                     if (!slick)
                     {
                         if ((b.SurfaceFlags & Q3SurfaceFlags.Slick) != 0)
@@ -804,6 +928,9 @@ public sealed class CollisionWorld
         }
         _hasSlickSurfaces = slick;
         _hasLiquidBrushes = liquid;
+        _liquidBrushes = liquidList is not null ? liquidList.ToArray() : Array.Empty<Brush>();
+        _liquidMins = liqMin - Vector3.One;
+        _liquidMaxs = liqMax + Vector3.One;
         _flagsComputed = true;
     }
 
@@ -814,6 +941,7 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _bih = null;
+        _packedBih = null;
         _bihBrushes = null;
     }
 
@@ -824,6 +952,7 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _bih = null;
+        _packedBih = null;
         _bihBrushes = null;
     }
 
@@ -836,6 +965,7 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _bih = null;
+        _packedBih = null;
         _bihBrushes = null;
     }
 
@@ -973,7 +1103,7 @@ public sealed class CollisionWorld
         set
         {
             _useBih = value;
-            if (!value) _bih = null;
+            if (!value) { _bih = null; _packedBih = null; }
         }
     }
 
@@ -987,6 +1117,22 @@ public sealed class CollisionWorld
             if (bih is not null) return bih;
             lock (_bihLock)
                 return _bih ??= BuildBih();
+        }
+    }
+
+    /// <summary>Flat, SIMD-friendly packed BIH built lazily once per world when <see cref="UseBih"/> is active.</summary>
+    internal PackedBih? PackedBih
+    {
+        get
+        {
+            if (!_useBih) return null;
+            PackedBih? packed = _packedBih;
+            if (packed is not null) return packed;
+            CollisionBih? bih = Bih;
+            Brush[]? brushes = _bihBrushes;
+            if (bih is null || brushes is null) return null;
+            lock (_bihLock)
+                return _packedBih ??= PackedBih.Build(bih, brushes);
         }
     }
 

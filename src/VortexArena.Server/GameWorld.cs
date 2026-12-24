@@ -3042,7 +3042,7 @@ public sealed class GameWorld
         // the client's g_xonoticversion against the server's and send a mismatch notification. Real clients only.
         if (!p.IsBot)
         {
-            var clientInfo = Clients.Clients.FirstOrDefault(c => c.Player == p);
+            var clientInfo = Clients.InfoOf(p);
             if (clientInfo != null)
                 Commands.CheckClientVersion(clientInfo, Time);
         }
@@ -3360,7 +3360,7 @@ public sealed class GameWorld
 
                 // QC the per-frame weapon driver (W_WeaponFrame): run the full fire state machine for the player.
                 using (Prof.Sample("mp.weapon"))
-                    WeaponThink(p);
+                    WeaponThink(p, input);
 
                 // QC PlayerThink's second slot loop ("rot vortex charge to the charge limit").
                 vortexWep.RotCharge(p, vortexSlot, vortexEquipped, Simulation.FrameTime);
@@ -3369,7 +3369,7 @@ public sealed class GameWorld
             {
                 // QC the per-frame weapon driver (W_WeaponFrame): run the full fire state machine for the player.
                 using (Prof.Sample("mp.weapon"))
-                    WeaponThink(p);
+                    WeaponThink(p, input);
             }
         }
 
@@ -3389,7 +3389,7 @@ public sealed class GameWorld
     /// dry-fires + auto-switches. The current attack buttons are sourced from this tick's input (the same
     /// <see cref="InputProvider"/> the movement step used), matching QC's <c>PHYS_INPUT_BUTTON_ATCK/ATCK2</c>.
     /// </summary>
-    private void WeaponThink(Player p)
+    private void WeaponThink(Player p, IMovementInput input)
     {
         // [A2-review F1/F3] A seated player must NOT fire their personal hand weapon. In QC each vehicle
         // *_frame zeroes the player's attack buttons in place (racer.qc:181/385 etc.) BEFORE W_WeaponFrame
@@ -3399,12 +3399,7 @@ public sealed class GameWorld
         if (p.Vehicle is not null)
             return;
 
-        // Source the held attack buttons from the player's current input (QC reads them straight off the
-        // applied move command). InputProvider is the per-tick command feed; a host with no net layer returns
-        // ZeroInput (no buttons), so the driver simply advances timers and fires nothing. [T39] A bot's buttons
-        // come from its brain via the SAME per-tick cache the movement step used (one command, two readers) —
-        // ButtonAttack1/2 reach WeaponFireDriver through exactly the human path.
-        IMovementInput input = p.IsBot ? Bots.InputFor(p, Simulation.FrameTime) : InputProvider(p);
+        // Reuse the current tick's input already resolved in OnClientMove (same cached command for bots and humans).
         WeaponFireDriver.Frame(p, input);
     }
 

@@ -286,48 +286,94 @@ public sealed class PolicyNetwork
         ref float outRef = ref MemoryMarshal.GetArrayDataReference(output);
 
         int o = 0;
+        Activation act = l.Act;
+        nuint stride = (nuint)paddedIn;
+        for (; o <= outSize - 8; o += 8)
+        {
+            Vector128<float> lo4 = Dot4AvxFma(ref wRef, ref inRef, (nuint)o * stride, stride);
+            Vector128<float> hi4 = Dot4AvxFma(ref wRef, ref inRef, (nuint)(o + 4) * stride, stride);
+            Vector256<float> sum8 = Avx.Add(Vector256.Create(lo4, hi4), Vector256.LoadUnsafe(ref bRef, (nuint)o));
+            if (act == Activation.Tanh)
+                sum8 = TanhVec256(sum8);
+            else if (act == Activation.Relu)
+                sum8 = Avx.Max(sum8, Vector256<float>.Zero);
+            sum8.StoreUnsafe(ref outRef, (nuint)o);
+        }
+
+        int tailStart = o;
         for (; o <= outSize - 4; o += 4)
         {
-            nuint r0 = (nuint)(o * paddedIn);
-            nuint r1 = r0 + (nuint)paddedIn;
-            nuint r2 = r1 + (nuint)paddedIn;
-            nuint r3 = r2 + (nuint)paddedIn;
-
-            Vector256<float> acc0 = Vector256<float>.Zero;
-            Vector256<float> acc1 = Vector256<float>.Zero;
-            Vector256<float> acc2 = Vector256<float>.Zero;
-            Vector256<float> acc3 = Vector256<float>.Zero;
-
-            for (nuint i = 0; i < (nuint)paddedIn; i += 8)
-            {
-                Vector256<float> vi = Vector256.LoadUnsafe(ref inRef, i);
-                acc0 = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, r0 + i), vi, acc0);
-                acc1 = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, r1 + i), vi, acc1);
-                acc2 = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, r2 + i), vi, acc2);
-                acc3 = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, r3 + i), vi, acc3);
-            }
-
-            Vector256<float> h01 = Avx.HorizontalAdd(acc0, acc1);
-            Vector256<float> h23 = Avx.HorizontalAdd(acc2, acc3);
-            Vector256<float> sum256 = Avx.HorizontalAdd(h01, h23);
-            Vector128<float> sum4 = Sse.Add(sum256.GetLower(), sum256.GetUpper());
-            sum4 = Sse.Add(sum4, Vector128.LoadUnsafe(ref bRef, (nuint)o));
+            Vector128<float> sum4 = Sse.Add(
+                Dot4AvxFma(ref wRef, ref inRef, (nuint)o * stride, stride),
+                Vector128.LoadUnsafe(ref bRef, (nuint)o));
             sum4.StoreUnsafe(ref outRef, (nuint)o);
         }
 
         for (; o < outSize; o++)
         {
-            nuint row = (nuint)(o * paddedIn);
+            nuint row = (nuint)o * stride;
             Vector256<float> acc = Vector256<float>.Zero;
-            for (nuint i = 0; i < (nuint)paddedIn; i += 8)
+            for (nuint i = 0; i < stride; i += 8)
                 acc = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, row + i), Vector256.LoadUnsafe(ref inRef, i), acc);
             output[o] = Vector256.Sum(acc) + l.Biases[o];
         }
 
-        if (l.Act == Activation.Tanh)
-            ApplyTanhAvxFma(ref outRef, outSize);
-        else if (l.Act == Activation.Relu)
-            ApplyReluAvx(ref outRef, outSize);
+        if (tailStart < outSize)
+        {
+            if (act == Activation.Tanh)
+                ApplyTanhAvxFma(ref Unsafe.Add(ref outRef, tailStart), outSize - tailStart);
+            else if (act == Activation.Relu)
+                ApplyReluAvx(ref Unsafe.Add(ref outRef, tailStart), outSize - tailStart);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> Dot4AvxFma(ref float wRef, ref float inRef, nuint r0, nuint stride)
+    {
+        nuint r1 = r0 + stride;
+        nuint r2 = r1 + stride;
+        nuint r3 = r2 + stride;
+
+        Vector256<float> acc0 = Vector256<float>.Zero;
+        Vector256<float> acc1 = Vector256<float>.Zero;
+        Vector256<float> acc2 = Vector256<float>.Zero;
+        Vector256<float> acc3 = Vector256<float>.Zero;
+
+        for (nuint i = 0; i < stride; i += 8)
+        {
+            Vector256<float> vi = Vector256.LoadUnsafe(ref inRef, i);
+            acc0 = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, r0 + i), vi, acc0);
+            acc1 = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, r1 + i), vi, acc1);
+            acc2 = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, r2 + i), vi, acc2);
+            acc3 = Fma.MultiplyAdd(Vector256.LoadUnsafe(ref wRef, r3 + i), vi, acc3);
+        }
+
+        Vector256<float> h01 = Avx.HorizontalAdd(acc0, acc1);
+        Vector256<float> h23 = Avx.HorizontalAdd(acc2, acc3);
+        Vector256<float> sum256 = Avx.HorizontalAdd(h01, h23);
+        return Sse.Add(sum256.GetLower(), sum256.GetUpper());
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> TanhVec256(Vector256<float> x)
+    {
+        x = Avx.Min(Avx.Max(x, TanhClampNeg256), TanhClampPos256);
+        Vector256<float> x2 = Avx.Multiply(x, x);
+
+        Vector256<float> p = Fma.MultiplyAdd(TanhA13_256, x2, TanhA11_256);
+        p = Fma.MultiplyAdd(p, x2, TanhA9_256);
+        p = Fma.MultiplyAdd(p, x2, TanhA7_256);
+        p = Fma.MultiplyAdd(p, x2, TanhA5_256);
+        p = Fma.MultiplyAdd(p, x2, TanhA3_256);
+        p = Fma.MultiplyAdd(p, x2, TanhA1_256);
+        p = Avx.Multiply(x, p);
+
+        Vector256<float> q = Fma.MultiplyAdd(TanhB6_256, x2, TanhB4_256);
+        q = Fma.MultiplyAdd(q, x2, TanhB2_256);
+        q = Fma.MultiplyAdd(q, x2, TanhB0_256);
+
+        Vector256<float> y = Avx.Divide(p, q);
+        return Avx.Min(Avx.Max(y, TanhOneNeg256), TanhOnePos256);
     }
 
     // Eigen 13/12 rational minimax tanh on [-9, 9]: max float32 error < 2.4e-7 across (-inf, +inf).

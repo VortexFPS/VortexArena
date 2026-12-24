@@ -381,6 +381,12 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
         _solidGrid.EntitiesInBox(mins, maxs, results);
     }
 
+    public bool TryGetSingleSolidCell(Vector3 mins, Vector3 maxs, out List<Entity>? cell)
+    {
+        SyncSolidBuckets();
+        return _solidGrid.TryGetSingleCell(mins, maxs, out cell);
+    }
+
     /// <summary>Gather only <see cref="Solid.Trigger"/> entities overlapping the XY box (for <c>TouchAreaGrid</c>).</summary>
     public void TriggerEntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
     {

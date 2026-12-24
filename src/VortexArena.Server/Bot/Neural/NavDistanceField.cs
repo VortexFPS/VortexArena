@@ -43,6 +43,11 @@ public sealed class NavDistanceField
     /// <summary>Spans that Dijkstra actually reached. Low coverage means the goal is walled off.</summary>
     public int ReachedSpans { get; private set; }
 
+    /// <summary>True when this field lives in a shared read-only cache whose buffers must never be reused/overwritten.</summary>
+    internal bool IsSharedImmutable { get; set; }
+
+    internal int TotalSpans => _index.Total;
+
     private NavDistanceField(NavField field, SpanIndex index, float[] dist, int[] nextSpan)
     {
         _field = field;
@@ -90,6 +95,8 @@ public sealed class NavDistanceField
         public readonly byte[] Count;
         public readonly int[] FlatToCell;
         public readonly short[] FlatFloorZ;
+        public readonly float[] FlatWorldX;
+        public readonly float[] FlatWorldY;
         public readonly int Total;
 
         // CSR reverse-adjacency: for destination span `cur`, edges [EdgeOffset[cur] .. EdgeOffset[cur + 1])
@@ -122,6 +129,8 @@ public sealed class NavDistanceField
 
             FlatToCell = new int[total];
             FlatFloorZ = new short[total];
+            FlatWorldX = new float[total];
+            FlatWorldY = new float[total];
             for (int y = 0; y < h; y++)
             {
                 int rowOff = y * w;
@@ -130,10 +139,13 @@ public sealed class NavDistanceField
                     int c = rowOff + x;
                     ReadOnlySpan<FloorSpan> col = field.Column(x, y);
                     int s = Start[c];
+                    Vector3 centre = field.CellCentre(x, y);
                     for (int t = 0; t < col.Length; t++)
                     {
                         FlatToCell[s + t] = c;
                         FlatFloorZ[s + t] = col[t].FloorZ;
+                        FlatWorldX[s + t] = centre.X;
+                        FlatWorldY[s + t] = centre.Y;
                     }
                 }
             }
@@ -223,9 +235,103 @@ public sealed class NavDistanceField
     // Keyed weakly so a field that falls out of the map cache does not pin its index here.
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NavField, SpanIndex> _indexCache = new();
 
-    // Per-thread reusable binary heap so Dijkstra floods allocate zero managed heap objects on steady state.
+    // Per-thread specialized 4-ary min-heap matching PriorityQueue<int, float> exact sift order
+    // without generic comparer indirection or per-build heap allocations.
+    private sealed class FloatMinHeap
+    {
+        private int[] _nodes;
+        private float[] _dists;
+        private int _count;
+
+        public FloatMinHeap(int capacity)
+        {
+            int cap = Math.Max(256, capacity);
+            _nodes = new int[cap];
+            _dists = new float[cap];
+        }
+
+        public void Clear() => _count = 0;
+
+        public void Enqueue(int node, float dist)
+        {
+            int idx = _count;
+            if (idx == _nodes.Length)
+            {
+                int nextCap = _nodes.Length * 2;
+                Array.Resize(ref _nodes, nextCap);
+                Array.Resize(ref _dists, nextCap);
+            }
+            _count = idx + 1;
+            int[] nodes = _nodes;
+            float[] dists = _dists;
+            while (idx > 0)
+            {
+                int parent = (idx - 1) >> 2;
+                if (dist < dists[parent])
+                {
+                    nodes[idx] = nodes[parent];
+                    dists[idx] = dists[parent];
+                    idx = parent;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            nodes[idx] = node;
+            dists[idx] = dist;
+        }
+
+        public bool TryDequeue(out int node, out float dist)
+        {
+            int count = _count;
+            if (count == 0)
+            {
+                node = 0;
+                dist = 0f;
+                return false;
+            }
+            int[] nodes = _nodes;
+            float[] dists = _dists;
+            node = nodes[0];
+            dist = dists[0];
+            int lastIdx = count - 1;
+            _count = lastIdx;
+            if (lastIdx > 0)
+            {
+                int moveNode = nodes[lastIdx];
+                float moveDist = dists[lastIdx];
+                int idx = 0;
+                int firstChild;
+                while ((firstChild = (idx << 2) + 1) < lastIdx)
+                {
+                    int minChild = firstChild;
+                    float minDist = dists[firstChild];
+                    int end = Math.Min(firstChild + 4, lastIdx);
+                    for (int c = firstChild + 1; c < end; c++)
+                    {
+                        float cd = dists[c];
+                        if (cd < minDist)
+                        {
+                            minDist = cd;
+                            minChild = c;
+                        }
+                    }
+                    if (moveDist <= minDist)
+                        break;
+                    nodes[idx] = nodes[minChild];
+                    dists[idx] = minDist;
+                    idx = minChild;
+                }
+                nodes[idx] = moveNode;
+                dists[idx] = moveDist;
+            }
+            return true;
+        }
+    }
+
     [ThreadStatic]
-    private static PriorityQueue<int, float>? t_heap;
+    private static FloatMinHeap? t_heap;
 
     /// <summary>
     /// One-way connections the 32 qu lattice cannot express: jump pads, teleporters and warpzones.
@@ -309,6 +415,26 @@ public sealed class NavDistanceField
     }
 
     /// <summary>
+    /// Resolve the deterministic cache key for <see cref="Build"/> on <paramref name="field"/>: the seed
+    /// span index and the registered warp-links identity token (null before <see cref="RegisterWarps"/>).
+    /// Returns false when <paramref name="goal"/> does not map to a valid span.
+    /// </summary>
+    internal static bool TryResolveCacheKey(NavField field, Vector3 goal, out int seedSpan, out object? warpToken, out int totalSpans)
+    {
+        SpanIndex index = _indexCache.GetValue(field, static f => new SpanIndex(f));
+        totalSpans = index.Total;
+        _warpCache.TryGetValue(field, out WarpLinks? warps);
+        warpToken = warps is not null && warps.IntoDest.Count > 0 ? warps : null;
+        if (totalSpans == 0 || !field.TryCell(goal, out int gx, out int gy))
+        {
+            seedSpan = -1;
+            return false;
+        }
+        seedSpan = SpanUnderStatic(field, index, gx, gy, goal.Z);
+        return seedSpan >= 0;
+    }
+
+    /// <summary>
     /// Build the distance field for one goal position, optionally reusing caller-supplied distance and
     /// next-hop parent buffers to avoid Large Object Heap allocations on repeated probes.
     /// </summary>
@@ -335,7 +461,7 @@ public sealed class NavDistanceField
         dist[seed] = 0f;
         nextSpan[seed] = -1;
 
-        PriorityQueue<int, float> heap = t_heap ??= new PriorityQueue<int, float>(Math.Max(256, total / 4));
+        FloatMinHeap heap = t_heap ??= new FloatMinHeap(Math.Max(256, total / 4));
         heap.Clear();
         heap.Enqueue(seed, 0f);
 
@@ -508,8 +634,8 @@ public sealed class NavDistanceField
         distanceHere = _dist[startIdx];
 
         // Shared first walk: capture Ribbon[0] at ribbonSpacing and CorridorNear at corridorDist in one pass.
-        int w = _field.Width;
-        int[] flatToCell = _index.FlatToCell;
+        float[] flatWorldX = _index.FlatWorldX;
+        float[] flatWorldY = _index.FlatWorldY;
         short[] flatFloorZ = _index.FlatFloorZ;
         int[] nextSpan = _nextSpan;
 
@@ -531,9 +657,7 @@ public sealed class NavDistanceField
             int nxt = nextSpan[curIdx];
             if (nxt < 0) break;
 
-            int cell = flatToCell[nxt];
-            Vector3 next = _field.CellCentre(cell % w, cell / w);
-            next.Z = flatFloorZ[nxt] + OriginAboveFloor;
+            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], flatFloorZ[nxt] + OriginAboveFloor);
 
             float stepSq = (next - cur).LengthSquared();
             if (travelled > 0f && stepSq > TransitHopDistSq) break;
@@ -630,8 +754,8 @@ public sealed class NavDistanceField
 
     private Vector3 WalkFromSpan(Vector3 from, int curIdx, float lookahead, out int endIdx)
     {
-        int w = _field.Width;
-        int[] flatToCell = _index.FlatToCell;
+        float[] flatWorldX = _index.FlatWorldX;
+        float[] flatWorldY = _index.FlatWorldY;
         short[] flatFloorZ = _index.FlatFloorZ;
         int[] nextSpan = _nextSpan;
 
@@ -644,9 +768,7 @@ public sealed class NavDistanceField
             int nxt = nextSpan[curIdx];
             if (nxt < 0) break;
 
-            int cell = flatToCell[nxt];
-            Vector3 next = _field.CellCentre(cell % w, cell / w);
-            next.Z = flatFloorZ[nxt] + OriginAboveFloor;
+            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], flatFloorZ[nxt] + OriginAboveFloor);
 
             float stepSq = (next - cur).LengthSquared();
             // When we have already walked up to a warp/pad entrance, pause at the entrance on this sample so

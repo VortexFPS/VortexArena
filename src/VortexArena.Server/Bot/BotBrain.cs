@@ -52,6 +52,12 @@ public sealed partial class BotBrain
     /// <summary>The player entity this brain controls (QC the bot edict).</summary>
     public readonly Player Bot;
 
+    /// <summary>Owning population for O(1) <see cref="Player.BotBrainSlot"/> cache validation.</summary>
+    internal BotPopulation? OwnerPopulation;
+
+    /// <summary>Per-tick input cache owned by <see cref="BotPopulation.InputFor"/> (avoids per-tick dictionary lookup).</summary>
+    internal object? TickInputCache;
+
     /// <summary>The shared map waypoint graph (QC g_waypoints), or null for graphless roaming.</summary>
     public WaypointNetwork? Network;
 

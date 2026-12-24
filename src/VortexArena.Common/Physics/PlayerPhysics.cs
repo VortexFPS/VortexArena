@@ -177,7 +177,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // preset-resolved when g_physics_clientselect is on. Resolve() consults the server's PresetProvider
         // (authoritative leg) or the client's replicated PredictionOverride (predicted leg); both default null
         // → the ambient FromCvars() read, byte-identical to the pre-T54 path.
-        MovementParameters mp = MovementParameters.Resolve(player, input.Predicted);
+        MovementParameters mpScratch = default;
+        ref readonly MovementParameters mp = ref MovementParameters.ResolveRef(player, input.Predicted, ref mpScratch);
 
         // Make sure the hull matches the player (QC keeps PL_MIN/PL_MAX on the entity via setsize()).
         if (player.Mins == Vector3.Zero && player.Maxs == Vector3.Zero)
@@ -292,8 +293,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
         //       branch selection, so a mutator that drives a per-frame movement state machine off the input
         //       (dodging double-tap detection, multijump/walljump bookkeeping, buffs swapper) runs at exactly
         //       the QC point. Args: (player, ticrate=dt). -----
-        var pp = new MutatorHooks.PlayerPhysicsArgs(player, dt);
-        MutatorHooks.PlayerPhysics.Call(ref pp);
+        if (MutatorHooks.PlayerPhysics.Count > 0)
+        {
+            var pp = new MutatorHooks.PlayerPhysicsArgs(player, dt);
+            MutatorHooks.PlayerPhysics.Call(ref pp);
+        }
 
         // ----- A PlayerPhysics handler may REWRITE the wish-move intent (QC mutates CS(player).movement, which the
         //       subsequent physics reads): the CTS gametype force-quantizes analog input to keyboard cardinals/45°
@@ -325,7 +329,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
         //       ApplyHighSpeed no-ops when it's 1. This is the single integration point that makes those inert
         //       writes actually affect movement. -----
         if (player.SpeedMultiplier != 1f)
-            mp.ApplyHighSpeed(player.SpeedMultiplier);
+        {
+            mpScratch = mp;
+            mpScratch.ApplyHighSpeed(player.SpeedMultiplier);
+            mp = ref mpScratch;
+        }
 
         // ----- spectator free-flight speed control (QC ecs/systems/physics.qc:58-62) -----
         // QC: `float maxspeed_mod = 1; ...; if (!IS_PLAYER(this)) { sys_phys_spectator_control(this);
@@ -352,8 +360,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // != 1 (a live player never reaches here), so this can't perturb a normal player's accel. No-op at 1.
         if (maxspeedMod != 1f)
         {
-            mp.ApplyHighSpeed(maxspeedMod);
-            mp.Accelerate *= maxspeedMod;
+            mpScratch = mp;
+            mpScratch.ApplyHighSpeed(maxspeedMod);
+            mpScratch.Accelerate *= maxspeedMod;
+            mp = ref mpScratch;
             // QC sys_phys_fixspeed raises cl_forwardspeed/back/side/up to max(maxspeed,maxairspeed)*maxspeed_mod so
             // the client's wishmove can reach the scaled top speed. The fly branch caps wishspeed at |wishvel| (the
             // input magnitude), so without scaling the wishmove too, a spectator would stay at BASE fly speed despite
@@ -653,7 +663,18 @@ public sealed class PlayerPhysics : IPlayerPhysics
             const float dt_r = FrictionReplicaDt;
 
             float f;
-            float independentGeometric = MathF.Pow(1f - realfriction * dt_r, dt / dt_r);
+            float independentGeometric;
+            if (realfriction == t_lastFriction && dt == t_lastFrictionDt)
+            {
+                independentGeometric = t_lastFrictionGeom;
+            }
+            else
+            {
+                independentGeometric = MathF.Pow(1f - realfriction * dt_r, dt / dt_r);
+                t_lastFriction = realfriction;
+                t_lastFrictionDt = dt;
+                t_lastFrictionGeom = independentGeometric;
+            }
             if (S < speed && speed < S / independentGeometric)
             {
                 Vector3 n = QMath.Normalize(player.Velocity);
@@ -684,6 +705,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
     // QC PHYS_FRICTION_REPLICA_DT = 0.00390625 (1/256).
     private const float FrictionReplicaDt = 0.00390625f;
+
+    [System.ThreadStatic] private static float t_lastFriction;
+    [System.ThreadStatic] private static float t_lastFrictionDt;
+    [System.ThreadStatic] private static float t_lastFrictionGeom;
 
     // ===============================================================================================
     //  Air branch — QW air-accel + strafe blends + airstop + CPM aircontrol (com_phys_air)
@@ -1104,17 +1129,20 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // EV_PlayerJump mutator hook (multijump/walljump grant an extra jump; bloodloss forbids it).
         // Carry the per-player resolved DOUBLEJUMP stat (mp.DoubleJump = Physics_ClientOption("doublejump",
         // sv_doublejump)) so the doublejump mutator gates on PHYS_DOUBLEJUMP(player) per Base, not just the cvar.
-        var pj = new MutatorHooks.PlayerJumpArgs(player, mjumpheight, doublejump, mp.DoubleJump)
+        if (MutatorHooks.PlayerJump.Count > 0)
         {
-            // Carry the prediction leg so PlayerJump hooks can gate their #ifdef SVQC side-effects
-            // (e.g. walljump's smoke ring / jump voice) off the predicting client — matching Base,
-            // where those run only on SVQC while the velocity impulse runs shared on CSQC+SVQC.
-            Predicted = input.Predicted,
-        };
-        if (MutatorHooks.PlayerJump.Call(ref pj))
-            return (true, pj.Multijump);
-        mjumpheight = pj.JumpHeight;
-        doublejump = pj.Multijump;
+            var pj = new MutatorHooks.PlayerJumpArgs(player, mjumpheight, doublejump, mp.DoubleJump)
+            {
+                // Carry the prediction leg so PlayerJump hooks can gate their #ifdef SVQC side-effects
+                // (e.g. walljump's smoke ring / jump voice) off the predicting client — matching Base,
+                // where those run only on SVQC while the velocity impulse runs shared on CSQC+SVQC.
+                Predicted = input.Predicted,
+            };
+            if (MutatorHooks.PlayerJump.Call(ref pj))
+                return (true, pj.Multijump);
+            mjumpheight = pj.JumpHeight;
+            doublejump = pj.Multijump;
+        }
 
         // water: jump out of the surface (handled here so it works even at the waterline)
         if (player.WaterLevel >= WaterLevelSwimming)
@@ -1268,7 +1296,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         Vector3 point = player.Origin;
         // feet
         point.Z = player.Origin.Z + player.Mins.Z + 1f;
-        int cont = Api.Trace.PointContents(point);
+        int cont = Api.Trace.PointLiquidContents(point);
         if ((cont & SuperContentsLiquidsMask) == 0)
         {
             player.WaterLevel = WaterLevelNone;
@@ -1281,12 +1309,12 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         // waist
         point.Z = player.Origin.Z + (player.Mins.Z + player.Maxs.Z) * 0.5f;
-        if ((Api.Trace.PointContents(point) & SuperContentsLiquidsMask) != 0)
+        if ((Api.Trace.PointLiquidContents(point) & SuperContentsLiquidsMask) != 0)
         {
             player.WaterLevel = WaterLevelSwimming;
             // eye / view
             point.Z = player.Origin.Z + player.ViewOfs.Z;
-            if ((Api.Trace.PointContents(point) & SuperContentsLiquidsMask) != 0)
+            if ((Api.Trace.PointLiquidContents(point) & SuperContentsLiquidsMask) != 0)
                 player.WaterLevel = WaterLevelSubmerged;
         }
     }
@@ -1341,9 +1369,12 @@ public sealed class PlayerPhysics : IPlayerPhysics
             doCrouch = false;
 
         // EV_PlayerCanCrouch mutator hook (bloodloss forces crouch below its threshold).
-        var cc = new MutatorHooks.PlayerCanCrouchArgs(player, doCrouch);
-        MutatorHooks.PlayerCanCrouch.Call(ref cc);
-        doCrouch = cc.DoCrouch;
+        if (MutatorHooks.PlayerCanCrouch.Count > 0)
+        {
+            var cc = new MutatorHooks.PlayerCanCrouchArgs(player, doCrouch);
+            MutatorHooks.PlayerCanCrouch.Call(ref cc);
+            doCrouch = cc.DoCrouch;
+        }
 
         // QC PM_ClientMovement_UpdateStatus:206-208 — disable crouching on Q1BSP, which lacks a suitable
         // cliphull (the crouch hull would equal the standing hull). Base tests STAT(PL_CROUCH_MAX).z ==
@@ -1945,6 +1976,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
     {
         if (player.FrozenStat != 0)
             return true;
+        if (!player.HasStatusEffectStore)
+            return false;
         var f = Gameplay.StatusEffectsCatalog.Frozen;
         return f is not null && Gameplay.StatusEffectsCatalog.Has(player, f);
     }

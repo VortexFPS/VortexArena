@@ -164,6 +164,16 @@ public struct MovementParameters
 
     public static MovementParameters FromCvars(string prefix = "sv_")
     {
+        MovementParameters scratch = default;
+        return FromCvarsRef(ref scratch, prefix);
+    }
+
+    /// <summary>
+    /// Zero-copy counterpart to <see cref="FromCvars"/>: returns a <c>ref readonly</c> view directly into the
+    /// thread-local cache when valid, writing into <paramref name="scratch"/> only when cvar versioning is disabled.
+    /// </summary>
+    internal static ref readonly MovementParameters FromCvarsRef(ref MovementParameters scratch, string prefix = "sv_")
+    {
         ICvarService? cvars = Api.Services?.Cvars;
         int version = cvars?.ChangeVersion ?? 0;
         if (version != 0
@@ -171,7 +181,7 @@ public struct MovementParameters
             && t_fromCvarsCache.Version == version
             && string.Equals(t_fromCvarsCache.Prefix, prefix, System.StringComparison.Ordinal))
         {
-            return t_fromCvarsCache.Value;
+            return ref t_fromCvarsCache.Value;
         }
 
         MovementParameters p = Defaults;
@@ -256,9 +266,11 @@ public struct MovementParameters
                 Version = version,
                 Value = p,
             };
+            return ref t_fromCvarsCache.Value;
         }
 
-        return p;
+        scratch = p;
+        return ref scratch;
     }
 
     /// <summary>
@@ -405,6 +417,29 @@ public struct MovementParameters
         if (predicted)
             return PredictionOverride ?? FromCvars();
         return PresetProvider?.Invoke(player) is { } v ? FromValues(v) : FromCvars();
+    }
+
+    /// <summary>
+    /// Zero-copy counterpart to <see cref="Resolve"/> for <see cref="PlayerPhysics.Move"/>: avoids copying the
+    /// ~200-byte parameter struct when reading from the thread-local cvar cache.
+    /// </summary>
+    internal static ref readonly MovementParameters ResolveRef(Entity player, bool predicted, ref MovementParameters scratch)
+    {
+        if (predicted)
+        {
+            if (OverrideStore.Prediction is { } ov)
+            {
+                scratch = ov;
+                return ref scratch;
+            }
+            return ref FromCvarsRef(ref scratch);
+        }
+        if (OverrideStore.Provider is { } provider && provider(player) is { } v)
+        {
+            scratch = FromValues(v);
+            return ref scratch;
+        }
+        return ref FromCvarsRef(ref scratch);
     }
 
     /// <summary>

@@ -348,6 +348,15 @@ public sealed class NavField
         float[] sinTable = RingSin;
         const float inv128 = 1f / 128f; // exact IEEE-754 power of two
 
+        Span<float> dirX = stackalloc float[ProbeDirections];
+        Span<float> dirY = stackalloc float[ProbeDirections];
+        for (int d = 0; d < ProbeDirections; d++)
+        {
+            float cs = cosTable[d], sn = sinTable[d];
+            dirX[d] = fx * cs - fy * sn;
+            dirY[d] = fx * sn + fy * cs;
+        }
+
         int wf = 0;
         int wu = 0;
         for (int r = 0; r < radii.Length; r++)
@@ -356,9 +365,8 @@ public sealed class NavField
             bool sampleUpper = r >= UpperProbeRingStart;
             for (int d = 0; d < ProbeDirections; d++)
             {
-                float cs = cosTable[d], sn = sinTable[d];
-                float px = origin.X + (fx * cs - fy * sn) * radius;
-                float py = origin.Y + (fx * sn + fy * cs) * radius;
+                float px = origin.X + dirX[d] * radius;
+                float py = origin.Y + dirY[d] * radius;
 
                 int cx = (int)MathF.Floor((px - originX) * InvCellSize + 0.5f);
                 int cy = (int)MathF.Floor((py - originY) * InvCellSize + 0.5f);

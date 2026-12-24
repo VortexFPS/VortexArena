@@ -22,6 +22,7 @@
 //   }
 // Numbers are written shortest-round-trip, so model → JSON → model is exact.
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -85,7 +86,7 @@ public static class CinematicScriptIo
                 read += n;
             if (read > MaxFileBytes)
                 return Fail($"'{path}' grew past {MaxFileBytes} bytes while being read");
-            return Read(buf.AsSpan(0, read), sources);
+            return ReadUtf8(buf.AsMemory(0, read), sources);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException
                                        or ArgumentException)
@@ -96,17 +97,22 @@ public static class CinematicScriptIo
 
     /// <summary>Parse and validate script text.</summary>
     public static CinematicLoadResult Read(string json, ShotSourceRegistry? sources = null)
-        => Read(Encoding.UTF8.GetBytes(json ?? ""), sources);
+        => ReadUtf8(Encoding.UTF8.GetBytes(json ?? ""), sources);
 
     /// <summary>Parse and validate script bytes (UTF-8 JSON; comments and trailing commas allowed).</summary>
     public static CinematicLoadResult Read(ReadOnlySpan<byte> utf8, ShotSourceRegistry? sources = null)
+        => utf8.Length > MaxFileBytes ? Fail(SizeError) : ReadUtf8(utf8.ToArray(), sources);
+
+    private static string SizeError => $"a camera script may be at most {MaxFileBytes} bytes";
+
+    private static CinematicLoadResult ReadUtf8(ReadOnlyMemory<byte> utf8, ShotSourceRegistry? sources)
     {
         if (utf8.Length > MaxFileBytes)
-            return Fail($"a camera script may be at most {MaxFileBytes} bytes");
+            return Fail(SizeError);
         JsonDocument doc;
         try
         {
-            doc = JsonDocument.Parse(utf8.ToArray(), new JsonDocumentOptions
+            doc = JsonDocument.Parse(utf8, new JsonDocumentOptions
             {
                 CommentHandling = JsonCommentHandling.Skip,
                 AllowTrailingCommas = true,
@@ -535,10 +541,20 @@ public static class CinematicScriptIo
 
     /// <summary>Serialize <paramref name="script"/> (indented, shortest round-trip numbers).</summary>
     public static string Write(CinematicScript script)
+        => Encoding.UTF8.GetString(Serialize(script, long.MaxValue).Span);
+
+    private static ReadOnlyMemory<byte> Serialize(CinematicScript script, long maxBytes)
     {
-        var ms = new MemoryStream();
-        using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
+        var bytes = new ArrayBufferWriter<byte>();
+        using (var w = new Utf8JsonWriter(bytes, new JsonWriterOptions { Indented = true }))
         {
+            // Bound the work on long recordings before buffering the rest of an already oversized file.
+            void CheckSize()
+            {
+                if (w.BytesCommitted + w.BytesPending >= maxBytes)
+                    throw new IOException(SizeError);
+            }
+
             w.WriteStartObject();
             w.WriteString("format", FormatTag);
             w.WriteNumber("schemaVersion", CinematicScript.CurrentSchemaVersion);
@@ -555,6 +571,7 @@ public static class CinematicScriptIo
             w.WriteStartArray("shots");
             foreach (CinematicShot s in script.Shots)
             {
+                CheckSize();
                 w.WriteStartObject();
                 w.WriteNumber("start", s.Start);
                 w.WriteNumber("end", s.End);
@@ -570,7 +587,10 @@ public static class CinematicScriptIo
                 {
                     w.WriteStartArray("keys");
                     foreach (PoseKey k in s.Keys)
+                    {
+                        CheckSize();
                         WriteKey(w, k);
+                    }
                     w.WriteEndArray();
                 }
                 if (s.SubjectId != 0) w.WriteNumber("subject", s.SubjectId);
@@ -604,7 +624,9 @@ public static class CinematicScriptIo
             w.WriteEndArray();
             w.WriteEndObject();
         }
-        return Encoding.UTF8.GetString(ms.ToArray()) + "\n";
+        bytes.GetSpan(1)[0] = (byte)'\n';
+        bytes.Advance(1);
+        return bytes.WrittenMemory;
     }
 
     private static void WriteKey(Utf8JsonWriter w, PoseKey k)
@@ -631,14 +653,27 @@ public static class CinematicScriptIo
     /// <summary>Write <paramref name="script"/> to <paramref name="path"/> atomically (a temp file renamed over it),
     /// creating the folder. Returns null on success, or the reason it failed.</summary>
     public static string? WriteFile(CinematicScript script, string path)
+        => WriteFile(script, path, ShotSourceRegistry.Default, out _);
+
+    internal static string? WriteFile(CinematicScript script, string path, ShotSourceRegistry sources,
+        out IReadOnlyList<string> warnings)
     {
+        warnings = Array.Empty<string>();
         try
         {
+            // Validate the exact bytes we will install, including indentation and the final newline. The reader
+            // owns all range and count checks; a structural Validate alone is not enough, even after a load.
+            ReadOnlyMemory<byte> bytes = Serialize(script, MaxFileBytes);
+            CinematicLoadResult result = ReadUtf8(bytes, sources);
+            if (!result.Ok)
+                return $"the script has problems; not saved: {result.Errors[0]}";
+            warnings = result.Warnings;
             string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
             string tmp = path + ".tmp";
-            File.WriteAllText(tmp, Write(script), new UTF8Encoding(false));
+            using (var file = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                file.Write(bytes.Span);
             File.Move(tmp, path, overwrite: true);
             return null;
         }

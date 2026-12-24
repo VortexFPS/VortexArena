@@ -114,11 +114,44 @@ public sealed partial class QcCoreBuiltins
         string match = vm.ArgString(2);
         for (int e = vm.ArgEdict(0) + 1; e < vm.NumEdicts; e++)
         {
-            if (vm.IsFree(e) || !string.Equals(vm.GetString(vm.FieldInt(e, field)), match, StringComparison.Ordinal)) continue;
+            if (vm.IsFree(e) || !string.Equals(vm.GetString(vm.PeekFieldInt(e, field)), match, StringComparison.Ordinal)) continue;
             vm.ReturnInt(e);
             return;
         }
         vm.ReturnInt(0);
+    }
+
+    /// <summary>
+    /// Before running a client program, mirror the fields its findfloat calls search. gmqcc stores
+    /// the field argument immediately before the call or before the last argument. These are only
+    /// hints: dynamic arguments and unrecognised call sites still search the actual field supplied.
+    /// </summary>
+    public void IndexFindFloatFields()
+    {
+        const int limit = 8; // Bound extra columns even for a program searching hundreds of fields.
+        QcStatement[] statements = _vm.Progs.Statements;
+        QcFunction[] functions = _vm.Progs.Functions;
+        int[] globals = _vm.Progs.Globals;
+        int indexed = 0;
+        for (int i = 1; i < statements.Length && indexed < limit; i++)
+        {
+            QcStatement call = statements[i];
+            if (call.Op != (int)QcOp.Call3) continue;
+            int target = globals[call.A];
+            if ((uint)target >= (uint)functions.Length || functions[target].BuiltinNumber != 98) continue;
+            for (int j = i - 1; j >= 0 && j >= i - 2; j--)
+            {
+                QcStatement arg = statements[j];
+                if (arg.Op != (int)QcOp.StoreFld || arg.B != ProgsFile.OfsParm0 + 3) continue;
+                int field = globals[arg.A];
+                if ((uint)field < (uint)_vm.EntityFields && (_vm.MirrorOf is null || _vm.MirrorOf[field] == 0))
+                {
+                    _vm.MirrorField(field);
+                    indexed++;
+                }
+                break;
+            }
+        }
     }
 
     // #98 entity(entity start, .float fld, float match) findfloat. Also findentity: an entity number
@@ -127,14 +160,7 @@ public sealed partial class QcCoreBuiltins
     {
         Parms(3, "VM_findfloat");
         int field = FieldArg(1);
-        float match = vm.ArgFloat(2);
-        for (int e = vm.ArgEdict(0) + 1; e < vm.NumEdicts; e++)
-        {
-            if (vm.IsFree(e) || vm.FieldFloat(e, field) != match) continue;
-            vm.ReturnInt(e);
-            return;
-        }
-        vm.ReturnInt(0);
+        vm.ReturnInt(vm.FindFloat(vm.ArgEdict(0) + 1, field, vm.ArgFloat(2)));
     }
 
     // #449 entity(entity start, .float fld, float match) findflags
@@ -146,7 +172,7 @@ public sealed partial class QcCoreBuiltins
         for (int e = vm.ArgEdict(0) + 1; e < vm.NumEdicts; e++)
         {
             if (vm.IsFree(e)) continue;
-            float value = vm.FieldFloat(e, field);
+            float value = vm.PeekFieldFloat(e, field);
             if (value == 0 || (QcVm.FloatToInt(value) & flags) == 0) continue;
             vm.ReturnInt(e);
             return;
@@ -172,7 +198,7 @@ public sealed partial class QcCoreBuiltins
         string match = vm.ArgString(1);
         for (int e = 1; e < vm.NumEdicts; e++)
         {
-            if (vm.IsFree(e) || !string.Equals(vm.GetString(vm.FieldInt(e, field)), match, StringComparison.Ordinal)) continue;
+            if (vm.IsFree(e) || !string.Equals(vm.GetString(vm.PeekFieldInt(e, field)), match, StringComparison.Ordinal)) continue;
             vm.FieldInt(e, chainField) = chain;
             vm.NoteFieldWrite(e, chainField);
             chain = e;
@@ -188,7 +214,7 @@ public sealed partial class QcCoreBuiltins
         float match = vm.ArgFloat(1);
         for (int e = 1; e < vm.NumEdicts; e++)
         {
-            if (vm.IsFree(e) || vm.FieldFloat(e, field) != match) continue;
+            if (vm.IsFree(e) || vm.PeekFieldFloat(e, field) != match) continue;
             vm.FieldInt(e, chainField) = chain;
             vm.NoteFieldWrite(e, chainField);
             chain = e;
@@ -205,7 +231,7 @@ public sealed partial class QcCoreBuiltins
         for (int e = 1; e < vm.NumEdicts; e++)
         {
             if (vm.IsFree(e)) continue;
-            float value = vm.FieldFloat(e, field);
+            float value = vm.PeekFieldFloat(e, field);
             if (value == 0 || (QcVm.FloatToInt(value) & flags) == 0) continue;
             vm.FieldInt(e, chainField) = chain;
             vm.NoteFieldWrite(e, chainField);
@@ -289,7 +315,7 @@ public sealed partial class QcCoreBuiltins
     private bool FieldIsZero(int edict, QcDef def)
     {
         for (int j = 0; j < TypeSize(def.Type); j++)
-            if (_vm.FieldInt(edict, def.Offset + j) != 0) return false;
+            if (_vm.PeekFieldInt(edict, def.Offset + j) != 0) return false;
         return true;
     }
 
@@ -393,7 +419,7 @@ public sealed partial class QcCoreBuiltins
         {
             case QcType.String:
             {
-                string s = _vm.GetString(_vm.FieldInt(edict, offset));
+                string s = _vm.GetString(_vm.PeekFieldInt(edict, offset));
                 StringBuilder line = new(s.Length + 8);
                 foreach (char c in s)
                 {
@@ -410,24 +436,24 @@ public sealed partial class QcCoreBuiltins
                 return line.ToString();
             }
             case QcType.Entity:
-                return _vm.FieldInt(edict, offset).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return _vm.PeekFieldInt(edict, offset).ToString(System.Globalization.CultureInfo.InvariantCulture);
             case QcType.Function:
             {
-                int function = _vm.FieldInt(edict, offset);
+                int function = _vm.PeekFieldInt(edict, offset);
                 return (uint)function < (uint)_vm.Functions.Count ? _vm.Functions[function].Name : $"bad function {function} (invalid!)";
             }
             case QcType.Field:
             {
-                int field = _vm.FieldInt(edict, offset);
+                int field = _vm.PeekFieldInt(edict, offset);
                 return FieldNameAtOffset(field) is string name ? "." + name : $"field {field}(invalid!)";
             }
             case QcType.Void:
                 return "void";
             case QcType.Float:
-                return FormatG(_vm.FieldFloat(edict, offset), 9);
+                return FormatG(_vm.PeekFieldFloat(edict, offset), 9);
             case QcType.Vector:
             {
-                QcVector v = _vm.FieldVector(edict, offset);
+                QcVector v = _vm.PeekFieldVector(edict, offset);
                 return $"{FormatG(v.X, 9)} {FormatG(v.Y, 9)} {FormatG(v.Z, 9)}";
             }
             default:
@@ -441,29 +467,29 @@ public sealed partial class QcCoreBuiltins
         switch (type)
         {
             case QcType.String:
-                return _vm.GetString(_vm.FieldInt(edict, offset));
+                return _vm.GetString(_vm.PeekFieldInt(edict, offset));
             case QcType.Entity:
             {
-                int n = _vm.FieldInt(edict, offset);
+                int n = _vm.PeekFieldInt(edict, offset);
                 return n < 0 || n >= _vm.MaxEdicts ? $"entity {n} (invalid!)" : $"entity {n}";
             }
             case QcType.Function:
             {
-                int function = _vm.FieldInt(edict, offset);
+                int function = _vm.PeekFieldInt(edict, offset);
                 return (uint)function < (uint)_vm.Functions.Count ? _vm.Functions[function].Name + "()" : $"function {function}() (invalid!)";
             }
             case QcType.Field:
             {
-                int field = _vm.FieldInt(edict, offset);
+                int field = _vm.PeekFieldInt(edict, offset);
                 return FieldNameAtOffset(field) is string name ? "." + name : $"field {field} (invalid!)";
             }
             case QcType.Void:
                 return "void";
             case QcType.Float:
-                return FormatG(_vm.FieldFloat(edict, offset), 9);
+                return FormatG(_vm.PeekFieldFloat(edict, offset), 9);
             case QcType.Vector:
             {
-                QcVector v = _vm.FieldVector(edict, offset);
+                QcVector v = _vm.PeekFieldVector(edict, offset);
                 return $"'{FormatG(v.X, 9)} {FormatG(v.Y, 9)} {FormatG(v.Z, 9)}'";
             }
             case QcType.Pointer:

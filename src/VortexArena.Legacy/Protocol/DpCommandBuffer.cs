@@ -40,13 +40,14 @@ public sealed class DpCommandBuffer
 
     private readonly struct Entry
     {
-        public Entry(string text, IReadOnlyList<string>? aliasArguments, bool untrusted)
+        public Entry(object command, IReadOnlyList<string>? aliasArguments, bool untrusted)
         {
-            Text = text;
+            Command = command;
             AliasArguments = aliasArguments;
             Untrusted = untrusted;
         }
-        public readonly string Text;
+        /// <summary>Console text, or a host action already parsed by the developer console.</summary>
+        public readonly object Command;
         /// <summary>Non-null for the rest of an alias's body that a wait held back: the alias's arguments.</summary>
         public readonly IReadOnlyList<string>? AliasArguments;
         /// <summary>[T81] The command came from text the player did not write (see <see cref="AddUntrustedText"/>).</summary>
@@ -114,6 +115,15 @@ public sealed class DpCommandBuffer
     /// <summary>Cbuf_AddText: append. A last line without a terminator can still be completed by text added
     /// later (see <see cref="RunUnterminatedLine"/> for how long it waits).</summary>
     public void AddText(string text) => AddText(text, untrusted: false);
+
+    /// <summary>Keep a developer-console action in order with queued text and waits, without
+    /// serializing its already expanded arguments and interpreting them as console text again.</summary>
+    internal void AddPlayerAction(Action action)
+    {
+        if (Active?.ExecutingUntrusted == true) return;
+        if (_queue.Count >= MaxCommands) { Dropped++; return; }
+        _queue.Add(new Entry(action, null, false));
+    }
 
     /// <summary>
     /// [T81] <see cref="AddText"/> for text the player did not write: what a recording stuffs, what a client program
@@ -266,8 +276,9 @@ public sealed class DpCommandBuffer
                 Executed++;
                 _held.Clear();
                 ExecutingUntrusted = entry.Untrusted;
-                if (entry.AliasArguments is null) run(entry.Text);
-                else _interpreter.ExecuteCommand(entry.Text, entry.AliasArguments);
+                if (entry.Command is Action action) action();
+                else if (entry.AliasArguments is null) run((string)entry.Command);
+                else _interpreter.ExecuteCommand((string)entry.Command, entry.AliasArguments);
                 ExecutingUntrusted = false;
                 if (_held.Count != 0)
                 {

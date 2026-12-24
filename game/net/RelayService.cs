@@ -34,8 +34,7 @@ public sealed partial class RelayService : Node
     /// <summary>The uplink port (<c>--relay-listen</c>, else <c>sv_relay_listen_port</c>).</summary>
     public int ListenPort { get; set; } = RelayEnetLinkFactory.DefaultUplinkPort;
 
-    /// <summary>The live stream's host context, or null before the first stream.</summary>
-    internal RelayHostContext? Current => _current;
+    private double Now() => _wall.Elapsed.TotalSeconds;
 
     private string Cvar(string name) => Cvars() is { } cv && cv.Has(name) ? cv.GetString(name) : "";
 
@@ -56,11 +55,15 @@ public sealed partial class RelayService : Node
         _ingest = new RelayIngest(_listener, () => Cvar("sv_relay_key"), NetProtocol.BuildParity())
         {
             Log = msg => GD.Print(msg),
-            StreamStarted = OnStreamStarted,
+            StreamStarted = stream =>
+            {
+                // Later streams queue behind this one (RelayStream.Next); the viewer host initiates the handoff.
+                if (_current is null)
+                    Present(stream);
+            },
             LinkLost = (s, why) => GD.Print($"[relay] stream {s.Id}: {why}; viewers keep the buffered picture and the stream resumes if the server comes back within {RelayIngest.ResumeWindow:0} s"),
-            StreamEnded = s => GD.Print($"[relay] stream {s.Id}: recording finalized; viewers keep the buffered match until a new stream starts"),
+            StreamEnded = s => GD.Print($"[relay] stream {s.Id}: viewers will see the delayed ending"),
             OpenRecorder = OpenRecorder,
-            ConfigChanged = OnConfigChanged,
         };
         string upstream = Upstream.Length > 0 ? Upstream : Cvar("sv_relay_upstream");
         if (!string.IsNullOrWhiteSpace(upstream))
@@ -71,7 +74,7 @@ public sealed partial class RelayService : Node
                 _ingest.AllowedUpstreams.Add(JoinFailureThrottle.KeyFor(ip.ToString()));
             GD.Print($"[relay] only {upstream} may push a match here");
         }
-        _listener.Attach(_ingest, () => _wall.Elapsed.TotalSeconds);
+        _listener.Attach(_ingest, Now);
         GD.Print($"[relay] waiting for a match server on UDP {ListenPort}");
         return true;
     }
@@ -97,24 +100,18 @@ public sealed partial class RelayService : Node
             return;
         using var _ = VortexArena.Game.Client.FrameProfiler.Scope("relay");
         _listener.Poll();
-        _ingest.Pump(_wall.Elapsed.TotalSeconds);
+        _ingest.Pump(Now());
     }
 
-    private void OnStreamStarted(RelayStream stream)
+    /// <summary>Boot the first map, or the next one after the previous viewer host's transition grace.</summary>
+    internal void Present(RelayStream stream)
     {
         RelayHostContext? old = _current;
-        var clock = new RelayLiveClock { Delay = stream.Config.DelaySeconds };
-        var viewers = new RelayViewers(stream.Buffer, clock);
+        var viewers = new RelayViewers(stream, Now);
         _current = new RelayHostContext(stream, viewers, _ingest!, Cvars);
         _current.ApplySettings();
         StreamStarted?.Invoke(_current); // the Shell tears the old viewer host down and boots the new one
         old?.Viewers.Dispose();
-    }
-
-    private void OnConfigChanged(RelayStream stream)
-    {
-        if (_current is { } c && ReferenceEquals(c.Stream, stream))
-            c.Viewers.Clock.Delay = stream.Config.DelaySeconds;
     }
 
     private RelayRecorder? OpenRecorder(RelayStream stream)
@@ -125,7 +122,8 @@ public sealed partial class RelayService : Node
         string map = string.Concat(stream.Header.MapName.Split(System.IO.Path.GetInvalidFileNameChars()));
         string path = NetGame.ResolveDemoPath($"relay_{stamp}_{map}");
         RelayRecorder recorder = RelayRecorder.CreateFile(path, stream.Header);
-        GD.Print($"[relay] recording stream {stream.Id} to {path}");
+        recorder.Faulted += ex => GD.PrintErr($"[relay] recording stream {stream.Id} to {recorder.Path} failed: {ex.Message}");
+        GD.Print($"[relay] recording stream {stream.Id} to {recorder.Path}");
         return recorder;
     }
 

@@ -364,6 +364,9 @@ public partial class Hud : CanvasLayer
     private Vector2 _lastOffset;
     private Vector2 _lastScale = Vector2.One;
 
+    // Presentation messages age on the recording clock, not the UI/input clock.
+    internal float ReplayMessageScale { get; set; } = 1f;
+
     public override void _Process(double delta) => TickFrame(delta);
 
     public void TickFrame(double delta)
@@ -491,7 +494,10 @@ public partial class Hud : CanvasLayer
         // animation drives its own NeedsRedraw sees this frame's clock — and, unlike the old per-node
         // callback, it keeps ticking on the same schedule whether or not the panel ends up visible.
         for (int i = 0; i < _panelEntries.Count; i++)
-            _panelEntries[i].Panel.DriveFrame(delta);
+        {
+            HudPanel panel = _panelEntries[i].Panel;
+            panel.DriveFrame(panel is NotifyPanel or ChatPanel or CenterPrintPanel ? delta * ReplayMessageScale : delta);
+        }
 
         long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: the redraw cap, off under capture (every panel redraws every frame)
         long redrawInterval = RedrawIntervalTicks(nowTicks);

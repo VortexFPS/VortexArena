@@ -358,6 +358,29 @@ public class CinematicEditorTests : IDisposable
     }
 
     [Fact]
+    public void Save_Load_And_Undo_Invalidate_The_Editor_At_The_Same_Playhead_And_Selection()
+    {
+        KeyAt(1, 10);
+        int edited = _session.Revision;
+        Run("campath_save first");
+        Assert.False(_session.Dirty);
+        Assert.True(_session.Revision > edited);
+
+        KeyAt(1, 20);
+        Run("campath_save second");
+        int saved = _session.Revision;
+        Run("campath_load first");
+        Assert.Equal(10f, Script.Shots[0].Keys[0].Position.X);
+        Assert.True(_session.Revision > saved);
+        int loaded = _session.Revision;
+
+        Run("campath_undo");
+        Assert.Equal(20f, Script.Shots[0].Keys[0].Position.X);
+        Assert.True(_session.Revision > loaded);
+        Assert.False(_session.Dirty);
+    }
+
+    [Fact]
     public void Revision_Counts_Edits_And_History_Steps()
     {
         int r0 = _session.Revision;

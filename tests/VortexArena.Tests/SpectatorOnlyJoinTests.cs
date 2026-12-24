@@ -25,19 +25,19 @@ public class SpectatorOnlyJoinTests
         Cvars.RegisterDefaults();
     }
 
-    private static GameWorld World()
+    private static GameWorld World(string mode = "dm", bool withSpawns = true)
     {
         var floor = new CollisionWorld();
         floor.AddBrush(Brush.FromBox(new Vector3(-4096f, -4096f, -64f), new Vector3(4096f, 4096f, 0f), SuperContents.Solid));
         floor.BuildGrid();
-        var ents = new List<EntityDict>
+        var ents = new List<EntityDict> { new("worldspawn") };
+        if (withSpawns)
         {
-            new("worldspawn"),
-            new EntityDict("info_player_deathmatch", new Vector3(0f, 0f, 16f)),
-            new EntityDict("info_player_deathmatch", new Vector3(128f, 0f, 16f)),
-        };
+            ents.Add(new EntityDict("info_player_deathmatch", new Vector3(0f, 0f, 16f)));
+            ents.Add(new EntityDict("info_player_deathmatch", new Vector3(128f, 0f, 16f)));
+        }
         var world = new GameWorld(floor, ents);
-        world.Boot("dm");
+        world.Boot(mode);
         return world;
     }
 
@@ -99,6 +99,8 @@ public class SpectatorOnlyJoinTests
         Api.Cvars.Set("sv_spectate", "0"); // the listen host's setting, which autojoins
         world.Clients.WatchOnly = true;    // a replay
         Player p = world.Clients.ClientConnect(isBot: false, netName: "viewer").Player;
+        // Replay hosts run their own follow buttons, NOT the live join think below.
+        Assert.True(p.MoveType is MoveType.Noclip or MoveType.FlyWorldOnly);
         for (int i = 0; i < 400; i++)
         {
             world.Frame(SimulationLoop.TicRate);
@@ -123,6 +125,131 @@ public class SpectatorOnlyJoinTests
         Assert.False(watcher.TakesSeat);
         // The browser's free-slot count is not eaten by the watcher either (QC maxclients - totalClients).
         Assert.Equal(1, world.FreeSlotsForStatus());
+    }
+
+    [Fact]
+    public void Duel_Reserves_The_Last_Place_Until_Spawn_Or_Disconnect()
+    {
+        GameWorld world = World("duel");
+        world.Bots.MaxClients = 8;
+        var first = world.Clients.ClientConnect(netName: "first");
+        first.MustPlay = true;
+        Assert.True(world.Clients.Join(first.Player));
+        Assert.Equal(1, world.FreeSlotsForStatus());
+
+        var second = world.Clients.ClientConnect(netName: "second");
+        second.MustPlay = true;
+        Assert.True(second.Player.IsObserver);
+        Assert.Equal(0, world.FreeSlotsForStatus());
+        world.Clients.ClientDisconnect(second.Player);
+        Assert.Equal(1, world.FreeSlotsForStatus());
+
+        var replacement = world.Clients.ClientConnect(netName: "replacement");
+        replacement.MustPlay = true;
+        for (int i = 0; i < 160; i++)
+        {
+            world.Frame(SimulationLoop.TicRate);
+            world.Clients.ObserverOrSpectatorThink(replacement.Player, false, false);
+        }
+        Assert.False(replacement.Player.IsObserver);
+        Assert.Equal(0, world.FreeSlotsForStatus());
+    }
+
+    [Theory]
+    [InlineData("198.51.100.")]
+    [InlineData("abc123")]
+    public void PlayBan_PreventsRequiredAdmission_ButStillAllowsOrdinarySpectating(string prefix)
+    {
+        GameWorld world = World("duel");
+        const string address = "198.51.100.42", id = "abc123def456";
+        Api.Cvars.Set(Bans.PlayBanList, prefix);
+        Api.Cvars.Set("sv_spectate", "1");
+        Assert.True(world.FreeSlotsForStatus() > 0);
+        Assert.False(world.CanAdmitRequiredPlayer(address, id));
+        Assert.True(world.CanAdmitRequiredPlayer("203.0.113.42", "123abcdef456"));
+
+        var ordinary = world.Clients.ClientConnect(netAddress: address, persistentId: id);
+        while (world.Time < ClientManager.MinSpecTime + 1f)
+            world.Frame(SimulationLoop.TicRate);
+        Assert.True(world.Clients.ObserverOrSpectatorThink(ordinary.Player, true, false));
+        Assert.True(ordinary.Player.IsObserver);
+        Assert.True(ordinary.IsConnected);
+        Api.Cvars.Set(Bans.PlayBanList, "");
+        Assert.True(world.CanAdmitRequiredPlayer(address, id));
+        Assert.True(world.Clients.JoinAllowed(ordinary.Player, world.Time));
+    }
+
+    [Theory]
+    [InlineData(true)]  // gametype refuses the join
+    [InlineData(false)] // join allowed, but no spawn point
+    public void MustPlay_BlockedInitialJoin_ClosesAndReleasesItsReservation(bool withSpawns)
+    {
+        GameWorld world = World("duel", withSpawns);
+        world.Bots.MaxClients = 8;
+        var gate = world.Clients.GametypeJoinGate;
+        if (withSpawns)
+        {
+            Assert.True(world.Clients.Join(world.Clients.ClientConnect(netName: "first").Player));
+            world.Clients.GametypeJoinGate = _ => false;
+        }
+        int free = world.FreeSlotsForStatus();
+        int seats = world.Clients.SeatCount;
+        var blocked = world.Clients.ClientConnect(netName: "blocked");
+        blocked.MustPlay = true;
+        Assert.Equal(free - 1, world.FreeSlotsForStatus());
+
+        bool keep = true;
+        for (int i = 0; keep && world.Time < 8f; i++)
+        {
+            world.Frame(SimulationLoop.TicRate);
+            keep = world.Clients.ObserverOrSpectatorThink(blocked.Player, i % 2 == 0, attackHeld: true);
+            Assert.Null(blocked.Player.Spectatee);
+        }
+        Assert.False(keep);
+        Assert.False(blocked.IsConnected);
+        Assert.Equal(seats, world.Clients.SeatCount);
+        Assert.Equal(free, world.FreeSlotsForStatus());
+
+        if (withSpawns)
+        {
+            world.Clients.GametypeJoinGate = gate;
+            var replacement = world.Clients.ClientConnect(netName: "replacement");
+            replacement.MustPlay = true;
+            // The join gate reads the tick's start time. World.Time already points at the next tick.
+            while (Api.Clock.Time < replacement.JoinTime + ClientManager.MinSpecTime)
+                world.Frame(SimulationLoop.TicRate);
+            Assert.True(world.Clients.ObserverOrSpectatorThink(replacement.Player, false, false));
+            Assert.False(replacement.Player.IsObserver);
+        }
+    }
+
+    [Fact]
+    public void MustPlay_WaitsForGraceAndMod_ThenRetriesATemporaryBlock()
+    {
+        GameWorld world = World();
+        var client = world.Clients.ClientConnect();
+        client.MustPlay = true;
+        Assert.True(world.Clients.ObserverOrSpectatorThink(client.Player, true, false));
+        Assert.True(client.Player.IsObserver);
+
+        // ServerNet doesn't drive observer think during a required download. Neither elapsed
+        // world time nor a round reset may admit the client or consume its join attempts.
+        while (world.Time < 8f)
+            world.Frame(SimulationLoop.TicRate);
+        world.ResetMap(fakeRoundStart: true);
+        Assert.True(client.Player.IsObserver);
+        var gate = world.Clients.GametypeJoinGate;
+        world.Clients.GametypeJoinGate = _ => false;
+        Assert.True(world.Clients.ObserverOrSpectatorThink(client.Player, false, false));
+        Assert.True(client.Player.IsObserver);
+        world.Clients.GametypeJoinGate = gate;
+        float until = world.Time + 2f;
+        while (client.Player.IsObserver && world.Time < until)
+        {
+            world.Frame(SimulationLoop.TicRate);
+            Assert.True(world.Clients.ObserverOrSpectatorThink(client.Player, false, false));
+        }
+        Assert.False(client.Player.IsObserver);
     }
 
     [Fact]
@@ -202,9 +329,13 @@ public class SpectatorOnlyJoinTests
             world.Clients.PutObserverInServer(ordinary.Player);
             Assert.True(duelist.Player.IsObserver);
 
-            for (int i = 0; i < (int)(5f / SimulationLoop.TicRate); i++)
+            for (int i = 0; i < (int)(8f / SimulationLoop.TicRate); i++)
+            {
                 world.Frame(SimulationLoop.TicRate);
+                Assert.True(world.Clients.ObserverOrSpectatorThink(duelist.Player, false, false));
+            }
 
+            Assert.True(duelist.Player.IsObserver);
             Assert.NotNull(world.Clients.InfoOf(duelist.Player));
             Assert.True(duelist.IsConnected, "a must-play client is never disconnected for being an observer");
             Assert.Null(world.Clients.InfoOf(ordinary.Player)); // control: the stock sv_spectate 0 kick still fires

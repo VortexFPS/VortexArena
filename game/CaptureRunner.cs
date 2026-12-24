@@ -24,6 +24,8 @@ public partial class CaptureRunner : Node
 
     public IReadOnlyList<CaptureJob> Jobs { get; init; } = Array.Empty<CaptureJob>();
 
+    public IReadOnlyList<string> ParentArgs { get; init; } = Array.Empty<string>();
+
     /// <summary>Optional log file (the console-started runner has no terminal to print to).</summary>
     public string? LogPath { get; init; }
 
@@ -40,13 +42,10 @@ public partial class CaptureRunner : Node
             DisplayServer.WindowSetMode(DisplayServer.WindowMode.Minimized);
 
         // [T65/T78] --capture-bookmark / `capture bookmark` resolve against the demo's v3 marker trailer.
-        // The runner boots no match, and a match is what registers the effects and notifications NetProtocol.BuildParity
-        // hashes: without them every native demo looks like another build's.
-        VortexArena.Common.GameInit.InstallGameplaySystems();
         _host = new ProcessCaptureRunnerHost(OS.GetExecutablePath(), ReadDemo, new LegacyAwareMarkers(DemoTrailerCaptureMarkers.Instance));
         _runner = new CaptureBatchRunner(_host, Write)
         {
-            ParentArgs = OS.GetCmdlineArgs(),
+            ParentArgs = ParentArgs,
             ProjectPath = ProjectPathForChildren(),
         };
         Write($"[capture] {Jobs.Count} clip(s); each renders in its own game window (Movie Maker), one at a time");
@@ -100,8 +99,7 @@ public partial class CaptureRunner : Node
         try
         {
             VortexArena.Net.Demo.DemoHeaderInfo header = VortexArena.Net.Demo.DemoFormat.ReadHeader(path);
-            if (header.BuildParity != VortexArena.Game.Net.NetProtocol.BuildParity())
-                return (false, 0, $"demo '{path}' was recorded by an incompatible build");
+            Net.NetGame.ValidateReplayHeader(header);
             return (true, header.DurationSeconds, null);
         }
         catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException

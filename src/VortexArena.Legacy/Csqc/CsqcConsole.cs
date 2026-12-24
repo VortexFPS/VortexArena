@@ -31,6 +31,8 @@ public sealed class CsqcConsole
     // cl_cmd, cmd and whatever the program creates: through a relay, so that an interpreter which outlives
     // this console (the Xonotic menu's) does not hold it - and through it the session - after Detach.
     private readonly LegacySessionCommands _commands = new();
+    // Unlike program commands these stand in for engine commands only while this console is attached.
+    private readonly Action<IReadOnlyList<string>>? _wait, _defer, _menuCommand;
 
     public CsqcConsole(ConfigInterpreter interpreter, LegacyQcHost services)
     {
@@ -42,11 +44,13 @@ public sealed class CsqcConsole
         // wait and defer are the ENGINE's commands (cmd.c). On the Xonotic menu's console that console has
         // registered them already (they act on whichever buffer is running); a session's own interpreter
         // gets them here. Without them "wait" was an unknown command, and unknown commands went to the server.
-        if (!interpreter.CommandNames.Contains("wait"))
+        bool needsWait = !interpreter.CommandNames.Contains("wait");
+        bool needsDefer = !interpreter.CommandNames.Contains("defer");
+        if (needsWait || needsDefer)
         {
-            DpCommandBuffer.Handlers(_buffer, text => _services.Print(text), out Action<IReadOnlyList<string>> wait, out Action<IReadOnlyList<string>> defer);
-            _commands.Register(interpreter, "wait", wait, DpCommandBuffer.WaitHelp);
-            _commands.Register(interpreter, "defer", defer, DpCommandBuffer.DeferHelp);
+            DpCommandBuffer.Handlers(_buffer, text => _services.Print(text), out var wait, out var defer);
+            if (needsWait) interpreter.RegisterCommand("wait", _wait = wait, DpCommandBuffer.WaitHelp);
+            if (needsDefer) interpreter.RegisterCommand("defer", _defer = defer, DpCommandBuffer.DeferHelp);
         }
 
         const string gameCommandHelp = "calls the client QC function GameCommand with the supplied string as argument";
@@ -93,7 +97,7 @@ public sealed class CsqcConsole
         // menu program IS running on this interpreter (Menu/MenuHost.cs registers menu_cmd for itself, on
         // the console a session started from the Xonotic menu shares with it), its command is left alone.
         if (!interpreter.CommandNames.Contains("menu_cmd"))
-            _commands.Register(interpreter, "menu_cmd", _ => MenuCommands++,
+            interpreter.RegisterCommand("menu_cmd", _menuCommand = _ => MenuCommands++,
                 "calls the menu QC function GameCommand with the supplied string as argument");
     }
 
@@ -107,13 +111,15 @@ public sealed class CsqcConsole
     }
 
     /// <summary>
-    /// The session is over: the commands this console put on the interpreter stay known but lead nowhere
-    /// (DarkPlaces: "client: program is not loaded"), and the interpreter no longer holds this console, its
-    /// program or its connection. Call it when the interpreter is not the session's own.
+    /// Program commands stay known but lead nowhere (DarkPlaces: "client: program is not loaded"). Remove
+    /// this console's engine fallbacks so the next session on this interpreter can install its own.
     /// </summary>
     public void Detach()
     {
         _commands.Release();
+        if (_wait is not null) Interpreter.UnregisterCommand("wait", _wait);
+        if (_defer is not null) Interpreter.UnregisterCommand("defer", _defer);
+        if (_menuCommand is not null) Interpreter.UnregisterCommand("menu_cmd", _menuCommand);
         Host = null;
         EngineCommand = null;
         SendToServer = null;

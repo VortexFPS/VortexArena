@@ -31,13 +31,14 @@ namespace VortexArena.Game.Legacy;
 public sealed partial class LegacyGame
 {
     /// <summary>The cvar that names the camera director (the native client's own, read here for a recording).</summary>
-    private const string CameraDirectorCvar = "cl_camera_director";
+    private const string CameraDirectorCvar = LegacyDemoControls.DirectorCvar;
 
     private LegacyDemoTimeline? _demoTimeline;
     private ReplayTriggerDriver? _demoTriggerDriver;
     private readonly ReplayTriggerSchedule _demoTriggers = new();
     private readonly List<string> _demoTriggerFire = new();
-    private readonly Queue<Action> _demoControl = new();
+    private readonly Queue<Action> _demoFrameEnd = new();
+    private LegacyDemoControls? _demoControls;
     private LegacyCameraOverride? _demoCamera;
     private readonly ActionCamSettingsCache _actionCamSettings = new();
     private LegacyDemoCvarJournal? _demoCvarJournal;
@@ -93,20 +94,12 @@ public sealed partial class LegacyGame
         _demoTriggerDriver = new ReplayTriggerDriver(_demoTriggers, _demoTimeline);
         _demoCamera = new LegacyCameraOverride(() => _session,
             new LegacyWorldQuery(() => _session?.Presentation.World, () => (_session?.Presentation.World as BspLegacyWorld)?.Pvs));
-        if (_cvars is { } cvars && !cvars.Has(CameraDirectorCvar))
-            cvars.Register(CameraDirectorCvar, "", VortexArena.Common.Services.CvarFlags.None,
-                "camera director that replaces the recording's view (empty: the recording's own; see camera_director list)");
-        // [T79] The action camera reads the same cl_actioncam_* cvars as the native client. They are registered here
-        // too: a run that goes straight to a legacy .dem never builds a native session, which is what registers them
-        // otherwise. In the player's store (saved, as natively) and in this session's console, seeded with the
-        // player's value, so `cl_actioncam_distance 400` typed in either is found and completes with Tab.
+        // Both the developer console and the recording's private console can tune the camera. Mirror the
+        // player's settings into this session only; a recording must never write to the player's config.
         if (PlayerCvars is { } player)
             VortexArena.Game.Net.NetGame.RegisterActionCamCvars(player);
-        if (_cvars is { } session)
-            foreach (ActionCamSettings.CvarInfo cvar in ActionCamSettings.Cvars)
-                if (!session.Has(cvar.Name))
-                    session.Register(cvar.Name, PlayerCvars is { } p && p.Has(cvar.Name) ? p.GetString(cvar.Name) ?? cvar.DefaultValue : cvar.DefaultValue,
-                        VortexArena.Common.Services.CvarFlags.None, cvar.Help);
+        _demoControls = new LegacyDemoControls(() => _session!, _shared?.Buffer, _demoFrameEnd, RunDemoControl,
+            _cvars!, PlayerCvars, VortexArena.Game.Menu.MenuState.Interp);
         _demoCamera.ActionCam.Settings = () => _actionCamSettings.Get(ReadActionCamCvar);
         SetupDemoCampath(_demoCamera); // [T75] the "campath" scripted director (LegacyGame.Campath.cs)
         _presentation!.CameraOverride = EvaluateDemoCamera;
@@ -170,16 +163,9 @@ public sealed partial class LegacyGame
         _commands.Register(interpreter, "campath_edit", argv => QueueDemoControl(argv), CampathPanelHelp);
     }
 
-    // The command ran inside the session's frame: what it does happens at the end of that frame.
-    private void QueueDemoControl(IReadOnlyList<string> argv)
-    {
-        // The recording's own text or program may not drive its playback, however it spells the command (a quoted
-        // name, a $cvar, an alias): the session knows where the running command came from.
-        if (argv.Count == 0 || _session?.RefusesPlaybackCommand(argv[0]) == true) return;
-        string[] copy = new string[argv.Count];
-        for (int i = 0; i < copy.Length; i++) copy[i] = argv[i];
-        if (_demoControl.Count < 64) _demoControl.Enqueue(() => RunDemoControl(copy));
-    }
+    internal void ForwardCameraCommand(IReadOnlyList<string> argv) => _demoControls?.FromDeveloper(argv);
+
+    private void QueueDemoControl(IReadOnlyList<string> argv) => _demoControls?.FromSession(argv);
 
     private void RunDemoControl(string[] argv)
     {
@@ -253,26 +239,12 @@ public sealed partial class LegacyGame
         print($"camera_follow: entity {camera.Core.FollowedId}");
     }
 
-    // [T79] A cl_actioncam_* value as cl_camera_director is read: this session's store first (typed into the
-    // session's console), then the player's own; null (the default) when neither has one.
     private float? ReadActionCamCvar(string name)
-    {
-        if (_cvars is { } cvars && cvars.Has(name) && (cvars.GetString(name) ?? "").Length > 0)
-            return cvars.GetFloat(name);
-        if (PlayerCvars is { } player && player.Has(name) && (player.GetString(name) ?? "").Length > 0)
-            return player.GetFloat(name);
-        return null;
-    }
+        => _cvars is { } cvars && cvars.GetString(name).Length > 0 ? cvars.GetFloat(name) : null;
 
-    // cl_camera_director: this session's store first (typed into the session's console), then the player's own.
+    // Empty in the session is an explicit "camera_director none", even if a native director was set before.
     private string DesiredDirector()
-    {
-        if (_captureDirectorPin is { } pinned) return pinned;   // [T75] a capture's camera (LegacyGame.Capture.cs)
-        string chosen = _cvars is { } cvars && cvars.Has(CameraDirectorCvar) ? (cvars.GetString(CameraDirectorCvar) ?? "").Trim() : "";
-        if (chosen.Length == 0 && PlayerCvars is { } player && player.Has(CameraDirectorCvar))
-            chosen = (player.GetString(CameraDirectorCvar) ?? "").Trim();
-        return chosen;
-    }
+        => _captureDirectorPin ?? _cvars?.GetString(CameraDirectorCvar).Trim() ?? "";
 
     /// <summary>[T81] Before the program draws: whether a director drives this frame (see
     /// <see cref="GodotLegacyPresentation.CameraDriven"/>).</summary>
@@ -340,9 +312,9 @@ public sealed partial class LegacyGame
     {
         if (_demoTimeline is null) return;
         using var _scope = FrameProfiler.Scope("legacy.timeline");
-        int budget = _demoControl.Count;
-        while (budget-- > 0 && _demoControl.Count > 0 && !_shutDown && !_failed)
-            _demoControl.Dequeue()();
+        int budget = _demoFrameEnd.Count;
+        while (budget-- > 0 && _demoFrameEnd.Count > 0 && !_shutDown && !_failed)
+            _demoFrameEnd.Dequeue()();
         if (_demoTriggerDriver is not { } driver || _session is not { } session) return;
         _demoTriggerFire.Clear();
         driver.Poll(_demoTriggerFire);
@@ -352,7 +324,9 @@ public sealed partial class LegacyGame
 
     private void DisposeDemoTimeline()
     {
-        _demoControl.Clear();
+        _demoControls?.Dispose();
+        _demoControls = null;
+        _demoFrameEnd.Clear();
         CampathDemoTeardown(); // [T75] autosave unsaved edits; a campath preview must not outlive its demo; the panel goes
         _demoTriggerDriver?.Dispose();
         _demoTriggerDriver = null;

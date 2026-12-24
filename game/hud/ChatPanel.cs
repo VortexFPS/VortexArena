@@ -63,8 +63,16 @@ public partial class ChatPanel : HudPanel
     /// <summary>QC <c>con_chattime</c> (engine cvar): seconds before a line fades; 0 = infinite. Read live.</summary>
     private float ChatTime => CurrentChatTime;
 
-    /// <summary>[T78] <c>con_chattime</c> as the panel reads it, for the replay host: a demo seek rebuilds recorded
-    /// chat over this many seconds (DemoPlayback.ChatRebuildSeconds), the span a line stays on screen.</summary>
+    /// <summary>Rebuild even partially faded lines. Zero retains the unlimited-history setting.</summary>
+    internal static float CurrentRebuildWindow
+    {
+        get
+        {
+            float hold = CurrentChatTime;
+            return hold > 0f ? hold + FadeTime : hold;
+        }
+    }
+
     public static float CurrentChatTime => GlobalF("con_chattime", DefaultChatTime);
 
     /// <summary>QC <c>con_chatsize</c> (engine cvar): per-line font size in luma units. Read live.</summary>

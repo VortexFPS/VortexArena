@@ -24,8 +24,8 @@
 // clearance, line of sight to the aim point, and continuity (the current anchor, the current side of the
 // player's line of action). ActionCamRooms says what a room is (PVS cluster, or a trace flood on .vmap).
 //
-// Time. Decisions happen on a fixed global tick (TickSeconds = 0.1 s of the entity render clock, tick j at
-// j·0.1 s) from samples taken AT tick times, so a decision never depends on the frame rate. Between ticks the
+// Time. Decisions happen on a fixed global tick (TickSeconds = 0.1 s of demo time in a replay, otherwise the
+// entity render clock). Time-addressable samplers supply the exact sample at each tick. Between ticks the
 // pose is the last tick's state with the spring advanced analytically to the exact time, toward a fresh sample:
 // continuous, frame-rate independent, and equal to the next tick's state when the time reaches it.
 //
@@ -37,6 +37,8 @@
 //     (OnTimelineDiscontinuity) or a jump of more than MaxCatchUpTicks starts it again from a cold pick — a cut.
 //     Live, a tick is decided on the first frame at or after its time, so its sample is at most one frame old:
 //     inside the interpolation table's two-snapshot window at any normal frame rate.
+//     Native replay snapshots carry a separate, always-increasing stamp. Decisions step on the demo time of
+//     the drawn snapshot, but the interpolation table must be sampled at that snapshot's actual stamp.
 //   - Time-pure (CreateShotSource; camera paths T75 and capture): every trajectory is the simulation run from a
 //     COLD START at a block boundary (blocks of BlockTicks = 20 s on the global tick grid). In block m two are
 //     candidates: the OLDER, cold at the start of block m−2, and the NEWER, cold at the start of block m−1. The
@@ -75,7 +77,7 @@ public sealed class ActionCamDirector : ICameraDirector
     /// <summary>Profiler scope of one evaluation, nested under the host's line (<c>camhost</c> natively).</summary>
     public const string ProfScope = "actioncam";
 
-    /// <summary>Decision tick length, seconds of the entity render clock.</summary>
+    /// <summary>Decision tick length, seconds of demo time in a replay or the render clock live.</summary>
     public const double TickSeconds = 0.1;
 
     /// <summary>Time-pure block length in ticks (20 s): a trajectory is cold-started one to three blocks before the time
@@ -172,6 +174,10 @@ public sealed class ActionCamDirector : ICameraDirector
     /// </summary>
     public bool AutoSubject { get; set; }
 
+    /// <summary>Native interactive replay only: map a render stamp to the demo time of the drawn snapshot.
+    /// Other hosts and time-pure shots already supply the decision clock in <see cref="CameraContext.Time"/>.</summary>
+    public Func<double, double>? DemoTimeOf { get; init; }
+
     public string Name => DirectorName;
     public bool IsTimePure { get; }
     public bool IsFirstPerson => false;
@@ -215,7 +221,8 @@ public sealed class ActionCamDirector : ICameraDirector
         WantsCut = false;
         ActionCamSettings settings = CurrentSettings();
         int subject = ResolveSubject(ctx);
-        if (subject == 0 || !double.IsFinite(ctx.Time))
+        double time = !IsTimePure && DemoTimeOf is { } map ? map(ctx.Time) : ctx.Time;
+        if (subject == 0 || !double.IsFinite(time) || !double.IsFinite(ctx.Time))
         {
             _has = false;
             _hasPresented = false;
@@ -224,7 +231,7 @@ public sealed class ActionCamDirector : ICameraDirector
 
         // A frame floods at most a couple of new rooms live; the time-pure answer must not depend on frame timing.
         _sim.Rooms.FloodBudget = IsTimePure ? int.MaxValue : InteractiveFloodBudget;
-        long k = ActionCamSimulation.FloorTick(ctx.Time);
+        long k = ActionCamSimulation.FloorTick(time);
         ActionCamState state = IsTimePure
             ? PureStateAt(ctx, subject, settings, k)
             : InteractiveStateAt(ctx, subject, settings, k);
@@ -232,7 +239,7 @@ public sealed class ActionCamDirector : ICameraDirector
         if (!state.HasAnchor)
             return null;
 
-        ViewPose pose = _sim.PoseAt(state, ctx.Sampler, ctx.World, subject, settings, ctx.Time);
+        ViewPose pose = _sim.PoseAt(state, ctx, settings, time);
 
         // Presentation: a new anchor is a cut, except when the subject changed — the host glides that itself.
         bool subjectChanged = _hasPresented && subject != _presentedSubject;
@@ -289,18 +296,21 @@ public sealed class ActionCamDirector : ICameraDirector
         bool cold = !_has || subject != _state.Subject || _timelineJumped
                     || Math.Abs(k - _state.Tick) > MaxCatchUpTicks;
         _timelineJumped = false;
+        double? renderTime = DemoTimeOf is null ? null : ctx.Time;
         if (cold)
         {
-            _state = _sim.Step(ActionCamState.Cold(subject, k), ctx.Sampler, ctx.World, settings, k);
-            _has = true;
+            _state = _sim.Step(ActionCamState.Cold(subject, k), ctx.Sampler, ctx.World, settings, k, renderTime);
+            // Don't latch a miss: stepping a paused replay across a spawn can supply a new render sample
+            // without advancing the decision tick. Once acquired, the shot still holds between ticks.
+            _has = _state.HasAnchor;
             return _state;
         }
         // Forward one tick at a time; under a smooth rewind, backward the same way: the shot HOLDS (no room-change,
         // range or max-shot re-pick), and only losing sight of the player or a jump re-places it (Step, backward).
         while (_state.Tick < k)
-            _state = _sim.Step(_state, ctx.Sampler, ctx.World, settings, _state.Tick + 1);
+            _state = _sim.Step(_state, ctx.Sampler, ctx.World, settings, _state.Tick + 1, renderTime);
         while (_state.Tick > k)
-            _state = _sim.Step(_state, ctx.Sampler, ctx.World, settings, _state.Tick - 1, backward: true);
+            _state = _sim.Step(_state, ctx.Sampler, ctx.World, settings, _state.Tick - 1, renderTime, backward: true);
         return _state;
     }
 
@@ -497,9 +507,11 @@ internal sealed class ActionCamSimulation
     /// and only losing sight of the player or a jump re-places the camera (it must never stare at a wall).
     /// </summary>
     public ActionCamState Step(ActionCamState state, IEntitySampler sampler, IWorldQuery world, ActionCamSettings s, long tick,
-        bool backward = false)
+        double? renderTime = null, bool backward = false)
     {
-        ActionCamSample sample = SampleTick(sampler, world, state.Subject, s, tick);
+        ActionCamSample sample = renderTime is { } stamp
+            ? Sample(sampler, world, state.Subject, s, stamp)
+            : SampleTick(sampler, world, state.Subject, s, tick);
         state = state with { Tick = tick, ShotTicks = state.ShotTicks + 1 };
         float dt = (float)ActionCamDirector.TickSeconds;
         if (!sample.Valid)
@@ -782,14 +794,13 @@ internal sealed class ActionCamSimulation
 
     /// <summary>The pose at <paramref name="time"/> from the state at its tick: the anchor, looking at the spring
     /// advanced from the tick to the exact time toward a fresh sample (continuous between ticks).</summary>
-    public ViewPose PoseAt(in ActionCamState state, IEntitySampler sampler, IWorldQuery world, int subject,
-        ActionCamSettings s, double time)
+    public ViewPose PoseAt(in ActionCamState state, in CameraContext ctx, ActionCamSettings s, double time)
     {
         Vector3 look = state.LookPos;
         float tau = (float)Math.Clamp(time - TickTime(state.Tick), 0.0, ActionCamDirector.TickSeconds);
         if (state.HasLook && tau > 0f)
         {
-            ActionCamSample now = Sample(sampler, world, subject, s, time, withRoom: false);
+            ActionCamSample now = Sample(ctx.Sampler, ctx.World, state.Subject, s, ctx.Time, withRoom: false);
             Vector3 target = now.Valid && Vector3.Distance(now.Eye, state.Eye) <= ActionCamDirector.TeleportDistance
                 ? now.Look
                 : state.LookPos;

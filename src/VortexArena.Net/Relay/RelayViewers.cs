@@ -54,12 +54,27 @@ namespace VortexArena.Net.Relay
     /// </summary>
     public sealed class RelayViewers : IReplayEntitySource, IReplayStateSource, IReplayPeerRouter, IDisposable
     {
+        private readonly RelayStream? _stream;
+        private readonly Func<double>? _now;
         private readonly RelayFrameBuffer _buffer;
         private readonly RelayLiveClock _clock;
         private readonly Dictionary<int, Viewer> _viewers = new();
         private readonly List<int> _scratchIds = new();
-        private double _rebuildWindow = 5.0;
+        private double _rebuildWindow = DemoPlayback.DefaultRebuildWindow;
         private double _chatRebuild = 30.0;
+
+        /// <summary>Open a match for viewing. Use the ingest clock for the delay gate, including time spent queued
+        /// behind an earlier map. The host frame delta may include time before the goodbye arrived.</summary>
+        public RelayViewers(RelayStream stream, Func<double> now)
+            : this(stream.Buffer, new RelayLiveClock { Delay = stream.Config.DelaySeconds })
+        {
+            _stream = stream;
+            _now = now;
+            if (stream.EndedAt is { } endedAt)
+                _clock.SetTailAge(now() - endedAt);
+            if (_buffer.HasKeyframe)
+                _clock.StartQueued(_buffer.OriginServerTime, _buffer.NewestServerTime);
+        }
 
         public RelayViewers(RelayFrameBuffer buffer, RelayLiveClock clock)
         {
@@ -75,6 +90,30 @@ namespace VortexArena.Net.Relay
 
         /// <summary>The shared live playhead's clock.</summary>
         public RelayLiveClock Clock => _clock;
+
+        /// <summary>Only switch viewer hosts once the last frame made it through the delay gate. Ignore empty
+        /// finalized streams (a header followed by a disconnect before the first keyframe).</summary>
+        public bool Drained => _stream is { Ended: true } && (!_buffer.HasKeyframe || _clock.Playhead >= _buffer.NewestServerTime);
+
+        /// <summary>The next playable map, only once this one has played out. An empty uplink attempt must not
+        /// displace a rewindable match or cause a needless reconnect.</summary>
+        public RelayStream? NextStream
+        {
+            get
+            {
+                if (_stream?.Next is not { } next || !Drained)
+                    return null;
+                while (!next.Buffer.HasKeyframe)
+                {
+                    if (next.Next is not { } later)
+                        return null;
+                    next = later;
+                }
+                return next;
+            }
+        }
+
+        private bool LiveHeld => _clock.Held || Drained;
 
         /// <summary>How many viewers may hold a DVR playback at once (<c>sv_relay_dvr_viewers</c>). A viewer over the cap
         /// stays live and is told why.</summary>
@@ -143,6 +182,12 @@ namespace VortexArena.Net.Relay
         /// </summary>
         public void Tick(double realDelta)
         {
+            if (_stream is { } stream)
+            {
+                _clock.Delay = stream.Config.DelaySeconds;
+                if (stream.EndedAt is { } endedAt)
+                    _clock.SetTailAge(_now!() - endedAt);
+            }
             if (!double.IsNaN(_clock.Playhead))
                 _clock.SkipGap(_buffer.NextFrameTimeAfter(_clock.Playhead), _buffer.NewestServerTime); // a resumed blip
             double horizon = _clock.Advance(realDelta, _buffer.OriginServerTime, _buffer.NewestServerTime);
@@ -156,8 +201,9 @@ namespace VortexArena.Net.Relay
                 Live = NewPlayback();
                 Live.AlignTo(horizon - _buffer.OriginServerTime);
             }
-            Live.AdvanceTo(horizon - _buffer.OriginServerTime);
+            Live.AdvanceLiveTo(horizon - _buffer.OriginServerTime);
 
+            _buffer.Trim(DvrSeconds, MaxBufferBytes);
             _scratchIds.Clear();
             _scratchIds.AddRange(_viewers.Keys);
             foreach (int id in _scratchIds)
@@ -165,18 +211,20 @@ namespace VortexArena.Net.Relay
                 Viewer v = _viewers[id];
                 if (v.Dvr is not { } pb)
                     continue;
-                pb.Advance(realDelta);
-                if (pb.Time < pb.MinPlayhead - 1e-6)
+                // Recover BEFORE advancing: advancing a stale offset moves the timestamp but decodes nothing.
+                // A moving viewer may already have crossed the new start this tick; only play the remaining span.
+                double delta = realDelta;
+                double oldest = pb.MinPlayhead;
+                if (pb.Time < oldest)
                 {
-                    // The buffer forgot the instant this viewer sat on (paused longer than the DVR window): move them to
-                    // the oldest instant still held. A Seek, so their client clears and rebuilds like any jump.
-                    pb.Seek(pb.MinPlayhead);
+                    if (!pb.Paused && pb.Speed > 0f)
+                        delta -= (oldest - pb.Time) / pb.Speed;
+                    pb.Seek(oldest);
                 }
+                pb.Advance(delta);
                 if (!pb.Paused && pb.Speed > 0f && pb.EndReached && pb.Time >= Live.Time - pb.TickSeconds)
                     Reattach(v);
             }
-
-            _buffer.Trim(DvrSeconds, MaxBufferBytes);
         }
 
         private DemoPlayback NewPlayback()
@@ -236,9 +284,12 @@ namespace VortexArena.Net.Relay
             double edge = live.Time;
             double start = Math.Min(live.MinPlayhead, edge);
             double play = dvr?.Time ?? edge;
-            float speed = dvr is null ? 1f : ((IReplayTimeline)dvr).Speed;
-            state = new RelayTimelineState(play, edge, start, speed, dvr?.Paused ?? false, dvr is not null,
-                (float)_clock.EffectiveDelay(_buffer.NewestServerTime), (float)live.TickSeconds, markerDigest);
+            float speed = dvr?.Speed ?? _clock.Speed;
+            state = new RelayTimelineState(play, edge, start, speed, dvr?.Paused ?? LiveHeld, dvr is not null,
+                (float)_clock.EffectiveDelay(_buffer.NewestServerTime), (float)live.TickSeconds, markerDigest)
+            {
+                Terminal = dvr is null && Drained,
+            };
             return true;
         }
 
@@ -370,7 +421,7 @@ namespace VortexArena.Net.Relay
 
         public byte[]? RebasedMatchState() => Live?.RebasedMatchState();
 
-        public bool MatchClockFrozen => Live?.MatchClockFrozen ?? true;
+        public bool MatchClockFrozen => Live is null || LiveHeld;
 
         // [T78 recorder gaps] The keyed (per-player HUD) state, the clock offset and the version identity of the
         // shared playback. A relink replaces Live, so the identity follows it and every viewer's send gate resets.
@@ -427,10 +478,11 @@ namespace VortexArena.Net.Relay
             /// <summary>The live edge is the end of every viewer's timeline: nobody sees past the delay.</summary>
             public double Duration => Live?.Duration ?? 0.0;
 
-            public float Speed => Dvr is { } pb ? ((IReplayTimeline)pb).Speed : 1f;
+            public float Speed => Dvr?.Speed ?? _owner._clock.Speed;
 
             public bool Paused
             {
+                // demo_pause toggles the viewer's own pause, never a hold imposed by the shared clock.
                 get => Dvr?.Paused ?? false;
                 set
                 {

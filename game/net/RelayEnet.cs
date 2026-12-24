@@ -31,6 +31,8 @@ internal sealed class RelayEnetLink : IRelayLink
     private readonly List<byte[]> _received = new();
     private bool _connected;
     private bool _closed;
+    private bool _disposed;
+    private bool _sentBye;
 
     public RelayEnetLink(NetTransport.Client client, string address)
     {
@@ -59,8 +61,10 @@ internal sealed class RelayEnetLink : IRelayLink
 
     public void Send(ReadOnlySpan<byte> datagram)
     {
-        if (!_closed)
-            _client.SendToServer(datagram, reliable: true);
+        if (_closed)
+            return;
+        _client.SendToServer(datagram, reliable: true);
+        _sentBye = RelayCodec.PeekId(datagram) == RelayMessageId.Bye;
     }
 
     public void Poll(List<byte[]> into)
@@ -73,10 +77,23 @@ internal sealed class RelayEnetLink : IRelayLink
 
     public void Close()
     {
-        if (_closed)
+        if (_disposed)
             return;
+        _disposed = true;
+        // ENet's immediate close can overtake even a flushed reliable packet. The listener
+        // disconnects us on Bye; give it a bounded chance to consume the feed and finalize.
+        if (_sentBye && _client.IsConnected)
+        {
+            _client.Flush();
+            long deadline = System.Environment.TickCount64 + 150; // capture-audit: live match uplink shutdown only
+            while (_client.IsConnected && System.Environment.TickCount64 < deadline) // capture-audit: bounds the Bye wait, never a replay clock
+            {
+                _client.Poll();
+                if (_client.IsConnected)
+                    System.Threading.Thread.Sleep(1);
+            }
+        }
         _closed = true;
-        _client.Flush(); // a Bye queued just before this still leaves
         _client.Dispose();
     }
 

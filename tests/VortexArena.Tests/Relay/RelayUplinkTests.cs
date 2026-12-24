@@ -90,6 +90,19 @@ public partial class RelayUplinkTests
     }
 
     [Fact]
+    public void Shutdown_Flushes_The_Last_Simulation_Tick_Before_Bye()
+    {
+        var rig = new Rig();
+        rig.Connect();
+        rig.Frames(5);
+        rig.Uplink.Sink.RecordTick(TimeAt(5), SceneAt(5, 100000));
+        rig.Uplink.Close("next map", rig.Now);
+        RelayStream stream = Assert.IsType<RelayStream>(rig.Ingest.Stream);
+        Assert.True(stream.Ended);
+        Assert.Equal(TimeAt(5), stream.Buffer.NewestServerTime);
+    }
+
+    [Fact]
     public void A_Config_Change_Is_Sent_Again_And_The_Floor_Holds()
     {
         var rig = new Rig();
@@ -282,17 +295,18 @@ public partial class RelayUplinkTests
         rig.Host.StreamConfig = RelayStreamConfig.FromCvars(0f, 0f, chat: 0f);
         rig.Connect();
         rig.Frames(5);
-        Assert.False(rig.Ingest.SendSpectatorChat("fan", "gg")); // policy off: the relay keeps it
+        var watched = rig.Ingest.Stream!;
+        Assert.False(rig.Ingest.SendSpectatorChat(watched, "fan", "gg")); // policy off: the relay keeps it
 
         rig.Host.StreamConfig = RelayStreamConfig.FromCvars(0f, 0f, chat: 1f);
         rig.Frames(2);
         for (int i = 0; i < 20; i++)
-            Assert.True(rig.Ingest.SendSpectatorChat("fan", $"line {i}"));
+            Assert.True(rig.Ingest.SendSpectatorChat(watched, "fan", $"line {i}"));
         rig.Frames(1, simulate: false);
         Assert.Equal(5, rig.ChatToPlayers.Count); // the burst; the rest wait for the 1/s refill
         Assert.Equal(15, rig.Uplink.ChatRefused);
         rig.Frames((int)(2 * TickRate), simulate: false);
-        Assert.True(rig.Ingest.SendSpectatorChat("fan", "later"));
+        Assert.True(rig.Ingest.SendSpectatorChat(watched, "fan", "later"));
         rig.Frames(1, simulate: false);
         Assert.Equal(("fan", "later"), rig.ChatToPlayers[^1]);
     }
@@ -432,9 +446,7 @@ public partial class RelayUplinkTests
         rig.Host.StreamConfig = RelayStreamConfig.FromCvars(delay: 3f, 0f, 0f);
 
         RelayViewers? viewers = null;
-        var clock = new RelayLiveClock();
-        rig.Ingest.StreamStarted = s => viewers = new RelayViewers(s.Buffer, clock);
-        rig.Ingest.ConfigChanged = s => clock.Delay = s.Config.DelaySeconds;
+        rig.Ingest.StreamStarted = s => viewers = new RelayViewers(s, () => rig.Now);
 
         // drive the link up first, then feed the match through the fan-out like ServerNet does
         rig.Connect();

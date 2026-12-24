@@ -67,18 +67,32 @@ public sealed class RelayTimelinePublisher
 
     /// <summary>
     /// The packets due for <paramref name="peerId"/> at wall time <paramref name="now"/> (seconds, any monotonic
-    /// origin), appended to <paramref name="into"/>. Nothing while the relay shows nothing yet, or when disabled.
+    /// origin), appended to <paramref name="into"/>. With the bar off only presentation rate changes are sent.
     /// </summary>
     public void Collect(int peerId, double now, List<RelayTimelinePacket> into)
     {
         ArgumentNullException.ThrowIfNull(into);
-        if (!Enabled)
-            return;
-        RefreshMarks(now);
+        if (Enabled)
+            RefreshMarks(now);
         if (!_viewers.TryGetTimelineState(peerId, _marksDigest, out RelayTimelineState state))
             return;
         if (!_peers.TryGetValue(peerId, out PeerSchedule? p))
             _peers[peerId] = p = new PeerSchedule();
+
+        if (!Enabled)
+        {
+            if ((state.PresentationScale != p.PresentationScale || state.Terminal != p.Terminal)
+                && now - p.SentAt >= MinChangeIntervalSeconds)
+            {
+                into.Add(new RelayTimelinePacket(
+                    RelayTimelineWire.EncodePresentation(++p.Sequence, state.PresentationScale, state.Terminal), Reliable: true));
+                p.PresentationScale = state.PresentationScale;
+                p.Terminal = state.Terminal;
+                p.SentAt = now;
+            }
+            p.Last = null; // the next full state after enabling the bar must go out reliably
+            return;
+        }
 
         if (_marksPacket is not null && (!p.SentMarks || p.MarksDigest != _marksDigest))
         {
@@ -97,6 +111,8 @@ public sealed class RelayTimelinePublisher
         p.Sequence++;
         into.Add(new RelayTimelinePacket(RelayTimelineWire.EncodeState(p.Sequence, state), Reliable: changed));
         p.Last = state;
+        p.PresentationScale = state.PresentationScale;
+        p.Terminal = state.Terminal;
         p.SentAt = now;
     }
 
@@ -136,7 +152,7 @@ public sealed class RelayTimelinePublisher
     internal static bool Changed(in RelayTimelineState last, in RelayTimelineState now, double elapsed)
     {
         if (last.Paused != now.Paused || last.Detached != now.Detached || last.Speed != now.Speed
-            || last.MarkerDigest != now.MarkerDigest)
+            || last.Terminal != now.Terminal || last.MarkerDigest != now.MarkerDigest)
             return true;
         double predicted = last.Paused ? last.Playhead : last.Playhead + last.Speed * Math.Max(0.0, elapsed);
         predicted = Math.Min(predicted, now.LiveEdge);
@@ -164,6 +180,8 @@ public sealed class RelayTimelinePublisher
         public ushort Sequence;
         public double SentAt = double.NegativeInfinity;
         public RelayTimelineState? Last;
+        public float PresentationScale = 1f;
+        public bool Terminal;
         public bool SentMarks;
         public uint MarksDigest;
         public uint EventEpoch;      // 0 = none yet (epochs start at 1)

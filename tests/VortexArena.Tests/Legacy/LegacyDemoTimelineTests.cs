@@ -307,6 +307,21 @@ public class LegacyDemoTimelineTests
         Assert.Equal(back, rig.Timeline.Time, 4);
     }
 
+    [Fact]
+    public void Step_AtLevelChange_StopsOnTheFirstFrameOfTheNewLevel()
+    {
+        using LegacyDemoRig rig = LegacyDemoRig.Spliced(Orchestra, split: 360, resume: 0, end: 660);
+        DpDemoIndex index = rig.Timeline.Index;
+        double change = index.Segments[1].TimelineOffset;
+        Assert.True(rig.Timeline.Seek(change - index.TickSeconds / 2));
+        Assert.Equal(1, rig.Session.LevelsBegun);
+        Assert.True(rig.Timeline.Step(1));
+        Assert.Equal(change, rig.Timeline.Time, 6);
+        Assert.Equal(2, rig.Session.LevelsBegun);
+        Assert.True(rig.Timeline.Step(1));
+        Assert.Equal(change + index.TickSeconds, rig.Timeline.Time, 5);
+    }
+
     /// <summary>
     /// On the larger recording only about half the messages begin with their stamp, so the index sees only every
     /// other frame in places. A forward step goes by the session's own parse and moves exactly one recorded frame.
@@ -384,7 +399,7 @@ public class LegacyDemoTimelineTests
     /// <summary>
     /// Measured, not asserted beyond a generous ceiling (machines differ): a backward seek is a restart plus a silent
     /// read up to the target, so its cost grows with the target. The spec (§19) budgets 2 s for the worst case, a
-    /// seek to the end of the longer recording; past that, a snapshot after signon is the follow-up.
+    /// restart to just before the end of the longer recording, including the usual warm-up draws.
     /// </summary>
     [Fact]
     public void SeekCost_IsLogged()
@@ -395,13 +410,18 @@ public class LegacyDemoTimelineTests
             rig.PlayTo(1);
             Assert.True(rig.Timeline.Seek(rig.Timeline.Duration));
             LegacySeekReport toEnd = rig.Timeline.LastSeek;
+            Assert.True(rig.Timeline.Seek(rig.Timeline.Duration - 1));
+            LegacySeekReport nearEnd = rig.Timeline.LastSeek;
             Assert.True(rig.Timeline.Seek(rig.Timeline.Duration / 2));
             LegacySeekReport toMiddle = rig.Timeline.LastSeek;
             _output.WriteLine($"{name}: to the end {toEnd.Seconds:0.000} s ({toEnd.MessagesRead} messages, {toEnd.MessagesRead / Math.Max(toEnd.Seconds, 1e-9):0} a second); " +
-                $"back to the middle {toMiddle.Seconds:0.000} s (restarted {toMiddle.Restarted}, {toMiddle.MessagesRead} messages)" +
-                (toEnd.Seconds > 2 ? " - OVER the 2 s budget: checkpointing after signon is the follow-up" : ""));
+                $"back one second {nearEnd.Seconds:0.000} s ({nearEnd.MessagesRead} messages); " +
+                $"back to the middle {toMiddle.Seconds:0.000} s ({toMiddle.MessagesRead} messages)" +
+                (nearEnd.Seconds > 2 ? " - backward seek OVER the 2 s budget" : ""));
+            Assert.True(nearEnd.Restarted);
             Assert.True(toMiddle.Restarted);
             Assert.InRange(toEnd.Seconds, 0, 60);
+            Assert.InRange(nearEnd.Seconds, 0, 60);
         }
     }
 

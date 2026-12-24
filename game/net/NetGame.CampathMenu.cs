@@ -7,9 +7,8 @@ using VortexArena.Net.Cinematic;
 namespace VortexArena.Game.Net;
 
 // Camera paths (T75 part 2, planning/specs/cinematic-playback-scripts.md §7b): what the Demos menu does with a script.
-// "Play with script" hands the script to the next replay through ReplayScriptHandoff (the replay is a new NetGame, as
-// for PendingReplayDemo; the request names its demo and is cleared by whichever replay starts next); "Export" queues a capture job the same way `capture demo <out> script=<file>` does in a
-// replay and starts the capture runner. Kept in its own partial so NetGame.cs carries no menu code.
+// "Play with script" hands the script to the next replay through ReplayScriptHandoff (the request names its demo).
+// "Export" queues a capture job the same way `capture demo <out> script=<file>` does in a replay.
 public sealed partial class NetGame : Node3D
 {
     /// <summary>[T75] The script this replay loads and previews once its camera is up: taken from
@@ -50,7 +49,7 @@ public sealed partial class NetGame : Node3D
     {
         if (job.Validate() is { } problem)
             return problem;
-        return StartCaptureRunner(new[] { job }, CaptureCameraPins());
+        return StartCaptureRunner(new[] { job }).Message;
     }
 
     /// <summary>[T65 x T75] The export dialog's defaults: the capturevideo_* cvars and the output folder.</summary>

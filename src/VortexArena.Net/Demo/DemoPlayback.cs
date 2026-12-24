@@ -147,7 +147,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     private readonly double _tickPeriod;  // recorded seconds per tick
 
     // The reconstructed entity set at the last applied entity frame + the sequential read cursor.
-    private readonly Dictionary<int, NetEntityState> _current = new();
+    private Dictionary<int, NetEntityState> _current = new();
     private double _currentTime;          // recorded server time of the frame _current reflects
     private long _cursor;
     private bool _primed;                 // the first frame (a keyframe) has been applied
@@ -199,8 +199,14 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     // the per-player view angles (recorded ids), plus the next tick's angles for sub-tick interpolation.
     // [T78 recorder gaps] Keyed by (channel, key): key 0 for the one-per-channel blocks, the RECORDED player id for the
     // per-player PlayerView channel (DemoLiveState.KeyOf).
-    private readonly Dictionary<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> _states = new();
-    private readonly Dictionary<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> _statesBefore = new();
+    private Dictionary<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> _states = new();
+    private Dictionary<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> _statesBefore = new();
+    // Decode replacement anchors off to the side. Files retain one decoded anchor and a bounded set
+    // of validated, remapped sticky blocks. Never cache relay offsets (the DVR's oldest frame can move).
+    private long _anchorOffset = -1;
+    private Dictionary<int, NetEntityState> _anchorEntities = new();
+    private readonly Dictionary<long, (DemoStateChannel Channel, byte[] Block)> _cachedStates = new();
+    private int _cachedStateBytes;
     private int _stateVersion;
     private readonly Dictionary<int, Vector3> _viewAngles = new();
     private readonly Dictionary<int, Vector3> _nextViewAngles = new();
@@ -245,10 +251,30 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         ApplyForwardTo(_origin, emitEvents: false, track: null);
     }
 
-    /// <summary>Open a demo file for playback. Throws <see cref="InvalidDataException"/> on a non-demo /
-    /// incompatible-version file — callers surface that as an honest console message.</summary>
+    /// <summary>Open a demo file for playback. Unlike a menu header peek, this requires a playable
+    /// clock and a complete starting keyframe, or throws <see cref="InvalidDataException"/>.</summary>
     public static DemoPlayback OpenFile(string path)
-        => new(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+    {
+        FileStream? stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            var reader = new DemoFormat.Reader(stream);
+            if (!float.IsFinite(reader.Header.TickRate) || reader.Header.TickRate is <= 0 or > 1000
+                || !float.IsFinite(reader.DurationSeconds) || reader.DurationSeconds < 0)
+                throw new InvalidDataException("demo has an invalid playback clock");
+            if (reader.Keyframes.Count == 0 || reader.Keyframes[0].Offset != reader.FirstFrameOffset)
+                throw new InvalidDataException("demo has no starting keyframe");
+            var playback = new DemoPlayback(reader, ownsSource: true);
+            if (!playback._primed)
+                throw new InvalidDataException("demo starting keyframe is incomplete");
+            stream = null; // the playback now owns it
+            return playback;
+        }
+        finally
+        {
+            stream?.Dispose();
+        }
+    }
 
     // ---- [match events] ------------------------------------------------------------------------------------------
 
@@ -309,13 +335,15 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         get => _rebuildWindow;
         set => _rebuildWindow = double.IsFinite(value) ? Math.Clamp(value, 0.0, 120.0) : _rebuildWindow;
     }
-    private double _rebuildWindow = 5.0;
+    /// <summary>The default kill-feed lifetime: ten seconds on screen plus three seconds of fade.</summary>
+    public const double DefaultRebuildWindow = 13.0;
+    private double _rebuildWindow = DefaultRebuildWindow;
 
     /// <summary>[T78] How far back a seek's rebuild reaches for recorded CHAT (the host sets it from
     /// <c>con_chattime</c>, 30 s by default): a chat line stays on screen that long, so the notification window is too
     /// short for the "same picture after seek" rule. 0 (con_chattime's "forever") is capped at
-    /// <see cref="MaxChatRebuildSeconds"/>, which bounds the file scan a seek does. Never shorter than
-    /// <see cref="RebuildWindowSeconds"/> in effect; a disabled rebuild window (0) disables this too.</summary>
+    /// <see cref="MaxChatRebuildSeconds"/>, which bounds the file scan a seek does. Independent of notification
+    /// lifetime, except that a disabled rebuild window (0) disables this too.</summary>
     public double ChatRebuildSeconds
     {
         get => _chatRebuildWindow;
@@ -517,15 +545,22 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     /// target by an ulp (<c>a + (b − a) ≠ b</c> in floating point); this lands on it. No-op while paused, during a
     /// rewind, at the end, or for a target at or before the playhead (it never moves backward: that is a seek).
     /// </summary>
-    public void AdvanceTo(double seconds)
+    public void AdvanceTo(double seconds) => AdvanceForwardTo(seconds, live: false);
+
+    /// <summary>Only for the shared relay playhead: another poll may have appended state or events at
+    /// the current stamp, even at the end. Drain from the cursor without seeking or repeating events.</summary>
+    internal void AdvanceLiveTo(double seconds) => AdvanceForwardTo(seconds, live: true);
+
+    private void AdvanceForwardTo(double seconds, bool live)
     {
         lock (_sync)
         {
             RefreshEndReached();
-            if (_paused || _speed < 0f || EndReached || !double.IsFinite(seconds) || seconds <= _playhead)
+            if (_paused || _speed < 0f || !double.IsFinite(seconds) || seconds < _playhead
+                || (!live && (EndReached || seconds == _playhead)))
                 return;
             _playhead = Math.Min(seconds, DurationSeconds);
-            ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
+            ApplyForwardTo(_origin + _playhead + _epsilon, emitEvents: true, track: _fold);
             if (_playhead >= DurationSeconds)
                 EndReached = true;
         }
@@ -549,7 +584,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
                 HoldAtStart();
                 return;
             }
-            double from = _origin + _playhead;
+            double from = _currentTime;
             double fromSeconds = _playhead;
             if (RebuildAt(Math.Max(MinPlayhead, _playhead + realDelta * _speed), teleport: false))
             {
@@ -571,7 +606,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         if (EndReached)
             return;
         _playhead = Math.Min(_playhead + realDelta * _speed, DurationSeconds);
-        ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
+        ApplyForwardTo(_origin + _playhead + _epsilon, emitEvents: true, track: _fold);
         if (_playhead >= DurationSeconds)
             EndReached = true;
     }
@@ -601,7 +636,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     /// target and re-apply the delta frames forward to the target timestamp. Crossed events are NOT re-fired
     /// (they belong to the skipped-over time), and the next injected set is flagged Teleported so every client
     /// snaps across the discontinuity instead of interpolating. Returns false (playhead untouched) for a
-    /// non-finite target or a demo with no keyframe.
+    /// non-finite target or a missing or incomplete anchor keyframe.
     /// </summary>
     public bool Seek(double seconds)
     {
@@ -635,24 +670,24 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         {
             _paused = true;
             SettleRewind();
-            if (ticks != 0)
+            if (ticks != 0 && _primed)
             {
-                double baseTick = Math.Round(_playhead / _tickPeriod);
-                double target = Math.Clamp((baseTick + ticks) * _tickPeriod, MinPlayhead, Math.Max(MinPlayhead, DurationSeconds));
+                // The recorded stamp is exact. Ordinary playback's float tolerance can cover an
+                // entire following tick after a rate change, including its keyframe and events.
+                float stamp = StepTarget(ticks);
+                double target = stamp == _reader.LastServerTime ? DurationSeconds : Math.Min(stamp - _origin, DurationSeconds);
                 double from = _playhead;
-                if (ticks > 0)
+                double fromFrame = _currentTime;
+                if (ticks > 0 && target > from)
                 {
-                    if (target > _playhead)
-                    {
-                        _playhead = target;
-                        ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
-                        EndReached = _playhead >= DurationSeconds;
-                        moved = true;
-                    }
+                    _playhead = target;
+                    ApplyForwardTo(stamp, emitEvents: true, track: _fold);
+                    EndReached = _playhead >= DurationSeconds;
+                    moved = true;
                 }
-                else if (target < _playhead && RebuildAt(target, teleport: true))
+                else if (ticks < 0 && target < from && RebuildAt(target, teleport: true, exactStamp: stamp))
                 {
-                    FoldCrossedSpan(_origin + from);
+                    FoldCrossedSpan(fromFrame);
                     Emit(ReplayDiscontinuityKind.Step, from);
                     moved = true;
                 }
@@ -662,33 +697,85 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         return moved;
     }
 
+    // The header's tick rate does not describe hitches, dropped relay frames, or older demos recorded
+    // at a different rate. Count actual entity frames, starting at the nearer of the two around the head.
+    private float StepTarget(int ticks)
+    {
+        float current = (float)_currentTime;
+        long cursor = _cursor;
+        bool haveNext = NextSnapshot(ref cursor, out float next);
+        bool nearerNext = haveNext && next - (_origin + _playhead) < _origin + _playhead - current;
+        if (ticks > 0)
+        {
+            long remaining = (long)ticks + (nearerNext ? 1 : 0);
+            while (haveNext)
+            {
+                current = next;
+                if (--remaining == 0)
+                    break;
+                haveNext = NextSnapshot(ref cursor, out next);
+            }
+            return current;
+        }
+
+        // Frames have no back pointers. Count backwards a keyframe interval at a time, then walk
+        // just the target interval forward again. No per-tick table or allocation proportional to ticks.
+        long back = -(long)ticks - (nearerNext ? 1 : 0);
+        while (back > 0)
+        {
+            if (!_reader.TryFindKeyframeAtOrBefore(MathF.BitDecrement(current), out var key)
+                || key.ServerTime >= current)
+                return _reader.EarliestServerTime;
+            cursor = key.Offset;
+            long count = 0;
+            while (NextSnapshot(ref cursor, out float time) && time < current)
+                count++;
+            if (count >= back)
+            {
+                cursor = key.Offset;
+                for (long i = 0; i <= count - back; i++)
+                    if (!NextSnapshot(ref cursor, out current))
+                        return _reader.EarliestServerTime;
+                break;
+            }
+            back -= count;
+            current = key.ServerTime;
+        }
+        return current;
+    }
+
+    private bool NextSnapshot(ref long cursor, out float time)
+    {
+        while (_reader.TryPeekFrameHead(cursor, out DemoFrameType type, out _, out time, out long next))
+        {
+            cursor = next;
+            if (type is DemoFrameType.Keyframe or DemoFrameType.Snapshot)
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>Reposition the playhead to an arbitrary time by rebuilding the state from the keyframe
     /// at-or-before it — the shared engine under <see cref="Seek"/> (teleport: clients snap) and smooth
-    /// rewind (no teleport: clients interpolate the backward motion). The playhead moves only once a keyframe
-    /// is known to exist, so a corrupt demo cannot leave the playhead and the entity state disagreeing.</summary>
-    private bool RebuildAt(double seconds, bool teleport)
+    /// rewind (no teleport: clients interpolate the backward motion). Commit only after decoding the
+    /// replacement anchor, so a corrupt keyframe leaves the old state, cursor and event queue intact.</summary>
+    private bool RebuildAt(double seconds, bool teleport, float? exactStamp = null)
     {
         double clamped = Math.Clamp(seconds, MinPlayhead, Math.Max(MinPlayhead, DurationSeconds));
-        double target = _origin + clamped;
-
-        if (!_reader.TryFindKeyframeAtOrBefore((float)(target + _epsilon), out DemoFormat.KeyframeIndexEntry key))
-            return false; // no keyframe at all — an empty/corrupt demo; hold the current state AND playhead
+        double through = exactStamp ?? (_origin + clamped + _epsilon);
+        if (!_reader.TryFindKeyframeAtOrBefore((float)through, out DemoFormat.KeyframeIndexEntry key)
+            || !TryApplyAnchor(key.Offset))
+            return false;
 
         _playhead = clamped;
-        _cursor = key.Offset;
-        _current.Clear();
-        _primed = false;
         // [T78] The keyframe re-emits every sticky block and a full view-angle set right behind it, so both rebuild
         // from here. Remember the old blocks so an unchanged one keeps its version (no needless scoreboard resend).
-        _statesBefore.Clear();
-        foreach (KeyValuePair<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> kv in _states)
-            _statesBefore[kv.Key] = kv.Value;
-        _states.Clear();
+        BeginKeyframe();
         _viewAngles.Clear();
         // Recorded events queued before the jump belong to skipped time; discontinuity markers are kept — a viewer
         // that has not drained the RewindStart marker yet must still get it on the next rewind step.
         _pendingEvents.RemoveAll(static e => !IsMarker(e));
-        ApplyForwardTo(target, emitEvents: false, track: null);
+        ApplyForwardTo(through, emitEvents: false, track: null);
         _teleportNextCopy |= teleport;
         _rebuiltSinceCopy = true;
         _nextComputedFor = -1;
@@ -696,41 +783,100 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         return true;
     }
 
-    /// <summary>Apply every frame with serverTime ≤ <paramref name="targetTime"/> (+ε) from the cursor forward,
-    /// folding discontinuities into <paramref name="track"/> when given.</summary>
-    private void ApplyForwardTo(double targetTime, bool emitEvents, ISet<int>? track)
+    // A keyframe is a complete sticky-state set, including after an uplink interruption. A player
+    // may have left without a tombstone: only the keys re-emitted behind this anchor still exist.
+    // Keep the former set just for version comparison, as on a seek.
+    private void BeginKeyframe()
     {
-        while (_reader.TryPeekFrameHead(_cursor, out _, out _, out float frameTime, out _))
+        (_statesBefore, _states) = (_states, _statesBefore);
+        _states.Clear();
+    }
+
+    // File payloads borrow the reader's scratch buffer until the next read. The live buffer already
+    // supplies immutable arrays. Neither may be patched in place or retained as an outgoing packet.
+    private bool TryReadPayload(long offset, long next, out ReadOnlySpan<byte> payload)
+    {
+        if (_reader is DemoFormat.Reader file)
+            return file.TryReadPayload(offset, next, out payload);
+        bool ok = _reader.ReadFrameAt(ref offset, out DemoFrame frame);
+        payload = frame.Payload;
+        return ok;
+    }
+
+    private bool TryApplyAnchor(long offset)
+    {
+        if (!_reader.TryPeekFrameHead(offset, out DemoFrameType type, out _, out float time, out long next)
+            || type != DemoFrameType.Keyframe)
+            return false;
+
+        bool cache = _reader is DemoFormat.Reader;
+        if (!cache || offset != _anchorOffset)
         {
-            // The priming frame (the seek anchor keyframe / the very first frame) always applies, whatever its
-            // stamp; after that, stop at the first frame beyond the playhead.
-            if (_primed && frameTime > targetTime + _epsilon)
-                break;
+            _anchorOffset = -1;
+            if (!TryReadPayload(offset, next, out var payload)
+                || !DemoFormat.TryDecodeKeyframe(payload, _anchorEntities))
+                return false;
+        }
+        if (cache)
+        {
+            _anchorOffset = offset;
+            _current.Clear();
+            foreach (var kv in _anchorEntities)
+                _current[kv.Key] = kv.Value;
+        }
+        else
+        {
+            // A live source cannot reuse an anchor by offset. Take the decoded set directly.
+            (_current, _anchorEntities) = (_anchorEntities, _current);
+        }
+        _primed = true;
+        _cursor = next;
+        _currentTime = time;
+        _copiedSinceApply = false;
+        return true;
+    }
 
-            if (!_reader.ReadFrameAt(ref _cursor, out DemoFrame frame))
-                break; // truncated mid-frame (a crash cut): hold what decoded cleanly
-
-            switch (frame.Type)
+    /// <summary>Apply frames through the inclusive recorded-time cutoff, folding discontinuities
+    /// into <paramref name="track"/> when given. Only ordinary playback adds clock tolerance.</summary>
+    private void ApplyForwardTo(double through, bool emitEvents, ISet<int>? track)
+    {
+        if (!_primed && !TryApplyAnchor(_cursor))
+            return;
+        while (_reader.TryPeekFrameHead(_cursor, out DemoFrameType type, out _, out float frameTime, out long next)
+            && frameTime <= through)
+        {
+            switch (type)
             {
                 case DemoFrameType.Keyframe:
                 case DemoFrameType.Snapshot:
-                    ApplyEntityFrame(frame, _current, _primed ? track : null);
-                    _primed = true;
+                    if (!TryReadPayload(_cursor, next, out var entities))
+                        return;
+                    if (type == DemoFrameType.Keyframe)
+                        BeginKeyframe();
+                    ApplyEntityFrame(type, entities, _current, track);
                     _currentTime = frameTime;
                     _copiedSinceApply = false;
                     break;
-                case DemoFrameType.Event:
-                    if (emitEvents)
-                        QueueEvent(frame.Payload);
+                case DemoFrameType.Event when emitEvents:
+                    if (!TryReadPayload(_cursor, next, out var packet))
+                        return;
+                    QueueEvent(packet);
                     break;
                 case DemoFrameType.State:
-                    ApplyState(frame.Payload);
+                    if (_cachedStates.TryGetValue(_cursor, out var cached))
+                        SetState(cached.Channel, cached.Block);
+                    else if (TryReadPayload(_cursor, next, out var state))
+                        ApplyState(state, cache: !emitEvents && _reader is DemoFormat.Reader);
+                    else
+                        return;
                     break;
                 case DemoFrameType.ViewAngles:
-                    DemoFormat.ApplyViewAngles(frame.Payload, _viewAngles);
+                    if (!TryReadPayload(_cursor, next, out var angles))
+                        return;
+                    DemoFormat.ApplyViewAngles(angles, _viewAngles);
                     break;
-                // DemoFrameType.Input (a client-side recording's frames) carries nothing a replay host injects.
             }
+            _cursor = next;
         }
         _statesBefore.Clear();
     }
@@ -738,11 +884,11 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     /// <summary>[T78] Take one recorded state block. The scoreboard's player ids are remapped here, once, into the
     /// replay id space. A block whose bytes did not change keeps its version, including across a rebuild (the
     /// pre-rebuild blocks sit in <see cref="_statesBefore"/> until the rebuild finishes).</summary>
-    private void ApplyState(byte[] payload)
+    private void ApplyState(ReadOnlySpan<byte> payload, bool cache)
     {
-        (DemoStateChannel channel, byte[] block) = DemoFormat.DecodeStateFrame(payload);
-        if (channel == 0)
+        if (payload.IsEmpty || payload[0] == 0)
             return;
+        var channel = (DemoStateChannel)payload[0];
         // [T78 recorder gaps] A channel this build does not know comes from a newer recorder: skip it (the format's
         // additive rule), and say so once rather than calling the file malformed.
         if (channel > DemoStateChannel.OnslaughtDestruction)
@@ -753,22 +899,39 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         }
         // An untrusted file's block goes to every viewer (spliced into snapshots, or sent as a packet): drop anything
         // that is not exactly its channel's structure, and the previous block stands.
-        if (!DemoStateIndex.IsWellFormed(channel, block))
+        if (!DemoStateIndex.IsWellFormed(channel, payload[1..]))
         {
             if (_malformedStateLogged.Add(channel))
-                Log?.Invoke($"[DemoPlayback] dropping a malformed recorded {channel} block ({block.Length} bytes)");
+                Log?.Invoke($"[DemoPlayback] dropping a malformed recorded {channel} block ({payload.Length - 1} bytes)");
             return;
         }
+        byte[] block = payload[1..].ToArray();
+        if (channel == DemoStateChannel.Scoreboard)
+            DemoStateIndex.RemapScoreboardIds(block, RemapEventEntityId);
+        else if (channel == DemoStateChannel.GametypeStatus)
+            DemoLiveState.RemapGametypeStatusIds(block, RemapEventEntityId);
+        const int MaxCachedBytes = 1024 * 1024;
+        if (cache && block.Length <= MaxCachedBytes)
+        {
+            if (_cachedStates.Count >= 4096 || _cachedStateBytes + block.Length > MaxCachedBytes)
+            {
+                _cachedStates.Clear();
+                _cachedStateBytes = 0;
+            }
+            _cachedStates[_cursor] = (channel, block);
+            _cachedStateBytes += block.Length;
+        }
+        SetState(channel, block);
+    }
+
+    private void SetState(DemoStateChannel channel, byte[] block)
+    {
         var key = (channel, DemoLiveState.KeyOf(channel, block));
         if (DemoLiveState.IsTombstone(channel, block))
         {
             _states.Remove(key); // that player left; their HUD goes with them
             return;
         }
-        if (channel == DemoStateChannel.Scoreboard)
-            DemoStateIndex.RemapScoreboardIds(block, RemapEventEntityId);
-        else if (channel == DemoStateChannel.GametypeStatus)
-            DemoLiveState.RemapGametypeStatusIds(block, RemapEventEntityId);
         if (_states.TryGetValue(key, out (byte[] Block, int Version) have) && have.Block.AsSpan().SequenceEqual(block))
             return;
         if (_statesBefore.TryGetValue(key, out (byte[] Block, int Version) before) && before.Block.AsSpan().SequenceEqual(block))
@@ -839,7 +1002,11 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         {
             if (!_states.TryGetValue((DemoStateChannel.MatchState, 0), out (byte[] Block, int Version) s))
                 return null;
-            return DemoStateIndex.RebaseMatchState(s.Block, _haveTimeOffset ? _timeOffset : 0.0);
+            // The sticky entity offset can lag by a tick, enough to show a different whole
+            // second after a seek. Use the exact instant sampled for this snapshot instead.
+            ClockSample sample = _clockHistoryCount == 0 ? default : ClockHistoryAt(_clockHistoryCount - 1);
+            double offset = _clockHistoryCount == 0 ? 0.0 : sample.Stamp - (_origin + sample.Seconds);
+            return DemoStateIndex.RebaseMatchState(s.Block, offset);
         }
     }
 
@@ -1042,22 +1209,22 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
 
     /// <summary>Apply one entity frame onto <paramref name="set"/>, reporting discontinuous ids to
     /// <paramref name="track"/>. A keyframe replaces the whole set, so its discontinuities are the key-set diff.</summary>
-    private void ApplyEntityFrame(in DemoFrame frame, Dictionary<int, NetEntityState> set, ISet<int>? track)
+    private void ApplyEntityFrame(DemoFrameType type, ReadOnlySpan<byte> payload, Dictionary<int, NetEntityState> set, ISet<int>? track)
     {
-        if (frame.Type == DemoFrameType.Snapshot)
+        if (type == DemoFrameType.Snapshot)
         {
-            DemoFormat.ApplySnapshotDelta(frame.Payload, set, track);
+            DemoFormat.ApplySnapshotDelta(payload, set, track);
             return;
         }
         if (track is null)
         {
-            DemoFormat.DecodeKeyframe(frame.Payload, set);
+            DemoFormat.DecodeKeyframe(payload, set);
             return;
         }
         _keyScratch.Clear();
         foreach (int id in set.Keys)
             _keyScratch.Add(id);
-        DemoFormat.DecodeKeyframe(frame.Payload, set);
+        DemoFormat.DecodeKeyframe(payload, set);
         foreach (int id in _keyScratch)
             if (!set.ContainsKey(id))
                 track.Add(id);
@@ -1077,18 +1244,15 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             _scratch[kv.Key] = kv.Value;
         long c = _cursor;
         while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next)
-               && t <= fromTime + _epsilon)
+               && t <= fromTime)
         {
             if (type is DemoFrameType.Keyframe or DemoFrameType.Snapshot)
             {
-                if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+                if (!TryReadPayload(c, next, out var payload))
                     break;
-                ApplyEntityFrame(frame, _scratch, _fold);
+                ApplyEntityFrame(type, payload, _scratch, _fold);
             }
-            else
-            {
-                c = next;
-            }
+            c = next;
         }
     }
 
@@ -1154,14 +1318,18 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             return;
         _rebuildScratch.Clear();
         if (_deferredWindowed)
-        {
-            CollectRebuildWindow(_origin + _deferredMarker.ToSeconds, _rebuildScratch);
-            // [T78] Then the loops active at the target, newest-last so the marker's size cap never drops them.
-            if (RebuildLoops && CollectLoopRebuild(_origin + _deferredMarker.ToSeconds) is { } loops)
-                _rebuildScratch.Add(new ReplayRebuildRecord(0f, loops));
-        }
+            CollectRebuild(_origin + _deferredMarker.ToSeconds, exact: _deferredMarker.Kind == ReplayDiscontinuityKind.Step);
         _pendingEvents[slot] = new DemoEventPacket(ReplayDiscontinuityWire.Encode(_deferredMarker, _rebuildScratch), reliable: true);
         _rebuildScratch.Clear();
+    }
+
+    private void CollectRebuild(double targetTime, bool exact)
+    {
+        double through = exact ? targetTime : targetTime + _epsilon;
+        CollectRebuildWindow(targetTime, through, _rebuildScratch);
+        // [T78] Then the loops active at the target, newest-last so the marker's size cap never drops them.
+        if (RebuildLoops && CollectLoopRebuild(targetTime, through) is { } loops)
+            _rebuildScratch.Add(new ReplayRebuildRecord(0f, loops));
     }
 
     /// <summary>
@@ -1173,7 +1341,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     /// they are the transients a seek clears, and re-firing them is what §7 forbids. Reads the file directly from the
     /// keyframe before the window; the live cursor and entity state are untouched.
     /// </summary>
-    private void CollectRebuildWindow(double targetTime, List<ReplayRebuildRecord> into)
+    private void CollectRebuildWindow(double targetTime, double through, List<ReplayRebuildRecord> into)
     {
         if (_rebuildWindow <= 0.0)
             return;
@@ -1181,29 +1349,33 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         // the state the replay boots into, before any viewer is connected), so linear play never delivers events
         // stamped on it and a rebuild must not invent them.
         double windowStart = Math.Max(targetTime - _rebuildWindow, _origin);
-        double chatStart = Math.Max(targetTime - Math.Max(_rebuildWindow, _chatRebuildWindow), _origin);
+        double chatStart = Math.Max(targetTime - _chatRebuildWindow, _origin);
         double scanStart = Math.Min(windowStart, chatStart);
         long c = _reader.TryFindKeyframeAtOrBefore((float)scanStart, out DemoFormat.KeyframeIndexEntry key)
             ? key.Offset
             : _reader.FirstFrameOffset;
-        while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next))
+        while (true)
         {
-            if (t > targetTime + _epsilon)
+            if (_reader is DemoFormat.Reader file)
+                c = file.SkipToRebuildEvent(c, through);
+            if (!_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next)
+                || t > through)
                 break;
+            long offset = c;
+            c = next;
             if (type != DemoFrameType.Event || t <= scanStart)
-            {
-                c = next;
                 continue;
-            }
-            if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+            if (!TryReadPayload(offset, next, out var payload))
                 break;
-            (byte[] packet, _) = DemoFormat.DecodeEventFrame(frame.Payload);
-            DemoEventKind kind = DemoEventIndex.Classify(packet);
+            if (payload.Length < 2)
+                continue;
+            DemoEventKind kind = DemoEventIndex.Classify(payload[1..]);
             // [T78] Chat rides the rebuild beside the notifications, over its own longer window: a line said 20 s
             // before the target is on screen 20 s into its con_chattime after the seek, as on first playback.
             if (kind == DemoEventKind.ChatPrint ? t <= chatStart
                 : kind != DemoEventKind.ReliableBundle || t <= windowStart)
                 continue;
+            byte[] packet = payload[1..].ToArray();
             DemoEventIndex.RemapEntityIds(packet, RemapEventEntityId); // none today; keeps future types honest
             DemoEventIndex.RetagChat(packet);
             into.Add(new ReplayRebuildRecord((float)Math.Max(0.0, targetTime - t), packet));
@@ -1215,13 +1387,13 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     /// replay id space, or null. From the v3 loop-sound index when the file has one; otherwise (v2, crash-truncated)
     /// by folding the sound records of the keepalive window, which gives the same set (see <see cref="DemoLoopIndex"/>).
     /// </summary>
-    private byte[]? CollectLoopRebuild(double targetTime)
+    private byte[]? CollectLoopRebuild(double targetTime, double through)
     {
         _loopScratch.Clear();
         if (_reader.LoopIndex is { } index)
             index.ActiveAt(targetTime, _loopScratch);
         else
-            DemoLoopIndex.Fold(LoopWindow(targetTime), targetTime, _loopScratch);
+            DemoLoopIndex.Fold(LoopWindow(targetTime, through), targetTime, _loopScratch);
         byte[]? packet = DemoEventIndex.EncodeLoopBundle(_loopScratch, RemapEventEntityId);
         _loopScratch.Clear();
         return packet;
@@ -1229,7 +1401,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
 
     /// <summary>The sound records of <c>(T − lapse, T]</c>, oldest first, read straight from the file (the live cursor
     /// is untouched). Never reaches back past the priming frame, like <see cref="CollectRebuildWindow"/>.</summary>
-    private IEnumerable<(float, SoundWire)> LoopWindow(double targetTime)
+    private IEnumerable<(float, SoundWire)> LoopWindow(double targetTime, double through)
     {
         double windowStart = Math.Max(targetTime - DemoLoopIndex.KeepaliveLapseSeconds, _origin);
         var found = new List<(float, SoundWire)>();
@@ -1238,18 +1410,18 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             : _reader.FirstFrameOffset;
         while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next))
         {
-            if (t > targetTime + _epsilon)
+            if (t > through)
                 break;
             if (type != DemoFrameType.Event || t <= windowStart)
             {
                 c = next;
                 continue;
             }
-            if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+            if (!TryReadPayload(c, next, out var payload))
                 break;
-            (byte[] packet, _) = DemoFormat.DecodeEventFrame(frame.Payload);
+            c = next;
             _soundScratch.Clear();
-            if (DemoEventIndex.ReadSounds(packet, _soundScratch))
+            if (payload.Length > 1 && DemoEventIndex.ReadSounds(payload[1..], _soundScratch))
                 foreach (SoundWire s in _soundScratch)
                     found.Add((t, s));
         }
@@ -1274,7 +1446,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             handler(d);
     }
 
-    private void QueueEvent(byte[] payload)
+    private void QueueEvent(ReadOnlySpan<byte> payload)
     {
         (byte[] packet, bool reliable) = DemoFormat.DecodeEventFrame(payload);
         if (packet.Length == 0)
@@ -1355,20 +1527,20 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         {
             if (type is DemoFrameType.Keyframe or DemoFrameType.Snapshot)
             {
-                if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+                if (!TryReadPayload(c, next, out var payload))
                     return;
                 if (type == DemoFrameType.Snapshot)
                 {
-                    DemoFormat.ReadSnapshotDelta(frame.Payload, _current, _nextChanged, _nextRemoved);
+                    DemoFormat.ReadSnapshotDelta(payload, _current, _nextChanged, _nextRemoved);
                 }
                 else
                 {
-                    DemoFormat.DecodeKeyframe(frame.Payload, _nextChanged);
+                    DemoFormat.DecodeKeyframe(payload, _nextChanged);
                     _nextRemoved.Clear();
                 }
                 _nextTime = t;
                 _nextValid = true;
-                PeekNextViewAngles(c, t);
+                PeekNextViewAngles(next, t);
                 return;
             }
             c = next;
@@ -1389,12 +1561,12 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
                 return;
             if (type == DemoFrameType.ViewAngles)
             {
-                if (!_reader.ReadFrameAt(ref offset, out DemoFrame frame))
+                if (!TryReadPayload(offset, next, out var payload))
                     return;
                 _nextViewAngles.Clear();
                 foreach (KeyValuePair<int, Vector3> kv in _viewAngles)
                     _nextViewAngles[kv.Key] = kv.Value;
-                _nextViewValid = DemoFormat.ApplyViewAngles(frame.Payload, _nextViewAngles);
+                _nextViewValid = DemoFormat.ApplyViewAngles(payload, _nextViewAngles);
                 return;
             }
             offset = next;
@@ -1621,9 +1793,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         {
             var d = new ReplayDiscontinuity(ReplayDiscontinuityKind.Seek, generation, fromSeconds, _playhead);
             _rebuildScratch.Clear();
-            CollectRebuildWindow(_origin + _playhead, _rebuildScratch);
-            if (RebuildLoops && CollectLoopRebuild(_origin + _playhead) is { } loops)
-                _rebuildScratch.Add(new ReplayRebuildRecord(0f, loops));
+            CollectRebuild(_origin + _playhead, exact: false);
             byte[] packet = ReplayDiscontinuityWire.Encode(d, _rebuildScratch);
             _rebuildScratch.Clear();
             return packet;

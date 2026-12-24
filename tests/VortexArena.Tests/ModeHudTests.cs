@@ -198,6 +198,23 @@ public partial class DemoFormatV3Tests
     }
 
     [Fact]
+    public void A_Seek_Preserves_Laps_Before_The_Viewer_Clock_And_Crossings_At_Its_Origin()
+    {
+        var w = new BitWriter();
+        var race = RaceHud(10f, crossed: 28f);
+        race.PenaltyTime = 0f;
+        race.MedalTime = 27.5f;
+        race.Write(w, offset: -28.0); // recording time 30, replay world time 2
+        var r = new BitReader(w.WrittenSpan);
+        ModeHud hud = ModeHud.Read(ref r)!;
+        Assert.Equal(20f, 2f - hud.LapStart);
+        Assert.NotEqual(0f, hud.LastCheckpointTime);
+        Assert.Equal(2f, 2f - hud.LastCheckpointTime, 4);
+        Assert.Equal(2.5f, 2f - hud.MedalTime);
+        Assert.Equal(0f, hud.PenaltyTime);
+    }
+
+    [Fact]
     public void A_Malformed_Mode_Hud_Block_Is_Refused()
     {
         byte[] good = ModeHudBlock(1, RaceHud(12f, 14f));

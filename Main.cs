@@ -16,6 +16,24 @@ namespace VortexArena;
 /// </summary>
 public partial class Main : Node
 {
+    public Main()
+    {
+        // Godot 4.6 instantiates Main.tscn, then starts Movie Maker, THEN calls _Ready. --resolution
+        // sets only the window: Main::start reads the movie dimensions separately from ProjectSettings.
+        // Change them in memory in the render child only, before it can crop/resize every frame.
+        if (string.IsNullOrEmpty(Godot.Engine.GetWriteMoviePath()))
+            return;
+        string[] args = OS.GetCmdlineArgs();
+        int at = Array.IndexOf(args, "--capture-size");
+        if (at < 0 || at + 1 >= args.Length || Array.IndexOf(args, VortexArena.Net.Capture.CaptureCommandLine.FlagJob) < 0
+            || !VortexArena.Net.Capture.CaptureSize.TryParse(args[at + 1], out var size, out _) || size.IsWindowSize)
+            return;
+        ProjectSettings.SetSetting("display/window/size/viewport_width", size.Width);
+        ProjectSettings.SetSetting("display/window/size/viewport_height", size.Height);
+        ProjectSettings.SetSetting("display/window/size/window_width_override", size.Width);
+        ProjectSettings.SetSetting("display/window/size/window_height_override", size.Height);
+    }
+
     public override void _Ready()
     {
         // C1: bias the GC toward low frame-pause latency for the interactive client — SustainedLowLatency defers
@@ -470,8 +488,13 @@ public partial class Main : Node
     /// </summary>
     private bool MaybeStartCapture(string[] args)
     {
-        if (!Array.Exists(args, a => a.StartsWith("--capture", StringComparison.Ordinal)))
+        // Godot splits arguments at `--` (or `++`). A runner may have its game flags on either side.
+        string[] userArgs = OS.GetCmdlineUserArgs();
+        static bool IsCapture(string a) => a.StartsWith("--capture", StringComparison.Ordinal);
+        if (!Array.Exists(args, IsCapture) && !Array.Exists(userArgs, IsCapture))
             return false;
+        if (userArgs.Length != 0)
+            args = [.. args, .. userArgs];
 
         // The runner boots no cvar store, so its defaults come from the saved configuration plus any --cvar pins
         // (the same precedence the game itself applies: config.cfg, then the command line).
@@ -522,7 +545,7 @@ public partial class Main : Node
                 string? log = b >= 0 && b + 1 < args.Length
                     ? System.IO.Path.GetFullPath(System.IO.Path.Combine(cwd, args[b + 1])) + ".log"
                     : null;
-                AddChild(new CaptureRunner { Name = "CaptureRunner", Jobs = cl.Jobs, LogPath = log });
+                AddChild(new CaptureRunner { Name = "CaptureRunner", Jobs = cl.Jobs, LogPath = log, ParentArgs = args });
                 return true;
             }
             case VortexArena.Net.Capture.CaptureLaunchMode.RenderChild:

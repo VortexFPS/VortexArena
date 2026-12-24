@@ -82,6 +82,28 @@ public class LegacyDemoSafetyTests
         Assert.All(b.Probes, p => Assert.False(p.Untrusted, p.Args));
     }
 
+    [Fact]
+    public void BackwardSeek_RebindsWaitAndDeferToTheNewSession()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo("little-bot-orchestra.dem"), warmupSeconds: 0);
+        Assert.True(rig.Timeline.Seek(3));
+        Assert.True(rig.Timeline.Seek(1));
+        Assert.True(rig.Timeline.LastSeek.Restarted);
+        var console = rig.Session.Console;
+        List<string> ran = new();
+        rig.Interpreter.RegisterCommand("t81_probe", argv => ran.Add(argv[1]));
+        console.NewFrame(0);
+        console.AddUntrustedText("t81_probe first; wait; t81_probe next; defer 0.5 \"t81_probe deferred\"\n");
+        console.Execute();
+        Assert.Equal(new[] { "first" }, ran);
+        console.NewFrame(0.1);
+        console.Execute();
+        Assert.Equal(new[] { "first", "next" }, ran);
+        console.NewFrame(0.7);
+        console.Execute();
+        Assert.Equal(new[] { "first", "next", "deferred" }, ran);
+    }
+
     /// <summary>The playback commands refuse the recording's text and the program's, and run the player's.</summary>
     [Fact]
     public void PlaybackCommands_RefuseTheRecordingButNotThePlayer()
@@ -102,6 +124,71 @@ public class LegacyDemoSafetyTests
         rig.Session.Console.Interpreter.ExecuteLine("demo_t81probe 0");   // the owner's own call, outside any buffer
         Assert.Equal(new[] { false, false }, refused);
         Assert.Contains(rig.Events, e => e.Contains("refused", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void DeveloperCameraCommands_KeepTheirPlaceAndArgumentsAmongSessionCommands()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo("little-bot-orchestra.dem"), warmupSeconds: 0);
+        CvarService player = new();
+        ConfigInterpreter developer = new(player, _ => null);
+        Queue<Action> end = new();
+        List<string[]> ran = new();
+        using LegacyDemoControls controls = new(() => rig.Session, null, end, ran.Add, rig.Cvars, player, developer);
+        var console = rig.Session.Console;
+        developer.UnknownCommandHandler = (_, argv) => console.AddText(string.Join(' ', argv) + "\n");
+        developer.RegisterCommand("camera_director", controls.FromDeveloper);
+        developer.RegisterCommand("camera_follow", controls.FromDeveloper);
+        rig.Interpreter.RegisterCommand("campath_play", controls.FromSession);
+        rig.Interpreter.RegisterCommand("camera_director", controls.FromSession);
+
+        console.AddUntrustedText("alias override \"camera_director action\"; override\n");
+        developer.ExecuteLine("campath_play; camera_director none; camera_follow \"a; // $$x \\\"b\\\"\" \"\"");
+        console.Execute();
+        while (end.Count != 0) end.Dequeue()();
+        Assert.Collection(ran,
+            argv => Assert.Equal(new[] { "campath_play" }, argv),
+            argv => Assert.Equal(new[] { "camera_director", "none" }, argv),
+            argv => Assert.Equal(new[] { "camera_follow", "a; // $x \"b\"", "" }, argv));
+    }
+
+    [Fact]
+    public void RepeatedDeveloperAssignments_OverrideSessionChoicesWithoutWritingThemBack()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo("little-bot-orchestra.dem"), warmupSeconds: 0);
+        CvarService player = new();
+        ConfigInterpreter developer = new(player, _ => null);
+        Queue<Action> end = new();
+        const string director = LegacyDemoControls.DirectorCvar;
+        using LegacyDemoControls controls = new(() => rig.Session, null, end,
+            _ => rig.Cvars.Set(director, ""), rig.Cvars, player, developer);
+        developer.RegisterCommand("camera_director", controls.FromDeveloper);
+        void Type(string line)
+        {
+            developer.ExecuteLine(line);
+            rig.Session.Console.Execute();
+            while (end.Count != 0) end.Dequeue()();
+        }
+
+        rig.Cvars.Set(director, "follow");
+        Type("cl_camera_director \"\"");
+        Assert.Equal("", rig.Cvars.GetString(director));
+        Type("cl_camera_director action");
+        Assert.Equal("action", rig.Cvars.GetString(director));
+        Type("camera_director none");
+        Assert.Equal("", rig.Cvars.GetString(director));
+        Assert.Equal("action", player.GetString(director));
+        Type("cl_camera_director action");
+        Assert.Equal("action", rig.Cvars.GetString(director));
+
+        rig.Session.Console.AddUntrustedText("set cl_camera_director follow\n");
+        rig.Session.Console.Execute();
+        Assert.Equal("follow", rig.Cvars.GetString(director));
+        Assert.Equal("action", player.GetString(director));
+        Type("camera_director none; set cl_camera_director action");
+        Assert.Equal("action", rig.Cvars.GetString(director));
+        Type("cl_camera_director follow; camera_director none");
+        Assert.Equal("", rig.Cvars.GetString(director));
     }
 
     /// <summary>

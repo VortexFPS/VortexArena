@@ -219,6 +219,8 @@ public partial class NotifyPanel : HudPanel
     // QC: float fade_time = max(0, autocvar_hud_panel_notify_fadetime);
     private float LiveFadeTime() => Finite(CvarF("fadetime", FadeTime), FadeTime);
 
+    internal double VisibleSeconds => LiveHoldTime() + LiveFadeTime();
+
     protected override void DrawPanel()
     {
         bool configuring = EffectiveConfiguring;

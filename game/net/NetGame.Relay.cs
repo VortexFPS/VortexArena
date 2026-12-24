@@ -78,7 +78,13 @@ public sealed partial class NetGame
     {
         private readonly NetGame _g;
 
-        public RelayUplinkHost(NetGame g) => _g = g;
+        public DemoRecordingTiming Timing { get; }
+
+        public RelayUplinkHost(NetGame g)
+        {
+            _g = g;
+            Timing = g.RecordingTiming();
+        }
 
         private VortexArena.Common.Services.ICvarService? Cvars => (VortexArena.Common.Services.ICvarService?)_g._sharedCvars ?? _g._serverWorld?.Services.Cvars;
 
@@ -89,7 +95,7 @@ public sealed partial class NetGame
         public string UplinkAddress => Str("sv_relay_uplink");
         public string Key => Str("sv_relay_key");
         public RelayStreamConfig StreamConfig => RelayStreamConfig.FromCvars(Num("sv_relay_delay"), Num("sv_relay_delay_min"), Num("sv_relay_chat"));
-        public DemoHeaderInfo BuildHeader() => _g.BuildDemoHeader(DemoKind.Relay);
+        public DemoHeaderInfo BuildHeader() => _g.BuildDemoHeader(DemoKind.Relay, Timing);
         public string ServerName => _g._serverName;
         public string Map => _g._map;
         public string Gametype => _g._gametype;
@@ -104,12 +110,9 @@ public sealed partial class NetGame
     {
         if (IsReplay || _server is null || _serverWorld is null)
             return;
-        float intervalTicks = _serverWorld.Services.Cvars.GetFloat("demo_keyframe_interval");
-        float intervalSeconds = intervalTicks > 0f
-            ? intervalTicks * VortexArena.Engine.Simulation.SimulationLoop.TicRate
-            : DemoRecorder.DefaultKeyframeIntervalSeconds;
-        _relayUplink = new RelayUplink(new RelayUplinkHost(this), new RelayEnetLinkFactory(), NetProtocol.BuildParity(),
-            1f / VortexArena.Engine.Simulation.SimulationLoop.TicRate, intervalSeconds, jitterSeed: null)
+        var host = new RelayUplinkHost(this);
+        _relayUplink = new RelayUplink(host, new RelayEnetLinkFactory(), NetProtocol.BuildParity(),
+            host.Timing.TickRate, host.Timing.KeyframeIntervalSeconds, jitterSeed: null)
         {
             Log = msg => GD.Print(msg),
             SpectatorChat = OnRelaySpectatorChat,
@@ -237,6 +240,11 @@ public sealed partial class NetGame
         host.Viewers.RebuildWindowSeconds = SeekRebuildWindow();
         _server.ReplaySource = host.Viewers;
         _serverWorld!.Clients.WatchOnly = true; // nobody gets a body in a relay's world
+        _serverWorld.Commands.Register("map", "a relay follows its match stream", ctx =>
+        {
+            ctx.Print("a relay follows its match stream; change the map on the match server");
+            return true;
+        });
         _server.ReplayRouter = host.Viewers;
         // [T80] The viewers' control bars. Fresh per viewer server: peer ids restart with it, and a stale schedule
         // would skip a new viewer's first marker list.
@@ -257,8 +265,12 @@ public sealed partial class NetGame
         using var _ = VortexArena.Common.Diagnostics.Prof.Sample("relay.drive");
         host.ApplySettings();
         host.Viewers.RebuildWindowSeconds = SeekRebuildWindow();
-        host.Viewers.ChatRebuildSeconds = VortexArena.Game.Hud.ChatPanel.CurrentChatTime; // as the file replay host does (con_chattime)
+        host.Viewers.ChatRebuildSeconds = VortexArena.Game.Hud.ChatPanel.CurrentRebuildWindow;
         host.Viewers.Tick(dt);
+        // DispatchPendingMapChange announces reliably after the server tick and keeps this host serving during
+        // the normal reconnect grace. Shell then boots the queued relay, not a fresh listen server.
+        if (_pendingChange is null && host.Viewers.NextStream is { } next)
+            QueueChange(new LevelChange(next.Header.MapName, next.Header.Gametype));
         if (_relayTimeline is not null && _serverWorld?.Services.Cvars is { } cv && cv.Has("sv_relay_timeline_rate"))
             _relayTimeline.SetRate(cv.GetFloat("sv_relay_timeline_rate"));
     }
@@ -306,7 +318,7 @@ public sealed partial class NetGame
             if (teamsay > 0)
                 return; // a team line on the relay is a relay-internal thing
             (string sender, string text) = RelaySpectatorChatFormat.Split(line);
-            host.Ingest.SendSpectatorChat(sender, text);
+            host.Ingest.SendSpectatorChat(host.Stream, sender, text);
         };
     }
 
@@ -432,12 +444,14 @@ internal sealed class RelayHostContext
     public IEnumerable<string> Describe()
     {
         yield return $"relay stream {Stream.Id}: '{Stream.Hello.ServerName}', map {Stream.Header.MapName} ({Stream.Header.Gametype}), "
-                     + (Stream.Ended ? "ended (its match server did not come back)" : Stream.Connected ? "receiving" : "link down");
+                     + (Stream.Ended ? (Viewers.Drained ? "ended" : "ended (playing delayed ending)") : Stream.Connected ? "receiving" : "link down");
         yield return $"  delay {Stream.Config.DelaySeconds:0.#} s (effective {Viewers.Clock.EffectiveDelay(Stream.Buffer.NewestServerTime):0.#} s), "
                      + $"chat {(Stream.Config.Chat == RelayChatPolicy.SpectatorsToPlayers ? "to players" : "relay only")}";
         yield return $"  buffer {Stream.Buffer.Count} frames, {Stream.Buffer.RetainedBytes / (1024 * 1024)} MiB, "
                      + $"{Stream.Buffer.NewestServerTime - Stream.Buffer.EarliestServerTime:0} s; {Viewers.DetachedCount} viewer(s) rewound/paused";
         if (Stream.Recorder is { } rec)
-            yield return $"  recording {rec.Path} ({rec.DurationSeconds:0} s)";
+            yield return rec.Fault is { } fault
+                ? $"  recording failed: {rec.Path}: {fault.Message}"
+                : $"  {(rec.Recording ? "recording" : "recorded")} {rec.Path} ({rec.DurationSeconds:0} s)";
     }
 }

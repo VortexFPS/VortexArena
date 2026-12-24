@@ -174,7 +174,7 @@ public partial class FrameProfiler : CanvasLayer
           // deliberately NOT listed here: it runs inside camhost (or inside the legacy renderer's frame), so
           // listing it would count its time twice when proc:other is computed. It shows as its own line in the tree.
           "camhost",
-          // [T75] Camera-path authoring in a replay (CampathDriver): the flight recorder's sample and the first-person
+          // [T75] Camera-path authoring in a replay (CampathFrame): the flight recorder's sample and the first-person
           // body hide, after the camera host. Near zero; present only in a native replay.
           "campath",
           // [T75 part 2] The camera-path editor overlay (CinematicEditor): its panel refresh and the in-world path

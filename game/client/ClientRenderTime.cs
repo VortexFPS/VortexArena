@@ -25,7 +25,7 @@ public static class ClientRenderTime
     public static float Scale = 1f;
 
     /// <summary>[T78] The rate looping-sound keepalive clocks age at (ClientWorld's auto-stop of a loop whose emitter
-    /// stopped refreshing it). 1 everywhere but a replay this process hosts, where it follows the playhead
+    /// stopped refreshing it). 1 outside a replay or relay, where it follows the playhead
     /// (DemoPlayback.LoopKeepaliveScale): a paused replay sends no recorded keepalives, so the loops a seek rebuilt
     /// must not lapse on wall-clock time. Deliberately NOT <see cref="Scale"/>: live slowmo keeps the server's
     /// keepalive cadence, and the loops must keep the live timeout there. Written by <c>NetGame._Process</c>.</summary>

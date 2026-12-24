@@ -115,10 +115,8 @@ public static class DeterministicShaders
         {
             case GpuParticles3D gpu:
                 Visit(gpu.ProcessMaterial);
-                Visit(gpu.DrawPass1);
-                Visit(gpu.DrawPass2);
-                Visit(gpu.DrawPass3);
-                Visit(gpu.DrawPass4);
+                for (int i = 0, passes = gpu.DrawPasses; i < passes; i++)
+                    Visit(gpu.GetDrawPassMesh(i));
                 break;
             case CpuParticles3D cpu:
                 Visit(cpu.Mesh);

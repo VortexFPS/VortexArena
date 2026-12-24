@@ -217,6 +217,22 @@ public class VideoCaptureTests
     }
 
     [Fact]
+    public void CommandLine_Extension_Beats_Cvars_And_Batch_Base_Format()
+    {
+        CaptureSettings saved = CaptureCvars.FromLookup(n => n == CaptureCvars.Format ? "ogv" : null);
+        CaptureCommandLine single = CaptureCommandLine.Parse(
+            new[] { "--playdemo", "m", "--capture", "a.avi" }, saved, Demo, _ => null, Cwd);
+        Assert.Equal(CaptureFormat.Avi, Assert.Single(single.Jobs).Format);
+
+        CaptureCommandLine batch = CaptureCommandLine.Parse(
+            new[] { "--capture-format", "mp4", "--capture-batch", "jobs.json" }, saved, Demo,
+            _ => """{ "version": 1, "demo": "m", "jobs": [ { "out": "a.avi" }, { "out": "b" } ] }""", Cwd);
+        Assert.Empty(batch.Errors);
+        Assert.Equal(CaptureFormat.Avi, batch.Jobs[0].Format);
+        Assert.Equal(CaptureFormat.Mp4, batch.Jobs[1].Format);
+    }
+
+    [Fact]
     public void CommandLine_Batch_Missing_File_And_Bad_Jobs_Are_Errors()
     {
         CaptureCommandLine missing = CaptureCommandLine.Parse(new[] { "--capture-batch", "nope.json" }, new CaptureSettings(),
@@ -348,6 +364,22 @@ public class VideoCaptureTests
     [InlineData(25, 25)]
     public void Clock_Tick_Phase_Period_At_72Hz(int fps, int period)
         => Assert.Equal(period, FixedStepClock.TickPhasePeriod(fps, 1.0 / 72));
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(24)]
+    [InlineData(29)]
+    [InlineData(60)]
+    [InlineData(120)]
+    public void Different_Load_Lengths_Start_The_Replay_On_The_Same_Audio_Block_Phase(int fps)
+    {
+        int period = FixedStepClock.AudioPhasePeriod(fps, 48000);
+        int samples = 48000 / fps;
+        Assert.InRange(period, 1, 512);
+        Assert.Equal(0, period * samples % 512);
+        for (int i = 1; i < period; ++i)
+            Assert.NotEqual(0, i * samples % 512);
+    }
 
     [Fact]
     public void Clock_Tick_Phase_Of_A_Fractional_Tick_Rate_Is_One()
@@ -613,7 +645,7 @@ public class VideoCaptureTests
     // ---------------------------------------------------------------------------------------------
 
     private static CaptureConsoleContext Ctx(string demo = "/d/m.xgd", double playhead = 100)
-        => new(demo, playhead, 600, new CaptureSettings { BookmarkPre = 10, BookmarkPost = 5 }, "/videos");
+        => new(demo, playhead, 600, CaptureCvars.FromLookup(n => n == CaptureCvars.Format ? "mp4" : null), "/videos");
 
     private static string Run(CaptureQueue q, string line, out bool run, CaptureConsoleContext? ctx = null)
         => q.Execute(line.Split(' ', StringSplitOptions.RemoveEmptyEntries), ctx ?? Ctx(), out run);
@@ -655,11 +687,25 @@ public class VideoCaptureTests
         Assert.False(run);
     }
 
+    [Fact]
+    public void Queue_Resolves_Extensions_And_Freezes_Bare_Name_Format_For_The_Runner()
+    {
+        var q = new CaptureQueue();
+        Run(q, "capture demo frag", out _);
+        Assert.Contains("duplicate", Run(q, "capture demo ./frag.mp4", out _));
+        Run(q, "capture demo frag.avi", out _);
+        var saved = CaptureCvars.FromLookup(n => n == CaptureCvars.Format ? "ogv" : null);
+        Assert.True(CaptureJobFile.TryParse(CaptureJobFile.Write(q.Jobs), Cwd, saved, d => d,
+            out var jobs, out var errors), string.Join("; ", errors));
+        Assert.Equal(new[] { CaptureFormat.Mp4, CaptureFormat.Avi }, jobs.Select(j => j.Format));
+    }
+
     [Theory]
     [InlineData("capture clip a 20-10", "ends before")]
     [InlineData("capture clip a", "usage")]
     [InlineData("capture here a x", "seconds")]
     [InlineData("capture clip a 1-2 fps=fast", "fps")]
+    [InlineData("capture clip a.avi 1-2 format=mp4", "contradicts")]
     [InlineData("capture clip a 1-2 colour=red", "unknown option")]
     [InlineData("capture clip a 1-2 view=orbit", "unknown capture view")]
     [InlineData("capture bookmark a", "usage")]
@@ -698,7 +744,8 @@ public class VideoCaptureTests
         CaptureSettings s = CaptureCvars.FromLookup(n => cv.TryGetValue(n, out string? v) ? v : null);
         Assert.Equal(30, s.Fps);
         Assert.Equal(new CaptureSize(1280, 720), s.Size);
-        Assert.Equal(CaptureFormat.Ogv, s.Format);
+        Assert.Equal(CaptureFormat.Ogv, s.ResolveFormat("bare"));
+        Assert.Equal(CaptureFormat.Avi, s.ResolveFormat("clip.avi"));
         Assert.Equal(new CaptureView(CaptureViewKind.Follow, "4"), s.View);
         Assert.Equal("/x/ffmpeg", s.Ffmpeg);
         Assert.Equal(0.9f, s.Quality);
@@ -767,11 +814,106 @@ public class VideoCaptureTests
         Assert.Contains("roster: empty", empty);
     }
 
-    [Fact]
-    public void Seam_Auto_Follows_The_Lowest_Id_Or_Free_Flies()
+    private static DemoPlayback RecordCameraSubjects()
     {
-        Assert.Equal(DemoPlayback.RemapId(2), CaptureCameraSeam.AutoFollowId(Roster));
-        Assert.Equal(0, CaptureCameraSeam.AutoFollowId(Array.Empty<DemoRosterEntry>()));
+        var header = new DemoHeaderInfo { BuildParity = 1, TickRate = 8f, MapName = "m", Gametype = "dm" };
+        header.Roster.Add(new DemoRosterEntry(1, "Observer", 0, "", 0));
+        header.Roster.Add(new DemoRosterEntry(3, "Corpse", 0, "", 0));
+        header.Roster.Add(new DemoRosterEntry(4, "Outside", 0, "", 0));
+        header.Roster.AddRange(Roster);
+        var ms = new MemoryStream();
+        var rec = new DemoRecorder(ms, header, 1f, leaveOpen: true);
+        for (int t = 0; t <= 10; t++)
+        {
+            var tick = new Dictionary<int, NetEntityState>
+            {
+                [3] = new() { EntNum = 3, Kind = NetEntityKind.Body },
+                [6] = new() { EntNum = 6, Kind = NetEntityKind.Player }, // not on the roster
+            };
+            if (t < 2 || t >= 8)
+                tick[4] = new() { EntNum = 4, Kind = NetEntityKind.Player };
+            if (t >= 4)
+            {
+                tick[9] = new() { EntNum = 9, Kind = NetEntityKind.Player };
+                tick[5] = new() { EntNum = 5, Kind = NetEntityKind.Player };
+            }
+            if (t >= 6)
+                tick[2] = new() { EntNum = 2, Kind = NetEntityKind.Player };
+            rec.RecordTick(10f + t / 8f, tick);
+        }
+        rec.Stop();
+        ms.Position = 0;
+        return new DemoPlayback(ms);
+    }
+
+    [Theory]
+    [InlineData("auto", 0.25, 5)] // before spawn: earliest frame with a player wins, not the pre-roll
+    [InlineData("director:Follow", 0.5, 5)] // at spawn: lowest present id, not a spectator or a later joiner
+    [InlineData("auto", 0.75, 2)]
+    [InlineData("follow:2", 0.25, 2)] // explicit target may arrive later
+    [InlineData("firstperson:pika", 0.25, 5)]
+    public void Seam_Follows_A_Player_Body_In_The_Captured_Window(string text, double start, int expected)
+    {
+        using var scan = RecordCameraSubjects();
+        var core = new CameraDirectorCore();
+        core.Register(new FollowDirector());
+        Assert.True(CaptureView.TryParse(text, out var view, out _));
+        var job = new CaptureRenderJob { View = view, Start = start, End = 1, Fps = 8 };
+        Assert.True(CaptureCameraSeam.TryBindDirector(job, core, scan, out string director, out string? error), error);
+        Assert.Equal(FollowDirector.DirectorName, director);
+        Assert.Equal(DemoPlayback.RemapId(expected), core.FollowedId);
+        Assert.Contains(scan.Header.Roster, entry => entry.Name == "Observer");
+    }
+
+    [Theory]
+    [InlineData("follow:Observer")]
+    [InlineData("firstperson:1")]
+    [InlineData("follow:Corpse")]
+    [InlineData("firstperson:Outside")] // exists in the pre-roll and at the exclusive end only
+    public void Seam_Refuses_Explicit_Targets_Absent_Throughout_The_Clip(string text)
+    {
+        using var scan = RecordCameraSubjects();
+        Assert.True(CaptureView.TryParse(text, out var view, out _));
+        var job = new CaptureRenderJob { View = view, Start = 0.25, End = 1, Fps = 8 };
+        Assert.False(CaptureCameraSeam.TryBindDirector(job, new CameraDirectorCore(), scan, out _, out string? error));
+        Assert.Contains("in this clip", error);
+    }
+
+    [Fact]
+    public void Seam_Only_Auto_Free_Flies_Without_A_Player_In_The_Clip()
+    {
+        using var scan = RecordCameraSubjects();
+        var core = new CameraDirectorCore { FollowedId = DemoPlayback.RemapId(4) };
+        core.Register(new FollowDirector());
+        var job = new CaptureRenderJob { Start = 0.25, End = 0.5, Fps = 8 };
+        Assert.True(CaptureCameraSeam.TryBindDirector(job, core, scan, out string director, out _));
+        Assert.Equal(FreeFlyDirector.DirectorName, director);
+        Assert.Equal(0, core.FollowedId);
+        job = job with { View = new CaptureView(CaptureViewKind.Director, "Follow") };
+        Assert.False(CaptureCameraSeam.TryBindDirector(job, core, scan, out _, out string? error));
+        Assert.Contains("recorded player", error);
+    }
+
+    [Fact]
+    public void Queue_Retains_Clips_Until_A_Runner_Starts()
+    {
+        var queue = new CaptureQueue();
+        Run(queue, "capture clip a 10-20", out _);
+        Run(queue, "capture clip b 30-40", out _);
+        CaptureJob[] clips = queue.Jobs.ToArray();
+        Assert.Equal(2, clips.Length);
+        Run(queue, "capture run", out bool run);
+        Assert.True(run);
+        Assert.Equal("busy", queue.StartRunner(_ => (false, "busy")));
+        Assert.Equal("launch failed", queue.StartRunner(_ => (false, "launch failed")));
+        Run(queue, "capture run", out run);
+        Assert.True(run);
+        queue.StartRunner(jobs =>
+        {
+            Assert.Equal(clips, jobs);
+            return (true, "started");
+        });
+        Assert.Empty(queue.Jobs);
     }
 
     [Fact]

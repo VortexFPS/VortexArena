@@ -198,7 +198,6 @@ public class ModCameraApiTests
             Pump();
             Session.ResolveConsent(ModConsentDecision.AllowOnce);
             Pump();
-            Assert.Equal(ModSandboxState.Running, Session.Sandbox!.State);
         }
 
         public void Pump()
@@ -219,6 +218,7 @@ public class ModCameraApiTests
 
         public bool Frame()
         {
+            Assert.Equal(ModSandboxState.Running, Session.Sandbox!.State);
             Now += 0.016;
             Host.Now = Now;
             Session.Update(Now);
@@ -277,6 +277,27 @@ public class ModCameraApiTests
         Assert.True(rig.Backend.Released);
         Assert.Empty(rig.Backend.Triggers);
         Assert.False(rig.Host.Control.CameraHeld);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StartupFault_ReleasesTheDirectorAndTriggers_BeforeTheSessionEnds(bool duringInstantiation)
+    {
+        if (!WasmModSandbox.IsAvailable) return;
+        const string body = RequestFollow + " (drop (call $at (f64.const 30) (i32.const 1))) unreachable";
+        string init = duringInstantiation ? $"(func $init {body}) (start $init)" : $"(func (export \"mod_init\") {body})";
+        using SessionRig rig = new(Wat(Probe("", init)), ModCapabilities.Camera, ModCapabilities.ReplayControl);
+
+        Assert.Equal(ModDeclineReason.LoadFailed, rig.Peer.DeclineReason);
+        Assert.Null(rig.Session.LoadedPlan);
+        Assert.Null(rig.Session.Sandbox);
+        Assert.Contains("director follow", rig.Backend.Calls);
+        Assert.Contains("at 30 1", rig.Backend.Calls);
+        Assert.True(rig.Backend.Released);
+        Assert.Null(rig.Backend.Director);
+        Assert.False(rig.Host.Control.CameraHeld);
+        Assert.Empty(rig.Backend.Triggers);
     }
 
     [Fact]

@@ -108,6 +108,21 @@ public class CampathCommandTests : IDisposable
     }
 
     [Fact]
+    public void Key_Angles_Use_The_File_Limit_Not_The_Larger_Position_Limit()
+    {
+        Run("campath_key add 0 100001 0 0 100000 -100000");
+        Run("campath_save take");
+        Assert.False(_session.Dirty);
+        Run("campath_key set 0.0 pos 7 8 9 ang 0 100001");
+        Run("campath_key add 1 0 0 0 -100001 0");
+        Run("campath_key add 2 0 0 0 0 0 100001");
+        PoseKey key = Assert.Single(Script.Shots[0].Keys);
+        Assert.Equal(new Vector3(100001, 0, 0), key.Position);
+        Assert.Equal(new Vector3(100000, -100000, 0), key.Angles);
+        Assert.False(_session.Dirty);
+    }
+
+    [Fact]
     public void Key_Insert_Delete_Move_And_Set()
     {
         Run("campath_key add 0 0 0 0 0 0");
@@ -190,6 +205,55 @@ public class CampathCommandTests : IDisposable
         var errors = new List<string>();
         CinematicScriptIo.Validate(Script, ShotSourceRegistry.Default, errors, new List<string>());
         Assert.Empty(errors); // whatever the commands did, the script is still a valid one
+    }
+
+    [Fact]
+    public void An_Unreadable_Edit_Neither_Replaces_A_Good_File_Nor_Creates_An_Autosave()
+    {
+        Run("campath_new take");
+        Run("campath_key add 0 0 0 0 0 0");
+        Run("campath_save");
+        string path = Path.Combine(_dir, "take.xgcs");
+        // A pose can also come from the flight recorder or an editor, not just parsed arguments.
+        Script.Shots[0].Keys[0].Angles = new Vector3(0, CinematicScriptIo.MaxAngle + 1, 0);
+        _session.Dirty = true;
+        int edited = _session.Revision;
+        _host.Clock.Duration = 10;
+        double duration = Script.Demo.DurationSeconds;
+        Assert.Contains("ang", Run("campath_save"));
+        Assert.True(_session.Dirty);
+        Assert.Equal(edited, _session.Revision);
+        Assert.Equal(duration, Script.Demo.DurationSeconds);
+        Assert.Equal(Vector3.Zero, CinematicScriptIo.ReadFile(path).Script!.Shots[0].Keys[0].Angles);
+        Assert.Null(CampathCommands.AutosaveIfDirty(_session, _dir));
+        Assert.False(File.Exists(Path.Combine(_dir, "autosave", "take.xgcs")));
+    }
+
+    [Fact]
+    public void A_Compact_Script_That_Expands_Past_The_Byte_Limit_Survives_Save_And_Rename()
+    {
+        Directory.CreateDirectory(_dir);
+        string path = Path.Combine(_dir, "compact.xgcs");
+        using (var file = new StreamWriter(path))
+        {
+            file.Write("{\"schemaVersion\":1,\"shots\":[{\"start\":0,\"end\":60000,\"keys\":[");
+            for (int i = 0; i < 60000; i++)
+            {
+                if (i > 0) file.Write(',');
+                file.Write($"{{\"t\":{i},\"pos\":[0,0,0]}}");
+            }
+            file.Write("]}]}");
+        }
+        long originalSize = new FileInfo(path).Length;
+        Assert.Contains("loaded", Run("campath_load compact"));
+        Run("campath_key set 0.0 pos 1 2 3");
+        Assert.Contains("bytes", Run("campath_save"));
+        Assert.True(_session.Dirty);
+        Assert.Contains("bytes", Run("campath_rename compact larger"));
+        Assert.Equal(path, _session.Path);
+        Assert.False(File.Exists(Path.Combine(_dir, "larger.xgcs")));
+        Assert.Equal(originalSize, new FileInfo(path).Length);
+        Assert.Equal(Vector3.Zero, CinematicScriptIo.ReadFile(path).Script!.Shots[0].Keys[0].Position);
     }
 
     [Fact]

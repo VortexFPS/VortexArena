@@ -59,9 +59,140 @@ public interface IDemoSink
     void AddRosterEntry(DemoRosterEntry entry) { }
 }
 
+/// <summary>The fixed timebase shared by a recording's header and frame encoder, including relay streams.</summary>
+public readonly record struct DemoRecordingTiming(float TickRate, float KeyframeIntervalSeconds)
+{
+    public static DemoRecordingTiming FromTicks(float tickSeconds, float intervalTicks)
+        => new(1f / tickSeconds, intervalTicks > 0f
+            ? intervalTicks * tickSeconds
+            : DemoRecorder.DefaultKeyframeIntervalSeconds);
+}
+
+/// <summary>
+/// Shared file sink for the server encoder and already-encoded relay frames. The owner locks this object
+/// across each tap. Keep storage failures here: a bad disk must not take down the network or the other
+/// children of a fan-out. Opening the file still throws to the host before a sink is installed.
+/// </summary>
+internal sealed class DemoRecordingFile : IDemoFrameOutput
+{
+    private readonly DemoFormat.Writer _writer;
+    private readonly DemoHeaderInfo _header;
+    private readonly DemoLoopIndex _loops = new();
+    private readonly List<SoundWire> _soundScratch = new();
+    private readonly HashSet<string> _sounds = new(StringComparer.Ordinal);
+    private volatile bool _stopped;
+    private volatile Exception? _fault;
+
+    public DemoRecordingFile(Stream stream, DemoHeaderInfo header, bool leaveOpen = false)
+    {
+        _header = header;
+        _writer = new DemoFormat.Writer(stream, header, leaveOpen);
+    }
+
+    public bool Recording => !_stopped;
+    public Exception? Fault => _fault;
+    public event Action<Exception>? Faulted;
+    public uint FrameCount => _writer.FrameCount;
+    public float DurationSeconds => _writer.DurationSeconds;
+    public DemoFormat.TrailerData Trailer => _writer.Trailer;
+    public HashSet<string> Models { get; } = new(StringComparer.Ordinal);
+
+    public void WriteFrame(DemoFrameType type, uint tick, float serverTime, ReadOnlySpan<byte> payload)
+    {
+        if (_stopped)
+            return; // an encoder can still be emitting sticky state after a failed keyframe
+        try
+        {
+            _writer.WriteRawFrame(type, tick, serverTime, payload);
+        }
+        catch (Exception ex) when (IsStorageError(ex))
+        {
+            Close(ex);
+            return;
+        }
+
+        if (type is DemoFrameType.Keyframe or DemoFrameType.Snapshot)
+            _loops.Expire(serverTime);
+        else if (type == DemoFrameType.Event && payload.Length > 1)
+            IndexSounds(serverTime, payload[1..]); // skip the event's reliability flag
+    }
+
+    private void IndexSounds(float serverTime, ReadOnlySpan<byte> packet)
+    {
+        _soundScratch.Clear();
+        if (DemoEventIndex.ReadSounds(packet, _soundScratch))
+            foreach (SoundWire s in _soundScratch)
+            {
+                _loops.Observe(serverTime, s);
+                if (!s.Stop && !string.IsNullOrEmpty(s.Sample))
+                    _sounds.Add(s.Sample);
+            }
+    }
+
+    public void AddRosterEntry(in DemoRosterEntry entry)
+    {
+        lock (this)
+        {
+            if (_stopped)
+                return;
+            foreach (DemoRosterEntry e in _header.Roster)
+                if (e.NetId == entry.NetId)
+                    return;
+            _header.Roster.Add(entry);
+        }
+    }
+
+    public void Stop()
+    {
+        lock (this)
+        {
+            if (_stopped)
+                return;
+            _loops.Close();
+            Trailer.Loops.AddRange(_loops.Intervals);
+            DemoAssetManifest assets = Trailer.Assets;
+            assets.MapName = _header.MapName;
+            assets.MapHash = _header.MapHash;
+            assets.Models.AddRange(Models);
+            assets.Models.Sort(StringComparer.Ordinal);
+            assets.Sounds.AddRange(_sounds);
+            assets.Sounds.Sort(StringComparer.Ordinal);
+            try
+            {
+                _writer.Finish();
+            }
+            catch (Exception ex) when (IsStorageError(ex))
+            {
+                Close(ex);
+                return;
+            }
+            Close(null);
+        }
+    }
+
+    private static bool IsStorageError(Exception ex)
+        => ex is IOException or UnauthorizedAccessException or ObjectDisposedException or NotSupportedException;
+
+    private void Close(Exception? fault)
+    {
+        try
+        {
+            _writer.Close();
+        }
+        catch (Exception ex) when (IsStorageError(ex))
+        {
+            fault ??= ex; // a second failure flushing buffered bytes must not hide the first error
+        }
+        _fault = fault;
+        _stopped = true;
+        if (fault is not null)
+            Faulted?.Invoke(fault);
+    }
+}
+
 /// <summary>
 /// Records a match to a <c>.xgd</c> demo file (T62, planning/specs/demo-replay-and-spectator.md §4-5): one
-/// entity frame per server tick (72 Hz — a keyframe with the FULL state every
+/// entity frame per server tick (a keyframe with the FULL state every
 /// <see cref="DefaultKeyframeIntervalSeconds"/> so playback can seek, a delta against the previous frame
 /// otherwise), plus every broadcast event bundle verbatim. The file is self-contained (map/gametype/roster in
 /// the header) and playable without a live server. Pure C# — no Godot types; the Godot host only opens the
@@ -77,27 +208,30 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     // sv_threaded) against Stop, which the console `stop` command and shutdown call from the MAIN thread. Without
     // it a stop landing mid-RecordTick disposed the writer under the encoder (a torn final frame, or an
     // ObjectDisposedException on the worker). Uncontended in the common case: one Monitor enter per tick.
-    private readonly object _sync = new();
-    private readonly DemoFormat.Writer _writer;
+    private readonly DemoRecordingFile _file;
     private readonly DemoFrameEncoder _encoder; // [T80] the frame codec shared with the relay uplink
-    private readonly DemoHeaderInfo _header; // live: roster catch-up appends here, serialized in the Finish trailer
-    private bool _stopped;
-
-    private readonly DemoLoopIndex _loops = new();
-    private readonly List<SoundWire> _soundScratch = new();
-    private readonly HashSet<string> _models = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _sounds = new(StringComparer.Ordinal);
+    private readonly DemoHeaderInfo _header;
     private readonly Dictionary<int, float> _lastBookmark = new();
     private uint _nextMarkerId = 1;
 
     /// <summary>Where this demo is being written (diagnostics/console feedback); "" for a bare stream.</summary>
     public string Path { get; }
 
-    /// <summary>True until <see cref="Stop"/> finalizes the file.</summary>
-    public bool Recording => !_stopped;
+    /// <summary>True until stopped or a storage failure closes the file.</summary>
+    public bool Recording => _file.Recording;
+
+    /// <summary>The first storage error, including a failure at Stop.</summary>
+    public Exception? Fault => _file.Fault;
+
+    /// <summary>Reported once after cleanup, on the writing thread (possibly the sim worker).</summary>
+    public event Action<Exception>? Faulted
+    {
+        add => _file.Faulted += value;
+        remove => _file.Faulted -= value;
+    }
 
     /// <summary>Frames written so far.</summary>
-    public uint FrameCount => _writer.FrameCount;
+    public uint FrameCount => _file.FrameCount;
 
     /// <inheritdoc />
     public DemoKind Kind => _header.Kind;
@@ -107,13 +241,13 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     {
         get
         {
-            lock (_sync)
-                return _writer.Trailer.Markers.Count;
+            lock (_file)
+                return _file.Trailer.Markers.Count;
         }
     }
 
     /// <summary>Seconds of match time captured so far.</summary>
-    public float DurationSeconds => _writer.DurationSeconds;
+    public float DurationSeconds => _file.DurationSeconds;
 
     public DemoRecorder(Stream stream, DemoHeaderInfo header,
         float keyframeIntervalSeconds = DefaultKeyframeIntervalSeconds, bool leaveOpen = false, string path = "")
@@ -122,8 +256,8 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
         float keyframeInterval = keyframeIntervalSeconds > 0f ? keyframeIntervalSeconds : DefaultKeyframeIntervalSeconds;
         header.KeyframeIntervalSeconds = keyframeInterval;
         _header = header;
-        _writer = new DemoFormat.Writer(stream, header, leaveOpen);
-        _encoder = new DemoFrameEncoder(_writer, header.TickRate, keyframeInterval);
+        _file = new DemoRecordingFile(stream, header, leaveOpen);
+        _encoder = new DemoFrameEncoder(_file, header.TickRate, keyframeInterval);
         Path = path;
     }
 
@@ -133,40 +267,57 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     /// the FINAL roster in the file trailer at <see cref="Stop"/> (a crash falls back to the header roster).
     /// Deduplicated by net id — reconnects and the record-start players are ignored.
     /// </summary>
-    public void AddRosterEntry(DemoRosterEntry entry)
-    {
-        lock (_sync)
-        {
-            if (_stopped)
-                return;
-            for (int i = 0; i < _header.Roster.Count; i++)
-                if (_header.Roster[i].NetId == entry.NetId)
-                    return;
-            _header.Roster.Add(entry);
-        }
-    }
+    public void AddRosterEntry(DemoRosterEntry entry) => _file.AddRosterEntry(entry);
 
-    /// <summary>Open <paramref name="path"/> for writing (creating its directory) and start a recorder on it.</summary>
+    /// <summary>Create a new recording, suffixing an occupied name. <see cref="Path"/> is the actual file.</summary>
     public static DemoRecorder CreateFile(string path, DemoHeaderInfo header,
         float keyframeIntervalSeconds = DefaultKeyframeIntervalSeconds)
     {
+        FileStream stream = CreateRecordingFile(path, out string actualPath);
+        try
+        {
+            return new DemoRecorder(stream, header, keyframeIntervalSeconds, leaveOpen: false, path: actualPath);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    // Both the match server and the relay can start the same map twice in one timestamp, or share a
+    // directory with another host. Claim each candidate atomically; only retry actual name collisions.
+    internal static FileStream CreateRecordingFile(string path, out string actualPath)
+    {
+        const int maxNameAttempts = 1000;
         string? dir = System.IO.Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
-        var stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read);
-        return new DemoRecorder(stream, header, keyframeIntervalSeconds, leaveOpen: false, path: path);
+        actualPath = path;
+        for (int i = 1; ; i++)
+        {
+            try
+            {
+                return new FileStream(actualPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
+            }
+            catch (IOException) when (i < maxNameAttempts && File.Exists(actualPath))
+            {
+                ReadOnlySpan<char> extension = System.IO.Path.GetExtension(path.AsSpan());
+                actualPath = $"{path.AsSpan(0, path.Length - extension.Length)}_{i + 1}{extension}";
+            }
+        }
     }
 
     /// <inheritdoc />
     public void RecordTick(float serverTime, IReadOnlyDictionary<int, NetEntityState> entities)
     {
-        lock (_sync)
+        lock (_file)
             RecordTickLocked(serverTime, entities);
     }
 
     private void RecordTickLocked(float serverTime, IReadOnlyDictionary<int, NetEntityState> entities)
     {
-        if (_stopped)
+        if (!Recording)
             return;
 
         // [T78] Asset manifest (names only): look at an entity's model only when it is new or its model string is
@@ -180,11 +331,10 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
             string? model = kv.Value.Model;
             if (!string.IsNullOrEmpty(model)
                 && (!previous.TryGetValue(kv.Key, out NetEntityState before) || !ReferenceEquals(before.Model, model)))
-                _models.Add(model);
+                _file.Models.Add(model);
         }
 
         _encoder.RecordTick(serverTime, entities);
-        _loops.Expire(serverTime);
     }
 
     /// <inheritdoc />
@@ -193,29 +343,19 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
         // Events are flushed after the snapshot each tick, so the last recorded tick is their timestamp. A
         // packet arriving before any entity frame has no time anchor on the demo timeline — drop it (only
         // possible in the sub-tick window between attaching the sink and the first broadcast).
-        lock (_sync)
+        lock (_file)
         {
-            if (_stopped || !_encoder.RecordEventPacket(packet, reliable))
-                return;
-
-            // [T78] The loop-sound index and the sound half of the asset manifest read the typed sound records.
-            _soundScratch.Clear();
-            if (DemoEventIndex.ReadSounds(packet, _soundScratch))
-                foreach (SoundWire s in _soundScratch)
-                {
-                    _loops.Observe(_encoder.LastServerTime, s);
-                    if (!s.Stop && !string.IsNullOrEmpty(s.Sample))
-                        _sounds.Add(s.Sample);
-                }
+            if (Recording)
+                _encoder.RecordEventPacket(packet, reliable);
         }
     }
 
     /// <inheritdoc />
     public void RecordViewAngles(IReadOnlyList<DemoViewAngle> angles)
     {
-        lock (_sync)
+        lock (_file)
         {
-            if (!_stopped)
+            if (Recording)
                 _encoder.RecordViewAngles(angles);
         }
     }
@@ -223,9 +363,9 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     /// <inheritdoc />
     public void RecordState(DemoStateChannel channel, ReadOnlySpan<byte> block)
     {
-        lock (_sync)
+        lock (_file)
         {
-            if (!_stopped)
+            if (Recording)
                 _encoder.RecordState(channel, block);
         }
     }
@@ -233,21 +373,21 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     /// <inheritdoc />
     public void RecordMatchEvent(in DemoMatchEvent e)
     {
-        lock (_sync)
+        lock (_file)
         {
-            if (_stopped || !_encoder.RecordMatchEvent(e))
+            if (!Recording || !_encoder.RecordMatchEvent(e))
                 return;
-            if (_writer.Trailer.MatchEvents.Count < DemoFormat.MaxMatchEvents)
-                _writer.Trailer.MatchEvents.Add(e with { Tick = _encoder.LastTick });
+            if (Recording && _file.Trailer.MatchEvents.Count < DemoFormat.MaxMatchEvents)
+                _file.Trailer.MatchEvents.Add(e with { Tick = _encoder.LastTick });
         }
     }
 
     /// <inheritdoc />
     public DemoMarker? AddMarker(DemoMarkerKind kind, string label, int authorNetId, double minIntervalSeconds = 0)
     {
-        lock (_sync)
+        lock (_file)
         {
-            if (_stopped)
+            if (!Recording)
                 return null;
             DemoMarkerSource source = kind == DemoMarkerKind.UserBookmark ? DemoMarkerSource.User : DemoMarkerSource.Auto;
             if (source == DemoMarkerSource.User)
@@ -260,38 +400,14 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
             }
             var marker = new DemoMarker(_nextMarkerId++, _encoder.LastTick, source, kind, label ?? "",
                 source == DemoMarkerSource.User ? authorNetId : -1);
-            _writer.Trailer.Markers.Add(marker);
+            _file.Trailer.Markers.Add(marker);
             return marker;
         }
     }
 
     /// <summary>Finalize the demo (write the keyframe index, patch duration/frame count, close the file).
     /// Idempotent; the host calls it on the <c>stop</c> command, at match boundaries, and on shutdown.</summary>
-    public void Stop()
-    {
-        lock (_sync)
-        {
-            if (_stopped)
-                return;
-            _stopped = true;
-            // [T78] Close the open loops and hand the trailer its index and manifest before Finish writes it.
-            _loops.Close();
-            _writer.Trailer.Loops.AddRange(_loops.Intervals);
-            DemoAssetManifest assets = _writer.Trailer.Assets;
-            assets.MapName = _header.MapName;
-            assets.MapHash = _header.MapHash;
-            assets.Models.AddRange(Sorted(_models));
-            assets.Sounds.AddRange(Sorted(_sounds));
-            _writer.Dispose();
-        }
-    }
+    public void Stop() => _file.Stop();
 
     public void Dispose() => Stop();
-
-    private static List<string> Sorted(HashSet<string> set)
-    {
-        var list = new List<string>(set);
-        list.Sort(StringComparer.Ordinal);
-        return list;
-    }
 }

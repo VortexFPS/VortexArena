@@ -54,7 +54,7 @@ public sealed class CsqcFieldOffsets
     /// first entity is spawned (<see cref="QcVm.EnsureField"/>).</summary>
     public CsqcFieldOffsets(QcVm vm)
     {
-        foreach ((string name, QcType type) in Required) vm.EnsureField(name, type);
+        vm.EnsureFields(Required);
         int F(string name) => vm.FindField(name)!.Offset;
 
         Chain = F("chain"); GroundEntity = F("groundentity"); TagEntity = F("tag_entity");

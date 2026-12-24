@@ -54,6 +54,15 @@ public sealed partial class ServerNet
         var input = new JoinGateInput(st.IsLocalHost, st.Address, WallSeconds, policy, attempt,
             ConnectedSpectatorCount(), _world.Clients.SeatCount, _maxClients, slotFree);
         JoinGateOutcome outcome = _joinGate.Judge(input);
+        // A play ban normally means "watch instead". Only check after the access rules (including
+        // password throttling), but before ClientConnect reserves a seat or sends a join notification.
+        if (outcome.MustPlay && !_world.CanAdmitRequiredPlayer(st.Address, st.IdentityFingerprint))
+        {
+            JoinDecision decision = policy.HasRelay
+                ? new(JoinVerdict.Redirect, JoinAccess.ReasonRedirectSpectator, policy.RelayAddress)
+                : new(JoinVerdict.Reject, "You can only spectate, but this server does not accept spectators.");
+            outcome = new JoinGateOutcome(decision, JoinRefusal.Access);
+        }
 
         switch (outcome.Refusal)
         {

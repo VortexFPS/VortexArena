@@ -267,6 +267,9 @@ public static partial class DemoFormat
 
     /// <summary>Decode a keyframe payload into <paramref name="into"/> (cleared first).</summary>
     public static void DecodeKeyframe(ReadOnlySpan<byte> payload, Dictionary<int, NetEntityState> into)
+        => TryDecodeKeyframe(payload, into);
+
+    internal static bool TryDecodeKeyframe(ReadOnlySpan<byte> payload, Dictionary<int, NetEntityState> into)
     {
         into.Clear();
         var r = new BitReader(payload);
@@ -276,10 +279,11 @@ public static partial class DemoFormat
             int entNum = r.ReadUShort();
             NetEntityState s = EntityStateCodec.ReadDelta(ref r, NetEntityState.Empty(entNum));
             if (r.BadRead)
-                return; // truncated frame — keep what decoded cleanly
+                return false; // truncated frame — keep what decoded cleanly
             s.EntNum = entNum;
             into[entNum] = s;
         }
+        return !r.BadRead && r.Remaining == 0;
     }
 
     /// <summary>Encode <paramref name="current"/> as a delta snapshot against <paramref name="previous"/>
@@ -387,12 +391,10 @@ public static partial class DemoFormat
 
     /// <summary>Decode an Event frame payload: the raw wire packet + which channel to re-broadcast it on.</summary>
     public static (byte[] Packet, bool Reliable) DecodeEventFrame(byte[] payload)
-    {
-        bool reliable = payload.Length > 0 && (payload[0] & 1) != 0;
-        byte[] packet = new byte[Math.Max(0, payload.Length - 1)];
-        Array.Copy(payload, 1, packet, 0, packet.Length);
-        return (packet, reliable);
-    }
+        => DecodeEventFrame(payload.AsSpan());
+
+    internal static (byte[] Packet, bool Reliable) DecodeEventFrame(ReadOnlySpan<byte> payload)
+        => payload.IsEmpty ? (Array.Empty<byte>(), false) : (payload[1..].ToArray(), (payload[0] & 1) != 0);
 
     // =====================================================================================
     //  [T78] v3 frame payload codecs
@@ -582,7 +584,6 @@ public static partial class DemoFormat
     {
         private readonly Stream _stream;
         private readonly BinaryWriter _out;
-        private readonly bool _leaveOpen;
         private readonly BitWriter _payload = new(4096);
         private readonly List<KeyframeIndexEntry> _keyframes = new();
         private readonly DemoHeaderInfo _header; // kept live: joins appended to its Roster land in the Finish trailer
@@ -590,14 +591,14 @@ public static partial class DemoFormat
         private float _firstServerTime = float.NaN;
         private float _lastServerTime;
         private bool _finished;
+        private bool _closed;
 
         public Writer(Stream stream, DemoHeaderInfo header, bool leaveOpen = false)
         {
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             if (!stream.CanSeek)
                 throw new ArgumentException("demo writer needs a seekable stream (Finish patches the header)", nameof(stream));
-            _leaveOpen = leaveOpen;
-            _out = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+            _out = new BinaryWriter(stream, Encoding.UTF8, leaveOpen);
             _header = header;
             WriteHeader(header);
         }
@@ -666,13 +667,14 @@ public static partial class DemoFormat
         {
             if (_finished)
                 throw new InvalidOperationException("demo writer already finished");
+            long offset = type == DemoFrameType.Keyframe ? _stream.Position : 0;
+            WriteFrameRecord(_out, type, tick, serverTime, payload);
             if (type == DemoFrameType.Keyframe)
-                _keyframes.Add(new KeyframeIndexEntry(serverTime, tick, _stream.Position));
+                _keyframes.Add(new KeyframeIndexEntry(serverTime, tick, offset));
             if (float.IsNaN(_firstServerTime))
                 _firstServerTime = serverTime;
             _lastServerTime = serverTime;
             _frameCount++;
-            WriteFrameRecord(_out, type, tick, serverTime, payload);
         }
 
         private void WriteFrame(DemoFrameType type, uint tick, float serverTime, ReadOnlySpan<byte> payload)
@@ -745,12 +747,20 @@ public static partial class DemoFormat
             ms.WriteTo(_stream);
         }
 
+        // Release the stream without attempting a trailer after a torn frame. BinaryWriter owns
+        // the stream unless leaveOpen was requested; in that case it only flushes it.
+        internal void Close()
+        {
+            if (_closed)
+                return;
+            _closed = _finished = true;
+            _out.Dispose();
+        }
+
         public void Dispose()
         {
-            Finish();
-            _out.Dispose();
-            if (!_leaveOpen)
-                _stream.Dispose();
+            try { Finish(); }
+            finally { Close(); }
         }
     }
 
@@ -770,7 +780,8 @@ public static partial class DemoFormat
         private readonly bool _leaveOpen;
         private readonly List<KeyframeIndexEntry> _keyframes = new();
         private readonly long _framesStart;
-        private readonly long _framesEnd; // exclusive: the index trailer (or EOF when truncated)
+        private long _framesEnd; // exclusive: the index trailer (or EOF when truncated)
+        private long _checkedAnchor = -1;
 
         public DemoHeaderInfo Header { get; } = new();
 
@@ -820,33 +831,41 @@ public static partial class DemoFormat
             long indexOffset = ReadHeaderFrom(_in, Header);
             _framesStart = _stream.Position;
 
-            if (indexOffset > 0 && TryReadIndex(indexOffset))
-            {
-                _framesEnd = indexOffset;
-            }
-            else
-            {
-                // truncated recording (crash before Finish) — rebuild the index with a frame scan.
-                _framesEnd = _stream.Length;
-                RebuildIndexByScan();
-            }
-
-            ComputeTimeBounds();
+            bool indexed = TryReadIndex(indexOffset);
+            // A partially patched pointer can land inside a complete frame. Only a readable index
+            // bounds the stream; otherwise scan until EOF, a torn record or XGDX at a frame boundary.
+            _framesEnd = indexed ? indexOffset : _stream.Length;
+            // Opening needs just the starting anchor and the one used by the duration scan. Verify
+            // interior offsets on demand, not with a random read per keyframe on every menu peek.
+            if (indexed && _keyframes.Count > 0)
+                indexed = _keyframes[0].Offset == _framesStart && MatchesAnchor(_keyframes[0])
+                    && (_keyframes.Count == 1 || MatchesAnchor(_keyframes[^1]));
+            ScanTimeBounds(rebuildIndex: !indexed);
         }
+
+        private bool MatchesAnchor(in KeyframeIndexEntry key)
+            => TryPeekFrameHead(key.Offset, out DemoFrameType type, out uint tick, out float time, out _)
+                && type == DemoFrameType.Keyframe && time == key.ServerTime && tick == key.Tick;
 
         private bool TryReadIndex(long indexOffset)
         {
-            if (indexOffset >= _stream.Length)
+            if (indexOffset < _framesStart || indexOffset > _stream.Length - 8)
                 return false;
             _stream.Position = indexOffset;
             if (_in.ReadUInt32() != IndexMagic)
                 return false;
             uint count = _in.ReadUInt32();
+            const int EntryBytes = sizeof(float) + sizeof(uint) + sizeof(long);
+            if ((count == 0 && indexOffset > _framesStart) || count > (_stream.Length - _stream.Position) / EntryBytes)
+                return false; // even a partially written last entry invalidates the whole index
             for (uint i = 0; i < count; i++)
             {
                 float t = _in.ReadSingle();
                 uint tick = _in.ReadUInt32();
                 long off = _in.ReadInt64();
+                if (!float.IsFinite(t) || off < _framesStart || off > indexOffset - FrameHeadBytes
+                    || (i > 0 && (off <= _keyframes[^1].Offset || t < _keyframes[^1].ServerTime)))
+                    return false;
                 _keyframes.Add(new KeyframeIndexEntry(t, tick, off));
             }
 
@@ -952,39 +971,36 @@ public static partial class DemoFormat
             return list;
         }
 
-        private void RebuildIndexByScan()
+        // With a good index only the final keyframe interval needs scanning. On recovery, derive
+        // both the seek index and the actual length from complete records in a single pass.
+        private void ScanTimeBounds(bool rebuildIndex)
         {
-            long offset = _framesStart;
-            while (TryPeekFrameHead(offset, out DemoFrameType type, out uint tick, out float serverTime, out long next))
+            if (rebuildIndex)
             {
-                if (type == DemoFrameType.Keyframe)
-                    _keyframes.Add(new KeyframeIndexEntry(serverTime, tick, offset));
+                _keyframes.Clear();
+                Header.FrameCount = 0;
+            }
+            FirstServerTime = LastServerTime = _keyframes.Count > 0 ? _keyframes[0].ServerTime : 0f;
+            long offset = _keyframes.Count > 0 ? _keyframes[^1].Offset : _framesStart;
+            while (TryPeekFrameHead(offset, out DemoFrameType type, out uint tick, out float time, out long next))
+            {
+                // Finish appends the index before patching the header. A crash in between can leave
+                // its magic at a frame boundary with no indexOffset to tell us where to stop.
+                if (((uint)type | (tick << 8)) == IndexMagic)
+                    break;
+                if (rebuildIndex)
+                {
+                    if (offset == _framesStart)
+                        FirstServerTime = time;
+                    Header.FrameCount++;
+                    if (type == DemoFrameType.Keyframe)
+                        _keyframes.Add(new KeyframeIndexEntry(time, tick, offset));
+                }
+                LastServerTime = time;
                 offset = next;
             }
-        }
-
-        private void ComputeTimeBounds()
-        {
-            FirstServerTime = 0f;
-            LastServerTime = 0f;
-            if (!TryPeekFrameHead(_framesStart, out _, out _, out float first, out _))
-                return;
-            FirstServerTime = first;
-
-            if (Header.DurationSeconds > 0f)
-            {
-                LastServerTime = first + Header.DurationSeconds;
-                return;
-            }
-            // truncated file: walk to the last intact frame for the real duration.
-            float last = first;
-            long offset = _framesStart;
-            while (TryPeekFrameHead(offset, out _, out _, out float t, out long next))
-            {
-                last = t;
-                offset = next;
-            }
-            LastServerTime = last;
+            _framesEnd = offset;
+            Header.DurationSeconds = DurationSeconds;
         }
 
         /// <summary>Peek a frame's head (type/tick/time) without decoding its payload; false at end-of-stream
@@ -995,17 +1011,79 @@ public static partial class DemoFormat
             tick = 0;
             serverTime = 0f;
             nextOffset = offset;
-            if (offset < _framesStart || offset + 13 > _framesEnd)
+            if (offset < _framesStart || offset > _framesEnd - FrameHeadBytes)
                 return false;
             _stream.Position = offset;
             type = (DemoFrameType)_in.ReadByte();
             tick = _in.ReadUInt32();
             serverTime = _in.ReadSingle();
             int payloadLength = _in.ReadInt32();
-            if (payloadLength < 0 || _stream.Position + payloadLength > _framesEnd)
+            if (payloadLength < 0 || payloadLength > MaxFramePayloadBytes
+                || payloadLength > _framesEnd - _stream.Position || !float.IsFinite(serverTime))
                 return false;
             nextOffset = _stream.Position + payloadLength;
             return true;
+        }
+
+        // Playback consumes a peeked payload immediately. Reuse one buffer rather than allocating a
+        // frame array on every pass over the same deltas. ReadFrameAt still returns owned bytes.
+        private byte[] _payload = Array.Empty<byte>();
+
+        internal bool TryReadPayload(long offset, long next, out ReadOnlySpan<byte> payload)
+        {
+            int length = (int)(next - offset - FrameHeadBytes);
+            if (_stream.Position != offset + FrameHeadBytes)
+                _stream.Position = offset + FrameHeadBytes;
+            if (length > _payload.Length)
+                _payload = new byte[Math.Max(length, Math.Min(MaxFramePayloadBytes, _payload.Length * 2))];
+            Span<byte> buffer = _payload.AsSpan(0, length);
+            payload = buffer;
+            return _stream.ReadAtLeast(buffer, length, throwOnEndOfStream: false) == length;
+        }
+
+        // Sparse, lazy index for overlapping rebuild windows. Each link skips only records proven not to
+        // contain chat or notifications; split links at keyframes so a later seek can enter there too.
+        // Never index a live source: its offsets can expire, or the visible horizon can change.
+        private readonly Dictionary<long, long> _rebuildSkips = new();
+
+        internal long SkipToRebuildEvent(long offset, double through)
+        {
+            long start = offset;
+            Span<byte> prefix = stackalloc byte[2]; // event flags, control byte
+            while (true)
+            {
+                if (offset == start && _rebuildSkips.TryGetValue(start, out long skip))
+                {
+                    start = offset = skip;
+                    continue;
+                }
+                if (!TryPeekFrameHead(offset, out DemoFrameType type, out _, out float time, out long next)
+                    || time > through)
+                    break;
+                if (type == DemoFrameType.Keyframe && offset != start)
+                {
+                    RememberSkip(start, offset);
+                    start = offset;
+                    continue;
+                }
+                if (type == DemoFrameType.Event && next - _stream.Position >= prefix.Length)
+                {
+                    _stream.ReadExactly(prefix);
+                    if (DemoEventIndex.Classify(prefix[1..]) is DemoEventKind.ChatPrint or DemoEventKind.ReliableBundle)
+                        break;
+                }
+                offset = next;
+            }
+            if (start != offset)
+                RememberSkip(start, offset);
+            return offset;
+        }
+
+        private void RememberSkip(long start, long end)
+        {
+            if (_rebuildSkips.Count >= 8192)
+                _rebuildSkips.Clear();
+            _rebuildSkips[start] = end;
         }
 
         /// <summary>Read the full frame at <paramref name="offset"/>, advancing it to the next frame.
@@ -1031,6 +1109,24 @@ public static partial class DemoFormat
             entry = default;
             if (_keyframes.Count == 0)
                 return false;
+            int best = FindKeyframeIndex(serverTime);
+            if (best > 0 && best < _keyframes.Count - 1 && _checkedAnchor != _keyframes[best].Offset)
+            {
+                if (!MatchesAnchor(_keyframes[best]))
+                {
+                    ScanTimeBounds(rebuildIndex: true);
+                    if (_keyframes.Count == 0)
+                        return false;
+                    best = FindKeyframeIndex(serverTime);
+                }
+                _checkedAnchor = _keyframes[best].Offset;
+            }
+            entry = _keyframes[best];
+            return true;
+        }
+
+        private int FindKeyframeIndex(float serverTime)
+        {
             int lo = 0, hi = _keyframes.Count - 1, best = 0;
             while (lo <= hi)
             {
@@ -1038,8 +1134,7 @@ public static partial class DemoFormat
                 if (_keyframes[mid].ServerTime <= serverTime) { best = mid; lo = mid + 1; }
                 else hi = mid - 1;
             }
-            entry = _keyframes[best];
-            return true;
+            return best;
         }
 
         public void Dispose()
@@ -1050,15 +1145,12 @@ public static partial class DemoFormat
         }
     }
 
-    /// <summary>Read just the header of a demo file (the menu/`playdemo` peek: map name, parity, duration)
-    /// without touching the frame stream. Throws <see cref="InvalidDataException"/> on a non-demo file.</summary>
+    /// <summary>Read the header and recovered duration (the menu/`playdemo` peek) without decoding any
+    /// entity frames. Throws <see cref="InvalidDataException"/> on a non-demo file.</summary>
     public static DemoHeaderInfo ReadHeader(string path)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var reader = new Reader(stream, leaveOpen: true);
-        // surface the scan-derived duration for a truncated file (header field still 0 there).
-        if (reader.Header.DurationSeconds <= 0f)
-            reader.Header.DurationSeconds = reader.DurationSeconds;
         return reader.Header;
     }
 }

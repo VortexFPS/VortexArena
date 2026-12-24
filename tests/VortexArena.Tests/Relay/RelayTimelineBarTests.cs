@@ -590,9 +590,82 @@ public class RelayTimelineBarTests
         Assert.Equal(99.995, ReplayBarLayout.ScrubTarget(file, 99.995, 100.0, 0.01), 6); // a file replay: unchanged
     }
 
-    /// <summary>A relay that stops sending (the operator set <c>sv_relay_timeline_rate 0</c>, the stream went away) hides
-    /// the bar after <see cref="RelayTimelineProxy.StaleAfterSeconds"/> instead of freezing it on its last state; the
-    /// next state shows it again.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    public void Pausing_And_Slow_Motion_Scale_Presentation_Even_With_The_Bar_Off(int rate)
+    {
+        var rig = new Rig(delay: 2);
+        rig.Publisher.SetRate(rate);
+        rig.Run(10);
+        rig.Timeline.Paused = true;
+        rig.Run(1);
+        Assert.Equal(0f, rig.Proxy.PresentationScale);
+        Assert.Equal(rate != 0, rig.Proxy.WindowKnown);
+        rig.Timeline.SetSpeed(0.5f);
+        rig.Timeline.Paused = false;
+        rig.Run(1);
+        Assert.Equal(0.5f, rig.Proxy.PresentationScale);
+        Assert.Equal(0.5f, rig.Proxy.LoopKeepaliveScale);
+        rig.Timeline.SetSpeed(-1f);
+        rig.Run(1);
+        Assert.Equal(0f, rig.Proxy.PresentationScale);
+        Assert.True(rig.Viewers.GoLive(Rig.Peer));
+        rig.Run(1);
+        Assert.Equal(1f, rig.Proxy.PresentationScale);
+    }
+
+    [Fact]
+    public void Pausing_During_A_Shared_Hold_Remains_Paused_When_Live_Resumes()
+    {
+        var rig = new Rig(delay: 1);
+        rig.Run(5);
+        rig.Clock.Delay = 2;
+        rig.Run(0.3);
+        Assert.Equal(0f, rig.Proxy.PresentationScale);
+        Assert.False(rig.Proxy.Paused);
+        double held = rig.Timeline.Time;
+        rig.Proxy.Paused = true;
+        Assert.Equal("demo_pause", Assert.Single(rig.Sent));
+        rig.Run(2);
+        Assert.True(rig.Proxy.Paused);
+        Assert.True(rig.Viewers.IsDetached(Rig.Peer));
+        Assert.Equal(held, rig.Timeline.Time, 6);
+        Assert.True(rig.Viewers.Live!.Time > held);
+    }
+
+    [Fact]
+    public void A_Hold_At_The_Live_Edge_Does_Not_Extrapolate_Into_The_Delay()
+    {
+        double now = 0;
+        var proxy = new RelayTimelineProxy(_ => { }, () => now);
+        proxy.ApplyState(1, SampleState(play: 30, live: 30) with { Paused = true, Detached = false, Speed = 1f });
+        now += 0.5;
+        Assert.Equal(30.0, proxy.Time);
+        Assert.Equal(30.0, proxy.LiveEdge);
+        Assert.Equal(0f, proxy.PresentationScale);
+    }
+
+    [Fact]
+    public void Hidden_Bar_Rejects_Truncated_Rate_Changes_And_Late_States()
+    {
+        var rig = new Rig(delay: 2);
+        rig.Publisher.SetRate(0);
+        rig.Run(10);
+        rig.Timeline.Paused = true;
+        rig.Deliver();
+        RelayTimelinePacket pause = Assert.Single(rig.Packets);
+        Assert.True(pause.Reliable);
+        var viewer = new RelayTimelineProxy(_ => { }, () => 0.0);
+        for (int len = 0; len < pause.Data.Length; len++)
+            Assert.False(viewer.ApplyPacket(pause.Data.AsSpan(0, len)));
+        Assert.Equal(1f, viewer.PresentationScale);
+        Assert.True(viewer.ApplyPacket(pause.Data));
+        Assert.False(viewer.ApplyPacket(RelayTimelineWire.EncodeState(0, SampleState() with { Speed = 1f })));
+        Assert.Equal(0f, viewer.PresentationScale);
+        Assert.False(viewer.WindowKnown);
+    }
+
     [Fact]
     public void A_Relay_That_Stops_Sending_Hides_The_Bar_And_The_Next_State_Shows_It()
     {

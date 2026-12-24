@@ -37,6 +37,23 @@ public sealed class RelayLiveClock
 
     private double _delay;
     private double _catchup = 1.0;
+    private double _elapsedAfterEnd;
+
+    /// <summary>The shared clock's actual mode for attached viewers. Speed stays nonzero while held.</summary>
+    public bool Held { get; private set; }
+    public float Speed { get; private set; } = 1f;
+
+    /// <summary>Only after finalization does wall time age the remaining delay. An interrupted feed still holds.</summary>
+    internal void SetTailAge(double seconds) => _elapsedAfterEnd = seconds;
+
+    private double Target(double newestServerTime) => newestServerTime - Math.Max(0, _delay - _elapsedAfterEnd);
+
+    /// <summary>Do not skip the opening of a queued match that is already due when the previous map hands off.</summary>
+    internal void StartQueued(double origin, double newest)
+    {
+        if (Target(newest) >= origin)
+            Playhead = origin;
+    }
 
     /// <summary>The playhead in upstream server time, or NaN until the stream is at least one delay old.</summary>
     public double Playhead { get; private set; } = double.NaN;
@@ -62,7 +79,7 @@ public sealed class RelayLiveClock
 
     /// <summary>True while a shortened delay is still draining (the playhead is behind its target).</summary>
     public bool Draining(double newestServerTime)
-        => !double.IsNaN(Playhead) && newestServerTime - Delay - Playhead > Tolerance;
+        => !double.IsNaN(Playhead) && Target(newestServerTime) - Playhead > Tolerance;
 
     /// <summary>A hole in the feed longer than this (seconds of server time with no frame) is stepped over rather than
     /// played. Far above a tick (a live match sends a frame every tick), far below any blip worth noticing.</summary>
@@ -80,7 +97,7 @@ public sealed class RelayLiveClock
             return false;
         if (nextFrameTime - Playhead <= GapSkipSeconds)
             return false;
-        double to = Math.Min(nextFrameTime, newestServerTime - _delay);
+        double to = Math.Min(nextFrameTime, Target(newestServerTime));
         if (to <= Playhead)
             return false;
         Playhead = to;
@@ -95,7 +112,7 @@ public sealed class RelayLiveClock
     {
         if (!double.IsFinite(originServerTime) || !double.IsFinite(newestServerTime))
             return Playhead;
-        double target = newestServerTime - _delay;
+        double target = Target(newestServerTime);
         if (double.IsNaN(Playhead))
         {
             // The stream must be at least one delay old before anything is shown; showing the first keyframe early
@@ -109,6 +126,8 @@ public sealed class RelayLiveClock
             return Playhead;
         double behind = target - Playhead;
         double rate = behind > Tolerance ? Math.Max(DriftRate, _catchup) : 1.0;
+        Speed = (float)rate;
+        Held = behind <= 0;
         double next = Math.Min(Playhead + realDelta * rate, target);
         if (next > Playhead)
             Playhead = next; // a longer delay (target behind us) holds; never backwards

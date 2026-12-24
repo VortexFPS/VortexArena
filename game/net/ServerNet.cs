@@ -508,7 +508,10 @@ public sealed partial class ServerNet : IDisposable
         int ticksRan = StepWorld(realDelta);
         PumpMods();
         PumpPendingDrops();
-        TransportSend(realDelta, ticksRan > 0);
+        // A movie samples the recording at n/fps, independently of simulation ticks. Even
+        // with the same world stamp the newer sample replaces the previous one in the
+        // view/clock histories, and the snapshot must precede this frame's event drain.
+        TransportSend(realDelta, ticksRan > 0 || (ReplaySource is not null && VideoCaptureHook.Active));
     }
 
     // =====================================================================================
@@ -1017,7 +1020,7 @@ public sealed partial class ServerNet : IDisposable
     {
         foreach (PeerState st in _peers.Values)
         {
-            if (!st.Accepted || st.Player is not { IsObserver: true } observer)
+            if (!st.Accepted || st.Rejected || st.Player is not { IsObserver: true } observer)
                 continue;
             // A REQUIRED mod (sv_mod_required 1): the client watches until it is running the mod. For an
             // optional mod MayPlay is true from the moment the offer is made, so this never holds anyone.
@@ -1032,7 +1035,12 @@ public sealed partial class ServerNet : IDisposable
                 attack = (b & InputButtons.Attack) != 0;
                 attack2 = (b & InputButtons.Attack2) != 0;
             }
-            _world.Clients.ObserverOrSpectatorThink(observer, jump, attack, attack2);
+            if (!_world.Clients.ObserverOrSpectatorThink(observer, jump, attack, attack2) && st.MustPlay)
+            {
+                // The roster has released the seat. Stop sending snapshots during the rejection linger.
+                st.Accepted = false;
+                RejectAndDropLater(st.PeerId, "Could not join the match. This server does not accept spectators.");
+            }
         }
     }
 
@@ -2607,14 +2615,11 @@ public sealed partial class ServerNet : IDisposable
             RejectAndDropLater(peerId, reason);
             return;
         }
+        info.SpectatorOnly = st.SpectatorOnly;
+        info.MustPlay = st.MustPlay;
         st.Player = info.Player;
         st.NetId = NetIdFor(info.Player);
         st.Accepted = true;
-        if ((st.SpectatorOnly || st.MustPlay) && _world.Clients.InfoOf(info.Player) is { } accessInfo)
-        {
-            accessInfo.SpectatorOnly = st.SpectatorOnly; // [T80] watch-only: JoinAllowed refuses this client
-            accessInfo.MustPlay = st.MustPlay;           // [T80] no-spectator server: autojoin, no `spectate`
-        }
         if (_world.Services.Cvars.GetString("sv_join_notices").Length > 0)
             st.JoinNoticeAt = _world.Time + 1f;
         _byPlayer[info.Player] = st;

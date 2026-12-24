@@ -81,6 +81,7 @@ public sealed class ConfigInterpreter
         // `demo_seek 30` minted a cvar named demo_seek and the replay keys (demo_speed -1, demo_seek +5) did nothing.
         // ReplayConsoleRoutingTests holds this in step with what game/net registers.
         "record", "playdemo", "stop", "capture", "relay_status",
+        "camera_director", "camera_follow",
         "demo_pause", "demo_seek", "demo_speed", "demo_slower", "demo_faster", "demo_step", "demo_time", "demo_at",
         "demo_at_clear", "demo_bind", "demo_unbind", "demo_live", "demo_markers", "demo_bookmark",
         "demo_bookmark_next", "demo_bookmark_prev",
@@ -150,6 +151,10 @@ public sealed class ConfigInterpreter
     /// </summary>
     public Action<string>? CvarArchiveHook { get; set; }
 
+    /// <summary>An explicit assignment of a cvar's current value. Complements a store's value-change
+    /// notification for hosts mirroring user choices to another store that can diverge independently.</summary>
+    public event Action<string>? CvarReassigned;
+
     /// <summary>
     /// Optional host callback fired with <c>(name, description)</c> for a <c>set name value "description"</c>
     /// line — DP's third <c>Cvar_Set_f</c> argument, which becomes <c>cvar_t.description</c> and is what
@@ -177,6 +182,14 @@ public sealed class ConfigInterpreter
         _commands[name] = handler;
         if (!string.IsNullOrWhiteSpace(description))
             _commandHelp[name] = description!;
+    }
+
+    /// <summary>Remove a temporary host command only if another owner hasn't replaced its handler.</summary>
+    public void UnregisterCommand(string name, Action<IReadOnlyList<string>> handler)
+    {
+        if (!_commands.TryGetValue(name, out var current) || current != handler) return;
+        _commands.Remove(name);
+        _commandHelp.Remove(name);
     }
 
     /// <summary>The one-line help for a registered command (DP <c>cmd_function_t.description</c>), or "".</summary>
@@ -503,8 +516,15 @@ public sealed class ConfigInterpreter
     /// <summary>Assign a cvar, swallowing any facade error (a ReadOnly cvar, etc.) so the load never aborts.</summary>
     private void SafeSet(string name, string value)
     {
-        try { _cvars.Set(name, value); }
-        catch (Exception ex) { Diag($"set '{name}' failed: {ex.Message}"); }
+        bool repeated;
+        try
+        {
+            // The first write of an empty value also raises no change notification.
+            repeated = CvarReassigned is not null && (_cvars.Has(name) ? _cvars.GetString(name) : "") == value;
+            _cvars.Set(name, value);
+        }
+        catch (Exception ex) { Diag($"set '{name}' failed: {ex.Message}"); return; }
+        if (repeated) CvarReassigned?.Invoke(name);
     }
 
     // =============================================================================================

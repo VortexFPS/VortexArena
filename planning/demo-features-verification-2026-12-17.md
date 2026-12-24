@@ -711,9 +711,7 @@ panels for a live remote spectator, the replay keys pressed by hand, and a relay
   over a `.dem` are the interactive camera stepped at the playhead, so their cuts depend on where playing started.
 - **Relay seek visuals are not repeatable.** A relay viewer's client does not reseed the visual random streams on a
   seek (it has no demo header), so effects after a relay seek can differ from a local replay's.
-- **Relay viewers of a paused replay** in another process do not get the loop keepalive. Loops die after 0.5 s and
-  the visual clock does not freeze. While frozen, the sent game start is off by up to 0.5 s (only the displayed
-  second is exact).
+- **Paused relay clock:** while frozen, the sent game start is off by up to 0.5 s (only the displayed second is exact).
 - **A local replay's bar draws no marker ticks** (only the relay bar does; a demo with match events shows its icons instead). `demo_bind` cannot edit a relay viewer's
   keys. `demo_bookmark` is not available during playback (no `.xgb` sidecar), and there is no F11 default bind.
 - **Live capture is not offered** (owner decision: demos only). The capture ignores `--capture-rehearse` because it

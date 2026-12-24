@@ -54,18 +54,26 @@ public sealed class ReplayMatchClockGate
                 .SequenceEqual(rebased.AsSpan(DemoStateIndex.MatchStateGameStartOffset + 4));
         if (!restChanged && now < _nextDue)
         {
+            float lastStart = DemoStateIndex.MatchStateGameStart(_last!);
             if (frozen)
-                return null;
-            float drift = MathF.Abs(start - DemoStateIndex.MatchStateGameStart(_last!));
-            if (!(drift >= JumpSeconds || (drift >= DriftThresholdSeconds && now - _lastSentAt >= DriftResendSeconds)))
-                return null;
+            {
+                // A paused seek or single step can change the displayed second before the heartbeat.
+                if (MathF.Floor(now - start) == MathF.Floor(_lastSentAt - lastStart))
+                    return null;
+            }
+            else
+            {
+                float drift = MathF.Abs(start - lastStart);
+                if (!(drift >= JumpSeconds || (drift >= DriftThresholdSeconds && now - _lastSentAt >= DriftResendSeconds)))
+                    return null;
+            }
         }
 
         _last = rebased;
         _lastFrozen = frozen;
         _lastSentAt = now;
         _nextDue = now + (frozen ? FrozenResendSeconds : HeartbeatSeconds);
-        if (!frozen || start == 0f || !float.IsFinite(start) || now - start < 0f)
+        if (!frozen || !float.IsFinite(start) || now - start < 0f)
             return rebased;
         // Frozen: the viewer's elapsed time at this instant becomes the middle of the true whole second.
         float elapsed = now - start;

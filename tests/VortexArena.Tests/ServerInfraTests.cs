@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.IO;
 using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
@@ -6,6 +7,7 @@ using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
+using VortexArena.Net.Demo;
 using VortexArena.Server;
 using Xunit;
 
@@ -895,6 +897,80 @@ public class ServerInfraTests
         Assert.True(stopped);
     }
 
+    [Fact]
+    public void Demo_ManualSinkReceivesJoinsWithoutStartingPerClientAutodemos()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: store =>
+            {
+                store.Set("sv_autodemo", "0");
+                store.Set("sv_autodemo_perclient", "2");
+            });
+
+            using var file = new MemoryStream();
+            var header = new DemoHeaderInfo { MapName = world.MapName, Gametype = "dm" };
+            using (var recorder = new DemoRecorder(file, header, leaveOpen: true))
+            {
+                world.Demo.ClientJoined = p => recorder.AddRosterEntry(
+                    new DemoRosterEntry(p.PlayerId, p.NetName, (int)p.Team, p.Model, (int)p.Team));
+                recorder.RecordTick(1f, new Dictionary<int, VortexArena.Net.NetEntityState>());
+                Player late = world.Clients.ClientConnect(netName: "Late").Player;
+                Assert.False(world.Demo.IsClientRecording(late));
+                world.Clients.ClientConnect(isBot: true, netName: "LaterBot");
+            }
+
+            file.Position = 0;
+            using var reader = new DemoFormat.Reader(file);
+            Assert.Collection(reader.Header.Roster,
+                human => Assert.Equal("Late", human.Name),
+                bot => Assert.Equal("LaterBot", bot.Name));
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Demo_RestartRotatesTheRecordingAndShutdownClosesTheNewMatch()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        DirectoryInfo dir = Directory.CreateTempSubdirectory("va-rematch-");
+        DemoRecorder? recorder = null;
+        world.Demo.StartRecording = name => recorder = DemoRecorder.CreateFile(
+            Path.Combine(dir.FullName, name + ".xgd"), new DemoHeaderInfo { MapName = world.MapName, Gametype = "dm" });
+        world.Demo.StopRecording = () => recorder!.Stop();
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: store =>
+            {
+                store.Set("sv_autodemo", "1");
+                store.Set("sv_eventlog_files", "0");
+            });
+            var entities = new Dictionary<int, VortexArena.Net.NetEntityState>();
+            recorder!.RecordTick(1f, entities);
+            string first = recorder.Path;
+            world.RestartMatch();
+            recorder.RecordTick(2f, entities);
+            string second = recorder.Path;
+            world.Shutdown();
+
+            using var before = new DemoFormat.Reader(File.OpenRead(first));
+            using var after = new DemoFormat.Reader(File.OpenRead(second));
+            Assert.Equal(1f, before.FirstServerTime);
+            Assert.Equal(2f, after.FirstServerTime);
+            Assert.Equal(1u, before.Header.FrameCount);
+            Assert.Equal(1u, after.Header.FrameCount);
+        }
+        finally
+        {
+            world.Shutdown();
+            dir.Delete(recursive: true);
+        }
+    }
+
     // ===================================================================================== map rotation
 
     [Fact]
@@ -1205,7 +1281,7 @@ public class ServerInfraTests
     {
         var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
         string? changedTo = null;
-        world.Boot("dm");
+        world.Boot("dm", applyStartupOverrides: store => store.Set("sv_autodemo", "1"));
         Cvars.Set("g_maplist", "boil dance stormkeep");
         Cvars.Set("g_maplist_shuffle", "0");
         Cvars.Set("g_maplist_votable", "6");
@@ -1228,6 +1304,7 @@ public class ServerInfraTests
 
         Assert.True(world.MapVote.Running);
         Assert.Equal(1, world.MapVote.ExpectedVoters); // only the human counts, not the 3 bots
+        Assert.True(world.Demo.Recording); // the winning snapshot and the live ballot are still being recorded
 
         int targetIdx = -1;
         for (int i = 0; i < world.MapVote.Candidates.Count; i++)
@@ -1245,6 +1322,9 @@ public class ServerInfraTests
         Assert.True(world.MapVote.Finished);
         Assert.Equal("stormkeep", changedTo);
         Assert.True(world.Time - voteCastAt < 5f, $"Solo vote should not wait for timeout; elapsed={world.Time - voteCastAt:0.0}s");
+        Assert.True(world.Demo.Recording); // the host still needs to encode this frame before the deferred map change
+        world.Shutdown();
+        Assert.False(world.Demo.Recording);
     }
 
     [Fact]

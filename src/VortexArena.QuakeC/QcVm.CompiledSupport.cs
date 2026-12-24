@@ -10,14 +10,44 @@ namespace VortexArena.QuakeC;
 public sealed partial class QcVm
 {
     private QcCompiledProgram? _compiled;
+    private ProgramCache? _programCache;
     private bool[] _stackPushedLocals = new bool[MaxStackDepth];
 
     /// <summary>When true (default, unless <c>VORTEX_QC_INTERP=1</c> or <c>QC_OPSTATS</c>), the VM
     /// compiles the loaded program to CLR IL on first execution for direct native-speed calls.</summary>
     public bool EnableCompiler { get; set; } = DefaultCompilerEnabled;
 
+    /// <summary>Keep using already-compiled functions but interpret cold paths during short offscreen draws.</summary>
+    public bool DeferCompilation { get; set; }
+
     private static readonly bool DefaultCompilerEnabled =
         !string.Equals(Environment.GetEnvironmentVariable("VORTEX_QC_INTERP"), "1", StringComparison.Ordinal);
+
+    /// <summary>
+    /// For sequential reloads (a demo seek): retain one validated program and its native code, never
+    /// the VM or its host. Not thread-safe. As with a direct load, treat the program tables as read-only.
+    /// </summary>
+    public sealed class ProgramCache
+    {
+        private byte[]? _source;
+        private ProgsFile? _program;
+        internal QcCompiledProgram? Compiled;
+
+        public QcVm CreateVm(ReadOnlySpan<byte> data, string name, int edictLimit)
+        {
+            // A server-supplied size and CRC are not an identity. Compare all bytes, even when the
+            // caller reused its download buffer, and validate every different program before use.
+            if (_program is null || !data.SequenceEqual(_source))
+            {
+                _program = ProgsFile.Load(data);
+                _source = data.ToArray();
+                Compiled = null;
+            }
+            return new QcVm(_program, name) { EdictLimit = edictLimit, _programCache = this };
+        }
+    }
+
+    internal int BuiltinSlots => _builtins.Length;
 
     private void InvalidateCompiled() => _compiled = null;
 
@@ -27,7 +57,14 @@ public sealed partial class QcVm
         return null;
 #else
         if (!EnableCompiler) return null;
-        return _compiled ??= QcCompiler.Prepare(this);
+        if (_compiled is not null) return _compiled;
+        _compiled = QcCompiler.Prepare(this);
+        if (_programCache is { } cache)
+        {
+            _compiled.ReuseCode(this, cache.Compiled);
+            cache.Compiled = _compiled;
+        }
+        return _compiled;
 #endif
     }
 
@@ -802,15 +839,14 @@ public sealed partial class QcVm
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void JitStof1(int functionIndex, int pc)
     {
-        if (Profile is not null) { JitCallBuiltin(functionIndex, 1, pc); return; }
+        if (Profile is not null || FastStrings is not { } str || !str.TryFastStof(ArgString(0), out float value))
+        {
+            JitCallBuiltin(functionIndex, 1, pc);
+            return;
+        }
         int number = -_functionInfo[functionIndex].FirstStatement;
         if (_builtinCallCounts is { } counts && (uint)number < (uint)counts.Length) counts[number]++;
-        ref int g = ref MemoryMarshal.GetArrayDataReference(_globals);
-        string text = GetString(Unsafe.Add(ref g, ProgsFile.OfsParm0));
-        float val = text.Length == 1 && (uint)(text[0] - '0') <= 9
-            ? (text[0] - '0')
-            : (float)QcSprintfNumbers.Atof(text);
-        Unsafe.As<int, float>(ref Unsafe.Add(ref g, ProgsFile.OfsReturn)) = val;
+        ReturnFloat(value);
     }
 
     [EditorBrowsable(EditorBrowsableState.Never)]

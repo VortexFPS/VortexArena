@@ -33,8 +33,7 @@ public sealed class CaptureQueue
         + "[fps=N size=WxH format=avi|mp4|ogv view=<view> script=<path.xgcs> quality=Q hashes keepavi] | list | clear | remove <n> | run";
 
     /// <summary>Run one <c>capture …</c> line (<paramref name="args"/>[0] is "capture"). Returns the reply; sets
-    /// <paramref name="run"/> when the queue should be handed to the runner (the queue is then cleared by the caller
-    /// with <see cref="Clear"/> once the runner has started).</summary>
+    /// <paramref name="run"/> when the caller should hand the queue to <see cref="StartRunner"/>.</summary>
     public string Execute(IReadOnlyList<string> args, in CaptureConsoleContext ctx, out bool run)
     {
         run = false;
@@ -69,7 +68,14 @@ public sealed class CaptureQueue
         }
     }
 
-    public void Clear() => _jobs.Clear();
+    /// <summary>Keep the queue available for another <c>capture run</c> until a runner has taken it over.</summary>
+    public string StartRunner(Func<IReadOnlyList<CaptureJob>, (bool Started, string Message)> launch)
+    {
+        var result = launch(_jobs);
+        if (result.Started)
+            _jobs.Clear();
+        return result.Message;
+    }
 
     private string Add(string verb, IReadOnlyList<string> args, in CaptureConsoleContext ctx)
     {
@@ -79,7 +85,7 @@ public sealed class CaptureQueue
             return $"usage: {Usage}";
         string output = args[2];
         var positional = new List<string>();
-        CaptureSettings s = ctx.Settings;
+        CaptureSettings s = ctx.Settings.AsDefaults();
         for (int i = 3; i < args.Count; i++)
         {
             string a = args[i];
@@ -145,6 +151,10 @@ public sealed class CaptureQueue
         };
         if (job.Validate() is { } problem)
             return $"capture: {problem}";
+        string final = job.FinalPath;
+        foreach (CaptureJob queued in _jobs)
+            if (CaptureLaunch.OutputComparer.Equals(queued.FinalPath, final))
+                return $"capture: duplicate output '{final}'";
         _jobs.Add(job);
         return $"queued clip {_jobs.Count}: {Describe(job)} (capture run to render)";
     }

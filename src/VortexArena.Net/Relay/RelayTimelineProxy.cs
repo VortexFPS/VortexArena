@@ -83,6 +83,12 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
     /// <summary>The last state applied (unextrapolated).</summary>
     public RelayTimelineState LastState => _state;
 
+    /// <summary>Independent of the optional bar: a disabled timeline still sends rate changes.</summary>
+    public float PresentationScale { get; private set; } = 1f;
+
+    /// <summary>Hold loops with the picture, except at the end of a match where keepalives will never resume.</summary>
+    public float LoopKeepaliveScale { get; private set; } = 1f;
+
     /// <summary>Count of state messages refused as older than one already applied.</summary>
     public int StaleDropped { get; private set; }
 
@@ -90,13 +96,8 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
     /// periodic states travel unreliably and changes reliably, so they can arrive out of order.</summary>
     public bool ApplyState(ushort sequence, in RelayTimelineState state)
     {
-        if (_hasSequence && !RelayTimelineWire.IsNewer(sequence, _sequence))
-        {
-            StaleDropped++;
+        if (!ApplyPresentation(sequence, state.PresentationScale, state.Terminal))
             return false;
-        }
-        _hasSequence = true;
-        _sequence = sequence;
         _state = state;
         _stateAt = _clock();
         _hasState = true;
@@ -111,12 +112,29 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
         return true;
     }
 
+    private bool ApplyPresentation(ushort sequence, float scale, bool terminal)
+    {
+        if (_hasSequence && !RelayTimelineWire.IsNewer(sequence, _sequence))
+        {
+            StaleDropped++;
+            return false;
+        }
+        _hasSequence = true;
+        _sequence = sequence;
+        PresentationScale = scale;
+        LoopKeepaliveScale = terminal ? 1f : scale;
+        return true;
+    }
+
     /// <summary>Apply a whole packet of either kind (what the client's dispatcher calls). False when malformed or
     /// stale; nothing changes then.</summary>
     public bool ApplyPacket(ReadOnlySpan<byte> packet)
     {
         switch (RelayTimelineWire.PeekKind(packet))
         {
+            case RelayTimelineWire.KindPresentation:
+                return RelayTimelineWire.TryDecodePresentation(packet, out ushort rateSeq, out float scale, out bool terminal)
+                    && ApplyPresentation(rateSeq, scale, terminal);
             case RelayTimelineWire.KindState:
                 return RelayTimelineWire.TryDecodeState(packet, out ushort seq, out RelayTimelineState s) && ApplyState(seq, s);
             case RelayTimelineWire.KindMarkers:
@@ -197,8 +215,9 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
 
     public double EarliestTime => _state.BufferStart;
 
-    /// <summary>The live edge, moved on at real time since the last message (the live picture plays at 1×).</summary>
-    public double LiveEdge => _hasState ? _state.LiveEdge + Elapsed() : 0.0;
+    /// <summary>Attached viewers see the relay's actual hold or catch-up rate. A detached
+    /// viewer's own pause or reverse must not stop extrapolation of the live edge.</summary>
+    public double LiveEdge => _hasState ? _state.LiveEdge + Elapsed() * (_state.Detached ? 1f : _state.PresentationScale) : 0.0;
 
     /// <summary>Following the live picture, or about to (a go-live scrub the relay has not answered yet).</summary>
     public bool AtLiveEdge => _hasState && (!_state.Detached || PendingLive);
@@ -239,10 +258,10 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
     /// <summary>Setting it sends <c>demo_pause</c> (a toggle on the relay) only when it would change something.</summary>
     public bool Paused
     {
-        get => _hasState && _state.Paused;
+        get => _hasState && _state.Detached && _state.Paused;
         set
         {
-            if (_hasState && value != _state.Paused)
+            if (_hasState && value != Paused)
                 _send("demo_pause");
         }
     }

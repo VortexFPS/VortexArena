@@ -14,7 +14,7 @@ namespace VortexArena.Net.Relay;
 /// <param name="LiveEdge">The shared live (delayed) instant: the end of every viewer's timeline.</param>
 /// <param name="BufferStart">The oldest instant the relay still holds (the furthest back a seek can land).</param>
 /// <param name="Speed">This viewer's rate (1 at the live edge; negative = rewinding).</param>
-/// <param name="Paused">This viewer is paused.</param>
+/// <param name="Paused">Presentation is held, either by the live clock or by the viewer.</param>
 /// <param name="Detached">This viewer is off the live edge (on a DVR playback of their own).</param>
 /// <param name="DelaySeconds">The delay in effect between the match and the live edge.</param>
 /// <param name="TickSeconds">Seconds per recorded tick (the unit of <c>demo_step</c>).</param>
@@ -25,6 +25,12 @@ public readonly record struct RelayTimelineState(double Playhead, double LiveEdg
 {
     /// <summary>How far behind the live edge the viewer is (0 when live).</summary>
     public double BehindLive => Math.Max(0.0, LiveEdge - Playhead);
+
+    /// <summary>This viewer is at the end of a finalized stream, not waiting for the feed to advance.</summary>
+    public bool Terminal { get; init; }
+
+    /// <summary>Particles and animation freeze on pause and rewind.</summary>
+    public float PresentationScale => Paused ? 0f : Math.Max(0f, Speed);
 }
 
 /// <summary>One marker tick on a relay viewer's timeline: when, and whether a person set it (a bookmark) or the
@@ -51,6 +57,8 @@ public readonly record struct RelayTimelineEvent(double Seconds, DemoMatchEvent 
 /// <list type="bullet">
 ///   <item><see cref="KindState"/>: <c>u16 sequence, u8 flags, u32 playhead ms, u32 live edge ms, u32 buffer start ms,
 ///   f32 speed, f32 delay, f32 tick seconds, u32 marker digest</c>.</item>
+///   <item><see cref="KindPresentation"/>: <c>u16 sequence, f32 presentation scale[, u8 flags]</c> on a rate change
+///   with the control bar disabled. Shares the state sequence, so an older state cannot undo a pause.</item>
 ///   <item><see cref="KindMarkers"/>: <c>u32 digest, u16 count (≤ <see cref="MaxMarkers"/>)</c>, then per marker
 ///   <c>u32 ms, u8 source, u8 kind</c>.</item>
 ///   <item><see cref="KindEvents"/> ([match events]): <c>u32 epoch, u32 first number, u16 count (≤
@@ -83,6 +91,34 @@ public static class RelayTimelineWire
     /// <summary>[match events] The incremental match-event list.</summary>
     public const byte KindEvents = 3;
 
+    public const byte KindPresentation = 4;
+
+    internal static byte[] EncodePresentation(ushort sequence, float scale, bool terminal)
+    {
+        var w = new BitWriter(terminal ? 9 : 8);
+        w.WriteByte(Control);
+        w.WriteByte(KindPresentation);
+        w.WriteUShort(sequence);
+        w.WriteFloat(scale);
+        if (terminal)
+            w.WriteByte((byte)StateFlags.Terminal);
+        return w.ToArray();
+    }
+
+    internal static bool TryDecodePresentation(ReadOnlySpan<byte> packet, out ushort sequence, out float scale, out bool terminal)
+    {
+        sequence = 0;
+        scale = 0;
+        terminal = false;
+        if (PeekKind(packet) != KindPresentation)
+            return false;
+        var r = new BitReader(packet[2..]);
+        sequence = (ushort)r.ReadUShort();
+        scale = r.ReadFloat();
+        terminal = r.Remaining > 0 && ((StateFlags)r.ReadByte() & StateFlags.Terminal) != 0;
+        return !r.BadRead && float.IsFinite(scale) && scale >= 0f && scale <= MaxSpeed;
+    }
+
     /// <summary>[match events] Most events one message carries (a backlog goes out over several broadcasts). Bounds the
     /// packet near 4 KB and what a hostile relay can make a client allocate per message.</summary>
     public const int MaxEventsPerMessage = 64;
@@ -106,6 +142,7 @@ public static class RelayTimelineWire
         None = 0,
         Paused = 1,
         Detached = 2,
+        Terminal = 4,
     }
 
     /// <summary>Encode one viewer's state. Times are clamped into the wire's range, never refused: the relay is the
@@ -116,7 +153,8 @@ public static class RelayTimelineWire
         w.WriteByte(Control);
         w.WriteByte(KindState);
         w.WriteUShort(sequence);
-        StateFlags flags = (s.Paused ? StateFlags.Paused : 0) | (s.Detached ? StateFlags.Detached : 0);
+        StateFlags flags = (s.Paused ? StateFlags.Paused : 0) | (s.Detached ? StateFlags.Detached : 0)
+            | (s.Terminal ? StateFlags.Terminal : 0);
         w.WriteByte((byte)flags);
         w.WriteULong(ToMs(s.Playhead));
         w.WriteULong(ToMs(s.LiveEdge));
@@ -261,7 +299,7 @@ public static class RelayTimelineWire
         play = Math.Clamp(play, start, live);
         var f = (StateFlags)flags;
         state = new RelayTimelineState(play, live, start, speed, (f & StateFlags.Paused) != 0,
-            (f & StateFlags.Detached) != 0, delay, tick, digest);
+            (f & StateFlags.Detached) != 0, delay, tick, digest) { Terminal = (f & StateFlags.Terminal) != 0 };
         return true;
     }
 

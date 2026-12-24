@@ -443,7 +443,11 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     public event Action<string, string, int, int, string, int>? MapChangeRequested;
 
-    private string? _pendingMap; // a requested changelevel, emitted at the end of _Process (then deferred)
+    // A pending replay owns its validated reader until cancelled or transferred to Shell.
+    // Publish the whole request together: a worker can request rotation during a console change.
+    private sealed record LevelChange(string Map, string? Gametype, PreparedReplay? Replay = null);
+    private LevelChange? _pendingChange;
+    internal event Action<PreparedReplay>? ReplayRequested;
     private ulong _mapTransitionDeadline;
 
     /// <summary>
@@ -463,12 +467,16 @@ public sealed partial class NetGame : Node3D
     {
         if (string.IsNullOrWhiteSpace(map))
             return;
-        _pendingMap = map;
-        _pendingGametype = string.IsNullOrWhiteSpace(gametype) ? null : gametype;
+        if (_relayHost is not null)
+        {
+            GD.PrintErr("[relay] cannot change maps independently of the match stream");
+            return;
+        }
+        QueueChange(new LevelChange(map, string.IsNullOrWhiteSpace(gametype) ? null : gametype));
     }
 
-    /// <summary>Gametype override for the pending changelevel; null keeps the current one.</summary>
-    private string? _pendingGametype;
+    private void QueueChange(LevelChange? change)
+        => System.Threading.Interlocked.Exchange(ref _pendingChange, change)?.Replay?.Playback.Dispose();
 
     /// <summary>The map currently being served, for commands that re-host it.</summary>
     public string CurrentMap => _map;
@@ -1138,15 +1146,7 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void StartListenServer()
     {
-        // [T63] `playdemo` hands the demo path across the Shell's listen-server reboot via the one-shot static
-        // (MapChangeRequested only carries map/gametype/bots; the fresh NetGame consumes the path here). A
-        // direct ConfigureReplay already set _replayDemoPath. A replay simulates no match of its own — the
-        // recorded entities are the content — so any inherited bot fill is dropped.
-        if (!IsReplay && PendingReplayDemo is not null)
-        {
-            _replayDemoPath = PendingReplayDemo;
-            PendingReplayDemo = null;
-        }
+        // A replay injects recorded entities instead of running a live match.
         if (IsReplay)
             _botCount = 0;
         TakeMenuReplayScript(); // [T75] the Demos menu's "Play with script", if it names this demo (NetGame.CampathMenu.cs)
@@ -4855,7 +4855,11 @@ public sealed partial class NetGame : Node3D
         }
         _musicPlayer?.TickFrame(delta);
         _viewModel?.TickFrame(delta);
-        _fullHud?.TickFrame(delta);
+        if (_fullHud is not null)
+        {
+            _fullHud.ReplayMessageScale = ReplayVisualTimeScale();
+            _fullHud.TickFrame(delta);
+        }
         _damageText?.TickFrame(delta);
         _hud?.TickFrame(delta);
         // The live radar is a sibling of the scoreboard, outside HudManager's panel list.
@@ -5009,6 +5013,7 @@ public sealed partial class NetGame : Node3D
         // late main-thread _Process this frame takes no lock. No-op when not threaded (both null).
         _serverThread?.Dispose();
         _serverThread = null;
+        QueueChange(null);
         // [T62/T76] Finalize any in-flight demo recording (seek index + patched duration, so a quit mid-match
         // still leaves a playable file) — now that no worker tick can be inside DemoSink.RecordTick.
         StopDemoRecording();
@@ -5177,12 +5182,25 @@ public sealed partial class NetGame : Node3D
         // its own animation, and the handshake state machine doesn't matter yet (no _client).
         if (!_readyComplete)
             return;
+        // Movie Maker has already been mixing through a variable number of loading frames.
+        // Start both simulation and capture on a mixer block boundary, before either clock runs.
+        if (VideoCaptureHook.Active && _capturePlan is null && _demoPlayback is not null
+            && !VideoCaptureHook.AtAudioBoundary())
+            return;
 
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.process")) // [profiling] whole-method cost
             ProcessNetGameCore(delta);
 
         if (!_shutDown && !_dedicatedNoClient && !_connectFailed)
+        {
+            // Cull from the pose being presented, not the previous room on a camera cut.
+            _cameraHost?.TickFrame(delta);
+            if (_demoPlayback is not null)
+                CampathFrame();
+            else if (LiveDirectorDrivesCamera)
+                SyncLiveDirectorViewedBody();
             PumpManagedChildren(delta);
+        }
     }
 
     private void ProcessNetGameCore(double delta)
@@ -5257,7 +5275,8 @@ public sealed partial class NetGame : Node3D
         // (which ALL CSQC animation reads) by movevars_timescale, so a slowmo/paused sim slows/freezes the
         // client visuals in lockstep instead of leaving them running on wall clock.
         VortexArena.Game.Client.ClientRenderTime.Scale = slowmo * ReplayVisualTimeScale(); // [T76] visuals follow the demo playhead
-        VortexArena.Game.Client.ClientRenderTime.LoopKeepaliveScale = _demoPlayback?.LoopKeepaliveScale ?? 1f; // [T78]
+        VortexArena.Game.Client.ClientRenderTime.LoopKeepaliveScale =
+            _demoPlayback?.LoopKeepaliveScale ?? _client?.RelayTimeline?.LoopKeepaliveScale ?? 1f;
 
         DriveReplay(dt); // [T63/T76] advance the demo playhead; crossed events go out after the snapshot (NetGame.Replay.cs)
 
@@ -5987,10 +6006,6 @@ public sealed partial class NetGame : Node3D
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.camera"))
                 UpdateCamera(dt);
         }
-        else if (LiveDirectorDrivesCamera)
-        {
-            SyncLiveDirectorViewedBody(); // [T77] UpdateCamera is skipped: the director's IsFirstPerson decides
-        }
 
         UpdateLocalDebugLabels(_renderClock, slowmo > 0f);
 
@@ -6227,7 +6242,7 @@ public sealed partial class NetGame : Node3D
 
     private void DispatchPendingMapChange()
     {
-        if (_pendingMap is not { } map)
+        if (System.Threading.Volatile.Read(ref _pendingChange) is null)
             return;
         // Leave the old ENet host ticking so reliable transition packets can be retransmitted before close.
         if (_mapTransitionDeadline == 0 && _server is { } server
@@ -6240,9 +6255,20 @@ public sealed partial class NetGame : Node3D
         if (Time.GetTicksMsec() < _mapTransitionDeadline) // capture-audit: map-change hand-off delay
             return;
         _mapTransitionDeadline = 0;
-        _pendingMap = null;
-        string gametype = _pendingGametype ?? CurrentGametype();
-        _pendingGametype = null;
+        LevelChange change = System.Threading.Interlocked.Exchange(ref _pendingChange, null)!;
+        if (change.Replay is { } replay)
+        {
+            Callable.From(() =>
+            {
+                if (!_shutDown && ReplayRequested is { } start)
+                    start(replay);
+                else
+                    replay.Playback.Dispose();
+            }).CallDeferred();
+            return;
+        }
+        string map = change.Map;
+        string gametype = change.Gametype ?? CurrentGametype();
         int bots = _serverWorld is { } world && !world.HasMapTempSetting("bot_number")
             ? world.Clients.BotCount : _botCount;
         int skill = _botSkill;
@@ -6254,7 +6280,11 @@ public sealed partial class NetGame : Node3D
             campId = _serverWorld.Services.Cvars.GetString("_campaign_name");
             campIdx = (int)_serverWorld.Services.Cvars.GetFloat("_campaign_index");
         }
-        Callable.From(() => MapChangeRequested?.Invoke(map, gametype, bots, skill, campId, campIdx)).CallDeferred();
+        Callable.From(() =>
+        {
+            if (!_shutDown)
+                MapChangeRequested?.Invoke(map, gametype, bots, skill, campId, campIdx);
+        }).CallDeferred();
     }
 
     // ---- cl_frame_governor (r16): adaptive frame pacing — "reliable frame time while the rate varies" ---
@@ -7258,8 +7288,8 @@ public sealed partial class NetGame : Node3D
         // Free-fly observer gate for the physics/strafehud "even observing" show-modes (hud_panel_<id> 1/3 hide
         // while observing, 2/4 keep showing). QC spectatee_status == -1 → IsObserving (not following anyone).
         _fullHud.Observing = _client.IsObserving;
-        if (_client.MatchIntermission)
-            t.IntermissionTime = _client.LatestServerTime;
+        // Seeking back out of a recorded intermission returns the panel to its live clock.
+        t.IntermissionTime = _client.MatchIntermission ? _client.LatestServerTime : 0;
     }
 
     /// <summary>Feed the HUD's <c>hud_dynamic_follow</c> effect (QC <c>Hud_Dynamic_Frame</c> follow block) the
@@ -7552,13 +7582,13 @@ public sealed partial class NetGame : Node3D
         rt.RaceNextBestName = hud.NextBestName;
         rt.RaceMyBestTime = hud.MyNextBestTime;
         rt.RacePenaltyAccumulator = hud.PenaltyAccumulator * 10f;   // the panel reads tenths
-        bool penalty = hud.PenaltyTime > 0f && now - hud.PenaltyTime < 2.0;
+        bool penalty = hud.PenaltyTime != 0f && now - hud.PenaltyTime < 2.0;
         rt.RacePenaltyTime = penalty ? hud.PenaltySeconds * 10f : 0f;
         rt.RacePenaltyEventTime = hud.PenaltyTime;
         rt.RacePenaltyReason = hud.PenaltyReason;
-        // The panel shows the frozen split while RaceCheckpointTime > 0, so it is fed only inside the 2 s window (QC
+        // The panel shows the frozen split while RaceCheckpointTime != 0, so it is fed only inside the 2 s window (QC
         // racetimer.qc: a = bound(0, 2-(time-race_checkpointtime))); after it the running clock comes back.
-        rt.RaceCheckpointTime = hud.LastCheckpointTime > 0f && now - hud.LastCheckpointTime < 2.0 ? hud.LastCheckpointTime : 0.0;
+        rt.RaceCheckpointTime = hud.LastCheckpointTime != 0f && now - hud.LastCheckpointTime < 2.0 ? hud.LastCheckpointTime : 0.0;
         rt.RaceCheckpoint = hud.LastCheckpoint;
         rt.RaceTime = hud.LastSplit;
         rt.RaceCheckpointSpeed = hud.LastSpeed;
@@ -7591,7 +7621,7 @@ public sealed partial class NetGame : Node3D
     private const double RaceMedalSeconds = 5.0; // QC race_status_time = time + 5
 
     private static bool RaceMedalShows(VortexArena.Net.ModeHud hud, double now)
-        => hud.MedalStatus >= 0 && hud.MedalTime > 0f && now < hud.MedalTime + RaceMedalSeconds;
+        => hud.MedalStatus >= 0 && hud.MedalTime != 0f && now < hud.MedalTime + RaceMedalSeconds;
 
     private VortexArena.Net.ModeHud? _lastFedRaceHud;
 

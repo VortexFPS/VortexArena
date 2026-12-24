@@ -23,12 +23,11 @@ public sealed partial class NetGame : Node3D
     private ScriptedDirector? _campathDirector;
     private Lazy<DemoTimeEntitySampler>? _campathSampler;
     private NativeCampathHost? _campathHost;
-    private CampathDriver? _campathDriver;
     private int _campathHiddenBody;
     private string? _campathRestoreDirector;
 
     /// <summary>
-    /// [T75] Register the scripted director on the replay camera host and add the per-frame driver after the host.
+    /// [T75] Register the scripted director on the replay camera host.
     /// Replay only (a live match has no demo time).
     /// </summary>
     private void SetupCampath(CameraDirectorHost host)
@@ -51,8 +50,6 @@ public sealed partial class NetGame : Node3D
         director.UseDirectorsOf(host.Core);
         host.Core.Register(director);
         _campathDirector = director;
-        _campathDriver = new CampathDriver { Name = "CampathDriver", Tick = CampathFrame };
-        AddChild(_campathDriver); // after the host: it reads the pose the host presented this frame
         ConsumePendingReplayScript(); // [T75 part 2] the Demos menu's "Play with script" (NetGame.CampathMenu.cs)
     }
 
@@ -90,6 +87,7 @@ public sealed partial class NetGame : Node3D
     /// script shot sits inside (UpdateCamera, which normally decides that, does not run in a replay).</summary>
     private void CampathFrame()
     {
+        using var scope = VortexArena.Common.Diagnostics.Prof.Sample("campath");
         if (_cameraHost is not { } host || _demoPlayback is null)
             return;
         if (_campath.Recording)

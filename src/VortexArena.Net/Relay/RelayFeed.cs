@@ -19,6 +19,16 @@ public static class RelayFeed
     /// <summary>Bytes in a Frame message before its payload (id, type, tick, time).</summary>
     public const int FrameOverheadBytes = 1 + 1 + 4 + 4;
 
+    // A State with just channel zero ends a keyframe's sticky set. Older readers ignore that
+    // channel; new relays consume the fence without putting it in the buffer or the recording.
+    internal const byte KeyframeEnd = 0;
+
+    internal static void WriteKeyframeEnd(BitWriter w, ReadOnlySpan<byte> keyframe)
+    {
+        var stamp = new BitReader(keyframe[2..]); // after the message id and frame type
+        WriteFrame(w, DemoFrameType.State, stamp.ReadULong(), stamp.ReadFloat(), [KeyframeEnd]);
+    }
+
     public static void WriteFrame(BitWriter w, DemoFrameType type, uint tick, float serverTime, ReadOnlySpan<byte> payload)
     {
         w.WriteByte((byte)RelayMessageId.Frame);

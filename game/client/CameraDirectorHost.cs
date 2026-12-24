@@ -10,9 +10,8 @@
 //   - live spectating on a normal server (and a relay viewer, which is a live connection), targeting the game's
 //     own first-person camera while `cl_camera_director` names a director and the local client is observing.
 //
-// It is its own node, after NetGame in the tree, so it processes after NetGame._Process has advanced the render
-// clock and the client entity table for the frame, and its cost shows as its own profiler line ("camhost",
-// registered in FrameProfiler.TopLevelNodeScopes) instead of hiding in ng.process.
+// NetGame pumps this node after advancing the render clock and entity table, before camera-dependent
+// visibility and HUD work. It has its own profiler line ("camhost") outside ng.process.
 using System;
 using Godot;
 using VortexArena.Common.Diagnostics;
@@ -149,7 +148,7 @@ public sealed partial class CameraDirectorHost : Node
         Core.StartBlend(SwitchBlendSeconds);
     }
 
-    public override void _Process(double delta)
+    internal void TickFrame(double delta)
     {
         using var _prof = Prof.Sample(ProfScope);
         float dt = (float)delta;

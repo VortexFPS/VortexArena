@@ -196,8 +196,15 @@ public sealed class ModeHud
 
     private static int ClampCheckpoint(int cp) => cp is < 0 or > NoCheckpoint ? NoCheckpoint : cp;
 
-    /// <summary>0 is "none", not a time.</summary>
-    private static float Move(float time, double offset) => time == 0f ? 0f : (float)(time + offset);
+    // A seek can put the beginning of a lap before the viewer's clock origin. Only
+    // zero means absent; keep a real crossing at exactly the origin distinguishable.
+    private static float Move(float time, double offset)
+    {
+        if (time == 0f)
+            return 0f;
+        float moved = (float)(time + offset);
+        return moved == 0f ? 0.000001f : moved;
+    }
 }
 
 /// <summary>

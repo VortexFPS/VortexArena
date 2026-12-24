@@ -1,4 +1,5 @@
 using VortexArena.Net.Demo;
+using VortexArena.Net.Replay;
 
 namespace VortexArena.Net.Capture;
 
@@ -48,6 +49,51 @@ public static class CaptureAssetScan
 
     /// <summary>The most recorded ticks a scan walks (an hour at 72 Hz); a longer clip scans its first hour.</summary>
     public const int MaxSteps = 72 * 3600;
+
+    /// <summary>Find a roster player on the first captured frame that has one (or the requested player).
+    /// Sample the movie clock, not pre-roll, the exclusive end or a spawn between movie frames. The common
+    /// case takes one copy; the same private playback is then re-seeked for the asset pass.</summary>
+    internal static int FindFollowTarget(DemoPlayback playback, CaptureRenderJob job, int requested)
+    {
+        var roster = playback.Header.Roster;
+        if (roster.Count == 0)
+            return 0;
+        var clock = new FixedStepClock(job.Start, job.Fps);
+        int frames = FixedStepClock.FramesIn(Math.Min(job.End, playback.Duration) - job.Start, job.Fps);
+        playback.Interpolate = false;
+        if (!playback.Seek(job.Start))
+            throw new InvalidDataException("could not seek to the start of the clip");
+        playback.SetSpeed(1f);
+        playback.Paused = false;
+        var entities = new Dictionary<int, NetEntityState>();
+        for (int frame = 0; frame < frames; frame++)
+        {
+            if (frame >= MaxSteps)
+                throw new InvalidDataException($"no eligible player found in the first {MaxSteps} capture frames");
+            if (frame > 0)
+                playback.AdvanceTo(clock.TimeAt(frame));
+            playback.ClearPendingEvents();
+            entities.Clear();
+            playback.CopyEntities(entities, 0f);
+            if (requested != 0)
+            {
+                if (entities.TryGetValue(requested, out var target) && target.Kind == NetEntityKind.Player)
+                    return requested;
+                continue;
+            }
+            int first = 0;
+            foreach (DemoRosterEntry entry in roster)
+            {
+                int id = DemoPlayback.RemapId(entry.NetId);
+                if (ReplayFollowWire.IsFollowableId(id) && (first == 0 || id < first)
+                    && entities.TryGetValue(id, out var body) && body.Kind == NetEntityKind.Player)
+                    first = id;
+            }
+            if (first != 0)
+                return first;
+        }
+        return 0;
+    }
 
     /// <summary>Scan <paramref name="playback"/> (a fresh one: it is seeked and played) from <paramref name="from"/> to
     /// <paramref name="to"/> demo seconds.</summary>

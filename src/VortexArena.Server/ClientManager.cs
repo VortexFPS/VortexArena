@@ -58,6 +58,13 @@ public sealed class ClientManager
         /// </summary>
         public bool MustPlay { get; set; }
 
+        // Only the initial observer owns a reservation. A later elimination or admin demotion
+        // doesn't reserve a second seat for a player who already entered the match.
+        internal bool EnteredPlay { get; set; }
+        internal bool PendingSeat => MustPlay && !EnteredPlay && Player.IsObserver;
+        internal int RequiredJoinFailures;
+        internal float NextRequiredJoin;
+
         /// <summary>[T80] Holds one of the <c>maxplayers</c> seats. Watch-only spectators do not: they connect
         /// through a separate reserve (<c>sv_maxspectators</c>), so a stranger who came to watch never blocks
         /// a player's seat, a bot's slot or the browser's free-slot count.</summary>
@@ -328,6 +335,8 @@ public sealed class ClientManager
         p.MoveType = MoveType.None;
         p.Solid = Solid.Not;
         p.TakeDamage = DamageMode.No;
+        if (WatchOnly)
+            UpdateObserverFlight(p);
 
         // QC ClientConnect tail: the §5 connect hooks (ban enforce, event log, stats, anticheat, timeout).
         OnClientConnect?.Invoke(p);
@@ -392,6 +401,8 @@ public sealed class ClientManager
             p.IsObserver = true;
             return false;
         }
+        if (!p.IsBot && InfoOf(p) is { } joined)
+            joined.EnteredPlay = true;
         if (clanArenaRoundReset)
             return true;
 
@@ -420,8 +431,21 @@ public sealed class ClientManager
     /// (the listen host's autojoin, +jump, <c>join</c>, a team pick).</summary>
     public bool WatchOnly { get; set; }
 
+    /// <summary>QC PlayerPreThink: free observers fly even when a replay host skips all join logic.
+    /// Re-evaluate the client's clip preference without disturbing cameras that own another move type.</summary>
+    public void UpdateObserverFlight(Player p)
+    {
+        if (!p.IsObserver || p.Spectatee is not null || p.MoveType is not (MoveType.Noclip or MoveType.FlyWorldOnly or MoveType.None))
+            return;
+        bool clip = EditorFreeFlyNoclip != true && ClippedSpectatingProvider?.Invoke(p) == true;
+        p.MoveType = clip ? MoveType.FlyWorldOnly : MoveType.Noclip;
+    }
+
     /// <summary>QC <c>MIN_SPEC_TIME</c> (server/client.qh:403): the minimum observer dwell before a join is allowed.</summary>
     public const float MinSpecTime = 1f;
+
+    // The initial attempt plus five one-second retries for a transient gate or missing spawn point.
+    private const int MaxRequiredJoinAttempts = 6;
 
     /// <summary>
     /// QC <c>joinAllowed</c> (server/client.qc:2258), reduced core: a client may join once it has observed for at
@@ -510,14 +534,36 @@ public sealed class ClientManager
     /// <param name="jumpHeld">QC PHYS_INPUT_BUTTON_JUMP this tick.</param>
     /// <param name="attackHeld">QC PHYS_INPUT_BUTTON_ATCK this tick (cycle to the next spectatee).</param>
     /// <param name="attack2Held">QC PHYS_INPUT_BUTTON_ATCK2 this tick (drop back to free-fly observing).</param>
-    public void ObserverOrSpectatorThink(Player p, bool jumpHeld, bool attackHeld, bool attack2Held = false)
+    /// <returns>False if the client is no longer on the roster and its transport should close.</returns>
+    public bool ObserverOrSpectatorThink(Player p, bool jumpHeld, bool attackHeld, bool attack2Held = false)
     {
         ClientInfo? info = InfoOf(p);
-        if (info is null || !info.IsConnected || !p.IsObserver)
-            return;
+        if (info is null || !info.IsConnected)
+            return false;
+        if (!p.IsObserver)
+            return true;
 
         float now = Now;
         bool withinGrace = now < info.JoinTime + MinSpecTime; // QC: time < jointime + MIN_SPEC_TIME
+
+        // A reserved player is not a free-fly/follow spectator. Drive this before spectator controls
+        // and their early returns, independently of button presses and the ordinary autojoin latch.
+        // ServerNet holds this think while a required mod downloads, so that wait costs no attempts.
+        if (info.PendingSeat)
+        {
+            if (withinGrace || now < info.NextRequiredJoin)
+                return true;
+            p.AutoJoinChecked = 1;
+            if (JoinAllowed(p, now) && Join(p))
+                return true;
+            if (++info.RequiredJoinFailures >= MaxRequiredJoinAttempts)
+            {
+                ClientDisconnect(p);
+                return false;
+            }
+            info.NextRequiredJoin = now + 1f;
+            return true;
+        }
 
         // QC ObserverOrSpectatorThink: +jump = JOIN. FL_JUMPRELEASED gates it so a HELD key fires once. (Unlike
         // the older port, +attack no longer joins — it cycles the spectatee, matching QC; the listen-server
@@ -537,7 +583,7 @@ public sealed class ClientManager
                 if (JoinAllowed(p, now))
                 {
                     Join(p);
-                    return;
+                    return true;
                 }
                 // inside the grace window: keep trying (QC autojoin_checked = -1) so the queued press lands.
                 p.AutoJoinChecked = -1;
@@ -592,49 +638,25 @@ public sealed class ClientManager
             SpectateNext(p);
             if (p.Spectatee is null)
                 p.MoveType = MoveType.None;
-            return;
+            return true;
         }
 
-        // QC PlayerPreThink free-fly branch (server/client.qc:2588-2593): a NOT-following (free-fly) spectator's
-        // movetype is recomputed each tick from its per-client cl_clippedspectating preference —
-        // `wouldclip ? MOVETYPE_FLY_WORLDONLY : MOVETYPE_NOCLIP`. The Base default (cl_clippedspectating 0) is
-        // NOCLIP (pass through walls); the port previously hardcoded FLY_WORLDONLY (always clipped), the opposite.
-        // Honor the replicated cvar here so a spectator who sets it gets the right collision behaviour. (The QC
-        // momentary +use toggle is a transient cosmetic override and is not modelled; the persistent preference is.)
-        // MoveType.None is included deliberately: a client that has connected but not yet joined sits at
-        // MOVETYPE_NONE (see ClientConnect), and this gate previously only PROMOTED an observer that was
-        // already flying — so a never-joining client stayed frozen in place forever. That was invisible while
-        // every client auto-joined within a second of connecting, and total in the editor gametype, where
-        // nobody ever joins. QC gives a connecting observer the free-fly movetype in PutObserverInServer
-        // (client.qc:261) precisely so a spectator can move before/without joining.
-        if (p.Spectatee is null && p.MoveType is MoveType.Noclip or MoveType.FlyWorldOnly or MoveType.None)
-        {
-            // The EDITOR always flies free. cl_clippedspectating is a spectator-watching preference; a mapper
-            // needs to pass through the geometry they are editing (and to get back out of a brush they just
-            // moved around themselves), so the editor gametype ignores it.
-            bool wouldClip = EditorFreeFlyNoclip is null or false
-                ? ClippedSpectatingProvider?.Invoke(p) ?? false
-                : false;
-            p.MoveType = wouldClip ? MoveType.FlyWorldOnly : MoveType.Noclip;
-        }
+        UpdateObserverFlight(p);
 
         // QC PlayerPreThink delayed autojoin (server/client.qc:2708): a REAL client that hasn't joined autojoins
         // once MIN_SPEC_TIME has elapsed, UNLESS sv_spectate / g_campaign hold it as a spectator. (g_maxping /
         // forced-team gates are deferred.) Bots autojoined at connect so this is the human path.
         if (p.IsBot || p.AutoJoinChecked > 0 || withinGrace)
-            return;
+            return true;
 
         bool earlyJoinRequested = p.AutoJoinChecked < 0; // QC: a queued press during the grace window
         // QC holds an unjoined real client as a spectator while sv_spectate OR g_campaign is set; the listen
         // server clears the former (sv_spectate 0) and, for a single-player campaign, opts the host out of the
         // latter so it spawns straight into the level instead of spectating it (CampaignHostAutojoin).
         bool campaignHold = Api.Cvars.GetFloat("g_campaign") != 0f && !CampaignHostAutojoin;
-        ClientInfo? access = InfoOf(p);
         bool spectateOnly = (Api.Services is not null
             && (Api.Cvars.GetFloat("sv_spectate") != 0f || campaignHold))
-            || access?.SpectatorOnly == true; // [T80] held for the whole connection, no autojoin retries
-        if (access?.MustPlay == true)
-            spectateOnly = false; // [T80] a server with no spectators: into the match, retrying until it lands
+            || info.SpectatorOnly; // [T80] held for the whole connection, no autojoin retries
         // QC: autojoin unless held as a spectator (sv_spectate / g_campaign). Not gated on warmup (joinable).
         if (earlyJoinRequested || !spectateOnly)
         {
@@ -650,6 +672,7 @@ public sealed class ClientManager
             else if (!spectateOnly)
                 p.AutoJoinChecked = -1; // QC: keep trying for MIN_SPEC_TIME (brief blockers)
         }
+        return true;
     }
 
     /// <summary>
@@ -803,7 +826,8 @@ public sealed class ClientManager
         ClientInfo? info = InfoOf(p);
         if (info is not null)
         {
-            info.JoinTime = Now;                 // restart the MIN_SPEC_TIME dwell before a re-join
+            if (!info.PendingSeat)
+                info.JoinTime = Now;             // restart MIN_SPEC_TIME only for a re-join
             info.SpecNextReleased = true;
             info.SpecFreeflyReleased = true;
         }

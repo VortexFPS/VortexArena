@@ -221,8 +221,14 @@ public sealed record CaptureSettings
 
     public CaptureSize Size { get; init; }
 
-    /// <summary>The container wanted. <c>null</c> = from the output file's extension, else <see cref="CaptureFormat.Mp4"/>.</summary>
+    /// <summary>Explicit option on this clip; unlike a default it must agree with the file extension.</summary>
     public CaptureFormat? Format { get; init; }
+
+    /// <summary>Inherited format for outputs with no extension.</summary>
+    public CaptureFormat DefaultFormat { get; init; } = CaptureFormat.Mp4;
+
+    internal CaptureSettings AsDefaults()
+        => Format is { } f ? this with { DefaultFormat = f, Format = null } : this;
 
     public CaptureView View { get; init; } = CaptureView.Auto;
 
@@ -253,10 +259,9 @@ public sealed record CaptureSettings
 
     public const int MinFps = 1, MaxFps = 240;
 
-    /// <summary>The format a given output path ends up as: the explicit <see cref="Format"/>, else the path's
-    /// extension, else mp4 (spec §4: the most portable default, degrading to AVI without ffmpeg).</summary>
+    /// <summary>The extension and any explicit per-clip format take precedence over inherited settings.</summary>
     public CaptureFormat ResolveFormat(string outputPath)
-        => Format ?? CaptureFormats.FromPath(outputPath) ?? CaptureFormat.Mp4;
+        => Format ?? CaptureFormats.FromPath(outputPath) ?? DefaultFormat;
 
     /// <summary>Range checks every field; returns the first problem, or null.</summary>
     public string? Validate()
@@ -290,6 +295,8 @@ public sealed record CaptureJob
     public CaptureSettings Settings { get; init; } = new();
 
     public CaptureFormat Format => Settings.ResolveFormat(Output);
+
+    internal string FinalPath => CaptureLaunch.OutputPath(Output, Format);
 
     public string? Validate()
     {

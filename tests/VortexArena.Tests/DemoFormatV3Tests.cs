@@ -103,6 +103,24 @@ public partial class DemoFormatV3Tests
     // =====================================================================================
 
     [Fact]
+    public void Movie_Frames_Sharing_A_Server_Tick_Have_Distinct_Entity_And_Camera_Samples()
+    {
+        using MemoryStream ms = Record(72);
+        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        var entities = new Dictionary<int, NetEntityState>();
+        for (int frame = 0; frame < 60; frame++)
+        {
+            double target = frame / 120.0;
+            float stamp = (float)(Math.Floor(target * 64) / 64);
+            pb.AdvanceTo(target);
+            entities.Clear();
+            pb.CopyEntities(entities, stamp);
+            Assert.Equal(target, pb.DemoSecondsAtReplayTime(stamp), 5);
+            Assert.Equal((float)(target * TickRate * 4), entities[Replay(1)].Origin.X, 2);
+        }
+    }
+
+    [Fact]
     public void V3_Header_RoundTrips_Kind_Recorder_And_MapHash()
     {
         DemoHeaderInfo h = Header();
@@ -438,8 +456,7 @@ public partial class DemoFormatV3Tests
         Assert.Equal("(team) Bob^7: go", DemoEventIndex.ReadChatLine(lines[1].Packet));
         Assert.Equal(2.0f, lines[1].AgeSeconds, 2);
 
-        // Chat rebuilds over con_chattime (ChatRebuildSeconds, 30 s by default), not the 5 s notification window: a
-        // line 5.2 s old is still on screen on first playback, so it is after the seek too.
+        // A line 5.2 s old is still on screen on first playback, so it is after the seek too.
         pb.Seek(136 * TickDt + 4.7);
         Assert.Equal(2, LastMarker(pb).Rebuild.Count(r => r.Packet[0] == DemoEventIndex.ControlReplayChat));
 
@@ -465,7 +482,15 @@ public partial class DemoFormatV3Tests
         using var pb = new DemoPlayback(ms, leaveOpen: true);
         Assert.Equal(30.0, pb.ChatRebuildSeconds);
 
-        // 20 s later: the chat line is still inside con_chattime (age 20 s); the kill-feed bundle is not inside 5 s.
+        // A kill is still visible seven seconds later and during the Luma fade.
+        foreach (double age in new[] { 7.0, 12.5 })
+        {
+            pb.Seek(100 * TickDt + age);
+            ReplayRebuildRecord kill = Assert.Single(LastMarker(pb).Rebuild, r => r.Packet[0] == DemoEventIndex.ControlReliableBundle);
+            Assert.Equal(age, kill.AgeSeconds, 2);
+        }
+
+        // 20 s later only the chat line remains visible.
         pb.Seek(100 * TickDt + 20.0);
         ReplayDiscontinuityMarker m = LastMarker(pb);
         ReplayRebuildRecord chat = Assert.Single(m.Rebuild, r => r.Packet[0] == DemoEventIndex.ControlReplayChat);
@@ -613,10 +638,8 @@ public partial class DemoFormatV3Tests
         Assert.Equal((float)(12.5 + offset), DemoStateIndex.MatchStateGameStart(rebased), 3);
         Assert.Equal(packet[5..], rebased[5..]);
 
-        // "Not started" (0) stays 0.
-        byte[] zero = (byte[])packet.Clone();
-        Array.Clear(zero, 1, 4);
-        Assert.Equal(0f, DemoStateIndex.MatchStateGameStart(DemoStateIndex.RebaseMatchState(zero, 99.0)));
+        // Zero-delay matches start at the origin of the server clock.
+        Assert.Equal(99f, DemoStateIndex.MatchStateGameStart(DemoStateIndex.RebaseMatchState(MatchStatePacket(0f), 99.0)));
     }
 
     [Fact]

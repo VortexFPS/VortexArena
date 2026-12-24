@@ -232,6 +232,61 @@ public class RelayViewersTests
     }
 
     [Fact]
+    public void A_Moving_Dvr_Cursor_Crossing_The_Evicted_Boundary_Continues_Decoding()
+    {
+        DemoHeaderInfo header = Header();
+        header.TickRate = 10f;
+        var buffer = new RelayFrameBuffer(header);
+        var enc = new DemoFrameEncoder(new RelayBufferTests.BufferOutput(buffer), header.TickRate, 2f);
+        for (int t = 0; t <= 80; t++)
+            enc.RecordTick(t / header.TickRate, SceneAt(t, 81));
+        using var viewers = new RelayViewers(buffer, new RelayLiveClock());
+        viewers.Tick(0);
+        IReplayTimeline timeline = viewers.TimelineFor(1);
+        Assert.True(timeline.Seek(1.85));
+        timeline.SetSpeed(1);
+        var dvr = (DemoPlayback)viewers.PrivateSourceFor(1)!;
+        dvr.Interpolate = false;
+        Drain(dvr);
+        buffer.Trim(6, long.MaxValue);
+        Assert.Equal(2, dvr.MinPlayhead);
+        viewers.Tick(0.2); // now past 2 s, even though the old next frame (1.9 s) was evicted
+        viewers.Tick(0.25);
+        Assert.Equal(2.3, timeline.Time, 6);
+        AssertSameSet(SceneAt(23, 81), Sample(dvr));
+        Assert.Equal(1, CountMarkers(Drain(dvr)));
+    }
+
+    [Fact]
+    public void Attached_Viewers_Are_Told_About_Holds_And_Catchup_Without_Pausing_Dvr()
+    {
+        var rig = new Rig(delay: 1);
+        rig.Run(5);
+        IReplayTimeline live = rig.Viewers.TimelineFor(1);
+        IReplayTimeline dvr = rig.Viewers.TimelineFor(2);
+        Assert.True(dvr.Seek(1));
+        dvr.SetSpeed(0.5f);
+        rig.Clock.Delay = 3;
+        rig.Run(1);
+        Assert.True(rig.Viewers.TryGetTimelineState(1, 0, out var holding));
+        Assert.True(holding.Paused && !holding.Detached);
+        Assert.False(live.Paused);
+        Assert.True(rig.Viewers.MatchClockFrozen);
+        Assert.True(rig.Viewers.TryGetTimelineState(2, 0, out var privateState));
+        Assert.True(privateState.Detached && !privateState.Paused);
+        Assert.Equal(0.5f, privateState.Speed);
+        Assert.Equal(1.5, dvr.Time, 4);
+
+        rig.Clock.CatchupRate = 1.25;
+        rig.Clock.Delay = 0;
+        rig.Run(0.5);
+        Assert.True(rig.Viewers.TryGetTimelineState(1, 0, out var catchingUp));
+        Assert.False(catchingUp.Paused || live.Paused || rig.Viewers.MatchClockFrozen);
+        Assert.Equal(1.25f, catchingUp.Speed);
+        Assert.Equal(live.Speed, catchingUp.Speed);
+    }
+
+    [Fact]
     public void Pause_Before_The_Delay_Has_Elapsed_Is_Refused_With_A_Reason()
     {
         var rig = new Rig(delay: 30);

@@ -1,3 +1,5 @@
+using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
@@ -230,6 +232,142 @@ public class DemoFormatTests
         Assert.NotEmpty(set);
     }
 
+    [Theory]
+    [InlineData(-1)] // the final keyframe itself is incomplete
+    [InlineData(1)]  // partial magic
+    [InlineData(8)]  // count but no entries
+    [InlineData(15)] // first entry cut
+    [InlineData(39)] // last entry cut
+    public void Patched_File_Cut_During_Finish_Seeks_Only_Through_Complete_Frames(int cut)
+    {
+        using var ms = new MemoryStream();
+        long index;
+        var first = new Dictionary<int, NetEntityState> { [1] = Player(1, Vector3.Zero) };
+        var middle = new Dictionary<int, NetEntityState> { [1] = Player(1, Vector3.UnitX) };
+        using (var writer = new DemoFormat.Writer(ms, Header(), leaveOpen: true))
+        {
+            writer.WriteKeyframe(0, 10, first);
+            writer.WriteSnapshotDelta(72, 11, middle, first);
+            writer.WriteKeyframe(144, 12, first);
+            index = ms.Position;
+        }
+        ms.SetLength(index + cut);
+        BinaryPrimitives.WriteSingleLittleEndian(ms.GetBuffer().AsSpan(22), 999f); // stale header patch
+        ms.Position = 0;
+        using var reader = new DemoFormat.Reader(ms, leaveOpen: true);
+        using var pb = new DemoPlayback(reader);
+        float duration = cut < 0 ? 1f : 2f;
+        Assert.Equal(duration, pb.DurationSeconds);
+        Assert.Equal(duration, pb.Header.DurationSeconds);
+        Assert.Equal(cut < 0 ? 1 : 2, reader.Keyframes.Count);
+        Assert.True(pb.Seek(999));
+        Assert.True(pb.EndReached);
+        AssertSetsEqual(cut < 0 ? middle : first, Sample(pb), DemoFormat.ReplayPlayerIdOffset);
+        Assert.True(pb.Seek(0));
+        AssertSetsEqual(first, Sample(pb), DemoFormat.ReplayPlayerIdOffset);
+    }
+
+    [Theory]
+    [InlineData(-1)] // header pointer ends inside the first keyframe
+    [InlineData(0)]  // damage the starting index entry
+    [InlineData(1)]  // an interior entry is checked lazily on seek
+    [InlineData(2)]  // the tail anchor determines the duration
+    public void Damaged_InRange_Index_Offsets_Recover_Intact_Frames(int entry)
+    {
+        using var ms = new MemoryStream();
+        var offsets = new long[3];
+        long index;
+        using (var writer = new DemoFormat.Writer(ms, Header(), leaveOpen: true))
+        {
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                offsets[i] = ms.Position;
+                writer.WriteKeyframe((uint)i, 10 + i, new Dictionary<int, NetEntityState>
+                    { [1] = Player(1, new Vector3(i, 0, 0)) });
+            }
+            index = ms.Position;
+        }
+        int field = entry < 0 ? 26 : (int)index + 8 + 16 * entry + 8;
+        BinaryPrimitives.WriteInt64LittleEndian(ms.GetBuffer().AsSpan(field), offsets[Math.Max(0, entry)] + 1);
+        ms.Position = 0;
+        using var pb = new DemoPlayback(ms);
+        Assert.Equal(2f, pb.DurationSeconds);
+        Assert.Equal(2f, pb.Header.DurationSeconds);
+        for (int i = 0; i < offsets.Length; i++)
+        {
+            Assert.True(pb.Seek(i));
+            Assert.Equal(i, Sample(pb)[DemoPlayback.RemapId(1)].Origin.X);
+        }
+    }
+
+    [Fact]
+    public void Failed_Seek_Preserves_The_Playable_Frame_And_Queued_Events()
+    {
+        using var ms = new MemoryStream();
+        var first = new Dictionary<int, NetEntityState> { [1] = Player(1, Vector3.Zero) };
+        var next = new Dictionary<int, NetEntityState> { [1] = Player(1, Vector3.UnitX) };
+        byte[] packet = { 9, 1, 2, 3 };
+        using (var writer = new DemoFormat.Writer(ms, Header(), leaveOpen: true))
+        {
+            writer.WriteKeyframe(0, 10, first);
+            writer.WriteEventPacket(1, 11, packet, reliable: true);
+            writer.WriteSnapshotDelta(2, 12, next, first);
+            writer.WriteRawFrame(DemoFrameType.Keyframe, 3, 13, new byte[] { 1, 0 });
+            writer.WriteKeyframe(4, 14, first);
+        }
+        ms.Position = 0;
+        using var pb = new DemoPlayback(ms) { Interpolate = false };
+        pb.Advance(1);
+        Assert.False(pb.Seek(3));
+        Assert.Equal(1, pb.Time);
+        Assert.Equal(0, pb.DiscontinuityGeneration);
+        Assert.Equal(packet, Assert.Single(pb.PendingEvents).Data);
+        AssertSetsEqual(first, Sample(pb), DemoFormat.ReplayPlayerIdOffset);
+        Assert.True(pb.Step(1));
+        AssertSetsEqual(next, Sample(pb), DemoFormat.ReplayPlayerIdOffset);
+        Assert.True(pb.Seek(4));
+        Assert.True(pb.EndReached);
+        AssertSetsEqual(first, Sample(pb), DemoFormat.ReplayPlayerIdOffset);
+    }
+
+    [Theory]
+    [InlineData(DemoFrameType.Snapshot)]
+    [InlineData(DemoFrameType.Keyframe)]
+    public void OpenFile_Rejects_Unusable_First_Frame_And_Releases_The_File(DemoFrameType type)
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            using (var writer = new DemoFormat.Writer(File.Create(path), Header()))
+                writer.WriteRawFrame(type, 0, 10, new byte[] { 1, 0 }); // one entity declared, none present
+            Assert.Throws<InvalidDataException>(() => DemoPlayback.OpenFile(path));
+            using (var writer = new DemoFormat.Writer(File.Create(path), Header()))
+                writer.WriteKeyframe(0, 10, new Dictionary<int, NetEntityState> { [1] = Player(1, Vector3.One) });
+            using var playback = DemoPlayback.OpenFile(path);
+            Assert.Equal(Vector3.One, Sample(playback)[DemoPlayback.RemapId(1)].Origin);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Unpatched_File_With_Index_Bytes_Does_Not_Interpret_Them_As_Frames()
+    {
+        using var ms = new MemoryStream();
+        RecordScene(ms, 2f);
+        ms.GetBuffer().AsSpan(18, 16).Clear(); // crash after writing XGDX, before the header patches
+        ms.Position = 0;
+        using var reader = new DemoFormat.Reader(ms, leaveOpen: true);
+        Assert.Equal(143 * TickDt, reader.DurationSeconds, 4);
+        long cursor = reader.FirstFrameOffset;
+        int frames = 0;
+        while (reader.ReadFrameAt(ref cursor, out _))
+            frames++;
+        Assert.Equal(144, frames);
+    }
+
     [Fact]
     public void Replay_Ids_Never_Collide_With_Live_Viewer_Ids()
     {
@@ -238,6 +376,64 @@ public class DemoFormatTests
         Assert.Equal(DemoFormat.ReplayPlayerIdOffset + 100, DemoPlayback.RemapId(100));
         Assert.True(DemoPlayback.RemapId(8191) < DemoFormat.LiveEntityIdBase + 8192);
         Assert.Equal(DemoFormat.LiveEntityIdBase + 7, DemoPlayback.RemapId(DemoFormat.LiveEntityIdBase + 7));
+    }
+
+    [Fact]
+    public void Repeated_Recordings_Preserve_Finished_And_Open_Files()
+    {
+        DirectoryInfo dir = Directory.CreateTempSubdirectory("va-demos-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, "catharsis_dm_1.xgd");
+            var entities = new Dictionary<int, NetEntityState> { [1] = Player(1, Vector3.Zero) };
+            using (var first = DemoRecorder.CreateFile(path, Header()))
+                first.RecordTick(1f, entities);
+
+            string secondPath, thirdPath;
+            using (var second = DemoRecorder.CreateFile(path, Header()))
+            using (var third = DemoRecorder.CreateFile(path, Header()))
+            {
+                secondPath = second.Path;
+                thirdPath = third.Path;
+                second.RecordTick(2f, entities);
+                third.RecordTick(3f, entities);
+            }
+
+            foreach ((string file, float time) in new[] { (path, 1f), (secondPath, 2f), (thirdPath, 3f) })
+            {
+                using var reader = new DemoFormat.Reader(File.OpenRead(file));
+                Assert.Equal(time, reader.FirstServerTime);
+                Assert.Equal("catharsis", reader.Header.MapName);
+            }
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Configured_Tick_Period_Drives_The_Index_And_Keyframe_Cadence()
+    {
+        var timing = DemoRecordingTiming.FromTicks(1f / 64f, intervalTicks: 144f);
+        var header = Header();
+        header.TickRate = timing.TickRate;
+        using var ms = new MemoryStream();
+        using (var rec = new DemoRecorder(ms, header, timing.KeyframeIntervalSeconds, leaveOpen: true))
+        {
+            var entities = new Dictionary<int, NetEntityState> { [1] = Player(1, Vector3.Zero) };
+            rec.RecordTick(1f, entities);
+            rec.RecordTick(1f + 143f / 64f, entities);
+            rec.RecordTick(1f + 144f / 64f, entities);
+        }
+
+        ms.Position = 0;
+        using var reader = new DemoFormat.Reader(ms);
+        Assert.Equal(64f, reader.Header.TickRate);
+        Assert.Equal(2.25f, reader.Header.KeyframeIntervalSeconds);
+        Assert.Collection(reader.Keyframes,
+            first => Assert.Equal(64u, first.Tick),
+            second => Assert.Equal(208u, second.Tick));
     }
 
     [Fact]

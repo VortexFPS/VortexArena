@@ -238,12 +238,15 @@ public sealed partial class CsqcHost : IDisposable
         if ((ProgramCrc != expectedCrc || ProgramSize != expectedSize) && !_options.AllowMismatch)
             throw new CsqcLoadException($"Your csprogs.dat is not the same version as the server (CRC is {ProgramCrc}/{ProgramSize} but should be {expectedCrc}/{expectedSize})");
 
-        ProgsFile progs;
-        try { progs = ProgsFile.Load(program); }
-        catch (ProgsFormatException e) { throw new CsqcLoadException("CSQC csprogs.dat failed to load: " + e.Message, e); }
-
+        // A demo restart shares services, but needs a fresh VM even when the program is identical.
         // prog->max_edicts = 512, limit_edicts = CL_MAX_EDICTS, reserved_edicts = 0.
-        Vm = new QcVm(progs, "client", 512) { EdictLimit = DpProtocol.MaxEdicts };
+        try
+        {
+            Vm = state.IsDemo
+                ? services.DemoProgram.CreateVm(program, "client", DpProtocol.MaxEdicts)
+                : new QcVm(ProgsFile.Load(program), "client") { EdictLimit = DpProtocol.MaxEdicts };
+        }
+        catch (ProgsFormatException e) { throw new CsqcLoadException("CSQC csprogs.dat failed to load: " + e.Message, e); }
 
         // CL_CheckRequiredFuncs. CSQC_DrawHud alone means a "CSQC_SIMPLE" hud-only program, which this
         // host does not drive; none of the Xonotic lineage is one.
@@ -331,6 +334,7 @@ public sealed partial class CsqcHost : IDisposable
         Vm.RecordTouches = _options.PrefetchFrameMemory && !Vm.EnableCompiler;
 
         presentation.Attach(this);
+        if (state.IsDemo) _core.IndexFindFloatFields();
         console.Host = this;
     }
 

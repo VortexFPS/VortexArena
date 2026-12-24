@@ -70,6 +70,14 @@ public sealed class CaptureBatchRunner
     /// <summary>Run every job; 0 when all succeeded, 1 otherwise.</summary>
     public int Run(IReadOnlyList<CaptureJob> jobs)
     {
+        // Reserve every final path before rendering: even a fallback AVI must not take a later job's name.
+        if (CaptureLaunch.CheckOutputs(jobs, out HashSet<string> outputs) is { } conflict)
+        {
+            foreach (CaptureJob job in jobs)
+                Outcomes.Add((job, false, conflict));
+            _log($"[capture] FAILED: {conflict}");
+            return 1;
+        }
         for (int i = 0; i < jobs.Count; i++)
         {
             if (CancelRequested)
@@ -82,7 +90,7 @@ public sealed class CaptureBatchRunner
             string message;
             try
             {
-                (ok, message) = RunOne(jobs[i], tag);
+                (ok, message) = RunOne(jobs[i], tag, outputs);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException
                                            or ArgumentException)
@@ -99,7 +107,7 @@ public sealed class CaptureBatchRunner
         return failed == 0 ? 0 : 1;
     }
 
-    private (bool Ok, string Message) RunOne(CaptureJob job, string tag)
+    private (bool Ok, string Message) RunOne(CaptureJob job, string tag, HashSet<string> outputs)
     {
         if (job.Validate() is { } invalid)
             return (false, invalid);
@@ -135,8 +143,6 @@ public sealed class CaptureBatchRunner
         CaptureFormat format = job.Format;
         CaptureFiles files = CaptureLaunch.FilesFor(job.Output, format);
         Directory.CreateDirectory(Path.GetDirectoryName(files.Final) ?? ".");
-        TryDelete(files.Result);
-        TryDelete(files.RawAvi);
 
         var renderJob = new CaptureRenderJob
         {
@@ -175,38 +181,103 @@ public sealed class CaptureBatchRunner
         if (!File.Exists(files.RawAvi))
             return (false, $"the render child reported success but wrote no movie at {files.RawAvi} (was it started with --write-movie?)");
 
-        int aviFrames = AviClip.CountFrames(files.RawAvi);
-        if (!CaptureTrim.Locate(aviFrames, result, out int first, out long offset, out string? locateError))
-            return (false, $"{locateError} (raw movie kept: {files.RawAvi})");
-        if (offset != 0)
-            _log($"{tag} note: movie frame numbering is offset by {offset} from the engine's frame counter (calibrated from the quit frame)");
-
-        AviClip.Result clip = AviClip.Trim(files.RawAvi, files.ClipAvi, first, result.WindowFrames, s.Hashes);
-        if (s.Hashes)
-            File.WriteAllText(files.Hashes, AviClip.FormatHashes(clip.Hashes));
+        AviClip.Result clip;
+        try
+        {
+            clip = AviClip.TrimCapture(files.RawAvi, files.ClipAvi, result, s.Size, s.Hashes, out long offset);
+            if (offset != 0)
+                _log($"{tag} note: movie frame numbering is offset by {offset} from the engine's frame counter (calibrated from the quit frame)");
+        }
+        catch (InvalidDataException ex)
+        {
+            return (false, $"{ex.Message} (raw movie kept: {files.RawAvi})");
+        }
         TryDelete(files.RawAvi);
         TryDelete(files.Job);
         TryDelete(files.Result);
         string rendered = string.Create(CultureInfo.InvariantCulture,
             $"{clip.KeptFrames} frames in {watch.Elapsed.TotalSeconds:0.0}s wall");
 
-        if (format == CaptureFormat.Avi)
-            return (true, $"{files.Final} ({rendered})");
+        string KeepFallback() => KeepAvi(files, outputs, s.Hashes ? AviClip.FormatHashes(clip.Hashes) : null);
 
-        string? ffmpeg = _host.LocateFfmpeg(s.Ffmpeg);
-        if (ffmpeg is null)
+        string note = "";
+        if (format == CaptureFormat.Avi)
+            File.Move(files.ClipAvi, files.Final, overwrite: true);
+        else if (_host.LocateFfmpeg(s.Ffmpeg) is not { } ffmpeg)
         {
-            string note = FfmpegCommand.MissingNote(format, s.Ffmpeg, files.ClipAvi);
-            _log($"{tag} {note}");
-            return (true, $"{files.ClipAvi} ({rendered}; AVI kept, no ffmpeg)");
+            string avi = KeepFallback();
+            _log($"{tag} {FfmpegCommand.MissingNote(format, s.Ffmpeg, avi)}");
+            return (true, $"{avi} ({rendered}); AVI kept, no ffmpeg");
         }
-        IReadOnlyList<string> ffArgs = FfmpegCommand.Build(format, files.ClipAvi, files.Final, s.Quality);
-        int ffExit = _host.RunFfmpeg(ffmpeg, ffArgs, line => _log($"{tag}   ffmpeg: {line}"));
-        if (ffExit != 0 || !File.Exists(files.Final))
-            return (false, $"ffmpeg exited with code {ffExit}; the clip is kept as {files.ClipAvi}");
-        if (!s.KeepAvi)
-            TryDelete(files.ClipAvi);
-        return (true, $"{files.Final} ({rendered}){(s.KeepAvi ? $"; AVI kept at {files.ClipAvi}" : "")}");
+        else
+        {
+            string encoded = Path.ChangeExtension(files.ClipAvi, CaptureFormats.Extension(format));
+            IReadOnlyList<string> ffArgs = FfmpegCommand.Build(format, files.ClipAvi, encoded, s.Quality);
+            int ffExit = _host.RunFfmpeg(ffmpeg, ffArgs, line => _log($"{tag}   ffmpeg: {line}"));
+            if (ffExit != 0 || !File.Exists(encoded))
+            {
+                TryDelete(encoded);
+                return (false, $"ffmpeg exited with code {ffExit}; the clip is kept as {KeepFallback()}");
+            }
+            File.Move(encoded, files.Final, overwrite: true);
+            if (s.KeepAvi)
+                note = $"; AVI kept at {KeepAvi(files, outputs)}";
+            else
+                TryDelete(files.ClipAvi);
+        }
+        if (s.Hashes)
+            File.WriteAllText(files.Hashes, AviClip.FormatHashes(clip.Hashes));
+        return (true, $"{files.Final} ({rendered}){note}");
+    }
+
+    // Only an explicitly requested final can replace an existing file. For a secondary or fallback
+    // AVI, publish under the first free sibling name, without a check-then-overwrite race.
+    private static string KeepAvi(CaptureFiles files, HashSet<string> outputs, string? hashes = null)
+    {
+        string stem = Path.ChangeExtension(files.Final, null);
+        for (int i = 1; ; i++)
+        {
+            string path = i == 1 ? stem + ".avi" : $"{stem}_{i}.avi";
+            if (outputs.Contains(path) || Path.Exists(path))
+                continue;
+
+            // Claim the sidecar before publishing the AVI. An old sidecar can outlive its movie.
+            FileStream? sidecar = null;
+            if (hashes is not null)
+            {
+                string hashPath = (files with { Final = path }).Hashes;
+                try
+                {
+                    sidecar = File.Open(hashPath, FileMode.CreateNew, FileAccess.Write);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && Path.Exists(hashPath))
+                {
+                    continue;
+                }
+            }
+            try
+            {
+                File.Move(files.ClipAvi, path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // If another writer won the AVI name, release only our own reservation and try the next pair.
+                if (sidecar is not null)
+                {
+                    sidecar.Dispose();
+                    File.Delete(sidecar.Name);
+                }
+                if (Path.Exists(path))
+                    continue;
+                throw;
+            }
+            if (sidecar is not null)
+            {
+                using var writer = new StreamWriter(sidecar);
+                writer.Write(hashes);
+            }
+            return path;
+        }
     }
 
     private static void TryDelete(string path)
@@ -218,7 +289,7 @@ public sealed class CaptureBatchRunner
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // A stale file the next run overwrites anyway; not worth failing a finished clip for.
+            // Failure to clean up a working file is not worth failing a finished clip for.
         }
     }
 }

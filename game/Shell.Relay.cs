@@ -105,8 +105,7 @@ public partial class Shell
     }
 
     /// <summary>
-    /// A new stream arrived at the relay: (re)boot the viewer host on its map. The viewers of the previous stream
-    /// are disconnected by the teardown (a map change, as on any server), and reconnect to the new one.
+    /// Boot the first viewer server, or replace one whose delayed ending and map-transition grace are complete.
     /// </summary>
     private async void StartRelayHost(VortexArena.Game.Net.RelayHostContext host)
     {
@@ -127,6 +126,11 @@ public partial class Shell
         net.ConfigureRelay(host, MenuState.Vfs, MenuState.Cvars, hostPort);
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, "relay");
         WireConsoleToNet(net);
+        net.MapChangeRequested += (_, _, _, _, _, _) =>
+        {
+            if (_netGame == net && host.Viewers.NextStream is { } next)
+                _relay?.Present(next);
+        };
         _netGame = net;
         await WaitForFramePainted();
         if (_netGame != net) return; // superseded by a newer stream while we waited

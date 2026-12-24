@@ -147,7 +147,7 @@ public static class DemoStateIndex
 
     /// <summary>A copy of a recorded MatchState packet with its game-start time moved by <paramref name="offset"/>
     /// seconds, or null when the bytes are not a MatchState packet at all (never pass anything else through as a
-    /// "match clock"). A zero game start ("not started") stays zero, the same rule as every other rebased time.</summary>
+    /// "match clock"). Unlike optional event times, zero is a real start: no warmup or start delay.</summary>
     public static byte[]? RebaseMatchState(ReadOnlySpan<byte> packet, double offset)
     {
         if (packet.Length < MatchStateGameStartOffset + 4 || packet[0] != ControlMatchState)
@@ -155,7 +155,7 @@ public static class DemoStateIndex
         byte[] copy = packet.ToArray();
         Span<byte> at = copy.AsSpan(MatchStateGameStartOffset, 4);
         float start = BinaryPrimitives.ReadSingleLittleEndian(at);
-        if (start != 0f && float.IsFinite(start))
+        if (float.IsFinite(start))
             BinaryPrimitives.WriteSingleLittleEndian(at, (float)(start + offset));
         return copy;
     }

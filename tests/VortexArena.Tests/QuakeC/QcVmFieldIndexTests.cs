@@ -245,6 +245,29 @@ public class QcVmFieldIndexTests
     }
 
     [Fact]
+    public void Repeated_references_without_mirror_reads_do_not_grow_the_pending_work()
+    {
+        Rig r = new();
+        int solid = r.Vm.MirrorField(r.Solid), health = r.Vm.MirrorField(r.Health);
+        r.Vm.ReserveEdicts(64);
+        r.Vm.FieldFloat(1, r.Health) = 42;
+        r.Vm.ReserveEdicts(1024); // grow with work pending
+        for (int e = 1; e <= 1024; e++) r.Vm.FieldFloat(e, r.Solid) = e;
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int frame = 1; frame <= 32; frame++)
+            for (int e = 1; e <= 1024; e++)
+                r.Vm.FieldFloat(e, r.Solid) += 1;
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+
+        Assert.Equal(42, r.Vm.MirroredFloat(health, 1));
+        Assert.Equal(1056, r.Vm.MirroredFloat(solid, 1024));
+        Assert.Null(r.Vm.VerifyMirrors());
+        r.Vm.FieldFloat(63, r.Solid) = -1;
+        Assert.Equal(-1, r.Vm.MirroredFloat(solid, 63));
+    }
+
+    [Fact]
     public void Fields_cannot_be_added_once_they_are_watched_or_mirrored()
     {
         Rig watched = new();

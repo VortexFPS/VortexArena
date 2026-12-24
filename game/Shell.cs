@@ -347,6 +347,24 @@ public partial class Shell : Node
             RouteRemoteCommand,                      // pure-client fallback: DP clc_stringcmd to the remote server (or print a hint at the menu)
             () => MatchRunning && !_paused);         // recapture the mouse on close only inside a live match
 
+        // The console outlives matches. Resolve its camera commands at invocation, including a .dem played
+        // before any native game or after the last native camera host was torn down.
+        void RegisterCameraCommand(string name, string help)
+        {
+            MenuState.Interp!.RegisterCommand(name, args =>
+            {
+                if (VortexArena.Net.Capture.CapturePlayheadGuard.Refuse(VideoCaptureHook.Active, name, _console.Print)) return;
+                if (_legacyGame is { Ended: false, DemoTimeline: not null } legacy)
+                    legacy.ForwardCameraCommand(args);
+                else if (_netGame is { } game)
+                    game.RunCameraCommand(name, args);
+                else
+                    _console.Print($"{name}: no game session");
+            }, help);
+        }
+        RegisterCameraCommand("camera_director", "camera_director [name|list|none] — show, list or pick the camera director (sets cl_camera_director)");
+        RegisterCameraCommand("camera_follow", "camera_follow [next|prev|<id>|none|free|view] — the player the follow and action cameras watch (free: to free flight and back; view: first person / orbit; live: next and none only)");
+
         // --- the mod sandbox's draw layer (planning/specs/modding.md). Above the match HUD (layer 5), below
         //     the menu (10): a mod draws over the game, never over the menu or the console. Inert until a mod
         //     is loaded, which cl_allow_mods 0 (the default) prevents. ---
@@ -1169,6 +1187,11 @@ public partial class Shell : Node
     {
         if (net != _netGame)
             return; // superseded by a newer match; its own failure (if any) will drive the menu
+        if (VideoCaptureHook.Active)
+        {
+            VideoCaptureHook.ReplayFailed(GetTree(), reason);
+            return;
+        }
 
         // Unattended runs exit instead of returning to a menu, for the same reason the port-bind failure above
         // does: a dedicated server or a headless run has nobody to read the notice and no input to dismiss it,
@@ -1347,16 +1370,46 @@ public partial class Shell : Node
     /// [T63] Boot a DEMO REPLAY: a <see cref="VortexArena.Server.GameWorld.ReplayMode"/> listen server playing back
     /// <paramref name="demoPath"/>, with the local client self-connected as a free-flying observer
     /// (demo-replay-and-spectator.md §10). The <c>--playdemo</c> entry; the Demos-menu Play button routes here too.
-    /// Map/gametype are read from the demo header inside <c>NetGame.ConfigureReplay</c>.
     /// </summary>
-    public async void StartReplay(string demoPath)
+    public void StartReplay(string demoPath)
     {
+        string path = Net.NetGame.ResolveDemoPath(demoPath);
+        if (Net.NetGame.PrepareReplay(path, out string? error) is { } replay)
+        {
+            StartOpenedReplay(replay);
+            return;
+        }
+
+        VortexArena.Net.Cinematic.ReplayScriptHandoff.Shared.Clear();
+        GD.PrintErr($"[Shell] cannot replay '{demoPath}': {error}");
+        if (VideoCaptureHook.Active)
+            VideoCaptureHook.ReplayFailed(GetTree(), error!);
+        else if (IsUnattended && !MatchRunning)
+            VortexArena.Main.Quit(GetTree(), 1);
+        else
+        {
+            if (!MatchRunning)
+                ReturnToMainMenu();
+            _menu.Push(new DialogConnectionFailed(demoPath, error!));
+        }
+    }
+
+    private async void StartOpenedReplay(Net.NetGame.PreparedReplay replay)
+    {
+        string demoPath = replay.Path;
         Log.Info($"[Shell] replaying demo: {demoPath}");
         TeardownGame(); // frees our own previous server's port before the probe below
         int hostPort = ResolveHostPort();
         if (hostPort < 0)
         {
             // A replay is a listen server too, so it needs a bindable port; ResolveHostPort has logged why not.
+            replay.Playback.Dispose();
+            VortexArena.Net.Cinematic.ReplayScriptHandoff.Shared.Clear();
+            if (VideoCaptureHook.Active)
+            {
+                VideoCaptureHook.ReplayFailed(GetTree(), "No free port to host the replay.");
+                return;
+            }
             if (IsUnattended)
             {
                 Log.Severe("[Shell] cannot host the replay without a port; exiting (DS-4 exit 2 = UDP port in use).");
@@ -1380,15 +1433,7 @@ public partial class Shell : Node
             Name = "Replay",
             ProcessMode = ProcessModeEnum.Always, // the hosted replay server keeps ticking under the pause menu
         };
-        // ConfigureReplay reads the demo header (map/gametype) up front and refuses an unreadable file —
-        // return to the menu instead of booting a broken session.
-        if (!net.ConfigureReplay(VortexArena.Game.Net.NetGame.ResolveDemoPath(demoPath),
-                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars, hostPort))
-        {
-            net.QueueFree();
-            ReturnToMainMenu();
-            return;
-        }
+        net.ConfigureReplay(replay, ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars, hostPort);
         net.LoadingScreen = _loadingScreen;
         net.DismissLoadingScreen = DismissLoadingScreen;
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, demoPath);
@@ -1857,6 +1902,9 @@ public partial class Shell : Node
             if (show && !net.IsReplay)
                 OpenMenuDialog("Welcome", [], resumeOnClose: true);
         };
+        if (BootRelay)
+            return; // Shell.Relay follows the next buffered stream instead of starting a new match.
+        net.ReplayRequested += StartOpenedReplay;
         // A listen-server changelevel (map/gotomap/rotation) reboots the server on the new map, preserving the
         // mode + bots — and, on a campaign auto-advance (win → next level), the campaign id + index so the next
         // level comes up in campaign mode. The event is emitted deferred by NetGame, so this restart runs at idle.

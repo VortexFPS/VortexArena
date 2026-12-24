@@ -283,6 +283,9 @@ public sealed class ModClientSession : IDisposable
 
         void Fail(ModDeclineReason reason, string text)
         {
+            // Both the module's start function and mod_init can take the camera before there is a loaded
+            // plan for Reconcile to unload. A compile failure, by contrast, has run no guest code.
+            if (prepared.Module is not null) Presentation?.Detach();
             _log($"mod '{name}' not started: {text}");
             Offer.ReportFailure(reason, text);
         }

@@ -77,6 +77,13 @@ public readonly struct FixedStepClock
         return (int)(fps / g);
     }
 
+    /// <summary>Shortest whole number of movie frames that consumes whole Godot mixer blocks.</summary>
+    public static int AudioPhasePeriod(int fps, int mixRate)
+    {
+        const int block = 512;
+        return (int)(block / Gcd(block, mixRate / fps));
+    }
+
     private static long Gcd(long a, long b)
     {
         while (b != 0)

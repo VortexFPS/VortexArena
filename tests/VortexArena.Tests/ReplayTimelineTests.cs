@@ -202,7 +202,7 @@ public class ReplayTimelineTests
 
         Assert.True(tl.Step(1));
         Assert.True(tl.Paused);
-        Assert.Equal(73 * (double)TickDt, tl.Time, 6); // from the NEAREST boundary (72), one tick on
+        Assert.Equal(TimeOf(73) - (double)T0, tl.Time); // from the NEAREST boundary (72), one tick on
         Assert.Equal(73f, WalkerTick(pb), 3);
         var recorded = new List<DemoEventPacket>();
         Assert.Empty(DrainMarkers(pb, recorded)); // forward steps are continuous: no marker…
@@ -230,13 +230,93 @@ public class ReplayTimelineTests
         Assert.Equal(141f, WalkerTick(pb), 3);
         ReplayDiscontinuity d = Assert.Single(seen);
         Assert.Equal(ReplayDiscontinuityKind.Step, d.Kind);
-        Assert.Equal(141 * (double)TickDt, d.ToSeconds, 6);
+        Assert.Equal(TimeOf(141) - (double)T0, d.ToSeconds);
         Assert.Equal(ReplayDiscontinuityKind.Step, Assert.Single(DrainMarkers(pb)).Discontinuity.Kind);
 
         tl.Seek(0);
         seen.Clear();
         Assert.False(tl.Step(-1));         // nothing before the start: no move, no discontinuity
         Assert.Empty(seen);
+    }
+
+    [Fact]
+    public void Step_Stops_Before_The_Next_Millisecond_Tick_And_Its_Events()
+    {
+        using var ms = new MemoryStream();
+        float[] times = { 4095f, 4096f, 4096.001f, 4096.002f };
+        var previous = new Dictionary<int, NetEntityState>();
+        using (var writer = new DemoFormat.Writer(ms, Header(), leaveOpen: true))
+        {
+            for (int i = 0; i < times.Length; i++)
+            {
+                var set = new Dictionary<int, NetEntityState> { [1] = Player(1, new Vector3(i * 4, 0, 0)) };
+                if (i is 0 or 2)
+                    writer.WriteKeyframe((uint)i, times[i], set);
+                else
+                    writer.WriteSnapshotDelta((uint)i, times[i], set, previous);
+                writer.WriteEventPacket((uint)i, times[i], Notification($"frame {i}"), reliable: true);
+                previous = set;
+            }
+        }
+        ms.Position = 0;
+        using var pb = new DemoPlayback(ms);
+        for (int i = 1; i < times.Length; i++)
+        {
+            Assert.True(pb.Step(1));
+            Assert.Equal(times[i] - times[0], pb.Time);
+            Assert.Equal(i, WalkerTick(pb));
+            Assert.Equal($"frame {i}", NotificationText(Assert.Single(pb.PendingEvents).Data));
+            pb.ClearPendingEvents();
+        }
+        for (int i = times.Length - 2; i >= 0; i--)
+        {
+            Assert.True(pb.Step(-1));
+            Assert.Equal(times[i] - times[0], pb.Time);
+            Assert.Equal(i, WalkerTick(pb));
+            var marker = Assert.Single(DrainMarkers(pb));
+            Assert.Equal(Enumerable.Range(1, i).Select(n => $"frame {n}"),
+                marker.Rebuild.Select(r => NotificationText(r.Packet)));
+        }
+    }
+
+    [Fact]
+    public void Step_Counts_Recorded_Snapshots_In_Both_Directions_Across_Gaps_And_Keyframes()
+    {
+        using var ms = new MemoryStream();
+        var rec = new DemoRecorder(ms, Header(), keyframeIntervalSeconds: 1f, leaveOpen: true);
+        // A 72 Hz header with actual 64 Hz snapshots, missed frames, and a gap before the next keyframe.
+        float[] times = { 0, 1f / 64, 4f / 64, 2.125f, 2.25f, 4.5f };
+        for (int i = 0; i < times.Length; i++)
+        {
+            rec.RecordTick(T0 + times[i], new Dictionary<int, NetEntityState> { [1] = Player(1, new Vector3(i * 4, 0, 0)) });
+            rec.RecordEventPacket(Notification($"frame {i}"), reliable: true);
+        }
+        rec.Stop();
+        ms.Position = 0;
+        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        Assert.True(pb.Step(1));
+        Assert.Equal(times[1], pb.Time);
+        Assert.True(pb.Step(3));
+        Assert.Equal(times[4], pb.Time);
+        Assert.Equal(4f, WalkerTick(pb));
+        var events = new List<DemoEventPacket>();
+        Assert.Empty(DrainMarkers(pb, events));
+        Assert.Equal(new[] { "frame 1", "frame 2", "frame 3", "frame 4" }, events.Select(e => NotificationText(e.Data)));
+
+        Assert.True(pb.Step(-2));
+        Assert.Equal(times[2], pb.Time);
+        Assert.Equal(2f, WalkerTick(pb));
+        Assert.Equal(ReplayDiscontinuityKind.Step, Assert.Single(DrainMarkers(pb)).Discontinuity.Kind);
+        Assert.True(pb.Seek(2.0)); // closer to the keyframe at 2.125 s than the preceding snapshot
+        Assert.True(pb.Step(-1));
+        Assert.Equal(times[2], pb.Time);
+        Assert.True(pb.Step(int.MaxValue));
+        Assert.Equal(times[^1], pb.Time);
+        Assert.True(pb.EndReached);
+        Assert.False(pb.Step(1));
+        Assert.True(pb.Step(int.MinValue));
+        Assert.Equal(0, pb.Time);
+        Assert.False(pb.Step(-1));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -468,7 +548,7 @@ public class ReplayTimelineTests
 
     [Theory]
     [InlineData(15.0, 13.0, 12.0)]   // window ≥ line lifetime: the rebuilt feed equals the linear one exactly
-    [InlineData(5.0, 4.75, 12.0)]    // default window, lines living < 5 s: equal too
+    [InlineData(5.0, 4.75, 12.0)]    // shorter window, lines living < 5 s: equal too
     [InlineData(15.0, 13.0, 3.2)]    // a target near the start: the window is cut by the demo start, still equal
     public void Seek_Rebuild_Reproduces_The_Linear_Kill_Feed(double window, double lifetime, double target)
     {
@@ -514,6 +594,45 @@ public class ReplayTimelineTests
         public void CameraCut() { }
         public void RebuildPacket(byte[] packet, float ageSeconds) => _feed.Push(NotificationText(packet), ageSeconds);
         public void RebuildFinished(in ReplayDiscontinuity discontinuity) { }
+    }
+
+    [Fact]
+    public void Overlapping_Scrubs_Keep_Chat_And_Notifications_In_Their_Own_Windows()
+    {
+        using var ms = new MemoryStream();
+        var rec = new DemoRecorder(ms, Header(), keyframeIntervalSeconds: 7f, leaveOpen: true);
+        var scene = new Dictionary<int, NetEntityState>();
+        for (int i = 0; i <= 140; i++)
+        {
+            rec.RecordTick(T0 + i, scene);
+            rec.RecordEventPacket(Effect, reliable: false);
+            if (i % 10 == 0)
+            {
+                rec.RecordEventPacket(DemoEventIndex.EncodeChat($"c{i}"), reliable: true);
+                rec.RecordEventPacket(Notification($"n{i}"), reliable: true);
+            }
+            rec.RecordEventPacket(Sound, reliable: false);
+        }
+        rec.Stop();
+        ms.Position = 0;
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { RebuildWindowSeconds = 13, ChatRebuildSeconds = 120 };
+        string[] Scrub(int second)
+        {
+            Assert.True(pb.Seek(second));
+            return Assert.Single(DrainMarkers(pb)).Rebuild.Select(r =>
+                r.Packet[0] == DemoEventIndex.ControlReplayChat
+                    ? Assert.IsType<string>(DemoEventIndex.ReadChatLine(r.Packet)) : NotificationText(r.Packet)).ToArray();
+        }
+
+        string[] at130 = Scrub(130);
+        Assert.Equal(new[] { "c20", "c30", "c40", "c50", "c60", "c70", "c80", "c90", "c100", "c110",
+            "c120", "n120", "c130", "n130" }, at130);
+        pb.ChatRebuildSeconds = 5;
+        Assert.Equal(new[] { "n110", "c120", "n120" }, Scrub(121));
+        Assert.Equal(new[] { "n120" }, Scrub(128));
+        pb.ChatRebuildSeconds = 120;
+        Assert.Equal(at130, Scrub(130));
+        Assert.Equal(new[] { "c10", "c20", "n20" }, Scrub(25));
     }
 
     [Fact]

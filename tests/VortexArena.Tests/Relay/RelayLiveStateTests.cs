@@ -86,6 +86,124 @@ public partial class RelayUplinkTests
         Assert.True(own.TryGetPlayerState(DemoStateChannel.PlayerView, DemoPlayback.RemapId(2), out _, out _));
     }
 
+    [Theory]
+    [InlineData(false, false)] // current uplink, no subsequent tick
+    [InlineData(true, false)]  // older uplink, next timestamp
+    [InlineData(true, true)]   // older uplink, final keyframe
+    public void Split_Keyframes_Publish_The_Whole_Sticky_Set_At_Once(bool legacy, bool goodbye)
+    {
+        var rig = new Rig();
+        rig.Connect();
+        var sink = rig.Uplink.Sink;
+        sink.RecordTick(TimeAt(0), SceneAt(0, 1000));
+        sink.RecordState(DemoStateChannel.ItemsTime, ItemsTable(40));
+        sink.RecordState(DemoStateChannel.PlayerView, HudBlock(1, 100));
+        rig.Frame(simulate: false);
+        using var viewers = new RelayViewers(rig.Ingest.Stream!, () => rig.Now);
+        viewers.Tick(0);
+        var gates = new ReplayViewerLive();
+        var writer = new BitWriter();
+        Assert.Equal(ReplayLiveAction.Send, ReplayLiveSend.ItemsTime(gates, viewers, writer));
+
+        sink.RecordTick(TimeAt(72), SceneAt(72, 1000)); // re-emits both blocks, then updates them
+        sink.RecordState(DemoStateChannel.ItemsTime, ItemsTable(80));
+        sink.RecordState(DemoStateChannel.PlayerView, HudBlock(1, 25));
+        var link = Assert.Single(LinksOf(rig.Net));
+        if (legacy)
+            sink.Drain(link.Outbox); // just the demo frames, no explicit boundary
+        else
+        {
+            rig.Uplink.WindowBytes = 1; // even a window smaller than the keyframe must not split the group
+            rig.Uplink.Pump(rig.Now);
+        }
+
+        foreach (byte[] packet in link.Outbox)
+        {
+            rig.Ingest.OnPacket(link.Peer, packet, rig.Now);
+            rig.Ingest.Pump(rig.Now);
+            viewers.Tick(1); // one datagram per poll, enough time for the live edge to reach it
+            Assert.NotEqual(ReplayLiveAction.Clear, ReplayLiveSend.ItemsTime(gates, viewers, writer));
+            Assert.True(viewers.TryGetPlayerState(DemoStateChannel.PlayerView, DemoPlayback.RemapId(1), out var hud, out _));
+            Assert.True(DemoPlayerView.TryRead(hud, out _, out var view));
+            Assert.Equal(viewers.Live!.Time == 0 ? 100 : 25, view.Health);
+        }
+        link.Outbox.Clear();
+        if (legacy)
+        {
+            Assert.Equal(0, viewers.Live!.Time);
+            if (goodbye)
+                rig.Uplink.Close("done", rig.Now);
+            else
+            {
+                sink.RecordTick(TimeAt(73), SceneAt(73, 1000));
+                rig.Frame(simulate: false);
+            }
+            viewers.Tick(2);
+        }
+        Assert.True(viewers.Live!.Time >= 1);
+        Assert.True(viewers.TryGetState(DemoStateChannel.ItemsTime, out var items, out _));
+        Assert.Equal(ItemsTable(80), items);
+        Assert.True(viewers.TryGetPlayerState(DemoStateChannel.PlayerView, DemoPlayback.RemapId(1), out var final, out _));
+        Assert.True(DemoPlayerView.TryRead(final, out _, out var player));
+        Assert.Equal(25, player.Health);
+        Assert.Equal(goodbye, viewers.Drained);
+    }
+
+    [Fact]
+    public void Losing_The_Link_Mid_Keyframe_Drains_Only_The_Last_Complete_Group()
+    {
+        var rig = new Rig();
+        rig.Connect();
+        var sink = rig.Uplink.Sink;
+        sink.RecordTick(TimeAt(0), SceneAt(0, 1000));
+        sink.RecordState(DemoStateChannel.ItemsTime, ItemsTable(40));
+        rig.Frame(simulate: false);
+        using var viewers = new RelayViewers(rig.Ingest.Stream!, () => rig.Now);
+        viewers.Tick(0);
+
+        sink.RecordTick(TimeAt(72), SceneAt(72, 1000));
+        rig.Uplink.Pump(rig.Now);
+        var link = Assert.Single(LinksOf(rig.Net));
+        rig.Ingest.OnPacket(link.Peer, link.Outbox[0], rig.Now); // entity frame only
+        rig.Net.Sever();
+        rig.Now += RelayIngest.ResumeWindow + 1;
+        rig.Ingest.Pump(rig.Now);
+        viewers.Tick(2);
+        Assert.True(viewers.Drained);
+        AssertSameSet(SceneAt(0, 1000), Sample(viewers));
+        Assert.True(viewers.TryGetState(DemoStateChannel.ItemsTime, out var items, out _));
+        Assert.Equal(ItemsTable(40), items);
+    }
+
+    [Fact]
+    public void Taps_After_The_Last_Uplink_Pump_Reach_Live_Once_But_Not_A_Paused_Viewer()
+    {
+        var rig = new Rig();
+        rig.Connect();
+        var sink = rig.Uplink.Sink;
+        sink.RecordTick(TimeAt(0), SceneAt(0, 1000));
+        sink.RecordState(DemoStateChannel.ItemsTime, ItemsTable(40));
+        rig.Frame(simulate: false);
+        using var viewers = new RelayViewers(rig.Ingest.Stream!, () => rig.Now);
+        viewers.Tick(0);
+        viewers.TimelineFor(1).Paused = true;
+        var dvr = Assert.IsType<DemoPlayback>(viewers.PrivateSourceFor(1));
+
+        // The main-thread pump can run between the worker's RecordTick and the rest of the taps.
+        sink.RecordState(DemoStateChannel.ItemsTime, ItemsTable(80));
+        sink.RecordEventPacket(EventAt(0), reliable: true);
+        rig.Uplink.Close("done", rig.Now);
+        viewers.Tick(TickDt);
+        viewers.Tick(TickDt);
+        Assert.True(viewers.Drained);
+        Assert.True(viewers.TryGetState(DemoStateChannel.ItemsTime, out var items, out _));
+        Assert.Equal(ItemsTable(80), items);
+        Assert.Equal("tick 0", DemoEventIndex.ReadChatLine(Assert.Single(viewers.Live!.PendingEvents).Data));
+        Assert.True(dvr.TryGetState(DemoStateChannel.ItemsTime, out var paused, out _));
+        Assert.Equal(ItemsTable(40), paused);
+        Assert.Empty(dvr.PendingEvents);
+    }
+
     /// <summary>The PlayerView keys (and whether each is a tombstone) on the frames the relay received from
     /// <paramref name="from"/> on.</summary>
     private static List<(int Key, bool Tombstone)> PlayerViewFramesAfter(LoopbackUplink net, int from)
@@ -120,6 +238,12 @@ public partial class RelayUplinkTests
         rig.Uplink.Sink.RecordState(DemoStateChannel.PlayerView, HudBlock(2, 100));
         rig.Frames(2);
         Assert.Contains((2, false), PlayerViewFramesAfter(rig.Net, 0)); // the encoder now holds key 2
+        RelayFrameBuffer buffer = rig.Ingest.Stream!.Buffer;
+        buffer.Horizon = double.PositiveInfinity;
+        using var live = new DemoPlayback(buffer.View);
+        live.Advance(1);
+        Assert.True(live.TryGetPlayerState(DemoStateChannel.PlayerView, DemoPlayback.RemapId(1), out _, out int version));
+        Assert.True(live.TryGetPlayerState(DemoStateChannel.PlayerView, DemoPlayback.RemapId(2), out _, out _));
 
         rig.Net.Sever();
         rig.Frames(1);
@@ -132,6 +256,16 @@ public partial class RelayUplinkTests
         List<(int Key, bool Tombstone)> after = PlayerViewFramesAfter(rig.Net, deliveredBefore);
         Assert.Contains((1, false), after);                 // the player still there is re-emitted
         Assert.DoesNotContain(after, k => k.Key == 2);      // the one who left is neither resurrected nor tombstoned
+
+        // A viewer already on this timeline must see the same follow targets as one seeking in after the outage.
+        live.Advance(5);
+        Assert.True(live.TryGetPlayerState(DemoStateChannel.PlayerView, DemoPlayback.RemapId(1), out _, out int resumed));
+        Assert.Equal(version, resumed);
+        var ids = new List<int>();
+        live.CollectPlayerStateIds(DemoStateChannel.PlayerView, ids);
+        Assert.Equal(new[] { DemoPlayback.RemapId(1) }, ids);
+        Assert.True(live.Seek(live.Time));
+        Assert.False(live.TryGetPlayerState(DemoStateChannel.PlayerView, DemoPlayback.RemapId(2), out _, out _));
     }
 
     [Fact]

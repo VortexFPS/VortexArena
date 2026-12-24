@@ -1749,7 +1749,7 @@ public sealed class GameWorld
         (GameType as Race)?.BindSpawnSelection();
 
         // Demo: drive the engine recorder via the host hooks (left null until a host wires them).
-        if (Cvars.Bool("sv_autodemo"))
+        if (!ReplayMode)
             Demo.OnMatchStart(MapName, GameType?.NetName ?? DefaultGameType, Clients.Players);
 
         // Client lifecycle: feed the connect/spawn/disconnect hooks into the §5 systems.
@@ -1838,6 +1838,11 @@ public sealed class GameWorld
         return currentlyPlaying < limit;
     }
 
+    /// <summary>Permanent restrictions that a free slot cannot overcome. Check only for a required player,
+    /// before registering a client; an ordinary server may still let a play-banned identity watch.</summary>
+    public bool CanAdmitRequiredPlayer(string netAddress, string persistentId) =>
+        !Clients.WatchOnly && GameType is not EditorMode && !Bans.IsPlayBanned(netAddress, persistentId);
+
     /// <summary>
     /// QC <c>nJoinAllowed(NULL)</c> — the getstatus branch (server/client.qc:2171-2210): how many player slots
     /// this server should ADVERTISE as free, for the browser's <c>qcstatus</c> S token.
@@ -1857,7 +1862,7 @@ public sealed class GameWorld
             || (Teamplay.IsTeamGame && TeamsLocked))
             return 0;
 
-        int totalClients = 0, currentlyPlaying = 0;
+        int totalClients = 0, currentlyPlaying = 0, pending = 0;
         IReadOnlyList<ClientManager.ClientInfo> roster = Clients.Clients;
         for (int i = 0; i < roster.Count; i++)
         {
@@ -1866,6 +1871,8 @@ public sealed class GameWorld
             totalClients++; // QC counts every client, bots included
             if (!roster[i].Player.IsObserver) // QC IS_PLAYER(it) || INGAME(it)
                 currentlyPlaying++;
+            else if (roster[i].PendingSeat)
+                pending++;
         }
 
         int connectionRoom = Bots.MaxClients - totalClients; // QC maxclients - totalClients
@@ -1875,7 +1882,9 @@ public sealed class GameWorld
             freeSlots += Bots.BotsWouldLeave;
         // QC client.qc:2202-2203. Clamped at 0 as well: QC can return a negative here on an over-full roster, and
         // a negative S token would read as garbage to the browser.
-        return System.Math.Min(freeSlots, System.Math.Max(0, connectionRoom));
+        // Reserve the seat as soon as admission succeeds, including during the one-second
+        // observer grace period. A disconnect removes the reservation with the roster entry.
+        return System.Math.Clamp(freeSlots - pending, 0, System.Math.Max(0, connectionRoom));
     }
 
     /// <summary>QC the ClientConnect tail: enforce bans, init anticheat/timeout, log connect/join, register stats.</summary>
@@ -2345,6 +2354,9 @@ public sealed class GameWorld
     /// </summary>
     public void Shutdown()
     {
+        // NextLevel runs before the winning tick is encoded. Keep the tap through that snapshot,
+        // its events, and the intermission ballot; the actual map teardown is the recording boundary.
+        Demo.OnMatchEnd();
         Commands?.ShutdownMatrix();
         _hitPlots?.Dispose();
         _hitPlots = null;
@@ -2623,10 +2635,8 @@ public sealed class GameWorld
                 if (svSpectateOff)
                 {
                     ClientManager.ClientInfo? info = Clients.InfoOf(p);
-                    // [T80] A must-play client (admitted to a server that takes no spectators) can still end up
-                    // an observer through a game path: sv_maxidle_playertospectator, an LMS elimination, a forced
-                    // spec. The join gate decided its admission once, at connect; this spectator-policy kick must
-                    // not undo it by disconnecting a player the server let in to play. It can rejoin with +jump.
+                    // [T80] The initial must-play observer has its own bounded join attempts, starting only
+                    // after any required mod is ready. Later eliminations or demotions are legitimate observers.
                     if (info is not null && !info.MustPlay)
                     {
                         float spectatorTime = info.JoinTime; // QC spectatortime = jointime on PutObserverInServer
@@ -4654,7 +4664,7 @@ public sealed class GameWorld
             RunCheckRulesWorld();
 
         // QC NextLevel: fire the once-per-match end hooks the moment intermission begins (winners, event log,
-        // player-stats report, campaign decision, demo stop).
+        // player-stats report, campaign decision).
         if (Intermission.Running && !_nextLevelFired)
         {
             _nextLevelFired = true;
@@ -4921,7 +4931,7 @@ public sealed class GameWorld
     /// <summary>
     /// QC <c>NextLevel</c>: the once-per-match end-of-match bookkeeping fired when intermission begins — mark the
     /// winners (so campaign/playerstats see <see cref="Player.Winning"/>), emit the <c>:gameover</c> event-log
-    /// line, build the player-stats game report, run the campaign win/lose decision, and stop demo recording.
+    /// line, build the player-stats game report, and run the campaign win/lose decision.
     /// </summary>
     private void NextLevel()
     {
@@ -4964,9 +4974,6 @@ public sealed class GameWorld
                 checkrulesEquality: _checkRulesEquality,
                 cheatCount: Cheats.CheatCountTotal,
                 timeNow: Time);
-
-        // QC the demo stop at match end.
-        Demo.OnMatchEnd();
 
         // QC MUTATOR_CALLHOOK(MatchEnd): the trailing match-end hook (CTF flag cleanup, kh_finalize, instagib
         // countdown stop). Fired last, mirroring NextLevel's order.
@@ -5702,6 +5709,9 @@ public sealed class GameWorld
     /// </summary>
     public void RestartMatch()
     {
+        // An explicit restart begins a fresh match without tearing down this world.
+        if (!ReplayMode)
+            Demo.OnMatchStart(MapName, GameType?.NetName ?? DefaultGameType, Clients.Players);
         Intermission.Reset();
         OverTime.Reset(); // [T42] clear the overtime / sudden-death checkrules state for the fresh match
         // re-arm the end-of-match flow + the per-match infrastructure so a fresh match runs clean.
@@ -5812,13 +5822,18 @@ public sealed class GameWorld
         // QC: run each (non-client) map entity's .reset callback, then re-spawn the players.
         ResetMapObjects();
 
-        var players = Clients.Players;
+        var roster = Clients.Clients;
         if (GameType is KeyHunt keyHunt)
             keyHunt.ResetMap(KeyHuntGameStartTime);
 
-        for (int i = 0; i < players.Count; i++)
+        for (int i = 0; i < roster.Count; i++)
         {
-            Player p = players[i];
+            ClientManager.ClientInfo info = roster[i];
+            // Reset is not an initial join: don't bypass grace, a required mod or a blocked join.
+            // CA explicitly admits queued participants at the round boundary below.
+            if (info.SpectatorOnly || (info.PendingSeat && GameType is not ClanArena))
+                continue;
+            Player p = info.Player;
             if (GameType is ClanArena && !ClanArena.IsParticipant(p) && !p.IsBot)
                 continue;
             p.Velocity = System.Numerics.Vector3.Zero;

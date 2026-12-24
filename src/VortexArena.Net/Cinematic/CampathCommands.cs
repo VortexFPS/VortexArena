@@ -95,7 +95,7 @@ public sealed class CampathSession
         }
     }
 
-    /// <summary>[T75] Counts edits (every <c>Dirty = true</c>) and undo/redo steps: the editor overlay and the path
+    /// <summary>[T75] Counts edits, file changes and undo/redo steps: the editor overlay and the path
     /// gizmo rebuild what they draw when it changes instead of diffing the script every frame.</summary>
     public int Revision { get; private set; }
 
@@ -606,6 +606,7 @@ public static class CampathCommands
         session.Path = path;
         session.Dirty = false;
         session.SelectedShot = -1;
+        session.Touch();
         CinematicScript s = r.Script!;
         print($"campath: loaded '{CinematicScriptIo.Printable(s.Name)}' ({s.Shots.Count} shot(s), {Span(s)}) from {path}");
         foreach (string w in r.Warnings)
@@ -632,27 +633,20 @@ public static class CampathCommands
             }
             path = resolved;
         }
-        var errors = new List<string>();
-        var warnings = new List<string>();
-        CinematicScriptIo.Validate(script, host.Sources, errors, warnings);
-        if (errors.Count > 0)
-        {
-            print("campath_save: the script has problems; not saved:");
-            foreach (string e in errors)
-                print($"  {e}");
-            return;
-        }
-        // A script saved over this demo is now this demo's script.
+        // A script saved over this demo is now this demo's script, but only after a successful write.
+        CinematicDemoBinding original = script.Demo;
         CinematicDemoBinding playing = host.PlayingDemo;
         if (playing.File.Length > 0)
             script.Demo = playing.Clone();
-        if (CinematicScriptIo.WriteFile(script, path) is { } failure)
+        if (CinematicScriptIo.WriteFile(script, path, host.Sources, out var warnings) is { } failure)
         {
+            script.Demo = original;
             print($"campath_save: could not write {path}: {failure}");
             return;
         }
         session.Path = path;
         session.Dirty = false;
+        session.Touch();
         session.History.MarkAllDirty(); // every other state in the history now differs from the file
         print($"campath: saved {path} ({script.Shots.Count} shot(s), {Span(script)})");
         foreach (string w in warnings)
@@ -730,7 +724,7 @@ public static class CampathCommands
                     File.Move(from, temp);
                     from = temp;
                 }
-                if (CinematicScriptIo.WriteFile(r.Script, to) is { } failure)
+                if (CinematicScriptIo.WriteFile(r.Script, to, host.Sources, out _) is { } failure)
                 {
                     RestoreTemp(from, caseOnly);
                     print($"campath_rename: could not write {to}: {failure}");
@@ -995,14 +989,14 @@ public static class CampathCommands
         if (a.Count > 2)
         {
             // Explicit: t x y z pitch yaw [roll] [fov].
+            float roll = 0f, fov = 0f;
             if (a.Count < 8 || !TryTime(a[2], host.ScreenTime, host, out double t)
-                || !a.TryFloats(3, 5, out float[] v))
+                || !a.TryFloats(3, 5, out float[] v)
+                || (a.Count > 8 && !a.TryFloat(8, out roll)) || (a.Count > 9 && !a.TryFloat(9, out fov)))
             {
                 print("usage: campath_key add [t x y z pitch yaw [roll] [fov]]");
                 return;
             }
-            float roll = a.Count > 8 && a.TryFloat(8, out float r) ? r : 0f;
-            float fov = a.Count > 9 && a.TryFloat(9, out float f) ? f : 0f;
             if (!ValidFov(fov))
             {
                 print("campath_key: fov is 0 (the viewer's own) or 1-179");
@@ -1019,6 +1013,8 @@ public static class CampathCommands
             }
             key = new PoseKey { Time = host.ScreenTime, Position = pose.Origin, Angles = pose.Angles, Fov = pose.HasFov ? pose.Fov : 0f };
         }
+        if (!ValidAngles(key.Angles, print))
+            return;
         if (!(key.Time >= 0) || key.Time > CinematicScriptIo.MaxTime)
         {
             print("campath_key: time out of range");
@@ -1251,6 +1247,8 @@ public static class CampathCommands
                     return;
             }
         }
+        if (!ValidAngles(edited.Angles, print))
+            return;
         if (shot.Keys.Exists(k => !ReferenceEquals(k, shot.Keys[ki]) && Math.Abs(k.Time - edited.Time) < 1e-4))
         {
             print($"campath_key: shot {si} already has a key at {ReplayCommandParsing.FormatTime(edited.Time)}");
@@ -1282,6 +1280,15 @@ public static class CampathCommands
         if (pose.HasFov)
             k.Fov = pose.Fov;
         return true;
+    }
+
+    private static bool ValidAngles(Vector3 angles, Action<string> print)
+    {
+        const float limit = CinematicScriptIo.MaxAngle;
+        if (Math.Abs(angles.X) <= limit && Math.Abs(angles.Y) <= limit && Math.Abs(angles.Z) <= limit)
+            return true;
+        print($"campath: pitch, yaw and roll must be within ±{limit}");
+        return false;
     }
 
     private static bool ValidFov(float fov) => fov == 0f || (fov >= 1f && fov <= 179f);
@@ -1559,6 +1566,8 @@ public static class CampathCommands
                 print("campath_shot: no camera yet");
                 return;
             }
+            if (!ValidAngles(pose.Angles, print))
+                return;
             shot.Keys.Add(new PoseKey { Time = start, Position = pose.Origin, Angles = pose.Angles, Fov = pose.HasFov ? pose.Fov : 0f });
         }
         int index = s.InsertShot(shot);

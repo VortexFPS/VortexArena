@@ -56,12 +56,23 @@ public class ReplayConsoleRoutingTests
         Assert.Empty(eaten);
     }
 
+    [Theory]
+    [InlineData("camera_director action")]
+    [InlineData("camera_follow next")]
+    public void Camera_Commands_Are_Not_Assignments_Before_A_Native_Session(string line)
+    {
+        Assert.Equal((line, false), Type(line));
+        var printed = new List<string>();
+        Assert.True(VortexArena.Net.Capture.CapturePlayheadGuard.Refuse(true, line.Split(' ')[0], printed.Add));
+        Assert.Equal(VortexArena.Net.Capture.CapturePlayheadGuard.Refusal, Assert.Single(printed));
+    }
+
     [Fact]
     public void Every_Default_Replay_Key_Reaches_The_World()
     {
         var keys = new ReplayKeyLayer().List().Select(kv => kv.Value).Where(c => c.StartsWith("demo_", StringComparison.Ordinal)).ToList();
         Assert.Contains("demo_speed -1", keys);
-        Assert.Empty(keys.Where(line => Type(line).Routed is null));
+        Assert.DoesNotContain(keys, line => Type(line).Routed is null);
     }
 
     [Theory]

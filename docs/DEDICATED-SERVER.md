@@ -148,7 +148,9 @@ The server's own local client is never refused. The server browser shows a passw
 password-protected. An admitted watch-only spectator stays one for the whole connection: `join` and +jump are
 refused with a message saying so. The normal `sv_spectate 0` spectator kick still applies to them. The join
 rules (password, allowlist, spectator pool, relay redirect) are judged **once, at connect**: nothing later
-redirects or disconnects a client because of them. A client admitted to play on a server with no spectators can
+redirects or disconnects a client because of them. On a no-spectator server, play-banned clients are refused
+or redirected before they take a seat. Once initial loading and required mods are ready, a client that still
+cannot join after five retries is disconnected to free the seat. A player who has already joined can
 still end up an observer through the game (an `sv_maxidle_playertospectator` move, an LMS elimination; a Clan
 Arena elimination keeps them a dead player). They stay connected, are exempt from the `sv_spectate 0` spectator
 kick, and can rejoin with +jump. The `sv_maxidle` idle kick, votes and admin kicks/bans still apply to them.
@@ -204,12 +206,14 @@ moves. The relay records every match it receives.
 
 `--relay` implies `--dedicated` (no local client). Until a match arrives the relay hosts nothing; when one
 arrives it boots its viewer server on the match's **map**, which must be installed on the relay (the same
-packages as the match server). A map change on the match server is a new stream: the relay reboots its viewer
-server on the new map and viewers reconnect, as on any map change. If the uplink drops, viewers keep the
+packages as the match server). A map change on the match server is a new stream: the relay plays the
+delayed end of the old match, then announces the new map and viewers reconnect. If the uplink drops, viewers keep the
 buffered picture and the stream resumes, with the same buffer and recording, when the server is back within 60 s.
 The picture freezes for the length of the outage, then picks up at the configured delay (the gap itself is
 skipped, not played). If the server is not back within 60 s the stream ends: its recording is closed and complete,
 `relay_status` says "ended", and viewers can still rewind through what was received.
+Change maps on the match server, not the relay. The relay follows the next stream and refuses independent
+map changes and `playdemo`.
 
 | Cvar (relay) | Default | What it does |
 |---|---|---|
@@ -232,7 +236,9 @@ picture.
 **Viewers.** A viewer gets the replay control bar (scrub over what the relay holds, LIVE button, time behind
 live, marker ticks; see [Demos](DEMOS.md#watching-through-a-relay-the-control-bar-t80)). The relay sends each
 viewer a small timeline message for it, 33 bytes four times a second (`sv_relay_timeline_rate`, 1 to 20; 0 turns it off,
-and a bar already on screen hides a few seconds later), only to clients that asked for it when they connected. Every control on the bar is one of the console commands below,
+and a bar already on screen hides a few seconds later), only to clients that asked for it when they connected.
+With the bar disabled, changes in playback speed still reach the viewer so that animations, messages and sound
+loops pause and resume with the picture. Every control on the bar is one of the console commands below,
 and they move only the viewer's
 own picture: `demo_pause`, `demo_seek 1:30` (or `-10`, `+30`, `50%`), `demo_speed -1` (rewind), `demo_step`,
 `demo_time`, `demo_markers`, `demo_bookmark_next`/`_prev`, and `demo_live` to go back to the live picture.

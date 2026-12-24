@@ -94,7 +94,7 @@ public sealed class CaptureExportForm
             Base = defaults,
             Size = defaults.Size.ToString(),
             Fps = defaults.Fps,
-            Format = defaults.Format ?? CaptureFormat.Mp4,
+            Format = defaults.Format ?? defaults.DefaultFormat,
             Quality = defaults.Quality,
             Span = script ? CaptureExportSpan.Script : CaptureExportSpan.WholeDemo,
             Camera = script ? CaptureExportCamera.Script : CaptureExportCamera.Auto,

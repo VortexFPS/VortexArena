@@ -54,6 +54,7 @@ public static class AviClip
         public readonly List<(string Type, long LengthAt, uint SampleSize, ushort BlockAlign)> Streams = new();
         public readonly List<Chunk> Movi = new();
         public int Frames;
+        public CaptureSize Size;
     }
 
     /// <summary>Count the video frames of an AVI.</summary>
@@ -74,9 +75,26 @@ public static class AviClip
         return Trim(src, dst, firstFrame, frameCount, hashes);
     }
 
-    public static Result Trim(Stream src, Stream dst, int firstFrame, int frameCount, bool hashes)
+    // The runner needs the same index to calibrate the clip and to trim it. Check the movie dimensions
+    // before opening the destination; Godot can write a perfectly valid movie at an unintended size.
+    internal static Result TrimCapture(string sourcePath, string destPath, CaptureRenderResult result,
+        CaptureSize expected, bool hashes, out long offset)
     {
+        using FileStream src = File.OpenRead(sourcePath);
         Layout layout = Parse(src);
+        if (!expected.IsWindowSize && layout.Size != expected)
+            throw new InvalidDataException($"requested {expected}, but Movie Maker wrote an AVI of {layout.Size.Width}x{layout.Size.Height}");
+        if (!CaptureTrim.Locate(layout.Frames, result, out int first, out offset, out string? error))
+            throw new InvalidDataException(error);
+        using var dst = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        return Trim(src, dst, layout, first, result.WindowFrames, hashes);
+    }
+
+    public static Result Trim(Stream src, Stream dst, int firstFrame, int frameCount, bool hashes)
+        => Trim(src, dst, Parse(src), firstFrame, frameCount, hashes);
+
+    private static Result Trim(Stream src, Stream dst, Layout layout, int firstFrame, int frameCount, bool hashes)
+    {
         if (layout.Frames == 0)
             throw new InvalidDataException("the AVI holds no video frames");
         if (firstFrame < 0 || frameCount < 1 || firstFrame + frameCount > layout.Frames)
@@ -270,7 +288,15 @@ public static class AviClip
             uint size = BinaryPrimitives.ReadUInt32LittleEndian(ch[4..8]);
             long data = pos + 8;
             if (id == "avih")
+            {
+                if (size < 40 || data + 40 > end)
+                    throw new InvalidDataException("truncated AVI main header");
                 layout.AvihTotalFramesAt = data + 16;
+                s.Position = data + 32; // AVIMAINHEADER.dwWidth, dwHeight
+                s.ReadExactly(ch[..8]);
+                layout.Size = new CaptureSize(BinaryPrimitives.ReadInt32LittleEndian(ch),
+                    BinaryPrimitives.ReadInt32LittleEndian(ch[4..]));
+            }
             else if (id == "LIST" && got >= 12 && Fourcc(ch[8..12]) == "strl")
                 ReadStrl(s, data + 4, Math.Min(data + size, end), layout);
             else if (id == "LIST" && got >= 12 && Fourcc(ch[8..12]) == "odml")

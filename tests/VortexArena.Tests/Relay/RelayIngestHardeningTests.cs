@@ -154,6 +154,173 @@ public partial class RelayUplinkTests
     // ---- the end of a stream ----
 
     [Fact]
+    public void Goodbye_Plays_The_Delayed_Finish_Before_The_Next_Maps_In_Order()
+    {
+        var rig = new Rig();
+        rig.Host.StreamConfig = RelayStreamConfig.FromCvars(2, 2, 1);
+        var ended = new List<RelayStream>();
+        int lost = 0;
+        rig.Ingest.StreamEnded = ended.Add;
+        rig.Ingest.LinkLost = (_, _) => lost++;
+        rig.Connect();
+        RelayStream first = rig.Ingest.Stream!;
+        using var viewers = new RelayViewers(first, () => rig.Now);
+        for (int i = 0; i <= 4 * TickRate; i++)
+        {
+            rig.Frame();
+            viewers.Tick(TickDt);
+        }
+        Assert.Equal(2, viewers.Live!.Time, 3);
+        viewers.Live.ClearPendingEvents();
+        double end = rig.Now;
+        rig.Uplink.Close("map change", rig.Now);
+        Assert.Same(first, Assert.Single(ended));
+        Assert.Equal(0, lost);
+        Assert.False(first.Connected);
+        Assert.False(viewers.Drained);
+
+        rig.Host.Map = "afterslime";
+        rig.Tick = 0;
+        rig.Connect();
+        rig.Frames(73); // the second match ends while still shorter than its delay
+        RelayStream second = rig.Ingest.Stream!;
+        Assert.False(rig.Ingest.SendSpectatorChat(first, "fan", "gg"));
+        rig.Uplink.Close("map change", rig.Now);
+        rig.Host.Map = "runningman";
+        rig.Host.StreamConfig = RelayStreamConfig.FromCvars(0, 0, 1);
+        rig.Connect();
+        rig.Frames(2);
+        RelayStream third = rig.Ingest.Stream!;
+
+        rig.Now = end + 1.5;
+        viewers.Tick(1.5);
+        Assert.Null(viewers.NextStream);
+        Assert.InRange(viewers.Live.Time, 3.49, 3.5);
+        Assert.DoesNotContain(viewers.Live.PendingEvents, e => DemoEventIndex.ReadChatLine(e.Data) == "tick 288");
+        Assert.Equal(double.NegativeInfinity, second.Buffer.Horizon);
+        Assert.Equal(double.NegativeInfinity, third.Buffer.Horizon);
+        rig.Now += 0.6;
+        viewers.Tick(0.6);
+        Assert.Same(second, viewers.NextStream);
+        AssertSameSet(SceneAt(288, 100000), Sample(viewers));
+        Assert.Contains(viewers.Live.PendingEvents, e => DemoEventIndex.ReadChatLine(e.Data) == "tick 288");
+        Assert.True(viewers.TryGetTimelineState(1, 0, out var final) && final.Paused);
+        Assert.True(viewers.TimelineFor(1).Seek(1)); // still rewindable until the old host is torn down
+
+        rig.Now += 3;
+        using var queued = new RelayViewers(second, () => rig.Now);
+        queued.Tick(0);
+        AssertSameSet(SceneAt(0, 100000), Sample(queued)); // already due, but the opening was not skipped
+        Assert.Null(queued.NextStream);
+        queued.Tick(1.1);
+        AssertSameSet(SceneAt(72, 100000), Sample(queued));
+        Assert.Same(third, queued.NextStream);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    public void A_Held_Feed_Expires_Loops_Only_When_Final_And_Not_On_The_Dvr(int rate)
+    {
+        var rig = new Rig();
+        rig.Connect();
+        rig.Frames(40);
+        using var viewers = new RelayViewers(rig.Ingest.Stream!, () => rig.Now);
+        var publisher = new RelayTimelinePublisher(viewers);
+        publisher.SetRate(rate);
+        var proxy = new RelayTimelineProxy(_ => { }, () => rig.Now);
+        var packets = new List<RelayTimelinePacket>();
+        void Publish()
+        {
+            rig.Now += 0.15;
+            viewers.Tick(0.15);
+            packets.Clear();
+            publisher.Collect(1, rig.Now, packets);
+            foreach (var packet in packets)
+            {
+                Assert.True(packet.Reliable);
+                Assert.True(proxy.ApplyPacket(packet.Data));
+            }
+            Assert.Equal(rate != 0, proxy.WindowKnown);
+            Assert.Equal(0f, proxy.PresentationScale);
+        }
+
+        viewers.Tick(1); // catch up to the head of the queued feed
+        Publish(); // no new frames yet
+        Assert.Equal(0f, proxy.LoopKeepaliveScale);
+        rig.Uplink.Close("done", rig.Now);
+        Publish(); // still held, but no future keepalive
+        Assert.Equal(1f, proxy.LoopKeepaliveScale);
+        viewers.TimelineFor(1).Paused = true;
+        Assert.True(viewers.TimelineFor(1).Seek(0));
+        Publish();
+        Assert.Equal(0f, proxy.LoopKeepaliveScale);
+        Assert.True(viewers.GoLive(1));
+        Publish();
+        Assert.Equal(1f, proxy.LoopKeepaliveScale);
+    }
+
+    [Fact]
+    public void An_Outage_Freezes_The_Gate_Until_Finalization_Even_For_A_Match_Shorter_Than_The_Delay()
+    {
+        var rig = new Rig();
+        rig.Host.StreamConfig = RelayStreamConfig.FromCvars(3, 0, 0);
+        rig.Connect();
+        rig.Frames(73);
+        RelayStream stream = rig.Ingest.Stream!;
+        using var viewers = new RelayViewers(stream, () => rig.Now);
+        rig.Net.Sever();
+        viewers.Tick(RelayIngest.ResumeWindow - 1);
+        Assert.Null(viewers.Live);
+        Assert.False(viewers.Drained);
+        rig.Now += RelayIngest.ResumeWindow + 1;
+        rig.Ingest.Pump(rig.Now);
+        double end = rig.Now;
+        rig.Now += 1.9;
+        viewers.Tick(2.5); // part of this frame was before the stream was finalized
+        Assert.Null(viewers.Live);
+        rig.Now = end + 2;
+        viewers.Tick(0.1);
+        AssertSameSet(SceneAt(0, 100000), Sample(viewers));
+        rig.Now = end + 3;
+        viewers.Tick(1);
+        AssertSameSet(SceneAt(72, 100000), Sample(viewers));
+        Assert.True(viewers.Drained);
+    }
+
+    [Fact]
+    public void A_Clock_Reset_On_Reconnect_Finalizes_The_Old_Map_Without_Applying_The_New_Delay_To_It()
+    {
+        var rig = new Rig();
+        rig.Host.StreamConfig = RelayStreamConfig.FromCvars(5, 0, 0);
+        rig.Connect();
+        rig.Frames(73);
+        RelayStream old = rig.Ingest.Stream!;
+        using var viewers = new RelayViewers(old, () => rig.Now);
+        rig.Net.Sever();
+        rig.Frame(simulate: false);
+        rig.Now += 2;
+        rig.Tick = 0;
+        rig.Host.StreamConfig = RelayStreamConfig.FromCvars(0, 0, 0);
+        rig.Connect();
+        viewers.Tick(0.1); // the header matches, but the first timestamp has not arrived yet
+        Assert.Null(viewers.Live);
+        rig.Frame();
+        Assert.True(old.Ended);
+        Assert.Equal(5f, old.Config.DelaySeconds);
+        Assert.Equal(0f, rig.Ingest.Stream!.Config.DelaySeconds);
+        rig.Now += 3.9;
+        viewers.Tick(3.9);
+        Assert.Null(viewers.Live);
+        Assert.Null(viewers.NextStream);
+        rig.Now += 0.11;
+        viewers.Tick(0.11);
+        rig.Now += 1.1;
+        viewers.Tick(1.1);
+        Assert.Same(rig.Ingest.Stream, viewers.NextStream);
+    }
+
+    [Fact]
     public void A_Stream_Whose_Server_Never_Returns_Is_Finalized_After_The_Resume_Window()
     {
         var rig = new Rig();

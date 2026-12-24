@@ -26,11 +26,9 @@
 //     rehearsal that played on into the next level would otherwise leave that level shown at the seek, and the
 //     seek's restart would build the clip's level on the clip's first frames.
 using System;
-using System.Collections.Generic;
 using Godot;
 using VortexArena.Game.Client;
 using VortexArena.Legacy;
-using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Replay;
 using VortexArena.Net.Capture;
 
@@ -43,7 +41,7 @@ public sealed partial class LegacyGame
     private LegacyCaptureTimeline? _captureTimeline;
     private string? _captureDirectorPin;
     private bool _captureViewApplied;
-    private LegacyCaptureViewPlan? _captureViewPlan;
+    private LegacyCaptureViewPlan _captureViewPlan;
 
     /// <summary>[T75] The frame clock of a render child: one movie frame per process frame, from 1 s.</summary>
     private static double CaptureNow
@@ -95,7 +93,16 @@ public sealed partial class LegacyGame
         bool wasPositioned = _captureTimeline!.Positioned;
         ready = LegacyCaptureDrive.BeforeStep(_capturePlan, _captureTimeline, ready);
         if (!wasPositioned && _captureTimeline.Positioned)
+        {
             Log($"capture: positioned on {_capturePlan.SeekTarget:0.###} s to load the clip's level before the seek");
+            if (!LegacyCaptureView.TryPlanAtStart(job.View, timeline, _capturePlan.SeekTarget, job.Start,
+                    name => _demoCamera!.Core.TryGet(name, out _), out _captureViewPlan, out string? problem))
+            {
+                _capturePlan.Fail(problem ?? "the capture camera could not be set up");
+                VideoCaptureHook.AfterStep(_capturePlan, GetTree());
+                return;
+            }
+        }
         bool settled = _presentation is { SceneSettled: true };
         _capturePlan.Step(_captureTimeline!, ready, settled);
         if (_capturePlan.RehearsalStartedThisStep) // [T65 hardening] every capture rehearses, a .dem's too
@@ -123,9 +130,7 @@ public sealed partial class LegacyGame
             if (_capturePlan.AssetsUnsettledAtSeek)
                 GD.PrintErr($"[capture] the scene was still loading after {CaptureDrivePlan.MaxAssetWaitSeconds}s of warm-up; seeking anyway");
         }
-        // The camera is set up once, on the recording as it is at the first seek (its scoreboard names the players), so the
-        // rehearsal looks through it; and started cold again on the clip's seek, so nothing the action cameras did in
-        // the rehearsal or the machine-dependent warm-up after it reaches the clip.
+        // Apply the clip-start plan at the rehearsal's seek, then start it cold again on the clip's own seek.
         switch (LegacyCaptureDrive.CameraStep(_capturePlan, _captureTimeline, _captureViewApplied))
         {
             case LegacyCaptureCameraStep.Apply:
@@ -149,18 +154,7 @@ public sealed partial class LegacyGame
     private bool ApplyLegacyCaptureView(CaptureView view, out string? error)
     {
         error = null;
-        if (_demoCamera is not { } camera || _session is not { } session)
-        {
-            error = "no camera over this recording";
-            return false;
-        }
-        var players = new List<(int Id, string Name)>();
-        CsqcClientState st = session.State;
-        for (int i = 0; i < Math.Min(st.MaxClients, st.Scores.Length); i++)
-            if (!string.IsNullOrEmpty(st.Scores[i].Name))
-                players.Add((i + 1, st.Scores[i].Name));
-        if (!LegacyCaptureView.TryPlan(view, players, name => camera.Core.TryGet(name, out _), out LegacyCaptureViewPlan plan, out error))
-            return false;
+        LegacyCaptureViewPlan plan = _captureViewPlan;
         if (plan.ScriptPath is { } script)
         {
             Action<string> print = line => Log("capture: " + line);
@@ -172,7 +166,6 @@ public sealed partial class LegacyGame
             }
         }
         _captureDirectorPin = plan.Director;
-        _captureViewPlan = plan;
         StartLegacyCaptureCameraCold();
         Log($"capture: camera {view} -> {(plan.Director.Length == 0 ? "the recording's own view" : $"director '{plan.Director}'")}"
             + (plan.FollowId != 0 ? $", following entity {plan.FollowId}" : ""));
@@ -183,7 +176,8 @@ public sealed partial class LegacyGame
     /// (LegacyCameraOverride.BeginCapture): on the step the view is set up, and again on the clip's seek.</summary>
     private void StartLegacyCaptureCameraCold()
     {
-        if (_demoCamera is not { } camera || _captureViewPlan is not { } plan) return;
+        LegacyCameraOverride camera = _demoCamera!;
+        LegacyCaptureViewPlan plan = _captureViewPlan;
         if (plan.FollowId != 0) camera.Core.FollowedId = plan.FollowId;
         if (plan.FreeFlyPose is { } pose) camera.PlaceFreeFly(pose);
         camera.BeginCapture();

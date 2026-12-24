@@ -215,8 +215,8 @@ public static class CaptureLaunch
            || Array.IndexOf(OverlayCvars, cvar) >= 0;
 
     /// <summary>
-    /// A render child: <c>[--path project] &lt;passthrough&gt; &lt;--cvar pins&gt; --playdemo &lt;demo&gt; --write-movie &lt;raw.avi&gt; --fixed-fps
-    /// &lt;fps&gt; [--resolution WxH] --capture-job &lt;job.json&gt;</c>. [T75] A DarkPlaces recording (<see cref="IsLegacyDemo"/>)
+    /// A render child: Godot's movie and window options, then the passthrough, cvar pins, demo and job.
+    /// [T75] A DarkPlaces recording (<see cref="IsLegacyDemo"/>)
     /// goes as <c>--legacy-demo</c> instead: the child plays it in legacy compatibility mode, which needs the Xonotic data
     /// (the parent's <c>--legacy-data</c>, which travels, or the saved <c>legacy_xonotic_data</c> cvar). <paramref name="projectPath"/> is null for an exported
     /// build (the binary finds its own pack) and the project folder when running from the editor binary.
@@ -230,6 +230,22 @@ public static class CaptureLaunch
             a.Add("--path");
             a.Add(projectPath);
         }
+        a.Add("--write-movie");
+        a.Add(rawAviPath);
+        // --fixed-fps sets the movie writer's rate (Godot otherwise reads editor/movie_writer/fps) and the fixed
+        // process delta: the same number, so one frame of the file is one fixed step of the game.
+        a.Add("--fixed-fps");
+        a.Add(fps.ToString(CultureInfo.InvariantCulture));
+        if (!size.IsWindowSize)
+        {
+            // Godot consumes --resolution itself. Main's constructor also needs the size for the
+            // movie writer, which uses project settings rather than the actual window dimensions.
+            string dimensions = size.ToString();
+            a.Add("--resolution");
+            a.Add(dimensions);
+            a.Add("--capture-size");
+            a.Add(dimensions);
+        }
         a.AddRange(Passthrough(parentArgs));
         foreach (var (name, value) in ChildCvarPins(size))
         {
@@ -239,17 +255,6 @@ public static class CaptureLaunch
         }
         a.Add(IsLegacyDemo(demo) ? "--legacy-demo" : "--playdemo");
         a.Add(demo);
-        a.Add("--write-movie");
-        a.Add(rawAviPath);
-        // --fixed-fps sets the movie writer's rate (Godot otherwise reads editor/movie_writer/fps) and the fixed
-        // process delta: the same number, so one frame of the file is one fixed step of the game.
-        a.Add("--fixed-fps");
-        a.Add(fps.ToString(CultureInfo.InvariantCulture));
-        if (!size.IsWindowSize)
-        {
-            a.Add("--resolution");
-            a.Add($"{size.Width}x{size.Height}");
-        }
         a.Add(CaptureCommandLine.FlagJob);
         a.Add(jobPath);
         return a;
@@ -277,24 +282,42 @@ public static class CaptureLaunch
         return a;
     }
 
-    /// <summary>
-    /// The files one clip uses, all beside the output: the raw movie, the trimmed AVI, the job and the result. The
-    /// output gains the format's extension when it has none.
-    /// </summary>
+    internal static readonly StringComparer OutputComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    internal static string OutputPath(string output, CaptureFormat format)
+        => Path.GetFullPath(CaptureFormats.FromPath(output) is null ? output + CaptureFormats.Extension(format) : output);
+
+    internal static string? CheckOutputs(IReadOnlyList<CaptureJob> jobs, out HashSet<string> outputs)
+    {
+        outputs = new HashSet<string>(jobs.Count, OutputComparer);
+        foreach (CaptureJob job in jobs)
+        {
+            string final = job.FinalPath;
+            if (!outputs.Add(final))
+                return $"duplicate capture output '{final}'";
+        }
+        return null;
+    }
+
+    /// <summary>Keep each render's working files private, even across retries and same-stem outputs.
+    /// Only a completed clip is moved into place, on the same filesystem.</summary>
     public static CaptureFiles FilesFor(string output, CaptureFormat format)
     {
-        string final = Path.GetExtension(output).Length == 0 ? output + CaptureFormats.Extension(format) : output;
-        string dir = Path.GetDirectoryName(final) ?? ".";
-        string stem = Path.Combine(dir, Path.GetFileNameWithoutExtension(final));
+        string final = OutputPath(output, format);
+        // The requested filename may already use the filesystem's entire component length limit.
+        string stem = Path.Combine(Path.GetDirectoryName(final)!, Guid.NewGuid().ToString("N"));
         return new CaptureFiles(
             Final: final,
             RawAvi: stem + ".capture-raw.avi",
-            ClipAvi: format == CaptureFormat.Avi ? final : stem + ".avi",
+            ClipAvi: stem + ".capture-clip.avi",
             Job: stem + ".capture-job.json",
-            Result: stem + ".capture-result.json",
-            Hashes: final + ".frames.txt");
+            Result: stem + ".capture-result.json");
     }
 }
 
 /// <summary>[T65] The paths of one clip (<see cref="CaptureLaunch.FilesFor"/>).</summary>
-public readonly record struct CaptureFiles(string Final, string RawAvi, string ClipAvi, string Job, string Result, string Hashes);
+public readonly record struct CaptureFiles(string Final, string RawAvi, string ClipAvi, string Job, string Result)
+{
+    public string Hashes => Final + ".frames.txt";
+}

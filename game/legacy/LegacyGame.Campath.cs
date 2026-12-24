@@ -46,7 +46,7 @@ public sealed partial class LegacyGame
         // [T75] The Demos menu's "Play with script" for a .dem: load and preview it at the end of the first frame (the
         // commands run where every playback control runs). Taking the request always clears it.
         if (ReplayScriptHandoff.Shared.Take(DemoPath ?? "") is { } script)
-            _demoControl.Enqueue(() =>
+            _demoFrameEnd.Enqueue(() =>
             {
                 Action<string> print = text => ConsolePrint?.Invoke(text);
                 RunCampathControl(new[] { "campath_load", script }, print);

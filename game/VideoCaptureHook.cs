@@ -98,6 +98,12 @@ public partial class VideoCaptureHook : Node
     /// <c>TIME</c> and what <c>dp_time</c> follows (NativeColour.Frame). 0 until the drive steps.</summary>
     public static double ShaderSeconds => s_shaderSeconds;
 
+    // AudioServer mixes blocks of 512 stereo frames. MovieWriter consumes an integer number of
+    // samples per picture and keeps the unconsumed end of the block across process frames.
+    internal static bool AtAudioBoundary()
+        => Godot.Engine.GetProcessFrames() % (ulong)FixedStepClock.AudioPhasePeriod(
+            Job!.Fps, (int)AudioServer.GetMixRate()) == 0;
+
     private ulong _nextHeartbeatMsec;
     private static CapturePhase s_lastPhase = CapturePhase.WaitingForReplay;
     private static int s_lastWindowIndex = -1;
@@ -200,6 +206,10 @@ public partial class VideoCaptureHook : Node
         if (plan.QuitThisStep)
             Finish(tree, plan.Phase == CapturePhase.Done, plan.Error, (long)frame, plan.WindowFrames);
     }
+
+    /// <summary>Stop Movie Maker immediately when loading failed, rather than recording the menu until timeout.</summary>
+    internal static void ReplayFailed(SceneTree tree, string reason)
+        => Finish(tree, false, reason, (long)Godot.Engine.GetProcessFrames());
 
     private static void Finish(SceneTree tree, bool ok, string? error, long quitFrame, int windowFrames = 0)
     {

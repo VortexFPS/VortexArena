@@ -110,6 +110,35 @@ public partial class DemoFormatV3Tests
         return frames;
     }
 
+    [Theory]
+    [InlineData(6f, 0.25f)]
+    [InlineData(33f, 0.05f)]
+    public void Zero_Start_Clock_Follows_The_Picture_Not_The_Host(float world, double frame)
+    {
+        using var ms = Record(220, (t, rec) =>
+        {
+            if (t == 0) rec.RecordState(DemoStateChannel.MatchState, MatchStatePacket(0f));
+        });
+        using var pb = new DemoPlayback(ms);
+        var entities = new Dictionary<int, NetEntityState>();
+        foreach (double time in new[] { 2d, 2d + frame, 2d + frame * 2, 0.995, 1.005 })
+        {
+            // The host stamp can repeat when the renderer outruns its ticks.
+            Assert.True(pb.Seek(time));
+            pb.CopyEntities(entities, world);
+            double elapsed = world - DemoStateIndex.MatchStateGameStart(pb.RebasedMatchState()!);
+            Assert.Equal(T0 + time, elapsed, 4);
+        }
+    }
+
+    [Fact]
+    public void Paused_Seek_Updates_The_Visible_Second_Immediately_Even_When_Rebased_Start_Is_Zero()
+    {
+        var gate = new ReplayMatchClockGate();
+        Assert.Equal(-0.25f, SentStart(gate.Next(MatchStatePacket(0f), 5.25f, frozen: true)));
+        Assert.Equal(1.75f, SentStart(gate.Next(MatchStatePacket(2f), 5.25f, frozen: true)));
+    }
+
     [Fact]
     public void Capture_Drive_Holds_Loops_And_The_Clock_While_Held_And_Runs_Them_At_1x_In_The_Clip()
     {

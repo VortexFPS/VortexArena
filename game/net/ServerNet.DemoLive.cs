@@ -351,6 +351,7 @@ public sealed partial class ServerNet
         {
             if (!st.Accepted || st.Player is null || !st.HasLast)
                 continue;
+            _world.Clients.UpdateObserverFlight(st.Player);
             InputButtons b = st.Last.TypedButtons;
             if (!_replayFollow.OnButtons(st.PeerId, (b & InputButtons.Attack) != 0, (b & InputButtons.Attack2) != 0))
                 continue;

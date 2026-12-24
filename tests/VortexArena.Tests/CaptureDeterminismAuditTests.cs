@@ -408,7 +408,7 @@ public sealed class CaptureDeterminismAuditTests
             files.AddRange(Directory.EnumerateFiles(Path.Combine(src, dir), "*.cs", SearchOption.AllDirectories));
         files.Add(Path.Combine(src, "VortexArena.Legacy/Replay/LegacyCamera.cs"));
         files.Add(Path.Combine(src, "VortexArena.Legacy/Replay/LegacyCaptureView.cs")); // [T75] a .dem capture's camera plan
-        foreach (string f in new[] { "client/CameraDirectorHost.cs", "client/CampathDriver.cs", "client/SpectatorCamera.cs",
+        foreach (string f in new[] { "client/CameraDirectorHost.cs", "client/SpectatorCamera.cs",
                      "hud/CinematicEditor.cs", "net/NetGame.Camera.cs", "net/NetGame.Campath.cs", "net/NetGame.CampathEditor.cs",
                      "net/NetGame.CampathMenu.cs", "legacy/LegacyGame.Campath.cs" })
             files.Add(Path.Combine(GameDir, f));

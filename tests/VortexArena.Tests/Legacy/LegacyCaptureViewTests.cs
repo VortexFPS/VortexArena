@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using VortexArena.Legacy.Protocol;
 using VortexArena.Legacy.Replay;
 using VortexArena.Net.Camera;
 using VortexArena.Net.Capture;
@@ -31,6 +34,57 @@ public class LegacyCaptureViewTests
         Assert.Equal(2, Plan(new CaptureView(CaptureViewKind.Follow, "2")).FollowId);
         Assert.False(LegacyCaptureView.TryPlan(new CaptureView(CaptureViewKind.Follow, "Nobody"), Players, Known, out _, out string? error));
         Assert.NotNull(error);
+    }
+
+    [Fact]
+    public void Follow_Uses_The_Clip_Start_Roster_Even_When_The_Player_Joins_During_Preroll()
+    {
+        // Keep a real signon and signed-on frames. Insert a scoreboard update halfway through a one-second
+        // pre-roll, then a later change so that reading to the end instead of the clip start also fails.
+        string path = Path.GetTempFileName();
+        try
+        {
+            using (var input = File.OpenRead(LegacyDemoRig.BundledDemo("little-bot-orchestra.dem")))
+            using (var output = new BinaryWriter(File.Create(path)))
+            {
+                var reader = new DpDemoReader(input);
+                output.Write("-1\n"u8);
+                for (int i = 0; i < 420; i++)
+                {
+                    Assert.True(reader.TryReadMessage(out var message));
+                    if (i is 360 or 390)
+                    {
+                        ReadOnlySpan<byte> name = i == 360 ? "Alice\0"u8 : "Bob\0"u8;
+                        output.Write(2 + name.Length);
+                        output.Write(0f); output.Write(0f); output.Write(0f);
+                        output.Write((byte)Svc.UpdateName);
+                        output.Write((byte)0);
+                        output.Write(name);
+                    }
+                    output.Write(message.Data.Length);
+                    output.Write(message.ViewAngles.X); output.Write(message.ViewAngles.Y); output.Write(message.ViewAngles.Z);
+                    output.Write(message.Data);
+                }
+            }
+
+            using var rig = new LegacyDemoRig(path, warmupSeconds: 0);
+            double start = rig.Timeline.Index.Stamps.Last(s => s.Message <= 375).TimelineSeconds;
+            var capture = new LegacyCaptureTimeline(rig.Timeline);
+            Assert.True(capture.Position(start - 1));
+            Assert.NotEqual("Alice", rig.Session.State.Scores[0].Name);
+            var view = new CaptureView(CaptureViewKind.Follow, "Alice");
+            Assert.True(LegacyCaptureView.TryPlanAtStart(view, rig.Timeline, start - 1, start, Known, out var plan, out var error), error);
+            Assert.Equal(1, plan.FollowId);
+            Assert.Equal("Alice", rig.Session.State.Scores[0].Name);
+            Assert.True(capture.Seek(start - 1));
+            capture.Paused = false;
+            capture.AdvanceTo(start);
+            Assert.Equal("Alice", rig.Session.State.Scores[plan.FollowId - 1].Name);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [Fact]

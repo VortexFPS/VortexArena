@@ -100,7 +100,7 @@ public sealed partial class NetGame : Node3D
         if (_dedicatedNoClient || _cameraHost is not null)
             return;
 
-        RegisterCameraCvarsAndCommands();
+        RegisterCameraCvars();
 
         var sampler = new InterpolatedEntitySampler(new ClientNetEntitySource(() => _client)
             { RecordedViewAngles = TryGetReplayViewAngles }); // [T78] v3 demos: every recorded player's view
@@ -136,6 +136,8 @@ public sealed partial class NetGame : Node3D
         {
             Settings = () => _actionCamSettings.Get(ReadActionCamCvar),
             AutoSubject = _demoPlayback is not null,
+            // The snapshot stamp keeps increasing even while the recorded world is paused or rewinding.
+            DemoTimeOf = _demoPlayback is { } playback ? t => playback.DemoSecondsAtReplayTime((float)t) : null,
         };
         host.Core.Register(_actionCam);
 
@@ -416,11 +418,9 @@ public sealed partial class NetGame : Node3D
     }
 
     /// <summary>
-    /// <c>cl_camera_director</c> (which director drives the view; empty = the default for the context) and the
-    /// <c>camera_director</c> command. Client-side: lives in the client cvar store and the menu interpreter, so it
-    /// works the same on a listen server, a pure client and a replay.
+    /// Client camera preferences for a listen server, a pure client or a replay. Shell owns the console commands.
     /// </summary>
-    private void RegisterCameraCvarsAndCommands()
+    private void RegisterCameraCvars()
     {
         const string help = "camera director driving the view: empty = default (replay: freefly/follow with F; "
                             + "live: the normal camera); see camera_director list. Live, only while spectating";
@@ -445,18 +445,17 @@ public sealed partial class NetGame : Node3D
                 if (!ClientViewCvars.Has(cvar.Name))
                     ClientViewCvars.Register(cvar.Name, cvar.DefaultValue, CvarFlags.Save);
         }
+    }
 
-        if (Menu.MenuState.Interp is not { } interp)
-            return;
-        // Re-registered by every session (the handler closes over this NetGame); a torn-down session answers
-        // politely instead of touching freed nodes.
-        interp.RegisterCommand("camera_director", args =>
+    internal void RunCameraCommand(string name, System.Collections.Generic.IReadOnlyList<string> args)
+    {
+        if (!IsInsideTree() || _cameraHost is not { } host)
         {
-            if (!IsInstanceValid(this) || !IsInsideTree() || _cameraHost is not { } host)
-            {
-                GD.Print("camera_director: no game session");
-                return;
-            }
+            GD.Print($"{name}: no game session");
+            return;
+        }
+        if (name == "camera_director")
+        {
             string arg = args.Count > 1 ? args[1].Trim() : "";
             if (arg.Length == 0)
             {
@@ -468,10 +467,10 @@ public sealed partial class NetGame : Node3D
             }
             if (arg.Equals("list", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (string name in host.Core.Names)
+                foreach (string director in host.Core.Names)
                 {
-                    bool pure = host.Core.TryGet(name, out ICameraDirector d) && d.IsTimePure;
-                    GD.Print($"  {name}{(host.Core.Active?.Name == name ? "  (active)" : "")}"
+                    bool pure = host.Core.TryGet(director, out ICameraDirector d) && d.IsTimePure;
+                    GD.Print($"  {director}{(host.Core.Active?.Name == director ? "  (active)" : "")}"
                              + $"{(pure ? "  [time-pure]" : "")}");
                 }
                 return;
@@ -489,19 +488,12 @@ public sealed partial class NetGame : Node3D
             }
             ClientViewCvars.Set("cl_camera_director", arg.ToLowerInvariant());
             GD.Print($"camera director: {arg.ToLowerInvariant()}");
-        }, "camera_director [name|list|none] — show, list or pick the camera director (sets cl_camera_director)");
+            return;
+        }
 
         // [T79] Cycle the subject of the follow and action cameras from the console or a bind (a click does the same in
         // a replay, F is `free`). Live, the SERVER picks who an observer follows (QC SpectateNext on +attack): `next` sends that
         // press for one input command, `none` the +attack2 that drops to free flight.
-        interp.RegisterCommand("camera_follow", args =>
-        {
-            if (!IsInstanceValid(this) || !IsInsideTree() || _cameraHost is not { } host)
-            {
-                GD.Print("camera_follow: no game session");
-                return;
-            }
-            GD.Print(CameraFollowCommand(host, args.Count > 1 ? args[1].Trim() : "next"));
-        }, "camera_follow [next|prev|<id>|none|free|view] — the player the follow and action cameras watch (free: to free flight and back; view: first person / orbit; live: next and none only)");
+        GD.Print(CameraFollowCommand(host, args.Count > 1 ? args[1].Trim() : "next"));
     }
 }

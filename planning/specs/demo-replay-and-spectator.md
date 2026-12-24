@@ -373,7 +373,8 @@ Client side, `ClientWorld`/`EffectSystem`/sound pools gain a `ClearTransients()`
 settle) is a numbered `ReplayDiscontinuity` on `IReplayTimeline` (`src/VortexArena.Net/Replay/`). `DemoPlayback`
 queues it into the recorded event stream as a reliable `NetControl.ReplayDiscontinuity` marker
 (`ReplayDiscontinuityWire`), so a remote relay viewer gets it exactly like the in-process listen-server viewer.
-The marker carries the notification packets of `(target − demo_seek_rebuild_window, target]` (default 5 s) with
+The marker carries the notification packets of `(target − demo_seek_rebuild_window, target]` (default −1:
+cover the HUD's hold and fade, at least 13 s; 0 disables rebuilding) with
 their ages; the viewer (`ReplayPresentationReset` → `NetGame.Replay.cs`) clears transients (`ClientWorld`,
 `EffectSystem` + decals/gibs/casings/particles, beams, both sound paths, kill feed, centerprints, announcer queue,
 damage numbers), cuts the spectator camera on seek/step, then re-applies the notifications silently and

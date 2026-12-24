@@ -13,10 +13,17 @@ time controls: [Legacy Xonotic Mode](LEGACY-MODE.md). Private match servers and 
 camera you turn around them with the mouse. F goes to free flight (WASD, E / Q for up / down) and back. Hold Tab for a
 mouse cursor: click a player on the scoreboard to follow them, or use the seek bar.
 
-A server records an omniscient `.xgd` demo of every match by default (`sv_autodemo 1`) into `<user://>/demos/`;
-`record <name>` / `stop` do it by hand and `playdemo <name>` boots a replay host on the demo's map
-(planning/specs/demo-replay-and-spectator.md). Time control in a replay: `demo_pause`, `demo_seek <s|m:ss|±rel|pct%>`,
+A server records an omniscient `.xgd` demo of every match by default (`sv_autodemo 1`) into `<user://>/demos/`.
+The recording includes the intermission and map vote. Repeating a map creates a separate file rather than
+overwriting the previous match. `record <name>` / `stop` do it by hand and `playdemo <name>` boots a replay
+host on the demo's map and gametype. If the recording cannot be opened or its starting snapshot is unreadable,
+the current match stays running. A disk error stops the affected recording, not the match or relay stream.
+
+Time control in a replay: `demo_pause`, `demo_seek <s|m:ss|±rel|pct%>`,
 `demo_speed <factor>` (negative rewinds, 0 pauses), `demo_step [ticks]`, `demo_time`, `demo_at <t> <command>`.
+`demo_step` moves between recorded snapshots, even when the server skipped a tick. On a seek, the kill feed
+is restored through its fade-out by default. `demo_seek_rebuild_window` sets the history in seconds
+(`-1` automatic, `0` disables rebuilding). Pausing also pauses message expiry.
 
 Format v3 (T78) demos also carry the scoreboard, the match timer, every player's view angles (first-person follow),
 recorded chat (public; team and spectator chat in server demos; never private messages), looping sounds that come
@@ -94,6 +101,7 @@ never anyone else's picture:
   right end (or anywhere within a quarter second of live) goes back to live.
 - **LIVE** (the button at the right) runs `demo_live`. It is lit red while you follow the live picture and dimmed
   while you are behind it.
+  Pausing during a shared hold keeps your own picture paused when the relay resumes.
 - **The time readout** shows `LIVE (30 s delay)` while you follow it, else where you are and how far behind live,
   for example `9:12 (-1:36)`.
 - **Marker ticks** over the scrub bar: tall gold ticks are bookmarks, short pale ones are kills, flag events and
@@ -188,8 +196,8 @@ then capture the demo.
 
 **How it runs (why there are several processes).** Godot only turns Movie Maker on at launch (`--write-movie`;
 there is no runtime switch in 4.6), so the process you start is the **capture runner**: it boots no menu and no
-match. For each clip it starts the game again as a **render child** (`--playdemo <demo> --write-movie
-<clip>.capture-raw.avi --fixed-fps N [--resolution WxH] --capture-job <clip>.capture-job.json`), waits for it,
+match. For each clip it starts the game again as a **render child** with Movie Maker, the clip's size and
+frame rate, the demo and the job file. It waits for the child to finish, checks the requested movie size,
 cuts the clip out of the raw movie, and transcodes it. One clip renders at a time, in its own window; the
 runner itself may be `--headless` (recommended: it has nothing to show). Exit code: 0 every clip written,
 1 some failed, 2 bad arguments. The render child replays the demo single-threaded (as every replay) with its
@@ -231,7 +239,7 @@ What a render child is given, and refuses:
 | `--capture-fps <n>` | 1–240 (default `capturevideo_fps`, 60). |
 | `--capture-size <W>x<H>` | Window/movie size; `0` = the default window size. mp4/ogv are padded to even sizes. |
 | `--capture-format avi\|mp4\|ogv` | When the output has no extension (must not contradict it). |
-| `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the recorded player with the lowest id, else free-fly), `follow:<id\|name>` (an id or name in the demo's roster; anything else fails and lists the roster), `firstperson:<id\|name>` (that player's own view; `.xgd` only), `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry; `director:action` is the action camera). |
+| `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the lowest player id on the first frame with a player body, else free-fly), `follow:<id\|name>` (a recorded player present in the clip), `firstperson:<id\|name>` (that player's own view; `.xgd` only), `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry; `director:action` is the action camera). |
 | `--capture-script <path.xgcs>` | A camera-path script as the view (T75; see [Camera paths](#camera-paths-t75-scripted-cameras-over-a-demo) below). With no `--capture-range` or `--capture-bookmark`, the clip is the script's own span (first shot start to last shot end), not the whole demo. The script is evaluated over a private reader of the demo file at each frame's demo time, so two renders are identical. A script that does not load is an error, with the reasons in the log; a script made for another demo (name, build parity, length) renders with a warning. |
 | `--capture-quality <0..1>` | mp4 CRF (1 → 12, 0.75 → 18, 0 → 36) / ogv quality. The AVI's own MJPEG quality is the project's Movie Maker setting (`editor/movie_writer/*` in `project.godot`; not set per clip). |
 | `--capture-ffmpeg <path>` | ffmpeg to use (default `capturevideo_ffmpeg`, `ffmpeg` on PATH). |
@@ -241,12 +249,16 @@ What a render child is given, and refuses:
 | `--capture-rehearse` | Accepted and ignored: every clip is now rehearsed (played once, uncaptured, before it is rendered; see "Repeatable renders"). The job-file key `rehearse` is likewise accepted and ignored, and the `capturevideo_rehearse` cvar is gone. |
 | `--capture-batch <jobs.json>` | Many clips; the flags above become the batch's base settings. |
 
-Beside the output, while a clip renders: `<name>.capture-raw.avi` (the whole movie), `<name>.capture-job.json`
-and `<name>.capture-result.json`. They are removed on success and kept on failure for inspection. A
-`--capture-batch` run also appends its log to `<jobs.json>.log`.
+While a clip renders, temporary files beside the output have unique names for that run. On success they
+are removed. If ffmpeg is missing, fails, or you pass `--capture-keep-avi`, the runner saves `frag.mp4`'s
+trimmed AVI as `frag.avi`, `frag_2.avi`, etc., skipping existing files and other jobs' outputs. The log gives
+the actual path. If transcoding fails, requested hashes stay beside the saved AVI; an existing hash file
+also reserves that name. A `--capture-batch` run appends its log to `<jobs.json>.log`.
 
 **Job file** (`--capture-batch`). Unknown keys are errors (a typo must not capture the whole demo), and one bad
-job refuses the whole file. Relative `out` and `script` paths are relative to the job file; a demo name follows
+job refuses the whole file. Each job needs a distinct output path after extensions are added. An extension
+overrides the batch's default format, but must agree with a `format` on that job.
+Relative `out` and `script` paths are relative to the job file; a demo name follows
 the `--playdemo` rule (a bare name is `<user>/demos/<name>.xgd`). Precedence: cvars < flags < `defaults` < the job.
 
 ```json

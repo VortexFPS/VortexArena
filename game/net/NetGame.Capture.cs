@@ -5,6 +5,7 @@ using VortexArena.Common.Services;
 using VortexArena.Game.Client;
 using VortexArena.Net.Camera;
 using VortexArena.Net.Capture;
+using VortexArena.Net.Demo;
 using VortexArena.Server;
 
 namespace VortexArena.Game.Net;
@@ -21,7 +22,6 @@ public sealed partial class NetGame : Node3D
     private DemoCaptureTimeline? _captureTimeline;
     private bool _captureViewApplied;
     private ViewPose? _capturePendingPose;
-    private string _captureDirector = "";
     private readonly CaptureQueue _captureQueue = new();
     private static System.Diagnostics.Process? s_captureRunnerProcess;
     private static string? s_captureRunnerLog;
@@ -72,13 +72,15 @@ public sealed partial class NetGame : Node3D
         if (ready && !_captureViewApplied)
         {
             _captureViewApplied = true;
-            if (!ApplyCaptureView(job, out string? viewError))
+            using var scan = OpenCaptureScan();
+            if (!ApplyCaptureView(job, scan, out string? viewError))
             {
                 _capturePlan.Fail(viewError ?? "the capture view could not be set up");
                 VideoCaptureHook.AfterStep(_capturePlan, GetTree());
                 return true;
             }
-            PreloadCaptureAssets(job, _capturePlan.SeekTarget); // [T65] the clip's models and sounds, before the rehearsal
+            if (scan is not null)
+                PreloadCaptureAssets(scan, _capturePlan.SeekTarget, job.End);
         }
         ApplyPendingCapturePose();
 
@@ -103,6 +105,21 @@ public sealed partial class NetGame : Node3D
         return true;
     }
 
+    // Never move the live playhead to choose a camera. Reuse the scan for asset preload once the view is set.
+    private DemoPlayback? OpenCaptureScan()
+    {
+        try
+        {
+            return DemoPlayback.OpenFile(_replayDemoPath);
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException
+                                       or ArgumentException)
+        {
+            GD.PrintErr($"[capture] could not open the demo for scanning ({ex.Message})");
+            return null;
+        }
+    }
+
     /// <summary>
     /// [T65 hardening] Load, and render offscreen for pipeline compilation, every model and sound the clip shows, read
     /// from the demo itself (<see cref="CaptureAssetScan"/>: a second playback of the file from the pre-roll start to
@@ -118,11 +135,11 @@ public sealed partial class NetGame : Node3D
     /// are pipeline-warmed for the whole map at load (NetGame's <c>GpuWarmPass.Run</c>, which the plan's settle check
     /// waits for), so the clip's effect ids are only logged here.</para>
     /// </summary>
-    private void PreloadCaptureAssets(CaptureRenderJob job, double fromSeconds)
+    private void PreloadCaptureAssets(DemoPlayback scan, double fromSeconds, double toSeconds)
     {
         try
         {
-            PreloadCaptureAssetsCore(job, fromSeconds);
+            PreloadCaptureAssetsCore(scan, fromSeconds, toSeconds);
         }
         catch (Exception ex) // best effort by design (see above): a preload failure must never cost the capture its view
         {
@@ -131,22 +148,11 @@ public sealed partial class NetGame : Node3D
         }
     }
 
-    private void PreloadCaptureAssetsCore(CaptureRenderJob job, double fromSeconds)
+    private void PreloadCaptureAssetsCore(DemoPlayback scan, double fromSeconds, double toSeconds)
     {
-        if (_assets is not { } assets || string.IsNullOrEmpty(_replayDemoPath))
+        if (_assets is not { } assets)
             return;
-        CaptureAssetList list;
-        try
-        {
-            using var scan = VortexArena.Net.Demo.DemoPlayback.OpenFile(_replayDemoPath);
-            list = CaptureAssetScan.Scan(scan, fromSeconds, job.End);
-        }
-        catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException
-                                       or ArgumentException or System.IO.EndOfStreamException)
-        {
-            GD.PrintErr($"[capture] could not scan the clip's assets ({ex.Message}); the rehearsal loads them instead");
-            return;
-        }
+        CaptureAssetList list = CaptureAssetScan.Scan(scan, fromSeconds, toSeconds);
         var warm = new List<Node3D>();
         foreach (CaptureModelUse use in list.Models)
         {
@@ -185,7 +191,7 @@ public sealed partial class NetGame : Node3D
     /// [T65] Fix the camera for the whole capture (spec §3a: no mid-capture switching). The host's input is cut off
     /// (a capture has no live input, and a stray key must not move the camera), and its director choice is pinned.
     /// </summary>
-    private bool ApplyCaptureView(CaptureRenderJob job, out string? error)
+    private bool ApplyCaptureView(CaptureRenderJob job, DemoPlayback? scan, out string? error)
     {
         error = null;
         if (_cameraHost is not { } host || _demoPlayback is null)
@@ -200,37 +206,14 @@ public sealed partial class NetGame : Node3D
             spectator.SetProcessInput(false);
         }
 
-        IReadOnlyList<VortexArena.Net.Demo.DemoRosterEntry> roster = _demoPlayback.Header.Roster;
+        string pinned;
         CaptureView view = job.View;
         switch (view.Kind)
         {
-            case CaptureViewKind.Auto:
-            {
-                int id = CaptureCameraSeam.AutoFollowId(roster);
-                host.Core.FollowedId = id;
-                _captureDirector = id != 0 ? FollowDirector.DirectorName : FreeFlyDirector.DirectorName;
-                break;
-            }
-            case CaptureViewKind.Follow:
-            case CaptureViewKind.FirstPerson:
-                if (!CaptureCameraSeam.TryResolveFollow(view.Argument, roster, out int followId, out error))
-                    return false;
-                host.Core.FollowedId = followId;
-                _captureFirstPerson = view.Kind == CaptureViewKind.FirstPerson;
-                _captureDirector = FollowDirector.DirectorName;
-                break;
             case CaptureViewKind.FreeFly:
                 host.Core.FollowedId = 0;
-                _captureDirector = FreeFlyDirector.DirectorName;
+                pinned = FreeFlyDirector.DirectorName;
                 _capturePendingPose = CaptureCameraSeam.FreeFlyPose(view);
-                break;
-            case CaptureViewKind.Director:
-                if (!host.Core.TryGet(view.Argument, out _))
-                {
-                    error = $"unknown camera director '{view.Argument}' (registered: {string.Join(", ", host.Core.Names)})";
-                    return false;
-                }
-                _captureDirector = view.Argument;
                 break;
             case CaptureViewKind.Script:
             {
@@ -248,11 +231,15 @@ public sealed partial class NetGame : Node3D
                 host.Core.Register(binding.Director);
                 if (binding.Sampler is not null)
                     host.Sampler = binding.Sampler;
-                _captureDirector = binding.Director.Name;
+                pinned = binding.Director.Name;
                 break;
             }
+            default:
+                if (!CaptureCameraSeam.TryBindDirector(job, host.Core, scan, out pinned, out error))
+                    return false;
+                _captureFirstPerson = view.Kind == CaptureViewKind.FirstPerson;
+                break;
         }
-        string pinned = _captureDirector;
         host.DesiredDirector = () => pinned;
         host.FallbackDirector = () => pinned;
         GD.Print($"[capture] camera: {view} -> director '{pinned}'"
@@ -310,10 +297,7 @@ public sealed partial class NetGame : Node3D
             string reply = _captureQueue.Execute(args, context, out bool run);
             ctx.Print(reply);
             if (run)
-            {
-                ctx.Print(StartCaptureRunner(_captureQueue.Jobs, CaptureCameraPins()));
-                _captureQueue.Clear();
-            }
+                ctx.Print(_captureQueue.StartRunner(StartCaptureRunner));
             return true;
         });
     }
@@ -349,12 +333,12 @@ public sealed partial class NetGame : Node3D
     /// Write the queue as a job file under <c>&lt;user&gt;/capture/</c> and start a HEADLESS capture runner on it. The
     /// runner then starts one windowed render child per clip. Note the memory: while it renders, that child is a
     /// second game client beside this one.
-    /// <paramref name="cameraPins"/> (T65) go on the runner as --cvar pins and on to every render child.
+    /// The session's camera settings go on the runner as --cvar pins and on to every render child.
     /// </summary>
-    private static string StartCaptureRunner(IReadOnlyList<CaptureJob> jobs, IReadOnlyList<(string Name, string Value)> cameraPins)
+    private static (bool Started, string Message) StartCaptureRunner(IReadOnlyList<CaptureJob> jobs)
     {
         if (s_captureRunnerProcess is { HasExited: false })
-            return "a capture runner is already rendering (capture status); queue again when it is done";
+            return (false, "a capture runner is already rendering (capture status); try again when it is done");
         try
         {
             string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "capture");
@@ -363,18 +347,18 @@ public sealed partial class NetGame : Node3D
             string jobsPath = System.IO.Path.Combine(dir, $"jobs-{stamp}.json");
             System.IO.File.WriteAllText(jobsPath, CaptureJobFile.Write(jobs));
             var psi = new System.Diagnostics.ProcessStartInfo(OS.GetExecutablePath()) { UseShellExecute = false };
-            foreach (string a in CaptureLaunch.RunnerArgs(OS.GetCmdlineArgs(), CaptureRunner.ProjectPathForChildren(), jobsPath, cameraPins))
+            foreach (string a in CaptureLaunch.RunnerArgs(OS.GetCmdlineArgs(), CaptureRunner.ProjectPathForChildren(), jobsPath, CaptureCameraPins()))
                 psi.ArgumentList.Add(a);
-            s_captureRunnerProcess = System.Diagnostics.Process.Start(psi);
+            if (System.Diagnostics.Process.Start(psi) is not { } process)
+                return (false, "could not start the capture runner");
+            s_captureRunnerProcess = process;
             s_captureRunnerLog = jobsPath + ".log";
-            return s_captureRunnerProcess is null
-                ? "could not start the capture runner"
-                : $"capture runner started (pid {s_captureRunnerProcess.Id}); log: {s_captureRunnerLog}";
+            return (true, $"capture runner started (pid {process.Id}); log: {s_captureRunnerLog}");
         }
         catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException
                                        or System.ComponentModel.Win32Exception or InvalidOperationException)
         {
-            return $"could not start the capture runner: {ex.Message}";
+            return (false, $"could not start the capture runner: {ex.Message}");
         }
     }
 

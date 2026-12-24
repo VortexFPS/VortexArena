@@ -49,6 +49,30 @@ public class LegacyCaptureTimelineTests
         Assert.Equal(13.0, capture.Time, 6);
     }
 
+    [Fact]
+    public void Capture_Drives_Every_Frame_Across_A_Gap_In_The_Recording()
+    {
+        using LegacyDemoRig rig = LegacyDemoRig.Spliced(Orchestra, split: 360, resume: 369, end: 660);
+        var capture = new LegacyCaptureTimeline(rig.Timeline);
+        var plan = new CaptureDrivePlan(new CaptureTimeRange(10, 14), 60, 0, 0, rig.Timeline.TickSeconds);
+        int captured = 0;
+        for (int frame = 0; frame < 500 && !plan.QuitThisStep; frame++)
+        {
+            plan.Step(capture, replayReady: true);
+            rig.Frame();
+            if (plan.WindowIndex < 0) continue;
+            Assert.Equal(10 + captured / 60.0, capture.Time, 6);
+            Assert.Equal(rig.Session.Clock.Time, rig.Session.State.Time, 6);
+            captured++;
+        }
+        Assert.Null(plan.Error);
+        Assert.Equal(CapturePhase.Done, plan.Phase);
+        Assert.Equal(240, captured);
+        // Seeking directly into the gap must not overshoot either.
+        Assert.True(capture.Seek(11.1));
+        Assert.Equal(11.1, capture.Time, 6);
+    }
+
     /// <summary>
     /// Two renders whose machines differ: the frames before the seek (a level loading, the warm-up) take a different
     /// number and length, and the seek still lands both on the same state, program memory included, because a

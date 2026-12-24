@@ -338,17 +338,26 @@ public sealed class LegacyClientSession : IDisposable
     {
         if (_demo is not { } demo || Clock.TimeDemo || !double.IsFinite(serverTime)) return 0;
         int before = DemoMessages;
+        int? targetLevel = null;
         FastForwarding = quiet;
         try
         {
             while (Client.State == DpClientState.Connected && !DemoAtEnd)
             {
                 bool signedOn = State.Signon >= DpProtocol.Signons;
-                if (signedOn && DemoMessages >= throughMessage)
+                // throughMessage is a zero-based index; wait until that message has actually been parsed.
+                if (signedOn && DemoMessages > throughMessage)
                 {
-                    // The read-ahead message is in: this is linear play's state at the target.
+                    // Read-ahead on the last frame can start a new map. Finish its signon, but never chase
+                    // the previous map's timestamp on the new clock.
+                    targetLevel ??= LevelsBegun;
+                    if (LevelsBegun != targetLevel) break;
+                    if (DemoMessages == before && Clock.Time > serverTime) break;
+
+                    // NetworkTimeReceived jumps over gaps longer than 100 ms in free play. A seek or
+                    // fixed step still draws the requested instant, even when read-ahead jumped past it.
+                    if (Clock.Time != serverTime) Clock.JumpTo(serverTime);
                     if (Clock.ServerTime > serverTime) break;
-                    if (Clock.Time < serverTime) Clock.JumpTo(serverTime);
                 }
                 if (!ReadNextDemoMessage(demo)) break;
             }
@@ -362,8 +371,6 @@ public sealed class LegacyClientSession : IDisposable
             CloseDemo();
             return DemoMessages - before;
         }
-        if (State.Signon >= DpProtocol.Signons && !DemoAtEnd && Clock.Time < serverTime && Clock.ServerTime >= serverTime)
-            Clock.JumpTo(serverTime);
         UpdateDemoView();
         return DemoMessages - before;
     }
@@ -469,9 +476,15 @@ public sealed class LegacyClientSession : IDisposable
         bool fastForwarding = FastForwarding;
         FastForwarding = true;
         _drawingUnseen = true;
+        // A seek draws only a second of UI. Compiling hundreds of cold HUD functions here
+        // costs more than those hidden draws, especially if there is no visible frame before EOF.
+        var vm = Host?.Vm;
+        bool deferred = vm?.DeferCompilation ?? false;
+        if (vm is not null) vm.DeferCompilation = true;
         try { return Draw(frameTime); }
         finally
         {
+            if (vm is not null) vm.DeferCompilation = deferred;
             _drawingUnseen = false;
             FastForwarding = fastForwarding;
         }

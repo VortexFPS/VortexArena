@@ -89,6 +89,9 @@ public static class CaptureJobFile
                 return false;
             }
 
+            // Even an explicit --capture-format is only a base setting for a batch. Only a format
+            // on this job itself can contradict the extension on its "out".
+            defaults = defaults.AsDefaults();
             int i = 0;
             foreach (JsonElement j in arr.EnumerateArray())
             {
@@ -131,6 +134,8 @@ public static class CaptureJobFile
             }
         }
         // All or nothing: a batch with one broken job is fixed and re-run, never half-rendered.
+        if (CaptureLaunch.CheckOutputs(jobs, out _) is { } conflict)
+            errors.Add(conflict);
         if (errors.Count > 0)
             jobs.Clear();
         return errors.Count == 0;
@@ -162,8 +167,9 @@ public static class CaptureJobFile
                 CaptureSettings s = j.Settings;
                 w.WriteNumber("fps", s.Fps);
                 w.WriteString("size", s.Size.IsWindowSize ? "0" : s.Size.ToString());
-                if (s.Format is { } f)
-                    w.WriteString("format", f.ToString().ToLowerInvariant());
+                // Freeze the console's format for a bare name even if the runner reads a different config.
+                if (s.Format is not null || CaptureFormats.FromPath(j.Output) is null)
+                    w.WriteString("format", j.Format.ToString().ToLowerInvariant());
                 if (s.View.Kind == CaptureViewKind.Script)
                     w.WriteString("script", s.View.Argument);
                 else

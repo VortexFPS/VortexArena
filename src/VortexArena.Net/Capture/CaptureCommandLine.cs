@@ -113,7 +113,7 @@ public sealed class CaptureCommandLine
             return r;
         }
 
-        CaptureSettings s = ApplyFlags(baseSettings, values, switches, r.Errors, workingDir);
+        CaptureSettings s = ApplyFlags(baseSettings.AsDefaults(), values, switches, r.Errors, workingDir);
         bool single = values.TryGetValue(FlagCapture, out string? output);
         bool batch = values.TryGetValue(FlagBatch, out string? batchPath);
         if (single && batch)
@@ -328,7 +328,7 @@ public static class CaptureCvars
             && CaptureSize.TryParse($"{w}x{h}", out CaptureSize size, out _))
             s = s with { Size = size };
         if (CaptureFormats.TryParse(cvar(Format), out CaptureFormat f))
-            s = s with { Format = f };
+            s = s with { DefaultFormat = f };
         if (cvar(View) is { Length: > 0 } view && CaptureView.TryParse(view, out CaptureView v, out _))
             s = s with { View = v };
         if (cvar(Ffmpeg) is { Length: > 0 } ff)

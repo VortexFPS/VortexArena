@@ -257,8 +257,14 @@ internal sealed class FakeUplinkHost : IRelayUplinkHost
     public string UplinkAddress { get; set; } = "relay.test:26010";
     public string Key { get; set; } = RelayTestKit.Key;
     public RelayStreamConfig StreamConfig { get; set; } = RelayStreamConfig.FromCvars(0f, 0f, 0f);
-    public DemoHeaderInfo BuildHeader() => RelayTestKit.Header();
+    public DemoHeaderInfo BuildHeader()
+    {
+        DemoHeaderInfo header = RelayTestKit.Header();
+        header.MapName = Map;
+        return header;
+    }
+
     public string ServerName { get; set; } = "Duel Final";
-    public string Map => "stormkeep";
+    public string Map { get; set; } = "stormkeep";
     public string Gametype => "duel";
 }

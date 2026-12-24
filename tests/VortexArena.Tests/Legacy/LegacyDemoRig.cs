@@ -37,7 +37,35 @@ internal sealed class LegacyDemoRig : IDisposable
     public int SessionsStarted;
     public readonly List<string> Events = new();
 
+    // Join [0, split) to [resume, end) without a second track header. Repeating the signon starts another
+    // level; skipping a few updates leaves a recording gap. Keep the short recording in memory for restarts.
+    public static LegacyDemoRig Spliced(string name, int split, int resume, int end)
+    {
+        using FileStream source = File.OpenRead(BundledDemo(name));
+        DpDemoReader reader = new(source);
+        int firstEnd = 0, secondStart = 0;
+        for (int i = 0; i < end; i++)
+        {
+            if (i == split) firstEnd = checked((int)source.Position);
+            if (i == resume) secondStart = checked((int)source.Position);
+            Assert.True(reader.TryReadMessage(out _));
+        }
+        byte[] bytes = new byte[firstEnd + checked((int)source.Position) - secondStart];
+        source.Position = 0;
+        source.ReadExactly(bytes.AsSpan(0, firstEnd));
+        source.Position = secondStart;
+        source.ReadExactly(bytes.AsSpan(firstEnd));
+        Stream Open() => new MemoryStream(bytes, writable: false);
+        using Stream scan = Open();
+        return new LegacyDemoRig(Open, DpDemoIndex.Scan(scan), deterministic: true, holdAtEnd: true, warmupSeconds: 0);
+    }
+
     public LegacyDemoRig(string demoPath, DpDemoIndex? index = null, bool deterministic = true, bool holdAtEnd = true, double warmupSeconds = 1.0)
+        : this(() => File.OpenRead(demoPath), index ?? DpDemoIndex.Scan(demoPath), deterministic, holdAtEnd, warmupSeconds)
+    {
+    }
+
+    private LegacyDemoRig(Func<Stream> openDemo, DpDemoIndex index, bool deterministic, bool holdAtEnd, double warmupSeconds)
     {
         Assert.True(Vfs.MountGameDir(Path.Combine(TestPaths.RepoRoot, "data")));
         Interpreter = new ConfigInterpreter(Cvars, path => Vfs.Exists(path) ? Vfs.ReadText(path) : null);
@@ -48,7 +76,6 @@ internal sealed class LegacyDemoRig : IDisposable
         Interpreter.ExecuteFile("default.cfg");
         Services = new LegacyQcHost(Cvars, Vfs) { WriteRoot = WriteRoot, PrintSink = _ => { }, WarningSink = _ => { } };
         Presentation = new NullLegacyPresentation { FileExists = Services.FileExists };
-        index ??= DpDemoIndex.Scan(demoPath);
         Journal = new LegacyDemoCvarJournal(Cvars);
         Timeline = new LegacyDemoTimeline(index, () =>
             {
@@ -57,7 +84,7 @@ internal sealed class LegacyDemoRig : IDisposable
                 s.Event += Events.Add;
                 return s;
             },
-            () => File.OpenRead(demoPath), () => Now)
+            openDemo, () => Now)
         { Deterministic = deterministic, HoldAtEnd = holdAtEnd, WarmupSeconds = warmupSeconds, CvarJournal = Journal };
         Timeline.Start();
     }

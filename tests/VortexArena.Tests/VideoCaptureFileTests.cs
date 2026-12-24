@@ -70,6 +70,8 @@ public class VideoCaptureFileTests : IDisposable
     {
         var avih = new byte[56];
         BinaryPrimitives.WriteUInt32LittleEndian(avih.AsSpan(16), finished ? (uint)frames : 0);
+        BinaryPrimitives.WriteInt32LittleEndian(avih.AsSpan(32), 640);
+        BinaryPrimitives.WriteInt32LittleEndian(avih.AsSpan(36), 360);
         var wave = new byte[18];
         BinaryPrimitives.WriteUInt16LittleEndian(wave.AsSpan(12), AudioBlockAlign);
         byte[] hdrl = List("hdrl",
@@ -375,20 +377,27 @@ public class VideoCaptureFileTests : IDisposable
     [Fact]
     public void Launch_Render_Child_Has_Movie_Maker_And_The_Job()
     {
-        List<string> a = CaptureLaunch.RenderChildArgs(ParentArgs, "/proj", "/d/m.xgd", "/v/x.capture-raw.avi", 60,
-            new CaptureSize(1920, 1080), "/v/x.capture-job.json");
-        Assert.Equal(new[] { "--path", "/proj" }, a.Take(2));
-        Assert.Equal(new[]
+        List<string> a = CaptureLaunch.RenderChildArgs([.. ParentArgs, "--resolution", "800x600", "--", "--capture-size", "640x360"],
+            "/proj", "/d/m.xgd", "/v/x.capture-raw.avi", 60, new CaptureSize(1920, 1080), "/v/x.capture-job.json");
+        Assert.DoesNotContain("--", a);
+        string Value(string name)
         {
-            "--playdemo", "/d/m.xgd", "--write-movie", "/v/x.capture-raw.avi", "--fixed-fps", "60", "--resolution", "1920x1080",
-            "--capture-job", "/v/x.capture-job.json",
-        }, a.Skip(a.Count - 10));
+            Assert.Single(a, x => x == name);
+            return a[a.IndexOf(name) + 1];
+        }
+        Assert.Equal("/proj", Value("--path"));
+        Assert.Equal("/v/x.capture-raw.avi", Value("--write-movie"));
+        Assert.Equal("60", Value("--fixed-fps"));
+        Assert.Equal("1920x1080", Value("--resolution"));
+        Assert.Equal("1920x1080", Value("--capture-size"));
+        Assert.Equal("/d/m.xgd", Value("--playdemo"));
+        Assert.Equal("/v/x.capture-job.json", Value("--capture-job"));
         Assert.DoesNotContain("--headless", a);
         Assert.DoesNotContain("--capture", a);
-        Assert.Single(a, x => x == "--playdemo");
 
         List<string> window = CaptureLaunch.RenderChildArgs(Array.Empty<string>(), null, "d", "r.avi", 30, default, "j");
         Assert.DoesNotContain("--resolution", window);
+        Assert.DoesNotContain("--capture-size", window);
         Assert.DoesNotContain("--path", window);
     }
 
@@ -406,13 +415,11 @@ public class VideoCaptureFileTests : IDisposable
     [Fact]
     public void Launch_Files_Sit_Beside_The_Output()
     {
-        CaptureFiles mp4 = CaptureLaunch.FilesFor("/v/frag.mp4", CaptureFormat.Mp4);
-        Assert.Equal(("/v/frag.mp4", "/v/frag.capture-raw.avi", "/v/frag.avi", "/v/frag.capture-job.json",
-            "/v/frag.capture-result.json", "/v/frag.mp4.frames.txt"),
-            (mp4.Final, mp4.RawAvi, mp4.ClipAvi, mp4.Job, mp4.Result, mp4.Hashes));
-        CaptureFiles avi = CaptureLaunch.FilesFor("/v/frag", CaptureFormat.Avi);
-        Assert.Equal("/v/frag.avi", avi.Final);
-        Assert.Equal("/v/frag.avi", avi.ClipAvi);
+        CaptureFiles mp4 = CaptureLaunch.FilesFor(Path.Combine(_dir, "frag.mp4"), CaptureFormat.Mp4);
+        CaptureFiles avi = CaptureLaunch.FilesFor(Path.Combine(_dir, "frag"), CaptureFormat.Avi);
+        Assert.Equal(Path.Combine(_dir, "frag.avi"), avi.Final);
+        Assert.NotEqual(avi.Final, mp4.ClipAvi);
+        Assert.All(new[] { mp4.ClipAvi, mp4.RawAvi, mp4.Job, mp4.Result }, p => Assert.Equal(_dir, Path.GetDirectoryName(p)));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -433,7 +440,7 @@ public class VideoCaptureFileTests : IDisposable
               "jobs": [
                 { "out": "frag1.mp4", "range": "6:52-7:07" },
                 { "out": "frag2.mp4", "bookmark": 3, "view": "follow:Pika", "pre": 4 },
-                { "out": "whole.avi", "demo": "other.xgd", "format": "avi" },
+                { "out": "whole.avi", "demo": "other.xgd" },
                 { "out": "shot.mp4", "range": [10, 25.5], "script": "shots/a.xgcs" },
               ]
             }
@@ -466,6 +473,8 @@ public class VideoCaptureFileTests : IDisposable
     [InlineData("""{ "version": 1, "jobs": [ { "out": "a", "demo": "d", "range": "1-2", "bookmark": "x" } ] }""", "not both")]
     [InlineData("""{ "version": 1, "defaults": { "out": "x" }, "jobs": [ { "out": "a", "demo": "d" } ] }""", "unknown key")]
     [InlineData("""{ "version": 1, "jobs": [ { "out": "a", "demo": "d", "size": "huge" } ] }""", "WxH")]
+    [InlineData("""{ "version": 1, "demo": "d", "jobs": [ { "out": "x.avi", "format": "mp4" } ] }""", "contradicts")]
+    [InlineData("""{ "version": 1, "demo": "d", "jobs": [ { "out": "x", "format": "avi" }, { "out": "./x.avi" } ] }""", "duplicate")]
     [InlineData("not json", "not valid JSON")]
     public void JobFile_Refuses_With_A_Reason(string json, string fragment)
     {
@@ -597,7 +606,8 @@ public class VideoCaptureFileTests : IDisposable
     {
         var host = new FakeHost();
         var (runner, _) = Runner(host);
-        int code = runner.Run(new[] { Job("a.avi", new CaptureTimeRange(10, 12), s: new CaptureSettings { Fps = 30, Hashes = true }) });
+        int code = runner.Run(new[] { Job("a.avi", new CaptureTimeRange(10, 12),
+            s: new CaptureSettings { Fps = 30, Hashes = true, Size = new CaptureSize(640, 360) }) });
         Assert.Equal(0, code);
         string clip = Path.Combine(_dir, "a.avi");
         Assert.Equal(60, AviClip.CountFrames(clip));
@@ -606,8 +616,7 @@ public class VideoCaptureFileTests : IDisposable
         Assert.Equal(60, hashes.Length);
         Assert.Contains(Convert.ToHexString(SHA256.HashData(Picture(40))), hashes[0]);
         Assert.Contains(Convert.ToHexString(SHA256.HashData(Picture(99))), hashes[^1]);
-        Assert.False(File.Exists(Path.Combine(_dir, "a.capture-raw.avi")));
-        Assert.False(File.Exists(Path.Combine(_dir, "a.capture-job.json")));
+        Assert.Empty(Directory.EnumerateFiles(_dir, "*.capture-*"));
         Assert.Equal("1", host.Env!["VORTEX_AUDIO_NOIDLEMUTE"]);
         IReadOnlyList<string> args = Assert.Single(host.ChildRuns);
         Assert.Contains("--write-movie", args);
@@ -615,15 +624,101 @@ public class VideoCaptureFileTests : IDisposable
     }
 
     [Fact]
+    public void Runner_Accepts_A_Long_Output_Stem_Without_Overflowing_Working_Filenames()
+    {
+        var (runner, _) = Runner(new FakeHost { Ffmpeg = "ffmpeg" });
+        CaptureJob job = Job(new string('x', 220) + ".mp4", new CaptureTimeRange(0, 1));
+        Assert.Equal(0, runner.Run(new[] { job }));
+        Assert.Equal("encoded", File.ReadAllText(job.Output));
+        Assert.Empty(Directory.EnumerateFiles(_dir, "*.capture-*"));
+    }
+
+    [Fact]
+    public void Runner_Refuses_Wrong_Movie_Dimensions_Before_Replacing_The_Output()
+    {
+        var (runner, _) = Runner(new FakeHost());
+        CaptureJob job = Job("wrong.avi", new CaptureTimeRange(0, 1),
+            s: new CaptureSettings { Size = new CaptureSize(1280, 720) });
+        File.WriteAllText(job.Output, "previous");
+        Assert.Equal(1, runner.Run(new[] { job }));
+        string error = Assert.Single(runner.Outcomes).Message;
+        Assert.Contains("1280x720", error);
+        Assert.Contains("640x360", error);
+        Assert.Equal("previous", File.ReadAllText(job.Output));
+        Assert.Single(Directory.EnumerateFiles(_dir, "*.capture-raw.avi"));
+    }
+
+    [Fact]
+    public void Runner_Rejects_Duplicate_Resolved_Outputs_Before_Rendering()
+    {
+        var host = new FakeHost();
+        var (runner, _) = Runner(host);
+        Assert.Equal(1, runner.Run(new[] { Job("frag"), Job("./frag.mp4") }));
+        Assert.Empty(host.ChildRuns);
+        Assert.All(runner.Outcomes, o => Assert.Contains("duplicate", o.Message));
+    }
+
+    [Fact]
+    public void Runner_Same_Stem_Transcode_Cannot_Destroy_The_First_Job()
+    {
+        var (runner, _) = Runner(new FakeHost { Ffmpeg = "ffmpeg" });
+        CaptureJob avi = Job("frag.avi", new CaptureTimeRange(0, 2));
+        CaptureJob mp4 = Job("frag.mp4", new CaptureTimeRange(0, 1));
+        Assert.Equal(0, runner.Run(new[] { avi, mp4 }));
+        Assert.Equal(60, AviClip.CountFrames(avi.Output));
+        Assert.Equal("encoded", File.ReadAllText(mp4.Output));
+        Assert.Empty(Directory.EnumerateFiles(_dir, "*.capture-*"));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("ffmpeg", true)]
+    public void Runner_Retained_Avi_Skips_Existing_And_Reserved_Paths(string? ffmpeg, bool keepAvi)
+    {
+        var (runner, _) = Runner(new FakeHost { Ffmpeg = ffmpeg });
+        string sibling = Path.Combine(_dir, "frag.avi");
+        File.WriteAllText(sibling, "unrelated");
+        CaptureJob mp4 = Job("frag.mp4", new CaptureTimeRange(0, 1),
+            s: new CaptureSettings { Fps = 30, KeepAvi = keepAvi });
+        CaptureJob later = Job("frag_2.avi", new CaptureTimeRange(0, 2));
+        Assert.Equal(0, runner.Run(new[] { mp4, later }));
+        Assert.Equal("unrelated", File.ReadAllText(sibling));
+        Assert.Equal(60, AviClip.CountFrames(later.Output));
+        string kept = Path.Combine(_dir, "frag_3.avi");
+        Assert.Equal(30, AviClip.CountFrames(kept));
+        Assert.Contains(kept, runner.Outcomes[0].Message);
+    }
+
+    [Fact]
     public void Runner_Mp4_Without_Ffmpeg_Keeps_The_Avi_And_Says_So()
     {
         var host = new FakeHost { Ffmpeg = null };
         var (runner, log) = Runner(host);
-        Assert.Equal(0, runner.Run(new[] { Job("b.mp4", new CaptureTimeRange(0, 1)) }));
+        CaptureJob job = Job("b.mp4", new CaptureTimeRange(0, 1), s: new CaptureSettings { Fps = 30, Hashes = true });
+        File.WriteAllText(job.Output + ".frames.txt", "previous");
+        Assert.Equal(0, runner.Run(new[] { job }));
         Assert.True(File.Exists(Path.Combine(_dir, "b.avi")));
-        Assert.False(File.Exists(Path.Combine(_dir, "b.mp4")));
+        Assert.False(File.Exists(job.Output));
+        Assert.Equal("previous", File.ReadAllText(job.Output + ".frames.txt"));
+        Assert.Equal(30, File.ReadAllLines(Path.Combine(_dir, "b.avi.frames.txt")).Length);
         Assert.Contains(log, l => l.Contains("ffmpeg not found"));
         Assert.Empty(host.FfmpegRuns);
+    }
+
+    [Fact]
+    public void Runner_Fallback_Skips_An_Orphaned_Avi_Hash_Sidecar()
+    {
+        var (runner, _) = Runner(new FakeHost());
+        CaptureJob job = Job("frag.mp4", new CaptureTimeRange(0, 1), s: new CaptureSettings { Fps = 30, Hashes = true });
+        string original = Path.Combine(_dir, "frag.avi");
+        File.WriteAllText(original + ".frames.txt", "unrelated");
+        Assert.Equal(0, runner.Run(new[] { job }));
+        Assert.Equal("unrelated", File.ReadAllText(original + ".frames.txt"));
+        Assert.False(File.Exists(original));
+        string kept = Path.Combine(_dir, "frag_2.avi");
+        Assert.Equal(30, AviClip.CountFrames(kept));
+        Assert.Equal(30, File.ReadAllLines(kept + ".frames.txt").Length);
+        Assert.Contains(kept, Assert.Single(runner.Outcomes).Message);
     }
 
     [Fact]
@@ -633,9 +728,9 @@ public class VideoCaptureFileTests : IDisposable
         var (runner, _) = Runner(host);
         Assert.Equal(0, runner.Run(new[] { Job("c.mp4", new CaptureTimeRange(0, 1)) }));
         IReadOnlyList<string> ff = Assert.Single(host.FfmpegRuns);
-        Assert.Equal(FfmpegCommand.Build(CaptureFormat.Mp4, Path.Combine(_dir, "c.avi"), Path.Combine(_dir, "c.mp4"), 0.75f), ff);
-        Assert.True(File.Exists(Path.Combine(_dir, "c.mp4")));
-        Assert.False(File.Exists(Path.Combine(_dir, "c.avi")));
+        Assert.Equal("encoded", File.ReadAllText(Path.Combine(_dir, "c.mp4")));
+        Assert.False(File.Exists(ff[ff.ToList().IndexOf("-i") + 1]));
+        Assert.Empty(Directory.EnumerateFiles(_dir, "*.avi"));
     }
 
     [Fact]
@@ -643,9 +738,19 @@ public class VideoCaptureFileTests : IDisposable
     {
         var host = new FakeHost { Ffmpeg = "/usr/bin/ffmpeg", FfmpegExit = 1 };
         var (runner, _) = Runner(host);
-        Assert.Equal(1, runner.Run(new[] { Job("d.ogv", new CaptureTimeRange(0, 1)) }));
-        Assert.True(File.Exists(Path.Combine(_dir, "d.avi")));
+        CaptureJob job = Job("d.ogv", new CaptureTimeRange(0, 1), s: new CaptureSettings { Fps = 30, Hashes = true });
+        File.WriteAllText(job.Output, "previous");
+        File.WriteAllText(job.Output + ".frames.txt", "previous hashes");
+        Assert.Equal(1, runner.Run(new[] { job }));
+        Assert.Equal("previous", File.ReadAllText(job.Output));
+        Assert.Equal("previous hashes", File.ReadAllText(job.Output + ".frames.txt"));
+        string kept = Path.Combine(_dir, "d.avi");
+        Assert.Equal(30, AviClip.CountFrames(kept));
+        string[] hashes = File.ReadAllLines(kept + ".frames.txt");
+        Assert.Equal(30, hashes.Length);
+        Assert.Contains(Convert.ToHexString(SHA256.HashData(Picture(40))), hashes[0]);
         Assert.Contains("ffmpeg exited", runner.Outcomes[0].Message);
+        Assert.Contains(kept, runner.Outcomes[0].Message);
     }
 
     [Fact]

@@ -20,7 +20,40 @@ public readonly record struct LegacyCaptureViewPlan(string Director, int FollowI
 /// </summary>
 public static class LegacyCaptureView
 {
-    /// <param name="players">The scoreboard at the seek (entity number, name).</param>
+    /// <summary>
+    /// Resolve once during initial positioning, before either pass starts. The recording is held at the start of
+    /// pre-roll, but players can join or change slots before the first captured frame. Read forward to that frame
+    /// for its roster. The rehearsal and the real seek both restart, so only the plan survives this preview.
+    /// </summary>
+    public static bool TryPlanAtStart(in CaptureView view, LegacyDemoTimeline timeline, double seekTarget, double start,
+        Func<string, bool> hasDirector, out LegacyCaptureViewPlan plan, out string? error)
+    {
+        if (view.Kind is CaptureViewKind.Auto or CaptureViewKind.FreeFly)
+            return TryPlan(view, Array.Empty<(int, string)>(), hasDirector, out plan, out error);
+
+        if ((start > seekTarget && !timeline.Seek(start)) || timeline.Session is not { } session)
+        {
+            plan = default;
+            error = "could not read the scoreboard at the capture's start";
+            return false;
+        }
+        var players = new List<(int Id, string Name)>();
+        var state = session.State;
+        for (int i = 0; i < state.MaxClients; i++)
+            if (!string.IsNullOrEmpty(state.Scores[i].Name))
+                players.Add((i + 1, state.Scores[i].Name));
+        if (!TryPlan(view, players, hasDirector, out plan, out error)) return false;
+
+        // A cross-level preview must not leave the wrong map loaded for the pre-roll's asset wait.
+        if (timeline.Index.SegmentAt(start) != timeline.Index.SegmentAt(seekTarget) && !timeline.Seek(seekTarget, restart: true))
+        {
+            error = "could not return to the capture's pre-roll level";
+            return false;
+        }
+        return true;
+    }
+
+    /// <param name="players">The scoreboard at the clip start (entity number, name).</param>
     /// <param name="hasDirector">Whether the legacy camera override has a director by that name.</param>
     public static bool TryPlan(in CaptureView view, IReadOnlyList<(int Id, string Name)> players, Func<string, bool> hasDirector,
         out LegacyCaptureViewPlan plan, out string? error)

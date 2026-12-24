@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Numerics;
+using VortexArena.Net;
 using VortexArena.Net.Camera;
+using VortexArena.Net.Demo;
 using Xunit;
 
 namespace VortexArena.Tests.Camera;
@@ -438,6 +441,69 @@ public class ActionCamTests
             if (d.WantsCut) cuts++;
         }
         Assert.Equal(0, cuts);
+    }
+
+    [Fact]
+    public void Paused_Replay_Step_Across_Spawn_Acquires_Within_The_Same_Decision_Tick()
+    {
+        var world = BoxWorld.TwoRooms();
+        var sampler = new PathSampler(stamp => stamp < 501 ? null : (At(256f, 256f), LookPlusX), addressable: false);
+        var action = new ActionCamDirector { DemoTimeOf = stamp => stamp < 501 ? 4.02 : 4.04 };
+        Assert.Null(action.Evaluate(Ctx(500, sampler, world)));
+        long tick = action.LastState.Tick;
+        ViewPose acquired = Assert.IsType<ViewPose>(action.Evaluate(Ctx(501, sampler, world)));
+        Assert.Equal(tick, action.LastState.Tick);
+        Assert.Equal(At(256f, 256f) + Vector3.UnitZ * ActionCamDirector.EyeHeight, action.LastState.Eye);
+        Assert.Equal(acquired, action.Evaluate(Ctx(502, sampler, world)));
+    }
+
+    [Fact]
+    public void Native_Replay_Pauses_And_Rewinds_The_Shot_But_Samples_At_The_Render_Stamp()
+    {
+        using var playback = new DemoPlayback(new MemoryStream(CaptureDeterminismHarness.RecordDemo()));
+        var entities = new Dictionary<int, NetEntityState>();
+        int player = DemoPlayback.RemapId(2);
+        float stamp = 500f;
+        var sampler = new PathSampler(time =>
+        {
+            Assert.Equal((double)stamp, time); // both the decision and the between-tick look need the drawn body
+            return (entities[player].Origin, LookPlusX);
+        }, player, addressable: false);
+        var world = new BoxWorld { Pvs = true }.Add(new Vector3(-2000f), new Vector3(2000f), 0);
+        var settings = ActionCamSettings.Default with { MaxDistance = 180f, PreferredDistance = 160f };
+        var action = new ActionCamDirector
+        {
+            AutoSubject = true,
+            DemoTimeOf = t => playback.DemoSecondsAtReplayTime((float)t),
+            Settings = () => settings,
+        };
+        var core = new CameraDirectorCore();
+        core.Register(action);
+
+        ViewPose Frame(double elapsed)
+        {
+            playback.Advance(elapsed);
+            stamp += (float)elapsed;
+            entities.Clear();
+            playback.CopyEntities(entities, stamp);
+            return Assert.IsType<ViewPose>(core.HostFrame("action", Ctx(stamp, sampler, world, follow: 0),
+                core.Active is not null, null, false, 0f));
+        }
+
+        ViewPose first = Frame(4.05); // between decision ticks
+        ActionCamState held = action.LastState;
+        playback.Paused = true;
+        Assert.Equal(first, Frame(0.7));
+        Assert.Equal(held, action.LastState);
+
+        playback.SetSpeed(-1f);
+        for (int i = 0; i < 30; i++)
+        {
+            Assert.Equal(first.Origin, Frame(0.1).Origin);
+            Assert.Equal(entities[player].Origin + Vector3.UnitZ * ActionCamDirector.EyeHeight, action.LastState.Eye);
+            Assert.False(action.WantsCut);
+        }
+        Assert.True(Vector3.Distance(first.Origin, action.LastState.Eye) > settings.MaxDistance);
     }
 
     [Fact]

@@ -524,6 +524,76 @@ public class QcCoreBuiltinsTests
     }
 
     [Fact]
+    public void FindFloat_IndexedSearchHonoursTheStartingEntityFreeSlotsAndFloatEquality()
+    {
+        Rig r = WithFive(out _);
+        int field = r.Field("health");
+        r.Vm.MirrorField(field);
+        int Search(int start, float match)
+        {
+            r.Vm.SetArgInt(0, start);
+            r.Vm.SetArgInt(1, field);
+            r.Vm.SetArgFloat(2, match);
+            r.Call(98, 3);
+            return r.Vm.ResultInt;
+        }
+
+        r.Vm.FieldFloat(1, field) = -0f;
+        r.Vm.FieldFloat(2, field) = float.NaN;
+        r.Vm.FieldFloat(4, field) = 30; // a write through an old reference to a free slot
+        r.Vm.FieldFloat(5, field) = 30;
+        Assert.Equal(1, Search(0, 0));
+        Assert.Equal(0, Search(0, float.NaN));
+        Assert.Equal(3, Search(0, 30));
+        Assert.Equal(5, Search(3, 30));
+        Assert.Equal(0, Search(5, 30));
+        Assert.Equal(0, Search(r.Vm.MaxEdicts - 1, 30));
+    }
+
+    [Fact]
+    public void FindFloat_SeesCopyEntityImmediatelyAfterAnEngineWrite()
+    {
+        Rig r = new();
+        int field = r.Field("health"), source = r.Spawn(), clone = r.Spawn();
+        r.Vm.MirrorField(field);
+        r.Vm.FieldFloat(source, field) = 42;
+        r.Vm.SetArgInt(0, source);
+        r.Vm.SetArgInt(1, clone);
+        r.Call(400, 2);
+
+        r.Vm.SetArgInt(0, source);
+        r.Vm.SetArgInt(1, field);
+        r.Vm.SetArgFloat(2, 42);
+        r.Call(98, 3);
+        Assert.Equal(clone, r.Vm.ResultInt);
+        Assert.Null(r.Vm.VerifyMirrors());
+    }
+
+    [Fact]
+    public void IndexedFindScans_DoNotMarkTheSearchedFieldAsWritten()
+    {
+        Rig r = new();
+        int field = r.Field("health");
+        r.Vm.ReserveEdicts(256);
+        r.Vm.WatchFields(stackalloc int[] { field });
+        r.Vm.MirrorField(field);
+        for (int frame = 0; frame < 64; frame++)
+        {
+            r.Vm.SetArgInt(0, field);
+            r.Vm.SetArgFloat(1, 0);
+            r.Call(403, 2); // findchainfloat writes only .chain
+            Assert.Equal(256, r.Vm.ResultInt);
+            r.Vm.SetArgInt(0, 0);
+            r.Vm.SetArgInt(1, field);
+            r.Vm.SetArgFloat(2, 0);
+            r.Call(98, 3); // zero searches never need to flush the mirror
+            Assert.Equal(1, r.Vm.ResultInt);
+        }
+        Assert.Equal(255, r.Vm.PeekFieldInt(256, r.Field("chain")));
+        Assert.Equal(-1, r.Vm.NextWatched(0));
+    }
+
+    [Fact]
     public void Find_FindFloat_FindFlags()
     {
         Rig r = WithFive(out int classname);

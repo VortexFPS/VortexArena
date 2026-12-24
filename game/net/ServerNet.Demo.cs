@@ -264,7 +264,10 @@ public sealed partial class ServerNet
             return true;
         if (ReplaySource is not IReplayStateSource rs || rs.RebasedMatchState() is not { } rebased)
             return false;
-        if (_replayMatchClock.Next(rebased, _world.Time, rs.MatchClockFrozen) is not { } packet)
+        // Movie frames can span many server ticks, or share a stamp. The in-process
+        // capture needs the sampled clock every frame, not a network drift estimate.
+        byte[]? packet = VideoCaptureHook.Active ? rebased : _replayMatchClock.Next(rebased, _world.Time, rs.MatchClockFrozen);
+        if (packet is null)
             return true;
         foreach (PeerState st in _peers.Values)
             if (st.Accepted && st.Player is not null)

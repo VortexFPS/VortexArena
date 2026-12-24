@@ -206,7 +206,9 @@ public sealed class RelayFrameBuffer
     /// list and the viewer host read) only once the live playhead reaches that time, so a relay viewer does not learn
     /// of a join <c>delay</c> seconds before the picture shows it.
     /// </summary>
-    public void AddRosterEntry(in DemoRosterEntry entry)
+    public void AddRosterEntry(in DemoRosterEntry entry) => AddRosterEntry(entry, null);
+
+    internal void AddRosterEntry(in DemoRosterEntry entry, float? pendingKeyframeTime)
     {
         lock (_sync)
         {
@@ -216,7 +218,7 @@ public sealed class RelayFrameBuffer
             foreach ((float _, DemoRosterEntry e) in _pendingRoster)
                 if (e.NetId == entry.NetId)
                     return;
-            _pendingRoster.Add((_newest, entry));
+            _pendingRoster.Add((pendingKeyframeTime ?? _newest, entry));
             PromoteRoster();
         }
     }

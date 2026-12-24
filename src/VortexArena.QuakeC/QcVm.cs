@@ -298,17 +298,38 @@ public sealed partial class QcVm
     public int EnsureField(string name, QcType type)
     {
         if (_fieldsByName.TryGetValue(name, out QcDef? existing)) return existing.Offset;
+        int offset = _entityFields;
+        AppendField(name, type);
+        ResizeFields();
+        return offset;
+    }
+
+    /// <summary>As <see cref="EnsureField"/>, allocating the expanded entity table just once.</summary>
+    public void EnsureFields(ReadOnlySpan<(string Name, QcType Type)> fields)
+    {
+        int before = _entityFields;
+        foreach ((string name, QcType type) in fields)
+            if (!_fieldsByName.ContainsKey(name)) AppendField(name, type);
+        if (_entityFields != before) ResizeFields();
+    }
+
+    private void AppendField(string name, QcType type)
+    {
         if (_numEdicts > 1) throw new InvalidOperationException("fields cannot be added once entities exist");
         if (_watchedCells is not null || _mirrorOf is not null) throw new InvalidOperationException("fields cannot be added once fields are watched or mirrored");
         QcDef def = new(type, false, _entityFields, name);
-        int cells = type == QcType.Vector ? 3 : 1;
-        _entityFields += cells;
-        UpdateEntityFieldsRecip();
+        _entityFields += type == QcType.Vector ? 3 : 1;
         _fieldsByName[name] = def;
         _extraFields.Add(def);
+    }
+
+    private void ResizeFields()
+    {
+        UpdateEntityFieldsRecip();
         if (_useHotSlab)
         {
             int oldLen = _fieldPhys.Length;
+            int cells = _entityFields - oldLen;
             Array.Resize(ref _fieldPhys, _entityFields);
             int baseCold = _coldStride;
             for (int k = 0; k < cells; k++) _fieldPhys[oldLen + k] = ~(baseCold + k);
@@ -322,7 +343,6 @@ public sealed partial class QcVm
             _fields = new int[_maxEdicts * _entityFields];
         }
         InvalidateCompiled();
-        return def.Offset;
     }
 
     private void UpdateEntityFieldsRecip()
@@ -512,15 +532,24 @@ public sealed partial class QcVm
             if ((role & 1) != 0) _watchedEdicts[edict >> 6] |= 1UL << edict;
             if ((role & 2) != 0)
             {
-                if (_staleCount == _stale.Length) Array.Resize(ref _stale, Math.Max(64, _stale.Length * 2));
-                _stale[_staleCount++] = (edict, c);
+                int mirror = _mirrorOf![c] - 1, word = edict >> 6;
+                ref ulong pending = ref _staleEdicts[mirror][word];
+                if (pending == 0)
+                {
+                    if (_staleCount == _stale.Length) Array.Resize(ref _stale, Math.Max(8, _stale.Length * 2));
+                    _stale[_staleCount++] = (mirror, word);
+                }
+                pending |= 1UL << edict;
             }
         }
     }
 
     // 1: watched, 2: mirrored - per field cell, for the reference accessors. Null while neither exists.
     private byte[]? _refRoles;
-    private (int Edict, int Cell)[] _stale = Array.Empty<(int, int)>();
+    // A reference may be a write. Queue each nonempty word only once, even if the program
+    // touches the same fields for many frames without ever consulting a mirror.
+    private ulong[][] _staleEdicts = Array.Empty<ulong[]>();
+    private (int Mirror, int Word)[] _stale = Array.Empty<(int, int)>();
     private int _staleCount;
 
     private void BuildRefRoles()
@@ -534,11 +563,19 @@ public sealed partial class QcVm
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void SyncMirrors()
     {
-        byte[] mirrorOf = _mirrorOf!;
         for (int i = 0; i < _staleCount; i++)
         {
-            (int edict, int cell) = _stale[i];
-            if ((uint)edict < (uint)_maxEdicts) _mirrors[mirrorOf[cell] - 1][edict] = FieldCellRefUnchecked(edict, cell);
+            (int mirror, int word) = _stale[i];
+            ulong pending = _staleEdicts[mirror][word];
+            _staleEdicts[mirror][word] = 0;
+            int[] column = _mirrors[mirror];
+            int cell = _mirrorOffsets[mirror];
+            while (pending != 0)
+            {
+                int edict = (word << 6) + System.Numerics.BitOperations.TrailingZeroCount(pending);
+                column[edict] = FieldCellRefUnchecked(edict, cell);
+                pending &= pending - 1;
+            }
         }
         _staleCount = 0;
     }
@@ -607,7 +644,10 @@ public sealed partial class QcVm
         {
             Array.Copy(_fields, from * _entityFields, _fields, to * _entityFields, _entityFields);
         }
-        foreach (int[] column in _mirrors) column[to] = column[from];
+        // The source mirror may still have a pending reference write. Read the freshly copied
+        // fields instead of forcing a sync of every other entity.
+        for (int m = 0; m < _mirrors.Length; m++)
+            _mirrors[m][to] = FieldCellRefUnchecked(to, _mirrorOffsets[m]);
         if (_watchedCells is not null && (_watchedEdicts[from >> 6] & (1UL << from)) != 0) _watchedEdicts[to >> 6] |= 1UL << to;
     }
 
@@ -652,6 +692,8 @@ public sealed partial class QcVm
         int id = _mirrors.Length;
         Array.Resize(ref _mirrors, id + 1);
         Array.Resize(ref _mirrorOffsets, id + 1);
+        Array.Resize(ref _staleEdicts, id + 1);
+        _staleEdicts[id] = new ulong[(_maxEdicts + 63) >> 6];
         _mirrors[id] = column;
         _mirrorOffsets[id] = cellOffset;
         of[cellOffset] = (byte)(id + 1);
@@ -667,6 +709,32 @@ public sealed partial class QcVm
         return _mirrors[mirror][edict];
     }
     public float MirroredFloat(int mirror, int edict) => BitConverter.Int32BitsToSingle(Mirrored(mirror, edict));
+
+    // VM_findfloat: the caller validated the field and start entity. Nonzero, non-NaN numbers
+    // (including entity IDs stored as denormals) compare by bits, so a mirror can be searched
+    // with a vectorized IndexOf. Zero needs both signs, and NaN must never match itself.
+    internal int FindFloat(int first, int field, float match)
+    {
+        if (first >= _numEdicts || float.IsNaN(match)) return 0;
+        if (match != 0 && _mirrorOf is { } of && of[field] != 0)
+        {
+            if (_staleCount != 0) SyncMirrors();
+            int[] column = _mirrors[of[field] - 1];
+            int bits = BitConverter.SingleToInt32Bits(match);
+            while (first < _numEdicts)
+            {
+                int index = column.AsSpan(first, _numEdicts - first).IndexOf(bits);
+                if (index < 0) return 0;
+                first += index;
+                if (!_edictFree[first]) return first;
+                first++;
+            }
+            return 0;
+        }
+        for (int e = first; e < _numEdicts; e++)
+            if (!_edictFree[e] && PeekFieldFloat(e, field) == match) return e;
+        return 0;
+    }
 
     /// <summary>Compares every mirrored cell with the field it copies; the first difference, or null.</summary>
     public string? VerifyMirrors()
@@ -874,19 +942,22 @@ public sealed partial class QcVm
 
     private void GrowEdicts(int newMax)
     {
-        if (_useHotSlab)
+        // Keep DarkPlaces' visible allocation boundary, but grow the large backing slabs
+        // geometrically. A client program can spawn thousands of entities during signon alone.
+        if (_coldStride > 0 && _fields.Length / _coldStride < newMax)
         {
-            Array.Resize(ref _hotFields, newMax * HotStride);
-            Array.Resize(ref _fields, newMax * _coldStride);
-        }
-        else
-        {
-            Array.Resize(ref _fields, newMax * _entityFields);
+            int capacity = Math.Max(newMax, Math.Min(_maxEdicts * 2, Math.Min(EdictLimit, Array.MaxLength / _coldStride)));
+            if (_useHotSlab) Array.Resize(ref _hotFields, checked(capacity * HotStride));
+            Array.Resize(ref _fields, checked(capacity * _coldStride));
         }
         Array.Resize(ref _edictFree, newMax);
         Array.Resize(ref _edictFreeTime, newMax);
         if (_watchedCells is not null) Array.Resize(ref _watchedEdicts, (newMax + 63) >> 6);
-        for (int m = 0; m < _mirrors.Length; m++) Array.Resize(ref _mirrors[m], newMax);
+        for (int m = 0; m < _mirrors.Length; m++)
+        {
+            Array.Resize(ref _mirrors[m], newMax);
+            Array.Resize(ref _staleEdicts[m], (newMax + 63) >> 6);
+        }
         if (_fieldLines is not null) Array.Resize(ref _fieldLines, FieldLineWords(newMax));
         _maxEdicts = newMax;
     }

@@ -107,10 +107,66 @@ public static class CaptureCameraSeam
         return false;
     }
 
-    /// <summary>The <c>auto</c> view's subject: the recorded player with the lowest net id (stable across runs), or
-    /// 0 when the roster is empty (then the capture free-flies).</summary>
-    public static int AutoFollowId(IReadOnlyList<DemoRosterEntry> roster)
-        => roster.Count == 0 ? 0 : DemoPlayback.RemapId(roster.Min(e => e.NetId));
+    /// <summary>Bind a named director or a player view. The roster includes observers and late joiners,
+    /// so follow needs a recorded player entity in the clip, not just a name or a plausible net id.
+    /// Only auto may fall back to free flight when the clip has no players.</summary>
+    public static bool TryBindDirector(CaptureRenderJob job, CameraDirectorCore core, DemoPlayback? scan,
+        out string name, out string? error)
+    {
+        CaptureView view = job.View;
+        name = FollowDirector.DirectorName;
+        error = null;
+        if (view.Kind == CaptureViewKind.Director)
+        {
+            if (!core.TryGet(view.Argument, out ICameraDirector director))
+            {
+                error = $"unknown camera director '{view.Argument}' (registered: {string.Join(", ", core.Names)})";
+                return false;
+            }
+            name = director.Name;
+            if (name != FollowDirector.DirectorName)
+                return true;
+        }
+        if (scan is null)
+        {
+            error = $"cannot check recorded players for {view}: the demo could not be opened for scanning";
+            return false;
+        }
+        int requested = 0;
+        if (view.Kind is CaptureViewKind.Follow or CaptureViewKind.FirstPerson)
+        {
+            if (!TryResolveFollow(view.Argument, scan.Header.Roster, out requested, out error))
+                return false;
+            if (!ReplayFollowWire.IsFollowableId(requested))
+            {
+                error = $"{view}: invalid recorded player id";
+                return false;
+            }
+        }
+        int id;
+        try
+        {
+            id = CaptureAssetScan.FindFollowTarget(scan, job, requested);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+        {
+            error = $"cannot check recorded players for {view}: {ex.Message}";
+            return false;
+        }
+        if (id == 0)
+        {
+            if (view.Kind != CaptureViewKind.Auto)
+            {
+                error = requested != 0
+                    ? $"{view}: the recorded player has no player entity in this clip"
+                    : "director:follow needs a recorded player, but none appears in this clip";
+                return false;
+            }
+            name = FreeFlyDirector.DirectorName;
+        }
+        core.FollowedId = id;
+        return true;
+    }
 
     /// <summary>The <c>freefly:x y z pitch yaw</c> pose in Quake space, or null for a bare <c>freefly</c>.</summary>
     public static ViewPose? FreeFlyPose(in CaptureView view)

@@ -155,8 +155,8 @@ public readonly record struct CameraInput(
 
 /// <summary>
 /// [T77] Everything a director may read for one evaluation. <see cref="Time"/> is the entity render clock (the
-/// time the renderer draws remote models at and the sampler interpolates at — on a replay it follows the demo
-/// playhead); <see cref="Dt"/> is the real frame
+/// time the renderer draws remote models at and the sampler interpolates at — on a native replay this stamp
+/// advances even when the demo pauses or rewinds); <see cref="Dt"/> is the real frame
 /// delta for interactive smoothing. <see cref="FollowedId"/> is the host's shared "who are we watching" (0 = no
 /// one): the live spectatee on a normal server, the F-cycled player in a replay.
 /// </summary>

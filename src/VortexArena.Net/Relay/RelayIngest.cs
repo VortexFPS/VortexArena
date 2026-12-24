@@ -54,9 +54,14 @@ public sealed class RelayStream
     /// <summary>When the feeding link dropped (relay clock), for the resume window.</summary>
     public double DisconnectedAt { get; internal set; }
 
-    /// <summary>The resume window passed with no server back: the recording is finalized and nothing will resume this
-    /// stream (a server that comes back later starts a new one). Viewers keep the buffer.</summary>
-    public bool Ended { get; internal set; }
+    /// <summary>Finalized by a goodbye, replacement or expiry of the resume window. The buffer still plays out.</summary>
+    public bool Ended => EndedAt.HasValue;
+
+    /// <summary>Relay time of finalization, including for a stream still queued behind another delayed match.</summary>
+    internal double? EndedAt { get; set; }
+
+    /// <summary>The next match in presentation order. Ingest can be several short maps ahead of the viewer host.</summary>
+    public RelayStream? Next { get; internal set; }
 
     /// <summary>The connection feeding this stream, or -1. Only that connection's frames go into the buffer, and only
     /// its loss marks the stream disconnected.</summary>
@@ -113,6 +118,8 @@ public sealed class RelayIngest
         public RelayStream? Fed; // the stream this connection opened or resumed
         public RelayStreamConfig? PendingConfig;
         public DemoHeaderInfo? Header;
+        // Connection-local: a link failure mid-group must never carry a partial keyframe across a resume.
+        public readonly List<DemoFrame> Keyframe = new();
     }
 
     /// <param name="transport">Sends and disconnects.</param>
@@ -138,11 +145,8 @@ public sealed class RelayIngest
     /// <summary>Called when the link feeding a stream drops (it may still resume within <see cref="ResumeWindow"/>).</summary>
     public Action<RelayStream, string>? LinkLost { get; set; }
 
-    /// <summary>Called when a dropped stream's resume window passes (<see cref="RelayStream.Ended"/>).</summary>
+    /// <summary>Called once on finalization (<see cref="RelayStream.Ended"/>), never for a temporary outage.</summary>
     public Action<RelayStream>? StreamEnded { get; set; }
-
-    /// <summary>Called on every valid StreamConfig (the delay or chat policy may have changed).</summary>
-    public Action<RelayStream>? ConfigChanged { get; set; }
 
     /// <summary>Opens the recording for a new stream, or returns null to not record (<c>sv_relay_record 0</c>).</summary>
     public Func<RelayStream, RelayRecorder?>? OpenRecorder { get; set; }
@@ -274,14 +278,16 @@ public sealed class RelayIngest
             }
         }
         if (Stream is { Connected: false, Ended: false } s && now - s.DisconnectedAt > ResumeWindow)
-            EndStream(s, "its match server did not come back");
+            EndStream(s, now, "its match server did not come back");
     }
 
     /// <summary>Finalize a stream nobody will resume: close its recording (index and trailer written, so a later crash
     /// of the relay cannot truncate it) and tell the host.</summary>
-    private void EndStream(RelayStream s, string why)
+    private void EndStream(RelayStream s, double now, string why)
     {
-        s.Ended = true;
+        s.Connected = false;
+        s.FeederPeerId = -1;
+        s.EndedAt = now;
         s.Recorder?.Stop();
         Log?.Invoke($"[relay] stream {s.Id} ended: {why}");
         StreamEnded?.Invoke(s);
@@ -289,9 +295,10 @@ public sealed class RelayIngest
 
     /// <summary>Send a relay viewer's chat line to the match server, when the stream's policy lets it. The relay applies
     /// its own per-viewer flood rules before this (the game's chat code); the match server applies an aggregate limit.</summary>
-    public bool SendSpectatorChat(string sender, string text)
+    public bool SendSpectatorChat(RelayStream watched, string sender, string text)
     {
-        if (Stream is not { Connected: true } s || s.Config.Chat != RelayChatPolicy.SpectatorsToPlayers
+        if (Stream is not { Connected: true } s || !ReferenceEquals(watched, s)
+            || s.Config.Chat != RelayChatPolicy.SpectatorsToPlayers
             || string.IsNullOrWhiteSpace(text))
             return false;
         // Only to the server feeding the stream the viewers watch, never to another connection.
@@ -388,11 +395,10 @@ public sealed class RelayIngest
                 if (!RelayStreamConfig.TryRead(ref r, out RelayStreamConfig? config))
                     return false;
                 c.PendingConfig = config;
-                if (c.HeaderSeen && FedStream(c) is { } s)
-                {
+                // A same-map reconnect can still be a restart. Do not apply the next match's (possibly shorter)
+                // delay to the previous match until the first frame confirms the clock did not reset.
+                if (c.FirstFrameSeen && FedStream(c) is { } s)
                     s.Config = config!;
-                    ConfigChanged?.Invoke(s);
-                }
                 return true;
             }
             case RelayMessageId.StreamHeader:
@@ -421,9 +427,27 @@ public sealed class RelayIngest
                     // A resumed stream whose clock went backwards (the server restarted the map) is a new stream.
                     if (s.Buffer.HasKeyframe && time < s.Buffer.NewestServerTime)
                         s = NewStream(c, DemoFormat.CloneHeader(c.Header!), now);
+                    else if (c.PendingConfig is { } cfg)
+                        s.Config = cfg;
                 }
-                if (s.Buffer.Append(type, tick, time, payload))
-                    s.Recorder?.WriteFrame(type, tick, time, payload);
+                // One reliable channel, not necessarily one poll. Older uplinks have no explicit end:
+                // a later stamp or a graceful Bye closes their last group.
+                if (c.Keyframe.Count != 0)
+                {
+                    if (time < c.Keyframe[0].ServerTime)
+                        return false;
+                    if (time > c.Keyframe[0].ServerTime)
+                        PublishKeyframe(c, s);
+                }
+                if (type == DemoFrameType.State && payload is [RelayFeed.KeyframeEnd])
+                {
+                    PublishKeyframe(c, s);
+                    return true;
+                }
+                if (type == DemoFrameType.Keyframe || c.Keyframe.Count != 0)
+                    c.Keyframe.Add(new DemoFrame { Type = type, Tick = tick, ServerTime = time, Payload = payload });
+                else
+                    PublishFrame(s, type, tick, time, payload);
                 return true;
             }
             case RelayMessageId.Marker:
@@ -440,21 +464,38 @@ public sealed class RelayIngest
                 if (!c.HeaderSeen || FedStream(c) is not { } s || !RelayFeed.TryReadRosterEntry(ref r, out DemoRosterEntry entry))
                     return false;
                 c.ReceivedBytes = unchecked(c.ReceivedBytes + (uint)data.Length);
-                s.Buffer.AddRosterEntry(entry);
+                s.Buffer.AddRosterEntry(entry, c.Keyframe.Count != 0 ? c.Keyframe[0].ServerTime : null);
                 s.Recorder?.AddRosterEntry(entry);
                 return true;
             }
             case RelayMessageId.PlayerChat:
                 return true; // reserved and never sent (chat rides the feed); tolerated, ignored
             case RelayMessageId.Bye:
-                RelayBye.TryRead(ref r, out RelayBye? bye);
-                Log?.Invoke($"[relay] match server closed the uplink: {bye?.Reason ?? "(no reason)"}");
-                LoseFeed(c, now);
+                if (!RelayBye.TryRead(ref r, out RelayBye? bye))
+                    return false;
+                if (FedStream(c) is { } closing)
+                {
+                    PublishKeyframe(c, closing);
+                    EndStream(closing, now, bye!.Reason);
+                }
                 BeginClose(c, now);
                 return true;
             default:
                 return false;
         }
+    }
+
+    private static void PublishKeyframe(Conn c, RelayStream stream)
+    {
+        foreach (DemoFrame frame in c.Keyframe)
+            PublishFrame(stream, frame.Type, frame.Tick, frame.ServerTime, frame.Payload);
+        c.Keyframe.Clear();
+    }
+
+    private static void PublishFrame(RelayStream stream, DemoFrameType type, uint tick, float time, byte[] payload)
+    {
+        if (stream.Buffer.Append(type, tick, time, payload))
+            stream.Recorder?.WriteFrame(type, tick, time, payload);
     }
 
     /// <summary>The stream <paramref name="c"/> feeds, or null when it feeds none or was superseded (a frame from a
@@ -476,11 +517,6 @@ public sealed class RelayIngest
             old.Connected = true;
             old.FeederPeerId = c.PeerId;
             c.Fed = old;
-            if (c.PendingConfig is { } cfg)
-            {
-                old.Config = cfg;
-                ConfigChanged?.Invoke(old);
-            }
             Log?.Invoke($"[relay] stream {old.Id} resumed");
             return;
         }
@@ -489,11 +525,16 @@ public sealed class RelayIngest
 
     private RelayStream NewStream(Conn c, DemoHeaderInfo header, double now)
     {
-        Stream?.Recorder?.Stop();
         var stream = new RelayStream(_nextStreamId++, c.Handshake!.Hello!, header) { Connected = true, FeederPeerId = c.PeerId };
-        c.Fed = stream;
         if (c.PendingConfig is { } cfg)
             stream.Config = cfg;
+        if (Stream is { } previous)
+        {
+            if (!previous.Ended)
+                EndStream(previous, now, "a new match took over");
+            previous.Next = stream;
+        }
+        c.Fed = stream;
         Stream = stream;
         try
         {
@@ -505,7 +546,6 @@ public sealed class RelayIngest
         }
         Log?.Invoke($"[relay] stream {stream.Id} started: map {header.MapName}, {header.Gametype}, delay {stream.Config.DelaySeconds:0.#} s");
         StreamStarted?.Invoke(stream);
-        ConfigChanged?.Invoke(stream);
         return stream;
     }
 

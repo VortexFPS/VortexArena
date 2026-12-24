@@ -91,8 +91,8 @@ public sealed class RelayUplink : IDisposable
     /// <summary>The relay's stream id once streaming.</summary>
     public uint StreamId { get; private set; }
 
-    /// <summary>Most unacknowledged feed bytes in flight (default 4 MiB). Past it the feed stays staged in the sink,
-    /// which drops and resyncs when its own cap is hit.</summary>
+    /// <summary>Most unacknowledged feed bytes in flight (default 4 MiB). Checked between frames, treating a
+    /// keyframe and its sticky blocks as one frame. Past it the backlog waits or drops and resyncs at its cap.</summary>
     public uint WindowBytes { get; set; } = 4u * 1024 * 1024;
 
     /// <summary>Unacknowledged feed bytes right now.</summary>
@@ -176,13 +176,28 @@ public sealed class RelayUplink : IDisposable
 
         // Streaming: config changes, then the feed under the window.
         SendConfigIfChanged();
+        SendStaged();
+    }
+
+    private void SendStaged()
+    {
         Sink.Drain(_pending);
         int sent = 0;
         while (sent < _pending.Count && InFlightBytes < WindowBytes)
         {
             byte[] m = _pending[sent++];
-            _link.Send(m);
-            _sentBytes = unchecked(_sentBytes + (uint)m.Length);
+            SendFeed(m);
+            if (FrameType(m) != DemoFrameType.Keyframe)
+                continue;
+
+            // Drain takes the encoder lock, so the complete sticky re-emit is here. Don't let a window
+            // stall, backlog drop or shutdown cut it in half. End the group explicitly so a zero-delay
+            // relay need not wait for the next sim tick (which might never come).
+            while (sent < _pending.Count && FrameType(_pending[sent]) is not (DemoFrameType.Keyframe or DemoFrameType.Snapshot))
+                SendFeed(_pending[sent++]);
+            _w.Reset();
+            RelayFeed.WriteKeyframeEnd(_w, m);
+            SendFeed(_w.WrittenSpan);
         }
         _pending.RemoveRange(0, sent);
         if (_pending.Count > 0)
@@ -199,6 +214,15 @@ public sealed class RelayUplink : IDisposable
                 Say("[relay] the relay link cannot keep up; dropped the backlog and resynchronized");
             }
         }
+    }
+
+    private static DemoFrameType FrameType(byte[] message)
+        => RelayCodec.PeekId(message) == RelayMessageId.Frame ? (DemoFrameType)message[1] : 0;
+
+    private void SendFeed(ReadOnlySpan<byte> message)
+    {
+        _link!.Send(message);
+        _sentBytes = unchecked(_sentBytes + (uint)message.Length);
     }
 
     private void StartAttempt(string key, double now)
@@ -300,6 +324,9 @@ public sealed class RelayUplink : IDisposable
         {
             if (_link.State == RelayLinkState.Connected && Phase == RelayUplinkPhase.Streaming)
             {
+                // A sim tick can finish between the last pump and shutdown. Queue its frames ahead
+                // of Bye on the same reliable channel, still respecting a stalled link's window.
+                SendStaged();
                 _w.Reset();
                 new RelayBye(reason).Write(_w);
                 _link.Send(_w.WrittenSpan);

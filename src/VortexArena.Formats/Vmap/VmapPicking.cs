@@ -92,12 +92,23 @@ public sealed class VmapPickIndex
     // Reuse unchanged brush windings & tessellated patches across edits on the same document in-place
     // (avoiding multi-megabyte Dictionary/List/array reallocations on every single edit of huge maps).
     private readonly Dictionary<VmapBrush, (ulong PlaneHash, Entry? Entry, uint Epoch)> _brushCache = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<int, int> _brushIdToEntryIndex = new();
     private readonly List<VmapBrush> _visibleBrushesScratch = new();
     private readonly List<int> _toBuildScratch = new();
     private readonly List<int> _gridChangedScratch = new(32);
     private (ulong Hash, Entry? Entry)[] _builtScratch = Array.Empty<(ulong, Entry?)>();
     private uint _brushCacheEpoch;
     private Dictionary<VmapPatch, (ulong PatchHash, PatchEntry? Entry)> _patchCache = new(ReferenceEqualityComparer.Instance);
+
+    // Optional bound edit session for O(k) dirty-brush fast path on huge maps (e.g. 75K-brush Catharsis).
+    private VmapEditSession? _boundSession;
+    private readonly HashSet<int> _deltaBrushIds = new();
+    private bool _deltaReady;
+    private bool _deltaNeedsFull;
+    private uint _syncedSessionGeomVersion;
+    private int _lastDocBrushCount;
+    private int _lastDocPatchCount;
+    private int _lastDocEntityCount;
 
     // Brush and patch bounds again, as flat floats (six per item, parallel to Entries/Patches): min x/y/z then
     // max x/y/z. The same numbers the Entry objects hold, laid out contiguously.
@@ -181,6 +192,223 @@ public sealed class VmapPickIndex
     /// <summary>The cached brushes, for consumers that want the windings directly (e.g. wireframe drawing).</summary>
     public IReadOnlyList<Entry> Entries => _entries;
 
+    /// <summary>
+    /// Bind the active <see cref="VmapEditSession"/> so small brush-only edits (1–16 creates, in-place moves/drags,
+    /// or tail undos) patch <see cref="Entries"/>, flat bounds, and the cell grid in O(k) instead of hashing all
+    /// brushes on every edit. Any out-of-band document mutation, middle removal, patch/entity edit, or visibility
+    /// change transparently falls back to a full scan.
+    /// </summary>
+    public void BindSession(VmapEditSession? session)
+    {
+        if (ReferenceEquals(_boundSession, session))
+            return;
+        if (_boundSession is not null)
+            _boundSession.GeometryDelta -= OnSessionGeometryDelta;
+        _boundSession = session;
+        if (_boundSession is not null)
+            _boundSession.GeometryDelta += OnSessionGeometryDelta;
+        _deltaReady = false;
+        _deltaNeedsFull = true;
+        _deltaBrushIds.Clear();
+    }
+
+    private void OnSessionGeometryDelta(IReadOnlyCollection<int> touchedBrushIds, bool patchesOrEntitiesTouched, bool requiresFullRebuild)
+    {
+        if (!_deltaReady || _deltaNeedsFull || patchesOrEntitiesTouched || requiresFullRebuild)
+        {
+            _deltaNeedsFull = true;
+            _deltaBrushIds.Clear();
+            return;
+        }
+        foreach (int id in touchedBrushIds)
+        {
+            _deltaBrushIds.Add(id);
+            if (_deltaBrushIds.Count > 16)
+            {
+                _deltaNeedsFull = true;
+                _deltaBrushIds.Clear();
+                return;
+            }
+        }
+    }
+
+    private bool IsBrushVisibleForIndex(VmapBrush brush, bool includeToolBrushes)
+    {
+        if (brush.IsToolBrush && !includeToolBrushes)
+            return false;
+        if (brush.SubmodelIndex != 0 && HiddenSubmodels.Contains(brush.SubmodelIndex))
+            return false;
+        if (Visibility is { } vis && !vis.IsBrushVisible(brush))
+            return false;
+        return true;
+    }
+
+    private bool TryApplyBrushDelta(VmapDocument doc, int version, bool includeToolBrushes)
+    {
+        int newBrushCount = doc.Brushes.Count;
+        // Every brush appended at the tail since our last build must be accounted for in _deltaBrushIds,
+        // so out-of-band mutations never slip past the fast path and tail order matches doc.Brushes verbatim.
+        var tailAppends = new List<(VmapBrush Brush, ulong Hash, Entry? Entry)>();
+        if (newBrushCount > _lastDocBrushCount)
+        {
+            for (int j = _lastDocBrushCount; j < newBrushCount; j++)
+            {
+                VmapBrush tb = doc.Brushes[j];
+                if (!_deltaBrushIds.Contains(tb.Id) || _brushIdToEntryIndex.ContainsKey(tb.Id))
+                    return false;
+                if (IsBrushVisibleForIndex(tb, includeToolBrushes))
+                {
+                    ulong h = tb.ComputePlaneHash();
+                    tailAppends.Add((tb, h, BuildBrushEntry(tb)));
+                }
+            }
+        }
+
+        var inPlaceUpdates = new List<(int EntryIdx, VmapBrush Brush, ulong Hash, Entry Entry)>();
+        var entryRemovals = new List<int>();
+        int removedFromDoc = 0;
+
+        foreach (int id in _deltaBrushIds)
+        {
+            VmapBrush? live = doc.FindBrush(id);
+            bool hadEntry = _brushIdToEntryIndex.TryGetValue(id, out int entryIdx);
+            if (live is null)
+            {
+                removedFromDoc++;
+                if (hadEntry)
+                    entryRemovals.Add(entryIdx);
+                continue;
+            }
+
+            bool visible = IsBrushVisibleForIndex(live, includeToolBrushes);
+            if (hadEntry)
+            {
+                if ((uint)entryIdx >= (uint)_entries.Count || !ReferenceEquals(_entries[entryIdx].Brush, live))
+                    return false;
+                if (!visible)
+                {
+                    entryRemovals.Add(entryIdx);
+                }
+                else
+                {
+                    Entry? rebuilt = BuildBrushEntry(live);
+                    if (rebuilt is null)
+                        entryRemovals.Add(entryIdx);
+                    else
+                        inPlaceUpdates.Add((entryIdx, live, live.ComputePlaneHash(), rebuilt));
+                }
+            }
+            else if (visible)
+            {
+                // Newly visible brush must be one of the tail appends we already validated above (otherwise
+                // an interior hidden/degenerate brush became visible and needs document-order insertion).
+                bool isTail = false;
+                for (int t = 0; t < tailAppends.Count; t++)
+                {
+                    if (ReferenceEquals(tailAppends[t].Brush, live))
+                    {
+                        isTail = true;
+                        break;
+                    }
+                }
+                if (!isTail)
+                    return false;
+            }
+        }
+
+        // Verify the total brush list count moved strictly by tail appends minus accounted removals.
+        int addedToDoc = Math.Max(0, newBrushCount - _lastDocBrushCount);
+        if (newBrushCount != _lastDocBrushCount + addedToDoc - removedFromDoc)
+            return false;
+
+        // If removing from _entries, removals must form a contiguous suffix at the tail (with no simultaneous
+        // appends), preserving exact document order and existing VmapCellGrid item indices.
+        if (entryRemovals.Count > 0)
+        {
+            if (tailAppends.Count > 0)
+                return false;
+            entryRemovals.Sort();
+            int expectedStart = _entries.Count - entryRemovals.Count;
+            for (int r = 0; r < entryRemovals.Count; r++)
+            {
+                if (entryRemovals[r] != expectedStart + r)
+                    return false;
+            }
+        }
+
+        // All invariants verified — apply mutations atomically in O(k).
+        _gridChangedScratch.Clear();
+
+        for (int r = entryRemovals.Count - 1; r >= 0; r--)
+        {
+            int idx = entryRemovals[r];
+            VmapBrush oldBrush = _entries[idx].Brush;
+            _entries.RemoveAt(idx);
+            _brushIdToEntryIndex.Remove(oldBrush.Id);
+            _brushCache.Remove(oldBrush);
+        }
+
+        for (int u = 0; u < inPlaceUpdates.Count; u++)
+        {
+            (int idx, VmapBrush b, ulong h, Entry e) = inPlaceUpdates[u];
+            _entries[idx] = e;
+            _brushCache[b] = (h, e, _brushCacheEpoch);
+            if (_gridChangedScratch.Count <= 16)
+                _gridChangedScratch.Add(idx);
+        }
+
+        for (int t = 0; t < tailAppends.Count; t++)
+        {
+            (VmapBrush b, ulong h, Entry? e) = tailAppends[t];
+            _brushCache[b] = (h, e, _brushCacheEpoch);
+            if (e is null)
+                continue;
+            int idx = _entries.Count;
+            _entries.Add(e);
+            _brushIdToEntryIndex[b.Id] = idx;
+            if (_gridChangedScratch.Count <= 16)
+                _gridChangedScratch.Add(idx);
+        }
+
+        int needBounds = _entries.Count * 6;
+        if (_brushBounds.Length < needBounds)
+        {
+            int grown = Math.Max(needBounds, Math.Max(_brushBounds.Length * 2, 1024));
+            var next = new float[grown];
+            Array.Copy(_brushBounds, next, Math.Min(_brushBounds.Length, needBounds));
+            _brushBounds = next;
+        }
+        for (int k = 0; k < _gridChangedScratch.Count; k++)
+        {
+            int idx = _gridChangedScratch[k];
+            if ((uint)idx >= (uint)_entries.Count)
+                continue;
+            Entry e = _entries[idx];
+            int b = idx * 6;
+            _brushBounds[b] = e.Mins.X;
+            _brushBounds[b + 1] = e.Mins.Y;
+            _brushBounds[b + 2] = e.Mins.Z;
+            _brushBounds[b + 3] = e.Maxs.X;
+            _brushBounds[b + 4] = e.Maxs.Y;
+            _brushBounds[b + 5] = e.Maxs.Z;
+        }
+
+        if (_brushGrid.Built)
+        {
+            if (_gridChangedScratch.Count > 16 || !_brushGrid.TryPatchIncremental(_entries.Count, _gridChangedScratch))
+                _brushGrid.Reset();
+        }
+        _gridChangedScratch.Clear();
+        _deltaBrushIds.Clear();
+        _deltaNeedsFull = false;
+        _syncedSessionGeomVersion = _boundSession!.GeometryVersion;
+        _lastDocBrushCount = doc.Brushes.Count;
+        _lastDocPatchCount = doc.Patches.Count;
+        _lastDocEntityCount = doc.Entities.Count;
+        Version = version;
+        return true;
+    }
+
     /// <summary>Rebuild if the document or version changed. Cheap no-op when already current.</summary>
     /// <param name="includeToolBrushes">
     /// Include q3map2 tool brushes (hint/skip/clip/trigger/caulk). Off by default: they are scaffolding rather
@@ -196,6 +424,23 @@ public sealed class VmapPickIndex
         if (Version == version && ReferenceEquals(_doc, doc) && _includedTools == includeToolBrushes
             && _hiddenStamp == HiddenSubmodels.Count && _visStamp == visStamp)
             return;
+
+        if (_deltaReady && !_deltaNeedsFull
+            && _boundSession is not null
+            && ReferenceEquals(_boundSession.Document, doc)
+            && ReferenceEquals(_doc, doc)
+            && _includedTools == includeToolBrushes
+            && _hiddenStamp == HiddenSubmodels.Count
+            && _visStamp == visStamp
+            && _boundSession.GeometryVersion != _syncedSessionGeomVersion
+            && doc.Patches.Count == _lastDocPatchCount
+            && doc.Entities.Count == _lastDocEntityCount
+            && _deltaBrushIds.Count > 0 && _deltaBrushIds.Count <= 16
+            && TryApplyBrushDelta(doc, version, includeToolBrushes))
+        {
+            return;
+        }
+
         bool sameDoc = ReferenceEquals(_doc, doc);
         bool canPatchGrid = sameDoc && _brushGrid.Built
             && _includedTools == includeToolBrushes
@@ -423,6 +668,29 @@ public sealed class VmapPickIndex
             _brushGrid.Reset();
         _gridChangedScratch.Clear();
         _patchGrid.Reset();
+
+        _brushIdToEntryIndex.Clear();
+        _brushIdToEntryIndex.EnsureCapacity(_entries.Count);
+        bool uniqueIds = true;
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            if (!_brushIdToEntryIndex.TryAdd(_entries[i].Brush.Id, i))
+                uniqueIds = false;
+        }
+        _lastDocBrushCount = doc.Brushes.Count;
+        _lastDocPatchCount = doc.Patches.Count;
+        _lastDocEntityCount = doc.Entities.Count;
+        _deltaBrushIds.Clear();
+        _deltaNeedsFull = false;
+        if (uniqueIds && _boundSession is not null && ReferenceEquals(_boundSession.Document, doc))
+        {
+            _syncedSessionGeomVersion = _boundSession.GeometryVersion;
+            _deltaReady = true;
+        }
+        else
+        {
+            _deltaReady = false;
+        }
     }
 
     private static float[] FlattenBrushBounds(float[] reuse, List<Entry> entries)
@@ -507,7 +775,13 @@ public sealed class VmapPickIndex
     public bool IncludesToolBrushes => _includedTools;
 
     /// <summary>Force a rebuild on the next <see cref="EnsureBuilt"/> call.</summary>
-    public void Invalidate() => Version = -1;
+    public void Invalidate()
+    {
+        Version = -1;
+        _deltaReady = false;
+        _deltaNeedsFull = true;
+        _deltaBrushIds.Clear();
+    }
 
     /// <summary>
     /// Slab test: does the ray reach this box within <paramref name="maxDistance"/>? Uses the reciprocal

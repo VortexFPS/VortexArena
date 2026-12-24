@@ -678,6 +678,7 @@ public sealed partial class EditorController : Node3D
         ArgumentNullException.ThrowIfNull(document);
         _document = document;
         _session = new VmapEditSession(document);
+        PickIndex.BindSession(_session);
         Visibility.SyncDocumentKinds(document);
         CancelDrag();
         GeometryVersion++;
@@ -687,6 +688,7 @@ public sealed partial class EditorController : Node3D
     public void CloseSession()
     {
         CancelDrag();
+        PickIndex.BindSession(null);
         _session = null;
         _document = null;
         Hover = VmapPickResult.Miss;

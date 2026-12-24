@@ -570,4 +570,75 @@ public sealed class VmapDocumentSnapshotTests
             Assert.Equal(rFresh.Selection.BrushId, rInc.Selection.BrushId);
         }
     }
+
+    [Fact]
+    public void PickIndexBoundSessionFastPath_MatchesFreshIndexAcrossCreateMoveUndoRedoDeleteAndDirectMutation()
+    {
+        var doc = new VmapDocument();
+        for (int i = 0; i < 300; i++)
+        {
+            float ox = (i % 20) * 128f;
+            float oy = (i / 20) * 128f;
+            doc.Brushes.Add(MakeBox(new Vector3(ox, oy, 0f), new Vector3(ox + 64f, oy + 64f, 64f), "textures/base/wall", id: i + 1));
+        }
+
+        var session = new VmapEditSession(doc);
+        var bound = new VmapPickIndex();
+        bound.BindSession(session);
+        int ver = 1;
+        bound.EnsureBuilt(doc, ver);
+        // Prime grid.
+        Assert.Equal(1, VmapPicking.Pick(bound, new Vector3(32f, 32f, 300f), -Vector3.UnitZ).Selection.BrushId);
+
+        void AssertParity(int v)
+        {
+            bound.EnsureBuilt(doc, v);
+            var fresh = new VmapPickIndex();
+            fresh.EnsureBuilt(doc, v);
+            Assert.Equal(fresh.Entries.Count, bound.Entries.Count);
+            for (int i = 0; i < fresh.Entries.Count; i++)
+                Assert.Same(fresh.Entries[i].Brush, bound.Entries[i].Brush);
+
+            for (int i = 0; i < 40; i++)
+            {
+                float ox = (i % 20) * 128f + 32f;
+                float oy = (i / 20) * 128f + 32f;
+                var rb = VmapPicking.Pick(bound, new Vector3(ox, oy, 300f), -Vector3.UnitZ);
+                var rf = VmapPicking.Pick(fresh, new Vector3(ox, oy, 300f), -Vector3.UnitZ);
+                Assert.Equal(rf.Hit, rb.Hit);
+                Assert.Equal(rf.Selection.BrushId, rb.Selection.BrushId);
+            }
+        }
+
+        // 1. Tail create via CreateBoxBrushOp (O(1) fast path).
+        var createOp = new CreateBoxBrushOp(new Vector3(16f, 16f, 128f), new Vector3(48f, 48f, 160f), "textures/base/wall");
+        Assert.True(session.Apply(createOp));
+        AssertParity(++ver);
+        Assert.Equal(createOp.CreatedBrushId, VmapPicking.Pick(bound, new Vector3(32f, 32f, 300f), -Vector3.UnitZ).Selection.BrushId);
+
+        // 2. In-place move via TranslateBrushesOp (O(1) fast path).
+        Assert.True(session.Apply(new TranslateBrushesOp(new[] { createOp.CreatedBrushId }, new Vector3(128f, 0f, 0f))));
+        AssertParity(++ver);
+        Assert.Equal(1, VmapPicking.Pick(bound, new Vector3(32f, 32f, 300f), -Vector3.UnitZ).Selection.BrushId);
+        Assert.Equal(createOp.CreatedBrushId, VmapPicking.Pick(bound, new Vector3(160f, 32f, 300f), -Vector3.UnitZ).Selection.BrushId);
+
+        // 3. Undo move + undo create (tail removal fast path).
+        Assert.True(session.Undo());
+        AssertParity(++ver);
+        Assert.True(session.Undo());
+        AssertParity(++ver);
+
+        // 4. Redo create (tail re-append fast path).
+        Assert.True(session.Redo());
+        AssertParity(++ver);
+
+        // 5. Interior deletion (graceful fallback to full scan preserving exact document order).
+        Assert.True(session.Apply(new DeleteBrushesOp(new[] { 10 })));
+        AssertParity(++ver);
+
+        // 6. Out-of-band direct mutation without session op (graceful fallback, never stale).
+        doc.Brushes.Add(MakeBox(new Vector3(256f + 16f, 16f, 128f), new Vector3(256f + 48f, 48f, 160f), "textures/base/wall", id: 99999));
+        AssertParity(++ver);
+        Assert.Equal(99999, VmapPicking.Pick(bound, new Vector3(256f + 32f, 32f, 300f), -Vector3.UnitZ).Selection.BrushId);
+    }
 }

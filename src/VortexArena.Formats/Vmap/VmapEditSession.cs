@@ -346,6 +346,9 @@ public sealed class VmapEditSession
         {
             RecordDirtyTransition(before, after, patchBefore, patchAfter, requiresFullRebuild);
             GeometryVersion++;
+            bool patchesOrEnts = patchBefore.Count > 0 || patchAfter.Count > 0
+                || entityBefore.Count > 0 || entityAfter.Count > 0;
+            GeometryDelta?.Invoke(before.Keys, patchesOrEnts, requiresFullRebuild);
         }
 
         LastTransitionTouchedBrushes = touchedBrushes;
@@ -389,6 +392,13 @@ public sealed class VmapEditSession
     /// call sites had to remember. Fires AFTER the apply, so a create's assigned id is already in the op.
     /// </summary>
     public event Action<IVmapOp>? Applied;
+
+    /// <summary>
+    /// Raised after an <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated brush, patch,
+    /// entity, or group geometry, carrying the exact touched brush IDs so spatial pick indexes
+    /// (<see cref="VmapPickIndex"/>) can patch small edits in O(k) without rescanning 75,000+ brushes.
+    /// </summary>
+    public event Action<IReadOnlyCollection<int>, bool, bool>? GeometryDelta;
 
     // =============================================================================================
     //  History (design doc §11.9) — the journal as something you can look at and travel through
@@ -533,6 +543,9 @@ public sealed class VmapEditSession
         {
             RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
             GeometryVersion++;
+            bool patchesOrEnts = e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
+                || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+            GeometryDelta?.Invoke(e.Before.Keys, patchesOrEnts, requiresFull);
         }
 
         LastTransitionTouchedBrushes = touchedBrushes;
@@ -581,6 +594,9 @@ public sealed class VmapEditSession
         {
             RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
             GeometryVersion++;
+            bool patchesOrEnts = e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
+                || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+            GeometryDelta?.Invoke(e.Before.Keys, patchesOrEnts, requiresFull);
         }
 
         LastTransitionTouchedBrushes = touchedBrushes;

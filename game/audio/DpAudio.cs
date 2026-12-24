@@ -458,12 +458,12 @@ public sealed partial class DpAudio : Node
         Interlocked.Add(ref _mixFrames, frames);
         Interlocked.Add(ref _mixTicks, ticks);
         if (ticks > Interlocked.Read(ref _mixWorstTicks)) Interlocked.Exchange(ref _mixWorstTicks, ticks);
-        if (_dump is { } dump)
+        if (_dump is not null)
         {
             int bytes = frames * 2 * sizeof(float);
             if (_dumpBytes.Length < bytes) _dumpBytes = new byte[bytes];
             System.Runtime.InteropServices.MemoryMarshal.AsBytes(output[..(frames * 2)]).CopyTo(_dumpBytes);
-            lock (_dumpLock) dump.Write(_dumpBytes, 0, bytes);
+            lock (_dumpLock) _dump?.Write(_dumpBytes, 0, bytes);
         }
         if (s_silent) output[..(frames * 2)].Clear();
     }
@@ -471,16 +471,55 @@ public sealed partial class DpAudio : Node
     public override void _ExitTree()
     {
         _running = false;
-        _thread?.Join(500);
+        bool joined = _thread is null || _thread.Join(500);
+        _thread = null;
         StopDirect();
+        // Queued-generator path: stop the player and drop the native C++ playback wrapper once the
+        // mixer thread has joined, so no managed reference lingers through teardown without disposing
+        // out from under a still-blocked mixer thread.
+        if (_player is { } player && IsInstanceValid(player))
+        {
+            player.Stop();
+            player.Stream = null;
+        }
+        _player = null;
+        if (_playback is { } playback)
+        {
+            if (joined)
+                playback.Dispose();
+            _playback = null;
+        }
+        if (_clock is { } clock && IsInstanceValid(clock))
+            clock.Stop();
+        _clock = null;
+        if (_clickPlayer is { } click && IsInstanceValid(click))
+            click.Stop();
+        _clickPlayer = null;
         SaveCapture();
+        if (_record is { } record)
+        {
+            record.SetRecordingActive(false);
+            _record = null;
+        }
+        lock (_dumpLock)
+        {
+            if (_dump is { } dump)
+            {
+                _dump = null;
+                dump.Flush();
+                dump.Dispose();
+            }
+        }
+        if (ReferenceEquals(s_instance, this))
+            s_instance = null;
     }
 
     private void StopDirect()
     {
         if (_directPlayback is not { } playback) return;
         playback.Retire();
-        _player!.Stop();
+        if (_player is { } player && IsInstanceValid(player))
+            player.Stop();
         if (DirectCalls != 0)
         {
             // Godot mixes once more after Stop. Keep the managed playback alive until it returns EOF
@@ -496,8 +535,7 @@ public sealed partial class DpAudio : Node
     /// <summary>Write what a capture run recorded. Safe to call more than once.</summary>
     public void SaveCapture()
     {
-        if (_dump is { } dump)
-            lock (_dumpLock) dump.Flush();
+        lock (_dumpLock) _dump?.Flush();
         if (_record is null || s_capturePath is null) return;
         try
         {

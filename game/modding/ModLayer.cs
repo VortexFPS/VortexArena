@@ -29,6 +29,9 @@ namespace VortexArena.Game.Modding;
 /// class asks the player (<see cref="ModConsentPrompt"/>), then lets <see cref="ModClientSession"/>
 /// download, verify, load and run it. Both end in the same recording and replay.
 ///
+/// What a mod can have this class hold for it - its own textures, captured input, streamed sound - is in
+/// ModLayer.Devices.cs.
+///
 /// STATUS 2026-10-08: built into the host and run in a window on Windows x64 - both entry points, the
 /// consent prompt, clip segments, pictures, the four guest faults (abort, out-of-bounds, stack overflow,
 /// frame-budget overrun) and a two-process offer over the game connection. What was seen, and what was
@@ -87,6 +90,8 @@ public partial class ModLayer : Control, IModHost
     public Func<int, ModEntityState?>? EntityProvider { get; set; }
     public Func<int>? EntityCountProvider { get; set; }
     public Func<ModMatchState?>? MatchProvider { get; set; }
+    /// <summary>Fills the record a full HUD needs (weapon, ammunition, items, powerups, score); null when there is no match.</summary>
+    public Func<ModHudExtraState?>? HudExtraProvider { get; set; }
     /// <summary>Game time in seconds. Falls back to time since start when no match supplies one.</summary>
     public Func<double>? TimeProvider { get; set; }
 
@@ -104,6 +109,7 @@ public partial class ModLayer : Control, IModHost
         // Keeps running while the in-game menu pauses the scene tree, like the net code it is fed by: a
         // download must keep its clock, and the consent prompt must still take its keys.
         ProcessMode = ProcessModeEnum.Always;
+        SetProcessInput(false); // until a mod asks for input (Listen)
     }
 
     /// <summary>
@@ -291,8 +297,7 @@ public partial class ModLayer : Control, IModHost
 
         if (session.Sandbox is not null)
         {
-            _ops.Clear();
-            _pendingSounds.Clear();
+            BeginModFrame();
             session.Frame((float)delta, now);
             Present();
         }
@@ -375,6 +380,7 @@ public partial class ModLayer : Control, IModHost
         foreach (AudioStreamPlayer? voice in _voices) voice?.Stop();
         _soundsStarted = 0;
         Present();
+        ClearDevices(); // after Present: the segments have let go of the draw list by now
     }
 
     private string Describe()
@@ -441,6 +447,13 @@ public partial class ModLayer : Control, IModHost
     public bool Start(string name, byte[] wasm, ModLimits limits)
     {
         Unload("replaced");
+        _devGuestCalling = true;
+        try { return StartDevGuest(name, wasm, limits); }
+        finally { _devGuestCalling = false; }
+    }
+
+    private bool StartDevGuest(string name, byte[] wasm, ModLimits limits)
+    {
         double compileMs;
         bool fromCache;
         long started;
@@ -475,8 +488,11 @@ public partial class ModLayer : Control, IModHost
     {
         if (_sandbox is null) return;
         string name = _sandbox.Name;
+        bool wasCalling = _devGuestCalling;
+        _devGuestCalling = true;
         _sandbox.Shutdown();
         _sandbox.Dispose();
+        _devGuestCalling = wasCalling;
         _sandbox = null;
         if (clearPresentation) ClearPresentation();
         if (reason is not null) _print($"mod '{name}' {reason}");
@@ -503,9 +519,11 @@ public partial class ModLayer : Control, IModHost
             Unload("stopped (cl_allow_mods 0)");
             return;
         }
-        _ops.Clear();
-        _pendingSounds.Clear();
-        if (!_sandbox.Frame((float)delta))
+        BeginModFrame();
+        _devGuestCalling = true;
+        bool ran = _sandbox.Frame((float)delta);
+        _devGuestCalling = false;
+        if (!ran)
         {
             _print($"mod '{_sandbox.Name}' disabled: {_sandbox.DisabledReason}");
             Unload(null);
@@ -521,6 +539,7 @@ public partial class ModLayer : Control, IModHost
     /// </summary>
     private void Present()
     {
+        UploadDynamicTextures();
         float unitScale = Size.Y > 0f ? Size.Y / VirtualHeight : 1f;
         int used = 0, start = 0;
         Rect2? clip = null;
@@ -652,6 +671,11 @@ public partial class ModLayer : Control, IModHost
                 return index >= 0 && EntityProvider?.Invoke(index) is { } entity ? Copy(entity, destination) : -1;
             case ModStateKind.Match:
                 return MatchProvider?.Invoke() is { } match ? Copy(match, destination) : -1;
+            case ModStateKind.Input:
+                Listen();
+                return Copy(_input, destination);
+            case ModStateKind.HudExtra:
+                return HudExtraProvider?.Invoke() is { } extra ? Copy(extra, destination) : -1;
             default:
                 return -1;
         }

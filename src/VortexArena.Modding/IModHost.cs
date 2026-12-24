@@ -37,6 +37,55 @@ public interface IModHost : IModCommandSink
 
     /// <summary>Queues a message for the server half of the mod. Returns false when it was dropped (rate limit).</summary>
     bool SendToServer(ReadOnlySpan<byte> payload);
+
+    // ---- added to vortex_1 after its first release --------------------------------------------------
+    //
+    // Each has a default body that refuses, so a host written before the member existed keeps compiling
+    // and simply does not offer it. That also means a host that WRAPS another one (ModClientSession's
+    // gate) must forward these explicitly, or the mods behind it get the refusal.
+
+    /// <summary>
+    /// Makes an RGBA8 texture, initially transparent, and returns its id (1 or above), or 0 when it
+    /// cannot. The sandbox has already checked the size and count against <see cref="ModLimits"/>, and it
+    /// destroys what the guest leaves behind when the guest stops.
+    /// </summary>
+    int CreateDynamicTexture(int width, int height) => 0;
+
+    /// <summary>
+    /// Replaces the pixels: rows top to bottom, bytes R, G, B, A. The sandbox only passes ids that
+    /// <see cref="CreateDynamicTexture"/> returned and exactly width * height * 4 bytes. The span is guest
+    /// memory: copy it, never keep it.
+    /// </summary>
+    bool UpdateDynamicTexture(int texId, ReadOnlySpan<byte> rgba8) => false;
+
+    void DestroyDynamicTexture(int texId) { }
+
+    /// <summary>Shows a dynamic texture on the active weapon view model's screen surface; id 0 takes it off again.</summary>
+    void BindViewmodelScreenTexture(int texId, int surfaceSlot) { }
+
+    /// <summary>
+    /// Copies a file from the mod's own packs, and from nowhere else, into <paramref name="destination"/>:
+    /// as much as fits. Returns the file's full length, or -1 when the packs hold no such file.
+    /// </summary>
+    int ReadModData(string path, Span<byte> destination) => -1;
+
+    /// <summary>
+    /// Writes the paths in the mod's own packs that start with <paramref name="prefix"/>, one per line,
+    /// as UTF-8: as much as fits. Returns the full length in bytes (0 when nothing matches), or -1 on error.
+    /// </summary>
+    int ListModData(string prefix, Span<byte> destination) => -1;
+
+    /// <summary>
+    /// Sets which input the mod takes from the game (<see cref="ModInputCapture"/> bits; 0 gives it all
+    /// back). Whatever is asked for, Escape stays with the player: it is how they get out.
+    /// </summary>
+    void SetInputCapture(int flags) { }
+
+    /// <summary>
+    /// Queues mono 16-bit little-endian samples on a channel. Returns false when they were dropped:
+    /// no such channel, no room, or the mod did not declare the "sound" capability.
+    /// </summary>
+    bool PushAudioPcm(int channel, int sampleRate, ReadOnlySpan<byte> pcm16) => false;
 }
 
 /// <summary>Receives the decoded per-frame command buffer. Coordinates are in the virtual 2D space.</summary>
@@ -48,4 +97,12 @@ public interface IModCommandSink
     void SetClip(float x, float y, float width, float height);
     void ResetClip();
     void PlaySound(int assetId, int channel, float volume, float pitch);
+
+    // Added after the first release; the empty default bodies keep older sinks compiling.
+
+    /// <summary>The id is as the guest wrote it. An id that is not a live dynamic texture draws nothing.</summary>
+    void DrawDynamicTex(int texId, float x, float y, float width, float height, uint rgba) { }
+    /// <summary>(u0, v0) to (u1, v1) is the part of the picture to draw, 0 to 1 across the whole of it.</summary>
+    void DrawSubPic(int assetId, float x, float y, float width, float height, float u0, float v0, float u1, float v1, uint rgba) { }
+    void DrawLine(float x0, float y0, float x1, float y1, float thickness, uint rgba) { }
 }

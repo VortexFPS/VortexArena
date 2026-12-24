@@ -31,6 +31,14 @@ public static class ModAbi
 
     /// <summary>Linear memory page size, fixed by the WebAssembly specification.</summary>
     public const int PageSize = 65536;
+
+    /// <summary>Surface slots <c>viewmodel_screen_bind</c> accepts: 0 to this minus one.</summary>
+    public const int ViewmodelScreenSlots = 8;
+
+    /// <summary>Channels <c>audio_pcm_push</c> accepts: 0 to this minus one.</summary>
+    public const int PcmChannels = 4;
+    public const int MinPcmSampleRate = 8000;
+    public const int MaxPcmSampleRate = 48000;
 }
 
 /// <summary>Opcodes of the per-frame command buffer (see <see cref="ModCommandDecoder"/>).</summary>
@@ -42,6 +50,11 @@ public enum ModCommand : ushort
     SetClip = 4,
     ResetClip = 5,
     PlaySound = 6,
+    /// <summary>A texture made by <c>texture_create</c>, always drawn with nearest-neighbour filtering.</summary>
+    DrawDynamicTex = 7,
+    /// <summary>Part of a picture: the source rectangle is in texture coordinates, 0 to 1.</summary>
+    DrawSubPic = 8,
+    DrawLine = 9,
 }
 
 /// <summary>What <c>state_read</c> can be asked for. The record layouts are the structs below.</summary>
@@ -51,6 +64,63 @@ public enum ModStateKind
     LocalPlayer = 2,
     Entity = 3,
     Match = 4,
+    Input = 5,
+    HudExtra = 6,
+}
+
+/// <summary>
+/// Bits of <see cref="ModInputState.Buttons"/>. They name what the player means, never which key did it: a
+/// guest is not told about keys, so it cannot read what is typed. Escape has no bit and never will.
+/// </summary>
+[Flags]
+public enum ModInputButtons
+{
+    None = 0,
+    Up = 1 << 0,
+    Down = 1 << 1,
+    Left = 1 << 2,
+    Right = 1 << 3,
+    /// <summary>PICO-8's O button.</summary>
+    Action1 = 1 << 4,
+    /// <summary>PICO-8's X button.</summary>
+    Action2 = 1 << 5,
+    P2Up = 1 << 6,
+    P2Down = 1 << 7,
+    P2Left = 1 << 8,
+    P2Right = 1 << 9,
+    P2Action1 = 1 << 10,
+    P2Action2 = 1 << 11,
+    Menu = 1 << 12,
+    NextCart = 1 << 13,
+    PrevCart = 1 << 14,
+    ToggleView = 1 << 15,
+    Pause = 1 << 16,
+    Shop = 1 << 17,
+    RadialMenu = 1 << 18,
+    PrimaryFire = 1 << 19,
+    SecondaryFire = 1 << 20,
+}
+
+/// <summary>Bits of <see cref="ModInputState.MouseButtons"/>.</summary>
+[Flags]
+public enum ModMouseButtons
+{
+    None = 0,
+    Left = 1 << 0,
+    Right = 1 << 1,
+    Middle = 1 << 2,
+}
+
+/// <summary>What <c>input_capture</c> can take away from the game while the mod runs. Unknown bits are ignored.</summary>
+[Flags]
+public enum ModInputCapture
+{
+    None = 0,
+    /// <summary>Key presses go to the mod instead of the game's binds. Escape and the console key never do.</summary>
+    GameplayKeys = 1 << 0,
+    /// <summary>Mouse movement, buttons and wheel drive the mod's cursor instead of the view and the weapon.</summary>
+    MouseCursor = 1 << 1,
+    All = GameplayKeys | MouseCursor,
 }
 
 public enum ModLogLevel
@@ -112,4 +182,36 @@ public struct ModMatchState
     public int ScoreLimit;
     public int PlayerCount;
     public int Flags;
+}
+
+/// <summary>The player's input for this frame. The same for every read within one <c>mod_frame</c>.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct ModInputState
+{
+    /// <summary><see cref="ModInputButtons"/> held, or pressed and released again since the last frame.</summary>
+    public int Buttons;
+    public int JustPressed;
+    public int JustReleased;
+    /// <summary>The mod's cursor in the virtual 2D space. It moves only while the mouse is captured.</summary>
+    public float MouseX, MouseY;
+    /// <summary><see cref="ModMouseButtons"/>.</summary>
+    public int MouseButtons;
+    /// <summary>Wheel notches since the last frame; positive is away from the player.</summary>
+    public float MouseWheelDelta;
+    /// <summary><see cref="ModInputCapture"/> in force right now: 0 while a menu, the console or chat has the input.</summary>
+    public int CaptureFlags;
+}
+
+/// <summary>What a full HUD needs beyond <see cref="ModLocalPlayerState"/>.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct ModHudExtraState
+{
+    public int ActiveWeaponId, ActiveWeaponFlags;
+    public int AmmoShells, AmmoNails, AmmoRockets, AmmoCells;
+    public int ItemsMask, PowerupsMask, KeysMask;
+    /// <summary>Seconds of each powerup left; 0 when the player does not have it.</summary>
+    public float QuadTime, InvulnTime, InvisTime, SuitTime;
+    public int Frags, Score, AliveState, SpectatingEntityIndex;
+    /// <summary>0 to 1.</summary>
+    public float DamageFlash, UnderwaterFraction;
 }

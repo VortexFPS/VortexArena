@@ -179,6 +179,58 @@
         "",
         "Ships in vortex5 (pinned 2026-12-22)."
       ]
+    },
+    {
+      "file": "godot-4.6.3-metal-shader-cache-shutdown.patch",
+      "sha256": "69b6798ba202526b2919537acc7ec39d672e3de81cfe15e34911f943647f0a2b",
+      "bytes": 10762,
+      "upstream": "https://github.com/godotengine/godot/pull/120545 (mutex) + Metal C++ refactor b815c88dec (~MDImmediateLibrary wait)",
+      "drop_at_engine": "4.8 (both ~MDImmediateLibrary wait and _shader_cache_lock ship in 4.8-stable; 4.7.2-stable has the wait only)",
+      "$comment": [
+        "drivers/metal/{metal_objects,rendering_device_driver_metal}.{h,mm}: fixes two Metal shader-cache",
+        "bugs in 4.6.3-stable observed during macOS arm64 cold-cache verification (2026-12-23):",
+        "  1) Cold-cache shutdown SIGSEGV (EXC_BAD_ACCESS in RenderingDeviceDriverMetal::shader_cache_free_entry",
+        "     from Metal's MTLCompilerScheduler libdispatch queue during exit()). On macOS, MDImmediateLibrary",
+        "     launches async [MTLDevice newLibraryWithSource:options:completionHandler:] whose ARC block",
+        "     strongly retains self, outliving ~RenderingDeviceDriverMetal(). ~RenderingDeviceDriverMetal()",
+        "     previously memdelete'd every ShaderCacheEntry and destroyed _shader_cache without waiting for",
+        "     in-flight compiles; later _Block_release -> -[MDLibrary dealloc] -> _entry->notify_free() hit a",
+        "     double UAF on the freed entry and freed driver.",
+        "  2) Concurrent _shader_cache HashMap data race across parallel ShaderRD worker threads (godot#120504,",
+        "     fixed upstream in PR #120545) plus weak-reference nil race on MDLibrary deallocation.",
+        "",
+        "FIX: move the shader cache map, live-entry set, alive flag, and Mutex into a std::shared_ptr<ShaderCacheState>",
+        "shared by RenderingDeviceDriverMetal and each MDLibrary-owned ShaderCacheEntry; guard all lookups/inserts/erases",
+        "under MutexLock; add -[MDLibrary waitForCompletion] (waiting on MDImmediateLibrary's condition variable)",
+        "and drain in-flight compiles outside the lock in ~RenderingDeviceDriverMetal().",
+        "",
+        "MACOS/APPLE METAL ONLY (drivers/metal/). NO binary marker: verify behaviourally by running a cold",
+        "Metal shader cache boot-and-quit test (--windowed --quit-after-seconds 5) with zero exit-139 crashes.",
+        "",
+        "Target template: vortex6 (pending VortexEngine build-templates workflow dispatch)."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-audio-server-finish-playback-leak.patch",
+      "sha256": "c5575ef65f154ba6080b24b7de1bd91a1ab940a56eaf6540d864cd9c08e1e503",
+      "bytes": 872,
+      "upstream": "https://github.com/godotengine/godot/commit/dfbb674fa5",
+      "drop_at_engine": "4.9 (commit dfbb674fa5 merged to master 2026-08-23; not present in 4.6.3-stable, 4.7.2-stable, or 4.8-stable)",
+      "$comment": [
+        "Backport of godotengine/godot@dfbb674fa5 ('Audio: Fix stream playbacks leaking at exit').",
+        "In servers/audio/audio_server.cpp, AudioServer::stop_playback_stream() only sets FADE_OUT_TO_DELETION",
+        "and relies on the next audio mix callback + main-thread AudioServer::update() to release the",
+        "AudioStreamPlaybackListNode. SafeList::~SafeList() only frees nodes already in the graveyard, never",
+        "live entries in head. AudioServer::finish() previously stopped every AudioDriver and deleted buses",
+        "without draining playback_list, permanently leaking every active/fading Ref<AudioStreamPlayback> and",
+        "its bus_details StringName ('Master') at ObjectDB::cleanup() (observed 4/4 macOS windowed runs:",
+        "leaked AudioStreamPlayback + AudioStreamGeneratorPlayback, refcount 1, plus 2 orphan 'Master' StringNames).",
+        "",
+        "CROSS-PLATFORM (servers/audio/). NO binary marker: verify behaviourally via --windowed --verbose",
+        "--quit-after-seconds 5 and confirm zero AudioStreamPlayback leaks and zero orphan 'Master' StringNames.",
+        "",
+        "Target template: vortex6 (pending VortexEngine build-templates workflow dispatch)."
+      ]
     }
   ],
   "unpinned_presets": {

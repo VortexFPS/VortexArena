@@ -472,15 +472,52 @@ public sealed partial class DpAudio : Node
     {
         _running = false;
         _thread?.Join(500);
+        _thread = null;
         StopDirect();
+        // Queued-generator path: stop the player and drop the native C++ playback wrapper now that
+        // the mixer thread has joined, so no managed reference lingers through teardown.
+        if (_player is { } player && IsInstanceValid(player))
+        {
+            player.Stop();
+            player.Stream = null;
+        }
+        _player = null;
+        if (_playback is { } playback)
+        {
+            playback.Dispose();
+            _playback = null;
+        }
+        if (_clock is { } clock && IsInstanceValid(clock))
+            clock.Stop();
+        _clock = null;
+        if (_clickPlayer is { } click && IsInstanceValid(click))
+            click.Stop();
+        _clickPlayer = null;
         SaveCapture();
+        if (_record is { } record)
+        {
+            record.SetRecordingActive(false);
+            _record = null;
+        }
+        if (_dump is { } dump)
+        {
+            lock (_dumpLock)
+            {
+                dump.Flush();
+                dump.Dispose();
+            }
+            _dump = null;
+        }
+        if (ReferenceEquals(s_instance, this))
+            s_instance = null;
     }
 
     private void StopDirect()
     {
         if (_directPlayback is not { } playback) return;
         playback.Retire();
-        _player!.Stop();
+        if (_player is { } player && IsInstanceValid(player))
+            player.Stop();
         if (DirectCalls != 0)
         {
             // Godot mixes once more after Stop. Keep the managed playback alive until it returns EOF

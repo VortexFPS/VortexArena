@@ -64,6 +64,7 @@ public sealed partial class TrainingEnv
         public CombatScenarioKind Kind;
         public Vector3 Anchor;
         public Vector3 LateralAxis;
+        public float LateralSign = 1f;
         public Vector3 OccludedOffset;
         public float Speed;
         public float LastFireTime;
@@ -75,6 +76,8 @@ public sealed partial class TrainingEnv
     {
         // Generic per-step tracking for swept checks, takeoffs, smoothness, and jerk telemetry.
         public Vector3 PrevOrigin;
+        public readonly Vector3[] TickOrigins = new Vector3[33];
+        public int TickOriginCount;
         public bool PrevOnGround;
         public float PrevViewYaw;
         public float PrevViewPitch;
@@ -102,10 +105,15 @@ public sealed partial class TrainingEnv
         public int CtfEnemyTeam;
         public FlagState? CtfHomeFlag;
         public FlagState? CtfEnemyFlag;
+        public Vector3 CtfHomeNavPos;
+        public Vector3 CtfEnemyNavPos;
         public NavDistanceField? CtfEnemyField;
         public NavDistanceField? CtfHomeField;
         public bool CtfPickedUp;
+        public bool CtfIsCarrying;
+        public bool CtfPickupBonusAwarded;
         public int CtfStartTeamCaps;
+        public int CtfStartPlayerCaps;
 
         // S11 WaypointCircuits.
         public RoutePlan? Plan;
@@ -127,6 +135,7 @@ public sealed partial class TrainingEnv
         public float DwellDuration = 3f;
         public float DwellGraceRemaining;
         public float DwellAccumulated;
+        public float DwellCalmRewardSeconds;
         public bool DwellCompleted;
         public int DisplacementStep = -1;
         public bool DisplacementApplied;
@@ -156,6 +165,12 @@ public sealed partial class TrainingEnv
     private long _ckptSpeedRetentionCount;
 
     private readonly List<CombatTarget> _combatTargets = new();
+
+    // Verified per-world Stage 10 CTF nav endpoints/fields computed after RegisterWarps.
+    private Vector3 _ctfRedNavPos;
+    private Vector3 _ctfBlueNavPos;
+    private NavDistanceField? _ctfRedField;
+    private NavDistanceField? _ctfBlueField;
 
     private const int MaxTelemetrySamples = 8192;
     private const float HoldBrakeDecel = 650f;
@@ -226,8 +241,20 @@ public sealed partial class TrainingEnv
     /// <summary>Current circuit checkpoint cursor for agent <paramref name="index"/> (for tests).</summary>
     public int AgentCircuitCursor(int index) => _agents[index].Plan?.Cursor ?? 0;
 
+    /// <summary>Total legs in the Stage 11 circuit plan for agent <paramref name="index"/> (for tests).</summary>
+    public int AgentCircuitLegCount(int index) => _agents[index].Plan?.Count ?? 0;
+
+    /// <summary>Active Stage 11 <see cref="RoutePlan"/> for agent <paramref name="index"/> (for tests).</summary>
+    public RoutePlan? AgentCircuitPlan(int index) => _agents[index].Plan;
+
     /// <summary>Current Stage 12 hold phase for agent <paramref name="index"/> (for tests).</summary>
     public HoldPhase AgentHoldPhase(int index) => _agents[index].Phase;
+
+    /// <summary>Accumulated calm dwell time (seconds) in Stage 12 for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentDwellAccumulated(int index) => _agents[index].DwellAccumulated;
+
+    /// <summary>Configured Stage 12 dwell duration (seconds) for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentDwellDuration(int index) => _agents[index].DwellDuration;
 
     /// <summary>Whether agent <paramref name="index"/> has picked up the enemy flag in S10 (for tests).</summary>
     public bool AgentCtfPickedUp(int index) => _agents[index].CtfPickedUp;
@@ -237,6 +264,12 @@ public sealed partial class TrainingEnv
 
     /// <summary>Total combat hits registered across learners (for tests).</summary>
     internal long CombatHits => _combatHits;
+
+    /// <summary>Primary Stage 9/10 combat target dummy player (for 3D placement/LOS regression tests).</summary>
+    public Player? PrimaryCombatTarget => _combatTargets.Count > 0 ? _combatTargets[0].Player : null;
+
+    /// <summary>True when the primary Stage 9 combat dummy is initially revealed (visible, not WeaponHandoff).</summary>
+    public bool PrimaryCombatTargetRevealed => _combatTargets.Count > 0 && _combatTargets[0].Revealed;
 
     // =============================================================================================
     // Combat accuracy event telemetry (S9 / S10)
@@ -353,9 +386,14 @@ public sealed partial class TrainingEnv
         a.PendingCkptPostSum = 0f;
         a.PendingCkptPostCount = 0;
         a.CtfPickedUp = false;
+        a.CtfIsCarrying = false;
+        a.CtfPickupBonusAwarded = false;
+        a.CtfStartTeamCaps = 0;
+        a.CtfStartPlayerCaps = 0;
         a.Phase = HoldPhase.Approach;
         a.DwellCompleted = false;
         a.DwellAccumulated = 0f;
+        a.DwellCalmRewardSeconds = 0f;
         a.DwellGraceRemaining = 0.35f;
         a.DisplacementApplied = false;
         a.DisplacementStep = -1;
@@ -448,6 +486,310 @@ public sealed partial class TrainingEnv
 
     // ---- S10 RealCtf ----
 
+    private static int ReadPlayerCtfCaps(Player p)
+    {
+        VortexArena.Common.Gameplay.Scoring.ScoreField? field =
+            VortexArena.Common.Gameplay.Scoring.GameScores.Field("CTF_CAPS");
+        return field is not null
+            ? VortexArena.Common.Gameplay.Scoring.GameScores.Get(p, field)
+            : 0;
+    }
+
+    /// <summary>
+    /// Snap a CTF flag's nav query to the nearest standable reachable floor span within 128 qu if its raw
+    /// origin sits on a pedestal or lifted pad that has fewer than 32 reachable spans in the baked field.
+    /// </summary>
+    private bool TryResolveReachableFlagNavPoint(NavField field, Vector3 flagOrigin,
+        out Vector3 navPoint, out NavDistanceField distanceField)
+    {
+        navPoint = flagOrigin;
+        distanceField = null!;
+
+        // 1. Direct query (and floor-snapped directly below flagOrigin).
+        if (field.TrySampleBelow(flagOrigin + new Vector3(0f, 0f, 48f), out FloorSpan directSpan))
+        {
+            Vector3 floored = new(flagOrigin.X, flagOrigin.Y, directSpan.FloorZ + NavDistanceField.OriginAboveFloor);
+            if (MathF.Abs(floored.Z - flagOrigin.Z) <= 128f)
+            {
+                NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(field, floored);
+                if (df.ReachedSpans >= 32)
+                {
+                    navPoint = floored;
+                    distanceField = df;
+                    return true;
+                }
+            }
+        }
+
+        NavDistanceField rawDf = _mapSource!.GetOrBuildCachedDistanceField(field, flagOrigin);
+        if (rawDf.ReachedSpans >= 32)
+        {
+            navPoint = flagOrigin;
+            distanceField = rawDf;
+            return true;
+        }
+
+        // 2. Search nearby cells within 128 qu (4 nav cells) sorted by increasing XY distance.
+        const int maxCellRadius = 4;
+        if (!field.TryCell(flagOrigin, out int baseCx, out int baseCy))
+            return false;
+
+        Vector3 bestPt = Vector3.Zero;
+        NavDistanceField? bestDf = null;
+        float bestDistSq = float.MaxValue;
+
+        for (int dy = -maxCellRadius; dy <= maxCellRadius; dy++)
+        {
+            for (int dx = -maxCellRadius; dx <= maxCellRadius; dx++)
+            {
+                if (dx == 0 && dy == 0) continue;
+                int cx = baseCx + dx;
+                int cy = baseCy + dy;
+                if (cx < 0 || cy < 0 || cx >= field.Width || cy >= field.Height) continue;
+                Vector3 centre = field.CellCentre(cx, cy);
+                float xySq = (centre.X - flagOrigin.X) * (centre.X - flagOrigin.X)
+                           + (centre.Y - flagOrigin.Y) * (centre.Y - flagOrigin.Y);
+                if (xySq > 128f * 128f) continue;
+
+                ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+                for (int s = 0; s < col.Length; s++)
+                {
+                    if (((NavContent)col[s].Content & NavContent.Standable) == 0) continue;
+                    if (((NavContent)col[s].Content & NavContent.Harmful) != 0) continue;
+                    float z = col[s].FloorZ + NavDistanceField.OriginAboveFloor;
+                    float dz = z - flagOrigin.Z;
+                    if (MathF.Abs(dz) > 128f) continue;
+                    float dSq = xySq + dz * dz;
+                    if (dSq >= bestDistSq) continue;
+
+                    Vector3 cand = new(centre.X, centre.Y, z);
+                    NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(field, cand);
+                    if (df.ReachedSpans >= 32)
+                    {
+                        bestDistSq = dSq;
+                        bestPt = cand;
+                        bestDf = df;
+                    }
+                }
+            }
+        }
+
+        if (bestDf is not null)
+        {
+            navPoint = bestPt;
+            distanceField = bestDf;
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryCollectValidCtfTeamSpawns(MapCourseSource.PreparedMap map, int team,
+        Vector3 homeFlagOrigin, Vector3 enemyFlagOrigin, NavDistanceField enemyFlagField,
+        List<Vector3> validSpawns)
+    {
+        validSpawns.Clear();
+        string cls = team == Teams.Red ? "info_player_team1" : "info_player_team2";
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+        bool IsValidTeamSpawn(Vector3 rawCandidate, out Vector3 settled)
+        {
+            settled = Vector3.Zero;
+            // Strict team-side bound: spawn MUST be strictly closer to own home flag than enemy flag.
+            float dHomeSq = (rawCandidate - homeFlagOrigin).LengthSquared();
+            float dEnemySq = (rawCandidate - enemyFlagOrigin).LengthSquared();
+            if (dHomeSq >= dEnemySq)
+                return false;
+
+            if (!TryValidatePlayerHullAndFloor(rawCandidate, mins, maxs, null, out settled))
+                return false;
+
+            // Re-verify team-side bound, non-overlap with enemy flag, and finite forward geodesic reachability.
+            if ((settled - homeFlagOrigin).LengthSquared() >= (settled - enemyFlagOrigin).LengthSquared())
+                return false;
+            if ((settled - enemyFlagOrigin).LengthSquared() < 192f * 192f)
+                return false;
+            if (enemyFlagField.DistanceAt(settled) >= NavDistanceField.Unreachable)
+                return false;
+
+            if (_field.TrySampleBelow(settled, out FloorSpan under)
+                && ((NavContent)under.Content & NavContent.Harmful) != 0)
+                return false;
+
+            return true;
+        }
+
+        // Primary: genuine team spawn points.
+        for (int i = 0; i < map.Entities.Count; i++)
+        {
+            EntityDict ed = map.Entities[i];
+            if (!ed.ClassName.Equals(cls, StringComparison.OrdinalIgnoreCase)) continue;
+            Vector3 pt = ed.Origin + new Vector3(0f, 0f, 24f);
+            if (IsValidTeamSpawn(pt, out Vector3 settled))
+                validSpawns.Add(settled);
+        }
+        if (validSpawns.Count > 0)
+            return true;
+
+        // Secondary: strictly team-side anchors only (NEVER cross over onto enemy base!).
+        for (int i = 0; i < map.Anchors.Count; i++)
+        {
+            Vector3 anchor = map.Anchors[i];
+            if ((anchor - homeFlagOrigin).LengthSquared() < 96f * 96f) continue;
+            if (IsValidTeamSpawn(anchor, out Vector3 settled))
+                validSpawns.Add(settled);
+        }
+        return validSpawns.Count > 0;
+    }
+
+    private bool ValidateCtfMapReachability(Ctf ctf, MapCourseSource.PreparedMap map, out string? failReason)
+    {
+        failReason = null;
+        FlagState? redFlag = ctf.FlagOf(Teams.Red);
+        FlagState? blueFlag = ctf.FlagOf(Teams.Blue);
+        if (redFlag is null || blueFlag is null || redFlag.Entity is null || blueFlag.Entity is null)
+        {
+            failReason = "missing Red or Blue flag entity after Boot('ctf')";
+            return false;
+        }
+
+        if (!TryResolveReachableFlagNavPoint(_field, redFlag.HomeOrigin, out Vector3 redNav, out NavDistanceField redField))
+        {
+            failReason = $"Red flag at {redFlag.HomeOrigin} has no reachable standable span within 128 qu";
+            return false;
+        }
+        if (!TryResolveReachableFlagNavPoint(_field, blueFlag.HomeOrigin, out Vector3 blueNav, out NavDistanceField blueField))
+        {
+            failReason = $"Blue flag at {blueFlag.HomeOrigin} has no reachable standable span within 128 qu";
+            return false;
+        }
+
+        // Preflight BOTH flag-to-flag return directions.
+        float dRedToBlue = blueField.DistanceAt(redNav);
+        float dBlueToRed = redField.DistanceAt(blueNav);
+        if (dRedToBlue >= NavDistanceField.Unreachable || dBlueToRed >= NavDistanceField.Unreachable)
+        {
+            failReason = $"flag-to-flag navfield disconnected (Red->Blue={dRedToBlue:G4}, Blue->Red={dBlueToRed:G4})";
+            return false;
+        }
+
+        // Preflight team-side reachable spawns with real 3D hull/floor validation for BOTH teams.
+        var spawns = new List<Vector3>();
+        if (!TryCollectValidCtfTeamSpawns(map, Teams.Red, redFlag.HomeOrigin, blueFlag.HomeOrigin, blueField, spawns))
+        {
+            failReason = "no valid Red-side hull/floor spawn reaches Blue flag";
+            return false;
+        }
+        if (!TryCollectValidCtfTeamSpawns(map, Teams.Blue, blueFlag.HomeOrigin, redFlag.HomeOrigin, redField, spawns))
+        {
+            failReason = "no valid Blue-side hull/floor spawn reaches Red flag";
+            return false;
+        }
+
+        _ctfRedNavPos = redNav;
+        _ctfBlueNavPos = blueNav;
+        _ctfRedField = redField;
+        _ctfBlueField = blueField;
+        return true;
+    }
+
+    private void BootValidatedCtfWorld(Span<float> observations)
+    {
+        string? lastFailReason = null;
+        string? lastFailedMap = null;
+        int maxAttempts = Math.Max(1, _mapSource!.DiscoverCtfMaps().Count + 2);
+
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            IReadOnlyList<string> eligible = _mapSource.DiscoverCtfMaps();
+            if (eligible.Count == 0)
+                break;
+            _mapSource.Only = eligible as string[] ?? new List<string>(eligible).ToArray();
+
+            string? ctfMapName = _mapSource.PickScheduledMap(_rng);
+            if (ctfMapName is null)
+                break;
+
+            MapCourseSource.PreparedMap? map = _mapSource.Prepare(ctfMapName);
+            if (map is null)
+            {
+                lastFailedMap = ctfMapName;
+                lastFailReason = "Prepare() returned null";
+                _mapSource.QuarantineCtfMap(ctfMapName);
+                Log?.Invoke($"[ctf] quarantining map '{ctfMapName}' from Stage 10 rotation: {lastFailReason}");
+                continue;
+            }
+
+            _currentMap = map;
+            _worldReuseCount = 1;
+            _worldStage = _cfg.Stage;
+
+            var dicts = new List<EntityDict>(map.Entities);
+            if (map.Anchors.Count > 0)
+                dicts.Add(new EntityDict("info_player_deathmatch", map.Anchors[0]));
+
+            Cvars.Set("bot_neural", "0");
+            RetireWorld();
+
+            _world = new GameWorld(map.World, dicts)
+            {
+                MapName = map.Name,
+                BrushModels = map.Submodels,
+                MapBsp = map.Bsp,
+                PreloadedServerConfig = _mapSource.ServerConfig,
+                PreloadedBspSurfaces = map.Surfaces,
+                ConfigReader = path => _mapSource!.Vfs.Exists(path) ? _mapSource.Vfs.ReadText(path) : null,
+            };
+            BootTrainingWorld(_world, "ctf");
+            ApplyTrainingCvars();
+
+            _field = map.Field;
+            _features = new MapFeatures();
+            _features.Build(_world.Services.EntityTable.All, _world.Warpzones.Zones);
+            (int warpDests, int warpSources) = NavDistanceField.RegisterWarps(_field, _features);
+            if (_cfg.StuckReport)
+                Log?.Invoke($"[warps] map={map.Name} destSpans={warpDests} ridingSpans={warpSources}");
+
+            string? failReason = null;
+            if (_world.GameType is not Ctf ctf || !ValidateCtfMapReachability(ctf, map, out failReason))
+            {
+                lastFailedMap = map.Name;
+                lastFailReason = failReason ?? "GameWorld did not boot Ctf gametype";
+                Log?.Invoke($"[ctf] quarantining map '{map.Name}' from Stage 10 rotation: {lastFailReason}");
+                RetireWorld();
+                _currentMap = null;
+                _mapSource.QuarantineCtfMap(map.Name);
+                continue;
+            }
+
+            _mapSource.MapDrawCounts.TryGetValue(map.Name, out int count);
+            _mapSource.MapDrawCounts[map.Name] = count + 1;
+
+            _distance = _ctfBlueField!;
+            _course = new CourseGenerator.Course
+            {
+                World = map.World,
+                Spawn = _ctfRedNavPos,
+                Target = _ctfBlueNavPos,
+            };
+
+            _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+            _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, map.Name);
+            _world.Bots.TrainingMode = true;
+            _world.Bots.ObjectiveStrategyTokens = ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f;
+            _world.Bots.Neural = _service;
+            Cvars.Set("bot_neural", "1");
+
+            AttachCombatTelemetry();
+            SpawnRosterAndSettle(observations);
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"No 3D-reachable two-flag CTF maps available under '{_cfg.DataRoot}' " +
+            $"(last rejected '{lastFailedMap}': {lastFailReason})");
+    }
+
     private void ResetCtfFlagsClean(Ctf ctf)
     {
         foreach (FlagState flag in ctf.Flags.Values)
@@ -475,28 +817,55 @@ public sealed partial class TrainingEnv
             throw new InvalidOperationException(
                 $"map '{_world.MapName}' is missing red/blue CTF flags after Boot('ctf')");
 
+        if (_ctfRedField is null || _ctfBlueField is null)
+        {
+            if (!ValidateCtfMapReachability(ctf, _currentMap!, out string? reason))
+                throw new InvalidOperationException($"CTF map '{_world.MapName}' failed reachability preflight: {reason}");
+        }
+
         // Alternate Red/Blue across episodes so both base directions receive balanced training & eval.
         int learnerTeam = ((_episodeIndex + a.Index) & 1) == 0 ? Teams.Red : Teams.Blue;
         int enemyTeam = learnerTeam == Teams.Red ? Teams.Blue : Teams.Red;
         FlagState homeFlag = learnerTeam == Teams.Red ? redFlag : blueFlag;
         FlagState enemyFlag = enemyTeam == Teams.Red ? redFlag : blueFlag;
+        NavDistanceField homeField = learnerTeam == Teams.Red ? _ctfRedField! : _ctfBlueField!;
+        NavDistanceField enemyField = enemyTeam == Teams.Red ? _ctfRedField! : _ctfBlueField!;
+        Vector3 homeNavPos = learnerTeam == Teams.Red ? _ctfRedNavPos : _ctfBlueNavPos;
+        Vector3 enemyNavPos = enemyTeam == Teams.Red ? _ctfRedNavPos : _ctfBlueNavPos;
+
+        // Verify return leg (enemy flag -> home flag) is strictly finite.
+        if (homeField.DistanceAt(enemyNavPos) >= NavDistanceField.Unreachable)
+            throw new InvalidOperationException(
+                $"CTF return leg unreachable on '{_world.MapName}' for team {learnerTeam}");
 
         a.CtfTeam = learnerTeam;
         a.CtfEnemyTeam = enemyTeam;
         a.CtfHomeFlag = homeFlag;
         a.CtfEnemyFlag = enemyFlag;
+        a.CtfHomeNavPos = homeNavPos;
+        a.CtfEnemyNavPos = enemyNavPos;
+        a.CtfEnemyField = enemyField;
+        a.CtfHomeField = homeField;
         a.CtfPickedUp = false;
+        a.CtfIsCarrying = false;
+        a.CtfPickupBonusAwarded = false;
         a.CtfStartTeamCaps = ctf.GetTeamCaps(learnerTeam);
+        a.CtfStartPlayerCaps = ReadPlayerCtfCaps(a.Player);
 
         // Assign player team cleanly before placement.
         a.Player.Team = learnerTeam;
         a.Player.GtCaptureShielded = false;
         a.Player.GtNextTakeTime = 0f;
 
-        a.CtfEnemyField = _mapSource!.GetOrBuildCachedDistanceField(_field, enemyFlag.HomeOrigin);
-        a.CtfHomeField = _mapSource!.GetOrBuildCachedDistanceField(_field, homeFlag.HomeOrigin);
+        var validSpawns = new List<Vector3>();
+        if (!TryCollectValidCtfTeamSpawns(_currentMap!, learnerTeam, homeFlag.HomeOrigin, enemyFlag.HomeOrigin,
+                enemyField, validSpawns))
+        {
+            throw new InvalidOperationException(
+                $"CTF map '{_world.MapName}' has no valid team-side reachable spawn for team {learnerTeam}");
+        }
 
-        Vector3 spawn = PickCtfTeamSpawn(learnerTeam, homeFlag.HomeOrigin, a.CtfEnemyField);
+        Vector3 spawn = validSpawns[_rng.Next(validSpawns.Count)];
         a.Spawn = spawn;
         a.Target = enemyFlag.HomeOrigin;
         a.Distance = a.CtfEnemyField;
@@ -508,47 +877,28 @@ public sealed partial class TrainingEnv
         a.StopAtGoal = false;
     }
 
-    private Vector3 PickCtfTeamSpawn(int team, Vector3 homeFlagOrigin, NavDistanceField enemyFlagField)
+    private NavDistanceField ResolveLiveCtfField(Vector3 goalPos, NavDistanceField? homeFallback)
     {
-        string cls = team == Teams.Red ? "info_player_team1" : "info_player_team2";
-        var candidates = new List<Vector3>();
-        if (_currentMap is not null)
-        {
-            for (int i = 0; i < _currentMap.Entities.Count; i++)
-            {
-                EntityDict ed = _currentMap.Entities[i];
-                if (!ed.ClassName.Equals(cls, StringComparison.OrdinalIgnoreCase)) continue;
-                Vector3 pt = ed.Origin + new Vector3(0f, 0f, 24f);
-                if (enemyFlagField.DistanceAt(pt) < NavDistanceField.Unreachable)
-                    candidates.Add(pt);
-            }
-        }
-        if (candidates.Count > 0)
-            return candidates[_rng.Next(candidates.Count)];
-
-        // Fallback: closest reachable anchor near own home flag.
-        if (_currentMap is not null)
-        {
-            Vector3 best = homeFlagOrigin;
-            float bestD2 = float.MaxValue;
-            for (int i = 0; i < _currentMap.Anchors.Count; i++)
-            {
-                Vector3 anchor = _currentMap.Anchors[i];
-                if (enemyFlagField.DistanceAt(anchor) >= NavDistanceField.Unreachable) continue;
-                float d2 = (anchor - homeFlagOrigin).LengthSquared();
-                if (d2 > 96f * 96f && d2 < bestD2)
-                {
-                    bestD2 = d2;
-                    best = anchor;
-                }
-            }
-            if (bestD2 < float.MaxValue)
-                return best;
-        }
-        return homeFlagOrigin + new Vector3(0f, 0f, 8f);
+        if (TryResolveReachableFlagNavPoint(_field, goalPos, out _, out NavDistanceField df))
+            return df;
+        return homeFallback ?? _mapSource!.GetOrBuildCachedDistanceField(_field, goalPos);
     }
 
     // ---- S11 WaypointCircuits ----
+
+    private bool TryValidateCircuitPoint(NavField field, Vector3 raw, out Vector3 settled)
+    {
+        settled = raw;
+        Vector3 probe = raw;
+        if (field.TrySampleBelow(raw + new Vector3(0f, 0f, 48f), out FloorSpan span))
+            probe = new Vector3(raw.X, raw.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+        if (!TryValidatePlayerHullAndFloor(probe, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, null, out settled))
+            return false;
+        if (field.TrySampleBelow(settled, out FloorSpan under)
+            && ((NavContent)under.Content & NavContent.Harmful) != 0)
+            return false;
+        return MapCourseSource.TargetIsTouchable(field, settled);
+    }
 
     private void SetupStage11CircuitAgent(Agent a, bool useSharedEpisodeRoute)
     {
@@ -566,7 +916,9 @@ public sealed partial class TrainingEnv
         if (!builtStormkeep)
         {
             int legs = 3 + _rng.Next(3); // 3..5 ordered legs
-            BuildRandomCircuit(map, legs, useSharedEpisodeRoute, plan, out spawn);
+            if (!BuildRandomCircuit(map, legs, useSharedEpisodeRoute, plan, out spawn))
+                throw new InvalidOperationException(
+                    $"Stage 11 failed to construct a verified >=3-leg circuit on map '{map.Name}'");
         }
 
         a.Plan = plan;
@@ -592,10 +944,7 @@ public sealed partial class TrainingEnv
         var fields = new NavDistanceField[rawPoints.Length];
         for (int i = 0; i < rawPoints.Length; i++)
         {
-            Vector3 p = rawPoints[i];
-            if (map.Field.TrySampleBelow(p + new Vector3(0f, 0f, 48f), out FloorSpan span))
-                p = new Vector3(p.X, p.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
-            if (!MapCourseSource.TargetIsTouchable(map.Field, p))
+            if (!TryValidateCircuitPoint(map.Field, rawPoints[i], out Vector3 p))
                 return false;
             NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, p);
             if (df.ReachedSpans < 32)
@@ -604,60 +953,152 @@ public sealed partial class TrainingEnv
             fields[i] = df;
         }
 
-        // Verify every consecutive leg P[i-1] -> P[i] is mutually reachable.
+        // Verify EVERY consecutive leg P[i-1] -> P[i] is mutually reachable.
         for (int i = 1; i < snapped.Length; i++)
             if (fields[i].DistanceAt(snapped[i - 1]) >= NavDistanceField.Unreachable)
                 return false;
 
-        // Pick a reachable spawn anchor ~500..1500 qu from P1.
-        for (int attempt = 0; attempt < 32; attempt++)
+        // Pick a hull/floor-validated reachable spawn anchor ~450..1600 qu from P1 (scan all anchors if needed).
+        bool foundSpawn = false;
+        int n = map.Anchors.Count;
+        int startOff = n > 0 ? _rng.Next(n) : 0;
+        for (int pass = 0; pass < 2 && !foundSpawn; pass++)
         {
-            Vector3 cand = map.Anchors[_rng.Next(map.Anchors.Count)];
-            float d = fields[0].DistanceAt(cand);
-            if (d >= 450f && d <= 1600f)
+            float minD = pass == 0 ? 450f : 250f;
+            float maxD = pass == 0 ? 1600f : 3200f;
+            for (int i = 0; i < n; i++)
             {
-                spawn = cand;
-                break;
-            }
-        }
-        if (spawn == Vector3.Zero)
-            spawn = snapped[^1];
-
-        for (int i = 0; i < snapped.Length; i++)
-            plan.AddLeg(new RouteLeg(snapped[i], ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), fields[i]);
-        return plan.Count >= 3;
-    }
-
-    private void BuildRandomCircuit(MapCourseSource.PreparedMap map, int targetLegs,
-        bool useSharedEpisodeRoute, RoutePlan plan, out Vector3 spawn)
-    {
-        plan.Clear();
-        (Vector3 startSpawn, Vector3 firstTarget, NavDistanceField firstField) = DrawAgentRoute(
-            0, useSharedEpisodeRoute, null, null);
-        spawn = startSpawn;
-        plan.AddLeg(new RouteLeg(firstTarget, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), firstField);
-
-        Vector3 cursor = firstTarget;
-        for (int leg = 1; leg < targetLegs; leg++)
-        {
-            bool found = false;
-            for (int attempt = 0; attempt < 24; attempt++)
-            {
-                Vector3 cand = map.Anchors[_rng.Next(map.Anchors.Count)];
-                if ((cand - cursor).LengthSquared() < 450f * 450f) continue;
-                if (!MapCourseSource.TargetIsTouchable(map.Field, cand)) continue;
-                NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, cand);
-                float d = df.DistanceAt(cursor);
-                if (d >= 500f && d <= 2600f && d < NavDistanceField.Unreachable)
+                Vector3 rawCand = map.Anchors[(startOff + i) % n];
+                if (!TryValidateCircuitPoint(map.Field, rawCand, out Vector3 cand)) continue;
+                float d = fields[0].DistanceAt(cand);
+                if (d >= minD && d <= maxD && d < NavDistanceField.Unreachable)
                 {
-                    plan.AddLeg(new RouteLeg(cand, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), df);
-                    cursor = cand;
-                    found = true;
+                    spawn = cand;
+                    foundSpawn = true;
                     break;
                 }
             }
-            if (!found) break;
         }
+        if (!foundSpawn)
+            return false;
+
+        for (int i = 0; i < snapped.Length; i++)
+            plan.AddLeg(new RouteLeg(snapped[i], ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), fields[i]);
+        return plan.Count >= 3 && fields[0].DistanceAt(spawn) < NavDistanceField.Unreachable;
+    }
+
+    private bool BuildRandomCircuit(MapCourseSource.PreparedMap map, int targetLegs,
+        bool useSharedEpisodeRoute, RoutePlan plan, out Vector3 spawn)
+    {
+        spawn = Vector3.Zero;
+        targetLegs = Math.Max(3, targetLegs);
+        int anchorCount = map.Anchors.Count;
+        if (anchorCount < 3)
+            return false;
+
+        // Retry with fresh starting anchors so a dead-end leg NEVER leaves the circuit with < 3 valid legs.
+        for (int outerTry = 0; outerTry < 24; outerTry++)
+        {
+            plan.Clear();
+            Vector3 startSpawn = Vector3.Zero;
+            Vector3 firstTarget = Vector3.Zero;
+            NavDistanceField? firstField = null;
+
+            if (outerTry == 0 && useSharedEpisodeRoute)
+            {
+                (Vector3 rawSpawn, Vector3 rawTarget, NavDistanceField rawField) = DrawAgentRoute(
+                    0, useSharedEpisodeRoute: true, null, null);
+                if (TryValidateCircuitPoint(map.Field, rawSpawn, out Vector3 s0)
+                    && TryValidateCircuitPoint(map.Field, rawTarget, out Vector3 t0))
+                {
+                    NavDistanceField f0 = _mapSource!.GetOrBuildCachedDistanceField(map.Field, t0);
+                    float d0 = f0.DistanceAt(s0);
+                    if (f0.ReachedSpans >= 32 && d0 >= 300f && d0 < NavDistanceField.Unreachable)
+                    {
+                        startSpawn = s0;
+                        firstTarget = t0;
+                        firstField = f0;
+                    }
+                }
+            }
+
+            if (firstField is null)
+            {
+                int seedOff = _rng.Next(anchorCount);
+                for (int i = 0; i < anchorCount && firstField is null; i++)
+                {
+                    Vector3 rawS = map.Anchors[(seedOff + i) % anchorCount];
+                    if (!TryValidateCircuitPoint(map.Field, rawS, out Vector3 sCand)) continue;
+
+                    int tOff = _rng.Next(anchorCount);
+                    for (int j = 0; j < Math.Min(anchorCount, 32); j++)
+                    {
+                        Vector3 rawT = map.Anchors[(tOff + j) % anchorCount];
+                        if ((rawT - sCand).LengthSquared() < 400f * 400f) continue;
+                        if (!TryValidateCircuitPoint(map.Field, rawT, out Vector3 tCand)) continue;
+                        NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, tCand);
+                        float d = df.DistanceAt(sCand);
+                        if (df.ReachedSpans >= 32 && d >= 500f && d <= 2600f && d < NavDistanceField.Unreachable)
+                        {
+                            startSpawn = sCand;
+                            firstTarget = tCand;
+                            firstField = df;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (firstField is null)
+                continue;
+
+            plan.AddLeg(new RouteLeg(firstTarget, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), firstField);
+            Vector3 cursor = firstTarget;
+
+            for (int leg = 1; leg < targetLegs; leg++)
+            {
+                bool found = false;
+                int scanOff = _rng.Next(anchorCount);
+
+                // Pass 0: preferred medium leg length [500..2600 qu]; Pass 1: wider valid leg [250..4500 qu].
+                for (int pass = 0; pass < 2 && !found; pass++)
+                {
+                    float minSep = pass == 0 ? 450f : 256f;
+                    float minD = pass == 0 ? 500f : 250f;
+                    float maxD = pass == 0 ? 2600f : 4500f;
+
+                    for (int i = 0; i < anchorCount; i++)
+                    {
+                        Vector3 rawCand = map.Anchors[(scanOff + i) % anchorCount];
+                        if ((rawCand - cursor).LengthSquared() < minSep * minSep) continue;
+                        if (!TryValidateCircuitPoint(map.Field, rawCand, out Vector3 cand)) continue;
+                        if ((cand - cursor).LengthSquared() < minSep * minSep) continue;
+
+                        NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, cand);
+                        if (df.ReachedSpans < 32) continue;
+                        float d = df.DistanceAt(cursor);
+                        if (d >= minD && d <= maxD && d < NavDistanceField.Unreachable)
+                        {
+                            plan.AddLeg(new RouteLeg(cand, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), df);
+                            cursor = cand;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!found) break;
+            }
+
+            if (plan.Count >= 3)
+            {
+                spawn = startSpawn;
+                return true;
+            }
+        }
+
+        plan.Clear();
+        return false;
     }
 
     // ---- S12 ArrivalHold ----
@@ -714,6 +1155,7 @@ public sealed partial class TrainingEnv
         a.DwellDuration = _evalPolicy is null ? 2.0f + (float)_rng.NextDouble() * 3.0f : 3.0f;
         a.DwellGraceRemaining = 0.35f;
         a.DwellAccumulated = 0f;
+        a.DwellCalmRewardSeconds = 0f;
         a.DwellCompleted = false;
         a.DisplacementApplied = false;
         a.DisplacementStep = _evalPolicy is null && _rng.NextDouble() < 0.25 ? 1 : -1;
@@ -756,39 +1198,19 @@ public sealed partial class TrainingEnv
             ct.AssignedLearner = learner;
             ct.PhaseStartTime = _world.Time;
             ct.LastFireTime = _world.Time;
-
-            if (wantS10Defender && learner.CtfEnemyFlag is { } eFlag)
-            {
-                ct.Kind = CombatScenarioKind.ReturnFire;
-                ct.Player.Team = learner.CtfEnemyTeam;
-                ct.Anchor = FindVisibleTargetSpot(eFlag.HomeOrigin, learner.Spawn, 180f, 360f);
-                ct.LateralAxis = Vector3.UnitY;
-                ct.Speed = 220f;
-                ct.Revealed = true;
-            }
-            else
-            {
-                ct.Kind = learner.CombatKind;
-                ct.Player.Team = 0;
-                Vector3 routeMid = learner.Distance.PointAlongRoute(learner.Spawn, 420f);
-                ct.Anchor = FindVisibleTargetSpot(routeMid, learner.Spawn, 220f, 520f);
-                Vector3 toTarget = ct.Anchor - learner.Spawn;
-                toTarget.Z = 0f;
-                Vector3 fwd = toTarget.LengthSquared() > 1f ? Vector3.Normalize(toTarget) : Vector3.UnitX;
-                ct.LateralAxis = new Vector3(-fwd.Y, fwd.X, 0f);
-                ct.OccludedOffset = ct.LateralAxis * 220f;
-                ct.Speed = ct.Kind == CombatScenarioKind.Crossing
-                    ? 180f + (float)_rng.NextDouble() * 200f
-                    : 240f;
-                ct.Revealed = ct.Kind != CombatScenarioKind.WeaponHandoff;
-            }
+            ct.LateralSign = 1f;
 
             ct.Player.Health = 500f;
             ct.Player.MaxHealth = 500f;
             ct.Player.DeadState = DeadFlag.No;
             ct.Player.Flags &= ~EntFlags.NoTarget;
-            if (!ct.Revealed)
-                ct.Player.Flags |= EntFlags.NoTarget;
+            if (ct.Player.Mins == Vector3.Zero && ct.Player.Maxs == Vector3.Zero)
+            {
+                ct.Player.Mins = SpawnSystem.PlayerMins;
+                ct.Player.Maxs = SpawnSystem.PlayerMaxs;
+            }
+            if (ct.Player.ViewOfs == Vector3.Zero)
+                ct.Player.ViewOfs = new Vector3(0f, 0f, 24f);
 
             if (Weapons.ByName("blaster") is { } blaster)
             {
@@ -800,38 +1222,234 @@ public sealed partial class TrainingEnv
                 st.State = WeaponFireState.Ready;
             }
 
-            PlaceAtSpawn(ct.Player, ct.Anchor, learner.Spawn);
+            if (wantS10Defender && learner.CtfEnemyFlag is { } eFlag)
+            {
+                ct.Kind = CombatScenarioKind.ReturnFire;
+                ct.Player.Team = learner.CtfEnemyTeam;
+                ct.LateralAxis = Vector3.UnitY;
+                ct.Speed = 220f;
+                ct.Revealed = true;
+                if (!TryFindValidDummySpot(ct.Player, learner, eFlag.HomeOrigin, learner.Player.Origin,
+                        180f, 360f, requireLos: false, out Vector3 defSpot)
+                    || !PlaceAtSpawn(ct.Player, defSpot, learner.Player.Origin))
+                {
+                    throw new InvalidOperationException(
+                        $"Stage 10 failed to place defender dummy on valid hull/floor near enemy flag on '{_world.MapName}'");
+                }
+                ct.Anchor = ct.Player.Origin;
+            }
+            else
+            {
+                ct.Kind = learner.CombatKind;
+                ct.Player.Team = 0;
+                ct.Revealed = ct.Kind != CombatScenarioKind.WeaponHandoff;
+                if (!ct.Revealed)
+                    ct.Player.Flags |= EntFlags.NoTarget;
+
+                bool placedDummy = false;
+                for (int pairTry = 0; pairTry < 16 && !placedDummy; pairTry++)
+                {
+                    if (pairTry > 0)
+                    {
+                        // Retry a fresh valid learner route/spawn if the prior corner had no valid hull+LOS dummy spot.
+                        AssignAgentRouteAndEpisodeParams(learner, useSharedEpisodeRoute: false);
+                        FinalizeAgentPlacementAndState(learner);
+                        ct.Kind = learner.CombatKind;
+                        ct.Revealed = ct.Kind != CombatScenarioKind.WeaponHandoff;
+                        ct.Player.Flags &= ~EntFlags.NoTarget;
+                        if (!ct.Revealed)
+                            ct.Player.Flags |= EntFlags.NoTarget;
+                    }
+
+                    Vector3 routeMid = learner.Distance.PointAlongRoute(learner.Player.Origin, 420f);
+                    if (TryFindValidDummySpot(ct.Player, learner, routeMid, learner.Player.Origin,
+                            220f, 520f, requireLos: ct.Revealed, out Vector3 spot)
+                        && PlaceAtSpawn(ct.Player, spot, learner.Player.Origin))
+                    {
+                        // Re-verify unobstructed eye-to-eye LOS from the final settled origins when visible.
+                        if (!ct.Revealed || HasClearEyeAndCenterLos(learner.Player, ct.Player))
+                        {
+                            ct.Anchor = ct.Player.Origin;
+                            placedDummy = true;
+                        }
+                    }
+                }
+
+                if (!placedDummy)
+                    throw new InvalidOperationException(
+                        $"Stage 9 failed to find valid non-solid/LOS dummy placement after 16 anchor pairs on '{_world.MapName}'");
+
+                Vector3 toTarget = ct.Anchor - learner.Player.Origin;
+                toTarget.Z = 0f;
+                Vector3 fwd = toTarget.LengthSquared() > 1f ? Vector3.Normalize(toTarget) : Vector3.UnitX;
+                ct.LateralAxis = new Vector3(-fwd.Y, fwd.X, 0f);
+                ct.OccludedOffset = ct.LateralAxis * 220f;
+                ct.Speed = ct.Kind == CombatScenarioKind.Crossing
+                    ? 180f + (float)_rng.NextDouble() * 200f
+                    : 240f;
+            }
         }
     }
 
-    private Vector3 FindVisibleTargetSpot(Vector3 near, Vector3 viewer, float minDist, float maxDist)
+    /// <summary>
+    /// Validate that a candidate 3D origin accepts a full player hull without <c>StartSolid</c> and settles
+    /// onto a standable solid floor (<c>Fraction &lt; 1 &amp;&amp; PlaneNormal.Z &gt; 0.7</c>).
+    /// </summary>
+    public static bool TryValidatePlayerHullAndFloor(Vector3 candidate, Vector3 mins, Vector3 maxs,
+        Entity? ignore, out Vector3 settledOrigin)
     {
-        Vector3 viewEye = viewer + new Vector3(0f, 0f, 24f);
-        Vector3 routeDir = near - viewer;
+        settledOrigin = candidate;
+        Vector3 start = candidate + new Vector3(0f, 0f, 8f);
+        Vector3 end = candidate - new Vector3(0f, 0f, 128f);
+        TraceResult tr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, ignore);
+        if (tr.StartSolid)
+            tr = Api.Trace.Trace(candidate, mins, maxs, end, MoveFilter.NoMonsters, ignore);
+        if (tr.StartSolid || tr.AllSolid || tr.Fraction >= 1f || tr.PlaneNormal.Z <= 0.7f)
+            return false;
+
+        TraceResult overlap = Api.Trace.Trace(tr.EndPos, mins, maxs, tr.EndPos, MoveFilter.NoMonsters, ignore);
+        if (overlap.StartSolid || overlap.AllSolid)
+            return false;
+
+        settledOrigin = tr.EndPos;
+        return true;
+    }
+
+    private static bool HasClearEyeAndCenterLos(Player viewer, Player target)
+    {
+        Vector3 viewerEye = viewer.Origin + (viewer.ViewOfs != Vector3.Zero ? viewer.ViewOfs : new Vector3(0f, 0f, 24f));
+        Vector3 targetEye = target.Origin + (target.ViewOfs != Vector3.Zero ? target.ViewOfs : new Vector3(0f, 0f, 24f));
+        Vector3 mins = target.Mins != Vector3.Zero ? target.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = target.Maxs != Vector3.Zero ? target.Maxs : SpawnSystem.PlayerMaxs;
+        Vector3 targetCenter = target.Origin + (mins + maxs) * 0.5f;
+
+        if (!Api.Trace.CheckPvs(viewerEye, targetCenter))
+            return false;
+
+        TraceResult eyeTr = Api.Trace.Trace(viewerEye, Vector3.Zero, Vector3.Zero, targetEye, MoveFilter.NoMonsters, null);
+        if (eyeTr.Fraction < 0.999f)
+            return false;
+
+        TraceResult centerTr = Api.Trace.Trace(viewerEye, Vector3.Zero, Vector3.Zero, targetCenter, MoveFilter.NoMonsters, null);
+        return centerTr.Fraction >= 0.999f;
+    }
+
+    private bool TryValidateDummySpot(Player dummy, Vector3 candidate, Vector3 viewerOrigin,
+        Vector3 viewerEyeOfs, bool requireLos, out Vector3 settledOrigin)
+    {
+        Vector3 mins = dummy.Mins != Vector3.Zero ? dummy.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = dummy.Maxs != Vector3.Zero ? dummy.Maxs : SpawnSystem.PlayerMaxs;
+        if (!TryValidatePlayerHullAndFloor(candidate, mins, maxs, dummy, out settledOrigin))
+            return false;
+
+        // Avoid spawning on top of or overlapping the learner hull.
+        if ((settledOrigin - viewerOrigin).LengthSquared() < 96f * 96f)
+            return false;
+
+        if (_field.TrySampleBelow(settledOrigin, out FloorSpan under)
+            && ((NavContent)under.Content & NavContent.Harmful) != 0)
+            return false;
+
+        if (!requireLos)
+            return true;
+
+        Vector3 viewerEye = viewerOrigin + (viewerEyeOfs != Vector3.Zero ? viewerEyeOfs : new Vector3(0f, 0f, 24f));
+        Vector3 dummyEye = settledOrigin + (dummy.ViewOfs != Vector3.Zero ? dummy.ViewOfs : new Vector3(0f, 0f, 24f));
+        Vector3 dummyCenter = settledOrigin + (mins + maxs) * 0.5f;
+
+        if (!Api.Trace.CheckPvs(viewerEye, dummyCenter))
+            return false;
+
+        TraceResult eyeTr = Api.Trace.Trace(viewerEye, Vector3.Zero, Vector3.Zero, dummyEye, MoveFilter.NoMonsters, null);
+        if (eyeTr.Fraction < 0.999f)
+            return false;
+
+        TraceResult centerTr = Api.Trace.Trace(viewerEye, Vector3.Zero, Vector3.Zero, dummyCenter, MoveFilter.NoMonsters, null);
+        return centerTr.Fraction >= 0.999f;
+    }
+
+    private bool TryFindValidDummySpot(Player dummy, Agent learner, Vector3 near, Vector3 viewerOrigin,
+        float minDist, float maxDist, bool requireLos, out Vector3 validOrigin)
+    {
+        validOrigin = Vector3.Zero;
+        Vector3 viewerEyeOfs = learner.Player.ViewOfs;
+        Vector3 routeDir = near - viewerOrigin;
         routeDir.Z = 0f;
         float baseYaw = routeDir.LengthSquared() > 1f
             ? MathF.Atan2(routeDir.Y, routeDir.X)
             : 0f;
 
-        // Probe bearings at +/-45, +/-90, +/-135 degrees and straight ahead around `near`.
-        ReadOnlySpan<float> bearingOffsets = stackalloc float[]
+        // Tier 1: 12 bearings around `near` at randomized radii in [minDist, maxDist].
+        const int tier1Bearings = 12;
+        int start = _rng.Next(tier1Bearings);
+        for (int pass = 0; pass < 2; pass++)
         {
-            0f, 0.785f, -0.785f, 1.571f, -1.571f, 2.356f, -2.356f,
-        };
-        int start = _rng.Next(bearingOffsets.Length);
-        for (int b = 0; b < bearingOffsets.Length; b++)
-        {
-            float ang = baseYaw + bearingOffsets[(start + b) % bearingOffsets.Length];
-            float rad = minDist + (float)_rng.NextDouble() * (maxDist - minDist);
-            Vector3 probe = near + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 32f);
-            if (!_field.TrySampleBelow(probe, out FloorSpan span)) continue;
-            Vector3 cand = new(probe.X, probe.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
-            TraceResult tr = Api.Trace.Trace(viewEye, Vector3.Zero, Vector3.Zero,
-                cand + new Vector3(0f, 0f, 24f), MoveFilter.NoMonsters, null);
-            if (tr.Fraction >= 0.95f)
-                return cand;
+            for (int b = 0; b < tier1Bearings; b++)
+            {
+                float ang = baseYaw + ((start + b) % tier1Bearings) * (MathF.Tau / tier1Bearings);
+                float rad = pass == 0
+                    ? minDist + (float)_rng.NextDouble() * MathF.Max(1f, maxDist - minDist)
+                    : minDist * 0.65f + (float)_rng.NextDouble() * MathF.Max(1f, minDist * 0.6f);
+                Vector3 probe = near + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 32f);
+                if (!_field.TrySampleBelow(probe, out FloorSpan span)) continue;
+                Vector3 cand = new(probe.X, probe.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+                if (TryValidateDummySpot(dummy, cand, viewerOrigin, viewerEyeOfs, requireLos, out validOrigin))
+                    return true;
+            }
         }
-        return near;
+
+        // Tier 2: sample directly along the learner's route (plus slight lateral offsets).
+        ReadOnlySpan<float> routeDists = stackalloc float[] { 220f, 300f, 380f, 460f, 160f, 560f, 640f };
+        ReadOnlySpan<float> latOffsets = stackalloc float[] { 0f, 64f, -64f, 128f, -128f };
+        Vector3 fwdDir = routeDir.LengthSquared() > 1f ? Vector3.Normalize(routeDir) : Vector3.UnitX;
+        Vector3 latDir = new(-fwdDir.Y, fwdDir.X, 0f);
+        for (int di = 0; di < routeDists.Length; di++)
+        {
+            Vector3 onRoute = learner.Distance.PointAlongRoute(viewerOrigin, routeDists[di]);
+            for (int li = 0; li < latOffsets.Length; li++)
+            {
+                Vector3 probe = onRoute + latDir * latOffsets[li] + new Vector3(0f, 0f, 32f);
+                if (!_field.TrySampleBelow(probe, out FloorSpan span)) continue;
+                Vector3 cand = new(probe.X, probe.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+                if (TryValidateDummySpot(dummy, cand, viewerOrigin, viewerEyeOfs, requireLos, out validOrigin))
+                    return true;
+            }
+        }
+
+        // Tier 3: radial ring directly around the learner's settled origin.
+        ReadOnlySpan<float> ringRadii = stackalloc float[] { 192f, 288f, 384f, 144f, 512f };
+        const int ringAngles = 16;
+        int ringStart = _rng.Next(ringAngles);
+        for (int ri = 0; ri < ringRadii.Length; ri++)
+        {
+            float rad = ringRadii[ri];
+            for (int a = 0; a < ringAngles; a++)
+            {
+                float ang = baseYaw + ((ringStart + a) % ringAngles) * (MathF.Tau / ringAngles);
+                Vector3 probe = viewerOrigin + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 32f);
+                if (!_field.TrySampleBelow(probe, out FloorSpan span)) continue;
+                Vector3 cand = new(probe.X, probe.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+                if (TryValidateDummySpot(dummy, cand, viewerOrigin, viewerEyeOfs, requireLos, out validOrigin))
+                    return true;
+            }
+        }
+
+        // Tier 4: scan map anchors within combat sightline range.
+        if (_currentMap is not null && _currentMap.Anchors.Count > 0)
+        {
+            int n = _currentMap.Anchors.Count;
+            int offset = _rng.Next(n);
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 anchor = _currentMap.Anchors[(offset + i) % n];
+                float d2 = (anchor - viewerOrigin).LengthSquared();
+                if (d2 < 128f * 128f || (requireLos && d2 > 1400f * 1400f)) continue;
+                if (TryValidateDummySpot(dummy, anchor, viewerOrigin, viewerEyeOfs, requireLos, out validOrigin))
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private void PreStepWave7()
@@ -845,17 +1463,47 @@ public sealed partial class TrainingEnv
             if (!ct.Player.IsDead && ct.Player.Health < 150f)
                 ct.Player.Health = 500f;
 
-            // WeaponHandoff scenario: reveal the enemy into LOS after 20 steps so an active
-            // movement-weapon commit gets preempted cleanly mid-route.
+            // WeaponHandoff scenario: reveal the enemy into verified hull+floor+LOS after 20 steps so
+            // an active movement-weapon commit gets preempted cleanly mid-route.
             if (ct.Kind == CombatScenarioKind.WeaponHandoff && !ct.Revealed && ct.AssignedLearner.Step >= 20)
             {
-                ct.Revealed = true;
-                ct.Player.Flags &= ~EntFlags.NoTarget;
-                Vector3 ahead = ct.AssignedLearner.Distance.PointAlongRoute(ct.AssignedLearner.Player.Origin, 340f);
-                Vector3 spot = FindVisibleTargetSpot(ahead, ct.AssignedLearner.Player.Origin, 180f, 360f);
-                PlaceAtSpawn(ct.Player, spot, ct.AssignedLearner.Player.Origin);
+                Vector3 learnerPos = ct.AssignedLearner.Player.Origin;
+                Vector3 ahead = ct.AssignedLearner.Distance.PointAlongRoute(learnerPos, 340f);
+                if (TryFindValidDummySpot(ct.Player, ct.AssignedLearner, ahead, learnerPos,
+                        180f, 360f, requireLos: true, out Vector3 spot)
+                    && PlaceAtSpawn(ct.Player, spot, learnerPos)
+                    && HasClearEyeAndCenterLos(ct.AssignedLearner.Player, ct.Player))
+                {
+                    ct.Anchor = ct.Player.Origin;
+                    ct.Revealed = true;
+                    ct.Player.Flags &= ~EntFlags.NoTarget;
+                }
             }
         }
+    }
+
+    private bool IsSafeDummyMoveDir(Player bot, Vector3 dirUnit, float probeDist = 64f)
+    {
+        if (dirUnit.LengthSquared() < 1e-4f) return false;
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+        Vector3 start = bot.Origin + new Vector3(0f, 0f, 16f);
+        Vector3 end = start + dirUnit * probeDist;
+
+        TraceResult wallTr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, bot);
+        if (wallTr.StartSolid || wallTr.AllSolid || wallTr.Fraction < 0.95f)
+            return false;
+
+        TraceResult floorTr = Api.Trace.Trace(wallTr.EndPos, mins, maxs,
+            wallTr.EndPos - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, bot);
+        if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)
+            return false;
+
+        if (_field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
+            && ((NavContent)under.Content & NavContent.Harmful) != 0)
+            return false;
+
+        return true;
     }
 
     private MovementInput DriveCombatTarget(CombatTarget ct, Player bot, float dt, float now)
@@ -865,7 +1513,9 @@ public sealed partial class TrainingEnv
         Vector3 lookAng = toLearner.LengthSquared() > 1f
             ? QMath.VecToAngles(QMath.Normalize(toLearner))
             : bot.ViewAngles;
-        lookAng.X = Math.Clamp(-lookAng.X, -85f, 85f);
+        // Finding #3: VecToAngles returns unsigned [0, 360) pitch (315 deg for -45 deg below); normalize
+        // to signed [-180, 180] before negating so targets below aim DOWN (+45 deg), never ceiling-locked (-85 deg).
+        lookAng.X = Math.Clamp(-QMath.NormalizeSignedAngle(lookAng.X), -85f, 85f);
         lookAng.Z = 0f;
 
         Vector3 wishWorld = Vector3.Zero;
@@ -879,18 +1529,30 @@ public sealed partial class TrainingEnv
 
             case CombatScenarioKind.Crossing:
             {
-                float sign = ((int)(elapsed / 1.25f) & 1) == 0 ? 1f : -1f;
-                wishWorld = ct.LateralAxis * (sign * ct.Speed);
+                float periodSign = ((int)(elapsed / 1.25f) & 1) == 0 ? 1f : -1f;
+                Vector3 dir = ct.LateralAxis * (periodSign * ct.LateralSign);
+                if (IsSafeDummyMoveDir(bot, dir))
+                {
+                    wishWorld = dir * ct.Speed;
+                }
+                else if (IsSafeDummyMoveDir(bot, -dir))
+                {
+                    ct.LateralSign = -ct.LateralSign;
+                    wishWorld = -dir * ct.Speed;
+                }
                 break;
             }
 
             case CombatScenarioKind.ChaseRetreat:
             {
-                // Maintain ~280..480 qu distance: pursue when far, back off when close.
+                // Maintain ~280..480 qu distance: pursue when far, back off when close (wall/floor checked).
                 float d = new Vector2(toLearner.X, toLearner.Y).Length();
                 Vector3 horiz = d > 1f ? new Vector3(toLearner.X / d, toLearner.Y / d, 0f) : Vector3.UnitX;
-                if (d > 420f) wishWorld = horiz * ct.Speed;
-                else if (d < 220f) wishWorld = -horiz * ct.Speed;
+                Vector3 wantDir = Vector3.Zero;
+                if (d > 420f) wantDir = horiz;
+                else if (d < 220f) wantDir = -horiz;
+                if (wantDir != Vector3.Zero && IsSafeDummyMoveDir(bot, wantDir))
+                    wishWorld = wantDir * ct.Speed;
                 break;
             }
 
@@ -901,22 +1563,43 @@ public sealed partial class TrainingEnv
                 Vector3 diff = desired - bot.Origin;
                 diff.Z = 0f;
                 if (diff.LengthSquared() > 32f * 32f)
-                    wishWorld = Vector3.Normalize(diff) * ct.Speed;
+                {
+                    Vector3 moveDir = Vector3.Normalize(diff);
+                    if (IsSafeDummyMoveDir(bot, moveDir))
+                        wishWorld = moveDir * ct.Speed;
+                }
                 break;
             }
 
             case CombatScenarioKind.ReturnFire:
             {
-                float sign = ((int)(elapsed / 1.5f) & 1) == 0 ? 1f : -1f;
-                wishWorld = ct.LateralAxis * (sign * 160f);
-                // Periodic legitimate blaster return-fire (every ~0.85 s) to induce real aim shake & knockback.
+                float periodSign = ((int)(elapsed / 1.5f) & 1) == 0 ? 1f : -1f;
+                Vector3 dir = ct.LateralAxis * (periodSign * ct.LateralSign);
+                if (IsSafeDummyMoveDir(bot, dir))
+                {
+                    wishWorld = dir * 160f;
+                }
+                else if (IsSafeDummyMoveDir(bot, -dir))
+                {
+                    ct.LateralSign = -ct.LateralSign;
+                    wishWorld = -dir * 160f;
+                }
+
+                // Periodic legitimate blaster return-fire (every ~0.85 s) gated on unobstructed eye-to-eye LOS.
                 if (ct.Revealed && !learner.IsDead && now - ct.LastFireTime >= 0.85f)
                 {
                     float dist = toLearner.Length();
                     if (dist < 1400f)
                     {
-                        attack = true;
-                        ct.LastFireTime = now;
+                        Vector3 botEye = bot.Origin + bot.ViewOfs;
+                        Vector3 learnerEye = learner.Origin + learner.ViewOfs;
+                        TraceResult losTr = Api.Trace.Trace(botEye, Vector3.Zero, Vector3.Zero, learnerEye,
+                            MoveFilter.NoMonsters, bot);
+                        if (losTr.Fraction >= 0.999f)
+                        {
+                            attack = true;
+                            ct.LastFireTime = now;
+                        }
                     }
                 }
                 break;
@@ -963,7 +1646,7 @@ public sealed partial class TrainingEnv
 
         if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
         {
-            intent.GoalEntity = a.CtfPickedUp ? a.CtfHomeFlag?.Entity : a.CtfEnemyFlag?.Entity;
+            intent.GoalEntity = a.CtfIsCarrying ? a.CtfHomeFlag?.Entity : a.CtfEnemyFlag?.Entity;
         }
         else if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
         {
@@ -978,8 +1661,25 @@ public sealed partial class TrainingEnv
         return intent;
     }
 
+    private void PrepareWave7Decision(Agent a)
+    {
+        if (a.Brain.ScenarioDestinationProvider is null)
+            return;
+        if (a.Player.IsDead || a.Player.IsFreed || a.Done)
+        {
+            a.Brain.ClearFrozenScenarioDecision();
+            return;
+        }
+        a.Brain.PrepareScenarioDecision(_world.Time);
+    }
+
     private MoveIntent BuildWave7ObservationIntent(Agent a)
     {
+        // Consume the exact frozen authoritative MoveIntent prepared by PrepareWave7Decision (Finding #2).
+        if (a.Brain.HasFrozenScenarioDecision)
+            return a.Brain.FrozenScenarioIntent;
+
+        // Fallback (e.g. terminal step or bot_neural_ctf_live_role without ScenarioDestinationProvider).
         MoveIntent intent = BuildWave7ScenarioIntent(a, BuildIntent(a));
         Player p = a.Player;
         if (p.Enemy is { IsFreed: false } enemy && BotBrain.ShouldAttack(p, enemy))
@@ -991,7 +1691,7 @@ public sealed partial class TrainingEnv
             if (dir.LengthSquared() > 1e-4f)
             {
                 Vector3 ang = QMath.VecToAngles(QMath.Normalize(dir));
-                ang.X = Math.Clamp(-ang.X, -90f, 90f);
+                ang.X = Math.Clamp(-QMath.NormalizeSignedAngle(ang.X), -90f, 90f);
                 ang.Z = 0f;
                 intent.RequiredAimAngles = ang;
                 intent.AimRequired = true;
@@ -1254,64 +1954,154 @@ public sealed partial class TrainingEnv
 
         Player p = a.Player;
         float bonus = 0f;
+        bool wasCarrying = a.CtfIsCarrying;
+        bool isCarrying = ReferenceEquals(ctf.CarriedBy(p), a.CtfEnemyFlag);
+        int curTeamCaps = ctf.GetTeamCaps(a.CtfTeam);
+        int curPlayerCaps = ReadPlayerCtfCaps(p);
 
-        // 1. Check authoritative enemy flag pickup: advance ONLY on real ctf.CarriedBy(bot).
-        if (!a.CtfPickedUp && ReferenceEquals(ctf.CarriedBy(p), a.CtfEnemyFlag))
+        // 1. Authoritative capture: credit ONLY when BOTH team score AND the controlled learner's own
+        // CTF_CAPS score column incremented (never on another player's score or stale pickup latch).
+        if (!isCarrying && curTeamCaps > a.CtfStartTeamCaps && curPlayerCaps > a.CtfStartPlayerCaps)
         {
-            a.CtfPickedUp = true;
-            _ctfPickups++;
-            bonus += 8f;
+            a.CtfIsCarrying = false;
+            _ctfCaptures++;
+            a.Arrived = true;
+            a.Outcome = 1;
+            a.ArrivalTime = MathF.Max(0f, _world.Time - a.EpisodeStartTime);
+            float budgetLeft = MathF.Max(0f, 1f - a.Step / (float)_cfg.MaxSteps);
+            terminal = true;
+            return 25f + 30f * budgetLeft;
+        }
 
-            // Persistent leg transition -> return to home flag (preserving GRU hidden state!).
+        // 2. Pickup / re-acquisition transition (!wasCarrying -> isCarrying):
+        // ALWAYS re-arm the return leg toward the home flag (even after a drop + re-pickup!), while
+        // latching the +8 pickup bonus strictly once per pickup cycle so it is never farmable.
+        if (!wasCarrying && isCarrying)
+        {
+            a.CtfIsCarrying = true;
+            a.CtfPickedUp = true;
+            if (!a.CtfPickupBonusAwarded)
+            {
+                a.CtfPickupBonusAwarded = true;
+                _ctfPickups++;
+                bonus += 8f;
+            }
+
             Vector3 nextGoal = a.CtfHomeFlag.Status == FlagStatus.AtBase
                 ? a.CtfHomeFlag.HomeOrigin
                 : (a.CtfHomeFlag.Entity?.Origin ?? a.CtfHomeFlag.HomeOrigin);
             NavDistanceField nextField = a.CtfHomeFlag.Status == FlagStatus.AtBase && a.CtfHomeField is not null
                 ? a.CtfHomeField
-                : _mapSource!.GetOrBuildCachedDistanceField(_field, nextGoal);
+                : ResolveLiveCtfField(nextGoal, a.CtfHomeField);
             TransitionLegPreservingRecurrentState(a, nextGoal, nextField, nextLookahead: null);
             return bonus;
         }
 
-        // 2. While carrying: check authoritative capture (real team capture count increment!).
-        if (a.CtfPickedUp)
+        // 3. Continued carrying (wasCarrying && isCarrying): dynamically track home flag whether it is
+        // displaced away from base OR returned back to HomeOrigin.
+        if (isCarrying)
         {
-            if (ctf.GetTeamCaps(a.CtfTeam) > a.CtfStartTeamCaps && ctf.CarriedBy(p) is null)
+            Vector3 desiredHome = a.CtfHomeFlag.Status == FlagStatus.AtBase
+                ? a.CtfHomeFlag.HomeOrigin
+                : (a.CtfHomeFlag.Entity?.Origin ?? a.CtfHomeFlag.HomeOrigin);
+            if ((desiredHome - a.Target).LengthSquared() > 64f * 64f)
             {
-                _ctfCaptures++;
-                a.Arrived = true;
-                a.Outcome = 1;
-                a.ArrivalTime = MathF.Max(0f, _world.Time - a.EpisodeStartTime);
-                float budgetLeft = MathF.Max(0f, 1f - a.Step / (float)_cfg.MaxSteps);
-                terminal = true;
-                return 25f + 30f * budgetLeft;
+                NavDistanceField homeField = a.CtfHomeFlag.Status == FlagStatus.AtBase && a.CtfHomeField is not null
+                    ? a.CtfHomeField
+                    : ResolveLiveCtfField(desiredHome, a.CtfHomeField);
+                TransitionLegPreservingRecurrentState(a, desiredHome, homeField, nextLookahead: null);
             }
+            return bonus;
+        }
 
-            // If home flag was moved/dropped while carrying, route toward home flag recovery/escort
-            // and never award capture on an empty home base.
-            if (a.CtfHomeFlag.Status != FlagStatus.AtBase && a.CtfHomeFlag.Entity is { } homeEnt
-                && (homeEnt.Origin - a.Target).LengthSquared() > 96f * 96f)
-            {
-                NavDistanceField recField = _mapSource!.GetOrBuildCachedDistanceField(_field, homeEnt.Origin);
-                TransitionLegPreservingRecurrentState(a, homeEnt.Origin, recField, nextLookahead: null);
-            }
-            // If carrier dropped the enemy flag without dying (e.g. portal drop), route back to recover it.
-            else if (ctf.CarriedBy(p) is null && a.CtfEnemyFlag.Entity is { } enemyEnt)
-            {
-                Vector3 recoverPos = a.CtfEnemyFlag.Status == FlagStatus.AtBase
-                    ? a.CtfEnemyFlag.HomeOrigin
-                    : enemyEnt.Origin;
-                if ((recoverPos - a.Target).LengthSquared() > 96f * 96f)
-                {
-                    NavDistanceField recField = a.CtfEnemyFlag.Status == FlagStatus.AtBase && a.CtfEnemyField is not null
-                        ? a.CtfEnemyField
-                        : _mapSource!.GetOrBuildCachedDistanceField(_field, recoverPos);
-                    TransitionLegPreservingRecurrentState(a, recoverPos, recField, a.CtfHomeField);
-                }
-            }
+        // 4. Drop / loss transition (wasCarrying -> !isCarrying without capture), or enemy flag moved while chasing:
+        // update live carrying state and route to the enemy flag's current location with home-flag lookahead.
+        a.CtfIsCarrying = false;
+        Vector3 desiredEnemy = a.CtfEnemyFlag.Status == FlagStatus.AtBase
+            ? a.CtfEnemyFlag.HomeOrigin
+            : (a.CtfEnemyFlag.Entity?.Origin ?? a.CtfEnemyFlag.HomeOrigin);
+        if (wasCarrying || (desiredEnemy - a.Target).LengthSquared() > 64f * 64f)
+        {
+            NavDistanceField enemyField = a.CtfEnemyFlag.Status == FlagStatus.AtBase && a.CtfEnemyField is not null
+                ? a.CtfEnemyField
+                : ResolveLiveCtfField(desiredEnemy, a.CtfEnemyField);
+            TransitionLegPreservingRecurrentState(a, desiredEnemy, enemyField, a.CtfHomeField);
         }
 
         return bonus;
+    }
+
+    private const float CircuitMaxStepDistSq = 256f * 256f;
+    private const float CircuitMaxVerticalDelta = 48f;
+
+    /// <summary>
+    /// Per-tick swept Stage 11 checkpoint gate (Finding #6): tests each 1-tick subsegment while excluding
+    /// teleport/warpzone discontinuities (<c>(cur - prev).LengthSquared() &gt; 256^2</c>), enforcing vertical
+    /// floor proximity (<c>|z - cp.Z| &lt;= 48 qu</c>), and verifying unobstructed LOS (<c>Fraction &gt;= 0.99</c>)
+    /// so walls, upper/lower floors, and teleporters never trigger phantom checkpoints.
+    /// </summary>
+    public static bool DidSweepReachCheckpoint(
+        ReadOnlySpan<Vector3> tickOrigins,
+        Vector3 checkpoint,
+        float radius,
+        Func<Vector3, Vector3, float>? traceLineFraction = null)
+    {
+        if (tickOrigins.Length == 0)
+            return false;
+
+        float radiusSq = radius * radius;
+
+        bool PointReachesGate(Vector3 pt)
+        {
+            float dSq = (checkpoint - pt).LengthSquared();
+            if (dSq > radiusSq)
+                return false;
+            if (MathF.Abs(pt.Z - checkpoint.Z) > CircuitMaxVerticalDelta)
+                return false;
+            if (dSq <= 4f)
+                return true;
+
+            float frac = traceLineFraction is not null
+                ? traceLineFraction(pt, checkpoint)
+                : TraceCheckpointLos(pt, checkpoint);
+            return frac >= 0.99f;
+        }
+
+        if (tickOrigins.Length == 1)
+            return PointReachesGate(tickOrigins[0]);
+
+        for (int k = 0; k < tickOrigins.Length - 1; k++)
+        {
+            Vector3 segA = tickOrigins[k];
+            Vector3 segB = tickOrigins[k + 1];
+
+            // Teleport / warpzone discontinuity: NEVER sweep the straight chord across geometry!
+            if ((segB - segA).LengthSquared() > CircuitMaxStepDistSq)
+            {
+                if (PointReachesGate(segA) || PointReachesGate(segB))
+                    return true;
+                continue;
+            }
+
+            Vector3 closest = ClosestPointOnSegment(checkpoint, segA, segB);
+            if (PointReachesGate(closest))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static float TraceCheckpointLos(Vector3 pt, Vector3 checkpoint)
+    {
+        if (Api.Services is null)
+            return 1f;
+        TraceResult trOrigin = Api.Trace.Trace(pt, Vector3.Zero, Vector3.Zero, checkpoint, MoveFilter.NoMonsters, null);
+        if (trOrigin.Fraction >= 0.99f)
+            return trOrigin.Fraction;
+        Vector3 eyeOffset = new(0f, 0f, 24f);
+        TraceResult trEye = Api.Trace.Trace(pt + eyeOffset, Vector3.Zero, Vector3.Zero,
+            checkpoint + eyeOffset, MoveFilter.NoMonsters, null);
+        return MathF.Max(trOrigin.Fraction, trEye.Fraction);
     }
 
     private float EvaluateStage11Circuit(Agent a, out bool terminal)
@@ -1320,12 +2110,12 @@ public sealed partial class TrainingEnv
         if (a.Plan is null || !a.Plan.HasCurrent)
             return 0f;
 
-        Player p = a.Player;
         RouteLeg cur = a.Plan.Current;
         float radius = cur.AcceptRadius > 0f ? cur.AcceptRadius : ArriveRadius;
-        float segDistSq = PointToSegmentDistanceSq(cur.GoalPos, a.PrevOrigin, p.Origin);
-        bool reached = segDistSq <= radius * radius && MathF.Abs(p.Origin.Z - cur.GoalPos.Z) <= 72f;
-        if (!reached)
+        ReadOnlySpan<Vector3> trail = a.TickOriginCount > 0
+            ? a.TickOrigins.AsSpan(0, a.TickOriginCount)
+            : stackalloc Vector3[] { a.PrevOrigin, a.Player.Origin };
+        if (!DidSweepReachCheckpoint(trail, cur.GoalPos, radius))
             return 0f;
 
         _circuitCheckpoints++;
@@ -1356,6 +2146,63 @@ public sealed partial class TrainingEnv
         float budgetLeft = MathF.Max(0f, 1f - a.Step / (float)_cfg.MaxSteps);
         terminal = true;
         return 15f + 30f * budgetLeft;
+    }
+
+    /// <summary>
+    /// Probe up to 8 horizontal angles (45 deg steps) with a 160 qu player-hull sweep and downward floor
+    /// checks (<c>Fraction &lt; 1 &amp;&amp; PlaneNormal.Z &gt; 0.7</c>) so Stage 12's 200 qu/s displacement
+    /// impulse never pushes the bot off a ledge, into a wall, or into void/hazards (Finding #7).
+    /// </summary>
+    public static bool TryFindSafeDisplacementDirection(Player p, NavField? field, float baseAngle,
+        out Vector3 safeDir)
+    {
+        safeDir = Vector3.Zero;
+        if (Api.Services is null)
+            return false;
+
+        Vector3 mins = p.Mins != Vector3.Zero ? p.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = p.Maxs != Vector3.Zero ? p.Maxs : SpawnSystem.PlayerMaxs;
+        Vector3 start = p.Origin + new Vector3(0f, 0f, 16f);
+
+        const float probeDist = 160f;
+        for (int k = 0; k < 8; k++)
+        {
+            float ang = baseAngle + k * (MathF.PI * 0.25f);
+            var dir = new Vector3(MathF.Cos(ang), MathF.Sin(ang), 0f);
+            Vector3 end = start + dir * probeDist;
+
+            TraceResult horizTr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, p);
+            if (horizTr.StartSolid || horizTr.AllSolid || horizTr.Fraction < 0.99f)
+                continue;
+
+            // Verify solid standable floor at both midpoint (80 qu) and endpoint (160 qu) to reject ledges/pits.
+            bool floorOk = true;
+            for (int f = 1; f <= 2; f++)
+            {
+                Vector3 sample = start + dir * (probeDist * 0.5f * f);
+                TraceResult floorTr = Api.Trace.Trace(sample, mins, maxs,
+                    sample - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, p);
+                if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)
+                {
+                    floorOk = false;
+                    break;
+                }
+                if (field is not null && field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
+                    && ((NavContent)under.Content & NavContent.Harmful) != 0)
+                {
+                    floorOk = false;
+                    break;
+                }
+            }
+
+            if (floorOk)
+            {
+                safeDir = dir;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private float EvaluateStage12ArrivalHold(Agent a, float stepDt, float dtScale, float horizSpeed,
@@ -1390,7 +2237,7 @@ public sealed partial class TrainingEnv
             a.StopAtGoal = true;
             a.ArrivalMode = ArrivalSemantic.Stop;
             a.Urgency = a.ApproachUrgency;
-            if (horizDist <= brakeDist && dz <= 64f)
+            if (horizDist <= brakeDist && dz <= BotBrain.SettleMaxVerticalDelta)
                 a.Phase = HoldPhase.Brake;
         }
 
@@ -1404,7 +2251,7 @@ public sealed partial class TrainingEnv
             r -= 0.04f * MathF.Min(horizSpeed / 100f, 2f) * wBrake * dtScale;
             if (act.Jump) r -= 0.06f * wBrake * dtScale;
 
-            if (horizDist <= BotBrain.SettleInnerRadius && dz <= 64f && p.OnGround)
+            if (horizDist <= BotBrain.SettleInnerRadius && dz <= BotBrain.SettleMaxVerticalDelta && p.OnGround)
             {
                 a.Phase = HoldPhase.Dwell;
                 a.DwellGraceRemaining = 0.35f;
@@ -1414,20 +2261,22 @@ public sealed partial class TrainingEnv
             return r;
         }
 
-        // Phase == HoldPhase.Dwell
+        // Phase == HoldPhase.Dwell (Potential distance-progress reward is strictly disabled in EvaluateWave7Reward)
         a.StopAtGoal = true;
 
-        // Optional gentle physical displacement recovery trial (~25% of training episodes, once midway).
+        // Optional gentle physical displacement recovery trial (~25% of training episodes, once midway):
+        // probe up to 8 candidate angles with 160 qu hull + solid floor check; skip if no safe direction exists.
         if (a.DisplacementStep > 0 && !a.DisplacementApplied && a.DwellAccumulated >= a.DwellDuration * 0.45f)
         {
             a.DisplacementApplied = true;
-            float ang = (float)(_rng.NextDouble() * Math.Tau);
-            p.Velocity += new Vector3(MathF.Cos(ang) * 200f, MathF.Sin(ang) * 200f, 0f);
+            if (TryFindSafeDisplacementDirection(p, _field, (float)(_rng.NextDouble() * Math.Tau), out Vector3 safeDir))
+                p.Velocity += safeDir * 200f;
         }
 
-        if (horizDist > BotBrain.SettleExitRadius || dz > 64f)
+        if (horizDist > BotBrain.SettleExitRadius || dz > BotBrain.SettleMaxVerticalDelta)
         {
-            // Displaced beyond 64 qu exit radius: temporarily restore recovery urgency without resetting Dwell progress.
+            // Displaced beyond 64 qu exit radius or vertical floor delta: temporarily restore recovery urgency
+            // without resetting Dwell progress, and never award calm or progress reward outside inner radius.
             a.Urgency = Math.Clamp(horizDist / 192f, 0.25f, 0.75f);
             a.ArrivalMode = ArrivalSemantic.Stop;
             r -= 0.02f * MathF.Min(horizDist / 32f, 2f) * dtScale;
@@ -1443,8 +2292,16 @@ public sealed partial class TrainingEnv
             return r;
         }
 
-        // Measured dwell window: calibrated Astra §5 dwell penalties + bounded calm posture reward.
-        bool neutralMove = act.MoveForward == 0f && act.MoveRight == 0f;
+        // Measured dwell window: calibrated Astra §5 dwell penalties + strictly bounded calm posture reward.
+        // During unguarded training/eval, any jump command disqualifies dwell credit; during guarded eval
+        // where BotBrain's settle guard suppressed the jump before Emit(), check the executed jump input.
+        bool jumpActive = a.Brain.IsSettleGuardEngaged
+            ? a.Brain.LastInput.ButtonJump
+            : (act.Jump || a.Brain.LastInput.ButtonJump);
+        bool neutralMove = a.Brain.IsSettleGuardEngaged
+            ? a.Brain.LastInput.MoveValues == Vector3.Zero
+            : (act.MoveForward == 0f && act.MoveRight == 0f);
+
         r -= 0.04f * MathF.Min(horizSpeed / 100f, 2f) * dtScale;
         r -= 0.02f * MathF.Min(horizDist / 32f, 2f) * dtScale;
         if (!neutralMove) r -= 0.015f * dtScale;
@@ -1453,11 +2310,27 @@ public sealed partial class TrainingEnv
         if (a.Brain.LastControlMode != NeuralControlMode.CombatTracking)
             r -= 0.01f * turnNorm * dtScale;
 
-        bool calm = p.OnGround && horizDist <= BotBrain.SettleInnerRadius && horizSpeed < BotBrain.SettleSpeedThreshold;
-        if (calm && neutralMove && !act.Jump)
-            r += 0.025f * dtScale;
+        // Finding #7: ONLY advance dwell time when the bot is actually calm inside SettleInnerRadius
+        // on the same floor (dz <= 48 qu), slow (< 32 qu/s), grounded, and NOT jumping!
+        bool dwellCalm = p.OnGround
+            && horizDist <= BotBrain.SettleInnerRadius
+            && dz <= BotBrain.SettleMaxVerticalDelta
+            && horizSpeed < 32f
+            && !jumpActive;
 
-        if (p.OnGround && horizDist <= BotBrain.SettleExitRadius)
+        // Bound total calm-posture reward strictly to DwellDuration (non-renewable; zero once DwellCompleted
+        // or outside SettleInnerRadius).
+        bool calmPosture = dwellCalm
+            && horizSpeed < BotBrain.SettleSpeedThreshold
+            && neutralMove;
+        if (!a.DwellCompleted && calmPosture && a.DwellCalmRewardSeconds < a.DwellDuration)
+        {
+            float creditDt = MathF.Min(stepDt, a.DwellDuration - a.DwellCalmRewardSeconds);
+            a.DwellCalmRewardSeconds += creditDt;
+            r += 0.025f * (creditDt / ReferenceDecisionDt);
+        }
+
+        if (!a.DwellCompleted && dwellCalm)
             a.DwellAccumulated += stepDt;
 
         if (a.DwellAccumulated >= a.DwellDuration && !a.DwellCompleted)
@@ -1507,15 +2380,14 @@ public sealed partial class TrainingEnv
         return sum / a.RecentSpeedCount;
     }
 
-    private static float PointToSegmentDistanceSq(Vector3 point, Vector3 segA, Vector3 segB)
+    private static Vector3 ClosestPointOnSegment(Vector3 point, Vector3 segA, Vector3 segB)
     {
         Vector3 ab = segB - segA;
         float abLenSq = ab.LengthSquared();
         if (abLenSq < 1e-6f)
-            return (point - segA).LengthSquared();
+            return segA;
         float t = Math.Clamp(Vector3.Dot(point - segA, ab) / abLenSq, 0f, 1f);
-        Vector3 closest = segA + ab * t;
-        return (point - closest).LengthSquared();
+        return segA + ab * t;
     }
 
     private static float WrapAngleDelta(float d)

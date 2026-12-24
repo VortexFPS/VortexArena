@@ -130,7 +130,11 @@ public sealed partial class TrainingEnv
     public void SetEvalPolicy(PolicyNetwork? policy) => _evalPolicy = policy;
 
     /// <summary>Switch curriculum stage (takes effect at the next <see cref="Reset"/>).</summary>
-    public void SetStage(CourseGenerator.Stage stage) => _cfg.Stage = stage;
+    public void SetStage(CourseGenerator.Stage stage)
+    {
+        ValidateStageAgentCount(stage, _cfg.Agents);
+        _cfg.Stage = stage;
+    }
 
     /// <summary>Current configured curriculum stage.</summary>
     public CourseGenerator.Stage Stage => _cfg.Stage;
@@ -224,8 +228,19 @@ public sealed partial class TrainingEnv
         public bool HasPrecomputedRibbon;
     }
 
+    public const string SingleLearnerObjectiveStageError =
+        "Stages 9-12 require --agents 1 (single learner per world) to prevent peer combat/flag contamination and dead-row padding";
+
+    /// <summary>Enforce single-learner isolation on Stages 9–12.</summary>
+    public static void ValidateStageAgentCount(CourseGenerator.Stage stage, int agents)
+    {
+        if (IsObjectiveStage(stage) && agents != 1)
+            throw new InvalidOperationException(SingleLearnerObjectiveStageError);
+    }
+
     public TrainingEnv(Config cfg)
     {
+        ValidateStageAgentCount(cfg.Stage, cfg.Agents);
         _cfg = cfg;
         _rng = new Random(cfg.Seed);
     }
@@ -322,6 +337,8 @@ public sealed partial class TrainingEnv
     /// <summary>Build a fresh course (or reuse the current real-map world in-place), spawn/reset the roster, and write opening observations.</summary>
     public void Reset(Span<float> observations)
     {
+        ValidateStageAgentCount(_cfg.Stage, _cfg.Agents);
+
         if (_cfg.AllowHeldOutForEvalOnly)
         {
             if (_evalPolicy is null)
@@ -603,16 +620,8 @@ public sealed partial class TrainingEnv
 
         if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
         {
-            string? ctfMapName = _mapSource.PickScheduledMap(_rng);
-            MapCourseSource.PreparedMap? prepared = ctfMapName is not null ? _mapSource.Prepare(ctfMapName) : null;
-            if (prepared is null)
-                throw new InvalidOperationException($"failed to prepare CTF map '{ctfMapName}'");
-            map = prepared;
-            _mapSource.MapDrawCounts.TryGetValue(map.Name, out int c);
-            _mapSource.MapDrawCounts[map.Name] = c + 1;
-            spawn = map.Anchors[0];
-            target = map.Anchors[Math.Min(1, map.Anchors.Count - 1)];
-            dist = _mapSource.GetOrBuildCachedDistanceField(map.Field, target);
+            BootValidatedCtfWorld(observations);
+            return;
         }
         else
         {
@@ -651,8 +660,7 @@ public sealed partial class TrainingEnv
             PreloadedBspSurfaces = map.Surfaces,
             ConfigReader = path => _mapSource!.Vfs.Exists(path) ? _mapSource.Vfs.ReadText(path) : null,
         };
-        string gameType = _cfg.Stage == CourseGenerator.Stage.RealCtf ? "ctf" : "dm";
-        BootTrainingWorld(_world, gameType);
+        BootTrainingWorld(_world, "dm");
         ApplyTrainingCvars();
 
         _field = map.Field;
@@ -670,12 +678,11 @@ public sealed partial class TrainingEnv
         _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, map.Name);
         _world.Bots.TrainingMode = true;
-        _world.Bots.ObjectiveStrategyTokens = _cfg.Stage == CourseGenerator.Stage.RealCtf
-            && ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f;
+        _world.Bots.ObjectiveStrategyTokens = false;
         _world.Bots.Neural = _service;
         Cvars.Set("bot_neural", "1");
 
-        if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf)
+        if (_cfg.Stage == CourseGenerator.Stage.CombatTraversal)
             AttachCombatTelemetry();
 
         SpawnRosterAndSettle(observations);
@@ -730,6 +737,8 @@ public sealed partial class TrainingEnv
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
+            if (IsObjectiveStage(_cfg.Stage))
+                PrepareWave7Decision(a);
             RunLocomotor(a);
             a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
         }
@@ -745,6 +754,8 @@ public sealed partial class TrainingEnv
     {
         DetachCombatTelemetry();
         _combatTargets.Clear();
+        _ctfRedField = null;
+        _ctfBlueField = null;
         if (_world is null) return;
 
         _world.Shutdown();
@@ -824,6 +835,8 @@ public sealed partial class TrainingEnv
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
+            if (IsObjectiveStage(_cfg.Stage))
+                PrepareWave7Decision(a);
             RunLocomotor(a);
             a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
         }
@@ -1098,10 +1111,11 @@ public sealed partial class TrainingEnv
     private void FinalizeAgentPlacementAndState(Agent a)
     {
         bool placed = PlaceAtSpawn(a.Player, a.Spawn, a.Target);
+        int maxRetries = IsObjectiveStage(_cfg.Stage) ? 16 : 4;
         if (!placed && _currentMap is not null && _mapSource is not null)
         {
-            // Astra #8: redraw route/spawn up to 4 times if the selected spawn starts inside solid geometry.
-            for (int retry = 0; retry < 4 && !placed; retry++)
+            // Astra #8: redraw route/spawn if the selected spawn starts inside solid geometry or lacks solid floor.
+            for (int retry = 0; retry < maxRetries && !placed; retry++)
             {
                 AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute: false);
                 placed = PlaceAtSpawn(a.Player, a.Spawn, a.Target);
@@ -1109,7 +1123,12 @@ public sealed partial class TrainingEnv
         }
         if (!placed)
         {
-            // Last resort: validate and ground-settle at episode course spawn; link only if fallback settles cleanly.
+            // Finding #4: NEVER replace an objective target on Stages 9-12 with an unrelated _course anchor!
+            if (IsObjectiveStage(_cfg.Stage))
+                throw new InvalidOperationException(
+                    $"Failed to place agent on a valid standable floor for stage {_cfg.Stage} on map '{_world.MapName}'");
+
+            // Non-objective stages: validate and ground-settle at episode course spawn; link only if fallback settles cleanly.
             a.Spawn = _course.Spawn;
             a.Target = _course.Target;
             a.Distance = _distance;
@@ -1162,23 +1181,26 @@ public sealed partial class TrainingEnv
 
         // Ground-settle with the real player hull against world/brush-model geometry (NoMonsters, matching
         // SpawnSystem.CanPlaceSpawn so stacked spawns on generated stages settle onto the floor rather than
-        // colliding with peer players).
+        // colliding with peer players). Require a real standable floor (never silently accept void/floating spawns).
+        Vector3 mins = p.Mins != Vector3.Zero ? p.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = p.Maxs != Vector3.Zero ? p.Maxs : SpawnSystem.PlayerMaxs;
         Vector3 start = spawn + new Vector3(0f, 0f, 8f);
         Vector3 end = spawn - new Vector3(0f, 0f, 128f);
-        TraceResult tr = Api.Trace.Trace(start, p.Mins, p.Maxs, end, MoveFilter.NoMonsters, p);
+        TraceResult tr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, p);
         if (tr.StartSolid)
-            tr = Api.Trace.Trace(spawn, p.Mins, p.Maxs, end, MoveFilter.NoMonsters, p);
-        if (tr.StartSolid || tr.AllSolid)
+            tr = Api.Trace.Trace(spawn, mins, maxs, end, MoveFilter.NoMonsters, p);
+        if (tr.StartSolid || tr.AllSolid || tr.Fraction >= 1f || tr.PlaneNormal.Z <= 0.7f)
             return false;
 
-        if (tr.Fraction < 1f && tr.PlaneNormal.Z > 0.7f)
-        {
-            p.Origin = tr.EndPos;
-            p.OldOrigin = tr.EndPos;
-            p.Flags |= EntFlags.OnGround;
-            p.GroundEntity = tr.Ent;
-            p.GroundNormal = tr.PlaneNormal;
-        }
+        TraceResult settleCheck = Api.Trace.Trace(tr.EndPos, mins, maxs, tr.EndPos, MoveFilter.NoMonsters, p);
+        if (settleCheck.StartSolid || settleCheck.AllSolid)
+            return false;
+
+        p.Origin = tr.EndPos;
+        p.OldOrigin = tr.EndPos;
+        p.Flags |= EntFlags.OnGround;
+        p.GroundEntity = tr.Ent;
+        p.GroundNormal = tr.PlaneNormal;
 
         Vector3 toGoal = target - p.Origin;
         toGoal.Z = 0f;
@@ -1215,6 +1237,10 @@ public sealed partial class TrainingEnv
     {
         float now = _world.Time;
         bool permit = a.WeaponPermit && (a.PermitFlipStep < 0 || a.Step < a.PermitFlipStep);
+        // Align TrainingEnv observation WeaponPermit with BotBrainNeural.cs:516-520 when synthetic aim
+        // activates expert aim ownership (Stages 3, 4, 6), preventing obs vs execution disagreement.
+        if (a.AimConstraint && BotBrain.ExpertAimOwnershipEnabled)
+            permit = false;
         BotBrain.ReadWeaponSlotTiming(a.Player, now, out bool fireReady, out bool switchPending);
 
         Vector3 dangerDir = Vector3.Zero;
@@ -1291,17 +1317,25 @@ public sealed partial class TrainingEnv
             a.ThinksBeforeStep = a.Loco.ThinkCount;
             a.PrevOrigin = a.Player.Origin;
             a.PrevOnGround = a.Player.OnGround;
+            a.TickOrigins[0] = a.Player.Origin;
+            a.TickOriginCount = 1;
             if (_evalPolicy is not null) continue;
             a.Loco.PendingExternalAction = ActionEncoding.Decode(actions.Slice(i * ActionEncoding.Size, ActionEncoding.Size));
         }
 
-        if (IsObjectiveStage(_cfg.Stage))
-            PreStepWave7();
-
         // Step using the world's actual sys_ticrate (A2), guaranteeing exact 1 tick per Frame() call.
+        // Record per-physics-tick player origins so Stage 11 checkpoint sweeps never cut corners or teleports.
         float tickSec = TickSeconds;
         for (int t = 0; t < _cfg.TicksPerStep; t++)
+        {
             _world.Frame(tickSec);
+            for (int i = 0; i < _agents.Count; i++)
+            {
+                Agent a = _agents[i];
+                if (!a.Done && a.TickOriginCount < a.TickOrigins.Length)
+                    a.TickOrigins[a.TickOriginCount++] = a.Player.Origin;
+            }
+        }
 
         // Refresh moving platform bounds/phases once per step before reading observations (A6).
         _service.RefreshFeatures(_world.Time);
@@ -1407,7 +1441,30 @@ public sealed partial class TrainingEnv
             emitObs[i] = true;
         }
 
-        // Pass 2: build and emit observations once every resetting agent is at its final spawn.
+        // Pass 2: for Wave 7 objective stages, run dummy reveal/refresh + freeze ONE authoritative
+        // scenario decision BEFORE writing the observation so obs offset 41 (AimRequired) and offset 26
+        // (WeaponPermit) match the control mode executed on the next step with 0 nonterminal mismatches.
+        if (IsObjectiveStage(_cfg.Stage))
+        {
+            bool anyLive = false;
+            for (int i = 0; i < _agents.Count; i++)
+            {
+                if (!emitObs[i] || _agents[i].Done) continue;
+                anyLive = true;
+                break;
+            }
+            if (anyLive)
+            {
+                PreStepWave7();
+                for (int i = 0; i < _agents.Count; i++)
+                {
+                    if (!emitObs[i] || _agents[i].Done) continue;
+                    PrepareWave7Decision(_agents[i]);
+                }
+            }
+        }
+
+        // Build and emit observations once every resetting agent is at its final spawn and frozen intent is ready.
         for (int i = 0; i < _agents.Count; i++)
         {
             if (!emitObs[i]) continue;

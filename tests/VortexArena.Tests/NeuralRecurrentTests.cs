@@ -613,7 +613,7 @@ public sealed class NeuralRecurrentTests
         Assert.Null(errOk);
 
         Assert.True(VortexArena.NeuralHost.Program.ValidateCliArgs(
-            new[] { "--bench", "1000", "--stage", "10", "--policy", "model.vxpw", "--data", "data", "--eval-held-out" },
+            new[] { "--bench", "1000", "--stage", "10", "--agents", "1", "--policy", "model.vxpw", "--data", "data", "--eval-held-out" },
             out string? errCtfOk));
         Assert.Null(errCtfOk);
     }
@@ -1106,5 +1106,431 @@ public sealed class NeuralRecurrentTests
         if (File.Exists(Path.Combine(evalScratch, "maps", "stormkeep.pk3")))
             return evalScratch;
         return null;
+    }
+
+    // =============================================================================================
+    // Astra Extra real-map audit regression tests (Findings #2, #3, #4, #6, #7)
+    // =============================================================================================
+
+    [Fact]
+    public void AuditF2F3_Stage9Stormkeep_100ResetsZeroStartSolidZeroObstructedLosZeroMaskMismatch()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 1,
+            TicksPerStep = 4,
+            MaxSteps = 600,
+            Stage = CourseGenerator.Stage.CombatTraversal,
+            Seed = 9090,
+            DataRoot = dataRoot,
+            MapList = "stormkeep",
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfg);
+        var obs = new float[TrainingEnv.ObservationSize];
+        var rew = new float[1];
+        var dones = new byte[1];
+        var trunc = new byte[1];
+        var act = new float[ActionEncoding.Size];
+        act[0] = 1f; // MoveForward
+
+        int startSolidCount = 0;
+        int obstructedEyeCount = 0;
+        int maskMismatchCount = 0;
+        int weaponPermitMismatchCount = 0;
+
+        for (int reset = 0; reset < 100; reset++)
+        {
+            env.Reset(obs);
+
+            Player learner = env.AgentPlayer(0);
+            Player? dummy = env.PrimaryCombatTarget;
+            Assert.NotNull(dummy);
+
+            // Check real player-hull StartSolid & standable solid floor on BOTH learner and dummy.
+            Vector3 lMins = learner.Mins != Vector3.Zero ? learner.Mins : SpawnSystem.PlayerMins;
+            Vector3 lMaxs = learner.Maxs != Vector3.Zero ? learner.Maxs : SpawnSystem.PlayerMaxs;
+            TraceResult lSolid = Api.Trace.Trace(learner.Origin, lMins, lMaxs, learner.Origin, MoveFilter.NoMonsters, learner);
+            TraceResult lFloor = Api.Trace.Trace(learner.Origin + new Vector3(0f, 0f, 8f), lMins, lMaxs,
+                learner.Origin - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, learner);
+            if (lSolid.StartSolid || lSolid.AllSolid || lFloor.Fraction >= 1f || lFloor.PlaneNormal.Z <= 0.7f)
+                startSolidCount++;
+
+            Vector3 dMins = dummy!.Mins != Vector3.Zero ? dummy.Mins : SpawnSystem.PlayerMins;
+            Vector3 dMaxs = dummy.Maxs != Vector3.Zero ? dummy.Maxs : SpawnSystem.PlayerMaxs;
+            TraceResult dSolid = Api.Trace.Trace(dummy.Origin, dMins, dMaxs, dummy.Origin, MoveFilter.NoMonsters, dummy);
+            TraceResult dFloor = Api.Trace.Trace(dummy.Origin + new Vector3(0f, 0f, 8f), dMins, dMaxs,
+                dummy.Origin - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, dummy);
+            if (dSolid.StartSolid || dSolid.AllSolid || dFloor.Fraction >= 1f || dFloor.PlaneNormal.Z <= 0.7f)
+                startSolidCount++;
+
+            // When dummy is revealed at episode start, initial eye-to-eye LOS MUST be unobstructed (>= 0.999).
+            if (env.PrimaryCombatTargetRevealed)
+            {
+                Vector3 lEye = learner.Origin + learner.ViewOfs;
+                Vector3 dEye = dummy.Origin + dummy.ViewOfs;
+                TraceResult eyeTr = Api.Trace.Trace(lEye, Vector3.Zero, Vector3.Zero, dEye, MoveFilter.NoMonsters, null);
+                if (eyeTr.Fraction < 0.999f)
+                    obstructedEyeCount++;
+            }
+
+            // Step in external-policy mode and verify 0 nonterminal mask mismatches between obs[41] (AimRequired)
+            // / obs[26] (WeaponPermit) and the actual BotBrain control mode executed on the very next step!
+            int steps = reset < 6 ? 24 : 2;
+            for (int s = 0; s < steps; s++)
+            {
+                bool obsAimRequired = obs[NeuralObservation.OffAim + 3] > 0.5f;
+                bool obsWeaponPermit = obs[NeuralObservation.OffWeapon + 11] > 0.5f;
+                if (obsAimRequired && obsWeaponPermit)
+                    weaponPermitMismatchCount++;
+
+                env.Step(act, obs, rew, dones, trunc);
+                if (dones[0] != 0 || trunc[0] != 0)
+                    break;
+
+                bool executedCombat = env.AgentBrain(0).LastControlMode == NeuralControlMode.CombatTracking;
+                if (obsAimRequired != executedCombat)
+                    maskMismatchCount++;
+            }
+        }
+
+        Assert.Equal(0, startSolidCount);
+        Assert.Equal(0, obstructedEyeCount);
+        Assert.Equal(0, maskMismatchCount);
+        Assert.Equal(0, weaponPermitMismatchCount);
+        Assert.Equal(0, env.CadenceMismatches);
+    }
+
+    [Fact]
+    public void AuditF4_Stage10RealCtf_AllTrainableMapsFiniteTeamSide_SpaceElevatorQuarantined_AndTrueCarrierScorer()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        // Part A: Automatic rotation across ALL installed trainable CTF maps quarantines space-elevator cleanly
+        // and verifies every surviving CTF map passes both-directions finite reachability & team-side spawn!
+        var logs = new List<string>();
+        TrainingEnv.ExtraCvars["bot_neural_world_reuse"] = "1";
+        try
+        {
+            var cfgRot = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 600,
+                Stage = CourseGenerator.Stage.RealCtf,
+                Seed = 42,
+                DataRoot = dataRoot,
+                TraceFan = false,
+            };
+            var envRot = new TrainingEnv(cfgRot) { Log = msg => logs.Add(msg) };
+            var obsRot = new float[TrainingEnv.ObservationSize];
+
+            var seenMaps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int ep = 0; ep < 14; ep++)
+            {
+                envRot.Reset(obsRot);
+                string mapName = envRot.World!.MapName!;
+                seenMaps.Add(mapName);
+
+                var ctf = Assert.IsType<Ctf>(envRot.World.GameType);
+                Player p = envRot.AgentPlayer(0);
+                int team = (int)p.Team;
+                int enemyTeam = team == Teams.Red ? Teams.Blue : Teams.Red;
+                FlagState homeFlag = ctf.FlagOf(team)!;
+                FlagState enemyFlag = ctf.FlagOf(enemyTeam)!;
+
+                // Strict team-side bound: spawn MUST be strictly closer to home flag than enemy flag!
+                float dHome = (p.Origin - homeFlag.HomeOrigin).Length();
+                float dEnemy = (p.Origin - enemyFlag.HomeOrigin).Length();
+                Assert.True(dHome < dEnemy,
+                    $"CTF map '{mapName}' team {team} spawned closer to enemy flag (dHome={dHome:F0}, dEnemy={dEnemy:F0})");
+
+                // Hull & solid floor at spawn.
+                TraceResult solid = Api.Trace.Trace(p.Origin, p.Mins, p.Maxs, p.Origin, MoveFilter.NoMonsters, p);
+                Assert.False(solid.StartSolid || solid.AllSolid, $"CTF spawn on '{mapName}' is StartSolid");
+                TraceResult floor = Api.Trace.Trace(p.Origin + new Vector3(0f, 0f, 8f), p.Mins, p.Maxs,
+                    p.Origin - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, p);
+                Assert.True(floor.Fraction < 1f && floor.PlaneNormal.Z > 0.7f, $"CTF spawn on '{mapName}' lacks solid floor");
+
+                // Target is the enemy flag and route distance is finite (obs routeValid == 1).
+                Assert.Equal(enemyFlag.HomeOrigin, envRot.AgentTarget(0));
+                Assert.Equal(1f, obsRot[NeuralObservation.OffPhysExtra + 5]);
+            }
+
+            // space-elevator must have been quarantined (disconnected navfield) while all 7 reachable CTF maps ran!
+            Assert.DoesNotContain("space-elevator", seenMaps, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("space-elevator", envRot.MapSource!.QuarantinedCtfMaps, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(logs, l => l.Contains("quarantining map 'space-elevator'", StringComparison.OrdinalIgnoreCase));
+            Assert.True(seenMaps.Count >= 7, $"expected all 7 reachable trainable CTF maps, got {seenMaps.Count}: {string.Join(",", seenMaps)}");
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_world_reuse");
+        }
+
+        // Part B: Drop -> reacquire re-arms return leg, +8 pickup bonus is non-farmable, and only controlled
+        // learner captures are credited (peer/external team score bump does NOT end or reward learner!).
+        var cfgSingle = new TrainingEnv.Config
+        {
+            Agents = 1,
+            TicksPerStep = 4,
+            MaxSteps = 600,
+            Stage = CourseGenerator.Stage.RealCtf,
+            Seed = 1010,
+            DataRoot = dataRoot,
+            MapList = "runningmanctf",
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfgSingle);
+        var obs = new float[TrainingEnv.ObservationSize];
+        var rew = new float[1];
+        var dones = new byte[1];
+        var trunc = new byte[1];
+        var act = new float[ActionEncoding.Size];
+        env.Reset(obs);
+
+        var ctfGame = Assert.IsType<Ctf>(env.World!.GameType);
+        Player learner = env.AgentPlayer(0);
+        int learnerTeam = (int)learner.Team;
+        int enemyTeamId = learnerTeam == Teams.Red ? Teams.Blue : Teams.Red;
+        FlagState home = ctfGame.FlagOf(learnerTeam)!;
+        FlagState enemy = ctfGame.FlagOf(enemyTeamId)!;
+
+        // 1. First pickup -> +8 bonus once, target switches to home flag!
+        learner.Origin = enemy.HomeOrigin;
+        learner.OldOrigin = enemy.HomeOrigin;
+        env.World.ServerServices.ServerEntities.LinkPlayer(learner);
+        ctfGame.FlagTouch(enemy.Entity!, learner);
+        Assert.Same(enemy, ctfGame.CarriedBy(learner));
+
+        env.Step(act, obs, rew, dones, trunc);
+        Assert.Equal(0, dones[0]);
+        Assert.True(rew[0] > 6f, $"expected +8 pickup bonus on first pickup, got {rew[0]:F2}");
+        Assert.Equal(home.HomeOrigin, env.AgentTarget(0));
+
+        // 2. Drop enemy flag without dying -> target switches back to dropped enemy flag!
+        ctfGame.DropFlag(learner);
+        Assert.Null(ctfGame.CarriedBy(learner));
+        env.Step(act, obs, rew, dones, trunc);
+        Assert.Equal(0, dones[0]);
+        Assert.True((env.AgentTarget(0) - enemy.Entity!.Origin).Length() < 96f,
+            "expected dropped flag to retarget learner toward dropped enemy flag");
+
+        // 3. Wait past real g_ctf_flag_collect_delay (1.0s = 17 steps) and re-acquire enemy flag ->
+        // MUST re-arm return leg toward home.HomeOrigin WITHOUT farming +8 bonus!
+        for (int w = 0; w < 18; w++)
+            env.Step(act, obs, rew, dones, trunc);
+        learner.Origin = enemy.Entity.Origin;
+        learner.OldOrigin = learner.Origin;
+        env.World.ServerServices.ServerEntities.LinkPlayer(learner);
+        ctfGame.FlagTouch(enemy.Entity, learner);
+        Assert.Same(enemy, ctfGame.CarriedBy(learner));
+
+        env.Step(act, obs, rew, dones, trunc);
+        Assert.Equal(0, dones[0]);
+        Assert.Equal(home.HomeOrigin, env.AgentTarget(0));
+        Assert.True(rew[0] < 3f, $"pickup bonus must NOT be farmable on drop+reacquire, got {rew[0]:F2}");
+
+        // 3b. Dynamic home-flag refresh while carrying: if home flag is displaced and then returned to base,
+        // learner's target tracks the displacement AND returns back to home.HomeOrigin!
+        Vector3 displacedHome = home.HomeOrigin + new Vector3(256f, 0f, 0f);
+        home.Status = FlagStatus.Dropped;
+        home.Entity!.Origin = displacedHome;
+        env.Step(act, obs, rew, dones, trunc);
+        Assert.Equal(displacedHome, env.AgentTarget(0));
+        home.ResetToBase();
+        home.Entity.Origin = home.HomeOrigin;
+        env.Step(act, obs, rew, dones, trunc);
+        Assert.Equal(home.HomeOrigin, env.AgentTarget(0));
+
+        // 4. External team cap increment (not scored by controlled learner!) while learner drops flag -> NO capture!
+        ctfGame.DropFlag(learner);
+        ctfGame.AddTeamCaps(learnerTeam, 1);
+        env.Step(act, obs, rew, dones, trunc);
+        Assert.Equal(0, dones[0]);
+        Assert.Equal(0, env.GetTelemetry().CtfCaptures);
+
+        // 5. Controlled learner waits past collect delay, re-picks, and actually captures at home flag -> real capture!
+        for (int w = 0; w < 18; w++)
+            env.Step(act, obs, rew, dones, trunc);
+        learner.Origin = enemy.Entity.Origin;
+        learner.OldOrigin = learner.Origin;
+        env.World.ServerServices.ServerEntities.LinkPlayer(learner);
+        ctfGame.FlagTouch(enemy.Entity, learner);
+        Assert.Same(enemy, ctfGame.CarriedBy(learner));
+        env.Step(act, obs, rew, dones, trunc);
+
+        learner.Origin = home.HomeOrigin;
+        learner.OldOrigin = home.HomeOrigin;
+        env.World.ServerServices.ServerEntities.LinkPlayer(learner);
+        ctfGame.FlagTouch(home.Entity!, learner);
+        Assert.Null(ctfGame.CarriedBy(learner));
+
+        env.Step(act, obs, rew, dones, trunc);
+        Assert.Equal(1, dones[0]);
+        Assert.True(rew[0] >= 25f, $"expected authoritative learner capture bonus >= 25, got {rew[0]:F2}");
+        Assert.Equal(1, env.GetTelemetry().CtfCaptures);
+    }
+
+    [Fact]
+    public void AuditF6_Stage11Stormkeep_100ResetsAtLeast3ValidLegs()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 1,
+            TicksPerStep = 4,
+            MaxSteps = 600,
+            Stage = CourseGenerator.Stage.WaypointCircuits,
+            Seed = 1111,
+            DataRoot = dataRoot,
+            MapList = "stormkeep",
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfg);
+        var obs = new float[TrainingEnv.ObservationSize];
+
+        for (int reset = 0; reset < 100; reset++)
+        {
+            env.Reset(obs);
+            RoutePlan? plan = env.AgentCircuitPlan(0);
+            Assert.NotNull(plan);
+            Assert.True(plan!.Count >= 3, $"reset {reset}: expected >= 3 valid legs, got {plan.Count}");
+
+            Vector3 prev = env.AgentPlayer(0).Origin;
+            // Verify spawn and EVERY checkpoint have solid floor & finite NavDistanceField leg reachability!
+            for (int leg = 0; leg < plan.Count; leg++)
+            {
+                Vector3 goal = plan.Legs[leg].GoalPos;
+                TraceResult solid = Api.Trace.Trace(goal, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
+                    goal, MoveFilter.NoMonsters, null);
+                Assert.False(solid.StartSolid || solid.AllSolid, $"reset {reset} leg {leg}: checkpoint StartSolid");
+                TraceResult floor = Api.Trace.Trace(goal + new Vector3(0f, 0f, 8f), SpawnSystem.PlayerMins,
+                    SpawnSystem.PlayerMaxs, goal - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, null);
+                Assert.True(floor.Fraction < 1f && floor.PlaneNormal.Z > 0.7f,
+                    $"reset {reset} leg {leg}: checkpoint lacks solid floor");
+
+                NavDistanceField? legField = plan.FieldAt(leg);
+                Assert.NotNull(legField);
+                Assert.True(legField!.DistanceAt(prev) < NavDistanceField.Unreachable,
+                    $"reset {reset}: leg {leg} ({prev} -> {goal}) unreachable");
+                prev = goal;
+            }
+        }
+    }
+
+    [Fact]
+    public void AuditF7_Stage12ArrivalHold_BouncingGetsZeroDwellAndNoOscillationProgressFarming()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        // External training mode automatically sets bot_neural_settle_guard=0 on Stage 12.
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 1,
+            TicksPerStep = 4,
+            MaxSteps = 600,
+            Stage = CourseGenerator.Stage.ArrivalHold,
+            Seed = 1234,
+            DataRoot = dataRoot,
+            MapList = "stormkeep",
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfg);
+        var obs = new float[TrainingEnv.ObservationSize];
+        var rew = new float[1];
+        var dones = new byte[1];
+        var trunc = new byte[1];
+        var neutral = new float[ActionEncoding.Size];
+        env.Reset(obs);
+
+        Player p = env.AgentPlayer(0);
+        Vector3 stopTarget = env.AgentTarget(0);
+
+        // Place learner calmly on StopTarget to enter HoldPhase.Dwell and expire the 0.35s grace window.
+        p.Origin = stopTarget;
+        p.OldOrigin = stopTarget;
+        p.Velocity = Vector3.Zero;
+        p.Flags |= EntFlags.OnGround;
+        env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+
+        for (int s = 0; s < 10 && env.AgentHoldPhase(0) != TrainingEnv.HoldPhase.Dwell; s++)
+            env.Step(neutral, obs, rew, dones, trunc);
+        Assert.Equal(TrainingEnv.HoldPhase.Dwell, env.AgentHoldPhase(0));
+
+        // Let grace window expire (6 steps = 0.375s), then reset dwell check baseline.
+        for (int s = 0; s < 6; s++)
+            env.Step(neutral, obs, rew, dones, trunc);
+        float dwellAfterGrace = env.AgentDwellAccumulated(0);
+
+        // 1. Bouncing bot inside 32 qu MUST accumulate 0 dwell time!
+        var jumpAct = new float[ActionEncoding.Size];
+        jumpAct[1] = 1f; // Jump=true
+        for (int s = 0; s < 15; s++)
+        {
+            p.Origin = stopTarget;
+            p.OldOrigin = stopTarget;
+            p.Velocity = Vector3.Zero;
+            p.Flags |= EntFlags.OnGround;
+            env.World.ServerServices.ServerEntities.LinkPlayer(p);
+            env.Step(jumpAct, obs, rew, dones, trunc);
+        }
+        Assert.Equal(dwellAfterGrace, env.AgentDwellAccumulated(0), 4);
+
+        // 2. Fast-moving bot inside 64 qu (speed > 32 qu/s) MUST accumulate 0 dwell time!
+        var runAct = new float[ActionEncoding.Size];
+        runAct[0] = 1f; // MoveForward=1
+        for (int s = 0; s < 10; s++)
+        {
+            p.Origin = stopTarget + new Vector3(10f, 0f, 0f);
+            p.OldOrigin = p.Origin;
+            p.Velocity = new Vector3(220f, 0f, 0f);
+            p.Flags |= EntFlags.OnGround;
+            env.World.ServerServices.ServerEntities.LinkPlayer(p);
+            env.Step(runAct, obs, rew, dones, trunc);
+        }
+        Assert.Equal(dwellAfterGrace, env.AgentDwellAccumulated(0), 4);
+
+        // 3. Oscillating across the 64 qu exit boundary during Dwell MUST NOT farm Potential progress reward!
+        float oscRewardSum = 0f;
+        for (int cycle = 0; cycle < 8; cycle++)
+        {
+            // Step outside 64 qu (at 80 qu) then back inside (at 20 qu) with non-neutral motion so no calm bonus applies.
+            Vector3 pos = (cycle & 1) == 0
+                ? stopTarget + new Vector3(80f, 0f, 0f)
+                : stopTarget + new Vector3(20f, 0f, 0f);
+            p.Origin = pos;
+            p.OldOrigin = pos;
+            p.Velocity = new Vector3(120f, 0f, 0f);
+            p.Flags |= EntFlags.OnGround;
+            env.World.ServerServices.ServerEntities.LinkPlayer(p);
+            env.Step(runAct, obs, rew, dones, trunc);
+            oscRewardSum += rew[0];
+        }
+        Assert.True(oscRewardSum <= 0f,
+            $"oscillating across 64 qu dwell boundary must NOT farm positive progress reward, got sum={oscRewardSum:F3}");
+
+        // 4. Genuine calm stillness advances dwell cleanly and completes into HoldPhase.Release!
+        bool released = false;
+        for (int s = 0; s < 120 && !released; s++)
+        {
+            p.Origin = stopTarget;
+            p.OldOrigin = stopTarget;
+            p.Velocity = Vector3.Zero;
+            p.Flags |= EntFlags.OnGround;
+            env.World.ServerServices.ServerEntities.LinkPlayer(p);
+            env.Step(neutral, obs, rew, dones, trunc);
+            if (env.AgentHoldPhase(0) == TrainingEnv.HoldPhase.Release)
+                released = true;
+        }
+        Assert.True(released, "expected genuine calm stillness to complete Dwell and enter Release");
+        Assert.Equal(1, env.GetTelemetry().DwellCompletions);
     }
 }

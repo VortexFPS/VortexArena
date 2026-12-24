@@ -116,6 +116,9 @@ public static class CourseGenerator
 
         /// <summary>Per-lane isolated targets paired 1:1 with <see cref="LaneSpawns"/>.</summary>
         public List<Vector3> LaneTargets = new();
+
+        /// <summary>Exact per-lane world AABB bounds (brushes, entities, warpzones) paired 1:1 with <see cref="LaneSpawns"/>.</summary>
+        public List<(Vector3 Mins, Vector3 Maxs)> LaneBounds = new();
     }
 
     private const float FloorTop = 0f;
@@ -152,6 +155,7 @@ public static class CourseGenerator
             Course single = Generate(stage, seed);
             single.LaneSpawns.Add(single.Spawn);
             single.LaneTargets.Add(single.Target);
+            single.LaneBounds.Add((single.World.WorldMins, single.World.WorldMaxs));
             return single;
         }
 
@@ -159,14 +163,17 @@ public static class CourseGenerator
         var world = new CollisionWorld();
         int cols = (int)MathF.Ceiling(MathF.Sqrt(laneCount));
 
-        // Non-overlapping per-lane stride guaranteeing >= 560 qu void clearance between adjacent lanes
-        // (well beyond rocket splash radius) while keeping the 2D navfield bounding grid compact.
+        // Non-overlapping per-lane stride guaranteeing ZERO AABB overlap and >= 640 qu void clearance
+        // between EVERY pair of centered lanes in both X and Y across all seeds and up to 24+ lanes:
+        //   WeaponGaps max centered half-extent =  920 qu -> stride 2560 qu gives >= 720 qu clearance
+        //   Transits   max centered half-extent = 1360 qu -> stride 3520 qu gives >= 800 qu clearance
+        //   TrickJumps max centered half-extent = 1040 qu -> stride 2880 qu gives >= 800 qu clearance
         float stride = stage switch
         {
-            Stage.WeaponGaps => 2400f,
-            Stage.Transits => 3400f,
-            Stage.TrickJumps => 2800f,
-            _ => 2800f,
+            Stage.WeaponGaps => 2560f,
+            Stage.Transits => 3520f,
+            Stage.TrickJumps => 2880f,
+            _ => 2880f,
         };
 
         for (int lane = 0; lane < laneCount; lane++)
@@ -177,21 +184,47 @@ public static class CourseGenerator
             var laneRng = new Random(unchecked(seed * 31 + lane * 997));
             string tag = $"l{lane}_";
 
+            int brushStart = world.Brushes.Count;
+            int entStart = combined.Entities.Count;
+            int wzStart = combined.Warpzones.Count;
+
             Vector3 spawn, target;
             switch (stage)
             {
                 case Stage.WeaponGaps:
-                    BuildWeaponGapsLane(world, combined, laneRng, offset, addPit: false, out spawn, out target);
+                    BuildWeaponGapsLane(world, combined, laneRng, offset, centerLane: true, addPit: false, out spawn, out target);
                     break;
                 case Stage.Transits:
-                    BuildTransitsLane(world, combined, laneRng, offset, tag, addPit: false, out spawn, out target);
+                    BuildTransitsLane(world, combined, laneRng, offset, tag, centerLane: true, addPit: false, out spawn, out target);
                     break;
                 default:
-                    BuildTrickJumpsLane(world, combined, laneRng, offset, addPit: false, out spawn, out target);
+                    BuildTrickJumpsLane(world, combined, laneRng, offset, centerLane: true, addPit: false, out spawn, out target);
                     break;
             }
+
+            Vector3 laneMins = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 laneMaxs = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            for (int b = brushStart; b < world.Brushes.Count; b++)
+            {
+                laneMins = Vector3.Min(laneMins, world.Brushes[b].Mins);
+                laneMaxs = Vector3.Max(laneMaxs, world.Brushes[b].Maxs);
+            }
+            for (int e = entStart; e < combined.Entities.Count; e++)
+            {
+                var ent = combined.Entities[e];
+                laneMins = Vector3.Min(laneMins, ent.Origin + ent.Mins);
+                laneMaxs = Vector3.Max(laneMaxs, ent.Origin + ent.Maxs);
+            }
+            for (int w = wzStart; w < combined.Warpzones.Count; w++)
+            {
+                WarpzoneSpec wz = combined.Warpzones[w];
+                laneMins = Vector3.Min(laneMins, wz.Origin + wz.Mins);
+                laneMaxs = Vector3.Max(laneMaxs, wz.Origin + wz.Maxs);
+            }
+
             combined.LaneSpawns.Add(spawn);
             combined.LaneTargets.Add(target);
+            combined.LaneBounds.Add((laneMins, laneMaxs));
         }
 
         world.BuildGrid();
@@ -381,19 +414,19 @@ public static class CourseGenerator
     {
         var c = new Course();
         var world = new CollisionWorld();
-        BuildWeaponGapsLane(world, c, rng, Vector3.Zero, addPit: true, out c.Spawn, out c.Target);
+        BuildWeaponGapsLane(world, c, rng, Vector3.Zero, centerLane: false, addPit: true, out c.Spawn, out c.Target);
         world.BuildGrid();
         c.World = world;
         return c;
     }
 
     private static void BuildWeaponGapsLane(CollisionWorld world, Course c, Random rng, Vector3 offset,
-        bool addPit, out Vector3 spawn, out Vector3 target)
+        bool centerLane, bool addPit, out Vector3 spawn, out Vector3 target)
     {
         Vector3 cursor = new Vector3(0f, 0f, FloorTop) + offset;
         // Axis-aligned 90-degree rotations keep the square slabs parallel so corners never overlap
-        // diagonally and the edge-to-edge gap is exact. For multi-lane isolated worlds, keep lanes
-        // centered around their cell origin so adjacent cells never approach closer than blast clearance.
+        // diagonally and the edge-to-edge gap is exact. For multi-lane isolated worlds, center EVERY lane
+        // (including lane 0!) around its cell origin so worst-case half-extent stays 920 qu.
         Vector3 dir = rng.Next(4) switch
         {
             1 => Vector3.UnitY,
@@ -404,9 +437,10 @@ public static class CourseGenerator
 
         const float startHalf = 320f;
         bool wideGap = rng.Next(2) == 0;
-        if (offset != Vector3.Zero)
+        if (centerLane)
         {
-            float halfSpan = wideGap ? 600f : 320f;
+            // wideGap spans [-320, +1520] -> mid +600; ledge spans [-320, +928] -> mid +304.
+            float halfSpan = wideGap ? 600f : 304f;
             cursor -= dir * halfSpan;
         }
         AddSlab(world, cursor.X - startHalf, cursor.Y - startHalf, cursor.X + startHalf, cursor.Y + startHalf, cursor.Z);
@@ -450,14 +484,14 @@ public static class CourseGenerator
     {
         var c = new Course();
         var world = new CollisionWorld();
-        BuildTransitsLane(world, c, rng, Vector3.Zero, "", addPit: true, out c.Spawn, out c.Target);
+        BuildTransitsLane(world, c, rng, Vector3.Zero, "", centerLane: false, addPit: true, out c.Spawn, out c.Target);
         world.BuildGrid();
         c.World = world;
         return c;
     }
 
     private static void BuildTransitsLane(CollisionWorld world, Course c, Random rng, Vector3 offset,
-        string lanePrefix, bool addPit, out Vector3 spawn, out Vector3 target)
+        string lanePrefix, bool centerLane, bool addPit, out Vector3 spawn, out Vector3 target)
     {
         int rotation = rng.Next(4);
         Vector3 forward = rotation switch
@@ -468,8 +502,9 @@ public static class CourseGenerator
             _ => Vector3.UnitX,
         };
         var right = new Vector3(-forward.Y, forward.X, 0f);
-        // Center shifted lanes around their midpoint (+360 along forward) so cell bounds stay symmetric.
-        Vector3 origin = offset == Vector3.Zero ? Vector3.Zero : offset - forward * 360f;
+        // Center EVERY isolated lane (including lane 0!) around its midpoint (+360 along forward) so
+        // platforms [-1000, +1720] sit symmetrically at [-1360, +1360] around offset.
+        Vector3 origin = centerLane ? offset - forward * 360f : offset;
 
         Vector3 P(float along, float side = 0f, float z = 0f)
             => origin + forward * along + right * side + Vector3.UnitZ * z;
@@ -535,17 +570,18 @@ public static class CourseGenerator
     {
         var c = new Course();
         var world = new CollisionWorld();
-        BuildTrickJumpsLane(world, c, rng, Vector3.Zero, addPit: true, out c.Spawn, out c.Target);
+        BuildTrickJumpsLane(world, c, rng, Vector3.Zero, centerLane: false, addPit: true, out c.Spawn, out c.Target);
         world.BuildGrid();
         c.World = world;
         return c;
     }
 
     private static void BuildTrickJumpsLane(CollisionWorld world, Course c, Random rng, Vector3 offset,
-        bool addPit, out Vector3 spawn, out Vector3 target)
+        bool centerLane, bool addPit, out Vector3 spawn, out Vector3 target)
     {
         int rotation = rng.Next(4);
         int handedness = rng.Next(2) == 0 ? -1 : 1;
+        int variant = rng.Next(3);
         Vector3 forward = rotation switch
         {
             1 => Vector3.UnitY,
@@ -555,8 +591,20 @@ public static class CourseGenerator
         };
         var right = new Vector3(-forward.Y, forward.X, 0f);
 
+        // Center EVERY isolated lane (including lane 0!) around its true AABB center before applying offset:
+        //   variant 0: along [-1100,  980], side [-192,  192] -> shift (+60, 0)         -> half (1040, 192)
+        //   variant 1: along [-1100,  480], side [-176, 1040]*h -> shift (+310, -432*h) -> half ( 790, 608)
+        //   variant 2: along [-1100,  900], side [-176,  176] -> shift (+100, 0)        -> half (1000, 176)
+        Vector3 origin = offset;
+        if (centerLane)
+        {
+            float alongShift = variant switch { 0 => 60f, 1 => 310f, _ => 100f };
+            float sideShift = variant == 1 ? -432f * handedness : 0f;
+            origin = offset + forward * alongShift + right * sideShift;
+        }
+
         Vector3 P(float along, float side = 0f, float z = 0f)
-            => offset + forward * along + right * side + Vector3.UnitZ * z;
+            => origin + forward * along + right * side + Vector3.UnitZ * z;
 
         void Platform(float along0, float along1, float side0, float side1, float top)
         {
@@ -568,7 +616,7 @@ public static class CourseGenerator
         Platform(-1100f, 0f, -176f, 176f, 0f);
         spawn = P(-820f, 0f, 26f);
 
-        switch (rng.Next(3))
+        switch (variant)
         {
             case 0:
                 // Rising gap: near the stock running-jump envelope, with a small step-up at the landing.

@@ -452,6 +452,11 @@ public sealed partial class BotBrain
     public void ResetForNewEpisode(float now, bool clearSuspension = true)
     {
         ResetNeuralCadence();
+        Bot.Enemy = null;
+        if (Bot.ViewAngles != Vector3.Zero)
+            Aim.ViewAngles = Bot.ViewAngles;
+        Aim.Reset(now);
+        ClearFrozenScenarioDecision();
         _jumpTime = float.NegativeInfinity;
         _chooseEnemyTime = 0f;
         _chooseWeaponTime = 0f;
@@ -668,6 +673,15 @@ public sealed partial class BotBrain
         // Training / eval override (O1): the environment supplies the complete MoveIntent directly, so skip
         // all classic HavocBot tactician work (Nav.SetGoal, ChooseEnemy, ChooseWeapon, Unstuck, Role/SeedRoute).
         if (IntentOverride is not null && isNeural)
+        {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            return NeuralThinkProduce(bot, dt, now, jumpHeld);
+        }
+
+        // Wave 7 frozen authoritative scenario decision: ChooseEnemy, ChooseWeapon, and MoveIntent were
+        // already computed and frozen BEFORE the observation was written to Python/external policy, so
+        // consume that exact decision once without re-running targeting/weapon selection.
+        if (_hasFrozenScenarioDecision && ScenarioDestinationProvider is not null && isNeural)
         {
             if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
             return NeuralThinkProduce(bot, dt, now, jumpHeld);

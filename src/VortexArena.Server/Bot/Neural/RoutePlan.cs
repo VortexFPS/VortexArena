@@ -62,6 +62,9 @@ public sealed class RoutePlan
     /// <summary>Raw prebuilt distance field for <see cref="Next"/> regardless of arrival semantic.</summary>
     public NavDistanceField? NextField => HasNext ? _fields[Cursor + 1] : null;
 
+    /// <summary>Prebuilt distance field at leg <paramref name="index"/>, or null if out of range / unset.</summary>
+    public NavDistanceField? FieldAt(int index) => (uint)index < (uint)_fields.Count ? _fields[index] : null;
+
     /// <summary>Read-only view of all legs in this plan.</summary>
     public IReadOnlyList<RouteLeg> Legs => _legs;
 

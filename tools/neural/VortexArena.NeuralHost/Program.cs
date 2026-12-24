@@ -572,6 +572,11 @@ public static class Program
                                 $"stage {cfg.Stage} requires real map data (--data / DataRoot), refusing silent generated fallback");
                             return 2;
                         }
+                        if (TrainingEnv.IsObjectiveStage(cfg.Stage) && cfg.Agents != 1)
+                        {
+                            SendError(frames, TrainingEnv.SingleLearnerObjectiveStageError);
+                            return 2;
+                        }
 
                         env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
                         agents = cfg.Agents;
@@ -708,6 +713,11 @@ public static class Program
                         {
                             SendError(frames,
                                 $"stage {nextStage} requires real map data (--data / DataRoot), refusing silent generated fallback");
+                            return 2;
+                        }
+                        if (TrainingEnv.IsObjectiveStage(nextStage) && cfg.Agents != 1)
+                        {
+                            SendError(frames, TrainingEnv.SingleLearnerObjectiveStageError);
                             return 2;
                         }
                         env.SetStage(nextStage);
@@ -1174,6 +1184,11 @@ public static class Program
         public bool Validate(out string? error)
         {
             error = null;
+            if (TrainingEnv.IsObjectiveStage((CourseGenerator.Stage)Stage) && Agents != 1)
+            {
+                error = TrainingEnv.SingleLearnerObjectiveStageError;
+                return false;
+            }
             if (EvalHeldOut)
             {
                 if (BenchSteps <= 0)

@@ -2623,4 +2623,458 @@ public class NeuralBotTests
             world.Shutdown();
         }
     }
+
+    // =============================================================================================
+    // Astra Extra audit regression tests (Findings #1, #2, #3, #6, #7, #8)
+    // =============================================================================================
+
+    [Fact]
+    public void AuditF1_SingleLearnerIsolation_Stages9To12RejectMultiAgentInEnvAndCli()
+    {
+        CourseGenerator.Stage[] stages =
+        {
+            CourseGenerator.Stage.CombatTraversal,
+            CourseGenerator.Stage.RealCtf,
+            CourseGenerator.Stage.WaypointCircuits,
+            CourseGenerator.Stage.ArrivalHold,
+        };
+
+        foreach (CourseGenerator.Stage stage in stages)
+        {
+            // 1. TrainingEnv constructor rejects Agents > 1 with clear InvalidOperationException.
+            var exCtor = Assert.Throws<InvalidOperationException>(() =>
+                new TrainingEnv(new TrainingEnv.Config { Stage = stage, Agents = 2, TraceFan = false }));
+            Assert.Contains("Stages 9-12 require --agents 1", exCtor.Message, StringComparison.Ordinal);
+
+            // 2. SetStage rejects switching a multi-agent env onto Stages 9-12.
+            var multiEnv = new TrainingEnv(new TrainingEnv.Config
+            {
+                Stage = CourseGenerator.Stage.Flat,
+                Agents = 2,
+                TraceFan = false,
+            });
+            var exSet = Assert.Throws<InvalidOperationException>(() => multiEnv.SetStage(stage));
+            Assert.Contains("Stages 9-12 require --agents 1", exSet.Message, StringComparison.Ordinal);
+
+            // 3. Direct Config mutation caught at Reset().
+            var mutableCfg = new TrainingEnv.Config
+            {
+                Stage = CourseGenerator.Stage.Flat,
+                Agents = 2,
+                TraceFan = false,
+            };
+            var mutEnv = new TrainingEnv(mutableCfg);
+            mutableCfg.Stage = stage;
+            var obs = new float[mutableCfg.Agents * TrainingEnv.ObservationSize];
+            var exReset = Assert.Throws<InvalidOperationException>(() => mutEnv.Reset(obs));
+            Assert.Contains("Stages 9-12 require --agents 1", exReset.Message, StringComparison.Ordinal);
+
+            // 4. Program CLI validation & Main exit code 2 reject --stage 9..12 --agents > 1 (and default 8).
+            string stageNum = ((int)stage).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Assert.False(VortexArena.NeuralHost.Program.ValidateCliArgs(
+                new[] { "--stage", stageNum, "--agents", "2", "--bench", "10" }, out string? err2));
+            Assert.Contains("Stages 9-12 require --agents 1", err2!, StringComparison.Ordinal);
+            Assert.Equal(2, VortexArena.NeuralHost.Program.Main(
+                new[] { "--stage", stageNum, "--agents", "2", "--bench", "10" }));
+
+            Assert.False(VortexArena.NeuralHost.Program.ValidateCliArgs(
+                new[] { "--stage", stageNum, "--bench", "10" }, out string? errDefault));
+            Assert.Contains("Stages 9-12 require --agents 1", errDefault!, StringComparison.Ordinal);
+
+            Assert.True(VortexArena.NeuralHost.Program.ValidateCliArgs(
+                new[] { "--stage", stageNum, "--agents", "1", "--bench", "10" }, out string? errOk));
+            Assert.Null(errOk);
+        }
+    }
+
+    [Fact]
+    public void AuditF2_ResetClearsEnemyAndAimFilter_AndSyntheticAimAlignsWeaponPermit()
+    {
+        // 1. ResetForNewEpisode ALWAYS clears Bot.Enemy and resets BotAim._filterSeeded (no derivative spike).
+        var (world, bot, brain, _, _) = CreateLiveNeuralCombatArena(Vector3.Zero, new Vector3(400f, 0f, 26f), seed: 202);
+        try
+        {
+            Player enemy = world.Clients.ClientConnect(isBot: true, netName: "f2_enemy").Player;
+            bot.Enemy = enemy;
+            // Seed aim filter on yaw 0 deg, then swing sharply to yaw 90 deg to load non-zero filter derivatives.
+            brain.Aim.ComputeDesiredAngles(Vector3.UnitX, skill: 10f, now: 1.0f, hasEnemy: true);
+            brain.Aim.ComputeDesiredAngles(Vector3.UnitY, skill: 10f, now: 1.0625f, hasEnemy: true);
+
+            brain.ResetForNewEpisode(now: 1.0625f);
+            Assert.Null(bot.Enemy);
+
+            // First sample after ResetForNewEpisode at an opposite bearing must NOT spike from old _f1.._f5.
+            Vector3 fresh = brain.Aim.ComputeDesiredAngles(-Vector3.UnitX, skill: 10f, now: 1.0625f, hasEnemy: true);
+            float yawErr = AngleDiffDeg(fresh.Y, 180f);
+            Assert.True(yawErr < 15f, $"expected clean seeded aim after ResetForNewEpisode, got yaw={fresh.Y:F1} (err={yawErr:F1})");
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+
+        // 2. Stages 3/4 synthetic AimConstraint aligns obs WeaponPermit (offset 26) with BotBrainNeural execution!
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 1,
+            TicksPerStep = 4,
+            MaxSteps = 120,
+            Stage = CourseGenerator.Stage.Terrain,
+            Seed = 303,
+            WeaponChance = 1f,
+            PermitFlipChance = 0f,
+            AimConstraintChance = 1f,
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfg);
+        var obs = new float[TrainingEnv.ObservationSize];
+        var rew = new float[1];
+        var dones = new byte[1];
+        var trunc = new byte[1];
+        var act = new float[ActionEncoding.Size];
+        env.Reset(obs);
+
+        Assert.Equal(1f, obs[NeuralObservation.OffAim + 3]);
+        Assert.Equal(0f, obs[NeuralObservation.OffWeapon + 11]);
+
+        env.Step(act, obs, rew, dones, trunc);
+        Assert.Equal(NeuralControlMode.CombatTracking, env.AgentBrain(0).LastControlMode);
+        if (dones[0] == 0 && trunc[0] == 0)
+        {
+            Assert.Equal(1f, obs[NeuralObservation.OffAim + 3]);
+            Assert.Equal(0f, obs[NeuralObservation.OffWeapon + 11]);
+        }
+    }
+
+    [Fact]
+    public void AuditF3_SignedPitchConversion_DownwardTargetsAimDownNotCeilingLock()
+    {
+        // Shared NormalizeSignedAngle helper maps unsigned [0, 360) VecToAngles pitch cleanly to [-180, 180].
+        Assert.Equal(-45f, QMath.NormalizeSignedAngle(315f), 4);
+        Assert.Equal(45f, -QMath.NormalizeSignedAngle(315f), 4);
+        Assert.Equal(-90f, QMath.NormalizeSignedAngle(270f), 4);
+        Assert.Equal(90f, QMath.NormalizeSignedAngle(90f), 4);
+        Assert.Equal(0f, QMath.NormalizeSignedAngle(360f), 4);
+        Assert.Equal(45f, QMath.NormalizeSignedAngle(-315f), 4);
+
+        // Downward 45-degree target direction: VecToAngles returns X=315, which MUST become +45 deg view pitch.
+        Vector3 down45 = QMath.Normalize(new Vector3(1f, 0f, -1f));
+        Vector3 up45 = QMath.Normalize(new Vector3(1f, 0f, 1f));
+        Assert.Equal(315f, QMath.VecToAngles(down45).X, 2);
+
+        // SUPERBOT BotAim.AimAt must aim +45 deg down (NOT -315 or -90 ceiling lock).
+        var aim = new BotAim(seed: 11);
+        aim.Reset(0f);
+        aim.AimAt(down45, Vector3.Zero, skill: BotAim.SuperbotSkill + 1f, dt: 1f / 64f, now: 0.1f,
+            maxFireDeviation: 0f, hasEnemy: true);
+        Assert.InRange(aim.ViewAngles.X, 44.5f, 45.5f);
+        Assert.True(Vector3.Dot(QMath.Forward(aim.ViewAngles), down45) > 0.9999f,
+            $"SUPERBOT AimAt forward {QMath.Forward(aim.ViewAngles)} did not match downward target {down45}");
+
+        // SUPERBOT ComputeDesiredAngles matches +45 down and -45 up.
+        Vector3 desiredDown = aim.ComputeDesiredAngles(down45, skill: BotAim.SuperbotSkill + 1f, now: 0.2f, hasEnemy: true);
+        Assert.InRange(desiredDown.X, 44.5f, 45.5f);
+        Vector3 desiredUp = aim.ComputeDesiredAngles(up45, skill: BotAim.SuperbotSkill + 1f, now: 0.3f, hasEnemy: true);
+        Assert.InRange(desiredUp.X, -45.5f, -44.5f);
+
+        // Normal skill=10 ComputeDesiredAngles also aims +45 deg down without wrapping to ceiling.
+        var aim10 = new BotAim(seed: 12);
+        aim10.Reset(0f);
+        Vector3 desired10 = aim10.ComputeDesiredAngles(down45, skill: 10f, now: 0.1f, hasEnemy: true);
+        Assert.InRange(desired10.X, 40f, 50f);
+
+        // PlaceAtSpawn void rejection check: verify a floating void point fails solid-floor validation!
+        var voidCol = new CollisionWorld();
+        voidCol.AddBrush(Brush.FromBox(new Vector3(-128f, -128f, -64f), new Vector3(128f, 128f, 0f), SuperContents.Solid));
+        voidCol.BuildGrid();
+        var voidWorld = new GameWorld(voidCol, new[]
+        {
+            new EntityDict("worldspawn"),
+            new EntityDict("info_player_deathmatch", new Vector3(0f, 0f, 26f)),
+        }) { MapName = "f3void" };
+        voidWorld.Boot("dm");
+        try
+        {
+            Assert.True(TrainingEnv.TryValidatePlayerHullAndFloor(
+                new Vector3(0f, 0f, 26f), SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, null, out _));
+            Assert.False(TrainingEnv.TryValidatePlayerHullAndFloor(
+                new Vector3(2000f, 0f, 26f), SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, null, out _),
+                "floating void origin with no floor within 128 qu must be rejected");
+        }
+        finally
+        {
+            voidWorld.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void AuditF6_Stage11CheckpointGate_RejectsWallFloorDeltaAndTeleportJump()
+    {
+        // Arena with a floor and a solid vertical wall at X in [-16, 16], Y in [-512, 512], Z in [0, 256].
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-1024f, -1024f, -64f), new Vector3(1024f, 1024f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(-16f, -512f, 0f), new Vector3(16f, 512f, 256f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var world = new GameWorld(col, new[] { new EntityDict("worldspawn"), new EntityDict("info_player_deathmatch", new Vector3(-200f, 0f, 26f)) })
+        {
+            MapName = "f6gate",
+        };
+        world.Boot("dm");
+        try
+        {
+            // 1. Solid wall between bot and checkpoint (horizontal dist 64 <= 96, same floor) -> REJECTED!
+            Vector3 cpBehindWall = new(32f, 0f, 26f);
+            ReadOnlySpan<Vector3> wallTrail = stackalloc Vector3[] { new(-32f, 0f, 26f), new(-28f, 0f, 26f) };
+            Assert.False(TrainingEnv.DidSweepReachCheckpoint(wallTrail, cpBehindWall, TrainingEnv.ArriveRadius));
+
+            // 2. Floor 64 qu above checkpoint (|dz| = 64 > 48, unobstructed) -> REJECTED!
+            Vector3 cpOpen = new(0f, 700f, 26f);
+            ReadOnlySpan<Vector3> highFloorTrail = stackalloc Vector3[] { new(-10f, 700f, 90f), new(10f, 700f, 90f) };
+            Assert.False(TrainingEnv.DidSweepReachCheckpoint(highFloorTrail, cpOpen, TrainingEnv.ArriveRadius));
+
+            // 3. Teleport/warpzone jump > 256 qu straight across checkpoint -> REJECTED!
+            ReadOnlySpan<Vector3> teleportTrail = stackalloc Vector3[] { new(-500f, 700f, 26f), new(500f, 700f, 26f) };
+            Assert.False(TrainingEnv.DidSweepReachCheckpoint(teleportTrail, cpOpen, TrainingEnv.ArriveRadius));
+
+            // 4. Clean unobstructed per-tick sweep passing checkpoint on same floor -> ACCEPTED!
+            ReadOnlySpan<Vector3> validTrail = stackalloc Vector3[]
+            {
+                new(-60f, 700f, 26f),
+                new(-20f, 700f, 26f),
+                new(20f, 700f, 26f),
+                new(60f, 700f, 26f),
+            };
+            Assert.True(TrainingEnv.DidSweepReachCheckpoint(validTrail, cpOpen, TrainingEnv.ArriveRadius));
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void AuditF6_CompositeCrossLegRibbon_Exact200QuSpacingAndTouchRadiusTransition()
+    {
+        // Flat L-shaped room: (0,0) -> P1=(600,0) -> P2=(600,1200).
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -64f), new Vector3(896f, 1408f, 0f), SuperContents.Solid));
+        col.BuildGrid();
+
+        NavField field = NavFieldBaker.Bake(col, "f6ribbon", 606);
+        Vector3 p1 = new(600f, 0f, 26f);
+        Vector3 p2 = new(600f, 1200f, 26f);
+        NavDistanceField leg1 = NavDistanceField.Build(field, p1);
+        NavDistanceField leg2 = NavDistanceField.Build(field, p2);
+
+        // 1. Exact 200-qu arc-length interpolation along multi-hop segments (no whole-hop overshoot).
+        Vector3 start = new(0f, 0f, 26f);
+        var ribbon = new Vector3[NeuralObservation.RouteSamples];
+        var hazards = new float[NeuralObservation.RouteSamples];
+        leg1.SampleCompositeCorridorAndRibbon(start, leg2, 320f, NeuralObservation.RouteSpacing,
+            ribbon, hazards, out Vector3 near, out Vector3 far, out _);
+
+        float d0 = (ribbon[0] - start).Length();
+        float d01 = (ribbon[1] - ribbon[0]).Length();
+        Assert.InRange(d0, 198f, 202f);
+        Assert.InRange(d01, 198f, 202f);
+        Assert.InRange((near - start).Length(), 318f, 322f);
+
+        // 2. Starting inside the 96-qu physical touch radius (80 qu from P1, NOT at seed span!):
+        // transitions immediately into Leg 2 (+Y) rather than backtracking or stalling at P1's seed span.
+        Vector3 atTouchRadius = new(520f, 0f, 26f);
+        leg1.SampleCompositeCorridorAndRibbon(atTouchRadius, leg2, 320f, NeuralObservation.RouteSpacing,
+            ribbon, hazards, out Vector3 touchNear, out Vector3 touchFar, out _);
+        Assert.True(touchNear.Y > 220f, $"expected immediate touch-radius transition into Leg 2 (+Y), got Y={touchNear.Y:F1}");
+        Assert.True(touchFar.Y > touchNear.Y + 250f, $"expected far corridor to advance further into Leg 2, got Y={touchFar.Y:F1}");
+
+        // 3. Transit hop (> 480 qu teleporter) continues post-transit ribbon/corridor without breaking.
+        var tCol = new CollisionWorld();
+        tCol.AddBrush(Brush.FromBox(new Vector3(-128f, -128f, -64f), new Vector3(256f, 128f, 0f), SuperContents.Solid));
+        tCol.AddBrush(Brush.FromBox(new Vector3(960f, -128f, -64f), new Vector3(2200f, 128f, 0f), SuperContents.Solid));
+        tCol.BuildGrid();
+        var tWorld = new GameWorld(tCol, new[]
+        {
+            new EntityDict("worldspawn"),
+            new EntityDict("info_player_deathmatch", new Vector3(0f, 0f, 26f)),
+            new EntityDict("info_teleport_destination", new Vector3(1056f, 0f, 26f)) { Fields = { ["targetname"] = "t_exit" } },
+            new EntityDict("trigger_teleport", new Vector3(128f, 0f, 8f))
+            {
+                Fields = { ["mins"] = "-48 -48 0", ["maxs"] = "48 48 64", ["target"] = "t_exit" },
+            },
+        }) { MapName = "f6transit" };
+        tWorld.Boot("dm");
+        try
+        {
+            NavField tField = NavFieldBaker.Bake(tCol, "f6transit", 607, tWorld.Services.EntityTable.All);
+            var tFeat = new MapFeatures();
+            tFeat.Build(tWorld.Services.EntityTable.All, tWorld.Warpzones.Zones);
+            NavDistanceField.RegisterWarps(tField, tFeat);
+            NavDistanceField tLeg1 = NavDistanceField.Build(tField, new Vector3(1600f, 0f, 26f));
+            NavDistanceField tLeg2 = NavDistanceField.Build(tField, new Vector3(2100f, 0f, 26f));
+            var tRibbon = new Vector3[NeuralObservation.RouteSamples];
+            var tHaz = new float[NeuralObservation.RouteSamples];
+            tLeg1.SampleCompositeCorridorAndRibbon(new Vector3(0f, 0f, 26f), tLeg2, 320f, NeuralObservation.RouteSpacing,
+                tRibbon, tHaz, out Vector3 tNear, out Vector3 tFar, out float tDist);
+            Assert.True(tDist < NavDistanceField.Unreachable, "expected teleporter route to be reachable");
+            Assert.True(tNear.X <= 260f, $"expected corridorNear to aim into teleporter entrance, got X={tNear.X:F1}");
+            Assert.True(tFar.X >= 1000f, $"expected corridorFar to continue past >480 qu teleporter exit, got X={tFar.X:F1}");
+            Assert.True(tRibbon[^1].X >= 1500f, $"expected post-transit ribbon to advance along leg 1/2, got X={tRibbon[^1].X:F1}");
+        }
+        finally
+        {
+            tWorld.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void AuditF7_SafeDisplacementProbe_And3DVerticalSettleGuard()
+    {
+        // 1. Narrow 96x96 pillar surrounded by void: TryFindSafeDisplacementDirection MUST skip (return false).
+        var pillarCol = new CollisionWorld();
+        pillarCol.AddBrush(Brush.FromBox(new Vector3(-48f, -48f, -64f), new Vector3(48f, 48f, 0f), SuperContents.Solid));
+        pillarCol.BuildGrid();
+        var pillarWorld = new GameWorld(pillarCol, new[]
+        {
+            new EntityDict("worldspawn"),
+            new EntityDict("info_player_deathmatch", new Vector3(0f, 0f, 26f)),
+        }) { MapName = "f7pillar" };
+        pillarWorld.Boot("dm");
+        try
+        {
+            var p = new Player
+            {
+                Origin = new Vector3(0f, 0f, 24f),
+                Mins = SpawnSystem.PlayerMins,
+                Maxs = SpawnSystem.PlayerMaxs,
+            };
+            bool found = TrainingEnv.TryFindSafeDisplacementDirection(p, field: null, baseAngle: 0f, out Vector3 safeDir);
+            Assert.False(found, $"pillar surrounded by void must skip displacement impulse, got dir={safeDir}");
+        }
+        finally
+        {
+            pillarWorld.Shutdown();
+        }
+
+        // 2. Ledge with ONE safe walkway along +X only: probe MUST pick +X and never push into void.
+        var ledgeCol = new CollisionWorld();
+        ledgeCol.AddBrush(Brush.FromBox(new Vector3(-48f, -48f, -64f), new Vector3(260f, 48f, 0f), SuperContents.Solid));
+        ledgeCol.BuildGrid();
+        var ledgeWorld = new GameWorld(ledgeCol, new[]
+        {
+            new EntityDict("worldspawn"),
+            new EntityDict("info_player_deathmatch", new Vector3(0f, 0f, 26f)),
+        }) { MapName = "f7ledge" };
+        ledgeWorld.Boot("dm");
+        try
+        {
+            var p = new Player
+            {
+                Origin = new Vector3(0f, 0f, 24f),
+                Mins = SpawnSystem.PlayerMins,
+                Maxs = SpawnSystem.PlayerMaxs,
+            };
+            // Start probing from PI (straight into void -X): must reject void angles and find +X walkway.
+            bool found = TrainingEnv.TryFindSafeDisplacementDirection(p, field: null, baseAngle: MathF.PI, out Vector3 safeDir);
+            Assert.True(found, "expected probe to find the safe +X walkway");
+            Assert.True(safeDir.X > 0.9f && MathF.Abs(safeDir.Y) < 0.2f,
+                $"expected safe displacement direction along +X, got {safeDir}");
+        }
+        finally
+        {
+            ledgeWorld.Shutdown();
+        }
+
+        // 3. 3D vertical floor match in BotBrainNeural.UpdateSettleGuard (dz <= 48 qu required!).
+        Vector3 stopPost = new(0f, 0f, 26f);
+        var (world, bot, brain, _, dist) = CreateLiveNeuralCombatArena(stopPost, stopPost, seed: 707);
+        try
+        {
+            Vector3 goal = stopPost;
+            brain.ScenarioDestinationProvider = intent =>
+            {
+                intent.GoalPos = goal;
+                intent.Route = dist;
+                intent.CorridorA = goal;
+                intent.CorridorB = goal;
+                intent.Urgency = 0f;
+                intent.StopAtGoal = true;
+                intent.ArrivalMode = ArrivalSemantic.Hold;
+                return intent;
+            };
+            brain.Locomotor!.PendingExternalAction = NeuralAction.Neutral;
+
+            // Goal 200 qu above bot (exact same XY, dz = 200 > 48): settle guard MUST NOT engage!
+            goal = new Vector3(0f, 0f, 226f);
+            bot.Origin = new Vector3(0f, 0f, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround;
+            world.ServerServices.ServerEntities.LinkPlayer(bot);
+            for (int t = 0; t < 28; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.False(brain.IsSettleGuardEngaged, "settle guard must NOT engage when goal is 200 qu above");
+
+            // Goal 60 qu above bot (dz = 60 > 48): settle guard MUST NOT engage!
+            goal = new Vector3(0f, 0f, 84f);
+            for (int t = 0; t < 28; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.False(brain.IsSettleGuardEngaged, "settle guard must NOT engage when dz=60 > 48 qu");
+
+            // Goal on same floor (dz = 2 <= 48): settle guard engages cleanly!
+            goal = new Vector3(0f, 0f, 26f);
+            for (int t = 0; t < 28; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.True(brain.IsSettleGuardEngaged, "settle guard should engage on same floor (dz=2 <= 48 qu)");
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void AuditF8_GenerateIsolated_ZeroAabbOverlapAndAtLeast640QuClearance()
+    {
+        CourseGenerator.Stage[] stages =
+        {
+            CourseGenerator.Stage.WeaponGaps,
+            CourseGenerator.Stage.Transits,
+            CourseGenerator.Stage.TrickJumps,
+        };
+        int[] seeds = { 1, 42, 1234, 9999 };
+        int[] laneCounts = { 16, 24 };
+
+        foreach (CourseGenerator.Stage stage in stages)
+        {
+            foreach (int seed in seeds)
+            {
+                foreach (int laneCount in laneCounts)
+                {
+                    if (laneCount == 24 && seed != 42) continue;
+
+                    CourseGenerator.Course c = CourseGenerator.GenerateIsolated(stage, seed, laneCount);
+                    Assert.Equal(laneCount, c.LaneSpawns.Count);
+                    Assert.Equal(laneCount, c.LaneTargets.Count);
+                    Assert.Equal(laneCount, c.LaneBounds.Count);
+
+                    for (int i = 0; i < laneCount; i++)
+                    {
+                        (Vector3 minI, Vector3 maxI) = c.LaneBounds[i];
+                        for (int j = i + 1; j < laneCount; j++)
+                        {
+                            (Vector3 minJ, Vector3 maxJ) = c.LaneBounds[j];
+                            float gapX = MathF.Max(0f, MathF.Max(minI.X - maxJ.X, minJ.X - maxI.X));
+                            float gapY = MathF.Max(0f, MathF.Max(minI.Y - maxJ.Y, minJ.Y - maxI.Y));
+                            float sep = MathF.Max(gapX, gapY);
+
+                            Assert.True(sep > 0f,
+                                $"{stage} seed={seed} n={laneCount}: lanes {i} and {j} AABBs overlap! " +
+                                $"[{minI}..{maxI}] vs [{minJ}..{maxJ}]");
+                            Assert.True(sep >= 640f,
+                                $"{stage} seed={seed} n={laneCount}: lanes {i} and {j} clearance {sep:F1} qu < 640 qu! " +
+                                $"gapX={gapX:F1} gapY={gapY:F1}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

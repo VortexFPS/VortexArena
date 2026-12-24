@@ -185,7 +185,8 @@ public sealed class BotAim
         if (skill > SuperbotSkill)
         {
             var ang = QMath.VecToAngles(QMath.Normalize(dir));
-            ang.X *= -1f; // QC negates pitch here
+            ang.X = QMath.Clamp(-QMath.NormalizeSignedAngle(ang.X), -90f, 90f);
+            ang.Z = 0f;
             ViewAngles = ang;
             UpdateShotVectors(origin);
             _fireTimer = now + 0.001f;
@@ -218,9 +219,7 @@ public sealed class BotAim
 
         if (skill > SuperbotSkill)
         {
-            float pitch = desiredang.X;
-            while (pitch < -180f) pitch += 360f;
-            while (pitch > 180f) pitch -= 360f;
+            float pitch = QMath.NormalizeSignedAngle(desiredang.X);
             ViewAngles = new Vector3(QMath.Clamp(pitch, -90f, 90f), desiredang.Y, 0f);
             ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
             return;
@@ -265,8 +264,7 @@ public sealed class BotAim
         if (skill > SuperbotSkill)
         {
             var exact = QMath.VecToAngles(QMath.Normalize(dir));
-            if (exact.X >= 180f) exact.X -= 360f;
-            exact.X = QMath.Clamp(-exact.X, -90f, 90f);
+            exact.X = QMath.Clamp(-QMath.NormalizeSignedAngle(exact.X), -90f, 90f);
             exact.Z = 0f;
             return exact;
         }
@@ -303,8 +301,7 @@ public sealed class BotAim
         float enemyFactor = hasEnemy ? 5f : 2f;
 
         var desiredang = QMath.VecToAngles(dir) + _badAimOffset * enemyFactor;
-        if (desiredang.X >= 180f) desiredang.X -= 360f;
-        desiredang.X = QMath.Clamp(-desiredang.X, -90f, 90f);
+        desiredang.X = QMath.Clamp(-QMath.NormalizeSignedAngle(desiredang.X), -90f, 90f);
         desiredang.Z = ViewAngles.Z;
 
         // higher-order filters anticipate the coming aim direction.

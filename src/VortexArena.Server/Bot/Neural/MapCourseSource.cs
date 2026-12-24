@@ -117,6 +117,26 @@ public sealed class MapCourseSource
     private readonly List<string> _pool = new();
     private readonly string _dataRoot;
     private string[]? _ctfMapsCache;
+    private readonly HashSet<string> _quarantinedCtfMaps = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>CTF maps quarantined from automatic Stage 10 rotation after failing 3D reachability preflight.</summary>
+    public IReadOnlyCollection<string> QuarantinedCtfMaps => _quarantinedCtfMaps;
+
+    /// <summary>
+    /// Exclude <paramref name="name"/> from subsequent Stage 10 CTF rotation after failing 3D navfield
+    /// reachability or team-side spawn preflight.
+    /// </summary>
+    public void QuarantineCtfMap(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return;
+        if (_quarantinedCtfMaps.Add(name))
+        {
+            _ctfMapsCache = null;
+            _mapDeck.RemoveAll(m => m.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (_mapDeckCursor > _mapDeck.Count)
+                _mapDeckCursor = _mapDeck.Count;
+        }
+    }
 
     // Wave 7 F2: seeded shuffled map schedule so every eligible map receives fair quota across resets.
     private readonly List<string> _mapDeck = new();
@@ -153,6 +173,7 @@ public sealed class MapCourseSource
         for (int i = 0; i < _pool.Count; i++)
         {
             string name = _pool[i];
+            if (_quarantinedCtfMaps.Contains(name)) continue;
             string bspPath = $"maps/{name}.bsp";
             if (!_vfs.Exists(bspPath)) continue;
             try

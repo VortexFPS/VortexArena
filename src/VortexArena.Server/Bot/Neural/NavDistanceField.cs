@@ -707,14 +707,31 @@ public sealed class NavDistanceField
     }
 
     /// <summary>
+    /// Default physical touch radius (qu) at which composite cross-leg lookahead transitions into the next
+    /// leg's distance field rather than waiting for the exact zero-distance seed span (Finding #6).
+    /// </summary>
+    public const float CompositeTransitionRadius = 96f;
+
+    /// <summary>
     /// Composite cross-leg corridor + route ribbon walk (Wave 7 D4 / S11). Walks along the current leg
-    /// (<c>this</c>) and seamlessly continues onto <paramref name="nextRoute"/> whenever the current leg
-    /// reaches its endpoint before the corridor/ribbon lookahead budget is exhausted. Keeps
+    /// (<c>this</c>) in a single continuous arc-length pass, interpolating smoothly along normal segments to
+    /// exact <paramref name="ribbonSpacing"/> / <paramref name="corridorDist"/> arc lengths, handling
+    /// transit hops (<c>&gt; 480 qu</c>) without stalling, and transitioning into <paramref name="nextRoute"/>
+    /// at the physical checkpoint touch radius rather than only at the seed span. Keeps
     /// <paramref name="distanceHere"/> anchored to the current mandatory leg and delegates straight to
     /// <see cref="SampleCorridorAndRibbon"/> when <paramref name="nextRoute"/> is null.
     /// </summary>
     public void SampleCompositeCorridorAndRibbon(Vector3 origin, NavDistanceField? nextRoute,
         float corridorDist, float ribbonSpacing,
+        Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
+        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere)
+        => SampleCompositeCorridorAndRibbon(origin, nextRoute, corridorDist, ribbonSpacing,
+            CompositeTransitionRadius, ribbonPoints, ribbonHazards,
+            out corridorNear, out corridorFar, out distanceHere);
+
+    /// <inheritdoc cref="SampleCompositeCorridorAndRibbon(Vector3, NavDistanceField?, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float)"/>
+    public void SampleCompositeCorridorAndRibbon(Vector3 origin, NavDistanceField? nextRoute,
+        float corridorDist, float ribbonSpacing, float transitionRadius,
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
         out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere)
     {
@@ -750,73 +767,47 @@ public sealed class NavDistanceField
 
         distanceHere = _dist[startIdx];
 
-        corridorNear = WalkComposite(this, origin, startIdx, nextRoute, corridorDist,
-            out NavDistanceField nearField, out int nearIdx);
-        NavDistanceField? afterNear = ReferenceEquals(nearField, this) ? nextRoute : null;
-        int nearResolved = nearIdx >= 0 ? nearField.ResolveChainedSpan(nearIdx, corridorNear) : -1;
-        corridorFar = nearResolved >= 0 && nearField._dist[nearResolved] < Unreachable
-            ? WalkComposite(nearField, corridorNear, nearResolved, afterNear, corridorDist, out _, out _)
-            : corridorNear;
-
-        if (ribbonPoints.Length > 0)
-        {
-            NavDistanceField rField = this;
-            NavDistanceField? rNext = nextRoute;
-            Vector3 rp = origin;
-            int rIdx = startIdx;
-
-            for (int i = 0; i < ribbonPoints.Length; i++)
-            {
-                if (i > 0)
-                {
-                    int resolved = rIdx >= 0 ? rField.ResolveChainedSpan(rIdx, rp) : -1;
-                    if (resolved < 0 || rField._dist[resolved] >= Unreachable)
-                    {
-                        float h = rField._field.TrySampleBelow(rp, out FloorSpan s) ? NavField.HazardScore(s) : 0f;
-                        for (int j = i; j < ribbonPoints.Length; j++)
-                        {
-                            ribbonPoints[j] = rp;
-                            ribbonHazards[j] = h;
-                        }
-                        return;
-                    }
-                    rIdx = resolved;
-                }
-
-                rp = WalkComposite(rField, rp, rIdx, rNext, ribbonSpacing, out NavDistanceField nextActive, out rIdx);
-                rField = nextActive;
-                if (!ReferenceEquals(rField, this))
-                    rNext = null;
-                ribbonPoints[i] = rp;
-                ribbonHazards[i] = rIdx >= 0
-                    ? rField.HazardAtSample(rp, rIdx)
-                    : (rField._field.TrySampleBelow(rp, out FloorSpan s2) ? NavField.HazardScore(s2) : 0f);
-            }
-        }
-    }
-
-    private static Vector3 WalkComposite(NavDistanceField active, Vector3 from, int curIdx,
-        NavDistanceField? nextField, float lookahead, out NavDistanceField endField, out int endIdx)
-    {
+        NavDistanceField active = this;
+        bool switched = false;
+        int curIdx = startIdx;
+        Vector3 cur = origin;
         float travelled = 0f;
-        Vector3 cur = from;
+
+        bool gotNear = false;
+        bool gotFar = false;
+        corridorNear = origin;
+        corridorFar = origin;
+
+        int nextRibbon = 0;
+        float farDist = corridorDist * 2f;
+        float safeSpacing = MathF.Max(1f, ribbonSpacing);
+        float maxTarget = MathF.Max(farDist, ribbonPoints.Length * safeSpacing);
         int steps = 0;
 
-        while (travelled < lookahead && steps++ < 128)
+        while (travelled < maxTarget && steps++ < 256)
         {
+            // Transition smoothly into nextRoute as soon as we enter the physical checkpoint touch radius
+            // (or reach the leg's seed span), avoiding sharp hairpin detours to the exact seed center.
+            if (!switched && !ReferenceEquals(active, nextRoute)
+                && (active._nextSpan[curIdx] < 0 || active._dist[curIdx] <= transitionRadius))
+            {
+                if (TrySwitchCompositeField(nextRoute, cur, out int switchedIdx))
+                {
+                    active = nextRoute;
+                    curIdx = switchedIdx;
+                    switched = true;
+                }
+            }
+
             int nxt = active._nextSpan[curIdx];
             if (nxt < 0)
             {
-                if (nextField is not null && !ReferenceEquals(active, nextField))
+                if (!switched && !ReferenceEquals(active, nextRoute)
+                    && TrySwitchCompositeField(nextRoute, cur, out int switchedIdx))
                 {
-                    active = nextField;
-                    nextField = null;
-                    if (!active._field.TryCell(cur, out int ncx, out int ncy))
-                        break;
-                    int switched = active.SpanIndexUnder(ncx, ncy, cur.Z);
-                    if (switched < 0 || active._dist[switched] >= Unreachable)
-                        break;
-                    curIdx = switched;
+                    active = nextRoute;
+                    curIdx = switchedIdx;
+                    switched = true;
                     continue;
                 }
                 break;
@@ -827,17 +818,108 @@ public sealed class NavDistanceField
                 active._index.FlatWorldY[nxt],
                 active._index.FlatFloorZ[nxt] + OriginAboveFloor);
 
-            float stepSq = (next - cur).LengthSquared();
-            if (travelled > 0f && stepSq > TransitHopDistSq) break;
+            Vector3 seg = next - cur;
+            float stepSq = seg.LengthSquared();
 
-            travelled += MathF.Sqrt(stepSq);
+            if (stepSq > TransitHopDistSq)
+            {
+                // Transit hop (jump pad / teleporter / warpzone > 480 qu): guide corridorNear into the
+                // entrance when we have already walked up to it, then advance across the transit exit
+                // without interpolating through solid walls or breaking the remaining ribbon walk.
+                if (!gotNear && travelled >= 32f && travelled < corridorDist)
+                {
+                    corridorNear = cur;
+                    gotNear = true;
+                }
+
+                cur = next;
+                curIdx = nxt;
+
+                float nextRibbonArc = (nextRibbon + 1) * safeSpacing;
+                float hopEnd = MathF.Max(travelled + safeSpacing, nextRibbonArc);
+                if (!gotNear && hopEnd >= corridorDist)
+                {
+                    corridorNear = cur;
+                    gotNear = true;
+                }
+                if (!gotFar && hopEnd >= farDist)
+                {
+                    corridorFar = cur;
+                    gotFar = true;
+                }
+                if (nextRibbon < ribbonPoints.Length)
+                {
+                    ribbonPoints[nextRibbon] = cur;
+                    ribbonHazards[nextRibbon] = active.HazardAtSample(cur, curIdx);
+                    nextRibbon++;
+                }
+                travelled = hopEnd;
+                continue;
+            }
+
+            float stepLen = MathF.Sqrt(stepSq);
+            if (stepLen < 1e-4f)
+            {
+                cur = next;
+                curIdx = nxt;
+                continue;
+            }
+
+            float segEnd = travelled + stepLen;
+
+            if (!gotNear && segEnd >= corridorDist)
+            {
+                float t = (corridorDist - travelled) / stepLen;
+                corridorNear = cur + seg * t;
+                gotNear = true;
+            }
+            if (!gotFar && segEnd >= farDist)
+            {
+                float t = (farDist - travelled) / stepLen;
+                corridorFar = cur + seg * t;
+                gotFar = true;
+            }
+            while (nextRibbon < ribbonPoints.Length)
+            {
+                float targetArc = (nextRibbon + 1) * safeSpacing;
+                if (segEnd < targetArc) break;
+                float t = (targetArc - travelled) / stepLen;
+                Vector3 pt = cur + seg * t;
+                ribbonPoints[nextRibbon] = pt;
+                ribbonHazards[nextRibbon] = active.HazardAtSample(pt, t < 0.5f ? curIdx : nxt);
+                nextRibbon++;
+            }
+
+            travelled = segEnd;
             cur = next;
             curIdx = nxt;
         }
 
-        endField = active;
-        endIdx = curIdx;
-        return cur;
+        if (!gotNear) corridorNear = cur;
+        if (!gotFar) corridorFar = cur;
+        if (nextRibbon < ribbonPoints.Length)
+        {
+            float endHazard = curIdx >= 0
+                ? active.HazardAtSample(cur, curIdx)
+                : (active._field.TrySampleBelow(cur, out FloorSpan sEnd) ? NavField.HazardScore(sEnd) : 0f);
+            for (int j = nextRibbon; j < ribbonPoints.Length; j++)
+            {
+                ribbonPoints[j] = cur;
+                ribbonHazards[j] = endHazard;
+            }
+        }
+    }
+
+    private static bool TrySwitchCompositeField(NavDistanceField nextField, Vector3 at, out int switchedIdx)
+    {
+        switchedIdx = -1;
+        if (!nextField._field.TryCell(at, out int ncx, out int ncy))
+            return false;
+        int idx = nextField.SpanIndexUnder(ncx, ncy, at.Z);
+        if (idx < 0 || nextField._dist[idx] >= Unreachable)
+            return false;
+        switchedIdx = idx;
+        return true;
     }
 
     /// <summary>

@@ -1,0 +1,298 @@
+diff --git a/drivers/metal/metal_objects.h b/drivers/metal/metal_objects.h
+index 8f6e322..7387d82 100644
+--- a/drivers/metal/metal_objects.h
++++ b/drivers/metal/metal_objects.h
+@@ -56,6 +56,8 @@
+ #import "pixel_formats.h"
+ #import "sha256_digest.h"
+ 
++#include "core/os/mutex.h"
++#include "core/templates/hash_set.h"
+ #include "servers/rendering/rendering_device_driver.h"
+ 
+ #import <CommonCrypto/CommonDigest.h>
+@@ -64,6 +66,7 @@
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <simd/simd.h>
+ #import <zlib.h>
++#import <atomic>
+ #import <initializer_list>
+ #import <memory>
+ #import <optional>
+@@ -763,6 +766,16 @@ struct API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) UniformSet {
+ 
+ struct ShaderCacheEntry;
+ 
++// vortex: metal-shader-cache-shutdown. Shared state outlives RenderingDeviceDriverMetal so
++// asynchronous MDImmediateLibrary completion handlers and ObjC dealloc calls on Metal's
++// background dispatch queue cannot dereference a destroyed driver during shutdown.
++struct ShaderCacheState {
++	Mutex lock;
++	std::atomic<bool> alive{ true };
++	HashMap<SHA256Digest, ShaderCacheEntry *> cache;
++	HashSet<ShaderCacheEntry *> entries;
++};
++
+ enum class ShaderLoadStrategy {
+ 	IMMEDIATE,
+ 	LAZY,
+@@ -779,6 +792,7 @@ enum class ShaderLoadStrategy {
+ - (id<MTLLibrary>)library;
+ - (NSError *)error;
+ - (void)setLabel:(NSString *)label;
++- (void)waitForCompletion;
+ #ifdef DEV_ENABLED
+ - (NSString *)originalSource;
+ #endif
+@@ -797,9 +811,9 @@ enum class ShaderLoadStrategy {
+ 									data:(dispatch_data_t)data;
+ @end
+ 
+-/// A cache entry for a Metal shader library.
++/// A cache entry for a Metal shader library. Owned by its MDLibrary instance.
+ struct ShaderCacheEntry {
+-	RenderingDeviceDriverMetal &owner;
++	std::shared_ptr<ShaderCacheState> cache_state;
+ 	/// A hash of the Metal shader source code.
+ 	SHA256Digest key;
+ 	CharString name;
+@@ -809,10 +823,11 @@ struct ShaderCacheEntry {
+ 	MDLibrary *__weak library = nil;
+ 
+ 	/// Notify the cache that this entry is no longer needed.
+-	void notify_free() const;
++	void notify_free();
++	bool is_owner_alive() const;
+ 
+-	ShaderCacheEntry(RenderingDeviceDriverMetal &p_owner, SHA256Digest p_key) :
+-			owner(p_owner), key(p_key) {
++	ShaderCacheEntry(std::shared_ptr<ShaderCacheState> p_cache_state, SHA256Digest p_key) :
++			cache_state(std::move(p_cache_state)), key(p_key) {
+ 	}
+ 	~ShaderCacheEntry() = default;
+ };
+diff --git a/drivers/metal/metal_objects.mm b/drivers/metal/metal_objects.mm
+index 3649645..290edfd 100644
+--- a/drivers/metal/metal_objects.mm
++++ b/drivers/metal/metal_objects.mm
+@@ -2277,8 +2277,22 @@ static const char *SHADER_STAGE_NAMES[] = {
+ 	"comp", // [RD::SHADER_STAGE_COMPUTE]
+ };
+ 
+-void ShaderCacheEntry::notify_free() const {
+-	owner.shader_cache_free_entry(key);
++void ShaderCacheEntry::notify_free() {
++	if (!cache_state) {
++		return;
++	}
++	MutexLock lock(cache_state->lock);
++	cache_state->entries.erase(this);
++	// Only remove the map slot if it still refers to this exact entry. A concurrent
++	// creation for the same hash may have replaced it, in which case that newer entry
++	// must be left untouched.
++	if (ShaderCacheEntry **pentry = cache_state->cache.getptr(key); pentry != nullptr && *pentry == this) {
++		cache_state->cache.erase(key);
++	}
++}
++
++bool ShaderCacheEntry::is_owner_alive() const {
++	return cache_state && cache_state->alive.load(std::memory_order_acquire);
+ }
+ 
+ @interface MDLibrary ()
+@@ -2382,6 +2396,9 @@ void ShaderCacheEntry::notify_free() const {
+ - (void)setLabel:(NSString *)label {
+ }
+ 
++- (void)waitForCompletion {
++}
++
+ - (instancetype)initWithCacheEntry:(ShaderCacheEntry *)entry
+ #ifdef DEV_ENABLED
+ 							source:(NSString *)source
+@@ -2397,7 +2414,11 @@ void ShaderCacheEntry::notify_free() const {
+ }
+ 
+ - (void)dealloc {
+-	_entry->notify_free();
++	if (_entry != nullptr) {
++		_entry->notify_free();
++		memdelete(_entry);
++		_entry = nullptr;
++	}
+ }
+ 
+ @end
+@@ -2427,33 +2448,34 @@ void ShaderCacheEntry::notify_free() const {
+ 				   os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
+ 				   self->_library = library;
+ 				   self->_error = error;
+-				   if (error) {
++				   if (error && entry->is_owner_alive()) {
+ 					   ERR_PRINT(vformat(U"Error compiling shader %s: %s", entry->name.get_data(), error.localizedDescription.UTF8String));
+ 				   }
+ 
+ 				   {
+ 					   std::lock_guard<std::mutex> lock(self->_cv_mutex);
+ 					   _ready = true;
++					   _complete.store(true, std::memory_order_release);
+ 				   }
+ 				   _cv.notify_all();
+-				   _complete = true;
+ 			   }];
+ 	return self;
+ }
+ 
+-- (id<MTLLibrary>)library {
+-	if (!_complete) {
++- (void)waitForCompletion {
++	if (!_complete.load(std::memory_order_acquire)) {
+ 		std::unique_lock<std::mutex> lock(_cv_mutex);
+ 		_cv.wait(lock, [&] { return _ready; });
+ 	}
++}
++
++- (id<MTLLibrary>)library {
++	[self waitForCompletion];
+ 	return _library;
+ }
+ 
+ - (NSError *)error {
+-	if (!_complete) {
+-		std::unique_lock<std::mutex> lock(_cv_mutex);
+-		_cv.wait(lock, [&] { return _ready; });
+-	}
++	[self waitForCompletion];
+ 	return _error;
+ }
+ 
+diff --git a/drivers/metal/rendering_device_driver_metal.h b/drivers/metal/rendering_device_driver_metal.h
+index c5ca6e9..69da129 100644
+--- a/drivers/metal/rendering_device_driver_metal.h
++++ b/drivers/metal/rendering_device_driver_metal.h
+@@ -99,8 +99,9 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
+ 	 * To prevent unbounded growth of the cache, cache entries are automatically freed when
+ 	 * there are no more references to the MDLibrary associated with the cache entry.
+ 	 */
+-	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
+-	void shader_cache_free_entry(const SHA256Digest &key);
++	std::shared_ptr<ShaderCacheState> _shader_cache_state = std::make_shared<ShaderCacheState>();
++	MDLibrary *shader_cache_get_library(const SHA256Digest &key);
++	MDLibrary *shader_cache_set_entry(const SHA256Digest &key, ShaderCacheEntry *p_entry, MDLibrary *p_library);
+ 
+ public:
+ 	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override final;
+diff --git a/drivers/metal/rendering_device_driver_metal.mm b/drivers/metal/rendering_device_driver_metal.mm
+index ff303e8..cdb01e9 100644
+--- a/drivers/metal/rendering_device_driver_metal.mm
++++ b/drivers/metal/rendering_device_driver_metal.mm
+@@ -1108,13 +1108,29 @@ void RenderingDeviceDriverMetal::framebuffer_free(FramebufferID p_framebuffer) {
+ 
+ #pragma mark - Shader
+ 
+-void RenderingDeviceDriverMetal::shader_cache_free_entry(const SHA256Digest &key) {
+-	if (ShaderCacheEntry **pentry = _shader_cache.getptr(key); pentry != nullptr) {
+-		ShaderCacheEntry *entry = *pentry;
+-		_shader_cache.erase(key);
+-		entry->library = nil;
+-		memdelete(entry);
++MDLibrary *RenderingDeviceDriverMetal::shader_cache_get_library(const SHA256Digest &key) {
++	MutexLock lock(_shader_cache_state->lock);
++	if (ShaderCacheEntry **p = _shader_cache_state->cache.getptr(key); p != nullptr) {
++		if (MDLibrary *lib = (*p)->library; lib != nil) {
++			return lib;
++		}
++		// Library is already deallocating; remove stale cache slot and recreate.
++		_shader_cache_state->cache.erase(key);
++	}
++	return nil;
++}
++
++MDLibrary *RenderingDeviceDriverMetal::shader_cache_set_entry(const SHA256Digest &key, ShaderCacheEntry *p_entry, MDLibrary *p_library) {
++	MutexLock lock(_shader_cache_state->lock);
++	_shader_cache_state->entries.insert(p_entry);
++	if (ShaderCacheEntry **existing = _shader_cache_state->cache.getptr(key); existing != nullptr) {
++		if (MDLibrary *lib = (*existing)->library; lib != nil) {
++			// Another thread cached this hash while we were building; keep the winner.
++			return lib;
++		}
+ 	}
++	_shader_cache_state->cache[key] = p_entry;
++	return p_library;
+ }
+ 
+ template <typename T, typename U>
+@@ -1183,8 +1199,8 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
+ 			is_compute = true;
+ 		}
+ 
+-		if (ShaderCacheEntry **p = _shader_cache.getptr(shader_data.hash); p != nullptr) {
+-			libraries[shader.shader_stage] = (*p)->library;
++		if (MDLibrary *cached = shader_cache_get_library(shader_data.hash); cached != nil) {
++			libraries[shader.shader_stage] = cached;
+ 			continue;
+ 		}
+ 
+@@ -1196,7 +1212,13 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
+ 			decompressed_code = shader.code_compressed_bytes;
+ 		}
+ 
+-		ShaderCacheEntry *cd = memnew(ShaderCacheEntry(*this, shader_data.hash));
++		if (shader_data.library_size > 0) {
++			ERR_FAIL_COND_V_MSG(mtl_reflection_data.os_min_version > device_properties->os_version,
++					RDD::ShaderID(),
++					"Metal shader binary was generated for a newer target OS");
++		}
++
++		ShaderCacheEntry *cd = memnew(ShaderCacheEntry(_shader_cache_state, shader_data.hash));
+ 		cd->name = shader_name;
+ 		cd->stage = shader.shader_stage;
+ 
+@@ -1206,9 +1228,6 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
+ 
+ 		MDLibrary *library = nil;
+ 		if (shader_data.library_size > 0) {
+-			ERR_FAIL_COND_V_MSG(mtl_reflection_data.os_min_version > device_properties->os_version,
+-					RDD::ShaderID(),
+-					"Metal shader binary was generated for a newer target OS");
+ 			dispatch_data_t binary = dispatch_data_create(decompressed_code.ptr() + shader_data.source_size, shader_data.library_size, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+ 			library = [MDLibrary newLibraryWithCacheEntry:cd
+ 												   device:device
+@@ -1230,8 +1249,7 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
+ 												 strategy:_shader_load_strategy];
+ 		}
+ 
+-		_shader_cache[shader_data.hash] = cd;
+-		libraries[shader.shader_stage] = library;
++		libraries[shader.shader_stage] = shader_cache_set_entry(shader_data.hash, cd, library);
+ 	}
+ 
+ 	ShaderReflection refl = shader_container->get_shader_reflection();
+@@ -2634,8 +2652,25 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
+ 		delete cb;
+ 	}
+ 
+-	for (KeyValue<SHA256Digest, ShaderCacheEntry *> &kv : _shader_cache) {
+-		memdelete(kv.value);
++	if (_shader_cache_state) {
++		@autoreleasepool {
++			NSMutableArray<MDLibrary *> *pending_libraries = [NSMutableArray new];
++			{
++				MutexLock lock(_shader_cache_state->lock);
++				_shader_cache_state->alive.store(false, std::memory_order_release);
++				for (ShaderCacheEntry *entry : _shader_cache_state->entries) {
++					MDLibrary *lib = entry->library;
++					if (lib != nil) {
++						[pending_libraries addObject:lib];
++					}
++				}
++				_shader_cache_state->cache.clear();
++			}
++			// Wait outside the lock so in-flight async Metal compiles finish before teardown.
++			for (MDLibrary *lib in pending_libraries) {
++				[lib waitForCompletion];
++			}
++		}
+ 	}
+ 
+ 	if (shader_container_format != nullptr) {

@@ -119,6 +119,28 @@ preset added later cannot go unchecked.
   Verify it with the reproduction in `planning/csharp-handle-error-2026-12-22.md`: three errors without the patch,
   none with it. Drop it when upstream checks the handle in both functions.
 
+- **godot-4.6.3-metal-shader-cache-shutdown.patch** (2026-12-24, target `vortex6`) — fixes the macOS
+  Metal cold-cache shutdown SIGSEGV (`EXC_BAD_ACCESS` in `RenderingDeviceDriverMetal::shader_cache_free_entry`
+  on Apple Metal's `MTLCompilerScheduler` background dispatch queue during `exit()`) and backports the
+  `_shader_cache` mutex from [godotengine/godot#120545](https://github.com/godotengine/godot/pull/120545)
+  (issue [#120504](https://github.com/godotengine/godot/issues/120504)). In 4.6.3-stable, `MDImmediateLibrary`
+  launches async `[MTLDevice newLibraryWithSource:options:completionHandler:]` whose ARC block strongly
+  retains `self`, outliving `~RenderingDeviceDriverMetal()`, which previously `memdelete`d every
+  `ShaderCacheEntry` and destroyed `_shader_cache` without waiting for in-flight compiles. Moves cache state
+  and its `Mutex` into a `std::shared_ptr<ShaderCacheState>`, makes `MDLibrary` exclusively own its
+  `ShaderCacheEntry`, and waits on all in-flight `MDImmediateLibrary` compiles outside the lock in
+  `~RenderingDeviceDriverMetal()`. Metal-only (`drivers/metal/`), no binary marker. Drop at Godot 4.8
+  (both fixes ship in `4.8-stable`; `4.7.2-stable` has the destructor wait only).
+
+- **godot-4.6.3-audio-server-finish-playback-leak.patch** (2026-12-24, target `vortex6`) — backport of
+  [godotengine/godot@dfbb674fa5](https://github.com/godotengine/godot/commit/dfbb674fa5)
+  (*"Audio: Fix stream playbacks leaking at exit"*). In `servers/audio/audio_server.cpp`,
+  `AudioServer::finish()` now erases every remaining node in `playback_list` and calls `_cleanup_lists()`
+  after stopping the audio drivers. Without it, any playback still active or in `FADE_OUT_TO_DELETION` when
+  mixing stops leaks its `Ref<AudioStreamPlayback>` (refcount 1) and bus `StringName` (`"Master"`) at
+  `ObjectDB::cleanup()`. Cross-platform (`servers/audio/`), no binary marker. Drop at Godot 4.9 (not in
+  `4.6.3-stable`, `4.7.2-stable`, or `4.8-stable`).
+
 ## Rebuilding the template
 
 **Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of the

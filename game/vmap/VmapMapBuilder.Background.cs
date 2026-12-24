@@ -419,30 +419,44 @@ public static partial class VmapMapBuilder
                 return false;
 
             ApplyStaticBuildFlags();
-            long start = Stopwatch.GetTimestamp();
-            var ordered = _output.OrderedCells;
-            while (_uploadIndex < ordered.Length)
+            // If an ongoing background vertex bake completed between upload slices and its poller called
+            // EditorLightBake.End(), temporarily re-arm cached mode so remaining non-mega cells still build
+            // with baked-light shaders matching earlier cells (CommitStagedWorld will recolor if gen moved).
+            bool rearmCached = _bakeExpected && ActiveAtlas is null && !EditorLightBake.Active;
+            if (rearmCached)
+                EditorLightBake.BeginCached();
+            try
             {
-                ((int X, int Y, int Z) key, Dictionary<string, CellSurface> byStack) = ordered[_uploadIndex++];
-                if (_deferMegaFoldToStepUpload && _stagedMegaPlan is not null)
-                    FoldCellWithMegaBatch(byStack, _stagedMegaPlan, retainPerVertexAlbedo: false);
-                BuildAndAttachCellNode(_stagedRoot, key, byStack, _assets, LitRequested, _stagedLiveCells, _stagedCellNodes);
-                if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs)
-                    return false;
-            }
+                long start = Stopwatch.GetTimestamp();
+                var ordered = _output.OrderedCells;
+                while (_uploadIndex < ordered.Length)
+                {
+                    ((int X, int Y, int Z) key, Dictionary<string, CellSurface> byStack) = ordered[_uploadIndex++];
+                    if (_deferMegaFoldToStepUpload && _stagedMegaPlan is not null)
+                        FoldCellWithMegaBatch(byStack, _stagedMegaPlan, retainPerVertexAlbedo: false);
+                    BuildAndAttachCellNode(_stagedRoot, key, byStack, _assets, LitRequested, _stagedLiveCells, _stagedCellNodes);
+                    if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs)
+                        return false;
+                }
 
-            foreach ((VmapSurface surface, bool isDecor) in _output.PortalSurfaces)
-            {
-                RecordPortalCells(surface, _stagedPortalCellHashes);
-                AppendPortalNodes(_stagedPortalRoot, surface, _assets, decor: isDecor);
+                foreach ((VmapSurface surface, bool isDecor) in _output.PortalSurfaces)
+                {
+                    RecordPortalCells(surface, _stagedPortalCellHashes);
+                    AppendPortalNodes(_stagedPortalRoot, surface, _assets, decor: isDecor);
+                }
+                if (_stagedPortalRoot.GetChildCount() > 0)
+                    _stagedRoot.AddChild(_stagedPortalRoot);
+                else
+                    _stagedPortalRoot.QueueFree();
+                _stagedPortalRoot = null;
+                _output = null;
+                return true;
             }
-            if (_stagedPortalRoot.GetChildCount() > 0)
-                _stagedRoot.AddChild(_stagedPortalRoot);
-            else
-                _stagedPortalRoot.QueueFree();
-            _stagedPortalRoot = null;
-            _output = null;
-            return true;
+            finally
+            {
+                if (rearmCached)
+                    EditorLightBake.End();
+            }
         }
 
         /// <summary>

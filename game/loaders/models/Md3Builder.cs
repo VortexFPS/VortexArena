@@ -913,11 +913,19 @@ public partial class Md3Morph : Node3D
         && s.BlendMode == BaseMaterial3D.BlendModeEnum.Mix
         && s.CullMode == BaseMaterial3D.CullModeEnum.Back
         && s.ShadingMode == BaseMaterial3D.ShadingModeEnum.PerPixel
+        && s.DepthDrawMode == BaseMaterial3D.DepthDrawModeEnum.OpaqueOnly
         && s.Metallic <= 0.001f
         && s.MetallicTexture is null
+        && MathF.Abs(s.MetallicSpecular - 0.5f) <= 0.01f
+        && s.Roughness >= 0.99f
+        && (s.RoughnessTexture is null
+            || s.RoughnessTextureChannel == BaseMaterial3D.TextureChannel.Grayscale
+            || s.RoughnessTextureChannel == BaseMaterial3D.TextureChannel.Green)
         && s.AlbedoColor == Colors.White
         && !s.VertexColorUseAsAlbedo
         && !s.NoDepthTest
+        && !s.DisableAmbientLight
+        && !s.DisableFog
         && s.NextPass is null
         && s.Uv1Scale == Vector3.One
         && s.Uv1Offset == Vector3.Zero
@@ -929,7 +937,11 @@ public partial class Md3Morph : Node3D
         && !s.BacklightEnabled
         && !s.SubsurfScatterEnabled
         && !s.RefractionEnabled
-        && (!s.EmissionEnabled || s.EmissionTexture is not null);
+        && (!s.EmissionEnabled
+            || (s.EmissionTexture is not null
+                && s.Emission == Colors.Black
+                && MathF.Abs(s.EmissionEnergyMultiplier - 1f) <= 0.01f
+                && s.EmissionOperator == BaseMaterial3D.EmissionOperatorEnum.Add));
 
     private static ShaderMaterial WrapStandardMorphMaterial(StandardMaterial3D? source)
     {

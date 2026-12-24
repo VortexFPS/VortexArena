@@ -532,7 +532,16 @@ public sealed partial class EditorController : Node3D
     }
 
     /// <summary>
-    /// Mark derived geometry dirty from outside the controller â€” the console entity commands apply their own
+    /// Advance <see cref="GeometryVersion"/> after a mutation that already applied through <see cref="Session"/>
+    /// (such as replicated or drained ops), preserving <see cref="PickIndex"/>'s O(1) incremental delta fast path.
+    /// </summary>
+    public void BumpSessionGeometryVersion()
+    {
+        GeometryVersion++;
+    }
+
+    /// <summary>
+    /// Mark derived geometry dirty from outside the controller — the console entity commands apply their own
     /// ops and still need the pick index and the world rebuild to follow.
     /// </summary>
     public void BumpGeometryVersion()

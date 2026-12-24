@@ -143,11 +143,13 @@ public sealed partial class WaterRenderer : Node
     private bool _applied;
 
     private int _wCvarVer = int.MinValue;
+    private ulong _lastTickFrame = ulong.MaxValue;
     private bool _cvWaterOn;
     private float _cvResMul = 0.5f, _cvRefract = DpWaterModel.XonoticRefractDistort, _cvReflect = DpWaterModel.DefaultReflectDistort, _cvBias = 1f;
 
     public override void _ExitTree()
     {
+        _lastTickFrame = ulong.MaxValue;
         ActiveRenderedPlanes = 0;
         ActiveMapHasPlanes = false;
         ActiveWaterViewsQuake.Clear();
@@ -277,6 +279,10 @@ public sealed partial class WaterRenderer : Node
 
     public void TickFrame(double delta)
     {
+        ulong frame = Godot.Engine.GetProcessFrames();
+        if (_lastTickFrame == frame)
+            return;
+        _lastTickFrame = frame;
         ActiveWaterViewsQuake.Clear();
         int cver = MenuState.Cvars.ChangeVersion;
         if (cver == 0 || cver != _wCvarVer)

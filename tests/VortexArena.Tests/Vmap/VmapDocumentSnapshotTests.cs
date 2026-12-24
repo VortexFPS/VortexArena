@@ -155,10 +155,40 @@ public sealed class VmapDocumentSnapshotTests
     public void SurfaceSnapshotCaptureForCells_MatchesFullDocumentBuildSurfacesForCells_IncludingCrossCellOcclusion()
     {
         var doc = new VmapDocument();
-        // Target brush inside cell (0,0,0) touching x = 512 boundary.
-        doc.Brushes.Add(MakeBox(new Vector3(448f, 0f, 0f), new Vector3(512f, 128f, 128f), "textures/base/wall", id: 1));
+        // Target brush inside cell (0,0,0) touching x = 512 boundary, with a blend-mapped top face.
+        VmapBrush targetBrush = MakeBox(new Vector3(448f, 0f, 0f), new Vector3(512f, 128f, 128f), "textures/base/wall", id: 1);
+        targetBrush.Faces[4].BlendMapId = 1;
+        targetBrush.Faces[4].Layers.Add(new VmapFaceLayer
+        {
+            Material = "textures/base/moss",
+            Projection = VmapTexProjection.AxialFor(Vector3.UnitZ),
+            Blend = VmapBlend.Vertex,
+            WeightChannel = 0,
+        });
+        doc.Brushes.Add(targetBrush);
+        doc.BlendMaps.Add(new VmapBlendMap
+        {
+            Id = 1,
+            Width = 2,
+            Height = 2,
+            UnitsPerTexel = 32f,
+            Texels = new byte[] { 255, 0, 0, 255, 128, 0, 0, 255, 64, 0, 0, 255, 0, 0, 0, 255 },
+        });
         // Occluder neighbor in adjacent cell (1,0,0) flush against x = 512 (must still cull brush 1's +X face).
         doc.Brushes.Add(MakeBox(new Vector3(512f, 0f, 0f), new Vector3(576f, 128f, 128f), "textures/base/wall", id: 2));
+        // Visible patch inside cell (0,0,0) and distant excluded patch in cell (8,0,0).
+        var nearPatch = new VmapPatch { Id = 1, Material = "textures/base/arch", Width = 3, Height = 3 };
+        var farPatch = new VmapPatch { Id = 2, Material = "textures/base/arch", Width = 3, Height = 3 };
+        for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+        {
+            nearPatch.Controls.Add(new Vector3(64f + c * 32f, 64f + r * 32f, 48f));
+            nearPatch.ControlUvs.Add(new Vector2(c * 0.5f, r * 0.5f));
+            farPatch.Controls.Add(new Vector3(4096f + c * 32f, 64f + r * 32f, 48f));
+            farPatch.ControlUvs.Add(new Vector2(c * 0.5f, r * 0.5f));
+        }
+        doc.Patches.Add(nearPatch);
+        doc.Patches.Add(farPatch);
         // Far unrelated brushes in distant cells (must be excluded by CaptureForCells).
         for (int i = 0; i < 40; i++)
         {
@@ -187,6 +217,9 @@ public sealed class VmapDocumentSnapshotTests
 
         VmapDocument hydrated = scopedSnap.Hydrate();
         VmapDocument incHydrated = incCap.Result!.Hydrate();
+        Assert.Single(incHydrated.Patches);
+        Assert.Equal(1, incHydrated.Patches[0].Id);
+        Assert.Single(incHydrated.BlendMaps);
         var expected = VmapGeometryBuilder.BuildSurfacesForCells(doc, options, targetCells, cellSize);
         var actual = VmapGeometryBuilder.BuildSurfacesForCells(hydrated, options, targetCells, cellSize);
         var incActual = VmapGeometryBuilder.BuildSurfacesForCells(incHydrated, options, targetCells, cellSize);
@@ -196,11 +229,18 @@ public sealed class VmapDocumentSnapshotTests
         for (int i = 0; i < expected.Count; i++)
         {
             Assert.Equal(expected[i].Material, actual[i].Material);
-            Assert.Equal(expected[i].Positions.Count, actual[i].Positions.Count);
-            Assert.Equal(expected[i].Indices.Count, actual[i].Indices.Count);
+            Assert.Equal(expected[i].Positions, actual[i].Positions);
+            Assert.Equal(expected[i].Normals, actual[i].Normals);
+            Assert.Equal(expected[i].Uvs, actual[i].Uvs);
+            Assert.Equal(expected[i].BlendUvs, actual[i].BlendUvs);
+            Assert.Equal(expected[i].Indices, actual[i].Indices);
+
             Assert.Equal(expected[i].Material, incActual[i].Material);
-            Assert.Equal(expected[i].Positions.Count, incActual[i].Positions.Count);
-            Assert.Equal(expected[i].Indices.Count, incActual[i].Indices.Count);
+            Assert.Equal(expected[i].Positions, incActual[i].Positions);
+            Assert.Equal(expected[i].Normals, incActual[i].Normals);
+            Assert.Equal(expected[i].Uvs, incActual[i].Uvs);
+            Assert.Equal(expected[i].BlendUvs, incActual[i].BlendUvs);
+            Assert.Equal(expected[i].Indices, incActual[i].Indices);
         }
 
         // Mutate a distant brush into cell (0,0,0) WITHOUT refreshing CachedBounds to verify PlaneHash invalidation.
@@ -656,6 +696,12 @@ public sealed class VmapDocumentSnapshotTests
         Assert.True(session.Apply(new TranslateBrushesOp(new[] { 3 }, new Vector3(0f, 0f, 16f))));
         AssertParity(++ver);
         Assert.Equal(88888, VmapPicking.Pick(bound, new Vector3(160f, 32f, 350f), -Vector3.UnitZ).Selection.BrushId);
+
+        // 8. NotifyExternalMutation alone must still force EnsureBuilt to refresh even when called with the SAME version.
+        doc.Brushes[1] = MakeBox(new Vector3(128f, 0f, 224f), new Vector3(192f, 64f, 288f), "textures/base/wall", id: 77777);
+        bound.NotifyExternalMutation();
+        bound.EnsureBuilt(doc, ver);
+        Assert.Equal(77777, VmapPicking.Pick(bound, new Vector3(160f, 32f, 350f), -Vector3.UnitZ).Selection.BrushId);
     }
 
     [Fact]

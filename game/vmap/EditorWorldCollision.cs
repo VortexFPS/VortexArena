@@ -77,6 +77,7 @@ public static class EditorWorldCollision
         if (syncedBlockSize != blocks.BlockSize)
         {
             world.ClearChunkBrushes();
+            updated += Math.Max(1, syncedChunkVersions.Count);
             syncedChunkVersions.Clear();
             syncedBlockSize = blocks.BlockSize;
         }

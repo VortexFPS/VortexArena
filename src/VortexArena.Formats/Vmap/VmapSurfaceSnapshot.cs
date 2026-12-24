@@ -726,6 +726,7 @@ public sealed class VmapSurfaceSnapshot
                 }
                 _snapFaceIdx = fi;
                 _snapExtraIdx = ei;
+                remaining -= (end - _cursor);
                 _cursor = end;
                 if (_cursor < count)
                     return false;
@@ -737,7 +738,6 @@ public sealed class VmapSurfaceSnapshot
                     return true;
                 }
 
-                remaining -= (end - _cursor);
                 BeginPatchAndBlendPhase();
                 if (_result is not null || remaining <= 0)
                     return _result is not null;

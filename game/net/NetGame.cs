@@ -10982,7 +10982,7 @@ public sealed partial class NetGame : Node3D
         if (op is VortexArena.Formats.Vmap.PaintBlendOp or VortexArena.Formats.Vmap.SetBlendRegionOp)
             _editor.BumpBlendVersion();
         else if (session.LastTransitionTouchedBrushes)
-            _editor.BumpGeometryVersion();
+            _editor.BumpSessionGeometryVersion();
         RefreshEditorWorld();
     }
 
@@ -11003,7 +11003,7 @@ public sealed partial class NetGame : Node3D
         // Only bump GeometryVersion if a drained op actually touched brush/patch/entity geometry; pure
         // block ops bump doc.Blocks.BlockVersion and update only dirty block chunks.
         if (session.GeometryVersion != geomBefore)
-            _editor.BumpGeometryVersion();
+            _editor.BumpSessionGeometryVersion();
         RefreshEditorWorld();
     }
 
@@ -11194,6 +11194,7 @@ public sealed partial class NetGame : Node3D
                 _pendingAtlas = null;
                 _pendingAtlasAlbedos = null;
                 _atlasLuxelOverride = 0f;
+                Vmap.EditorLightBake.DiscardCapture();
                 Vmap.VmapMapBuilder.UploadLightmapAtlas(null);
                 if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
                     _editorLights.QueueFree();
@@ -11550,6 +11551,7 @@ public sealed partial class NetGame : Node3D
             _pendingTrace = null;
             _pendingTraceSnapshot = null;
             Vmap.EditorLightBake.Deferred = false;
+            Vmap.EditorLightBake.DiscardCapture();
             Vmap.EditorLightBake.End();
         }
     }
@@ -11680,7 +11682,6 @@ public sealed partial class NetGame : Node3D
                         float luxelSize = _atlasLuxelOverride > 0f
                             ? _atlasLuxelOverride
                             : Vmap.EditorLighting.LightmapLuxelSize(Menu.MenuState.Cvars);
-                        _atlasLuxelOverride = 0f;
 
                         _pendingAtlas = VmapLightmapAtlas.BuildCharts(_editor.Document!, surfaceOptions, luxelSize);
                         _pendingAtlasAlbedos = CollectChartAlbedos(_editor.Document!, _pendingAtlas, _assets.Assets);
@@ -11793,6 +11794,7 @@ public sealed partial class NetGame : Node3D
         {
             _atlasBakePending = false;
             _bakeAtlasNextBuild = false;
+            _atlasLuxelOverride = 0f;
             _bakeClock = Time.GetTicksMsec();
             Vmap.EditorShadowTrace.ShadowSnapshot? snap = _pendingTraceSnapshot;
             _pendingTraceSnapshot = null;
@@ -11941,12 +11943,14 @@ public sealed partial class NetGame : Node3D
         }
         if (Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars))
         {
+            CancelBackgroundWorldBuild();
             Vmap.EditorLightBake.Cancel();
             _bakeAtlasNextBuild = true;
             _editorMapVersion = -1;
             VortexArena.Common.Diagnostics.Log.Info("editor_rebake: recomputing lightmap atlas (traced shadows + dirt + bounce)...");
             return;
         }
+        CancelBackgroundWorldBuild();
         _bakeShadowsNextBuild = true;
         _editorMapVersion = -1;      // force the next RefreshEditorWorld to rebuild
         VortexArena.Common.Diagnostics.Log.Info("editor_rebake: recomputing lighting (traced shadows + dirt + bounce)...");
@@ -11986,6 +11990,7 @@ public sealed partial class NetGame : Node3D
         }
 
         Menu.MenuState.Cvars?.Set(Vmap.EditorLighting.CvarLightmapAtlas, "1");
+        CancelBackgroundWorldBuild();
         Vmap.EditorLightBake.Cancel();
         _bakeAtlasNextBuild = true;
         _editorMapVersion = -1;

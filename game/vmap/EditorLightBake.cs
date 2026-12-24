@@ -521,6 +521,14 @@ public static class EditorLightBake
     /// <see cref="Capture"/> for every vertex of the finished build.</summary>
     public static void CaptureLater(Action<SampleSet> capture) => _capture = capture;
 
+    /// <summary>Release any staged deferred capture buffers (e.g. when a staged world build is canceled before
+    /// launching <see cref="RunBackground"/>) so large SampleSets and cell closures are not retained statically.</summary>
+    public static void DiscardCapture()
+    {
+        Captured = null;
+        _capture = null;
+    }
+
     /// <summary>
     /// True while the world has no light of its own yet, because its first bake still runs. The world shader then
     /// shows plain textures at full light instead of black. It ends when that bake has been put on the world.
@@ -620,7 +628,7 @@ public static class EditorLightBake
 
         Dictionary<(int BrushId, int FaceIndex), Color> chartAlbedos =
             ResolveChartAlbedos(doc, atlas, albedoLookup);
-        float range = BakeAtlasCore(atlas, chartAlbedos, trackProgress: false);
+        float range = BakeAtlasCore(atlas, chartAlbedos, trackProgress: false, checkCancel: false);
         lock (_publishGate)
             EncodeRange = range;
         return atlas;
@@ -667,6 +675,7 @@ public static class EditorLightBake
         CapturedUnique = totalLuxels;
         _phase = "direct";
 
+        bool workerDecremented = false;
         try
         {
             float bakedRange = EncodeRange;
@@ -678,8 +687,12 @@ public static class EditorLightBake
                     bakedRange = BakeAtlasCore(atlas, chartAlbedos, trackProgress: true);
             }).ConfigureAwait(false);
 
+            // Decrement _activeWorkers INSIDE _publishGate right before publishing _finished so main-thread
+            // pollers calling End() on BakeFinished see BakeRunning == false atomically with no start/cancel window.
             lock (_publishGate)
             {
+                Interlocked.Decrement(ref _activeWorkers);
+                workerDecremented = true;
                 if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
                 {
                     EncodeRange = bakedRange;
@@ -690,7 +703,8 @@ public static class EditorLightBake
         }
         finally
         {
-            Interlocked.Decrement(ref _activeWorkers);
+            if (!workerDecremented)
+                Interlocked.Decrement(ref _activeWorkers);
         }
     }
 
@@ -729,7 +743,8 @@ public static class EditorLightBake
     private static float BakeAtlasCore(
         VmapLightmapAtlas atlas,
         IReadOnlyDictionary<(int BrushId, int FaceIndex), Color>? chartAlbedos,
-        bool trackProgress)
+        bool trackProgress,
+        bool checkCancel = true)
     {
         VmapLightmapChart[] ordered = atlas.GetOrderedCharts();
         if (ordered.Length == 0)
@@ -745,7 +760,7 @@ public static class EditorLightBake
         _phase = "direct";
         RunBudgeted(ordered.Length, c =>
         {
-            if (Volatile.Read(ref _cancel) != 0)
+            if (checkCancel && Volatile.Read(ref _cancel) != 0)
                 return;
 
             VmapLightmapChart chart = ordered[c];
@@ -763,7 +778,7 @@ public static class EditorLightBake
                 : _greyAlbedo;
             float bounceAreaScale = Math.Clamp(chart.LuxelArea / baseLuxelArea, 0.01f, 64f);
 
-            for (int ly = 0; ly < h && Volatile.Read(ref _cancel) == 0; ly++)
+            for (int ly = 0; ly < h && (!checkCancel || Volatile.Read(ref _cancel) == 0); ly++)
             {
                 int row = ly * w;
                 for (int lx = 0; lx < w; lx++)
@@ -789,7 +804,7 @@ public static class EditorLightBake
                 Interlocked.Add(ref _progress, count);
         });
 
-        if (Volatile.Read(ref _cancel) != 0)
+        if (checkCancel && Volatile.Read(ref _cancel) != 0)
             return EncodeRange;
 
         // Pass 2: Multi-bounce radiosity gather scaled by each luxel's dirt factor.
@@ -798,7 +813,7 @@ public static class EditorLightBake
         {
             RunBudgeted(ordered.Length, c =>
             {
-                if (Volatile.Read(ref _cancel) != 0)
+                if (checkCancel && Volatile.Read(ref _cancel) != 0)
                     return;
 
                 VmapLightmapChart chart = ordered[c];
@@ -807,7 +822,7 @@ public static class EditorLightBake
                 NVec3[] lights = chartLights[c];
                 float[] dirts = chartDirts[c];
 
-                for (int ly = 0; ly < h && Volatile.Read(ref _cancel) == 0; ly++)
+                for (int ly = 0; ly < h && (!checkCancel || Volatile.Read(ref _cancel) == 0); ly++)
                 {
                     int row = ly * w;
                     for (int lx = 0; lx < w; lx++)
@@ -831,7 +846,7 @@ public static class EditorLightBake
             Interlocked.Add(ref _progress, total);
         }
 
-        if (Volatile.Read(ref _cancel) != 0)
+        if (checkCancel && Volatile.Read(ref _cancel) != 0)
             return EncodeRange;
 
         // Pass 3: Chart-local buried/seam luxel repair (never crosses walls into neighboring faces).
@@ -963,6 +978,7 @@ public static class EditorLightBake
             Volatile.Write(ref _finished, 0);
             Interlocked.Exchange(ref _finishedAtlas, null);
         }
+        DiscardCapture();
         if (!wait || !BakeRunning)
             return;
         for (int i = 0; i < 100 && BakeRunning; i++)
@@ -1002,6 +1018,7 @@ public static class EditorLightBake
         ProgressTotal = 0;
         _phase = "direct";
 
+        bool workerDecremented = false;
         try
         {
             NVec3[] pos = [], nrm = [], geo = [];
@@ -1083,31 +1100,41 @@ public static class EditorLightBake
             // Publish only a COMPLETE, uncancelled bake atomically as an immutable snapshot so concurrent
             // ResampleColors() workers never observe a half-populated or concurrently-cleared dictionary.
             _phase = "finalize";
+            BakeCacheSnapshot? snap = null;
+            float bakedRange = EncodeRange;
             if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
             {
                 FillBlackSamples(pos, result, buried);
                 if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
                 {
-                    float bakedRange = MeasureEncodeRange(result);
-                    var snap = new BakeCacheSnapshot(pos.Length, pos.Length / 4 + 1);
+                    bakedRange = MeasureEncodeRange(result);
+                    var builtSnap = new BakeCacheSnapshot(pos.Length, pos.Length / 4 + 1);
                     for (int i = 0; i < pos.Length && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen; i++)
-                        snap.Add(pos[i], result[i], dirs[i]);
-                    lock (_publishGate)
-                    {
-                        if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
-                        {
-                            EncodeRange = bakedRange;
-                            Volatile.Write(ref _publishedCache, snap);
-                            Interlocked.Increment(ref _publishedCacheGen);
-                            Volatile.Write(ref _finished, 1);
-                        }
-                    }
+                        builtSnap.Add(pos[i], result[i], dirs[i]);
+                    if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                        snap = builtSnap;
+                }
+            }
+
+            // Decrement _activeWorkers INSIDE _publishGate right before publishing _finished so main-thread
+            // pollers calling End() on BakeFinished see BakeRunning == false atomically with no start/cancel window.
+            lock (_publishGate)
+            {
+                Interlocked.Decrement(ref _activeWorkers);
+                workerDecremented = true;
+                if (snap is not null && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                {
+                    EncodeRange = bakedRange;
+                    Volatile.Write(ref _publishedCache, snap);
+                    Interlocked.Increment(ref _publishedCacheGen);
+                    Volatile.Write(ref _finished, 1);
                 }
             }
         }
         finally
         {
-            Interlocked.Decrement(ref _activeWorkers);
+            if (!workerDecremented)
+                Interlocked.Decrement(ref _activeWorkers);
         }
     }
 

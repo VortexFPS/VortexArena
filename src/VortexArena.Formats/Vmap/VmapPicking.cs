@@ -180,6 +180,7 @@ public sealed class VmapPickIndex
     private bool _includedTools;
     private int _hiddenStamp;
     private int _visStamp = -1;
+    private bool _externalDirty;
 
     /// <summary>
     /// Inline model indices hidden by the gametype filter. Assign, then call <see cref="Invalidate"/>.
@@ -201,8 +202,9 @@ public sealed class VmapPickIndex
     /// <summary>
     /// Bind the active <see cref="VmapEditSession"/> so small brush-only edits (1–16 creates, in-place moves/drags,
     /// or tail undos) patch <see cref="Entries"/>, flat bounds, and the cell grid in O(k) instead of hashing all
-    /// brushes on every edit. Any out-of-band document mutation, middle removal, patch/entity edit, or visibility
-    /// change transparently falls back to a full scan.
+    /// brushes on every edit. Callers that mutate the bound document directly outside <paramref name="session"/>
+    /// must invoke <see cref="NotifyExternalMutation"/> (or <see cref="Invalidate"/>); middle removals, patch/entity
+    /// edits, and visibility changes transparently fall back to a full scan.
     /// </summary>
     public void BindSession(VmapEditSession? session)
     {
@@ -292,8 +294,23 @@ public sealed class VmapPickIndex
 
         foreach (int id in _deltaBrushIds)
         {
-            VmapBrush? live = doc.FindBrush(id);
             bool hadEntry = _brushIdToEntryIndex.TryGetValue(id, out int entryIdx);
+            // O(1) fast check for single-brush tail pop (e.g. Undo of CreateBoxBrushOp): avoid calling
+            // doc.FindBrush(id) on a known-removed tail brush, which would otherwise trigger FindBrush's
+            // linear negative-miss safety scan over all brushes.
+            if (hadEntry
+                && newBrushCount == _lastDocBrushCount - 1
+                && _deltaBrushIds.Count == 1
+                && (uint)entryIdx < (uint)_entries.Count
+                && ReferenceEquals(_lastTailDocBrush, _entries[entryIdx].Brush)
+                && (newBrushCount == 0 || !ReferenceEquals(doc.Brushes[newBrushCount - 1], _lastTailDocBrush)))
+            {
+                removedFromDoc++;
+                entryRemovals.Add(entryIdx);
+                continue;
+            }
+
+            VmapBrush? live = doc.FindBrush(id);
             if (live is null)
             {
                 removedFromDoc++;
@@ -461,7 +478,7 @@ public sealed class VmapPickIndex
         // would reuse a stale index. The visibility object carries a monotonic version instead, which is why
         // it is the one new axes key on.
         int visStamp = Visibility?.Version ?? 0;
-        if (Version == version && ReferenceEquals(_doc, doc) && _includedTools == includeToolBrushes
+        if (!_externalDirty && Version == version && ReferenceEquals(_doc, doc) && _includedTools == includeToolBrushes
             && _hiddenStamp == HiddenSubmodels.Count && _visStamp == visStamp)
             return;
 
@@ -723,6 +740,7 @@ public sealed class VmapPickIndex
         CaptureDocBrushAnchors(doc);
         _deltaBrushIds.Clear();
         _deltaNeedsFull = false;
+        _externalDirty = false;
         if (uniqueIds && _boundSession is not null && ReferenceEquals(_boundSession.Document, doc))
         {
             _syncedSessionGeomVersion = _boundSession.GeometryVersion;
@@ -818,9 +836,11 @@ public sealed class VmapPickIndex
     public bool IncludesToolBrushes => _includedTools;
 
     /// <summary>Signal that the document was mutated outside the bound <see cref="VmapEditSession"/> so the
-    /// next <see cref="EnsureBuilt"/> performs a full scan instead of an incremental delta patch.</summary>
+    /// next <see cref="EnsureBuilt"/> performs a full scan instead of an incremental delta patch (even if the
+    /// caller passes the same <see cref="Version"/>).</summary>
     public void NotifyExternalMutation()
     {
+        _externalDirty = true;
         _deltaReady = false;
         _deltaNeedsFull = true;
         _deltaBrushIds.Clear();

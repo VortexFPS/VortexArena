@@ -30,7 +30,8 @@ public static partial class VmapMapBuilder
     {
         private sealed record WorkerOutput(
             ((int X, int Y, int Z) Key, Dictionary<string, CellSurface> ByStack)[] OrderedCells,
-            List<(VmapSurface Surface, bool IsDecor)> PortalSurfaces,
+            List<(VmapSurface Surface, bool IsDecor, int Submodel, VmapEntity? Owner)> PortalSurfaces,
+            IReadOnlyList<VmapSurface> Surfaces,
             EditorShadowTrace? ShadowTrace,
             bool ColorsPrecomputed,
             int SampledBakeGen);
@@ -49,8 +50,8 @@ public static partial class VmapMapBuilder
         private EditorShadowTrace? _shadowTrace;
         private Node3D? _stagedRoot;
         private Node3D? _stagedPortalRoot;
-        private List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)>? _stagedLiveCells;
-        private Dictionary<(int X, int Y, int Z), MeshInstance3D>? _stagedCellNodes;
+        private List<((int X, int Y, int Z) Key, CellPart Part)>? _stagedLiveCells;
+        private Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>? _stagedCellNodes;
         private Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? _stagedPortalCellHashes;
         private EditorWorldMegaBatch.Plan? _stagedMegaPlan;
         private bool _deferMegaFoldToStepUpload;
@@ -98,6 +99,11 @@ public static partial class VmapMapBuilder
                 BlendAtlasPageSize = _blendPageSize,
                 LightmapAtlas = ActiveAtlas,
             };
+            // The snapshot holds the openings too: they are drawn apart, and still cast shadows.
+            var openings = new SortedDictionary<int, VmapEntity>();
+            foreach ((int submodel, VmapEntity owner) in Openings(doc, options))
+                openings[submodel] = owner.Clone();
+            VmapSurfaceOptions worldOptions = WithoutOpenings(doc, workerOptions, openings);
 
             CancellationToken token = _cts.Token;
             _workerTask = Task.Run<WorkerOutput?>(() =>
@@ -107,11 +113,11 @@ public static partial class VmapMapBuilder
                     token.ThrowIfCancellationRequested();
                     VmapDocument snapshot = surfaceSnapshot.Hydrate(token);
                     token.ThrowIfCancellationRequested();
-                    IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(snapshot, workerOptions);
+                    IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(snapshot, worldOptions);
                     token.ThrowIfCancellationRequested();
 
                     var cells = new Dictionary<(int X, int Y, int Z), Dictionary<string, CellSurface>>();
-                    var portalSurfaces = new List<(VmapSurface Surface, bool IsDecor)>();
+                    var portalSurfaces = new List<(VmapSurface Surface, bool IsDecor, int Submodel, VmapEntity? Owner)>();
                     Func<VmapSurface, CellSurface> createCell = static s =>
                         new CellSurface(s.Material, s.StackKey, s.ExtraLayers, s.BlendAtlasPage, s.LightmapAtlasPage);
                     Action<CellSurface, VmapSurface, int, int, int> addTriangle = bakeExpected
@@ -130,16 +136,24 @@ public static partial class VmapMapBuilder
                             continue;
                         if (IsPortalCameraShader(assets, surface.Material))
                         {
-                            portalSurfaces.Add((surface, false));
+                            portalSurfaces.Add((surface, false, 0, null));
                             continue;
                         }
                         if (IsWarpzoneDecorShader(assets, surface.Material))
                         {
-                            portalSurfaces.Add((surface, true));
+                            portalSurfaces.Add((surface, true, 0, null));
                             continue;
                         }
 
                         VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
+                    }
+                    snapshot.Entities.AddRange(openings.Values);
+                    foreach (var (surface, portal, decor, submodel, owner) in OpeningSurfaces(snapshot, openings, worldOptions, assets))
+                    {
+                        if (portal)
+                            portalSurfaces.Add((surface, decor, submodel, owner));
+                        else
+                            VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
                     }
 
                     token.ThrowIfCancellationRequested();
@@ -214,7 +228,7 @@ public static partial class VmapMapBuilder
                         .Select(k => (k, cells[k]))
                         .ToArray();
 
-                    return new WorkerOutput(ordered, portalSurfaces, shadowTrace, colorsPrecomputed, sampledBakeGen);
+                    return new WorkerOutput(ordered, portalSurfaces, surfaces, shadowTrace, colorsPrecomputed, sampledBakeGen);
                 }
                 catch (OperationCanceledException)
                 {
@@ -400,8 +414,8 @@ public static partial class VmapMapBuilder
 
             _stagedRoot = new Node3D { Name = "VmapWorld" };
             _stagedPortalRoot = new Node3D { Name = "Portals" };
-            _stagedLiveCells = new List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)>(output.OrderedCells.Length);
-            _stagedCellNodes = new Dictionary<(int X, int Y, int Z), MeshInstance3D>(output.OrderedCells.Length);
+            _stagedLiveCells = new List<((int X, int Y, int Z) Key, CellPart Part)>(output.OrderedCells.Length);
+            _stagedCellNodes = new Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>(output.OrderedCells.Length);
             _stagedPortalCellHashes = new Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>();
             _uploadIndex = 0;
             _prepared = true;
@@ -439,16 +453,18 @@ public static partial class VmapMapBuilder
                         return false;
                 }
 
-                foreach ((VmapSurface surface, bool isDecor) in _output.PortalSurfaces)
+                foreach ((VmapSurface surface, bool isDecor, int submodel, VmapEntity? owner) in _output.PortalSurfaces)
                 {
                     RecordPortalCells(surface, _stagedPortalCellHashes);
-                    AppendPortalNodes(_stagedPortalRoot, surface, _assets, decor: isDecor);
+                    AppendPortalNodes(_stagedPortalRoot, surface, _assets, isDecor, submodel, owner);
                 }
                 if (_stagedPortalRoot.GetChildCount() > 0)
                     _stagedRoot.AddChild(_stagedPortalRoot);
                 else
                     _stagedPortalRoot.QueueFree();
                 _stagedPortalRoot = null;
+                if (VmapLiquids.Volumes(Document, _assets, _output.Surfaces) is { } liquids)
+                    _stagedRoot.AddChild(liquids);
                 _output = null;
                 return true;
             }
@@ -471,6 +487,7 @@ public static partial class VmapMapBuilder
             LiveCells.Clear();
             LiveCells.AddRange(_stagedLiveCells);
             _liveCellNodes.Clear();
+            _coveredVisible = true;
             foreach (var kv in _stagedCellNodes)
                 _liveCellNodes[kv.Key] = kv.Value;
             _livePortalCellHashes.Clear();
@@ -560,8 +577,8 @@ public static partial class VmapMapBuilder
         private bool _prepared;
         private int _sampledBakeGen;
         private Node3D? _stagedRoot;
-        private List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)>? _stagedLiveCells;
-        private Dictionary<(int X, int Y, int Z), MeshInstance3D>? _stagedCellNodes;
+        private List<((int X, int Y, int Z) Key, CellPart Part)>? _stagedLiveCells;
+        private Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>? _stagedCellNodes;
         private int _uploadIndex;
         private bool _canceled;
 
@@ -675,6 +692,8 @@ public static partial class VmapMapBuilder
                             newPortalHashes ??= new Dictionary<(int X, int Y, int Z), (int, ulong)>();
                             RecordPortalCells(surfaces[i], newPortalHashes);
                         }
+                        if (VmapLiquids.KindOf(assets, mat) != LiquidKind.None)
+                            return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0);
                     }
                     if (newPortalHashes is not null || oldPortalHashes.Count > 0)
                     {
@@ -928,8 +947,8 @@ public static partial class VmapMapBuilder
 
                 _output = output;
                 _stagedRoot = new Node3D { Name = "VmapDirtyStage" };
-                _stagedLiveCells = new List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)>(output.OrderedCells.Length);
-                _stagedCellNodes = new Dictionary<(int X, int Y, int Z), MeshInstance3D>(output.OrderedCells.Length);
+                _stagedLiveCells = new List<((int X, int Y, int Z) Key, CellPart Part)>(output.OrderedCells.Length);
+                _stagedCellNodes = new Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>(output.OrderedCells.Length);
                 _uploadIndex = 0;
                 _prepared = true;
             }
@@ -962,10 +981,10 @@ public static partial class VmapMapBuilder
                 // Atomically swap staged dirty cell nodes onto the live world root.
                 foreach ((int X, int Y, int Z) key in _dirtyCells)
                 {
-                    if (_liveCellNodes.Remove(key, out MeshInstance3D? oldNode) && GodotObject.IsInstanceValid(oldNode))
+                    if (_liveCellNodes.Remove(key, out var old) && GodotObject.IsInstanceValid(old.Node))
                     {
-                        worldRoot.RemoveChild(oldNode);
-                        oldNode.QueueFree();
+                        worldRoot.RemoveChild(old.Node);
+                        old.Node.QueueFree();
                     }
                 }
                 int doneBeforeSwap = RecolorRemaining > 0 ? Math.Max(0, LiveCells.Count - RecolorRemaining) : 0;
@@ -982,10 +1001,10 @@ public static partial class VmapMapBuilder
 
                 LiveCells.RemoveAll(entry => _dirtyCells.Contains(entry.Key));
 
-                foreach (KeyValuePair<(int X, int Y, int Z), MeshInstance3D> kv in _stagedCellNodes)
+                foreach (KeyValuePair<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)> kv in _stagedCellNodes)
                 {
-                    _stagedRoot.RemoveChild(kv.Value);
-                    worldRoot.AddChild(kv.Value);
+                    _stagedRoot.RemoveChild(kv.Value.Node);
+                    worldRoot.AddChild(kv.Value.Node);
                     _liveCellNodes[kv.Key] = kv.Value;
                 }
                 int addedCount = _stagedLiveCells.Count;

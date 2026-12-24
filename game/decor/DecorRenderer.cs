@@ -192,7 +192,10 @@ public sealed partial class DecorRenderer : Node3D
 
     public override void _ExitTree()
     {
+        CancelBuild();
+        _picture.Shading?.Cancel();
         RestoreAtmosphere();
+        VmapMapBuilder.ShowCoveredFaces(true);
     }
 
     // =============================================================================================
@@ -279,7 +282,7 @@ public sealed partial class DecorRenderer : Node3D
         var config = lightingFor(solution);
 
         // The map's lighting settings can change while a preview is being prepared.
-        bool surroundings = enhanced && EnhancedShadows.Forward && !config.PreserveOriginalMapLights;
+        bool surroundings = MirrorsRooms(lighting) && !config.PreserveOriginalMapLights;
         if (prepared is null || !ReferenceEquals(prepared.Solution, solution) || prepared.Lighting != lighting ||
             surroundings && !prepared.HasSurroundings)
             prepared = Prepared.Build(solution, doc, lighting, surroundings, baked);
@@ -311,6 +314,15 @@ public sealed partial class DecorRenderer : Node3D
         var skins = prepared.Skins;
         if (overFrames && _assets is { } assets)
         {
+            // Keep Shader creation on the main thread when the editor's load-time PSO warm did not already run.
+            if (!_shadersWarmed)
+            {
+                foreach (var shader in (ReadOnlySpan<Shader>)[EditorDecorShader.FixedLitInstance, EditorDecorShader.LitInstance,
+                    EditorDecorShader.DoubleSidedLitInstance, EditorDecorShader.TranslucentGlassInstance,
+                    EditorDecorShader.CutoutShadowInstance, ContactShadowShader, ScatterShadowShader, AirShader])
+                    shader.GetShaderUniformList();
+                _shadersWarmed = true;
+            }
             string skyId = _lightingConfig.SkyId ?? "";
             bool wantsSky = _compareState.UsesThemeAtmosphere && skyId.Length != 0 && !_skyCache.ContainsKey(skyId);
             var files = Task.Run(() => LoadFiles(prepared, assets, wantsSky ? skyId : null));
@@ -319,7 +331,7 @@ public sealed partial class DecorRenderer : Node3D
             if (files.Exception is { } problem)
                 GD.Print($"[Decor] could not load theme files ahead: {problem.InnerException?.Message}");
             else if (wantsSky)
-                _skyCache[skyId] = files.Result;
+                _skyCache[skyId] = files.Result is { } preparedSky ? SkyboxLoader.BuildFromPrepared(preparedSky) : null;
             yield return true;
         }
         if (prepared.Contact is { } contact)
@@ -352,25 +364,33 @@ public sealed partial class DecorRenderer : Node3D
                 ShowSurroundings(prepared);
             yield return true;
         }
+        foreach (var mat in _surfaceMaterials) LightSurface(mat);
         if (skins.Length > 0) BuildContactShadows();
+        // Every switch of a material is set now, so it can get the shader for exactly those.
+        if (_compareState.ActiveMode == DecorCompareMode.Decorated)
+            using (LoadTimeline.Phase("decor.shaders"))
+                for (int i = 0; i < _activeMaterials.Count; i++)
+                {
+                    int known = EditorDecorShader.ExactCount;
+                    EditorDecorShader.ApplyDiagnosticOverlay(_activeMaterials[i], EditorDecorOverlayMode.None, Colors.White,
+                        _cutawayEnabled, _cutawayYMax);
+                    if (EditorDecorShader.ExactCount != known) yield return true;
+                }
+        GD.Print($"[Decor] {_activeMaterials.Count} materials, {EditorDecorShader.ExactCount} shaders");
         if (_compareState.UsesThemeAtmosphere) SkyOf(_lightingConfig);
         yield return true;
     }
 
-    /// <summary>Prepare the theme's textures, patterns, shaders and sky on a worker, into the caches the steps use.</summary>
-    private static Sky? LoadFiles(Prepared prepared, AssetSystem assets, string? skyId)
+    /// <summary>Whether a map with these settings mirrors its rooms in what shines. Fast does not.</summary>
+    internal static bool MirrorsRooms(MapLighting lighting) =>
+        lighting.Path == LightingPath.Enhanced && lighting.Quality > 0 && EnhancedShadows.Forward;
+
+    /// <summary>Prepare the theme's textures, patterns and sky faces on a worker, into the caches the steps use.</summary>
+    private static SkyboxLoader.PreparedFaces? LoadFiles(Prepared prepared, AssetSystem assets, string? skyId)
     {
         foreach (var set in prepared.Materials.Keys) MaterialMapsOf(set, prepared);
         LoadSurfaces(prepared);
         WeatherAtlas();
-        // The first theme of a session compiles shaders if the editor's load-time PSO warm did not already run.
-        if (!_shadersWarmed)
-        {
-            foreach (var shader in (ReadOnlySpan<Shader>)[EditorDecorShader.FixedLitInstance, EditorDecorShader.LitInstance,
-                EditorDecorShader.DoubleSidedLitInstance, EditorDecorShader.TranslucentGlassInstance,
-                EditorDecorShader.CutoutShadowInstance, ContactShadowShader, ScatterShadowShader, AirShader])
-                shader.GetShaderUniformList();
-        }
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var batch in prepared.Kits.Batches) names.Add(batch.MaterialName ?? "");
         foreach (var run in prepared.Solution.Surfaces)
@@ -382,7 +402,7 @@ public sealed partial class DecorRenderer : Node3D
         foreach (string name in names)
             if (!name.StartsWith('$')) // engine images are made on the main thread
                 ResolveTextures(assets, name, out _, out _, out _, out _, out _);
-        return skyId is null ? null : SkyboxLoader.TryBuildByName(skyId, assets, maxDop: 2);
+        return skyId is null ? null : SkyboxLoader.PreloadFacesByName(skyId, assets, maxDop: 2);
     }
 
     private static volatile bool _shadersWarmed;
@@ -482,6 +502,20 @@ public sealed partial class DecorRenderer : Node3D
         return mesh;
     }
 
+    // The pools belong to the world mesh; only their colour and their sun come from the theme.
+    private void StyleLiquids()
+    {
+        if (_solution is not { } solution) return;
+        var travel = _lightingConfig.SunTravelDirectionGodot;
+        var sun = _lightingConfig.HasSun ? _lightingConfig.SunColorRgb * Math.Min(2f, _lightingConfig.SunEnergy) : default;
+        Vmap.VmapLiquids.Style(new(solution.Water.Body, solution.Water.Clarity),
+            new Vector3(travel.X, travel.Y, travel.Z), new Vector3(sun.X, sun.Y, sun.Z));
+        // Its grates and models: iron, warmed or cooled by the metal that most of the map wears.
+        var edge = solution.Surfaces.GroupBy(s => s.Finish.Edge).OrderByDescending(g => g.Count()).Select(g => g.Key).FirstOrDefault();
+        var iron = new Color(.11f, .11f, .115f).Lerp(new Color(edge.X, edge.Y, edge.Z), edge == default ? 0 : .3f).LinearToSrgb();
+        VmapMapBuilder.StyleMetal(new(iron.R, iron.G, iron.B));
+    }
+
     /// <summary>
     /// Remove all rendered decoration meshes, surface overlays, preview lights, and highlights, and
     /// restore the scene's original <see cref="Godot.Environment"/> and <see cref="DirectionalLight3D"/>.
@@ -490,7 +524,10 @@ public sealed partial class DecorRenderer : Node3D
     {
         CancelBuild();
         RestoreAtmosphere();
+        Vmap.VmapLiquids.Style(null, Vector3.Zero, Vector3.Zero);
+        VmapMapBuilder.StyleMetal(Vector3.Zero);
         Replace(new Picture());
+        VmapMapBuilder.CoverFaces(_skinnedFaces, visible: true);
         _compareState.Reset();
     }
 
@@ -596,6 +633,7 @@ public sealed partial class DecorRenderer : Node3D
     {
         _cutawayEnabled = enabled;
         _cutawayYMax = float.IsFinite(cutawayZQuake) ? cutawayZQuake : 1e9f;
+        VmapMapBuilder.ShowCoveredFaces(ShowsMapBehindSkins);
 
         if (_compareState.ActiveMode != DecorCompareMode.SolidCollisionView)
         {
@@ -646,7 +684,7 @@ public sealed partial class DecorRenderer : Node3D
         if (source.Batches.Count == 0)
             yield break;
 
-        var casters = new Dictionary<RoomKit, List<KitArrays>>();
+        var casters = new Dictionary<(RoomKit Room, CasterBlock Block), List<(KitArrays Owner, CasterPart Part)>>();
         for (int i = 0; i < source.Batches.Count; i++)
         {
             if (source.Meshes[i] is not { } mesh)
@@ -655,12 +693,18 @@ public sealed partial class DecorRenderer : Node3D
             yield return true;
         }
 
-        // The sun redraws its casters in every frame, once for each cascade. One bare mesh for each room
-        // replaces a draw for each material.
-        foreach (var (room, parts) in casters)
+        // The sun redraws its casters in every frame, once for each cascade. Bare meshes for the blocks of each
+        // room replace a draw for each material, and a cascade leaves out the blocks it does not reach.
+        foreach (var ((room, block), parts) in casters)
         {
-            var shadow = Reuse(keys == null ? null : () => ContentKeys.Join(parts.Select(p => keys[p])), () => UploadCasters(parts));
-            foreach (var (id, start, count) in room.Casters) room.Drawn.Add((id, shadow, start, count));
+            var shadow = Reuse(keys == null ? null : () => ContentKeys.Join(parts.Select(p => keys[p.Owner]).Append(KeyOf(block))),
+                () => UploadCasters(parts));
+            int shift = 0;
+            foreach (var (_, part) in parts)
+            {
+                foreach (var (id, start, count) in part.Ranges) room.Drawn.Add((id, shadow, start + shift, count));
+                shift += part.Points.Count;
+            }
             room.Node.AddChild(new MeshInstance3D
             {
                 Name = "RoomShadow",
@@ -668,6 +712,8 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
                 Layers = EditorLighting.WorldLayerMask,
+                // The range is measured to the middle of the mesh.
+                VisibilityRangeEnd = block.Far ? 0 : SlightShadowRange + shadow.GetAabb().Size.Length() * .5f,
             });
             yield return true;
         }
@@ -700,16 +746,21 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
-            if (Enhanced) instance.Layers = EditorLighting.WorldLayerMask;
+            if (Enhanced)
+            {
+                instance.Layers = EditorLighting.WorldLayerMask;
+                var shape = batch.MergedMesh;
+                _picture.Sunlit.Add(new(instance, shape.Vertices, shape.Normals, shape.Indices, sways || batch.IsSoft || batch.IsGlass));
+            }
             roomNode.AddChild(instance);
             if (!Enhanced || batch.IsGlass) return;
             if (!sways && !batch.IsSoft)
             {
-                if (mesh.CasterIndices.Count == 0) return;
-                if (!casters.TryGetValue(kit, out var parts)) casters[kit] = parts = [];
-                int shift = parts.Sum(p => p.CasterPoints.Count);
-                foreach (var (id, start, count) in mesh.CasterRanges) kit.Casters.Add((id, start + shift, count));
-                parts.Add(mesh);
+                foreach (var (block, part) in mesh.Casters)
+                {
+                    if (!casters.TryGetValue((kit, block), out var parts)) casters[(kit, block)] = parts = [];
+                    parts.Add((mesh, part));
+                }
                 return;
             }
             // Leaves move in the picture and rest in the shadow maps, so a lamp near them keeps its map.
@@ -729,15 +780,22 @@ public sealed partial class DecorRenderer : Node3D
         }
     }
 
-    private static ArrayMesh UploadCasters(List<KitArrays> parts)
+    // How far away the shadow of a shallow piece is still wider than a few pixels.
+    private const float SlightShadowRange = 1024;
+
+    // The key of a batch covers all of its blocks, so each block has to be told apart.
+    private static UInt128 KeyOf(CasterBlock block) => new((block.Far ? 1ul << 32 : 0) | (uint)block.Cell.X,
+        (ulong)(uint)block.Cell.Y << 32 | (uint)block.Cell.Z);
+
+    private static ArrayMesh UploadCasters(List<(KitArrays Owner, CasterPart Part)> parts)
     {
         var points = new List<Vector3>();
         var indices = new List<int>();
-        foreach (var part in parts)
+        foreach (var (_, part) in parts)
         {
             int shift = points.Count;
-            points.AddRange(part.CasterPoints);
-            foreach (int index in part.CasterIndices) indices.Add(index + shift);
+            points.AddRange(part.Points);
+            foreach (int index in part.Indices) indices.Add(index + shift);
         }
         using var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
@@ -860,37 +918,6 @@ public sealed partial class DecorRenderer : Node3D
         mat.SetShaderParameter("jamb_count",count);
     }
 
-    private static void BindRampEnds(ShaderMaterial material, DecorSurfaceSkinMesh skin, DecorRampEnd[] ends)
-    {
-        var lo = new NVec3(float.PositiveInfinity);
-        var hi = new NVec3(float.NegativeInfinity);
-        foreach (var p in skin.VerticesQuake)
-        {
-            lo = NVec3.Min(lo, p);
-            hi = NVec3.Max(hi, p);
-        }
-        // A page may contain non-contiguous floor polygons. Reject unrelated
-        // landings in 3D here and do the exact height and span tests per pixel.
-        const int limit = 24;
-        var centres = new Vector4[limit];
-        var axes = new Vector4[limit];
-        int n = 0;
-        foreach (var end in ends.OrderByDescending(e => e.Width))
-        {
-            var c = end.Centre;
-            var d = NVec3.Abs(c - NVec3.Clamp(c, lo, hi));
-            if (d.Z > 1 || d.LengthSquared() > end.Width*end.Width) continue;
-            centres[n] = new(c.X, -c.Y, c.Z, end.Width*.5f);
-            axes[n] = new(end.Outward.X, -end.Outward.Y, Math.Min(82,end.Width*.35f), 0);
-            if (++n == limit) break;
-        }
-        // Negative means use no grid on a distant page of a ramp map.
-        material.SetShaderParameter("threshold_count", n == 0 ? -1 : n);
-        if (n == 0) return;
-        material.SetShaderParameter("thresholds", centres);
-        material.SetShaderParameter("threshold_axes", axes);
-    }
-
     private IEnumerable<bool> BuildSurfaceMaterialsAndOverlays(DecorSolution solution, VmapDocument? doc, AssetSystem? assets,
         Prepared prepared)
     {
@@ -911,7 +938,6 @@ public sealed partial class DecorRenderer : Node3D
 
         var returns = solution.Pieces.Where(p => p.PortalReveal.Z > 0).ToArray();
         var courses = DecorElevation.PaintLevels(skins);
-        var landings = skins.SelectMany(b => b.RampEnds).Distinct().ToArray();
         ImageTexture? plan = null;
         if (solution.FloorPlan is { } survey)
         {
@@ -932,9 +958,6 @@ public sealed partial class DecorRenderer : Node3D
             if (courses is { } z && surface.Finish.Palette is
                 "brassworks" or "foundry" or "undercity" or "installation" or "orbital_station")
                 mat.SetShaderParameter("paint_levels", new Vector3(z.X,z.Y,z.Z));
-            if (landings.Length != 0 && surface.SurfaceRole == SurfaceRole.Floor &&
-                surface.Finish.Palette is "sun_temple" or "deco_tower")
-                BindRampEnds(mat, batch.Skin, landings);
             if (plan != null && batch.Skin.Plan.Count != 0)
             {
                 mat.SetShaderParameter(EditorDecorShader.NormalTexParam, plan);
@@ -951,6 +974,12 @@ public sealed partial class DecorRenderer : Node3D
             if (prepared.SkinMeshes[page] is not { } arrays)
                 return;
             ArrayMesh skinMesh = Reuse(prepared.Keys is { } keys ? () => keys[arrays] : null, () => UploadSurfaceSkinMesh(arrays));
+            if (mat.GetShaderParameter(EditorDecorShader.AlphaCutoffParam).AsSingle() <= 0)
+                foreach (var run in batch.Runs)
+                {
+                    _skinnedFaces.UnionWith(run.SourceFaces);
+                    if (run.SourceFaces.Count == 0) _skinnedFaces.Add((run.BrushId, run.FaceIndex));
+                }
 
             // Render-only thin offset skin over brush faces — zero collision created (D14).
             var inst = new MeshInstance3D
@@ -961,7 +990,11 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
-            if (Enhanced) inst.Layers = EditorLighting.WorldLayerMask;
+            if (Enhanced)
+            {
+                inst.Layers = EditorLighting.WorldLayerMask;
+                _picture.Sunlit.Add(new(inst, batch.Skin.VerticesQuake, batch.Skin.NormalsQuake, batch.Skin.Indices, false));
+            }
             _surfacesRoot!.AddChild(inst);
         }
     }
@@ -1168,11 +1201,12 @@ public sealed partial class DecorRenderer : Node3D
             _lightsRoot!.AddChild(sun);
             ConfigureSun(sun, config);
             EnhancedShadows.Sun(sun, _mapLighting);
+            ShadeFromSun(config);
             FilterSkylights();
-            bool factory = _solution?.ThemeId is "brassworks" or "foundry" or "installation";
+            bool factory = _solution?.Joinery is "brassworks" or "foundry" or "installation";
             sun.LightSpecular = factory ? .22f : .34f;
             if (factory) sun.LightColor = sun.LightColor.Lerp(new Color(.82f,.91f,1),.32f);
-            sun.LightEnergy *= _solution?.ThemeId switch
+            sun.LightEnergy *= _solution?.Joinery switch
             {
                 "cathedral" => .65f,
                 "hive" or "stone_keep" => .81f,
@@ -1210,7 +1244,7 @@ public sealed partial class DecorRenderer : Node3D
                 // would extinguish a fixture well before the floor beneath it.
                 OmniAttenuation = shadow ? .19f : pl.Attenuation,
                 ShadowEnabled = shadow,
-                LightCullMask = Enhanced && !shadow ? 0xFFFFFu & ~EditorLighting.WorldLayerMask : 0xFFFFFu,
+                LightCullMask = Enhanced && !shadow ? 0xFFFFFu & ~EditorLighting.WorldLayers : 0xFFFFFu,
                 // A lamp set in a ceiling shines away from it. Its own ceiling must not mirror it at a grazing angle.
                 LightSpecular = pl.SourceKind == DecorLightSourceKind.FairnessFill ? 0.05f
                     : (pl.DirectionQuake.Z < -.7f ? .09f : .25f),
@@ -1303,6 +1337,9 @@ public sealed partial class DecorRenderer : Node3D
     //  Compare Mode & Atmosphere Application / Restoration
     // =============================================================================================
 
+    private bool ShowsMapBehindSkins => _cutawayEnabled || _solution is null || !_compareState.ShowsSurfaceOverlays
+        || _compareState.UsesSplitWipe || _compareState.ShowsSolidDiagnostic;
+
     private void ApplyCurrentCompareVisuals()
     {
         EnsureContainerNodes();
@@ -1316,6 +1353,7 @@ public sealed partial class DecorRenderer : Node3D
         _piecesRoot!.Visible = showDecor;
         _surfacesRoot!.Visible = showSurfaces;
         _lightsRoot!.Visible = showDecor;
+        VmapMapBuilder.ShowCoveredFaces(ShowsMapBehindSkins);
         // A depth pass cannot see the uncut geometry behind a split view.
         if (_contactShadows != null) _contactShadows.Visible = mode == DecorCompareMode.Decorated;
         _highlightRoot!.Visible = showDecor;
@@ -1387,7 +1425,9 @@ public sealed partial class DecorRenderer : Node3D
                 _targetEnv.SsaoEnabled = false;
                 if (Enhanced)
                     _targetEnv.SdfgiEnabled = false;
-                if (Enhanced && _mapLighting.Quality > 0 && EnhancedShadows.Forward)
+                // The walls already carry baked reflections of their room. What the screen pass adds
+                // on top is hard to find in a picture and costs a tenth of a frame.
+                if (Enhanced && _mapLighting.Quality > 1 && EnhancedShadows.Forward)
                     _targetEnv.SsrEnabled = true;
                 else if (_savedEnv.HasValue) _targetEnv.SsrEnabled = _savedEnv.Value.Reflections;
             }
@@ -1426,7 +1466,7 @@ public sealed partial class DecorRenderer : Node3D
             if (Enhanced)
             {
                 _sceneSunLayers ??= _targetSun.LightCullMask;
-                _targetSun.LightCullMask &= ~EditorLighting.WorldLayerMask;
+                _targetSun.LightCullMask &= ~EditorLighting.WorldLayers;
             }
             else
             {
@@ -1436,11 +1476,38 @@ public sealed partial class DecorRenderer : Node3D
             }
         }
 
+        PassAmbient();
+        DepthFirst(Enhanced && EnhancedShadows.Forward);
         _atmosphereApplied = true;
+    }
+
+    private const string DepthFirstSetting = "rendering/driver/depth_prepass/enable";
+    private static int s_depthFirst;
+    private static bool s_depthFirstBefore;
+    private bool _depthFirst;
+
+    /// <summary>
+    /// Draws the depth of the solid scene before its colour while a decorated map is on the screen.
+    /// A pixel of a decorated wall costs far more than one of a lightmapped wall, and Godot sorts solid
+    /// meshes by material, so without this a wall hidden behind another one is often shaded in full.
+    /// The project leaves it off for ordinary maps, where the second submission costs more than it saves.
+    /// </summary>
+    private void DepthFirst(bool on)
+    {
+        if (on == _depthFirst) return;
+        _depthFirst = on;
+        if (on && s_depthFirst++ == 0)
+        {
+            s_depthFirstBefore = ProjectSettings.GetSetting(DepthFirstSetting, false).AsBool();
+            ProjectSettings.SetSetting(DepthFirstSetting, true);
+        }
+        else if (!on && --s_depthFirst == 0)
+            ProjectSettings.SetSetting(DepthFirstSetting, s_depthFirstBefore);
     }
 
     private void RestoreAtmosphere()
     {
+        DepthFirst(false);
         if (_sceneSunLayers is { } mask && _targetSun is not null && GodotObject.IsInstanceValid(_targetSun))
             _targetSun.LightCullMask = mask;
         _sceneSunLayers = null;

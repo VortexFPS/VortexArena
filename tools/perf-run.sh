@@ -124,7 +124,7 @@ fi
 run_with_timeout $((SECS+60)) ${DISPLAY_WRAP[@]+"${DISPLAY_WRAP[@]}"} "$EXE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} --host "$MAP" --gametype "$GAMETYPE" --bots "$BOTS" \
     --cvar cl_frameprofiler 2 --cvar cl_frameprofiler_hitchms 8 \
     --cvar cl_frameprofiler_rendertime 1 \
-    --cvar cl_autopause 0 --cvar cl_portal_render 0 --cvar vid_vsync 0 --cvar cl_maxfps 0 \
+    --cvar cl_autopause 0 --cvar cl_portal_render 0 --cvar vid_vsync 0 --cvar cl_maxfps 0 --cvar cl_maxidlefps 0 \
     ${SCENARIO_ARGS[@]+"${SCENARIO_ARGS[@]}"} \
     ${PRESET_CVARS[@]+"${PRESET_CVARS[@]}"} \
     "$@" --quit-after-seconds "$SECS" > "$ROOT/_scratch/perf_${LABEL}.out" 2>&1

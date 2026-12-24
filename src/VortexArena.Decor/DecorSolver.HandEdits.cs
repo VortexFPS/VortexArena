@@ -1,6 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
-using System.Security.Cryptography;
+using VortexArena.Formats;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Decor;
@@ -67,14 +67,19 @@ public static partial class DecorSolver
         public List<DecorSolvedLight> RefusedLights { get; private set; } = [];
 
         /// <summary>Runs the fairness check and remembers its outcome.</summary>
-        public DecorFairnessReport Settle(List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights, int? onlyRoom, DecorVariantSpec variant)
+        /// <param name="pieces">The pieces of the room to check, or of every room.</param>
+        /// <param name="lights">The lamps of every room, since those next door add to the light of this one.</param>
+        /// <param name="elsewhere">The pieces of the other rooms, which mouldings of this one can continue.</param>
+        public DecorFairnessReport Settle(List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights, int? onlyRoom, DecorVariantSpec variant,
+            IReadOnlySet<string>? elsewhere = null)
         {
+            bool Here(DecorSolvedLight l) => onlyRoom is not { } room || l.RoomId == room;
             DecorSolvedPiece[] all = [.. pieces];
-            DecorSolvedLight[] lit = [.. lights];
-            var report = DecorFairnessChecker.CheckAndRemediate(_map, pieces, lights, variant, _doc, _fairness, onlyRoom);
+            DecorSolvedLight[] lit = [.. lights.Where(Here)];
+            var report = DecorFairnessChecker.CheckAndRemediate(_map, pieces, lights, variant, _doc, _fairness, onlyRoom, elsewhere);
             var kept = pieces.Select(p => p.PieceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             Pieces = [.. pieces];
-            Lights = [.. lights];
+            Lights = [.. lights.Where(Here)];
             Refused = [.. all.Where(p => !kept.Contains(p.PieceId))];
             _bySeed = null;
             RefusedLights = [.. lit.Where(l => l.SourcePieceId.Length > 0 && !kept.Contains(l.SourcePieceId))];
@@ -308,7 +313,7 @@ public static partial class DecorSolver
             Apply(recipe, pieces, lights, null);
             pieces.Sort(static (a, b) => a.RoomId != b.RoomId ? a.RoomId.CompareTo(b.RoomId) : StringComparer.Ordinal.Compare(a.PieceId, b.PieceId));
             lights.Sort(static (a, b) => a.RoomId != b.RoomId ? a.RoomId.CompareTo(b.RoomId) : StringComparer.Ordinal.Compare(a.LightId, b.LightId));
-            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using var hasher = new BufferedHash();
             DecorDeterministicHash.WriteString(hasher, "hand edits over " + shown.SolutionFingerprint);
             DecorDeterministicHash.WriteString(hasher, DecorCacheHelper.ComputeRecipeFingerprint(recipe));
             return new DecorSolution
@@ -327,6 +332,8 @@ public static partial class DecorSolver
                 FloorPlan = shown.FloorPlan,
                 SolutionFingerprint = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant(),
                 HandBase = this,
+                Samples = shown.Samples,
+                Draft = shown.Draft,
             };
         }
     }
@@ -554,7 +561,7 @@ public static partial class DecorSolver
             bool Supported(Vector3 point, float radius) => sampler.HasLevelSeat(Vector3.Transform(point, resize));
             var bed = kit == "moss_clump"
                 ? DecorKitGeometry.GenerateThicket(at, facing, 120, placed.Seed, material, grade, Supported)
-                : DecorKitGeometry.GenerateScatter(kit, at, facing, 120, placed.Seed, material, grade, Supported, ctx.Theme.Id);
+                : DecorKitGeometry.GenerateScatter(kit, at, facing, 120, placed.Seed, material, grade, Supported, ctx.Theme.Joinery);
             if (!bed.IsEmpty)
             {
                 if (size != 1) bed.Transform(resize);
@@ -605,7 +612,7 @@ public static partial class DecorSolver
         // Larger growth has more leaves, not leaves the size of a player.
         float detail = hanging != null ? Math.Clamp(size, .5f, 1.35f) : size;
         var mesh = DecorKitGeometry.GenerateProp(kit, at, forward, Vector3.UnitZ, detail, placed.Seed, material, grade,
-            hanging, fixtureTheme: ctx.Theme.Id);
+            hanging, fixtureTheme: ctx.Theme.Joinery);
         if (MathF.Abs(turn) > 1e-3f)
             mesh.Transform(Matrix4x4.CreateTranslation(-placed.Position) * Turn(normal, turn) * Matrix4x4.CreateTranslation(placed.Position));
         return mesh;

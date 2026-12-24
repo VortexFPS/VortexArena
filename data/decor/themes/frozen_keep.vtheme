@@ -453,11 +453,276 @@ theme "frozen_keep" {
     sky "textures/skies/purple_nebulae"
   }
 
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.08
+      brightness 1.066
+    }
+    dirt_bias 0.5
+    wear_bias 0.8
+    greenery_bias 0.05
+    light_warmth -0.75
+    brightness 1.08
+    sun_color 0.862 0.975 1.145
+    sun_direction 0.48 -0.3 0.82
+    ambient_color 0.163 0.181 0.207
+    fog_color 0.16 0.24 0.34
+    fog_density 0.00055
+    sky "textures/skies/exosystem"
+    paint "frost_ward" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "glacier_gallery" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+    paint "hearth_hall" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+  }
+
+  variant "ivory_gilt" {
+    display_name "Ivory and Gilt"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.08
+      brightness 1.066
+    }
+    dirt_bias 0.5
+    wear_bias 0.8
+    greenery_bias 0.05
+    light_warmth -0.75
+    brightness 1.08
+    sun_color 0.862 0.975 1.145
+    sun_direction 0.48 -0.3 0.82
+    ambient_color 0.163 0.181 0.207
+    fog_color 0.16 0.24 0.34
+    fog_density 0.00055
+    sky "textures/skies/exosystem"
+    paint "frost_ward" {
+      wall 0.62 0.55 0.42
+      dado 0.17 0.08 0.038
+      frame 0.68 0.62 0.52
+      metal 0.72 0.42 0.1
+      accent 0.36 0.02 0.045
+      light 1.05 0.95 0.8
+      floor 0.42 0.36 0.27
+      tile 0.15 0.07 0.04
+    }
+    paint "glacier_gallery" {
+      wall 0.34 0.05 0.045
+      dado 0.045 0.03 0.028
+      frame 0.6 0.52 0.4
+      metal 0.72 0.42 0.1
+      accent 0.62 0.42 0.14
+      light 1 0.9 0.76
+      floor 0.32 0.26 0.19
+      tile 0.12 0.03 0.026
+    }
+    paint "hearth_hall" {
+      wall 0.5 0.41 0.27
+      dado 0.022 0.026 0.034
+      frame 0.62 0.55 0.43
+      metal 0.72 0.42 0.1
+      accent 0.02 0.16 0.3
+      light 1.04 0.94 0.8
+      floor 0.34 0.28 0.2
+      tile 0.03 0.034 0.042
+    }
+  }
+
+  variant "ice_slate" {
+    display_name "Ice and Slate"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.08
+      brightness 1.066
+    }
+    dirt_bias 0.5
+    wear_bias 0.8
+    greenery_bias 0.05
+    light_warmth -0.75
+    brightness 1.08
+    sun_color 0.862 0.975 1.145
+    sun_direction 0.48 -0.3 0.82
+    ambient_color 0.163 0.181 0.207
+    fog_color 0.16 0.24 0.34
+    fog_density 0.00055
+    sky "textures/skies/exosystem"
+    paint "frost_ward" {
+      wall 0.5 0.55 0.58
+      dado 0.05 0.085 0.13
+      frame 0.2 0.24 0.28
+      metal 0.42 0.46 0.5
+      accent 0.03 0.3 0.5
+      light 0.88 1 1.14
+      floor 0.2 0.23 0.26
+      tile 0.12 0.15 0.185
+    }
+    paint "glacier_gallery" {
+      wall 0.34 0.38 0.41
+      dado 0.045 0.055 0.07
+      frame 0.14 0.165 0.19
+      metal 0.46 0.48 0.5
+      accent 0.62 0.2 0.03
+      light 0.93 1 1.08
+      floor 0.14 0.155 0.175
+      tile 0.085 0.1 0.12
+    }
+    paint "hearth_hall" {
+      wall 0.2 0.32 0.4
+      dado 0.03 0.055 0.085
+      frame 0.52 0.56 0.58
+      metal 0.4 0.45 0.5
+      accent 0.1 0.5 0.58
+      light 0.82 1 1.18
+      floor 0.3 0.34 0.37
+      tile 0.1 0.15 0.19
+    }
+  }
+
+  variant "amethyst" {
+    display_name "Amethyst"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.08
+      brightness 1.066
+    }
+    dirt_bias 0.5
+    wear_bias 0.8
+    greenery_bias 0.05
+    light_warmth -0.75
+    brightness 1.08
+    sun_color 0.862 0.975 1.145
+    sun_direction 0.48 -0.3 0.82
+    ambient_color 0.163 0.181 0.207
+    fog_color 0.16 0.24 0.34
+    fog_density 0.00055
+    sky "textures/skies/exosystem"
+    paint "frost_ward" {
+      wall 0.2 0.1 0.32
+      dado 0.04 0.024 0.068
+      frame 0.54 0.51 0.54
+      metal 0.62 0.4 0.18
+      accent 0.62 0.42 0.12
+      light 0.98 0.92 1.1
+      floor 0.28 0.26 0.29
+      tile 0.075 0.045 0.11
+    }
+    paint "glacier_gallery" {
+      wall 0.09 0.09 0.17
+      dado 0.022 0.022 0.042
+      frame 0.42 0.4 0.46
+      metal 0.5 0.44 0.5
+      accent 0.08 0.5 0.52
+      light 0.86 0.92 1.2
+      floor 0.09 0.088 0.115
+      tile 0.055 0.05 0.08
+    }
+    paint "hearth_hall" {
+      wall 0.5 0.46 0.51
+      dado 0.11 0.05 0.18
+      frame 0.36 0.33 0.38
+      metal 0.56 0.4 0.24
+      accent 0.3 0.07 0.46
+      light 1 0.96 1.06
+      floor 0.3 0.28 0.31
+      tile 0.11 0.07 0.15
+    }
+  }
+
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.08
+      brightness 1.066
+    }
+    dirt_bias 0.5
+    wear_bias 0.8
+    greenery_bias 0.05
+    light_warmth -0.75
+    brightness 1.08
+    sun_color 0.862 0.975 1.145
+    sun_direction 0.48 -0.3 0.82
+    ambient_color 0.163 0.181 0.207
+    fog_color 0.16 0.24 0.34
+    fog_density 0.00055
+    sky "textures/skies/exosystem"
+    paint "frost_ward" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+    paint "glacier_gallery" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+    paint "hearth_hall" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+  }
+
   ground {
     rock 0.165 0.2 0.245
     soil 0.66 0.73 0.8
     cover 0.7
     grain 0.06
+  }
+
+  water {
+    body 0.05 0.15 0.21
+    clarity 1.6
   }
 
   district "frost_ward" {

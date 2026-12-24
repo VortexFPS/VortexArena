@@ -1196,7 +1196,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     {
         // The recipe decides part of the lighting, and the queue's map copy still holds an older one.
         var lighting = MapLighting.Read(doc);
-        bool reflections = EnhancedShadows.Forward && !doc.Decor.Recipe.KeepCustomLights;
+        bool reflections = DecorRenderer.MirrorsRooms(lighting) && !doc.Decor.Recipe.KeepCustomLights;
         return (map, solved) => DecorRenderer.Prepared.Build(solved, map, lighting, reflections, background: true);
     }
 

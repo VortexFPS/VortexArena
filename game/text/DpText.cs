@@ -132,7 +132,7 @@ public static class DpText
     {
         // The cvars that decide how text looks, and the ones font-xolonium.cfg takes its sizes from.
         if (name.StartsWith("r_font", StringComparison.Ordinal) || name.StartsWith("r_text", StringComparison.Ordinal)
-            || name is "con_textsize" or "con_notifysize" or "con_chatsize" or "hud_fontsize" or "menu_font_cfg" or "menu_vid_scale"
+            || name is "con_textsize" or "con_notifysize" or "con_chatsize" or "hud_fontsize" or "menu_font_cfg" or "menu_style" or "menu_vid_scale"
                 or "scr_loadingscreen_barheight" or "scr_infobar_height")
             _dirty = true;
     }
@@ -241,6 +241,13 @@ public static class DpText
                 else Argv.Add(token);
             }
             Slots.LoadCommand(Argv);
+        }
+
+        // The Vortex menu's own faces for the older dialogs that open over it. The HUD's slots keep Xolonium.
+        if (_vfs is { } files && files.Exists("fonts/Inter.ttf") && VortexArena.Game.Menu.Vortex.Vx.Enabled)
+        {
+            Slots.LoadCommand(new List<string> { "loadfont", "user0", "fonts/Inter.ttf,fonts/xolonium-regular.otf,fonts/unifont,gfx/vera-sans", "12" });
+            Slots.LoadCommand(new List<string> { "loadfont", "user3", "fonts/Rajdhani-Bold.ttf,fonts/xolonium-bold.otf,fonts/unifont,gfx/vera-sans", "12", "16" });
         }
     }
 

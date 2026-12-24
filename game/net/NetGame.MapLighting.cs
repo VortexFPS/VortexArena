@@ -403,7 +403,7 @@ public partial class NetGame
             MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy) return;
         var sun = GetNodeOrNull<DirectionalLight3D>("Sun");
         if (sun != null && _hasRuntimeAtlas)
-            sun.LightCullMask &= ~EditorLighting.WorldLayerMask;
+            sun.LightCullMask &= ~EditorLighting.WorldLayers;
         // Players and items stand in the same sun as the lightmaps.
         if (sun != null && _hasRuntimeAtlas && SkyBake.Of(_vmapDoc)?.Sun is { } lamp)
         {
@@ -428,7 +428,7 @@ public partial class NetGame
                 OmniRange = Math.Clamp(MathF.Sqrt(e.Photons) * .36f, 48, 1200),
                 OmniAttenuation = 1.65f, ShadowEnabled = shadow,
                 // Lights outside the shadow budget illuminate models only.
-                LightCullMask = shadow ? 0xFFFFFu : 0xFFFFFu & ~EditorLighting.WorldLayerMask,
+                LightCullMask = shadow ? 0xFFFFFu : 0xFFFFFu & ~EditorLighting.WorldLayers,
                 DistanceFadeEnabled = true, DistanceFadeBegin = 1800, DistanceFadeLength = 600,
             };
             if (shadow) EnhancedShadows.Local(light, settings);

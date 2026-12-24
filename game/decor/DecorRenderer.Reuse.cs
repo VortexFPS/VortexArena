@@ -76,8 +76,12 @@ public sealed partial class DecorRenderer
                 {
                     Add(hash, kit.Points); Add(hash, kit.Normals); Add(hash, kit.Uv1); Add(hash, kit.Uv2);
                     Add(hash, kit.Colors); Add(hash, kit.Indices);
-                    Add<Vector3>(hash, CollectionsMarshal.AsSpan(kit.CasterPoints));
-                    Add<int>(hash, CollectionsMarshal.AsSpan(kit.CasterIndices));
+                    foreach (var (block, part) in kit.Casters)
+                    {
+                        Add<UInt128>(hash, [KeyOf(block)]);
+                        Add<Vector3>(hash, CollectionsMarshal.AsSpan(part.Points));
+                        Add<int>(hash, CollectionsMarshal.AsSpan(part.Indices));
+                    }
                 }));
             foreach (var page in pages)
                 foreach (var pixels in new[] { page.Atlas, page.LightingRgba })

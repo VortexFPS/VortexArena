@@ -151,6 +151,40 @@ public sealed class BspPvs
         return ClustersVisible(viewerCluster, cluster);
     }
 
+    /// <summary>The clusters a box reaches into, for something drawn that no face of the file stands for.</summary>
+    /// <param name="margin">Added on every side: a wall lies exactly on the plane between its room and the solid behind.</param>
+    public int[] BoxClusters(Vector3 mins, Vector3 maxs, float margin = 1f)
+    {
+        var found = new HashSet<int>();
+        if (HasVis && _nodes.Length > 0 && !CollectClusters(0, mins - new Vector3(margin), maxs + new Vector3(margin), found, 0))
+            found.Clear();
+        return [.. found];
+    }
+
+    // False for a malformed tree; the caller then has no clusters, which counts as visible.
+    private bool CollectClusters(int num, Vector3 mins, Vector3 maxs, HashSet<int> found, int depth)
+    {
+        while (num >= 0)
+        {
+            if (num >= _nodes.Length || ++depth > _nodes.Length || _nodes[num].PlaneIndex is var at && (at < 0 || at >= _planes.Length))
+                return false;
+            BspNode node = _nodes[num];
+            BspPlane plane = _planes[node.PlaneIndex];
+            Vector3 n = plane.Normal, half = (maxs - mins) * .5f;
+            float middle = Vector3.Dot(n, (mins + maxs) * .5f) - plane.Distance;
+            float reach = Vector3.Dot(Vector3.Abs(n), half);
+            if (middle >= reach) { num = node.Child0; continue; }
+            if (middle < -reach) { num = node.Child1; continue; }
+            if (!CollectClusters(node.Child0, mins, maxs, found, depth))
+                return false;
+            num = node.Child1;
+        }
+        int cluster = LeafCluster(-num - 1);
+        if (cluster >= 0)
+            found.Add(cluster);
+        return true;
+    }
+
     /// <summary>
     /// QC <c>checkpvs(from, to)</c>: is <paramref name="to"/> potentially visible from <paramref name="from"/>?
     /// Returns true (conservatively visible) on an unvised map or when either point falls outside the leaf/cluster

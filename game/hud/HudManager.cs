@@ -77,6 +77,10 @@ public partial class Hud : CanvasLayer
     /// by the net/match layer so <see cref="NotifyPanel"/> can dim to 0.5 alpha when overlapping it.</summary>
     public Rect2 ScoreboardRect { get; set; }
 
+    /// <summary>The scoreboard leaves room around itself: only the panels it stands on fade, so health, ammo and
+    /// the crosshair stay in view. Off for the classic look, which clears the whole HUD as Xonotic does.</summary>
+    public bool ScoreboardLeavesRoom { get; set; }
+
     /// <summary>Global HUD fade (QC <c>hud_fade_alpha</c>; 1 = opaque). Settable by the host if it wants the HUD
     /// to dim under a menu; defaults to fully on.</summary>
     public float HudFadeAlpha { get; set; } = 1f;
@@ -161,7 +165,7 @@ public partial class Hud : CanvasLayer
     // refreshes their cvar layout, it never sets their Visible (else it would fight them frame-to-frame).
     // (FpsPanel used to be here too. It moved to EngineOverlay — DP draws showfps from the engine screen pass,
     // so it must survive outside a match; see HudRegistry.EngineGlobal.)
-    private static readonly HashSet<Type> SelfManaged = new() { typeof(PingPanel), typeof(PositionPanel) };
+    private static readonly HashSet<Type> SelfManaged = new() { typeof(PingPanel), typeof(PositionPanel), typeof(ClockPanel) };
 
     // Panels conditionally shown by the net/match layer or by a gameplay event (kept hidden until shown), and
     // the newly-discovered Radar (no data wiring yet). Matches the old manager's `{ Visible = false }` set.
@@ -170,7 +174,7 @@ public partial class Hud : CanvasLayer
     private static readonly HashSet<string> StartHiddenIds = new()
     {
         "racetimer", "checkpoints", "vote", "modicons", "itemstime", "mapvote",
-        "vehicle", "ping", "position", "radar",
+        "vehicle", "ping", "position", "clock", "radar",
     };
 
     private string _skin = "luma";
@@ -540,14 +544,17 @@ public partial class Hud : CanvasLayer
             if (!vis) continue;
 
             // Non-scoreboard panels fade out as the scoreboard fades in (QC panel_fade_alpha).
-            float panelFade = pe.WithScoreboard ? 1f : 1f - sbFade;
+            // The compact board repeats the match clock, but not the separate round countdown.
+            bool duplicateClock = ScoreboardLeavesRoom && p == Timer && !Timer.HasRoundClock;
+            bool keep = pe.WithScoreboard || ScoreboardLeavesRoom && !p.PanelRect.Intersects(ScoreboardRect);
+            float panelFade = keep && !duplicateClock ? 1f : 1f - sbFade;
 
             // (R8) While the scoreboard is fully up a non-WithScoreboard panel renders at ~0 alpha. Each panel's
             // NeedsRedraw carries the fade alpha, so it has already drawn its final near-transparent frame on the
             // way down; stop re-resolving (LoadConfig) and re-recording it entirely until the scoreboard begins
             // closing (panelFade rises). Crosshair-style panels draw with their OWN alpha (crosshair_alpha), not
             // panelFade, so they must keep updating — never skip those.
-            if (panelFade <= 0.004f && !pe.DrawsWithOwnAlpha)
+            if (panelFade <= 0.004f && !pe.DrawsWithOwnAlpha && !duplicateClock)
                 continue;
 
             p.LoadConfig(vp, fade, panelFade);

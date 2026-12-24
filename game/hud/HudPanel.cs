@@ -260,6 +260,10 @@ public abstract partial class HudPanel : Control
     protected Vector2 Size2 => Cfg.SizePx;
 
     private bool _configDirty = true;
+
+    /// <summary>Goes up with every change of a <c>hud_*</c> cvar, for panels that keep what they worked out from them.</summary>
+    protected int ConfigVersion { get; private set; }
+
     private Vector2 _lastViewport = new(-1, -1);
     private bool _subscribed;
 
@@ -300,7 +304,10 @@ public abstract partial class HudPanel : Control
         // `_hud_configure` doesn't share the hud_ prefix but flips the configure-mode resolve overrides
         // (forced bg / min-alpha / disabled grey-out), so it must dirty the snapshot too.
         if (name.StartsWith("hud_", System.StringComparison.Ordinal) || name == "_hud_configure")
+        {
             _configDirty = true;
+            ConfigVersion++;
+        }
     }
 
     /// <summary>QC <c>autocvar__hud_configure</c> — the HUD configure-mode editor is active. Only editor-mode

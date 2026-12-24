@@ -298,27 +298,11 @@ internal sealed class LoadPrewarmer : IDisposable
 
     private void TriggerMaterialWarm(ConcurrentBag<string> matBag, PhaseLatch outerLatch, int lane, bool isWorld)
     {
-        try
-        {
-            while (matBag.TryTake(out string? mat))
-            {
-                if (_stopping || string.IsNullOrEmpty(mat))
-                    continue;
-                string m = mat;
-                outerLatch.Add();
-                Enqueue(() =>
-                {
-                    try
-                    {
-                        if (_stopping) return;
-                        if (isWorld) _assets.WarmWorldMaterialOffThread(m);
-                        else _assets.WarmModelMaterialOffThread(m);
-                    }
-                    finally { outerLatch.Done(); }
-                }, lane);
-            }
-        }
-        finally { outerLatch.Done(); }
+        // All model and world textures/cubemaps are already warm in AssetSystem by the time this latch fires.
+        // Keep Godot Material/Shader instantiation on the main thread to avoid concurrent BaseMaterial3D /
+        // ShaderMaterial races on Godot 4.6's MaterialStorage / dirty_materials under thread_model=2.
+        while (matBag.TryTake(out _)) { }
+        outerLatch.Done();
     }
 
     /// <summary>
@@ -831,26 +815,6 @@ internal sealed class LoadPrewarmer : IDisposable
                     if (!_stopping)
                     {
                         MapLoader.PrebuildMegaBatchOffThread(bsp, _assets, geom);
-                        List<MapLoader.SurfaceKey> keys = MapLoader.CollectUniqueWorldMaterialKeys(bsp, _assets, geom);
-                        for (int i = 0; i < keys.Count; i++)
-                        {
-                            if (_stopping) break;
-                            MapLoader.SurfaceKey key = keys[i];
-                            _mapTexturesLatch.Add();
-                            Enqueue(() =>
-                            {
-                                try
-                                {
-                                    if (!_stopping)
-                                        MapLoader.PrebuildWorldMaterialOffThread(bsp, _assets, mapName, geom, key);
-                                }
-                                catch (Exception ex)
-                                {
-                                    GD.Print($"[LoadPrewarmer] world material warm failed: {ex.Message}");
-                                }
-                                finally { _mapTexturesLatch.Done(); }
-                            }, PrioMap);
-                        }
                     }
                 }
                 catch (Exception ex)

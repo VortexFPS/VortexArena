@@ -113,11 +113,13 @@ public sealed partial class DecorFieldSampler
         {
             public float At(float t) => Z + Slope * t;
         }
-        private sealed record Section(Rake[] Low, Rake[] High, float Min, float Max, bool Sky, bool Glass, bool Curved, bool Rough);
+        private sealed record Section(Rake[] Low, Rake[] High, float Min, float Max, bool Sky, bool Glass, bool Curved, bool Rough, bool Natural = false);
         private readonly record struct Band(Rake Low, Rake High, float Lo, float Hi, bool LowSky, bool LowRough, bool HighRough);
-        private readonly record struct Edge(TrimEdge Kind, Rake Line, Rake Opposite, float Plinth = 0, float Shelf = 0);
+        private readonly record struct Edge(TrimEdge Kind, Rake Line, Rake Opposite, float Plinth = 0, float Shelf = 0, bool Set = false);
 
         private readonly List<TrimLine> _lines = [];
+        // Tops the wall rises from again a little further back. They have no edge of their own, see Carry.
+        private readonly List<TrimLine> _setBack = [];
         public readonly List<TrimLine> Fields = [];
         public readonly List<(int Lower, int Upper, Vector3 Joint)> Courses = [];
 
@@ -138,6 +140,7 @@ public sealed partial class DecorFieldSampler
             foreach (var part in parts)
             {
                 _lines.AddRange(part._lines);
+                _setBack.AddRange(part._setBack);
                 Fields.AddRange(part.Fields);
             }
             RakeStairs();
@@ -145,7 +148,12 @@ public sealed partial class DecorFieldSampler
             Tangents();
             Link();
             Bridge();
-            if (Turn() | Extend()) Link();
+            // A curve takes hold of its neighbours before an edge that is still loose runs on into it.
+            if (Carry() | Turn()) Link();
+            if (Extend()) Link();
+            // A crack in the floor at the foot of a wall is no underside.
+            foreach (var l in _lines)
+                if (l is { Edge: TrimEdge.Underside, Length: <= 8, Prev.Edge: TrimEdge.Floor, Next.Edge: TrimEdge.Floor }) l.Edge = TrimEdge.Floor;
             for (int i = 0; i < _lines.Count; i++) _lines[i].Id = i;
             LinkFields();
             for (int i = 0; i < Fields.Count; i++) Fields[i].Id = _lines.Count + i;
@@ -246,6 +254,16 @@ public sealed partial class DecorFieldSampler
                     if (fields.Cased(origin + right * mid + Vector3.UnitZ * ((a + b) * .5f + (head ? -10 : 10)), n)) continue;
                     float sign = head ? 1 : -1;
                     float clearA = Math.Max(0, (a - e.Opposite.At(from)) * sign), clearB = Math.Max(0, (b - e.Opposite.At(to)) * sign);
+                    if (e.Set)
+                    {
+                        Vector3 p = origin + right * from + Vector3.UnitZ * a, q = origin + right * to + Vector3.UnitZ * b;
+                        var held = _setBack.Find(l => Vector3.DistanceSquared(l.B, p) < .1f);
+                        if (held == null) _setBack.Add(held = new TrimLine { Run = run, Edge = e.Kind, Normal = n, A = p, B = p });
+                        float start0 = held.Length;
+                        held.B = q;
+                        held.Clear.Add((start0, held.Length, clearA, clearB));
+                        continue;
+                    }
                     TrimLine? line = null, before = null;
                     foreach (var (candidate, path, end) in open)
                     {
@@ -301,7 +319,9 @@ public sealed partial class DecorFieldSampler
             var deep = Bands(frontDeep, t);
             var rear = Bands(backDeep, t);
             var ground = Bands(tread, t);
-            var ledge = Bands(shelf, t);
+            // A wall is finished with a coping where the hill behind it goes on up, as a retaining wall is.
+            var built = Bands(backDeep, t, true);
+            var raised = Bands(shelf, t, true);
             static bool Covers(List<Band> bands, float z)
             {
                 foreach (var b in bands)
@@ -358,7 +378,7 @@ public sealed partial class DecorFieldSampler
                     // Under a canopy that leans out from the head of the wall there is as good as a ceiling.
                     if (!vault && Leans(deep, hi)) edges.Add(new(TrimEdge.Ceiling, highLine, lowLine));
                     else if (ceiling && !sky && Covers(deep, hi + 1)) { if (!vault) edges.Add(new(TrimEdge.Ceiling, highLine, lowLine)); }
-                    else if (sky || (!ceiling && !Covers(rear, hi + 1) && !Covers(ledge, hi + 8))) edges.Add(new(TrimEdge.Coping, highLine, lowLine));
+                    else if (sky || (!ceiling && !Covers(built, hi + 1))) edges.Add(new(TrimEdge.Coping, highLine, lowLine, Set: !sky && Covers(raised, hi + 8)));
                 }
             }
             foreach (var wall in solid)
@@ -398,12 +418,12 @@ public sealed partial class DecorFieldSampler
             return edges;
         }
 
-        private static List<Band> Bands(List<Section> sections, float t)
+        private static List<Band> Bands(List<Section> sections, float t, bool built = false)
         {
             var bands = new List<Band>();
             foreach (var s in sections)
             {
-                if (t <= s.Min || t >= s.Max) continue;
+                if (t <= s.Min || t >= s.Max || built && s.Natural) continue;
                 Rake? low = null, high = null;
                 foreach (var r in s.Low) if (t >= r.T0 && t <= r.T1) { low = r; break; }
                 foreach (var r in s.High) if (t >= r.T0 && t <= r.T1) { high = r; break; }
@@ -433,24 +453,23 @@ public sealed partial class DecorFieldSampler
             var hi = Vector3.Max(a, b) with { Z = z1 } + new Vector3(Tread + 1, Tread + 1, 0);
             var found = new List<TraceSolid>();
             float plane = Vector3.Dot(origin, n);
-            foreach (var (solids, grid) in new[] { (fields._solids, fields._grid), (fields.Curves.Solids, fields.Curves.Grid) })
+            foreach (var grid in new[] { fields._solids, fields.Curves.Solids })
             {
                 var seen = new HashSet<int>();
                 for (int gz = (int)MathF.Floor(lo.Z / SpatialCellSize); gz <= (int)MathF.Floor(hi.Z / SpatialCellSize); gz++)
                 for (int gy = (int)MathF.Floor(lo.Y / SpatialCellSize); gy <= (int)MathF.Floor(hi.Y / SpatialCellSize); gy++)
                 for (int gx = (int)MathF.Floor(lo.X / SpatialCellSize); gx <= (int)MathF.Floor(hi.X / SpatialCellSize); gx++)
                 {
-                    if (!grid.TryGetValue((gx, gy, gz), out var bucket)) continue;
-                    foreach (int id in bucket)
+                    foreach (int id in grid.Ids(gx, gy, gz))
                     {
-                        if (!seen.Add(id)) continue;
-                        var s = solids[id];
+                        if (id < 0) break;
+                        var s = grid.Solids[id];
                         if (s.BoundsMax.X < lo.X || s.BoundsMax.Y < lo.Y || s.BoundsMax.Z < lo.Z ||
                             s.BoundsMin.X > hi.X || s.BoundsMin.Y > hi.Y || s.BoundsMin.Z > hi.Z) continue;
                         var centre = (s.BoundsMin + s.BoundsMax) * .5f;
                         var half = (s.BoundsMax - s.BoundsMin) * .5f;
                         float reach = Math.Abs(n.X) * half.X + Math.Abs(n.Y) * half.Y + Tread + 1;
-                        if (Math.Abs(Vector3.Dot(centre, n) - plane) <= reach) found.Add(s);
+                        if (Math.Abs(Vector3.Dot(centre, n) - plane) <= reach && seen.Add(id)) found.Add(s);
                     }
                 }
             }
@@ -492,7 +511,8 @@ public sealed partial class DecorFieldSampler
                     (poly, clipped) = (clipped, poly);
                     if (poly.Count < 3) break;
                 }
-                if (poly.Count >= 3 && MakeSection(poly, solid.IsSky, solid.IsGlass, solid.IsCurve, solid.IsRough) is { } section) sections.Add(section);
+                if (poly.Count >= 3 && MakeSection(poly, solid.IsSky, solid.IsGlass, solid.IsCurve, solid.IsRough) is { } section)
+                    sections.Add(solid.IsNatural ? section with { Natural = true } : section);
             }
             return sections;
         }
@@ -712,9 +732,9 @@ public sealed partial class DecorFieldSampler
             return false;
         }
 
-        // Something rises close behind the top of a wall, so that it ends in a ledge and not in a deck or in the open.
+        // Something built rises close behind the top of a wall, so that it ends in a ledge and not in a deck or in the open.
         private bool Backed(Vector3 p, Vector3 normal) =>
-            fields.Occupied(p - normal * Tread + Vector3.UnitZ * 8) || fields.Occupied(p - normal * Depth + Vector3.UnitZ * 4);
+            fields.SolidAt(p - normal * Tread + Vector3.UnitZ * 8) is { IsNatural: false } || fields.SolidAt(p - normal * Depth + Vector3.UnitZ * 4) is { IsNatural: false };
 
         // Height at which a curve meets the floor in front of its foot, or the ceiling in front of its head.
         private float? Level(Vector3 p, Vector3 up, float reach)
@@ -870,6 +890,28 @@ public sealed partial class DecorFieldSampler
                 }
             }
             _lines.RemoveAll(gone.Contains);
+        }
+
+        // Behind one part of a ledge the wall may stand closer, or be thicker, than behind the rest. A coping that stops there and is
+        // taken up again beyond it runs through.
+        private bool Carry()
+        {
+            static bool Meets(TrimLine l, TrimLine r) => Math.Abs(l.B.Z - r.A.Z) < .4f && Vector3.DistanceSquared(l.B, r.A) < 1.8f * 1.8f && Vector3.Dot(l.Normal, r.Normal) > -.1f;
+            var level = _setBack.Where(l => !l.Raking).ToList();
+            bool any = false;
+            // The front of a box against a wall overhangs it a little at either end, and that is no ledge.
+            static bool Ledge(TrimLine l) => l.Edge == TrimEdge.Coping && !l.Raking && l.Length >= 16;
+            foreach (var l in _lines.Where(l => l.Next == null && Ledge(l)).ToArray())
+            {
+                var between = new List<TrimLine>();
+                var at = l;
+                while (between.Count < 8 && level.Find(h => !between.Contains(h) && Meets(at, h)) is { } next) between.Add(at = next);
+                if (between.Count == 0 || !_lines.Exists(r => r.Prev == null && Ledge(r) && Meets(at, r))) continue;
+                _lines.AddRange(between);
+                level.RemoveAll(between.Contains);
+                any = true;
+            }
+            return any;
         }
 
         // A cornice that ends at a rounded corner goes round it when it is taken up again on the far side, even where the

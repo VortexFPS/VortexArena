@@ -836,6 +836,15 @@ public sealed partial class EditorLighting : Node3D
     /// </summary>
     public const uint WorldLayerMask = 1u << 1;
 
+    /// <summary>
+    /// Layer for the parts of that world the live sun of a theme can never reach. They skip its shadow lookups;
+    /// every other light that skips or includes the world treats them like the rest of it.
+    /// </summary>
+    public const uint ShadedLayerMask = 1u << 12;
+
+    /// <summary>The whole baked world, in sun and shade.</summary>
+    public const uint WorldLayers = WorldLayerMask | ShadedLayerMask;
+
     /// <summary>True when the map's sky shader declares <c>q3map_skylight</c>.</summary>
     public bool HasSkyLight { get; private set; }
 
@@ -1011,7 +1020,7 @@ public sealed partial class EditorLighting : Node3D
                 * (sun is not null ? Math.Clamp(sun.Intensity / 150f, 0.15f, 2f) : own is not null ? 0.15f : 0.6f),
             ShadowEnabled = !Baking,
             // Baked world excluded: it already carries this sun in its vertex colours.
-            LightCullMask = Baking ? WorldLayerMask ^ 0xFFFFF : 0xFFFFF,
+            LightCullMask = Baking ? WorldLayers ^ 0xFFFFF : 0xFFFFF,
             LightSpecular = 0.2f,
             LightBakeMode = _bakeMode,
             // Godot's directional shadow only covers DirectionalShadowMaxDistance around the camera, and its

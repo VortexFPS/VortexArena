@@ -31,6 +31,10 @@ internal sealed partial class MapBrushModels : Node3D
 
     internal int Count => _meshes.Count;
 
+    /// <summary>Render layers and shadow casting of every instance, so a door is lit like the wall around it.</summary>
+    internal uint Layers { get; init; } = 1u;
+    internal GeometryInstance3D.ShadowCastingSetting CastShadow { get; init; } = GeometryInstance3D.ShadowCastingSetting.Off;
+
     internal void Add(int index, ArrayMesh mesh) => _meshes.Add($"*{index}", (mesh, mesh.GetAabb()));
 
     internal void Sync(IReadOnlyDictionary<int, NetEntityState> states)
@@ -70,6 +74,8 @@ internal sealed partial class MapBrushModels : Node3D
         {
             instance = new Instance(MapLoader.InlineInstance(entry.Mesh), state.Model, entry.LocalAabb);
             instance.Node.Name = $"Brush_{id}";
+            instance.Node.Layers = Layers;
+            instance.Node.CastShadow = CastShadow;
             _instances.Add(id, instance);
             AddChild(instance.Node);
             _transformGen++;

@@ -1,0 +1,14 @@
+.ledger{--gr:#38e08a;--b0:#15181b;--b1:#1c2024;--b2:#262b30;--b3:#363d44;--txt:#e6e9eb;--mut:#9ba5ad;--red:#ff6259;--blu:#5aaeff;--good:#38e08a;--warn:#ffb03a;--bad:#ff6b5e;font-family:PlexC;font-weight:500;color:var(--txt);font-size:20px;background:var(--b0)}
+.ledger b{font-weight:600}.ledger .mut{color:var(--mut)}.ledger .g{color:var(--gr)}
+.ledger .hd{left:0;right:0;top:0;height:64px;background:var(--b1);display:flex;align-items:center;gap:34px;padding:0 32px;font-size:22px;color:var(--mut)}
+.ledger .hd .on{color:#fff;font-weight:600;height:64px;display:flex;align-items:center;box-shadow:inset 0 -4px 0 var(--gr)}
+.ledger table{width:100%}.ledger td,.ledger th{text-align:left;white-space:nowrap;padding:0 14px;font-weight:500}.ledger th{color:var(--mut);font-size:18px;height:40px}.ledger .r{text-align:right}
+.ledger .t td{height:46px;border-top:1px solid var(--b2)}
+.ledger .key{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:30px;padding:0 9px;border:1px solid #58626b;border-radius:4px;font-size:18px;color:#fff;background:var(--b2)}
+.ledger .btn{display:inline-flex;align-items:center;justify-content:center;height:54px;padding:0 30px;font-size:22px;font-weight:600;background:var(--b3);border-radius:4px}.ledger .btn.p{background:var(--gr);color:#08130d}
+.ledger .in{background:#0e1012;border:1px solid var(--b3);border-radius:4px;display:flex;align-items:center;gap:10px;padding:0 18px}
+.ledger .tok{background:var(--b2);border-radius:4px;padding:3px 10px;color:#fff}
+.ledger .hu{position:absolute;background:rgba(15,18,20,.82)}
+.ledger .n{font-weight:600;line-height:1;font-variant-numeric:tabular-nums}
+.ledger .hs{text-shadow:0 0 3px rgba(0,0,0,.95),0 1px 6px rgba(0,0,0,.8)}
+.ledger .bd td{height:36px;font-size:20px;padding:0 8px;text-align:right}.ledger .bd th{height:32px;font-size:17px;padding:0 8px;text-align:right}.ledger .bd tr>:first-child{text-align:left;padding-left:18px}.ledger .bd tr>:last-child{padding-right:18px}.ledger .bd tbody tr:nth-child(even){background:rgba(255,255,255,.045)}.ledger .bd tbody tr.me{background:var(--gr);color:#08130d}.ledger .bd td:first-child{font-weight:600}

@@ -36,6 +36,8 @@ public partial class DecorReview : Node3D
 
     public override async void _Ready()
     {
+        // The world's own materials are made before the first style is applied.
+        WorldTint.EnsureRegistered();
         int result = 0;
         try
         {
@@ -82,7 +84,7 @@ public partial class DecorReview : Node3D
             _reel = args.Contains("reel");
             _glint = args.Contains("glint");
             bool travel = args.Contains("travel") || _reel || _glint;
-            _measure = args.Contains("measure") || travel;
+            _measure = args.Contains("measure") || args.Contains("cost") || travel;
             if (_measure)
             {
                 Godot.Engine.MaxFps = 0;
@@ -153,6 +155,10 @@ public partial class DecorReview : Node3D
                     {
                         if (!catalog.TryGetById(id, out var pack)) throw new InvalidDataException(id);
                         DecorReviewSettings.Configure(doc, pack);
+                        if (args.FirstOrDefault(a => a.StartsWith("districts=")) is { } districts)
+                            doc.Decor.Recipe.Districts = Enum.Parse<DecorDistrictMode>(districts["districts=".Length..], true);
+                        if (args.FirstOrDefault(a => a.StartsWith("tint=")) is { } tint)
+                            doc.Decor.Recipe.TeamColours = float.Parse(tint["tint=".Length..], System.Globalization.CultureInfo.InvariantCulture);
                         if (args.FirstOrDefault(a => a.StartsWith("variant=")) is { } variant)
                             doc.Decor.Recipe.VariantId = pack.FindVariant(variant["variant=".Length..])?.Id ?? throw new ArgumentException($"No {variant} in {id}");
                         if (id == styles[0])
@@ -166,6 +172,11 @@ public partial class DecorReview : Node3D
                         if (_measure) GD.Print($"[Review] solveMs={timer.Elapsed.TotalMilliseconds:F2}");
                         GD.Print($"{map} {id} {solved.Pieces.Count} pieces, {solved.Fairness.SummaryBadge}");
                         renderer.ApplySolution(solved, doc, assets.Assets, _env, sun);
+                        if (args.Contains("census"))
+                        {
+                            Census(this);
+                            continue;
+                        }
                         await Capture((cycle ? "cycle-" : "") + map + "-" + pack.Id);
                         if (!cycle && args.Contains("check-models"))
                             CheckModelLight(output,map,pack.Id);
@@ -224,21 +235,6 @@ public partial class DecorReview : Node3D
                             await Capture($"{map}-{id}-hearth");
                             if (_reel) await Traverse($"{map}-{id}-hearth");
                         }
-                        if (args.Contains("threshold"))
-                        {
-                            // Sight back down the nearest ramp at the seam the
-                            // spawn view sees almost edge-on.
-                            var entries = DecorSkinBatcher.Build(doc, solved.Surfaces)
-                                .SelectMany(page => page.RampEnds).ToArray();
-                            if (entries.Length == 0) throw new InvalidDataException($"No sloping deck in {map}");
-                            var end = entries.MinBy(e => ToGodot(e.Centre).DistanceSquaredTo(spawnTransform.Origin));
-                            var centre = ToGodot(end.Centre);
-                            var axis = ToGodot(end.Outward);
-                            _camera.Position = centre - axis*76 + Vector3.Up*100;
-                            _camera.LookAt(centre + axis*26);
-                            GD.Print($"[Review] {map} threshold {centre}, axis {axis}, width {end.Width}");
-                            await Capture($"{map}-{id}-threshold");
-                        }
                         if (args.Contains("litter") && DecorReviewViews.Scatter(fields,solved) is { } close)
                         {
                             _camera.Fov = 46;
@@ -264,6 +260,9 @@ public partial class DecorReview : Node3D
                             panel.Sync(doc, catalog, pack, solved, visible: true);
                             panel.SetInteractive(true);
                             await Capture(map + "-style-panel");
+                            foreach (var scroll in panel.FindChildren("*", nameof(ScrollContainer), owned: false).OfType<ScrollContainer>())
+                                scroll.ScrollVertical = (int)scroll.GetVScrollBar().MaxValue;
+                            await Capture(map + "-style-panel-end");
                             panel.Free();
                         }
                     }
@@ -517,6 +516,35 @@ public partial class DecorReview : Node3D
 
     /// <summary>What the last frame submitted: processor time, then draw calls and thousands of triangles for
     /// the picture and for the shadow maps.</summary>
+    /// <summary>What the scene holds to draw, by kind of node. It needs no window, so it runs headless.</summary>
+    private static void Census(Node root)
+    {
+        var groups = new SortedDictionary<string, (int Nodes, int Surfaces, long Triangles)>(StringComparer.Ordinal);
+        var materials = new HashSet<Material>();
+        void Visit(Node node)
+        {
+            foreach (var child in node.GetChildren()) Visit(child);
+            if (node is not GeometryInstance3D shape || !shape.IsVisibleInTree()) return;
+            string name = new(((string)node.Name).TakeWhile(c => c is not ('_' or '@' or ':') && !char.IsDigit(c)).ToArray());
+            var mesh = (shape as MeshInstance3D)?.Mesh ?? (shape as MultiMeshInstance3D)?.Multimesh?.Mesh;
+            int copies = (shape as MultiMeshInstance3D)?.Multimesh?.InstanceCount ?? 1, surfaces = mesh?.GetSurfaceCount() ?? 0;
+            long triangles = 0;
+            for (int i = 0; i < surfaces; i++)
+            {
+                if (mesh is ArrayMesh list)
+                    triangles += (list.SurfaceGetArrayIndexLen(i) is > 0 and var n ? n : list.SurfaceGetArrayLen(i)) / 3L * copies;
+                if ((shape as MeshInstance3D)?.GetActiveMaterial(i) is { } material) materials.Add(material);
+            }
+            string key = $"{name} shadow={shape.CastShadow}";
+            var was = groups.GetValueOrDefault(key);
+            groups[key] = (was.Nodes + 1, was.Surfaces + surfaces, was.Triangles + triangles);
+        }
+        Visit(root);
+        foreach (var (key, (nodes, surfaces, triangles)) in groups)
+            GD.Print($"[Census] {key} nodes={nodes} surfaces={surfaces} kTris={triangles / 1000f:F1}");
+        GD.Print($"[Census] materials={materials.Count}");
+    }
+
     private static string Load(Rid viewport)
     {
         int Info(RenderingServer.ViewportRenderInfoType pass, RenderingServer.ViewportRenderInfo what) =>
@@ -531,6 +559,7 @@ public partial class DecorReview : Node3D
 
     private async Task Capture(string name)
     {
+        if (OS.GetCmdlineUserArgs().Contains("census")) return;
         for (int i = 0; i < (_mist ? 18 : 3); i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
         if (_measure && !name.EndsWith("-original") && !name.EndsWith("-labels"))
         {
@@ -547,6 +576,16 @@ public partial class DecorReview : Node3D
             double mean = timer.Elapsed.TotalMilliseconds / times.Length;
             Array.Sort(times);
             GD.Print(FormattableString.Invariant($"[Review] {name} frames={times.Length} gpuMedian={times[59]:F3} gpuP95={times[113]:F3} intervalMean={mean:F3} {Load(viewport)}"));
+        }
+        if (OS.GetCmdlineUserArgs().Contains("cost") && !name.EndsWith("-original")) await Ablate(name);
+        // Stands still for the engine's own pass timer (--gpu-profile), which reports once a second.
+        if (OS.GetCmdlineUserArgs().Contains("hold"))
+        {
+            if (OS.GetCmdlineUserArgs().Contains("prepass"))
+                ProjectSettings.SetSetting("rendering/driver/depth_prepass/enable", true);
+            GD.Print($"[Hold] {name}");
+            await ToSignal(GetTree().CreateTimer(2.3), SceneTreeTimer.SignalName.Timeout);
+            GD.Print("[Hold] end");
         }
         using Image frame = GetViewport().GetTexture().GetImage();
         string path = Path.Combine(_output, name + ".png");

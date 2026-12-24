@@ -40,6 +40,7 @@ public partial class PortalRenderer : Node3D
     private static readonly StringName ParamWzTan = "wz_tan";
     private static readonly StringName ParamWzUvTest = "wz_uvtest";
     private static readonly StringName ParamWzFade = "wz_fade";
+    private static readonly StringName ParamFilmic = "wz_filmic";
 
     /// <summary>Render layer 20 — portal window quads live here (exclusively) so portal cameras can
     /// exclude them (no portal-in-portal feedback). The pocket DECOR nodes join the same layer. The main
@@ -78,6 +79,7 @@ public partial class PortalRenderer : Node3D
         public NVec3 OutFwdQ, OutRightQ, OutUpQ; // the exit plane basis (Quake) — the fixed camera orientation
         public float HalfR, HalfU;            // window half-extents along OutRight/OutUp (world units)
         public NVec3 ExitViewQuake;           // exit window center +8qu out — the PVS-union viewpoint
+        public bool Filmic;                   // the material takes the filmic curve off the far view (wz_filmic)
         public NVec3 QuakeMin, QuakeMax;      // conservative padded Quake AABB for PVS gate
         public Aabb WorldAabb;                // Godot-space AABB for pure-C# main-camera frustum gate
         public float FadeStart, FadeEnd;      // authored warpzone_fadestart / warpzone_fadeend (0 = never fade)
@@ -127,6 +129,7 @@ public partial class PortalRenderer : Node3D
     /// <summary>wz_portal_scan (debug, one-shot): list every MeshInstance3D in the tree whose world AABB
     /// intersects the first portal's window region — identifies WHICH node actually draws there.</summary>
     private bool _scanned;
+    private int _tour;                // wz_portal_lookat -1: the window being visited
     private void ScanWindowRegion(Portal p)
     {
         if (_scanned) return;
@@ -163,10 +166,11 @@ public partial class PortalRenderer : Node3D
             System.IO.Directory.CreateDirectory(dir);
             int idx = _portals.IndexOf(p);
             p.Viewport.GetTexture().GetImage().SavePng($"{dir}/portal{idx}.png");
-            int lookAt = (int)Api.Cvars.GetFloat("wz_portal_lookat");
-            int selected = Mathf.Clamp(lookAt - (lookAt >= 11 ? 11 : 1), 0, _portals.Count - 1);
+            int lookAt = (int)ReadClientFloat("wz_portal_lookat", 0f);
+            bool touring = lookAt < 0;
+            int selected = touring ? _tour : Mathf.Clamp(lookAt - (lookAt >= 11 ? 11 : 1), 0, _portals.Count - 1);
             if (idx == selected && GetViewport() is { } mv)
-                mv.GetTexture().GetImage().SavePng($"{dir}/main.png");
+                mv.GetTexture().GetImage().SavePng($"{dir}/{(touring ? $"main{idx}" : "main")}.png");
             long objs = RenderingServer.ViewportGetRenderInfo(p.Viewport.GetViewportRid(),
                 RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.ObjectsInFrame);
             long mainObjs = GetViewport() is { } mv2 ? RenderingServer.ViewportGetRenderInfo(mv2.GetViewportRid(),
@@ -218,16 +222,36 @@ public partial class PortalRenderer : Node3D
     private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader { Code = FixedCameraShaderCode };
     internal static Shader FixedCameraShaderForWarmup => FixedCameraShader;
 
+    // The far view comes out of its own viewport finished, and that viewport shares this environment. When the
+    // environment bends brightness (a decorated map asks for the filmic curve), the window would be bent a
+    // second time and look washed out: a tone of 0.18 is shown as 0.31, and as 0.49 after two passes. So take
+    // the curve off here and let the main view put it back. This is the exact inverse of Godot's filmic curve
+    // at white 1 and exposure 1; the straight curve of every other map needs nothing.
+    private const string ViewShaderFunctions =
+        DisplayFramebuffer.ShaderFunctions +
+        "uniform bool wz_filmic = false;\n" +
+        "vec3 wz_shown(vec3 display) {\n" +
+        "    vec3 c = dp_fb(display);\n" +
+        "    if (!wz_filmic) { return c; }\n" +
+        "    vec3 y = c * 0.578355 + 0.0333333;\n" +
+        "    vec3 qa = 0.88 * (1.0 - y);\n" +
+        "    vec3 qb = 0.6 * (0.1 - y);\n" +
+        "    vec3 qc = 0.2 * (0.01 - 0.3 * y);\n" +
+        "    return max(vec3(0.0), (sqrt(max(vec3(0.0), qb * qb - 4.0 * qa * qc)) - qb) / (2.0 * qa));\n" +
+        "}\n";
+
     private const string FixedCameraShaderCode =
         "shader_type spatial;\n" +
         "render_mode unshaded, depth_draw_opaque;\n" +
         "uniform sampler2D portal_tex : filter_linear, repeat_disable;\n" +
-        DisplayFramebuffer.ShaderFunctions +
-        "void fragment() { ALBEDO = dp_fb(texture(portal_tex, UV).rgb); }\n";
+        ViewShaderFunctions +
+        "void fragment() { ALBEDO = wz_shown(texture(portal_tex, UV).rgb); }\n";
 
+    // fog_disabled: the far view is drawn from where the eye would stand behind the window, so its fog already
+    // counts the whole distance. (A camera's screen is an object in the room and keeps the room's fog.)
     private const string PortalShader =
         "shader_type spatial;\n" +
-        "render_mode unshaded, cull_disabled, depth_draw_opaque;\n" +
+        "render_mode unshaded, cull_disabled, depth_draw_opaque, fog_disabled;\n" +
         "uniform sampler2D portal_tex : filter_linear, repeat_disable;\n" +
         "uniform bool wz_match_view = false;\n" +
         "uniform sampler2D wz_normal_map : hint_normal, filter_linear_mipmap, repeat_enable;\n" +
@@ -245,7 +269,7 @@ public partial class PortalRenderer : Node3D
         "uniform float wz_fade = 1.0;\n" +     // authored warpzone_fadestart/fadeend visibility factor (1=full, 0=faded)
         DpWaterModel.SafeDistortion +
         "varying vec3 wpos;\n" +
-        DisplayFramebuffer.ShaderFunctions +
+        ViewShaderFunctions +
         // Extend the coplanar surface very slightly under the rim. Expanding all vertices
         // around the same center keeps shared edges coincident, including BSP T-junctions.
         "void vertex() {\n" +
@@ -262,7 +286,7 @@ public partial class PortalRenderer : Node3D
         "    if (wz_match_view) { uv = SCREEN_UV; }\n" +
         "    if (wz_uvtest > 1.5) { ALBEDO = vec3(1.0, 0.0, 1.0); }\n" +           // 2 = solid magenta (which-quad probe)
         "    else if (wz_uvtest > 0.5) { ALBEDO = vec3(uv, 0.0); } else if (wz_fade <= 0.001) {\n" +
-        "        ALBEDO = dp_fb(vec3(0.015, 0.02, 0.03));\n" +
+        "        ALBEDO = wz_shown(vec3(0.015, 0.02, 0.03));\n" +
         "    } else {\n" +      // 1 = paint UVs
         // Move only the lookup. Taper it to zero at the actual aperture and
         // through the eye crossing, so the silhouette and aim stay continuous.
@@ -273,8 +297,8 @@ public partial class PortalRenderer : Node3D
         "        wave *= vec2(1.0, -1.0) * wz_ripple * smoothstep(0.0, 6.0, min(edge.x, edge.y)) * smoothstep(0.0, 24.0, wz_dist);\n" +
         "        shift = dFdx(uv) * wave.x * VIEWPORT_SIZE.x + dFdy(uv) * wave.y * VIEWPORT_SIZE.y;\n" +
         "    }\n" +
-        "    ALBEDO = dp_fb(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb);\n" +
-        "    if (wz_fade < 0.999) { ALBEDO = mix(dp_fb(vec3(0.015, 0.02, 0.03)), ALBEDO, wz_fade); } }\n" +
+        "    ALBEDO = wz_shown(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb);\n" +
+        "    if (wz_fade < 0.999) { ALBEDO = mix(wz_shown(vec3(0.015, 0.02, 0.03)), ALBEDO, wz_fade); } }\n" +
         "}\n";
 
     /// <summary>
@@ -399,7 +423,12 @@ public partial class PortalRenderer : Node3D
                 t = owner.Transform;
             }
             else if (zones is null || !TryMatchZone(zones, surfOrigin, surfNormal, out matchedZone, out t))
+            {
+                GD.Print($"[PortalRenderer] window '{surface.Name}' at {surfOrigin} facing {surfNormal} belongs to no warpzone"
+                    + (zones is null ? " (the map has none)" : ": " + string.Join(", ",
+                        System.Linq.Enumerable.Select(zones.Zones, z => $"{z.InOrigin} facing {Common.Math.QMath.Forward(z.InAngles)}"))));
                 continue;
+            }
 
             // The window rectangle on the EXIT plane: warp the entry mesh's corners through the zone and
             // measure their spread along the exit plane's in-plane basis. (A rotation preserves extents, so
@@ -456,6 +485,7 @@ public partial class PortalRenderer : Node3D
                 vp.ScreenSpaceAA = mainVp.ScreenSpaceAA;
                 vp.UseDebanding = mainVp.UseDebanding;
                 vp.AnisotropicFilteringLevel = mainVp.AnisotropicFilteringLevel;
+                PictureSettings.Follow(vp, samples: inheritMsaa);
             }
             else
             {
@@ -637,25 +667,22 @@ public partial class PortalRenderer : Node3D
         // 1Hz gate trace (sv_warpzone_trace); wz_portal_force bypasses the gates for scripted debug runs;
         // wz_portal_dump saves the portal + main images on each trace tick.
         bool trace = false;
-        bool force = false;
-        bool dump = false;
-        float lookat = 0f;
-        if (Api.Services is not null)
+        if (ReadClientFloat("sv_warpzone_trace", 0f) != 0f)
         {
-            if (Api.Cvars.GetFloat("sv_warpzone_trace") != 0f)
-            {
-                float nowS = Time.GetTicksMsec() * 0.001f;
-                if (nowS - _lastTrace >= 1f) { _lastTrace = nowS; trace = true; }
-            }
-            force = Api.Cvars.GetFloat("wz_portal_force") != 0f;
-            dump = trace && Api.Cvars.GetFloat("wz_portal_dump") != 0f;
-            lookat = Api.Cvars.GetFloat("wz_portal_lookat");
+            float nowS = Time.GetTicksMsec() * 0.001f;
+            if (nowS - _lastTrace >= 1f) { _lastTrace = nowS; trace = true; }
         }
+        bool force = ReadClientFloat("wz_portal_force", 0f) != 0f;
+        bool dump = trace && ReadClientFloat("wz_portal_dump", 0f) != 0f;
 
         // wz_portal_lookat N (debug): park the MAIN camera head-on in front of the Nth portal's window every
         // frame (after NetGame posed it), so scripted dump runs capture the on-quad result deterministically.
         // N >= 11: park INSIDE portal (N-10)'s EXIT room on the same sightline the portal camera uses — the
         // apples-to-apples entity-visibility comparison (main.png direct vs portalN.png through the seam).
+        // -1: visit every window in turn, one per dump, saving mainN.png beside portalN.png.
+        float lookat = ReadClientFloat("wz_portal_lookat", 0f);
+        if (lookat < 0f)
+            lookat = _tour + 1;
         if (_portals.Count > 0 && lookat != 0f)
         {
             bool exitSide = lookat >= 11f;
@@ -682,6 +709,8 @@ public partial class PortalRenderer : Node3D
         bool hasFrustum = CameraFrustumCache.Ensure(main);
         bool useFade = !force && _cvWarpzoneFade;
         int wantShadowAtlas = ShadowSettings.WorldCasts ? 1024 : 0;
+        bool filmic = (main.Environment ?? main.GetWorld3D()?.Environment)?.TonemapMode
+            == Godot.Environment.ToneMapper.Filmic;
         Vector2 screenSize = GetViewport() is { } mvp
             ? mvp.GetVisibleRect().Size * Mathf.Max(mvp.Scaling3DScale, 0.25f)
             : new Vector2(1280f, 720f);
@@ -732,6 +761,11 @@ public partial class PortalRenderer : Node3D
                     wzFade = Mathf.Clamp((p.FadeEnd - dist) / (p.FadeEnd - p.FadeStart), 0f, 1f);
                 }
             }
+            if (p.Filmic != filmic)
+            {
+                p.Filmic = filmic;
+                p.Material.SetShaderParameter(ParamFilmic, filmic);
+            }
             if (p.FixedCamera is null && MathF.Abs(wzFade - p.LastFade) > 0.002f)
             {
                 p.LastFade = wzFade;
@@ -765,7 +799,9 @@ public partial class PortalRenderer : Node3D
             {
                 GD.Print($"[portal] '{p.Surface.Name}' facing={facing} onScreen={onScreen} -> {(visible ? "RENDER" : "off")}"
                     + $" refract={p.Refraction} near={p.Cam.Near:F2} size={p.Viewport.Size} camQ={camPosQ} inO={p.InOriginQ} inF={p.InForwardQ}");
-                float uvtest = Api.Services is not null ? Api.Cvars.GetFloat("wz_portal_uvtest") : 0f;
+                // debug: paint the quad's computed UVs (1 → red=u, green=v; 2 → solid magenta) instead of the
+                // texture. Read per frame — a Setup-time read can precede the cvar-store bridge sync.
+                float uvtest = ReadClientFloat("wz_portal_uvtest", 0f);
                 if (p.FixedCamera is null)
                     p.Material.SetShaderParameter(ParamWzUvTest, uvtest);
                 if (uvtest != 0f)
@@ -950,6 +986,8 @@ public partial class PortalRenderer : Node3D
                 p.Material.SetShaderParameter(ParamWzTan, wantTan);
             }
         }
+        if (dump)
+            _tour = (_tour + 1) % _portals.Count;
     }
 
     /// <summary>Refresh cached plane, exit basis, aperture extents, and shader uniforms when a moving or

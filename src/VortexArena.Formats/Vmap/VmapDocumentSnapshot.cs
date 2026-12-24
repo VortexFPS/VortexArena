@@ -84,6 +84,7 @@ public sealed class VmapDocumentSnapshot
     private readonly PatchSnap[] _patches;
     private readonly Vector3[] _patchControls;
     private readonly Vector2[] _patchUvs;
+    private readonly VmapMesh[] _meshes;
     private readonly EntitySnap[] _entities;
     private readonly (string Key, string Value)[] _entityFields;
     private readonly int[] _entityBrushIds;
@@ -102,6 +103,7 @@ public sealed class VmapDocumentSnapshot
         PatchSnap[] patches,
         Vector3[] patchControls,
         Vector2[] patchUvs,
+        VmapMesh[] meshes,
         EntitySnap[] entities,
         (string Key, string Value)[] entityFields,
         int[] entityBrushIds,
@@ -119,6 +121,7 @@ public sealed class VmapDocumentSnapshot
         _patches = patches;
         _patchControls = patchControls;
         _patchUvs = patchUvs;
+        _meshes = meshes;
         _entities = entities;
         _entityFields = entityFields;
         _entityBrushIds = entityBrushIds;
@@ -381,6 +384,18 @@ public sealed class VmapDocumentSnapshot
             }
         }
 
+        VmapMesh[] meshes;
+        if (doc.Meshes.Count > 0)
+        {
+            meshes = new VmapMesh[doc.Meshes.Count];
+            for (int i = 0; i < doc.Meshes.Count; i++)
+                meshes[i] = doc.Meshes[i].Clone();
+        }
+        else
+        {
+            meshes = Array.Empty<VmapMesh>();
+        }
+
         VmapBlendMap[] blendMaps;
         if (doc.BlendMaps.Count > 0)
         {
@@ -422,6 +437,7 @@ public sealed class VmapDocumentSnapshot
             patches,
             patchControls,
             patchUvs,
+            meshes,
             entities,
             entityFields,
             entityBrushIds,
@@ -527,6 +543,13 @@ public sealed class VmapDocumentSnapshot
                     pc.ControlUvs.Add(_patchUvs[u]);
             }
             copy.Patches.Add(pc);
+        }
+
+        if (_meshes.Length > 0)
+        {
+            copy.Meshes.Capacity = _meshes.Length;
+            for (int i = 0; i < _meshes.Length; i++)
+                copy.Meshes.Add(_meshes[i].Clone());
         }
 
         copy.Entities.Capacity = _entities.Length;

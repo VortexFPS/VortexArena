@@ -23,7 +23,7 @@ public static partial class DecorKitGeometry
     /// <summary>Panels are part of the ceiling at any height. Everything else hangs from a high one.</summary>
     internal static bool LampIsPanel(string theme) => Family(theme) == LampFamily.Panel;
 
-    private enum LampFamily { Hoop, Beam, Bowl, Crystal, Globe, Dish, Paper, Tiers, Sun, Panel, Bulbs }
+    private enum LampFamily { Hoop, Beam, Bowl, Crystal, Globe, Dish, Paper, Tiers, Sun, Panel, Bulbs, Silk, Chandelier, Sputnik }
 
     private static LampFamily Family(string theme) => theme switch
     {
@@ -38,6 +38,9 @@ public static partial class DecorKitGeometry
         "sun_temple" => LampFamily.Sun,
         "installation" or "orbital_station" or "neon_district" or "void_platforms" => LampFamily.Panel,
         "canopy_lab" or "hive" => LampFamily.Bulbs,
+        "silk_lantern" => LampFamily.Silk,
+        "chandelier" => LampFamily.Chandelier,
+        "sputnik" => LampFamily.Sputnik,
         _ => LampFamily.Dish,
     };
 
@@ -74,6 +77,9 @@ public static partial class DecorKitGeometry
             case LampFamily.Tiers: l.Tiers(grand, drop); break;
             case LampFamily.Sun: l.Sun(grand, drop); break;
             case LampFamily.Bulbs: l.Bulbs(theme, grand, drop); break;
+            case LampFamily.Silk: l.Silk(grand, drop); break;
+            case LampFamily.Chandelier: l.Chandelier(grand, drop); break;
+            case LampFamily.Sputnik: l.Sputnik(grand, drop); break;
             default: l.Dish(theme, grand, drop); break;
         }
     }
@@ -526,7 +532,7 @@ public static partial class DecorKitGeometry
         {
             switch (family)
             {
-                case LampFamily.Paper:
+                case LampFamily.Paper or LampFamily.Silk:
                     foreach (int side in new[] { -1, 1 })
                     {
                         Box(o, x, -21, 21, side * 21, side * 18.4f, 0, 7, Timber);
@@ -536,14 +542,14 @@ public static partial class DecorKitGeometry
                     }
                     Box(o, x, -18.4f, 18.4f, -18.4f, 18.4f, 0, 5, LampPanel);
                     return;
-                case LampFamily.Tiers:
+                case LampFamily.Tiers or LampFamily.Chandelier:
                     Turned(o, 8, Gilt, false, new(0, 20), new(1.8f, 20));
                     Turned(o, 8, LampGlass, false, new(1.8f, 18.6f), new(5, 18));
                     Turned(o, 8, Gilt, false, new(5, 14.6f), new(6.4f, 14.6f));
                     Turned(o, 8, LampGlass, false, new(6.4f, 13.2f), new(9, 12.6f));
                     Turned(o, 8, Gilt, false, new(9, 7), new(10.4f, 7), new(12, 2));
                     return;
-                case LampFamily.Sun:
+                case LampFamily.Sun or LampFamily.Sputnik:
                     Turned(o, 20, Gilt, false, new(0, 19), new(1.2f, 19), new(2.6f, 14));
                     Hoop(1, 3, 11, 13, 20, Gilt);
                     Turned(o, 20, LampGlass, true, new(2.6f, 11), new(5.4f, 9), new(7, 4.4f), new(7.4f, .5f));

@@ -76,7 +76,7 @@ public sealed partial class DecorRenderer
 
     private void BuildContactShadows()
     {
-        if (!Enhanced || _mapLighting.Quality < 1 || !EnhancedShadows.Forward ||
+        if (!Enhanced || _mapLighting.Quality < 2 || !EnhancedShadows.Forward ||
             _lightingConfig.PreserveOriginalMapLights) return;
         _contactShadows = new MeshInstance3D
         {

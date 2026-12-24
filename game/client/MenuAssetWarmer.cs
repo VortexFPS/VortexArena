@@ -356,17 +356,45 @@ public partial class MenuAssetWarmer : Node
             return;
         }
 
-        // Worker: build the material. This is Godot resource construction — a ShaderMaterial plus, for a Q3
-        // shader stage, a generated Shader whose code Godot compiles — and it was the LAST thing the warm still
-        // did on the main thread, at up to 22 ms for a single material. Its textures are already uploaded by the
-        // wave above, so this is pure material/shader work. Safe for the same reason the texture upload is (see
-        // AssetSystem.WarmTextureOffThread); the shared lazy singletons it can reach are primed on the main
-        // thread before any of this starts. Chained one at a time for the same reason the texture wave is.
-        // Under the upload gate: ResolveMaterial builds a Shader/ShaderMaterial, and any texture the wave
-        // above did not cover falls through to a real GPU upload here — so this wave has exactly the same
-        // driver-ingest concern the texture wave does, and previously took no gate at all.
-        Chain(materials, m => () => assets.Assets.WithUploadGate(() => assets.Assets.ResolveMaterial(m)),
+        // Main thread: build each material one streamer tick at a time. Its textures were already decoded and
+        // uploaded off-thread by the wave above, so ResolveMaterial here is pure Godot Material/Shader
+        // construction on the main thread — never on a worker thread, because creating BaseMaterial3D /
+        // ShaderMaterial off-thread races on Godot 4.6's global MaterialStorage / BaseMaterial3D::dirty_materials
+        // state under thread_model=2. Chained through the streamer so BudgetMs spreads construction across frames.
+        ChainMain(materials, m => assets.Assets.ResolveMaterial(m),
             $"menu-warm {model} mat", done);
+    }
+
+    /// <summary>
+    /// Run one streamer job per item, STRICTLY ONE AT A TIME, executing <paramref name="onMain"/> on the main
+    /// thread under the streamer's per-frame budget so Godot Material/Shader construction never runs off-thread.
+    /// </summary>
+    private void ChainMain(IReadOnlyList<string> items, Action<string> onMain, string label, Action done)
+    {
+        if (items.Count == 0)
+        {
+            done();
+            return;
+        }
+        void Step(int i)
+        {
+            if (i >= items.Count)
+            {
+                done();
+                return;
+            }
+            string item = items[i];
+            _streamer.Request(
+                () => item,
+                resolved =>
+                {
+                    if (resolved is not null)
+                        onMain(resolved);
+                    Step(i + 1);
+                },
+                BackgroundAssetStreamer.Priority.Low, $"{label} {item}");
+        }
+        Step(0);
     }
 
     /// <summary>

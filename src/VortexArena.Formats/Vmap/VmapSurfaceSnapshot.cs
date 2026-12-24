@@ -38,6 +38,7 @@ public sealed class VmapSurfaceSnapshot
     private readonly FaceSnap[] _faces;
     private readonly VmapFaceLayer[] _extraLayers;
     private readonly VmapPatch[] _patches;
+    private readonly VmapMesh[] _meshes;
     private readonly VmapBlendMap[] _blendMaps;
 
     private VmapSurfaceSnapshot(
@@ -45,19 +46,21 @@ public sealed class VmapSurfaceSnapshot
         FaceSnap[] faces,
         VmapFaceLayer[] extraLayers,
         VmapPatch[] patches,
+        VmapMesh[] meshes,
         VmapBlendMap[] blendMaps)
     {
         _brushes = brushes;
         _faces = faces;
         _extraLayers = extraLayers;
         _patches = patches;
+        _meshes = meshes;
         _blendMaps = blendMaps;
     }
 
     public int BrushCount => _brushes.Length;
 
     /// <summary>
-    /// Capture only brushes and patches visible under <paramref name="options"/> into flat arrays.
+    /// Capture only brushes, patches and meshes visible under <paramref name="options"/> into flat arrays.
     /// Carries each brush's cached winding bounds so <see cref="VmapFaceCulling"/> on the worker avoids
     /// recomputing plane-triple intersections for unchanged brushes.
     /// </summary>
@@ -82,7 +85,15 @@ public sealed class VmapSurfaceSnapshot
                 visPatches.Add(p.Clone());
         }
 
-        return BuildSnapshot(visible, visPatches, doc.BlendMaps);
+        var visMeshes = new List<VmapMesh>(doc.Meshes.Count);
+        for (int i = 0; i < doc.Meshes.Count; i++)
+        {
+            VmapMesh m = doc.Meshes[i];
+            if (options.IsMeshVisible(m))
+                visMeshes.Add(m.Clone());
+        }
+
+        return BuildSnapshot(visible, visPatches, visMeshes, doc.BlendMaps);
     }
 
     /// <summary>
@@ -100,7 +111,7 @@ public sealed class VmapSurfaceSnapshot
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(targetCells);
         if (targetCells.Count == 0 || cellSize <= 0f || !float.IsFinite(cellSize))
-            return BuildSnapshot(new List<VmapBrush>(0), new List<VmapPatch>(0), doc.BlendMaps);
+            return BuildSnapshot(new List<VmapBrush>(0), new List<VmapPatch>(0), new List<VmapMesh>(0), doc.BlendMaps);
 
         int minCx = int.MaxValue, minCy = int.MaxValue, minCz = int.MaxValue;
         int maxCx = int.MinValue, maxCy = int.MinValue, maxCz = int.MinValue;
@@ -336,7 +347,15 @@ public sealed class VmapSurfaceSnapshot
             visPatches.Add(p.Clone());
         }
 
-        return BuildSnapshot(selected, visPatches, doc.BlendMaps);
+        var visMeshes = new List<VmapMesh>(Math.Min(doc.Meshes.Count, 16));
+        for (int i = 0; i < doc.Meshes.Count; i++)
+        {
+            VmapMesh m = doc.Meshes[i];
+            if (options.IsMeshVisible(m))
+                visMeshes.Add(m.Clone());
+        }
+
+        return BuildSnapshot(selected, visPatches, visMeshes, doc.BlendMaps);
     }
 
     /// <summary>
@@ -397,6 +416,8 @@ public sealed class VmapSurfaceSnapshot
         private System.Numerics.Vector3 _allExtent;
         private List<VmapPatch>? _visPatches;
         private int _patchCursor;
+        private List<VmapMesh>? _visMeshes;
+        private int _meshCursor;
         private VmapBlendMap[]? _blendMaps;
         private int _blendCursor;
 
@@ -421,8 +442,8 @@ public sealed class VmapSurfaceSnapshot
 
             if (targetCells.Count == 0 || cellSize <= 0f || !float.IsFinite(cellSize))
             {
-                _result = BuildSnapshot(new List<VmapBrush>(0), new List<VmapPatch>(0), doc.BlendMaps);
-                _phase = 2;
+                _result = BuildSnapshot(new List<VmapBrush>(0), new List<VmapPatch>(0), new List<VmapMesh>(0), doc.BlendMaps);
+                _phase = 4;
                 return;
             }
 
@@ -768,6 +789,23 @@ public sealed class VmapSurfaceSnapshot
                         return false;
                 }
 
+                int meshCount = _doc.Meshes.Count;
+                if (_meshCursor < meshCount)
+                {
+                    int end = Math.Min(meshCount, _meshCursor + remaining);
+                    var visMeshes = _visMeshes!;
+                    for (int i = _meshCursor; i < end; i++)
+                    {
+                        VmapMesh m = _doc.Meshes[i];
+                        if (_options.IsMeshVisible(m))
+                            visMeshes.Add(m.Clone());
+                    }
+                    remaining -= (end - _meshCursor);
+                    _meshCursor = end;
+                    if (_meshCursor < meshCount || remaining <= 0)
+                        return false;
+                }
+
                 int blendCount = _doc.BlendMaps.Count;
                 if (blendCount == 0)
                 {
@@ -793,6 +831,7 @@ public sealed class VmapSurfaceSnapshot
                 _result = new VmapSurfaceSnapshot(
                     _snapBrushes!, _snapFaces!, _snapExtras!,
                     _visPatches!.ToArray(),
+                    _visMeshes!.ToArray(),
                     _blendMaps ?? Array.Empty<VmapBlendMap>());
                 _phase = 4;
                 return true;
@@ -823,16 +862,18 @@ public sealed class VmapSurfaceSnapshot
 
         private void BeginPatchAndBlendPhase()
         {
-            if (_doc.Patches.Count == 0 && _doc.BlendMaps.Count == 0)
+            if (_doc.Patches.Count == 0 && _doc.Meshes.Count == 0 && _doc.BlendMaps.Count == 0)
             {
                 _result = new VmapSurfaceSnapshot(
                     _snapBrushes!, _snapFaces!, _snapExtras!,
-                    Array.Empty<VmapPatch>(), Array.Empty<VmapBlendMap>());
+                    Array.Empty<VmapPatch>(), Array.Empty<VmapMesh>(), Array.Empty<VmapBlendMap>());
                 _phase = 4;
                 return;
             }
             _visPatches = new List<VmapPatch>(Math.Min(_doc.Patches.Count, 32));
             _patchCursor = 0;
+            _visMeshes = new List<VmapMesh>(Math.Min(_doc.Meshes.Count, 16));
+            _meshCursor = 0;
             _blendMaps = _doc.BlendMaps.Count > 0 ? new VmapBlendMap[_doc.BlendMaps.Count] : Array.Empty<VmapBlendMap>();
             _blendCursor = 0;
             _phase = 3;
@@ -842,6 +883,7 @@ public sealed class VmapSurfaceSnapshot
     private static VmapSurfaceSnapshot BuildSnapshot(
         List<VmapBrush> visible,
         List<VmapPatch> visPatches,
+        List<VmapMesh> visMeshes,
         IReadOnlyList<VmapBlendMap> docBlendMaps)
     {
         int totalFaces = 0;
@@ -898,7 +940,7 @@ public sealed class VmapSurfaceSnapshot
             blendMaps = Array.Empty<VmapBlendMap>();
         }
 
-        return new VmapSurfaceSnapshot(brushes, faces, extraLayers, visPatches.ToArray(), blendMaps);
+        return new VmapSurfaceSnapshot(brushes, faces, extraLayers, visPatches.ToArray(), visMeshes.ToArray(), blendMaps);
     }
 
     /// <summary>Reconstruct a private <see cref="VmapDocument"/> on a worker thread.</summary>
@@ -947,6 +989,7 @@ public sealed class VmapSurfaceSnapshot
         }
 
         copy.Patches.AddRange(_patches);
+        copy.Meshes.AddRange(_meshes);
         copy.BlendMaps.AddRange(_blendMaps);
         return copy;
     }

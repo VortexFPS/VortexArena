@@ -677,14 +677,40 @@ public static class MapLoader
     }
 
     /// <summary>
-    /// OFF-THREAD-SAFE: resolve one world <see cref="SurfaceKey"/> into <paramref name="geom"/>'s
-    /// <see cref="PreparedWorldGeometry.PrebuiltMaterials"/> dictionary after map textures are warm.
+    /// OFF-THREAD-SAFE: pre-warm the world textures and reflect cubemaps referenced by <paramref name="geom"/>'s
+    /// unique surfaces without constructing Godot <see cref="Material"/> / <see cref="Shader"/> resources off-thread
+    /// (which races on Godot 4.6's global MaterialStorage state under <c>thread_model=2</c>).
     /// </summary>
-    internal static void PrebuildWorldMaterialOffThread(BspData bsp, AssetSystem assets, string mapName,
+    internal static void WarmWorldSurfaceTexturesOffThread(BspData bsp, AssetSystem assets, PreparedWorldGeometry geom)
+    {
+        var textures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        var cubes = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        foreach (SurfaceKey key in CollectUniqueWorldMaterialKeys(bsp, assets, geom))
+        {
+            if (key.TextureIndex < 0 || key.TextureIndex >= bsp.Textures.Length)
+                continue;
+            string shaderName = bsp.Textures[key.TextureIndex].ShaderName ?? string.Empty;
+            bool lit = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
+            assets.CollectWorldSurfaceTextures(shaderName, lit, textures);
+            assets.CollectWorldSurfaceReflectCube(shaderName, cubes);
+        }
+        foreach (string tex in textures)
+            assets.WarmTextureOffThread(tex);
+        foreach (string cube in cubes)
+            assets.LoadReflectCubemap(cube);
+    }
+
+    /// <summary>
+    /// MAIN-THREAD ONLY: resolve one world <see cref="SurfaceKey"/> into <paramref name="geom"/>'s
+    /// <see cref="PreparedWorldGeometry.PrebuiltMaterials"/> dictionary so background scene builders such as
+    /// <see cref="Menu.Stage.MenuStage"/> can spread world material/shader construction across frames without ever
+    /// constructing Godot materials off-thread.
+    /// </summary>
+    internal static void PrebuildWorldMaterialOnMainThread(BspData bsp, AssetSystem assets, string mapName,
         PreparedWorldGeometry geom, SurfaceKey key)
     {
         if (key.LightmapIndex >= 0)
-            return; // per-page fallback cache is main-thread only
+            return; // per-page fallback cache is populated in BuildMap
         Material mat = key.LightmapIndex == AtlasLitKey
             ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, geom.Atlas!)
             : ResolveSurfaceMaterial(bsp, assets, key, mapName, geom.Deluxe);
@@ -1087,33 +1113,38 @@ public static class MapLoader
                     missingKeys.Add(key);
             }
 
-            // Resolving a missing material can itself create textures, including cubemaps.
+            // Prewarm missing surface textures and reflect cubemaps in parallel (pure CPU decode/compression +
+            // upload-gated GPU transfer), then construct Godot Material/Shader resources sequentially on the main
+            // thread. Creating BaseMaterial3D / ShaderMaterial concurrently across worker threads races on Godot
+            // 4.6's global MaterialStorage / BaseMaterial3D::dirty_materials state under thread_model=2 and can
+            // flood `RendererRD::MaterialStorage::material_set_shader: Parameter "material" is null.`
             if (missingKeys.Count >= 8 && assets.SupportsParallelTextureUploads)
             {
-                var parallelMats = new Material?[missingKeys.Count];
-                System.Threading.Tasks.Parallel.For(0, missingKeys.Count, i =>
-                {
-                    SurfaceKey key = missingKeys[i];
-                    if (key.LightmapIndex >= 0)
-                        return; // per-page fallback cache is main-thread only
-                    parallelMats[i] = key.LightmapIndex == AtlasLitKey
-                        ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, atlas!)
-                        : ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe);
-                });
+                var missingTextures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+                var missingCubes = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < missingKeys.Count; i++)
                 {
                     SurfaceKey key = missingKeys[i];
-                    if (parallelMats[i] is { } prebuiltMat)
-                        RegisterResolvedMaterial(key, prebuiltMat);
-                    else
-                        _ = MaterialFor(key);
+                    if (key.TextureIndex < 0 || key.TextureIndex >= bsp.Textures.Length)
+                        continue;
+                    string shaderName = bsp.Textures[key.TextureIndex].ShaderName ?? string.Empty;
+                    bool lit = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
+                    assets.CollectWorldSurfaceTextures(shaderName, lit, missingTextures);
+                    assets.CollectWorldSurfaceReflectCube(shaderName, missingCubes);
+                }
+                if (missingTextures.Count > 0)
+                {
+                    string[] texArr = System.Linq.Enumerable.ToArray(missingTextures);
+                    System.Threading.Tasks.Parallel.For(0, texArr.Length, i => assets.WarmTextureForLoad(texArr[i]));
+                }
+                if (missingCubes.Count > 0)
+                {
+                    string[] cubeArr = System.Linq.Enumerable.ToArray(missingCubes);
+                    System.Threading.Tasks.Parallel.For(0, cubeArr.Length, i => assets.LoadReflectCubemap(cubeArr[i]));
                 }
             }
-            else
-            {
-                for (int i = 0; i < missingKeys.Count; i++)
-                    _ = MaterialFor(missingKeys[i]);
-            }
+            for (int i = 0; i < missingKeys.Count; i++)
+                _ = MaterialFor(missingKeys[i]);
         }
 
         // Per-leaf BSP PVS + frustum + front-to-back dynamic index streaming for opaque world surfaces:
@@ -1527,15 +1558,8 @@ public static class MapLoader
             // to an OPAQUE StandardMaterial3D — a solid near-black quad that covers the portal entirely (THE
             // original "portal shows black" — it predates the portal renderer). Re-impose the authored additive
             // blend on the standard-material fallback path.
-            if (decor && decorMat is StandardMaterial3D std
-                && (bsp.Textures[tex].ShaderName ?? "").Replace('\\', '/').ToLowerInvariant().Contains("edge")
-                && (std.BlendMode != BaseMaterial3D.BlendModeEnum.Add || std.ShadingMode != BaseMaterial3D.ShadingModeEnum.Unshaded))
-            {
-                std.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
-                std.BlendMode = BaseMaterial3D.BlendModeEnum.Add;
-                std.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
-                std.CullMode = BaseMaterial3D.CullModeEnum.Disabled;
-            }
+            if (decor)
+                KeepRimAdditive(decorMat, bsp.Textures[tex].ShaderName);
             mesh.SurfaceSetMaterial(0, decorMat);
 
             NVec3 planeN = acc.NSum.LengthSquared() > 1e-9f ? NVec3.Normalize(acc.NSum) : new NVec3(0f, 0f, 1f);
@@ -1569,29 +1593,8 @@ public static class MapLoader
                 mi.SetMeta("wz_normal", new Vector3(planeN.X, planeN.Y, planeN.Z));
                 // The camera override replaces the whole material. Carry the authored
                 // refraction stage over to it, leaving plain monitors untouched.
-                if (cameraModel == 0 && assets.GetShader(bsp.Textures[tex].ShaderName) is { Dp.Refract: { } refract } def)
-                {
-                    foreach (var stage in def.Stages)
-                    {
-                        if (stage.IsLightmap || string.IsNullOrEmpty(stage.MapTexture)) continue;
-                        var normal = assets.LoadTexture(AssetPaths.StripImageExtension(stage.MapTexture) + "_norm");
-                        // Generic linked windows (Glowplant) have only a transparent
-                        // stage. Use the shared warpzone waves when no normal was authored.
-                        Vector2 scroll = Vector2.Zero;
-                        if (normal is null)
-                        {
-                            normal = assets.LoadTexture("textures/effects_warpzone/wavy_norm");
-                            if (normal is null) continue;
-                            scroll = new Vector2(0.06f, 0.06f);
-                        }
-                        foreach (var mod in stage.TcMods)
-                            if (mod.Type == TcModType.Scroll) scroll += new Vector2(mod.P(0), mod.P(1));
-                        mi.SetMeta("wz_normal_map", normal);
-                        mi.SetMeta("wz_scroll", scroll);
-                        mi.SetMeta("wz_refract", refract.Factor);
-                        break;
-                    }
-                }
+                if (cameraModel == 0)
+                    SetWindowRefraction(mi, assets, bsp.Textures[tex].ShaderName);
             }
             if (cameraModel != 0)
                 mi.SetMeta("wz_camera_model", cameraModel);
@@ -1609,14 +1612,7 @@ public static class MapLoader
                         if (ent.TryGetValue("model", out string? em) && em == brushModel
                             && ent.TryGetValue("classname", out string? cn) && cn == "trigger_warpzone")
                         {
-                            if (ent.TryGetValue("warpzone_fadestart", out string? fsS)
-                                && float.TryParse(fsS, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float fsV)
-                                && fsV > 0f)
-                                mi.SetMeta("wz_fadestart", fsV);
-                            if (ent.TryGetValue("warpzone_fadeend", out string? feS)
-                                && float.TryParse(feS, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float feV)
-                                && feV > 0f)
-                                mi.SetMeta("wz_fadeend", feV);
+                            SetWindowFade(mi, ent);
                             break;
                         }
                     }
@@ -1626,6 +1622,64 @@ public static class MapLoader
             built++;
         }
         return built;
+    }
+
+    /// <summary>Give a warpzone rim (<c>blueedge</c>, <c>rededge</c>) back its additive blend when it was lost, so it
+    /// does not cover the window with an opaque sheet.</summary>
+    private static void KeepRimAdditive(Material? material, string? shaderName)
+    {
+        if (material is not StandardMaterial3D std
+            || !(shaderName ?? "").Replace('\\', '/').Contains("edge", System.StringComparison.OrdinalIgnoreCase)
+            || (std.BlendMode == BaseMaterial3D.BlendModeEnum.Add && std.ShadingMode == BaseMaterial3D.ShadingModeEnum.Unshaded))
+            return;
+        std.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
+        std.BlendMode = BaseMaterial3D.BlendModeEnum.Add;
+        std.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
+        std.CullMode = BaseMaterial3D.CullModeEnum.Disabled;
+    }
+
+    /// <summary>Carry a window shader's waves (<c>dp_refract</c>) on its node, for the renderer that replaces the
+    /// material with the live view.</summary>
+    internal static void SetWindowRefraction(MeshInstance3D window, AssetSystem assets, string? shaderName)
+    {
+        if (string.IsNullOrEmpty(shaderName) || assets.GetShader(shaderName) is not { Dp.Refract: { } refract } def)
+            return;
+        foreach (var stage in def.Stages)
+        {
+            if (stage.IsLightmap || string.IsNullOrEmpty(stage.MapTexture)) continue;
+            var normal = assets.LoadTexture(AssetPaths.StripImageExtension(stage.MapTexture) + "_norm");
+            // Generic linked windows (Glowplant) have only a transparent
+            // stage. Use the shared warpzone waves when no normal was authored.
+            Vector2 scroll = Vector2.Zero;
+            if (normal is null)
+            {
+                normal = assets.LoadTexture("textures/effects_warpzone/wavy_norm");
+                if (normal is null) continue;
+                scroll = new Vector2(0.06f, 0.06f);
+            }
+            foreach (var mod in stage.TcMods)
+                if (mod.Type == TcModType.Scroll) scroll += new Vector2(mod.P(0), mod.P(1));
+            window.SetMeta("wz_normal_map", normal);
+            window.SetMeta("wz_scroll", scroll);
+            window.SetMeta("wz_refract", refract.Factor);
+            break;
+        }
+    }
+
+    /// <summary>Carry a warpzone's authored fade distances on its window, so distant ones are not rendered.</summary>
+    internal static void SetWindowFade(MeshInstance3D window, IReadOnlyDictionary<string, string> warpzone)
+    {
+        Set("warpzone_fadestart", "wz_fadestart");
+        Set("warpzone_fadeend", "wz_fadeend");
+
+        void Set(string key, string meta)
+        {
+            if (warpzone.TryGetValue(key, out string? text)
+                && float.TryParse(text, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out float distance)
+                && distance > 0f)
+                window.SetMeta(meta, distance);
+        }
     }
 
     /// <summary>Area-unweighted plane of a BSP face in QUAKE space (centroid + averaged vertex normal).</summary>

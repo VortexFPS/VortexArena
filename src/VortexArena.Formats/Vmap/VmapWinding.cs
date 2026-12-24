@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace VortexArena.Formats.Vmap;
 
@@ -36,14 +38,10 @@ public static class VmapWinding
     /// </summary>
     public static Vector3[][] BuildBrushWindings(VmapBrush brush)
     {
-        ArgumentNullException.ThrowIfNull(brush);
-        int n = brush.Faces.Count;
-        if (n == 6 && TryBuildExactAxialBoxWindings(brush, out Vector3[][] axial))
-            return axial;
-
-        var result = new Vector3[n][];
-        for (int i = 0; i < n; i++)
-            result[i] = BuildFaceWinding(brush, i);
+        Vector3[][] kept = Outline(brush).Windings;
+        var result = new Vector3[kept.Length][];
+        for (int i = 0; i < kept.Length; i++)
+            result[i] = kept[i].Length == 0 ? kept[i] : (Vector3[])kept[i].Clone();
         return result;
     }
 
@@ -200,196 +198,106 @@ public static class VmapWinding
         int faceCount = brush.Faces.Count;
         if (faceIndex < 0 || faceIndex >= faceCount)
             return Array.Empty<Vector3>();
-
-        VmapPlane plane = brush.Faces[faceIndex].Plane;
-        if (!TryComputeBaseQuad(plane, out Vector3 q0, out Vector3 q1, out Vector3 q2, out Vector3 q3))
-            return Array.Empty<Vector3>();
-
-        // Zero-allocation stack ping-pong clipping for typical convex faces (<= 64 vertices).
-        const int StackCap = 64;
-        Span<Vector3> bufA = stackalloc Vector3[StackCap];
-        Span<Vector3> bufB = stackalloc Vector3[StackCap];
-        bufA[0] = q0; bufA[1] = q1; bufA[2] = q2; bufA[3] = q3;
-        int count = 4;
-        bool useA = true;
-        List<Vector3>? overflow = null;
-
-        for (int i = 0; i < faceCount; i++)
-        {
-            if (i == faceIndex)
-                continue;
-            VmapPlane clipRaw = brush.Faces[i].Plane;
-            var clip = new VmapPlane(-clipRaw.Normal, -clipRaw.Dist);
-
-            if (overflow is not null)
-            {
-                overflow = ChopWinding(overflow, clip);
-                if (overflow is null)
-                    return Array.Empty<Vector3>();
-                continue;
-            }
-
-            Span<Vector3> src = useA ? bufA : bufB;
-            Span<Vector3> dst = useA ? bufB : bufA;
-            int status = TryChopWindingSpan(src.Slice(0, count), clip, dst, out int nextCount);
-            if (status < 0)
-                return Array.Empty<Vector3>();
-            if (status == 0)
-                continue; // unchanged
-            if (status == 1)
-            {
-                count = nextCount;
-                useA = !useA;
-                continue;
-            }
-
-            // Rare face with > StackCap clipped vertices: seamlessly fall back to heap List.
-            overflow = new List<Vector3>(count + 4);
-            for (int k = 0; k < count; k++)
-                overflow.Add(src[k]);
-            overflow = ChopWinding(overflow, clip);
-            if (overflow is null)
-                return Array.Empty<Vector3>();
-        }
-
-        if (overflow is not null)
-        {
-            if (overflow.Count < 3)
-                return Array.Empty<Vector3>();
-            RemoveDuplicatePoints(overflow);
-            return overflow.Count < 3 ? Array.Empty<Vector3>() : overflow.ToArray();
-        }
-
-        Span<Vector3> finalSpan = (useA ? bufA : bufB).Slice(0, count);
-        int weldedCount = RemoveDuplicatePointsInPlace(finalSpan);
-        if (weldedCount < 3)
-            return Array.Empty<Vector3>();
-        var arr = new Vector3[weldedCount];
-        finalSpan.Slice(0, weldedCount).CopyTo(arr);
-        return arr;
-    }
-
-    private static bool TryComputeBaseQuad(VmapPlane plane, out Vector3 p0, out Vector3 p1, out Vector3 p2, out Vector3 p3)
-    {
-        p0 = p1 = p2 = p3 = Vector3.Zero;
-        Vector3 n = plane.Normal;
-        float len = n.Length();
-        if (len < 1e-6f)
-            return false;
-        n /= len;
-        float dist = plane.Dist / len;
-
-        float ax = MathF.Abs(n.X), ay = MathF.Abs(n.Y), az = MathF.Abs(n.Z);
-        Vector3 up = az >= ax && az >= ay
-            ? new Vector3(1f, 0f, 0f)
-            : new Vector3(0f, 0f, 1f);
-
-        up -= n * Vector3.Dot(up, n);
-        float upLen = up.Length();
-        if (upLen < 1e-6f)
-            return false;
-        up /= upLen;
-
-        Vector3 right = Vector3.Cross(n, up);
-        Vector3 origin = n * dist;
-
-        up *= BaseExtent;
-        right *= BaseExtent;
-
-        p0 = origin - right + up;
-        p1 = origin + right + up;
-        p2 = origin + right - up;
-        p3 = origin - right - up;
-        return true;
+        if (brush.Outline is { } kept && kept.Fits(brush))
+            return kept.Windings[faceIndex].Length == 0 ? kept.Windings[faceIndex] : (Vector3[])kept.Windings[faceIndex].Clone();
+        return ClipFace(brush, faceIndex);
     }
 
     /// <summary>
-    /// Clip <paramref name="src"/> into <paramref name="dst"/> without allocating.
-    /// Returns: -1 = clipped away, 0 = unchanged, 1 = clipped into dst (<paramref name="outCount"/>),
-    /// 2 = output exceeded <paramref name="dst"/> capacity (caller falls back to heap List).
+    /// What a brush's planes enclose. Reading a map, building its geometry, tracing light and decorating it all ask for the
+    /// same outlines, so a brush keeps its own until one of its planes changes. Never handed out: callers get copies.
     /// </summary>
-    private static int TryChopWindingSpan(ReadOnlySpan<Vector3> src, VmapPlane plane, Span<Vector3> dst, out int outCount)
+    internal sealed class BrushOutline
     {
-        outCount = 0;
-        int count = src.Length;
-        if (count == 0)
-            return -1;
+        public required VmapPlane[] Planes { get; init; }
+        public required Vector3[][] Windings { get; init; }
+        public required Vector3[] Points { get; init; }
 
-        Span<float> dists = stackalloc float[count + 1];
-        Span<int> sides = stackalloc int[count + 1];
-        int front = 0, back = 0;
-
-        for (int i = 0; i < count; i++)
+        public bool Fits(VmapBrush brush)
         {
-            float d = Vector3.Dot(plane.Normal, src[i]) - plane.Dist;
-            dists[i] = d;
-            if (d > OnEpsilon)       { sides[i] = 1;  front++; }
-            else if (d < -OnEpsilon) { sides[i] = -1; back++; }
-            else                     { sides[i] = 0; }
+            var faces = brush.Faces;
+            if (faces.Count != Planes.Length)
+                return false;
+            for (int i = 0; i < Planes.Length; i++)
+                if (faces[i].Plane != Planes[i])
+                    return false;
+            return true;
         }
-        sides[count] = sides[0];
-        dists[count] = dists[0];
-
-        if (front == 0)
-            return -1;
-        if (back == 0)
-            return 0;
-
-        int written = 0;
-        int cap = dst.Length;
-        for (int i = 0; i < count; i++)
-        {
-            Vector3 p1 = src[i];
-            int s1 = sides[i];
-            if (s1 == 0)
-            {
-                if (written >= cap) return 2;
-                dst[written++] = p1;
-                continue;
-            }
-            if (s1 == 1)
-            {
-                if (written >= cap) return 2;
-                dst[written++] = p1;
-            }
-
-            int s2 = sides[i + 1];
-            if (s2 == 0 || s2 == s1)
-                continue;
-
-            Vector3 p2 = src[i + 1 < count ? i + 1 : 0];
-            float denom = dists[i] - dists[i + 1];
-            if (MathF.Abs(denom) < 1e-12f)
-                continue;
-            float frac = dists[i] / denom;
-            if (written >= cap) return 2;
-            dst[written++] = SnapNearAxis(p1 + (p2 - p1) * frac, plane);
-        }
-
-        if (written < 3)
-            return -1;
-        outCount = written;
-        return 1;
     }
 
-    private static int RemoveDuplicatePointsInPlace(Span<Vector3> w)
+    private static BrushOutline Outline(VmapBrush brush)
     {
-        int n = w.Length;
-        const float epsSq = WeldEpsilon * WeldEpsilon;
+        ArgumentNullException.ThrowIfNull(brush);
+        if (brush.Outline is { } kept && kept.Fits(brush))
+            return kept;
+        int n = brush.Faces.Count;
+        var planes = new VmapPlane[n];
         for (int i = 0; i < n; i++)
+            planes[i] = brush.Faces[i].Plane;
+
+        if (n == 6 && TryGetExactAxialBoxBounds(brush, out Vector3 lo, out Vector3 hi)
+            && TryBuildExactAxialBoxWindings(brush, out Vector3[][] axial))
         {
-            int j = i + 1 < n ? i + 1 : 0;
-            if ((w[i] - w[j]).LengthSquared() < epsSq)
-            {
-                for (int k = j; k + 1 < n; k++)
-                    w[k] = w[k + 1];
-                n--;
-                i--;
-                if (n < 3)
-                    return n;
-            }
+            Vector3[] axialPts =
+            [
+                new(lo.X, lo.Y, lo.Z),
+                new(hi.X, lo.Y, lo.Z),
+                new(hi.X, hi.Y, lo.Z),
+                new(lo.X, hi.Y, lo.Z),
+                new(lo.X, lo.Y, hi.Z),
+                new(hi.X, lo.Y, hi.Z),
+                new(hi.X, hi.Y, hi.Z),
+                new(lo.X, hi.Y, hi.Z),
+            ];
+            return brush.Outline = new() { Planes = planes, Windings = axial, Points = axialPts };
         }
-        return n;
+
+        var windings = new Vector3[n][];
+        for (int i = 0; i < n; i++)
+            windings[i] = ClipFace(brush, i);
+        return brush.Outline = new() { Planes = planes, Windings = windings, Points = Corners(windings) };
+    }
+
+    [SkipLocalsInit]
+    private static Vector3[] ClipFace(VmapBrush brush, int faceIndex)
+    {
+        const int Room = 96;
+        Span<Vector3> points = stackalloc Vector3[Room], next = stackalloc Vector3[Room];
+        var faces = CollectionsMarshal.AsSpan(brush.Faces);
+        if (!BaseQuad(faces[faceIndex].Plane, points))
+            return Array.Empty<Vector3>();
+
+        int count = 4;
+        for (int i = 0; i < faces.Length; i++)
+        {
+            if (i == faceIndex)
+                continue;
+            VmapPlane clip = faces[i].Plane;
+
+            // A cut adds at most one corner for every two there are.
+            if (count * 2 > points.Length)
+            {
+                var (wider, spare) = (new Vector3[count * 4], new Vector3[count * 4]);
+                points[..count].CopyTo(wider);
+                points = wider;
+                next = spare;
+            }
+
+            // Keep the half-space BEHIND the other face's outward normal (the brush interior side). Flipping
+            // the plane turns "keep behind" into Chop's "keep in front", which is what it implements.
+            int left = Chop(points[..count], new VmapPlane(-clip.Normal, -clip.Dist), next);
+            if (left == Unchanged)
+                continue;
+            if (left < 3)
+                return Array.Empty<Vector3>();
+            count = left;
+            var swap = points;
+            points = next;
+            next = swap;
+        }
+
+        count = RemoveDuplicatePoints(points[..count]);
+        return count < 3 ? Array.Empty<Vector3>() : points[..count].ToArray();
     }
 
     /// <summary>
@@ -398,9 +306,46 @@ public static class VmapWinding
     /// </summary>
     public static List<Vector3>? BaseWindingForPlane(VmapPlane plane)
     {
-        if (!TryComputeBaseQuad(plane, out Vector3 p0, out Vector3 p1, out Vector3 p2, out Vector3 p3))
-            return null;
-        return new List<Vector3>(4) { p0, p1, p2, p3 };
+        Span<Vector3> quad = stackalloc Vector3[4];
+        return BaseQuad(plane, quad) ? new List<Vector3>(4) { quad[0], quad[1], quad[2], quad[3] } : null;
+    }
+
+    private static bool BaseQuad(VmapPlane plane, Span<Vector3> quad)
+    {
+        Vector3 n = plane.Normal;
+        float len = n.Length();
+        if (len < 1e-6f)
+            return false;
+        n /= len;
+        float dist = plane.Dist / len;
+
+        // Pick the axis LEAST aligned with the normal as the seed "up", so the cross products stay well conditioned.
+        float ax = MathF.Abs(n.X), ay = MathF.Abs(n.Y), az = MathF.Abs(n.Z);
+        Vector3 up = az >= ax && az >= ay
+            ? new Vector3(1f, 0f, 0f)
+            : new Vector3(0f, 0f, 1f);
+
+        // Gram-Schmidt: remove the normal component, then form the tangent frame.
+        up -= n * Vector3.Dot(up, n);
+        float upLen = up.Length();
+        if (upLen < 1e-6f)
+            return false;
+        up /= upLen;
+
+        // right = n x up (NOT up x n): this handedness is what makes the quad below run counter-clockwise
+        // seen from the +normal side, which is the orientation every consumer of a winding relies on.
+        Vector3 right = Vector3.Cross(n, up);
+        Vector3 origin = n * dist;
+
+        up *= BaseExtent;
+        right *= BaseExtent;
+
+        // Counter-clockwise seen from the +normal side.
+        quad[0] = origin - right + up;
+        quad[1] = origin + right + up;
+        quad[2] = origin + right - up;
+        quad[3] = origin - right - up;
+        return true;
     }
 
     /// <summary>
@@ -411,58 +356,70 @@ public static class VmapWinding
     public static List<Vector3>? ChopWinding(List<Vector3> winding, VmapPlane plane)
     {
         ArgumentNullException.ThrowIfNull(winding);
-        int count = winding.Count;
-        if (count == 0)
+        Span<Vector3> kept = winding.Count <= 64 ? stackalloc Vector3[winding.Count * 2] : new Vector3[winding.Count * 2];
+        int left = Chop(CollectionsMarshal.AsSpan(winding), plane, kept);
+        if (left == Unchanged)
+            return winding;
+        if (left < 3)
             return null;
+        var result = new List<Vector3>(left + 4);
+        result.AddRange(kept[..left]);
+        return result;
+    }
 
-        Span<float> dists = count <= 64 ? stackalloc float[count + 1] : new float[count + 1];
-        Span<int> sides = count <= 64 ? stackalloc int[count + 1] : new int[count + 1];
+    private const int Unchanged = -1;
+
+    /// <summary>Writes what is left of the winding, and returns its number of corners or <see cref="Unchanged"/>.</summary>
+    [SkipLocalsInit]
+    private static int Chop(ReadOnlySpan<Vector3> winding, VmapPlane plane, Span<Vector3> kept)
+    {
+        int count = winding.Length;
+        if (count == 0)
+            return 0;
+
+        Span<float> dists = count < 64 ? stackalloc float[64] : new float[count + 1];
         int front = 0, back = 0;
-
         for (int i = 0; i < count; i++)
         {
             float d = Vector3.Dot(plane.Normal, winding[i]) - plane.Dist;
             dists[i] = d;
-            if (d > OnEpsilon)       { sides[i] = 1;  front++; }
-            else if (d < -OnEpsilon) { sides[i] = -1; back++; }
-            else                     { sides[i] = 0; }
+            if (d > OnEpsilon) front++;
+            else if (d < -OnEpsilon) back++;
         }
-        // Wrap-around sentinel so the edge loop can read [i+1] without a modulo.
-        sides[count] = sides[0];
-        dists[count] = dists[0];
-
         if (front == 0)
-            return null;      // everything is behind (or on) the plane — fully clipped away
+            return 0;         // everything is behind (or on) the plane — fully clipped away
         if (back == 0)
-            return winding;   // nothing crosses — unchanged
+            return Unchanged; // nothing crosses
 
-        var outPts = new List<Vector3>(count + 4);
+        // Wrap-around sentinel so the edge loop can read [i+1] without a modulo.
+        dists[count] = dists[0];
+        static int Side(float d) => d > OnEpsilon ? 1 : d < -OnEpsilon ? -1 : 0;
+        int written = 0;
         for (int i = 0; i < count; i++)
         {
             Vector3 p1 = winding[i];
+            int side = Side(dists[i]);
 
-            if (sides[i] == 0)
-            {
-                // On the plane: keep it once and never split this edge.
-                outPts.Add(p1);
+            // On the plane: keep it once and never split this edge.
+            if (side >= 0)
+                kept[written++] = p1;
+            if (side == 0)
                 continue;
-            }
-            if (sides[i] == 1)
-                outPts.Add(p1);
 
-            if (sides[i + 1] == 0 || sides[i + 1] == sides[i])
+            int after = Side(dists[i + 1]);
+            if (after == 0 || after == side)
                 continue;
 
             // The edge crosses the plane — emit the intersection point.
-            Vector3 p2 = winding[(i + 1) % count];
+            Vector3 p2 = winding[i + 1 == count ? 0 : i + 1];
             float denom = dists[i] - dists[i + 1];
             if (MathF.Abs(denom) < 1e-12f)
                 continue;
             float frac = dists[i] / denom;
-            outPts.Add(SnapNearAxis(p1 + (p2 - p1) * frac, plane));
+            kept[written++] = SnapNearAxis(p1 + (p2 - p1) * frac, plane);
         }
 
-        return outPts.Count < 3 ? null : outPts;
+        return written;
     }
 
     /// <summary>
@@ -490,43 +447,32 @@ public static class VmapWinding
     }
 
     /// <summary>Drop consecutive (and wrap-around) vertices closer together than <see cref="WeldEpsilon"/>.</summary>
-    private static void RemoveDuplicatePoints(List<Vector3> w)
+    private static int RemoveDuplicatePoints(Span<Vector3> w)
     {
-        for (int i = 0; i < w.Count; i++)
+        int count = w.Length;
+        for (int i = 0; i < count; i++)
         {
-            int j = (i + 1) % w.Count;
+            int j = (i + 1) % count;
             if ((w[i] - w[j]).LengthSquared() < WeldEpsilon * WeldEpsilon)
             {
-                w.RemoveAt(j);
+                w[(j + 1)..count].CopyTo(w[j..]);
+                count--;
                 i--;
-                if (w.Count < 3)
-                    return;
+                if (count < 3)
+                    return count;
             }
         }
+        return count;
     }
 
     /// <summary>
     /// Corner points of the whole brush (the union of its face windings, deduplicated) — what the collision
     /// builder needs for SAT projection, and what an editor vertex-drag manipulates.
     /// </summary>
-    public static Vector3[] BrushPoints(VmapBrush brush)
-    {
-        if (TryGetExactAxialBoxBounds(brush, out Vector3 lo, out Vector3 hi))
-        {
-            return new[]
-            {
-                new Vector3(lo.X, lo.Y, lo.Z),
-                new Vector3(hi.X, lo.Y, lo.Z),
-                new Vector3(hi.X, hi.Y, lo.Z),
-                new Vector3(lo.X, hi.Y, lo.Z),
-                new Vector3(lo.X, lo.Y, hi.Z),
-                new Vector3(hi.X, lo.Y, hi.Z),
-                new Vector3(hi.X, hi.Y, hi.Z),
-                new Vector3(lo.X, hi.Y, hi.Z),
-            };
-        }
+    public static Vector3[] BrushPoints(VmapBrush brush) => (Vector3[])Outline(brush).Points.Clone();
 
-        Vector3[][] windings = BuildBrushWindings(brush);
+    private static Vector3[] Corners(Vector3[][] windings)
+    {
         var pts = new List<Vector3>(32);
         const float epsSq = WeldEpsilon * WeldEpsilon;
         for (int wi = 0; wi < windings.Length; wi++)
@@ -573,7 +519,7 @@ public static class VmapWinding
         }
 
         mins = maxs = Vector3.Zero;
-        Vector3[] pts = BrushPoints(brush);
+        Vector3[] pts = Outline(brush).Points;
         if (pts.Length < 4)
         {
             Volatile.Write(ref brush.CachedBounds, new VmapBrush.BoundsCacheEntry(planeHash, false, Vector3.Zero, Vector3.Zero));
@@ -637,7 +583,7 @@ public static class VmapWinding
     {
         ArgumentNullException.ThrowIfNull(brush);
 
-        Vector3[][] windings = BuildBrushWindings(brush);
+        Vector3[][] windings = Outline(brush).Windings;
         Vector3 apex = Vector3.Zero;
         bool haveApex = false;
         foreach (Vector3[] w in windings)
@@ -688,7 +634,7 @@ public static class VmapWinding
         if (brush.Faces.Count < 4)
             return false;
 
-        Vector3[][] windings = BuildBrushWindings(brush);
+        Vector3[][] windings = Outline(brush).Windings;
         int contributing = 0;
         foreach (Vector3[] w in windings)
         {

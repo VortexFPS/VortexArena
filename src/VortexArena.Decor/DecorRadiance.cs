@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
-using System.Security.Cryptography;
 using System.Text;
+using VortexArena.Formats;
 using VortexArena.Formats.Vmap;
 using VortexArena.Formats.Lighting;
 
@@ -24,7 +24,7 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
 
     private static byte[] Digest(VmapBakedCache cache, DecorSolution solution, int quality, ReadOnlySpan<byte> data)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hash = new BufferedHash();
         hash.AppendData(Encoding.UTF8.GetBytes($"{cache.DocumentHash}/{solution.SolutionFingerprint}/{quality}"));
         hash.AppendData(data);
         return hash.GetHashAndReset();
@@ -109,7 +109,7 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
 
         Vector3 Lookup(LightTrace.Hit hit)
         {
-            if (hit.Payload is -2 or -4 && solution.ThemeId is "stone_keep" or "infernal" or "elder_runic")
+            if (hit.Payload is -2 or -4 && solution.Joinery is "stone_keep" or "infernal" or "elder_runic")
                 return new(1.35f,.31f,.074f);
             if (hit.Payload==-1) return new(.24f,.93f,.46f);
             if (hit.Payload==-2) return new(1.34f,.51f,1.94f);

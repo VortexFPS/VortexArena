@@ -107,7 +107,8 @@ public sealed class EditorShadowTrace
             VmapBrush brush = doc.Brushes[b];
             if (brush.IsToolBrush)
                 return;
-            if ((brush.ContentFlags & ContentsSolid) == 0 || (brush.ContentFlags & ContentsTranslucent) != 0)
+            if ((brush.ContentFlags & ContentsSolid) == 0 || (brush.ContentFlags & ContentsTranslucent) != 0
+                || brush.HasWarpzoneWindow())
                 return;
             if (IsSky(brush))
                 return;

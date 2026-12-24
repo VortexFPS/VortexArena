@@ -247,6 +247,7 @@ public sealed partial class WaterRenderer : Node
         var cam = new Camera3D { Name = "WaterCamera", Current = true };
         vp.AddChild(cam);
         AddChild(vp);
+        PictureSettings.Follow(vp, samples: false); // drawn small and rippled: never multisampled
         slot = new ViewportSlot
         {
             Viewport = vp,

@@ -1,8 +1,56 @@
 # Reading an arena at speed
 
-See the [ten concept studies and rendering notes](ARENA-ART-STUDIES.md) for the newer architecture, colour, floor inlays, weathering and lighting pass. The newest pass, [composing the whole map](#december-2026-composing-the-whole-map), comes first. The sections after it describe earlier versions of the generator and are kept for their findings and numbers.
+See the [ten concept studies and rendering notes](ARENA-ART-STUDIES.md) for the newer architecture, colour, floor inlays, weathering and lighting pass. The newest pass, [rooms, water and frame rate](#december-2026-rooms-water-and-frame-rate), comes first, followed by [composing the whole map](#december-2026-composing-the-whole-map). The sections after them describe earlier versions of the generator and are kept for their findings and numbers.
 
 The design target is a player who can pick out a landing, a doorway and the far side of a room at a glance. The generator fits an outline to the existing collision layout, chooses a few walls for identification, and reserves grain, bevels and wear for closer inspection. The two most heavily revised kits are Canopy Lab and Dojo.
+
+## December 2026: rooms, water and frame rate
+
+Playing decorated maps, rather than looking at pictures of them, brought up a second list of faults. Most came from the map being rebuilt from its editable brushes, which lose things the compiled map had.
+
+| Fault | Cause | Change |
+|---|---|---|
+| A wall in another style than its room | A district was chosen per wall and per floor, by position | A room is one district. Openings, height and enclosure decide what a room is, and every surface it can see goes with it |
+| Only one way to divide a map | Districts were always areas grown from the map's centre | Seven more: room, floor level, ceiling height, quadrant, side of the map, one style, and Auto, which picks sides on a team map and areas elsewhere. See [divide a map into districts](PROCEDURAL-DECORATION.md#divide-a-map-into-districts) |
+| Red and blue on the wrong side | Themes had warm and cold districts that landed anywhere | Flags, goals, generators and team spawns give each side to a team. Frames, accents, glass and light lean toward its colour, and strong red and blue are toned down in the middle |
+| Solarium's water was an opaque sheet | Its shader adds the water to the picture, and the decorated path drew every such shader as a solid surface | Water, slime and lava are drawn as [liquids](PROCEDURAL-DECORATION.md#water) with depth, foam at the edge and caustics below the surface |
+| The floor at the bottom of Warfare disappeared | It is a mesh model, and only brushes and patches were imported | Compiled meshes are kept in the map document and drawn |
+| Warpzones were flat walls that nobody could walk through | A match on an editable map never registered the zones, and buried-face removal took some of their windows | The zones are read from the map document. A window never hides another face and is never hidden |
+| The view through a warpzone was washed out | The second camera applied the fog and the tone curve of the picture, and the main camera applied them again | The window undoes the tone curve of the second camera and takes no fog of its own, so each is applied once |
+| Two styles met in the middle of a warpzone | The rooms on its two sides did not know about each other | A warpzone joins its rooms like a doorway does, and both sides share a district |
+| Whole rooms and spaces behind grates kept the original texture | The search for rooms stopped at grates, leaked through hairline gaps between brushes and gave up on small pockets | The search passes grates, treats a hairline gap as closed and gives a pocket to the room that opens into it |
+| One panel of a corridor in the style of the room behind it | The search for rooms leaked through thin walls that lean or stand at an angle to its grid | Such a wall is thickened for the search until it closes the grid cells it passes through |
+| One slanted face of a corner in the paint of another district | Each small face of a stepped or bent wall voted for a district by its own position | A small wall face that runs on into a larger one of its room, with a bend of less than 60 degrees, takes the paint of the larger one |
+| A ledge moulding with a gap in the middle | The ledge narrowed for a short stretch, and the moulding stopped where it no longer had room behind it | A moulding that goes on beyond the narrow stretch, with a real ledge on both sides, runs through |
+| Unpainted strips in niches, slits and lintels | A face was given to a room only if the air right in front of it was open | A face that finds no air in front of it looks for a way out over the next 48 units, through open air only |
+| Waterfalls lay on their back or showed both sides at once | Every face of a liquid was drawn as a still surface | A falling sheet flows downward and is drawn from one side. Teleporter sheets and light beams keep their own shaders |
+| A piece of the ceiling floating in a waterfall | The falling water bends the picture behind it, and the bend reached rock that hangs in front of the water | The bend is dropped where it would show something nearer than the water |
+| Invisible walls, and players caught in sheets | Thin sheets that the compiled map let through became solid brushes | The importer keeps the pass-through mark of a brush, in the map file as well |
+| A white ball in the air near a pool | The light a pool throws on its walls fades out with height, and rounding could make the last pixel of the fade not a number. Bloom spread that pixel | The fade stops at zero, and so do two like it in the water and waterfall shaders |
+| Paint and pieces in lift shafts and door gaps | Decoration treated moving parts as walls | Doors, lifts and trains keep their travel free, and the pit below a lift is a floor |
+| Brown walls in a red base | A teal wall painted over in red gives brown | A surface that loses its own opposite colour gets a thicker coat of the team colour |
+| Players dropped from a server while a decorated map loaded | The connection timed out in the middle of loading | The time limit is a minute while a map loads |
+| Long loading of a decorated map | The stored decoration was read, checked and prepared on the main thread | That happens beside the rest of the loading. With eight bots Courtfun went from 11.1 to 9.0 seconds and Solarium from about 10 to 7.6, in a debug build |
+| Low frame rate | Models cut into slivers, no visibility culling, one shader for every surface | See [what a decorated map costs](LIGHTING-QUALITY.md#what-a-decorated-map-costs) |
+
+Share of the places a player can stand from which the room around them mixes districts, counted when more than 3 % of what they see of their own room wears another one than the rest:
+
+| Map | Before | After |
+|---|---:|---:|
+| Warfare | 68 % | 3 % |
+| Running Man | 63 % | 13 % |
+| Opium | 51 % | 1 % |
+| Solarium | 50 % | 7 % |
+| Stormkeep | 47 % | 6 % |
+| Bromine | 42 % | 13 % |
+| Fuse | 36 % | 9 % |
+| Glow Plant | 35 % | 7 % |
+| Final Rage | 28 % | 3 % |
+| Erbium | 25 % | 3 % |
+
+What is left are balconies and wide openings where one room really looks into the next. Implosion is the worst team map at 31 % and Catharsis follows at 28 %, because their halls have no doors between them.
+
+There are now 40 styles, and each has eight colour schemes instead of three.
 
 ## December 2026: composing the whole map
 
@@ -13,7 +61,7 @@ Reviews of the earlier passes kept finding the same three faults. Trim stopped i
 | Trim that ends for no reason | Every edge got its own moulding, height and chance of being left out | One trim plan for the map. Edges that follow on from each other form a circuit with one section, height and colour. The Detail dial keeps or drops a whole circuit |
 | Trim in odd places | Any short edge qualified, including steps, kerbs and brush seams | Stretches too short to read as a moulding are left out. An end turns back into the wall instead of showing a cut face |
 | Repeated accents | Panels and emblems were placed by chance on free wall | Every wall has a composition over its full length with one bay width per elevation. A theme has one focal panel, used on a few well visible walls |
-| One paint scheme everywhere | Colours belonged to the theme | Three districts per theme with their own colours, paving, rhythm and light. They change at doorways and corners. Materials, profiles and lamps stay the same |
+| One paint scheme everywhere | Colours belonged to the theme | Three districts per theme with their own colours, paving, rhythm and light. They change at doorways. Materials, profiles and lamps stay the same |
 | Rooms that looked flat or black | Lamps followed the original map, and light samples fell into closed hollows | Ceiling lamps are spaced across the map, unlit passages get one, and light is sampled where a room can see the surface |
 | Paint and mouldings that broke off on a round tower | Each curved course of a tower was a wall of its own | Courses that stand on each other count as one wall. A moulding goes all the way round, and paint changes only where the curve ends |
 | Scraps of the wrong paving beside pillars and stairs | An offcut of a floor was assigned to a district by its own position | An offcut takes the paving of the floor it runs on into |

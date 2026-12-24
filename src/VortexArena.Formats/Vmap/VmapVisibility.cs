@@ -277,6 +277,15 @@ public sealed class VmapVisibility
         return OverlapsRegion(lo, hi);
     }
 
+    /// <summary>A compiled mesh has no group and no kind of its own: only its gametype and the region hide it.</summary>
+    public bool IsMeshVisible(VmapMesh mesh)
+    {
+        ArgumentNullException.ThrowIfNull(mesh);
+        if (mesh.SubmodelIndex != 0 && (_hideEntities || HiddenSubmodels.Contains(mesh.SubmodelIndex)))
+            return false;
+        return !HasRegion || mesh.TryGetBounds(out Vector3 lo, out Vector3 hi) && OverlapsRegion(lo, hi);
+    }
+
     public bool IsEntityVisible(VmapEntity entity)
     {
         ArgumentNullException.ThrowIfNull(entity);

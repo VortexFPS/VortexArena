@@ -10,6 +10,26 @@ public sealed partial class DecorFieldSampler
     private LandmarkViews? _landmarkViews;
     internal LandmarkViews Landmarks => _landmarkViews ??= new(this);
 
+    private DecorPlaces? _places;
+    private (bool Known, DecorTeams.Ground? Ground) _teams;
+    /// <summary>The rooms of the map and what can be seen from each.</summary>
+    internal DecorPlaces Places => _places ??= new(_map);
+
+    /// <summary>Traces the trim and finds the places at the same time. A whole map needs both, and neither uses the other.</summary>
+    internal void Survey()
+    {
+        if (_places == null) Parallel.Invoke(() => _ = TrimLines, () => _places = new(_map));
+    }
+    /// <summary>Whose side every place is on, or null on a map without teams.</summary>
+    internal DecorTeams.Ground? Teams
+    {
+        get
+        {
+            if (!_teams.Known) _teams = (true, DecorTeams.Ground.Survey(_document, Places));
+            return _teams.Ground;
+        }
+    }
+
     internal sealed class LandmarkViews
     {
         private readonly DecorFieldSampler _fields;

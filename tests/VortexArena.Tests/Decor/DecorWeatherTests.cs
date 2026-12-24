@@ -68,24 +68,15 @@ public class DecorWeatherTests
                 m.VerticesQuake.Add(Vector3.Transform(v,rot)+offset+n*DecorSurfaceSkinBuilder.DefaultNormalOffset);
                 m.NormalsQuake.Add(n);
             }
-            var ends = new List<DecorRampEnd>();
-            var coords = Assert.IsType<Vector4[]>(DecorRamp.Coordinates(m,ends));
-            Assert.Equal(2, ends.Count);
-            Assert.True(Vector3.Distance(ends[0].Centre, offset+Vector3.Transform(new Vector3(0,96,0), rot)) < .002f);
-            Assert.True(Vector3.Distance(ends[1].Centre, offset+Vector3.Transform(new Vector3(384,96,192), rot)) < .002f);
-            Assert.Equal(-ends[0].Outward, ends[1].Outward);
-            Assert.True(Vector3.Dot(ends[1].Outward,Vector3.TransformNormal(Vector3.UnitX,rot)) > .999f);
-            Assert.All(ends, end => Assert.Equal(192,end.Width,2));
+            var coords = Assert.IsType<Vector4[]>(DecorRamp.Coordinates(m));
             Assert.True(coords[0].X < .001f && coords[0].Y < .001f);
             Assert.True(coords[2].X > .999f && coords[2].Y > .999f);
             Assert.InRange(coords[2].Z*1024,191.99f,192.01f);
             m.VerticesQuake[1] += n;
-            Assert.Null(DecorRamp.Coordinates(m, ends));
-            Assert.Equal(2, ends.Count);
+            Assert.Null(DecorRamp.Coordinates(m));
             m.VerticesQuake.RemoveAt(1);
             m.NormalsQuake.RemoveAt(1);
-            Assert.Null(DecorRamp.Coordinates(m, ends));
-            Assert.Equal(2, ends.Count);
+            Assert.Null(DecorRamp.Coordinates(m));
         }
     }
 }

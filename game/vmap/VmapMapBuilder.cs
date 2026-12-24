@@ -152,6 +152,8 @@ public static partial class VmapMapBuilder
         _liveCellNodes.Clear();
         _coveredVisible = true;
         _livePortalCellHashes.Clear();
+        _liveLiquidCells.Clear();
+        _liveLiquidOverflow = false;
         _liveWorldRoot = root;
         CancelRecolor();
 
@@ -172,6 +174,8 @@ public static partial class VmapMapBuilder
                 AppendPortalNodes(portalRoot, surface, assets, decor: true);
                 continue;
             }
+            if (VmapLiquids.KindOf(assets, surface.Material) != LiquidKind.None)
+                RecordLiquidCells(surface, _liveLiquidCells, ref _liveLiquidOverflow);
 
             VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
         }
@@ -276,8 +280,11 @@ public static partial class VmapMapBuilder
         else
             portalRoot.QueueFree();
 
-        if (VmapLiquids.Volumes(doc, assets, surfaces) is { } liquids)
+        if (VmapLiquids.Volumes(doc, assets, surfaces, out List<LiquidPool> liquidPools) is { } liquids)
+        {
+            RecordLiquidPools(liquidPools, _liveLiquidCells, ref _liveLiquidOverflow);
             root.AddChild(liquids);
+        }
 
         if (bakedCache is not null && bakedCache.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? occluderBlob))
             TryAttachBakedOccluder(root, occluderBlob, doc.Manifest.Name);
@@ -391,6 +398,19 @@ public static partial class VmapMapBuilder
         // If blend-atlas layout, page count, or GPU page textures changed, UV2s across untouched cells may
         // have moved — fall back safely to a full BuildMap.
         if (!IsBlendAtlasCompatible(doc, blendPageSize))
+            return false;
+
+        // If any dirty cell previously contained liquid geometry (e.g. deleting the last pool) or now
+        // overlaps a liquid-contents brush, rebuild the whole world so VmapLiquids volumes stay in sync.
+        if (_liveLiquidOverflow)
+            return false;
+        if (_liveLiquidCells.Count > 0)
+        {
+            foreach ((int X, int Y, int Z) cell in dirtyCells)
+                if (_liveLiquidCells.Contains(cell))
+                    return false;
+        }
+        if (HasLiquidBrushInCells(doc, dirtyCells))
             return false;
 
         IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfacesForCells(
@@ -534,6 +554,8 @@ public static partial class VmapMapBuilder
         _liveWorldRoot = null;
         _liveCellNodes.Clear();
         _livePortalCellHashes.Clear();
+        _liveLiquidCells.Clear();
+        _liveLiquidOverflow = false;
         _liveMegaPlan = null;
         LiveCells.Clear();
         CancelRecolor();
@@ -549,6 +571,9 @@ public static partial class VmapMapBuilder
         foreach (CellSurface cs in byStack.Values)
         {
             if (cs.Indices.Count == 0 || cs.ExtraLayers.Count > 0 || cs.BlendAtlasPage >= 0)
+                continue;
+            // Liquid surfaces must render through VmapLiquids.Material (transparent waves/refraction), never mega-batched.
+            if (VmapLiquids.KindOf(assets, cs.Material) != LiquidKind.None)
                 continue;
             if (atlasMode)
             {
@@ -920,6 +945,70 @@ public static partial class VmapMapBuilder
         return true;
     }
 
+    private static void RecordLiquidCells(
+        VmapSurface surface,
+        HashSet<(int X, int Y, int Z)> target,
+        ref bool overflow)
+    {
+        if (overflow)
+            return;
+        for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
+        {
+            NVec3 p0 = surface.Positions[surface.Indices[i]];
+            NVec3 p1 = surface.Positions[surface.Indices[i + 1]];
+            NVec3 p2 = surface.Positions[surface.Indices[i + 2]];
+            NVec3 lo = NVec3.Min(p0, NVec3.Min(p1, p2));
+            NVec3 hi = NVec3.Max(p0, NVec3.Max(p1, p2));
+            if (!new VmapDirtyRegion(lo, hi).TryAddCells(target, CellSize, VmapIncrementalTracker.BoundaryPadding))
+            {
+                overflow = true;
+                return;
+            }
+        }
+    }
+
+    private static void RecordLiquidPools(
+        IReadOnlyList<LiquidPool> pools,
+        HashSet<(int X, int Y, int Z)> target,
+        ref bool overflow)
+    {
+        if (overflow)
+            return;
+        for (int i = 0; i < pools.Count; i++)
+        {
+            var rects = pools[i].Rects;
+            for (int r = 0; r < rects.Count; r++)
+            {
+                (NVec3 min, NVec3 max) = rects[r];
+                if (!new VmapDirtyRegion(min, max).TryAddCells(target, CellSize, VmapIncrementalTracker.BoundaryPadding))
+                {
+                    overflow = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    private static bool HasLiquidBrushInCells(VmapDocument doc, IReadOnlySet<(int X, int Y, int Z)> dirtyCells)
+    {
+        var cells = new HashSet<(int X, int Y, int Z)>();
+        for (int i = 0; i < doc.Brushes.Count; i++)
+        {
+            VmapBrush b = doc.Brushes[i];
+            if (LiquidPool.KindOf(b.ContentFlags) == LiquidKind.None || b.Faces.Count < 4)
+                continue;
+            if (!VmapWinding.TryGetBounds(b, out NVec3 lo, out NVec3 hi))
+                continue;
+            cells.Clear();
+            if (!new VmapDirtyRegion(lo, hi).TryAddCells(cells, CellSize, VmapIncrementalTracker.BoundaryPadding))
+                return true;
+            foreach ((int X, int Y, int Z) c in cells)
+                if (dirtyCells.Contains(c))
+                    return true;
+        }
+        return false;
+    }
+
     private static void RecordPortalCells(
         VmapSurface surface,
         Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? target = null)
@@ -927,16 +1016,34 @@ public static partial class VmapMapBuilder
         Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> dst = target ?? _livePortalCellHashes;
         ulong matHash = (ulong)(uint)StringComparer.OrdinalIgnoreCase.GetHashCode(surface.Material ?? string.Empty);
         var triCells = new HashSet<(int X, int Y, int Z)>();
+        bool hasUvs = surface.Uvs.Count == surface.Positions.Count;
+        bool hasNormals = surface.Normals.Count == surface.Positions.Count;
         static ulong Mix(ulong h, float f) => (h ^ (uint)BitConverter.SingleToInt32Bits(MathF.Round(f * 16f))) * 1099511628211UL;
+        static ulong MixFine(ulong h, float f) => (h ^ (uint)BitConverter.SingleToInt32Bits(MathF.Round(f * 1024f))) * 1099511628211UL;
         for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
         {
-            NVec3 p0 = surface.Positions[surface.Indices[i]];
-            NVec3 p1 = surface.Positions[surface.Indices[i + 1]];
-            NVec3 p2 = surface.Positions[surface.Indices[i + 2]];
+            int idx0 = surface.Indices[i], idx1 = surface.Indices[i + 1], idx2 = surface.Indices[i + 2];
+            NVec3 p0 = surface.Positions[idx0];
+            NVec3 p1 = surface.Positions[idx1];
+            NVec3 p2 = surface.Positions[idx2];
             ulong th = (14695981039346656037UL ^ matHash) * 1099511628211UL;
             th = Mix(Mix(Mix(th, p0.X), p0.Y), p0.Z);
             th = Mix(Mix(Mix(th, p1.X), p1.Y), p1.Z);
             th = Mix(Mix(Mix(th, p2.X), p2.Y), p2.Z);
+            if (hasUvs)
+            {
+                NVec2 u0 = surface.Uvs[idx0], u1 = surface.Uvs[idx1], u2 = surface.Uvs[idx2];
+                th = MixFine(MixFine(th, u0.X), u0.Y);
+                th = MixFine(MixFine(th, u1.X), u1.Y);
+                th = MixFine(MixFine(th, u2.X), u2.Y);
+            }
+            if (hasNormals)
+            {
+                NVec3 n0 = surface.Normals[idx0], n1 = surface.Normals[idx1], n2 = surface.Normals[idx2];
+                th = MixFine(MixFine(MixFine(th, n0.X), n0.Y), n0.Z);
+                th = MixFine(MixFine(MixFine(th, n1.X), n1.Y), n1.Z);
+                th = MixFine(MixFine(MixFine(th, n2.X), n2.Y), n2.Z);
+            }
             NVec3 lo = NVec3.Min(p0, NVec3.Min(p1, p2));
             NVec3 hi = NVec3.Max(p0, NVec3.Max(p1, p2));
             triCells.Clear();
@@ -1459,6 +1566,9 @@ public static partial class VmapMapBuilder
     private static Node3D? _liveWorldRoot;
     private static readonly Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)> _liveCellNodes = new();
     private static readonly Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> _livePortalCellHashes = new();
+    private static readonly HashSet<(int X, int Y, int Z)> _liveLiquidCells = new();
+    private static bool _liveLiquidOverflow;
+    private static bool _retainTangentsForPendingRecolor;
 
     /// <summary>Surfaces still to recolour; 0 when idle.</summary>
     public static int RecolorRemaining { get; private set; }
@@ -3023,6 +3133,8 @@ public static partial class VmapMapBuilder
             if (ShadeNormals.Count > 0) { ShadeNormals.Clear(); ShadeNormals.TrimExcess(); }
             if (Dirt.Count > 0) { Dirt.Clear(); Dirt.TrimExcess(); }
             if (PerVertexAlbedos is not null) { PerVertexAlbedos.Clear(); PerVertexAlbedos = null; }
+            if (LightmapAtlasPage < 0 && !EditorLightBake.BakeRunning)
+                _tangents = null;
         }
 
         public ShaderMaterial? MegaBucketMaterial;
@@ -3142,8 +3254,9 @@ public static partial class VmapMapBuilder
             _cut.Clear();
             _cut.TrimExcess();
             _cutSource = _mapSource = null;
-            // A cell lit from the atlas is packed again when a decoration covers some of its faces, so it keeps them.
-            if (LightmapAtlasPage < 0)
+            // A cell lit from the atlas is packed again when a decoration covers some of its faces, and a cell
+            // awaiting a deferred/background vertex bake or pending recolor is repacked by RecolorStep — keep tangents until then.
+            if (LightmapAtlasPage < 0 && !EditorLightBake.Deferred && !EditorLightBake.BakeRunning && !_retainTangentsForPendingRecolor)
                 _tangents = null;
             _remap.Clear();
             _remap.TrimExcess();
@@ -3507,7 +3620,7 @@ public static partial class VmapMapBuilder
                     ? mt.ToArray()
                     : BuildTangents());
                 arrays[(int)Mesh.ArrayType.Tangent] = tangents;
-                bool keepTangents = EditorLightBake.Deferred || EditorLightBake.BakeRunning;
+                bool keepTangents = EditorLightBake.Deferred || EditorLightBake.BakeRunning || _retainTangentsForPendingRecolor;
                 _tangents = keepTangents ? tangents : null;
                 // Always drop MegaTangents once extracted into _tangents so we never retain duplicate tangent buffers.
                 if (MegaTangents is not null)

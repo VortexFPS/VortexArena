@@ -1,4 +1,6 @@
 using System.Numerics;
+using VortexArena.Decor;
+using VortexArena.Engine.Collision;
 using VortexArena.Formats.Vmap;
 using Xunit;
 
@@ -779,5 +781,55 @@ public sealed class VmapDocumentSnapshotTests
         Assert.NotNull(singleArc);
         Assert.Single(allArcs);
         Assert.Equal(singleArc!.LandingPos, allArcs[0].LandingPos);
+    }
+
+    [Fact]
+    public void Wave31Regressions_IncrementalCollisionSurfaces_DecorRecaptureMeshes()
+    {
+        // Finding 1: VmapCollisionBuilder.IncrementalSnapshot must populate Submodel.Surfaces
+        // identically to VmapCollisionBuilder.Build so trigger_warpzone planes stay intact.
+        var doc = new VmapDocument();
+        var worldBrush = MakeBox(new Vector3(0, 0, -64), new Vector3(256, 256, 0), "textures/base/wall", id: 1);
+        var warpBrush = MakeBox(new Vector3(64, 64, 0), new Vector3(128, 72, 128), "textures/warpzone/portal", id: 2);
+        warpBrush.SubmodelIndex = 1;
+        doc.Brushes.Add(worldBrush);
+        doc.Brushes.Add(warpBrush);
+        var warpEntity = new VmapEntity { Id = 10, ClassName = "trigger_warpzone" };
+        warpEntity.Fields["classname"] = "trigger_warpzone";
+        warpEntity.Fields["model"] = "*1";
+        warpEntity.BrushIds.Add(2);
+        doc.Entities.Add(warpEntity);
+
+        var syncResult = VmapCollisionBuilder.Build(doc);
+        var inc = new VmapCollisionBuilder.IncrementalSnapshot(doc, droppedSubmodels: null);
+        while (!inc.Step(256)) { }
+        var incResult = inc.BuildResultOffThread();
+
+        Assert.Single(syncResult.Submodels);
+        Assert.Single(incResult.Submodels);
+        Assert.NotNull(syncResult.Submodels[0].Surfaces);
+        Assert.NotNull(incResult.Submodels[0].Surfaces);
+        Assert.Equal(syncResult.Submodels[0].Surfaces!.Count, incResult.Submodels[0].Surfaces!.Count);
+        Assert.Equal(6, incResult.Submodels[0].Surfaces!.Count);
+        for (int i = 0; i < syncResult.Submodels[0].Surfaces!.Count; i++)
+        {
+            Assert.Equal(syncResult.Submodels[0].Surfaces![i].Texture, incResult.Submodels[0].Surfaces![i].Texture);
+            Assert.Equal(syncResult.Submodels[0].Surfaces![i].Points.Length, incResult.Submodels[0].Surfaces![i].Points.Length);
+            Assert.Equal(syncResult.Submodels[0].Surfaces![i].PlaneNormal, incResult.Submodels[0].Surfaces![i].PlaneNormal);
+        }
+
+        // Finding 5b: DecorInterpretJob.Recapture must preserve earlier.Meshes.
+        var earlier = new VmapDocument();
+        var mesh = new VmapMesh { Id = 77, Material = "textures/base/rock" };
+        mesh.Positions.Add(new Vector3(0, 0, 0));
+        mesh.Positions.Add(new Vector3(16, 0, 0));
+        mesh.Positions.Add(new Vector3(0, 16, 0));
+        earlier.Meshes.Add(mesh);
+        var source = new VmapDocument();
+        source.Brushes.Add(worldBrush.Clone());
+
+        VmapDocument recaptured = DecorInterpretJob.Recapture(earlier, source);
+        Assert.Single(recaptured.Meshes);
+        Assert.Same(mesh, recaptured.Meshes[0]);
     }
 }

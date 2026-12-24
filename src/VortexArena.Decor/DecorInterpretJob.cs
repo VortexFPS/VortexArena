@@ -69,6 +69,7 @@ public sealed class DecorInterpretJob
         foreach (var b in source.Brushes)
             copy.Brushes.Add(!b.IsFromDecoration && known.TryGetValue(b.Id, out var same) ? same : b.Clone());
         copy.Patches.AddRange(earlier.Patches);
+        copy.Meshes.AddRange(earlier.Meshes);
         foreach (var e in source.Entities) copy.Entities.Add(e.Clone());
         foreach (var m in source.BlendMaps) copy.BlendMaps.Add(m.Clone());
         foreach (var g in source.Groups) copy.Groups.Add(g.Clone());

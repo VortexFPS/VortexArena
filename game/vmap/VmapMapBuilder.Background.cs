@@ -53,6 +53,8 @@ public static partial class VmapMapBuilder
         private List<((int X, int Y, int Z) Key, CellPart Part)>? _stagedLiveCells;
         private Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>? _stagedCellNodes;
         private Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? _stagedPortalCellHashes;
+        private HashSet<(int X, int Y, int Z)>? _stagedLiquidCells;
+        private bool _stagedLiquidOverflow;
         private EditorWorldMegaBatch.Plan? _stagedMegaPlan;
         private bool _deferMegaFoldToStepUpload;
         private int _uploadIndex;
@@ -264,6 +266,8 @@ public static partial class VmapMapBuilder
             _stagedLiveCells = null;
             _stagedCellNodes = null;
             _stagedPortalCellHashes = null;
+            _stagedLiquidCells = null;
+            _stagedLiquidOverflow = false;
             _stagedMegaPlan = null;
             _shadowTrace = null;
             _output = null;
@@ -417,6 +421,8 @@ public static partial class VmapMapBuilder
             _stagedLiveCells = new List<((int X, int Y, int Z) Key, CellPart Part)>(output.OrderedCells.Length);
             _stagedCellNodes = new Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>(output.OrderedCells.Length);
             _stagedPortalCellHashes = new Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>();
+            _stagedLiquidCells = new HashSet<(int X, int Y, int Z)>();
+            _stagedLiquidOverflow = false;
             _uploadIndex = 0;
             _prepared = true;
             return true;
@@ -429,7 +435,8 @@ public static partial class VmapMapBuilder
         public bool StepUpload(double budgetMs)
         {
             if (!_prepared || _canceled || _output is null || _stagedRoot is null || _stagedPortalRoot is null
-                || _stagedLiveCells is null || _stagedCellNodes is null || _stagedPortalCellHashes is null)
+                || _stagedLiveCells is null || _stagedCellNodes is null || _stagedPortalCellHashes is null
+                || _stagedLiquidCells is null)
                 return false;
 
             ApplyStaticBuildFlags();
@@ -439,6 +446,9 @@ public static partial class VmapMapBuilder
             bool rearmCached = _bakeExpected && ActiveAtlas is null && !EditorLightBake.Active;
             if (rearmCached)
                 EditorLightBake.BeginCached();
+            bool prevRetainTangents = _retainTangentsForPendingRecolor;
+            _retainTangentsForPendingRecolor = _bakeExpected && ActiveAtlas is null
+                && EditorLightBake.CacheReady && EditorLightBake.CacheGeneration != _sampledBakeGen;
             try
             {
                 long start = Stopwatch.GetTimestamp();
@@ -463,13 +473,22 @@ public static partial class VmapMapBuilder
                 else
                     _stagedPortalRoot.QueueFree();
                 _stagedPortalRoot = null;
-                if (VmapLiquids.Volumes(Document, _assets, _output.Surfaces) is { } liquids)
+                for (int i = 0; i < _output.Surfaces.Count; i++)
+                {
+                    if (VmapLiquids.KindOf(_assets, _output.Surfaces[i].Material) != LiquidKind.None)
+                        RecordLiquidCells(_output.Surfaces[i], _stagedLiquidCells, ref _stagedLiquidOverflow);
+                }
+                if (VmapLiquids.Volumes(Document, _assets, _output.Surfaces, out List<LiquidPool> liquidPools) is { } liquids)
+                {
+                    RecordLiquidPools(liquidPools, _stagedLiquidCells, ref _stagedLiquidOverflow);
                     _stagedRoot.AddChild(liquids);
+                }
                 _output = null;
                 return true;
             }
             finally
             {
+                _retainTangentsForPendingRecolor = prevRetainTangents;
                 if (rearmCached)
                     EditorLightBake.End();
             }
@@ -481,7 +500,8 @@ public static partial class VmapMapBuilder
         /// </summary>
         public Node3D CommitStagedWorld()
         {
-            if (_stagedRoot is null || _stagedLiveCells is null || _stagedCellNodes is null || _stagedPortalCellHashes is null)
+            if (_stagedRoot is null || _stagedLiveCells is null || _stagedCellNodes is null
+                || _stagedPortalCellHashes is null || _stagedLiquidCells is null)
                 throw new InvalidOperationException("BackgroundWorldBuild is not ready to commit.");
 
             LiveCells.Clear();
@@ -493,6 +513,11 @@ public static partial class VmapMapBuilder
             _livePortalCellHashes.Clear();
             foreach (var kv in _stagedPortalCellHashes)
                 _livePortalCellHashes[kv.Key] = kv.Value;
+            _liveLiquidCells.Clear();
+            _liveLiquidOverflow = _stagedLiquidOverflow;
+            if (!_liveLiquidOverflow)
+                foreach (var cell in _stagedLiquidCells)
+                    _liveLiquidCells.Add(cell);
             _liveMegaPlan = _stagedMegaPlan;
             _liveWorldRoot = _stagedRoot;
             CancelRecolor();
@@ -507,6 +532,8 @@ public static partial class VmapMapBuilder
             _stagedLiveCells = null;
             _stagedCellNodes = null;
             _stagedPortalCellHashes = null;
+            _stagedLiquidCells = null;
+            _stagedLiquidOverflow = false;
             _stagedMegaPlan = null;
             return root;
         }
@@ -554,7 +581,7 @@ public static partial class VmapMapBuilder
     public sealed class BackgroundDirtyCellBuild
     {
         private sealed record DirtyWorkerOutput(
-            bool PortalChanged,
+            bool FullRebuildRequired,
             ((int X, int Y, int Z) Key, Dictionary<string, CellSurface> ByStack)[] OrderedCells,
             bool ColorsPrecomputed,
             bool MegaFolded,
@@ -624,6 +651,27 @@ public static partial class VmapMapBuilder
             };
             _workerMegaPlan = lit && bakeExpected && _liveMegaPlan is { AtlasMode: false } mp ? mp : null;
 
+            // If any dirty cell previously contained liquid geometry or a LiquidPool volume (e.g. deleting the
+            // last pool), fall back immediately to a full world rebuild so stale VmapLiquids volumes are removed.
+            bool touchesLiveLiquid = _liveLiquidOverflow;
+            if (!touchesLiveLiquid && _liveLiquidCells.Count > 0)
+            {
+                foreach ((int X, int Y, int Z) cell in _dirtyCells)
+                {
+                    if (_liveLiquidCells.Contains(cell))
+                    {
+                        touchesLiveLiquid = true;
+                        break;
+                    }
+                }
+            }
+            if (touchesLiveLiquid)
+            {
+                _workerTask = Task.FromResult<DirtyWorkerOutput?>(new DirtyWorkerOutput(
+                    true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0));
+                return;
+            }
+
             if (doc.Brushes.Count >= VmapDocumentSnapshot.IncrementalCaptureThreshold)
             {
                 _capture = new VmapSurfaceSnapshot.IncrementalCellCapture(doc, options, _dirtyCells, CellSize);
@@ -676,6 +724,11 @@ public static partial class VmapMapBuilder
                     token.ThrowIfCancellationRequested();
                     VmapDocument snapshot = surfaceSnapshot.Hydrate(token);
                     token.ThrowIfCancellationRequested();
+                    for (int i = 0; i < snapshot.Brushes.Count; i++)
+                    {
+                        if (LiquidPool.KindOf(snapshot.Brushes[i].ContentFlags) != LiquidKind.None)
+                            return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0);
+                    }
                     IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfacesForCells(
                         snapshot, workerOptions, dirtyCopy, CellSize, maxWorkers);
                     token.ThrowIfCancellationRequested();
@@ -884,7 +937,7 @@ public static partial class VmapMapBuilder
                     _cts.Dispose();
                 }
 
-                if (_canceled || output is null || output.PortalChanged
+                if (_canceled || output is null || output.FullRebuildRequired
                     || !GodotObject.IsInstanceValid(worldRoot)
                     || !ReferenceEquals(worldRoot, _liveWorldRoot)
                     || _activeLightmapAtlas is not null
@@ -894,7 +947,7 @@ public static partial class VmapMapBuilder
                     if (!_canceled)
                     {
                         string reason = output is null ? "null-output"
-                            : output.PortalChanged ? "portal-changed"
+                            : output.FullRebuildRequired ? "portal-or-liquid-changed"
                             : !GodotObject.IsInstanceValid(worldRoot) ? "invalid-root"
                             : !ReferenceEquals(worldRoot, _liveWorldRoot) ? "root-changed"
                             : _activeLightmapAtlas is not null ? "atlas-active"
@@ -962,6 +1015,9 @@ public static partial class VmapMapBuilder
 
             if (resampleBake)
                 EditorLightBake.BeginCached();
+            bool prevRetainTangents = _retainTangentsForPendingRecolor;
+            _retainTangentsForPendingRecolor = RecolorRemaining > 0
+                || (_bakeExpected && EditorLightBake.CacheReady && EditorLightBake.CacheGeneration != _sampledBakeGen);
             try
             {
                 Lit = LitRequested;
@@ -1024,6 +1080,7 @@ public static partial class VmapMapBuilder
             }
             finally
             {
+                _retainTangentsForPendingRecolor = prevRetainTangents;
                 if (resampleBake)
                     EditorLightBake.End();
             }

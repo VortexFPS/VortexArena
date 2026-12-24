@@ -121,8 +121,15 @@ public static partial class VmapLiquids
     /// Passes that need the liquid's volume: light thrown on the walls around a pool, and the view from inside it.
     /// </summary>
     public static Node3D? Volumes(VmapDocument doc, AssetSystem assets, IReadOnlyList<VmapSurface> surfaces)
+        => Volumes(doc, assets, surfaces, out _);
+
+    public static Node3D? Volumes(
+        VmapDocument doc,
+        AssetSystem assets,
+        IReadOnlyList<VmapSurface> surfaces,
+        out List<LiquidPool> pools)
     {
-        List<LiquidPool> pools = LiquidPool.Find(doc);
+        pools = LiquidPool.Find(doc);
         if (pools.Count == 0) return null;
         var root = new LiquidRoot { Name = "Liquids" };
         SetFalls(assets, surfaces);

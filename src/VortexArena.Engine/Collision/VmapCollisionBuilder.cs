@@ -361,6 +361,7 @@ public static class VmapCollisionBuilder
                 }
 
                 var brushes = new List<Brush>(e.BrushIds.Count);
+                var surfaces = new List<ModelSurface>();
                 Vector3 mins = new(float.MaxValue), maxs = new(float.MinValue);
                 bool any = false;
 
@@ -373,6 +374,7 @@ public static class VmapCollisionBuilder
                         continue;
                     if (!TryBuildBrush(vb, out Brush? built) || built is null)
                         continue;
+                    AppendSurfaces(vb, surfaces);
                     brushes.Add(built);
                     mins = Vector3.Min(mins, built.Mins);
                     maxs = Vector3.Max(maxs, built.Maxs);
@@ -411,7 +413,7 @@ public static class VmapCollisionBuilder
                     nextModelIndex++;
                 }
 
-                submodels.Add(new BspCollisionBuilder.Submodel(name, mins, maxs, brushes.ToArray()));
+                submodels.Add(new BspCollisionBuilder.Submodel(name, mins, maxs, brushes.ToArray()) { Surfaces = surfaces });
             }
 
             _submodels = submodels;

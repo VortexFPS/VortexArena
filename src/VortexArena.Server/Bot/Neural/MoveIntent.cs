@@ -4,6 +4,35 @@ using VortexArena.Common.Framework;
 namespace VortexArena.Server.Bot.Neural;
 
 /// <summary>
+/// Shared internal destination arrival semantic (Wave 7 F9). Mapped onto the existing
+/// <see cref="MoveIntent.StopAtGoal"/> and <see cref="MoveIntent.Urgency"/> observation channels
+/// without changing the 322-float observation contract.
+/// </summary>
+public enum ArrivalSemantic
+{
+    /// <summary>Carry speed through the destination (waypoints, items, flag pickups). Never engages settle guard.</summary>
+    PassThrough = 0,
+    /// <summary>Decelerate and come to rest at the destination.</summary>
+    Stop = 1,
+    /// <summary>Remain stationary and calm at the destination until released or threatened.</summary>
+    Hold = 2,
+}
+
+/// <summary>
+/// The three exclusive control arbitration modes between the expert tactician and the neural locomotor
+/// (Wave 7 F4 / F9).
+/// </summary>
+public enum NeuralControlMode
+{
+    /// <summary>Neural policy owns view angles, locomotion, and permitted movement weapons.</summary>
+    FreeTraversal = 0,
+    /// <summary>Expert owns view angles, combat weapon, and firing; neural owns view-decoupled locomotion only.</summary>
+    CombatTracking = 1,
+    /// <summary>Programmatic settle guard holds neutral posture at a settled Stop/Hold destination.</summary>
+    SettledHold = 2,
+}
+
+/// <summary>
 /// What the deterministic tactician (<see cref="BotBrain"/> + <see cref="BotRoles"/>) tells the learned
 /// locomotion policy each think. This is the ENTIRE contract between the two halves: a destination and a
 /// set of permissions. Nothing in here says *how* to move.
@@ -115,6 +144,20 @@ public struct MoveIntent
 
     /// <summary>True when the tactician wants the bot to stop at <see cref="GoalPos"/> rather than carry speed through it.</summary>
     public bool StopAtGoal;
+
+    /// <summary>
+    /// Internal arrival semantic (Wave 7 F9). Pass-through goals (waypoints, pickups, flag grabs) must never
+    /// engage the programmatic settle guard; <see cref="ArrivalSemantic.Stop"/> and
+    /// <see cref="ArrivalSemantic.Hold"/> map onto <see cref="StopAtGoal"/> and declining <see cref="Urgency"/>.
+    /// </summary>
+    public ArrivalSemantic ArrivalMode;
+
+    /// <summary>
+    /// Optional prebuilt distance field for the next leg in a multi-leg objective plan (Wave 7 D4).
+    /// Used by composite corridor/ribbon sampling to look ahead past the current leg endpoint while keeping
+    /// <see cref="GoalPos"/> and the 322-float observation contract intact.
+    /// </summary>
+    public NavDistanceField? NextRoute;
 
     /// <summary>
     /// True during the short post-switch commit window (~0.45 s) after the policy switches to a movement

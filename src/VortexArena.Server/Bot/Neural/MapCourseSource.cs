@@ -116,6 +116,112 @@ public sealed class MapCourseSource
     private readonly List<string> _residentOrder = new();
     private readonly List<string> _pool = new();
     private readonly string _dataRoot;
+    private string[]? _ctfMapsCache;
+
+    // Wave 7 F2: seeded shuffled map schedule so every eligible map receives fair quota across resets.
+    private readonly List<string> _mapDeck = new();
+    private int _mapDeckCursor;
+    private string _mapDeckKey = "";
+
+    /// <summary>Number of episodes served per map name (Wave 7 F2 coverage tracking).</summary>
+    public readonly Dictionary<string, int> MapDrawCounts = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Count of secondary-agent draws that fell back to the shared episode route (Wave 7 F2).</summary>
+    public long FallbackDraws;
+
+    /// <summary>Monotonic route ID incremented on each accepted route draw (Wave 7 F2).</summary>
+    public long NextRouteId { get; private set; }
+
+    /// <summary>Filter relaxation tier used by the most recent <see cref="NextEpisode"/> draw (0 = strict).</summary>
+    public int LastDrawFilterTier { get; private set; }
+
+    /// <summary>Record a fallback route substitution so it is reported separately from strict draws.</summary>
+    public void RecordFallbackDraw() => FallbackDraws++;
+
+    /// <summary>
+    /// Discover genuine two-flag CTF maps in <see cref="Pool"/> by checking each BSP entity lump for both
+    /// <c>item_flag_team1</c> and <c>item_flag_team2</c> (excluding <c>nexballarena</c> and strictly
+    /// enforcing <see cref="HeldOut"/> isolation — <c>catharsis</c> is excluded unless
+    /// <see cref="IncludesHeldOutForEval"/> is true).
+    /// </summary>
+    public IReadOnlyList<string> DiscoverCtfMaps()
+    {
+        if (_ctfMapsCache is not null)
+            return _ctfMapsCache;
+
+        var ctf = new List<string>();
+        for (int i = 0; i < _pool.Count; i++)
+        {
+            string name = _pool[i];
+            string bspPath = $"maps/{name}.bsp";
+            if (!_vfs.Exists(bspPath)) continue;
+            try
+            {
+                var entities = BspReader.ReadEntityLump(_vfs.ReadBytes(bspPath));
+                bool hasTeam1 = false, hasTeam2 = false;
+                for (int e = 0; e < entities.Count; e++)
+                {
+                    if (!entities[e].TryGetValue("classname", out string? cls) || cls is null) continue;
+                    if (cls.Equals("item_flag_team1", StringComparison.OrdinalIgnoreCase)) hasTeam1 = true;
+                    else if (cls.Equals("item_flag_team2", StringComparison.OrdinalIgnoreCase)) hasTeam2 = true;
+                    if (hasTeam1 && hasTeam2) break;
+                }
+                if (hasTeam1 && hasTeam2)
+                    ctf.Add(name);
+            }
+            catch (Exception ex)
+            {
+                Log?.Invoke($"[maps] CTF scan skipped {name}: {ex.Message}");
+            }
+        }
+        _ctfMapsCache = ctf.ToArray();
+        return _ctfMapsCache;
+    }
+
+    /// <summary>
+    /// Pick the next map from a seeded Fisher-Yates shuffled deck of currently eligible maps (respecting
+    /// <see cref="Only"/> intersected with <see cref="Pool"/>, never admitting held-out maps in training).
+    /// </summary>
+    public string? PickScheduledMap(Random rng)
+    {
+        string key = Only.Length == 0 ? "*" : string.Join(",", Only);
+        if (!string.Equals(key, _mapDeckKey, StringComparison.Ordinal) || _mapDeck.Count == 0)
+        {
+            _mapDeckKey = key;
+            _mapDeck.Clear();
+            if (Only.Length > 0)
+            {
+                for (int i = 0; i < Only.Length; i++)
+                {
+                    string candidate = Only[i];
+                    if (_pool.Contains(candidate, StringComparer.OrdinalIgnoreCase)
+                        && !_mapDeck.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+                        _mapDeck.Add(candidate);
+                }
+            }
+            else
+            {
+                _mapDeck.AddRange(_pool);
+            }
+            _mapDeckCursor = _mapDeck.Count; // force shuffle on first deal
+        }
+
+        if (_mapDeck.Count == 0)
+            return null;
+
+        if (_mapDeckCursor >= _mapDeck.Count)
+        {
+            // Seeded Fisher-Yates shuffle for equal per-map quota across each full pass.
+            for (int i = _mapDeck.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (_mapDeck[i], _mapDeck[j]) = (_mapDeck[j], _mapDeck[i]);
+            }
+            _mapDeckCursor = 0;
+        }
+
+        return _mapDeck[_mapDeckCursor++];
+    }
 
     /// <summary>Console sink; null stays silent.</summary>
     public Action<string>? Log;
@@ -420,14 +526,16 @@ public sealed class MapCourseSource
     public string FilterStats()
     {
         long seen = RejectedUntouchable + RejectedStepUp + RejectedExposed + AcceptedRoutes;
-        if (seen == 0) return "course filters: no candidates seen";
-        float Pct(long v) => v * 100f / seen;
+        if (seen == 0 && FallbackDraws == 0) return "course filters: no candidates seen";
+        float Pct(long v) => seen > 0 ? v * 100f / seen : 0f;
         return $"course filters: accepted {AcceptedRoutes} ({Pct(AcceptedRoutes):F1}%), "
              + $"rejected untouchable-target {RejectedUntouchable} ({Pct(RejectedUntouchable):F1}%), "
              + $"step-up {RejectedStepUp} ({Pct(RejectedStepUp):F1}%), "
-             + $"exposed-route {RejectedExposed} ({Pct(RejectedExposed):F1}%); "
+             + $"exposed-route {RejectedExposed} ({Pct(RejectedExposed):F1}%), "
+             + $"fallback {FallbackDraws}; "
              + $"draws by tier [strict {RelaxedDraws[0]}, no-step-bound {RelaxedDraws[1]}, "
-             + $"no-exposure {RelaxedDraws[2]}, unfiltered {RelaxedDraws[3]}]";
+             + $"no-exposure {RelaxedDraws[2]}, unfiltered {RelaxedDraws[3]}]; "
+             + $"maps {MapDrawCounts.Count}/{_pool.Count}";
     }
 
     /// <summary>
@@ -443,7 +551,7 @@ public sealed class MapCourseSource
     /// it is available vertically. That makes this the most generous form of the test the runtime will
     /// actually apply: anything this rejects was genuinely impossible.</para>
     /// </remarks>
-    private static bool TargetIsTouchable(NavField field, Vector3 target)
+    public static bool TargetIsTouchable(NavField field, Vector3 target)
     {
         if (!field.TrySampleBelow(target, out FloorSpan span)) return false;
         float originZ = span.FloorZ - SpawnSystem.PlayerMins.Z;
@@ -551,6 +659,10 @@ public sealed class MapCourseSource
             if (draw is not null)
             {
                 RelaxedDraws[tier]++;
+                LastDrawFilterTier = tier;
+                NextRouteId++;
+                MapDrawCounts.TryGetValue(draw.Value.Map.Name, out int c);
+                MapDrawCounts[draw.Value.Map.Name] = c + 1;
                 return draw;
             }
         }
@@ -561,13 +673,13 @@ public sealed class MapCourseSource
         Random rng, float minRouteLength, float maxRouteLength,
         float stepUp, bool testExposure, bool testTouchable)
     {
-        // A handful of attempts, then give up for this episode rather than spin: a map whose graph is all
-        // short hops has no long routes to find however long we look for one.
-        for (int attempt = 0; attempt < 12; attempt++)
+        // Draw maps from the seeded shuffled schedule so every eligible map gets equal quota rather than
+        // repeating easy maps. Try up to max(12, activeDeck) attempts before relaxing the filter tier.
+        int maxAttempts = Math.Max(12, Math.Min(32, Only.Length > 0 ? Only.Length * 2 : _pool.Count));
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            string name = Only.Length > 0
-                ? Only[rng.Next(Only.Length)]
-                : _pool[rng.Next(_pool.Count)];
+            string? name = PickScheduledMap(rng);
+            if (name is null) break;
             PreparedMap? map = Prepare(name);
             if (map is null) continue;
 
@@ -625,6 +737,16 @@ public sealed class MapCourseSource
     private NavField? _distCacheField;
     private object? _distCacheWarpToken;
     private readonly Dictionary<int, NavDistanceField> _distCache = new();
+
+    /// <summary>
+    /// Cached immutable distance field lookup for a prepared map and world target (Wave 7 S10/S11/S12).
+    /// Returns a detached copy when the cache is full or the target has no valid seed span.
+    /// </summary>
+    public NavDistanceField GetOrBuildCachedDistanceField(NavField field, Vector3 target)
+    {
+        NavDistanceField probe = GetOrBuildDistanceField(field, target, out bool cached);
+        return cached ? probe : probe.DetachCopy();
+    }
 
     private NavDistanceField GetOrBuildDistanceField(NavField field, Vector3 target, out bool fromCache)
     {

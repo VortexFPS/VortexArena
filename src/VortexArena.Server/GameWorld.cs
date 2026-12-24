@@ -2401,7 +2401,7 @@ public sealed class GameWorld
         // builds a world per EPISODE: about 1.6 MB retained each time, a managed heap climbing through
         // gen2, and an out-of-memory kill on every training run at every host count tried.
         Scores.UnsubscribeFromDeaths();
-        if (GameType is Race or KeyHunt)
+        if (GameType is Race or KeyHunt or Ctf)
             GameType.Deactivate();
     }
 
@@ -3418,6 +3418,14 @@ public sealed class GameWorld
         if (TrainingMode)
         {
             RespawnDuePlayers();
+            if (GameType is Ctf trainingCtf)
+            {
+                // Wave 7 F8: drive genuine CTF flag attachment/follow, dropped-flag physics,
+                // auto-return timers, and capture-shield updates during objective training worlds.
+                trainingCtf.Tick(Clients.Players);
+                trainingCtf.UpdateLeaderAndCheckLimit();
+                trainingCtf.UpdateCaptureShields(Clients.Players);
+            }
             var trainingPlayers = Clients.Players;
             for (int i = 0; i < trainingPlayers.Count; i++)
             {

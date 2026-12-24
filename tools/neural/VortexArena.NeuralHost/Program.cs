@@ -698,9 +698,9 @@ public static class Program
                         if (env is null || cfg is null) { SendError(frames, "setstage before hello"); return 2; }
                         if (body.Length < 4) { SendError(frames, "setstage payload too short"); return 2; }
                         int stageNum = BinaryPrimitives.ReadInt32LittleEndian(body);
-                        if (stageNum < 1 || stageNum > 8)
+                        if (stageNum < 1 || stageNum > 12)
                         {
-                            SendError(frames, $"invalid stage {stageNum} (expected 1..8)");
+                            SendError(frames, $"invalid stage {stageNum} (expected 1..12)");
                             return 2;
                         }
                         var nextStage = (CourseGenerator.Stage)stageNum;
@@ -762,11 +762,15 @@ public static class Program
             return 2;
         }
 
+        int maxSteps = opts.MaxStepsExplicit
+            ? opts.MaxSteps
+            : (opts.Stage is 10 or 11 ? 1800 : opts.MaxSteps);
+
         var cfg = new TrainingEnv.Config
         {
             Agents = opts.Agents,
             TicksPerStep = opts.TicksPerStep,
-            MaxSteps = opts.MaxSteps,
+            MaxSteps = maxSteps,
             StuckReport = opts.StuckReport,
             CourseFilters = opts.CourseFilters,
             Stage = stage,
@@ -776,8 +780,8 @@ public static class Program
             MapList = opts.MapList,
             AllowHeldOutForEvalOnly = opts.EvalHeldOut,
             WeaponChance = opts.Stage <= 2 || focusedMovement ? 0f : 1f,
-            PermitFlipChance = opts.Stage <= 3 || focusedMovement ? 0f : 0.35f,
-            AimConstraintChance = opts.Stage <= 2 || focusedMovement ? 0f : 0.4f,
+            PermitFlipChance = opts.Stage <= 3 || focusedMovement || opts.Stage >= 9 ? 0f : 0.35f,
+            AimConstraintChance = opts.Stage <= 2 || focusedMovement || opts.Stage >= 9 ? 0f : 0.4f,
         };
         var env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
         PolicyNetwork? benchPolicy = null;
@@ -846,6 +850,9 @@ public static class Program
                 if (benchScratches is not null) ResetAllScratches(benchScratches);
             }
         }
+
+        // Clear warm-up telemetry before timed measurement starts.
+        env.ClearTelemetry();
 
         var sw = Stopwatch.StartNew();
         int steps = 0, episodes = 0, arrivedTotal = 0, agentEpisodes = 0;
@@ -983,6 +990,21 @@ public static class Program
                           $"({arrivedTotal}/{agentEpisodes} agent-episodes)");
         Console.WriteLine($"arrival time   {arrivalSecondsTotal / Math.Max(1, arrivedTotal):F3} s mean among arrivals");
         Console.WriteLine($"distance left  {remainingSum / Math.Max(1, episodes):F0} qu mean at episode end");
+
+        TrainingEnv.TelemetrySnapshot tel = env.GetTelemetry();
+        Console.WriteLine($"[bench] smoothness: dwell_takeoffs={tel.DwellTakeoffs} dwell_s={tel.DwellSeconds:F1} " +
+                          $"dwell_p95_spd={tel.DwellSpeedP95:F1} ang_jerk_p95={tel.AngularJerkP95:F0} " +
+                          $"move_rev_per_s={tel.MoveReversalsPerSec:F2} guard_interventions={tel.GuardInterventions}");
+        if (opts.Stage == 9 || tel.CombatShotsFired > 0)
+            Console.WriteLine($"[bench] combat: shots={tel.CombatShotsFired} hits={tel.CombatHits} dmg={tel.CombatDamageDealt:F1}");
+        if (opts.Stage == 10)
+            Console.WriteLine($"[bench] ctf: pickups={tel.CtfPickups} captures={tel.CtfCaptures}");
+        if (opts.Stage == 11)
+            Console.WriteLine($"[bench] circuits: checkpoints={tel.CircuitCheckpoints} full_circuits={tel.CircuitCompletions} " +
+                              $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}%");
+        if (opts.Stage == 12)
+            Console.WriteLine($"[bench] hold: dwell_completions={tel.DwellCompletions} dwell_takeoffs={tel.DwellTakeoffs} " +
+                              $"dwell_p95_spd={tel.DwellSpeedP95:F1} guard_interventions={tel.GuardInterventions}");
         if (env.CourseFilterStats is { } filters) Console.WriteLine(filters);
         return 0;
     }
@@ -1133,6 +1155,7 @@ public static class Program
         public int BenchSteps;
         public int BenchEpisodes;
         public int MaxSteps = TrainingEnv.Config.DefaultMaxSteps;
+        public bool MaxStepsExplicit;
         public bool StuckReport;
         public bool CourseFilters = true;
         public bool StrictMaps;
@@ -1188,8 +1211,9 @@ public static class Program
               --port N        listen on 127.0.0.1:N (0 = pick one; the chosen port is printed to stdout)
               --agents N      agents in the world (default 8)
               --ticks N       sim ticks per policy step (default 4 = 16 Hz at 64 Hz tickrate)
-              --stage N       curriculum stage 1-8 (flat, corridor, terrain, furniture, weapon-gaps,
-                              real-maps, mandatory transits, trick jumps)
+              --stage N       curriculum stage 1-12 (flat, corridor, terrain, furniture, weapon-gaps,
+                              real-maps, mandatory transits, trick jumps, combat-traversal, real-ctf,
+                              waypoint-circuits, arrival-hold)
               --data DIR      content root for real-map stages (the directory holding maps/)
               --maps A,B,C    stage 6 map list; empty means every installed map. The held-out
                               eval split is removed either way, whatever this says (unless
@@ -1231,7 +1255,7 @@ public static class Program
                     case "--bind": o.Bind = Next() ?? ""; break;
                     case "--agents": o.Agents = Math.Clamp(ParseInt(Next(), 8), 1, 64); break;
                     case "--ticks": o.TicksPerStep = Math.Clamp(ParseInt(Next(), 4), 1, 32); break;
-                    case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 8); break;
+                    case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 12); break;
                     case "--data": o.DataRoot = Next() ?? ""; break;
                     case "--maps": o.MapList = Next() ?? ""; break;
                     case "--seed": o.Seed = ParseInt(Next(), 1); break;
@@ -1239,6 +1263,7 @@ public static class Program
                     case "--bench-episodes": o.BenchEpisodes = ParseInt(Next(), 0); break;
                     case "--max-steps":
                         o.MaxSteps = Math.Clamp(ParseInt(Next(), TrainingEnv.Config.DefaultMaxSteps), 60, 20000);
+                        o.MaxStepsExplicit = true;
                         break;
                     case "--stuck-report": o.StuckReport = true; break;
                     case "--no-course-filters": o.CourseFilters = false; break;

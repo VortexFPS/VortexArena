@@ -138,7 +138,7 @@ public sealed class BotPopulation
 
     private void AttachLocomotor(BotBrain brain, bool want, bool generationChanged)
     {
-        if (!want)
+        if (!want || brain.CustomController is not null)
         {
             if (brain.Locomotor is null) return;
             brain.Locomotor = null;
@@ -314,10 +314,13 @@ public sealed class BotPopulation
         // In neural TrainingMode, TrainingEnv owns the exact bot roster (up to 64 agents) and supplies
         // MoveIntent directly, so classic HavocBot strategy tokens, FixCount roster trimming (which would
         // disconnect agents >= maxplayers at t=2.5s), skill resync, autoskill, warmup auto-ready, and
-        // waypoint danger updates are bypassed completely.
+        // waypoint danger updates are bypassed completely. When ObjectiveStrategyTokens is enabled (Wave 7 F8
+        // live-role CTF evaluation), rotate strategy tokens deterministically without roster churn.
         if (TrainingMode)
         {
             SyncNeuralLocomotors();
+            if (ObjectiveStrategyTokens)
+                RotateStrategyToken();
             return;
         }
 
@@ -891,6 +894,12 @@ public sealed class BotPopulation
     // =============================================================================================
     // strategy token (QC bot.qc:786-813)
     // =============================================================================================
+
+    /// <summary>
+    /// Wave 7 F8: when set alongside <see cref="TrainingMode"/>, rotate HavocBot strategy tokens across
+    /// registered bots (enabling live-role CTF objective evaluation without FixCount roster churn).
+    /// </summary>
+    public bool ObjectiveStrategyTokens;
 
     private void RotateStrategyToken()
     {

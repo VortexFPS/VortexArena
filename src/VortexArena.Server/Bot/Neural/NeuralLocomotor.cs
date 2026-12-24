@@ -27,8 +27,14 @@ public sealed class NeuralLocomotor
     private Vector3 _smoothedGoal;
     private bool _goalPrimed;
 
-    /// <summary>The last action, kept so a throttled think can repeat it and the emitter can smooth the view.</summary>
+    /// <summary>The last ownership-masked action emitted by the locomotor.</summary>
     public NeuralAction LastAction { get; private set; } = NeuralAction.Neutral;
+
+    /// <summary>
+    /// The raw policy action decoded BEFORE expert camera/weapon ownership masking or settle-guard overrides.
+    /// Used by diagnostics, smoothness telemetry, and deterministic ownership tests (Wave 7 C1/M1-M3).
+    /// </summary>
+    public NeuralAction RawRequestedAction { get; private set; } = NeuralAction.Neutral;
 
     /// <summary>Total number of <see cref="Think"/> invocations performed by this locomotor (for cadence verification).</summary>
     public long ThinkCount { get; private set; }
@@ -109,6 +115,7 @@ public sealed class NeuralLocomotor
         _scratch.Reset();
         _goalPrimed = false;
         LastAction = NeuralAction.Neutral;
+        RawRequestedAction = NeuralAction.Neutral;
     }
 
     /// <summary>Adopt an externally replaced destination immediately instead of slewing from the stale one.</summary>
@@ -145,9 +152,12 @@ public sealed class NeuralLocomotor
     /// <summary>
     /// Run one think. <paramref name="dt"/> is the time since the previous think (not the tick length), so
     /// the slew limiter and the view delta scale correctly under the skill-varying think throttle.
+    /// When <paramref name="finalViewOverride"/> is supplied (Wave 7 F4/F5: expert combat tracking or settled
+    /// hold), neural view deltas are masked to zero and wishmove is projected into that final view yaw.
     /// </summary>
     public MovementInput Think(Player bot, in MoveIntent intent, NavField? field, MapFeatures? features,
-        Vector3 currentView, float now, float dt, float maxSpeed, bool traceFan = true)
+        Vector3 currentView, float now, float dt, float maxSpeed, bool traceFan = true,
+        Vector3? finalViewOverride = null)
     {
         Vector3 goal = SlewGoal(intent.GoalPos, dt);
 
@@ -163,19 +173,10 @@ public sealed class NeuralLocomotor
         if (!DeferObservationBuild)
             _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
 
-        NeuralAction action;
+        NeuralAction rawAction;
         if (UseExternalAction)
         {
-            // The permit is re-applied here even though the trainer already masked it, because the two
-            // enforcement points have to agree exactly or the policy learns against a rule the live game
-            // does not apply.
-            action = PendingExternalAction;
-            if (!intent.WeaponMovementAllowed)
-            {
-                action.Attack1 = false;
-                action.Attack2 = false;
-                action.WeaponSelect = -1;
-            }
+            rawAction = PendingExternalAction;
         }
         else
         {
@@ -190,19 +191,47 @@ public sealed class NeuralLocomotor
                 for (int i = 0; i < _weaponReady.Length; i++)
                     _weaponReady[i] = NeuralObservation.MovementWeaponReady(bot, i);
             }
-            action = ActionSpace.Decode(_output, intent.WeaponMovementAllowed, _weaponReady);
+            // Capture raw policy decode before ownership masking for telemetry/diagnostics.
+            rawAction = ActionSpace.Decode(_output, weaponAllowed: true, _weaponReady);
         }
+
+        RawRequestedAction = rawAction;
+
+        // Apply hard ownership masks (Wave 7 F4/F10):
+        // - When WeaponMovementAllowed is false (combat tracking, low vitality, settled hold), mask attacks and weapon select.
+        // - When expert or guard owns the camera (finalViewOverride.HasValue), neutralize neural yaw/pitch deltas.
+        NeuralAction action = rawAction;
+        if (!intent.WeaponMovementAllowed)
+        {
+            action.Attack1 = false;
+            action.Attack2 = false;
+            action.WeaponSelect = -1;
+        }
+        if (finalViewOverride.HasValue)
+        {
+            action.YawDelta = 0f;
+            action.PitchDelta = 0f;
+        }
+
         ThinkCount++;
         LastAction = action;
         _obs.NoteAction(action);
 
-        // Apply the view delta. The policy owns the mouse: combat supplied a target angle in the intent and
-        // the network decided the path to it, so nothing overrides the result here.
-        Vector3 view = currentView;
-        view.Y += action.YawDelta;
-        view.X = Math.Clamp(view.X + action.PitchDelta, -90f, 90f);
-        view.Z = 0f;
-        view.Y -= MathF.Floor(view.Y / 360f) * 360f;
+        // Resolve FINAL view angles BEFORE projecting wishmove (Wave 7 F5).
+        Vector3 view;
+        if (finalViewOverride is Vector3 expertView)
+        {
+            view = new Vector3(Math.Clamp(expertView.X, -90f, 90f), expertView.Y, 0f);
+            view.Y -= MathF.Floor(view.Y / 360f) * 360f;
+        }
+        else
+        {
+            view = currentView;
+            view.Y += action.YawDelta;
+            view.X = Math.Clamp(view.X + action.PitchDelta, -90f, 90f);
+            view.Z = 0f;
+            view.Y -= MathF.Floor(view.Y / 360f) * 360f;
+        }
 
         Vector3 move = ActionSpace.ToMoveValues(action, _lastFrame, view.Y, maxSpeed);
 
@@ -217,6 +246,13 @@ public sealed class NeuralLocomotor
             ButtonAttack2 = action.Attack2,
         };
     }
+
+    /// <summary>
+    /// Reproject <see cref="LastAction"/>'s goal-frame wishmove into a refreshed view yaw (Wave 7 F7:
+    /// preserves movement continuity when incoming damage shakes <c>bot.ViewAngles</c> on a throttled tick).
+    /// </summary>
+    public Vector3 ProjectLastActionMove(float viewYaw, float maxSpeed)
+        => ActionSpace.ToMoveValues(LastAction, _lastFrame, viewYaw, maxSpeed);
 
     /// <summary>
     /// The weapon the policy asked to hold this think, or null for "keep the current one". The caller

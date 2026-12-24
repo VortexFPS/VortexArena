@@ -5,6 +5,9 @@ using System.Linq;
 using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Gameplay.Damage;
+using VortexArena.Common.Math;
+using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
@@ -1837,7 +1840,9 @@ public class NeuralBotTests
 
         env.Reset(obs);
         int totalDones = 0;
-        for (int s = 0; s < 120; s++)
+        // With Wave 7 F1 physically isolated lanes (zero peer blast kills) and F6 slot-gated fire,
+        // run 280 steps to drive a high-rate O5 void/self-damage respawn storm without peer interference.
+        for (int s = 0; s < 280; s++)
         {
             for (int i = 0; i < cfg.Agents; i++)
             {
@@ -1904,5 +1909,718 @@ public class NeuralBotTests
         w.AddBrush(Brush.FromBox(new Vector3(-2048f, -2048f, -64f), new Vector3(2048f, 2048f, 0f), SuperContents.Solid));
         w.BuildGrid();
         return w;
+    }
+
+    // =============================================================================================
+    // Wave 7 deterministic combat tests (C1–C6), F1 isolation, F2 scheduling, and F9 settle guard
+    // =============================================================================================
+
+    private static (GameWorld World, Player Bot, BotBrain Brain, NavField Field, NavDistanceField Dist)
+        CreateLiveNeuralCombatArena(Vector3 botSpawn, Vector3 goalPos, CollisionWorld? customCollision = null,
+            string gameType = "dm", int seed = 777)
+    {
+        CollisionWorld col = customCollision ?? FlatFloorWorld();
+        var dicts = new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", botSpawn),
+        };
+        var world = new GameWorld(col, dicts) { MapName = "w7combat" };
+        world.Boot(gameType, applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("g_warmup", "0");
+            cv.Set("g_start_delay", "0");
+            cv.Set("g_spawnshieldtime", "0");
+            cv.Set("timelimit", "0");
+            cv.Set("fraglimit", "0");
+            cv.Set("bot_join_empty", "1");
+            cv.Set("bot_ignore_bots", "0");
+            cv.Set("bot_ai_enemydetectioninterval", "0.1");
+            cv.Set("bot_nofire", "0");
+            cv.Set("skill", "10");
+            cv.Set("bot_neural_expert_aim_ownership", "1");
+            cv.Set("bot_neural_settle_guard", "1");
+            cv.Set("bot_neural_ticks_per_think", "4");
+        });
+        NotificationSystem.WarmupStage = false;
+        VortexArena.Common.Gameplay.Scoring.GameScores.GameStopped = false;
+
+        NavField field = NavFieldBaker.Bake(col, "w7combat", (ulong)seed);
+        var features = new MapFeatures();
+        features.Build(world.Services.EntityTable.All);
+        NavDistanceField dist = NavDistanceField.Build(field, goalPos);
+        PolicyNetwork net = PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size, seed: seed);
+        world.Bots.Neural = NeuralBotService.ForPreparedMap(net, field, features, "w7combat");
+        world.Bots.TrainingMode = true;
+        Cvars.Set("bot_neural", "1");
+
+        Player bot = world.Clients.ClientConnect(isBot: true, netName: "w7bot").Player;
+        BotBrain brain = world.Bots.BrainOf(bot)!;
+        for (int t = 0; t < 2; t++) world.Frame(SimulationLoop.TicRate);
+        Assert.NotNull(brain.Locomotor);
+
+        bot.Origin = botSpawn;
+        bot.OldOrigin = botSpawn;
+        bot.Velocity = Vector3.Zero;
+        bot.Flags |= EntFlags.OnGround;
+        bot.SpawnShieldExpire = 0f;
+        bot.Angles = Vector3.Zero;
+        bot.ViewAngles = Vector3.Zero;
+        brain.Aim.ViewAngles = Vector3.Zero;
+        brain.Aim.Reset(world.Time);
+        brain.ResetForNewEpisode(world.Time);
+        brain.Locomotor!.UseExternalAction = true;
+        brain.Locomotor.SnapGoal(goalPos);
+        world.ServerServices.ServerEntities.LinkPlayer(bot);
+
+        return (world, bot, brain, field, dist);
+    }
+
+    private static void GiveWeapons(Player p, params string[] names)
+    {
+        p.OwnedWeaponSet.Clear();
+        for (int i = 0; i < names.Length; i++)
+        {
+            if (Weapons.ByName(names[i]) is not { } w) continue;
+            p.OwnedWeaponSet.Add(w);
+            if (w.AmmoType != ResourceType.None)
+                p.SetResource(w.AmmoType, 200f);
+        }
+        if (names.Length > 0 && Weapons.ByName(names[0]) is { } first)
+        {
+            Inventory.SwitchWeapon(p, first);
+            WeaponSlotState st = p.WeaponState(new WeaponSlot(0));
+            st.CurrentWeaponId = first.RegistryId;
+            st.SwitchWeaponId = first.RegistryId;
+            st.SwitchingWeaponId = first.RegistryId;
+            st.State = WeaponFireState.Ready;
+            st.AttackFinished = 0f;
+            st.Reloading = false;
+        }
+    }
+
+    private static float AngleDiffDeg(float a, float b)
+    {
+        float d = (a - b) % 360f;
+        if (d > 180f) d -= 360f;
+        if (d < -180f) d += 360f;
+        return MathF.Abs(d);
+    }
+
+    [Fact]
+    public void CombatC1_AdversarialNeuralOutputs_ExpertOwnsCameraAndCombatWeapon()
+    {
+        Vector3 goal = new(1400f, 0f, 26f);
+        var (world, bot, brain, _, dist) = CreateLiveNeuralCombatArena(new Vector3(0f, 0f, 26f), goal, seed: 101);
+        try
+        {
+            // Vortex beats blaster/crylink at mid-range (520 qu) so expert chooses vortex while neural tries blaster!
+            GiveWeapons(bot, "vortex", "blaster", "crylink");
+            brain.Skill = BotAim.SuperbotSkill + 5f; // exact zero-RNG reference aim
+
+            // Place an enemy at +90 deg left (+Y) so expert aim diverges sharply from neural's +X traversal.
+            Player enemy = world.Clients.ClientConnect(isBot: true, netName: "c1_enemy").Player;
+            BotBrain enemyBrain = world.Bots.BrainOf(enemy)!;
+            enemyBrain.CustomController = (_, dt, _) => new MovementInput { FrameTime = dt };
+            enemy.Origin = new Vector3(0f, 520f, 26f);
+            enemy.OldOrigin = enemy.Origin;
+            enemy.Health = 500f;
+            enemy.MaxHealth = 500f;
+            world.ServerServices.ServerEntities.LinkPlayer(enemy);
+
+            brain.ScenarioDestinationProvider = intent =>
+            {
+                intent.GoalPos = goal;
+                intent.Route = dist;
+                intent.CorridorA = dist.PointAlongRoute(bot.Origin, 320f);
+                intent.CorridorB = dist.PointAlongRoute(intent.CorridorA, 320f);
+                intent.Urgency = 1f;
+                intent.ArrivalMode = ArrivalSemantic.PassThrough;
+                return intent;
+            };
+
+            // Feed maximally adversarial neural outputs: max yaw/pitch spin, both attacks, select blaster, move +X.
+            brain.Locomotor!.PendingExternalAction = new NeuralAction
+            {
+                MoveForward = 1f,
+                MoveRight = 0f,
+                YawDelta = -NeuralAction.MaxYawRate,
+                PitchDelta = NeuralAction.MaxPitchRate,
+                Attack1 = true,
+                Attack2 = true,
+                WeaponSelect = 0, // blaster (must be masked; expert keeps vortex)
+            };
+
+            // Run 16 ticks, capture bot & enemy positions right before think tick 16 (0, 4, 8, 12, 16), then step tick 16.
+            for (int t = 0; t < 16; t++)
+                world.Frame(SimulationLoop.TicRate);
+            Vector3 originAtThink = bot.Origin;
+            Vector3 enemyCenter = (enemy.AbsMin != enemy.AbsMax)
+                ? (enemy.AbsMin + enemy.AbsMax) * 0.5f
+                : enemy.Origin + enemy.ViewOfs;
+            world.Frame(SimulationLoop.TicRate);
+
+            Assert.Equal(NeuralControlMode.CombatTracking, brain.LastControlMode);
+            Assert.Same(enemy, bot.Enemy);
+
+            // Expected exact expert angle computed from exact positions on think tick 16.
+            Vector3 expectedDir = QMath.Normalize(enemyCenter - (originAtThink + brain.Aim.ViewOffset));
+            Vector3 expectedAng = QMath.VecToAngles(expectedDir);
+            if (expectedAng.X >= 180f) expectedAng.X -= 360f;
+            expectedAng.X = Math.Clamp(-expectedAng.X, -90f, 90f);
+
+            Assert.True(AngleDiffDeg(bot.ViewAngles.Y, expectedAng.Y) < 0.01f,
+                $"expected expert yaw {expectedAng.Y:F3}, got {bot.ViewAngles.Y:F3}");
+            Assert.True(AngleDiffDeg(bot.ViewAngles.X, expectedAng.X) < 0.01f,
+                $"expected expert pitch {expectedAng.X:F3}, got {bot.ViewAngles.X:F3}");
+
+            // Neural weapon select (blaster) must be masked; expert combat weapon (vortex) stays selected.
+            Assert.Equal("vortex", brain.ChosenWeapon?.NetName);
+            Assert.Equal("vortex", Inventory.CurrentWeapon(bot)?.NetName);
+            Assert.Equal(0f, brain.Locomotor.LastAction.YawDelta);
+            Assert.Equal(0f, brain.Locomotor.LastAction.PitchDelta);
+            Assert.Equal(-1, brain.Locomotor.LastAction.WeaponSelect);
+            Assert.Equal(0, brain.Locomotor.RawRequestedAction.WeaponSelect);
+
+            // Neural locomotion must still advance along +X while expert tracks +Y!
+            Assert.True(bot.Origin.X > 40f, $"expected forward locomotion while tracking off-axis, X={bot.Origin.X:F1}");
+
+            // Verify legacy switch bot_neural_expert_aim_ownership=0 restores neural mouse control cleanly.
+            Cvars.Set("bot_neural_expert_aim_ownership", "0");
+            float yawBeforeLegacy = bot.ViewAngles.Y;
+            for (int t = 0; t < 4; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.True(AngleDiffDeg(bot.ViewAngles.Y, yawBeforeLegacy) > 5f,
+                "legacy switch bot_neural_expert_aim_ownership=0 should allow neural yaw delta");
+        }
+        finally
+        {
+            Cvars.Set("bot_neural_expert_aim_ownership", "1");
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void CombatC2_ProjectionInvariance_360DegreeSweepBelow0Point01Deg()
+    {
+        const float maxSpeed = 360f;
+        float[] frameAngles = { 0f, 37f, 123.5f, 241.25f };
+
+        foreach (float fDeg in frameAngles)
+        {
+            float fRad = fDeg * (MathF.PI / 180f);
+            var frame = new Vector3(MathF.Cos(fRad), MathF.Sin(fRad), 0f);
+            var frameRight = new Vector3(frame.Y, -frame.X, 0f);
+
+            for (int cat = 0; cat < ActionEncoding.MoveTable.Length; cat++)
+            {
+                (float fwd, float right) = ActionEncoding.MoveTable[cat];
+                var action = new NeuralAction { MoveForward = fwd, MoveRight = right, WeaponSelect = -1 };
+                Vector3 expectedWorld = frame * fwd + frameRight * right;
+
+                for (int yawDeg = 0; yawDeg < 360; yawDeg += 5)
+                {
+                    Vector3 mv = ActionSpace.ToMoveValues(action, frame, yawDeg, maxSpeed);
+
+                    if (cat == 0)
+                    {
+                        Assert.Equal(0f, mv.Length(), 4);
+                        continue;
+                    }
+
+                    QMath.AngleVectors(new Vector3(0f, yawDeg, 0f), out Vector3 vf, out Vector3 vr, out _);
+                    Vector3 reconstructed = vf * mv.X + vr * mv.Y;
+                    float expectedMag = expectedWorld.Length() * maxSpeed;
+                    Assert.InRange(reconstructed.Length(), expectedMag - 0.05f, expectedMag + 0.05f);
+
+                    // Use double-precision atan2(cross, dot) rather than float32 Acos(dot) which quantizes
+                    // 1-ULP below 1.0f directly to 0.0198 deg.
+                    double dot = (double)expectedWorld.X * reconstructed.X + (double)expectedWorld.Y * reconstructed.Y;
+                    double cross = Math.Abs((double)expectedWorld.X * reconstructed.Y - (double)expectedWorld.Y * reconstructed.X);
+                    double errDeg = Math.Atan2(cross, dot) * (180.0 / Math.PI);
+                    Assert.True(errDeg < 0.01,
+                        $"frame={fDeg} cat={cat} yaw={yawDeg}: angular error {errDeg:F5} deg >= 0.01 deg");
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("vortex", false)]      // hitscan vs stationary
+    [InlineData("machinegun", true)]   // hitscan vs crossing
+    [InlineData("blaster", false)]     // projectile vs stationary
+    [InlineData("devastator", true)]   // projectile vs crossing
+    [InlineData("mortar", false)]      // lobbed ballistic vs stationary
+    public void CombatC3_ActualFiring_HitscanProjectileAndLobbed(string weaponName, bool crossing)
+    {
+        Vector3 start = new(-600f, 0f, 26f);
+        Vector3 goal = new(1200f, 0f, 26f);
+        var (world, bot, brain, _, dist) = CreateLiveNeuralCombatArena(start, goal, seed: 303);
+
+        int shotsFired = 0;
+        int hitsRegistered = 0;
+        float damageRegistered = 0f;
+        bot.HitPlotShot = (_, _) => shotsFired++;
+        WeaponAccuracyEvents.AccuracyAddHandler handler = (attacker, _, _, hit, real) =>
+        {
+            if (!ReferenceEquals(attacker, bot)) return;
+            if (hit > 0f) hitsRegistered++;
+            if (real > 0f) damageRegistered += real;
+        };
+        WeaponAccuracyEvents.Added += handler;
+        try
+        {
+            GiveWeapons(bot, weaponName);
+            brain.Skill = BotAim.SuperbotSkill + 5f;
+
+            Player enemy = world.Clients.ClientConnect(isBot: true, netName: "c3_dummy").Player;
+            enemy.SpawnShieldExpire = 0f;
+            BotBrain enemyBrain = world.Bots.BrainOf(enemy)!;
+            float t0 = world.Time;
+            enemyBrain.CustomController = (_, dt, now) =>
+            {
+                if (!crossing) return new MovementInput { FrameTime = dt };
+                float dir = ((int)((now - t0) / 0.8f) & 1) == 0 ? 1f : -1f;
+                return new MovementInput { FrameTime = dt, MoveValues = new Vector3(0f, dir * 200f, 0f) };
+            };
+            enemy.Origin = new Vector3(-200f, 260f, 26f);
+            enemy.OldOrigin = enemy.Origin;
+            enemy.Health = 500f;
+            enemy.MaxHealth = 500f;
+            world.ServerServices.ServerEntities.LinkPlayer(enemy);
+
+            brain.ScenarioDestinationProvider = intent =>
+            {
+                intent.GoalPos = goal;
+                intent.Route = dist;
+                intent.CorridorA = dist.PointAlongRoute(bot.Origin, 320f);
+                intent.CorridorB = dist.PointAlongRoute(intent.CorridorA, 320f);
+                intent.Urgency = 1f;
+                intent.ArrivalMode = ArrivalSemantic.PassThrough;
+                return intent;
+            };
+            brain.Locomotor!.PendingExternalAction = new NeuralAction { MoveForward = 1f, WeaponSelect = -1 };
+
+            for (int t = 0; t < 96; t++)
+                world.Frame(SimulationLoop.TicRate);
+
+            Assert.True(shotsFired > 0, $"{weaponName} (crossing={crossing}): expected accepted shots > 0");
+            Assert.True(hitsRegistered > 0 || damageRegistered > 0f || enemy.Health < 500f,
+                $"{weaponName} (crossing={crossing}): expected real hit/damage (shots={shotsFired}, hp={enemy.Health:F1})");
+            Assert.True((bot.Origin - start).Length() > 100f,
+                $"{weaponName}: bot must keep traversing while firing (moved={(bot.Origin - start).Length():F1} qu)");
+        }
+        finally
+        {
+            WeaponAccuracyEvents.Added -= handler;
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void CombatC4_WeaponCommitmentHandoff_PreemptsCommitAndPreventsOutgoingShot()
+    {
+        Vector3 goal = new(1400f, 0f, 26f);
+        var (world, bot, brain, _, dist) = CreateLiveNeuralCombatArena(new Vector3(0f, 0f, 26f), goal, seed: 404);
+
+        var firedAfterAcquisition = new List<string>();
+        bool enemyAcquired = false;
+        bot.HitPlotShot = (_, wep) =>
+        {
+            if (enemyAcquired && wep is not null)
+                firedAfterAcquisition.Add(wep.NetName);
+        };
+        try
+        {
+            // Step 1: Verify genuine switch starts commit, and holding already-equipped blaster does NOT refresh it!
+            GiveWeapons(bot, "blaster");
+            brain.Skill = BotAim.SuperbotSkill + 5f;
+            brain.ScenarioDestinationProvider = intent =>
+            {
+                intent.GoalPos = goal;
+                intent.Route = dist;
+                intent.CorridorA = dist.PointAlongRoute(bot.Origin, 320f);
+                intent.CorridorB = dist.PointAlongRoute(intent.CorridorA, 320f);
+                intent.Urgency = 1f;
+                intent.ArrivalMode = ArrivalSemantic.PassThrough;
+                return intent;
+            };
+
+            // Add crylink as starting held weapon, request switch to blaster -> starts 0.45 s commit.
+            GiveWeapons(bot, "crylink", "blaster");
+            brain.Locomotor!.PendingExternalAction = new NeuralAction { MoveForward = 1f, WeaponSelect = 0 };
+            world.Frame(SimulationLoop.TicRate);
+            Assert.True(brain.IsWeaponCommitActive(world.Time), "genuine movement-weapon switch must start commit");
+            Assert.Equal("blaster", Inventory.CurrentWeapon(bot)?.NetName);
+
+            // Keep ONLY blaster owned while continuing to send WeaponSelect=0 (no attack) past 0.45 s (40 ticks):
+            // commit MUST expire rather than being refreshed endlessly on an already-held weapon (F6)!
+            bot.OwnedWeaponSet.Clear();
+            bot.OwnedWeaponSet.Add(Weapons.ByName("blaster")!);
+            for (int t = 0; t < 40; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.Equal("blaster", BotBrain.ActualEquippedWeapon(bot)?.NetName);
+            Assert.False(brain.IsWeaponCommitActive(world.Time),
+                "holding an already-equipped movement weapon without a new maneuver must not refresh commit forever");
+
+            // Step 2: Now give both Vortex + Blaster, start a fresh commit to Blaster, then acquire enemy mid-commit!
+            GiveWeapons(bot, "vortex", "blaster");
+            brain.Locomotor.PendingExternalAction = new NeuralAction
+            {
+                MoveForward = 1f,
+                WeaponSelect = 0, // blaster
+                Attack1 = true,
+            };
+            // Step one full 4-tick neural interval so the think fires regardless of cadence phase.
+            for (int t = 0; t < 4; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.True(brain.IsWeaponCommitActive(world.Time));
+
+            // Immediately spawn enemy at far range (950 qu, Vortex priority over Blaster) while neural keeps
+            // outputting Attack1=true and WeaponSelect=0!
+            Player enemy = world.Clients.ClientConnect(isBot: true, netName: "c4_enemy").Player;
+            enemy.SpawnShieldExpire = 0f;
+            BotBrain enemyBrain = world.Bots.BrainOf(enemy)!;
+            enemyBrain.CustomController = (_, dt, _) => new MovementInput { FrameTime = dt };
+            enemy.Origin = new Vector3(950f, 0f, 26f);
+            enemy.OldOrigin = enemy.Origin;
+            enemy.Health = 500f;
+            enemy.MaxHealth = 500f;
+            world.ServerServices.ServerEntities.LinkPlayer(enemy);
+
+            bool preemptedWhileCommitActive = false;
+            for (int t = 0; t < 48; t++)
+            {
+                bool wasCommitted = brain.IsWeaponCommitActive(world.Time);
+                world.Frame(SimulationLoop.TicRate);
+                if (!enemyAcquired && ReferenceEquals(bot.Enemy, enemy))
+                {
+                    enemyAcquired = true;
+                    preemptedWhileCommitActive = wasCommitted && !brain.IsWeaponCommitActive(world.Time);
+                }
+            }
+
+            // Combat claim must cancel commitment immediately and reclaim Vortex with ZERO unintended Blaster shots.
+            Assert.True(enemyAcquired, "enemy should be acquired during handoff");
+            Assert.True(preemptedWhileCommitActive, "enemy acquisition must cancel active movement-weapon commit immediately");
+            Assert.False(brain.IsWeaponCommitActive(world.Time));
+            Assert.Equal("vortex", brain.ChosenWeapon?.NetName);
+            Assert.Equal("vortex", BotBrain.ActualEquippedWeapon(bot)?.NetName);
+            Assert.DoesNotContain("blaster", firedAfterAcquisition);
+        }
+        finally
+        {
+            bot.HitPlotShot = null;
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void CombatC5_FireVetoes_BlockedLosTeammateLowVitalityNoFireAndIndependentPlayers()
+    {
+        // Build arena with an opaque wall at X=300 between bot (X=0) and occluded enemy (X=600).
+        var col = FlatFloorWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(280f, -256f, 0f), new Vector3(320f, 256f, 256f), SuperContents.Solid));
+        col.BuildGrid();
+
+        Vector3 goal = new(-800f, 0f, 26f);
+        var (world, bot, brain, _, dist) = CreateLiveNeuralCombatArena(new Vector3(0f, 0f, 26f), goal, col, seed: 505);
+
+        int shots = 0;
+        bot.HitPlotShot = (_, _) => shots++;
+        try
+        {
+            GiveWeapons(bot, "vortex", "blaster");
+            brain.Skill = BotAim.SuperbotSkill + 5f;
+            brain.ScenarioDestinationProvider = intent =>
+            {
+                intent.GoalPos = goal;
+                intent.Route = dist;
+                intent.CorridorA = goal;
+                intent.CorridorB = goal;
+                intent.Urgency = 1f;
+                intent.ArrivalMode = ArrivalSemantic.PassThrough;
+                return intent;
+            };
+
+            // 1. Blocked LOS: wall sits between bot and enemy -> must not fire.
+            Player enemy = world.Clients.ClientConnect(isBot: true, netName: "c5_enemy").Player;
+            world.Bots.BrainOf(enemy)!.CustomController = (_, dt, _) => new MovementInput { FrameTime = dt };
+            enemy.Origin = new Vector3(600f, 0f, 26f);
+            enemy.OldOrigin = enemy.Origin;
+            enemy.Health = 500f;
+            world.ServerServices.ServerEntities.LinkPlayer(enemy);
+            bot.Enemy = enemy;
+            brain.Locomotor!.PendingExternalAction = new NeuralAction { Attack1 = true, WeaponSelect = -1 };
+            for (int t = 0; t < 16; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.Equal(0, shots);
+
+            // Move enemy into clear LOS on bot's side of the wall for the remaining veto checks.
+            enemy.Origin = new Vector3(-220f, 200f, 26f);
+            enemy.OldOrigin = enemy.Origin;
+            world.ServerServices.ServerEntities.LinkPlayer(enemy);
+
+            // 2. Teammate veto under teamplay: same team must never be attacked.
+            Cvars.Set("teamplay", "1");
+            bot.Team = Teams.Red;
+            enemy.Team = Teams.Red;
+            bot.Enemy = enemy;
+            brain.Locomotor.PendingExternalAction = new NeuralAction { Attack1 = false, WeaponSelect = -1 };
+            for (int t = 0; t < 16; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.Equal(0, shots);
+            Cvars.Set("teamplay", "0");
+            bot.Team = 0;
+            enemy.Team = 0;
+
+            // 3. Low vitality (<= 60 HP+Armor) denies movement weapons even with no enemy.
+            bot.Enemy = null;
+            enemy.Flags |= EntFlags.NoTarget;
+            GiveWeapons(bot, "blaster");
+            bot.Health = 40f;
+            bot.SetResource(ResourceType.Armor, 0f);
+            brain.Locomotor.PendingExternalAction = new NeuralAction { Attack1 = true, Attack2 = true, WeaponSelect = 0 };
+            for (int t = 0; t < 16; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.Equal(0, shots);
+
+            // 4. bot_nofire=1 must suppress BOTH combat AND movement-weapon Attack1 (final command arbitration!).
+            bot.Health = 100f;
+            Cvars.Set("bot_nofire", "1");
+            brain.Locomotor.PendingExternalAction = new NeuralAction { Attack1 = true, Attack2 = true, WeaponSelect = 0 };
+            for (int t = 0; t < 16; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.Equal(0, shots);
+            Assert.False(brain.LastInput.ButtonAttack1);
+            Assert.False(brain.LastInput.ButtonAttack2);
+            Cvars.Set("bot_nofire", "0");
+
+            // 5. _independent_players=1 must suppress movement-weapon fire at final arbitration!
+            Cvars.Set("_independent_players", "1");
+            brain.Locomotor.PendingExternalAction = new NeuralAction { Attack1 = true, Attack2 = true, WeaponSelect = 0 };
+            for (int t = 0; t < 16; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.Equal(0, shots);
+            Assert.False(brain.LastInput.ButtonAttack1);
+            Assert.False(brain.LastInput.ButtonAttack2);
+            Cvars.Set("_independent_players", "0");
+        }
+        finally
+        {
+            Cvars.Set("teamplay", "0");
+            Cvars.Set("bot_nofire", "0");
+            Cvars.Set("_independent_players", "0");
+            bot.HitPlotShot = null;
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void CombatC6_DamageShakeAndRecoil_PreservedAcrossThrottledTicksAndRecovers()
+    {
+        Vector3 start = new(-600f, 0f, 26f);
+        Vector3 goal = new(1400f, 0f, 26f);
+        var (world, bot, brain, _, dist) = CreateLiveNeuralCombatArena(start, goal, seed: 606);
+        try
+        {
+            GiveWeapons(bot, "vortex");
+            Cvars.Set("skill", "4"); // produces strong real DamageSystem view shake
+            brain.Skill = 10f;       // high-skill expert BotAim recovers cleanly onto the target
+
+            Player enemy = world.Clients.ClientConnect(isBot: true, netName: "c6_enemy").Player;
+            enemy.SpawnShieldExpire = 0f;
+            world.Bots.BrainOf(enemy)!.CustomController = (_, dt, _) => new MovementInput { FrameTime = dt };
+            enemy.Origin = new Vector3(0f, 360f, 26f);
+            enemy.OldOrigin = enemy.Origin;
+            enemy.Health = 500f;
+            world.ServerServices.ServerEntities.LinkPlayer(enemy);
+
+            brain.ScenarioDestinationProvider = intent =>
+            {
+                intent.GoalPos = goal;
+                intent.Route = dist;
+                intent.CorridorA = dist.PointAlongRoute(bot.Origin, 320f);
+                intent.CorridorB = dist.PointAlongRoute(intent.CorridorA, 320f);
+                intent.Urgency = 1f;
+                intent.ArrivalMode = ArrivalSemantic.PassThrough;
+                return intent;
+            };
+            brain.Locomotor!.PendingExternalAction = new NeuralAction { MoveForward = 1f, WeaponSelect = -1 };
+
+            // Prime first think on tick 0 so ticks 1, 2, 3 are throttled repeat ticks!
+            world.Frame(SimulationLoop.TicRate);
+
+            // Inject real damage mid-interval (tick offset 1): DamageSystem perturbs bot.ViewAngles.
+            Vector3 beforeDmgView = bot.ViewAngles;
+            Combat.Damage(bot, enemy, enemy, 25f, DeathTypes.Generic, bot.Origin, new Vector3(0f, -80f, 0f));
+            Vector3 shakenView = bot.ViewAngles;
+            Assert.NotEqual(beforeDmgView, shakenView);
+
+            // Tick offset 2 (throttled repeat tick): cached repeat must NOT clobber the damage view shake (F7)!
+            world.Frame(SimulationLoop.TicRate);
+            Assert.True(AngleDiffDeg(bot.ViewAngles.Y, shakenView.Y) < 0.01f,
+                $"throttled repeat tick clobbered damage shake: expected {shakenView.Y:F2}, got {bot.ViewAngles.Y:F2}");
+
+            // Trigger damage at every remaining tick offset (0..3) across subsequent intervals and let bot recover.
+            bool observedRecoil = false;
+            for (int offset = 0; offset < 4; offset++)
+            {
+                for (int t = 0; t < 4; t++)
+                {
+                    if (t == offset)
+                    {
+                        bot.Health = 100f;
+                        Combat.Damage(bot, enemy, enemy, 15f, DeathTypes.Generic, bot.Origin, Vector3.Zero);
+                    }
+                    world.Frame(SimulationLoop.TicRate);
+                    if (bot.PunchAngle.X < -0.01f) observedRecoil = true;
+                }
+            }
+
+            // Let expert BotAim recover view onto target while locomotion continues toward goal
+            // (keep target HP topped up so Vortex hits don't kill the target before the recovery check).
+            for (int t = 0; t < 80; t++)
+            {
+                if (enemy.Health < 200f) enemy.Health = 500f;
+                world.Frame(SimulationLoop.TicRate);
+                if (bot.PunchAngle.X < -0.01f) observedRecoil = true;
+            }
+
+            Vector3 enemyCenter = (enemy.AbsMin != enemy.AbsMax)
+                ? (enemy.AbsMin + enemy.AbsMax) * 0.5f
+                : enemy.Origin + enemy.ViewOfs;
+            Vector3 targetAng = QMath.VecToAngles(QMath.Normalize(enemyCenter - (bot.Origin + brain.Aim.ViewOffset)));
+            Assert.True(AngleDiffDeg(bot.ViewAngles.Y, targetAng.Y) < 15f,
+                $"expected camera recovery onto enemy, yaw error={AngleDiffDeg(bot.ViewAngles.Y, targetAng.Y):F1} deg " +
+                $"(view={bot.ViewAngles.Y:F1}, target={targetAng.Y:F1}, hasEnemy={bot.Enemy is not null}, " +
+                $"mode={brain.LastControlMode}, botPos={bot.Origin}, enemyPos={enemy.Origin}, recoil={observedRecoil})");
+            Assert.True((bot.Origin - start).Length() > 120f,
+                "expected movement continuity through repeated damage intervals");
+            Assert.True(observedRecoil, "expected real weapon PunchAngle recoil when firing Vortex");
+        }
+        finally
+        {
+            Cvars.Set("skill", "10");
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave7_F1_IsolatedGeneratedLanes_NonOverlappingSpawnsAndIndependentTargets()
+    {
+        foreach (CourseGenerator.Stage stage in new[]
+        {
+            CourseGenerator.Stage.WeaponGaps,
+            CourseGenerator.Stage.Transits,
+            CourseGenerator.Stage.TrickJumps,
+        })
+        {
+            CourseGenerator.Course c = CourseGenerator.GenerateIsolated(stage, seed: 1234, laneCount: 4);
+            Assert.Equal(4, c.LaneSpawns.Count);
+            Assert.Equal(4, c.LaneTargets.Count);
+
+            for (int i = 0; i < 4; i++)
+            {
+                for (int j = i + 1; j < 4; j++)
+                {
+                    float dist = (c.LaneSpawns[i] - c.LaneSpawns[j]).Length();
+                    Assert.True(dist >= 560f,
+                        $"{stage} isolated lanes {i} and {j} too close: {dist:F1} qu");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void Wave7_F9_SettleGuard_SuppressesJumpsAndMoveWhenSettledAndExitsOnDisplacement()
+    {
+        Vector3 stopPost = new(0f, 0f, 26f);
+        var (world, bot, brain, _, dist) = CreateLiveNeuralCombatArena(stopPost, stopPost, seed: 909);
+        try
+        {
+            GiveWeapons(bot, "blaster");
+            ArrivalSemantic mode = ArrivalSemantic.Hold;
+            bool stopFlag = true;
+            float danger = 0f;
+            Vector3 curGoal = stopPost;
+
+            brain.ScenarioDestinationProvider = intent =>
+            {
+                intent.GoalPos = curGoal;
+                intent.Route = dist;
+                intent.CorridorA = curGoal;
+                intent.CorridorB = curGoal;
+                intent.Urgency = mode == ArrivalSemantic.Hold ? 0f : 1f;
+                intent.StopAtGoal = stopFlag;
+                intent.ArrivalMode = mode;
+                intent.DangerUrgency = danger;
+                return intent;
+            };
+
+            // 1. PassThrough must NEVER engage settle guard even while standing on the goal.
+            mode = ArrivalSemantic.PassThrough;
+            stopFlag = false;
+            brain.Locomotor!.PendingExternalAction = new NeuralAction
+            {
+                MoveForward = 1f,
+                Jump = true,
+                YawDelta = 15f,
+                WeaponSelect = -1,
+            };
+            for (int t = 0; t < 24; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.False(brain.IsSettleGuardEngaged);
+            Assert.Equal(0, brain.SettleGuardInterventions);
+
+            // 2. Switch to Hold on stopPost, clear PassThrough jump latch, and settle calmly for > 0.2 s -> guard engages!
+            bot.Origin = new Vector3(stopPost.X, stopPost.Y, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround;
+            brain.ResetForNewEpisode(world.Time);
+            world.ServerServices.ServerEntities.LinkPlayer(bot);
+            mode = ArrivalSemantic.Hold;
+            stopFlag = true;
+            brain.Locomotor.PendingExternalAction = NeuralAction.Neutral;
+            for (int t = 0; t < 28; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.True(brain.IsSettleGuardEngaged, "settle guard should engage after 0.2 s stable inside 32 qu");
+
+            // 3. Now feed adversarial jump + full wishmove + spin + weapon attack: guard MUST block all of them!
+            Vector3 heldView = bot.ViewAngles;
+            long interventionsBefore = brain.SettleGuardInterventions;
+            brain.Locomotor.PendingExternalAction = new NeuralAction
+            {
+                MoveForward = 1f,
+                Jump = true,
+                YawDelta = NeuralAction.MaxYawRate,
+                Attack1 = true,
+                WeaponSelect = 0,
+            };
+            for (int t = 0; t < 16; t++)
+            {
+                world.Frame(SimulationLoop.TicRate);
+                Assert.True(bot.OnGround, "guarded settled bot must have zero takeoffs");
+                Assert.Equal(Vector3.Zero, brain.LastInput.MoveValues);
+                Assert.False(brain.LastInput.ButtonJump);
+                Assert.False(brain.LastInput.ButtonAttack1);
+            }
+            Assert.True(AngleDiffDeg(bot.ViewAngles.Y, heldView.Y) < 0.01f, "settled hold must keep view steady");
+            Assert.True(brain.SettleGuardInterventions > interventionsBefore);
+
+            // 4. Displacement beyond 64 qu must exit the settle guard immediately!
+            bot.Origin = stopPost + new Vector3(90f, 0f, 0f);
+            bot.OldOrigin = bot.Origin;
+            world.ServerServices.ServerEntities.LinkPlayer(bot);
+            for (int t = 0; t < 4; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.False(brain.IsSettleGuardEngaged, "displacement > 64 qu must exit settle guard immediately");
+
+            // 5. Disabling bot_neural_settle_guard=0 lets raw policy outputs run unguarded.
+            Cvars.Set("bot_neural_settle_guard", "0");
+            bot.Origin = stopPost;
+            bot.Velocity = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround;
+            long interventionsDisabled = brain.SettleGuardInterventions;
+            for (int t = 0; t < 24; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.False(brain.IsSettleGuardEngaged);
+            Assert.Equal(interventionsDisabled, brain.SettleGuardInterventions);
+        }
+        finally
+        {
+            Cvars.Set("bot_neural_settle_guard", "1");
+            world.Shutdown();
+        }
     }
 }

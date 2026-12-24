@@ -27,7 +27,7 @@ namespace VortexArena.Server.Bot.Neural;
 /// <para>Not thread-safe: <see cref="Api"/> is process-ambient, so one env owns it while it steps.
 /// Parallelism comes from several env host PROCESSES, which is also how the trainer scales past one core.</para>
 /// </summary>
-public sealed class TrainingEnv
+public sealed partial class TrainingEnv
 {
     /// <summary>Config the trainer sends at handshake.</summary>
     public sealed class Config
@@ -100,6 +100,7 @@ public sealed class TrainingEnv
 
     // O2 world reuse state (real maps): reuse the booted GameWorld via ResetMap for K consecutive episodes.
     private int _worldReuseCount;
+    private CourseGenerator.Stage _worldStage;
     private bool _autoReset;
     private bool _hasCustomTicksPerThink;
     private SpawnSystem.FastTrainingSpawnConfig? _fastSpawnCfg;
@@ -146,8 +147,9 @@ public sealed class TrainingEnv
     private readonly List<Agent> _agents = new();
     private int _episodeIndex;
 
-    private sealed class Agent
+    private sealed partial class Agent
     {
+        public int Index;
         public BotBrain Brain = null!;
         public Player Player = null!;
         public NeuralLocomotor Loco = null!;
@@ -183,6 +185,8 @@ public sealed class TrainingEnv
         public Vector3 PrevRouteDir;
 
         public NavDistanceField Distance = null!;
+        /// <summary>Optional prebuilt next-leg distance field for composite cross-leg lookahead (Wave 7 D4/S10/S11).</summary>
+        public NavDistanceField? NextDistance;
         // Reusable per-agent Dijkstra buffers so episode resets and auto-resets allocate zero LOH arrays.
         public float[]? DistBuffer;
         public int[]? NextBuffer;
@@ -259,6 +263,22 @@ public sealed class TrainingEnv
     /// <summary>Player entity for agent <paramref name="index"/> (for lifecycle tests).</summary>
     public Player AgentPlayer(int index) => _agents[index].Player;
 
+    /// <summary>Active <see cref="GameWorld"/> instance (for deterministic integration tests).</summary>
+    public GameWorld? World => _world;
+
+    /// <summary>Active <see cref="BotBrain"/> for agent <paramref name="index"/> (for tests).</summary>
+    public BotBrain AgentBrain(int index) => _agents[index].Brain;
+
+    /// <summary>Active <see cref="MapCourseSource"/> (for tests).</summary>
+    public MapCourseSource? MapSource => _mapSource;
+
+    /// <summary>True when <paramref name="stage"/> is one of the Wave 7 real-map objective stages (S9-S12).</summary>
+    public static bool IsObjectiveStage(CourseGenerator.Stage stage) =>
+        stage is CourseGenerator.Stage.CombatTraversal
+            or CourseGenerator.Stage.RealCtf
+            or CourseGenerator.Stage.WaypointCircuits
+            or CourseGenerator.Stage.ArrivalHold;
+
     // =============================================================================================
     // episode lifecycle
     // =============================================================================================
@@ -323,13 +343,35 @@ public sealed class TrainingEnv
 
         _currentMap = null;
         _worldReuseCount = 0;
-        _course = CourseGenerator.Generate(_cfg.Stage, _cfg.Seed * 7919 + _episodeIndex);
+        _worldStage = _cfg.Stage;
+        bool isolateGenerated = ReadTrainingCvar("bot_neural_isolate_generated", 1f) != 0f
+            && _cfg.Agents > 1
+            && _cfg.Stage is CourseGenerator.Stage.WeaponGaps
+                or CourseGenerator.Stage.Transits
+                or CourseGenerator.Stage.TrickJumps;
+        _course = isolateGenerated
+            ? CourseGenerator.GenerateIsolated(_cfg.Stage, _cfg.Seed * 7919 + _episodeIndex, _cfg.Agents)
+            : CourseGenerator.Generate(_cfg.Stage, _cfg.Seed * 7919 + _episodeIndex);
+
+        // Wave 7 F1: verify physically isolated lanes never share overlapping spawns.
+        if (isolateGenerated && _course.LaneSpawns.Count > 1)
+        {
+            for (int i = 0; i < _course.LaneSpawns.Count; i++)
+            {
+                for (int j = i + 1; j < _course.LaneSpawns.Count; j++)
+                {
+                    if ((_course.LaneSpawns[i] - _course.LaneSpawns[j]).LengthSquared() < 64f * 64f)
+                        throw new InvalidOperationException(
+                            $"isolated generated lanes {i} and {j} overlap at {_course.LaneSpawns[i]}");
+                }
+            }
+        }
 
         Cvars.Set("bot_neural", "0");
         RetireWorld();
 
         _world = new GameWorld(_course.World, BuildEntityDicts()) { MapName = $"nbcourse{_episodeIndex}" };
-        BootTrainingWorld(_world);
+        BootTrainingWorld(_world, "dm");
         ApplyTrainingCvars();
 
         foreach (CourseGenerator.WarpzoneSpec wz in _course.Warpzones)
@@ -353,19 +395,29 @@ public sealed class TrainingEnv
         SpawnRosterAndSettle(observations);
     }
 
-    private static void BootTrainingWorld(GameWorld world)
+    private static void BootTrainingWorld(GameWorld world, string gameType = "dm")
     {
         world.TrainingMode = true;
         VortexArena.Common.Physics.PlayerPhysics.SuppressMovementSounds = true;
-        world.Boot("dm", applyStartupOverrides: static cv =>
+        world.Boot(gameType, applyStartupOverrides: cv =>
         {
             cv.Set("bot_neural", "0");
             cv.Set("g_warmup", "0");
             cv.Set("g_start_delay", "0");
+            cv.Set("g_spawnshieldtime", "0");
             cv.Set("timelimit", "0");
             cv.Set("timelimit_override", "0");
             cv.Set("fraglimit", "0");
             cv.Set("fraglimit_override", "0");
+            if (string.Equals(gameType, "ctf", StringComparison.OrdinalIgnoreCase))
+            {
+                cv.Set("capturelimit", "0");
+                cv.Set("capturelimit_override", "0");
+                cv.Set("leadlimit", "0");
+                cv.Set("leadlimit_override", "0");
+                cv.Set("g_ctf_shield_max_ratio", "0");
+                cv.Set("g_ctf_stalemate", "0");
+            }
             // Explicit stock-off defaults for ExprEvaluate()-gated mutators: on generated stages without
             // mutators.cfg loaded, an unset cvar evaluates expr_evaluate("") == true and would silently turn on
             // Piñata (dropping 2 weapons per death), Grappling Hook, SpawnNearTeammate, etc.
@@ -384,6 +436,8 @@ public sealed class TrainingEnv
                 if (!string.Equals(kv.Key, "bot_neural", StringComparison.OrdinalIgnoreCase))
                     cv.Set(kv.Key, kv.Value);
         });
+        NotificationSystem.WarmupStage = false;
+        VortexArena.Common.Gameplay.Scoring.GameScores.GameStopped = false;
     }
 
     /// <summary>
@@ -406,13 +460,34 @@ public sealed class TrainingEnv
         Cvars.Set("skill", "10");
         Cvars.Set("g_balance_selfdamagepercent", "0.65");
         Cvars.Set("bot_nofire", "0");
-        Cvars.Set("bot_ignore_bots", "1");
+        bool combatEnabledStage = _cfg.Stage is CourseGenerator.Stage.CombatTraversal
+            or CourseGenerator.Stage.RealCtf;
+        Cvars.Set("bot_ignore_bots", combatEnabledStage ? "0" : "1");
+        Cvars.Set("g_spawnshieldtime", "0");
+        if (combatEnabledStage)
+            Cvars.Set("bot_ai_enemydetectioninterval", "0.1");
         Cvars.Set("g_warmup", "0");
         Cvars.Set("g_start_delay", "0");
         Cvars.Set("timelimit", "0");
         Cvars.Set("timelimit_override", "0");
         Cvars.Set("fraglimit", "0");
         Cvars.Set("fraglimit_override", "0");
+        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        {
+            Cvars.Set("capturelimit", "0");
+            Cvars.Set("capturelimit_override", "0");
+            Cvars.Set("leadlimit", "0");
+            Cvars.Set("leadlimit_override", "0");
+            Cvars.Set("g_ctf_shield_max_ratio", "0");
+            Cvars.Set("g_ctf_stalemate", "0");
+        }
+
+        // Wave 7 F9: train S12 ArrivalHold with the programmatic settle guard disabled so the raw policy
+        // learns genuine braking & stillness; live play and --bench default to enabled (1) unless overridden.
+        if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold && _evalPolicy is null)
+            Cvars.Set("bot_neural_settle_guard", "0");
+        else
+            Cvars.Set("bot_neural_settle_guard", "1");
 
         // Prevent dead training bots from littering the shared arena with dropped weapon pickups (which
         // otherwise stack up during high-death stages like Stage 5 WeaponGaps and contaminate peers).
@@ -428,9 +503,14 @@ public sealed class TrainingEnv
         foreach (KeyValuePair<string, string> kv in ExtraCvars)
             Cvars.Set(kv.Key, kv.Value);
 
-        _world.Bots.MaxClients = Math.Max(_world.Bots.MaxClients, _cfg.Agents);
+        _world.Bots.MaxClients = Math.Max(_world.Bots.MaxClients, _cfg.Agents * 2 + 4);
         _hasCustomTicksPerThink = ExtraCvars.ContainsKey("bot_neural_ticks_per_think");
-        _autoReset = _evalPolicy is null && ReadTrainingCvar("bot_neural_auto_reset", 1f) != 0f;
+        // Wave 7 F1/F8: Objective stages (S9-S12) and single-learner worlds use clean whole-world resets so
+        // multi-leg CTF/circuit/dwell episodes are never truncated mid-run by a shared world boundary.
+        _autoReset = _evalPolicy is null
+            && _cfg.Agents > 1
+            && !IsObjectiveStage(_cfg.Stage)
+            && ReadTrainingCvar("bot_neural_auto_reset", 1f) != 0f;
         _fastSpawnCfg = SpawnSystem.FastTrainingSpawnConfig.Capture();
     }
 
@@ -443,17 +523,26 @@ public sealed class TrainingEnv
             or CourseGenerator.Stage.Transits
             or CourseGenerator.Stage.TrickJumps);
 
+    private static readonly string[] CombatPreferredMaps =
+    {
+        "stormkeep", "finalrage", "runningman", "dance", "runningmanctf", "vorix",
+    };
+
     public static (string[] Maps, float MinRoute, float MaxRoute, float MaxStepUp) StageProfile(
         CourseGenerator.Stage stage)
     {
         return stage switch
         {
-            CourseGenerator.Stage.Flat      => (Array.Empty<string>(), 700f, 1200f, 64f),
-            CourseGenerator.Stage.Corridor  => (Array.Empty<string>(), 1200f, 2500f, 64f),
-            CourseGenerator.Stage.Terrain   => (Array.Empty<string>(), 700f, 1500f, 112f),
-            CourseGenerator.Stage.Furniture => (Array.Empty<string>(), 1500f, 3000f, float.PositiveInfinity),
-            _                               => (Array.Empty<string>(), 700f, float.PositiveInfinity,
-                                                float.PositiveInfinity),
+            CourseGenerator.Stage.Flat             => (Array.Empty<string>(), 700f, 1200f, 64f),
+            CourseGenerator.Stage.Corridor         => (Array.Empty<string>(), 1200f, 2500f, 64f),
+            CourseGenerator.Stage.Terrain          => (Array.Empty<string>(), 700f, 1500f, 112f),
+            CourseGenerator.Stage.Furniture        => (Array.Empty<string>(), 1500f, 3000f, float.PositiveInfinity),
+            CourseGenerator.Stage.CombatTraversal  => (CombatPreferredMaps, 700f, 3000f, float.PositiveInfinity),
+            CourseGenerator.Stage.RealCtf          => (Array.Empty<string>(), 400f, float.PositiveInfinity, float.PositiveInfinity),
+            CourseGenerator.Stage.WaypointCircuits => (Array.Empty<string>(), 600f, 2600f, float.PositiveInfinity),
+            CourseGenerator.Stage.ArrivalHold      => (Array.Empty<string>(), 250f, 2200f, float.PositiveInfinity),
+            _                                      => (Array.Empty<string>(), 700f, float.PositiveInfinity,
+                                                       float.PositiveInfinity),
         };
     }
 
@@ -472,13 +561,34 @@ public sealed class TrainingEnv
         };
 
         (string[] maps, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
-        if (_cfg.MapList.Length == 0) _mapSource.Only = maps;
+        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        {
+            IReadOnlyList<string> ctfMaps = _mapSource.DiscoverCtfMaps();
+            if (ctfMaps.Count == 0)
+                throw new InvalidOperationException(
+                    $"no eligible two-flag CTF maps found under {_cfg.DataRoot} (evalHeldOut={_mapSource.IncludesHeldOutForEval})");
+            _mapSource.Only = ctfMaps as string[] ?? new List<string>(ctfMaps).ToArray();
+        }
+        else if (_cfg.MapList.Length == 0 && !_mapSource.IncludesHeldOutForEval && maps.Length > 0)
+        {
+            // Restrict to installed subset of stage-preferred maps; fall back to full pool if none installed.
+            var avail = new List<string>();
+            for (int i = 0; i < maps.Length; i++)
+                if (_mapSource.Pool.Contains(maps[i], StringComparer.OrdinalIgnoreCase))
+                    avail.Add(maps[i]);
+            _mapSource.Only = avail.Count > 0 ? avail.ToArray() : Array.Empty<string>();
+        }
+        else if (_cfg.MapList.Length == 0)
+        {
+            _mapSource.Only = Array.Empty<string>();
+        }
 
         // O2: Reuse the booted GameWorld in-place via GameWorld.ResetMap for K consecutive episodes on the
         // same map (configurable via bot_neural_world_reuse, default 4; 1 restores full rebuild).
         int maxReuse = Math.Max(1, (int)MathF.Round(ReadTrainingCvar("bot_neural_world_reuse", 4f)));
         bool canReuse = _world is not null
             && _currentMap is not null
+            && _worldStage == _cfg.Stage
             && _agents.Count == _cfg.Agents
             && _worldReuseCount < maxReuse
             && (_mapSource.Only.Length == 0 || Array.Exists(_mapSource.Only,
@@ -487,14 +597,44 @@ public sealed class TrainingEnv
         if (canReuse && TryReuseCurrentRealMap(observations))
             return;
 
-        var draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
-        if (draw is null)
-            throw new InvalidOperationException(
-                "no map in the pool produced a reachable A/B pair — check the map list and the held-out set");
+        MapCourseSource.PreparedMap map;
+        Vector3 spawn, target;
+        NavDistanceField dist;
 
-        (MapCourseSource.PreparedMap map, Vector3 spawn, Vector3 target, NavDistanceField dist) = draw.Value;
+        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        {
+            string? ctfMapName = _mapSource.PickScheduledMap(_rng);
+            MapCourseSource.PreparedMap? prepared = ctfMapName is not null ? _mapSource.Prepare(ctfMapName) : null;
+            if (prepared is null)
+                throw new InvalidOperationException($"failed to prepare CTF map '{ctfMapName}'");
+            map = prepared;
+            _mapSource.MapDrawCounts.TryGetValue(map.Name, out int c);
+            _mapSource.MapDrawCounts[map.Name] = c + 1;
+            spawn = map.Anchors[0];
+            target = map.Anchors[Math.Min(1, map.Anchors.Count - 1)];
+            dist = _mapSource.GetOrBuildCachedDistanceField(map.Field, target);
+        }
+        else
+        {
+            // S12 ArrivalHold mixes short approaches (250..700 qu, ~35%) with standard routes (700..2200 qu).
+            float effMin = minRoute;
+            float effMax = maxRoute;
+            if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
+            {
+                bool shortApproach = _rng.NextDouble() < 0.35;
+                effMin = shortApproach ? 250f : 700f;
+                effMax = shortApproach ? 700f : 2200f;
+            }
+            var draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
+            if (draw is null)
+                throw new InvalidOperationException(
+                    "no map in the pool produced a reachable A/B pair — check the map list and the held-out set");
+            (map, spawn, target, dist) = draw.Value;
+        }
+
         _currentMap = map;
         _worldReuseCount = 1;
+        _worldStage = _cfg.Stage;
 
         var dicts = new List<EntityDict>(map.Entities) { new("info_player_deathmatch", spawn) };
 
@@ -511,7 +651,8 @@ public sealed class TrainingEnv
             PreloadedBspSurfaces = map.Surfaces,
             ConfigReader = path => _mapSource!.Vfs.Exists(path) ? _mapSource.Vfs.ReadText(path) : null,
         };
-        BootTrainingWorld(_world);
+        string gameType = _cfg.Stage == CourseGenerator.Stage.RealCtf ? "ctf" : "dm";
+        BootTrainingWorld(_world, gameType);
         ApplyTrainingCvars();
 
         _field = map.Field;
@@ -529,8 +670,13 @@ public sealed class TrainingEnv
         _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, map.Name);
         _world.Bots.TrainingMode = true;
+        _world.Bots.ObjectiveStrategyTokens = _cfg.Stage == CourseGenerator.Stage.RealCtf
+            && ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f;
         _world.Bots.Neural = _service;
         Cvars.Set("bot_neural", "1");
+
+        if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf)
+            AttachCombatTelemetry();
 
         SpawnRosterAndSettle(observations);
     }
@@ -543,10 +689,15 @@ public sealed class TrainingEnv
             if (_agents[i].Player.IsFreed || _agents[i].Loco is null) return false;
 
         _worldReuseCount++;
-        _autoReset = _evalPolicy is null && ReadTrainingCvar("bot_neural_auto_reset", 1f) != 0f;
+        _autoReset = _evalPolicy is null
+            && _cfg.Agents > 1
+            && !IsObjectiveStage(_cfg.Stage)
+            && ReadTrainingCvar("bot_neural_auto_reset", 1f) != 0f;
 
         // Cleanly reset projectiles, movers, items, status effects, and respawn every player in-place.
         _world.ResetMap(fakeRoundStart: true);
+        if (_world.GameType is Ctf ctf)
+            ResetCtfFlagsClean(ctf);
         _features.RefreshState();
 
         // Update network if eval policy changed between resets.
@@ -573,6 +724,9 @@ public sealed class TrainingEnv
             ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: false, respawnPlayer: false);
         }
 
+        if (IsObjectiveStage(_cfg.Stage))
+            SetupWave7WorldTargetsAfterPlacement();
+
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
@@ -589,6 +743,8 @@ public sealed class TrainingEnv
 
     private void RetireWorld()
     {
+        DetachCombatTelemetry();
+        _combatTargets.Clear();
         if (_world is null) return;
 
         _world.Shutdown();
@@ -662,6 +818,9 @@ public sealed class TrainingEnv
             FinalizeAgentPlacementAndState(a);
         }
 
+        if (IsObjectiveStage(_cfg.Stage))
+            SetupWave7WorldTargetsAfterPlacement();
+
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
@@ -673,7 +832,15 @@ public sealed class TrainingEnv
     private IReadOnlyList<EntityDict> BuildEntityDicts()
     {
         var dicts = new List<EntityDict> { new("worldspawn") };
-        dicts.Add(new EntityDict("info_player_deathmatch", _course.Spawn));
+        if (_course.LaneSpawns.Count > 0)
+        {
+            for (int i = 0; i < _course.LaneSpawns.Count; i++)
+                dicts.Add(new EntityDict("info_player_deathmatch", _course.LaneSpawns[i]));
+        }
+        else
+        {
+            dicts.Add(new EntityDict("info_player_deathmatch", _course.Spawn));
+        }
         foreach ((string cn, Vector3 origin, Vector3 mins, Vector3 maxs, string target, string targetName) in _course.Entities)
         {
             var d = new EntityDict(cn, origin);
@@ -699,16 +866,26 @@ public sealed class TrainingEnv
     /// the generated course route.
     /// </summary>
     private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance) DrawAgentRoute(
-        bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf)
+        int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf)
     {
+        if (_currentMap is null && _course.LaneSpawns.Count > agentIndex && agentIndex > 0)
+        {
+            Vector3 laneSpawn = _course.LaneSpawns[agentIndex];
+            Vector3 laneTarget = _course.LaneTargets[agentIndex];
+            NavDistanceField laneDist = NavDistanceField.Build(_field, laneTarget, distBuf, nextBuf);
+            return (laneSpawn, laneTarget, laneDist);
+        }
         if (useSharedEpisodeRoute || _currentMap is null || _mapSource is null)
             return (_course.Spawn, _course.Target, _distance);
 
         (_, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
         var draw = _mapSource.NextRouteOn(_currentMap, _rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf);
-        return draw is null
-            ? (_course.Spawn, _course.Target, _distance)
-            : (draw.Value.Spawn, draw.Value.Target, draw.Value.Distance);
+        if (draw is null)
+        {
+            _mapSource.RecordFallbackDraw();
+            return (_course.Spawn, _course.Target, _distance);
+        }
+        return (draw.Value.Spawn, draw.Value.Target, draw.Value.Distance);
     }
 
     private Agent SpawnAgent(int index)
@@ -719,22 +896,40 @@ public sealed class TrainingEnv
 
         var a = new Agent
         {
+            Index = index,
             Brain = brain,
             Player = p,
         };
 
         // Agent 0 on a fresh map episode reuses the validated route already drawn by NextEpisode (saves 1 flood).
         AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute: index == 0);
-        if (a.WeaponPermit) GrantMovementWeapons(p);
+        GrantAgentLoadout(a);
 
-        brain.IntentOverride = _ => BuildIntent(a);
+        if (IsObjectiveStage(_cfg.Stage))
+        {
+            bool ctfLiveRole = _cfg.Stage == CourseGenerator.Stage.RealCtf
+                && ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f;
+            if (!ctfLiveRole)
+                brain.ScenarioDestinationProvider = baseIntent => BuildWave7ScenarioIntent(a, baseIntent);
+        }
+        else
+        {
+            brain.IntentOverride = _ => BuildIntent(a);
+        }
         return a;
     }
 
     private void AssignAgentRouteAndEpisodeParams(Agent a, bool useSharedEpisodeRoute)
     {
+        a.NextDistance = null;
+        if (IsObjectiveStage(_cfg.Stage) && _currentMap is not null)
+        {
+            AssignWave7ObjectiveParams(a, useSharedEpisodeRoute);
+            return;
+        }
+
         (Vector3 spawn, Vector3 target, NavDistanceField dist) = DrawAgentRoute(
-            useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
+            a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
         a.Spawn = spawn;
         a.Target = target;
         a.Distance = dist;
@@ -767,10 +962,21 @@ public sealed class TrainingEnv
         a.PrevPitchDelta = 0f;
         a.PrevMoveForward = 0f;
         a.PrevMoveRight = 0f;
+        ResetWave7AgentTracking(a);
 
-        a.WeaponPermit = _rng.NextDouble() < _cfg.WeaponChance;
-        a.PermitFlipStep = _rng.NextDouble() < _cfg.PermitFlipChance ? _rng.Next(60, Math.Max(61, _cfg.MaxSteps)) : -1;
-        a.AimConstraint = _rng.NextDouble() < _cfg.AimConstraintChance;
+        if (_cfg.Stage == CourseGenerator.Stage.WeaponGaps)
+        {
+            // Wave 7 §1 fix: Stage 5 WeaponGaps guarantees legal movement-weapon availability.
+            a.WeaponPermit = true;
+            a.PermitFlipStep = -1;
+            a.AimConstraint = false;
+        }
+        else
+        {
+            a.WeaponPermit = _rng.NextDouble() < _cfg.WeaponChance;
+            a.PermitFlipStep = _rng.NextDouble() < _cfg.PermitFlipChance ? _rng.Next(60, Math.Max(61, _cfg.MaxSteps)) : -1;
+            a.AimConstraint = _rng.NextDouble() < _cfg.AimConstraintChance;
+        }
 
         // A5: Randomize Urgency (0.45..1.0) so the urgency channel carries real training variance.
         a.Urgency = _evalPolicy is null ? 0.45f + (float)_rng.NextDouble() * 0.55f : 1f;
@@ -874,14 +1080,17 @@ public sealed class TrainingEnv
             _world.PlayerStats.BeginAlivetime(a.Player, _world.Time);
         }
 
-        // Reset weapon slot timers/state cleanly and grant movement weapons if permitted.
+        // Reset weapon slot timers/state cleanly and grant stage loadout.
         WeaponSlotState st = a.Player.WeaponState(new WeaponSlot(0));
         st.AttackFinished = 0f;
         st.WeaponNextThink = 0f;
         st.WeaponThink = null;
         st.Reloading = false;
         st.State = WeaponFireState.Ready;
-        if (a.WeaponPermit) GrantMovementWeapons(a.Player);
+        GrantAgentLoadout(a);
+        st.CurrentWeaponId = a.Player.ActiveWeaponId;
+        st.SwitchWeaponId = a.Player.ActiveWeaponId;
+        st.SwitchingWeaponId = a.Player.ActiveWeaponId;
 
         FinalizeAgentPlacementAndState(a);
     }
@@ -927,6 +1136,11 @@ public sealed class TrainingEnv
         a.PrevHealth = Vitality(a.Player);
         a.RecentAnchor = a.Player.Origin;
         a.RecentAnchorStep = 0;
+        a.PrevOrigin = a.Player.Origin;
+        a.PrevOnGround = a.Player.OnGround;
+        a.PrevViewYaw = a.Player.ViewAngles.Y;
+        a.PrevViewPitch = a.Player.ViewAngles.X;
+        a.GuardInterventionsAtStart = a.Brain.SettleGuardInterventions;
     }
 
     /// <summary>
@@ -990,8 +1204,8 @@ public sealed class TrainingEnv
 
     private void RefreshCorridor(Agent a)
     {
-        a.Distance.SampleCorridorAndRibbon(
-            a.Player.Origin, 320f, NeuralObservation.RouteSpacing,
+        a.Distance.SampleCompositeCorridorAndRibbon(
+            a.Player.Origin, a.NextDistance, 320f, NeuralObservation.RouteSpacing,
             a.RibbonPoints, a.RibbonHazards,
             out a.CorridorNear, out a.CorridorFar, out a.LastDistanceHere);
         a.HasPrecomputedRibbon = true;
@@ -1036,6 +1250,8 @@ public sealed class TrainingEnv
             DangerTimeToImpact = dangerTti,
             GoalVelocity = a.GoalVelocity,
             StopAtGoal = a.StopAtGoal,
+            ArrivalMode = a.ArrivalMode,
+            NextRoute = a.NextDistance,
             WeaponCommitActive = a.Brain.IsWeaponCommitActive(now),
             PrecomputedRibbonPoints = a.HasPrecomputedRibbon ? a.RibbonPoints : null,
             PrecomputedRibbonHazards = a.HasPrecomputedRibbon ? a.RibbonHazards : null,
@@ -1048,7 +1264,10 @@ public sealed class TrainingEnv
     {
         // Astra #7: ALWAYS build the opening observation without running Think() during reset/settle
         // (both training and eval), so eval never discards a phantom action into prev_action before tick 0.
-        a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
+        MoveIntent intent = IsObjectiveStage(_cfg.Stage)
+            ? BuildWave7ObservationIntent(a)
+            : BuildIntent(a);
+        a.Loco.BuildObservationOnly(a.Player, intent, _field, _features,
             a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
     }
 
@@ -1070,9 +1289,14 @@ public sealed class TrainingEnv
             Agent a = _agents[i];
             if (a.Done) continue;
             a.ThinksBeforeStep = a.Loco.ThinkCount;
+            a.PrevOrigin = a.Player.Origin;
+            a.PrevOnGround = a.Player.OnGround;
             if (_evalPolicy is not null) continue;
             a.Loco.PendingExternalAction = ActionEncoding.Decode(actions.Slice(i * ActionEncoding.Size, ActionEncoding.Size));
         }
+
+        if (IsObjectiveStage(_cfg.Stage))
+            PreStepWave7();
 
         // Step using the world's actual sys_ticrate (A2), guaranteeing exact 1 tick per Frame() call.
         float tickSec = TickSeconds;
@@ -1081,6 +1305,7 @@ public sealed class TrainingEnv
 
         // Refresh moving platform bounds/phases once per step before reading observations (A6).
         _service.RefreshFeatures(_world.Time);
+        _totalSimSeconds += tickSec * _cfg.TicksPerStep;
 
         bool checkStrictCadence = _evalPolicy is null && !_hasCustomTicksPerThink;
         bool atWorldBoundary = _autoReset && _worldStep >= _cfg.MaxSteps;
@@ -1188,8 +1413,7 @@ public sealed class TrainingEnv
             if (!emitObs[i]) continue;
             Agent a = _agents[i];
             if (_evalPolicy is null)
-                a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
-                    a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
+                RunLocomotor(a);
             a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
         }
     }
@@ -1396,6 +1620,11 @@ public sealed class TrainingEnv
 
     private float Reward(Agent a, out bool terminal, out bool truncatedOut)
     {
+        RecordStepSmoothness(a);
+
+        if (IsObjectiveStage(_cfg.Stage))
+            return EvaluateWave7Reward(a, out terminal, out truncatedOut);
+
         terminal = false;
         truncatedOut = false;
         Player p = a.Player;
@@ -1453,7 +1682,7 @@ public sealed class TrainingEnv
         a.PrevHealth = vit;
 
         // --- aim constraint ---
-        if (a.AimConstraint)
+        if (a.AimConstraint && !BotBrain.ExpertAimOwnershipEnabled)
         {
             Vector3 d = WrapPitchYaw(a.AimTarget - p.ViewAngles);
             float err = MathF.Sqrt(d.X * d.X + d.Y * d.Y);

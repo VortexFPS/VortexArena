@@ -600,11 +600,22 @@ public sealed class NeuralRecurrentTests
             out string? errExt));
         Assert.Contains("--policy-external", errExt!, StringComparison.OrdinalIgnoreCase);
 
-        // Permitted with --bench AND --policy.
-        Assert.True(VortexArena.NeuralHost.Program.ValidateCliArgs(
+        // Rejected with --bench --policy --eval-held-out when --data is missing.
+        Assert.False(VortexArena.NeuralHost.Program.ValidateCliArgs(
             new[] { "--bench", "1000", "--stage", "6", "--policy", "model.vxpw", "--eval-held-out" },
+            out string? errNoData));
+        Assert.Contains("--data", errNoData!, StringComparison.OrdinalIgnoreCase);
+
+        // Permitted with --bench AND --policy AND --data on real-map stages (including S10 RealCtf).
+        Assert.True(VortexArena.NeuralHost.Program.ValidateCliArgs(
+            new[] { "--bench", "1000", "--stage", "6", "--policy", "model.vxpw", "--data", "data", "--eval-held-out" },
             out string? errOk));
         Assert.Null(errOk);
+
+        Assert.True(VortexArena.NeuralHost.Program.ValidateCliArgs(
+            new[] { "--bench", "1000", "--stage", "10", "--policy", "model.vxpw", "--data", "data", "--eval-held-out" },
+            out string? errCtfOk));
+        Assert.Null(errCtfOk);
     }
 
     [Fact]
@@ -728,5 +739,372 @@ public sealed class NeuralRecurrentTests
         {
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         }
+    }
+
+    // =============================================================================================
+    // Wave 7 D4/D5: Recurrent GRU hidden state preserved across waypoint, CTF, and hold->release
+    // transitions; composite cross-leg lookahead; real CTF lifecycle; held-out catharsis isolation
+    // =============================================================================================
+
+    [Fact]
+    public void Wave7_CompositeCorridorAndRoutePlan_LooksAheadIntoNextLegAndPreservesGruState()
+    {
+        // Flat L-shaped room: P0=(0,0) -> P1=(400,0) -> P2=(400,600) (90-degree left turn at P1).
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -64f), new Vector3(768f, 896f, 0f), SuperContents.Solid));
+        col.BuildGrid();
+
+        NavField field = NavFieldBaker.Bake(col, "w7composite", 701);
+        Vector3 p1 = new(400f, 0f, 26f);
+        Vector3 p2 = new(400f, 600f, 26f);
+        NavDistanceField leg1Field = NavDistanceField.Build(field, p1);
+        NavDistanceField leg2Field = NavDistanceField.Build(field, p2);
+
+        // From 120 qu before P1: single-leg lookahead stops at P1 (Y ~ 0); composite lookahead curves +Y toward P2!
+        Vector3 nearCorner = new(280f, 0f, 26f);
+        var singleRibbon = new Vector3[NeuralObservation.RouteSamples];
+        var singleHaz = new float[NeuralObservation.RouteSamples];
+        leg1Field.SampleCorridorAndRibbon(nearCorner, 320f, NeuralObservation.RouteSpacing,
+            singleRibbon, singleHaz, out Vector3 singleNear, out _, out float singleDist);
+
+        var compRibbon = new Vector3[NeuralObservation.RouteSamples];
+        var compHaz = new float[NeuralObservation.RouteSamples];
+        leg1Field.SampleCompositeCorridorAndRibbon(nearCorner, leg2Field, 320f, NeuralObservation.RouteSpacing,
+            compRibbon, compHaz, out Vector3 compNear, out Vector3 compFar, out float compDist);
+
+        // Current mandatory leg distance must be identical.
+        Assert.Equal(singleDist, compDist, 2);
+        // Single-leg corridor stops near Y=0; composite corridor anticipates the +Y turn into Leg 2!
+        Assert.True(MathF.Abs(singleNear.Y) < 64f, $"single-leg near Y={singleNear.Y:F1}");
+        Assert.True(compNear.Y > 96f, $"expected composite CorridorA to bend into Leg 2 (+Y), got Y={compNear.Y:F1}");
+        Assert.True(compFar.Y > compNear.Y + 120f, $"expected composite CorridorB further into Leg 2, got Y={compFar.Y:F1}");
+        Assert.True(compRibbon[2].Y > 250f, $"expected composite ribbon[2] along Leg 2, got Y={compRibbon[2].Y:F1}");
+
+        // Verify RoutePlan atomic swap + SnapGoal preserves recurrent GRU hidden state h!
+        var plan = new RoutePlan();
+        plan.AddLeg(new RouteLeg(p1, ArrivalSemantic.PassThrough), leg1Field);
+        plan.AddLeg(new RouteLeg(p2, ArrivalSemantic.PassThrough), leg2Field);
+        Assert.Same(leg1Field, plan.CurrentField);
+        Assert.Same(leg2Field, plan.LookaheadNextField);
+
+        PolicyNetwork net = PolicyNetwork.CreateUntrainedRecurrent(
+            NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 702);
+        var loco = new NeuralLocomotor(net);
+        var bot = new Player { Origin = nearCorner, Health = 100f, MaxHealth = 100f, Flags = EntFlags.OnGround };
+        loco.Reset(bot, 0f);
+        loco.SnapGoal(p1);
+
+        for (int s = 0; s < 5; s++)
+        {
+            var intent = new MoveIntent
+            {
+                GoalPos = plan.Current.GoalPos,
+                Route = plan.CurrentField,
+                NextRoute = plan.LookaheadNextField,
+                CorridorA = compNear,
+                CorridorB = compFar,
+                Urgency = 1f,
+            };
+            loco.Think(bot, intent, field, features: null, Vector3.Zero, s * 0.0625f, 0.0625f, 360f, traceFan: false);
+        }
+
+        float[] hBeforeAdvance = loco.HiddenState.ToArray();
+        Assert.Contains(hBeforeAdvance, v => MathF.Abs(v) > 1e-3f);
+
+        Assert.True(plan.Advance());
+        Assert.Same(leg2Field, plan.CurrentField);
+        Assert.Null(plan.LookaheadNextField);
+        loco.SnapGoal(plan.Current.GoalPos);
+
+        // SnapGoal across waypoint advance MUST preserve exact GRU hidden state!
+        Assert.Equal(hBeforeAdvance, loco.HiddenState.ToArray());
+    }
+
+    [Fact]
+    public void Wave7_RealCtfLifecycle_FlagPickupReturnCaptureAndGruContinuity()
+    {
+        // Synthetic two-base CTF arena so this runs deterministically even without external map PK3s.
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-1200f, -512f, -64f), new Vector3(1200f, 512f, 0f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var dicts = new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_team1", new Vector3(-600f, 0f, 26f)),
+            new("info_player_team2", new Vector3(600f, 0f, 26f)),
+            new("item_flag_team1", new Vector3(-500f, 0f, 24f)),
+            new("item_flag_team2", new Vector3(500f, 0f, 24f)),
+        };
+
+        var world = new GameWorld(col, dicts) { MapName = "w7ctf_synth" };
+        world.TrainingMode = true;
+        world.Boot("ctf", applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("g_warmup", "0");
+            cv.Set("g_start_delay", "0");
+            cv.Set("timelimit", "0");
+            cv.Set("capturelimit", "0");
+            cv.Set("capturelimit_override", "0");
+            cv.Set("leadlimit_override", "0");
+            cv.Set("g_ctf_shield_max_ratio", "0");
+            cv.Set("bot_join_empty", "1");
+            cv.Set("bot_neural_ticks_per_think", "4");
+        });
+        try
+        {
+            var ctf = Assert.IsType<Ctf>(world.GameType);
+            FlagState red = ctf.FlagOf(Teams.Red)!;
+            FlagState blue = ctf.FlagOf(Teams.Blue)!;
+            Assert.NotNull(red.Entity);
+            Assert.NotNull(blue.Entity);
+            Assert.Equal(FlagStatus.AtBase, red.Status);
+            Assert.Equal(FlagStatus.AtBase, blue.Status);
+
+            NavField field = NavFieldBaker.Bake(col, "w7ctf_synth", 710);
+            var features = new MapFeatures();
+            features.Build(world.Services.EntityTable.All);
+            PolicyNetwork net = PolicyNetwork.CreateUntrainedRecurrent(
+                NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 710);
+            world.Bots.TrainingMode = true;
+            world.Bots.Neural = NeuralBotService.ForPreparedMap(net, field, features, "w7ctf_synth");
+            Cvars.Set("bot_neural", "1");
+
+            Player bot = world.Clients.ClientConnect(isBot: true, netName: "ctf_runner").Player;
+            bot.Team = Teams.Red;
+            BotBrain brain = world.Bots.BrainOf(bot)!;
+            for (int t = 0; t < 2; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.NotNull(brain.Locomotor);
+
+            NavDistanceField toBlue = NavDistanceField.Build(field, blue.HomeOrigin);
+            NavDistanceField toRed = NavDistanceField.Build(field, red.HomeOrigin);
+            Vector3 activeGoal = blue.HomeOrigin;
+            NavDistanceField activeField = toBlue;
+
+            brain.ScenarioDestinationProvider = intent =>
+            {
+                intent.GoalPos = activeGoal;
+                intent.Route = activeField;
+                intent.CorridorA = activeGoal;
+                intent.CorridorB = activeGoal;
+                intent.Urgency = 1f;
+                intent.ArrivalMode = ArrivalSemantic.PassThrough;
+                return intent;
+            };
+            brain.Locomotor!.UseExternalAction = true;
+            brain.Locomotor.PendingExternalAction = new NeuralAction { MoveForward = 1f, WeaponSelect = -1 };
+            brain.Locomotor.SnapGoal(activeGoal);
+
+            // Place Red bot near Blue flag, run several thinks so GRU h is strongly non-zero, then touch Blue flag!
+            bot.Origin = blue.HomeOrigin - new Vector3(120f, 0f, 0f);
+            bot.OldOrigin = bot.Origin;
+            world.ServerServices.ServerEntities.LinkPlayer(bot);
+            for (int t = 0; t < 24; t++) world.Frame(SimulationLoop.TicRate);
+
+            float[] hBeforePickup = brain.Locomotor.HiddenState.ToArray();
+            Assert.Contains(hBeforePickup, v => MathF.Abs(v) > 1e-3f);
+
+            // Move through enemy flag to trigger authoritative Ctf.FlagTouch -> CarriedBy(bot) == blue.
+            bot.Origin = blue.HomeOrigin;
+            bot.OldOrigin = blue.HomeOrigin;
+            world.ServerServices.ServerEntities.LinkPlayer(bot);
+            ctf.FlagTouch(blue.Entity!, bot);
+            Assert.Same(blue, ctf.CarriedBy(bot));
+
+            // Return-leg transition via SnapGoal MUST preserve GRU hidden state!
+            activeGoal = red.HomeOrigin;
+            activeField = toRed;
+            brain.Locomotor.SnapGoal(activeGoal);
+            Assert.Equal(hBeforePickup, brain.Locomotor.HiddenState.ToArray());
+
+            // Advance world frames so TrainingMode drives ctf.Tick (flag follows carrier) and bot runs toward home!
+            for (int t = 0; t < 16; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.Same(blue, ctf.CarriedBy(bot));
+
+            // Touch home flag -> real team capture increments!
+            int capsBefore = ctf.GetTeamCaps(Teams.Red);
+            ctf.FlagTouch(red.Entity!, bot);
+            Assert.Equal(capsBefore + 1, ctf.GetTeamCaps(Teams.Red));
+            Assert.Null(ctf.CarriedBy(bot));
+            Assert.Equal(FlagStatus.AtBase, blue.Status);
+
+            // ResetMap cleans all flag states with zero leakage.
+            world.ResetMap(fakeRoundStart: true);
+            Assert.Equal(FlagStatus.AtBase, red.Status);
+            Assert.Equal(FlagStatus.AtBase, blue.Status);
+            Assert.Null(red.Carrier);
+            Assert.Null(blue.Carrier);
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave7_RealMapStages_S9S10S11S12_AndHeldOutCatharsisIsolation()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null)
+            return;
+
+        // 1. Ironclad held-out catharsis isolation on Stage 10 RealCtf!
+        var trainSource = new MapCourseSource(dataRoot);
+        IReadOnlyList<string> trainCtfMaps = trainSource.DiscoverCtfMaps();
+        Assert.NotEmpty(trainCtfMaps);
+        Assert.DoesNotContain("catharsis", trainCtfMaps, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain("nexballarena", trainCtfMaps, StringComparer.OrdinalIgnoreCase);
+        Assert.Throws<InvalidOperationException>(() => new MapCourseSource(dataRoot, "catharsis"));
+
+        // Verify F2 seeded shuffled schedule visits every CTF map fairly before repeating.
+        var deckRng = new Random(77);
+        trainSource.Only = trainCtfMaps.ToArray();
+        var seenFirstPass = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < trainCtfMaps.Count; i++)
+            seenFirstPass.Add(trainSource.PickScheduledMap(deckRng)!);
+        Assert.Equal(trainCtfMaps.Count, seenFirstPass.Count);
+
+        // Eval-only opt-in discovers catharsis ONLY.
+        var evalSource = new MapCourseSource(dataRoot, "", allowHeldOutForEvalOnly: true);
+        IReadOnlyList<string> evalCtfMaps = evalSource.DiscoverCtfMaps();
+        if (File.Exists(Path.Combine(dataRoot, "maps", "catharsis.pk3")))
+        {
+            Assert.Single(evalCtfMaps);
+            Assert.Equal("catharsis", evalCtfMaps[0], StringComparer.OrdinalIgnoreCase);
+        }
+
+        PolicyNetwork policy = PolicyNetwork.CreateUntrainedRecurrent(
+            NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 912);
+
+        // 2. Stage 9 CombatTraversal smoke (real expert aiming/firing + zero cadence mismatches).
+        RunStageSmoke(CourseGenerator.Stage.CombatTraversal, dataRoot, "stormkeep", policy, steps: 24, out var env9);
+        Assert.Equal(0, env9.CadenceMismatches);
+
+        // 3. Stage 10 RealCtf smoke (boots real Ctf gametype + valid Red/Blue flags + zero cadence mismatches).
+        RunStageSmoke(CourseGenerator.Stage.RealCtf, dataRoot, "runningmanctf", policy, steps: 24, out var env10);
+        Assert.Equal(0, env10.CadenceMismatches);
+        Assert.IsType<Ctf>(env10.World!.GameType);
+
+        // 4. Stage 11 WaypointCircuits smoke (multi-leg SnapGoal preserves GRU hidden state).
+        RunStageSmoke(CourseGenerator.Stage.WaypointCircuits, dataRoot, "stormkeep", policy, steps: 16, out var env11);
+        Assert.Equal(0, env11.CadenceMismatches);
+        float[] h11Before = env11.AgentHiddenState(0).ToArray();
+        Assert.Contains(h11Before, v => MathF.Abs(v) > 1e-4f);
+        // Place agent on checkpoint 0 and step once -> advances cursor via SnapGoal WITHOUT zeroing GRU h!
+        Player p11 = env11.AgentPlayer(0);
+        p11.Origin = env11.AgentTarget(0);
+        p11.OldOrigin = p11.Origin;
+        var obs11 = new float[TrainingEnv.ObservationSize];
+        var rew11 = new float[1];
+        var d11 = new byte[1];
+        var tr11 = new byte[1];
+        env11.Step(new float[ActionEncoding.Size], obs11, rew11, d11, tr11);
+        Assert.True(env11.AgentCircuitCursor(0) >= 1, "expected circuit cursor to advance across checkpoint 0");
+        Assert.Equal(0, d11[0]);
+        Assert.Equal(0, tr11[0]);
+        Assert.Contains(env11.AgentHiddenState(0).ToArray(), v => MathF.Abs(v) > 1e-4f);
+
+        // 5. Stage 12 ArrivalHold smoke: guarded settle has 0 dwell takeoffs + Dwell->Release preserves GRU h!
+        TrainingEnv.ExtraCvars["bot_neural_settle_guard"] = "1";
+        try
+        {
+            var cfg12 = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 600,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 1212,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+            };
+            var env12 = new TrainingEnv(cfg12);
+            env12.SetEvalPolicy(policy);
+            var obs12 = new float[TrainingEnv.ObservationSize];
+            var rew12 = new float[1];
+            var d12 = new byte[1];
+            var tr12 = new byte[1];
+            var act12 = new float[ActionEncoding.Size];
+            env12.Reset(obs12);
+
+            // Place bot at stop post, step calmly until settle guard engages (0.2 s), then re-enable the
+            // noisy untrained recurrent GRU policy and verify 0 guarded takeoffs through Dwell -> Release
+            // with non-zero GRU hidden state preserved!
+            Player p12 = env12.AgentPlayer(0);
+            p12.Origin = env12.AgentTarget(0);
+            p12.OldOrigin = p12.Origin;
+            p12.Velocity = Vector3.Zero;
+            p12.Flags |= EntFlags.OnGround;
+            env12.World!.ServerServices.ServerEntities.LinkPlayer(p12);
+
+            NeuralLocomotor loco12 = env12.AgentBrain(0).Locomotor!;
+            loco12.UseExternalAction = true;
+            loco12.PendingExternalAction = NeuralAction.Neutral;
+            for (int s = 0; s < 8 && !env12.AgentBrain(0).IsSettleGuardEngaged; s++)
+                env12.Step(act12, obs12, rew12, d12, tr12);
+            Assert.True(env12.AgentBrain(0).IsSettleGuardEngaged, "expected settle guard to engage on settled stop post");
+
+            // Hand control back to the live recurrent policy while guarded: policy updates GRU hidden state
+            // every step while the settle guard guarantees zero takeoffs through the full Dwell -> Release!
+            loco12.UseExternalAction = false;
+            bool sawRelease = false;
+            for (int s = 0; s < 100 && !sawRelease; s++)
+            {
+                env12.Step(act12, obs12, rew12, d12, tr12);
+                if (env12.AgentHoldPhase(0) == TrainingEnv.HoldPhase.Release)
+                    sawRelease = true;
+            }
+            TrainingEnv.TelemetrySnapshot tel12 = env12.GetTelemetry();
+            Assert.True(sawRelease, "expected Stage 12 guarded hold to complete Dwell and enter Release");
+            Assert.Equal(0, tel12.DwellTakeoffs);
+            Assert.True(tel12.DwellCompletions >= 1);
+            Assert.Equal(0, d12[0]);
+            Assert.Contains(env12.AgentHiddenState(0).ToArray(), v => MathF.Abs(v) > 1e-4f);
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_settle_guard");
+        }
+    }
+
+    private static void RunStageSmoke(CourseGenerator.Stage stage, string dataRoot, string map,
+        PolicyNetwork policy, int steps, out TrainingEnv env)
+    {
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = 1,
+            TicksPerStep = 4,
+            MaxSteps = 600,
+            Stage = stage,
+            Seed = 700 + (int)stage,
+            DataRoot = dataRoot,
+            MapList = map,
+            TraceFan = false,
+        };
+        env = new TrainingEnv(cfg);
+        env.SetEvalPolicy(policy);
+        var obs = new float[TrainingEnv.ObservationSize];
+        var rew = new float[1];
+        var dones = new byte[1];
+        var trunc = new byte[1];
+        var acts = new float[ActionEncoding.Size];
+        env.Reset(obs);
+        for (int s = 0; s < steps; s++)
+        {
+            env.Step(acts, obs, rew, dones, trunc);
+            if (env.AllDone()) env.Reset(obs);
+        }
+    }
+
+    private static string? ResolveRealMapDataRoot()
+    {
+        if (TestPaths.Data is { } td && File.Exists(Path.Combine(td, "maps", "stormkeep.pk3")))
+            return td;
+        const string evalScratch = "/home/tasual/.tasual/scratch/01a2a404fbcc72fd926a/eval_data";
+        if (File.Exists(Path.Combine(evalScratch, "maps", "stormkeep.pk3")))
+            return evalScratch;
+        return null;
     }
 }

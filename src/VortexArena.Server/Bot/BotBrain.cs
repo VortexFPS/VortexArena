@@ -449,24 +449,35 @@ public sealed partial class BotBrain
     }
 
     /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>
-    internal void ResetForNewEpisode(float now, bool clearSuspension = true)
+    public void ResetForNewEpisode(float now, bool clearSuspension = true)
     {
         ResetNeuralCadence();
         _jumpTime = float.NegativeInfinity;
+        _chooseEnemyTime = 0f;
+        _chooseWeaponTime = 0f;
+        _stickEnemyTime = 0f;
+        _aimTime = 0f;
         _neuralPrevThink = 0f;
         _neuralWeaponCommitUntil = 0f;
         _neuralBestRouteDist = float.MaxValue;
         _neuralNoProgressSince = 0f;
         _lastAttackTime = 0f;
+        ResetSettleGuardState();
         LastInput = default;
         if (clearSuspension)
             NeuralSuspended = false;
         Locomotor?.Reset(Bot, now);
     }
 
+    /// <summary>
+    /// TRAINING / TEST ONLY. Deterministic per-tick controller for scripted non-learner bots (e.g. Wave 7 S9
+    /// combat dummies and S10 scripted defenders). Skips HavocBot/neural think throttling and locomotion.
+    /// </summary>
+    public Func<Player, float, float, MovementInput>? CustomController;
+
     internal bool IsJumpHeld(float now) => !Bot.IsDead && now < _jumpTime + 0.2f;
 
-    internal bool IsWeaponCommitActive(float now) => now < _neuralWeaponCommitUntil;
+    public bool IsWeaponCommitActive(float now) => now < _neuralWeaponCommitUntil;
 
     public MovementInput ThinkProduce(Player bot, float dt)
     {
@@ -481,8 +492,25 @@ public sealed partial class BotBrain
             return Emit(bot, Vector3.Zero, jump: false, crouch: false, attack: false, attack2: false, dt);
         }
 
+        // Scripted scenario dummy / defender controller (Wave 7 S9/S10): runs directly without neural or
+        // HavocBot throttling so scripted crossing/chase/return-fire targets stay smooth and deterministic.
+        if (CustomController is not null)
+        {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            if (bot.IsDead)
+                return Emit(bot, Vector3.Zero, jump: bot.DeadState == DeadFlag.Dead, crouch: false,
+                    attack: false, attack2: false, dt);
+            MovementInput custom = CustomController(bot, dt, now);
+            Aim.ViewAngles = custom.ViewAngles;
+            return EmitInput(bot, custom, dt);
+        }
+
         // ---- think throttle (QC bot_think:62-75; exact integer-tick cadence for neural) ----
         // Bypass neural tick repeat when dead so the death path clears GRU hidden state and buttons immediately.
+        // Wave 7 F7: If an external system (DamageSystem aim shake, teleporter) perturbed bot.ViewAngles since
+        // the last Emit, adopt the perturbed view on throttled repeat ticks instead of overwriting it with the
+        // stale cached ViewAngles in PlayerPhysics.cs:289 — and re-project cached neural wishmove onto the
+        // shaken yaw so movement stays smooth while the camera disturbance persists until the next think.
         if (isNeural && !bot.IsDead)
         {
             if (_neuralTicksUntilThink > 0)
@@ -490,6 +518,14 @@ public sealed partial class BotBrain
                 _neuralTicksUntilThink--;
                 MovementInput repeat = LastInput;
                 repeat.FrameTime = dt;
+                if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
+                {
+                    repeat.ViewAngles = bot.ViewAngles;
+                    Aim.ViewAngles = bot.ViewAngles;
+                    if (!_settleGuardEngaged && Locomotor is not null)
+                        repeat.MoveValues = Locomotor.ProjectLastActionMove(bot.ViewAngles.Y, Nav.MaxSpeed);
+                    LastInput = repeat;
+                }
                 return repeat;
             }
         }
@@ -497,6 +533,12 @@ public sealed partial class BotBrain
         {
             MovementInput repeat = LastInput;
             repeat.FrameTime = dt;
+            if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
+            {
+                repeat.ViewAngles = bot.ViewAngles;
+                Aim.ViewAngles = bot.ViewAngles;
+                LastInput = repeat;
+            }
             return repeat; // QC: early return leaves the persisted movement/buttons in force
         }
 
@@ -655,13 +697,33 @@ public sealed partial class BotBrain
         using (VortexArena.Common.Diagnostics.Prof.Sample("bot.enemy")) // [profiling] enemy scan + vis traces
             ChooseEnemy(now);
 
-        // 1b) weapon selection: pick the best owned weapon for the enemy's range (QC havocbot_chooseweapon).
-        // Hold off during a neural movement-weapon commit window so ChooseWeapon does not yank the gun back
-        // mid-prepare before the bot finishes its blaster/rocket jump.
-        if (now >= _chooseWeaponTime && (!isNeural || now >= _neuralWeaponCommitUntil))
+        // 1b) weapon selection: resolve combat priority BEFORE weapon selection (Wave 7 F6).
+        // When a valid combat target is acquired, immediately preempt any active movement-weapon commit and
+        // reconsider the combat weapon on this same think rather than letting a stale commit hold the wrong gun.
+        bool combatWeaponClaim = false;
+        if (isNeural && bot.Enemy is { IsFreed: false } combatTarget && ShouldAttack(bot, combatTarget))
+        {
+            combatWeaponClaim = ExpertAimOwnershipEnabled || HasClearCombatLine(combatTarget);
+            if (combatWeaponClaim && _neuralWeaponCommitUntil > now)
+            {
+                _neuralWeaponCommitUntil = 0f;
+                _chooseWeaponTime = 0f;
+            }
+        }
+
+        if (now >= _chooseWeaponTime && (!isNeural || combatWeaponClaim || now >= _neuralWeaponCommitUntil))
         {
             _chooseWeaponTime = now + ChooseWeaponIntervalLive;
             ChooseWeapon(bot.Enemy);
+        }
+
+        // Scenario-driven training/eval hook (Wave 7 S9-S12): runs the REAL expert targeting, weapon
+        // selection, aiming, firing, and settle-guard pipeline above and inside NeuralThinkProduce, while
+        // bypassing HavocBot waypoint/role strategy rating because the scenario provides the destination.
+        if (ScenarioDestinationProvider is not null && isNeural)
+        {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            return NeuralThinkProduce(bot, dt, now, jumpHeld);
         }
 
         // 2) strategy (QC havocbot_ai:52-104): ONLY the strategy-token holder may run its role — one goal

@@ -416,6 +416,11 @@ public static class Cvars
         new("bot_neural_map_cache", "32", "maximum prepared real maps kept resident per neural training host"),
         new("bot_neural_world_reuse", "4", "consecutive real-map episodes reused in-place via ResetMap before rebuilding the world (1 = always rebuild)"),
         new("bot_neural_auto_reset", "1", "immediately respawn arrived/dead training agents onto fresh routes within a world episode (always off in --policy eval)"),
+        new("bot_neural_expert_aim_ownership", "1", "1 = expert BotAim owns camera angles and combat weapon during active combat tracking; 0 = legacy neural mouse ownership"),
+        new("bot_neural_settle_guard", "1", "1 = programmatic settle guard holds neutral posture once a Stop/Hold destination has settled; 0 = raw policy unguarded"),
+        new("bot_neural_isolate_generated", "1", "1 = give generated courses physically separated lanes per agent when Agents > 1; 0 = legacy shared spawn"),
+        new("bot_neural_ctf_defender", "0", "1 = spawn a scripted opposing defender outside the learner batch in Stage 10 RealCtf"),
+        new("bot_neural_ctf_live_role", "0", "1 = use live HavocBot CTF role strategy instead of the controlled capture objective planner in Stage 10 RealCtf"),
         new("bot_directed_weapon_movement", "0",
             "allow a HERE-directed bot's movement policy to spend weapons; combat logic always remains disabled"),
         // The shipped xonotic-server.cfg values, NOT empty strings. These are the fallbacks used when the cfg

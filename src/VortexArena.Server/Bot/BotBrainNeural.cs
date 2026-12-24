@@ -49,6 +49,76 @@ public sealed partial class BotBrain
     public Func<MoveIntent, MoveIntent>? IntentOverride;
 
     /// <summary>
+    /// WAVE 7 SCENARIO HOOK (S9-S12). Unlike <see cref="IntentOverride"/>, this keeps the FULL live expert
+    /// combat targeting, weapon selection, aiming, firing, danger scanning, and settle-guard pipeline active
+    /// while letting the scenario supply destination, prebuilt distance fields, composite lookahead, urgency,
+    /// and arrival semantics.
+    /// </summary>
+    public Func<MoveIntent, MoveIntent>? ScenarioDestinationProvider;
+
+    /// <summary>
+    /// Optional expert-owned multi-leg <see cref="RoutePlan"/> for live composite corridor/ribbon lookahead
+    /// and atomic next-leg <see cref="NavDistanceField"/> swaps (Wave 7 D4).
+    /// </summary>
+    public RoutePlan? NeuralPlan;
+
+    /// <summary>
+    /// When true (default), expert <see cref="BotAim"/> owns camera angles and combat weapon selection during
+    /// active combat tracking while neural owns fast view-decoupled locomotion projected into the final view.
+    /// Set <c>bot_neural_expert_aim_ownership 0</c> to restore legacy neural camera ownership for A/B testing.
+    /// </summary>
+    public static bool ExpertAimOwnershipEnabled => Cvars.FloatOr("bot_neural_expert_aim_ownership", 1f) != 0f;
+
+    /// <summary>
+    /// When true (default in live play), the programmatic settle guard holds neutral posture once a Stop/Hold
+    /// destination settles inside <see cref="SettleInnerRadius"/> (Wave 7 F9).
+    /// </summary>
+    public static bool SettleGuardEnabled => Cvars.FloatOr("bot_neural_settle_guard", 1f) != 0f;
+
+    // ---- Shared arrival & settle-guard radii (Wave 7 F9) ----
+    internal const float SettleInnerRadius = 32f;
+    internal const float SettleExitRadius = 64f;
+    internal const float SettleSpeedThreshold = 12f;
+    internal const float SettleStableDuration = 0.2f;
+
+    private bool _settleGuardEngaged;
+    private float _settleStableSince = -1f;
+    private Vector3 _settleGoal;
+
+    /// <summary>The exclusive control mode chosen on the most recent neural think.</summary>
+    public NeuralControlMode LastControlMode { get; private set; } = NeuralControlMode.FreeTraversal;
+
+    /// <summary>True when the programmatic settle guard is actively holding neutral posture.</summary>
+    public bool IsSettleGuardEngaged => _settleGuardEngaged;
+
+    /// <summary>
+    /// Count of thinks where the programmatic settle guard actively suppressed a non-neutral policy move,
+    /// jump, camera turn, or weapon request while settled (Wave 7 F9 evaluation telemetry).
+    /// </summary>
+    public long SettleGuardInterventions { get; private set; }
+
+    /// <summary>Count of thinks spent with the programmatic settle guard engaged.</summary>
+    public long SettleGuardEngagedThinks { get; private set; }
+
+    // Reusable per-brain ribbon buffers for live composite cross-leg sampling (zero per-think allocations).
+    private readonly Vector3[] _liveRibbonPoints = new Vector3[NeuralObservation.RouteSamples];
+    private readonly float[] _liveRibbonHazards = new float[NeuralObservation.RouteSamples];
+
+    internal void ResetSettleGuardState()
+    {
+        _settleGuardEngaged = false;
+        _settleStableSince = -1f;
+        _settleGoal = Vector3.Zero;
+        LastControlMode = NeuralControlMode.FreeTraversal;
+    }
+
+    internal void ResetSettleGuardCounters()
+    {
+        SettleGuardInterventions = 0;
+        SettleGuardEngagedThinks = 0;
+    }
+
+    /// <summary>
     /// Health plus armour at or below which the policy loses the weapon for movement.
     ///
     /// <para>60 of a 100 baseline: enough of a margin that a blaster pop's self-damage cannot finish the
@@ -116,11 +186,146 @@ public sealed partial class BotBrain
         WeaponSlotState st = bot.WeaponState(new WeaponSlot(0));
         switchPending = st.State is WeaponFireState.Drop or WeaponFireState.Raise
             || (bot.SwitchWeaponId >= 0 && st.CurrentWeaponId >= 0 && bot.SwitchWeaponId != st.CurrentWeaponId)
-            || (st.SwitchWeaponId >= 0 && st.CurrentWeaponId >= 0 && st.SwitchWeaponId != st.CurrentWeaponId);
+            || (st.SwitchWeaponId >= 0 && st.CurrentWeaponId >= 0 && st.SwitchWeaponId != st.CurrentWeaponId)
+            || (bot.ActiveWeaponId >= 0 && st.CurrentWeaponId >= 0 && bot.ActiveWeaponId != st.CurrentWeaponId);
         fireReady = !switchPending
             && !st.Reloading
             && (st.State == WeaponFireState.Ready || (st.State == WeaponFireState.Clear && bot.ActiveWeaponId >= 0))
             && now >= st.AttackFinished;
+    }
+
+    /// <summary>
+    /// The weapon ACTUALLY equipped in weapon slot 0 (as opposed to <see cref="Inventory.CurrentWeapon"/>,
+    /// which mirrors the requested target immediately on <see cref="Inventory.SwitchWeapon"/> before the
+    /// drop/raise sequence finishes). Used by Wave 7 F6 to gate movement attacks on true slot ownership.
+    /// </summary>
+    public static Weapon? ActualEquippedWeapon(Player bot)
+    {
+        WeaponSlotState st = bot.WeaponState(new WeaponSlot(0));
+        if (st.CurrentWeaponId >= 0 && st.CurrentWeaponId < Registry<Weapon>.Count)
+            return Registry<Weapon>.ById(st.CurrentWeaponId);
+        return Inventory.CurrentWeapon(bot);
+    }
+
+    private bool HasClearCombatLine(Entity enemy)
+    {
+        if (CurrentShotSpeed() > 0f && CurrentWeaponIsLobbed())
+            return true;
+        Aim.UpdateShotVectors(Bot.Origin);
+        Vector3 enemyCenter = (enemy.AbsMin != enemy.AbsMax)
+            ? (enemy.AbsMin + enemy.AbsMax) * 0.5f
+            : enemy.Origin + enemy.ViewOfs;
+        return LineOfFireClear(enemyCenter, enemy);
+    }
+
+    private static bool WouldStandHitCeiling(Player bot)
+    {
+        if (Api.Services is null) return false;
+        Vector3 standMins = SpawnSystem.PlayerMins;
+        Vector3 standMaxs = SpawnSystem.PlayerMaxs;
+        TraceResult tr = Api.Trace.Trace(bot.Origin, standMins, standMaxs, bot.Origin, MoveFilter.NoMonsters, bot);
+        return tr.StartSolid || tr.AllSolid;
+    }
+
+    private bool UpdateSettleGuard(Player bot, in MoveIntent intent, float now)
+    {
+        bool guardEligible = SettleGuardEnabled
+            && intent.StopAtGoal
+            && intent.ArrivalMode != ArrivalSemantic.PassThrough;
+
+        if (!guardEligible)
+        {
+            _settleGuardEngaged = false;
+            _settleStableSince = -1f;
+            return false;
+        }
+
+        if ((intent.GoalPos - _settleGoal).LengthSquared() > 16f * 16f)
+        {
+            _settleGoal = intent.GoalPos;
+            _settleGuardEngaged = false;
+            _settleStableSince = -1f;
+        }
+
+        Vector3 delta = bot.Origin - intent.GoalPos;
+        float horizDistSq = delta.X * delta.X + delta.Y * delta.Y;
+        float dz = MathF.Abs(delta.Z);
+        float horizSpeedSq = bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y;
+        bool hasThreat = intent.DangerUrgency > 0.25f;
+
+        if (_settleGuardEngaged)
+        {
+            if (!bot.OnGround || hasThreat
+                || horizDistSq > SettleExitRadius * SettleExitRadius
+                || dz > 64f)
+            {
+                _settleGuardEngaged = false;
+                _settleStableSince = -1f;
+                return false;
+            }
+            return true;
+        }
+
+        bool settledCriteria = bot.OnGround
+            && !hasThreat
+            && horizDistSq <= SettleInnerRadius * SettleInnerRadius
+            && dz <= 64f
+            && horizSpeedSq < SettleSpeedThreshold * SettleSpeedThreshold;
+
+        if (settledCriteria)
+        {
+            if (_settleStableSince < 0f)
+                _settleStableSince = now;
+            if (now - _settleStableSince >= SettleStableDuration)
+            {
+                _settleGuardEngaged = true;
+                return true;
+            }
+        }
+        else
+        {
+            _settleStableSince = -1f;
+        }
+        return false;
+    }
+
+    private static bool CanFireMovementWeapon(Player bot, in MoveIntent intent, float now, float thinkDt)
+    {
+        if (!intent.WeaponMovementAllowed)
+            return false;
+        WeaponSlotState st = bot.WeaponState(new WeaponSlot(0));
+        ReadWeaponSlotTiming(bot, now, out bool fireReady, out bool switchPending);
+        if (switchPending || st.Reloading)
+            return false;
+        if (!NeuralObservation.IsMovementWeapon(ActualEquippedWeapon(bot)))
+            return false;
+        return fireReady || (st.State == WeaponFireState.InUse && st.AttackFinished <= now + thinkDt);
+    }
+
+    private void ApplyMovementWeaponRequest(Player bot, in MoveIntent intent, NeuralLocomotor loco,
+        in MovementInput input, float now)
+    {
+        if (!intent.WeaponMovementAllowed)
+            return;
+        if (loco.RequestedWeapon() is not { } wanted || !bot.OwnedWeaponSet.Has(wanted))
+            return;
+
+        // Wave 7 F6: Start a movement commitment ONLY on a genuine weapon switch or newly accepted
+        // movement maneuver (never blindly refresh the commit deadline while switching or when already held).
+        Weapon? invWeapon = Inventory.CurrentWeapon(bot);
+        bool genuineSwitch = !ReferenceEquals(wanted, invWeapon);
+        bool newManeuver = !IsWeaponCommitActive(now) && (input.ButtonAttack1 || input.ButtonAttack2);
+
+        if (genuineSwitch)
+        {
+            ChosenWeapon = wanted;
+            Inventory.SwitchWeapon(bot, wanted);
+            _neuralWeaponCommitUntil = now + WeaponCommitDuration;
+        }
+        else if (newManeuver)
+        {
+            _neuralWeaponCommitUntil = now + WeaponCommitDuration;
+        }
     }
 
     /// <summary>
@@ -140,8 +345,12 @@ public sealed partial class BotBrain
 
         Vector3 finalGoal = Nav.FinalGoal ?? bot.Origin;
 
-        // Reached the final destination: clear route and force a fresh strategy rating immediately.
-        if ((bot.Origin - finalGoal).LengthSquared() <= 64f * 64f)
+        // Wave 7 F9: Stop/Hold goals (directed HERE markers, defensive holds) stay active through 64 qu so
+        // the bot settles smoothly into the 32 qu inner radius instead of discarding the goal at 48-64 qu.
+        bool isStopGoal = DirectedGoalProvider is not null || Nav.StopMovingTimeout > now;
+
+        // Reached a pass-through final destination: clear route and force a fresh strategy rating immediately.
+        if (!isStopGoal && (bot.Origin - finalGoal).LengthSquared() <= SettleExitRadius * SettleExitRadius)
         {
             Nav.ClearRoute();
             _strategyForced = true;
@@ -150,7 +359,7 @@ public sealed partial class BotBrain
             return;
         }
 
-        if (Nav.StopMovingTimeout > now)
+        if (isStopGoal || Nav.StopMovingTimeout > now)
             return;
 
         if ((_neuralProgressGoal - finalGoal).LengthSquared() > 64f * 64f)
@@ -299,29 +508,63 @@ public sealed partial class BotBrain
             };
             ovIntent = IntentOverride(ovIntent);
 
-            MovementInput ovInput = loco.Think(bot, ovIntent, svc.Field, svc.Features,
-                Aim.ViewAngles, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"));
+            bool ovSettled = UpdateSettleGuard(bot, in ovIntent, now);
+            bool ovExpertAim = ovIntent.AimRequired && ExpertAimOwnershipEnabled;
+            Vector3 ovPreTurnView = Aim.ViewAngles;
+            Vector3? ovViewOverride = null;
 
-            bool ovWeaponRequested = false;
-            if (ovIntent.WeaponMovementAllowed && loco.RequestedWeapon() is { } ovWanted
-                && bot.OwnedWeaponSet.Has(ovWanted))
+            if (ovExpertAim)
             {
-                ovWeaponRequested = true;
-                _neuralWeaponCommitUntil = now + WeaponCommitDuration;
-                if (!ReferenceEquals(ovWanted, Inventory.CurrentWeapon(bot)))
-                {
-                    ChosenWeapon = ovWanted;
-                    Inventory.SwitchWeapon(bot, ovWanted);
-                }
+                ovIntent.WeaponMovementAllowed = false;
+                Aim.TurnTowardDesired(ovIntent.RequiredAimAngles, Skill, hasEnemy: true, deltaTOverride: thinkDt);
+                ovViewOverride = Aim.ViewAngles;
+                LastControlMode = NeuralControlMode.CombatTracking;
+            }
+            else if (ovSettled)
+            {
+                ovIntent.WeaponMovementAllowed = false;
+                ovViewOverride = Aim.ViewAngles;
+                LastControlMode = NeuralControlMode.SettledHold;
+            }
+            else
+            {
+                LastControlMode = NeuralControlMode.FreeTraversal;
             }
 
+            MovementInput ovInput = loco.Think(bot, ovIntent, svc.Field, svc.Features,
+                ovPreTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
+                finalViewOverride: ovViewOverride);
+
             Aim.ViewAngles = ovInput.ViewAngles;
+
+            if (ovSettled)
+            {
+                SettleGuardEngagedThinks++;
+                NeuralAction raw = loco.RawRequestedAction;
+                if (raw.MoveForward != 0f || raw.MoveRight != 0f || raw.Jump
+                    || MathF.Abs(raw.YawDelta) > 0.1f || MathF.Abs(raw.PitchDelta) > 0.1f
+                    || raw.Attack1 || raw.Attack2 || raw.WeaponSelect >= 0)
+                {
+                    SettleGuardInterventions++;
+                }
+                _jumpTime = float.NegativeInfinity;
+                bool holdCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
+                return Emit(bot, Vector3.Zero, jump: false, crouch: holdCrouch, attack: false, attack2: false, dt);
+            }
+
+            ApplyMovementWeaponRequest(bot, in ovIntent, loco, in ovInput, now);
+
             bool ovAttack1 = false, ovAttack2 = false;
-            if (ovIntent.WeaponMovementAllowed
-                && (NeuralObservation.IsMovementWeapon(Inventory.CurrentWeapon(bot)) || ovWeaponRequested))
+            if (CanFireMovementWeapon(bot, in ovIntent, now, thinkDt))
             {
                 ovAttack1 = ovInput.ButtonAttack1;
                 ovAttack2 = ovInput.ButtonAttack2;
+            }
+
+            if (Cvars.Bool("bot_nofire") || Cvars.Bool("_independent_players"))
+            {
+                ovAttack1 = false;
+                ovAttack2 = false;
             }
 
             bool ovJump = ovInput.ButtonJump || jumpHeld;
@@ -330,17 +573,20 @@ public sealed partial class BotBrain
             if (ovAttack1 || ovAttack2)
             {
                 _lastAttackTime = now;
-                LastFiredWeapon = ChosenWeapon;
+                LastFiredWeapon = ActualEquippedWeapon(bot) ?? ChosenWeapon;
             }
 
             return Emit(bot, ovInput.MoveValues, ovJump, ovInput.ButtonCrouch, ovAttack1, ovAttack2, dt);
         }
 
-        // ---- 1. geodesic no-progress watchdog (live play) ----
-        UpdateNeuralGoalProgress(bot, now);
+        // ---- 1. geodesic no-progress watchdog (live play; skipped when scenario drives destination) ----
+        if (ScenarioDestinationProvider is null)
+            UpdateNeuralGoalProgress(bot, now);
 
         // ---- 2. where combat wants the crosshair, and may it shoot ----
         ReadWeaponSlotTiming(bot, now, out bool fireReady, out bool switchPending);
+        bool directedStop = DirectedGoalProvider is not null;
+        bool navStop = directedStop || Nav.StopMovingTimeout > now;
         var intent = new MoveIntent
         {
             WeaponMovementAllowed = true,
@@ -350,11 +596,15 @@ public sealed partial class BotBrain
             WeaponFireReady = fireReady,
             WeaponSwitchPending = switchPending,
             GoalVelocity = Nav.GoalEntity is { IsFreed: false } ge ? ge.Velocity : Vector3.Zero,
-            StopAtGoal = DirectedGoalProvider is not null || Nav.StopMovingTimeout > now,
+            StopAtGoal = navStop,
+            ArrivalMode = directedStop ? ArrivalSemantic.Hold
+                : (Nav.StopMovingTimeout > now ? ArrivalSemantic.Stop : ArrivalSemantic.PassThrough),
             WeaponCommitActive = now < _neuralWeaponCommitUntil,
         };
 
-        Entity? enemy = bot.Enemy is { IsFreed: false } ? bot.Enemy : null;
+        Entity? enemy = bot.Enemy is { IsFreed: false } eCandidate && ShouldAttack(bot, eCandidate)
+            ? eCandidate : null;
+        bool expertAimOwnership = ExpertAimOwnershipEnabled;
         Aim.UpdateShotVectors(bot.Origin);
         if (now >= _aimTime)
             _aimTime = now + AimInterval;
@@ -362,6 +612,7 @@ public sealed partial class BotBrain
         Vector3 fireDir = Vector3.Zero;
         float maxDev = 0f;
         bool losClear = false;
+        bool combatTracking = false;
 
         if (enemy is not null)
         {
@@ -377,17 +628,27 @@ public sealed partial class BotBrain
                 fireDir = Aim.BallisticArc(lead, shotSpeed, ProjectileGravity());
 
             maxDev = Aim.MaxFireDeviation(lead, Skill, ChosenWeapon?.BotAimAccurate() ?? true);
+            // Execute ComputeDesiredAngles ONCE per think (Wave 7 F4).
             intent.RequiredAimAngles = Aim.ComputeDesiredAngles(fireDir, Skill, now, hasEnemy: true);
             intent.AimRequired = true;
             losClear = lobbed || LineOfFireClear(enemyCenter, enemy);
             intent.AimWeight = losClear ? 1f : 0.35f;
-            intent.WeaponMovementAllowed = !losClear;
 
-            // Combat has a clear shot: drop any movement-weapon commit so ChooseWeapon can reclaim immediately.
-            if (losClear)
+            if (expertAimOwnership)
             {
+                combatTracking = true;
+                intent.WeaponMovementAllowed = false;
                 _neuralWeaponCommitUntil = 0f;
                 intent.WeaponCommitActive = false;
+            }
+            else
+            {
+                intent.WeaponMovementAllowed = !losClear;
+                if (losClear)
+                {
+                    _neuralWeaponCommitUntil = 0f;
+                    intent.WeaponCommitActive = false;
+                }
             }
         }
         else
@@ -396,7 +657,7 @@ public sealed partial class BotBrain
             intent.AimWeight = 0f;
             intent.WeaponMovementAllowed = DirectedGoalProvider is null
                 || Cvars.Bool("bot_directed_weapon_movement");
-            if (DirectedGoalProvider is null)
+            if (DirectedGoalProvider is null && ScenarioDestinationProvider is null)
                 IdleReload(bot, now);
         }
 
@@ -406,99 +667,228 @@ public sealed partial class BotBrain
         // ---- 2b. live tactical danger perception ----
         SampleLiveDanger(bot, svc.Features, out intent.DangerDir, out intent.DangerUrgency, out intent.DangerTimeToImpact);
 
-        // ---- 3. the destination ----
-        Vector3 goal = Nav.FinalGoal ?? bot.Origin;
-        intent.GoalPos = goal;
-        intent.GoalEntity = Nav.GoalEntity;
-        NavDistanceField? route = svc.Field is { } fieldForRoute ? RouteFor(fieldForRoute, goal, now) : null;
-        intent.Route = route;
-        intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
+        // ---- 3. the destination (live tactician, expert route plan, or scenario provider) ----
+        if (ScenarioDestinationProvider is not null)
+        {
+            bool savedAimRequired = intent.AimRequired;
+            Vector3 savedRequiredAim = intent.RequiredAimAngles;
+            float savedAimWeight = intent.AimWeight;
+            bool savedCombatWeaponDeny = combatTracking || (enemy is not null && losClear)
+                || Vitality(bot) <= WeaponMovementMinHealth;
+
+            intent = ScenarioDestinationProvider(intent);
+
+            // Preserve live expert combat aim and combat weapon denials over scenario defaults.
+            if (savedAimRequired)
+            {
+                intent.AimRequired = true;
+                intent.RequiredAimAngles = savedRequiredAim;
+                intent.AimWeight = savedAimWeight;
+            }
+            if (savedCombatWeaponDeny)
+                intent.WeaponMovementAllowed = false;
+        }
+        else if (NeuralPlan is { HasCurrent: true } plan)
+        {
+            RouteLeg curLeg = plan.Current;
+            intent.GoalPos = curLeg.GoalPos;
+            intent.GoalEntity = curLeg.GoalEntity;
+            intent.ArrivalMode = curLeg.Arrival;
+            intent.StopAtGoal = curLeg.Arrival != ArrivalSemantic.PassThrough;
+
+            NavDistanceField? route = plan.CurrentField
+                ?? (svc.Field is { } fieldForPlan ? RouteFor(fieldForPlan, curLeg.GoalPos, now) : null);
+            NavDistanceField? nextRoute = plan.LookaheadNextField;
+            intent.Route = route;
+            intent.NextRoute = nextRoute;
+            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
+            PopulateLiveCorridor(bot.Origin, curLeg.GoalPos, route, nextRoute, ref intent);
+            intent.Urgency = curLeg.Arrival == ArrivalSemantic.Hold ? 0f : ResolveUrgency(enemy);
+        }
+        else
+        {
+            bool hasGoal = Nav.HasGoal || directedStop;
+            Vector3 goal = Nav.FinalGoal ?? (directedStop ? _directedGoal : bot.Origin);
+            intent.GoalPos = goal;
+            intent.GoalEntity = Nav.GoalEntity;
+            NavDistanceField? route = hasGoal && svc.Field is { } fieldForRoute ? RouteFor(fieldForRoute, goal, now) : null;
+            intent.Route = route;
+            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
+            PopulateLiveCorridor(bot.Origin, goal, route, nextRoute: null, ref intent);
+
+            if (!hasGoal)
+            {
+                // Wave 7 §5 fix: goalless bots must hold calm with Urgency=0 and movement weapons off,
+                // never firing rockets or bouncing in place at urgency 0.45.
+                intent.Urgency = 0f;
+                intent.StopAtGoal = true;
+                intent.ArrivalMode = ArrivalSemantic.Hold;
+                intent.WeaponMovementAllowed = false;
+            }
+            else if (directedStop)
+            {
+                float dGoal = MathF.Sqrt(
+                    (bot.Origin.X - goal.X) * (bot.Origin.X - goal.X)
+                    + (bot.Origin.Y - goal.Y) * (bot.Origin.Y - goal.Y));
+                intent.Urgency = dGoal <= SettleInnerRadius ? 0f : Math.Clamp(dGoal / 256f, 0.1f, 0.85f);
+            }
+            else
+            {
+                intent.Urgency = ResolveUrgency(enemy);
+            }
+        }
+
+        // ---- 3b. Resolve exclusive control mode & final camera BEFORE policy projection (F4, F5, F9) ----
+        bool settled = UpdateSettleGuard(bot, in intent, now);
+        Vector3 preTurnView = Aim.ViewAngles;
+        Vector3? finalViewOverride = null;
+
+        if (combatTracking)
+        {
+            // Expert owns view angles and combat weapon; turn ONE skill step toward RequiredAimAngles.
+            Aim.TurnTowardDesired(intent.RequiredAimAngles, Skill, hasEnemy: true);
+            finalViewOverride = Aim.ViewAngles;
+            intent.WeaponMovementAllowed = false;
+            LastControlMode = settled ? NeuralControlMode.SettledHold : NeuralControlMode.CombatTracking;
+        }
+        else if (settled)
+        {
+            // Settled hold: hold current view steady, deny movement weapons.
+            finalViewOverride = Aim.ViewAngles;
+            intent.WeaponMovementAllowed = false;
+            LastControlMode = NeuralControlMode.SettledHold;
+        }
+        else
+        {
+            LastControlMode = NeuralControlMode.FreeTraversal;
+        }
+
+        // ---- 4. run the policy (ToMoveValues projects into finalViewOverride when expert/guard owns view) ----
+        MovementInput input = loco.Think(bot, intent, svc.Field, svc.Features,
+            preTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
+            finalViewOverride: finalViewOverride);
+
+        // Adopt final view (identical to Aim.ViewAngles when expert/guard owned the camera; neural view otherwise).
+        Aim.ViewAngles = input.ViewAngles;
+
+        // ---- 5. policy movement-weapon request (only in FreeTraversal when permitted) ----
+        if (!combatTracking && !settled)
+            ApplyMovementWeaponRequest(bot, in intent, loco, in input, now);
+
+        // ---- 6. deterministic combat fire gate against the FINAL view ----
+        bool wantAttack = false, wantAttack2 = false;
+        if (enemy is not null)
+        {
+            Aim.ArmFireTimer(fireDir, bot.Origin, Skill, now, maxDev);
+            ReadWeaponSlotTiming(bot, now, out _, out bool combatSwitchPending);
+
+            // Suppress firing while dropping an outgoing weapon during a combat handoff (Wave 7 F6 / C4).
+            if (!combatSwitchPending)
+            {
+                wantAttack = losClear && Aim.ShouldFire(now);
+
+                if (wantAttack && ChosenWeapon is { } w)
+                {
+                    _botAimState.Random01 = (float)_rng.NextDouble();
+                    _botAimState.Actor = bot;
+                    if (w.BotWantsSecondary((enemy.Origin - bot.Origin).Length(), Skill, ref _botAimState))
+                    {
+                        wantAttack = false;
+                        wantAttack2 = true;
+                    }
+                }
+                if (ChosenWeapon is { } dw
+                    && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttack))
+                {
+                    wantAttack = false;
+                    wantAttack2 = true;
+                }
+                if (ChosenWeapon is { } fw && fw.BotForbidsFire((enemy.Origin - bot.Origin).Length(), Skill))
+                {
+                    wantAttack = false;
+                    wantAttack2 = false;
+                }
+            }
+        }
+
+        // ---- 7. movement-weapon fire gate on ACTUAL equipped slot & readiness (Wave 7 F6) ----
+        if (!combatTracking && !settled && CanFireMovementWeapon(bot, in intent, now, thinkDt))
+        {
+            wantAttack |= input.ButtonAttack1;
+            wantAttack2 |= input.ButtonAttack2;
+        }
+
+        // ---- 8. global fire prohibitions at FINAL command arbitration AFTER any movement-weapon OR (F6) ----
+        if (Cvars.Bool("bot_nofire") || Cvars.Bool("_independent_players"))
+        {
+            wantAttack = false;
+            wantAttack2 = false;
+        }
+
+        // ---- 9. settled hold posture enforcement (Wave 7 F9) ----
+        Vector3 finalMove = input.MoveValues;
+        bool finalJump;
+        bool finalCrouch;
+
+        if (settled)
+        {
+            SettleGuardEngagedThinks++;
+            NeuralAction raw = loco.RawRequestedAction;
+            if (raw.MoveForward != 0f || raw.MoveRight != 0f || raw.Jump
+                || (!combatTracking && (MathF.Abs(raw.YawDelta) > 0.1f || MathF.Abs(raw.PitchDelta) > 0.1f))
+                || raw.Attack1 || raw.Attack2 || raw.WeaponSelect >= 0)
+            {
+                SettleGuardInterventions++;
+            }
+
+            finalMove = Vector3.Zero;
+            _jumpTime = float.NegativeInfinity;
+            finalJump = false;
+            finalCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
+        }
+        else
+        {
+            finalJump = input.ButtonJump || jumpHeld;
+            if (input.ButtonJump)
+                _jumpTime = now;
+            finalCrouch = input.ButtonCrouch;
+        }
+
+        if (wantAttack || wantAttack2)
+        {
+            _lastAttackTime = now;
+            LastFiredWeapon = ActualEquippedWeapon(bot) ?? ChosenWeapon;
+        }
+
+        return Emit(bot, finalMove, finalJump, finalCrouch, wantAttack, wantAttack2, dt);
+    }
+
+    private void PopulateLiveCorridor(Vector3 origin, Vector3 goal, NavDistanceField? route,
+        NavDistanceField? nextRoute, ref MoveIntent intent)
+    {
         if (route is not null)
         {
-            intent.CorridorA = route.PointAlongRoute(bot.Origin, 320f);
-            intent.CorridorB = route.PointAlongRoute(intent.CorridorA, 320f);
+            if (nextRoute is not null)
+            {
+                route.SampleCompositeCorridorAndRibbon(
+                    origin, nextRoute, 320f, NeuralObservation.RouteSpacing,
+                    _liveRibbonPoints, _liveRibbonHazards,
+                    out intent.CorridorA, out intent.CorridorB, out intent.PrecomputedDistanceHere);
+                intent.PrecomputedRibbonPoints = _liveRibbonPoints;
+                intent.PrecomputedRibbonHazards = _liveRibbonHazards;
+                intent.HasPrecomputedDistanceHere = true;
+            }
+            else
+            {
+                intent.CorridorA = route.PointAlongRoute(origin, 320f);
+                intent.CorridorB = route.PointAlongRoute(intent.CorridorA, 320f);
+            }
         }
         else
         {
             intent.CorridorA = Nav.RouteNode(1, goal);
             intent.CorridorB = Nav.RouteNode(2, intent.CorridorA);
         }
-        intent.Urgency = ResolveUrgency(enemy);
-
-        // ---- 4. run the policy ----
-        MovementInput input = loco.Think(bot, intent, svc.Field, svc.Features,
-            Aim.ViewAngles, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"));
-
-        // ---- 5. the policy's weapon request ----
-        bool movementWeaponRequested = false;
-        if (intent.WeaponMovementAllowed && loco.RequestedWeapon() is { } wanted
-            && bot.OwnedWeaponSet.Has(wanted))
-        {
-            movementWeaponRequested = true;
-            _neuralWeaponCommitUntil = now + WeaponCommitDuration;
-            if (!ReferenceEquals(wanted, Inventory.CurrentWeapon(bot)))
-            {
-                ChosenWeapon = wanted;
-                Inventory.SwitchWeapon(bot, wanted);
-            }
-        }
-
-        // ---- 6. adopt the policy's view, then run the deterministic fire gate against it ----
-        Aim.ViewAngles = input.ViewAngles;
-        bool wantAttack = false, wantAttack2 = false;
-        if (enemy is not null)
-        {
-            Aim.ArmFireTimer(fireDir, bot.Origin, Skill, now, maxDev);
-            wantAttack = losClear && Aim.ShouldFire(now);
-
-            if (wantAttack && ChosenWeapon is { } w)
-            {
-                _botAimState.Random01 = (float)_rng.NextDouble();
-                _botAimState.Actor = bot;
-                if (w.BotWantsSecondary((enemy.Origin - bot.Origin).Length(), Skill, ref _botAimState))
-                {
-                    wantAttack = false;
-                    wantAttack2 = true;
-                }
-            }
-            if (ChosenWeapon is { } dw
-                && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttack))
-            {
-                wantAttack = false;
-                wantAttack2 = true;
-            }
-            if (Cvars.Bool("bot_nofire") || Cvars.Bool("_independent_players"))
-            {
-                wantAttack = false;
-                wantAttack2 = false;
-            }
-            if (ChosenWeapon is { } fw && fw.BotForbidsFire((enemy.Origin - bot.Origin).Length(), Skill))
-            {
-                wantAttack = false;
-                wantAttack2 = false;
-            }
-        }
-
-        // Guard movement attacks: only pass through policy trigger presses when the currently held weapon
-        // is actually one of NeuralObservation.MovementWeapons (or a movement weapon switch was requested),
-        // preventing accidental floor-firing of a leftover combat gun (e.g. Vortex) when combat releases permit.
-        if (intent.WeaponMovementAllowed
-            && (NeuralObservation.IsMovementWeapon(Inventory.CurrentWeapon(bot)) || movementWeaponRequested))
-        {
-            wantAttack |= input.ButtonAttack1;
-            wantAttack2 |= input.ButtonAttack2;
-        }
-
-        bool jump = input.ButtonJump || jumpHeld;
-        if (input.ButtonJump)
-            _jumpTime = now;
-        if (wantAttack || wantAttack2)
-        {
-            _lastAttackTime = now;
-            LastFiredWeapon = ChosenWeapon;
-        }
-
-        return Emit(bot, input.MoveValues, jump, input.ButtonCrouch, wantAttack, wantAttack2, dt);
     }
 
     private bool LineOfFireClear(Vector3 enemyCenter, Entity enemy)

@@ -432,8 +432,9 @@ public static class Program
         var scratch = new PolicyNetwork.Scratch(net);
         var refScratch = new PolicyNetwork.Scratch(net);
 
-        // Verify SIMD vs scalar reference accuracy over a multi-step sequence.
+        // Verify SIMD vs scalar reference accuracy over a multi-step sequence (logits AND hidden state).
         float maxDrift = 0f;
+        float maxHDrift = 0f;
         int paritySteps = net.IsRecurrent ? 16 : 1;
         for (int s = 0; s < paritySteps; s++)
         {
@@ -442,10 +443,17 @@ public static class Program
             net.EvaluateScalarReference(obs, refScratch, refOutput);
             for (int k = 0; k < output.Length; k++)
                 maxDrift = MathF.Max(maxDrift, MathF.Abs(output[k] - refOutput[k]));
+            if (net.IsRecurrent)
+            {
+                ReadOnlySpan<float> hSimd = scratch.HiddenState;
+                ReadOnlySpan<float> hRef = refScratch.HiddenState;
+                for (int k = 0; k < hSimd.Length; k++)
+                    maxHDrift = MathF.Max(maxHDrift, MathF.Abs(hSimd[k] - hRef[k]));
+            }
         }
-        if (maxDrift >= 1e-5f)
+        if (maxDrift >= 1e-5f || maxHDrift >= 1e-5f)
         {
-            Console.Error.WriteLine($"[verify] FAILED: SIMD vs scalar reference drift {maxDrift:E2} >= 1e-5");
+            Console.Error.WriteLine($"[verify] FAILED: SIMD vs scalar reference drift logits={maxDrift:E2} h={maxHDrift:E2} >= 1e-5");
             return 1;
         }
 
@@ -1158,6 +1166,16 @@ public static class Program
                 if (PolicyExternal)
                 {
                     error = "--eval-held-out requires in-locomotor --bench --policy (cannot be combined with --policy-external)";
+                    return false;
+                }
+                if (string.IsNullOrWhiteSpace(DataRoot))
+                {
+                    error = "--eval-held-out requires --data DIR pointing to real-map content";
+                    return false;
+                }
+                if (!TrainingEnv.StageUsesRealMaps((CourseGenerator.Stage)Stage))
+                {
+                    error = $"--eval-held-out requires a real-map stage (got {Stage})";
                     return false;
                 }
             }

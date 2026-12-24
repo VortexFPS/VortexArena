@@ -855,7 +855,7 @@ public sealed class BotPopulation
     {
         ApplyPreferredModel(p);
         if (BrainOf(p) is { } brain)
-            brain.ResetForNewEpisode(_world.Time);
+            brain.ResetForNewEpisode(_world.Time, clearSuspension: false);
     }
 
     /// <summary>QC bot_think's movement holds: the pre-match countdown + the campaign "wait for the player".</summary>

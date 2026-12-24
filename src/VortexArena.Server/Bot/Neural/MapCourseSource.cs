@@ -139,6 +139,19 @@ public sealed class MapCourseSource
     /// EVAL ONLY (<c>--bench --policy --eval-held-out</c>): allow benchmarking trained policies on
     /// <see cref="HeldOut"/> unseen maps while keeping all training runs strictly barred from them.
     /// </param>
+    /// <summary>True when <paramref name="name"/> is a plain single-segment map stem (no path separators or traversal).</summary>
+    private static bool IsValidMapBasename(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        if (name == "." || name == "..") return false;
+        foreach (char c in name)
+        {
+            if (c == '/' || c == '\\' || c == ':' || c == '\0' || char.IsControl(c))
+                return false;
+        }
+        return !name.Contains("..", StringComparison.Ordinal);
+    }
+
     public MapCourseSource(string dataRoot, string mapList = "", bool allowHeldOutForEvalOnly = false)
     {
         _dataRoot = dataRoot;
@@ -151,8 +164,20 @@ public sealed class MapCourseSource
             ? mapList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             : (allowHeldOutForEvalOnly ? HeldOut : DiscoverInstalledMaps());
 
-        foreach (string m in candidates)
+        foreach (string raw in candidates)
         {
+            string m = raw.Trim();
+            if (!IsValidMapBasename(m))
+            {
+                Log?.Invoke($"[maps] rejecting non-basename map name '{m}'");
+                continue;
+            }
+            bool isHeldOut = HeldOut.Contains(m, StringComparer.OrdinalIgnoreCase);
+            if (allowHeldOutForEvalOnly && !isHeldOut)
+            {
+                Log?.Invoke($"[maps] EVAL HELD-OUT: skipping non-held-out map {m}");
+                continue;
+            }
             if (Excluded.Contains(m, StringComparer.OrdinalIgnoreCase))
             {
                 if (!explicitMapList)
@@ -162,7 +187,7 @@ public sealed class MapCourseSource
                 }
                 Log?.Invoke($"[maps] WARNING: explicitly testing excluded map {m}");
             }
-            if (HeldOut.Contains(m, StringComparer.OrdinalIgnoreCase))
+            if (isHeldOut)
             {
                 if (!allowHeldOutForEvalOnly)
                 {
@@ -206,6 +231,14 @@ public sealed class MapCourseSource
     /// </summary>
     public PreparedMap? Prepare(string name)
     {
+        if (!IsValidMapBasename(name))
+            throw new InvalidOperationException($"invalid map name '{name}' (must be a plain basename)");
+        bool isHeldOut = HeldOut.Contains(name, StringComparer.OrdinalIgnoreCase);
+        if (!IncludesHeldOutForEval && isHeldOut)
+            throw new InvalidOperationException($"map '{name}' is held out for evaluation and cannot be prepared in training mode");
+        if (IncludesHeldOutForEval && !isHeldOut)
+            throw new InvalidOperationException($"map '{name}' is not in the held-out evaluation split");
+
         if (_prepared.TryGetValue(name, out PreparedMap? cached))
         {
             Touch(name);

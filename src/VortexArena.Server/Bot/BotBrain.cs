@@ -449,7 +449,7 @@ public sealed partial class BotBrain
     }
 
     /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>
-    internal void ResetForNewEpisode(float now)
+    internal void ResetForNewEpisode(float now, bool clearSuspension = true)
     {
         ResetNeuralCadence();
         _jumpTime = float.NegativeInfinity;
@@ -459,7 +459,8 @@ public sealed partial class BotBrain
         _neuralNoProgressSince = 0f;
         _lastAttackTime = 0f;
         LastInput = default;
-        NeuralSuspended = false;
+        if (clearSuspension)
+            NeuralSuspended = false;
         Locomotor?.Reset(Bot, now);
     }
 
@@ -606,7 +607,7 @@ public sealed partial class BotBrain
             // Zero per-life neural latches and GRU hidden state immediately on death (without disturbing
             // classic HavocBot's _nextThink throttle when no neural locomotor is attached).
             if (Locomotor is not null)
-                ResetForNewEpisode(now);
+                ResetForNewEpisode(now, clearSuspension: false);
             // QC: jump must be RELEASED for a frame (DEAD_DYING) so PlayerThink sees the keydown edge, then
             // PRESSED while DEAD_DEAD — that's how a bot asks to respawn through the same DEAD_* machine.
             bool jump = bot.DeadState == DeadFlag.Dead;

@@ -70,7 +70,7 @@ public static class PolicyCatalog
                         : meta.LastRate ?? meta.KeeperRate ?? meta.BestRate;
                     double? time = isBest
                         ? meta.BestTime
-                        : meta.LastTime ?? meta.BestTime;
+                        : (meta.StateHasLastRate ? meta.LastTime : (meta.LastTime ?? meta.BestTime));
                     string full = info.FullName;
                     found[full] = new Entry(full, meta.Run ?? new DirectoryInfo(dir).Name, artifact,
                         meta.Stage, meta.StageSteps, meta.Update, rate, time, meta.Phase ?? "", info.LastWriteTimeUtc,

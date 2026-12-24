@@ -302,9 +302,15 @@ public sealed class TrainingEnv
     /// <summary>Build a fresh course (or reuse the current real-map world in-place), spawn/reset the roster, and write opening observations.</summary>
     public void Reset(Span<float> observations)
     {
-        if (_cfg.AllowHeldOutForEvalOnly && _evalPolicy is null)
-            throw new InvalidOperationException(
-                "AllowHeldOutForEvalOnly is strictly permitted only with an evaluation policy (SetEvalPolicy), never in training mode.");
+        if (_cfg.AllowHeldOutForEvalOnly)
+        {
+            if (_evalPolicy is null)
+                throw new InvalidOperationException(
+                    "AllowHeldOutForEvalOnly is strictly permitted only with an evaluation policy (SetEvalPolicy), never in training mode.");
+            if (!StageUsesRealMaps(_cfg.Stage) || string.IsNullOrWhiteSpace(_cfg.DataRoot))
+                throw new InvalidOperationException(
+                    "AllowHeldOutForEvalOnly requires a real-map stage and a valid DataRoot.");
+        }
 
         _episodeIndex++;
         ClearCycleStats();
@@ -1131,6 +1137,8 @@ public sealed class TrainingEnv
                     dones[i] = (byte)(terminal ? 1 : 0);
                     truncated[i] = (byte)(cut ? 1 : 0);
                     a.Done = true;
+                    if (a.Player.IsDead || a.Player.Health <= 0f)
+                        a.Brain.ResetForNewEpisode(_world.Time, clearSuspension: false);
                     a.Brain.NeuralSuspended = true;
                     RecordCompletedAgent(a);
                     LogReachIfNeeded(a);

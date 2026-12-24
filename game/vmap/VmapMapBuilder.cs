@@ -1597,7 +1597,7 @@ public static partial class VmapMapBuilder
 
     private static bool ShouldRetainVertexTangents()
         => EditorLightBake.Deferred
-           || EditorLightBake.BakeRunning
+           || EditorLightBake.BakeBusy
            || RecolorRemaining > 0
            || (_uploadSampledBakeGen is int sampledGen
                && EditorLightBake.CacheReady
@@ -1605,7 +1605,7 @@ public static partial class VmapMapBuilder
 
     private static void ReleaseIdleTangents(IReadOnlyList<((int X, int Y, int Z) Key, CellPart Part)> entries, int startIndex = 0)
     {
-        if (EditorLightBake.Deferred || EditorLightBake.BakeRunning)
+        if (EditorLightBake.Deferred || EditorLightBake.BakeBusy)
             return;
         for (int i = startIndex; i < entries.Count; i++)
             foreach (CellSurface cell in entries[i].Part.Cells)
@@ -3169,10 +3169,10 @@ public static partial class VmapMapBuilder
             _cutSource = null;
         }
 
-        /// <summary>Drop retained vertex tangents when no deferred bake or recolor needs them.</summary>
+        /// <summary>Drop retained vertex tangents when no deferred bake, pending bake result, or recolor needs them.</summary>
         public void ReleaseTangentsIfIdle()
         {
-            if (LightmapAtlasPage < 0 && !EditorLightBake.Deferred && !EditorLightBake.BakeRunning)
+            if (LightmapAtlasPage < 0 && !EditorLightBake.Deferred && !EditorLightBake.BakeBusy)
                 _tangents = null;
         }
 
@@ -3182,7 +3182,7 @@ public static partial class VmapMapBuilder
             if (ShadeNormals.Count > 0) { ShadeNormals.Clear(); ShadeNormals.TrimExcess(); }
             if (Dirt.Count > 0) { Dirt.Clear(); Dirt.TrimExcess(); }
             if (PerVertexAlbedos is not null) { PerVertexAlbedos.Clear(); PerVertexAlbedos = null; }
-            if (LightmapAtlasPage < 0 && !EditorLightBake.BakeRunning)
+            if (LightmapAtlasPage < 0 && !EditorLightBake.BakeBusy)
                 _tangents = null;
         }
 

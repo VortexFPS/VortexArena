@@ -22,7 +22,7 @@ public partial class LiquidRoot : Node3D
 
     public override void _Notification(int what)
     {
-        if (what == NotificationPredelete && _ownedMaterials.Count > 0)
+        if (what == NotificationPredelete)
         {
             VmapLiquids.UntrackVolumeMaterials(this, _ownedMaterials);
             _ownedMaterials.Clear();

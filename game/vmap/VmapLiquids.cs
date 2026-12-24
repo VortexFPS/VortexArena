@@ -130,9 +130,9 @@ public static partial class VmapLiquids
         out List<LiquidPool> pools)
     {
         pools = LiquidPool.Find(doc);
+        SetFalls(assets, surfaces);
         if (pools.Count == 0) return null;
         var root = new LiquidRoot { Name = "Liquids" };
-        SetFalls(assets, surfaces);
 
         foreach (LiquidPool pool in pools)
         {

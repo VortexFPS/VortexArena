@@ -148,7 +148,13 @@ public static class WarpzoneTrace
     /// <c>TraceService.SetWarpzoneManager</c> (after the map's zones link), cleared between maps. Null on a
     /// non-warpzone world / a test that never wired one, in which case every warpzone-aware trace is a plain trace.
     /// </summary>
-    public static WarpzoneManager? AmbientManager;
+    public static WarpzoneManager? AmbientManager
+    {
+        get => PredictionContext.Current is { } prediction ? prediction.Warpzones : _ambientManager;
+        set => _ambientManager = value;
+    }
+
+    private static WarpzoneManager? _ambientManager;
 
     // =============================================================================================
     //  ITraceService extension surface — the call sites in WeaponFiring/WeaponSplash use these.

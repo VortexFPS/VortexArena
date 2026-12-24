@@ -366,7 +366,8 @@ public sealed class Crylink : Weapon
     private sealed record GroupInfo(List<Entity> Spikes, Entity Owner, ModeBalance Bal, bool Secondary, string DeathType);
 
     // Active link groups keyed by their head spike (the C# successor to the QC queuenext/queueprev ring).
-    private readonly Dictionary<Entity, GroupInfo> _groups = new();
+    // Concurrent because this weapon object is shared by a threaded listen server and its predicting client.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Entity, GroupInfo> _groups = new();
 
     /// <summary>
     /// Port of W_Crylink_LinkJoin (crylink.qc): retarget every live spike in the group so they converge on
@@ -377,8 +378,7 @@ public sealed class Crylink : Weapon
     /// </summary>
     private (Vector3 origin, float time) LinkJoin(Entity head, float jspeed)
     {
-        if (!_groups.TryGetValue(head, out var info)) return (head.Origin, 0f);
-        _groups.Remove(head);
+        if (!_groups.TryRemove(head, out var info)) return (head.Origin, 0f);
         var group = info.Spikes;
         group.RemoveAll(e => e.IsFreed);
 
@@ -572,7 +572,7 @@ public sealed class Crylink : Weapon
     {
         group.Remove(e);
         // If this was a registered group head, drop the registration.
-        if (_groups.ContainsKey(e)) _groups.Remove(e);
+        _groups.TryRemove(e, out _);
     }
 
     // METHOD(Crylink, wr_checkammo1) — crylink.qc. The wait-release guard ("don't run out of ammo and switch

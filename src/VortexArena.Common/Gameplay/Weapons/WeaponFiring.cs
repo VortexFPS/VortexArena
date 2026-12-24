@@ -120,7 +120,9 @@ public static class WeaponFiring
     /// <summary>The firing actor's preferred gun alignment, clamped as QC <c>W_GunAlign</c> does (out of 1..4 → 3).</summary>
     public static int GunAlignFor(Entity actor)
     {
-        int algn = GunAlignProvider?.Invoke(actor) ?? 3;
+        int algn = PredictionContext.Current is { } prediction
+            ? prediction.GunAlign
+            : GunAlignProvider?.Invoke(actor) ?? 3;
         return algn is < 1 or > 4 ? 3 : algn;
     }
 
@@ -1190,6 +1192,8 @@ public static class WeaponFiring
     {
         if (Api.Services is null)
             return 1f;
+        if (PredictionContext.Current is { } prediction)
+            return prediction.SpeedFactor; // the server's result, mutators included
 
         const string cvar = "g_weaponspeedfactor";
         float factor = string.IsNullOrEmpty(Api.Cvars.GetString(cvar)) ? 1f : Api.Cvars.GetFloat(cvar);

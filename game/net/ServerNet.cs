@@ -312,6 +312,8 @@ public sealed class ServerNet : IDisposable
 
         /// <summary>The movevars hash last sent to this client (re-send the block only when the physics changes).</summary>
         public uint LastMoveVarsHash;
+        /// <summary>Hash of the weapon settings this client last received (<see cref="WeaponBalanceBlock"/>); 0 = none.</summary>
+        public uint LastWeaponBalanceHash;
 
         /// <summary>The hash of the preset-RESOLVED movevar vector last sent to this client (v7, T54 —
         /// g_physics_clientselect). 0 = no per-client override outstanding; when a peer's resolved physics stops
@@ -929,6 +931,7 @@ public sealed class ServerNet : IDisposable
         BroadcastSnapshots();
         SendChangedServerFlags();
         SendChangedWeather();
+        SendChangedWeaponBalance();
         SendScoreboardIgnores();
         SendMinigameState(); // [T38] push per-peer minigame session snapshots (reliable channel)
         SendMatchState();    // global match clock (GAMESTARTTIME/TIMELIMIT/warmup) → TIMER panel
@@ -2024,6 +2027,38 @@ public sealed class ServerNet : IDisposable
             _scratchWriter.Reset();
             _scratchWriter.WriteByte((byte)NetControl.Weather);
             WeatherWire.Write(_scratchWriter, order);
+            SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+    }
+
+    private int _weaponBalanceVersion = -1;
+    private uint _weaponBalanceHash;
+    private byte[] _weaponBalancePacked = System.Array.Empty<byte>();
+
+    /// <summary>Send the weapon settings to every client whose copy is missing or out of date.</summary>
+    private void SendChangedWeaponBalance()
+    {
+        int version = _world.WeaponSettingsVersion;
+        if (version != _weaponBalanceVersion)
+        {
+            _weaponBalanceVersion = version;
+            string text = WeaponBalanceBlock.Capture(_world.Services.CvarsImpl.Names, _world.Services.Cvars);
+            uint hash = WeaponBalanceBlock.Hash(text);
+            if (hash != _weaponBalanceHash)
+            {
+                _weaponBalanceHash = hash;
+                _weaponBalancePacked = WeaponBalanceBlock.Pack(text);
+            }
+        }
+
+        foreach (PeerState peer in _peers.Values)
+        {
+            if (!peer.Accepted || peer.LastWeaponBalanceHash == _weaponBalanceHash)
+                continue;
+            peer.LastWeaponBalanceHash = _weaponBalanceHash;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.WeaponBalance);
+            _scratchWriter.WriteBytes(_weaponBalancePacked);
             SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
     }

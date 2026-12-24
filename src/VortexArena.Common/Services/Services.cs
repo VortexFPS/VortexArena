@@ -334,6 +334,9 @@ public static class Api
     /// <summary>S5: clear this thread's facade override (revert to the process-wide ambient on THIS thread).</summary>
     public static void ClearThreadServices() => _threadOverride = null;
 
+    /// <summary>This thread's override, or null when it reads the process-wide value (so a caller can put it back).</summary>
+    internal static IEngineServices? ThreadServices => _threadOverride;
+
     public static ITraceService Trace => Services.Trace;
     public static IEntityService Entities => Services.Entities;
     public static ICvarService Cvars => Services.Cvars;

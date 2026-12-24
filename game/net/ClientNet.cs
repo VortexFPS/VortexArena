@@ -554,6 +554,10 @@ public sealed class ClientNet : IDisposable
     //  Per-frame drive
     // =====================================================================================
 
+    /// <summary>Set the bad-network simulator (net_sim_*): added round trip and random extra in ms, share of packets lost.</summary>
+    public void ConfigureSimulator(float latencyMs, float jitterMs, float loss)
+        => _transport.ConfigureSimulator(latencyMs, jitterMs, loss);
+
     private ulong _nextPausedPing;
 
     /// <summary>
@@ -838,6 +842,10 @@ public sealed class ClientNet : IDisposable
                 if (Accepted && WeatherWire.Read(ref r) is { } weather)
                     Weather = weather;
                 break;
+            case NetControl.WeaponBalance:
+                if (Accepted)
+                    HandleWeaponBalance(ref r);
+                break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.ModFrame: HandleModFrame(data); break;
             case NetControl.JoinNotice:
@@ -1080,6 +1088,29 @@ public sealed class ClientNet : IDisposable
         NexballMeterPeriod = nexballMeter;
         ServerMapVisualSuggestions = _mapVisualSubscription ? MapVisualSuggestionsWire.Read(ref r) : default;
         HasClientInit = true;
+    }
+
+    /// <summary>
+    /// True when this process also runs the server. Its weapon settings and weapon list are then already the
+    /// server's own, so the copy sent to clients is not laid over them.
+    /// </summary>
+    public bool SharesServerSettings { get; set; }
+
+    /// <summary>The server's weapon settings have arrived, so shots can be predicted with them.</summary>
+    public bool HasWeaponBalance { get; private set; }
+
+    private readonly WeaponBalanceOverlay _weaponBalance = new();
+
+    private void HandleWeaponBalance(ref BitReader r)
+    {
+        if (WeaponBalanceBlock.Unpack(r.ReadBytes(r.Remaining)) is not { } values)
+        {
+            GD.PrintErr("[ClientNet] rejected invalid weapon settings from the server");
+            return;
+        }
+        if (!SharesServerSettings)
+            _weaponBalance.Apply(Api.Cvars, values);
+        HasWeaponBalance = true;
     }
 
     // ---- end-of-match map / gametype vote ballot (S2C NetControl.MapVote) ----
@@ -2139,6 +2170,9 @@ public sealed class ClientNet : IDisposable
         // Drop the per-player physics override this session may have installed — it's session state, and a
         // later session (or a local GameDemo) must not predict with a stale preset.
         MovementParameters.PredictionOverride = null;
+        // Same for the server's weapon settings: put this player's own values back.
+        if (_weaponBalance.Active && Api.Services is not null)
+            _weaponBalance.Restore(Api.Cvars);
         // The connection is over: the server's mod stops and everything about this connection's offer is forgotten.
         OwnedModLayer()?.EndServerSession();
         _modSession = false;

@@ -45,8 +45,11 @@ public sealed class HookChain<TArgs> where TArgs : struct
     /// <summary>Expose the accumulated handler result to later handlers when it is part of the hook arguments.</summary>
     public bool Call(ref TArgs args, ref bool handled)
     {
-        // index loop avoids allocating an enumerator on the hot path
         var list = _handlers;
+        // Handlers hold the server's state, so a client that runs weapon code ahead of the server skips them.
+        if (list.Count == 0 || Gameplay.PredictionContext.Active)
+            return handled;
+        // index loop avoids allocating an enumerator on the hot path
         for (int i = 0; i < list.Count; i++)
             handled |= list[i].cb(ref args);
         return handled;

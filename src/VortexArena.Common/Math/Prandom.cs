@@ -29,6 +29,16 @@ public sealed class PrandomContext
         Next();
     }
 
+    /// <summary>
+    /// Seed for one shot. Unlike <see cref="Seed"/> it also forgets the spare Gaussian value, so what follows
+    /// depends on the seed alone and the server and the shooter's client draw the same spread.
+    /// </summary>
+    public void SeedShot(uint seed)
+    {
+        Seed(seed);
+        _gaussLastSet = false;
+    }
+
     private uint Next()
     {
         ulong old = _state;
@@ -117,7 +127,29 @@ public static class Prandom
 
     /// <summary>The context the static API routes to. Defaults to <see cref="Default"/>; a server/client installs
     /// its own so a listen server's two RNGs don't share state. Never null.</summary>
-    public static PrandomContext Active { get; set; } = Default;
+    public static PrandomContext Active
+    {
+        get => _override ?? Gameplay.PredictionContext.Current?.Random ?? _active;
+        set => _active = value;
+    }
+
+    private static PrandomContext _active = Default;
+    [System.ThreadStatic] private static PrandomContext? _override;
+
+    /// <summary>Draw from <paramref name="context"/> on this thread until the result is disposed (the server's per-shot seed).</summary>
+    public static OverrideScope Use(PrandomContext context) => new(context);
+
+    /// <summary>Puts back the context that was in use before <see cref="Use"/>.</summary>
+    public readonly struct OverrideScope : System.IDisposable
+    {
+        private readonly PrandomContext? _previous;
+        internal OverrideScope(PrandomContext context)
+        {
+            _previous = _override;
+            _override = context;
+        }
+        public void Dispose() => _override = _previous;
+    }
 
     public static void Seed(uint seed) => Active.Seed(seed);
 

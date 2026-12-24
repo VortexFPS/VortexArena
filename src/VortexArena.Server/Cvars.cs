@@ -695,6 +695,17 @@ public static class Cvars
         // See ServerNet.BuildEntitySet/RelevantEntitiesFor.
         new("sv_cullentities_pvs", "1", "PVS-cull networked entities per client (DP SV_MarkWriteEntityStateToClient)"),
 
+        // ---- client-side weapon prediction (planning/specs/predicted-weapons.md, section 7) ----
+        // Each of the first three is 0 = off for everyone, 1 = the player's own cl_predict_* choice, 2 = on for
+        // everyone. Clients learn the values through WeaponBalanceBlock. Prediction only changes what a player sees
+        // before the server answers; damage, hits and kills are the server's decision at every setting.
+        new("sv_predict_weapons", "1", "client-side prediction of firing, ammo, weapon switching and projectiles; 0 = off for everyone, 1 = each player's choice, 2 = on for everyone"),
+        new("sv_predict_hits", "1", "client-side prediction of the hit sound and damage numbers; 0 = off for everyone, 1 = each player's choice, 2 = on for everyone"),
+        new("sv_predict_kills", "0", "client-side prediction of kills, which sends players the health of enemies in view; 0 = off for everyone, 1 = each player's choice, 2 = on for everyone"),
+        new("sv_predict_spread", "1", "share each shot's random spread with the player firing it, so predicted pellets land where the server's do; 0 = keep it secret"),
+        new("sv_projectile_forward_max", "0", "seconds of flight a new projectile may skip to make up for half its owner's measured ping; 0 = off"),
+        new("sv_antilag_viewtime_max", "-1", "how far, in seconds, a player's reported drawing delay may push hit rewinding; -1 = one snapshot interval plus measured jitter, 0 = ignore the report"),
+
         // ---- itemstime mutator (common/mutators/mutator/itemstime/itemstime.qc) ----
         // The itemstime mutator tracks respawn times for "timed" items (Mega/Big Health+Armor, Strength, Shield,
         // Superweapons) and sends them to clients so the HUD panel can draw countdowns. sv_itemstime (xonotic-

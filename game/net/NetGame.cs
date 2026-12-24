@@ -2639,6 +2639,7 @@ public sealed partial class NetGame : Node3D
         }
         _client = client;
         _client.LocalPlayerName = _playerName;
+        _client.SharesServerSettings = _serverWorld is not null;
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
         // Relay server console output (clc_stringcmd replies / notices) to the in-game console via the Shell.
@@ -5497,6 +5498,7 @@ public sealed partial class NetGame : Node3D
     private bool _sendAllCv;
     private bool _netClockSmoothCv = true; // cl_netclock_smooth: gradual render-clock creep vs hard rebase (#2)
     private bool _netInputTraceCv;         // net_input_trace: dormant net input→movement pipeline diagnostic (see _Process)
+    private (float Latency, float Jitter, float Loss) _netSimCv; // net_sim_*: the bad-network simulator (NetTransport.Client)
     private int _netTraceTick;             // throttle counter for the net_input_trace log
     private bool _hitchHoldCv = true;      // cl_movement_hitch_hold: Fix B post-hitch stall-aware reconcile (see docs/TROUBLESHOOTING.md)
     private bool _smoothDtCv;              // cl_smoothdt: conditioned client-motion dt — default OFF, see ConditionDt
@@ -5536,6 +5538,7 @@ public sealed partial class NetGame : Node3D
             || name.Equals("cl_movement_send_all", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_netclock_smooth", StringComparison.OrdinalIgnoreCase)
             || name.Equals("net_input_trace", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("net_sim_", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_movement_hitch_hold", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_netimmediatebuttons", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_nolerp", StringComparison.OrdinalIgnoreCase)
@@ -5566,6 +5569,7 @@ public sealed partial class NetGame : Node3D
         // cl_netclock_smooth defaults ON (unset → on): treat anything but "0" as enabled.
         _netClockSmoothCv = (_sharedCvars?.GetString("cl_netclock_smooth") ?? "") != "0";
         _netInputTraceCv = (_sharedCvars?.GetString("net_input_trace") ?? "") == "1";
+        _netSimCv = (CvOr("net_sim_latency", 0f), CvOr("net_sim_jitter", 0f), CvOr("net_sim_loss", 0f));
         // cl_movement_hitch_hold defaults ON (unset → on): treat anything but "0" as enabled.
         _hitchHoldCv = (_sharedCvars?.GetString("cl_movement_hitch_hold") ?? "") != "0";
         // cl_smoothdt defaults OFF (unset → off, note the "0" fallback): raw measured delta, Base-faithful.
@@ -5933,6 +5937,7 @@ public sealed partial class NetGame : Node3D
         // Rationale + risks: docs/TROUBLESHOOTING.md.
         _client.RecentHitch = _hitchHoldCv && rawDt > HitchFrameSeconds; // hitch detection must see the REAL frame
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.poll"))
+            _client.ConfigureSimulator(_netSimCv.Latency, _netSimCv.Jitter, _netSimCv.Loss);
             _client.Poll(_localPauseSlowmo is not null);
 
         if (!_connectFailed && OnConnectionFailed is not null)

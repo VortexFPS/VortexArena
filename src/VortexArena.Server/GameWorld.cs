@@ -2297,12 +2297,26 @@ public sealed class GameWorld
     /// balance re-derive at the top of <see cref="OnStartFrame"/> (see <see cref="OnServerCvarChanged"/>).</summary>
     private bool _weaponBalanceDirty;
 
+    private int _weaponSettingsVersion = 1;
+
+    /// <summary>Counts changes to the settings a predicting client needs
+    /// (<see cref="VortexArena.Common.Gameplay.Prediction.PredictedWeaponSettings"/>), so the network layer collects them
+    /// again only after one changed.</summary>
+    public int WeaponSettingsVersion => System.Threading.Volatile.Read(ref _weaponSettingsVersion);
+
     /// <summary>This world's cvar-store <see cref="CvarService.Changed"/> hook: a runtime <c>g_balance_*</c> change
     /// marks the weapon balance dirty so the next tick re-runs <see cref="Weapons.ConfigureAll"/> (the QC autocvar
     /// re-read). Only flags here — the actual reconfigure runs in <see cref="OnStartFrame"/> where this world is
     /// the ambient facade.</summary>
     private void OnServerCvarChanged(string name)
     {
+        // Clients that predict their shots hold a copy of these settings; ServerNet sends the new values.
+        if (name.StartsWith("g_", System.StringComparison.Ordinal) || name.StartsWith("sv_pr", System.StringComparison.Ordinal))
+        {
+            if (VortexArena.Common.Gameplay.Prediction.PredictedWeaponSettings.Covers(name))
+                System.Threading.Interlocked.Increment(ref _weaponSettingsVersion);
+        }
+
         if (name.StartsWith("g_balance", System.StringComparison.Ordinal))
             _weaponBalanceDirty = true;
         // QC: the engine doesn't clear serverflags on map change, but readlevelcvars re-derives the two

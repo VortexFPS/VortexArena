@@ -42,11 +42,11 @@ public static class WeaponFireDriver
 
     // (perf 2.1) which weapon ids have logged their first attack this process — the melt-correlation
     // breadcrumb above. Process-lifetime is fine: a fresh match in the same process has warm caches anyway.
-    private static readonly System.Collections.Generic.HashSet<int> _firstFireLogged = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> _firstFireLogged = new();
 
     // (perf 2.1) per-weapon WrThink scope names ("wf.hagar", …), cached so the per-tick sample never
     // allocates — the melt trees then name the weapon directly instead of a generic stage.
-    private static readonly System.Collections.Generic.Dictionary<int, string> _wfScopeName = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, string> _wfScopeName = new();
     private static string WfScopeName(Weapon w)
     {
         if (!_wfScopeName.TryGetValue(w.RegistryId, out string? n))
@@ -189,7 +189,7 @@ public static class WeaponFireDriver
             // the caches whose cold cost this is pointing at (effects, sounds, material pipelines) now
             // persist across maps too (cl_persist_asset_cache). A second map's first fire is already warm,
             // so re-arming this per match would just add a line with nothing behind it.
-            if (buttonAtck && _firstFireLogged.Add(weapon.RegistryId))
+            if (buttonAtck && !_firstFireLogged.ContainsKey(weapon.RegistryId) && _firstFireLogged.TryAdd(weapon.RegistryId, 0))
                 VortexArena.Common.Diagnostics.Log.Info($"[wf] first attack this session: {weapon.NetName}");
             using (VortexArena.Common.Diagnostics.Prof.Sample(WfScopeName(weapon)))
             {
@@ -380,7 +380,10 @@ public static class WeaponFireDriver
     /// </summary>
     public static Func<Entity, bool>? RoundFireForbidden { get; set; }
 
-    private static bool WeaponUseForbidden(Entity player) => RoundFireForbidden?.Invoke(player) ?? false;
+    private static bool WeaponUseForbidden(Entity player)
+        => PredictionContext.Current is { } prediction
+            ? prediction.FireForbidden
+            : RoundFireForbidden?.Invoke(player) ?? false;
 
     /// <summary>
     /// QC <c>weaponLocked</c> (weaponsystem.qc): the player can't fire at all — when locked the weapon system

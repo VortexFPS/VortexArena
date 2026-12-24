@@ -57,6 +57,9 @@ public abstract class NetTransport : IDisposable
         || (Peer is not null && Peer.GetConnectionStatus() != MultiplayerPeer.ConnectionStatus.Disconnected);
 
     protected void RaisePacket(int from, int channel, byte[] data) => PacketReceived?.Invoke(from, channel, data);
+
+    /// <summary>Hand a packet that came off the link to the listeners. The client's network simulator holds it back here.</summary>
+    protected virtual void Deliver(int from, int channel, byte[] data) => PacketReceived?.Invoke(from, channel, data);
     protected void EnqueuePendingConnect(int peerId) => _pendingConnects.Add(peerId);
     protected void EnqueuePendingDisconnect(int peerId) => _pendingDisconnects.Add(peerId);
 
@@ -73,7 +76,7 @@ public abstract class NetTransport : IDisposable
         {
             var (ch, data) = _loopbackDrain[i];
             if (data.Length > 0)
-                PacketReceived?.Invoke(sourcePeerId, ch, data);
+                Deliver(sourcePeerId, ch, data);
         }
         _loopbackDrain.Clear();
     }
@@ -179,7 +182,7 @@ public abstract class NetTransport : IDisposable
             int channel = Peer.GetPacketChannel();
             byte[] data = Peer.GetPacket();
             if (data is { Length: > 0 })
-                PacketReceived?.Invoke(from, channel, data);
+                Deliver(from, channel, data);
         }
         }
         finally { ExitTransport(); }
@@ -581,11 +584,11 @@ public abstract class NetTransport : IDisposable
             if (!IsConnected)
                 return -1;
             if (Loopback is not null)
-                return 0;
+                return (int)System.Math.Round(_simLatencyMs);
             ENetPacketPeer p = Peer!.GetPeer(ServerPeerId);
             if (p is null)
                 return -1;
-            double rtt = p.GetStatistic(ENetPacketPeer.PeerStatistic.RoundTripTime);
+            double rtt = p.GetStatistic(ENetPacketPeer.PeerStatistic.RoundTripTime) + _simLatencyMs;
             return (int)System.Math.Round(rtt);
         }
 
@@ -597,6 +600,38 @@ public abstract class NetTransport : IDisposable
         }
 
         private Client() { }
+
+        // The bad-network simulator (net_sim_latency / net_sim_jitter / net_sim_loss, docs/NET-DEBUGGING.md).
+        // It sits on the client's end only and covers both directions, so one machine can play at a chosen
+        // ping, in-process loopback included. Off, packets never touch it.
+        private readonly VortexArena.Net.SimulatedLink _simOut = new(1), _simIn = new(2);
+        private float _simLatencyMs;
+        private static double SimNow() => System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+
+        /// <summary>Set the simulated round trip and extra random delay in milliseconds, and the share of packets lost (0 to 1).</summary>
+        public void ConfigureSimulator(float latencyMs, float jitterMs, float loss)
+        {
+            _simLatencyMs = float.IsFinite(latencyMs) ? Mathf.Clamp(latencyMs, 0f, 2000f) : 0f;
+            _simOut.Configure(_simLatencyMs * 0.0005f, jitterMs * 0.0005f, loss);
+            _simIn.Configure(_simLatencyMs * 0.0005f, jitterMs * 0.0005f, loss);
+        }
+
+        protected override void Deliver(int from, int channel, byte[] data)
+        {
+            if (_simIn.Idle) base.Deliver(from, channel, data);
+            else _simIn.Push(SimNow(), channel, channel == NetProtocol.ReliableChannel, data);
+        }
+
+        private void ReleaseSimulated()
+        {
+            if (_simIn.Idle && _simOut.Idle) return;
+            double now = SimNow();
+            while (_simOut.TryPop(now, out _, out bool reliable, out byte[] data))
+                SendNow(ServerPeerId, data, reliable);
+            Flush();
+            while (_simIn.TryPop(now, out int channel, out _, out byte[] data))
+                base.Deliver(ServerPeerId, channel, data);
+        }
 
         internal static Client CreateLoopback(LoopbackLink link)
         {
@@ -610,9 +645,11 @@ public abstract class NetTransport : IDisposable
             if (Loopback is { } lb)
             {
                 DrainLoopback(lb.ServerToClient, ServerPeerId);
+                ReleaseSimulated();
                 return;
             }
             base.Poll();
+            ReleaseSimulated();
             if (_settled != 0 && Godot.Time.GetTicksMsec() >= _settled)
             {
                 _settled = 0;
@@ -626,6 +663,12 @@ public abstract class NetTransport : IDisposable
         public override void Send(int targetPeerId, ReadOnlySpan<byte> payload, bool reliable)
         {
             if (payload.IsEmpty) return;
+            if (_simOut.Idle) SendNow(targetPeerId, payload, reliable);
+            else _simOut.Push(SimNow(), 0, reliable, payload.ToArray());
+        }
+
+        private void SendNow(int targetPeerId, ReadOnlySpan<byte> payload, bool reliable)
+        {
             if (Loopback is { } lb)
             {
                 if (!lb.Connected) return;

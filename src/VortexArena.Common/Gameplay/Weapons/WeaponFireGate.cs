@@ -502,6 +502,8 @@ public abstract partial class Weapon
     /// </summary>
     protected static float WeaponRateFactor(Entity actor)
     {
+        if (PredictionContext.Current is { } prediction)
+            return prediction.RateFactor; // the server's result, mutators included
         float f = WeaponRateFactor();
         // QC: MUTATOR_CALLHOOK(WeaponRateFactor, f, actor); f = M_ARGV(0, float);
         var args = new MutatorHooks.WeaponRateFactorArgs(f, actor);

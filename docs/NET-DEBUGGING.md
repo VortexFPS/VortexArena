@@ -55,6 +55,24 @@ Read the counters left to right; the stage where numbers stop tracking identifie
 
 ---
 
+## Playing at a chosen ping (`net_sim_*`)
+
+To feel what a player with a bad connection feels without leaving one machine, make the client's own link worse:
+
+```text
+set net_sim_latency 100   // milliseconds of round trip to add, half each way
+set net_sim_jitter 10     // a random extra delay of up to this many milliseconds (round trip)
+set net_sim_loss 0.02     // share of packets thrown away in each direction (0.02 = 2%)
+```
+
+All three default to `0` (off, and packets then bypass the simulator). They work for a remote server and for your
+own listen server, take effect at once, are never saved, and count in the scoreboard ping. The server measures the
+longer round trip like a real one, so lag compensation behaves as it would for that player. Packets on the reliable
+channel are never lost, only late, as on a real link. Code: `src/VortexArena.Net/SimulatedLink.cs`, used by
+`NetTransport.Client`.
+
+---
+
 ## Related Diagnostics
 
 - `cl_frameprofiler 1` — frame-time breakdown and hitch classification (see **[PERF-DEBUGGING.md](PERF-DEBUGGING.md)**).

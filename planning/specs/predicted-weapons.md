@@ -293,7 +293,7 @@ Settings: `cl_weaponfx_attach` (1), `cl_weaponfx_inherit_velocity` (1.0, a multi
 | Damage number events | Shot identity |
 | Server settings | The `sv_predict_*` values and the projectile head start |
 | Enemy health | Only under the conditions in section 5.4 |
-| Weapon balance (new block) | Sent on join and on change. A matching hash means the client's own values are right and nothing more is sent. Otherwise only the differing values are sent. |
+| Weapon settings (new block, `WeaponBalanceBlock`) | Every `g_balance_<weapon>_*` value, the shot and projectile rules, and the `sv_predict_*` switches, as compressed text (a few kilobytes). Sent once on join and again only when a value changes. The client uses them for the length of the connection and then puts its own back. |
 
 ## 11. Building and testing it
 

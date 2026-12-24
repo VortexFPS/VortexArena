@@ -38,6 +38,9 @@ public static class LagComp
     /// </summary>
     public static void Begin(Entity shooter, bool force = false)
     {
+        // A predicting client already traces against the other players where it draws them.
+        if (PredictionContext.Active) return;
+
         // [sv-antilag.solidmask.corpse] Port of tracebox_antilag_force_wz (antilag.qc:177-180) +
         // W_SetupShot (tracing.qc:44/50): Base temporarily sets the trace SOURCE's dphitcontentsmask to
         // SOLID|BODY|CORPSE so the shot can hit corpses (a live player's own trace mask is SOLID|BODY|
@@ -62,6 +65,7 @@ public static class LagComp
     /// <summary>Restore the rewound players to their authoritative positions and the shooter's hit mask.</summary>
     public static void End()
     {
+        if (PredictionContext.Active) return;
         Provider?.End();
 
         // [sv-antilag.solidmask.corpse] Restore the shooter's original dphitcontentsmask (antilag.qc:196-197).

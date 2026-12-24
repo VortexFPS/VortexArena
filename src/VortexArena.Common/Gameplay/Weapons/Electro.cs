@@ -527,7 +527,7 @@ public sealed class Electro : Weapon
 
         if (Secondary.Limit > 0)
         {
-            orb.ElectroRubbleOrder = ++_orbSpawnOrder;
+            orb.ElectroRubbleOrder = System.Threading.Interlocked.Increment(ref _orbSpawnOrder);
             EnforceOrbLimit(actor);
         }
 

@@ -271,8 +271,15 @@ public static class EffectEmitter
     /// <summary>The default recording sink (also exposed typed so callers/tests can read <see cref="RecordingSink.Log"/>).</summary>
     public static readonly RecordingSink Recorder = new();
 
-    /// <summary>The active sink. Defaults to <see cref="Recorder"/>; the host replaces it with a networking sink.</summary>
-    public static IEffectSink Sink { get; set; } = Recorder;
+    private static IEffectSink _sink = Recorder;
+
+    /// <summary>The active sink. Defaults to <see cref="Recorder"/>; the host replaces it with a networking sink.
+    /// While a client predicts a shot it is that context's own sink instead.</summary>
+    public static IEffectSink Sink
+    {
+        get => PredictionContext.Current?.ActiveEffects ?? _sink;
+        set => _sink = value;
+    }
 
     // =====================================================================================
     //  Registry-effect emission (Send_Effect / pointparticles / trailparticles)

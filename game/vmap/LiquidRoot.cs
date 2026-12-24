@@ -16,6 +16,18 @@ public partial class LiquidRoot : Node3D
     private const float Near = 64;
     private readonly List<(NVec3 Min, NVec3 Max)[]> _boxes = new();
     private readonly List<MeshInstance3D> _passes = new();
+    private readonly List<ShaderMaterial> _ownedMaterials = new();
+
+    internal void TrackMaterial(ShaderMaterial material) => _ownedMaterials.Add(material);
+
+    public override void _Notification(int what)
+    {
+        if (what == NotificationPredelete && _ownedMaterials.Count > 0)
+        {
+            VmapLiquids.UntrackVolumeMaterials(this, _ownedMaterials);
+            _ownedMaterials.Clear();
+        }
+    }
 
     internal void AddDive(IReadOnlyList<(NVec3 Min, NVec3 Max)> pools, MeshInstance3D pass)
     {

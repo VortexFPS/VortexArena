@@ -491,6 +491,7 @@ public static partial class VmapMapBuilder
         if (baked && PhongShading && cells.Count > 0)
             SmoothShadingNormals(cells, assets);
 
+        int? sampledBakeGen = null;
         if (baked && cells.Count > 0)
         {
             var bakeCells = new List<CellSurface>();
@@ -498,6 +499,7 @@ public static partial class VmapMapBuilder
                 bakeCells.AddRange(byMat.Values);
             if (bakeCells.Count > 0)
             {
+                sampledBakeGen = EditorLightBake.CacheGeneration;
                 EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
                 if (!EditorLightBake.Deferred && EditorLightBake.BounceActive && EditorLightBake.BuildBounceLights() > 0)
                     EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].AddBounceColors());
@@ -532,18 +534,37 @@ public static partial class VmapMapBuilder
 
         LiveCells.RemoveAll(entry => dirtyCells.Contains(entry.Key));
 
-        // Attach fresh cell nodes ONLY for occupied dirty cells, keeping deterministic order.
-        foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
+        int beforeAdded = LiveCells.Count;
+        int? prevUploadGen = _uploadSampledBakeGen;
+        _uploadSampledBakeGen = sampledBakeGen;
+        try
         {
-            if (!dirtyCells.Contains(key))
-                continue;
-            BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
+            // Attach fresh cell nodes ONLY for occupied dirty cells, keeping deterministic order.
+            foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
+            {
+                if (!dirtyCells.Contains(key))
+                    continue;
+                BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
+            }
         }
+        finally
+        {
+            _uploadSampledBakeGen = prevUploadGen;
+        }
+        int addedCount = LiveCells.Count - beforeAdded;
 
         // Preserve recolor progress across dirty-cell swaps without restarting already-recolored cells
         // or discarding partial slice progress on an untouched in-flight cell.
         if (RecolorRemaining > 0)
             AdjustRecolorAfterDirtySwap(doneBeforeSwap - removedBeforeCursor, preserveActiveCellProgress);
+        else if (sampledBakeGen is int sg
+            && EditorLightBake.CacheReady && EditorLightBake.CacheGeneration != sg && addedCount > 0)
+        {
+            if (!EditorLightBake.BakeFinished)
+                BeginRecolorTail(addedCount);
+        }
+        else if (addedCount > 0)
+            ReleaseIdleTangents(LiveCells, LiveCells.Count - addedCount);
 
         return true;
     }
@@ -1019,7 +1040,11 @@ public static partial class VmapMapBuilder
         bool hasUvs = surface.Uvs.Count == surface.Positions.Count;
         bool hasNormals = surface.Normals.Count == surface.Positions.Count;
         static ulong Mix(ulong h, float f) => (h ^ (uint)BitConverter.SingleToInt32Bits(MathF.Round(f * 16f))) * 1099511628211UL;
-        static ulong MixFine(ulong h, float f) => (h ^ (uint)BitConverter.SingleToInt32Bits(MathF.Round(f * 1024f))) * 1099511628211UL;
+        static ulong MixFine(ulong h, float f)
+        {
+            long q = double.IsFinite(f) ? (long)Math.Round((double)f * 65536.0) : 0L;
+            return (h ^ (ulong)q) * 1099511628211UL;
+        }
         for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
         {
             int idx0 = surface.Indices[i], idx1 = surface.Indices[i + 1], idx2 = surface.Indices[i + 2];
@@ -1568,7 +1593,24 @@ public static partial class VmapMapBuilder
     private static readonly Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> _livePortalCellHashes = new();
     private static readonly HashSet<(int X, int Y, int Z)> _liveLiquidCells = new();
     private static bool _liveLiquidOverflow;
-    private static bool _retainTangentsForPendingRecolor;
+    private static int? _uploadSampledBakeGen;
+
+    private static bool ShouldRetainVertexTangents()
+        => EditorLightBake.Deferred
+           || EditorLightBake.BakeRunning
+           || RecolorRemaining > 0
+           || (_uploadSampledBakeGen is int sampledGen
+               && EditorLightBake.CacheReady
+               && EditorLightBake.CacheGeneration != sampledGen);
+
+    private static void ReleaseIdleTangents(IReadOnlyList<((int X, int Y, int Z) Key, CellPart Part)> entries, int startIndex = 0)
+    {
+        if (EditorLightBake.Deferred || EditorLightBake.BakeRunning)
+            return;
+        for (int i = startIndex; i < entries.Count; i++)
+            foreach (CellSurface cell in entries[i].Part.Cells)
+                cell.ReleaseTangentsIfIdle();
+    }
 
     /// <summary>Surfaces still to recolour; 0 when idle.</summary>
     public static int RecolorRemaining { get; private set; }
@@ -2237,7 +2279,7 @@ public static partial class VmapMapBuilder
         bool enhanced = Lit && _enhancedLighting;
         bool fill = _displayFill && !useLightmapAtlas && !EditorLightBake.Active;
         string key = (enhanced ? "enhanced:" : "") + ModePrefixFor(lightmapAtlasPage)
-            + (fill && extraPass ? "overlay:" : "") + shaderName;
+            + (extraPass ? "overlay:" : "") + shaderName;
         if (EditorMaterials.TryGetValue(key, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
@@ -3127,6 +3169,13 @@ public static partial class VmapMapBuilder
             _cutSource = null;
         }
 
+        /// <summary>Drop retained vertex tangents when no deferred bake or recolor needs them.</summary>
+        public void ReleaseTangentsIfIdle()
+        {
+            if (LightmapAtlasPage < 0 && !EditorLightBake.Deferred && !EditorLightBake.BakeRunning)
+                _tangents = null;
+        }
+
         /// <summary>Drop bake-only shading arrays once post-bake recolouring finishes on this cell.</summary>
         public void ReleaseTransientAfterRecolor()
         {
@@ -3256,7 +3305,7 @@ public static partial class VmapMapBuilder
             _cutSource = _mapSource = null;
             // A cell lit from the atlas is packed again when a decoration covers some of its faces, and a cell
             // awaiting a deferred/background vertex bake or pending recolor is repacked by RecolorStep — keep tangents until then.
-            if (LightmapAtlasPage < 0 && !EditorLightBake.Deferred && !EditorLightBake.BakeRunning && !_retainTangentsForPendingRecolor)
+            if (LightmapAtlasPage < 0 && !ShouldRetainVertexTangents())
                 _tangents = null;
             _remap.Clear();
             _remap.TrimExcess();
@@ -3620,7 +3669,7 @@ public static partial class VmapMapBuilder
                     ? mt.ToArray()
                     : BuildTangents());
                 arrays[(int)Mesh.ArrayType.Tangent] = tangents;
-                bool keepTangents = EditorLightBake.Deferred || EditorLightBake.BakeRunning || _retainTangentsForPendingRecolor;
+                bool keepTangents = ShouldRetainVertexTangents();
                 _tangents = keepTangents ? tangents : null;
                 // Always drop MegaTangents once extracted into _tangents so we never retain duplicate tangent buffers.
                 if (MegaTangents is not null)

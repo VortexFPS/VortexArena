@@ -446,9 +446,8 @@ public static partial class VmapMapBuilder
             bool rearmCached = _bakeExpected && ActiveAtlas is null && !EditorLightBake.Active;
             if (rearmCached)
                 EditorLightBake.BeginCached();
-            bool prevRetainTangents = _retainTangentsForPendingRecolor;
-            _retainTangentsForPendingRecolor = _bakeExpected && ActiveAtlas is null
-                && EditorLightBake.CacheReady && EditorLightBake.CacheGeneration != _sampledBakeGen;
+            int? prevUploadGen = _uploadSampledBakeGen;
+            _uploadSampledBakeGen = _bakeExpected && ActiveAtlas is null ? _sampledBakeGen : null;
             try
             {
                 long start = Stopwatch.GetTimestamp();
@@ -488,7 +487,7 @@ public static partial class VmapMapBuilder
             }
             finally
             {
-                _retainTangentsForPendingRecolor = prevRetainTangents;
+                _uploadSampledBakeGen = prevUploadGen;
                 if (rearmCached)
                     EditorLightBake.End();
             }
@@ -525,6 +524,10 @@ public static partial class VmapMapBuilder
                 && EditorLightBake.CacheGeneration != _sampledBakeGen)
             {
                 BeginRecolor();
+            }
+            else
+            {
+                ReleaseIdleTangents(LiveCells);
             }
 
             Node3D root = _stagedRoot;
@@ -652,20 +655,23 @@ public static partial class VmapMapBuilder
             _workerMegaPlan = lit && bakeExpected && _liveMegaPlan is { AtlasMode: false } mp ? mp : null;
 
             // If any dirty cell previously contained liquid geometry or a LiquidPool volume (e.g. deleting the
-            // last pool), fall back immediately to a full world rebuild so stale VmapLiquids volumes are removed.
-            bool touchesLiveLiquid = _liveLiquidOverflow;
-            if (!touchesLiveLiquid && _liveLiquidCells.Count > 0)
+            // last pool), or now overlaps any liquid-contents brush (including hidden/tool brushes scanned by
+            // LiquidPool.Find), fall back immediately to a full world rebuild so VmapLiquids volumes stay in sync.
+            bool touchesLiquid = _liveLiquidOverflow;
+            if (!touchesLiquid && _liveLiquidCells.Count > 0)
             {
                 foreach ((int X, int Y, int Z) cell in _dirtyCells)
                 {
                     if (_liveLiquidCells.Contains(cell))
                     {
-                        touchesLiveLiquid = true;
+                        touchesLiquid = true;
                         break;
                     }
                 }
             }
-            if (touchesLiveLiquid)
+            if (!touchesLiquid && HasLiquidBrushInCells(doc, _dirtyCells))
+                touchesLiquid = true;
+            if (touchesLiquid)
             {
                 _workerTask = Task.FromResult<DirtyWorkerOutput?>(new DirtyWorkerOutput(
                     true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0));
@@ -1015,9 +1021,8 @@ public static partial class VmapMapBuilder
 
             if (resampleBake)
                 EditorLightBake.BeginCached();
-            bool prevRetainTangents = _retainTangentsForPendingRecolor;
-            _retainTangentsForPendingRecolor = RecolorRemaining > 0
-                || (_bakeExpected && EditorLightBake.CacheReady && EditorLightBake.CacheGeneration != _sampledBakeGen);
+            int? prevUploadGen = _uploadSampledBakeGen;
+            _uploadSampledBakeGen = _bakeExpected ? _sampledBakeGen : null;
             try
             {
                 Lit = LitRequested;
@@ -1076,11 +1081,13 @@ public static partial class VmapMapBuilder
                 else if (_bakeExpected && EditorLightBake.CacheReady
                     && EditorLightBake.CacheGeneration != _sampledBakeGen && addedCount > 0)
                     BeginRecolorTail(addedCount);
+                else if (addedCount > 0)
+                    ReleaseIdleTangents(LiveCells, LiveCells.Count - addedCount);
                 return true;
             }
             finally
             {
-                _retainTangentsForPendingRecolor = prevRetainTangents;
+                _uploadSampledBakeGen = prevUploadGen;
                 if (resampleBake)
                     EditorLightBake.End();
             }

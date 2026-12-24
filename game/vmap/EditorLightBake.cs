@@ -703,17 +703,22 @@ public static class EditorLightBake
                     bakedRange = BakeAtlasCore(atlas, chartAlbedos, trackProgress: true);
             }).ConfigureAwait(false);
 
-            // Decrement _activeWorkers INSIDE _publishGate right before publishing _finished so main-thread
-            // pollers calling End() on BakeFinished see BakeRunning == false atomically with no start/cancel window.
+            // Publish results BEFORE decrementing _activeWorkers and setting _finished inside _publishGate
+            // so any observer seeing BakeRunning == false or BakeFinished == true already sees the published atlas.
             lock (_publishGate)
             {
-                Interlocked.Decrement(ref _activeWorkers);
-                workerDecremented = true;
                 if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
                 {
                     EncodeRange = bakedRange;
                     Interlocked.Exchange(ref _finishedAtlas, atlas);
+                    Interlocked.Decrement(ref _activeWorkers);
+                    workerDecremented = true;
                     Volatile.Write(ref _finished, 1);
+                }
+                else
+                {
+                    Interlocked.Decrement(ref _activeWorkers);
+                    workerDecremented = true;
                 }
             }
         }
@@ -1134,18 +1139,24 @@ public static class EditorLightBake
                 }
             }
 
-            // Decrement _activeWorkers INSIDE _publishGate right before publishing _finished so main-thread
-            // pollers calling End() on BakeFinished see BakeRunning == false atomically with no start/cancel window.
+            // Publish cache & generation BEFORE decrementing _activeWorkers and setting _finished inside _publishGate
+            // so observers checking (BakeRunning || CacheGeneration != sampledGen) never observe a stale-gen gap,
+            // and pollers seeing BakeFinished == true already see BakeRunning == false.
             lock (_publishGate)
             {
-                Interlocked.Decrement(ref _activeWorkers);
-                workerDecremented = true;
                 if (snap is not null && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
                 {
                     EncodeRange = bakedRange;
                     Volatile.Write(ref _publishedCache, snap);
                     Interlocked.Increment(ref _publishedCacheGen);
+                    Interlocked.Decrement(ref _activeWorkers);
+                    workerDecremented = true;
                     Volatile.Write(ref _finished, 1);
+                }
+                else
+                {
+                    Interlocked.Decrement(ref _activeWorkers);
+                    workerDecremented = true;
                 }
             }
         }

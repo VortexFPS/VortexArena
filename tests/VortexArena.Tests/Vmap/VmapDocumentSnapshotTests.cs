@@ -790,7 +790,10 @@ public sealed class VmapDocumentSnapshotTests
         // identically to VmapCollisionBuilder.Build so trigger_warpzone planes stay intact.
         var doc = new VmapDocument();
         var worldBrush = MakeBox(new Vector3(0, 0, -64), new Vector3(256, 256, 0), "textures/base/wall", id: 1);
-        var warpBrush = MakeBox(new Vector3(64, 64, 0), new Vector3(128, 72, 128), "textures/warpzone/portal", id: 2);
+        // Realistic trigger_warpzone brush: 5 nodraw backing faces + 1 drawn portal face so the derived
+        // warpzone plane normal does not cancel to zero (Warpzone.cs:612-630).
+        var warpBrush = MakeBox(new Vector3(64, 64, 0), new Vector3(128, 72, 128), "textures/common/nodraw", id: 2);
+        warpBrush.Faces[0].Material = "textures/warpzone/portal";
         warpBrush.SubmodelIndex = 1;
         doc.Brushes.Add(worldBrush);
         doc.Brushes.Add(warpBrush);
@@ -809,14 +812,12 @@ public sealed class VmapDocumentSnapshotTests
         Assert.Single(incResult.Submodels);
         Assert.NotNull(syncResult.Submodels[0].Surfaces);
         Assert.NotNull(incResult.Submodels[0].Surfaces);
-        Assert.Equal(syncResult.Submodels[0].Surfaces!.Count, incResult.Submodels[0].Surfaces!.Count);
-        Assert.Equal(6, incResult.Submodels[0].Surfaces!.Count);
-        for (int i = 0; i < syncResult.Submodels[0].Surfaces!.Count; i++)
-        {
-            Assert.Equal(syncResult.Submodels[0].Surfaces![i].Texture, incResult.Submodels[0].Surfaces![i].Texture);
-            Assert.Equal(syncResult.Submodels[0].Surfaces![i].Points.Length, incResult.Submodels[0].Surfaces![i].Points.Length);
-            Assert.Equal(syncResult.Submodels[0].Surfaces![i].PlaneNormal, incResult.Submodels[0].Surfaces![i].PlaneNormal);
-        }
+        Assert.Single(syncResult.Submodels[0].Surfaces!);
+        Assert.Single(incResult.Submodels[0].Surfaces!);
+        Assert.Equal(syncResult.Submodels[0].Surfaces![0].Texture, incResult.Submodels[0].Surfaces![0].Texture);
+        Assert.Equal(syncResult.Submodels[0].Surfaces![0].Points.Length, incResult.Submodels[0].Surfaces![0].Points.Length);
+        Assert.Equal(syncResult.Submodels[0].Surfaces![0].PlaneNormal, incResult.Submodels[0].Surfaces![0].PlaneNormal);
+        Assert.True(incResult.Submodels[0].Surfaces![0].PlaneNormal.Length() > 0.5f);
 
         // Finding 5b: DecorInterpretJob.Recapture must preserve earlier.Meshes.
         var earlier = new VmapDocument();

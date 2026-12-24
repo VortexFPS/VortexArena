@@ -596,6 +596,18 @@ public static class EditorLightBake
     /// <summary>True once a background bake has finished and its result is waiting to be shown.</summary>
     public static bool BakeFinished => Volatile.Read(ref _finished) != 0;
 
+    /// <summary>Atomic check under <see cref="_publishGate"/>: true while any background bake worker is active
+    /// OR a completed bake result has not yet been acknowledged via <see cref="ClearFinished"/>. Eliminates the
+    /// lock-free observation gap between decrementing <c>_activeWorkers</c> and publishing <c>_finished</c>.</summary>
+    public static bool BakeBusy
+    {
+        get
+        {
+            lock (_publishGate)
+                return Volatile.Read(ref _activeWorkers) > 0 || Volatile.Read(ref _finished) != 0;
+        }
+    }
+
     /// <summary>Acknowledge a finished bake (the caller is about to rebuild the world from it).</summary>
     public static void ClearFinished() => Volatile.Write(ref _finished, 0);
 
@@ -1019,6 +1031,7 @@ public static class EditorLightBake
             Volatile.Write(ref _progress, 0);
             Volatile.Write(ref _cancel, 0);
             Volatile.Write(ref _finished, 0);
+            Interlocked.Exchange(ref _finishedAtlas, null);
         }
         ProgressTotal = 0;
         _phase = "direct";

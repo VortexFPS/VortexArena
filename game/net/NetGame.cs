@@ -11245,7 +11245,7 @@ public sealed partial class NetGame : Node3D
                 VortexArena.Decor.DecorRuntimePolicy.ShouldRenderDecoration(_editor.Document)));
         int viewKey = HashCode.Combine(_editor.GeometryVersion, modeKey);
         bool queuedBakeReady = lit && !authored && bakeEnabled
-            && !Vmap.EditorLightBake.BakeRunning && !Vmap.EditorLightBake.BakeFinished
+            && !Vmap.EditorLightBake.BakeBusy
             && (wantAtlas ? _bakeAtlasNextBuild : _bakeShadowsNextBuild);
         if (_editorMapVersion == viewKey && !queuedBakeReady)
         {
@@ -11366,7 +11366,7 @@ public sealed partial class NetGame : Node3D
         bool incrementalEnabled = Menu.MenuState.Cvars is not { } incCv
             || CvarOr(incCv, VortexArena.Formats.Vmap.EditorCvarRegistry.CvarIncrementalRebuild, 1f) != 0f;
         bool needsInitialBake = lit && _editorLights is { Baking: true }
-            && !Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeRunning;
+            && !Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeBusy;
         bool onlyGeometryChanged = (!authored || _themeLit) && _editorMapVersion != -1
             && _editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot)
             && ReferenceEquals(_editorMapDocument, _editor.Document)
@@ -11467,7 +11467,7 @@ public sealed partial class NetGame : Node3D
             bool bgShadowsWanted = Menu.MenuState.Cvars is not { } shCv
                 || string.IsNullOrEmpty(shCv.GetString(Vmap.EditorLighting.CvarBakeShadows))
                 || shCv.GetFloat(Vmap.EditorLighting.CvarBakeShadows) != 0f;
-            bool bgWillDoBake = !authored && lit && bakeEnabled && !Vmap.EditorLightBake.BakeRunning
+            bool bgWillDoBake = !authored && lit && bakeEnabled && !Vmap.EditorLightBake.BakeBusy
                 && (wantAtlas
                     ? (_bakeAtlasNextBuild || _editorLightmapAtlas is null)
                     : (_bakeShadowsNextBuild || !Vmap.EditorLightBake.CacheReady));
@@ -11537,14 +11537,13 @@ public sealed partial class NetGame : Node3D
         }
         if (_bgWorldBuild is null)
             return;
-        bool wasPrepared = _bgWorldBuild.IsPrepared;
         _bgWorldBuild.Cancel();
         _bgWorldBuild = null;
         if (_bgWorldLights is not null && !ReferenceEquals(_bgWorldLights, _editorLights)
             && GodotObject.IsInstanceValid(_bgWorldLights) && _bgWorldLights.GetParent() is null)
             _bgWorldLights.QueueFree();
         _bgWorldLights = null;
-        if (wasPrepared && (_bakePending || _atlasBakePending))
+        if (_bakePending || _atlasBakePending)
         {
             _bakePending = false;
             _atlasBakePending = false;
@@ -11636,7 +11635,7 @@ public sealed partial class NetGame : Node3D
                 || string.IsNullOrEmpty(bcOn.GetString(Vmap.EditorLighting.CvarBakeLights))
                 || bcOn.GetFloat(Vmap.EditorLighting.CvarBakeLights) != 0f;
             bool willDoBake = (_bakeShadowsNextBuild || !Vmap.EditorLightBake.CacheReady)
-                && !Vmap.EditorLightBake.BakeRunning;
+                && !Vmap.EditorLightBake.BakeBusy;
             if (!wantAtlas && bakeCvarOn && !willDoBake
                 && _editorLights is { Baking: true } existingLights && GodotObject.IsInstanceValid(existingLights)
                 && string.Equals(SkyBake.Signature(_editor!.Document!), existingLights.SkySignature, StringComparison.Ordinal))
@@ -11660,7 +11659,7 @@ public sealed partial class NetGame : Node3D
                 if (wantAtlas)
                 {
                     bool doAtlasBake = (_bakeAtlasNextBuild || _editorLightmapAtlas is null)
-                        && !Vmap.EditorLightBake.BakeRunning;
+                        && !Vmap.EditorLightBake.BakeBusy;
                     if (doAtlasBake)
                     {
                         Vmap.EditorShadowTrace.PatchShadows =
@@ -11724,7 +11723,7 @@ public sealed partial class NetGame : Node3D
                 // other rebuild (every brush you drag) RESAMPLES the retained bake, which costs milliseconds
                 // and, more importantly, does not visibly downgrade the lighting mid-edit.
                 bool doBake = (_bakeShadowsNextBuild || !Vmap.EditorLightBake.CacheReady)
-                    && !Vmap.EditorLightBake.BakeRunning;
+                    && !Vmap.EditorLightBake.BakeBusy;
                 bool tracedShadows = shadowsWanted && doBake;
                 _bakedShadowsStale = !doBake;
                 if (!doBake)

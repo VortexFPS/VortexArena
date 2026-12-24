@@ -50,8 +50,9 @@ public sealed partial class ClientEntityView : Node
 
     private struct StaticItemCache
     {
-        public NVec3 Origin, Angles;
-        public int ModelIndex, Skin, Effects, Alpha, Colormap, Colors, ColorMapOverride, Weapon;
+        public NetEntityKind Kind;
+        public NVec3 Origin, Angles, Velocity;
+        public int ModelIndex, Skin, Frame, Effects, Alpha, Colormap, Colors, ColorMapOverride, Weapon;
         public CountdownIndicatorState Countdown;
         public byte Scale, ObjState, TurFlags, ObjHealthByte;
         public float Health, TurHeadPitch, TurHeadYaw, TurHeadAVelYaw;
@@ -249,8 +250,9 @@ public sealed partial class ClientEntityView : Node
         || (s.Kind == NetEntityKind.Generic && s.ObjState == 0 && s.Velocity == NVec3.Zero && s.Frame == 0);
 
     private static bool MatchesStaticCache(in StaticItemCache c, in NetEntityState s, NVec3 origin, NVec3 angles)
-        => c.Origin == origin && c.Angles == angles
-        && c.ModelIndex == s.ModelIndex && c.Skin == s.Skin
+        => c.Kind == s.Kind
+        && c.Origin == origin && c.Angles == angles && c.Velocity == s.Velocity
+        && c.ModelIndex == s.ModelIndex && c.Skin == s.Skin && c.Frame == s.Frame
         && c.Effects == s.Effects && c.Alpha == s.Alpha
         && c.Colormap == s.Colormap && c.Colors == s.Colors
         && c.ColorMapOverride == s.ColorMapOverride && c.Weapon == s.Weapon
@@ -291,8 +293,9 @@ public sealed partial class ClientEntityView : Node
             }
             _staticItemCache[id] = new StaticItemCache
             {
-                Origin = origin, Angles = angles,
-                ModelIndex = s.ModelIndex, Skin = s.Skin,
+                Kind = s.Kind,
+                Origin = origin, Angles = angles, Velocity = s.Velocity,
+                ModelIndex = s.ModelIndex, Skin = s.Skin, Frame = s.Frame,
                 Effects = s.Effects, Alpha = s.Alpha,
                 Colormap = s.Colormap, Colors = s.Colors,
                 ColorMapOverride = s.ColorMapOverride, Weapon = s.Weapon,

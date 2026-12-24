@@ -381,9 +381,18 @@ public static class VmapCollisionBuilder
 
             _submodels = submodels;
             _blocksCopy = _doc.Blocks.TotalBlockCount > 0 ? _doc.Blocks.Clone() : null;
+            CapturedBlockVersion = _doc.Blocks.BlockVersion;
+            CapturedBlockSize = _doc.Blocks.BlockSize;
+            CapturedBlockChunkStamps = new Dictionary<ChunkCoord, ulong>(_doc.Blocks.Chunks.Count);
+            foreach (KeyValuePair<ChunkCoord, VmapBlockChunk> kv in _doc.Blocks.Chunks)
+                CapturedBlockChunkStamps[kv.Key] = kv.Value.ChunkStamp;
             _completed = true;
             return true;
         }
+
+        public uint CapturedBlockVersion { get; private set; }
+        public int CapturedBlockSize { get; private set; } = VmapBlockLayer.DefaultBlockSize;
+        public Dictionary<ChunkCoord, ulong>? CapturedBlockChunkStamps { get; private set; }
 
         /// <summary>Assemble the <see cref="CollisionWorld"/> spatial grid on a worker thread (touches no live document objects).</summary>
         public BspCollisionBuilder.Result BuildResultOffThread()

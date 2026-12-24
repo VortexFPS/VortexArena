@@ -109,6 +109,12 @@ public sealed class VmapPickIndex
     private int _lastDocBrushCount;
     private int _lastDocPatchCount;
     private int _lastDocEntityCount;
+    private VmapBrush? _lastFirstDocBrush;
+    private VmapBrush? _lastMidDocBrush;
+    private VmapBrush? _lastTailDocBrush;
+    private ulong _lastFirstDocHash;
+    private ulong _lastMidDocHash;
+    private ulong _lastTailDocHash;
 
     // Brush and patch bounds again, as flat floats (six per item, parallel to Entries/Patches): min x/y/z then
     // max x/y/z. The same numbers the Entry objects hold, laid out contiguously.
@@ -246,6 +252,22 @@ public sealed class VmapPickIndex
     private bool TryApplyBrushDelta(VmapDocument doc, int version, bool includeToolBrushes)
     {
         int newBrushCount = doc.Brushes.Count;
+        // Sanity-check untouched anchor brushes against out-of-band direct document mutations mixed with a
+        // session edit before EnsureBuilt().
+        if (_lastDocBrushCount > 0 && newBrushCount >= _lastDocBrushCount)
+        {
+            if (_lastFirstDocBrush is not null && !_deltaBrushIds.Contains(_lastFirstDocBrush.Id)
+                && (!ReferenceEquals(doc.Brushes[0], _lastFirstDocBrush) || _lastFirstDocBrush.ComputePlaneHash() != _lastFirstDocHash))
+                return false;
+            int midIdx = _lastDocBrushCount >> 1;
+            if (_lastMidDocBrush is not null && !_deltaBrushIds.Contains(_lastMidDocBrush.Id)
+                && (!ReferenceEquals(doc.Brushes[midIdx], _lastMidDocBrush) || _lastMidDocBrush.ComputePlaneHash() != _lastMidDocHash))
+                return false;
+            int tailIdx = _lastDocBrushCount - 1;
+            if (_lastTailDocBrush is not null && !_deltaBrushIds.Contains(_lastTailDocBrush.Id)
+                && (!ReferenceEquals(doc.Brushes[tailIdx], _lastTailDocBrush) || _lastTailDocBrush.ComputePlaneHash() != _lastTailDocHash))
+                return false;
+        }
         // Every brush appended at the tail since our last build must be accounted for in _deltaBrushIds,
         // so out-of-band mutations never slip past the fast path and tail order matches doc.Brushes verbatim.
         var tailAppends = new List<(VmapBrush Brush, ulong Hash, Entry? Entry)>();
@@ -405,8 +427,26 @@ public sealed class VmapPickIndex
         _lastDocBrushCount = doc.Brushes.Count;
         _lastDocPatchCount = doc.Patches.Count;
         _lastDocEntityCount = doc.Entities.Count;
+        CaptureDocBrushAnchors(doc);
         Version = version;
         return true;
+    }
+
+    private void CaptureDocBrushAnchors(VmapDocument doc)
+    {
+        int n = doc.Brushes.Count;
+        if (n <= 0)
+        {
+            _lastFirstDocBrush = _lastMidDocBrush = _lastTailDocBrush = null;
+            _lastFirstDocHash = _lastMidDocHash = _lastTailDocHash = 0;
+            return;
+        }
+        _lastFirstDocBrush = doc.Brushes[0];
+        _lastMidDocBrush = doc.Brushes[n >> 1];
+        _lastTailDocBrush = doc.Brushes[n - 1];
+        _lastFirstDocHash = _lastFirstDocBrush.ComputePlaneHash();
+        _lastMidDocHash = _lastMidDocBrush.ComputePlaneHash();
+        _lastTailDocHash = _lastTailDocBrush.ComputePlaneHash();
     }
 
     /// <summary>Rebuild if the document or version changed. Cheap no-op when already current.</summary>
@@ -680,6 +720,7 @@ public sealed class VmapPickIndex
         _lastDocBrushCount = doc.Brushes.Count;
         _lastDocPatchCount = doc.Patches.Count;
         _lastDocEntityCount = doc.Entities.Count;
+        CaptureDocBrushAnchors(doc);
         _deltaBrushIds.Clear();
         _deltaNeedsFull = false;
         if (uniqueIds && _boundSession is not null && ReferenceEquals(_boundSession.Document, doc))
@@ -736,6 +777,8 @@ public sealed class VmapPickIndex
         ulong h = 14695981039346656037UL;
         h = (h ^ (ulong)(uint)patch.Width) * 1099511628211UL;
         h = (h ^ (ulong)(uint)patch.Height) * 1099511628211UL;
+        h = (h ^ (ulong)(uint)patch.SurfaceFlags) * 1099511628211UL;
+        h = (h ^ (ulong)(uint)patch.ContentFlags) * 1099511628211UL;
         for (int i = 0; i < patch.Controls.Count; i++)
         {
             Vector3 c = patch.Controls[i];
@@ -774,13 +817,20 @@ public sealed class VmapPickIndex
     /// <summary>Whether this index was built including tool brushes (drives the per-face pick filter too).</summary>
     public bool IncludesToolBrushes => _includedTools;
 
+    /// <summary>Signal that the document was mutated outside the bound <see cref="VmapEditSession"/> so the
+    /// next <see cref="EnsureBuilt"/> performs a full scan instead of an incremental delta patch.</summary>
+    public void NotifyExternalMutation()
+    {
+        _deltaReady = false;
+        _deltaNeedsFull = true;
+        _deltaBrushIds.Clear();
+    }
+
     /// <summary>Force a rebuild on the next <see cref="EnsureBuilt"/> call.</summary>
     public void Invalidate()
     {
         Version = -1;
-        _deltaReady = false;
-        _deltaNeedsFull = true;
-        _deltaBrushIds.Clear();
+        NotifyExternalMutation();
     }
 
     /// <summary>

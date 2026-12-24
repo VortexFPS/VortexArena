@@ -127,6 +127,11 @@ public sealed class VmapDocument
     private Dictionary<int, int>? _brushIdxById;
     private int _brushIdxCount = -1;
     private int _brushIdxSig;
+    private int _brushIdxFirstId;
+    private int _brushIdxMidPos;
+    private int _brushIdxMidId;
+    private int _brushIdxPrevTailId;
+    private int _brushIdxTailId;
 
     private Dictionary<int, int>? _patchIdxById;
     private int _patchIdxCount = -1;
@@ -137,8 +142,8 @@ public sealed class VmapDocument
     private int _entityIdxSig;
     private int _worldspawnIdx = -1;
 
-    private Dictionary<int, VmapEntity>? _brushOwnerById;
-    private Dictionary<int, VmapEntity>? _patchOwnerById;
+    private Dictionary<int, int>? _brushOwnerIdxById;
+    private Dictionary<int, int>? _patchOwnerIdxById;
     private int _ownerEntityCount = -1;
     private int _ownerLinkChecksum;
 
@@ -169,6 +174,55 @@ public sealed class VmapDocument
             _brushIdxById[Brushes[i].Id] = i;
         _brushIdxCount = n;
         _brushIdxSig = BrushListSig();
+        _brushIdxFirstId = n > 0 ? Brushes[0].Id : 0;
+        _brushIdxMidPos = n >> 1;
+        _brushIdxMidId = n > 0 ? Brushes[_brushIdxMidPos].Id : 0;
+        _brushIdxPrevTailId = n > 1 ? Brushes[n - 2].Id : 0;
+        _brushIdxTailId = n > 0 ? Brushes[n - 1].Id : 0;
+    }
+
+    private bool TrySyncBrushIndexTail(int n)
+    {
+        if (_brushIdxById is null)
+            return false;
+        if (n == _brushIdxCount + 1)
+        {
+            if (_brushIdxCount == 0
+                || (Brushes[0].Id == _brushIdxFirstId
+                    && Brushes[_brushIdxMidPos].Id == _brushIdxMidId
+                    && Brushes[n - 2].Id == _brushIdxTailId))
+            {
+                int newId = Brushes[n - 1].Id;
+                _brushIdxById[newId] = n - 1;
+                _brushIdxPrevTailId = _brushIdxCount > 0 ? _brushIdxTailId : 0;
+                _brushIdxTailId = newId;
+                _brushIdxCount = n;
+                _brushIdxSig = BrushListSig();
+                _brushIdxFirstId = Brushes[0].Id;
+                _brushIdxMidPos = n >> 1;
+                _brushIdxMidId = Brushes[_brushIdxMidPos].Id;
+                return true;
+            }
+        }
+        else if (n == _brushIdxCount - 1 && n > 0)
+        {
+            if (Brushes[0].Id == _brushIdxFirstId
+                && (_brushIdxMidPos >= n || Brushes[_brushIdxMidPos].Id == _brushIdxMidId)
+                && Brushes[n - 1].Id == _brushIdxPrevTailId)
+            {
+                if (_brushIdxById.TryGetValue(_brushIdxTailId, out int oldIdx) && oldIdx == n)
+                    _brushIdxById.Remove(_brushIdxTailId);
+                _brushIdxCount = n;
+                _brushIdxSig = BrushListSig();
+                _brushIdxFirstId = Brushes[0].Id;
+                _brushIdxMidPos = n >> 1;
+                _brushIdxMidId = Brushes[_brushIdxMidPos].Id;
+                _brushIdxPrevTailId = n > 1 ? Brushes[n - 2].Id : 0;
+                _brushIdxTailId = Brushes[n - 1].Id;
+                return true;
+            }
+        }
+        return false;
     }
 
     private void RebuildPatchIndex()
@@ -227,22 +281,22 @@ public sealed class VmapDocument
     {
         int n = Entities.Count;
         int chk = ComputeOwnerChecksum();
-        if (_brushOwnerById is not null && _patchOwnerById is not null
+        if (_brushOwnerIdxById is not null && _patchOwnerIdxById is not null
             && _ownerEntityCount == n && _ownerLinkChecksum == chk)
         {
             return;
         }
-        _brushOwnerById ??= new Dictionary<int, VmapEntity>();
-        _patchOwnerById ??= new Dictionary<int, VmapEntity>();
-        _brushOwnerById.Clear();
-        _patchOwnerById.Clear();
+        _brushOwnerIdxById ??= new Dictionary<int, int>();
+        _patchOwnerIdxById ??= new Dictionary<int, int>();
+        _brushOwnerIdxById.Clear();
+        _patchOwnerIdxById.Clear();
         for (int i = 0; i < n; i++)
         {
             VmapEntity e = Entities[i];
             for (int b = 0; b < e.BrushIds.Count; b++)
-                _brushOwnerById.TryAdd(e.BrushIds[b], e);
+                _brushOwnerIdxById.TryAdd(e.BrushIds[b], i);
             for (int p = 0; p < e.PatchIds.Count; p++)
-                _patchOwnerById.TryAdd(e.PatchIds[p], e);
+                _patchOwnerIdxById.TryAdd(e.PatchIds[p], i);
         }
         _ownerEntityCount = n;
         _ownerLinkChecksum = chk;
@@ -254,7 +308,8 @@ public sealed class VmapDocument
         int n = Brushes.Count;
         if (n == 0)
             return null;
-        if (_brushIdxById is not null && _brushIdxCount == n && BrushListSig() == _brushIdxSig)
+        if (_brushIdxById is not null
+            && ((_brushIdxCount == n && BrushListSig() == _brushIdxSig) || TrySyncBrushIndexTail(n)))
         {
             if (_brushIdxById.TryGetValue(id, out int idx) && (uint)idx < (uint)n && Brushes[idx].Id == id)
                 return Brushes[idx];
@@ -408,8 +463,13 @@ public sealed class VmapDocument
         if (Entities.Count == 0)
             return null;
         EnsureOwnerIndexes();
-        if (_brushOwnerById!.TryGetValue(brushId, out VmapEntity? owner) && owner.BrushIds.Contains(brushId))
-            return owner;
+        if (_brushOwnerIdxById!.TryGetValue(brushId, out int idx)
+            && (uint)idx < (uint)Entities.Count)
+        {
+            VmapEntity live = Entities[idx];
+            if (live.BrushIds.Contains(brushId))
+                return live;
+        }
         return null;
     }
 
@@ -419,8 +479,13 @@ public sealed class VmapDocument
         if (Entities.Count == 0)
             return null;
         EnsureOwnerIndexes();
-        if (_patchOwnerById!.TryGetValue(patchId, out VmapEntity? owner) && owner.PatchIds.Contains(patchId))
-            return owner;
+        if (_patchOwnerIdxById!.TryGetValue(patchId, out int idx)
+            && (uint)idx < (uint)Entities.Count)
+        {
+            VmapEntity live = Entities[idx];
+            if (live.PatchIds.Contains(patchId))
+                return live;
+        }
         return null;
     }
 

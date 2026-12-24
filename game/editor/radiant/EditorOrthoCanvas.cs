@@ -470,24 +470,71 @@ public sealed class RadiantDocumentRenderCache
         if (brushCount >= 64)
         {
             var built = new CachedBrush?[brushCount];
+            var syncNewGeoms = new (VmapBrush Brush, CachedBrushGeom Geom)?[brushCount];
+            var inputs = new (VmapBrush Brush, CachedBrushGeom? Cached, ulong Hash, bool IsTrig, bool IsEnt)[brushCount];
+            for (int i = 0; i < brushCount; i++)
+            {
+                VmapBrush b = doc.Brushes[i];
+                ulong sig = ComputeBrushPlaneHash(b);
+                bool isTrig = triggerBrushIds.Contains(b.Id) || (visibility?.IsTriggerBrush(b) ?? false);
+                bool isEnt = b.SubmodelIndex != 0 || entityBrushIds.Contains(b.Id);
+                CachedBrushGeom? cached = s_brushGeomCache.TryGetValue(b, out CachedBrushGeom? hit) && hit.PlaneHash == sig
+                    ? hit
+                    : null;
+                inputs[i] = (b, cached, sig, isTrig, isEnt);
+            }
             var opts = new System.Threading.Tasks.ParallelOptions
             {
                 MaxDegreeOfParallelism = Math.Max(1, Math.Min(System.Environment.ProcessorCount, 8)),
             };
             System.Threading.Tasks.Parallel.For(0, brushCount, opts, i =>
             {
-                VmapBrush b = doc.Brushes[i];
-                CachedBrushGeom geom = GetOrBuildBrushGeom(b);
+                var inp = inputs[i];
+                CachedBrushGeom geom;
+                if (inp.Cached is not null)
+                {
+                    geom = inp.Cached;
+                }
+                else
+                {
+                    NVec3[][] windings = VmapWinding.BuildBrushWindings(inp.Brush);
+                    NVec3 lo = new(float.MaxValue), hi = new(float.MinValue);
+                    bool any = false;
+                    for (int f = 0; f < windings.Length; f++)
+                    {
+                        NVec3[] w = windings[f];
+                        for (int v = 0; v < w.Length; v++)
+                        {
+                            lo = NVec3.Min(lo, w[v]);
+                            hi = NVec3.Max(hi, w[v]);
+                            any = true;
+                        }
+                    }
+                    geom = any
+                        ? new CachedBrushGeom
+                        {
+                            PlaneHash = inp.Hash,
+                            Valid = true,
+                            Mins = lo,
+                            Maxs = hi,
+                            Windings = windings,
+                            EdgePairs = BuildUniqueEdgePairs(windings),
+                        }
+                        : new CachedBrushGeom { PlaneHash = inp.Hash, Valid = false };
+                    syncNewGeoms[i] = (inp.Brush, geom);
+                }
                 if (!geom.Valid)
                     return;
-                bool isTrig = triggerBrushIds.Contains(b.Id) || (visibility?.IsTriggerBrush(b) ?? false);
-                bool isEnt = b.SubmodelIndex != 0 || entityBrushIds.Contains(b.Id);
-                built[i] = new CachedBrush(b, geom.Mins, geom.Maxs, geom.Windings, geom.EdgePairs, isTrig, isEnt);
+                built[i] = new CachedBrush(inp.Brush, geom.Mins, geom.Maxs, geom.Windings, geom.EdgePairs, inp.IsTrig, inp.IsEnt);
             });
             Brushes.Capacity = Math.Max(Brushes.Capacity, brushCount);
             for (int i = 0; i < brushCount; i++)
+            {
+                if (syncNewGeoms[i] is { } ng)
+                    s_brushGeomCache.AddOrUpdate(ng.Brush, ng.Geom);
                 if (built[i] is { } cb)
                     Brushes.Add(cb);
+            }
         }
         else
         {

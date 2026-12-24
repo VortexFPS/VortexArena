@@ -26,6 +26,7 @@ public static class CameraFrustumCache
     private static readonly NVec3[] _quakeN = new NVec3[6];
     private static readonly float[] _quakeD = new float[6];
     private static Transform3D _camXform;
+    private static ulong _mainFrustumSig;
     private static Vector3 _insideG;
     private static bool _hasViewProj;
     private static Projection _viewProj;
@@ -234,6 +235,7 @@ public static class CameraFrustumCache
 
     public static bool Valid => _valid;
     public static Transform3D CameraTransform => _camXform;
+    public static ulong MainFrustumSignature => _mainFrustumSig;
     public static Vector3 InsidePointGodot => _insideG;
 
     /// <summary>Cached per-frame <c>cam.GetCameraProjection() * camXform.AffineInverse()</c> (1 Godot interop
@@ -332,6 +334,16 @@ public static class CameraFrustumCache
             }
         }
 
+        ulong sig = 14695981039346656037UL;
+        for (int i = 0; i < 6; i++)
+        {
+            Vector3 n = _godotN[i];
+            sig = (sig ^ (uint)BitConverter.SingleToInt32Bits(n.X)) * 1099511628211UL;
+            sig = (sig ^ (uint)BitConverter.SingleToInt32Bits(n.Y)) * 1099511628211UL;
+            sig = (sig ^ (uint)BitConverter.SingleToInt32Bits(n.Z)) * 1099511628211UL;
+            sig = (sig ^ (uint)BitConverter.SingleToInt32Bits(_godotD[i])) * 1099511628211UL;
+        }
+        _mainFrustumSig = sig;
         _valid = true;
         return true;
     }

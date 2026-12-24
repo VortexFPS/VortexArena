@@ -480,7 +480,7 @@ public static class VmapGeometryBuilder
         // 3. Build occlusion culler scoped to all solids overlapping the candidate brushes' bounds,
         // reusing already-computed candidate bounds so those brushes are not wound a second time.
         VmapFaceCulling? culling = options.CullOccludedFaces && candidateBrushes.Count > 0
-            ? new VmapFaceCulling(doc, Visible, occluderRegions, candidateBounds)
+            ? new VmapFaceCulling(doc, Visible, occluderRegions, candidateBounds, maxParallelism)
             : null;
 
         // 4. Build the full blend atlas so atlas pages and UV2 slots match BuildSurfaces verbatim.

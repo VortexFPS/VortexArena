@@ -565,8 +565,14 @@ public partial class ModelAnimator : Node3D
                 continue;
             if (surface.VertexCount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0)
                 continue;
-            if (material is null or StandardMaterial3D)
+            if (material is null)
                 continue;
+            if (material is StandardMaterial3D std)
+            {
+                if (Loaders.Models.Md3Morph.IsGpuMorphCompatibleStandardMaterial(std))
+                    continue;
+                return false;
+            }
             // Any ShaderMaterial whose shader carries the morph_amount vertex stage is morph-capable —
             // PlayerSkinShader (the flag's team skin) and the generated animated-stage shaders (the flag's
             // scrolling-energy surface) both do; a hero/other material without it drops the model to CPU.

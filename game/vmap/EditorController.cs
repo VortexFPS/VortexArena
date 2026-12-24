@@ -535,7 +535,11 @@ public sealed partial class EditorController : Node3D
     /// Mark derived geometry dirty from outside the controller â€” the console entity commands apply their own
     /// ops and still need the pick index and the world rebuild to follow.
     /// </summary>
-    public void BumpGeometryVersion() => GeometryVersion++;
+    public void BumpGeometryVersion()
+    {
+        PickIndex.NotifyExternalMutation();
+        GeometryVersion++;
+    }
 
     /// <summary>
     /// The shared broadphase cache backing picking, snapping and the ortho wireframe. Rebuilt only when

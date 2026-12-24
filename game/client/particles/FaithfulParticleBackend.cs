@@ -516,15 +516,20 @@ public sealed partial class FaithfulParticleBackend : Node3D
             viewForward = Coords.ToQuake(gFwd);
         }
 
-        // Snapshot active portal/monitor cameras on the main thread (PortalRenderer runs at child index 0)
-        // so the worker thread reads an immutable per-frame slice with zero allocation.
+        // Snapshot active portal/monitor AND water-reflection cameras on the main thread so the worker thread
+        // reads an immutable per-frame slice with zero allocation and particles stay visible in water reflections.
         var portalViews = PortalRenderer.ActivePortalViewsQuake;
+        var waterViews = WaterRenderer.ActiveWaterViewsQuake;
         int portalCount = portalViews.Count;
-        if (portalCount > _packPortalViews.Length)
-            _packPortalViews = new ParticleView[portalCount];
+        int waterCount = waterViews.Count;
+        int secondaryCount = portalCount + waterCount;
+        if (secondaryCount > _packPortalViews.Length)
+            _packPortalViews = new ParticleView[secondaryCount];
         for (int i = 0; i < portalCount; i++)
             _packPortalViews[i] = portalViews[i];
-        _packPortalViewCount = portalCount;
+        for (int i = 0; i < waterCount; i++)
+            _packPortalViews[portalCount + i] = waterViews[i];
+        _packPortalViewCount = secondaryCount;
 
         if (_runner.Threaded != UseWorker)
         {
@@ -553,8 +558,8 @@ public sealed partial class FaithfulParticleBackend : Node3D
             && _runner.PendingParticleEstimate < InlineEstimatedEmitThreshold
             && _lastInlineMs < InlineMaxRecentMs))
         {
-            _runner.Flush();
             long inlineStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            _runner.Flush();
             long began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
             using (VortexArena.Common.Diagnostics.Prof.Sample("particles.sim"))
                 _sim.Update(_clientTime, updateSettings);

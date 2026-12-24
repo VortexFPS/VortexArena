@@ -440,6 +440,9 @@ public static partial class VmapMapBuilder
         }
 
         int doneBeforeSwap = RecolorRemaining > 0 ? Math.Max(0, LiveCells.Count - RecolorRemaining) : 0;
+        bool preserveActiveCellProgress = RecolorRemaining > 0
+            && doneBeforeSwap < LiveCells.Count
+            && !dirtyCells.Contains(LiveCells[doneBeforeSwap].Key);
         int removedBeforeCursor = 0;
         if (RecolorRemaining > 0)
         {
@@ -458,9 +461,10 @@ public static partial class VmapMapBuilder
             BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
         }
 
-        // Preserve recolor progress across dirty-cell swaps without restarting already-recolored cells.
+        // Preserve recolor progress across dirty-cell swaps without restarting already-recolored cells
+        // or discarding partial slice progress on an untouched in-flight cell.
         if (RecolorRemaining > 0)
-            AdjustRecolorAfterDirtySwap(doneBeforeSwap - removedBeforeCursor);
+            AdjustRecolorAfterDirtySwap(doneBeforeSwap - removedBeforeCursor, preserveActiveCellProgress);
 
         return true;
     }
@@ -1162,11 +1166,29 @@ public static partial class VmapMapBuilder
         _recolorPendingPack = false;
     }
 
-    private static void AdjustRecolorAfterDirtySwap(int preservedDoneCount)
+    private static void AdjustRecolorAfterDirtySwap(int preservedDoneCount, bool preserveActiveCellProgress = false)
     {
         int clampedDone = Math.Clamp(preservedDoneCount, 0, LiveCells.Count);
         RecolorTotal = LiveCells.Count;
         RecolorRemaining = LiveCells.Count - clampedDone;
+        if (!preserveActiveCellProgress || RecolorRemaining <= 0)
+        {
+            _recolorSurfIndex = 0;
+            _recolorVertIndex = 0;
+            _recolorAnyResampled = false;
+            _recolorPendingPack = false;
+        }
+    }
+
+    /// <summary>Schedule recoloring for only the newly appended tail cells (e.g. when a background light bake
+    /// finished between a dirty-cell worker resampling colors and its main-thread commit).</summary>
+    private static void BeginRecolorTail(int tailCount)
+    {
+        int clamped = Math.Clamp(tailCount, 0, LiveCells.Count);
+        if (clamped <= 0)
+            return;
+        RecolorTotal = clamped;
+        RecolorRemaining = clamped;
         _recolorSurfIndex = 0;
         _recolorVertIndex = 0;
         _recolorAnyResampled = false;

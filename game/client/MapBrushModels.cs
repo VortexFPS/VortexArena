@@ -97,7 +97,7 @@ internal sealed partial class MapBrushModels : Node3D
 
     private ulong _transformGen = 1;
     private ulong _lastCullTransformGen;
-    private Transform3D _lastCullCamXform;
+    private ulong _lastCullFrustumSig;
     private int _lastCullCluster = int.MinValue;
     private int _lastCullExtraFrustums = -1;
     private bool _lastCullShadowCasts;
@@ -115,13 +115,16 @@ internal sealed partial class MapBrushModels : Node3D
         bool usePvs = pvs is not null && pvs.CullActive;
         int cluster = usePvs ? pvs!.LastMainCluster : -1;
         bool shadowCasts = ShadowSettings.WorldCasts;
-        Transform3D camXf = CameraFrustumCache.CameraTransform;
+        ulong frustumSig = CameraFrustumCache.MainFrustumSignature;
 
-        if (_lastCullTransformGen == _transformGen
+        // Only skip when no secondary portal/water frustums are active (those can move even if the main camera
+        // stands still) and the full main frustum (transform + FOV/aspect/near/far) is unchanged.
+        if (extraFrustums == 0
+            && _lastCullTransformGen == _transformGen
             && _lastCullCluster == cluster
-            && _lastCullExtraFrustums == extraFrustums
+            && _lastCullExtraFrustums == 0
             && _lastCullShadowCasts == shadowCasts
-            && _lastCullCamXform == camXf)
+            && _lastCullFrustumSig == frustumSig)
         {
             return;
         }
@@ -129,7 +132,7 @@ internal sealed partial class MapBrushModels : Node3D
         _lastCullCluster = cluster;
         _lastCullExtraFrustums = extraFrustums;
         _lastCullShadowCasts = shadowCasts;
-        _lastCullCamXform = camXf;
+        _lastCullFrustumSig = frustumSig;
 
         foreach (Instance inst in _instances.Values)
         {

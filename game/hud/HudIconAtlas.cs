@@ -56,7 +56,6 @@ public static class HudIconAtlas
     private static bool s_preDrawHooked;
     private static bool s_anyDirty;
     private static bool s_packingPrewarm;
-    private static bool s_prewarmedOnce;
     private static Callable s_preDrawCallable;
 
     public static void Clear()
@@ -64,7 +63,6 @@ public static class HudIconAtlas
         s_entries.Clear();
         s_pages.Clear();
         s_anyDirty = false;
-        s_prewarmedOnce = false;
     }
 
     /// <summary>Upload any dirty atlas pages to the GPU at most once per frame (called from
@@ -140,7 +138,6 @@ public static class HudIconAtlas
             }
             EnsurePage0();
             Flush();
-            s_prewarmedOnce = true;
         }
         finally
         {
@@ -214,8 +211,9 @@ public static class HudIconAtlas
             s_entries.Remove(id);
         }
 
-        // Never invoke source.GetImage() (synchronous Vulkan readback) + 4 MiB atlas upload during live gameplay.
-        if (s_prewarmedOnce && !s_packingPrewarm)
+        // Permit source.GetImage() GPU readback and atlas packing exclusively during explicit prewarming
+        // (including after a live hud_skin change clears TextureCache) so live draws never stall.
+        if (!s_packingPrewarm)
             return false;
 
         Entry? packed = TryPack(source);

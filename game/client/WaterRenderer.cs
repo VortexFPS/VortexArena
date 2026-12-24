@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Engine.Particles;
 using VortexArena.Formats.Materials;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Menu;
@@ -47,6 +48,10 @@ public sealed partial class WaterRenderer : Node
 
     /// <summary>True when the current map has at least one registered <c>dp_water</c> reflection plane.</summary>
     public static bool ActiveMapHasPlanes { get; private set; }
+
+    /// <summary>Active Quake-space water reflection camera poses registered this frame so particle culling
+    /// never drops particles visible in water reflections.</summary>
+    internal static readonly List<ParticleView> ActiveWaterViewsQuake = new();
 
     /// <summary>Live renderer whose pooled <c>WaterReflection_0</c> SubViewport should be warmed directly inside
     /// <see cref="GpuWarmPass"/> so the compiled Vulkan renderpass + attachment + MSAA pipeline key is 100%
@@ -145,6 +150,7 @@ public sealed partial class WaterRenderer : Node
     {
         ActiveRenderedPlanes = 0;
         ActiveMapHasPlanes = false;
+        ActiveWaterViewsQuake.Clear();
         if (ReferenceEquals(ActiveWarmRenderer, this))
             ActiveWarmRenderer = null;
     }
@@ -256,6 +262,7 @@ public sealed partial class WaterRenderer : Node
             if (_slots[i] is { } slot)
                 StopSlot(slot);
         ActiveRenderedPlanes = 0;
+        ActiveWaterViewsQuake.Clear();
     }
 
     private static void StopSlot(ViewportSlot slot)
@@ -270,6 +277,7 @@ public sealed partial class WaterRenderer : Node
 
     public void TickFrame(double delta)
     {
+        ActiveWaterViewsQuake.Clear();
         int cver = MenuState.Cvars.ChangeVersion;
         if (cver == 0 || cver != _wCvarVer)
         {
@@ -476,6 +484,10 @@ public sealed partial class WaterRenderer : Node
         camera.GlobalTransform = camXform;
         _matrix = proj * new Projection(camXform.AffineInverse());
         CameraFrustumCache.AddSecondaryFrustumFromProjection(in proj, in camXform);
+        System.Numerics.Vector3 qWaterFwd = Coords.ToQuake(-camXform.Basis.Z);
+        float qWaterFwdLen = qWaterFwd.Length();
+        if (qWaterFwdLen > 1e-6f)
+            ActiveWaterViewsQuake.Add(new ParticleView(Coords.ToQuake(camXform.Origin), qWaterFwd / qWaterFwdLen));
         if (!slot.Rendering)
         {
             slot.Rendering = true;

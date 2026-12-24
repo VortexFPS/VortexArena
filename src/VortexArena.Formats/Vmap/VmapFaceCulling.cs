@@ -175,7 +175,8 @@ public sealed class VmapFaceCulling
         VmapDocument doc,
         Func<VmapBrush, bool>? isVisible,
         IReadOnlyList<VmapDirtyRegion> regions,
-        IReadOnlyDictionary<VmapBrush, (Vector3 Min, Vector3 Max)>? knownBounds)
+        IReadOnlyDictionary<VmapBrush, (Vector3 Min, Vector3 Max)>? knownBounds,
+        int maxParallelism = -1)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(regions);
@@ -237,9 +238,12 @@ public sealed class VmapFaceCulling
             return;
 
         var bounds = new (bool Ok, Vector3 Min, Vector3 Max)[candidates.Count];
-        if (candidates.Count >= 64)
+        if (candidates.Count >= 64 && maxParallelism != 1)
         {
-            Parallel.For(0, candidates.Count, i =>
+            var pOpts = maxParallelism > 1
+                ? new ParallelOptions { MaxDegreeOfParallelism = maxParallelism }
+                : new ParallelOptions();
+            Parallel.For(0, candidates.Count, pOpts, i =>
             {
                 VmapBrush brush = candidates[i];
                 if (knownBounds is not null && knownBounds.TryGetValue(brush, out (Vector3 Min, Vector3 Max) known))

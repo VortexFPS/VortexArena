@@ -32,7 +32,8 @@ public static partial class VmapMapBuilder
             ((int X, int Y, int Z) Key, Dictionary<string, CellSurface> ByStack)[] OrderedCells,
             List<(VmapSurface Surface, bool IsDecor)> PortalSurfaces,
             EditorShadowTrace? ShadowTrace,
-            bool ColorsPrecomputed);
+            bool ColorsPrecomputed,
+            int SampledBakeGen);
 
         private readonly CancellationTokenSource _cts = new();
         private readonly Task<WorkerOutput?> _workerTask;
@@ -44,6 +45,7 @@ public static partial class VmapMapBuilder
         private WorkerOutput? _output;
         private bool _workerCollected;
         private bool _workerFailed;
+        private int _sampledBakeGen;
         private EditorShadowTrace? _shadowTrace;
         private Node3D? _stagedRoot;
         private Node3D? _stagedPortalRoot;
@@ -157,6 +159,7 @@ public static partial class VmapMapBuilder
                         MaxDegreeOfParallelism = Math.Max(1, Math.Min(System.Environment.ProcessorCount - 1, 4)),
                     };
                     bool colorsPrecomputed = false;
+                    int sampledBakeGen = 0;
                     if (bakeExpected)
                     {
                         CellSurface[] uncut = [.. cells.Values.SelectMany(static c => c.Values).Where(static c => c.Uncut.Count > 0)];
@@ -181,6 +184,8 @@ public static partial class VmapMapBuilder
                         if (uncut.Length > 0)
                         {
                             bool canResample = resampleCached && EditorLightBake.CacheReady && !EditorLightBake.BakeRunning;
+                            if (canResample)
+                                sampledBakeGen = EditorLightBake.CacheGeneration;
                             Parallel.For(0, uncut.Length, parallelOpts, i =>
                             {
                                 if (canResample)
@@ -209,7 +214,7 @@ public static partial class VmapMapBuilder
                         .Select(k => (k, cells[k]))
                         .ToArray();
 
-                    return new WorkerOutput(ordered, portalSurfaces, shadowTrace, colorsPrecomputed);
+                    return new WorkerOutput(ordered, portalSurfaces, shadowTrace, colorsPrecomputed, sampledBakeGen);
                 }
                 catch (OperationCanceledException)
                 {
@@ -324,6 +329,7 @@ public static partial class VmapMapBuilder
                 megaPlan = BuildEditorMegaBatchPlan(output.OrderedCells.Select(static c => c.ByStack), _assets,
                     atlasMode: ActiveAtlas is not null);
 
+            _sampledBakeGen = output.SampledBakeGen;
             if (EditorLightBake.Active)
             {
                 var bakeCells = new List<CellSurface>();
@@ -348,7 +354,10 @@ public static partial class VmapMapBuilder
                     bool skipColorPass = (EditorLightBake.Deferred || EditorLightBake.Resampling)
                         && (!EditorLightBake.CacheReady || output.ColorsPrecomputed);
                     if (!skipColorPass)
+                    {
+                        _sampledBakeGen = EditorLightBake.CacheGeneration;
                         EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
+                    }
 
                     if (!EditorLightBake.Deferred && EditorLightBake.BounceActive && EditorLightBake.BuildBounceLights() > 0)
                         EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].AddBounceColors());
@@ -363,6 +372,7 @@ public static partial class VmapMapBuilder
                             for (int i = 0; i < cs.Positions.Count; i++)
                                 EditorLightBake.CacheStore(Coords.ToQuake(cs.Positions[i]), cs.Colors[i]);
                         EditorLightBake.CacheCommitBatch();
+                        _sampledBakeGen = EditorLightBake.CacheGeneration;
                     }
                 }
             }
@@ -455,6 +465,11 @@ public static partial class VmapMapBuilder
             _liveMegaPlan = _stagedMegaPlan;
             _liveWorldRoot = _stagedRoot;
             CancelRecolor();
+            if (_bakeExpected && ActiveAtlas is null && EditorLightBake.CacheReady
+                && EditorLightBake.CacheGeneration != _sampledBakeGen)
+            {
+                BeginRecolor();
+            }
 
             Node3D root = _stagedRoot;
             _stagedRoot = null;
@@ -511,7 +526,8 @@ public static partial class VmapMapBuilder
             bool PortalChanged,
             ((int X, int Y, int Z) Key, Dictionary<string, CellSurface> ByStack)[] OrderedCells,
             bool ColorsPrecomputed,
-            bool MegaFolded);
+            bool MegaFolded,
+            int SampledBakeGen);
 
         private readonly CancellationTokenSource _cts = new();
         private Task<DirtyWorkerOutput?>? _workerTask;
@@ -528,6 +544,7 @@ public static partial class VmapMapBuilder
         private readonly EditorWorldMegaBatch.Plan? _workerMegaPlan;
         private DirtyWorkerOutput? _output;
         private bool _prepared;
+        private int _sampledBakeGen;
         private Node3D? _stagedRoot;
         private List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)>? _stagedLiveCells;
         private Dictionary<(int X, int Y, int Z), MeshInstance3D>? _stagedCellNodes;
@@ -654,7 +671,7 @@ public static partial class VmapMapBuilder
                             if (newPortalHashes is not null)
                                 newPortalHashes.TryGetValue(cell, out newVal);
                             if (oldVal != newVal)
-                                return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false);
+                                return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0);
                         }
                     }
 
@@ -680,6 +697,7 @@ public static partial class VmapMapBuilder
                         MaxDegreeOfParallelism = maxWorkers,
                     };
                     bool colorsPrecomputed = false;
+                    int sampledBakeGen = 0;
                     if (bakeExpected && cells.Count > 0)
                     {
                         CellSurface[] uncut = [.. cells.Values.SelectMany(static c => c.Values).Where(static c => c.Uncut.Count > 0)];
@@ -720,6 +738,8 @@ public static partial class VmapMapBuilder
                         if (uncut.Length > 0)
                         {
                             bool canResample = EditorLightBake.CacheReady && !EditorLightBake.BakeRunning;
+                            if (canResample)
+                                sampledBakeGen = EditorLightBake.CacheGeneration;
                             if (maxWorkers == 1)
                             {
                                 for (int i = 0; i < uncut.Length; i++)
@@ -764,7 +784,7 @@ public static partial class VmapMapBuilder
                         megaFolded = true;
                     }
 
-                    return new DirtyWorkerOutput(false, ordered, colorsPrecomputed, megaFolded);
+                    return new DirtyWorkerOutput(false, ordered, colorsPrecomputed, megaFolded, sampledBakeGen);
                 }
                 catch (OperationCanceledException)
                 {
@@ -865,6 +885,7 @@ public static partial class VmapMapBuilder
                     }
 
                     Lit = LitRequested;
+                    _sampledBakeGen = output.SampledBakeGen;
                     if (EditorLightBake.Active && output.OrderedCells.Length > 0)
                     {
                         var bakeCells = new List<CellSurface>();
@@ -878,6 +899,7 @@ public static partial class VmapMapBuilder
                             && (!EditorLightBake.CacheReady || output.ColorsPrecomputed);
                         if (!skipColorPass && bakeCells.Count > 0)
                         {
+                            _sampledBakeGen = EditorLightBake.CacheGeneration;
                             EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
                             if (!EditorLightBake.Deferred && EditorLightBake.BounceActive && EditorLightBake.BuildBounceLights() > 0)
                                 EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].AddBounceColors());
@@ -933,6 +955,9 @@ public static partial class VmapMapBuilder
                     }
                 }
                 int doneBeforeSwap = RecolorRemaining > 0 ? Math.Max(0, LiveCells.Count - RecolorRemaining) : 0;
+                bool preserveActiveCellProgress = RecolorRemaining > 0
+                    && doneBeforeSwap < LiveCells.Count
+                    && !_dirtyCells.Contains(LiveCells[doneBeforeSwap].Key);
                 int removedBeforeCursor = 0;
                 if (RecolorRemaining > 0)
                 {
@@ -949,6 +974,7 @@ public static partial class VmapMapBuilder
                     worldRoot.AddChild(kv.Value);
                     _liveCellNodes[kv.Key] = kv.Value;
                 }
+                int addedCount = _stagedLiveCells.Count;
                 LiveCells.AddRange(_stagedLiveCells);
                 _stagedRoot.QueueFree();
                 _stagedRoot = null;
@@ -957,7 +983,10 @@ public static partial class VmapMapBuilder
                 _output = null;
 
                 if (RecolorRemaining > 0)
-                    AdjustRecolorAfterDirtySwap(doneBeforeSwap - removedBeforeCursor);
+                    AdjustRecolorAfterDirtySwap(doneBeforeSwap - removedBeforeCursor, preserveActiveCellProgress);
+                else if (_bakeExpected && EditorLightBake.CacheReady
+                    && EditorLightBake.CacheGeneration != _sampledBakeGen && addedCount > 0)
+                    BeginRecolorTail(addedCount);
                 return true;
             }
             finally

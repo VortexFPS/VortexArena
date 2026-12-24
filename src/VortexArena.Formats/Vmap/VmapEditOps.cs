@@ -819,6 +819,9 @@ public sealed class CreateBoxBrushOp : IVmapOp
         if (size.X <= 0f || size.Y <= 0f || size.Z <= 0f)
             return false; // zero-thickness drag
 
+        if (_forcedId != 0 && doc.FindBrush(_forcedId) is not null)
+            return false; // reject conflicting forced id before mutating doc.Brushes
+
         _assignedId = _forcedId != 0 ? _forcedId : doc.NextBrushId();
         var brush = new VmapBrush { Id = _assignedId, ContentFlags = 1 /* Q3 solid */ };
 
@@ -2864,6 +2867,9 @@ public sealed class ExtrudeFaceOp : IVmapOp
 
         if (brush.Faces.Count < 4 || !VmapWinding.IsClosedConvex(brush))
             return false;
+
+        if (_forcedId != 0 && doc.FindBrush(_forcedId) is not null)
+            return false; // reject conflicting forced id before mutating doc.Brushes
 
         _assignedId = _forcedId != 0 ? _forcedId : doc.NextBrushId();
         brush.Id = _assignedId;

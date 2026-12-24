@@ -904,18 +904,32 @@ public partial class Md3Morph : Node3D
 
     /// <summary>Only wrap <see cref="StandardMaterial3D"/> into <see cref="Md3MorphShader"/> when every
     /// configured material feature is faithfully represented by the morph shader (preserving normal maps,
-    /// transparency, tint, metallic, unshaded, and custom culling on the fallback path).</summary>
-    private static bool IsGpuMorphCompatibleStandardMaterial(StandardMaterial3D s)
-        => s.NormalEnabled == false
+    /// transparency, tint, metallic, unshaded, chained passes, UV transforms, and custom culling on the fallback path).
+    /// Shared by both <see cref="Md3Builder"/> and <see cref="Client.ModelAnimator"/>.</summary>
+    internal static bool IsGpuMorphCompatibleStandardMaterial(StandardMaterial3D s)
+        => !s.NormalEnabled
         && s.NormalTexture is null
         && s.Transparency == BaseMaterial3D.TransparencyEnum.Disabled
         && s.BlendMode == BaseMaterial3D.BlendModeEnum.Mix
         && s.CullMode == BaseMaterial3D.CullModeEnum.Back
         && s.ShadingMode == BaseMaterial3D.ShadingModeEnum.PerPixel
         && s.Metallic <= 0.001f
+        && s.MetallicTexture is null
         && s.AlbedoColor == Colors.White
         && !s.VertexColorUseAsAlbedo
-        && !s.NoDepthTest;
+        && !s.NoDepthTest
+        && s.NextPass is null
+        && s.Uv1Scale == Vector3.One
+        && s.Uv1Offset == Vector3.Zero
+        && !s.Uv1Triplanar
+        && !s.DetailEnabled
+        && !s.RimEnabled
+        && !s.ClearcoatEnabled
+        && !s.AnisotropyEnabled
+        && !s.BacklightEnabled
+        && !s.SubsurfScatterEnabled
+        && !s.RefractionEnabled
+        && (!s.EmissionEnabled || s.EmissionTexture is not null);
 
     private static ShaderMaterial WrapStandardMorphMaterial(StandardMaterial3D? source)
     {

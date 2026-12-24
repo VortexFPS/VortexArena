@@ -186,15 +186,21 @@ public sealed class VmapDocumentSnapshotTests
         Assert.Equal(scopedSnap.BrushCount, incCap.Result!.BrushCount);
 
         VmapDocument hydrated = scopedSnap.Hydrate();
+        VmapDocument incHydrated = incCap.Result!.Hydrate();
         var expected = VmapGeometryBuilder.BuildSurfacesForCells(doc, options, targetCells, cellSize);
         var actual = VmapGeometryBuilder.BuildSurfacesForCells(hydrated, options, targetCells, cellSize);
+        var incActual = VmapGeometryBuilder.BuildSurfacesForCells(incHydrated, options, targetCells, cellSize);
 
         Assert.Equal(expected.Count, actual.Count);
+        Assert.Equal(expected.Count, incActual.Count);
         for (int i = 0; i < expected.Count; i++)
         {
             Assert.Equal(expected[i].Material, actual[i].Material);
             Assert.Equal(expected[i].Positions.Count, actual[i].Positions.Count);
             Assert.Equal(expected[i].Indices.Count, actual[i].Indices.Count);
+            Assert.Equal(expected[i].Material, incActual[i].Material);
+            Assert.Equal(expected[i].Positions.Count, incActual[i].Positions.Count);
+            Assert.Equal(expected[i].Indices.Count, incActual[i].Indices.Count);
         }
 
         // Mutate a distant brush into cell (0,0,0) WITHOUT refreshing CachedBounds to verify PlaneHash invalidation.
@@ -517,8 +523,9 @@ public sealed class VmapDocumentSnapshotTests
             float oy = (i / 20) * 128f;
             doc.Brushes.Add(MakeBox(new Vector3(ox, oy, 0f), new Vector3(ox + 64f, oy + 64f, 64f), "textures/base/wall", id: i + 1));
         }
-        // Place one far brush beyond 1e6 units to verify finite maxDistance > 1e6 is not silently clamped.
-        doc.Brushes.Add(MakeBox(new Vector3(1_500_000f, 0f, 0f), new Vector3(1_500_064f, 64f, 64f), "textures/base/wall", id: 9001));
+        // Place one far brush beyond 1e6 units (elevated in Z above the 280 foreground brushes) to verify
+        // finite maxDistance > 1e6 is not silently clamped.
+        doc.Brushes.Add(MakeBox(new Vector3(1_500_000f, 0f, 168f), new Vector3(1_500_064f, 64f, 232f), "textures/base/wall", id: 9001));
 
         var index = new VmapPickIndex();
         index.EnsureBuilt(doc, version: 1);
@@ -530,10 +537,11 @@ public sealed class VmapDocumentSnapshotTests
         Assert.True(justHit.Hit);
         Assert.Equal(1, justHit.Selection.BrushId);
 
-        // Far finite ray with maxDistance = 2e6 must still hit brush 9001 at x = 1.5e6.
-        VmapPickResult farHit = VmapPicking.Pick(index, new Vector3(1_499_900f, 32f, 32f), Vector3.UnitX, maxDistance: 2_000_000f);
+        // Far finite ray with maxDistance = 2e6 starting at origin (true ~1.5e6 unit distance!) must still hit brush 9001.
+        VmapPickResult farHit = VmapPicking.Pick(index, new Vector3(0f, 32f, 200f), Vector3.UnitX, maxDistance: 2_000_000f);
         Assert.True(farHit.Hit);
         Assert.Equal(9001, farHit.Selection.BrushId);
+        Assert.True(farHit.Distance > 1_400_000f);
     }
 
     [Fact]
@@ -640,5 +648,90 @@ public sealed class VmapDocumentSnapshotTests
         doc.Brushes.Add(MakeBox(new Vector3(256f + 16f, 16f, 128f), new Vector3(256f + 48f, 48f, 160f), "textures/base/wall", id: 99999));
         AssertParity(++ver);
         Assert.Equal(99999, VmapPicking.Pick(bound, new Vector3(256f + 32f, 32f, 300f), -Vector3.UnitZ).Selection.BrushId);
+
+        // 7. Mixed direct in-place mutation of brush #2 combined with a session edit of brush #3
+        //    must still invalidate via NotifyExternalMutation (same count, dirty delta present).
+        doc.Brushes[1] = MakeBox(new Vector3(128f, 0f, 192f), new Vector3(192f, 64f, 256f), "textures/base/wall", id: 88888);
+        bound.NotifyExternalMutation();
+        Assert.True(session.Apply(new TranslateBrushesOp(new[] { 3 }, new Vector3(0f, 0f, 16f))));
+        AssertParity(++ver);
+        Assert.Equal(88888, VmapPicking.Pick(bound, new Vector3(160f, 32f, 350f), -Vector3.UnitZ).Selection.BrushId);
+    }
+
+    [Fact]
+    public void Wave27Regressions_ForcedId_OwnerClone_PatchFlags_BlockIncarnation_SelfTargetPad()
+    {
+        // F6: CreateBoxBrushOp must reject duplicate forced brush IDs before mutating doc.Brushes.
+        var doc = new VmapDocument();
+        var existing = MakeBox(new Vector3(0, 0, 0), new Vector3(64, 64, 64), "textures/base/wall", id: 7);
+        doc.Brushes.Add(existing);
+        var session = new VmapEditSession(doc);
+        var dupOp = new CreateBoxBrushOp(new Vector3(128, 0, 0), new Vector3(192, 64, 64), "textures/base/wall", forcedId: 7);
+        Assert.False(session.Apply(dupOp));
+        Assert.Single(doc.Brushes);
+        Assert.Same(existing, doc.Brushes[0]);
+
+        // F8: OwnerOfBrush must return the live entity instance after replacing an owner with a same-ID clone.
+        var owner = new VmapEntity { Id = 50, ClassName = "func_door" };
+        owner.BrushIds.Add(7);
+        doc.Entities.Add(owner);
+        Assert.Same(owner, doc.OwnerOfBrush(7));
+        var ownerClone = owner.Clone();
+        doc.Entities[0] = ownerClone;
+        Assert.Same(ownerClone, doc.OwnerOfBrush(7));
+
+        // F10: Toggling SurfaceNoDraw on a patch must invalidate VmapPickIndex cached patch triangles.
+        var patch = new VmapPatch
+        {
+            Id = 1,
+            Material = "textures/base/wall",
+            Width = 3,
+            Height = 3,
+            SurfaceFlags = 0,
+        };
+        for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+        {
+            patch.Controls.Add(new Vector3(256f + c * 32f, r * 32f, 32f));
+            patch.ControlUvs.Add(new Vector2(c * 0.5f, r * 0.5f));
+        }
+        doc.Patches.Add(patch);
+        var pickIndex = new VmapPickIndex();
+        pickIndex.EnsureBuilt(doc, version: 1);
+        Assert.True(VmapPicking.Pick(pickIndex, new Vector3(288f, 32f, 128f), -Vector3.UnitZ).Hit);
+        patch.SurfaceFlags |= VmapGeometryBuilder.SurfaceNoDraw;
+        pickIndex.EnsureBuilt(doc, version: 2);
+        Assert.False(VmapPicking.Pick(pickIndex, new Vector3(288f, 32f, 128f), -Vector3.UnitZ).Hit);
+
+        // F2: Recreating an emptied block chunk must yield a distinct ChunkStamp (monotonic Incarnation).
+        var blocks = new VmapBlockLayer();
+        blocks.SetCell(new BlockCoord(1, 1, 1), "brick");
+        var coord = new ChunkCoord(0, 0, 0);
+        Assert.True(blocks.Chunks.TryGetValue(coord, out VmapBlockChunk? firstChunk));
+        ulong firstStamp = firstChunk!.ChunkStamp;
+        blocks.SetCell(new BlockCoord(1, 1, 1), BlockCell.Empty);
+        Assert.False(blocks.Chunks.ContainsKey(coord));
+        blocks.SetCell(new BlockCoord(1, 1, 1), "brick");
+        Assert.True(blocks.Chunks.TryGetValue(coord, out VmapBlockChunk? secondChunk));
+        Assert.NotEqual(firstStamp, secondChunk!.ChunkStamp);
+
+        // F23: ComputeAllJumpPadArcs resolves a second matching targetname when the first is the pad itself.
+        var padDoc = new VmapDocument();
+        var selfPad = new VmapEntity { Id = 1, ClassName = "trigger_push" };
+        selfPad.Fields["classname"] = "trigger_push";
+        selfPad.Fields["origin"] = "0 0 16";
+        selfPad.Fields["targetname"] = "shared_name";
+        selfPad.Fields["target"] = "shared_name";
+        var realTarget = new VmapEntity { Id = 2, ClassName = "target_position" };
+        realTarget.Fields["classname"] = "target_position";
+        realTarget.Fields["origin"] = "256 0 192";
+        realTarget.Fields["targetname"] = "shared_name";
+        padDoc.Entities.Add(selfPad);
+        padDoc.Entities.Add(realTarget);
+        var singleArc = VmapEntityLinks.ComputeJumpPadArc(padDoc, selfPad);
+        var allArcs = VmapEntityLinks.ComputeAllJumpPadArcs(padDoc);
+        Assert.NotNull(singleArc);
+        Assert.Single(allArcs);
+        Assert.Equal(singleArc!.LandingPos, allArcs[0].LandingPos);
     }
 }

@@ -288,7 +288,8 @@ public sealed class VmapEditSession
         // Fold in anything the op created or removed that its declared set did not cover.
         // Removing surviving ids from *IdsBefore leaves exactly the removed ids in O(N) instead of O(N^2) Find* scans.
         if (isSingleBoxCreate && op is CreateBoxBrushOp createdBox && createdBox.CreatedBrushId != 0
-            && Document.Brushes.Count == brushCountBeforeCreate + 1)
+            && Document.Brushes.Count == brushCountBeforeCreate + 1
+            && !before.ContainsKey(createdBox.CreatedBrushId))
         {
             before[createdBox.CreatedBrushId] = null;
         }

@@ -128,7 +128,22 @@ public sealed class ParticleSimRunner : IDisposable
             return;
         }
         _pending.Add(new SpawnRequest(blocks, count, originMins, originMaxs, velocityMins, velocityMaxs, tint, fade, wantTrail, settings));
-        _pendingParticleEstimate += MathF.Max(1f, MathF.Abs(count)) * blocks.Count;
+        float quality = MathF.Max(0.1f, settings.Quality);
+        float trailLen = wantTrail ? Vector3.Distance(originMins, originMaxs) : 0f;
+        float absCount = MathF.Abs(count);
+        float absFade = MathF.Max(0f, fade);
+        float est = 0f;
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            ParticleEmitterInfo info = blocks[i];
+            float c = info.CountAbsolute + (absCount * info.CountMultiplier) * quality;
+            if (wantTrail && info.TrailSpacing > 1e-4f)
+                c += (trailLen / info.TrailSpacing) * quality;
+            c *= absFade;
+            if (c > 0f)
+                est += c;
+        }
+        _pendingParticleEstimate += MathF.Max(est, 1f);
     }
 
     /// <summary>

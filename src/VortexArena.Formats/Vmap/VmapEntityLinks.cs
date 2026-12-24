@@ -193,8 +193,9 @@ public static class VmapEntityLinks
         if (doc.Entities.Count == 0)
             return results;
 
-        // Index targetname -> first matching entity once so resolving all pads is O(E) instead of O(E^2).
-        Dictionary<string, VmapEntity>? byTargetName = null;
+        // Index targetname -> first two matching entities once so resolving all pads is O(E) while
+        // preserving single-pad parity when the first entity matching a targetname is the jump pad itself.
+        Dictionary<string, (VmapEntity First, VmapEntity? Second)>? byTargetName = null;
         List<(VmapEntity Pad, VmapEntity Target, Vector3 Start, Vector3 TargetPos, float Height,
             Vector3 LaunchVel, float FlightTime, Vector3 ArcMin, Vector3 ArcMax)>? plans = null;
         var unionMin = new Vector3(float.MaxValue);
@@ -212,19 +213,25 @@ public static class VmapEntityLinks
 
             if (byTargetName is null)
             {
-                byTargetName = new Dictionary<string, VmapEntity>(StringComparer.OrdinalIgnoreCase);
+                byTargetName = new Dictionary<string, (VmapEntity First, VmapEntity? Second)>(StringComparer.OrdinalIgnoreCase);
                 for (int j = 0; j < doc.Entities.Count; j++)
                 {
                     VmapEntity te = doc.Entities[j];
                     if (te.Fields.TryGetValue("targetname", out string? tn) && !string.IsNullOrWhiteSpace(tn))
                     {
                         string key = tn.Trim();
-                        byTargetName.TryAdd(key, te);
+                        if (!byTargetName.TryGetValue(key, out var pair))
+                            byTargetName[key] = (te, null);
+                        else if (pair.Second is null && pair.First.Id != te.Id)
+                            byTargetName[key] = (pair.First, te);
                     }
                 }
             }
 
-            if (!byTargetName.TryGetValue(targetName.Trim(), out VmapEntity? target) || target.Id == e.Id)
+            if (!byTargetName.TryGetValue(targetName.Trim(), out var match))
+                continue;
+            VmapEntity? target = match.First.Id != e.Id ? match.First : match.Second;
+            if (target is null || target.Id == e.Id)
                 continue;
 
             Vector3 startPos = GetEntityPosition(doc, e);

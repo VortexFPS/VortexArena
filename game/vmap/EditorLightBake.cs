@@ -329,11 +329,14 @@ public static class EditorLightBake
     {
         public Grid(IReadOnlyList<BakedLight> lights)
         {
-            Lights = lights;
+            // Snapshot to an immutable array so later calls to EditorLighting.SuppressBakeLights() on the main
+            // thread can never clear or mutate the collection while a background bake worker indexes Lights[i].
+            BakedLight[] snapshot = lights is BakedLight[] arr ? arr : lights.ToArray();
+            Lights = snapshot;
             var suns = new List<int>();
-            for (int i = 0; i < lights.Count; i++)
+            for (int i = 0; i < snapshot.Length; i++)
             {
-                BakedLight l = lights[i];
+                BakedLight l = snapshot[i];
 
                 // A SUN has no position and infinite reach, so it cannot go in a position index at all.
                 // Putting one in anyway is not merely wasteful: Range is float.MaxValue, and
@@ -663,6 +666,7 @@ public static class EditorLightBake
             Interlocked.Increment(ref _activeWorkers);
             Volatile.Write(ref _progress, 0);
             Volatile.Write(ref _cancel, 0);
+            Volatile.Write(ref _finished, 0);
             Interlocked.Exchange(ref _finishedAtlas, null);
         }
 
@@ -1014,6 +1018,7 @@ public static class EditorLightBake
             Interlocked.Increment(ref _activeWorkers);
             Volatile.Write(ref _progress, 0);
             Volatile.Write(ref _cancel, 0);
+            Volatile.Write(ref _finished, 0);
         }
         ProgressTotal = 0;
         _phase = "direct";

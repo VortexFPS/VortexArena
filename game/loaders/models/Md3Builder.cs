@@ -905,7 +905,9 @@ public partial class Md3Morph : Node3D
     /// <summary>Only wrap <see cref="StandardMaterial3D"/> into <see cref="Md3MorphShader"/> when every
     /// configured material feature is faithfully represented by the morph shader (preserving normal maps,
     /// transparency, tint, metallic, unshaded, chained passes, UV transforms, and custom culling on the fallback path).
-    /// Shared by both <see cref="Md3Builder"/> and <see cref="Client.ModelAnimator"/>.</summary>
+    /// Note: <see cref="AssetSystem.WireCompanions"/> is the sole codebase producer of <c>RoughnessTexture</c> and
+    /// stores the <c>_gloss</c> companion there (inverted by <see cref="Md3MorphShader"/> matching <see cref="Client.ModelAnimator"/>).
+    /// Shared by both <see cref="Md3Morph"/> and <see cref="Client.ModelAnimator"/>.</summary>
     internal static bool IsGpuMorphCompatibleStandardMaterial(StandardMaterial3D s)
         => !s.NormalEnabled
         && s.NormalTexture is null

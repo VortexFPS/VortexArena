@@ -295,18 +295,19 @@ public sealed class VmapPickIndex
         foreach (int id in _deltaBrushIds)
         {
             bool hadEntry = _brushIdToEntryIndex.TryGetValue(id, out int entryIdx);
-            // O(1) fast check for single-brush tail pop (e.g. Undo of CreateBoxBrushOp): avoid calling
-            // doc.FindBrush(id) on a known-removed tail brush, which would otherwise trigger FindBrush's
-            // linear negative-miss safety scan over all brushes.
-            if (hadEntry
-                && newBrushCount == _lastDocBrushCount - 1
+            // O(1) fast check for single-brush tail pop (visible OR hidden brush on Undo of CreateBoxBrushOp):
+            // avoid calling doc.FindBrush(id) on a known-removed tail brush, which would otherwise trigger
+            // FindBrush's linear negative-miss safety scan over all brushes.
+            if (newBrushCount == _lastDocBrushCount - 1
                 && _deltaBrushIds.Count == 1
-                && (uint)entryIdx < (uint)_entries.Count
-                && ReferenceEquals(_lastTailDocBrush, _entries[entryIdx].Brush)
+                && _lastTailDocBrush is not null
+                && _lastTailDocBrush.Id == id
+                && (!hadEntry || ((uint)entryIdx < (uint)_entries.Count && ReferenceEquals(_lastTailDocBrush, _entries[entryIdx].Brush)))
                 && (newBrushCount == 0 || !ReferenceEquals(doc.Brushes[newBrushCount - 1], _lastTailDocBrush)))
             {
                 removedFromDoc++;
-                entryRemovals.Add(entryIdx);
+                if (hadEntry)
+                    entryRemovals.Add(entryIdx);
                 continue;
             }
 

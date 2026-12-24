@@ -11193,6 +11193,7 @@ public sealed partial class NetGame : Node3D
                 _atlasBakePending = false;
                 _pendingAtlas = null;
                 _pendingAtlasAlbedos = null;
+                _pendingBakeLights = null;
                 _atlasLuxelOverride = 0f;
                 Vmap.EditorLightBake.DiscardCapture();
                 Vmap.VmapMapBuilder.UploadLightmapAtlas(null);
@@ -11243,7 +11244,8 @@ public sealed partial class NetGame : Node3D
             HashCode.Combine(wantAtlas, _editorLightmapAtlasVersion, _lightingGeneration,
                 VortexArena.Decor.DecorRuntimePolicy.ShouldRenderDecoration(_editor.Document)));
         int viewKey = HashCode.Combine(_editor.GeometryVersion, modeKey);
-        bool queuedBakeReady = lit && !authored && bakeEnabled && !Vmap.EditorLightBake.BakeRunning
+        bool queuedBakeReady = lit && !authored && bakeEnabled
+            && !Vmap.EditorLightBake.BakeRunning && !Vmap.EditorLightBake.BakeFinished
             && (wantAtlas ? _bakeAtlasNextBuild : _bakeShadowsNextBuild);
         if (_editorMapVersion == viewKey && !queuedBakeReady)
         {
@@ -11548,6 +11550,7 @@ public sealed partial class NetGame : Node3D
             _atlasBakePending = false;
             _pendingAtlas = null;
             _pendingAtlasAlbedos = null;
+            _pendingBakeLights = null;
             _pendingTrace = null;
             _pendingTraceSnapshot = null;
             Vmap.EditorLightBake.Deferred = false;
@@ -11685,6 +11688,8 @@ public sealed partial class NetGame : Node3D
 
                         _pendingAtlas = VmapLightmapAtlas.BuildCharts(_editor.Document!, surfaceOptions, luxelSize);
                         _pendingAtlasAlbedos = CollectChartAlbedos(_editor.Document!, _pendingAtlas, _assets.Assets);
+                        // Snapshot lights BEFORE SuppressBakeLights() clears newLights.BakeLights below.
+                        _pendingBakeLights = System.Linq.Enumerable.ToArray(newLights.BakeLights);
                         _pendingTrace = shadowsWanted ? precomputedTrace : null;
                         _pendingTraceSnapshot = shadowsWanted && precomputedTrace is null
                             ? Vmap.EditorShadowTrace.CaptureSnapshot(_editor.Document!,
@@ -11759,6 +11764,7 @@ public sealed partial class NetGame : Node3D
                 // Armed WITHOUT the occluder index for the preview pass the build itself does: the preview
                 // must cost no rays. RunBackground re-arms with the real trace below.
                 Vmap.EditorLightBake.Begin(newLights.BakeLights, null, false, bounces);
+                _pendingBakeLights = System.Linq.Enumerable.ToArray(newLights.BakeLights);
                 _pendingTrace = shadowTrace;
                 _pendingTraceSnapshot = shadowSnapshot;
                 _pendingBounce = bounce;
@@ -11799,7 +11805,9 @@ public sealed partial class NetGame : Node3D
             Vmap.EditorShadowTrace.ShadowSnapshot? snap = _pendingTraceSnapshot;
             _pendingTraceSnapshot = null;
             _pendingTraceCount = _pendingTrace?.OccluderCount ?? 0;
-            Vmap.EditorLightBake.Begin(_editorLights!.BakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
+            IReadOnlyList<Vmap.BakedLight> bakeLights = (IReadOnlyList<Vmap.BakedLight>?)_pendingBakeLights ?? _editorLights!.BakeLights;
+            _pendingBakeLights = null;
+            Vmap.EditorLightBake.Begin(bakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
             _pendingTrace = null;
             VmapLightmapAtlas atlasToBake = _pendingAtlas!;
             Dictionary<(int BrushId, int FaceIndex), Color>? albedos = _pendingAtlasAlbedos;
@@ -11825,7 +11833,9 @@ public sealed partial class NetGame : Node3D
             Vmap.EditorShadowTrace.ShadowSnapshot? snap = _pendingTraceSnapshot;
             _pendingTraceSnapshot = null;
             _pendingTraceCount = _pendingTrace?.OccluderCount ?? 0;
-            Vmap.EditorLightBake.Begin(_editorLights!.BakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
+            IReadOnlyList<Vmap.BakedLight> bakeLights = (IReadOnlyList<Vmap.BakedLight>?)_pendingBakeLights ?? _editorLights!.BakeLights;
+            _pendingBakeLights = null;
+            Vmap.EditorLightBake.Begin(bakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
             _pendingTrace = null;
             Func<Vmap.EditorShadowTrace>? buildShadows = snap is not null
                 ? () =>
@@ -12098,6 +12108,7 @@ public sealed partial class NetGame : Node3D
     private bool _atlasBakePending;
     private VmapLightmapAtlas? _pendingAtlas;
     private Dictionary<(int BrushId, int FaceIndex), Color>? _pendingAtlasAlbedos;
+    private Vmap.BakedLight[]? _pendingBakeLights;
     private float _atlasLuxelOverride;
 
     /// <summary>

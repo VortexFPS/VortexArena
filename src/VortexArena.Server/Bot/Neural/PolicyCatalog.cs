@@ -16,7 +16,8 @@ public static class PolicyCatalog
 {
     public sealed record Entry(
         string Path, string Run, string Artifact, int Stage, long StageSteps, int Update,
-        double? ArrivalRate, double? MeanArrivalSeconds, string Phase, DateTime ModifiedUtc)
+        double? ArrivalRate, double? MeanArrivalSeconds, string Phase, DateTime ModifiedUtc,
+        double? KeeperRate = null)
     {
         public string DisplayName => $"{Run} / {Artifact}";
     }
@@ -63,13 +64,17 @@ public static class PolicyCatalog
                     string dir = info.DirectoryName ?? root;
                     RunMeta meta = ReadMeta(dir);
                     string artifact = Path.GetFileNameWithoutExtension(file);
-                    double? rate = artifact.Contains("best", StringComparison.OrdinalIgnoreCase)
-                        ? meta.BestRate : meta.LastRate ?? meta.BestRate;
-                    double? time = artifact.Contains("best", StringComparison.OrdinalIgnoreCase)
-                        ? meta.BestTime : meta.LastTime ?? meta.BestTime;
+                    bool isBest = artifact.Contains("best", StringComparison.OrdinalIgnoreCase);
+                    double? rate = isBest
+                        ? meta.KeeperRate ?? meta.BestRate
+                        : meta.LastRate ?? meta.KeeperRate ?? meta.BestRate;
+                    double? time = isBest
+                        ? meta.BestTime
+                        : meta.LastTime ?? meta.BestTime;
                     string full = info.FullName;
                     found[full] = new Entry(full, meta.Run ?? new DirectoryInfo(dir).Name, artifact,
-                        meta.Stage, meta.StageSteps, meta.Update, rate, time, meta.Phase ?? "", info.LastWriteTimeUtc);
+                        meta.Stage, meta.StageSteps, meta.Update, rate, time, meta.Phase ?? "", info.LastWriteTimeUtc,
+                        meta.KeeperRate);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
             }
@@ -87,7 +92,20 @@ public static class PolicyCatalog
         public string? Run, Phase;
         public int Stage, Update;
         public long StageSteps;
-        public double? BestRate, BestTime, LastRate, LastTime;
+        public double? BestRate, KeeperRate, BestTime, LastRate, LastTime;
+        public bool StateHasLastRate;
+        public DateTimeOffset? StateUpdatedAt;
+    }
+
+    private static bool IsFinalStatePhase(string? phase)
+    {
+        if (string.IsNullOrWhiteSpace(phase)) return false;
+        return phase.Equals("completed", StringComparison.OrdinalIgnoreCase)
+            || phase.Equals("done", StringComparison.OrdinalIgnoreCase)
+            || phase.Equals("finished", StringComparison.OrdinalIgnoreCase)
+            || phase.Equals("evaluated", StringComparison.OrdinalIgnoreCase)
+            || phase.Equals("paused", StringComparison.OrdinalIgnoreCase)
+            || phase.StartsWith("stopped", StringComparison.OrdinalIgnoreCase);
     }
 
     private static RunMeta ReadMeta(string dir)
@@ -104,12 +122,17 @@ public static class PolicyCatalog
             m.Update = Int(r, "update");
             m.StageSteps = Long(r, "stage_steps");
             m.BestRate = Double(r, "best_rate");
+            m.KeeperRate = Double(r, "keeper_rate");
             m.BestTime = Double(r, "best_time");
             m.LastRate = Double(r, "last_rate");
+            m.LastTime = Double(r, "last_time");
+            m.StateHasLastRate = m.LastRate.HasValue;
+            m.StateUpdatedAt = Timestamp(r, "updated_at");
         }
 
-        // The state file stores the current/best rates, while the append-only events file is the source of
-        // truth for the latest measured completion time. Read only eval-completed rows and keep the last.
+        // The append-only events file records intermediate eval_completed rows (including completion time),
+        // while final end-of-stage evals update state.json directly. Only let an eval_completed row override
+        // state.json's last_rate when it is NOT demonstrably older than state.json.
         string events = Path.Combine(dir, "events.jsonl");
         if (File.Exists(events))
         {
@@ -120,8 +143,29 @@ public static class PolicyCatalog
                 {
                     using JsonDocument doc = JsonDocument.Parse(line);
                     JsonElement r = doc.RootElement;
-                    m.LastRate = Double(r, "arrival_rate") ?? m.LastRate;
-                    m.LastTime = Double(r, "mean_arrival_seconds") ?? m.LastTime;
+                    double? evRate = Double(r, "arrival_rate");
+                    double? evTime = Double(r, "mean_arrival_seconds");
+                    int? evUpdate = NullableInt(r, "update") ?? NullableInt(r, "completed_update");
+                    int? evStage = NullableInt(r, "stage");
+                    DateTimeOffset? evAt = Timestamp(r, "at") ?? Timestamp(r, "ts") ?? Timestamp(r, "timestamp");
+
+                    bool olderThanState = m.StateHasLastRate && (
+                        (evUpdate.HasValue && m.Update > 0 && evUpdate.Value < m.Update)
+                        || (evStage.HasValue && m.Stage > 0 && evStage.Value < m.Stage)
+                        || (evAt.HasValue && m.StateUpdatedAt.HasValue && evAt.Value < m.StateUpdatedAt.Value)
+                        || (IsFinalStatePhase(m.Phase) && (!evUpdate.HasValue || evUpdate.Value <= m.Update)));
+
+                    if (!olderThanState)
+                    {
+                        m.LastRate = evRate ?? m.LastRate;
+                        m.LastTime = evTime ?? m.LastTime;
+                    }
+                    else if (!m.LastTime.HasValue && evTime.HasValue
+                        && evRate.HasValue && m.LastRate.HasValue
+                        && Math.Abs(evRate.Value - m.LastRate.Value) < 1e-4)
+                    {
+                        m.LastTime = evTime;
+                    }
                 }
                 catch (JsonException) { }
             }
@@ -133,9 +177,20 @@ public static class PolicyCatalog
         => e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     private static int Int(JsonElement e, string name)
         => e.TryGetProperty(name, out JsonElement v) && v.TryGetInt32(out int n) ? n : 0;
+    private static int? NullableInt(JsonElement e, string name)
+        => e.TryGetProperty(name, out JsonElement v) && v.TryGetInt32(out int n) ? n : null;
     private static long Long(JsonElement e, string name)
         => e.TryGetProperty(name, out JsonElement v) && v.TryGetInt64(out long n) ? n : 0;
     private static double? Double(JsonElement e, string name)
         => e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Number
             && v.TryGetDouble(out double n) && double.IsFinite(n) ? n : null;
+    private static DateTimeOffset? Timestamp(JsonElement e, string name)
+    {
+        string? raw = String(e, name);
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset dto)
+            ? dto
+            : null;
+    }
 }

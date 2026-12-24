@@ -173,6 +173,7 @@ public partial class DialogBotPolicies : MenuScreen
         string? path = SelectedPath();
         PolicyCatalog.Entry? p = _policies.FirstOrDefault(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase));
         if (p is null) { _details.Text = _policies.Count == 0 ? "No .vxpw policies were found. Set VORTEX_POLICY_ROOT to add a run folder." : ""; return; }
-        _details.Text = $"{p.Path}  •  {p.Phase}  •  {p.StageSteps.ToString("N0", CultureInfo.InvariantCulture)} stage steps";
+        string keeper = p.KeeperRate is double kr ? $"  •  keeper {kr:P1}" : "";
+        _details.Text = $"{p.Path}  •  {p.Phase}{keeper}  •  {p.StageSteps.ToString("N0", CultureInfo.InvariantCulture)} stage steps";
     }
 }

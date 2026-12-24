@@ -120,26 +120,36 @@ public sealed class MapCourseSource
     /// <summary>Console sink; null stays silent.</summary>
     public Action<string>? Log;
 
-    /// <summary>Maps available to train on after the held-out set is removed.</summary>
+    /// <summary>Maps available to draw from (training maps by default; held-out eval maps only when explicitly opted in).</summary>
     public IReadOnlyList<string> Pool => _pool;
 
+    /// <summary>True only when constructed for held-out policy evaluation (<c>--bench --policy --eval-held-out</c>).</summary>
+    public bool IncludesHeldOutForEval { get; }
+
     /// <summary>
-    /// Mount <paramref name="dataRoot"/> and work out which maps are trainable.
+    /// Mount <paramref name="dataRoot"/> and work out which maps are available.
     /// </summary>
     /// <param name="dataRoot">The game's content root (the directory holding <c>maps/</c>).</param>
     /// <param name="mapList">
-    /// Comma-separated map names, or empty for "every installed map". Held-out maps are removed either way.
+    /// Comma-separated map names, or empty for "every installed map" (or the held-out set when
+    /// <paramref name="allowHeldOutForEvalOnly"/> is true). Held-out maps are ALWAYS removed unless
+    /// <paramref name="allowHeldOutForEvalOnly"/> is explicitly set for evaluation.
     /// </param>
-    public MapCourseSource(string dataRoot, string mapList = "")
+    /// <param name="allowHeldOutForEvalOnly">
+    /// EVAL ONLY (<c>--bench --policy --eval-held-out</c>): allow benchmarking trained policies on
+    /// <see cref="HeldOut"/> unseen maps while keeping all training runs strictly barred from them.
+    /// </param>
+    public MapCourseSource(string dataRoot, string mapList = "", bool allowHeldOutForEvalOnly = false)
     {
         _dataRoot = dataRoot;
+        IncludesHeldOutForEval = allowHeldOutForEvalOnly;
         if (!_vfs.MountContentRoot(dataRoot))
             throw new InvalidOperationException($"no content at {dataRoot}");
 
         bool explicitMapList = !string.IsNullOrWhiteSpace(mapList);
-        IEnumerable<string> candidates = !explicitMapList
-            ? DiscoverInstalledMaps()
-            : mapList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        IEnumerable<string> candidates = explicitMapList
+            ? mapList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : (allowHeldOutForEvalOnly ? HeldOut : DiscoverInstalledMaps());
 
         foreach (string m in candidates)
         {
@@ -154,8 +164,12 @@ public sealed class MapCourseSource
             }
             if (HeldOut.Contains(m, StringComparer.OrdinalIgnoreCase))
             {
-                Log?.Invoke($"[maps] {m} is held out for eval — not training on it");
-                continue;
+                if (!allowHeldOutForEvalOnly)
+                {
+                    Log?.Invoke($"[maps] {m} is held out for eval — not training on it");
+                    continue;
+                }
+                Log?.Invoke($"[maps] EVAL HELD-OUT: including unseen eval map {m}");
             }
             if (!_vfs.Exists($"maps/{m}.bsp"))
             {
@@ -167,7 +181,9 @@ public sealed class MapCourseSource
 
         if (_pool.Count == 0)
             throw new InvalidOperationException(
-                $"no trainable maps under {dataRoot} (held out: {string.Join(", ", HeldOut)})");
+                allowHeldOutForEvalOnly
+                    ? $"no held-out eval maps installed under {dataRoot} (held out: {string.Join(", ", HeldOut)})"
+                    : $"no trainable maps under {dataRoot} (held out: {string.Join(", ", HeldOut)})");
     }
 
     /// <summary>Every map with a <c>.bsp</c> in the mounted content, by scanning the pack index.</summary>

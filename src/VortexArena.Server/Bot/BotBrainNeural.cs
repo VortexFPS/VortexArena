@@ -25,6 +25,12 @@ public sealed partial class BotBrain
     /// <summary>The server-wide neural resources (policy weights, baked field, map features).</summary>
     public NeuralBotService? Neural;
 
+    /// <summary>
+    /// TRAINING / EVAL ONLY. Set when an agent has finished its episode (with <c>auto_reset=0</c>) and is
+    /// waiting for peers to finish, preventing <see cref="ThinkProduce"/> from advancing recurrent GRU state.
+    /// </summary>
+    internal bool NeuralSuspended;
+
     /// <summary>Sim time of this bot's previous neural think, for the true inter-think delta.</summary>
     private float _neuralPrevThink;
 

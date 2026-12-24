@@ -71,6 +71,9 @@ public sealed class NeuralLocomotor
     /// </summary>
     public ReadOnlySpan<float> LastObservation => _observation;
 
+    /// <summary>Live GRU hidden state for recurrent v2 policies (empty for v1 feed-forward policies).</summary>
+    public ReadOnlySpan<float> HiddenState => _scratch.HiddenState;
+
     public NeuralLocomotor(PolicyNetwork net)
     {
         _net = net;
@@ -99,10 +102,11 @@ public sealed class NeuralLocomotor
         _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
     }
 
-    /// <summary>Clear the per-bot history at a spawn or teleport.</summary>
+    /// <summary>Clear the per-bot observation history and recurrent GRU hidden state on spawn, death, or new episode.</summary>
     public void Reset(Player bot, float now)
     {
         _obs.Reset(bot.Velocity, bot.OnGround, now);
+        _scratch.Reset();
         _goalPrimed = false;
         LastAction = NeuralAction.Neutral;
     }

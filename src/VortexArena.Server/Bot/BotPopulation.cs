@@ -849,8 +849,14 @@ public sealed class BotPopulation
 
     /// <summary>GameWorld's spawn hook for bots: re-apply the bots.txt model after every (re)spawn —
     /// PutPlayerInServer stamps sv_defaultplayermodel each time (QC FixPlayermodel honors the client's
-    /// playermodel cvar, which for a QC bot carries the bots.txt pick).</summary>
-    public void OnBotSpawned(Player p) => ApplyPreferredModel(p);
+    /// playermodel cvar, which for a QC bot carries the bots.txt pick) — and reset per-life neural state
+    /// (including GRU hidden state) on respawn.</summary>
+    public void OnBotSpawned(Player p)
+    {
+        ApplyPreferredModel(p);
+        if (BrainOf(p) is { } brain)
+            brain.ResetForNewEpisode(_world.Time);
+    }
 
     /// <summary>QC bot_think's movement holds: the pre-match countdown + the campaign "wait for the player".</summary>
     private bool MovementHeld()

@@ -425,6 +425,8 @@ public sealed partial class BotBrain
         {
             Nav.ClearRoute();
             bot.Enemy = null;
+            if (Locomotor is not null)
+                ResetForNewEpisode(Now);
             return;
         }
         MovementInput input = ThinkProduce(bot, dt);
@@ -446,15 +448,19 @@ public sealed partial class BotBrain
         _nextThink = 0f;
     }
 
-    /// <summary>Reset per-episode brain latches when reusing a world or auto-resetting a training agent.</summary>
+    /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>
     internal void ResetForNewEpisode(float now)
     {
         ResetNeuralCadence();
         _jumpTime = float.NegativeInfinity;
         _neuralPrevThink = 0f;
         _neuralWeaponCommitUntil = 0f;
+        _neuralBestRouteDist = float.MaxValue;
+        _neuralNoProgressSince = 0f;
         _lastAttackTime = 0f;
         LastInput = default;
+        NeuralSuspended = false;
+        Locomotor?.Reset(Bot, now);
     }
 
     internal bool IsJumpHeld(float now) => !Bot.IsDead && now < _jumpTime + 0.2f;
@@ -466,8 +472,17 @@ public sealed partial class BotBrain
         float now = Now;
         bool isNeural = Locomotor is not null && Neural is { Ready: true };
 
+        // Finished eval/training agents (auto_reset=0) are suspended while waiting for peers so they do
+        // not keep advancing GRU hidden state or firing weapons after their episode ends.
+        if (NeuralSuspended)
+        {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            return Emit(bot, Vector3.Zero, jump: false, crouch: false, attack: false, attack2: false, dt);
+        }
+
         // ---- think throttle (QC bot_think:62-75; exact integer-tick cadence for neural) ----
-        if (isNeural)
+        // Bypass neural tick repeat when dead so the death path clears GRU hidden state and buttons immediately.
+        if (isNeural && !bot.IsDead)
         {
             if (_neuralTicksUntilThink > 0)
             {
@@ -477,7 +492,7 @@ public sealed partial class BotBrain
                 return repeat;
             }
         }
-        else if (now < _nextThink)
+        else if (!isNeural && now < _nextThink)
         {
             MovementInput repeat = LastInput;
             repeat.FrameTime = dt;
@@ -588,6 +603,10 @@ public sealed partial class BotBrain
             // QC havocbot_role_ast_offense/defense: clears havocbot_attack_time on death so the bot doesn't
             // remain committed to an assault push after respawning.
             AssaultAttackTime = 0f;
+            // Zero per-life neural latches and GRU hidden state immediately on death (without disturbing
+            // classic HavocBot's _nextThink throttle when no neural locomotor is attached).
+            if (Locomotor is not null)
+                ResetForNewEpisode(now);
             // QC: jump must be RELEASED for a frame (DEAD_DYING) so PlayerThink sees the keydown edge, then
             // PRESSED while DEAD_DEAD — that's how a bot asks to respawn through the same DEAD_* machine.
             bool jump = bot.DeadState == DeadFlag.Dead;

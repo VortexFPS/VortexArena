@@ -24,6 +24,10 @@ public static class Program
 {
     private const int ProtocolVersion = 2;
 
+    /// <summary>Validate CLI flag combinations (exposed for unit tests of safety guards such as <c>--eval-held-out</c>).</summary>
+    public static bool ValidateCliArgs(string[] args, out string? error)
+        => Options.Parse(args).Validate(out error);
+
     public static int Main(string[] args)
     {
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -43,6 +47,12 @@ public static class Program
         {
             Console.WriteLine(Options.Usage);
             return 0;
+        }
+
+        if (!opts.Validate(out string? optError))
+        {
+            Console.Error.WriteLine($"[neural-host] ERROR: {optError}");
+            return 2;
         }
 
         if (opts.ExportContractFixtureDir is not null)
@@ -164,7 +174,199 @@ public static class Program
 
         Console.WriteLine($"[contract-fixture] wrote {vxpwPath} ({new FileInfo(vxpwPath).Length:N0} bytes)");
         Console.WriteLine($"[contract-fixture] wrote {jsonPath} ({sampleSpecs.Length} samples, layout {NeuralLayoutDescriptor.ShortForm})");
+
+        return ExportRecurrentContractFixture(dir);
+    }
+
+    private static int ExportRecurrentContractFixture(string dir)
+    {
+        string vxpwPath = Path.Combine(dir, "contract_recurrent.vxpw");
+        string jsonPath = Path.Combine(dir, "contract_recurrent.json");
+
+        const int trunkWidth = 64;
+        const int trunkLayers = 2;
+        const int gruHidden = 32;
+        const bool skipConcat = true;
+        const int seed = 20261224;
+        const int agentCount = 2;
+        const int stepsPerAgent = 64;
+        int obsSize = NeuralObservation.Size;
+        int actLogits = ActionSpace.Size;
+
+        // Deterministic non-zero obs_mean and non-unit positive obs_std for normalization parity.
+        var obsMean = new float[obsSize];
+        var obsStd = new float[obsSize];
+        for (int i = 0; i < obsSize; i++)
+        {
+            obsMean[i] = MathF.Sin(i * 0.29f - 0.3f) * 0.72f + MathF.Cos(i * 0.07f) * 0.18f;
+            obsStd[i] = 0.35f + ((i * 11 + 5) % 19) * 0.09f;
+        }
+
+        PolicyNetwork created = PolicyNetwork.CreateUntrainedRecurrent(
+            obsSize, actLogits, trunkWidth: trunkWidth, trunkLayers: trunkLayers,
+            gruHidden: gruHidden, skipConcat: skipConcat, seed: seed,
+            obsMean: obsMean, obsStd: obsStd, label: "contract-recurrent", nonZeroBiases: true);
+
+        created.SaveV2(vxpwPath);
+
+        // Reload from disk so JSON reflects the exact deserialized float32 file bytes.
+        PolicyNetwork? net = PolicyNetwork.Load(vxpwPath, out string? error);
+        if (net is null)
+        {
+            Console.Error.WriteLine($"[contract-recurrent] FAILED to reload {vxpwPath}: {error}");
+            return 1;
+        }
+
+        var scratches = new PolicyNetwork.Scratch[agentCount];
+        var refHidden = new float[agentCount][];
+        for (int a = 0; a < agentCount; a++)
+        {
+            scratches[a] = new PolicyNetwork.Scratch(net);
+            refHidden[a] = new float[gruHidden];
+        }
+
+        var logits = new float[actLogits];
+        var refLogits = new float[actLogits];
+        var entries = new object[stepsPerAgent * agentCount];
+        float maxSimdDrift = 0f;
+        int idx = 0;
+
+        for (int step = 0; step < stepsPerAgent; step++)
+        {
+            for (int agentId = 0; agentId < agentCount; agentId++)
+            {
+                bool resetBefore = agentId == 0
+                    ? (step is 0 or 17 or 43)
+                    : (step is 0 or 31);
+
+                if (resetBefore)
+                {
+                    scratches[agentId].Reset();
+                    Array.Clear(refHidden[agentId]);
+                }
+
+                float[] hIn = scratches[agentId].HiddenState.ToArray();
+
+                // Diverse weapon mask states across steps and agents, stamped into raw obs.
+                int maskCode = (step * 3 + agentId * 5) % 8;
+                bool[] weaponReady = maskCode switch
+                {
+                    0 => new[] { true, true, true },
+                    1 => new[] { true, false, true },
+                    2 => new[] { false, true, false },
+                    3 => new[] { false, false, false },
+                    4 => new[] { true, true, false },
+                    5 => new[] { false, false, true },
+                    6 => new[] { true, false, false },
+                    _ => new[] { false, true, true },
+                };
+                bool weaponPermit = ((step + agentId * 2) % 3) != 1;
+
+                float[] obs = BuildRecurrentSampleObs(obsSize, step, agentId);
+                for (int wi = 0; wi < 3; wi++)
+                    obs[NeuralObservation.OffWeapon + 8 + wi] = weaponReady[wi] ? 1f : 0f;
+                obs[NeuralObservation.OffWeapon + 11] = weaponPermit ? 1f : 0f;
+
+                net.Evaluate(obs, scratches[agentId], logits);
+                net.EvaluateScalarReference(obs, refHidden[agentId], refLogits);
+
+                float[] hOut = scratches[agentId].HiddenState.ToArray();
+                for (int k = 0; k < actLogits; k++)
+                    maxSimdDrift = MathF.Max(maxSimdDrift, MathF.Abs(logits[k] - refLogits[k]));
+                for (int k = 0; k < gruHidden; k++)
+                    maxSimdDrift = MathF.Max(maxSimdDrift, MathF.Abs(hOut[k] - refHidden[agentId][k]));
+
+                NeuralAction decoded = ActionSpace.Decode(logits, weaponPermit, weaponReady);
+
+                entries[idx++] = new
+                {
+                    step,
+                    agent_id = agentId,
+                    reset_before = resetBefore,
+                    obs,
+                    weapon_ready = weaponReady,
+                    weapon_permit = weaponPermit,
+                    h_in = hIn,
+                    h_out = hOut,
+                    logits = (float[])logits.Clone(),
+                    action = new
+                    {
+                        move_index = MoveIndexOf(decoded),
+                        move_forward = decoded.MoveForward,
+                        move_right = decoded.MoveRight,
+                        jump = decoded.Jump,
+                        crouch = decoded.Crouch,
+                        attack1 = decoded.Attack1,
+                        attack2 = decoded.Attack2,
+                        weapon_select = decoded.WeaponSelect,
+                        yaw_delta = decoded.YawDelta,
+                        pitch_delta = decoded.PitchDelta,
+                    },
+                };
+            }
+        }
+
+        if (maxSimdDrift >= 1e-5f)
+        {
+            Console.Error.WriteLine($"[contract-recurrent] FAILED: SIMD vs scalar drift {maxSimdDrift:E2} >= 1e-5");
+            return 1;
+        }
+
+        var payload = new
+        {
+            layout_descriptor = NeuralLayoutDescriptor.Build(),
+            layout_fingerprint = NeuralLayoutDescriptor.ShortForm,
+            obs_size = obsSize,
+            action_logits = actLogits,
+            wire_action_size = ActionEncoding.Size,
+            weights_version = PolicyNetwork.Version2,
+            trunk_width = trunkWidth,
+            trunk_layers = trunkLayers,
+            gru_hidden = gruHidden,
+            flags = PolicyNetwork.FlagSkipConcat,
+            skip_concat = skipConcat,
+            agent_count = agentCount,
+            steps_per_agent = stepsPerAgent,
+            steps = entries,
+        };
+
+        var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
+        File.WriteAllText(jsonPath, JsonSerializer.Serialize(payload, jsonOpts) + "\n",
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+        Console.WriteLine($"[contract-recurrent] wrote {vxpwPath} ({new FileInfo(vxpwPath).Length:N0} bytes)");
+        Console.WriteLine($"[contract-recurrent] wrote {jsonPath} ({entries.Length} entries, max SIMD/scalar drift {maxSimdDrift:E2}, layout {NeuralLayoutDescriptor.ShortForm})");
         return 0;
+    }
+
+    private static float[] BuildRecurrentSampleObs(int size, int step, int agentId)
+    {
+        var obs = new float[size];
+        int mode = (step + agentId * 3) % 11;
+        float phase = step * 0.41f + agentId * 1.73f;
+        if (mode == 5)
+        {
+            // Extreme values to exercise +/-10 sigma observation clipping.
+            for (int i = 0; i < size; i++)
+                obs[i] = ((i + step + agentId) % 2 == 0 ? 1f : -1f) * (20f + ((i * 7 + step) % 9) * 11f);
+        }
+        else if (mode == 8)
+        {
+            // Sparse / mixed zeros.
+            for (int i = 0; i < size; i++)
+                obs[i] = ((i + step) % 4 == 0) ? 0f : MathF.Sin(i * 0.89f + phase) * 2.8f;
+        }
+        else if (agentId == 1)
+        {
+            for (int i = 0; i < size; i++)
+                obs[i] = -0.55f + MathF.Cos(i * 0.21f + phase) * 1.45f + MathF.Sin(i * 0.53f - phase * 0.5f) * 0.4f;
+        }
+        else
+        {
+            for (int i = 0; i < size; i++)
+                obs[i] = MathF.Sin(i * 0.33f + phase) * 0.95f + MathF.Cos(i * 0.13f - phase * 0.7f) * 0.45f;
+        }
+        return obs;
     }
 
     private static float[] BuildSampleObs(int size, int kind)
@@ -206,6 +408,12 @@ public static class Program
         }
 
         Console.WriteLine($"label          {net.Label}");
+        Console.WriteLine($"format         v{net.FileVersion} " +
+                          (net.IsRecurrent
+                              ? $"(recurrent MLP+GRU, trunk={net.TrunkLayerCount}, H={net.GruHiddenSize}, skip_concat={net.HasSkipConcat})"
+                              : "(feed-forward MLP)"));
+        if (net.IsRecurrent)
+            Console.WriteLine($"fingerprint    0x{net.LayoutFingerprint:x16}");
         Console.WriteLine($"input          {net.InputSize} (this build expects {NeuralObservation.Size})");
         Console.WriteLine($"output         {net.OutputSize} (this build expects {ActionSpace.Size})");
         Console.WriteLine($"parameters     {net.ParameterCount:N0}");
@@ -220,11 +428,38 @@ public static class Program
         var obs = new float[net.InputSize];
         for (int i = 0; i < obs.Length; i++) obs[i] = MathF.Sin(i * 0.37f);
         var output = new float[net.OutputSize];
+        var refOutput = new float[net.OutputSize];
         var scratch = new PolicyNetwork.Scratch(net);
+        var refScratch = new PolicyNetwork.Scratch(net);
 
-        // Warm up JIT before timing.
+        // Verify SIMD vs scalar reference accuracy over a multi-step sequence.
+        float maxDrift = 0f;
+        int paritySteps = net.IsRecurrent ? 16 : 1;
+        for (int s = 0; s < paritySteps; s++)
+        {
+            for (int i = 0; i < obs.Length; i++) obs[i] = MathF.Sin(i * 0.37f + s * 0.51f);
+            net.Evaluate(obs, scratch, output);
+            net.EvaluateScalarReference(obs, refScratch, refOutput);
+            for (int k = 0; k < output.Length; k++)
+                maxDrift = MathF.Max(maxDrift, MathF.Abs(output[k] - refOutput[k]));
+        }
+        if (maxDrift >= 1e-5f)
+        {
+            Console.Error.WriteLine($"[verify] FAILED: SIMD vs scalar reference drift {maxDrift:E2} >= 1e-5");
+            return 1;
+        }
+
+        for (int i = 0; i < obs.Length; i++) obs[i] = MathF.Sin(i * 0.37f);
+        scratch.Reset();
+
+        // Warm up JIT before timing and allocation check.
         for (int i = 0; i < 500; i++) net.Evaluate(obs, scratch, output);
 
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++) net.Evaluate(obs, scratch, output);
+        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+
+        scratch.Reset();
         var sw = Stopwatch.StartNew();
         const int iterations = 20000;
         for (int i = 0; i < iterations; i++) net.Evaluate(obs, scratch, output);
@@ -236,8 +471,16 @@ public static class Program
             Console.Error.WriteLine("[verify] FAILED: forward pass produced a non-finite output");
             return 1;
         }
+        foreach (float h in scratch.HiddenState)
+        {
+            if (float.IsFinite(h)) continue;
+            Console.Error.WriteLine("[verify] FAILED: forward pass produced a non-finite GRU hidden state");
+            return 1;
+        }
 
         double usPerEval = sw.Elapsed.TotalMilliseconds * 1000.0 / iterations;
+        Console.WriteLine($"simd/scalar    max abs diff {maxDrift:E2}");
+        Console.WriteLine($"allocations    {allocBytes} bytes across 1,000 evals");
         Console.WriteLine($"forward pass   {usPerEval:F2} us  ({1000.0 / usPerEval:F0}/ms)");
         Console.WriteLine($"16 bots @16Hz  {usPerEval * 256 / 1000.0:F3} ms/s of CPU " +
                           $"({usPerEval * 256 / 10000.0:F3}% of one core)");
@@ -523,13 +766,14 @@ public static class Program
             TraceFan = !opts.NoTraceFan,
             DataRoot = opts.DataRoot,
             MapList = opts.MapList,
+            AllowHeldOutForEvalOnly = opts.EvalHeldOut,
             WeaponChance = opts.Stage <= 2 || focusedMovement ? 0f : 1f,
             PermitFlipChance = opts.Stage <= 3 || focusedMovement ? 0f : 0.35f,
             AimConstraintChance = opts.Stage <= 2 || focusedMovement ? 0f : 0.4f,
         };
         var env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
         PolicyNetwork? benchPolicy = null;
-        PolicyNetwork.Scratch? benchScratch = null;
+        PolicyNetwork.Scratch[]? benchScratches = null;
         float[]? benchLogits = null;
 
         if (opts.PolicyPath is not null)
@@ -549,7 +793,9 @@ public static class Program
             if (opts.PolicyExternal)
             {
                 benchPolicy = net;
-                benchScratch = new PolicyNetwork.Scratch(net);
+                benchScratches = new PolicyNetwork.Scratch[cfg.Agents];
+                for (int i = 0; i < cfg.Agents; i++)
+                    benchScratches[i] = new PolicyNetwork.Scratch(net);
                 benchLogits = new float[ActionSpace.Size];
             }
             else
@@ -557,6 +803,7 @@ public static class Program
                 env.SetEvalPolicy(net);
             }
             Console.Error.WriteLine($"[bench] policy '{net.Label}' ({net.ParameterCount:N0} parameters)" +
+                                    (net.IsRecurrent ? $" v2 GRU({net.GruHiddenSize})" : "") +
                                     (opts.PolicyExternal ? " via the EXTERNAL action path" : " in-locomotor"));
         }
 
@@ -571,18 +818,25 @@ public static class Program
         Console.Error.WriteLine($"[bench] stage {cfg.Stage}, {cfg.Agents} agents, {cfg.TicksPerStep} ticks/step, " +
                                 $"trace fan {(cfg.TraceFan ? "on" : "off")}, obs {obsSize}, " +
                                 $"actions {(opts.PolicyPath is not null ? "POLICY" : opts.Scripted ? "SCRIPTED forward" : "random")}, " +
-                                $"frame {(NeuralLocomotor.UseCorridorFrame ? "CORRIDOR" : "target")}");
+                                $"frame {(NeuralLocomotor.UseCorridorFrame ? "CORRIDOR" : "target")}" +
+                                (opts.EvalHeldOut ? ", HELD-OUT EVAL MAPS" : ""));
 
         env.Reset(observations);
+        if (benchScratches is not null) ResetAllScratches(benchScratches);
 
         // Warm-up so JIT and first-touch allocations stay outside measurement.
         for (int i = 0; i < 60; i++)
         {
-            if (benchPolicy is not null) PolicyActions(benchPolicy, benchScratch!, benchLogits!, observations, actions, cfg.Agents);
+            if (benchPolicy is not null) PolicyActions(benchPolicy, benchScratches!, benchLogits!, observations, actions, env, cfg.Agents);
             else if (opts.Scripted) ForwardActions(actions, cfg.Agents, i);
             else RandomActions(rng, actions, cfg.Agents);
             env.Step(actions, observations, rewards, dones, truncated);
-            if (env.AllDone()) env.Reset(observations);
+            if (benchScratches is not null) ResetDoneScratches(benchScratches, dones, truncated);
+            if (env.AllDone())
+            {
+                env.Reset(observations);
+                if (benchScratches is not null) ResetAllScratches(benchScratches);
+            }
         }
 
         var sw = Stopwatch.StartNew();
@@ -597,10 +851,11 @@ public static class Program
         while (opts.BenchEpisodes > 0 ? episodes < opts.BenchEpisodes && steps < opts.BenchSteps
                                       : steps < opts.BenchSteps)
         {
-            if (benchPolicy is not null) PolicyActions(benchPolicy, benchScratch!, benchLogits!, observations, actions, cfg.Agents);
+            if (benchPolicy is not null) PolicyActions(benchPolicy, benchScratches!, benchLogits!, observations, actions, env, cfg.Agents);
             else if (opts.Scripted) ForwardActions(actions, cfg.Agents, steps);
             else RandomActions(rng, actions, cfg.Agents);
             env.Step(actions, observations, rewards, dones, truncated);
+            if (benchScratches is not null) ResetDoneScratches(benchScratches, dones, truncated);
             for (int i = 0; i < rewards.Length; i++) rewardSum += rewards[i];
             steps++;
 
@@ -637,6 +892,7 @@ public static class Program
                                             $"mean arrival {meanTime:F1}s, mean distance left {meanRemaining:F0} qu");
                 long _rs = Stopwatch.GetTimestamp();
                 env.Reset(observations);
+                if (benchScratches is not null) ResetAllScratches(benchScratches);
                 resetMsTotal += (Stopwatch.GetTimestamp() - _rs) * 1000.0 / Stopwatch.Frequency;
                 episodes++;
                 Console.Error.WriteLine($"[progress] steps {steps}/{opts.BenchSteps} episodes {episodes}/{opts.BenchEpisodes}");
@@ -723,16 +979,38 @@ public static class Program
         return 0;
     }
 
-    private static void PolicyActions(PolicyNetwork net, PolicyNetwork.Scratch scratch, float[] logits,
-        float[] observations, float[] actions, int agents)
+    private static void ResetAllScratches(PolicyNetwork.Scratch[] scratches)
+    {
+        for (int i = 0; i < scratches.Length; i++)
+            scratches[i].Reset();
+    }
+
+    private static void ResetDoneScratches(PolicyNetwork.Scratch[] scratches, ReadOnlySpan<byte> dones, ReadOnlySpan<byte> truncated)
+    {
+        for (int i = 0; i < scratches.Length; i++)
+            if (dones[i] != 0 || truncated[i] != 0)
+                scratches[i].Reset();
+    }
+
+    private static void PolicyActions(PolicyNetwork net, PolicyNetwork.Scratch[] scratches, float[] logits,
+        float[] observations, float[] actions, TrainingEnv env, int agents)
     {
         int obsSize = TrainingEnv.ObservationSize;
-        ReadOnlySpan<bool> allReady = stackalloc bool[] { true, true, true };
+        Span<bool> weaponReady = stackalloc bool[NeuralObservation.MovementWeapons.Length];
         for (int i = 0; i < agents; i++)
         {
-            net.Evaluate(observations.AsSpan(i * obsSize, obsSize), scratch, logits);
-            NeuralAction a = ActionSpace.Decode(logits, weaponAllowed: true, allReady);
             int o = i * ActionEncoding.Size;
+            if (env.IsAgentDone(i))
+            {
+                actions.AsSpan(o, ActionEncoding.Size).Clear();
+                continue;
+            }
+            ReadOnlySpan<float> obs = observations.AsSpan(i * obsSize, obsSize);
+            net.Evaluate(obs, scratches[i], logits);
+            for (int wi = 0; wi < weaponReady.Length; wi++)
+                weaponReady[wi] = obs[NeuralObservation.OffWeapon + 8 + wi] > 0.5f;
+            bool weaponAllowed = obs[NeuralObservation.OffWeapon + 11] > 0.5f;
+            NeuralAction a = ActionSpace.Decode(logits, weaponAllowed, weaponReady);
             actions[o + 0] = MoveIndexOf(a);
             actions[o + 1] = a.Jump ? 1f : 0f;
             actions[o + 2] = a.Crouch ? 1f : 0f;
@@ -857,9 +1135,34 @@ public static class Program
         public bool Debug;
         public string? PolicyPath;
         public bool PolicyExternal;
+        public bool EvalHeldOut;
         public string DataRoot = "";
         public string MapList = "";
         public bool ShowHelp;
+
+        public bool Validate(out string? error)
+        {
+            error = null;
+            if (EvalHeldOut)
+            {
+                if (BenchSteps <= 0)
+                {
+                    error = "--eval-held-out is ONLY permitted with --bench --policy (rejected in server/training mode)";
+                    return false;
+                }
+                if (string.IsNullOrWhiteSpace(PolicyPath))
+                {
+                    error = "--eval-held-out requires --policy PATH alongside --bench";
+                    return false;
+                }
+                if (PolicyExternal)
+                {
+                    error = "--eval-held-out requires in-locomotor --bench --policy (cannot be combined with --policy-external)";
+                    return false;
+                }
+            }
+            return true;
+        }
 
         public const string Usage = """
             va-neural-host — the reinforcement-learning environment host for neural bots.
@@ -871,7 +1174,11 @@ public static class Program
                               real-maps, mandatory transits, trick jumps)
               --data DIR      content root for real-map stages (the directory holding maps/)
               --maps A,B,C    stage 6 map list; empty means every installed map. The held-out
-                              eval split is removed either way, whatever this says.
+                              eval split is removed either way, whatever this says (unless
+                              --eval-held-out is passed with --bench --policy).
+              --eval-held-out EVAL ONLY (requires --bench and --policy): benchmark trained policies
+                              on the 3 held-out unseen maps (catharsis, fuse, afterslime). Rejected
+                              in server/training mode.
               --strict-maps   fail loudly in --bench if a real-map stage has empty --data (always
                               enforced in server mode)
               --seed N        base RNG seed (default 1)
@@ -879,11 +1186,11 @@ public static class Program
               --bench-episodes N
                               stop after N episodes instead of N steps (--bench then caps the run)
               --verify-weights PATH
-                              load an exported policy, time a forward pass, and report whether
-                              this build can use it (run after every export)
+                              load an exported policy (v1 or v2), time a forward pass, check SIMD
+                              parity and allocations, and report whether this build can use it
               --export-contract-fixture DIR
-                              export deterministic contract_fixture.vxpw and contract_fixture.json
-                              for cross-language C#/Python CI verification
+                              export deterministic contract_fixture.{vxpw,json} (v1) and
+                              contract_recurrent.{vxpw,json} (v2) for cross-language CI parity
               --no-tracefan   skip the per-think box sweeps (faster, and not what the live server does)
               --scripted      bench with a hold-forward policy instead of random actions
               --policy PATH   score an exported weight file on this stage's courses, run through
@@ -935,6 +1242,7 @@ public static class Program
                     case "--debug": o.Debug = true; break;
                     case "--policy": o.PolicyPath = Next(); break;
                     case "--policy-external": o.PolicyExternal = true; break;
+                    case "--eval-held-out": o.EvalHeldOut = true; break;
                     case "--help" or "-h": o.ShowHelp = true; break;
                 }
             }

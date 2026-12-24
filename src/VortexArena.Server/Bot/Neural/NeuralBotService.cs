@@ -210,7 +210,8 @@ public sealed class NeuralBotService
         _net = net;
         _loadedWeightsPath = path;
         _loadFailureLogged = false;
-        Log?.Invoke($"neural: loaded policy '{net.Label}' ({net.ParameterCount} parameters) from {path}");
+        string arch = net.IsRecurrent ? $" v2 GRU({net.GruHiddenSize})" : "";
+        Log?.Invoke($"neural: loaded policy '{net.Label}'{arch} ({net.ParameterCount} parameters) from {path}");
         UpdateStatus();
         return true;
     }

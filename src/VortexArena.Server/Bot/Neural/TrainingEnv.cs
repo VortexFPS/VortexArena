@@ -73,6 +73,12 @@ public sealed class TrainingEnv
 
         /// <summary>Comma-separated map names for real-map stages, or empty for "every installed map".</summary>
         public string MapList = "";
+
+        /// <summary>
+        /// EVAL ONLY (<c>--bench --policy --eval-held-out</c>): permit benchmarking a trained policy on
+        /// <see cref="MapCourseSource.HeldOut"/> unseen maps. Rejected whenever <see cref="SetEvalPolicy"/> is not set.
+        /// </summary>
+        public bool AllowHeldOutForEvalOnly;
     }
 
     private readonly Config _cfg;
@@ -241,6 +247,18 @@ public sealed class TrainingEnv
     /// <summary>Target position assigned to agent <paramref name="index"/> (for tests).</summary>
     public Vector3 AgentTarget(int index) => _agents[index].Target;
 
+    /// <summary>Whether agent <paramref name="index"/> has completed its episode in the current world cycle.</summary>
+    public bool IsAgentDone(int index) => _agents[index].Done;
+
+    /// <summary>Total neural thinks executed by agent <paramref name="index"/> (for lifecycle/cadence tests).</summary>
+    public long AgentThinkCount(int index) => _agents[index].Loco.ThinkCount;
+
+    /// <summary>Live GRU hidden state of agent <paramref name="index"/> (for recurrent lifecycle tests).</summary>
+    public ReadOnlySpan<float> AgentHiddenState(int index) => _agents[index].Loco.HiddenState;
+
+    /// <summary>Player entity for agent <paramref name="index"/> (for lifecycle tests).</summary>
+    public Player AgentPlayer(int index) => _agents[index].Player;
+
     // =============================================================================================
     // episode lifecycle
     // =============================================================================================
@@ -284,6 +302,10 @@ public sealed class TrainingEnv
     /// <summary>Build a fresh course (or reuse the current real-map world in-place), spawn/reset the roster, and write opening observations.</summary>
     public void Reset(Span<float> observations)
     {
+        if (_cfg.AllowHeldOutForEvalOnly && _evalPolicy is null)
+            throw new InvalidOperationException(
+                "AllowHeldOutForEvalOnly is strictly permitted only with an evaluation policy (SetEvalPolicy), never in training mode.");
+
         _episodeIndex++;
         ClearCycleStats();
 
@@ -431,7 +453,13 @@ public sealed class TrainingEnv
 
     private void ResetOnRealMap(Span<float> observations)
     {
-        _mapSource ??= new MapCourseSource(_cfg.DataRoot, _cfg.MapList)
+        if (_cfg.AllowHeldOutForEvalOnly && _evalPolicy is null)
+            throw new InvalidOperationException(
+                "AllowHeldOutForEvalOnly is strictly permitted only with an evaluation policy (SetEvalPolicy), never in training mode.");
+
+        _mapSource ??= new MapCourseSource(
+            _cfg.DataRoot, _cfg.MapList,
+            allowHeldOutForEvalOnly: _cfg.AllowHeldOutForEvalOnly && _evalPolicy is not null)
         {
             Log = Log,
             FiltersEnabled = _cfg.CourseFilters,
@@ -1103,6 +1131,7 @@ public sealed class TrainingEnv
                     dones[i] = (byte)(terminal ? 1 : 0);
                     truncated[i] = (byte)(cut ? 1 : 0);
                     a.Done = true;
+                    a.Brain.NeuralSuspended = true;
                     RecordCompletedAgent(a);
                     LogReachIfNeeded(a);
                     RefreshCorridor(a);
@@ -1136,6 +1165,7 @@ public sealed class TrainingEnv
             if (terminal || cut)
             {
                 a.Done = true;
+                a.Brain.NeuralSuspended = true;
                 RecordCompletedAgent(a);
                 LogReachIfNeeded(a);
             }

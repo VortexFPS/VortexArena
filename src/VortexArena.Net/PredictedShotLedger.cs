@@ -40,6 +40,11 @@ public sealed class PredictedShotLedger
             _shots[i] = new Shot();
     }
 
+    /// <summary>Counts for the trace: effects and sounds shown ahead, server copies left out, and tagged ones played on arrival.</summary>
+    public int ShownCount { get; private set; }
+    public int CoveredCount { get; private set; }
+    public int ArrivedCount { get; private set; }
+
     // --- what a shot can show ---
 
     /// <summary>Identifies an effect: a registered one by its id, any other by its name.</summary>
@@ -75,6 +80,7 @@ public sealed class PredictedShotLedger
         }
         if (!shot.Shown.Contains(key))
             shot.Shown.Add(key);
+        ShownCount++;
     }
 
     // --- the server's side ---
@@ -84,6 +90,16 @@ public sealed class PredictedShotLedger
     /// the client has shown it already and the server's copy must be left out.
     /// </summary>
     public bool Covers(uint seq, long key)
+    {
+        bool covered = Pairs(seq, key);
+        if (covered)
+            CoveredCount++;
+        else if (seq != 0)
+            ArrivedCount++;
+        return covered;
+    }
+
+    private bool Pairs(uint seq, long key)
     {
         if (seq == 0 || !TimeOf(seq, out double time))
             return false;

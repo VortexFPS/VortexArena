@@ -24,6 +24,9 @@ public sealed partial class NetGame
     private PredictedShotOutput? _weaponsOutput;
     private IReadOnlyList<BspCollisionBuilder.Submodel>? _clientSubmodels;
     private bool _predictWeaponsCv = true;
+    private bool _weaponTraceCv; // net_weapon_trace
+    private double _weaponTraceNext;
+    private int _weaponTraceCorrections;
 
     /// <summary>
     /// Keep the weapon predictor in step with the loaded map and the settings. Called every frame before input is
@@ -47,6 +50,25 @@ public sealed partial class NetGame
             && (server >= 2 || (server == 1 && _predictWeaponsCv));
         weapons.Context.GunAlign = (int)CvOr("cl_gunalign", 3f);
         weapons.Context.Warpzones = _movementStep?.MapWarpzones; // adopted some time after the map is loaded
+        if (_weaponTraceCv)
+            TraceWeapons(client, weapons);
+    }
+
+    /// <summary><c>net_weapon_trace 1</c>: one line a second, and one for each correction (docs/NET-DEBUGGING.md).</summary>
+    private void TraceWeapons(ClientNet client, WeaponPredictor weapons)
+    {
+        if (weapons.Corrections != _weaponTraceCorrections)
+        {
+            _weaponTraceCorrections = weapons.Corrections;
+            Godot.GD.Print($"[weapontrace] correction {weapons.Corrections}: {weapons.LastDifference}");
+        }
+        double now = Godot.Time.GetTicksMsec() * 0.001;
+        if (now < _weaponTraceNext)
+            return;
+        _weaponTraceNext = now + 1.0;
+        PredictedShotLedger shots = weapons.Shots;
+        Godot.GD.Print($"[weapontrace] running={weapons.Running} active={weapons.Active} weapon={client.ActiveWeaponId} "
+            + $"shown={shots.ShownCount} covered={shots.CoveredCount} arrived={shots.ArrivedCount} corrections={weapons.Corrections}");
     }
 
     private void BuildWeaponPrediction(ClientNet client, EngineServices source,

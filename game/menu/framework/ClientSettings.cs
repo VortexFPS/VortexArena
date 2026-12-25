@@ -568,6 +568,8 @@ public static class ClientSettings
         // throttle/loss/rtt → predicted-vs-authoritative origin → reconcile error. The end-to-end view for diagnosing
         // movement/networking issues (it found the ENet packet-throttle spawn-stutter). See docs/NET-DEBUGGING.md.
         c.Register("net_input_trace", "0");
+        // The same for the weapons the client runs ahead of the server: `set net_weapon_trace 1` logs [weapontrace].
+        c.Register("net_weapon_trace", "0");
         // Play at a chosen ping on one machine (NetTransport.Client; NOT archived, so a test never sticks). It holds
         // back this client's packets in both directions, on a listen server too: net_sim_latency is the round trip
         // added in milliseconds, net_sim_jitter a random extra of up to that many milliseconds, net_sim_loss the

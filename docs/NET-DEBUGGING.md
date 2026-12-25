@@ -55,6 +55,27 @@ Read the counters left to right; the stage where numbers stop tracking identifie
 
 ---
 
+## Predicted weapons (`net_weapon_trace`)
+
+`set net_weapon_trace 1` prints one `[weapontrace]` line a second, and one more for every correction with the field
+that differed. Your client runs your weapons ahead of the server ([spec](../planning/specs/predicted-weapons.md)).
+
+| Field | Meaning |
+|---|---|
+| `running` | Your client predicts its weapon state |
+| `active` | It fires shots of its own as well (you are alive, on foot, and the match is on) |
+| `weapon` | The id of the weapon in hand |
+| `shown` | Effects and sounds of your own shots that were played on the click |
+| `covered` | Server copies of those that were left out |
+| `arrived` | Effects and sounds of your own shots that were not predicted and played when the server's copy came |
+| `corrections` | Times the server's weapon state differed and was taken over |
+
+In steady play `covered` keeps up with `shown` and `corrections` stands still. A correction now and then is normal
+when you pick something up, die, or lose packets. One for every shot is normal only for a weapon the client does not
+run yet (Fireball, Mine Layer, Arc and the like); for any other it means the two sides run different rules.
+
+---
+
 ## Playing at a chosen ping (`net_sim_*`)
 
 To feel what a player with a bad connection feels without leaving one machine, make the client's own link worse:

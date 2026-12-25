@@ -52,8 +52,9 @@ namespace VortexArena.Common.Gameplay
         public const double MaxLead = 0.25;
 
         /// <summary>
-        /// How far a weapon clock may fall behind before it is moved forward. Commands lost for good and the
-        /// countdown before a match both leave it behind; past this it no longer means anything.
+        /// How far a weapon clock may fall behind before it is set to the server's time. Commands lost for good,
+        /// time spent dead and the countdown before a match all leave it behind. It is moved all the way, since a
+        /// clock held at the edge would be moved again by every hiccup, and the client corrected each time.
         /// </summary>
         public const double MaxLag = 0.5;
 
@@ -79,7 +80,7 @@ namespace VortexArena.Common.Gameplay
             }
             double clock = actor.WeaponClock + dt;
             if (serverTime is { } now)
-                clock = System.Math.Clamp(clock, now - MaxLag, now + MaxLead);
+                clock = clock < now - MaxLag ? now : System.Math.Min(clock, now + MaxLead);
             actor.WeaponClock = clock;
             actor.WeaponFrameDt = dt;
         }

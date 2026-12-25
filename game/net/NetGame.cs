@@ -5572,6 +5572,7 @@ public sealed partial class NetGame : Node3D
         // cl_netclock_smooth defaults ON (unset → on): treat anything but "0" as enabled.
         _netClockSmoothCv = (_sharedCvars?.GetString("cl_netclock_smooth") ?? "") != "0";
         _netInputTraceCv = (_sharedCvars?.GetString("net_input_trace") ?? "") == "1";
+        _weaponTraceCv = (_sharedCvars?.GetString("net_weapon_trace") ?? "") == "1";
         _netSimCv = (CvOr("net_sim_latency", 0f), CvOr("net_sim_jitter", 0f), CvOr("net_sim_loss", 0f));
         // cl_movement_hitch_hold defaults ON (unset → on): treat anything but "0" as enabled.
         _hitchHoldCv = (_sharedCvars?.GetString("cl_movement_hitch_hold") ?? "") != "0";

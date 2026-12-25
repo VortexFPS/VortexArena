@@ -743,6 +743,8 @@ public sealed partial class NetGame : Node3D
 
         // O5: wall-clock accounting for the load blocks (see LoadTimeline for why this is not Prof.Sample).
         LoadTimeline.Begin(_isListenServer ? $"host {_map}" : $"connect {_host}");
+        if (_isListenServer && !_dedicatedSlim && !_dedicatedNoClient)
+            _assets?.Assets.BeginLevel(_map);
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 
         // Start multi-core load prewarming at t=0: Wave 0 (EffectInfo + ParticleFont + server cfg snapshot)
@@ -1017,6 +1019,8 @@ public sealed partial class NetGame : Node3D
         {
             using (LoadTimeline.Phase("gc.cleanup"))
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+            await ForgetEarlierLevelAsync();
+            if (!IsInsideTree()) return;
         }
 
         // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
@@ -1138,6 +1142,45 @@ public sealed partial class NetGame : Node3D
         if (!IsInsideTree()) return;
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>
+    /// Forgets the wall materials and textures only earlier levels used. The asset system is shared by every match
+    /// and by the menu, so without this each new map leaves 130-180 MB of video memory behind for good. Runs behind
+    /// the loading screen, after a full collection, and only when the map differs from the one before.
+    /// </summary>
+    private async System.Threading.Tasks.Task ForgetEarlierLevelAsync()
+    {
+        if (_assets?.Assets is not { LevelTrimDue: true } assets)
+            return;
+        long began = System.Diagnostics.Stopwatch.GetTimestamp();
+        // The old meshes hold their materials, and those their textures, until the finalizers have run.
+        if (!await DrainFinalizersAsync()) return;
+        int materials = assets.ForgetUnreferencedMaterials();
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+        if (!await DrainFinalizersAsync()) return;
+        (int textures, long bytes) = assets.ForgetUnreferencedTextures();
+        assets.EndLevelTrim();
+        double ms = System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+        LoadTimeline.Mark("assets.trim", ms);
+        GD.Print(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"[NetGame] earlier level: {materials} materials and {textures} textures forgotten (about {bytes / 1048576.0:0} MB) in {ms:0} ms"));
+    }
+
+    /// <summary>Lets pending finalizers finish while frames keep running: a Godot wrapper's finalizer can queue a
+    /// render command, so waiting for it on this thread could deadlock. False when the node left the tree or the
+    /// queue took too long; the trim is then left for the next load.</summary>
+    private async System.Threading.Tasks.Task<bool> DrainFinalizersAsync()
+    {
+        long began = System.Diagnostics.Stopwatch.GetTimestamp();
+        var drain = System.Threading.Tasks.Task.Run(GC.WaitForPendingFinalizers);
+        while (!drain.IsCompleted)
+        {
+            if (!IsInsideTree() || System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds > 2)
+                return false;
+            await YieldForLoadingFrame();
+        }
+        return IsInsideTree();
     }
 
     /// <summary>Time-sliced loading yield: repaints the loading bar at ~4 Hz without burning extra full-3D
@@ -3181,6 +3224,13 @@ public sealed partial class NetGame : Node3D
     // including patch tessellation, vertex colours, shader selection and culling.
     private void AttachCompiledGeometry(VortexArena.Formats.Bsp.BspData world)
     {
+        AssetSystem.WorldScope = true;   // the level's own walls: see ForgetEarlierLevelAsync
+        try { BuildCompiledGeometry(world); }
+        finally { AssetSystem.WorldScope = false; }
+    }
+
+    private void BuildCompiledGeometry(VortexArena.Formats.Bsp.BspData world)
+    {
         // The client draws the worldmodel it loaded locally (DP VF_DRAWWORLD=1 + renderscene(); the server ships
         // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
         // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
@@ -3305,6 +3355,13 @@ public sealed partial class NetGame : Node3D
     /// effects collision from <see cref="VmapCollisionBuilder"/>.
     /// </summary>
     private void AttachVmapWorldRender(CollisionWorld? sharedEffectsWorld)
+    {
+        AssetSystem.WorldScope = !IsEditorGametype;
+        try { BuildVmapWorldRender(sharedEffectsWorld); }
+        finally { AssetSystem.WorldScope = false; }
+    }
+
+    private void BuildVmapWorldRender(CollisionWorld? sharedEffectsWorld)
     {
         if (_vmapDoc is null || _render is null || _assets?.Assets is null)
             return;
@@ -5411,6 +5468,10 @@ public sealed partial class NetGame : Node3D
         FreeDeferredGpuWarmNodes();
         Vmap.EditorLightBake.Cancel(wait: true);   // never tear the scene down with rays still in flight
         Shutdown();
+        // Process-wide caches keyed by this match's parsed map: nothing can use them once the match is gone.
+        if (_bsp is not null) MapLoader.ReleaseLightmaps(_bsp);
+        if (_runtimeCompilerWorld is not null) MapLoader.ReleaseLightmaps(_runtimeCompilerWorld);
+        if (_vmapDoc is not null) Vmap.VmapMapBuilder.ClearMaterialCache();
         _editorAutosave.WaitPending(2000);
         if (_editorAutosave.TryTakeCompleted(out var autosaveDone))
         {
@@ -17919,6 +17980,7 @@ public sealed partial class NetGame : Node3D
         bspPath ??= $"maps/{mapName}.bsp";
         _clientMapLoaded = true;
         _map = mapName;
+        _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
         _bsp = bsp;
@@ -18077,6 +18139,7 @@ public sealed partial class NetGame : Node3D
     {
         _clientMapLoaded = true;
         _map = string.IsNullOrEmpty(resolvedVmap.Stem) ? _map : resolvedVmap.Stem;
+        _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
 

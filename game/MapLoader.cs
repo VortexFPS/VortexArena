@@ -1134,6 +1134,8 @@ public static class MapLoader
                 }
                 if (missingTextures.Count > 0)
                 {
+                    if (AssetSystem.WorldScope)
+                        assets.TagWorldTextures(missingTextures);
                     string[] texArr = System.Linq.Enumerable.ToArray(missingTextures);
                     System.Threading.Tasks.Parallel.For(0, texArr.Length, i => assets.WarmTextureForLoad(texArr[i]));
                 }
@@ -3836,10 +3838,11 @@ public static class MapLoader
 
     /// <summary>
     /// Forgets the lightmap and deluxe pages uploaded for <paramref name="bsp"/> and gives up this cache's
-    /// hold on them and on the parsed map itself. For an owner whose level is over (a legacy session leaving
-    /// its level): both caches are keyed by the map object and are otherwise kept for the life of the
-    /// process. Nothing is destroyed here: a page still bound to a material lives until that material is
-    /// freed, and the rest goes when the collector finds it unreferenced. Returns how many pages were let go. The native game does not call this; its map lifetime is unchanged.
+    /// hold on them and on the parsed map itself. For an owner whose level is over: both caches are keyed by the
+    /// map object, so nothing can ask for these pages again once that object is dropped, and they are otherwise
+    /// kept for the life of the process. Nothing is destroyed here: a page still bound to a material lives until that material is
+    /// freed, and the rest goes when the collector finds it unreferenced.
+    /// Returns how many pages were let go.
     /// </summary>
     public static int ReleaseLightmaps(BspData bsp)
     {

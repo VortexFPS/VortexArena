@@ -170,7 +170,7 @@ public sealed class AssetSystem
     }
 
     // -------------------------------------------------------------------------------------------------
-    //  Trimming (legacy compatibility mode: a level change inside one session)
+    //  Trimming (a level change: the last level's walls give up their video memory)
     // -------------------------------------------------------------------------------------------------
 
     // The materials and textures asked for on a thread while its WorldScope was set: what a level's walls are
@@ -181,11 +181,56 @@ public sealed class AssetSystem
 
     /// <summary>Set by an owner, on its own thread, around the building of a level's own geometry (the world
     /// and its doors): the materials and textures asked for meanwhile are the ones the Forget methods may
-    /// forget once nothing uses them. Never set by the native game.</summary>
+    /// forget once nothing uses them.</summary>
     public static bool WorldScope
     {
         get => t_worldScope;
         set => t_worldScope = value;
+    }
+
+    // Native game only (null until BeginLevel is first called): what the level now being loaded, or last
+    // loaded, asked for. This asset system outlives the match, so a level's textures stay behind in the menu;
+    // that is what makes playing the same map again quick, and the Forget methods never take these.
+    private HashSet<string>? _levelTextures, _levelMaterials, _levelCubes;
+    private string? _levelName;
+
+    /// <summary>True once a level other than the last one has begun loading, until <see cref="EndLevelTrim"/>:
+    /// the caches then hold walls that only an earlier level used.</summary>
+    public bool LevelTrimDue { get; private set; }
+
+    /// <summary>Call as a level starts loading, before anything asks for its textures. Everything asked for by its
+    /// geometry from here on belongs to it and is kept by the Forget methods. Frame thread.</summary>
+    public void BeginLevel(string name)
+    {
+        lock (_worldTextures)
+        {
+            LevelTrimDue |= _levelName is not null && !string.Equals(_levelName, name, StringComparison.OrdinalIgnoreCase);
+            _levelName = name;
+            _levelTextures = new HashSet<string>(StringComparer.Ordinal);
+            _levelMaterials = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _levelCubes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>Call after the Forget methods have run for the level begun last.</summary>
+    public void EndLevelTrim() => LevelTrimDue = false;
+
+    /// <summary>Marks textures as asked for by a level's own geometry, for a caller that loads them on worker
+    /// threads, where <see cref="WorldScope"/> is not set. Any thread.</summary>
+    public void TagWorldTextures(IEnumerable<string> baseNames)
+    {
+        foreach (string name in baseNames)
+            if (!string.IsNullOrEmpty(name) && name[0] != '$' && _vfs.ResolveImage(name) is { } vpath)
+                TagWorldTexture(vpath);
+    }
+
+    private void TagWorldTexture(string vpath)
+    {
+        lock (_worldTextures)
+        {
+            _worldTextures.Add(vpath);
+            _levelTextures?.Add(vpath);
+        }
     }
 
     /// <summary>
@@ -205,7 +250,7 @@ public sealed class AssetSystem
         {
             lock (_worldTextures)
                 foreach (var kv in _materialCache)
-                    if (_worldMaterials.Contains(kv.Key)
+                    if (_worldMaterials.Contains(kv.Key) && _levelMaterials?.Contains(kv.Key) != true
                         && (!GodotObject.IsInstanceValid(kv.Value) || kv.Value.GetReferenceCount() <= 1))
                         names.Add(kv.Key);
             foreach (string name in names)
@@ -215,6 +260,9 @@ public sealed class AssetSystem
                     _worldMaterials.Remove(name);
             forgotten += names.Count;
         }
+        // Autosprite materials are only worn by models. The native game keeps those (see above).
+        if (_levelMaterials is not null)
+            return forgotten;
         names.Clear();
         lock (_autospriteCacheGate)
         {
@@ -253,8 +301,8 @@ public sealed class AssetSystem
                 if (texture.GetReferenceCount() > 1)
                     continue;
                 lock (_worldTextures)
-                    if (!_worldTextures.Remove(kv.Key))
-                        continue;   // a model's, or the HUD's: kept
+                    if (_levelTextures?.Contains(kv.Key) == true || !_worldTextures.Remove(kv.Key))
+                        continue;   // the current level's, a model's, or the HUD's: kept
                 bytes += EstimateTextureBytes(texture, out _);
                 lock (_texMetaGate)
                     _texMeta.Remove(texture.GetInstanceId());
@@ -268,13 +316,20 @@ public sealed class AssetSystem
         lock (_reflectCubes)
         {
             foreach (var kv in _reflectCubes)
-                if (kv.Value is { } cube && (!GodotObject.IsInstanceValid(cube) || cube.GetReferenceCount() <= 1))
+                if (kv.Value is { } cube && !IsLevelCube(kv.Key)
+                    && (!GodotObject.IsInstanceValid(cube) || cube.GetReferenceCount() <= 1))
                     names.Add(kv.Key);
             foreach (string name in names)
                 _reflectCubes.Remove(name);
             forgotten += names.Count;
         }
         return (forgotten, bytes);
+    }
+
+    private bool IsLevelCube(string name)
+    {
+        lock (_worldTextures)
+            return _levelCubes?.Contains(name) == true;
     }
 
     /// <summary>
@@ -369,6 +424,12 @@ public sealed class AssetSystem
         var sb = new System.Text.StringBuilder();
         sb.AppendLine($"[vram census] {rows.Count} resident textures, est {total / (1024.0 * 1024.0):F0} MB "
             + "(textures only; Godot's vram monitor adds mesh/render-target buffers)");
+        // The engine's own totals, whoever holds the resource: what the list below does not explain is held elsewhere.
+        const double mb = 1024.0 * 1024.0;
+        sb.AppendLine($"  engine: textures {Performance.GetMonitor(Performance.Monitor.RenderTextureMemUsed) / mb:F0} MB, "
+            + $"buffers {Performance.GetMonitor(Performance.Monitor.RenderBufferMemUsed) / mb:F0} MB, "
+            + $"all {Performance.GetMonitor(Performance.Monitor.RenderVideoMemUsed) / mb:F0} MB; "
+            + $"{Performance.GetMonitor(Performance.Monitor.ObjectResourceCount):F0} resources, {Performance.GetMonitor(Performance.Monitor.ObjectNodeCount):F0} nodes");
         sb.AppendLine($"  {CompressionStats()}");
         foreach (var kv in perCat.OrderByDescending(k => k.Value.Bytes))
             sb.AppendLine($"  {kv.Key,-16} {kv.Value.Bytes / (1024.0 * 1024.0),8:F1} MB in {kv.Value.Count} textures");
@@ -622,7 +683,10 @@ public sealed class AssetSystem
         // A material the level's own geometry asked for (see ForgetUnreferencedMaterials).
         if (t_worldScope)
             lock (_worldTextures)
+            {
                 _worldMaterials.Add(cacheKey);
+                _levelMaterials?.Add(cacheKey);
+            }
         lock (_materialCacheGate)
             if (_materialCache.TryGetValue(cacheKey, out Material? cached))
                 return cached;
@@ -999,6 +1063,8 @@ public sealed class AssetSystem
     public Cubemap? LoadReflectCubemap(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
+        lock (_worldTextures)
+            _levelCubes?.Add(name);
         lock (_reflectCubes)
         {
             if (_reflectCubes.TryGetValue(name, out Cubemap? cached)) return cached;
@@ -1366,8 +1432,7 @@ public sealed class AssetSystem
 
         // A texture the level's own geometry asked for (see ForgetUnreferencedTextures).
         if (t_worldScope)
-            lock (_worldTextures)
-                _worldTextures.Add(vpath);
+            TagWorldTexture(vpath);
 
         lock (_textureCacheGate)
             if (_textureCache.TryGetValue(vpath, out Texture2D? cached))

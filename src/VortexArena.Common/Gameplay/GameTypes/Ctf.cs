@@ -236,6 +236,7 @@ public sealed class Ctf : GameType
 
     private HookHandler<DeathEvent>? _deathHandler;
     private HookHandler<MutatorHooks.DamageCalculateArgs>? _damageHandler;
+    private HookHandler<MutatorHooks.OwnDamageFactorsArgs>? _ownFactorsHandler;
     private HookHandler<MutatorHooks.VehicleEnterArgs>? _vehicleEnterHandler;
     private HookHandler<MutatorHooks.VehicleExitArgs>? _vehicleExitHandler;
     private HookHandler<MutatorHooks.MatchEndArgs>? _matchEndHandler;
@@ -383,6 +384,8 @@ public sealed class Ctf : GameType
         // QC MUTATOR_HOOKFUNCTION(ctf, Damage_Calculate): apply the flagcarrier damage/force factors + auto-helpme.
         _damageHandler = OnDamageCalculate;
         MutatorHooks.DamageCalculate.Add(_damageHandler);
+        _ownFactorsHandler ??= OnOwnDamageFactors;
+        MutatorHooks.OwnDamageFactors.Add(_ownFactorsHandler);
         // QC MUTATOR_HOOKFUNCTION(ctf, VehicleEnter/VehicleExit): if vehicle carry is not allowed, a carrier who
         // boards a vehicle drops the flag (DROP_NORMAL). On exit the flag re-follows the player via the per-tick
         // Tick() carrier-follow (carrier.Vehicle becomes null, so the next Tick anchor reverts to the player).
@@ -456,6 +459,8 @@ public sealed class Ctf : GameType
             MutatorHooks.DamageCalculate.Remove(_damageHandler);
             _damageHandler = null;
         }
+        if (_ownFactorsHandler is not null)
+            MutatorHooks.OwnDamageFactors.Remove(_ownFactorsHandler);
         if (_vehicleEnterHandler is not null)
         {
             MutatorHooks.VehicleEnter.Remove(_vehicleEnterHandler);
@@ -1545,6 +1550,17 @@ public sealed class Ctf : GameType
                 Waypoints.WaypointSprites.HelpMePing(targetFlag.CarrierWaypoint, window);
                 target.GtHelpMeUntil = now + window;
             }
+        }
+        return false;
+    }
+
+    /// <summary>The attacker's half of <see cref="OnDamageCalculate"/>.</summary>
+    private bool OnOwnDamageFactors(ref MutatorHooks.OwnDamageFactorsArgs args)
+    {
+        if (args.Player is Player player && CarriedBy(player) is not null)
+        {
+            args.Damage *= Cvar(CvarFcDamage, 1f);
+            args.SelfForce *= Cvar(CvarFcSelfForce, 1f);
         }
         return false;
     }

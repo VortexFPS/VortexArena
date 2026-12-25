@@ -320,6 +320,12 @@ public sealed class ClientNet : IDisposable
     public event Action<EffectEvent>? EffectReceived;
     public event Action<FireballBlastEffect>? FireballBlastReceived;
     public event Action<AttachedDamageWire>? AttachedDamageReceived;
+
+    /// <summary>
+    /// The server shows a damage number. The second argument is the predicted number it replaces
+    /// (<see cref="PredictedHitLedger.Number.Id"/>), 0 for none.
+    /// </summary>
+    public event Action<DamageNumberWire, int>? DamageNumberReceived;
     public WarpzoneStateWire.Receiver MapPortals { get; private set; } = new();
     private readonly WarpzoneCameraWire.Receiver _warpzoneCameras = new();
     public IReadOnlyDictionary<int, WarpzoneCamera.Pose?> WarpzoneCameraPoses => _warpzoneCameras.Poses;
@@ -880,6 +886,10 @@ public sealed class ClientNet : IDisposable
             case NetControl.WeaponBalance:
                 if (Accepted)
                     HandleWeaponBalance(ref r);
+                break;
+            case NetControl.DamageNumbers:
+                if (Accepted)
+                    HandleDamageNumbers(ref r);
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.ModFrame: HandleModFrame(data); break;
@@ -1511,6 +1521,7 @@ public sealed class ClientNet : IDisposable
         "cl_handicap_damage_given",
         "cl_handicap_damage_taken",
         "cl_noantilag",
+        "cl_predict_kills",     // whether the server may send the health of enemies in view (sv_predict_kills)
         "cl_allow_uidtracking",
         "cl_allow_uid2name",
         "cl_spawn_near_teammate",
@@ -1914,6 +1925,15 @@ public sealed class ClientNet : IDisposable
         if (LocalNetId != 0 && !entities.ContainsKey(LocalNetId))
             LocalState = null;
 
+        if (Predictor is { } predictor)
+        {
+            if (LocalState is { } own)
+                predictor.Hits.OnServer(ackedSeq, predictor.Shots.TimeOf(ackedSeq), own.HitTime, own.HitDamageDealtTotal,
+                    own.TypeHitTime, own.KillTime);
+            else
+                predictor.Hits.Clear();
+        }
+
         HasEntitySnapshot = true;
         SnapshotRevision++;
     }
@@ -2041,7 +2061,8 @@ public sealed class ClientNet : IDisposable
                 return;
             if (effectId == AttachedDamageWire.EffectRecordId)
             {
-                if (Accepted && AttachedDamageWire.Read(body) is { } hit && hit.WeaponId < Weapons.Count)
+                if (Accepted && AttachedDamageWire.Read(body) is { } hit && hit.WeaponId < Weapons.Count
+                    && !AlreadyShown(shot, PredictedShotLedger.HitKey(hit.TargetId, hit.WeaponId)))
                     AttachedDamageReceived?.Invoke(hit);
             }
             else if (effectId == ShotTag.EffectRecordId)
@@ -2053,6 +2074,20 @@ public sealed class ClientNet : IDisposable
                 DecodeEffectByName(body, shot, ownFlash);
             else
                 DecodeEffect(effectId, body, shot, ownFlash);
+        }
+    }
+
+    private void HandleDamageNumbers(ref BitReader r)
+    {
+        int count = r.ReadUShort();
+        for (int i = 0; i < count; i++)
+        {
+            if (DamageNumberWire.Read(ref r) is not { } number)
+                return;
+            uint shot = ShotTag.Resolve(number.Shot, _inputBuffer.NextSeq - 1);
+            int predicted = shot != 0 && Predictor is { } weapons
+                ? weapons.Hits.Confirm(shot, weapons.Shots.TimeOf(shot), number.Target, number.Weapon) : 0;
+            DamageNumberReceived?.Invoke(number, predicted);
         }
     }
 

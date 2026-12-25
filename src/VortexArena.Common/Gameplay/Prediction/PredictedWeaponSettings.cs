@@ -36,6 +36,10 @@ public static class PredictedWeaponSettings
         "g_throughfloor_min_steps_other", "g_throughfloor_max_steps_other",
         "g_player_damageplayercenter", "g_player_damageforcescale", "g_maxpushtime",
         "g_balance_damagepush_speedfactor", "g_balance_selfdamagepercent",
+        // What a hit does to the person hit (PredictedHits).
+        "g_spawnshield_blockdamage", "g_balance_armor_blockpercent", "g_balance_powerup_invincible_takedamage",
+        "g_buffs_resistance_blockpercent", "g_overkill", "g_overkill_blaster_keepdamage",
+        "g_instagib_blaster_keepdamage", "sv_damagetext",
         // Modes that change what a weapon does.
         "g_instagib", "g_rm", "g_rm_damage", "g_rm_edgedamage", "g_rm_force", "g_rm_radius", "g_rm_laser",
         "g_rm_laser_count", "g_rm_laser_damage", "g_rm_laser_force", "g_rm_laser_lifetime", "g_rm_laser_radius",
@@ -47,6 +51,12 @@ public static class PredictedWeaponSettings
     };
 
     private static readonly HashSet<string> Extra = new(ExtraNames, StringComparer.Ordinal);
+
+    /// <summary>
+    /// Whether something is predicted, given one of the server's <c>sv_predict_*</c> settings (0 = never,
+    /// 1 = the player decides, 2 = always) and what the player chose.
+    /// </summary>
+    public static bool Allows(float server, bool player) => (int)server >= 2 || ((int)server == 1 && player);
 
     /// <summary>Whether <paramref name="name"/> is one of these settings. Used on both ends.</summary>
     public static bool Covers(string name)

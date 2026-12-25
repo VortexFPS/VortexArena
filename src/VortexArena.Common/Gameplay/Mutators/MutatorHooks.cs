@@ -289,6 +289,24 @@ public static class MutatorHooks
     public static readonly HookChain<WeaponSpeedFactorArgs> WeaponSpeedFactor = new();
 
     /// <summary>
+    /// Asks what this player's own state does to the damage they deal: carrying the flag, holding Strength and
+    /// the like. The server tells the player's client, which needs it to predict the sound and the numbers of
+    /// its own hits. Not a QuakeC hook: it is the part of <see cref="DamageCalculate"/> that can be known before
+    /// anything is hit. A handler there that scales by the attacker's state belongs here too; what depends on
+    /// the target stays out.
+    /// </summary>
+    public struct OwnDamageFactorsArgs
+    {
+        public readonly Entity Player;
+        /// <summary>Multiplies the damage dealt to another player.</summary>
+        public float Damage;
+        /// <summary>Multiplies the push of the player's own explosions on themselves.</summary>
+        public float SelfForce;
+        public OwnDamageFactorsArgs(Entity player) { Player = player; Damage = 1f; SelfForce = 1f; }
+    }
+    public static readonly HookChain<OwnDamageFactorsArgs> OwnDamageFactors = new();
+
+    /// <summary>
     /// EV_W_PlayStrengthSound (server/mutators/events.qh) — a weapon just fired its shot sound (QC
     /// <c>W_PlayStrengthSound(player)</c>, server/weapons/common.qc:40, called from the bullet-tracing
     /// sound block and shotgun melee). The powerups mutator plays the anti-spammed SND_STRENGTH_FIRE cue

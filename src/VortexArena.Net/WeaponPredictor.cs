@@ -62,6 +62,9 @@ public sealed class WeaponPredictor
     /// <summary>What the predicted shots have shown, against which the server's reports are checked.</summary>
     public PredictedShotLedger Shots { get; } = new();
 
+    /// <summary>The hits of the predicted shots, matched against what the server reports.</summary>
+    public PredictedHitLedger Hits { get; } = new();
+
     /// <summary>The player's and the server's settings together allow it. Turning it off keeps the server's state.</summary>
     public bool Enabled { get; set; } = true;
 
@@ -94,6 +97,7 @@ public sealed class WeaponPredictor
         _latest = 0;
         System.Array.Clear(_history);
         Shots.Clear();
+        Hits.Clear();
         Player.WeaponCommandSeq = 0;
     }
 
@@ -176,6 +180,7 @@ public sealed class WeaponPredictor
         Player p = Player;
         _context.RateFactor = _rules.RateFactor;
         _context.SpeedFactor = _rules.SpeedFactor;
+        _context.DamageFactor = _rules.DamageFactor;
         _context.FireForbidden = _rules.FireForbidden;
         _context.Silent = silent;
         using (_context.Enter())

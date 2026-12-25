@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Gameplay.Damage;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
@@ -20,7 +21,8 @@ namespace VortexArena.Tests.WeaponPrediction;
 /// </summary>
 internal sealed class PredictedWeaponsRig
 {
-    private readonly record struct Answer(double Arrives, uint Acked, PredictedState Body, byte[] Weapons, OwnerInventory Inventory);
+    private readonly record struct Answer(double Arrives, uint Acked, PredictedState Body, byte[] Weapons, OwnerInventory Inventory,
+        (float Hit, float Total, float TypeHit, float Kill) Feedback, List<DamageTextEvent> Damage);
 
     private readonly Queue<(double Arrives, InputCommand Command)> _toServer = new();
     private readonly Queue<Answer> _toClient = new();
@@ -57,6 +59,16 @@ internal sealed class PredictedWeaponsRig
     /// <summary>The other players in the client's world, updated by hand (<see cref="ShowToClient"/>).</summary>
     public RemotePlayerStandIns Others { get; }
 
+    /// <summary>Works out what the client's shots hit; switched off unless a test asks for it.</summary>
+    public PredictedHits Hits { get; }
+
+    /// <summary>The damage numbers the server sent for the shooter's hits, each with the predicted number it stands
+    /// for (0 = none).</summary>
+    public List<(DamageTextEvent Damage, int Predicted)> Confirmed { get; } = new();
+
+    /// <summary>Called in every frame of the client, after its commands.</summary>
+    public Action? ClientDrew { get; set; }
+
     public double Now => _now;
 
     public static CollisionWorld Arena()
@@ -80,7 +92,9 @@ internal sealed class PredictedWeaponsRig
         World.Boot("dm");
         World.Services.Cvars.Set("sv_spectate", "0");
         World.Services.Cvars.Set("g_warmup", "0");
+        World.Services.Cvars.Set("sv_damagetext", "2");
         settings?.Invoke(World.Services.Cvars);
+        MutatorActivation.Apply();
         Weapons.ConfigureAll();
 
         Shooter = World.Clients.ClientConnect(isBot: false, netName: "shooter").Player;
@@ -102,6 +116,8 @@ internal sealed class PredictedWeaponsRig
         var services = new PredictionServices(ClientWorld);
         Client = new WeaponPredictor(new PredictionContext(services) { PlayerCvars = store }, services);
         Others = new RemotePlayerStandIns(ClientWorld.Entities);
+        Hits = new PredictedHits(Others, Client.Player, Client.Hits);
+        Client.Context.Damage = Hits;
         _movement = new PlayerPhysicsStep(new Vector3(-16f, -16f, -24f), new Vector3(16f, 16f, 45f));
         _body = Body(Shooter);
     }
@@ -140,12 +156,20 @@ internal sealed class PredictedWeaponsRig
             var state = new NetEntityState
             {
                 Kind = NetEntityKind.Player, Origin = p.Origin, Velocity = p.Velocity, Colormap = (int)p.Team,
-                Flags = (p.IsDead ? NetEntityFlags.Dead : 0) | (p.IsDucked ? NetEntityFlags.Crouched : 0),
+                Flags = (p.IsDead ? NetEntityFlags.Dead : 0) | (p.IsDucked ? NetEntityFlags.Crouched : 0)
+                    | (p.ButtonChat ? NetEntityFlags.Typing : 0),
+                Health = (int)p.Health, Armor = (int)p.ArmorValue,
             };
             Others.Place(i + 2, state, p.Origin);
         }
         Others.End();
+        _shown = others;
     }
+
+    private Player[] _shown = [];
+
+    /// <summary>The number the client knows <paramref name="player"/> by.</summary>
+    public int IdOf(Entity player) => Array.IndexOf(_shown, player) + 2;
 
     /// <summary>Let <paramref name="seconds"/> pass with the given buttons held.</summary>
     public void Run(double seconds, InputButtons buttons = 0, int impulse = 0, float forward = 0f)
@@ -174,6 +198,11 @@ internal sealed class PredictedWeaponsRig
                 throw new InvalidOperationException("the weapon state was cut short");
             state.SetInventory(answer.Inventory);
             Client.OnServerState(state, answer.Acked, Inputs);
+            Client.Hits.OnServer(answer.Acked, Client.Shots.TimeOf(answer.Acked), answer.Feedback.Hit, answer.Feedback.Total,
+                answer.Feedback.TypeHit, answer.Feedback.Kill);
+            foreach (DamageTextEvent hit in answer.Damage)
+                Confirmed.Add((hit, Client.Hits.Confirm(hit.Seq, Client.Shots.TimeOf(hit.Seq), IdOf(hit.Target),
+                    Weapons.ByName(DeathTypes.WeaponNetNameOf(hit.DeathType))?.RegistryId ?? -1)));
             // Movement is reconciled by its own code in the game. Here the server's body simply replays the rest.
             _body = answer.Body;
             for (uint seq = answer.Acked + 1; seq < Inputs.NextSeq; seq++)
@@ -189,6 +218,7 @@ internal sealed class PredictedWeaponsRig
         Inputs.TryGet(next, out InputCommand command);
         Move(command);
         Client.Step(command, _body, _movement.Carrier);
+        ClientDrew?.Invoke();
 
         var writer = new BitWriter();
         command.Serialize(writer);
@@ -243,12 +273,16 @@ internal sealed class PredictedWeaponsRig
             RateFactor = Weapon.WeaponRateFactor(Shooter),
             SpeedFactor = WeaponFiring.WeaponSpeedFactor(Shooter),
             SpreadKey = Shooter.WeaponSpreadKey,
+            DamageFactor = WeaponFiring.OwnDamageFactors(Shooter).Damage,
         };
         state.Capture(Shooter);
+        List<DamageTextEvent> damage = [.. (Mutators.ByName("damagetext") as DamagetextMutator)?.DrainPending() ?? []];
         var writer = new BitWriter();
         state.Write(writer);
         _toClient.Enqueue(new Answer(_now + Latency + Jitter * _jitter.NextDouble(), _acked, Body(Shooter),
-            writer.WrittenSpan.ToArray(), state.ToInventory()));
+            writer.WrittenSpan.ToArray(), state.ToInventory(),
+            (Shooter.HitTime, Shooter.HitsoundDamageDealtTotal, Shooter.TypeHitTime, Shooter.KillTime),
+            damage.FindAll(hit => ReferenceEquals(hit.Attacker, Shooter))));
     }
 
     private static PredictedState Body(Player p)

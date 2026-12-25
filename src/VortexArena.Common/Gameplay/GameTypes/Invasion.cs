@@ -234,6 +234,7 @@ public sealed class Invasion : GameType
     private HookHandler<MutatorHooks.PlayerSpawnArgs>? _playerSpawnHandler;
     private HookHandler<MutatorHooks.PlayerRegenArgs>? _playerRegenHandler;
     private HookHandler<MutatorHooks.DamageCalculateArgs>? _damageCalcHandler;
+    private HookHandler<MutatorHooks.OwnDamageFactorsArgs>? _ownFactorsHandler;
     private HookHandler<MutatorHooks.SetStartItemsArgs>? _setStartItemsHandler;
 
     /// <summary>
@@ -393,6 +394,8 @@ public sealed class Invasion : GameType
         MutatorHooks.PlayerSpawn.Add(_playerSpawnHandler);
         MutatorHooks.PlayerRegen.Add(_playerRegenHandler);
         MutatorHooks.DamageCalculate.Add(_damageCalcHandler);
+        _ownFactorsHandler ??= OnOwnDamageFactors;
+        MutatorHooks.OwnDamageFactors.Add(_ownFactorsHandler);
         MutatorHooks.SetStartItems.Add(_setStartItemsHandler);
 
         // QC MUTATOR_HOOKFUNCTION(inv, AccuracyTargetValid): a monster target returns MUT_ACCADD_INVALID
@@ -430,6 +433,8 @@ public sealed class Invasion : GameType
         if (_playerSpawnHandler is not null)   MutatorHooks.PlayerSpawn.Remove(_playerSpawnHandler);
         if (_playerRegenHandler is not null)   MutatorHooks.PlayerRegen.Remove(_playerRegenHandler);
         if (_damageCalcHandler is not null)    MutatorHooks.DamageCalculate.Remove(_damageCalcHandler);
+        if (_ownFactorsHandler is not null)
+            MutatorHooks.OwnDamageFactors.Remove(_ownFactorsHandler);
         if (_setStartItemsHandler is not null) MutatorHooks.SetStartItems.Remove(_setStartItemsHandler);
         if (WeaponAccuracyEvents.TargetValidProvider == AccuracyTargetValid)
             WeaponAccuracyEvents.TargetValidProvider = null;
@@ -476,6 +481,13 @@ public sealed class Invasion : GameType
             args.Damage = 0f;
             args.Force = Vector3.Zero;
         }
+        return false;
+    }
+
+    /// <summary>The attacker's half of <see cref="OnDamageCalculate"/>: other players take nothing.</summary>
+    private static bool OnOwnDamageFactors(ref MutatorHooks.OwnDamageFactorsArgs args)
+    {
+        args.Damage = 0f;
         return false;
     }
 

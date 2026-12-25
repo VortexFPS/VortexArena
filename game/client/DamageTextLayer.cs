@@ -7,16 +7,17 @@ using VortexArena.Game.Text;   // DpText: DarkPlaces-accurate text (font slots, 
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Game.Hud;   // HudText (drawcolorcodedstring2) + HudPanel.HudFont (Xonotic HUD font)
+using VortexArena.Net;
 
 namespace VortexArena.Game.Client;
 
 /// <summary>
 /// Floating damage numbers (client draw) — port of the CSQC <c>DamageText</c> class in
-/// common/mutators/mutator/damagetext/cl_damagetext.qc. The server's <see cref="DamagetextMutator"/> queues a
-/// <see cref="DamageTextEvent"/> per hit (the actual health/armor removed + the pre-split potential + the
-/// DTFLAG_* flags); the host drains them each frame and calls <see cref="Add"/>, and this layer draws the
-/// number at the victim's location, fading/shrinking/moving it over its lifetime per the ~30
-/// <c>cl_damagetext_*</c> cvars.
+/// common/mutators/mutator/damagetext/cl_damagetext.qc. The server sends a <see cref="DamageNumberWire"/> per hit
+/// (the actual health/armor removed + the pre-split potential + the DTFLAG_* flags) to those who may see it; this
+/// layer draws the number at the victim's location, fading/shrinking/moving it over its lifetime per the ~30
+/// <c>cl_damagetext_*</c> cvars. The numbers of the player's own shots appear before the server confirms them
+/// (<see cref="Predict"/>).
 ///
 /// The number-formatting + size math is in <see cref="DamageTextFormat"/> (a pure, Godot-free helper) so it's
 /// unit-testable; this node is the thin Godot draw wrapper. World-space numbers project through the host's
@@ -42,12 +43,14 @@ public partial class DamageTextLayer : Control
 
     private sealed class Item
     {
-        public int Group;            // QC m_group (server target index) — accumulation key
+        public int Group;            // QC m_group (the target's network id) — accumulation key
+        public bool SpawnParity;     // which life of the target's it counts
         public Vector3 WorldPos;     // QC origin (world) when 3D
         public bool ScreenCoords;    // QC m_screen_coords
         public Vector2 ScreenPos;    // QC origin (screen) when 2D
         public float HitTime;        // QC hit_time
         public float Health, Armor, Potential; // QC m_healthdamage/m_armordamage/m_potential_damage (×PRECISION)
+        public readonly List<(int Id, float Amount)> Predicted = new(0); // not confirmed yet (×PRECISION)
         public int DeathTypeColorKey; // for per-weapon color (the weapon RegistryId, or -1)
         public bool FriendlyFire;    // QC m_friendlyfire
         public float Alpha;          // QC alpha (initial)
@@ -58,6 +61,7 @@ public partial class DamageTextLayer : Control
     }
 
     private readonly List<Item> _items = new();
+    private const float TakeBackTime = 0.15f; // how fast a number the server did not confirm fades out
     private int _screenCount; // QC DamageText_screen_count (stagger for 2D overlap)
 
     public override void _Ready()
@@ -99,36 +103,101 @@ public partial class DamageTextLayer : Control
     }
 
     /// <summary>
-    /// Add a floating damage number from a drained server event (QC NET_HANDLE(damagetext) → NEW(DamageText)).
-    /// <paramref name="worldPos"/> is the victim's world location; <paramref name="deathTypeColorKey"/> is the
-    /// weapon RegistryId for per-weapon color (or -1). <paramref name="canUse2d"/> mirrors QC
-    /// <c>spectatee_status != -1</c> (the local view is playing or following a player, so it has a meaningful
-    /// view origin); when false the 2D heuristics are skipped (a free-fly observer always gets a world number).
-    /// Applies the friendlyfire filter, the 2D-vs-3D placement heuristics (close-range / out-of-view), and
-    /// groups/accumulates onto an existing number for the same target when the accumulation gates allow.
+    /// Show a damage number the server sent (QC NET_HANDLE(damagetext) → NEW(DamageText)).
+    /// <paramref name="worldPos"/> is the victim's place in Godot's world; <paramref name="spawnParity"/> tells this
+    /// life of theirs from the next. <paramref name="canUse2d"/> mirrors QC <c>spectatee_status != -1</c> (the local
+    /// view is playing or following a player, so it has a meaningful view origin); when false the 2D heuristics are
+    /// skipped (a free-fly observer always gets a world number).
+    ///
+    /// <para><paramref name="predicted"/> is the predicted number this one stands for, 0 for none. The server's
+    /// amounts then take its place without a new number appearing.</para>
     /// </summary>
-    public void Add(in DamageTextEvent ev, Vector3 worldPos, int deathTypeColorKey, bool canUse2d = false)
+    public void Add(in DamageNumberWire number, int predicted, Vector3 worldPos, bool spawnParity, bool canUse2d)
     {
         var cfg = DamageTextConfig.Read();
         if (cfg.Enabled == 0) return;
 
-        bool friendlyFire = (ev.Flags & DamageTextWire.FlagSameTeam) != 0;
         // QC the wire splits health/armor/potential per the BIG_*/NO_* flags; the server already gave us the
         // un-multiplied amounts, so just scale by the precision multiplier to match the QC stored fields.
-        float health = ev.Health * DamageTextWire.PrecisionMultiplier;
-        float armor = (ev.Flags & DamageTextWire.FlagNoArmor) != 0 ? 0f : ev.Armor * DamageTextWire.PrecisionMultiplier;
-        float potential = (ev.Flags & DamageTextWire.FlagNoPotential) != 0
-            ? health + armor
-            : ev.Potential * DamageTextWire.PrecisionMultiplier;
+        float health = number.Health * DamageTextWire.PrecisionMultiplier;
+        float armor = number.Armor * DamageTextWire.PrecisionMultiplier;
+        float potential = number.Potential * DamageTextWire.PrecisionMultiplier;
 
         // Friendly-fire filter (QC: 0 never; 1 only when >0 damage; 2 always).
+        bool friendlyFire = (number.Flags & DamageTextWire.FlagSameTeam) != 0;
         if (friendlyFire)
         {
             if (cfg.FriendlyFire == 0) return;
             if (cfg.FriendlyFire == 1 && health == 0f && armor == 0f) return;
         }
 
-        int group = ev.Target.Index; // server target index stand-in (QC server_entity_index)
+        Item? item = predicted != 0 ? RemovePrediction(predicted) : null;
+        item ??= Place(number.Target, spawnParity, (number.Flags & DamageTextWire.FlagStopAccumulation) != 0,
+            friendlyFire, worldPos, number.Weapon, canUse2d, cfg);
+        item.Health += health;
+        item.Armor += armor;
+        item.Potential += potential;
+        Retext(item, cfg);
+    }
+
+    /// <summary>
+    /// Show a number for a hit of the player's own that the server has not confirmed yet, or add to it when the
+    /// same shot hit more than once. See <see cref="Add"/> for the rest.
+    /// </summary>
+    public void Predict(in PredictedHitLedger.Number number, Vector3 worldPos, bool spawnParity, bool canUse2d)
+    {
+        var cfg = DamageTextConfig.Read();
+        if (cfg.Enabled == 0) return;
+
+        float amount = number.Amount * DamageTextWire.PrecisionMultiplier;
+        Item item = RemovePrediction(number.Id, out float before)
+            ?? Place(number.Target, spawnParity, false, false, worldPos, number.Weapon, canUse2d, cfg);
+        item.Predicted.Add((number.Id, before + amount));
+        Retext(item, cfg);
+    }
+
+    /// <summary>The server did not confirm a predicted number: take the amount off, and fade out what has none left.</summary>
+    public void TakeBack(int predicted)
+    {
+        if (RemovePrediction(predicted) is not { } item)
+            return;
+        if (item.Potential > 0f || item.Predicted.Count > 0)
+        {
+            Retext(item, DamageTextConfig.Read());
+            return;
+        }
+        item.Group = 0;
+        float since = Now() - item.HitTime;
+        float alpha = item.Alpha - since * item.FadeRate;
+        if (alpha <= 0f)
+            return;
+        item.FadeRate = alpha / TakeBackTime;
+        item.Alpha = alpha + since * item.FadeRate;
+    }
+
+    private Item? RemovePrediction(int id) => RemovePrediction(id, out _);
+
+    private Item? RemovePrediction(int id, out float amount)
+    {
+        foreach (Item it in _items)
+            for (int i = 0; i < it.Predicted.Count; i++)
+                if (it.Predicted[i].Id == id)
+                {
+                    amount = it.Predicted[i].Amount;
+                    it.Predicted.RemoveAt(i);
+                    return it;
+                }
+        amount = 0f;
+        return null;
+    }
+
+    /// <summary>
+    /// The number a new hit goes to: the one the target has already when the accumulation gates allow, else a new
+    /// one. Applies the 2D-vs-3D placement heuristics (close-range / out-of-view) and starts its time afresh.
+    /// </summary>
+    private Item Place(int target, bool spawnParity, bool stopAccumulation, bool friendlyFire, Vector3 worldPos,
+        int weapon, bool canUse2d, in DamageTextConfig cfg)
+    {
         float now = Now();
         float alphaThreshold = cfg.AccumulateAlphaRel * cfg.AlphaStart;
 
@@ -140,75 +209,57 @@ public partial class DamageTextLayer : Control
         bool tooClose = false, preferInView = false;
         if (Camera is not null)
         {
-            Vector3 victimG = ToGodot(worldPos);
-            Vector3 viewOrigin = Camera.GlobalPosition;
             // QC close_range is in Quake units; the view-origin delta here is in Godot metres, so compare against
             // the converted range (Coords inch→metre is the engine-wide 0.0254 used throughout this layer).
             float closeRangeM = cfg.CloseRange2d * 0.0254f;
-            tooClose = victimG.DistanceTo(viewOrigin) < closeRangeM;
+            tooClose = worldPos.DistanceTo(Camera.GlobalPosition) < closeRangeM;
             if (cfg.OutOfView2d)
-                preferInView = !ProjectedOnScreen(victimG);
+                preferInView = !ProjectedOnScreen(worldPos);
         }
-        bool prefer2d = canUse2d && cfg.Use2d && (tooClose || preferInView);
-
-        // Accumulate onto an existing number for this target if the gates allow (QC IL_EACH g_damagetext).
-        Item? acc = null;
-        foreach (Item it in _items)
-        {
-            if (it.Group != group) continue;
-            float curAlpha = it.Alpha - (now - it.HitTime) * it.FadeRate;
-            bool disown = (ev.Flags & DamageTextWire.FlagStopAccumulation) != 0
-                || curAlpha < alphaThreshold
-                || (cfg.AccumulateLifetime >= 0f && (now - it.HitTime) > cfg.AccumulateLifetime);
-            if (disown) it.Group = 0; // QC disowns; a fresh number is spawned below
-            else
-            {
-                health += it.Health;
-                armor += it.Armor;
-                potential += it.Potential;
-                acc = it;
-            }
-            break;
-        }
-
         // QC: if can_use_3d && !prefer_2d → world coords; else if 2d && spectatee_status != -1 → screen coords
-        // (with the overlap stagger); else no number at all (a free-fly observer with 2d off and an off-screen
-        // hit). can_use_3d is always true here (we have worldPos), so the only "return nothing" case is
-        // prefer_2d-but-2d-disabled, which prefer_2d already excludes — so we only bail when !canUse2d forces the
-        // 2D branch off. Concretely: 3D unless prefer_2d.
-        bool is2d;
+        // (with the overlap stagger).
+        bool is2d = canUse2d && cfg.Use2d && (tooClose || preferInView);
         Vector2 screenPos = default;
-        if (!prefer2d)
+        if (is2d)
         {
-            is2d = false; // world coords
-        }
-        else
-        {
-            is2d = true; // screen coords (QC vid_conwidth/height * 2d_pos)
-            Vector2 vp = ViewportSize();
+            Vector2 vp = ViewportSize(); // QC vid_conwidth/height * 2d_pos
             screenPos = new Vector2(vp.X * cfg.Pos2d.X, vp.Y * cfg.Pos2d.Y);
         }
 
-        if (acc is not null)
+        // Accumulate onto an existing number for this target if the gates allow (QC IL_EACH g_damagetext).
+        // QC updateDT calls DamageText_update only — it does NOT re-run the CONSTRUCTOR, so an existing
+        // number keeps its original fade/shrink rates; only its position/amounts/alpha are refreshed.
+        Item? item = null;
+        foreach (Item it in _items)
         {
-            // QC updateDT calls DamageText_update only — it does NOT re-run the CONSTRUCTOR, so the existing
-            // number keeps its original fade/shrink rates; only its position/amounts/alpha are refreshed.
-            Update(acc, worldPos, screenPos, is2d, health, armor, potential, deathTypeColorKey, cfg);
-            return;
+            if (it.Group != target) continue;
+            float curAlpha = it.Alpha - (now - it.HitTime) * it.FadeRate;
+            bool disown = stopAccumulation || it.SpawnParity != spawnParity
+                || curAlpha < alphaThreshold
+                || (cfg.AccumulateLifetime >= 0f && (now - it.HitTime) > cfg.AccumulateLifetime);
+            if (disown) it.Group = 0; // QC disowns; a fresh number is spawned below
+            else item = it;
+            break;
+        }
+        if (item is null)
+        {
+            item = new Item { Group = target, SpawnParity = spawnParity, FriendlyFire = friendlyFire };
+            // QC spawnnewDT: a 2D number gets an overlap stagger so simultaneous hits don't stack on one another.
+            if (is2d)
+                screenPos += new Vector2(cfg.OverlapOffset2d.X, cfg.OverlapOffset2d.Y) * _screenCount;
+            ++_screenCount;
+            ApplyPlacement(item, is2d, cfg);
+            _items.Add(item);
         }
 
-        var item = new Item
-        {
-            Group = group,
-            FriendlyFire = friendlyFire,
-        };
-        // QC spawnnewDT: a 2D number gets an overlap stagger so simultaneous hits don't stack on one another.
-        if (is2d)
-            screenPos += new Vector2(cfg.OverlapOffset2d.X, cfg.OverlapOffset2d.Y) * _screenCount;
-        ++_screenCount;
-        ApplyPlacement(item, is2d, cfg);
-        Update(item, worldPos, screenPos, is2d, health, armor, potential, deathTypeColorKey, cfg);
-        _items.Add(item);
+        // The position is in the world for a 3D number or on the screen for a 2D one (QC setorigin to whichever).
+        item.DeathTypeColorKey = weapon;
+        item.HitTime = now;
+        item.WorldPos = worldPos;
+        item.ScreenPos = screenPos;
+        item.ScreenCoords = is2d;
+        item.Alpha = is2d ? cfg.Alpha2dStart : cfg.AlphaStart;
+        return item;
     }
 
     // QC CONSTRUCTOR fade/shrink rate selection: a 2D (screen-coords) number fades over 2d_alpha_lifetime and
@@ -239,23 +290,16 @@ public partial class DamageTextLayer : Control
 
     private Vector2 ViewportSize() => GetViewportRect().Size;
 
-    // DamageText_update — refresh the amounts, rebuild the label + size, restamp the hit time. The position is
-    // world-space (worldPos) for a 3D number or screen-space (screenPos) for a 2D one (QC setorigin to whichever).
-    private void Update(Item it, Vector3 worldPos, Vector2 screenPos, bool screenCoords, float health, float armor,
-        float potential, int deathTypeColorKey, in DamageTextConfig cfg)
+    /// <summary>Rebuild the label and size from the amounts (the rest of QC DamageText_update). How a predicted
+    /// amount splits into health and armor is not known, so it counts as health.</summary>
+    private static void Retext(Item it, in DamageTextConfig cfg)
     {
-        it.Health = health;
-        it.Armor = armor;
-        it.Potential = potential;
-        it.DeathTypeColorKey = deathTypeColorKey;
-        it.HitTime = Now();
-        it.WorldPos = worldPos;
-        it.ScreenPos = screenPos;
-        it.ScreenCoords = screenCoords;
-        it.Alpha = screenCoords ? cfg.Alpha2dStart : cfg.AlphaStart;
+        float predicted = 0f;
+        foreach (var part in it.Predicted)
+            predicted += part.Amount;
         it.Text = DamageTextFormat.Build(cfg.Format, cfg.FormatVerbose, cfg.FormatHideRedundant,
-            health, armor, potential);
-        it.Size = DamageTextFormat.MapSize(potential / DamageTextWire.PrecisionMultiplier,
+            it.Health + predicted, it.Armor, it.Potential + predicted);
+        it.Size = DamageTextFormat.MapSize((it.Potential + predicted) / DamageTextWire.PrecisionMultiplier,
             cfg.SizeMinDamage, cfg.SizeMaxDamage, cfg.SizeMin, cfg.SizeMax);
     }
 
@@ -293,7 +337,7 @@ public partial class DamageTextLayer : Control
                 Vector3 wo = cfg.OffsetWorld + cfg.VelocityWorld * since;
                 Basis b = Camera.GlobalTransform.Basis;
                 Vector3 forward = -b.Z, right = b.X, up = b.Y;
-                Vector3 worldPosM = ToGodot(it.WorldPos)
+                Vector3 worldPosM = it.WorldPos
                     + (wo.X * forward + wo.Y * right + wo.Z * up) * 0.0254f;
                 if (Camera.IsPositionBehind(worldPosM)) continue;
                 Vector2 projected = Camera.UnprojectPosition(worldPosM);
@@ -347,8 +391,6 @@ public partial class DamageTextLayer : Control
             }
         }
     }
-
-    private static Vector3 ToGodot(Vector3 v) => v; // worldPos already a Godot Vector3 from the caller
 
     private float Now()
     {

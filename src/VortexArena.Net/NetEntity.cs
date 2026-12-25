@@ -49,6 +49,7 @@ public enum NetEntityFlags : ushort
     NonSolidBrush = 1 << 10, // visual-only inline model, e.g. a rotating healpod ring
     RadarHidden = 1 << 11, // model visible, but the recipient lacks private ent_cs data
     NoSimpleItem = 1 << 12, // QC !ITS_ALLOWSI: the server forbids drawing this item as a flat icon (sv_simple_items 0)
+    Typing = 1 << 13,       // the player is typing (they also wear a chat bubble); a hit on them sounds different
 }
 
 /// <summary>
@@ -198,12 +199,14 @@ public struct NetEntityState
 
     // ent_cs is independent of world-model culling. Outside the potentially visible set
     // send just the permitted pose, never a full player or an enemy location.
-    public bool ApplyPlayerVisibility(bool modelVisible, bool privateData)
+    // health: the receiver may know this enemy's health while they see them, to predict a kill.
+    public bool ApplyPlayerVisibility(bool modelVisible, bool privateData, bool health = false)
     {
         if (!privateData)
         {
             Flags |= NetEntityFlags.RadarHidden;
-            Health = Armor = 0;
+            if (!health)
+                Health = Armor = 0;
             return modelVisible;
         }
         if (!modelVisible)

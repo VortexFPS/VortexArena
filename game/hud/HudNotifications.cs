@@ -136,7 +136,7 @@ public sealed class HudNotifications
         switch (type)
         {
             case MsgType.Center:
-                ShowCenter(notif, text, flts);
+                ShowCenter(notif, text, strs, flts);
                 break;
             case MsgType.Info:
                 ShowInfo(notif, text, strs, flts);
@@ -235,12 +235,49 @@ public sealed class HudNotifications
     //  MSG_CENTER
     // =====================================================================================
 
-    private void ShowCenter(Notification? notif, string text, float[] flts)
+    private const string PredictedKillId = "predicted kill ";
+    private const double PredictedKillWait = 1.0;
+    private readonly Dictionary<string, double> _predictedKills = new(StringComparer.Ordinal); // victim → when to give up
+
+    private static bool IsOwnKill(Notification? notif)
+        => notif?.Name is "DEATH_MURDER_FRAG" or "DEATH_MURDER_FRAG_VERBOSE"
+            or "DEATH_MURDER_TYPEFRAG" or "DEATH_MURDER_TYPEFRAG_VERBOSE";
+
+    /// <summary>
+    /// Say "You fragged <paramref name="victim"/>" before the server does (<c>cl_predict_kills</c>). The server's
+    /// own line, which also knows the spree, replaces it. Without one it fades out after a second.
+    /// </summary>
+    public void PredictKill(string victim, bool typing, double now)
+    {
+        string text = NotificationSystem.FormatCenter(typing ? "DEATH_MURDER_TYPEFRAG" : "DEATH_MURDER_FRAG",
+            new[] { victim }, new float[1]);
+        if (text.Length == 0)
+            return;
+        _predictedKills[victim] = now + PredictedKillWait;
+        _hud.CenterPrint.Push(text, 0f, PredictedKillId + victim);
+    }
+
+    /// <summary>Take back the kills the server did not confirm. Called every frame.</summary>
+    public void RetractPredictedKills(double now)
+    {
+        if (_predictedKills.Count == 0)
+            return;
+        foreach (var (victim, until) in _predictedKills)
+            if (now > until)
+            {
+                _predictedKills.Remove(victim);
+                _hud.CenterPrint.Kill(PredictedKillId + victim);
+            }
+    }
+
+    private void ShowCenter(Notification? notif, string text, string[] strs, float[] flts)
     {
         if (string.IsNullOrWhiteSpace(text))
             return;
 
         string cpid = notif?.Cpid ?? "";
+        if (cpid.Length == 0 && strs.Length > 0 && IsOwnKill(notif) && _predictedKills.Remove(strs[0]))
+            cpid = PredictedKillId + strs[0]; // takes the place of the predicted line
 
         // QC durcnt ("DURATION COUNT") is resolved at centerprint time (Local_Notification_centerprint_Add,
         // notifications/all.qc:1069): token 0 is the display duration (arg_slot[0]) and token 1 the ^COUNT

@@ -69,6 +69,9 @@ that differed. Your client runs your weapons ahead of the server ([spec](../plan
 | `covered` | Server copies of those that were left out |
 | `arrived` | Effects and sounds of your own shots that were not predicted and played when the server's copy came |
 | `corrections` | Times the server's weapon state differed and was taken over |
+| `hits` | Hits on others your client saw coming and showed on the click (`cl_predict_hits`) |
+| `confirmed` | Those for which the server's damage number came |
+| `takenback` | Those the server did not agree with; their number faded out quietly |
 
 In steady play `covered` keeps up with `shown` and `corrections` stands still. A correction now and then is normal
 when you pick something up, die, or lose packets. One for every shot is normal only for a weapon the client does not

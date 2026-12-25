@@ -3014,6 +3014,7 @@ public sealed partial class NetGame : Node3D
             _render.EffectsArriveInBundles = true;
             _client.FireballBlastReceived += OnFireballBlastReceived;
             _client.AttachedDamageReceived += _render.OnAttachedDamage;
+            _client.DamageNumberReceived += OnDamageNumberReceived;
             _render.DamageSpawnParity = id => _client.TryGetViewedState(id, out NetEntityState state)
                 && state.Alpha != 255 && (state.ModelIndex != 0 || !string.IsNullOrEmpty(state.Model))
                 ? (state.Flags & NetEntityFlags.SpawnParity) != 0 : null;
@@ -5262,7 +5263,6 @@ public sealed partial class NetGame : Node3D
 
     private bool _shutDown;
     private RaceRecordFile? _raceRecordFile;
-    private DamagetextMutator? _cachedDamageTextMutator;
     private ItemstimeMutator? _cachedItemsTimeMutator;
     private VortexArena.Game.Client.VignetteOverlay? _vignette;
     private WorldPvsCuller? _pumpedPvs;
@@ -5425,6 +5425,7 @@ public sealed partial class NetGame : Node3D
             _client.EffectReceived -= OnEffectReceived;
             _client.FireballBlastReceived -= OnFireballBlastReceived;
             _client.AttachedDamageReceived -= _render.OnAttachedDamage;
+            _client.DamageNumberReceived -= OnDamageNumberReceived;
             _client.OnslaughtDestructionChanged -= OnOnslaughtDestructionChanged;
             _client.OnslaughtRadarRequested -= ToggleClickRadar;
             _client.SoundReceived -= OnSoundReceived;
@@ -5535,7 +5536,7 @@ public sealed partial class NetGame : Node3D
     private void OnProcessCvarChanged(string name)
     {
         if (name.Equals("bgmvolume", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("cl_predict_weapons", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("cl_predict_", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_movement_perframe", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_netfps", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_movement_send_all", StringComparison.OrdinalIgnoreCase)
@@ -5566,6 +5567,8 @@ public sealed partial class NetGame : Node3D
         _bgmVolumeCv = CvOr("bgmvolume", 1f);   // unset → DP's default 1; an explicit 0 mutes the music
         // On by default: unset GetString reads "" → treat anything but "0" as on.
         _predictWeaponsCv = (_sharedCvars?.GetString("cl_predict_weapons") ?? "") != "0";
+        _predictHitsCv = (_sharedCvars?.GetString("cl_predict_hits") ?? "") != "0";
+        _predictKillsCv = CvOr("cl_predict_kills", 0f) != 0f;
         _perFrameInputCv = _sharedCvars?.GetFloat("cl_movement_perframe") is float pf && pf != 0f;
         _netFpsCv = _sharedCvars?.GetFloat("cl_netfps") is float nf && nf > 0f ? nf : 64f; // paired with the 64 Hz tick
         _sendAllCv = _sharedCvars?.GetFloat("cl_movement_send_all") is float sa && sa != 0f;
@@ -5837,32 +5840,15 @@ public sealed partial class NetGame : Node3D
             else if (_serverWorld is not null) _musicPlayer.BgmVolume = _serverWorld.Services.Cvars.GetFloat("bgmvolume");
         }
 
-        // [T51] HUD feeds produced by the server-side mutators (host path only — a pure remote client has no
-        // local server mutators). damagetext: drain the floating-number events to the client draw layer,
-        // projecting the victim's Quake-space origin into Godot via Coords.ToGodot and the first-person camera.
+        if (_damageText is not null)
+            _damageText.Camera = _camera;
+
+        // [T51] HUD feed produced by a server-side mutator (host path only — a pure remote client has no
+        // local server mutators).
         // itemstime: push the item-respawn-time table (with the negative "available now" encoding the panel
         // already handles) to the existing ItemsTimePanel.
         if (_server is not null)
         {
-            _cachedDamageTextMutator ??= Mutators.ByName("damagetext") as DamagetextMutator;
-            if (_damageText is not null && _cachedDamageTextMutator is { } dtm)
-            {
-                _damageText.Camera = _camera;
-                bool canUse2d = _client is not null && !_client.IsObserving;
-                float dtTier = _svDamagetextCv;
-                Player? dtViewer = LocalServerPlayer;
-                bool dtObserver = _client?.IsObserving ?? false;
-                foreach (DamageTextEvent ev in dtm.DrainPending())
-                {
-                    if (!DamagetextMutator.ShouldShowTo(dtTier,
-                            viewerIsAttacker: dtViewer is not null && ReferenceEquals(ev.Attacker, dtViewer),
-                            viewerIsObserver: dtObserver))
-                        continue;
-                    string wn = VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(ev.DeathType);
-                    int colorKey = Weapons.ByName(wn) is { } w ? w.RegistryId : -1;
-                    _damageText.Add(ev, Coords.ToGodot(ev.Target.Origin), colorKey, canUse2d);
-                }
-            }
             _cachedItemsTimeMutator ??= Mutators.ByName("itemstime") as ItemstimeMutator;
             if (_cachedItemsTimeMutator is { IsEnabled: true } itm)
             {
@@ -5929,6 +5915,7 @@ public sealed partial class NetGame : Node3D
 
         // Advance the announcer queue (play the next queued voice if the current one finished).
         _notifications?.ProcessAnnouncerQueue();
+        _notifications?.RetractPredictedKills(Godot.Time.GetTicksMsec() * 0.001);
         }   // ng.feeds
 
         // Pump the client transport (handshake + snapshots + event bundles) before reading predicted state.
@@ -7049,6 +7036,16 @@ public sealed partial class NetGame : Node3D
     // networked LocalState slice (the EntityField.Feedback block, protocol v18).
     private int _arcWeaponId = int.MinValue; // lazily-resolved Arc registry id (the QC have_arc check)
 
+    /// <summary>QC have_arc (view.qc:918-925): a viewmodel slot holding the Arc bypasses the beep antispam window
+    /// at cl_hitsound >= 2 (the beam's pitch shift must sound continuous). _equippedWeaponId mirrors
+    /// viewmodels[slot].activeweapon.</summary>
+    private bool HoldsArc()
+    {
+        if (_arcWeaponId == int.MinValue)
+            _arcWeaponId = Weapons.ByName("arc") is { } arc ? arc.RegistryId : -1;
+        return _arcWeaponId >= 0 && _equippedWeaponId == _arcWeaponId;
+    }
+
     /// <summary>
     /// Feed the crosshair panel the local player's objective-ring stats (QC view.qc HUD_Draw 1006-1022:
     /// NADE_TIMER &gt; CAPTURE_PROGRESS &gt; REVIVE_PROGRESS) and drive the hit/typehit/kill feedback sounds +
@@ -7063,12 +7060,7 @@ public sealed partial class NetGame : Node3D
             return;
         CrosshairPanel x = _fullHud.Crosshair;
 
-        // QC have_arc (view.qc:918-925): a viewmodel slot holding the Arc bypasses the beep antispam window
-        // at cl_hitsound >= 2 (the beam's pitch shift must sound continuous). _equippedWeaponId mirrors
-        // viewmodels[slot].activeweapon.
-        if (_arcWeaponId == int.MinValue)
-            _arcWeaponId = Weapons.ByName("arc") is { } arc ? arc.RegistryId : -1;
-        bool haveArc = _arcWeaponId >= 0 && _equippedWeaponId == _arcWeaponId;
+        bool haveArc = HoldsArc();
 
         if (LocalServerPlayer is { } host)
         {
@@ -7088,7 +7080,7 @@ public sealed partial class NetGame : Node3D
             // `spectate` command), and the server-side EndFrame stamp already mirrors the spectatee's feedback
             // onto this player — so pass the real spectatee id through, or view.qc:907's "drop accumulated
             // damage on a spectatee switch" never fires here.
-            if (_hitSound is not null
+            if (!UpdatePredictedHitFeedback(haveArc) && _hitSound is not null
                 && _hitSound.Update(haveArc, _client?.SpectatingNetId ?? 0, host.HitTime,
                                     host.HitsoundDamageDealtTotal, host.TypeHitTime, host.KillTime))
                 x.HitFlash = 1f;
@@ -7131,7 +7123,7 @@ public sealed partial class NetGame : Node3D
 
         // QC UpdateDamage/HitSound off the networked stats; the spectatee id drops accumulated damage on a
         // spectatee switch (view.qc:907). The first slice seeds baselines silently (mid-match join).
-        if (_hitSound is not null
+        if (!UpdatePredictedHitFeedback(haveArc) && _hitSound is not null
             && _hitSound.Update(haveArc, _client.SpectateeStatus, ls.HitTime, ls.HitDamageDealtTotal,
                                 ls.TypeHitTime, ls.KillTime))
             x.HitFlash = 1f;
@@ -8247,7 +8239,7 @@ public sealed partial class NetGame : Node3D
         // Powerup timers (strength/shield/…): the server networks every player's status-effect bitmap in the
         // entity stream — including our own entity now (v14), whose decoded slice ClientNet keeps as LocalState.
         m.CountdownIndicator = _client.LocalState?.CountdownIndicator ?? default;
-        ClientEntityView.ApplyStatusEffects(m, _client.LocalState?.StatusEffects);
+        StatusEffectsCatalog.Replace(m, _client.LocalState?.StatusEffects);
     }
 
     private void UpdateFullHudPlayer()
@@ -16797,8 +16789,6 @@ public sealed partial class NetGame : Node3D
     private ulong _nextBenchSpectateQueueMs;
     private Action? _benchSpectateAction;
     private int _ngFeedMenuCvarVer = int.MinValue;
-    private int _ngFeedSrvCvarVer = int.MinValue;
-    private float _svDamagetextCv = 2f;
     private int _hudItemsTimeModeCv;
     private readonly ClientWorld.AppearanceContext _appearanceCtx = new();
 
@@ -16810,16 +16800,6 @@ public sealed partial class NetGame : Node3D
         {
             _ngFeedMenuCvarVer = mver;
             _hudItemsTimeModeCv = Mathf.RoundToInt(menuCv.GetFloat("hud_panel_itemstime"));
-        }
-        var srvCv = _serverWorld?.Services.Cvars;
-        if (srvCv is not null)
-        {
-            int sver = srvCv.ChangeVersion;
-            if (sver == 0 || sver != _ngFeedSrvCvarVer)
-            {
-                _ngFeedSrvCvarVer = sver;
-                _svDamagetextCv = srvCv.GetFloat("sv_damagetext");
-            }
         }
     }
 

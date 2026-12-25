@@ -28,6 +28,7 @@ namespace VortexArena.Common.Gameplay
         [System.ThreadStatic] private static Entity? _actor;
         [System.ThreadStatic] private static uint _seq;
         [System.ThreadStatic] private static uint _draws;
+        [System.ThreadStatic] private static bool _drewSecretly;
         [System.ThreadStatic] private static PrandomContext? _random;
 
         /// <summary>The player whose weapons are being stepped, or null outside a weapon step.</summary>
@@ -36,11 +37,18 @@ namespace VortexArena.Common.Gameplay
         /// <summary>The input command being stepped, 0 outside a weapon step.</summary>
         public static uint Seq => _seq;
 
+        /// <summary>
+        /// The step has used random numbers that the other side cannot know, because the server keeps the spread
+        /// secret (<c>sv_predict_spread 0</c>). What a client predicts after that is only a likely picture.
+        /// </summary>
+        public static bool DrewSecretly => _drewSecretly;
+
         internal static void Begin(Entity actor, uint seq)
         {
             _actor = actor;
             _seq = seq;
             _draws = 0;
+            _drewSecretly = false;
         }
 
         internal static void End()
@@ -57,7 +65,10 @@ namespace VortexArena.Common.Gameplay
         public static Prandom.OverrideScope SeededDraw()
         {
             if (_actor is not { WeaponSpreadKey: not 0 } actor)
+            {
+                _drewSecretly = true;
                 return Prandom.Use(Prandom.Active);
+            }
             PrandomContext random = _random ??= new PrandomContext();
             random.SeedShot(Mix(actor.WeaponSpreadKey, _seq, _draws++));
             return Prandom.Use(random);

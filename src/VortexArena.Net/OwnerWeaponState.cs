@@ -74,6 +74,10 @@ public sealed class OwnerWeaponState
     public float RateFactor = 1f;
     /// <summary>The projectile speed multiplier from powerups and mutators.</summary>
     public float SpeedFactor = 1f;
+    /// <summary>What the player's own state makes of the damage they deal, for example Strength.</summary>
+    public float DamageFactor = 1f;
+    /// <summary>What the player's own state makes of the push of their own explosions.</summary>
+    public float SelfForceFactor = 1f;
     /// <summary>What the player's spread is drawn from (<see cref="Entity.WeaponSpreadKey"/>), 0 while the server keeps it to itself.</summary>
     public uint SpreadKey;
 
@@ -277,6 +281,8 @@ public sealed class OwnerWeaponState
         Locked = other.Locked;
         RateFactor = other.RateFactor;
         SpeedFactor = other.SpeedFactor;
+        DamageFactor = other.DamageFactor;
+        SelfForceFactor = other.SelfForceFactor;
         SpreadKey = other.SpreadKey;
         Clock = other.Clock;
         WeaponBits = other.WeaponBits;
@@ -332,7 +338,7 @@ public sealed class OwnerWeaponState
         foreach (short load in _loads)
             if (load != NotSeeded)
                 loads++;
-        bool factors = RateFactor != 1f || SpeedFactor != 1f;
+        bool factors = RateFactor != 1f || SpeedFactor != 1f || DamageFactor != 1f || SelfForceFactor != 1f;
         w.WriteByte(FlagPerCommand | (Active ? FlagActive : 0) | (FireForbidden ? FlagForbidden : 0)
             | (Locked ? FlagLocked : 0) | (factors ? FlagFactors : 0) | (loads != 0 ? FlagLoads : 0)
             | (SpreadKey != 0 ? FlagSpreadKey : 0));
@@ -343,6 +349,8 @@ public sealed class OwnerWeaponState
         {
             w.WriteFloat(RateFactor);
             w.WriteFloat(SpeedFactor);
+            w.WriteFloat(DamageFactor);
+            w.WriteFloat(SelfForceFactor);
         }
         if (SpreadKey != 0)
             w.WriteULong(SpreadKey);
@@ -390,6 +398,8 @@ public sealed class OwnerWeaponState
         bool factors = (flags & FlagFactors) != 0;
         RateFactor = factors ? r.ReadFloat() : 1f;
         SpeedFactor = factors ? r.ReadFloat() : 1f;
+        DamageFactor = factors ? r.ReadFloat() : 1f;
+        SelfForceFactor = factors ? r.ReadFloat() : 1f;
         SpreadKey = (flags & FlagSpreadKey) != 0 ? r.ReadULong() : 0u;
 
         uint wholeMask = r.ReadULong();

@@ -88,6 +88,7 @@ public sealed class TeamKeepaway : GameType
     private HookHandler<DeathEvent>? _deathHandler;
     private HookHandler<MutatorHooks.GiveFragsForKillArgs>? _giveFragsHandler;
     private HookHandler<MutatorHooks.DamageCalculateArgs>? _damageCalcHandler;
+    private HookHandler<MutatorHooks.OwnDamageFactorsArgs>? _ownFactorsHandler;
     private HookHandler<MutatorHooks.PlayerPhysicsArgs>? _physicsHandler;
     private HookHandler<MutatorHooks.PlayerUseKeyArgs>? _useKeyHandler;
     private HookHandler<MutatorHooks.PreferPlayerScore_ClearArgs>? _preferScoreClearHandler;
@@ -260,6 +261,8 @@ public sealed class TeamKeepaway : GameType
         string s = Api.Cvars.GetString(name);
         if (string.IsNullOrEmpty(s))
             return fallback;
+        if (s == "1 1 1") // the usual value, asked for once per player and snapshot
+            return 1f;
         string[] parts = s.Split((char[]?)null, System.StringSplitOptions.RemoveEmptyEntries);
         if (index < 0 || index >= parts.Length)
             return fallback;
@@ -275,6 +278,15 @@ public sealed class TeamKeepaway : GameType
             return false; // QC: only apply scaling to player versus player combat
         args.Damage = DamageScale(attacker, target, args.Damage);
         args.Force *= DamageForceScale(attacker, target);
+        return false;
+    }
+
+    /// <summary>The attacker's half of <see cref="OnDamageCalculate"/>, for a target without the ball.</summary>
+    private bool OnOwnDamageFactors(ref MutatorHooks.OwnDamageFactorsArgs args)
+    {
+        bool carries = ReferenceEquals(Carrier, args.Player);
+        args.Damage *= CvarVectorComponent(carries ? "g_tka_ballcarrier_damage" : "g_tka_noncarrier_damage", 2, 1f);
+        args.SelfForce *= CvarVectorComponent(carries ? "g_tka_ballcarrier_force" : "g_tka_noncarrier_force", 0, 1f);
         return false;
     }
 
@@ -388,6 +400,8 @@ public sealed class TeamKeepaway : GameType
         // actually affect combat (registry tka.damage.matrix — previously zero callers).
         _damageCalcHandler ??= OnDamageCalculate;
         MutatorHooks.DamageCalculate.Add(_damageCalcHandler);
+        _ownFactorsHandler ??= OnOwnDamageFactors;
+        MutatorHooks.OwnDamageFactors.Add(_ownFactorsHandler);
 
         // QC MUTATOR_HOOKFUNCTION(tka, PlayerPhysics_UpdateStats): the carrier's top speed is scaled by
         // g_tka_ballcarrier_highspeed (STAT(MOVEVARS_HIGHSPEED) *= ...). The PlayerPhysics path resets
@@ -473,6 +487,8 @@ public sealed class TeamKeepaway : GameType
             MutatorHooks.DamageCalculate.Remove(_damageCalcHandler);
             _damageCalcHandler = null;
         }
+        if (_ownFactorsHandler is not null)
+            MutatorHooks.OwnDamageFactors.Remove(_ownFactorsHandler);
         if (_physicsHandler is not null)
         {
             MutatorHooks.PlayerPhysics.Remove(_physicsHandler);

@@ -197,6 +197,7 @@ public sealed class KeyHunt : GameType
     private HookHandler<DeathEvent>? _deathHandler;
     private HookHandler<MutatorHooks.PlayerUseKeyArgs>? _useKeyHandler;
     private HookHandler<MutatorHooks.DamageCalculateArgs>? _damageCalcHandler;
+    private HookHandler<MutatorHooks.OwnDamageFactorsArgs>? _ownFactorsHandler;
     private HookHandler<MutatorHooks.MatchEndArgs>? _matchEndHandler;
 
     /// <summary>QC KH_KEY_WP_ZSHIFT: the height offset for key waypoint sprites above the origin.</summary>
@@ -286,6 +287,8 @@ public sealed class KeyHunt : GameType
         // QC MUTATOR_HOOKFUNCTION(kh, Damage_Calculate): scale player-vs-player damage/force by the carrier matrix.
         _damageCalcHandler ??= OnDamageCalculate;
         MutatorHooks.DamageCalculate.Add(_damageCalcHandler);
+        _ownFactorsHandler ??= OnOwnDamageFactors;
+        MutatorHooks.OwnDamageFactors.Add(_ownFactorsHandler);
         _matchEndHandler = OnMatchEnd;
         MutatorHooks.MatchEnd.Add(_matchEndHandler);
     }
@@ -349,6 +352,8 @@ public sealed class KeyHunt : GameType
             MutatorHooks.DamageCalculate.Remove(_damageCalcHandler);
             _damageCalcHandler = null;
         }
+        if (_ownFactorsHandler is not null)
+            MutatorHooks.OwnDamageFactors.Remove(_ownFactorsHandler);
         if (_matchEndHandler is not null)
         {
             MutatorHooks.MatchEnd.Remove(_matchEndHandler);
@@ -387,6 +392,15 @@ public sealed class KeyHunt : GameType
         return false;
     }
 
+    /// <summary>The attacker's half of <see cref="OnDamageCalculate"/>, for a target without a key.</summary>
+    private bool OnOwnDamageFactors(ref MutatorHooks.OwnDamageFactorsArgs args)
+    {
+        bool carries = args.Player is Player player && IsCarrier(player);
+        args.Damage *= CvarVectorComponent(carries ? CvarCarrierDamage : CvarNoncarrierDamage, 2, 1f);
+        args.SelfForce *= CvarVectorComponent(carries ? CvarCarrierForce : CvarNoncarrierForce, 0, 1f);
+        return false;
+    }
+
     /// <summary>QC <c>player.kh_next != NULL</c>: the player is carrying at least one key.</summary>
     public bool IsCarrier(Player p)
     {
@@ -404,6 +418,8 @@ public sealed class KeyHunt : GameType
         string s = Api.Cvars.GetString(name);
         if (string.IsNullOrEmpty(s))
             return fallback;
+        if (s == "1 1 1") // the usual value, asked for once per player and snapshot
+            return 1f;
         string[] parts = s.Split((char[]?)null, System.StringSplitOptions.RemoveEmptyEntries);
         if (index < 0 || index >= parts.Length)
             return fallback;

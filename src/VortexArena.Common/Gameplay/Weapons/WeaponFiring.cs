@@ -1211,6 +1211,14 @@ public static class WeaponFiring
         return args.Factor;
     }
 
+    /// <summary>What the player's own state makes of the damage they deal and of the push of their own explosions.</summary>
+    public static MutatorHooks.OwnDamageFactorsArgs OwnDamageFactors(Entity player)
+    {
+        var args = new MutatorHooks.OwnDamageFactorsArgs(player);
+        MutatorHooks.OwnDamageFactors.Call(ref args);
+        return args;
+    }
+
     /// <summary>
     /// Port of ExponentialFalloff (lib/math.qh): a multiplier in (0,1] that halves every
     /// <paramref name="halflifeDist"/> units of distance, clamped to [<paramref name="minDist"/>,

@@ -55,6 +55,9 @@ public sealed class PredictionContext
     /// <summary>The projectile speed multiplier the server's mutators give this player (QC <c>W_WeaponSpeedFactor</c>).</summary>
     public float SpeedFactor { get; set; } = 1f;
 
+    /// <summary>The multiplier the server's mutators put on the damage this player deals (Strength and the like).</summary>
+    public float DamageFactor { get; set; } = 1f;
+
     /// <summary>The server refuses this player's attacks right now (round countdown and the like).</summary>
     public bool FireForbidden { get; set; }
 

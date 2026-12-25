@@ -270,6 +270,7 @@ public sealed partial class Commands
         "cl_autoswitch", "cl_autoswitch_cts",
         "cl_casings", "r_drawviewmodel",
         "cl_noantilag",
+        "cl_predict_kills",
         "cl_allow_uidtracking",
         "cl_allow_uid2name",
         "cl_spawn_near_teammate",

@@ -58,10 +58,16 @@ public sealed class PredictedShotLedger
     public static long SoundKey(int channel, bool fromPlayer)
         => (fromPlayer ? 3L : 2L) << 32 | (uint)channel;
 
+    /// <summary>Identifies the mark a weapon leaves on somebody it hit.</summary>
+    public static long HitKey(int target, int weapon) => 4L << 32 | (uint)(target << 8 | (weapon & 0xFF));
+
     // --- the client's side ---
 
     /// <summary>The client ran command <paramref name="seq"/> for the first time, at <paramref name="time"/> on its own clock.</summary>
     public void CommandRan(uint seq, double time) => _commands[seq % CommandCount] = (seq, time);
+
+    /// <summary>When the client ran command <paramref name="seq"/>, or null when it did not or it is too long ago.</summary>
+    public double? TimeOf(uint seq) => seq != 0 && TimeOf(seq, out double time) ? time : null;
 
     /// <summary>The client showed <paramref name="key"/> for command <paramref name="seq"/>.</summary>
     public void Showed(uint seq, long key)

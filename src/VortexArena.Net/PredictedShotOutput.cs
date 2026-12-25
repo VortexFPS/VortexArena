@@ -32,7 +32,13 @@ public sealed class PredictedShotOutput : IEffectSink, ISoundService
     /// <summary>What to play, oldest first.</summary>
     public List<Sound> Sounds { get; } = new();
 
-    public bool IsEmpty => Effects.Count == 0 && Sounds.Count == 0;
+    /// <summary>The marks left on other players, oldest first.</summary>
+    public List<AttachedDamageWire> Marks { get; } = new();
+
+    /// <summary>Knows which player a stand-in is. Without it hits leave no marks.</summary>
+    public RemotePlayerStandIns? Others { get; set; }
+
+    public bool IsEmpty => Effects.Count == 0 && Sounds.Count == 0 && Marks.Count == 0;
 
     /// <summary>Whether <paramref name="request"/> is the player's own muzzle flash.</summary>
     public bool IsOwnFlash(in EffectRequest request) => ReferenceEquals(request.Except, _player);
@@ -41,6 +47,7 @@ public sealed class PredictedShotOutput : IEffectSink, ISoundService
     {
         Effects.Clear();
         Sounds.Clear();
+        Marks.Clear();
     }
 
     void IEffectSink.Emit(in EffectRequest request)
@@ -52,9 +59,16 @@ public sealed class PredictedShotOutput : IEffectSink, ISoundService
         Effects.Add(request);
     }
 
-    // Neither comes out of a weapon step: both belong to what the server decides about a hit.
+    void IEffectSink.Emit(AttachedDamageHit hit)
+    {
+        if (Others?.IdOf(hit.Target) is not (> 0 and var id))
+            return;
+        _ledger.Showed(WeaponShot.Seq, PredictedShotLedger.HitKey(id, hit.WeaponId));
+        Marks.Add(new AttachedDamageWire(id, hit.WeaponId, hit.HitOffset, hit.Damage, 0f, Others.SpawnParityOf(id)));
+    }
+
+    // Not from a weapon that is predicted.
     void IEffectSink.Emit(FireballBlastEffect effect) { }
-    void IEffectSink.Emit(AttachedDamageHit hit) { }
 
     void ISoundService.Play(Entity e, SoundChannel channel, string sample, float volume, float attenuation, bool loop, float pitch)
     {

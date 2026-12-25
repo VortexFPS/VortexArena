@@ -63,9 +63,11 @@ public sealed class HitSound
     /// Per-frame update with the owner's feedback stats — a listen host passes the live server Player's
     /// fields, a pure client the networked <c>ClientNet.LocalState</c> slice. Returns true when NEW confirmed
     /// damage registered this frame (the crosshair hit-indication flash — QC crosshair.qc:387 reads the same
-    /// accumulator).
+    /// accumulator). With <paramref name="prompt"/> the first hit after a pause is heard at once, where the original
+    /// can wait for up to <c>cl_hitsound_antispam_time</c>.
     /// </summary>
-    public bool Update(bool haveArc, int spectatee, float hitTime, float damageTotal, float typeHitTime, float killTime)
+    public bool Update(bool haveArc, int spectatee, float hitTime, float damageTotal, float typeHitTime, float killTime,
+        bool prompt = false)
     {
         int mode = (int)CvarOr("cl_hitsound", 1f);
         float antispam = CvarOr("cl_hitsound_antispam_time", HitSoundLogic.DefaultAntispamTime);
@@ -75,7 +77,7 @@ public sealed class HitSound
 
         float now = Time.GetTicksMsec() / 1000f;
         HitSoundCues cues = _logic.Update(now, mode, antispam, maxPitch, minPitch, nomDamage,
-            haveArc, spectatee, hitTime, damageTotal, typeHitTime, killTime);
+            haveArc, spectatee, hitTime, damageTotal, typeHitTime, killTime, prompt);
 
         // The server flush gives at most one of these per SERVER frame, but two can still land in one client
         // frame. QC's call order is hit → typehit → kill (view.qc:956/967/974) and channel 0 layers rather

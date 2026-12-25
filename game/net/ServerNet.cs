@@ -235,7 +235,7 @@ public sealed class ServerNet : IDisposable
     private const float FireballAvailabilitySeconds = 0.1f;
     private readonly record struct LinkedFireballBlast(FireballBlastEffect Effect, float ExpiresAt, bool Published = false);
     private readonly List<LinkedFireballBlast> _fireballBlasts = new();
-    private readonly List<(AttachedDamageHit Hit, bool SpawnParity)> _attachedDamageHits = new();
+    private readonly List<(AttachedDamageHit Hit, bool SpawnParity, Entity? Shooter, int Shot)> _attachedDamageHits = new();
 
     /// <summary>Per-frame captured notifications (broadcast reliable in the reliable bundle).</summary>
     private readonly List<CapturedNotification> _notifyQueue = new();
@@ -936,6 +936,7 @@ public sealed class ServerNet : IDisposable
         SendChangedServerFlags();
         SendChangedWeather();
         SendChangedWeaponBalance();
+        SendDamageNumbers();
         SendScoreboardIgnores();
         SendMinigameState(); // [T38] push per-peer minigame session snapshots (reliable channel)
         SendMatchState();    // global match clock (GAMESTARTTIME/TIMELIMIT/warmup) → TIMER panel
@@ -3285,7 +3286,8 @@ public sealed class ServerNet : IDisposable
         _eventWriter.WriteByte((byte)NetControl.EventBundle);
         int countPosition = ReserveCount(_eventWriter);
         int count = 0;
-        foreach (var (hit, spawnParity) in _attachedDamageHits)
+        int lastShot = 0;
+        foreach (var (hit, spawnParity, shooter, tag) in _attachedDamageHits)
         {
             if (hit.Target.IsFreed || hit.Target is Player player && player.SpawnParity != spawnParity)
                 continue;
@@ -3296,10 +3298,18 @@ public sealed class ServerNet : IDisposable
                 || state.Alpha == 255 || state.Kind == NetEntityKind.Projectile)
                 continue;
 
+            int shot = shooter is not null && ReferenceEquals(shooter, peer.Player) ? tag : 0;
+            if (shot != lastShot)
+            {
+                VortexArena.Net.ShotTag.WriteEffectRecord(_eventWriter, shot, ownFlash: false);
+                lastShot = shot;
+                count++;
+            }
             new AttachedDamageWire(targetId, hit.WeaponId, hit.HitOffset, hit.Damage, now,
                 (state.Flags & NetEntityFlags.SpawnParity) != 0).Write(_eventWriter);
             count++;
-            if (_eventWriter.Length + 4 + AttachedDamageWire.BodyLength > NetProtocol.MaxUnreliablePayload)
+            if (_eventWriter.Length + 4 + AttachedDamageWire.BodyLength + VortexArena.Net.ShotTag.EffectRecordSize
+                > NetProtocol.MaxUnreliablePayload)
             {
                 PatchCount(_eventWriter, countPosition, count);
                 SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
@@ -3307,6 +3317,7 @@ public sealed class ServerNet : IDisposable
                 _eventWriter.WriteByte((byte)NetControl.EventBundle);
                 countPosition = ReserveCount(_eventWriter);
                 count = 0;
+                lastShot = 0;
             }
         }
         if (count > 0)
@@ -3315,6 +3326,54 @@ public sealed class ServerNet : IDisposable
             SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
         }
     }
+
+    private DamagetextMutator? _damageNumbers;
+
+    /// <summary>Send the damage numbers of this tick to everyone who may see them (QC write_damagetext).</summary>
+    private void SendDamageNumbers()
+    {
+        _damageNumbers ??= Mutators.ByName("damagetext") as DamagetextMutator;
+        if (_damageNumbers?.DrainPending() is not { Count: > 0 } events)
+            return;
+        float tier = _world.Services.Cvars.GetFloat("sv_damagetext");
+        foreach (PeerState peer in _peers.Values)
+        {
+            if (!peer.Accepted || peer.Player is not { } viewer)
+                continue;
+            int count = 0;
+            int countPosition = 0;
+            foreach (DamageTextEvent hit in events)
+            {
+                bool own = ReferenceEquals(hit.Attacker, viewer);
+                if (!DamagetextMutator.ShouldShowTo(tier, own, viewer.IsObserver && viewer.Spectatee is null,
+                        viewer.Spectatee is { } watched && ReferenceEquals(hit.Attacker, watched)))
+                    continue;
+                if (count == 0)
+                {
+                    _scratchWriter.Reset();
+                    _scratchWriter.WriteByte((byte)NetControl.DamageNumbers);
+                    countPosition = ReserveCount(_scratchWriter);
+                }
+                Weapon? weapon = Weapons.ByName(VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(hit.DeathType));
+                new VortexArena.Net.DamageNumberWire(NetIdForEntity(hit.Target), weapon?.RegistryId ?? -1, hit.Flags,
+                    hit.Health, hit.Armor, hit.Potential, hit.Position,
+                    own ? VortexArena.Net.ShotTag.For(hit.Seq) : 0).Write(_scratchWriter);
+                count++;
+            }
+            if (count == 0)
+                continue;
+            PatchCount(_scratchWriter, countPosition, count);
+            SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+    }
+
+    /// <summary>Whether this player may be told the health of the enemies in view, to predict their own kills.</summary>
+    private bool PredictsKills(Player player)
+        => !player.IsObserver
+        && VortexArena.Common.Gameplay.Prediction.PredictedWeaponSettings.Allows(_world.Services.Cvars.GetFloat("sv_predict_kills"),
+            _world.Commands.GetClientCvarFloat(player, "cl_predict_kills") != 0f)
+        && _world.Services.Cvars.GetFloat("sv_predict_hits") != 0f
+        && _world.Services.Cvars.GetFloat("sv_predict_weapons") != 0f;
 
     /// <summary>The memoized "&lt;classname&gt; &lt;netname&gt;" catalog key a model-less projectile networks in its
     /// (otherwise unused) model field so the client's <c>ProjectileCatalog</c> picks the right type. Cached per
@@ -3454,6 +3513,7 @@ public sealed class ServerNet : IDisposable
                       | (p.SpawnParity ? NetEntityFlags.SpawnParity : 0)
                       | (p.IsDead ? NetEntityFlags.Dead : 0)
                       | (p.IsDucked ? NetEntityFlags.Crouched : 0) // QC FL_DUCKED → remote crouch anim/hull
+                      | (p.ButtonChat && !p.IsDead ? NetEntityFlags.Typing : 0)
                         // QC common/physics/player.qc:878 — csqcmodel_modelflags |= MF_ROCKET when
                         // (IT_USING_JETPACK && !IS_DEAD && !intermission). Networked so the client re-derives
                         // MF_ROCKET (rocket trail + looping jetpack-fly sound) for this player.
@@ -3854,6 +3914,7 @@ public sealed class ServerNet : IDisposable
             return _entityScratch;
 
         int ownerTeam = (int)owner.Team;
+        bool enemyHealth = applyPrivacy && PredictsKills(owner);
         // QC EndFrame stamps a follow-spectator's feedback stats from `it.enemy` (the spectatee), so a
         // spectator legitimately receives the watched player's hit/kill feedback — it becomes their own STAT
         // in Base. An observer has no networked entity of their own here, so the client reads it off the
@@ -3889,7 +3950,7 @@ public sealed class ServerNet : IDisposable
             if (!isOwn && state.Kind == NetEntityKind.Player)
             {
                 bool privateData = !applyPrivacy || (teamplay && ownerTeam != 0 && state.Colormap == ownerTeam);
-                if (!state.ApplyPlayerVisibility(modelVisible, privateData))
+                if (!state.ApplyPlayerVisibility(modelVisible, privateData, enemyHealth))
                     continue;
             }
             else if (!modelVisible)
@@ -4483,6 +4544,9 @@ public sealed class ServerNet : IDisposable
             weapons.Locked = WeaponFireDriver.WeaponLocked(p);
             weapons.RateFactor = Weapon.WeaponRateFactor(p);
             weapons.SpeedFactor = WeaponFiring.WeaponSpeedFactor(p);
+            MutatorHooks.OwnDamageFactorsArgs own = WeaponFiring.OwnDamageFactors(p);
+            weapons.DamageFactor = own.Damage;
+            weapons.SelfForceFactor = own.SelfForce;
             weapons.SpreadKey = p.WeaponSpreadKey;
             weapons.Capture(p);
         }
@@ -5128,7 +5192,8 @@ public sealed class ServerNet : IDisposable
         public void Emit(in EffectRequest request) => _net.CaptureEffect(request);
         public void Emit(FireballBlastEffect effect) => _net.CaptureFireballBlast(effect);
         public void Emit(AttachedDamageHit hit)
-            => _net._attachedDamageHits.Add((hit, hit.Target is Player p && p.SpawnParity));
+            => _net._attachedDamageHits.Add((hit, hit.Target is Player p && p.SpawnParity,
+                WeaponShot.Actor, VortexArena.Net.ShotTag.For(WeaponShot.Seq)));
     }
 
     private sealed class NotificationNetSink : INotificationSink

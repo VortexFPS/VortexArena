@@ -42,12 +42,16 @@ public readonly struct DamageTextEvent
     public readonly float Health;         // QC dent_net_health (un-multiplied)
     public readonly float Armor;          // QC dent_net_armor
     public readonly float Potential;      // QC dent_net_potential
+    public readonly Vector3 Position;     // where the target was
+    /// <summary>The attacker's input command that did it (<see cref="WeaponShot.Seq"/>), 0 when it was no such shot.</summary>
+    public readonly uint Seq;
 
     public DamageTextEvent(Entity attacker, Entity target, int flags, string deathType,
-        float health, float armor, float potential)
+        float health, float armor, float potential, uint seq = 0)
     {
         Attacker = attacker; Target = target; Flags = flags; DeathType = deathType;
         Health = health; Armor = armor; Potential = potential;
+        Position = target.Origin; Seq = seq;
     }
 }
 
@@ -69,8 +73,8 @@ public readonly struct DamageTextEvent
 ///
 /// Visibility tiers (parity §11): QC's <c>write_damagetext</c> filters PER VIEWER by sv_damagetext
 /// 1/2/3 (spectators+observers / +attacker / all). The queue itself is unfiltered (every hit, like the
-/// linked temp entities); the host drain applies <see cref="ShouldShowTo"/> per event for the local
-/// viewer — without it a listen host sees a number for EVERY bot-vs-bot hit on the map, with off-screen
+/// linked temp entities); the server applies <see cref="ShouldShowTo"/> per event and player when it sends
+/// them — without it a player sees a number for EVERY bot-vs-bot hit on the map, with off-screen
 /// ones pinned near the crosshair by the 2D out-of-view fallback.
 ///
 /// ClientDisconnect dent_attackers clear (sv_damagetext.qc:138-148): QC's
@@ -119,13 +123,13 @@ public sealed class DamagetextMutator : MutatorBase
 
     // The queued events for the client to draw, plus the QC same-frame accumulation state (static entity
     // net_text_prev / static float net_damagetext_prev_time). _prev points at the last queued event's index.
-    // Guarded by _pendingLock because ServerThread runs OnPlayerDamaged while the main thread drains via DrainPending.
     private readonly object _pendingLock = new();
     private readonly List<DamageTextEvent> _pending = new();
     private float _prevTime = float.NegativeInfinity;
     private int? _prev; // index into _pending of the event to accumulate onto this frame
     private Entity? _prevAttacker, _prevTarget;
     private string _prevDeathType = "";
+    private uint _prevSeq;
 
     private void ResetPrevLocked()
     {
@@ -149,9 +153,8 @@ public sealed class DamagetextMutator : MutatorBase
         || (tier >= 1f && (viewerIsObserver || viewerSpectatesAttacker));
 
     /// <summary>
-    /// Drain the queued floating-damage-number events for the client to draw this frame (the host/net layer
-    /// calls this each frame, applies <see cref="ShouldShowTo"/> per event for the local viewer, and feeds
-    /// the visible ones to <c>DamageTextLayer</c>). Empties the queue.
+    /// Take the queued events. The server does so every tick and sends each to the players who may see it
+    /// (<see cref="ShouldShowTo"/>), whose <c>DamageTextLayer</c> draws them. Empties the queue.
     /// </summary>
     public IReadOnlyList<DamageTextEvent> DrainPending()
     {
@@ -192,6 +195,7 @@ public sealed class DamagetextMutator : MutatorBase
             return false;
 
         float time = Api.Clock.Time;
+        uint seq = attacker is not null && ReferenceEquals(WeaponShot.Actor, attacker) ? WeaponShot.Seq : 0;
         bool sameTeam = attacker is not null && Teams.SameTeam(hit, attacker);
 
         lock (_pendingLock)
@@ -201,7 +205,7 @@ public sealed class DamagetextMutator : MutatorBase
             bool multiple = _prevTime == time && _prev is int prevIdx
                 && prevIdx >= 0 && prevIdx < _pending.Count
                 && ReferenceEquals(_prevAttacker, attacker) && ReferenceEquals(_prevTarget, hit)
-                && _prevDeathType == deathType;
+                && _prevDeathType == deathType && _prevSeq == seq; // one number per shot, for the shooter's client
 
             if (multiple)
             {
@@ -222,7 +226,7 @@ public sealed class DamagetextMutator : MutatorBase
             if (multiple)
             {
                 // Update the previous event in place (QC rewrites net_text_prev's fields and returns).
-                _pending[_prev!.Value] = new DamageTextEvent(attacker!, hit, flags, deathType, health, armor, potential);
+                _pending[_prev!.Value] = new DamageTextEvent(attacker!, hit, flags, deathType, health, armor, potential, seq);
                 return false;
             }
 
@@ -230,7 +234,7 @@ public sealed class DamagetextMutator : MutatorBase
             if (attacker is not null && hit.DentAttackers.Add(attacker))
                 flags |= DamageTextWire.FlagStopAccumulation;
 
-            var ev = new DamageTextEvent(attacker ?? hit, hit, flags, deathType, health, armor, potential);
+            var ev = new DamageTextEvent(attacker ?? hit, hit, flags, deathType, health, armor, potential, seq);
             _pending.Add(ev);
 
             _prev = _pending.Count - 1;
@@ -238,6 +242,7 @@ public sealed class DamagetextMutator : MutatorBase
             _prevAttacker = attacker;
             _prevTarget = hit;
             _prevDeathType = deathType;
+            _prevSeq = seq;
         }
         return false;
     }

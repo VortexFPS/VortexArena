@@ -439,6 +439,10 @@ public static class NotificationSystem
         return dst;
     }
 
+    /// <summary>The text of a centerprint, or "" when there is none of that name.</summary>
+    public static string FormatCenter(string name, string[] strs, float[] flts)
+        => Notifications.ByName(MsgType.Center, name) is { } n ? FormatTokens(n, strs, flts) : "";
+
     /// <summary>
     /// Format a notification by resolving its declared arg tokens (QC <c>args</c> / NOTIF_ARGUMENT_LIST)
     /// into display strings, then sprintf'ing them into the template's <c>%s</c> slots in order. This is the

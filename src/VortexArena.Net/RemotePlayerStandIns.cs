@@ -17,11 +17,17 @@ public sealed class RemotePlayerStandIns(IEntityService entities)
     {
         public required Entity Entity;
         public uint Round;
+        public string? Model;
+        public int Skin;
+        public bool SpawnParity;
     }
 
     private readonly Dictionary<int, StandIn> _standIns = new();
     private readonly List<int> _gone = new();
     private uint _round;
+
+    /// <summary>Names the species a player model belongs to, which decides the color of its blood.</summary>
+    public System.Func<string, int, string?>? SpeciesOf { get; set; }
 
     /// <summary>Whether <see cref="Place"/> would do something with an entity of this kind.</summary>
     public static bool Concerns(NetEntityKind kind) => kind is NetEntityKind.Player or NetEntityKind.Body;
@@ -54,6 +60,19 @@ public sealed class RemotePlayerStandIns(IEntityService entities)
         e.Velocity = state.Velocity;
         e.IsCorpse = dead;
         e.DeadState = dead ? DeadFlag.Dead : DeadFlag.No;
+        e.ButtonChat = (state.Flags & NetEntityFlags.Typing) != 0;
+        e.ModelIndex = state.ModelIndex;
+        if (standIn.Model != state.Model || standIn.Skin != state.Skin)
+        {
+            standIn.Model = e.Model = state.Model;
+            standIn.Skin = state.Skin;
+            e.Species = ModelSpeciesEffects.Parse(SpeciesOf?.Invoke(state.Model ?? "", state.Skin));
+        }
+        standIn.SpawnParity = (state.Flags & NetEntityFlags.SpawnParity) != 0;
+        StatusEffectsCatalog.Replace(e, state.StatusEffects);
+        // Both read 0 unless the server lets this player predict kills.
+        e.SetResourceExplicit(ResourceType.Health, state.Health);
+        e.SetResourceExplicit(ResourceType.Armor, state.Armor);
 
         bool crouched = (state.Flags & NetEntityFlags.Crouched) != 0;
         Vector3 mins = crouched ? PlayerPhysics.CrouchMins : SpawnSystem.PlayerMins;
@@ -90,6 +109,9 @@ public sealed class RemotePlayerStandIns(IEntityService entities)
 
     /// <summary>The stand-in for the entity with this network id, or null when it has none.</summary>
     public Entity? Of(int id) => _standIns.TryGetValue(id, out StandIn? standIn) ? standIn.Entity : null;
+
+    /// <summary>Tells one life of the player with this network id from the next.</summary>
+    public bool SpawnParityOf(int id) => _standIns.TryGetValue(id, out StandIn? standIn) && standIn.SpawnParity;
 
     /// <summary>The network id behind a stand-in, or 0 when <paramref name="entity"/> is something else.</summary>
     public int IdOf(Entity? entity)

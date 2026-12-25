@@ -381,4 +381,8 @@ public enum NetControl : byte
     /// <summary>Server → client (reliable): the weapon settings a client needs to predict its own shots
     /// (<c>WeaponBalanceBlock</c>). Sent on join and when one of them changes.</summary>
     WeaponBalance = 41,
+
+    /// <summary>S→C, reliable: floating damage numbers this player may see. A 16-bit count and that many
+    /// <see cref="DamageNumberWire"/>.</summary>
+    DamageNumbers = 42,
 }

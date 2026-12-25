@@ -109,6 +109,7 @@ public sealed class PowerupsMutator : MutatorBase
 
     // ---- hook handlers ----
     private HookHandler<MutatorHooks.DamageCalculateArgs>? _onDamageCalc;
+    private HookHandler<MutatorHooks.OwnDamageFactorsArgs>? _onOwnFactors;
     private HookHandler<MutatorHooks.PlayerPhysicsArgs>? _onPhysics;
     private HookHandler<MutatorHooks.WeaponRateFactorArgs>? _onRate;
     private HookHandler<MutatorHooks.PlayerPreThinkArgs>? _onPreThink;
@@ -122,6 +123,7 @@ public sealed class PowerupsMutator : MutatorBase
     public override void Hook()
     {
         _onDamageCalc ??= OnDamageCalculate;
+        _onOwnFactors ??= OnOwnDamageFactors;
         _onPhysics ??= OnPlayerPhysics;
         _onRate ??= OnWeaponRateFactor;
         _onPreThink ??= OnPlayerPreThink;
@@ -133,6 +135,7 @@ public sealed class PowerupsMutator : MutatorBase
         _onItemTouched ??= OnItemTouched;
 
         MutatorHooks.DamageCalculate.Add(_onDamageCalc);
+        MutatorHooks.OwnDamageFactors.Add(_onOwnFactors);
         MutatorHooks.PlayerPhysics.Add(_onPhysics);
         MutatorHooks.WeaponRateFactor.Add(_onRate);
         MutatorHooks.PlayerPreThink.Add(_onPreThink);
@@ -170,6 +173,7 @@ public sealed class PowerupsMutator : MutatorBase
     public override void Unhook()
     {
         if (_onDamageCalc is not null) MutatorHooks.DamageCalculate.Remove(_onDamageCalc);
+        if (_onOwnFactors is not null) MutatorHooks.OwnDamageFactors.Remove(_onOwnFactors);
         if (_onPhysics is not null) MutatorHooks.PlayerPhysics.Remove(_onPhysics);
         if (_onRate is not null) MutatorHooks.WeaponRateFactor.Remove(_onRate);
         if (_onPreThink is not null) MutatorHooks.PlayerPreThink.Remove(_onPreThink);
@@ -251,6 +255,17 @@ public sealed class PowerupsMutator : MutatorBase
             args.Damage *= _invincibleTakeDamage;
             if (!ReferenceEquals(target, attacker))
                 args.Force *= _invincibleTakeForce;
+        }
+        return false;
+    }
+
+    /// <summary>The attacker's half of <see cref="OnDamageCalculate"/>.</summary>
+    private bool OnOwnDamageFactors(ref MutatorHooks.OwnDamageFactorsArgs args)
+    {
+        if (Active(args.Player, "strength"))
+        {
+            args.Damage *= _strengthDamage;
+            args.SelfForce *= _strengthSelfForce;
         }
         return false;
     }

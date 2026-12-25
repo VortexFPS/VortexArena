@@ -85,6 +85,7 @@ public sealed class Keepaway : GameType
     private HookHandler<DeathEvent>? _deathHandler;
     private HookHandler<MutatorHooks.GiveFragsForKillArgs>? _giveFragsHandler;
     private HookHandler<MutatorHooks.DamageCalculateArgs>? _damageCalcHandler;
+    private HookHandler<MutatorHooks.OwnDamageFactorsArgs>? _ownFactorsHandler;
     private HookHandler<MutatorHooks.PlayerUseKeyArgs>? _useKeyHandler;
     private HookHandler<MutatorHooks.PlayerPhysicsArgs>? _physicsHandler;
     private HookHandler<MutatorHooks.PreferPlayerScore_ClearArgs>? _preferScoreClearHandler;
@@ -203,6 +204,8 @@ public sealed class Keepaway : GameType
         // actually affect combat (registry keepaway.damage.matrix — previously zero callers).
         _damageCalcHandler ??= OnDamageCalculate;
         MutatorHooks.DamageCalculate.Add(_damageCalcHandler);
+        _ownFactorsHandler ??= OnOwnDamageFactors;
+        MutatorHooks.OwnDamageFactors.Add(_ownFactorsHandler);
 
         // QC MUTATOR_HOOKFUNCTION(ka, PlayerUseKey): the +use key in a carrier's hands drops the ball
         // (ka_DropEvent) and consumes the press. Wires the use-key drop trigger live (registry keepaway.ball.drop).
@@ -284,6 +287,15 @@ public sealed class Keepaway : GameType
         return false;
     }
 
+    /// <summary>The attacker's half of <see cref="OnDamageCalculate"/>, for a target without the ball.</summary>
+    private bool OnOwnDamageFactors(ref MutatorHooks.OwnDamageFactorsArgs args)
+    {
+        bool carries = ReferenceEquals(Ball.Carrier, args.Player);
+        args.Damage *= CvarVectorComponent(carries ? "g_keepaway_ballcarrier_damage" : "g_keepaway_noncarrier_damage", 2, 1f);
+        args.SelfForce *= CvarVectorComponent(carries ? "g_keepaway_ballcarrier_force" : "g_keepaway_noncarrier_force", 0, 1f);
+        return false;
+    }
+
     /// <summary>QC MUTATOR_HOOKFUNCTION(ka, GiveFragsForKill): M_ARGV(2,float)=0; return true. No frags in ka.</summary>
     private bool OnGiveFragsForKill(ref MutatorHooks.GiveFragsForKillArgs args)
     {
@@ -317,6 +329,8 @@ public sealed class Keepaway : GameType
             MutatorHooks.DamageCalculate.Remove(_damageCalcHandler);
             _damageCalcHandler = null;
         }
+        if (_ownFactorsHandler is not null)
+            MutatorHooks.OwnDamageFactors.Remove(_ownFactorsHandler);
         if (_useKeyHandler is not null)
         {
             MutatorHooks.PlayerUseKey.Remove(_useKeyHandler);
@@ -526,6 +540,8 @@ public sealed class Keepaway : GameType
         string s = Api.Cvars.GetString(name);
         if (string.IsNullOrEmpty(s))
             return fallback;
+        if (s == "1 1 1") // the usual value, asked for once per player and snapshot
+            return 1f;
         string[] parts = s.Split((char[]?)null, System.StringSplitOptions.RemoveEmptyEntries);
         if (index < 0 || index >= parts.Length)
             return fallback;

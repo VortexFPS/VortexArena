@@ -892,6 +892,24 @@ public static class StatusEffectsCatalog
     }
 
     /// <summary>
+    /// Give <paramref name="e"/> exactly the effects in <paramref name="data"/>, as produced by <see cref="Write"/>
+    /// (null or empty = none). Doing it again with the same array costs nothing: a client calls this every frame and
+    /// gets a new array only when something changed. The strength does not travel, so it reads as 1.
+    /// </summary>
+    public static void Replace(Entity e, byte[]? data)
+    {
+        if (ReferenceEquals(data, e.LastStatusBlob))
+            return;
+        e.LastStatusBlob = data;
+        List<ActiveStatusEffect> list = e.StatusEffects;
+        list.Clear();
+        if (data is null || data.Length == 0)
+            return;
+        foreach (var (id, (time, flags)) in Read(data))
+            list.Add(new ActiveStatusEffect { DefId = id, ExpireTime = time, Flags = flags, Strength = 1f });
+    }
+
+    /// <summary>
     /// Flush one dirty entity: if it has a pending update, return its freshly-encoded snapshot and clear the
     /// dirty mark (QC the per-frame Net_LinkEntity send). Returns null if the entity isn't dirty. The host
     /// net loop calls this for each entity with a <see cref="IsDirty"/> mark and ships the bytes under

@@ -449,6 +449,11 @@ public static class ClientSettings
         // once, and the server's word replaces the guess when the two differ. The server can turn it off or on for
         // everyone (sv_predict_weapons).
         c.Register("cl_predict_weapons", "1");
+        // Of a hit with those weapons, show the hit sound, the crosshair's flash, the blood and the damage number
+        // at once (sv_predict_hits), and also announce the kill (sv_predict_kills). The server alone decides
+        // whether anyone was hurt: a wrong guess is taken back quietly.
+        c.Register("cl_predict_hits", "1");
+        c.Register("cl_predict_kills", "0");
         // Release +attack/+attack2 (until a physical re-press) when the server FORCE-switches a weapon that ran
         // DRY while the trigger is still down, so the switched-to weapon doesn't surprise-fire the moment it
         // raises. Port addition, default ON: Base's cl_unpress_attack_on_weapon_switch covers EVERY switch and

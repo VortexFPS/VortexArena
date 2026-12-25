@@ -36,16 +36,19 @@ public sealed class MidairMutator : MutatorBase
         Api.Services is not null && Api.Cvars.GetFloat("g_midair") != 0f;
 
     private HookHandler<MutatorHooks.DamageCalculateArgs>? _onDamageCalc;
+    private HookHandler<MutatorHooks.OwnDamageFactorsArgs>? _onOwnFactors;
     private HookHandler<MutatorHooks.PlayerPowerupsArgs>? _onPlayerPowerups;
     private HookHandler<MutatorHooks.PlayerSpawnArgs>? _onPlayerSpawn;
 
     public override void Hook()
     {
         _onDamageCalc ??= OnDamageCalculate;
+        _onOwnFactors ??= OnOwnDamageFactors;
         _onPlayerPowerups ??= OnPlayerPowerups;
         _onPlayerSpawn ??= OnPlayerSpawn;
 
         MutatorHooks.DamageCalculate.Add(_onDamageCalc);
+        MutatorHooks.OwnDamageFactors.Add(_onOwnFactors);
         MutatorHooks.PlayerPowerups.Add(_onPlayerPowerups);
         MutatorHooks.PlayerSpawn.Add(_onPlayerSpawn);
     }
@@ -53,6 +56,7 @@ public sealed class MidairMutator : MutatorBase
     public override void Unhook()
     {
         if (_onDamageCalc is not null) MutatorHooks.DamageCalculate.Remove(_onDamageCalc);
+        if (_onOwnFactors is not null) MutatorHooks.OwnDamageFactors.Remove(_onOwnFactors);
         if (_onPlayerPowerups is not null) MutatorHooks.PlayerPowerups.Remove(_onPlayerPowerups);
         if (_onPlayerSpawn is not null) MutatorHooks.PlayerSpawn.Remove(_onPlayerSpawn);
     }
@@ -75,6 +79,15 @@ public sealed class MidairMutator : MutatorBase
             if (forceScale != 0f)
                 args.Force *= forceScale;
         }
+        return false;
+    }
+
+    /// <summary>The attacker's half of <see cref="OnDamageCalculate"/>.</summary>
+    private bool OnOwnDamageFactors(ref MutatorHooks.OwnDamageFactorsArgs args)
+    {
+        args.Damage *= DamageMultiplier;
+        if (DamageForceScale is var forceScale and not 0f)
+            args.SelfForce *= forceScale;
         return false;
     }
 

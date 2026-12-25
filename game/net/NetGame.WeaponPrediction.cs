@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Gameplay.Prediction;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Net;
@@ -23,7 +24,10 @@ public sealed partial class NetGame
     private RemotePlayerStandIns? _weaponsOthers;
     private PredictedShotOutput? _weaponsOutput;
     private IReadOnlyList<BspCollisionBuilder.Submodel>? _clientSubmodels;
+    private PredictedHits? _weaponsHits;
     private bool _predictWeaponsCv = true;
+    private bool _predictHitsCv = true;
+    private bool _predictKillsCv;
     private bool _weaponTraceCv; // net_weapon_trace
     private double _weaponTraceNext;
     private int _weaponTraceCorrections;
@@ -45,9 +49,12 @@ public sealed partial class NetGame
             BuildWeaponPrediction(client, source, submodels);
 
         WeaponPredictor weapons = _weapons!;
-        int server = (int)source.CvarsImpl.GetFloat("sv_predict_weapons");
+        CvarService server = source.CvarsImpl;
         weapons.Enabled = (client.SharesServerSettings || client.HasWeaponBalance)
-            && (server >= 2 || (server == 1 && _predictWeaponsCv));
+            && PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_weapons"), _predictWeaponsCv);
+        PredictedHits hits = _weaponsHits!;
+        hits.Enabled = PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_hits"), _predictHitsCv);
+        hits.Kills = hits.Enabled && PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_kills"), _predictKillsCv);
         weapons.Context.GunAlign = (int)CvOr("cl_gunalign", 3f);
         weapons.Context.Warpzones = _movementStep?.MapWarpzones; // adopted some time after the map is loaded
         if (_weaponTraceCv)
@@ -68,7 +75,8 @@ public sealed partial class NetGame
         _weaponTraceNext = now + 1.0;
         PredictedShotLedger shots = weapons.Shots;
         Godot.GD.Print($"[weapontrace] running={weapons.Running} active={weapons.Active} weapon={client.ActiveWeaponId} "
-            + $"shown={shots.ShownCount} covered={shots.CoveredCount} arrived={shots.ArrivedCount} corrections={weapons.Corrections}");
+            + $"shown={shots.ShownCount} covered={shots.CoveredCount} arrived={shots.ArrivedCount} corrections={weapons.Corrections} "
+            + $"hits={weapons.Hits.PredictedCount} confirmed={weapons.Hits.ConfirmedCount} takenback={weapons.Hits.TakenBackCount}");
     }
 
     private void BuildWeaponPrediction(ClientNet client, EngineServices source,
@@ -92,7 +100,13 @@ public sealed partial class NetGame
             submodels.ToDictionary(m => m.Name, m => (m.Mins, m.Maxs)));
         client.BrushesChanged += _weaponsBrushes.Sync;
         _weaponsBrushes.Sync(client.BrushModels);
-        _weaponsOthers = new RemotePlayerStandIns(world.Entities);
+        _weaponsOthers = new RemotePlayerStandIns(world.Entities)
+        {
+            SpeciesOf = _assets is { } assets ? (model, skin) => assets.LoadModelInfo(model, skin)?.Species : null,
+        };
+        _weaponsOutput.Others = _weaponsOthers;
+        _weaponsHits = new PredictedHits(_weaponsOthers, _weapons.Player, _weapons.Hits) { Killed = OnKillPredicted };
+        context.Damage = _weaponsHits;
         client.Predictor = _weapons;
     }
 
@@ -132,6 +146,7 @@ public sealed partial class NetGame
         _weaponsMap = null;
         _weaponsBrushes = null;
         _weaponsOthers = null;
+        _weaponsHits = null;
     }
 
     /// <summary>
@@ -140,7 +155,11 @@ public sealed partial class NetGame
     /// </summary>
     private void ShowPredictedShots()
     {
-        if (_weaponsOutput is not { IsEmpty: false } output || _client is not { } client)
+        if (_weapons is not { } weapons || _client is not { } client)
+            return;
+        if (weapons.Hits.Numbers.Count > 0)
+            ShowPredictedNumbers(weapons.Hits.Numbers);
+        if (_weaponsOutput is not { IsEmpty: false } output)
             return;
 
         foreach (EffectRequest effect in output.Effects)
@@ -160,7 +179,70 @@ public sealed partial class NetGame
         foreach (PredictedShotOutput.Sound sound in output.Sounds)
             _render?.OnSound(sound.Sample, sound.Origin, sound.Volume, sound.Attenuation, (int)sound.Channel,
                 sound.FromPlayer ? client.LocalNetId : 0, sound.Pitch);
+        foreach (AttachedDamageWire mark in output.Marks)
+            _render?.OnAttachedDamage(mark);
         output.Clear();
+        UpdatePredictedHitFeedback(HoldsArc()); // the sound of a hit belongs to the frame of the shot
+    }
+
+    /// <summary>
+    /// The hit sound and the crosshair's flash, from the server's word and the predicted hits together. Returns
+    /// false when there is no weapon prediction for the shown player, so the server's word alone has to do.
+    /// </summary>
+    private bool UpdatePredictedHitFeedback(bool haveArc)
+    {
+        if (_weapons is not { Hits.Seeded: true } weapons || _client is not { LocalState: not null, SpectatingNetId: 0 })
+            return false;
+        PredictedHitLedger hits = weapons.Hits;
+        if (_hitSound is not null && _fullHud is not null
+            && _hitSound.Update(haveArc, 0, hits.HitTime, hits.DamageTotal, hits.TypeHitTime, hits.KillTime,
+                prompt: _weaponsHits is { Enabled: true }))
+            _fullHud.Crosshair.HitFlash = 1f;
+        return true;
+    }
+
+    private void ShowPredictedNumbers(List<PredictedHitLedger.Number> numbers)
+    {
+        if (_damageText is { } layer)
+            foreach (PredictedHitLedger.Number number in numbers)
+            {
+                if (number.Change == PredictedHitLedger.NumberChange.TakeBack)
+                {
+                    layer.TakeBack(number.Id);
+                    continue;
+                }
+                Godot.Vector3 place = DamageNumberPlace(number.Target, number.Position, out bool parity);
+                layer.Predict(number, place, parity, canUse2d: true);
+            }
+        numbers.Clear();
+    }
+
+    private void OnDamageNumberReceived(DamageNumberWire number, int predicted)
+    {
+        if (_damageText is not { } layer)
+            return;
+        Godot.Vector3 place = DamageNumberPlace(number.Target, number.Position, out bool parity);
+        layer.Add(number, predicted, place, parity, canUse2d: _client is { IsObserving: false });
+    }
+
+    /// <summary>Where the target of a hit is drawn, or where the message says it was when it is not in view.</summary>
+    private Godot.Vector3 DamageNumberPlace(int target, System.Numerics.Vector3 reported, out bool spawnParity)
+    {
+        spawnParity = false;
+        if (_client is { } client && client.TryGetRemoteState(target, out NetEntityState state))
+        {
+            spawnParity = (state.Flags & NetEntityFlags.SpawnParity) != 0;
+            if (client.SampleRemote(target, client.PlayerRenderTime, out var origin, out _))
+                reported = origin;
+        }
+        return Coords.ToGodot(reported);
+    }
+
+    private void OnKillPredicted(int victim, bool typing)
+    {
+        string name = ResolveScoreboardName(victim);
+        if (name.Length > 0)
+            _notifications?.PredictKill(name, typing, Godot.Time.GetTicksMsec() * 0.001);
     }
 
     /// <summary>The player's own muzzle flash, on the gun in their hands.</summary>

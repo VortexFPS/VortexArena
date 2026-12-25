@@ -429,7 +429,7 @@ public sealed partial class ClientEntityView : Node
         // QC ENT_CLIENT_STATUSEFFECTS read: decode the networked status-effect bitmap onto the proxy so a remote
         // entity carries the same frozen/burning/buff set the server has — the data ClientWorld's overlay pass
         // (and any consumer of Entity.StatusEffects) reads to draw the burning particles / frozen tint.
-        ApplyStatusEffects(e, s.StatusEffects);
+        StatusEffectsCatalog.Replace(e, s.StatusEffects);
         string oldModel = e.Model;
         if (e.ClassName == OnslaughtControlPoint.IconClassName)
             e.ClassName = "";
@@ -596,39 +596,6 @@ public sealed partial class ClientEntityView : Node
             NetEntityKind.Nameplate => "nameplate",
             _ => e.ClassName,
         };
-    }
-
-    /// <summary>
-    /// Decode the networked status-effect bitmap (QC <c>ENT_CLIENT_STATUSEFFECTS</c>) onto a proxy entity: rebuild
-    /// its <see cref="Entity.StatusEffects"/> list from the full snapshot the server packed. The blob is the full
-    /// bitmap each time it's networked (delta-resent only on change), so a clear-and-refill is correct — a null or
-    /// empty blob (the "no effects" / "effects cleared" case) leaves the list empty. The per-effect
-    /// <c>Strength</c> isn't networked (the QC wire carries only time + flags), so it's defaulted; the overlays
-    /// only need the effect's PRESENCE + timer, which round-trip exactly.
-    /// </summary>
-    internal static void ApplyStatusEffects(Entity e, byte[]? blob)
-    {
-        // The blob is delta-resent only on change, so its reference is stable while unchanged — skip the re-decode
-        // (StatusEffectsCatalog.Read allocates a dictionary) when it's the same blob we last applied. This runs
-        // every render frame per remote entity AND for the pure-client HUD mirror, so the skip is real gen0 relief.
-        if (ReferenceEquals(blob, e.LastStatusBlob))
-            return;
-        e.LastStatusBlob = blob;
-
-        List<ActiveStatusEffect> list = e.StatusEffects;
-        if (list.Count == 0 && (blob is null || blob.Length == 0))
-            return; // common case: no effects either side — nothing to do
-        list.Clear();
-        if (blob is null || blob.Length == 0)
-            return;
-        foreach (KeyValuePair<int, (float Time, StatusEffectFlags Flags)> kv in StatusEffectsCatalog.Read(blob))
-            list.Add(new ActiveStatusEffect
-            {
-                DefId = kv.Key,
-                ExpireTime = kv.Value.Time,
-                Flags = kv.Value.Flags,
-                Strength = 1f,
-            });
     }
 
     private Entity GetOrCreateProxy(int id)

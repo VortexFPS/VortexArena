@@ -287,9 +287,14 @@ public sealed partial class BotBrain
 
         if (_settleGuardEngaged)
         {
+            // Prevent stranding in the 32-64 qu band: if a displaced bot comes to rest outside
+            // SettleInnerRadius, release the latch so nonzero recovery urgency recenters it inside 32 qu.
+            bool strandedOutsideInner = horizDistSq > SettleInnerRadius * SettleInnerRadius
+                && horizSpeedSq < SettleSpeedThreshold * SettleSpeedThreshold;
             if (!bot.OnGround || hasThreat
                 || horizDistSq > SettleExitRadius * SettleExitRadius
-                || dz > SettleMaxVerticalDelta)
+                || dz > SettleMaxVerticalDelta
+                || strandedOutsideInner)
             {
                 _settleGuardEngaged = false;
                 _settleStableSince = -1f;
@@ -933,8 +938,36 @@ public sealed partial class BotBrain
             intent.Route = route;
             intent.NextRoute = nextRoute;
             intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
-            PopulateLiveCorridor(bot.Origin, curLeg.GoalPos, route, nextRoute, ref intent);
-            intent.Urgency = curLeg.Arrival == ArrivalSemantic.Hold ? 0f : ResolveUrgency(enemy);
+
+            if (intent.StopAtGoal)
+            {
+                Vector3 toGoal = curLeg.GoalPos - bot.Origin;
+                float dGoal = MathF.Sqrt(toGoal.X * toGoal.X + toGoal.Y * toGoal.Y);
+                float dzGoal = MathF.Abs(toGoal.Z);
+                bool validLocalLos = TrainingEnv.HasLocalStopLos(bot.Origin, curLeg.GoalPos, svc.Field);
+                intent.WeaponMovementAllowed = false;
+                if (dGoal <= SettleInnerRadius && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
+                {
+                    intent.Urgency = 0f;
+                    intent.ArrivalMode = ArrivalSemantic.Hold;
+                }
+                else if (dGoal <= 256f && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
+                {
+                    intent.Urgency = Math.Clamp(dGoal / 192f, 0.2f, 0.75f);
+                    intent.ArrivalMode = ArrivalSemantic.Stop;
+                }
+                else
+                {
+                    intent.Urgency = ResolveUrgency(enemy);
+                    intent.ArrivalMode = ArrivalSemantic.Stop;
+                }
+            }
+            else
+            {
+                intent.Urgency = ResolveUrgency(enemy);
+            }
+
+            PopulateLiveCorridor(bot.Origin, curLeg.GoalPos, route, nextRoute, svc.Field, ref intent);
         }
         else
         {
@@ -945,7 +978,6 @@ public sealed partial class BotBrain
             NavDistanceField? route = hasGoal && svc.Field is { } fieldForRoute ? RouteFor(fieldForRoute, goal, now) : null;
             intent.Route = route;
             intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
-            PopulateLiveCorridor(bot.Origin, goal, route, nextRoute: null, ref intent);
 
             if (!hasGoal)
             {
@@ -956,17 +988,41 @@ public sealed partial class BotBrain
                 intent.ArrivalMode = ArrivalSemantic.Hold;
                 intent.WeaponMovementAllowed = false;
             }
-            else if (directedStop)
+            else if (intent.StopAtGoal)
             {
-                float dGoal = MathF.Sqrt(
-                    (bot.Origin.X - goal.X) * (bot.Origin.X - goal.X)
-                    + (bot.Origin.Y - goal.Y) * (bot.Origin.Y - goal.Y));
-                intent.Urgency = dGoal <= SettleInnerRadius ? 0f : Math.Clamp(dGoal / 256f, 0.1f, 0.85f);
+                Vector3 toGoal = goal - bot.Origin;
+                float dGoal = MathF.Sqrt(toGoal.X * toGoal.X + toGoal.Y * toGoal.Y);
+                float dzGoal = MathF.Abs(toGoal.Z);
+                bool validLocalLos = TrainingEnv.HasLocalStopLos(bot.Origin, goal, svc.Field);
+                bool allowDirectedWeap = directedStop && Cvars.Bool("bot_directed_weapon_movement")
+                    && !(dGoal <= 256f && dzGoal <= SettleMaxVerticalDelta && validLocalLos);
+                if (!allowDirectedWeap)
+                    intent.WeaponMovementAllowed = false;
+
+                if (dGoal <= SettleInnerRadius && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
+                {
+                    intent.Urgency = 0f;
+                    intent.ArrivalMode = ArrivalSemantic.Hold;
+                }
+                else if (dGoal <= 256f && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
+                {
+                    intent.Urgency = Math.Clamp(dGoal / 192f, 0.2f, 0.75f);
+                    intent.ArrivalMode = ArrivalSemantic.Stop;
+                }
+                else
+                {
+                    intent.Urgency = directedStop
+                        ? Math.Clamp(dGoal / 256f, 0.45f, 0.85f)
+                        : ResolveUrgency(enemy);
+                    intent.ArrivalMode = ArrivalSemantic.Stop;
+                }
             }
             else
             {
                 intent.Urgency = ResolveUrgency(enemy);
             }
+
+            PopulateLiveCorridor(bot.Origin, goal, route, nextRoute: null, svc.Field, ref intent);
         }
 
         bool settled = UpdateSettleGuard(bot, in intent, now);
@@ -983,7 +1039,7 @@ public sealed partial class BotBrain
     }
 
     private void PopulateLiveCorridor(Vector3 origin, Vector3 goal, NavDistanceField? route,
-        NavDistanceField? nextRoute, ref MoveIntent intent)
+        NavDistanceField? nextRoute, NavField? field, ref MoveIntent intent)
     {
         if (route is not null)
         {
@@ -1007,6 +1063,21 @@ public sealed partial class BotBrain
         {
             intent.CorridorA = Nav.RouteNode(1, goal);
             intent.CorridorB = Nav.RouteNode(2, intent.CorridorA);
+        }
+
+        // Inside the unobstructed local brake region, aim CorridorA/CorridorB directly at exact GoalPos
+        // so quantized navfield span centers do not pull a braking/settling bot off-center.
+        if (intent.StopAtGoal)
+        {
+            Vector3 toGoal = goal - origin;
+            float horizDist = MathF.Sqrt(toGoal.X * toGoal.X + toGoal.Y * toGoal.Y);
+            float dz = MathF.Abs(toGoal.Z);
+            if (horizDist <= 256f && dz <= SettleMaxVerticalDelta
+                && TrainingEnv.HasLocalStopLos(origin, goal, field))
+            {
+                intent.CorridorA = goal;
+                intent.CorridorB = goal;
+            }
         }
     }
 

@@ -480,7 +480,7 @@ public sealed partial class BotBrain
     /// </summary>
     public Func<Player, float, float, MovementInput>? CustomController;
 
-    internal bool IsJumpHeld(float now) => !Bot.IsDead && now < _jumpTime + 0.2f;
+    public bool IsJumpHeld(float now) => !Bot.IsDead && now < _jumpTime + 0.2f;
 
     public bool IsWeaponCommitActive(float now) => now < _neuralWeaponCommitUntil;
 

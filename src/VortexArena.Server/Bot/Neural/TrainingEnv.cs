@@ -79,6 +79,12 @@ public sealed partial class TrainingEnv
         /// <see cref="MapCourseSource.HeldOut"/> unseen maps. Rejected whenever <see cref="SetEvalPolicy"/> is not set.
         /// </summary>
         public bool AllowHeldOutForEvalOnly;
+
+        /// <summary>
+        /// True when driven by <c>--bench</c>: forces strict evaluation defaults (e.g. Stage 12 calm ramp off / Tier 2)
+        /// even when evaluating via <c>--policy-external</c> or scripted/random actions.
+        /// </summary>
+        public bool BenchMode;
     }
 
     private readonly Config _cfg;
@@ -501,7 +507,7 @@ public sealed partial class TrainingEnv
 
         // Wave 7 F9: train S12 ArrivalHold with the programmatic settle guard disabled so the raw policy
         // learns genuine braking & stillness; live play and --bench default to enabled (1) unless overridden.
-        if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold && _evalPolicy is null)
+        if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold && _evalPolicy is null && !_cfg.BenchMode)
             Cvars.Set("bot_neural_settle_guard", "0");
         else
             Cvars.Set("bot_neural_settle_guard", "1");
@@ -752,6 +758,8 @@ public sealed partial class TrainingEnv
 
     private void RetireWorld()
     {
+        // Flush per-agent settle-guard deltas BEFORE clearing/retiring agents on world switch.
+        FlushAllAgentGuardCounters();
         DetachCombatTelemetry();
         _combatTargets.Clear();
         _ctfRedField = null;
@@ -1012,9 +1020,12 @@ public sealed partial class TrainingEnv
 
         // A5: Inject occasional synthetic tactical signals in training so Tier-B tactical channels are never
         // zero-variance cliffs at deployment. Disabled during --policy evaluation to keep eval clean.
+        // Stage 6 and all pass-through stages (S1-S11) strictly force StopAtGoal = false so StopAtGoal[320]
+        // carries 100% clean stop-vs-passthrough semantics.
+        a.StopAtGoal = false;
+        a.ArrivalMode = ArrivalSemantic.PassThrough;
         if (_evalPolicy is null)
         {
-            a.StopAtGoal = _rng.NextDouble() < 0.15;
             if (_rng.NextDouble() < 0.20)
             {
                 float gvAngle = (float)(_rng.NextDouble() * Math.Tau);
@@ -1045,7 +1056,6 @@ public sealed partial class TrainingEnv
         }
         else
         {
-            a.StopAtGoal = false;
             a.GoalVelocity = Vector3.Zero;
             a.DangerStartStep = -1;
             a.DangerDuration = 0;
@@ -1160,6 +1170,7 @@ public sealed partial class TrainingEnv
         a.PrevViewYaw = a.Player.ViewAngles.Y;
         a.PrevViewPitch = a.Player.ViewAngles.X;
         a.GuardInterventionsAtStart = a.Brain.SettleGuardInterventions;
+        a.GuardEngagedThinksAtStart = a.Brain.SettleGuardEngagedThinks;
     }
 
     /// <summary>
@@ -1231,6 +1242,21 @@ public sealed partial class TrainingEnv
             a.RibbonPoints, a.RibbonHazards,
             out a.CorridorNear, out a.CorridorFar, out a.LastDistanceHere);
         a.HasPrecomputedRibbon = true;
+
+        // Inside the unobstructed local brake region, aim CorridorA/CorridorB directly at exact GoalPos
+        // so quantized navfield span centers do not pull a braking/settling bot off-center.
+        if (a.StopAtGoal)
+        {
+            Vector3 toGoal = a.Target - a.Player.Origin;
+            float horizDist = MathF.Sqrt(toGoal.X * toGoal.X + toGoal.Y * toGoal.Y);
+            float dz = MathF.Abs(toGoal.Z);
+            if (horizDist <= 256f && dz <= BotBrain.SettleMaxVerticalDelta
+                && HasLocalStopLos(a.Player.Origin, a.Target, _field))
+            {
+                a.CorridorNear = a.Target;
+                a.CorridorFar = a.Target;
+            }
+        }
     }
 
     private MoveIntent BuildIntent(Agent a)
@@ -1275,8 +1301,8 @@ public sealed partial class TrainingEnv
             DangerUrgency = dangerUrgency,
             DangerTimeToImpact = dangerTti,
             GoalVelocity = a.GoalVelocity,
-            StopAtGoal = a.StopAtGoal,
-            ArrivalMode = a.ArrivalMode,
+            StopAtGoal = _cfg.Stage == CourseGenerator.Stage.ArrivalHold && a.StopAtGoal,
+            ArrivalMode = _cfg.Stage == CourseGenerator.Stage.ArrivalHold ? a.ArrivalMode : ArrivalSemantic.PassThrough,
             NextRoute = a.NextDistance,
             WeaponCommitActive = a.Brain.IsWeaponCommitActive(now),
             PrecomputedRibbonPoints = a.HasPrecomputedRibbon ? a.RibbonPoints : null,
@@ -1319,21 +1345,43 @@ public sealed partial class TrainingEnv
             a.PrevOnGround = a.Player.OnGround;
             a.TickOrigins[0] = a.Player.Origin;
             a.TickOriginCount = 1;
+            a.HadMeasuredDwellTickThisStep = false;
+            a.DwellReachedTargetInStep = false;
+            a.DwellHPrev = a.DwellH;
             if (_evalPolicy is not null) continue;
             a.Loco.PendingExternalAction = ActionEncoding.Decode(actions.Slice(i * ActionEncoding.Size, ActionEncoding.Size));
         }
 
         // Step using the world's actual sys_ticrate (A2), guaranteeing exact 1 tick per Frame() call.
-        // Record per-physics-tick player origins so Stage 11 checkpoint sweeps never cut corners or teleports.
+        // Record per-physics-tick player origins (Stage 11 sweeps) and per-tick Stage 12 strict continuous calm.
         float tickSec = TickSeconds;
+        bool trackS12Dwell = _cfg.Stage == CourseGenerator.Stage.ArrivalHold;
+        Span<bool> s12WasInGrace = trackS12Dwell ? stackalloc bool[_agents.Count] : default;
+        Span<bool> s12PrevGround = trackS12Dwell ? stackalloc bool[_agents.Count] : default;
+
         for (int t = 0; t < _cfg.TicksPerStep; t++)
         {
+            if (trackS12Dwell)
+            {
+                for (int i = 0; i < _agents.Count; i++)
+                {
+                    Agent a = _agents[i];
+                    if (a.Done || a.Phase != HoldPhase.Dwell) continue;
+                    s12WasInGrace[i] = a.DwellGraceRemaining > 0f;
+                    s12PrevGround[i] = a.Player.OnGround;
+                }
+            }
+
             _world.Frame(tickSec);
+
             for (int i = 0; i < _agents.Count; i++)
             {
                 Agent a = _agents[i];
-                if (!a.Done && a.TickOriginCount < a.TickOrigins.Length)
+                if (a.Done) continue;
+                if (a.TickOriginCount < a.TickOrigins.Length)
                     a.TickOrigins[a.TickOriginCount++] = a.Player.Origin;
+                if (trackS12Dwell && a.Phase == HoldPhase.Dwell)
+                    UpdateStage12DwellTick(a, tickSec, s12WasInGrace[i], s12PrevGround[i]);
             }
         }
 

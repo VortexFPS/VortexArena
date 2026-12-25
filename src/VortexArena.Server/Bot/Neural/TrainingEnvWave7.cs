@@ -44,7 +44,8 @@ public sealed partial class TrainingEnv
         float DwellSpeedP95,
         float AngularJerkP95,
         double MoveReversalsPerSec,
-        long GuardInterventions,
+        long GuardSuppressedCount,
+        long GuardEngagedThinks,
         long DwellCompletions,
         long CombatShotsFired,
         long CombatHits,
@@ -54,7 +55,11 @@ public sealed partial class TrainingEnv
         long CircuitCheckpoints,
         long CircuitCompletions,
         float CheckpointSpeedRetention,
-        double TotalSimSeconds);
+        double TotalSimSeconds)
+    {
+        /// <summary>Backward-compatible alias for <see cref="GuardSuppressedCount"/>.</summary>
+        public long GuardInterventions => GuardSuppressedCount;
+    }
 
     private sealed class CombatTarget
     {
@@ -81,7 +86,7 @@ public sealed partial class TrainingEnv
         public bool PrevOnGround;
         public float PrevViewYaw;
         public float PrevViewPitch;
-        public bool HasPrevViewSample;
+        public int ViewSampleCount;
         public float PrevYawRate;
         public float PrevPitchRate;
         public float PrevYawAccel;
@@ -93,6 +98,7 @@ public sealed partial class TrainingEnv
         public bool HasPrevCrouch;
         public int LastReversalStep = -100;
         public long GuardInterventionsAtStart;
+        public long GuardEngagedThinksAtStart;
 
         // Shared arrival semantic for BuildWave7ScenarioIntent.
         public ArrivalSemantic ArrivalMode;
@@ -115,14 +121,16 @@ public sealed partial class TrainingEnv
         public int CtfStartTeamCaps;
         public int CtfStartPlayerCaps;
 
-        // S11 WaypointCircuits.
+        // S11 WaypointCircuits (timestamped ±250 ms pre/post checkpoint speed median tracking).
         public RoutePlan? Plan;
-        public readonly float[] RecentSpeedRing = new float[4];
+        public readonly float[] RecentSpeedTimes = new float[32];
+        public readonly float[] RecentSpeedValues = new float[32];
         public int RecentSpeedCount;
         public int RecentSpeedCursor;
-        public float PendingCkptPreSpeed;
-        public int PendingCkptPostRemaining;
-        public float PendingCkptPostSum;
+        public bool PendingCkptActive;
+        public float PendingCkptCrossTime;
+        public float PendingCkptPreMedian;
+        public readonly float[] PendingCkptPostValues = new float[32];
         public int PendingCkptPostCount;
 
         // S12 ArrivalHold.
@@ -133,9 +141,14 @@ public sealed partial class TrainingEnv
         public Vector3 ReleaseTarget;
         public NavDistanceField? ReleaseDistance;
         public float DwellDuration = 3f;
+        public float DwellCalmSpeedLimit = 12f;
+        public int S12Tier = 2;
         public float DwellGraceRemaining;
         public float DwellAccumulated;
-        public float DwellCalmRewardSeconds;
+        public float DwellH;
+        public float DwellHPrev;
+        public bool DwellReachedTargetInStep;
+        public bool HadMeasuredDwellTickThisStep;
         public bool DwellCompleted;
         public int DisplacementStep = -1;
         public bool DisplacementApplied;
@@ -149,7 +162,17 @@ public sealed partial class TrainingEnv
     private readonly List<float> _angularJerkSamples = new(2048);
     private long _moveReversals;
     private long _guardInterventions;
+    private long _guardEngagedThinks;
     private long _dwellCompletions;
+
+    // ---- Stage 12 training-only progressive calm ramp (rolling 100-attempt window per tier) ----
+    private const int S12RampWindowSize = 100;
+    private const int S12RampPromoteThreshold = 70;
+    private int _s12RampTier;
+    private readonly byte[] _s12RampWindow = new byte[S12RampWindowSize];
+    private int _s12RampWindowCount;
+    private int _s12RampWindowCursor;
+    private int _s12RampWindowSuccesses;
 
     private long _combatShotsFired;
     private long _combatHits;
@@ -196,6 +219,7 @@ public sealed partial class TrainingEnv
         _angularJerkSamples.Clear();
         _moveReversals = 0;
         _guardInterventions = 0;
+        _guardEngagedThinks = 0;
         _dwellCompletions = 0;
         _combatShotsFired = 0;
         _combatHits = 0;
@@ -207,15 +231,41 @@ public sealed partial class TrainingEnv
         _ckptSpeedRetentionSum = 0;
         _ckptSpeedRetentionCount = 0;
         for (int i = 0; i < _agents.Count; i++)
+        {
+            if (_agents[i].Brain is null) continue;
             _agents[i].GuardInterventionsAtStart = _agents[i].Brain.SettleGuardInterventions;
+            _agents[i].GuardEngagedThinksAtStart = _agents[i].Brain.SettleGuardEngagedThinks;
+        }
+    }
+
+    private void FlushAgentGuardCounters(Agent a)
+    {
+        if (a.Brain is null) return;
+        long supDelta = Math.Max(0, a.Brain.SettleGuardInterventions - a.GuardInterventionsAtStart);
+        long engDelta = Math.Max(0, a.Brain.SettleGuardEngagedThinks - a.GuardEngagedThinksAtStart);
+        _guardInterventions += supDelta;
+        _guardEngagedThinks += engDelta;
+        a.GuardInterventionsAtStart = a.Brain.SettleGuardInterventions;
+        a.GuardEngagedThinksAtStart = a.Brain.SettleGuardEngagedThinks;
+    }
+
+    private void FlushAllAgentGuardCounters()
+    {
+        for (int i = 0; i < _agents.Count; i++)
+            FlushAgentGuardCounters(_agents[i]);
     }
 
     /// <summary>Snapshot cumulative smoothness, combat, CTF, and circuit telemetry.</summary>
     public TelemetrySnapshot GetTelemetry()
     {
-        long liveGuardDelta = 0;
+        long liveSupDelta = 0;
+        long liveEngDelta = 0;
         for (int i = 0; i < _agents.Count; i++)
-            liveGuardDelta += Math.Max(0, _agents[i].Brain.SettleGuardInterventions - _agents[i].GuardInterventionsAtStart);
+        {
+            if (_agents[i].Brain is null) continue;
+            liveSupDelta += Math.Max(0, _agents[i].Brain.SettleGuardInterventions - _agents[i].GuardInterventionsAtStart);
+            liveEngDelta += Math.Max(0, _agents[i].Brain.SettleGuardEngagedThinks - _agents[i].GuardEngagedThinksAtStart);
+        }
 
         return new TelemetrySnapshot(
             DwellTakeoffs: _dwellTakeoffs,
@@ -223,7 +273,8 @@ public sealed partial class TrainingEnv
             DwellSpeedP95: Percentile(_dwellSpeedSamples, 0.95f),
             AngularJerkP95: Percentile(_angularJerkSamples, 0.95f),
             MoveReversalsPerSec: _totalSimSeconds > 1e-6 ? _moveReversals / _totalSimSeconds : 0.0,
-            GuardInterventions: _guardInterventions + liveGuardDelta,
+            GuardSuppressedCount: _guardInterventions + liveSupDelta,
+            GuardEngagedThinks: _guardEngagedThinks + liveEngDelta,
             DwellCompletions: _dwellCompletions,
             CombatShotsFired: _combatShotsFired,
             CombatHits: _combatHits,
@@ -236,6 +287,51 @@ public sealed partial class TrainingEnv
                 ? (float)(_ckptSpeedRetentionSum / _ckptSpeedRetentionCount)
                 : 0f,
             TotalSimSeconds: _totalSimSeconds);
+    }
+
+    /// <summary>True when Stage 12's training-only progressive calm ramp is enabled.</summary>
+    private bool IsS12RampEnabled()
+        => _evalPolicy is null && !_cfg.BenchMode && ReadTrainingCvar("bot_neural_s12_ramp", 1f) != 0f;
+
+    /// <summary>Current effective Stage 12 calm ramp tier (0, 1, or 2; always 2 in eval/bench or when ramp=0).</summary>
+    public int S12RampTier => IsS12RampEnabled() ? _s12RampTier : 2;
+
+    /// <summary>Rolling-window sample count for the active Stage 12 calm ramp tier (for tests).</summary>
+    public int S12RampWindowCount => _s12RampWindowCount;
+
+    /// <summary>Rolling-window raw dwell completions for the active Stage 12 calm ramp tier (for tests).</summary>
+    public int S12RampWindowSuccesses => _s12RampWindowSuccesses;
+
+    private void RecordS12RampAttempt(bool rawDwellCompleted)
+    {
+        if (!IsS12RampEnabled() || _s12RampTier >= 2)
+            return;
+
+        byte val = (byte)(rawDwellCompleted ? 1 : 0);
+        if (_s12RampWindowCount < S12RampWindowSize)
+        {
+            _s12RampWindow[_s12RampWindowCursor] = val;
+            _s12RampWindowSuccesses += val;
+            _s12RampWindowCount++;
+            _s12RampWindowCursor = (_s12RampWindowCursor + 1) % S12RampWindowSize;
+        }
+        else
+        {
+            _s12RampWindowSuccesses -= _s12RampWindow[_s12RampWindowCursor];
+            _s12RampWindow[_s12RampWindowCursor] = val;
+            _s12RampWindowSuccesses += val;
+            _s12RampWindowCursor = (_s12RampWindowCursor + 1) % S12RampWindowSize;
+        }
+
+        if (_s12RampWindowCount >= S12RampWindowSize && _s12RampWindowSuccesses >= S12RampPromoteThreshold)
+        {
+            _s12RampTier++;
+            Array.Clear(_s12RampWindow);
+            _s12RampWindowCount = 0;
+            _s12RampWindowCursor = 0;
+            _s12RampWindowSuccesses = 0;
+            Log?.Invoke($"[s12-ramp] promoted to tier {_s12RampTier}");
+        }
     }
 
     /// <summary>Current circuit checkpoint cursor for agent <paramref name="index"/> (for tests).</summary>
@@ -255,6 +351,27 @@ public sealed partial class TrainingEnv
 
     /// <summary>Configured Stage 12 dwell duration (seconds) for agent <paramref name="index"/> (for tests).</summary>
     public float AgentDwellDuration(int index) => _agents[index].DwellDuration;
+
+    /// <summary>Configured Stage 12 calm horizontal speed limit (qu/s) for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentDwellCalmSpeedLimit(int index) => _agents[index].DwellCalmSpeedLimit;
+
+    /// <summary>Stage 12 episode dwell high-water mark H in [0, 1] for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentDwellHighWater(int index) => _agents[index].DwellH;
+
+    /// <summary>Stage 12 remaining dwell grace window (seconds) for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentDwellGraceRemaining(int index) => _agents[index].DwellGraceRemaining;
+
+    /// <summary>Stage 12 release target for agent <paramref name="index"/> (for tests).</summary>
+    public Vector3 AgentReleaseTarget(int index) => _agents[index].ReleaseTarget;
+
+    /// <summary>Current StopAtGoal flag for agent <paramref name="index"/> (for tests).</summary>
+    public bool AgentStopAtGoal(int index) => _agents[index].StopAtGoal;
+
+    /// <summary>Current urgency for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentUrgency(int index) => _agents[index].Urgency;
+
+    /// <summary>Current corridor near/far targets for agent <paramref name="index"/> (for tests).</summary>
+    public (Vector3 Near, Vector3 Far) AgentCorridor(int index) => (_agents[index].CorridorNear, _agents[index].CorridorFar);
 
     /// <summary>Whether agent <paramref name="index"/> has picked up the enemy flag in S10 (for tests).</summary>
     public bool AgentCtfPickedUp(int index) => _agents[index].CtfPickedUp;
@@ -359,15 +476,10 @@ public sealed partial class TrainingEnv
 
     private void ResetWave7AgentTracking(Agent a)
     {
-        // Flush any accumulated guard interventions before resetting the baseline counter.
-        if (a.Brain is not null)
-        {
-            long delta = Math.Max(0, a.Brain.SettleGuardInterventions - a.GuardInterventionsAtStart);
-            _guardInterventions += delta;
-            a.GuardInterventionsAtStart = a.Brain.SettleGuardInterventions;
-        }
+        // Flush any accumulated guard counters before resetting baseline snapshots.
+        FlushAgentGuardCounters(a);
 
-        a.HasPrevViewSample = false;
+        a.ViewSampleCount = 0;
         a.PrevYawRate = 0f;
         a.PrevPitchRate = 0f;
         a.PrevYawAccel = 0f;
@@ -381,9 +493,9 @@ public sealed partial class TrainingEnv
         a.Plan = null;
         a.RecentSpeedCount = 0;
         a.RecentSpeedCursor = 0;
-        a.PendingCkptPreSpeed = 0f;
-        a.PendingCkptPostRemaining = 0;
-        a.PendingCkptPostSum = 0f;
+        a.PendingCkptActive = false;
+        a.PendingCkptCrossTime = 0f;
+        a.PendingCkptPreMedian = 0f;
         a.PendingCkptPostCount = 0;
         a.CtfPickedUp = false;
         a.CtfIsCarrying = false;
@@ -393,7 +505,10 @@ public sealed partial class TrainingEnv
         a.Phase = HoldPhase.Approach;
         a.DwellCompleted = false;
         a.DwellAccumulated = 0f;
-        a.DwellCalmRewardSeconds = 0f;
+        a.DwellH = 0f;
+        a.DwellHPrev = 0f;
+        a.DwellReachedTargetInStep = false;
+        a.HadMeasuredDwellTickThisStep = false;
         a.DwellGraceRemaining = 0.35f;
         a.DisplacementApplied = false;
         a.DisplacementStep = -1;
@@ -862,7 +977,7 @@ public sealed partial class TrainingEnv
         a.Target = enemyFlag.HomeOrigin;
         a.Distance = a.CtfEnemyField;
         a.NextDistance = a.CtfHomeField; // Composite cross-leg lookahead into the return leg!
-        a.WeaponPermit = true;
+        a.WeaponPermit = _rng.NextDouble() < _cfg.WeaponChance;
         a.PermitFlipStep = -1;
         a.Urgency = _evalPolicy is null ? 0.85f + (float)_rng.NextDouble() * 0.15f : 1f;
         a.ArrivalMode = ArrivalSemantic.PassThrough;
@@ -1095,6 +1210,90 @@ public sealed partial class TrainingEnv
 
     // ---- S12 ArrivalHold ----
 
+    private bool TryValidateS12Anchor(NavField field, Vector3 raw, out Vector3 settled)
+    {
+        settled = raw;
+        Vector3 probe = raw;
+        if (field.TrySampleBelow(raw + new Vector3(0f, 0f, 48f), out FloorSpan span))
+            probe = new Vector3(raw.X, raw.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+
+        if (Api.Services is not null)
+        {
+            if (!TryValidatePlayerHullAndFloor(probe, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
+                    null, out settled))
+            {
+                if (!TryValidatePlayerHullAndFloor(raw, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
+                        null, out settled))
+                    return false;
+            }
+        }
+        else
+        {
+            settled = probe;
+        }
+
+        if (!field.TrySampleBelow(settled, out FloorSpan under))
+            return false;
+        NavContent content = (NavContent)under.Content;
+        if ((content & NavContent.Standable) == 0
+            || (content & (NavContent.Harmful | NavContent.Lethal | NavContent.Void)) != 0)
+            return false;
+
+        return true;
+    }
+
+    private bool TryFindValidatedS12Release(MapCourseSource.PreparedMap map, Vector3 settledStop, Vector3 settledSpawn,
+        out Vector3 releaseTarget, out NavDistanceField? releaseDist)
+    {
+        releaseTarget = Vector3.Zero;
+        releaseDist = null;
+        int anchorCount = map.Anchors.Count;
+
+        // 1. Preferred randomized release target in [500..1800 qu] from settledStop.
+        for (int attempt = 0; attempt < 24 && anchorCount > 0; attempt++)
+        {
+            Vector3 rawCand = map.Anchors[_rng.Next(anchorCount)];
+            if (!TryValidateS12Anchor(map.Field, rawCand, out Vector3 cand)) continue;
+            if (!MapCourseSource.TargetIsTouchable(map.Field, cand)) continue;
+            NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, cand);
+            float d = df.DistanceAt(settledStop);
+            if (d >= 500f && d <= 1800f && d < NavDistanceField.Unreachable)
+            {
+                releaseTarget = cand;
+                releaseDist = df;
+                return true;
+            }
+        }
+
+        // 2. Fallback: return to the validated spawn point if finitely reachable from settledStop.
+        NavDistanceField spawnDf = _mapSource!.GetOrBuildCachedDistanceField(map.Field, settledSpawn);
+        if (spawnDf.DistanceAt(settledStop) < NavDistanceField.Unreachable
+            && (settledSpawn - settledStop).LengthSquared() >= 192f * 192f)
+        {
+            releaseTarget = settledSpawn;
+            releaseDist = spawnDf;
+            return true;
+        }
+
+        // 3. Deterministic scan of all anchors for any hull-validated, touchable, finite release target.
+        for (int ai = 0; ai < anchorCount; ai++)
+        {
+            Vector3 rawCand = map.Anchors[ai];
+            if ((rawCand - settledStop).LengthSquared() < 256f * 256f) continue;
+            if (!TryValidateS12Anchor(map.Field, rawCand, out Vector3 cand)) continue;
+            if (!MapCourseSource.TargetIsTouchable(map.Field, cand)) continue;
+            NavDistanceField df = _mapSource.GetOrBuildCachedDistanceField(map.Field, cand);
+            if (df.DistanceAt(settledStop) < NavDistanceField.Unreachable)
+            {
+                releaseTarget = cand;
+                releaseDist = df;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private void SetupStage12ArrivalHoldAgent(Agent a, bool useSharedEpisodeRoute)
     {
         MapCourseSource.PreparedMap map = _currentMap!;
@@ -1104,87 +1303,27 @@ public sealed partial class TrainingEnv
         Vector3 bestRelease = Vector3.Zero;
         NavDistanceField? bestReleaseDist = null;
 
-        // Validate stop post with real player-hull + solid-floor collision AND verify a finite release
-        // return route from the settled stop origin (Astra #1, #2). Redraw up to 16 times if invalid.
+        // Validate spawn and stop post with real player-hull + solid standable non-harmful floor AND
+        // verify a finite release route from the settled stop origin. Redraw up to 16 times if invalid.
         for (int routeAttempt = 0; routeAttempt < 16; routeAttempt++)
         {
-            (Vector3 spawn, Vector3 stopTarget, NavDistanceField stopDist) = DrawAgentRoute(
+            (Vector3 rawSpawn, Vector3 rawStop, _) = DrawAgentRoute(
                 a.Index, useSharedEpisodeRoute && routeAttempt == 0, a.DistBuffer, a.NextBuffer);
 
-            Vector3 settledStop = stopTarget;
-            if (Api.Services is not null)
-            {
-                Vector3 probe = stopTarget;
-                if (map.Field.TrySampleBelow(stopTarget + new Vector3(0f, 0f, 48f), out FloorSpan span))
-                    probe = new Vector3(stopTarget.X, stopTarget.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
-                if (!TryValidatePlayerHullAndFloor(probe, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
-                        null, out settledStop))
-                {
-                    if (!TryValidatePlayerHullAndFloor(stopTarget, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
-                            null, out settledStop))
-                        continue;
-                }
-                // Reject stop posts on harmful surfaces.
-                if (map.Field.TrySampleBelow(settledStop + new Vector3(0f, 0f, 16f), out FloorSpan stopUnder)
-                    && ((NavContent)stopUnder.Content & NavContent.Harmful) != 0)
-                    continue;
-            }
-            else if (map.Field.TrySampleBelow(stopTarget + new Vector3(0f, 0f, 48f), out FloorSpan span))
-            {
-                settledStop = new Vector3(stopTarget.X, stopTarget.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
-            }
+            if (!TryValidateS12Anchor(map.Field, rawSpawn, out Vector3 settledSpawn))
+                continue;
+            if (!TryValidateS12Anchor(map.Field, rawStop, out Vector3 settledStop))
+                continue;
 
             NavDistanceField settledStopDist = _mapSource!.GetOrBuildCachedDistanceField(map.Field, settledStop);
-            if (settledStopDist.DistanceAt(spawn) >= NavDistanceField.Unreachable)
+            if (settledStopDist.DistanceAt(settledSpawn) >= NavDistanceField.Unreachable)
                 continue;
 
-            // Find a verified finite release target from the settled stop origin (prefer 500..1800 qu,
-            // fallback to any finite reachable anchor or spawn — NEVER accept Unreachable).
-            Vector3 releaseTarget = Vector3.Zero;
-            NavDistanceField? releaseDist = null;
-            for (int attempt = 0; attempt < 24; attempt++)
-            {
-                Vector3 cand = map.Anchors[_rng.Next(map.Anchors.Count)];
-                if (!MapCourseSource.TargetIsTouchable(map.Field, cand)) continue;
-                NavDistanceField df = _mapSource.GetOrBuildCachedDistanceField(map.Field, cand);
-                float d = df.DistanceAt(settledStop);
-                if (d >= 500f && d <= 1800f && d < NavDistanceField.Unreachable)
-                {
-                    releaseTarget = cand;
-                    releaseDist = df;
-                    break;
-                }
-            }
-            if (releaseDist is null)
-            {
-                NavDistanceField spawnDf = _mapSource.GetOrBuildCachedDistanceField(map.Field, spawn);
-                if (spawnDf.DistanceAt(settledStop) < NavDistanceField.Unreachable)
-                {
-                    releaseTarget = spawn;
-                    releaseDist = spawnDf;
-                }
-                else
-                {
-                    // Scan anchors for any finite reachable release target from settledStop.
-                    for (int ai = 0; ai < map.Anchors.Count; ai++)
-                    {
-                        Vector3 cand = map.Anchors[ai];
-                        if ((cand - settledStop).LengthSquared() < 256f * 256f) continue;
-                        NavDistanceField df = _mapSource.GetOrBuildCachedDistanceField(map.Field, cand);
-                        if (df.DistanceAt(settledStop) < NavDistanceField.Unreachable)
-                        {
-                            releaseTarget = cand;
-                            releaseDist = df;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (releaseDist is null)
+            if (!TryFindValidatedS12Release(map, settledStop, settledSpawn, out Vector3 releaseTarget, out NavDistanceField? releaseDist)
+                || releaseDist is null)
                 continue;
 
-            bestSpawn = spawn;
+            bestSpawn = settledSpawn;
             bestStop = settledStop;
             bestStopDist = settledStopDist;
             bestRelease = releaseTarget;
@@ -1192,16 +1331,50 @@ public sealed partial class TrainingEnv
             break;
         }
 
-        if (bestStopDist is null || bestReleaseDist is null)
+        // Deterministic validated scan across map anchors before failing closed (NEVER accept an unchecked route!).
+        if ((bestStopDist is null || bestReleaseDist is null) && map.Anchors.Count >= 2)
         {
-            (Vector3 spawn, Vector3 stopTarget, NavDistanceField stopDist) = DrawAgentRoute(
-                a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
-            bestSpawn = spawn;
-            bestStop = stopTarget;
-            bestStopDist = stopDist;
-            bestRelease = spawn;
-            bestReleaseDist = _mapSource!.GetOrBuildCachedDistanceField(map.Field, spawn);
+            int n = map.Anchors.Count;
+            int offset = _rng.Next(n);
+            for (int si = 0; si < n && bestStopDist is null; si++)
+            {
+                if (!TryValidateS12Anchor(map.Field, map.Anchors[(offset + si) % n], out Vector3 settledStop))
+                    continue;
+                NavDistanceField stopDf = _mapSource!.GetOrBuildCachedDistanceField(map.Field, settledStop);
+                if (stopDf.ReachedSpans < 32) continue;
+
+                for (int pi = 0; pi < n; pi++)
+                {
+                    if (!TryValidateS12Anchor(map.Field, map.Anchors[(offset + pi) % n], out Vector3 settledSpawn))
+                        continue;
+                    float d = stopDf.DistanceAt(settledSpawn);
+                    if (d < 200f || d >= NavDistanceField.Unreachable) continue;
+                    if (!TryFindValidatedS12Release(map, settledStop, settledSpawn, out Vector3 releaseTarget, out NavDistanceField? releaseDist)
+                        || releaseDist is null)
+                        continue;
+
+                    bestSpawn = settledSpawn;
+                    bestStop = settledStop;
+                    bestStopDist = stopDf;
+                    bestRelease = releaseTarget;
+                    bestReleaseDist = releaseDist;
+                    break;
+                }
+            }
         }
+
+        if (bestStopDist is null || bestReleaseDist is null)
+            throw new InvalidOperationException(
+                $"Stage 12 ArrivalHold failed to find a hull-validated stop and finite release route on map '{map.Name}'");
+
+        int tier = IsS12RampEnabled() ? _s12RampTier : 2;
+        a.S12Tier = tier;
+        (a.DwellCalmSpeedLimit, a.DwellDuration) = tier switch
+        {
+            0 => (64f, 0.25f),
+            1 => (32f, 1.0f),
+            _ => (12f, 3.0f),
+        };
 
         a.Spawn = bestSpawn;
         a.StopTarget = bestStop;
@@ -1217,13 +1390,15 @@ public sealed partial class TrainingEnv
         a.Urgency = a.ApproachUrgency;
         a.StopAtGoal = true;
         a.ArrivalMode = ArrivalSemantic.Stop;
-        a.DwellDuration = _evalPolicy is null ? 2.0f + (float)_rng.NextDouble() * 3.0f : 3.0f;
         a.DwellGraceRemaining = 0.35f;
         a.DwellAccumulated = 0f;
-        a.DwellCalmRewardSeconds = 0f;
+        a.DwellH = 0f;
+        a.DwellHPrev = 0f;
+        a.DwellReachedTargetInStep = false;
+        a.HadMeasuredDwellTickThisStep = false;
         a.DwellCompleted = false;
         a.DisplacementApplied = false;
-        a.DisplacementStep = _evalPolicy is null && _rng.NextDouble() < 0.25 ? 1 : -1;
+        a.DisplacementStep = _evalPolicy is null && tier == 2 && _rng.NextDouble() < 0.25 ? 1 : -1;
 
         a.WeaponPermit = _rng.NextDouble() < 0.5;
         a.PermitFlipStep = -1;
@@ -1712,6 +1887,7 @@ public sealed partial class TrainingEnv
         if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
         {
             intent.GoalEntity = a.CtfIsCarrying ? a.CtfHomeFlag?.Entity : a.CtfEnemyFlag?.Entity;
+            intent.WeaponMovementAllowed = intent.WeaponMovementAllowed && a.WeaponPermit;
         }
         else if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
         {
@@ -1772,55 +1948,67 @@ public sealed partial class TrainingEnv
     // Smoothness telemetry recording (all stages)
     // =============================================================================================
 
+    private const float CheckpointSpeedWindowSeconds = 0.25f;
+
     private void RecordStepSmoothness(Agent a)
     {
         Player p = a.Player;
+        float now = _world.Time;
         float stepDt = MathF.Max(1e-4f, TickSeconds * _cfg.TicksPerStep);
         float horizSpeed = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Y * p.Velocity.Y);
 
-        // Record speed ring for M4 checkpoint continuity.
-        a.RecentSpeedRing[a.RecentSpeedCursor] = horizSpeed;
-        a.RecentSpeedCursor = (a.RecentSpeedCursor + 1) % a.RecentSpeedRing.Length;
-        if (a.RecentSpeedCount < a.RecentSpeedRing.Length) a.RecentSpeedCount++;
-
-        if (a.PendingCkptPostRemaining > 0)
+        // Timestamped ±250 ms checkpoint speed continuity tracking (M4, excluding the crossing sample itself).
+        if (a.PendingCkptActive && now > a.PendingCkptCrossTime + 1e-5f)
         {
-            a.PendingCkptPostSum += horizSpeed;
-            a.PendingCkptPostCount++;
-            a.PendingCkptPostRemaining--;
-            if (a.PendingCkptPostRemaining == 0 && a.PendingCkptPreSpeed > 30f && a.PendingCkptPostCount > 0)
+            float elapsedSinceCross = now - a.PendingCkptCrossTime;
+            if (elapsedSinceCross <= CheckpointSpeedWindowSeconds + 1e-4f)
             {
-                float postMean = a.PendingCkptPostSum / a.PendingCkptPostCount;
-                _ckptSpeedRetentionSum += Math.Clamp(postMean / a.PendingCkptPreSpeed, 0f, 2f);
-                _ckptSpeedRetentionCount++;
+                if (a.PendingCkptPostCount < a.PendingCkptPostValues.Length)
+                    a.PendingCkptPostValues[a.PendingCkptPostCount++] = horizSpeed;
             }
+            if (elapsedSinceCross >= CheckpointSpeedWindowSeconds - 1e-4f)
+                FinalizePendingCheckpointPostWindow(a);
         }
 
-        // Unwrapped rendered angular jerk (M2), measured using real elapsed time.
+        a.RecentSpeedTimes[a.RecentSpeedCursor] = now;
+        a.RecentSpeedValues[a.RecentSpeedCursor] = horizSpeed;
+        a.RecentSpeedCursor = (a.RecentSpeedCursor + 1) % a.RecentSpeedValues.Length;
+        if (a.RecentSpeedCount < a.RecentSpeedValues.Length) a.RecentSpeedCount++;
+
+        // Unwrapped rendered angular jerk (M2, deg/s^3), measured using real elapsed time with final / stepDt.
         float yaw = p.ViewAngles.Y;
         float pitch = p.ViewAngles.X;
-        if (a.HasPrevViewSample)
+        if (a.ViewSampleCount >= 1)
         {
             float dyaw = WrapAngleDelta(yaw - a.PrevViewYaw);
             float dpitch = pitch - a.PrevViewPitch;
             float yawRate = dyaw / stepDt;
             float pitchRate = dpitch / stepDt;
-            float yawAccel = (yawRate - a.PrevYawRate) / stepDt;
-            float pitchAccel = (pitchRate - a.PrevPitchRate) / stepDt;
-            float jerkMag = MathF.Sqrt(
-                (yawAccel - a.PrevYawAccel) * (yawAccel - a.PrevYawAccel)
-                + (pitchAccel - a.PrevPitchAccel) * (pitchAccel - a.PrevPitchAccel));
-            // Exclude expert-owned combat camera turns from neural angular jerk metric (Astra §5).
-            if (a.Brain.LastControlMode != NeuralControlMode.CombatTracking && _angularJerkSamples.Count < MaxTelemetrySamples)
-                _angularJerkSamples.Add(jerkMag);
-            a.PrevYawAccel = yawAccel;
-            a.PrevPitchAccel = pitchAccel;
+            if (a.ViewSampleCount >= 2)
+            {
+                float yawAccel = (yawRate - a.PrevYawRate) / stepDt;
+                float pitchAccel = (pitchRate - a.PrevPitchRate) / stepDt;
+                if (a.ViewSampleCount >= 3)
+                {
+                    float yawJerk = (yawAccel - a.PrevYawAccel) / stepDt;
+                    float pitchJerk = (pitchAccel - a.PrevPitchAccel) / stepDt;
+                    float jerkMag = MathF.Sqrt(yawJerk * yawJerk + pitchJerk * pitchJerk);
+                    // Exclude expert-owned combat camera turns from neural angular jerk metric (Astra §5).
+                    if (a.Brain.LastControlMode != NeuralControlMode.CombatTracking
+                        && _angularJerkSamples.Count < MaxTelemetrySamples)
+                    {
+                        _angularJerkSamples.Add(jerkMag);
+                    }
+                }
+                a.PrevYawAccel = yawAccel;
+                a.PrevPitchAccel = pitchAccel;
+            }
             a.PrevYawRate = yawRate;
             a.PrevPitchRate = pitchRate;
         }
         a.PrevViewYaw = yaw;
         a.PrevViewPitch = pitch;
-        a.HasPrevViewSample = true;
+        if (a.ViewSampleCount < 3) a.ViewSampleCount++;
 
         // Movement chatter / reversals (M1).
         NeuralAction act = a.Loco.LastAction;
@@ -1831,17 +2019,18 @@ public sealed partial class TrainingEnv
                 _moveReversals++;
         }
 
-        // Dwell telemetry (M3 / S12).
-        bool inMeasuredDwell = _cfg.Stage == CourseGenerator.Stage.ArrivalHold
-            && a.Phase == HoldPhase.Dwell
-            && a.DwellGraceRemaining <= 0f;
-        if (inMeasuredDwell)
+        // Dwell speed sample at decision rate (M3 / S12). _dwellSeconds and _dwellTakeoffs are tracked per-tick
+        // inside the physics tick loop only while post-grace inside the stop zone (<= 64 qu, |dz| <= 48 qu).
+        if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold && a.HadMeasuredDwellTickThisStep)
         {
-            _dwellSeconds += stepDt;
-            if (_dwellSpeedSamples.Count < MaxTelemetrySamples)
+            Vector3 toStop = a.StopTarget - p.Origin;
+            float horizDist = MathF.Sqrt(toStop.X * toStop.X + toStop.Y * toStop.Y);
+            float dz = MathF.Abs(toStop.Z);
+            if (horizDist <= BotBrain.SettleExitRadius && dz <= BotBrain.SettleMaxVerticalDelta
+                && _dwellSpeedSamples.Count < MaxTelemetrySamples)
+            {
                 _dwellSpeedSamples.Add(horizSpeed);
-            if (a.PrevOnGround && !p.OnGround)
-                _dwellTakeoffs++;
+            }
         }
     }
 
@@ -1854,11 +2043,45 @@ public sealed partial class TrainingEnv
         terminal = false;
         truncatedOut = false;
         Player p = a.Player;
+
+        // Dispatch Stage 12 ArrivalHold BEFORE EvaluateWave7Reward's additive progress, time, damage, or
+        // extra smoothness penalties while preserving action/position/health history updates intact.
+        if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
+        {
+            float s12Potential = Potential(a, p.Origin);
+            a.PrevPotential = s12Potential;
+            if (s12Potential < a.BestPotential) { a.BestPotential = s12Potential; a.BestStep = a.Step; }
+            if (a.Step <= 1 || a.Step - a.RecentAnchorStep >= StuckAnchorPeriod)
+            {
+                a.RecentAnchor = p.Origin;
+                a.RecentAnchorStep = a.Step;
+            }
+            a.PrevHealth = Vitality(p);
+
+            NeuralAction s12Act = a.Loco.LastAction;
+            if (a.HasPrevAction)
+            {
+                float moveDot = s12Act.MoveForward * a.PrevMoveForward + s12Act.MoveRight * a.PrevMoveRight;
+                if (moveDot < -0.5f)
+                    a.LastReversalStep = a.Step;
+            }
+            a.PrevCrouch = s12Act.Crouch;
+            a.HasPrevCrouch = true;
+            a.HasPrevNeuralAccel = false;
+            a.PrevYawDelta = s12Act.YawDelta;
+            a.PrevPitchDelta = s12Act.PitchDelta;
+            a.PrevMoveForward = s12Act.MoveForward;
+            a.PrevMoveRight = s12Act.MoveRight;
+            a.HasPrevAction = true;
+
+            return EvaluateStage12ArrivalHold(a, out terminal, out truncatedOut);
+        }
+
         float stepDt = MathF.Max(1e-4f, TickSeconds * _cfg.TicksPerStep);
         float dtScale = stepDt / ReferenceDecisionDt;
         float r = 0f;
 
-        bool inDwell = _cfg.Stage == CourseGenerator.Stage.ArrivalHold && a.Phase == HoldPhase.Dwell;
+        bool inDwell = false;
 
         // --- route progress (outside Dwell hold) ---
         float potential = Potential(a, p.Origin);
@@ -1991,11 +2214,6 @@ public sealed partial class TrainingEnv
 
             case CourseGenerator.Stage.WaypointCircuits:
                 r += EvaluateStage11Circuit(a, out terminal);
-                if (terminal) return r;
-                break;
-
-            case CourseGenerator.Stage.ArrivalHold:
-                r += EvaluateStage12ArrivalHold(a, stepDt, dtScale, horizSpeed, turnNorm, out terminal);
                 if (terminal) return r;
                 break;
         }
@@ -2208,15 +2426,18 @@ public sealed partial class TrainingEnv
 
         _circuitCheckpoints++;
 
-        // Record pre-checkpoint median/mean speed for M4 speed retention measurement.
-        float preSpeed = MeanRecentSpeed(a);
+        // Record timestamped [-250 ms, 0) pre-checkpoint speed median (excluding crossing sample itself).
+        float crossTime = _world.Time;
+        if (a.PendingCkptActive && a.PendingCkptPostCount > 0)
+            FinalizePendingCheckpointPostWindow(a);
+        float preMedian = MedianPreCheckpointSpeed(a, crossTime);
 
         if (a.Plan.Advance())
         {
-            // Intermediate checkpoint: arm post-checkpoint speed window, award +2 once, SnapGoal to next leg!
-            a.PendingCkptPreSpeed = preSpeed;
-            a.PendingCkptPostRemaining = 4;
-            a.PendingCkptPostSum = 0f;
+            // Intermediate checkpoint: arm (0, +250 ms] post-checkpoint speed window, award +2 once, SnapGoal to next leg!
+            a.PendingCkptActive = preMedian > 30f;
+            a.PendingCkptCrossTime = crossTime;
+            a.PendingCkptPreMedian = preMedian;
             a.PendingCkptPostCount = 0;
 
             RouteLeg next = a.Plan.Current;
@@ -2237,9 +2458,43 @@ public sealed partial class TrainingEnv
     }
 
     /// <summary>
+    /// Check unobstructed local stop-zone visibility (origin or eye LOS Fraction &gt;= 0.99) and a valid
+    /// standable non-harmful floor span below <paramref name="origin"/> when <paramref name="field"/> is present.
+    /// Shared by Stage 12 bounded reward/calm tracking and local brake-region corridor alignment.
+    /// </summary>
+    public static bool HasLocalStopLos(Vector3 origin, Vector3 stopTarget, NavField? field)
+    {
+        if (field is not null)
+        {
+            if (!field.TrySampleBelow(origin, out FloorSpan under))
+                return false;
+            NavContent content = (NavContent)under.Content;
+            if ((content & NavContent.Standable) == 0
+                || (content & (NavContent.Harmful | NavContent.Lethal | NavContent.Void)) != 0)
+                return false;
+        }
+
+        if (Api.Services is null)
+            return true;
+
+        if ((stopTarget - origin).LengthSquared() <= 4f)
+            return true;
+
+        TraceResult trOrigin = Api.Trace.Trace(origin, Vector3.Zero, Vector3.Zero, stopTarget, MoveFilter.NoMonsters, null);
+        if (!trOrigin.StartSolid && !trOrigin.AllSolid && trOrigin.Fraction >= 0.99f)
+            return true;
+
+        Vector3 eyeOffset = new(0f, 0f, 24f);
+        TraceResult trEye = Api.Trace.Trace(origin + eyeOffset, Vector3.Zero, Vector3.Zero,
+            stopTarget + eyeOffset, MoveFilter.NoMonsters, null);
+        return !trEye.StartSolid && !trEye.AllSolid && trEye.Fraction >= 0.99f;
+    }
+
+    /// <summary>
     /// Probe up to 8 horizontal angles (45 deg steps) with a 160 qu player-hull sweep and downward floor
-    /// checks (<c>Fraction &lt; 1 &amp;&amp; PlaneNormal.Z &gt; 0.7</c>) so Stage 12's 200 qu/s displacement
-    /// impulse never pushes the bot off a ledge, into a wall, or into void/hazards (Finding #7).
+    /// checks (<c>Fraction &lt; 1 &amp;&amp; PlaneNormal.Z &gt; 0.7</c>) across [24..160] including exact endpoint 160 qu,
+    /// rejecting missing or non-standable/harmful navfield spans so Stage 12's 200 qu/s displacement
+    /// impulse never pushes the bot off a ledge, into a wall, or into void/hazards.
     /// </summary>
     public static bool TryFindSafeDisplacementDirection(Player p, NavField? field, float baseAngle,
         out Vector3 safeDir)
@@ -2253,6 +2508,8 @@ public sealed partial class TrainingEnv
         Vector3 start = p.Origin + new Vector3(0f, 0f, 16f);
 
         const float probeDist = 160f;
+        ReadOnlySpan<float> sampleDists = stackalloc float[] { 24f, 48f, 72f, 96f, 120f, 144f, 160f };
+
         for (int k = 0; k < 8; k++)
         {
             float ang = baseAngle + k * (MathF.PI * 0.25f);
@@ -2263,13 +2520,11 @@ public sealed partial class TrainingEnv
             if (horizTr.StartSolid || horizTr.AllSolid || horizTr.Fraction < 0.99f)
                 continue;
 
-            // Verify continuous solid standable non-harmful floor along the ENTIRE [0..160] path in
-            // 24-qu increments so narrow pits/gaps inside the first 80 qu cannot be stepped over (Astra #3).
+            // Verify continuous solid standable non-harmful floor along [24..160] including exact 160 qu.
             bool floorOk = true;
-            for (float d = 24f; d <= probeDist + 0.1f; d += 24f)
+            for (int si = 0; si < sampleDists.Length; si++)
             {
-                float distSample = MathF.Min(d, probeDist);
-                Vector3 sample = start + dir * distSample;
+                Vector3 sample = start + dir * sampleDists[si];
                 TraceResult floorTr = Api.Trace.Trace(sample, mins, maxs,
                     sample - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, p);
                 if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)
@@ -2277,11 +2532,15 @@ public sealed partial class TrainingEnv
                     floorOk = false;
                     break;
                 }
-                if (field is not null && field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
-                    && ((NavContent)under.Content & NavContent.Harmful) != 0)
+                if (field is not null)
                 {
-                    floorOk = false;
-                    break;
+                    if (!field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
+                        || ((NavContent)under.Content & NavContent.Standable) == 0
+                        || ((NavContent)under.Content & (NavContent.Harmful | NavContent.Lethal | NavContent.Void)) != 0)
+                    {
+                        floorOk = false;
+                        break;
+                    }
                 }
             }
 
@@ -2295,146 +2554,275 @@ public sealed partial class TrainingEnv
         return false;
     }
 
-    private float EvaluateStage12ArrivalHold(Agent a, float stepDt, float dtScale, float horizSpeed,
-        float turnNorm, out bool terminal)
+    private void UpdateStage12DwellTick(Agent a, float tickDt, bool wasInGrace, bool prevGround)
     {
-        terminal = false;
-        Player p = a.Player;
-        NeuralAction act = a.Loco.LastAction;
-        float r = 0f;
-
-        if (a.Phase == HoldPhase.Release)
+        if (wasInGrace)
         {
-            if ((p.Origin - a.Target).LengthSquared() <= ArriveRadius * ArriveRadius)
-            {
-                a.Arrived = true;
-                a.Outcome = 1;
-                a.ArrivalTime = MathF.Max(0f, _world.Time - a.EpisodeStartTime);
-                float budgetLeft = MathF.Max(0f, 1f - a.Step / (float)_cfg.MaxSteps);
-                terminal = true;
-                return ArriveBase + 30f * budgetLeft;
-            }
-            return 0f;
+            a.DwellGraceRemaining = MathF.Max(0f, a.DwellGraceRemaining - tickDt);
+            return;
+        }
+
+        Player p = a.Player;
+        if (p.IsDead || p.Health <= 0f)
+        {
+            if (!a.DwellCompleted && !a.DwellReachedTargetInStep)
+                a.DwellAccumulated = 0f;
+            return;
         }
 
         Vector3 toStop = a.StopTarget - p.Origin;
         float horizDist = MathF.Sqrt(toStop.X * toStop.X + toStop.Y * toStop.Y);
         float dz = MathF.Abs(toStop.Z);
-        float brakeDist = Math.Clamp(horizSpeed * horizSpeed / (2f * HoldBrakeDecel) + 0.15f * horizSpeed, 160f, 384f);
+        float horizSpeed = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Y * p.Velocity.Y);
 
-        if (a.Phase == HoldPhase.Approach)
+        // Track dwell telemetry ONLY when inside the stop zone (<= 64 qu, |dz| <= 48 qu).
+        if (horizDist <= BotBrain.SettleExitRadius && dz <= BotBrain.SettleMaxVerticalDelta)
         {
-            a.StopAtGoal = true;
-            a.ArrivalMode = ArrivalSemantic.Stop;
-            a.Urgency = a.ApproachUrgency;
-            if (horizDist <= brakeDist && dz <= BotBrain.SettleMaxVerticalDelta)
-                a.Phase = HoldPhase.Brake;
+            _dwellSeconds += tickDt;
+            if (prevGround && !p.OnGround)
+                _dwellTakeoffs++;
+            a.HadMeasuredDwellTickThisStep = true;
         }
 
-        if (a.Phase == HoldPhase.Brake)
+        if (a.DwellCompleted || a.DwellReachedTargetInStep)
+            return;
+
+        bool held = a.Brain.LastInput.ButtonJump
+            || a.Brain.IsJumpHeld(_world.Time)
+            || (!a.Brain.IsSettleGuardEngaged && a.Loco.RawRequestedAction.Jump);
+        bool validStopLos = HasLocalStopLos(p.Origin, a.StopTarget, _field);
+
+        bool calmTick = prevGround
+            && p.OnGround
+            && !held
+            && horizDist <= BotBrain.SettleInnerRadius
+            && dz <= BotBrain.SettleMaxVerticalDelta
+            && horizSpeed < a.DwellCalmSpeedLimit
+            && validStopLos;
+
+        if (calmTick)
         {
-            a.StopAtGoal = true;
-            a.ArrivalMode = ArrivalSemantic.Stop;
-            a.Urgency = Math.Clamp(horizDist / MathF.Max(brakeDist, 1f), 0f, a.ApproachUrgency);
+            a.DwellAccumulated += tickDt;
+            float frac = MathF.Min(1f, a.DwellAccumulated / MathF.Max(1e-4f, a.DwellDuration));
+            if (frac > a.DwellH)
+                a.DwellH = frac;
+            if (a.DwellAccumulated >= a.DwellDuration)
+                a.DwellReachedTargetInStep = true;
+        }
+        else
+        {
+            // Strict continuous hold: any failing tick resets DwellAccumulated to 0 while DwellH retains HWM.
+            a.DwellAccumulated = 0f;
+        }
+    }
 
-            float wBrake = Math.Clamp(1f - horizDist / MathF.Max(brakeDist, 1f), 0f, 1f) * 0.5f;
-            r -= 0.04f * MathF.Min(horizSpeed / 100f, 2f) * wBrake * dtScale;
-            if (act.Jump) r -= 0.06f * wBrake * dtScale;
+    private float EvaluateStage12ArrivalHold(Agent a, out bool terminal, out bool truncatedOut)
+    {
+        terminal = false;
+        truncatedOut = false;
+        Player p = a.Player;
+        int maxSteps = Math.Max(1, _cfg.MaxSteps);
 
-            if (horizDist <= BotBrain.SettleInnerRadius && dz <= BotBrain.SettleMaxVerticalDelta && p.OnGround)
-            {
-                a.Phase = HoldPhase.Dwell;
-                a.DwellGraceRemaining = 0.35f;
-                a.Urgency = 0f;
-                a.ArrivalMode = ArrivalSemantic.Hold;
-            }
-            return r;
+        // 1. Death / Void FIRST (no positive event on death).
+        if (p.IsDead || p.Health <= 0f)
+        {
+            terminal = true;
+            a.Outcome = 2;
+            RecordS12RampAttempt(rawDwellCompleted: a.DwellCompleted
+                && a.Brain.SettleGuardEngagedThinks == a.GuardEngagedThinksAtStart);
+            return -8f;
+        }
+        if (p.Origin.Z < _course.World.WorldMins.Z - 512f)
+        {
+            terminal = true;
+            a.Outcome = 3;
+            RecordS12RampAttempt(rawDwellCompleted: a.DwellCompleted
+                && a.Brain.SettleGuardEngagedThinks == a.GuardEngagedThinksAtStart);
+            return -8f;
         }
 
-        // Phase == HoldPhase.Dwell (Potential distance-progress reward is strictly disabled in EvaluateWave7Reward)
-        a.StopAtGoal = true;
+        // 2. Quality Q in [0, 1] for the active phase executed this step.
+        Vector3 toStop = a.StopTarget - p.Origin;
+        float h = MathF.Sqrt(toStop.X * toStop.X + toStop.Y * toStop.Y);
+        float z = MathF.Abs(toStop.Z);
+        float x = MathF.Max(h / BotBrain.SettleInnerRadius, z / BotBrain.SettleMaxVerticalDelta);
+        float v = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Y * p.Velocity.Y);
+        float rawD = a.Distance.DistanceAt(p.Origin);
+        float D = (rawD >= NavDistanceField.Unreachable || !float.IsFinite(rawD)) ? 8000f : MathF.Max(0f, rawD);
 
-        // Optional gentle physical displacement recovery trial (~25% of training episodes, once midway):
-        // probe up to 8 candidate angles with 160 qu hull + solid floor check; skip if no safe direction exists.
-        if (a.DisplacementStep > 0 && !a.DisplacementApplied && a.DwellAccumulated >= a.DwellDuration * 0.45f)
-        {
-            a.DisplacementApplied = true;
-            if (TryFindSafeDisplacementDirection(p, _field, (float)(_rng.NextDouble() * Math.Tau), out Vector3 safeDir))
-                p.Velocity += safeDir * 200f;
-        }
-
-        if (horizDist > BotBrain.SettleExitRadius || dz > BotBrain.SettleMaxVerticalDelta)
-        {
-            // Displaced beyond 64 qu exit radius or vertical floor delta: temporarily restore recovery urgency
-            // without resetting Dwell progress, and never award calm or progress reward outside inner radius.
-            a.Urgency = Math.Clamp(horizDist / 192f, 0.25f, 0.75f);
-            a.ArrivalMode = ArrivalSemantic.Stop;
-            r -= 0.02f * MathF.Min(horizDist / 32f, 2f) * dtScale;
-            return r;
-        }
-
-        a.Urgency = 0f;
-        a.ArrivalMode = ArrivalSemantic.Hold;
-
-        if (a.DwellGraceRemaining > 0f)
-        {
-            a.DwellGraceRemaining = MathF.Max(0f, a.DwellGraceRemaining - stepDt);
-            return r;
-        }
-
-        // Measured dwell window: calibrated Astra §5 dwell penalties + strictly bounded calm posture reward.
-        // During unguarded training/eval, any jump command disqualifies dwell credit; during guarded eval
-        // where BotBrain's settle guard suppressed the jump before Emit(), check the executed jump input.
+        NeuralAction act = a.Loco.LastAction;
         bool jumpActive = a.Brain.IsSettleGuardEngaged
-            ? a.Brain.LastInput.ButtonJump
-            : (act.Jump || a.Brain.LastInput.ButtonJump);
+            ? (a.Brain.LastInput.ButtonJump || a.Brain.IsJumpHeld(_world.Time))
+            : (a.Brain.LastInput.ButtonJump || a.Brain.IsJumpHeld(_world.Time)
+               || a.Loco.RawRequestedAction.Jump || act.Jump);
         bool neutralMove = a.Brain.IsSettleGuardEngaged
             ? a.Brain.LastInput.MoveValues == Vector3.Zero
             : (act.MoveForward == 0f && act.MoveRight == 0f);
 
-        r -= 0.04f * MathF.Min(horizSpeed / 100f, 2f) * dtScale;
-        r -= 0.02f * MathF.Min(horizDist / 32f, 2f) * dtScale;
-        if (!neutralMove) r -= 0.015f * dtScale;
-        if (act.Jump) r -= 0.06f * dtScale;
-        if (a.PrevOnGround && !p.OnGround) r -= 0.25f; // actual unnecessary takeoff
-        if (a.Brain.LastControlMode != NeuralControlMode.CombatTracking)
-            r -= 0.01f * turnNorm * dtScale;
+        float f = 100f / (100f + v);
+        float noJump = !jumpActive ? 1f : 0f;
+        float grounded = p.OnGround ? 1f : 0f;
+        float neutral = neutralMove ? 1f : 0f;
+        float B = 0.1f + 0.5f * f + 0.2f * noJump + 0.1f * grounded + 0.1f * f * neutral;
 
-        // Finding #7: ONLY advance dwell time when the bot is actually calm inside SettleInnerRadius
-        // on the same floor (dz <= 48 qu), slow (< 32 qu/s), grounded, and NOT jumping!
-        bool dwellCalm = p.OnGround
-            && horizDist <= BotBrain.SettleInnerRadius
-            && dz <= BotBrain.SettleMaxVerticalDelta
-            && horizSpeed < 32f
-            && !jumpActive;
+        bool validLos = a.Phase != HoldPhase.Release && HasLocalStopLos(p.Origin, a.StopTarget, _field);
 
-        // Bound total calm-posture reward strictly to DwellDuration (non-renewable; zero once DwellCompleted
-        // or outside SettleInnerRadius).
-        bool calmPosture = dwellCalm
-            && horizSpeed < BotBrain.SettleSpeedThreshold
-            && neutralMove;
-        if (!a.DwellCompleted && calmPosture && a.DwellCalmRewardSeconds < a.DwellDuration)
+        float Q;
+        if (a.Phase == HoldPhase.Release)
         {
-            float creditDt = MathF.Min(stepDt, a.DwellDuration - a.DwellCalmRewardSeconds);
-            a.DwellCalmRewardSeconds += creditDt;
-            r += 0.025f * (creditDt / ReferenceDecisionDt);
+            Q = 512f / (512f + D);
+        }
+        else if (x <= 1f && validLos)
+        {
+            Q = 0.5f + 0.5f * (1f - x) * B;
+        }
+        else
+        {
+            float xEff = MathF.Max(x, 1f);
+            float w = (validLos && h < 256f) ? Math.Clamp((256f - h) / 192f, 0f, 1f) : 0f;
+            Q = 0.5f / (1f + (xEff - 1f) * (0.02f + D / (512f + D)) * (1f + w * (1f - B)));
+        }
+        Q = Math.Clamp(Q, 0f, 1f);
+
+        // 3. Episode dwell high-water mark deltaH (non-renewable; max sum 1.0 -> +1.5 per episode).
+        float deltaH = MathF.Max(0f, a.DwellH - a.DwellHPrev);
+        a.DwellHPrev = a.DwellH;
+
+        // 4. Explicit phase state machine — Approach NEVER falls through into Brake or Dwell.
+        bool firstComplete = false;
+        bool releaseArrival = false;
+        float budgetLeft = MathF.Max(0f, 1f - a.Step / (float)maxSteps);
+        float brakeDist = Math.Clamp(v * v / (2f * HoldBrakeDecel) + 0.15f * v, 160f, 384f);
+
+        switch (a.Phase)
+        {
+            case HoldPhase.Approach:
+                a.StopAtGoal = true;
+                a.ArrivalMode = ArrivalSemantic.Stop;
+                if (h <= brakeDist && z <= BotBrain.SettleMaxVerticalDelta && validLos)
+                {
+                    a.Phase = HoldPhase.Brake;
+                    a.Urgency = h <= BotBrain.SettleInnerRadius
+                        ? 0f
+                        : Math.Clamp(h / MathF.Max(brakeDist, 1f), 0.2f, a.ApproachUrgency);
+                }
+                else
+                {
+                    a.Urgency = a.ApproachUrgency;
+                }
+                break;
+
+            case HoldPhase.Brake:
+                a.StopAtGoal = true;
+                if (h <= BotBrain.SettleInnerRadius && z <= BotBrain.SettleMaxVerticalDelta && p.OnGround && validLos)
+                {
+                    a.Phase = HoldPhase.Dwell;
+                    a.DwellGraceRemaining = 0.35f;
+                    a.DwellAccumulated = 0f;
+                    a.ArrivalMode = ArrivalSemantic.Hold;
+                    a.Urgency = 0f;
+                }
+                else if (!validLos || z > BotBrain.SettleMaxVerticalDelta || h > brakeDist * 1.25f)
+                {
+                    a.Phase = HoldPhase.Approach;
+                    a.ArrivalMode = ArrivalSemantic.Stop;
+                    a.Urgency = a.ApproachUrgency;
+                }
+                else
+                {
+                    a.ArrivalMode = ArrivalSemantic.Stop;
+                    a.Urgency = h <= BotBrain.SettleInnerRadius
+                        ? 0f
+                        : Math.Clamp(h / MathF.Max(brakeDist, 1f), 0.2f, a.ApproachUrgency);
+                }
+                break;
+
+            case HoldPhase.Dwell:
+                // Deferred displacement impulse: strict Tier 2 training ONLY, when currently grounded & calm.
+                if (a.DisplacementStep > 0 && !a.DisplacementApplied
+                    && _evalPolicy is null && a.S12Tier == 2
+                    && a.DwellAccumulated >= a.DwellDuration * 0.45f
+                    && !a.DwellReachedTargetInStep
+                    && p.OnGround
+                    && h <= BotBrain.SettleInnerRadius
+                    && z <= BotBrain.SettleMaxVerticalDelta
+                    && v < a.DwellCalmSpeedLimit
+                    && !jumpActive
+                    && validLos)
+                {
+                    a.DisplacementApplied = true;
+                    if (TryFindSafeDisplacementDirection(p, _field, (float)(_rng.NextDouble() * Math.Tau), out Vector3 safeDir))
+                        p.Velocity += safeDir * 200f;
+                }
+
+                if (!a.DwellCompleted && (a.DwellReachedTargetInStep || a.DwellAccumulated >= a.DwellDuration))
+                {
+                    firstComplete = true;
+                    a.DwellCompleted = true;
+                    _dwellCompletions++;
+
+                    // Phase 4 (Release): SnapGoal to release target WITHOUT resetting GRU hidden state!
+                    a.Phase = HoldPhase.Release;
+                    a.StopAtGoal = false;
+                    a.ArrivalMode = ArrivalSemantic.PassThrough;
+                    a.Urgency = a.ApproachUrgency;
+                    TransitionLegPreservingRecurrentState(a, a.ReleaseTarget, a.ReleaseDistance!, nextLookahead: null);
+                }
+                else if (h <= BotBrain.SettleInnerRadius && z <= BotBrain.SettleMaxVerticalDelta && validLos)
+                {
+                    a.StopAtGoal = true;
+                    a.ArrivalMode = ArrivalSemantic.Hold;
+                    a.Urgency = 0f;
+                }
+                else
+                {
+                    // Displaced outside 32 qu (including 32–64 qu band) or invalid LOS: restore nonzero urgency cleanly.
+                    a.StopAtGoal = true;
+                    a.ArrivalMode = ArrivalSemantic.Stop;
+                    a.Urgency = (!validLos || z > BotBrain.SettleMaxVerticalDelta)
+                        ? a.ApproachUrgency
+                        : Math.Clamp(h / 192f, 0.2f, 0.75f);
+                }
+                break;
+
+            case HoldPhase.Release:
+                a.StopAtGoal = false;
+                a.ArrivalMode = ArrivalSemantic.PassThrough;
+                a.Urgency = a.ApproachUrgency;
+                if ((p.Origin - a.Target).LengthSquared() <= ArriveRadius * ArriveRadius)
+                {
+                    releaseArrival = true;
+                    a.Arrived = true;
+                    a.Outcome = 1;
+                    a.ArrivalTime = MathF.Max(0f, _world.Time - a.EpisodeStartTime);
+                    terminal = true;
+                }
+                break;
         }
 
-        if (!a.DwellCompleted && dwellCalm)
-            a.DwellAccumulated += stepDt;
+        // 5. Exact bounded finite-horizon S12 step reward (live cost applies on ALL phases including grace).
+        float r = -(4.5f / maxSteps) * (1f - 0.9f * Q)
+            + 1.5f * deltaH
+            + (firstComplete ? 15f : 0f)
+            + (releaseArrival ? (10f + 30f * budgetLeft) : 0f);
 
-        if (a.DwellAccumulated >= a.DwellDuration && !a.DwellCompleted)
+        if (terminal)
         {
-            a.DwellCompleted = true;
-            _dwellCompletions++;
-            r += 15f;
+            RecordS12RampAttempt(rawDwellCompleted: a.DwellCompleted
+                && a.Brain.SettleGuardEngagedThinks == a.GuardEngagedThinksAtStart);
+            return r;
+        }
 
-            // Phase 4 (Release): SnapGoal to release target WITHOUT resetting GRU hidden state!
-            a.Phase = HoldPhase.Release;
-            a.StopAtGoal = false;
-            a.ArrivalMode = ArrivalSemantic.PassThrough;
-            a.Urgency = a.ApproachUrgency;
-            TransitionLegPreservingRecurrentState(a, a.ReleaseTarget, a.ReleaseDistance!, nextLookahead: null);
+        // 6. S12 deadline is a genuine terminal (terminal = true, truncatedOut = false, Outcome 4).
+        if (a.Step >= maxSteps)
+        {
+            terminal = true;
+            truncatedOut = false;
+            a.Outcome = 4;
+            if (_cfg.StuckReport) ReportStuck(a);
+            RecordS12RampAttempt(rawDwellCompleted: a.DwellCompleted
+                && a.Brain.SettleGuardEngagedThinks == a.GuardEngagedThinksAtStart);
+            return r;
         }
 
         return r;
@@ -2462,12 +2850,44 @@ public sealed partial class TrainingEnv
 
     // ---- helpers ----
 
-    private static float MeanRecentSpeed(Agent a)
+    private static float MedianPreCheckpointSpeed(Agent a, float crossTime)
     {
         if (a.RecentSpeedCount == 0) return 0f;
-        float sum = 0f;
-        for (int i = 0; i < a.RecentSpeedCount; i++) sum += a.RecentSpeedRing[i];
-        return sum / a.RecentSpeedCount;
+        Span<float> buf = stackalloc float[32];
+        int n = 0;
+        for (int i = 0; i < a.RecentSpeedCount; i++)
+        {
+            float t = a.RecentSpeedTimes[i];
+            if (t >= crossTime - 1e-5f) continue; // strictly exclude crossing sample itself
+            if (crossTime - t > CheckpointSpeedWindowSeconds + 1e-4f) continue;
+            buf[n++] = a.RecentSpeedValues[i];
+        }
+        return n > 0 ? Median(buf[..n]) : 0f;
+    }
+
+    private void FinalizePendingCheckpointPostWindow(Agent a)
+    {
+        if (a.PendingCkptPreMedian > 30f && a.PendingCkptPostCount > 0)
+        {
+            Span<float> buf = stackalloc float[32];
+            int n = Math.Min(a.PendingCkptPostCount, buf.Length);
+            a.PendingCkptPostValues.AsSpan(0, n).CopyTo(buf);
+            float postMedian = Median(buf[..n]);
+            _ckptSpeedRetentionSum += Math.Clamp(postMedian / a.PendingCkptPreMedian, 0f, 2f);
+            _ckptSpeedRetentionCount++;
+        }
+        a.PendingCkptActive = false;
+        a.PendingCkptPostCount = 0;
+    }
+
+    private static float Median(Span<float> values)
+    {
+        if (values.Length == 0) return 0f;
+        values.Sort();
+        int mid = values.Length / 2;
+        return (values.Length & 1) == 1
+            ? values[mid]
+            : 0.5f * (values[mid - 1] + values[mid]);
     }
 
     private static Vector3 ClosestPointOnSegment(Vector3 point, Vector3 segA, Vector3 segB)

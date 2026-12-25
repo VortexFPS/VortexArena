@@ -789,6 +789,7 @@ public static class Program
             DataRoot = opts.DataRoot,
             MapList = opts.MapList,
             AllowHeldOutForEvalOnly = opts.EvalHeldOut,
+            BenchMode = true,
             WeaponChance = opts.Stage <= 2 || focusedMovement ? 0f : 1f,
             PermitFlipChance = opts.Stage <= 3 || focusedMovement || opts.Stage >= 9 ? 0f : 0.35f,
             AimConstraintChance = opts.Stage <= 2 || focusedMovement || opts.Stage >= 9 ? 0f : 0.4f,
@@ -861,11 +862,16 @@ public static class Program
             }
         }
 
+        // Reset environment + recurrent state after warm-up BEFORE clearing telemetry so timed
+        // measurement always begins at step 0 of a fresh episode and never clears counters mid-episode.
+        env.Reset(observations);
+        if (benchScratches is not null) ResetAllScratches(benchScratches);
+
         // Clear warm-up telemetry before timed measurement starts.
         env.ClearTelemetry();
 
         var sw = Stopwatch.StartNew();
-        int steps = 0, episodes = 0, arrivedTotal = 0, agentEpisodes = 0;
+        int steps = 0, episodes = 0, resets = 0, arrivedTotal = 0, agentEpisodes = 0;
         double resetMsTotal = 0;
         double rewardSum = 0, remainingSum = 0, arrivalSecondsTotal = 0;
         int[] bucketArrived = new int[TrainingEnv.RouteBuckets.Length];
@@ -915,12 +921,19 @@ public static class Program
                 if (episodes < 6)
                     Console.Error.WriteLine($"[bench] episode {episodes}: {arrived}/{completed} arrived, " +
                                             $"mean arrival {meanTime:F1}s, mean distance left {meanRemaining:F0} qu");
+                episodes++;
+                Console.Error.WriteLine($"[progress] steps {steps}/{opts.BenchSteps} episodes {episodes}/{opts.BenchEpisodes}");
+
+                // Stop immediately once requested episodes (or step budget) finish so no trailing reset
+                // or unfinished episode tail leaks into paired event counters.
+                if ((opts.BenchEpisodes > 0 && episodes >= opts.BenchEpisodes) || steps >= opts.BenchSteps)
+                    break;
+
                 long _rs = Stopwatch.GetTimestamp();
                 env.Reset(observations);
                 if (benchScratches is not null) ResetAllScratches(benchScratches);
                 resetMsTotal += (Stopwatch.GetTimestamp() - _rs) * 1000.0 / Stopwatch.Frequency;
-                episodes++;
-                Console.Error.WriteLine($"[progress] steps {steps}/{opts.BenchSteps} episodes {episodes}/{opts.BenchEpisodes}");
+                resets++;
             }
         }
         sw.Stop();
@@ -987,8 +1000,8 @@ public static class Program
         Console.WriteLine($"steps          {steps}");
         Console.WriteLine($"episodes       {episodes}");
         Console.WriteLine($"wall seconds   {sec:F2}");
-        Console.WriteLine($"  of which:    {resetMsTotal / 1000.0:F2} s in {episodes} resets " +
-                          $"({resetMsTotal / Math.Max(1, episodes):F1} ms each), " +
+        Console.WriteLine($"  of which:    {resetMsTotal / 1000.0:F2} s in {resets} resets " +
+                          $"({resetMsTotal / Math.Max(1, resets):F1} ms each), " +
                           $"{sec - resetMsTotal / 1000.0:F2} s stepping");
         Console.WriteLine($"steps/s        {stepsPerSec:F0}");
         Console.WriteLine($"agent-steps/s  {agentStepsPerSec:F0}");
@@ -1004,7 +1017,8 @@ public static class Program
         TrainingEnv.TelemetrySnapshot tel = env.GetTelemetry();
         Console.WriteLine($"[bench] smoothness: dwell_takeoffs={tel.DwellTakeoffs} dwell_s={tel.DwellSeconds:F1} " +
                           $"dwell_p95_spd={tel.DwellSpeedP95:F1} ang_jerk_p95={tel.AngularJerkP95:F0} " +
-                          $"move_rev_per_s={tel.MoveReversalsPerSec:F2} guard_interventions={tel.GuardInterventions}");
+                          $"move_rev_per_s={tel.MoveReversalsPerSec:F2} guard_suppressed={tel.GuardSuppressedCount} " +
+                          $"guard_engaged_thinks={tel.GuardEngagedThinks}");
         if (opts.Stage == 9 || tel.CombatShotsFired > 0)
             Console.WriteLine($"[bench] combat: shots={tel.CombatShotsFired} hits={tel.CombatHits} dmg={tel.CombatDamageDealt:F1}");
         if (opts.Stage == 10)
@@ -1014,7 +1028,8 @@ public static class Program
                               $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}%");
         if (opts.Stage == 12)
             Console.WriteLine($"[bench] hold: dwell_completions={tel.DwellCompletions} dwell_takeoffs={tel.DwellTakeoffs} " +
-                              $"dwell_p95_spd={tel.DwellSpeedP95:F1} guard_interventions={tel.GuardInterventions}");
+                              $"dwell_p95_spd={tel.DwellSpeedP95:F1} guard_suppressed={tel.GuardSuppressedCount} " +
+                              $"guard_engaged_thinks={tel.GuardEngagedThinks}");
         if (env.CourseFilterStats is { } filters) Console.WriteLine(filters);
         return 0;
     }

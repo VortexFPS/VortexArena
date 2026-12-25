@@ -1470,7 +1470,7 @@ public sealed class NeuralRecurrentTests
             env.Step(neutral, obs, rew, dones, trunc);
         float dwellAfterGrace = env.AgentDwellAccumulated(0);
 
-        // 1. Bouncing bot inside 32 qu MUST accumulate 0 dwell time!
+        // 1. Bouncing bot inside 32 qu MUST reset DwellAccumulated to 0!
         var jumpAct = new float[ActionEncoding.Size];
         jumpAct[1] = 1f; // Jump=true
         for (int s = 0; s < 15; s++)
@@ -1482,9 +1482,10 @@ public sealed class NeuralRecurrentTests
             env.World.ServerServices.ServerEntities.LinkPlayer(p);
             env.Step(jumpAct, obs, rew, dones, trunc);
         }
-        Assert.Equal(dwellAfterGrace, env.AgentDwellAccumulated(0), 4);
+        Assert.Equal(0f, env.AgentDwellAccumulated(0), 4);
+        Assert.True(env.AgentDwellHighWater(0) >= dwellAfterGrace / MathF.Max(1e-4f, env.AgentDwellDuration(0)) - 1e-4f);
 
-        // 2. Fast-moving bot inside 64 qu (speed > 32 qu/s) MUST accumulate 0 dwell time!
+        // 2. Fast-moving bot inside 64 qu (speed > calmSpeedLimit) MUST keep DwellAccumulated at 0!
         var runAct = new float[ActionEncoding.Size];
         runAct[0] = 1f; // MoveForward=1
         for (int s = 0; s < 10; s++)
@@ -1496,7 +1497,7 @@ public sealed class NeuralRecurrentTests
             env.World.ServerServices.ServerEntities.LinkPlayer(p);
             env.Step(runAct, obs, rew, dones, trunc);
         }
-        Assert.Equal(dwellAfterGrace, env.AgentDwellAccumulated(0), 4);
+        Assert.Equal(0f, env.AgentDwellAccumulated(0), 4);
 
         // 3. Oscillating across the 64 qu exit boundary during Dwell MUST NOT farm Potential progress reward!
         float oscRewardSum = 0f;
@@ -1532,5 +1533,978 @@ public sealed class NeuralRecurrentTests
         }
         Assert.True(released, "expected genuine calm stillness to complete Dwell and enter Release");
         Assert.Equal(1, env.GetTelemetry().DwellCompletions);
+    }
+
+    // =============================================================================================
+    // Astra Extra Wave 7 S12 / S6 / SettleGuard / S10 / S11 fix regression tests
+    // =============================================================================================
+
+    [Fact]
+    public void S12_Approach_NeverFallsThroughIntoBrakeOrDwell_AndAlignsLocalCorridor()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        TrainingEnv.ExtraCvars["bot_neural_s12_ramp"] = "0";
+        try
+        {
+            const int maxSteps = 200;
+            var cfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = maxSteps,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 2101,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+            };
+            var env = new TrainingEnv(cfg);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var neutral = new float[ActionEncoding.Size];
+
+            // Draw a route where spawn starts well outside brakeDist (> 450 qu horizontally).
+            Vector3 spawn = Vector3.Zero;
+            Vector3 stop = Vector3.Zero;
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                env.Reset(obs);
+                spawn = env.AgentPlayer(0).Origin;
+                stop = env.AgentTarget(0);
+                float hDist = new Vector2(stop.X - spawn.X, stop.Y - spawn.Y).Length();
+                if (hDist > 450f) break;
+            }
+            Assert.True(new Vector2(stop.X - spawn.X, stop.Y - spawn.Y).Length() > 450f,
+                "expected S12 route starting > 450 qu from StopTarget");
+
+            Assert.Equal(TrainingEnv.HoldPhase.Approach, env.AgentHoldPhase(0));
+            Assert.True(env.AgentStopAtGoal(0));
+            Assert.Equal(1f, obs[NeuralObservation.OffTactical + 6]);
+            float initialUrgency = env.AgentUrgency(0);
+            Assert.True(initialUrgency >= 0.7f);
+            Assert.Equal(initialUrgency, obs[NeuralObservation.OffGoal + 10], 4);
+            Assert.Equal(0.35f, env.AgentDwellGraceRemaining(0), 4);
+
+            // Step 12 times while stationary far outside brakeDist: MUST stay in Approach, NEVER fall
+            // through into Brake or Dwell, NEVER decrement DwellGraceRemaining or record dwell telemetry!
+            Player p = env.AgentPlayer(0);
+            for (int s = 0; s < 12; s++)
+            {
+                p.Origin = spawn;
+                p.OldOrigin = spawn;
+                p.Velocity = Vector3.Zero;
+                p.Flags |= EntFlags.OnGround;
+                env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+
+                env.Step(neutral, obs, rew, dones, trunc);
+                Assert.Equal(0, dones[0]);
+                Assert.Equal(0, trunc[0]);
+                Assert.Equal(TrainingEnv.HoldPhase.Approach, env.AgentHoldPhase(0));
+                Assert.True(env.AgentStopAtGoal(0));
+                Assert.Equal(initialUrgency, env.AgentUrgency(0), 4);
+                Assert.Equal(1f, obs[NeuralObservation.OffTactical + 6]);
+                Assert.Equal(initialUrgency, obs[NeuralObservation.OffGoal + 10], 4);
+                Assert.Equal(0.35f, env.AgentDwellGraceRemaining(0), 4);
+                Assert.Equal(0f, env.AgentDwellAccumulated(0), 4);
+                Assert.Equal(0.0, env.GetTelemetry().DwellSeconds, 4);
+                // Bounded live step cost in [-(4.5/N), -(0.45/N)].
+                Assert.InRange(rew[0], -(4.5f / maxSteps) - 1e-4f, -(0.45f / maxSteps) + 1e-4f);
+            }
+
+            // Now place bot inside unobstructed local brake region (~64 qu from stop with clear LOS):
+            // Approach transitions into Brake (never straight to Dwell in one step), and CorridorA/B snap
+            // directly to exact StopTarget!
+            Vector3 brakePos = stop;
+            bool foundBrakePos = false;
+            for (int k = 0; k < 16 && !foundBrakePos; k++)
+            {
+                float ang = k * (MathF.Tau / 16f);
+                Vector3 cand = stop + new Vector3(MathF.Cos(ang) * 96f, MathF.Sin(ang) * 96f, 0f);
+                if (TrainingEnv.TryValidatePlayerHullAndFloor(cand, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
+                        p, out Vector3 settled)
+                    && MathF.Abs(settled.Z - stop.Z) <= 48f
+                    && TrainingEnv.HasLocalStopLos(settled, stop, env.AgentBrain(0).Neural!.Field))
+                {
+                    brakePos = settled;
+                    foundBrakePos = true;
+                }
+            }
+            if (foundBrakePos)
+            {
+                p.Origin = brakePos;
+                p.OldOrigin = brakePos;
+                p.Velocity = Vector3.Zero;
+                p.Flags |= EntFlags.OnGround;
+                env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+                env.Step(neutral, obs, rew, dones, trunc);
+                Assert.Equal(TrainingEnv.HoldPhase.Brake, env.AgentHoldPhase(0));
+                Assert.Equal(0.35f, env.AgentDwellGraceRemaining(0), 4);
+                (Vector3 near, Vector3 far) = env.AgentCorridor(0);
+                Assert.Equal(stop, near);
+                Assert.Equal(stop, far);
+            }
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_s12_ramp");
+        }
+    }
+
+    [Fact]
+    public void S12_RawReturnBounds_AllTrajectoriesAndGenuineTerminalDeadline()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        TrainingEnv.ExtraCvars["bot_neural_s12_ramp"] = "0";
+        try
+        {
+            const int maxSteps = 120;
+            var cfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = maxSteps,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 2202,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+            };
+            var env = new TrainingEnv(cfg);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var neutral = new float[ActionEncoding.Size];
+
+            void PinAt(Player pl, Vector3 pos)
+            {
+                pl.Origin = pos;
+                pl.OldOrigin = pos;
+                pl.Velocity = Vector3.Zero;
+                pl.Flags |= EntFlags.OnGround;
+                env.World!.ServerServices.ServerEntities.LinkPlayer(pl);
+            }
+
+            float CompleteDwell(Player pl, Vector3 stopTarget)
+            {
+                float sum = 0f;
+                for (int s = 0; s < 80 && env.AgentHoldPhase(0) != TrainingEnv.HoldPhase.Release; s++)
+                {
+                    PinAt(pl, stopTarget);
+                    env.Step(neutral, obs, rew, dones, trunc);
+                    sum += rew[0];
+                    Assert.Equal(0, dones[0]);
+                }
+                Assert.Equal(TrainingEnv.HoldPhase.Release, env.AgentHoldPhase(0));
+                return sum;
+            }
+
+            // 1. Death without dwell: total return <= -6.5 (death step returns exact -8f).
+            env.Reset(obs);
+            Player p = env.AgentPlayer(0);
+            Vector3 spawn = p.Origin;
+            float retDeathNoDwell = 0f;
+            for (int s = 0; s < 5; s++)
+            {
+                PinAt(p, spawn);
+                env.Step(neutral, obs, rew, dones, trunc);
+                retDeathNoDwell += rew[0];
+            }
+            p.Health = 0f;
+            p.DeadState = DeadFlag.Dead;
+            env.Step(neutral, obs, rew, dones, trunc);
+            Assert.Equal(-8f, rew[0], 4);
+            Assert.Equal(1, dones[0]);
+            Assert.Equal(0, trunc[0]);
+            retDeathNoDwell += rew[0];
+            Assert.True(retDeathNoDwell <= -6.5f, $"death w/o dwell expected <= -6.5, got {retDeathNoDwell:F3}");
+
+            // 2. Timeout without dwell: genuine terminal (done=1, truncated=0, Outcome=4), return in [-4.5, 1.5].
+            env.Reset(obs);
+            p = env.AgentPlayer(0);
+            spawn = p.Origin;
+            float retTimeoutNoDwell = 0f;
+            for (int s = 0; s < maxSteps; s++)
+            {
+                PinAt(p, spawn);
+                env.Step(neutral, obs, rew, dones, trunc);
+                retTimeoutNoDwell += rew[0];
+                if (s < maxSteps - 1)
+                {
+                    Assert.Equal(0, dones[0]);
+                    Assert.Equal(0, trunc[0]);
+                }
+            }
+            Assert.Equal(1, dones[0]);
+            Assert.Equal(0, trunc[0]); // S12 deadline MUST be terminal=true, truncatedOut=false!
+            Assert.Equal(1, env.OutcomeCounts().TimedOut);
+            Assert.InRange(retTimeoutNoDwell, -4.5f - 1e-3f, 1.5f + 1e-3f);
+
+            // 3. Death after dwell: return in [4, 8.5].
+            env.Reset(obs);
+            p = env.AgentPlayer(0);
+            Vector3 stop = env.AgentTarget(0);
+            float retDeathAfterDwell = CompleteDwell(p, stop);
+            p.Health = 0f;
+            p.DeadState = DeadFlag.Dead;
+            env.Step(neutral, obs, rew, dones, trunc);
+            Assert.Equal(-8f, rew[0], 4);
+            Assert.Equal(1, dones[0]);
+            Assert.Equal(0, trunc[0]);
+            retDeathAfterDwell += rew[0];
+            Assert.InRange(retDeathAfterDwell, 4f, 8.5f);
+
+            // 4. Timeout after dwell: genuine terminal (done=1, truncated=0), return in [12, 16.5].
+            env.Reset(obs);
+            p = env.AgentPlayer(0);
+            stop = env.AgentTarget(0);
+            float retTimeoutAfterDwell = CompleteDwell(p, stop);
+            while (dones[0] == 0)
+            {
+                PinAt(p, stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+                retTimeoutAfterDwell += rew[0];
+            }
+            Assert.Equal(1, dones[0]);
+            Assert.Equal(0, trunc[0]);
+            Assert.InRange(retTimeoutAfterDwell, 12f, 16.5f);
+
+            // 5. Success (dwell + release arrival): return >= 22.
+            env.Reset(obs);
+            p = env.AgentPlayer(0);
+            stop = env.AgentTarget(0);
+            float retSuccess = CompleteDwell(p, stop);
+            Vector3 releaseTarget = env.AgentReleaseTarget(0);
+            Assert.Equal(releaseTarget, env.AgentTarget(0));
+            PinAt(p, releaseTarget);
+            env.Step(neutral, obs, rew, dones, trunc);
+            retSuccess += rew[0];
+            Assert.Equal(1, dones[0]);
+            Assert.Equal(0, trunc[0]);
+            Assert.Equal(1, env.OutcomeCounts().Arrived);
+            Assert.True(retSuccess >= 22f, $"S12 full success expected >= 22, got {retSuccess:F3}");
+
+            // 6. Cycle-farming after peaking H is strictly negative.
+            env.Reset(obs);
+            p = env.AgentPlayer(0);
+            stop = env.AgentTarget(0);
+            for (int s = 0; s < 10 && env.AgentHoldPhase(0) != TrainingEnv.HoldPhase.Dwell; s++)
+            {
+                PinAt(p, stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+            }
+            Assert.Equal(TrainingEnv.HoldPhase.Dwell, env.AgentHoldPhase(0));
+            // Expire grace + accumulate ~1.0 s of dwell (H ~ 0.33).
+            for (int s = 0; s < 22; s++)
+            {
+                PinAt(p, stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+            }
+            float peakH = env.AgentDwellHighWater(0);
+            Assert.True(peakH > 0.25f && peakH < 0.9f, $"expected mid-dwell peak H, got {peakH:F3}");
+
+            // Now cycle between breaking calm (jump) and holding calm below peakH: EVERY step must be < 0!
+            var jumpAct = new float[ActionEncoding.Size];
+            jumpAct[1] = 1f;
+            float cycleSum = 0f;
+            for (int cycle = 0; cycle < 4; cycle++)
+            {
+                PinAt(p, stop);
+                env.Step(jumpAct, obs, rew, dones, trunc);
+                Assert.True(rew[0] < 0f, $"cycle {cycle} jump step should be < 0, got {rew[0]:F4}");
+                cycleSum += rew[0];
+                // Wait past 0.2s jump latch + hold calm for 4 steps (still strictly < peakH * 3.0s).
+                for (int c = 0; c < 8; c++)
+                {
+                    PinAt(p, stop);
+                    env.Step(neutral, obs, rew, dones, trunc);
+                    Assert.True(rew[0] < 0f, $"cycle {cycle} re-hold step {c} must be < 0 (non-renewable H), got {rew[0]:F4}");
+                    cycleSum += rew[0];
+                }
+            }
+            Assert.True(cycleSum < 0f, $"cycle-farming sum must be strictly negative, got {cycleSum:F4}");
+            Assert.Equal(peakH, env.AgentDwellHighWater(0), 4);
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_s12_ramp");
+        }
+    }
+
+    [Fact]
+    public void S12_PerTickJumpAndAirborneStreakReset_AndNonRenewableH()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        TrainingEnv.ExtraCvars["bot_neural_s12_ramp"] = "0";
+        try
+        {
+            var cfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 300,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 2303,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+            };
+            var env = new TrainingEnv(cfg);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var neutral = new float[ActionEncoding.Size];
+            var jumpAct = new float[ActionEncoding.Size];
+            jumpAct[1] = 1f;
+
+            env.Reset(obs);
+            Player p = env.AgentPlayer(0);
+            Vector3 stop = env.AgentTarget(0);
+
+            void PinAt(Vector3 pos, bool grounded = true)
+            {
+                p.Origin = pos;
+                p.OldOrigin = pos;
+                p.Velocity = Vector3.Zero;
+                if (grounded) p.Flags |= EntFlags.OnGround;
+                else p.Flags &= ~EntFlags.OnGround;
+                env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+            }
+
+            // Transition Approach -> Brake -> Dwell.
+            for (int s = 0; s < 6 && env.AgentHoldPhase(0) != TrainingEnv.HoldPhase.Dwell; s++)
+            {
+                PinAt(stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+            }
+            Assert.Equal(TrainingEnv.HoldPhase.Dwell, env.AgentHoldPhase(0));
+
+            // During the first 5 grace steps (20 ticks < 23 grace ticks), live cost < 0, dwellSeconds == 0,
+            // and DwellAccumulated == 0 (no grace farming!).
+            for (int s = 0; s < 5; s++)
+            {
+                PinAt(stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+                Assert.True(rew[0] < 0f, "grace step must still pay negative live cost");
+                Assert.Equal(0f, env.AgentDwellAccumulated(0), 5);
+                Assert.Equal(0.0, env.GetTelemetry().DwellSeconds, 5);
+            }
+
+            // Expire remaining grace + accumulate 16 steps (~1.0 s) of continuous calm.
+            for (int s = 0; s < 17; s++)
+            {
+                PinAt(stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+            }
+            float accumBeforeJump = env.AgentDwellAccumulated(0);
+            float hPeak = env.AgentDwellHighWater(0);
+            Assert.True(accumBeforeJump >= 0.9f, $"expected >= 0.9s calm dwell, got {accumBeforeJump:F3}");
+            Assert.Equal(accumBeforeJump / 3.0f, hPeak, 3);
+
+            // 1. Jump command resets DwellAccumulated to 0 immediately while preserving H at hPeak!
+            PinAt(stop);
+            env.Step(jumpAct, obs, rew, dones, trunc);
+            Assert.Equal(0f, env.AgentDwellAccumulated(0), 5);
+            Assert.Equal(hPeak, env.AgentDwellHighWater(0), 5);
+            Assert.True(env.GetTelemetry().DwellTakeoffs >= 1);
+
+            // 2. Wait for 0.2 s jump-hold latch to clear, then build a fresh 0.5 s calm streak (< hPeak * 3.0 s):
+            // H must NOT advance and every step reward must be strictly < 0 (deltaH == 0).
+            for (int s = 0; s < 5; s++)
+            {
+                PinAt(stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+            }
+            for (int s = 0; s < 8; s++)
+            {
+                PinAt(stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+                Assert.True(rew[0] < 0f, $"step {s} below high-water mark H must yield strictly negative reward");
+            }
+            float accumBeforeAirborne = env.AgentDwellAccumulated(0);
+            Assert.True(accumBeforeAirborne >= 0.45f, $"expected fresh calm streak >= 0.45s, got {accumBeforeAirborne:F3}");
+            Assert.Equal(hPeak, env.AgentDwellHighWater(0), 5);
+
+            // 3. Per-tick airborne check (NOT endpoint-only!): put player 0.5 qu airborne descending at -60 qu/s
+            // before a neutral step so it lands on tick 0 and ends the step grounded at 0 speed. Because tick 0
+            // had prevGround == false, DwellAccumulated MUST reset (cannot continue accumBeforeAirborne!).
+            PinAt(stop + new Vector3(0f, 0f, 0.5f), grounded: false);
+            p.Velocity = new Vector3(0f, 0f, -60f);
+            env.Step(neutral, obs, rew, dones, trunc);
+            Assert.True(p.OnGround, "expected player to land within the 4-tick step");
+            Assert.True(env.AgentDwellAccumulated(0) < accumBeforeAirborne,
+                $"per-tick airborne start must reset streak instead of crediting endpoint (before={accumBeforeAirborne:F3}, after={env.AgentDwellAccumulated(0):F3})");
+            Assert.True(env.AgentDwellAccumulated(0) <= 3f * env.TickSeconds + 1e-4f,
+                $"at most 3 post-landing ticks can accrue after tick-0 airborne reset, got {env.AgentDwellAccumulated(0):F4}");
+            Assert.Equal(hPeak, env.AgentDwellHighWater(0), 5);
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_s12_ramp");
+        }
+    }
+
+    [Fact]
+    public void S12_TrainingRampTiers_Promote0To1To2_VsStrictEvalAndRampZero()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        TrainingEnv.ExtraCvars.Remove("bot_neural_s12_ramp");
+        TrainingEnv.ExtraCvars["bot_neural_world_reuse"] = "1000";
+        try
+        {
+            var cfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 120,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 2404,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+            };
+            var env = new TrainingEnv(cfg);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var neutral = new float[ActionEncoding.Size];
+
+            void RunS12Attempt(bool succeedDwell)
+            {
+                env.Reset(obs);
+                Player p = env.AgentPlayer(0);
+                if (!succeedDwell)
+                {
+                    p.Health = 0f;
+                    p.DeadState = DeadFlag.Dead;
+                    env.Step(neutral, obs, rew, dones, trunc);
+                    Assert.Equal(1, dones[0]);
+                    return;
+                }
+
+                Vector3 stop = env.AgentTarget(0);
+                for (int s = 0; s < 60 && env.AgentHoldPhase(0) != TrainingEnv.HoldPhase.Release; s++)
+                {
+                    p.Origin = stop;
+                    p.OldOrigin = stop;
+                    p.Velocity = Vector3.Zero;
+                    p.Flags |= EntFlags.OnGround;
+                    env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+                    env.Step(neutral, obs, rew, dones, trunc);
+                }
+                Assert.Equal(TrainingEnv.HoldPhase.Release, env.AgentHoldPhase(0));
+                // Finish episode cleanly via release arrival.
+                Vector3 rel = env.AgentReleaseTarget(0);
+                p.Origin = rel;
+                p.OldOrigin = rel;
+                p.Velocity = Vector3.Zero;
+                p.Flags |= EntFlags.OnGround;
+                env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+                env.Step(neutral, obs, rew, dones, trunc);
+                Assert.Equal(1, dones[0]);
+            }
+
+            // Tier 0 initially: calmSpeedLimit = 64, dwellDuration = 0.25.
+            env.Reset(obs);
+            Assert.Equal(0, env.S12RampTier);
+            Assert.Equal(64f, env.AgentDwellCalmSpeedLimit(0));
+            Assert.Equal(0.25f, env.AgentDwellDuration(0), 4);
+
+            // 99 attempts (70 successes + 29 failures) must NOT promote before full 100-attempt window!
+            for (int i = 0; i < 70; i++) RunS12Attempt(succeedDwell: true);
+            for (int i = 0; i < 29; i++) RunS12Attempt(succeedDwell: false);
+            Assert.Equal(0, env.S12RampTier);
+            Assert.Equal(99, env.S12RampWindowCount);
+            Assert.Equal(70, env.S12RampWindowSuccesses);
+
+            // 100th attempt (even a failure, since 70/100 == 70% >= 70%) promotes Tier 0 -> Tier 1!
+            RunS12Attempt(succeedDwell: false);
+            Assert.Equal(1, env.S12RampTier);
+            Assert.Equal(0, env.S12RampWindowCount);
+
+            env.Reset(obs);
+            Assert.Equal(32f, env.AgentDwellCalmSpeedLimit(0));
+            Assert.Equal(1.0f, env.AgentDwellDuration(0), 4);
+
+            // At Tier 1: 69/100 successes must NOT promote; 101st attempt replacing an initial failure -> 70/100 promotes!
+            for (int i = 0; i < 31; i++) RunS12Attempt(succeedDwell: false);
+            for (int i = 0; i < 69; i++) RunS12Attempt(succeedDwell: true);
+            Assert.Equal(1, env.S12RampTier);
+            Assert.Equal(100, env.S12RampWindowCount);
+            Assert.Equal(69, env.S12RampWindowSuccesses);
+
+            RunS12Attempt(succeedDwell: true); // drops oldest (0), adds (1) -> 70/100 -> promotes to Tier 2!
+            Assert.Equal(2, env.S12RampTier);
+            env.Reset(obs);
+            Assert.Equal(12f, env.AgentDwellCalmSpeedLimit(0));
+            Assert.Equal(3.0f, env.AgentDwellDuration(0), 4);
+
+            // Part B: bot_neural_s12_ramp=0 forces strict Tier 2 immediately in training.
+            TrainingEnv.ExtraCvars["bot_neural_s12_ramp"] = "0";
+            var envStrictTrain = new TrainingEnv(cfg);
+            envStrictTrain.Reset(obs);
+            Assert.Equal(2, envStrictTrain.S12RampTier);
+            Assert.Equal(12f, envStrictTrain.AgentDwellCalmSpeedLimit(0));
+            Assert.Equal(3.0f, envStrictTrain.AgentDwellDuration(0), 4);
+
+            // Part C: Eval policy and BenchMode ALWAYS force strict Tier 2 even if bot_neural_s12_ramp=1.
+            TrainingEnv.ExtraCvars["bot_neural_s12_ramp"] = "1";
+            PolicyNetwork policy = PolicyNetwork.CreateUntrainedRecurrent(
+                NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 2405);
+            var envEval = new TrainingEnv(cfg);
+            envEval.SetEvalPolicy(policy);
+            envEval.Reset(obs);
+            Assert.Equal(2, envEval.S12RampTier);
+            Assert.Equal(12f, envEval.AgentDwellCalmSpeedLimit(0));
+            Assert.Equal(3.0f, envEval.AgentDwellDuration(0), 4);
+
+            var benchCfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 120,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 2406,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+                BenchMode = true,
+            };
+            var envBench = new TrainingEnv(benchCfg);
+            envBench.Reset(obs);
+            Assert.Equal(2, envBench.S12RampTier);
+            Assert.Equal(12f, envBench.AgentDwellCalmSpeedLimit(0));
+            Assert.Equal(3.0f, envBench.AgentDwellDuration(0), 4);
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_s12_ramp");
+            TrainingEnv.ExtraCvars.Remove("bot_neural_world_reuse");
+        }
+    }
+
+    [Fact]
+    public void Stage6_AndPassThroughStages_StopAtGoalIsAlwaysFalseInTrainingAndEval()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        // Stage 6 RealMaps in training mode across 20 resets * 8 agents = 160 agent-episodes:
+        // StopAtGoal[320] MUST be 0f on every single agent and every single step.
+        const int agents = 8;
+        var cfg = new TrainingEnv.Config
+        {
+            Agents = agents,
+            TicksPerStep = 4,
+            MaxSteps = 200,
+            Stage = CourseGenerator.Stage.RealMaps,
+            Seed = 2505,
+            DataRoot = dataRoot,
+            MapList = "stormkeep",
+            TraceFan = false,
+        };
+        var env = new TrainingEnv(cfg);
+        var obs = new float[agents * TrainingEnv.ObservationSize];
+        var rew = new float[agents];
+        var dones = new byte[agents];
+        var trunc = new byte[agents];
+        var act = new float[agents * ActionEncoding.Size];
+
+        for (int r = 0; r < 20; r++)
+        {
+            env.Reset(obs);
+            for (int i = 0; i < agents; i++)
+            {
+                Assert.False(env.AgentStopAtGoal(i));
+                Assert.Equal(0f, obs[i * TrainingEnv.ObservationSize + NeuralObservation.OffTactical + 6]);
+            }
+            if (r < 3)
+            {
+                env.Step(act, obs, rew, dones, trunc);
+                for (int i = 0; i < agents; i++)
+                {
+                    Assert.False(env.AgentStopAtGoal(i));
+                    Assert.Equal(0f, obs[i * TrainingEnv.ObservationSize + NeuralObservation.OffTactical + 6]);
+                }
+            }
+        }
+
+        // Also check generated Stage 5 WeaponGaps in training mode.
+        var genCfg = new TrainingEnv.Config
+        {
+            Agents = agents,
+            TicksPerStep = 4,
+            MaxSteps = 200,
+            Stage = CourseGenerator.Stage.WeaponGaps,
+            Seed = 2506,
+            TraceFan = false,
+        };
+        var genEnv = new TrainingEnv(genCfg);
+        genEnv.Reset(obs);
+        for (int i = 0; i < agents; i++)
+        {
+            Assert.False(genEnv.AgentStopAtGoal(i));
+            Assert.Equal(0f, obs[i * TrainingEnv.ObservationSize + NeuralObservation.OffTactical + 6]);
+        }
+    }
+
+    [Fact]
+    public void SettleGuard_ReleasesLatchIn32To64QuBand_AndFlushesCountersAcrossWorldSwitch()
+    {
+        // Part A: Live BotBrainNeural 32-64 qu latch release + nonzero recovery urgency + exact local corridor.
+        var w = new CollisionWorld();
+        w.AddBrush(Brush.FromBox(new Vector3(-1024f, -1024f, -64f), new Vector3(1024f, 1024f, 0f), SuperContents.Solid));
+        w.BuildGrid();
+
+        Vector3 stopPost = new(13f, 19f, 26f); // intentionally off 32-qu navfield cell center!
+        var world = new GameWorld(w, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+        }) { MapName = "settle_32_64_test" };
+
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: cv =>
+            {
+                cv.Set("bot_neural", "0");
+                cv.Set("bot_neural_settle_guard", "1");
+                cv.Set("g_warmup", "0");
+                cv.Set("g_start_delay", "0");
+                cv.Set("g_spawnshieldtime", "0");
+                cv.Set("bot_ignore_bots", "1");
+                cv.Set("bot_neural_ticks_per_think", "4");
+            });
+            NotificationSystem.WarmupStage = false;
+
+            NavField field = NavFieldBaker.Bake(w, "settle_32_64_test", 1UL, world.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+            NavDistanceField dist = NavDistanceField.Build(field, stopPost);
+
+            PolicyNetwork net = PolicyNetwork.CreateUntrainedRecurrent(
+                NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 2606);
+            var svc = NeuralBotService.ForPreparedMap(net, field, features, "settle_32_64_test");
+            world.Bots.TrainingMode = true;
+            world.Bots.Neural = svc;
+            Cvars.Set("bot_neural", "1");
+            Cvars.Set("bot_neural_settle_guard", "1");
+            Cvars.Set("bot_neural_ticks_per_think", "4");
+
+            Player bot = world.Clients.ClientConnect(isBot: true, netName: "settle_bot").Player;
+            BotBrain brain = world.Bots.BrainOf(bot)!;
+            for (int t = 0; t < 2; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.NotNull(brain.Locomotor);
+
+            var plan = new RoutePlan();
+            plan.AddLeg(new RouteLeg(stopPost, ArrivalSemantic.Stop), dist);
+            brain.NeuralPlan = plan;
+            brain.Locomotor!.UseExternalAction = true;
+            brain.Locomotor.PendingExternalAction = NeuralAction.Neutral;
+
+            // Settle inside 32 qu for > 0.2 s -> guard engages!
+            bot.Origin = new Vector3(stopPost.X, stopPost.Y, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround;
+            brain.ResetForNewEpisode(world.Time);
+            world.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            for (int t = 0; t < 24; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.True(brain.IsSettleGuardEngaged, "settle guard must engage after 0.2 s stable inside 32 qu");
+            Assert.True(brain.SettleGuardEngagedThinks > 0);
+
+            // Displace into 32-64 qu band (48 qu) at rest (< 12 qu/s): guard MUST release latch instead of stranding!
+            bot.Origin = new Vector3(stopPost.X + 48f, stopPost.Y, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround;
+            world.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            // Step one neural think cycle: guard MUST release latch instead of stranding, emit nonzero
+            // recovery urgency in [0.2, 0.75], deny movement weapons, and align CorridorA/B to exact stopPost!
+            for (int t = 0; t < 4; t++) world.Frame(SimulationLoop.TicRate);
+            Assert.False(brain.IsSettleGuardEngaged,
+                "displaced resting bot in 32-64 qu band must release settle guard latch instead of stranding");
+            ReadOnlySpan<float> liveObs = brain.Locomotor.LastObservation;
+            float liveUrgency = liveObs[NeuralObservation.OffGoal + 10];
+            Assert.True(liveUrgency >= 0.2f && liveUrgency <= 0.75f,
+                $"expected nonzero recovery urgency in [0.2, 0.75], got {liveUrgency:F3}");
+            Assert.Equal(0f, liveObs[NeuralObservation.OffWeapon + 11]);
+            // Goal direction and CorridorA/CorridorB directions in observation must match identically.
+            for (int k = 0; k < 3; k++)
+            {
+                Assert.Equal(liveObs[NeuralObservation.OffGoal + k], liveObs[NeuralObservation.OffGoal + 4 + k], 4);
+                Assert.Equal(liveObs[NeuralObservation.OffGoal + k], liveObs[NeuralObservation.OffGoal + 7 + k], 4);
+            }
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+
+        // Part B: GuardSuppressedCount and GuardEngagedThinks flush cleanly BEFORE RetireWorld() on world switch!
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        TrainingEnv.ExtraCvars["bot_neural_world_reuse"] = "1"; // force RetireWorld() on EVERY Reset()!
+        TrainingEnv.ExtraCvars["bot_neural_settle_guard"] = "1";
+        try
+        {
+            PolicyNetwork policy = PolicyNetwork.CreateUntrainedRecurrent(
+                NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 2607);
+            var cfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 300,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 2608,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+            };
+            var env = new TrainingEnv(cfg);
+            env.SetEvalPolicy(policy);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var act = new float[ActionEncoding.Size];
+
+            env.Reset(obs);
+            Player p = env.AgentPlayer(0);
+            Vector3 stop = env.AgentTarget(0);
+            p.Origin = stop;
+            p.OldOrigin = stop;
+            p.Velocity = Vector3.Zero;
+            p.Flags |= EntFlags.OnGround;
+            env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+
+            // Settle calmly until guard engages, then feed non-neutral external requests to trigger suppressions.
+            NeuralLocomotor loco = env.AgentBrain(0).Locomotor!;
+            loco.UseExternalAction = true;
+            loco.PendingExternalAction = NeuralAction.Neutral;
+            for (int s = 0; s < 8 && !env.AgentBrain(0).IsSettleGuardEngaged; s++)
+                env.Step(act, obs, rew, dones, trunc);
+            Assert.True(env.AgentBrain(0).IsSettleGuardEngaged);
+
+            loco.PendingExternalAction = new NeuralAction { MoveForward = 1f, Jump = true, WeaponSelect = -1 };
+            for (int s = 0; s < 6; s++)
+                env.Step(act, obs, rew, dones, trunc);
+
+            TrainingEnv.TelemetrySnapshot telBeforeSwitch = env.GetTelemetry();
+            Assert.True(telBeforeSwitch.GuardSuppressedCount > 0, "expected nonzero GuardSuppressedCount before switch");
+            Assert.True(telBeforeSwitch.GuardEngagedThinks >= telBeforeSwitch.GuardSuppressedCount,
+                "GuardEngagedThinks must be >= GuardSuppressedCount");
+
+            // Force world retirement + brand-new GameWorld (bot_neural_world_reuse=1).
+            GameWorld oldWorld = env.World!;
+            env.Reset(obs);
+            Assert.NotSame(oldWorld, env.World);
+
+            TrainingEnv.TelemetrySnapshot telAfterSwitch = env.GetTelemetry();
+            Assert.True(telAfterSwitch.GuardSuppressedCount >= telBeforeSwitch.GuardSuppressedCount,
+                $"GuardSuppressedCount lost across world switch: before={telBeforeSwitch.GuardSuppressedCount}, after={telAfterSwitch.GuardSuppressedCount}");
+            Assert.True(telAfterSwitch.GuardEngagedThinks >= telBeforeSwitch.GuardEngagedThinks,
+                $"GuardEngagedThinks lost across world switch: before={telBeforeSwitch.GuardEngagedThinks}, after={telAfterSwitch.GuardEngagedThinks}");
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_world_reuse");
+            TrainingEnv.ExtraCvars.Remove("bot_neural_settle_guard");
+        }
+    }
+
+    [Fact]
+    public void S10_WeaponPermitPropagation_And_S12_Displacement160EndpointAndMissingSpanRejection()
+    {
+        // Part A: S10 WeaponPermit ANDed into intent.WeaponMovementAllowed so WeaponChance=0 disables it cleanly.
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is not null)
+        {
+            var cfgOff = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 600,
+                Stage = CourseGenerator.Stage.RealCtf,
+                Seed = 2707,
+                DataRoot = dataRoot,
+                MapList = "runningmanctf",
+                WeaponChance = 0f,
+                TraceFan = false,
+            };
+            var envOff = new TrainingEnv(cfgOff);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var act = new float[ActionEncoding.Size];
+            envOff.Reset(obs);
+            Assert.Equal(0f, obs[NeuralObservation.OffWeapon + 11]);
+            for (int s = 0; s < 5; s++)
+            {
+                envOff.Step(act, obs, rew, dones, trunc);
+                Assert.Equal(0f, obs[NeuralObservation.OffWeapon + 11]);
+            }
+
+            var cfgOn = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 600,
+                Stage = CourseGenerator.Stage.RealCtf,
+                Seed = 2707,
+                DataRoot = dataRoot,
+                MapList = "runningmanctf",
+                WeaponChance = 1f,
+                TraceFan = false,
+            };
+            var envOn = new TrainingEnv(cfgOn);
+            envOn.Reset(obs);
+            Assert.Equal(1f, obs[NeuralObservation.OffWeapon + 11]);
+            // Verify S11 angular jerk includes final / stepDt (deg/s^3) and ±250ms checkpoint speed median excludes crossing sample.
+            var cfg11 = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 200,
+                Stage = CourseGenerator.Stage.WaypointCircuits,
+                Seed = 2708,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+            };
+            var env11 = new TrainingEnv(cfg11);
+            env11.Reset(obs);
+            Player p11 = env11.AgentPlayer(0);
+            float stepDt = env11.TickSeconds * 4f; // 0.0625 s
+            // Produce a known yaw jerk: step 1..3 constant yaw, then step 4 turns +10 deg ->
+            // rate = 10 / stepDt, accel = 10 / stepDt^2, jerk = 10 / stepDt^3 = 40,960 deg/s^3!
+            var turnAct = new float[ActionEncoding.Size];
+            for (int s = 0; s < 3; s++) env11.Step(act, obs, rew, dones, trunc);
+            turnAct[6] = 10f / NeuralAction.MaxYawRate;
+            env11.Step(turnAct, obs, rew, dones, trunc);
+            float jerkP95 = env11.GetTelemetry().AngularJerkP95;
+            float expectedJerk = 10f / (stepDt * stepDt * stepDt);
+            Assert.True(jerkP95 > expectedJerk * 0.5f,
+                $"angular jerk must divide by final stepDt (deg/s^3): expected ~{expectedJerk:F0}, got {jerkP95:F0}");
+
+            // Checkpoint speed retention: 4 pre steps at 200 qu/s, crossing step spiked to 900 qu/s (must be EXCLUDED!),
+            // 4 post steps at 100 qu/s -> exact median ratio 100 / 200 = 0.50!
+            env11.Reset(obs);
+            env11.ClearTelemetry();
+            p11 = env11.AgentPlayer(0);
+            Vector3 startPos = p11.Origin;
+            Vector3 cp0 = env11.AgentTarget(0);
+            for (int s = 0; s < 4; s++)
+            {
+                p11.Origin = startPos;
+                p11.OldOrigin = startPos;
+                p11.Velocity = new Vector3(200f, 0f, 0f);
+                p11.Flags &= ~EntFlags.OnGround; // avoid ground friction altering velocity before RecordStepSmoothness
+                env11.World!.ServerServices.ServerEntities.LinkPlayer(p11);
+                env11.Step(act, obs, rew, dones, trunc);
+            }
+            // Crossing step: put on cp0 with outlier speed 900 qu/s (must NOT enter pre or post median!).
+            p11.Origin = cp0;
+            p11.OldOrigin = cp0;
+            p11.Velocity = new Vector3(900f, 0f, 0f);
+            p11.Flags &= ~EntFlags.OnGround;
+            env11.World!.ServerServices.ServerEntities.LinkPlayer(p11);
+            env11.Step(act, obs, rew, dones, trunc);
+            Assert.True(env11.AgentCircuitCursor(0) >= 1);
+
+            for (int s = 0; s < 4; s++)
+            {
+                p11.Origin = startPos;
+                p11.OldOrigin = startPos;
+                p11.Velocity = new Vector3(100f, 0f, 0f);
+                p11.Flags &= ~EntFlags.OnGround;
+                env11.World!.ServerServices.ServerEntities.LinkPlayer(p11);
+                env11.Step(act, obs, rew, dones, trunc);
+            }
+            float retention = env11.GetTelemetry().CheckpointSpeedRetention;
+            Assert.InRange(retention, 0.45f, 0.55f);
+        }
+
+        // Part B: TryFindSafeDisplacementDirection checks exact endpoint 160 qu (a drop-off at X=140
+        // still supports the 16-qu hull at d=144 [128..160] but drops off at d=160 [144..176], so the
+        // old loop stopping at 144 falsely accepted it!) and rejects missing NavField spans (!TrySampleBelow).
+        var w = new CollisionWorld();
+        w.AddBrush(Brush.FromBox(new Vector3(-64f, -64f, -64f), new Vector3(140f, 64f, 0f), SuperContents.Solid));
+        w.BuildGrid();
+
+        var world = new GameWorld(w, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+        }) { MapName = "disp_160_test" };
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: cv =>
+            {
+                cv.Set("g_warmup", "0");
+                cv.Set("g_start_delay", "0");
+            });
+            Player p = world.Clients.ClientConnect(isBot: true, netName: "disp_bot").Player;
+            p.Origin = new Vector3(0f, 0f, 24f);
+            p.Mins = SpawnSystem.PlayerMins;
+            p.Maxs = SpawnSystem.PlayerMaxs;
+
+            bool foundAt140 = TrainingEnv.TryFindSafeDisplacementDirection(p, field: null, baseAngle: 0f, out _);
+            Assert.False(foundAt140,
+                "TryFindSafeDisplacementDirection must sample exact endpoint 160 qu and reject platform ending at 140 qu");
+
+            // Also verify missing NavField span (!field.TrySampleBelow) is rejected even over solid geometry:
+            // bake a small NavField only covering [-64..64] while collision world covers [-64..256].
+            var smallWorld = new CollisionWorld();
+            smallWorld.AddBrush(Brush.FromBox(new Vector3(-64f, -64f, -64f), new Vector3(64f, 64f, 0f), SuperContents.Solid));
+            smallWorld.BuildGrid();
+            NavField smallField = NavFieldBaker.Bake(smallWorld, "small_field", 1UL, Array.Empty<Entity>());
+
+            var wideWorld = new CollisionWorld();
+            wideWorld.AddBrush(Brush.FromBox(new Vector3(-64f, -64f, -64f), new Vector3(256f, 64f, 0f), SuperContents.Solid));
+            wideWorld.BuildGrid();
+            var wideGame = new GameWorld(wideWorld, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+            }) { MapName = "disp_wide_test" };
+            try
+            {
+                wideGame.Boot("dm", applyStartupOverrides: cv => { cv.Set("g_warmup", "0"); cv.Set("g_start_delay", "0"); });
+                Player p2 = wideGame.Clients.ClientConnect(isBot: true, netName: "disp_bot2").Player;
+                p2.Origin = new Vector3(0f, 0f, 24f);
+                p2.Mins = SpawnSystem.PlayerMins;
+                p2.Maxs = SpawnSystem.PlayerMaxs;
+
+                Assert.True(TrainingEnv.TryFindSafeDisplacementDirection(p2, field: null, baseAngle: 0f, out Vector3 safeDir));
+                Assert.True(safeDir.X > 0.9f);
+                Assert.False(TrainingEnv.TryFindSafeDisplacementDirection(p2, field: smallField, baseAngle: 0f, out _),
+                    "missing TrySampleBelow navfield span must be rejected as unsafe");
+            }
+            finally
+            {
+                wideGame.Shutdown();
+            }
+        }
+        finally
+        {
+            world.Shutdown();
+        }
     }
 }

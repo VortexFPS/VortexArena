@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+
 namespace VortexArena.Net;
 
 /// <summary>
@@ -20,6 +22,13 @@ public sealed class ShotViewTimes
     /// <summary>How long a report stands in for the ones missing after the fire button was let go.</summary>
     private const float OffsetMemory = 1f;
 
+    /// <summary>
+    /// The longest a command may have waited for its datagram. The client sends one at least this often, unless
+    /// the player sets a very low send rate or the connection loses several in a row; their shots are then judged
+    /// from the server's own estimate.
+    /// </summary>
+    public const float MaxAge = 0.1f;
+
     private const int Capacity = 128;
 
     private struct Entry
@@ -31,6 +40,27 @@ public sealed class ShotViewTimes
     private readonly Entry[] _entries = new Entry[Capacity];
     private float _offset;
     private float _offsetUntil = float.NegativeInfinity;
+    private float _lastArrival = float.NegativeInfinity;
+
+    /// <summary>
+    /// Remember the commands of a datagram that the server has not had before, oldest first. The newest was made
+    /// as the datagram left and each one before it is older by the time those after it cover. That time is only
+    /// what the client says, so it counts no further than to the datagram before: a command made earlier would
+    /// have been in that one.
+    /// </summary>
+    /// <param name="fresh">The commands, their time steps already held to what the server accepts.</param>
+    /// <param name="received">The server time the datagram arrived.</param>
+    /// <param name="tick">The length of a server tick, the grain of <paramref name="received"/>.</param>
+    public void Record(List<InputCommand> fresh, float received, float tick)
+    {
+        float oldest = System.Math.Clamp(received - _lastArrival + tick, 0f, MaxAge), age = 0f;
+        _lastArrival = received;
+        for (int i = fresh.Count - 1; i >= 0; i--)
+        {
+            Record(fresh[i].Seq, received, System.MathF.Min(age, oldest), fresh[i].ViewTime);
+            age += fresh[i].DeltaTime;
+        }
+    }
 
     /// <summary>
     /// Remember command <paramref name="seq"/>. <paramref name="received"/> is the server time it arrived,

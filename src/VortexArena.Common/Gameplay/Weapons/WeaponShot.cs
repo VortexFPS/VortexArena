@@ -130,7 +130,13 @@ namespace VortexArena.Common.Gameplay
         /// </summary>
         public static ProjectileScope Enter(Entity projectile) => new(projectile);
 
-        /// <summary>See <see cref="Enter"/>.</summary>
+        /// <summary>
+        /// What happens until the result is disposed belongs to no command: a weapon the client does not predict
+        /// fires, and the shooter must be shown it like anybody else's shot.
+        /// </summary>
+        public static ProjectileScope Leave() => new(null);
+
+        /// <summary>See <see cref="Enter"/> and <see cref="Leave"/>.</summary>
         public readonly ref struct ProjectileScope
         {
             private readonly bool _entered;
@@ -139,12 +145,17 @@ namespace VortexArena.Common.Gameplay
             private readonly int _outerIndex;
             private readonly bool _outerSecret;
 
-            internal ProjectileScope(Entity projectile)
+            internal ProjectileScope(Entity? projectile)
             {
-                if (projectile.ShotIndex == 0)
+                if (projectile is { ShotIndex: 0 })
                     return;
                 _entered = true;
                 (_outerActor, _outerSeq, _outerIndex, _outerDraws, _outerSecret) = (_actor, _seq, _index, _draws, _drewSecretly);
+                if (projectile is null)
+                {
+                    (_actor, _seq, _index) = (null, 0, 0);
+                    return;
+                }
                 (_actor, _seq, _index, _draws, _drewSecretly) = (projectile.ShotOwner, projectile.ShotSeq,
                     projectile.ShotIndex, (uint)projectile.ShotIndex * 1000, projectile.ShotDrewSecretly);
             }

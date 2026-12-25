@@ -135,6 +135,14 @@ public interface ICvarService
     void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None);
     void MarkPrivate(string name) { }
 
+    /// <summary>
+    /// Give a setting another value for the length of a map or a connection. The player's own value is still the one
+    /// that is saved. False when there is no such setting or it may not be changed.
+    /// </summary>
+    bool SetMapTemporary(string name, string value) => false;
+    /// <summary>Put back the value from before <see cref="SetMapTemporary"/>.</summary>
+    void RestoreMapTemporary(string name) { }
+
     /// <summary>Whether this cvar exists (is registered) in the store — the QC engine's command-vs-cvar dispatch
     /// check, used by the console/rcon cvar-set fallback so a whitelisted cvar-style vote (e.g. <c>fraglimit</c>)
     /// actually applies. The live <see cref="CvarService"/> overrides this with a real registry-membership test;

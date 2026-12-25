@@ -240,6 +240,8 @@ players. The server uses it for the rewind and limits it:
   - `0`: the client's value is ignored. The server uses only its own estimate, exactly as today.
   - Any other number: that fixed limit.
 - A value outside the limit is replaced by the server's estimate.
+- The estimate allows for the time a command waited for its datagram. That time is the client's word too, so
+  only commands the server has not had before count, and only back to the datagram before, 0.1 s at most.
 - The rewind can never exceed the existing 0.4 s cap.
 
 The client gains precision. It cannot choose an arbitrary moment to shoot at.

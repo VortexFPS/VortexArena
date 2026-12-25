@@ -257,6 +257,61 @@ public class ShotIdentityTests
         Assert.Equal(Own - 0.03f, Look(times, 1), 4);
     }
 
+    /// <summary>A Devastator rocket flies for up to 9 seconds.</summary>
+    [Fact]
+    public void An_Explosion_Long_After_The_Shot_Is_Still_The_Same_At_A_Thousand_Frames_Per_Second()
+    {
+        const long Fired = 1, Exploded = 2;
+        var ledger = new PredictedShotLedger();
+        uint seq = 1;
+        for (; seq <= 9000; seq++)
+        {
+            ledger.CommandRan(seq, seq * 0.001);
+            if (seq == 1 || seq % 100 == 0)
+                ledger.Showed(seq, Fired); // the rocket, and then the Machinegun
+        }
+        ledger.Showed(1, Exploded);
+        Assert.True(ledger.Covers(1, Exploded));
+    }
+
+    [Fact]
+    public void The_Newest_Command_Is_As_Old_As_Its_Datagram_And_The_Rest_Older()
+    {
+        var times = new ShotViewTimes();
+        times.Record([Made(1, 0.004f, Own - 0.01f), Made(2, 0.005f, Own - 0.005f), Made(3, 0.005f, Own)], Now, Interval);
+        // With so small a limit the report must be what the server works out for the command.
+        Assert.Equal(Own - 0.01f, Look(times, 1, limit: 0.0001f), 4);
+        Assert.Equal(Own - 0.005f, Look(times, 2, limit: 0.0001f), 4);
+        Assert.Equal(Own, Look(times, 3, limit: 0.0001f), 4);
+    }
+
+    /// <summary>A client may say what it likes about how much time its commands cover.</summary>
+    [Fact]
+    public void Claiming_More_Time_Than_Passed_Does_Not_Buy_A_Look_Into_The_Past()
+    {
+        var times = new ShotViewTimes();
+        uint seq = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            float now = Now + i * Interval;
+            var fresh = new List<InputCommand>();
+            uint shot = seq + 1;
+            for (int n = 0; n < 7; n++)
+                fresh.Add(Made(++seq, 0.05f, now - RoundTrip - 0.3f + n * 0.05f));
+            times.Record(fresh, now, Interval);
+            if (i > 0)
+                Assert.Equal(now - RoundTrip, Look(times, shot, now: now), 4);
+        }
+        // Holding back a datagram does not either.
+        float late = Now + 5f;
+        times.Record([Made(++seq, 0.05f, late - RoundTrip - 0.35f), .. Enumerable.Range(0, 7).Select(_ => Made(++seq, 0.05f, 0f))],
+            late, Interval);
+        Assert.Equal(late - RoundTrip, Look(times, seq - 7, now: late), 4);
+    }
+
+    private static InputCommand Made(uint seq, float dt, float viewTime)
+        => new() { Seq = seq, DeltaTime = dt, ViewTime = viewTime };
+
     private static float Look(ShotViewTimes times, uint seq, float now = Now, float roundTrip = RoundTrip,
         float jitter = 0f, float recordShift = 0f, float limit = Automatic)
         => times.Resolve(seq, now, roundTrip, jitter, Interval, recordShift, limit);

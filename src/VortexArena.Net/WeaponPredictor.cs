@@ -120,7 +120,6 @@ public sealed class WeaponPredictor
         Hits.Clear();
         Projectiles?.Clear();
         Pushes.Clear();
-        Player.WeaponCommandSeq = 0;
     }
 
     /// <summary>

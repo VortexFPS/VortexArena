@@ -151,13 +151,16 @@ public class WeaponPredictorTests
         rig.Arm("vortex");
         Assert.True(rig.Client.Active);
 
+        float before = Ammo(rig.Shooter);
         rig.World.Services.Cvars.Set("sv_predict_weapons", "0");
         rig.Run(0.5, InputButtons.Attack);
+        Assert.True(Ammo(rig.Shooter) < before, "the server fires as it used to");
         Assert.False(rig.Client.Running);
         Assert.False(rig.Shooter.HasWeaponClock);
 
         rig.World.Services.Cvars.Set("sv_predict_weapons", "1");
         rig.Run(1.0, InputButtons.Attack);
+        rig.Run(0.2); // the client is a shot ahead at times: let the server catch up
         Assert.True(rig.Client.Active);
         Assert.Equal(Ammo(rig.Shooter), Ammo(rig.Client.Player), 3);
     }
@@ -212,6 +215,58 @@ public class WeaponPredictorTests
             float before = Ammo(rig.Shooter);
             rig.Run(5.0, InputButtons.Attack2);
             return before - Ammo(rig.Shooter);
+        }
+    }
+
+    /// <summary>
+    /// The server takes up to a quarter second of commands per tick. What a weapon does over time must not speed up
+    /// with them any more than its fire rate does.
+    /// </summary>
+    [Fact]
+    public void Flooding_The_Server_With_Commands_Does_Not_Stretch_Time()
+    {
+        var player = new Entity();
+        double total = 0;
+        for (int tick = 0; tick < 640; tick++)
+            for (int i = 0; i < 7; i++)
+            {
+                WeaponTime.Advance(player, i == 3 ? 0.0005f : 0.05f, 100 + tick / 64.0);
+                total += WeaponTime.Frame(player);
+            }
+        Assert.InRange(total, 9.9, 10 + 2 * WeaponTime.MaxLead);
+    }
+
+    [Fact]
+    public void An_Honest_Command_Counts_In_Full()
+    {
+        var player = new Entity();
+        double now = 100;
+        for (int i = 0; i < 2000; i++)
+        {
+            float dt = i % 3 == 0 ? 0.004f : 0.0071f;
+            WeaponTime.Advance(player, dt, (now += dt) + (i % 50 < 25 ? 0.1 : 0) + (i > 1000 ? 5 : 0));
+            Assert.Equal(dt, WeaponTime.Frame(player));
+        }
+    }
+
+    [Fact]
+    public void Counting_Time_Too_Fast_Does_Not_Charge_The_Vortex_Faster()
+    {
+        float honest = SecondsToCharge(1f), cheating = SecondsToCharge(5f);
+        _out.WriteLine($"full after {honest:F2} s, counting too fast {cheating:F2} s");
+        Assert.InRange(cheating, honest - WeaponTime.MaxLead - 0.1f, honest);
+
+        static float SecondsToCharge(float speed)
+        {
+            var rig = new PredictedWeaponsRig { TimeClaimed = speed };
+            rig.Arm("vortex");
+            rig.Run(2);
+            WeaponSlotState slot = rig.Shooter.WeaponState(new WeaponSlot(0));
+            slot.VortexCharge = 0f;
+            double start = rig.Now;
+            while (slot.VortexCharge < 0.9f && rig.Now < start + 10)
+                rig.Frame(0);
+            return (float)(rig.Now - start);
         }
     }
 

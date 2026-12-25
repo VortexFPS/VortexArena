@@ -5932,8 +5932,8 @@ public sealed partial class NetGame : Node3D
         // observed bug (the spawn-stutter was the ENet throttle) — `set cl_movement_hitch_hold 0` disables it.
         // Rationale + risks: docs/TROUBLESHOOTING.md.
         _client.RecentHitch = _hitchHoldCv && rawDt > HitchFrameSeconds; // hitch detection must see the REAL frame
+        _client.ConfigureSimulator(_netSimCv.Latency, _netSimCv.Jitter, _netSimCv.Loss);
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.poll"))
-            _client.ConfigureSimulator(_netSimCv.Latency, _netSimCv.Jitter, _netSimCv.Loss);
             _client.Poll(_localPauseSlowmo is not null);
 
         if (!_connectFailed && OnConnectionFailed is not null)

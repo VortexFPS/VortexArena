@@ -186,7 +186,14 @@ public static class WeaponFireDriver
                 st.ThinkTag = WeaponThinkTag.None;
                 st.WeaponNextThink = 0f;
                 using (VortexArena.Common.Diagnostics.Prof.Sample("wf.sched"))
-                    think(player, slot);
+                {
+                    // A weapon that does not fire per command may still fire its next shot from here (the HLAC).
+                    if (weapon.SupportsPrediction)
+                        think(player, slot);
+                    else
+                        using (WeaponShot.Leave())
+                            think(player, slot);
+                }
                 st.RunningThinkDue = null;
             }
 

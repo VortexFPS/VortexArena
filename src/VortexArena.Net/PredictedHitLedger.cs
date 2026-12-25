@@ -52,6 +52,8 @@ public sealed class PredictedHitLedger
         public int Weapon;
         public float Damage;
         public float Unpaid;    // the part of Damage the server's total has not caught up with
+        public float Latest;    // the part of Damage that was done at LatestTime
+        public double LatestTime;
         public bool Numbered;   // its damage number is waiting for the server's
     }
 
@@ -108,11 +110,14 @@ public sealed class PredictedHitLedger
             hit.Target = target;
             hit.Weapon = weapon;
             hit.Damage = 0f;
+            hit.Latest = 0f;
             PredictedCount++;
         }
         hit.Damage += MathF.Max(damage, number);
         if (damage > 0f)
         {
+            hit.Latest = hit.LatestTime == time ? hit.Latest + damage : damage;
+            hit.LatestTime = time;
             hit.Unpaid += damage;
             _totalAhead += damage;
             _hitTimeAhead += HitTimeStep;
@@ -126,15 +131,17 @@ public sealed class PredictedHitLedger
 
     /// <summary>
     /// The shot of command <paramref name="seq"/> is predicted to kill. As on the server, the kill sound plays
-    /// instead of the hit sound.
+    /// instead of the sound of what the shot hit at that moment. What it hit earlier has been heard and stays.
     /// </summary>
     public void AddKill(uint seq, double time, int target)
     {
         foreach (Hit hit in _hits)
-            if (hit.Id != 0 && hit.Seq == seq)
+            if (hit.Id != 0 && hit.Seq == seq && hit.LatestTime == time)
             {
-                _totalAhead -= hit.Unpaid;
-                hit.Unpaid = 0f;
+                float unheard = MathF.Min(hit.Latest, hit.Unpaid);
+                _totalAhead -= unheard;
+                hit.Unpaid -= unheard;
+                hit.Latest = 0f;
             }
         _kills.Add((time, target));
         _killTimeAhead += KillTimeStep;

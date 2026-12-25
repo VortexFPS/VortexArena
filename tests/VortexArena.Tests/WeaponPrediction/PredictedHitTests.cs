@@ -156,6 +156,27 @@ public sealed class PredictedHitTests(ITestOutputHelper output)
         Assert.Equal(2, ears.Kills.Count);
     }
 
+    /// <summary>The spikes of one Crylink shot arrive one after the other.</summary>
+    [Fact]
+    public void A_Kill_Leaves_What_The_Same_Shot_Hit_Before_Alone()
+    {
+        var (ledger, ears) = Started();
+        ledger.Add(10, 1.0, Enemy, Vortex, 20f, 20f, default);
+        ears.Listen(3.0);
+        ledger.Add(10, 1.1, Enemy, Vortex, 20f, 20f, default);
+        ledger.AddKill(10, 1.1, Enemy);
+        ears.Listen(3.1);
+        Assert.Single(ears.Hits);
+        Assert.Single(ears.Kills);
+
+        ledger.OnServer(12, 1.05, 11f, 120f, 0f, 0f);
+        ears.Listen(3.2);
+        ledger.OnServer(14, 1.15, 11f, 120f, 0f, 50f);
+        ears.Listen(3.3);
+        Assert.Single(ears.Hits);
+        Assert.Single(ears.Kills);
+    }
+
     [Fact]
     public void A_Kill_That_Did_Not_Happen_Is_Forgotten()
     {

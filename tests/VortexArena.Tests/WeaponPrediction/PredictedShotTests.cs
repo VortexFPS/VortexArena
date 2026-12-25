@@ -139,6 +139,28 @@ public sealed class PredictedShotTests : IDisposable
         Assert.Empty(left);
     }
 
+    /// <summary>
+    /// The client still guesses the flash and sound of these on its own. Named after a command, the server's copy
+    /// would be shown as well.
+    /// </summary>
+    [Theory]
+    [InlineData("hlac")]
+    [InlineData("okmachinegun")]
+    [InlineData("okhmg")]
+    public void Held_Fire_Of_A_Weapon_That_Is_Not_Predicted_Belongs_To_No_Command(string weapon)
+    {
+        var rig = new PredictedWeaponsRig { Latency = 0.03 };
+        rig.Shooter.Items |= (int)ItemFlag.UnlimitedSuperweapons; // or the Overkill HMG is taken away
+        rig.Arm(weapon);
+        var (server, client) = Watch(rig);
+        int sounds = 0;
+        ((SoundService)rig.World.Services.Sound).Broadcast += _ => sounds++;
+        rig.Run(1.5, InputButtons.Attack);
+        Assert.True(sounds > 5, $"only {sounds} sounds");
+        Assert.Empty(server.Items);
+        Assert.Empty(client.Items);
+    }
+
     /// <summary>One bullet in twenty or so is heard to ricochet, and both sides must mean the same one.</summary>
     [Theory]
     [InlineData("1")]

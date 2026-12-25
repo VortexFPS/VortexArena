@@ -122,30 +122,38 @@ public static class WeaponBalanceBlock
 /// <summary>
 /// The server's weapon settings laid over a remote client's own for the length of one connection. Puts the
 /// client's values back when the connection ends, so a server's balance never leaks into a later local match.
+/// Settings saved during the connection are the client's own as well: a player who quits from an Instagib server
+/// must not find Instagib switched on for their own games.
 /// </summary>
 public sealed class WeaponBalanceOverlay
 {
-    private readonly Dictionary<string, string> _own = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _names = new(StringComparer.Ordinal);
 
-    public bool Active => _own.Count > 0;
+    public bool Active => _names.Count > 0;
 
     public void Apply(ICvarService cvars, List<KeyValuePair<string, string>> values)
     {
         foreach ((string name, string value) in values)
         {
-            _own.TryAdd(name, cvars.GetString(name));
-            cvars.Set(name, value);
+            if (!cvars.SetMapTemporary(name, value))
+            {
+                if (cvars.Has(name))
+                    continue; // the player's build does not let it be changed
+                cvars.Set(name, ""); // a setting this client has not heard of
+                cvars.SetMapTemporary(name, value);
+            }
+            _names.Add(name);
         }
         Weapons.ConfigureAll();
     }
 
     public void Restore(ICvarService cvars)
     {
-        if (_own.Count == 0)
+        if (_names.Count == 0)
             return;
-        foreach ((string name, string value) in _own)
-            cvars.Set(name, value);
-        _own.Clear();
+        foreach (string name in _names)
+            cvars.RestoreMapTemporary(name);
+        _names.Clear();
         Weapons.ConfigureAll();
     }
 }

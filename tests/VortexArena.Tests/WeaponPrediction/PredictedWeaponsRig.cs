@@ -30,6 +30,8 @@ internal sealed class PredictedWeaponsRig
     private readonly Queue<(double Arrives, InputCommand Command)> _toServer = new();
     private readonly Queue<Answer> _toClient = new();
     private readonly List<IMovementInput> _batch = new();
+    /// <summary>The newest command, which weapons that fire once per tick go by.</summary>
+    private IMovementInput? _held;
     private readonly PlayerPhysicsStep _movement;
     private readonly EngineServices _movementWorld;
     private readonly Random _jitter = new(1234);
@@ -124,7 +126,9 @@ internal sealed class PredictedWeaponsRig
 
         Shooter = World.Clients.ClientConnect(isBot: false, netName: "shooter").Player;
         World.Clients.Join(Shooter);
-        World.InputProvider = _ => new MovementInput { FrameTime = SimulationLoop.TicRate };
+        World.InputProvider = p => ReferenceEquals(p, Shooter) && _held is { } held
+            ? held
+            : new MovementInput { FrameTime = SimulationLoop.TicRate };
         World.TickMovementBatch = p => ReferenceEquals(p, Shooter) ? _batch : null;
         World.RoundTrip = p => ReferenceEquals(p, Shooter) ? (float)(2 * Latency) : 0f;
         for (int t = 0; t < 72 * 4; t++)
@@ -323,6 +327,8 @@ internal sealed class PredictedWeaponsRig
                     ButtonAttack1 = (b & InputButtons.Attack) != 0, ButtonAttack2 = (b & InputButtons.Attack2) != 0,
                 });
             }
+            if (_batch.Count > 0)
+                _held = _batch[^1];
             World.Frame(tick);
             ServerTicked?.Invoke();
             if (_acked != 0)

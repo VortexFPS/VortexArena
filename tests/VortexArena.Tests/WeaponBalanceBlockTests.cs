@@ -105,6 +105,32 @@ public class WeaponBalanceBlockTests
         Assert.False(overlay.Active);
     }
 
+    /// <summary>The menu saves the mutators picked for one's own games, and quitting saves while still connected.</summary>
+    [Theory]
+    [InlineData("0", "1")]
+    [InlineData("1", "0")]
+    public void The_Servers_Values_Are_Never_Saved_As_The_Players_Own(string own, string servers)
+    {
+        EngineServices client = Store(("g_instagib", "0"));
+        Api.Services = client;
+        client.CvarsImpl.LockDefaults();
+        client.Cvars.Set("g_instagib", own);
+        client.CvarsImpl.MarkArchived("g_instagib");
+        string[] saved = client.CvarsImpl.ArchivedNamesToPersist.ToArray();
+
+        var overlay = new WeaponBalanceOverlay();
+        overlay.Apply(client.Cvars, [new("g_instagib", servers), new("g_balance_vortex_not_known_here", "5")]);
+        Assert.Equal(servers, client.Cvars.GetString("g_instagib"));
+        Assert.Equal("5", client.Cvars.GetString("g_balance_vortex_not_known_here"));
+        Assert.Equal(own, client.CvarsImpl.GetPersistentString("g_instagib"));
+        Assert.Equal(saved, client.CvarsImpl.ArchivedNamesToPersist);
+
+        overlay.Restore(client.Cvars);
+        Assert.Equal(own, client.Cvars.GetString("g_instagib"));
+        Assert.Equal("", client.Cvars.GetString("g_balance_vortex_not_known_here"));
+        Assert.Equal(saved, client.CvarsImpl.ArchivedNamesToPersist);
+    }
+
     [Fact]
     public void Every_Shared_Setting_Is_Sent_Again_When_It_Changes()
     {

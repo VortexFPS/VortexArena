@@ -23,7 +23,6 @@ public static class WeaponCommandStep
     public static void Begin(Entity player, uint seq, float dt, double? serverTime)
     {
         WeaponTime.Advance(player, dt, serverTime);
-        player.WeaponCommandSeq = seq;
         WeaponShot.Begin(player, seq);
     }
 
@@ -47,7 +46,6 @@ public static class WeaponCommandStep
         // "Held" is asked before the weapon frame in Base's caller; the weapon frame can only change the answer
         // by finishing a switch, one command early or late.
         vortex?.RotCharge(player, slot, player.ActiveWeaponId == vortex.RegistryId, dt);
-        player.WeaponCommandSeq = 0;
         WeaponShot.End();
     }
 

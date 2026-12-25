@@ -161,7 +161,7 @@ public sealed partial class NetGame
     /// </summary>
     private void PlaceOthersForWeapons()
     {
-        if (_weapons is not { Active: true } weapons || _weaponsOthers is not { } others || _client is not { } client)
+        if (_weapons is not { Running: true } weapons || _weaponsOthers is not { } others || _client is not { } client)
             return;
         using var scope = VortexArena.Game.Client.FrameProfiler.Scope("ng.weapons.others");
         weapons.Player.Team = client.LocalState?.Colormap ?? 0;

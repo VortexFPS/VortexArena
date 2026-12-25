@@ -20,14 +20,17 @@ namespace VortexArena.Common.Framework
         /// </summary>
         public bool HasWeaponClock;
 
-        /// <summary>Length in seconds of the weapon step now running (<see cref="WeaponClock"/>'s last advance).</summary>
+        /// <summary>
+        /// Length in seconds of the weapon step now running: the command's, less any time the clock covers for
+        /// the second time after it was set back.
+        /// </summary>
         public float WeaponFrameDt;
 
         /// <summary>
-        /// The input command this actor's weapon step belongs to, 0 outside one. A shot, its projectiles and its
-        /// effects are named after it, which is how a client recognises the server's version of its own shot.
+        /// The furthest <see cref="WeaponClock"/> has been, on the server. Time below it has been counted in a
+        /// <see cref="WeaponFrameDt"/> already.
         /// </summary>
-        public uint WeaponCommandSeq;
+        public double WeaponClockPeak;
     }
 }
 
@@ -76,6 +79,8 @@ namespace VortexArena.Common.Gameplay
         /// <summary>
         /// Add one command's length to <paramref name="actor"/>'s weapon clock. The server passes its own time,
         /// which bounds the result on both sides; the client passes null and takes corrections from the server.
+        /// What a weapon does over time (<see cref="Frame"/>: charging, a swing) is bounded with it, or a client
+        /// could send any number of commands and have them all count.
         /// </summary>
         public static void Advance(Entity actor, float dt, double? serverTime)
         {
@@ -84,9 +89,17 @@ namespace VortexArena.Common.Gameplay
                 actor.HasWeaponClock = true;
                 actor.WeaponClock = serverTime ?? (Api.Services is null ? 0.0 : Api.Clock.Time);
             }
-            double clock = actor.WeaponClock + dt;
+            double before = actor.WeaponClock, clock = before + dt;
             if (serverTime is { } now)
+            {
+                double peak = actor.WeaponClockPeak;
+                if (before < peak && peak < now + 2 * MaxLead) // further ahead: the server's time began anew
+                    dt = System.Math.Clamp((float)(clock - peak), 0f, dt);
+                else
+                    peak = before;
+                actor.WeaponClockPeak = System.Math.Max(peak, clock);
                 clock = clock < now - MaxLag ? now : clock > now + MaxLead ? now + LeadAfterCut : clock;
+            }
             actor.WeaponClock = clock;
             actor.WeaponFrameDt = dt;
         }
@@ -96,7 +109,6 @@ namespace VortexArena.Common.Gameplay
         {
             actor.HasWeaponClock = false;
             actor.WeaponFrameDt = 0f;
-            actor.WeaponCommandSeq = 0;
         }
     }
 

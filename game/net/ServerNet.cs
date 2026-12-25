@@ -2707,19 +2707,12 @@ public sealed class ServerNet : IDisposable
         st.PerFrameInput = r.ReadByte() != 0;
 
         int count = r.ReadByte();
-        _receivedCommands.Clear();
-        float age = 0f; // the newest command was made as the datagram left; each one before it is that much older
+        _freshCommands.Clear();
         for (int i = 0; i < count; i++)
         {
             InputCommand cmd = InputCommand.Deserialize(ref r);
             if (r.BadRead)
                 break;
-            _receivedCommands.Add(cmd);
-            age += ClampCommandTime(cmd.DeltaTime);
-        }
-        foreach (InputCommand cmd in _receivedCommands)
-        {
-            age -= ClampCommandTime(cmd.DeltaTime);
             DbgRecv++;            // net_input_trace diagnostic
             // dedup by seq: the client sends a redundant tail; only enqueue commands we haven't processed and
             // haven't already queued (keep the queue monotonic in seq).
@@ -2727,14 +2720,16 @@ public sealed class ServerNet : IDisposable
             {
                 st.Pending.Enqueue(cmd);
                 st.HighestQueuedSeq = cmd.Seq;
-                st.ViewTimes.Record(cmd.Seq, _world.Time, MathF.Max(0f, age), cmd.ViewTime);
                 DbgEnqueued++;     // net_input_trace diagnostic
+                cmd.DeltaTime = ClampCommandTime(cmd.DeltaTime);
+                _freshCommands.Add(cmd);
             }
         }
+        st.ViewTimes.Record(_freshCommands, _world.Time, _world.Simulation.TickSeconds);
     }
 
-    // The commands of the input frame being read; reused between frames.
-    private readonly List<InputCommand> _receivedCommands = new();
+    // The new commands of the input frame being read; reused between frames.
+    private readonly List<InputCommand> _freshCommands = new();
 
     private static float ClampCommandTime(float dt)
         => dt < PerFrameMinCommandDt ? PerFrameMinCommandDt : dt > PerFrameMaxCommandDt ? PerFrameMaxCommandDt : dt;
@@ -3349,6 +3344,9 @@ public sealed class ServerNet : IDisposable
                 if (!DamagetextMutator.ShouldShowTo(tier, own, viewer.IsObserver && viewer.Spectatee is null,
                         viewer.Spectatee is { } watched && ReferenceEquals(hit.Attacker, watched)))
                     continue;
+                int target = NetIdForEntity(hit.Target);
+                if (target == 0)
+                    continue; // clients do not know it, and refuse a message that names nobody
                 if (count == 0)
                 {
                     _scratchWriter.Reset();
@@ -3356,7 +3354,7 @@ public sealed class ServerNet : IDisposable
                     countPosition = ReserveCount(_scratchWriter);
                 }
                 Weapon? weapon = Weapons.ByName(VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(hit.DeathType));
-                new VortexArena.Net.DamageNumberWire(NetIdForEntity(hit.Target), weapon?.RegistryId ?? -1, hit.Flags,
+                new VortexArena.Net.DamageNumberWire(target, weapon?.RegistryId ?? -1, hit.Flags,
                     hit.Health, hit.Armor, hit.Potential, hit.Position,
                     own ? VortexArena.Net.ShotTag.For(hit.Seq, hit.Index) : 0).Write(_scratchWriter);
                 count++;

@@ -51,7 +51,6 @@ public sealed partial class PortoTrajectoryPreview : Node3D
     private const int Q3SurfaceFlagSlick = 0x2;     // Q3SURFACEFLAG_SLICK
     private const int Q3SurfaceFlagNoImpact = 0x10; // Q3SURFACEFLAG_NOIMPACT
     private const int DpContentsPlayerClip = 256;   // DPCONTENTS_PLAYERCLIP
-    private const float WireframeBox = 96f;         // QC CheckWireframeBox(... 96 * v_right/up/forward)
 
     private static readonly Color Red = new(1f, 0f, 0f);
     private static readonly Color Blue = new(0f, 0f, 1f);
@@ -142,7 +141,7 @@ public sealed partial class PortoTrajectoryPreview : Node3D
                 break;
             }
             // QC size check: a 96^3 box must fit at the hit (CheckWireframeBox), else stop.
-            if (!CheckWireframeBox(pos, norm, dir))
+            if (!PortalAperture.Fits(Api.Trace, pos, norm, null))
             {
                 n = System.Math.Max(2, idx);
                 break;
@@ -192,24 +191,6 @@ public sealed partial class PortoTrajectoryPreview : Node3D
         if (cam is null || !GodotObject.IsInstanceValid(cam))
             return null;
         return Coords.ToQuake(cam.GlobalPosition);
-    }
-
-    /// <summary>
-    /// QC CheckWireframeBox(this, org, v_right*96, v_up*96, v_forward*96): a portal needs a flat 96^3 surface to
-    /// fit. Base traces the box's edges against the world. We approximate it with a single box-trace of the
-    /// 96^3 extent flush against the hit face (offset out along the normal so it doesn't start in solid): if the
-    /// box can sit at the wall without immediately hitting geometry across its span, the surface is large enough.
-    /// </summary>
-    private bool CheckWireframeBox(NVec3 hit, NVec3 normal, NVec3 dir)
-    {
-        const float half = WireframeBox * 0.5f;
-        NVec3 mins = new(-half, -half, -half);
-        NVec3 maxs = new(half, half, half);
-        // Sit the box just off the wall (centre pushed out by half its depth + a small skin) so the trace doesn't
-        // start embedded in the surface it just hit.
-        NVec3 centre = hit + normal * (half + 1f);
-        TraceResult tr = Api.Trace.Trace(centre, mins, maxs, centre, MoveFilter.WorldOnly, null);
-        return !tr.StartSolid; // box fits clear at the wall => surface large/flat enough for a portal
     }
 
     // =================================================================================================

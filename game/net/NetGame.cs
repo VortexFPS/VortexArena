@@ -232,7 +232,6 @@ public sealed partial class NetGame : Node3D
     private MapClientVisualSettings _lastServerMapVisualSuggestions;
     private bool _clientMapLoaded;                                         // a pure --connect client has loaded the server's map (render + prediction collision) — one-shot
     private VortexArena.Game.Client.PortalRenderer? _portalRenderer;      // see-through warpzone portal render (listen host)
-    private VortexArena.Game.Client.PortalDiscRenderer? _portalDiscRenderer; // warpzone portal DISC (skinned model) — listen host, reads the same AmbientManager zones
     private VortexArena.Game.Client.NadeOrbRenderer? _orbRenderer;        // 3D nade orb effect models (heal/ammo/entrap/veil/darkness) — fed by the entity stream, read for the in-orb color flash
     private VortexArena.Game.Client.ShowNamesLayer? _shownamesLayer; // [T68] floating player name + health/armor tags
     private VortexArena.Game.Client.HitSound? _hitSound;          // client-side hit-confirmation beep (cl_hitsound modes 0-3)
@@ -938,7 +937,8 @@ public sealed partial class NetGame : Node3D
                         var itemWarms = BuildItemWarmupInstances();
                         _deferredGpuWarmNodes.AddRange(itemWarms);
                         _render.Water.PrepareForGpuWarm(GetViewport(), _deferredGpuWarmNodes);
-                        VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(itemWarms, _deferredGpuWarmNodes);
+                        VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(
+                            itemWarms, _deferredGpuWarmNodes, portalGunExpected: IsPortalGunExpectedInMatch());
                     }
                     if (IsEditorGametype)
                     {
@@ -2686,6 +2686,18 @@ public sealed partial class NetGame : Node3D
             return;
         }
         _client = client;
+        if (_isListenServer)
+        {
+            // Once runtime windows arrive, prediction and presentation use the
+            // same ordered state as remote clients, independent of the server thread.
+            client.MapPortals.MembershipChanged += () =>
+            {
+                var manager = client.MapPortals.Manager;
+                if (_movementStep is not null) _movementStep.MapWarpzones = manager;
+                if (_render is not null) _render.MapWarpzones = manager;
+                if (_view is not null) _view.MapWarpzones = manager;
+            };
+        }
         _client.LocalPlayerName = _playerName;
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
@@ -3817,17 +3829,6 @@ public sealed partial class NetGame : Node3D
                 // Publish this frame's exit views before world and entity visibility run.
                 MoveChild(_portalRenderer, 0);
                 _portalRenderer.Setup(_mapRoot, _camera);
-
-                // Warpzone portal DISC (the cosmetic skinned-model ring DP draws on a warpzone face, separate from the
-                // see-through SubViewport portal above). Client-only — it reads the SAME un-networked
-                // WarpzoneTrace.AmbientManager zone transforms PortalRenderer/WarpzoneFixView use, so it is LIVE on a
-                // listen host. The node self-drives via its own _Process once in the tree (same as _portalRenderer);
-                // we only construct + wire its skinned-model factory here. AssetLoader.LoadModel already supports the
-                // `_N.skin` variant via its (vpath, skinIndex=0) overload; tolerate a null _assets the same way the
-                // ProjectileRenderer.ModelFactory wiring (above) does.
-                _portalDiscRenderer = new VortexArena.Game.Client.PortalDiscRenderer { Name = "PortalDiscRenderer" };
-                AddChild(_portalDiscRenderer);
-                _portalDiscRenderer.Setup(_camera, (path, skin) => _assets?.LoadModel(path, skin));
             }
         }
 
@@ -5196,8 +5197,67 @@ public sealed partial class NetGame : Node3D
 
         // The blaster is granted on spawn in essentially every stock gametype — always include it.
         set.Add("blaster");
+        if (IsPortalGunExpectedInMatch())
+            set.Add("porto");
 
         return set;
+    }
+
+    private bool IsPortalGunExpectedInMatch()
+    {
+        if (!_isListenServer || _serverWorld is null)
+            return false;
+
+        IEnumerable<string>? mapClassNames = null;
+        if (_bsp is not null)
+        {
+            var names = new List<string>();
+            foreach (IReadOnlyDictionary<string, string> dict in _bsp.Entities)
+                if (dict.TryGetValue("classname", out string? cls) && !string.IsNullOrEmpty(cls))
+                    names.Add(cls);
+            mapClassNames = names;
+        }
+        else if (_vmapDoc is not null)
+        {
+            var names = new List<string>();
+            foreach (VortexArena.Formats.Vmap.VmapEntity ent in _vmapDoc.Entities)
+                if (!string.IsNullOrEmpty(ent.ClassName))
+                    names.Add(ent.ClassName);
+            mapClassNames = names;
+        }
+
+        return VortexArena.Common.Gameplay.Porto.IsExpectedInMatch(
+            _serverWorld.Services.Cvars,
+            _gametype,
+            mapClassNames,
+            _serverWorld.Services.Entities.All);
+    }
+
+    private void WarmRemotePortalGunIfExpected(IEnumerable<string> mapClassNames)
+    {
+        if (_render is null || DisplayServer.GetName() == "headless")
+            return;
+        bool hasPickup = false;
+        foreach (string cls in mapClassNames)
+        {
+            if (string.Equals(cls, "weapon_porto", StringComparison.OrdinalIgnoreCase))
+            {
+                hasPickup = true;
+                break;
+            }
+        }
+        bool hasActiveGunPortals = _client is not null
+            && _client.MapPortals.Manager.Zones.Any(z => z.IsGunPortal);
+        if (!hasPickup && !hasActiveGunPortals)
+            return;
+
+        List<Node3D> nodes = VortexArena.Game.Client.GpuWarmPass.BuildPortalGunWarmupInstances();
+        VortexArena.Game.Client.GpuWarmPass.WarmNodes(_render, nodes, () =>
+        {
+            foreach (Node3D r in nodes)
+                if (GodotObject.IsInstanceValid(r))
+                    r.QueueFree();
+        });
     }
 
     /// <summary>
@@ -5394,7 +5454,6 @@ public sealed partial class NetGame : Node3D
         _waypointLayer?.SetProcess(false);
         _shownamesLayer?.SetProcess(false);
         _portalRenderer?.SetProcess(false);
-        _portalDiscRenderer?.SetProcess(false);
         _orbRenderer?.SetProcess(false);
         _vignette?.SetProcess(false);
     }
@@ -5404,8 +5463,7 @@ public sealed partial class NetGame : Node3D
         if (!_managedPumpAttached) return;
         // Run PortalRenderer and WorldPvsCuller BEFORE ClientWorld and MapBrushModels so every consumer
         // (dynamic lights, emitters, decals, brush submodels) sees THIS frame's active exit views and PVS cluster.
-        _portalRenderer?.TickFrame(delta);
-        _portalDiscRenderer?.TickFrame(delta);
+        _portalRenderer?.TickFrame(delta, _client?.MapPortals.Manager);
         if (WorldPvsCuller.Instance is { } pvs)
         {
             if (!ReferenceEquals(pvs, _pumpedPvs))
@@ -6287,6 +6345,13 @@ public sealed partial class NetGame : Node3D
 
             // Apply the forced facing before the next input sample can send an old view back to the server.
             ApplyWarpFrame();
+            // Recover an upright horizon after a floor/wall turn. Commands are
+            // converted back into the original frame by ClientNet before sending.
+            if (_levelPortalRoll)
+            {
+                _viewAngles.Z = Mathf.MoveToward(_viewAngles.Z, 0f, 360f * dt);
+                _levelPortalRoll = _viewAngles.Z != 0f;
+            }
             NVec3? fixAngle = _client.ConsumeFixAngle();
             if (LocalServerPlayer is { FixAngle: true } fixSelf)
             {
@@ -15893,6 +15958,7 @@ public sealed partial class NetGame : Node3D
     private float _lastSmoothedTeleportTime = -1f;
 
     private WarpFrame _viewFrame;
+    private bool _levelPortalRoll;
 
     private void ApplyWarpFrame()
     {
@@ -15902,6 +15968,8 @@ public sealed partial class NetGame : Node3D
         _viewAngles = current.ConvertFrom(_viewFrame, _viewAngles);
         _viewAngles.X = Mathf.Clamp(_viewAngles.X, _pitchMinCv, _pitchMaxCv);
         _viewFrame = current;
+        _levelPortalRoll = _viewAngles.Z != 0f && _client.MapPortals.Manager.Zones.Any(z => z.IsGunPortal
+            && z.Linked && NVec3.DistanceSquared(z.InOrigin, _client.PredictedOrigin) < 128f * 128f);
         _client.ResetSmoothing();
         _faithfulSmoothing.CrossWarp();
         if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
@@ -17977,8 +18045,8 @@ public sealed partial class NetGame : Node3D
             if (_client is null || !_client.MapPortals.Received) return;
             var manager = _client.MapPortals.Manager;
             foreach (var zone in manager.Zones)
-                if (!BspWarpzoneViews.TryInlineModel(zone.Trigger!.Model, out int model)
-                    || !map.Bounds.ContainsKey(model) || _droppedSubmodels?.Contains(model) == true)
+                if (!zone.IsGunPortal && (!BspWarpzoneViews.TryInlineModel(zone.Trigger!.Model, out int model)
+                    || !map.Bounds.ContainsKey(model) || _droppedSubmodels?.Contains(model) == true))
                     return;
             _render.MapWarpzones = _view.MapWarpzones = manager;
             if (_movementStep is not null) _movementStep.MapWarpzones = manager;
@@ -17991,6 +18059,8 @@ public sealed partial class NetGame : Node3D
             _client.MapPortals.MembershipChanged += () =>
             {
                 AdoptPortals();
+                if (!_client.MapPortals.MapBindingsChanged)
+                    return;
                 // While the editor is open its own world is the one on screen.
                 Node3D? shown = GodotObject.IsInstanceValid(_editorMapRoot) ? _editorMapRoot : _mapRoot;
                 if (shown is not null)
@@ -17998,6 +18068,7 @@ public sealed partial class NetGame : Node3D
             };
         }
         _portalRenderer.Setup(_mapRoot, _camera, _view.MapWarpzones, _monitorPose);
+        WarmRemotePortalGunIfExpected(map.Entities.Select(e => e.TryGetValue("classname", out string? c) ? c : string.Empty));
     }
 
     /// <summary>

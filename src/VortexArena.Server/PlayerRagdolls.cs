@@ -253,7 +253,32 @@ internal sealed class PlayerRagdolls
             var skeletal = new IqmSkeletalModel(iqm);
             var config = PlayerSkeletonConfig.FromModelInfo(ModelInfoParser.Parse(System.Text.Encoding.UTF8.GetString(info)), bones, bones.Create(skeletal));
             var animation = new PlayerAnimation(iqm, FrameGroups.Parse(System.Text.Encoding.UTF8.GetString(groups)), config.BoneUpperBody > 0);
-            return animation.RagdollRig is null ? null : new Poser(new PlayerSkeleton(bones, skeletal, config), animation);
+            if (animation.RagdollRig is null) return null;
+            var poser = new Poser(new PlayerSkeleton(bones, skeletal, config), animation);
+            poser.Rehearse();
+            return poser;
+        }
+
+        // Let a body fall that nobody sees, so that the first death of a match does not have to wait for all this to be compiled.
+        private void Rehearse()
+        {
+            Ragdoll body = Die(new Player(), new Ragdoll.Death(default, 0f, new Vector3(200f, 0f, 0f), new Vector3(100f, 0f, 100f), new Vector3(0f, 0f, 20f), true, 1));
+            for (int i = 0; i < 90 && !body.Asleep; i++)
+            {
+                body.Fall(Step, Floor, false);
+                body.Bounds();
+                body.Frame(0f, false).Write();
+            }
+        }
+
+        private static RagdollHit Floor(Vector3 from, Vector3 to, out Vector3 point, out Vector3 normal)
+        {
+            const float floor = -FeetBelowOrigin;
+            (point, normal) = (to, Vector3.UnitZ);
+            if (from.Z < floor) return RagdollHit.Inside;
+            if (to.Z >= floor) return RagdollHit.Clear;
+            point = Vector3.Lerp(from, to, (from.Z - floor) / (from.Z - to.Z));
+            return RagdollHit.Surface;
         }
 
         public Ragdoll Die(Player p, in Ragdoll.Death death)

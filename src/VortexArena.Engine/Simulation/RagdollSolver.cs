@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace VortexArena.Engine.Simulation;
 
@@ -21,6 +22,7 @@ public readonly record struct RagdollPlatform(float Top, Vector2 Min, Vector2 Ma
 /// badly a body starts out, which matters more here than accuracy.
 /// <para>Units are Quake units, seconds and kilograms. A body's own axes are its principal axes, with Z along a
 /// limb.</para>
+/// <para>The big methods ask for full optimization at once: compiled in tiers, the first bodies of a match cost two to three times as much.</para>
 /// </summary>
 internal sealed class RagdollSolver
 {
@@ -175,6 +177,7 @@ internal sealed class RagdollSolver
     }
 
     /// <summary>Advance by <see cref="Step"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Advance(RagdollTrace? trace)
     {
         foreach (ref Body b in Bodies.AsSpan())
@@ -199,6 +202,7 @@ internal sealed class RagdollSolver
                 if (_planes[i * PlanesPerBall + k].Push > 0f) { Touching++; break; }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector3 Limit(Vector3 v, float most)
     {
         float l = v.LengthSquared();
@@ -211,6 +215,7 @@ internal sealed class RagdollSolver
 
     // Traces are the expensive part, so they are made once per step: along the way each ball is going, straight
     // down, and back toward every surface it already leans on. The substeps then work with the planes found.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void FindPlanes(RagdollTrace? trace)
     {
         Span<Vector3> held = stackalloc Vector3[PlanesPerBall];
@@ -250,6 +255,7 @@ internal sealed class RagdollSolver
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Probe(RagdollTrace trace, Vector3 from, Vector3 to, Span<Plane> planes, ref int count)
     {
         RagdollHit hit = trace(from + Offset, to + Offset, out Vector3 point, out Vector3 normal);
@@ -270,6 +276,7 @@ internal sealed class RagdollSolver
     //  One substep
     // ------------------------------------------------------------------------------------------------
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Substep()
     {
         Vector3 fall = (Gravity + Pull) * H;
@@ -329,24 +336,28 @@ internal sealed class RagdollSolver
         return sum;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Quaternion Turned(Quaternion q, Vector3 by)
     {
         var d = new Quaternion(by * 0.5f, 0f) * q;
         return Quaternion.Normalize(new Quaternion(q.X + d.X, q.Y + d.Y, q.Z + d.Z, q.W + d.W));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float Give(in Body b, Vector3 arm, Vector3 n)
     {
         Vector3 c = Vector3.Cross(arm, n);
         return b.InvMass + Vector3.Dot(c, b.World.Times(c));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Move(ref Body b, Vector3 arm, Vector3 push)
     {
         b.At += push * b.InvMass;
         b.Turn = Turned(b.Turn, b.World.Times(Vector3.Cross(arm, push)));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Kick(ref Body b, Vector3 arm, Vector3 push)
     {
         b.Velocity += push * b.InvMass;
@@ -354,6 +365,7 @@ internal sealed class RagdollSolver
     }
 
     /// <summary>Turn the child back by <paramref name="angle"/> about <paramref name="axis"/>, and the parent the other way.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void TurnBack(ref Body parent, ref Body child, Vector3 axis, float angle)
     {
         angle = Math.Clamp(angle, -MaxSpin * H, MaxSpin * H);
@@ -363,6 +375,7 @@ internal sealed class RagdollSolver
         child.Turn = Turned(child.Turn, c * -push);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Attach(in Joint j)
     {
         ref Body p = ref Bodies[j.Parent];
@@ -381,6 +394,7 @@ internal sealed class RagdollSolver
     // ------------------------------------------------------------------------------------------------
 
     /// <summary>The rotation of a joint away from its neutral pose, in the parent's axes turned to neutral.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Quaternion Bent(in Joint j, Quaternion parent, Quaternion child)
     {
         Quaternion q = Quaternion.Conjugate(j.Neutral) * (Quaternion.Conjugate(parent) * child);
@@ -388,6 +402,7 @@ internal sealed class RagdollSolver
     }
 
     /// <summary>Split a rotation into a twist about Z and the bend that follows it, as a rotation vector in X and Y.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static (Vector2 Bend, float Twist) Split(Quaternion q)
     {
         float l = MathF.Sqrt(q.Z * q.Z + q.W * q.W);
@@ -399,9 +414,11 @@ internal sealed class RagdollSolver
         return (side > 1e-6f ? new Vector2(s.X, s.Y) * (angle / side) : default, Wrap(2f * MathF.Atan2(twist.Z, twist.W)));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float Wrap(float a) => a > MathF.PI ? a - 2f * MathF.PI : a < -MathF.PI ? a + 2f * MathF.PI : a;
 
     /// <summary>How far a bend is out toward the limits: 1 is on them.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Strain(in Joint j, Vector2 bend)
     {
         float x = bend.X / MathF.Max(0.01f, bend.X > 0 ? j.MaxX : -j.MinX);
@@ -411,6 +428,7 @@ internal sealed class RagdollSolver
 
     /// <summary>How far a hinge is bent. It is counted from the middle of what the hinge allows, so that one forced
     /// a little past straight behind does not suddenly read as bent the other way.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float HingeAngle(in Joint j, Quaternion q)
     {
         float middle = 0.5f * (j.MinY + j.MaxY);
@@ -423,12 +441,14 @@ internal sealed class RagdollSolver
     // How much a joint is let be beyond a limit in the next substep. One that starts out there (a living pose may) walks back in,
     // and from then on "past" only ever shrinks: a limit that gave way under a load would let the load bend the joint all
     // the way round. What a load did win in the last substep is pulled back fast, but not so fast that it throws the limb.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float Slack(ref float past, float over, float scale, bool start)
     {
         past = MathF.Max(0f, start ? over : MathF.Min(past, over) - WalkBack * H * scale);
         return MathF.Max(past, over - (start ? 0f : PullBack * H * scale));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Loosen(ref Joint j, bool start)
     {
         Quaternion q = Bent(j, Bodies[j.Parent].Turn, Bodies[j.Child].Turn);
@@ -446,6 +466,7 @@ internal sealed class RagdollSolver
         j.TwistSlack = Slack(ref j.TwistPast, MathF.Abs(twist) - j.Twist, 1f, start);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Bend(ref Joint j)
     {
         ref Body p = ref Bodies[j.Parent];
@@ -482,6 +503,7 @@ internal sealed class RagdollSolver
 
     // The axis to turn a child about that changes its strain (or twist) the most, and by how much per radian. A limit has to
     // push along this axis exactly: pushing along one that merely looks right does work on the joint, and the limb winds up.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static (Vector3 Axis, float Steep)? Slope(in Joint j, Quaternion q, float now, bool twist)
     {
         const float By = 2e-3f;
@@ -497,6 +519,7 @@ internal sealed class RagdollSolver
     }
 
     // Muscles and the friction in a joint, as a torque that is never larger than either can give.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Flex(in Joint j)
     {
         ref Body p = ref Bodies[j.Parent];
@@ -526,6 +549,7 @@ internal sealed class RagdollSolver
     //  Contacts
     // ------------------------------------------------------------------------------------------------
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Rest(in Ball ball, ref Plane plane)
     {
         ref Body b = ref Bodies[ball.Body];
@@ -551,6 +575,7 @@ internal sealed class RagdollSolver
     }
 
     // Take out the speed that the correction itself added, and leave a hard landing a little bounce.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Settle(in Ball ball, in Plane plane)
     {
         if (plane.Push <= 0f) return;
@@ -561,6 +586,7 @@ internal sealed class RagdollSolver
             Kick(ref b, plane.Arm, plane.Normal * ((wanted - speed) / Give(b, plane.Arm, plane.Normal)));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Separate(in Pair pair)
     {
         Closest(pair, out Vector3 at, out Vector3 bt);
@@ -587,6 +613,7 @@ internal sealed class RagdollSolver
         Move(ref b, ba, -drag);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Closest(in Pair pair, out Vector3 a, out Vector3 b)
     {
         ref readonly Body ba = ref Bodies[pair.A];
@@ -595,6 +622,7 @@ internal sealed class RagdollSolver
     }
 
     /// <summary>The points where two line segments come closest to each other.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Closest(Vector3 a0, Vector3 a1, Vector3 b0, Vector3 b1, out Vector3 a, out Vector3 b)
     {
         Vector3 u = a1 - a0, v = b1 - b0, w = a0 - b0;

@@ -454,14 +454,16 @@ public partial class ProjectileRenderer : Node3D
                     }
                     curPosQ = v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceOrbDelegate,
                         bounce: true, bounceFactor: orbBounce, zones: zones,
-                        gravity: orbGravity.Value, bounceStop: orbStop);
+                        gravity: orbGravity.Value, bounceStop: orbStop, extent: new NVec3(4f));
                 }
                 else
                 {
+                    bool portalBolt = v.Type is PType.PortoRed or PType.PortoBlue;
                     curPosQ = mode == ProjectileCatalog.CollisionMode.None
                         ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
                         : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
-                            bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
+                            bounce: !portalBolt && mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f,
+                            zones: zones, includeGun: !portalBolt);
                 }
                 curPosG = Coords.ToGodot(curPosQ);
                 v.Root.Position = curPosG;

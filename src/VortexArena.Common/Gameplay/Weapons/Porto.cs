@@ -6,20 +6,8 @@ using VortexArena.Common.Services;
 namespace VortexArena.Common.Gameplay;
 
 /// <summary>
-/// The Port-O-Launch (Porto) — port of common/weapons/weapon/porto.{qh,qc}. A utility superweapon that
-/// fires a bouncing projectile which creates one-way portals between flat surfaces. Primary shoots the
-/// in-portal (type -1, or type 0 when "secondary"-mode portals are enabled); secondary shoots the
-/// out-portal (type 1). The projectile uses MOVETYPE_BOUNCEMISSILE, reflecting off slick/clip surfaces
-/// and creating a portal where it lands. It deals no damage and uses no ammo, and self-destructs after
-/// its lifetime.
-///
-/// Identity/attributes from porto.qh; balance from bal-wep-xonotic.cfg (g_balance_porto_*).
-/// This port covers the projectile launch + bounce/lifetime lifecycle, the porto_current single-portal
-/// latch, the porto_forbidden gating, right_vector orientation tracking, the Strength speed boost, and the
-/// full placement decision tree (in-portal / out-portal / combined red->blue chaining, success/fail
-/// cleanup). The only deferred piece is the warpzone portal ENTITY spawn itself
-/// (Portal_SpawnIn/OutPortalAtTrace), which is a separate subsystem outside the weapons module; this code
-/// records the placement request for it. No-TrueAim (WEP_FLAG_NOTRUEAIM): launches straight from the eye.
+/// Portal Gun. Primary and secondary replace one end each of a two-way warpzone.
+/// The original porto registry key, models and optional combined-shot mode remain compatible.
 /// </summary>
 [Weapon]
 public sealed class Porto : Weapon
@@ -46,7 +34,7 @@ public sealed class Porto : Weapon
     {
         NetName = "porto";
         BotPickupBaseValue = 0;  // QC bot_pickupbasevalue ("rating" ATTRIB)
-        DisplayName = "Port-O-Launch";
+        DisplayName = "Portal Gun";
         Impulse = 0;
         // WEP_TYPE_OTHER | WEP_FLAG_SUPERWEAPON | WEP_FLAG_NODUAL | WEP_FLAG_NOTRUEAIM
         SpawnFlags = WeaponFlags.TypeOther | WeaponFlags.SuperWeapon | WeaponFlags.NoDual | WeaponFlags.NoTrueAim;
@@ -64,13 +52,13 @@ public sealed class Porto : Weapon
     {
         Primary.Animtime = Bal("g_balance_porto_primary_animtime", 0.3f);
         Primary.Lifetime = Bal("g_balance_porto_primary_lifetime", 5f);
-        Primary.Refire = Bal("g_balance_porto_primary_refire", 1.5f);
-        Primary.Speed = Bal("g_balance_porto_primary_speed", 1000f);
+        Primary.Refire = Bal("g_balance_porto_primary_refire", 0.35f);
+        Primary.Speed = Bal("g_balance_porto_primary_speed", 4000f);
 
         Secondary.Animtime = Bal("g_balance_porto_secondary_animtime", 0.3f);
         Secondary.Lifetime = Bal("g_balance_porto_secondary_lifetime", 5f);
-        Secondary.Refire = Bal("g_balance_porto_secondary_refire", 1.5f);
-        Secondary.Speed = Bal("g_balance_porto_secondary_speed", 1000f);
+        Secondary.Refire = Bal("g_balance_porto_secondary_refire", 0.35f);
+        Secondary.Speed = Bal("g_balance_porto_secondary_speed", 4000f);
 
         SecondaryEnabled = BalBool("g_balance_porto_secondary", true);
 
@@ -79,8 +67,6 @@ public sealed class Porto : Weapon
         StrengthForce = Bal("g_balance_powerup_strength_force", 3f);
     }
 
-    /// <summary>QC Q3SURFACEFLAG_SLICK — a portal projectile reflects off (won't place a portal on) slick faces.</summary>
-    private const int Q3SurfaceFlagSlick = 0x2;
     /// <summary>QC Q3SURFACEFLAG_NOIMPACT — a portal projectile fails (no portal) on noimpact faces.</summary>
     private const int Q3SurfaceFlagNoImpact = 0x10;
 
@@ -162,8 +148,8 @@ public sealed class Porto : Weapon
         Vector3 aimAngles = (st.PortoVAngleHeld && !SecondaryEnabled) ? st.PortoVAngle : actor.Angles;
         QMath.AngleVectors(aimAngles, out Vector3 forward, out _, out _);
         // Always shoot from the eye along v_forward (W_SetupShot then override w_shotdir = v_forward).
-        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, recoil: 4f);
-        Vector3 origin = shot.Origin;
+        WeaponFiring.SetupShot(actor, forward, recoil: 0f);
+        Vector3 origin = actor.Origin + actor.ViewOfs;
         Vector3 dir = forward;
 
         // Strength powerup boosts the launch speed. QC: StatusEffects_active(STATUSEFFECT_Strength, actor),
@@ -197,13 +183,12 @@ public sealed class Porto : Weapon
         Api.Entities.SetOrigin(gren, origin);
 
         // W_SetupProjVelocity_Basic(gren, speed, 0).
-        gren.Velocity = WeaponFiring.CalculateProjectileVelocity(actor, dir * speed);
+        gren.Velocity = dir * speed;
         gren.Angles = QMath.VecToAngles(gren.Velocity);
 
-        // QC: fixedmakevectors(fixedvectoangles(gren.velocity)); gren.right_vector = v_right;
         // right_vector is the portal's roll axis; we carry it on AVelocity and reflect it on each bounce so
         // portal orientation tracks through reflections.
-        QMath.AngleVectors(QMath.VecToAngles(gren.Velocity), out _, out Vector3 right, out _);
+        QMath.AngleVectors(aimAngles, out _, out Vector3 right, out _);
         gren.AVelocity = right;
 
         // nextthink = time + lifetime; W_Porto_Think self-destructs the unspent projectile.
@@ -222,25 +207,16 @@ public sealed class Porto : Weapon
         Api.Sound.Play(actor, SoundChannel.Weapon, "porto/fire.wav");
     }
 
-    // W_Porto_Touch — place a portal on a valid surface, reflect off slick/clip, fail on noimpact. porto.qc
+    // Commit only after the entire opening has been validated.
     private void OnTouch(Entity self, Entity other, WeaponSlot slot)
     {
         // QC: if (toucher.classname == "portal") return; — a portal collision is handled by the portal itself.
         if (other.ClassName == "portal") return;
 
-        // QC reads trace_dphitq3surfaceflags / trace_dphitcontents / trace_plane_normal from the collision trace
-        // that produced this touch. The engine bouncemissile touch doesn't carry those here, so — exactly like
-        // Base's creature-hit branch does (porto.qc:178) — we re-probe the impact face with a short worldonly
-        // traceline and read the surface flags, contents, and TRUE plane normal off the result. This makes the
-        // slick/clip + noimpact branches genuinely reachable and gives the portal its real impact-plane normal
-        // (instead of the negated velocity). On a miss (no nearby solid) ProbeImpact falls back to -velocity.
-        ImpactSurface surf = ProbeImpact(self, other);
-
         bool isCreature = other.TakeDamage != DamageMode.No || (other.Flags & EntFlags.Client) != 0;
         if (isCreature)
         {
-            // QC creature-hit: trace straight down to the floor; if there's no nearby solid, or it's
-            // slick/clip/noimpact, ignore the contact and keep flying (don't place a portal on a player).
+            // Never attach a window to a player.
             self.Angles = QMath.VecToAngles(self.Velocity);
             return;
         }
@@ -254,38 +230,16 @@ public sealed class Porto : Weapon
             return;
         }
 
-        // QC SLICK / PLAYERCLIP reflect-and-continue: bounce off (don't place), reflecting BOTH the velocity and
-        // the carried right_vector about the impact plane, and play the bounce cue (porto.qc:192-198).
-        if (surf.IsSlickOrClip)
-        {
-            Api.Sound.Play(self, SoundChannel.ShotsAuto, "porto/bounce.wav");
-            self.AVelocity = ReflectAbout(self.AVelocity, surf.Normal); // right_vector reflect
-            self.Velocity = ReflectAbout(self.Velocity, surf.Normal);   // QC vectoangles(velocity reflected)
-            self.Angles = QMath.VecToAngles(self.Velocity);
-            return;
-        }
-
-        // QC NOIMPACT (sky / noimpact face): hard fail, no portal (porto.qc:199-205). On a combined (cnt<0) shot
-        // QC clears ALL of the owner's portals (Portal_ClearAll_PortalsOnly, porto.qc:204), not just this shot's.
-        if (surf.IsNoImpact)
+        // Physics publishes the incoming impact before BounceMissile reflects velocity.
+        // A moving brush cannot support a stationary portal.
+        if (!TouchTrace.TryGet(out var impact) || other.ClassName != "worldspawn"
+            || (impact.DpHitQ3SurfaceFlags & Q3SurfaceFlagNoImpact) != 0
+            || !PortalAperture.Fits(Api.Trace, self.Origin, impact.PlaneNormal, self.Owner)
+            || WarpzoneTrace.AmbientManager?.OverlapsPortal(self.Origin, impact.PlaneNormal, self.Owner,
+                self.Count == 0 || self.Count < 0 && (self.Effects & EffectRed) != 0) == true)
         {
             Api.Sound.Play(self, SoundChannel.ShotsAuto, "porto/unsupported.wav");
-            // QC: W_Porto_Fail(this, false) THEN, for a combined shot, Portal_ClearAll_PortalsOnly(realowner).
-            if (self.Count < 0) PortalClearAll?.Invoke(self.Owner);
-            PortoFail(self, slot, failhard: false, planeNormal: surf.Normal);
-            return;
-        }
-
-        // QC CheckWireframeBox 96^3 surface-size gate (porto.qc Portal_SpawnIn/OutPortalAtTrace -> CheckWireframeBox):
-        // a portal needs a flat 96qu surface to fit; on a wall too small/cluttered the QC spawner returns false, so
-        // the touch acts like a placement failure (SND_PORTO_UNSUPPORTED + W_Porto_Fail, clearing all owner portals
-        // for a combined cnt<0 shot). The port has no headless spawn success/fail handshake, so apply the same gate
-        // here before any placement branch.
-        if (!CheckWireframeBox(self, surf.Normal))
-        {
-            Api.Sound.Play(self, SoundChannel.ShotsAuto, "porto/unsupported.wav");
-            if (self.Count < 0) PortalClearAll?.Invoke(self.Owner);
-            PortoFail(self, slot, failhard: false, planeNormal: surf.Normal);
+            PortoFail(self, slot, failhard: false, planeNormal: impact.PlaneNormal);
             return;
         }
 
@@ -294,10 +248,8 @@ public sealed class Porto : Weapon
         //   type -1 -> red->blue: place the in-portal then continue as blue to place the out-portal.
         if (self.Count == 0 || self.Count == 1)
         {
-            // In/out-only: place; create on success. (PortalSpawner is fire-and-forget — there is no headless
-            // success/fail handshake yet, so we treat placement as succeeding; see portal_spawn gap.)
             bool isIn = self.Count == 0;
-            PlacePortal(self, surf.Normal, isInPortal: isIn);
+            PlacePortal(self, impact.PlaneNormal, isInPortal: isIn);
             Api.Sound.Play(self, SoundChannel.ShotsAuto, "porto/create.wav");
             // QC Send_Notification(NOTIF_ONE, realowner, MSG_CENTER, CENTER_PORTO_CREATED_IN/OUT).
             NotifyOwner(self, isIn ? "PORTO_CREATED_IN" : "PORTO_CREATED_OUT");
@@ -308,12 +260,11 @@ public sealed class Porto : Weapon
             // combined red shot: place the in-portal, flip to blue, reflect, keep flying to place the out-portal.
             self.Effects &= ~EffectRed;
             self.Effects |= EffectBlue;
-            PlacePortal(self, surf.Normal, isInPortal: true);
+            PlacePortal(self, impact.PlaneNormal, isInPortal: true);
             Api.Sound.Play(self, SoundChannel.ShotsAuto, "porto/create.wav");
             NotifyOwner(self, "PORTO_CREATED_IN"); // QC CENTER_PORTO_CREATED_IN on the in-portal of a combined shot
-            self.AVelocity = ReflectAbout(self.AVelocity, surf.Normal); // QC: right_vector reflected off in-portal plane
-            self.Velocity = ReflectAbout(self.Velocity, surf.Normal);
-            self.Angles = QMath.VecToAngles(self.Velocity); // bounce onward as blue
+            self.AVelocity = ReflectAbout(self.AVelocity, impact.PlaneNormal); // QC: right_vector reflected off in-portal plane
+            // BounceMissile reflects the velocity once after touch.
         }
         else
         {
@@ -327,7 +278,7 @@ public sealed class Porto : Weapon
                 || PortalInId.Invoke(self.Owner) is { } inId && inId == (int)self.LTime;
             if (inMatches)
             {
-                PlacePortal(self, surf.Normal, isInPortal: false);
+                PlacePortal(self, impact.PlaneNormal, isInPortal: false);
                 Api.Sound.Play(self, SoundChannel.ShotsAuto, "porto/create.wav");
                 NotifyOwner(self, "PORTO_CREATED_OUT"); // QC CENTER_PORTO_CREATED_OUT
                 PortoSuccess(self, slot);
@@ -336,76 +287,10 @@ public sealed class Porto : Weapon
             {
                 Api.Sound.Play(self, SoundChannel.ShotsAuto, "porto/unsupported.wav");
                 PortalClearAll?.Invoke(self.Owner); // QC Portal_ClearAll_PortalsOnly(realowner)
-                PortoFail(self, slot, failhard: false, planeNormal: surf.Normal);
+                PortoFail(self, slot, failhard: false, planeNormal: impact.PlaneNormal);
             }
         }
     }
-
-    /// <summary>QC DPCONTENTS_PLAYERCLIP — clip brushes a porto reflects off instead of placing on.</summary>
-    private const int DpContentsPlayerClip = 256;
-
-    /// <summary>QC CheckWireframeBox 96qu portal extent — a portal needs a flat 96^3 region to fit at the hit.</summary>
-    private const float WireframeBox = 96f;
-
-    /// <summary>
-    /// QC <c>CheckWireframeBox(this, org, v_right*96, v_up*96, v_forward*96)</c> (the portal surface-size gate
-    /// Base runs inside Portal_SpawnIn/OutPortalAtTrace). A portal needs a clear flat 96^3 region at the wall. We
-    /// approximate Base's edge-traced wireframe with a single 96^3 box-trace sat flush against the hit face
-    /// (centre pushed out along the normal so it doesn't start embedded): if the box sits clear of geometry the
-    /// surface is large/flat enough to host a portal. Mirrors the client preview's CheckWireframeBox.
-    /// </summary>
-    private bool CheckWireframeBox(Entity self, Vector3 normal)
-    {
-        if (normal.LengthSquared() <= 0.0001f) return true; // no usable plane → don't reject (fail open, as today)
-        const float half = WireframeBox * 0.5f;
-        Vector3 mins = new(-half, -half, -half);
-        Vector3 maxs = new(half, half, half);
-        Vector3 centre = self.Origin + Vector3.Normalize(normal) * (half + 1f);
-        TraceResult tr = Api.Trace.Trace(centre, mins, maxs, centre, MoveFilter.WorldOnly, self);
-        return !tr.StartSolid;
-    }
-
-    /// <summary>Impact-face data recovered from the re-probe trace: the Q3 surface category + the true plane normal.</summary>
-    private readonly struct ImpactSurface
-    {
-        public readonly bool IsSlickOrClip; // Q3SURFACEFLAG_SLICK || DPCONTENTS_PLAYERCLIP
-        public readonly bool IsNoImpact;    // Q3SURFACEFLAG_NOIMPACT (sky etc.)
-        public readonly Vector3 Normal;     // impact plane normal (the wall, facing into the room)
-        public ImpactSurface(bool slick, bool noimpact, Vector3 normal) { IsSlickOrClip = slick; IsNoImpact = noimpact; Normal = normal; }
-    }
-
-    /// <summary>
-    /// Re-probe the surface this projectile just struck so OnTouch can read the QC <c>trace_dphit*</c> flags and the
-    /// real impact plane (the engine bouncemissile touch doesn't carry them). Mirrors Base's own re-trace
-    /// (porto.qc:178): a short worldonly traceline along the projectile's pre-bounce travel direction. The
-    /// post-bounce velocity is the incoming velocity reflected about the wall, so the wall lies opposite the new
-    /// velocity — we trace from just behind the origin to just ahead of it along that direction. Falls back to the
-    /// negated-velocity normal (and no special surface) when nothing solid is within reach.
-    /// </summary>
-    private ImpactSurface ProbeImpact(Entity self, Entity other)
-    {
-        Vector3 fallback = SurfaceNormal(self.Velocity);
-        if (self.Velocity.LengthSquared() <= 0.0001f)
-            return new ImpactSurface(false, false, fallback);
-
-        Vector3 into = -Vector3.Normalize(self.Velocity); // points into the wall the projectile bounced off
-        Vector3 start = self.Origin - into * 4f;
-        Vector3 end = self.Origin + into * 16f;
-        TraceResult tr = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, MoveFilter.WorldOnly, self);
-        if (tr.Fraction >= 1f)
-            return new ImpactSurface(false, false, fallback);
-
-        bool slick = (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlagSlick) != 0
-                  || (tr.DpHitContents & DpContentsPlayerClip) != 0;
-        bool noimpact = (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlagNoImpact) != 0;
-        Vector3 normal = tr.PlaneNormal.LengthSquared() > 0.0001f ? Vector3.Normalize(tr.PlaneNormal) : fallback;
-        return new ImpactSurface(slick, noimpact, normal);
-    }
-
-    /// <summary>The placement plane normal, approximated from the negated travel direction (the wall faces back
-    /// the way the projectile came). Used as the fallback when the impact re-probe finds no nearby solid.</summary>
-    private static Vector3 SurfaceNormal(Vector3 velocity)
-        => velocity.LengthSquared() > 0.0001f ? -Vector3.Normalize(velocity) : new Vector3(0, 0, 1);
 
     /// <summary>QC reflect: v -= 2*n*(v·n).</summary>
     private static Vector3 ReflectAbout(Vector3 v, Vector3 n)
@@ -456,16 +341,9 @@ public sealed class Porto : Weapon
     public static System.Func<Entity, int?>? PortalInId;
 
     /// <summary>
-    /// Place an in/out portal at the projectile's current position/orientation, realised as a warpzone via
-    /// <see cref="PortalSpawner"/> (the warpzone teleporter the player walks through). The plane forward is the
-    /// impact-surface normal recovered by <see cref="ProbeImpact"/> (the true wall plane, falling back to the
-    /// negated travel direction). The create sound is played by the caller (OnTouch) on the success branch,
-    /// matching QC SND_PORTO_CREATE timing.
+    /// Realise the validated wall hit in the owning world.
     /// </summary>
     private void PlacePortal(Entity self, Vector3 normal, bool isInPortal)
-        // QC Portal_SpawnIn/OutPortalAtTrace(realowner, this.right_vector, this.portal_id): the warpzone derives the
-        // portal angles from fixedvectoangles2(plane_normal, right_vector), so hand over the carried+reflected
-        // right_vector (self.AVelocity) as the roll axis — not just the normal.
         => PortalSpawner?.Invoke(new PortalRequest(self.Origin, normal, self.AVelocity, isInPortal, (int)self.LTime, self.Owner));
 
     /// <summary>QC Send_Notification(NOTIF_ONE, this.realowner, MSG_CENTER, CENTER_PORTO_*): center-print the
@@ -629,4 +507,163 @@ public sealed class Porto : Weapon
     // METHOD(PortoLaunch, wr_checkammo1/2) — porto.qc (infinite ammo).
     public bool CheckAmmoPrimary(Entity actor) => true;
     public bool CheckAmmoSecondary(Entity actor) => true;
+
+    /// <summary>
+    /// Whether the Portal Gun (<c>porto</c>) is expected to be usable in a match, given the server cvars,
+    /// active gametype, map entity classnames, and any already-spawned world entities. Used by client GPU
+    /// shader prewarming so matches without the Portal Gun pay zero prewarm cost.
+    /// </summary>
+    public static bool IsExpectedInMatch(
+        ICvarService? cvars,
+        string? gametype = null,
+        IEnumerable<string>? mapEntityClassNames = null,
+        IEnumerable<Entity>? liveEntities = null)
+    {
+        if (liveEntities is not null)
+        {
+            foreach (Entity ent in liveEntities)
+                if (!ent.IsFreed && string.Equals(ent.ClassName, "weapon_porto", StringComparison.OrdinalIgnoreCase))
+                    return true;
+        }
+
+        if (cvars is null)
+            return HasMapPortoPickup(mapEntityClassNames);
+
+        // Replacement mutators suppress normal start loadouts and map weapon pickups.
+        if (cvars.GetFloat("g_instagib") != 0f
+            || cvars.GetFloat("g_overkill") != 0f
+            || cvars.GetFloat("g_nix") != 0f
+            || cvars.GetFloat("g_melee_only") != 0f)
+            return false;
+
+        // Weapon arena (explicit g_weaponarena or gametype default arena) replaces start loadout & map pickups.
+        string arena = ResolveEffectiveWeaponArena(cvars, gametype);
+        if (!string.IsNullOrEmpty(arena)
+            && arena != "0"
+            && !arena.Equals("off", StringComparison.OrdinalIgnoreCase))
+        {
+            if (arena.Equals("all", StringComparison.OrdinalIgnoreCase)
+                || arena == "1"
+                || arena.Equals("all_available", StringComparison.OrdinalIgnoreCase)
+                || arena.Equals("devall", StringComparison.OrdinalIgnoreCase)
+                || arena.Equals("devall_available", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (arena.Equals("most", StringComparison.OrdinalIgnoreCase)
+                || arena.Equals("most_available", StringComparison.OrdinalIgnoreCase)
+                || arena.Equals("none", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            return ContainsWeaponToken(arena, "porto");
+        }
+
+        // Start loadout (g_balance_porto_weaponstartoverride overrides g_balance_porto_weaponstart when >= 0).
+        string ovRaw = cvars.GetString("g_balance_porto_weaponstartoverride");
+        bool startHasPorto = !string.IsNullOrWhiteSpace(ovRaw)
+            && float.TryParse(ovRaw, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float over)
+            && over >= 0f
+            ? (((int)over & 1) != 0)
+            : cvars.GetFloat("g_balance_porto_weaponstart") != 0f;
+        if (startHasPorto)
+            return true;
+
+        // Warmup stage with all-guns enabled grants every non-hidden, non-mutator-blocked weapon (including porto).
+        if (cvars.GetFloat("g_warmup") != 0f)
+        {
+            string allGunsRaw = cvars.GetString("g_warmup_allguns");
+            if (string.IsNullOrWhiteSpace(allGunsRaw) || cvars.GetFloat("g_warmup_allguns") != 0f)
+                return true;
+        }
+
+        // Random start weapons pool.
+        if (cvars.GetFloat("g_random_start_weapons_count") > 0f
+            && ContainsWeaponToken(cvars.GetString("g_random_start_weapons"), "porto"))
+            return true;
+
+        // Random items / random loot mutators.
+        if (cvars.GetFloat("g_random_items") != 0f
+            && cvars.GetFloat("g_random_items_weapon_porto_probability") > 0f)
+            return true;
+        if (cvars.GetFloat("g_random_loot") != 0f
+            && cvars.GetFloat("g_random_loot_weapon_porto_probability") > 0f)
+            return true;
+
+        // Map weapon pickups and per-weapon replacement cvars.
+        if (mapEntityClassNames is not null)
+        {
+            const string prefix = "weapon_";
+            foreach (string cls in mapEntityClassNames)
+            {
+                if (string.IsNullOrEmpty(cls) || !cls.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string wep = cls.Substring(prefix.Length);
+                string replace = cvars.GetString($"g_balance_{wep}_weaponreplace");
+                if (wep.Equals("porto", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.IsNullOrWhiteSpace(replace) || ContainsWeaponToken(replace, "porto"))
+                        return true;
+                }
+                else if (ContainsWeaponToken(replace, "porto"))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasMapPortoPickup(IEnumerable<string>? mapEntityClassNames)
+    {
+        if (mapEntityClassNames is null) return false;
+        foreach (string cls in mapEntityClassNames)
+            if (string.Equals(cls, "weapon_porto", StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    private static string ResolveEffectiveWeaponArena(ICvarService cvars, string? gametype)
+    {
+        string arena = cvars.GetString("g_weaponarena").Trim();
+        if (!string.IsNullOrEmpty(arena) && arena != "0" && !arena.Equals("off", StringComparison.OrdinalIgnoreCase))
+            return arena;
+
+        if (string.IsNullOrWhiteSpace(gametype))
+            return string.Empty;
+
+        string gt = gametype.Trim().ToLowerInvariant();
+        (string? cvar, string fallback) = gt switch
+        {
+            "ca" => ("g_ca_weaponarena", "most"),
+            "ft" or "freezetag" => ("g_freezetag_weaponarena", "most_available"),
+            "lms" => ("g_lms_weaponarena", "most_available"),
+            "mayhem" => ("g_mayhem_weaponarena", "most_available"),
+            "tmayhem" => ("g_tmayhem_weaponarena", "most_available"),
+            "editor" => (null, "most"),
+            _ => (null, string.Empty),
+        };
+        if (string.IsNullOrEmpty(fallback))
+            return string.Empty;
+        if (cvar is not null)
+        {
+            string val = cvars.GetString(cvar).Trim();
+            if (!string.IsNullOrEmpty(val))
+                return val;
+        }
+        return fallback;
+    }
+
+    private static bool ContainsWeaponToken(string? list, string weaponNetName)
+    {
+        if (string.IsNullOrWhiteSpace(list)) return false;
+        string prefixed = "weapon_" + weaponNetName;
+        foreach (string tok in list.Split(new[] { ' ', '\t', ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (tok.Equals(weaponNetName, StringComparison.OrdinalIgnoreCase)
+                || tok.Equals(prefixed, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
 }

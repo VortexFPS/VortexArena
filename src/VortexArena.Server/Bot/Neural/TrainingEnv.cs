@@ -1218,8 +1218,8 @@ public sealed partial class TrainingEnv
         a.RouteStartTime = _world.Time;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
-        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
-        RefreshCorridor(a);
+        a.StagnantDetour.Reset(a.Player.Origin, a.Distance.DistanceAt(a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
+        RefreshCorridor(a, updateDetour: false);
         a.PrevPotential = a.LastDistanceHere >= NavDistanceField.Unreachable
             ? (a.Player.Origin - a.Target).Length() * 1.5f
             : a.LastDistanceHere;
@@ -1299,7 +1299,7 @@ public sealed partial class TrainingEnv
             Inventory.SwitchWeapon(p, b);
     }
 
-    private void RefreshCorridor(Agent a)
+    private void RefreshCorridor(Agent a, bool updateDetour = true)
     {
         a.Distance.SampleCompositeCorridorAndRibbon(
             a.Player.Origin, a.NextDistance, 320f, NeuralObservation.RouteSpacing,
@@ -1328,7 +1328,8 @@ public sealed partial class TrainingEnv
             || (_cfg.Stage == CourseGenerator.Stage.ArrivalHold
                 && (a.Phase == HoldPhase.Release
                     || (a.Phase == HoldPhase.Approach && !inLocalStopZone)));
-        if (allowStagnantDetour
+        if (updateDetour
+            && allowStagnantDetour
             && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt, _features))
         {
             a.DetourActive = true;

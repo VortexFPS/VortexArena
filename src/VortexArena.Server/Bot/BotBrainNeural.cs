@@ -1022,21 +1022,27 @@ public sealed partial class BotBrain
 
                 if (f.Exit == Vector3.Zero || f.Exit == f.Centre)
                     continue;
-                if (features.TryFind(f.Exit, MapFeatureKind.Hurt, out _))
+                if (features.TryFind(f.Exit, MapFeatureKind.Hurt, out _)
+                    || features.OverlapsHurtBox(f.Exit + SpawnSystem.PlayerMins, f.Exit + SpawnSystem.PlayerMaxs))
                     continue;
-                if (field is not null
-                    && field.TrySampleBelow(f.Exit + new Vector3(0f, 0f, 32f), out FloorSpan exitSpan)
-                    && exitSpan.Has(NavContent.Lethal | NavContent.Void))
+                if (field is null
+                    || !field.TrySampleBelow(f.Exit + new Vector3(0f, 0f, 32f), out FloorSpan exitSpan)
+                    || !exitSpan.Has(NavContent.Standable)
+                    || exitSpan.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
                     continue;
 
                 Vector3 toExitXY = new(f.Exit.X - origin.X, f.Exit.Y - origin.Y, 0f);
                 float exitDistSq = toExitXY.LengthSquared();
-                if (exitDistSq <= 160f * 160f)
-                    return true;
-
                 float vXY = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
                 if (vXY < 60f)
-                    return true;
+                {
+                    if (exitDistSq <= 160f * 160f)
+                        return true;
+                    continue;
+                }
+
+                if (exitDistSq <= 1f)
+                    continue;
 
                 float exitDist = MathF.Sqrt(exitDistSq);
                 float align = (bot.Velocity.X * toExitXY.X + bot.Velocity.Y * toExitXY.Y) / (vXY * exitDist);
@@ -1048,7 +1054,7 @@ public sealed partial class BotBrain
                 return false;
         }
 
-        return elapsed <= 1.25f && bot.Velocity.Z > 0f;
+        return false;
     }
 
     private static Vector3 PickSafeHazardEvasionDir(Vector3 origin, Vector3 hazardDir, NavField? field)
@@ -1612,7 +1618,7 @@ public sealed partial class BotBrain
         Vector3 toGoal = goal - origin;
         float horizDistSq = toGoal.X * toGoal.X + toGoal.Y * toGoal.Y;
         float dz = MathF.Abs(toGoal.Z);
-        return horizDistSq <= 256f * 256f
+        return horizDistSq <= 384f * 384f
             && dz <= SettleMaxVerticalDelta
             && TrainingEnv.HasLocalStopLos(origin, goal, field);
     }

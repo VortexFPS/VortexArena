@@ -3142,9 +3142,9 @@ public sealed partial class TrainingEnv
         a.NextDistance = nextLookahead;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
-        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
+        a.StagnantDetour.Reset(a.Player.Origin, a.Distance.DistanceAt(a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
         a.Loco.SnapGoal(nextGoal);
-        RefreshCorridor(a);
+        RefreshCorridor(a, updateDetour: false);
         a.PrevPotential = Potential(a, a.Player.Origin);
         a.RouteStartTime = _world.Time;
         a.BestPotential = a.PrevPotential;

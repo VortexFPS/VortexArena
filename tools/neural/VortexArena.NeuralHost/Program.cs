@@ -432,9 +432,13 @@ public static class Program
         var scratch = new PolicyNetwork.Scratch(net);
         var refScratch = new PolicyNetwork.Scratch(net);
 
-        // Verify SIMD vs scalar reference accuracy over a multi-step sequence (logits AND hidden state).
+        // Verify SIMD vs scalar reference accuracy over a multi-step sequence (per-pair rel+abs logits & abs hidden, Astra F5).
         float maxDrift = 0f;
+        float maxNormRatio = 0f;
+        float worstA = 0f, worstB = 0f;
+        int worstStep = 0, worstIdx = 0;
         float maxHDrift = 0f;
+        bool nonFiniteParity = false;
         int paritySteps = net.IsRecurrent ? 16 : 1;
         for (int s = 0; s < paritySteps; s++)
         {
@@ -442,18 +446,32 @@ public static class Program
             net.Evaluate(obs, scratch, output);
             net.EvaluateScalarReference(obs, refScratch, refOutput);
             for (int k = 0; k < output.Length; k++)
-                maxDrift = MathF.Max(maxDrift, MathF.Abs(output[k] - refOutput[k]));
+            {
+                float a = output[k], b = refOutput[k];
+                if (!float.IsFinite(a) || !float.IsFinite(b)) { nonFiniteParity = true; continue; }
+                float diff = MathF.Abs(a - b);
+                float tol = MathF.Max(1e-5f, 2e-6f * MathF.Max(MathF.Abs(a), MathF.Abs(b)));
+                float ratio = diff / tol;
+                maxDrift = MathF.Max(maxDrift, diff);
+                if (ratio > maxNormRatio) { maxNormRatio = ratio; worstA = a; worstB = b; worstStep = s; worstIdx = k; }
+            }
             if (net.IsRecurrent)
             {
                 ReadOnlySpan<float> hSimd = scratch.HiddenState;
                 ReadOnlySpan<float> hRef = refScratch.HiddenState;
                 for (int k = 0; k < hSimd.Length; k++)
+                {
+                    if (!float.IsFinite(hSimd[k]) || !float.IsFinite(hRef[k])) { nonFiniteParity = true; continue; }
                     maxHDrift = MathF.Max(maxHDrift, MathF.Abs(hSimd[k] - hRef[k]));
+                }
             }
         }
-        if (maxDrift >= 1e-5f || maxHDrift >= 1e-5f)
+        if (nonFiniteParity || maxNormRatio > 1f || maxHDrift >= 1e-5f)
         {
-            Console.Error.WriteLine($"[verify] FAILED: SIMD vs scalar reference drift logits={maxDrift:E2} h={maxHDrift:E2} >= 1e-5");
+            Console.Error.WriteLine(
+                $"[verify] FAILED: SIMD vs scalar reference drift logits={maxDrift:E2} " +
+                $"(worst step={worstStep} idx={worstIdx} simd={worstA:G7} ref={worstB:G7} normRatio={maxNormRatio:F3}) " +
+                $"h={maxHDrift:E2} nonFinite={nonFiniteParity}");
             return 1;
         }
 

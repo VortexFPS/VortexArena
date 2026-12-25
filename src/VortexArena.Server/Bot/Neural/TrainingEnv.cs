@@ -632,15 +632,25 @@ public sealed partial class TrainingEnv
         else
         {
             // S12 ArrivalHold mixes short approaches (250..700 qu, ~35%) with standard routes (700..2200 qu).
+            // Astra Wave 8 F4: bias 30% of S6 RealMaps training draws to >= 2500 qu (normal fallback).
             float effMin = minRoute;
             float effMax = maxRoute;
+            bool biasedLongS6 = _cfg.Stage == CourseGenerator.Stage.RealMaps
+                && !_cfg.BenchMode && _evalPolicy is null
+                && _rng.NextDouble() < 0.30;
             if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
             {
                 bool shortApproach = _rng.NextDouble() < 0.35;
                 effMin = shortApproach ? 250f : 700f;
                 effMax = shortApproach ? 700f : 2200f;
             }
+            else if (biasedLongS6)
+            {
+                effMin = MathF.Max(minRoute, 2500f);
+            }
             var draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
+            if (draw is null && biasedLongS6)
+                draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
             if (draw is null)
                 throw new InvalidOperationException(
                     "no map in the pool produced a reachable A/B pair — check the map list and the held-out set");
@@ -900,7 +910,13 @@ public sealed partial class TrainingEnv
             return (_course.Spawn, _course.Target, _distance);
 
         (_, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
-        var draw = _mapSource.NextRouteOn(_currentMap, _rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf);
+        bool biasedLongS6 = _cfg.Stage == CourseGenerator.Stage.RealMaps
+            && !_cfg.BenchMode && _evalPolicy is null
+            && _rng.NextDouble() < 0.30;
+        var draw = biasedLongS6
+            ? _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp, distBuf, nextBuf)
+            : null;
+        draw ??= _mapSource.NextRouteOn(_currentMap, _rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf);
         if (draw is null)
         {
             _mapSource.RecordFallbackDraw();

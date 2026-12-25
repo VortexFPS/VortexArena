@@ -1088,7 +1088,7 @@ public sealed partial class BotBrain
         if (horizDist <= SettleInnerRadius)
             return 0f;
         if (horizDist <= 256f)
-            return Math.Clamp(horizDist / 192f, 0.2f, 0.75f);
+            return Math.Clamp(horizDist / 192f, 0.35f, 0.75f);
         return farUrgency;
     }
 

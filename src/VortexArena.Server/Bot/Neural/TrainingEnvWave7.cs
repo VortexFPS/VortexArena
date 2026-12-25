@@ -2687,9 +2687,24 @@ public sealed partial class TrainingEnv
         }
         else
         {
+            // Astra Wave 8 F2: steeper inward gradient across h <= 96 qu (tapering smoothly to original
+            // by h = 160 qu) with NO calm-B bonus outside 32 qu so bots cannot park early at 32–45 qu.
             float xEff = MathF.Max(x, 1f);
+            float baseSlope = 0.02f + D / (512f + D);
             float w = (validLos && h < 256f) ? Math.Clamp((256f - h) / 192f, 0f, 1f) : 0f;
-            Q = 0.5f / (1f + (xEff - 1f) * (0.02f + D / (512f + D)) * (1f + w * (1f - B)));
+            float origCoeff = baseSlope * (1f + w * (1f - B));
+            float nearCoeff = MathF.Max(0.5f, baseSlope);
+            float coeff;
+            if (validLos && h <= 96f)
+                coeff = nearCoeff;
+            else if (validLos && h < 160f)
+            {
+                float t = (h - 96f) / 64f;
+                coeff = nearCoeff * (1f - t) + origCoeff * t;
+            }
+            else
+                coeff = origCoeff;
+            Q = 0.5f / (1f + (xEff - 1f) * coeff);
         }
         Q = Math.Clamp(Q, 0f, 1f);
 

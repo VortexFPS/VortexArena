@@ -34,14 +34,27 @@ public sealed class ViewEntityRenderer
     // Fallback for a mesh without a calibrated hand pose.
     private const float SwitchLowerDistance = 22f; // Godot units the gun dips below the hand when fully lowered
 
+    private sealed class CachedWeapon
+    {
+        public Node3D Model = null!;
+        public Node3D? Muzzle;
+        public float LastAlpha = float.NaN;
+        public StandardMaterial3D? GlowMaterial;
+        public Color LastGlow = new(float.NaN, float.NaN, float.NaN);
+        public bool ShaderGlowActive;
+        public int LastColormap = int.MinValue;
+    }
+
     private sealed class Held
     {
         public Node3D Holder = null!;  // posed to the player frame each Update
-        public Node3D? Model;          // the built weapon model child (offset by HandOffset + the switch dip)
+        public Node3D? Model;          // the currently visible weapon model child
+        public CachedWeapon? ActiveWeapon;
+        public readonly Dictionary<int, CachedWeapon> WeaponCache = new();
         public int WeaponId = int.MinValue;
         public readonly MuzzleFlashModel Flash = new();
         public Node3D? Muzzle;
-        public float LastAlpha = float.NaN; // last applied render alpha (QC exteriorweaponentity.alpha)
+        public bool Hidden;
 
         // [#34] Hand-tag attachment (QC CL_ExteriorWeaponentity_Think: gettagindex "tag_weapon" else
         // setattachment "bip01 r hand", weaponsystem.qc:158-165). When the owner's skeletal model exposes its
@@ -53,23 +66,10 @@ public sealed class ViewEntityRenderer
         public Node3D? AttachedTo;     // the hand marker we're parented under (null = origin+HandOffset fallback)
         public Vector3 RestOffset;     // the model's rest position under the holder (Zero attached, HandOffset not)
 
-        // [wepentconsumers] Exterior vortex charge-glow (weapon-vortex.fx.charge_glow): on ShaderMaterial models
-        // (PlayerSkinShader, the normal path) this drives the per-instance `glowmod` uniform directly without
-        // touching the shared material or replacing it with a PBR StandardMaterial3D; on a plain StandardMaterial3D
-        // fallback (e.g. placeholder) it lazily duplicates a StandardMaterial3D override only when glowing.
-        public StandardMaterial3D? GlowMaterial; // per-instance duplicated material for StandardMaterial3D fallback only
-        public Color LastGlow = new(float.NaN, float.NaN, float.NaN); // change gate (mirrors LastAlpha)
-        public bool ShaderGlowActive;  // true while a Vortex charge glow overrode PlayerSkinShader's glowmod
-
         // [W14a QW5] Remote weapon-switch render state (decoded from the wepent block onto the proxy Entity).
         public byte SwitchPhase;       // last seen WepPhase (0 ready, 1 = WS_RAISE, 2 = WS_DROP)
         public float Scale = 1f;       // size the holder has in the hand, see PlayerAnimation.HeldWeaponScale
         public float SwitchOffset;     // [0,1] raise/lower lerp: 0 = fully raised (rest), 1 = fully lowered
-
-        // [#36] Owner colormap last pushed onto the weapon's skin-shader instance uniforms (Base
-        // weaponsystem.qc:180: the weaponentity inherits owner.colormap — the _shirt/_pants panels tint with
-        // the carrier's colors). MinValue forces a (re)apply after a model rebuild.
-        public int LastColormap = int.MinValue;
     }
 
     private readonly Dictionary<int, Held> _held = new();
@@ -104,13 +104,27 @@ public sealed class ViewEntityRenderer
     /// </summary>
     public void Update(Entity e, in NetEntityState s)
     {
-        // A dead player or a player with no weapon shows nothing.
+        // A dead player or a player with no weapon shows nothing. For a live player still in the match, hide the
+        // holder and preserve its cached weapon models so respawns never re-build + QueueFree every weapon mesh.
         int weaponId = s.Kind == NetEntityKind.ViewModel ? -2 /* sentinel: use model index */ : s.Weapon;
         bool wantWeapon = (s.Flags & NetEntityFlags.Dead) == 0
                           && (s.Kind == NetEntityKind.ViewModel || weaponId >= 0);
         if (!wantWeapon)
         {
-            Remove(e.Index);
+            if (s.Kind == NetEntityKind.Player && _held.TryGetValue(e.Index, out Held? existing))
+            {
+                if (!existing.Hidden)
+                {
+                    existing.Hidden = true;
+                    existing.Flash.Clear();
+                    if (GodotObject.IsInstanceValid(existing.Holder))
+                        existing.Holder.Visible = false;
+                }
+            }
+            else
+            {
+                Remove(e.Index);
+            }
             return;
         }
 
@@ -120,6 +134,12 @@ public sealed class ViewEntityRenderer
             if (GodotObject.IsInstanceValid(_render))
                 _render.AddChild(h.Holder);
             _held[e.Index] = h;
+        }
+        else if (h.Hidden)
+        {
+            h.Hidden = false;
+            if (GodotObject.IsInstanceValid(h.Holder))
+                h.Holder.Visible = true;
         }
 
         // [#34] Attach a player's held weapon to the owner's HAND marker when available (QC setattachment to
@@ -177,52 +197,59 @@ public sealed class ViewEntityRenderer
         bool playerHeld = s.Kind == NetEntityKind.Player;
         int displayWeaponId = playerHeld ? e.DisplayWeaponId : weaponId;
 
-        // Rebuild the mesh only when the weapon changed (CSQCMODEL: a weapon swap respawns the wepent).
+        // Swap visible cached weapon model on weapon change (builds each weapon once per player and hides
+        // inactive weapons instead of QueueFree + LoadModel on every bot weapon switch or respawn).
         int key = s.Kind == NetEntityKind.ViewModel ? -1 - s.ModelIndex : displayWeaponId;
-        if (h.WeaponId != key)
+        if (h.WeaponId != key || h.ActiveWeapon is null || !GodotObject.IsInstanceValid(h.ActiveWeapon.Model))
         {
             h.WeaponId = key;
             h.Flash.Clear();
-            FreeChildren(h.Holder);
-            Node3D? model = WeaponModelFactory?.Invoke(s.Kind == NetEntityKind.ViewModel ? weaponId : displayWeaponId);
-            model ??= Placeholder();
-            h.Model = model;
-            h.Muzzle = playerHeld ? model.GetNodeOrNull<Node3D>("ExteriorMuzzle") : null;
-            if (GodotObject.IsInstanceValid(h.Holder))
+            if (h.ActiveWeapon is { } prev && GodotObject.IsInstanceValid(prev.Model))
+                prev.Model.Visible = false;
+
+            if (!h.WeaponCache.TryGetValue(key, out CachedWeapon? cw) || !GodotObject.IsInstanceValid(cw.Model))
             {
-                model.Position = h.RestOffset;
-                h.Holder.AddChild(model);
-                // Put the third-person weapon on the map's baked GPU lightgrid (matching player bodies,
-                // pickups, and WarpzoneModels copies) instead of leaving grid_lit at its 0/PBR default.
-                ModelTint.EnableGridLight(model, true);
-                _render.InvalidateEntityMeshCache(e.Index);
+                Node3D? model = WeaponModelFactory?.Invoke(s.Kind == NetEntityKind.ViewModel ? weaponId : displayWeaponId);
+                model ??= Placeholder();
+                Node3D? muzzle = playerHeld ? model.GetNodeOrNull<Node3D>("ExteriorMuzzle") : null;
+                cw = new CachedWeapon { Model = model, Muzzle = muzzle };
+                h.WeaponCache[key] = cw;
+                if (GodotObject.IsInstanceValid(h.Holder))
+                {
+                    model.Position = h.RestOffset;
+                    h.Holder.AddChild(model);
+                    // Put the third-person weapon on the map's baked GPU lightgrid (matching player bodies,
+                    // pickups, and WarpzoneModels copies) instead of leaving grid_lit at its 0/PBR default.
+                    ModelTint.EnableGridLight(model, true);
+                    _render.InvalidateEntityMeshCache(e.Index);
+                }
             }
-            h.LastAlpha = float.NaN; // fresh meshes start opaque — force a re-apply of the current alpha below
-            // The freshly-built (or swapped) model carries no glow override yet; drop the cached material + gate
-            // so the charge-glow block below re-builds and re-applies for the new mesh.
-            // [crash fix 2026-07-26] Dispose the per-instance duplicated glow material instead of just
-            // dropping the reference — it leaked to the finalizer thread on every vortex-holder swap.
-            h.GlowMaterial?.Dispose();
-            h.GlowMaterial = null;
-            h.LastGlow = new Color(float.NaN, float.NaN, float.NaN);
-            h.ShaderGlowActive = false;
-            h.LastColormap = int.MinValue; // [#36] fresh mesh → re-push the owner colormap below
+            else
+            {
+                cw.Model.Position = h.RestOffset;
+                cw.Model.Visible = true;
+            }
+            h.ActiveWeapon = cw;
+            h.Model = cw.Model;
+            h.Muzzle = cw.Muzzle;
         }
+
+        CachedWeapon active = h.ActiveWeapon!;
 
         // [#36] Tint the held weapon's _shirt/_pants skin panels with the OWNER's resolved colormap — Base's
         // weaponentity inherits owner.colormap (weaponsystem.qc:180), so the gun panels match the body. Uses
         // the same resolution the player-body appearance pass uses (forcecolors + normalization). Without
         // this the skin shader's black no-colormap default rendered every panel desaturated gray forever.
-        if (playerHeld && h.Model is not null && GodotObject.IsInstanceValid(h.Model)
+        if (playerHeld && GodotObject.IsInstanceValid(active.Model)
             && GodotObject.IsInstanceValid(_render))
         {
             int cmap = _render.PlayerColormap(e);
-            if (cmap != h.LastColormap)
+            if (cmap != active.LastColormap)
             {
-                h.LastColormap = cmap;
-                ModelTint.ApplyColormap(h.Model, cmap);
-                if (h.ShaderGlowActive)
-                    h.LastGlow = new Color(float.NaN, float.NaN, float.NaN);
+                active.LastColormap = cmap;
+                ModelTint.ApplyColormap(active.Model, cmap);
+                if (active.ShaderGlowActive)
+                    active.LastGlow = new Color(float.NaN, float.NaN, float.NaN);
             }
         }
 
@@ -231,55 +258,21 @@ public sealed class ViewEntityRenderer
         // regardless of snapshot cadence.
         h.SwitchPhase = playerHeld ? e.WepPhase : (byte)0;
 
-        // QC CL_ExteriorWeaponentity_Think (server/weapons/weaponsystem.qc:170-175): the exterior weapon entity
-        // does NOT simply copy the owner's alpha — it resolves through the three-way default rule:
-        //   if (owner.alpha == default_player_alpha) alpha = default_weapon_alpha;  // owner at the spawn default
-        //   else if (owner.alpha != 0)               alpha = owner.alpha;           // custom fade → match owner
-        //   else                                     alpha = 1;                     // owner alpha 0 → opaque
-        // The FIRST branch is what makes Running Guns work: the player spawns at default_player_alpha = -1
-        // (hidden) but the gun takes default_weapon_alpha = +1 (visible) — a floating visible gun on an invisible
-        // player. Copying owner.alpha unconditionally would hide the gun too, defeating the mutator. Cloaked's
-        // 0.25 also routes through branch 1 (default_weapon_alpha == default_player_alpha), so the gun fades with
-        // the player; a per-player Invisibility powerup fade routes through branch 2 (owner != default → match).
-        // [W14a QW5] Prefer the dedicated exterior-weapon alpha (QC wepent .alpha, networked independently of the
-        // body so Running Guns can hide the body but keep the gun visible). The server sends 1 (the opaque
-        // default sentinel) when it has no explicit exterior alpha; in that case fall back to the legacy
-        // owner-alpha resolution below so existing Cloaked/Invisibility behaviour is unchanged.
         float weaponAlpha = playerHeld && e.WepAlpha != 1f
             ? e.WepAlpha
             : ResolveExteriorWeaponAlpha(e.Alpha);
-        if (GodotObject.IsInstanceValid(h.Holder) && weaponAlpha != h.LastAlpha)
+        if (GodotObject.IsInstanceValid(active.Model) && weaponAlpha != active.LastAlpha)
         {
-            h.LastAlpha = weaponAlpha;
-            // Per-INSTANCE transparency (not a material edit): the weapon world models are CACHED + SHARED by
-            // the asset pipeline, so mutating their materials would fade every player's weapon (the same lesson
-            // PlayerModel.ApplyAlpha / CsqcModelEffects document). Godot Transparency is the inverse of QC alpha.
+            active.LastAlpha = weaponAlpha;
             float clamped = weaponAlpha < 0f ? 0f : (weaponAlpha > 1f ? 1f : weaponAlpha);
-            ApplyTransparency(h.Holder, 1f - clamped);
+            ApplyTransparency(active.Model, 1f - clamped);
         }
 
-        // [wepentconsumers] Exterior vortex charge GLOW (weapon-vortex.fx.charge_glow / wr_glow): brighten the
-        // carrier weapon for EVERY observer as its owner charges the Vortex, closing the registry gap where the
-        // glow was only seen first-person / on the listen host. The charge fraction is decoded onto the proxy
-        // (Entity.WepentView.VortexCharge); the color uses the SAME team-palette ramp as the first-person
-        // viewmodel glow (NetGame.UpdateViewModelTeamGlow → VortexGlowColor). Players-only and team-only (the QC
-        // weaponentity_glowmod tints from the team/pants color); a non-vortex weapon or zero charge clears it.
         if (playerHeld)
-            UpdateChargeGlow(h, (int)e.Team, displayWeaponId, e.WepentView.VortexCharge);
+            UpdateChargeGlow(active, (int)e.Team, displayWeaponId, e.WepentView.VortexCharge);
     }
 
-    /// <summary>
-    /// [wepentconsumers] Apply the exterior Vortex charge glow to the carrier weapon as a per-INSTANCE emission
-    /// (weapon-vortex.fx.charge_glow). Resolves the team color from the proxy colormap (low nibble — the same
-    /// source <see cref="ModelTint.ApplyAppearance"/> tints the player body with) and, while the held weapon is a
-    /// Vortex/Nex with charge, drives a duplicated <see cref="StandardMaterial3D"/> override's emission off the
-    /// shared <see cref="NetGame"/> charge ramp. The v_*.md3 world models are cached + shared by the asset
-    /// pipeline, so the glow MUST NOT mutate their material (every player's gun would light up — the same lesson
-    /// <see cref="ApplyTransparency"/> documents); we cache one duplicated material per <see cref="Held"/> and edit
-    /// only its emission. <see cref="Held.LastGlow"/> gates the re-apply (mirrors the alpha gate), and a
-    /// zero-charge / non-vortex / teamless gun disables the emission.
-    /// </summary>
-    private static void UpdateChargeGlow(Held h, int colormap, int displayWeaponId, float vortexCharge)
+    private static void UpdateChargeGlow(CachedWeapon h, int colormap, int displayWeaponId, float vortexCharge)
     {
         if (h.Model is null || !GodotObject.IsInstanceValid(h.Model))
             return;
@@ -477,13 +470,25 @@ public sealed class ViewEntityRenderer
             ApplyTransparency(child, transparency);
     }
 
+    private static void DisposeHeldResources(Held h)
+    {
+        foreach (CachedWeapon cw in h.WeaponCache.Values)
+        {
+            cw.GlowMaterial?.Dispose();
+            cw.GlowMaterial = null;
+        }
+        h.WeaponCache.Clear();
+        h.ActiveWeapon = null;
+        h.Model = null;
+        h.Muzzle = null;
+    }
+
     /// <summary>Drop the weapon view-entity for a departed/removed entity id.</summary>
     public void Remove(int id)
     {
         if (_held.Remove(id, out Held? h))
         {
-            h.GlowMaterial?.Dispose();
-            h.GlowMaterial = null;
+            DisposeHeldResources(h);
             if (GodotObject.IsInstanceValid(h.Holder))
             {
                 DisposeOwnedMeshes(h.Holder);
@@ -504,7 +509,8 @@ public sealed class ViewEntityRenderer
     {
         float dt = (float)(GodotObject.IsInstanceValid(_render) ? _render.GetProcessDeltaTime() : 0.0);
         foreach (var (owner, held) in _held)
-            AdvanceSwitch(owner, held, dt);
+            if (!held.Hidden)
+                AdvanceSwitch(owner, held, dt);
     }
 
     /// <summary>
@@ -537,8 +543,7 @@ public sealed class ViewEntityRenderer
     {
         foreach (Held h in _held.Values)
         {
-            h.GlowMaterial?.Dispose();
-            h.GlowMaterial = null;
+            DisposeHeldResources(h);
             if (GodotObject.IsInstanceValid(h.Holder))
             {
                 DisposeOwnedMeshes(h.Holder);

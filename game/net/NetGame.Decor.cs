@@ -117,13 +117,32 @@ public partial class NetGame
         if (!_decorWorkspaceEventsWired && IsEditorGametype)
         {
             _decorWorkspaceEventsWired = true;
-            EnsureEditorDecorNodes();
-            WireDecorateWorkspaceEvents(_editorHudShell.DecorateWorkspace);
+            _editorHudShell.OnDecorateWorkspaceCreated = ws =>
+            {
+                EnsureEditorDecorNodes();
+                WireDecorateWorkspaceEvents(ws);
+            };
+            if (_editorHudShell.HasDecorateWorkspace)
+            {
+                EnsureEditorDecorNodes();
+                WireDecorateWorkspaceEvents(_editorHudShell.DecorateWorkspace);
+            }
+        }
+
+        bool maintainLighting = IsEditorGametype && _lighting.Path == LightingPath.Enhanced &&
+            DecorRuntimePolicy.ShouldRenderDecoration(_editor?.Document);
+        bool needWorkspace = _editorHudShell.HasDecorateWorkspace
+            || _editorHudShell.IsDecorateActive
+            || maintainLighting
+            || _openingDecor is not null;
+        if (!needWorkspace)
+        {
+            CaptureGate.DecorPending = false;
+            return;
         }
 
         var workspace = _editorHudShell.DecorateWorkspace;
-        workspace.MaintainLighting = IsEditorGametype && _lighting.Path == LightingPath.Enhanced &&
-            DecorRuntimePolicy.ShouldRenderDecoration(_editor?.Document);
+        workspace.MaintainLighting = maintainLighting;
         if (_openingDecor is { } saved && _editor?.Document is { } doc)
         {
             _openingDecor = null;

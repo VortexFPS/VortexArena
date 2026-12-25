@@ -137,18 +137,21 @@ public sealed class EditorThumbnailCache
 
     private void Deliver(string material, Image? img)
     {
-        _inFlight = Math.Max(0, _inFlight - 1);
+        using (img)
+        {
+            _inFlight = Math.Max(0, _inFlight - 1);
 
-        // Evicted or Clear()ed while the worker was running. Dropping the image is the whole response: the
-        // next time the cell is drawn it asks again.
-        if (!_entries.TryGetValue(material, out Entry? e))
-            return;
+            // Evicted or Clear()ed while the worker was running. Dropping the image is the whole response: the
+            // next time the cell is drawn it asks again.
+            if (!_entries.TryGetValue(material, out Entry? e))
+                return;
 
-        e.Pending = false;
-        e.Used = _clock;
-        if (img is not null)
-            e.Tex = ImageTexture.CreateFromImage(img);   // main thread — the only render call in this class
-        Evict();
+            e.Pending = false;
+            e.Used = _clock;
+            if (img is not null)
+                e.Tex = ImageTexture.CreateFromImage(img);   // main thread — the only render call in this class
+            Evict();
+        }
     }
 
     private void Evict()

@@ -82,6 +82,10 @@ public partial class NetGame
         }
         _editedShown = editing;
         _atmosphere.FogRequired = _client is { } c && (c.ServerFlags & Common.Gameplay.ServerFlags.RequireFog) != 0;
+        bool wantExposure = _atmosphere.NeedsExposure
+            || (_editorHudShell is { IsEditorSession: true, AtmospherePanel.Visible: true });
+        if (!wantExposure)
+            return;
         CollisionWorld? world = AtmosphereCollision();
         if (world is null || ReferenceEquals(world, _exposureOf))
             return;

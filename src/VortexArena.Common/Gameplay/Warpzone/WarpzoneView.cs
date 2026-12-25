@@ -44,10 +44,14 @@ public static class WarpzoneView
     public static bool TryUnfold(WarpzoneManager? zones, Vector3 from, Vector3 to, out WarpzoneTransform transform)
     {
         transform = default;
-        if (zones is null) return false;
+        if (zones is null || from == to) return false;
+        var list = zones.Zones;
+        int count = list.Count;
+        if (count == 0) return false;
         float best = MathF.Min(Vector3.DistanceSquared(from, to), 256f * 256f);
-        foreach (var zone in zones.Zones)
+        for (int i = 0; i < count; i++)
         {
+            Warpzone zone = list[i];
             if (!zone.Linked || zone.Owner is not null || zone.Trigger is not { IsFreed: false }) continue;
             var t = zone.Transform;
             var unwrapped = t.Inverse().TransformOrigin(to);
@@ -67,8 +71,10 @@ public static class WarpzoneView
     {
         Warpzone? closest = null;
         float best = float.PositiveInfinity;
-        foreach (var zone in zones.Zones)
+        var list = zones.Zones;
+        for (int i = 0, count = list.Count; i < count; i++)
         {
+            Warpzone zone = list[i];
             if (zone.Owner is not null || !Overlaps(zone, center - extent, center + extent)) continue;
             var t = zone.Transform;
             float distance = MathF.Abs(Vector3.Dot(center - t.InOrigin, t.InForward));
@@ -83,8 +89,10 @@ public static class WarpzoneView
     {
         Warpzone? nearest = null;
         float nearestDist = float.NegativeInfinity;
-        foreach (Warpzone zone in zones.Zones)
+        var list = zones.Zones;
+        for (int i = 0, count = list.Count; i < count; i++)
         {
+            Warpzone zone = list[i];
             if (!Overlaps(zone, eye, eye))
                 continue;
             WarpzoneTransform transform = zone.Transform;
@@ -101,17 +109,23 @@ public static class WarpzoneView
     /// <summary>Shift the eye along the entry normal by the deepest near-plane corner penetration.</summary>
     public static Vector3 NearClipShift(WarpzoneManager zones, Vector3 eye, ReadOnlySpan<Vector3> corners)
     {
+        var list = zones.Zones;
+        int count = list.Count;
+        if (count == 0) return Vector3.Zero;
+
         Vector3 min = eye, max = eye;
-        foreach (Vector3 corner in corners)
+        for (int c = 0; c < corners.Length; c++)
         {
+            Vector3 corner = corners[c];
             min = Vector3.Min(min, corner);
             max = Vector3.Max(max, corner);
         }
 
         Vector3 shift = Vector3.Zero;
         float minDist = 0f;
-        foreach (Warpzone zone in zones.Zones)
+        for (int i = 0; i < count; i++)
         {
+            Warpzone zone = list[i];
             if (!Overlaps(zone, min, max))
                 continue;
             WarpzoneTransform transform = zone.Transform;
@@ -119,9 +133,9 @@ public static class WarpzoneView
             if (Vector3.Dot(eye - transform.InOrigin, normal) < 0f)
                 continue;
 
-            foreach (Vector3 corner in corners)
+            for (int c = 0; c < corners.Length; c++)
             {
-                float dist = Vector3.Dot(corner - transform.InOrigin, normal);
+                float dist = Vector3.Dot(corners[c] - transform.InOrigin, normal);
                 if (dist < minDist)
                 {
                     minDist = dist;
@@ -138,14 +152,19 @@ public static class WarpzoneView
     public static Vector3 ClosestSoundOrigin(WarpzoneManager? zones, Vector3 listener, Vector3 soundOrigin,
         float maxPortalDist = 1600f)
     {
-        if (zones is null || zones.Zones.Count == 0)
+        if (zones is null)
+            return soundOrigin;
+        var list = zones.Zones;
+        int count = list.Count;
+        if (count == 0)
             return soundOrigin;
 
         float bestDistSq = Vector3.DistanceSquared(listener, soundOrigin);
         float maxDistSq = maxPortalDist * maxPortalDist;
         Vector3 best = soundOrigin;
-        foreach (Warpzone zone in zones.Zones)
+        for (int i = 0; i < count; i++)
         {
+            Warpzone zone = list[i];
             if (!zone.Linked || zone.Owner is not null || !zone.Transform.Valid)
                 continue;
             WarpzoneTransform t = zone.Transform;

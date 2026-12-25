@@ -69,6 +69,7 @@ public sealed class PlayerSkeleton
     private readonly PlayerSkeletonConfig _cfg;
 
     private int _skel;
+    private Skeleton? _skelObj;
     private int _numBones;
     private int _pelvis;
     private int _chest, _neck, _head;
@@ -99,6 +100,7 @@ public sealed class PlayerSkeleton
     {
         if (_skel != 0) return;
         _skel = _mgr.Create(_model);
+        _skelObj = _mgr.GetDirect(_skel);
         MarkBones();
         _pelvis = _mgr.FindBone(_skel, "spine1");
         if (_pelvis != 0)
@@ -142,7 +144,7 @@ public sealed class PlayerSkeleton
     /// <summary>Free the skeleton (QC <c>free_skeleton_from_frames</c> / <c>skel_delete</c>).</summary>
     public void Free()
     {
-        if (_skel != 0) { _mgr.Delete(_skel); _skel = 0; }
+        if (_skel != 0) { _mgr.Delete(_skel); _skel = 0; _skelObj = null; }
         _lastPose = double.NegativeInfinity;
     }
 
@@ -343,18 +345,54 @@ public sealed class PlayerSkeleton
     private struct Spring
     {
         private IqmBonePose _driver, _output;
+        private BoneMatrix _cached;
+        private bool _hasCache;
+        private bool _settled;
+
+        private static bool PoseEqual(in IqmBonePose a, in IqmBonePose b)
+            => a.Translate == b.Translate && a.Rotate == b.Rotate && a.Scale == b.Scale;
+
+        private static bool PoseNear(in IqmBonePose a, in IqmBonePose b)
+        {
+            Vector3 dt = a.Translate - b.Translate;
+            if (dt.LengthSquared() > 1e-8f) return false;
+            Vector3 ds = a.Scale - b.Scale;
+            if (ds.LengthSquared() > 1e-8f) return false;
+            float dot = MathF.Abs(Quaternion.Dot(a.Rotate, b.Rotate));
+            return dot >= 0.9999995f;
+        }
 
         public BoneMatrix Step(in IqmBonePose input, in Response r, bool reset)
         {
             if (reset)
+            {
+                if (_hasCache && _settled && PoseEqual(in _output, in input))
+                    return _cached;
                 _output = _driver = input;
-            else if (r.Drive > 0f)
+                _settled = true;
+                _hasCache = true;
+                return _cached = BoneMatrix.FromTRS(_output.Translate, _output.Rotate, _output.Scale);
+            }
+            if (_hasCache && (_settled && PoseEqual(in _output, in input) || r.Drive <= 0f))
+                return _cached;
+
+            if (r.Drive > 0f)
             {
                 var next = IqmSkeletalModel.Blend.Mix(_output, _driver, r.Lag);
                 _output = IqmSkeletalModel.Blend.Mix(next, input, r.Follow);
                 _driver = IqmSkeletalModel.Blend.Mix(_driver, input, r.Drive);
+                if (PoseNear(in _output, in input) && PoseNear(in _driver, in input))
+                {
+                    _output = _driver = input;
+                    _settled = true;
+                }
+                else
+                {
+                    _settled = false;
+                }
             }
-            return BoneMatrix.FromTRS(_output.Translate, _output.Rotate, _output.Scale);
+            _hasCache = true;
+            return _cached = BoneMatrix.FromTRS(_output.Translate, _output.Rotate, _output.Scale);
         }
     }
 
@@ -383,13 +421,18 @@ public sealed class PlayerSkeleton
         PrepareResponses(motion, responses, dt, reset);
         var lo = new IqmSkeletalModel.Blend(model, lower);
         var hi = new IqmSkeletalModel.Blend(model, upper);
+        BoneMatrix[]? rel = _skelObj?.Relative;
         for (int i = 0; i < _numBones; i++)
         {
             bool top = _boneType[i] == BoneTypeUpper;
             var input = top ? hi.PoseAt(i) : lo.PoseAt(i);
             if (grip != null && _part[i] == Part.Hand)
                 input = grip.Pose(i, input, motion.Action == A.Shoot, motion.Support);
-            _mgr.SetBone(_skel, i + 1, _history[i].Step(input, responses[(int)_part[i]], reset));
+            BoneMatrix posed = _history[i].Step(in input, in responses[(int)_part[i]], reset);
+            if (rel is not null)
+                rel[i] = posed;
+            else
+                _mgr.SetBone(_skel, i + 1, in posed);
         }
 
         // Keep the virtual upper ancestry warm through whole-body frames too.
@@ -400,7 +443,7 @@ public sealed class PlayerSkeleton
         {
             int bone = _fixBoneChain[i];
             var input = hi.PoseAt(bone);
-            var local = _history[_numBones + i].Step(input, responses[(int)Part.Chest], reset);
+            var local = _history[_numBones + i].Step(in input, in responses[(int)Part.Chest], reset);
             orientation = BoneMatrix.Concat(orientation, local);
         }
         SetJointOrientation(_cfg.BoneUpperBody, orientation);
@@ -715,11 +758,19 @@ public sealed class PlayerSkeleton
 
     private void RotateAboutJoint(int bone, Vector3 angles)
     {
-        BoneMatrix current = _mgr.GetBoneAbs(_skel, bone);
+        int parent = _mgr.GetBoneParent(_skel, bone);
+        BoneMatrix local = _mgr.GetBoneRel(_skel, bone);
+        BoneMatrix parentAbs = parent > 0 ? _mgr.GetBoneAbs(_skel, parent) : BoneMatrix.Identity;
+        BoneMatrix current = parent > 0 ? BoneMatrix.Concat(parentAbs, local) : local;
         QMath.AngleVectors(angles, out Vector3 f, out Vector3 r, out Vector3 u);
         BoneMatrix rotation = new(f, -r, u, Vector3.Zero);
-        SetJointOrientation(bone, new BoneMatrix(rotation.Rotate(current.Fwd), rotation.Rotate(current.Left),
-            rotation.Rotate(current.Up), current.Origin));
+        BoneMatrix rotated = new(rotation.Rotate(current.Fwd), rotation.Rotate(current.Left),
+            rotation.Rotate(current.Up), current.Origin);
+        BoneMatrix relRot = rotated.ToRigid();
+        if (parent > 0)
+            relRot = BoneMatrix.Concat(parentAbs.ToRigid().InverseOrthonormal(), relRot);
+        _mgr.SetBone(_skel, bone, new BoneMatrix(relRot.Fwd * local.Fwd.Length(),
+            relRot.Left * local.Left.Length(), relRot.Up * local.Up.Length(), local.Origin));
     }
 
     private void BuildSplit(SkeletonAnim lower, SkeletonAnim upper)

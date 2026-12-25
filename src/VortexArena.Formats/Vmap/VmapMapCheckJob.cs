@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -6,8 +7,8 @@ namespace VortexArena.Formats.Vmap;
 
 /// <summary>
 /// Runs <see cref="VmapMapChecker.Check(VmapDocument, EntityDefs?, int, CancellationToken)"/> on a worker
-/// thread against an immutable snapshot of the document so brush edits on very large maps (tens of thousands
-/// of brushes) never freeze the editor's main thread.
+/// thread against an immutable flat snapshot of the document so brush edits on very large maps (tens of
+/// thousands of brushes) never freeze the editor's main thread or allocate millions of temporary objects.
 /// </summary>
 public sealed class VmapMapCheckJob
 {
@@ -17,16 +18,18 @@ public sealed class VmapMapCheckJob
     /// </summary>
     public const int LargeMapBrushThreshold = 256;
 
-    private readonly record struct BrushSnap(
+    internal readonly record struct BrushSnap(
         int Id,
         int ContentFlags,
         int SubmodelIndex,
         bool IsDetail,
         bool IsToolBrush,
+        ulong PlaneHash,
+        VmapBrush.WindingsCacheEntry? CachedWindings,
         int FaceStart,
         int FaceCount);
 
-    private readonly record struct FaceSnap(
+    internal readonly record struct FaceSnap(
         VmapPlane Plane,
         string Material,
         int SurfaceFlags);
@@ -36,29 +39,135 @@ public sealed class VmapMapCheckJob
     private volatile bool _canceled;
     private bool _taken;
 
+    /// <summary>
+    /// Above this brush count, the editor captures the map-check snapshot incrementally across frames in small
+    /// slices (<see cref="IncrementalCapture"/>) so launching a background check on 75,000-brush maps never
+    /// creates a 65 ms main-thread snapshot hitch.
+    /// </summary>
+    public const int IncrementalCaptureBrushThreshold = 8192;
+
+    /// <summary>
+    /// Incremental multi-frame builder for <see cref="VmapMapCheckJob"/>'s flat snapshot arrays.
+    /// Each <see cref="Step"/> copies at most <c>brushBudget</c> brushes (~1–2 ms) so huge documents stay
+    /// below frame budget while preserving bit-identical validation results.
+    /// </summary>
+    public sealed class IncrementalCapture
+    {
+        private readonly VmapDocument _source;
+        private readonly BrushSnap[] _brushes;
+        private readonly FaceSnap[] _faces;
+        private int _brushCursor;
+        private int _faceCursor;
+        private VmapEntity[]? _entities;
+        private Dictionary<int, Vector3>? _brushEntityCenters;
+
+        public IncrementalCapture(VmapDocument source)
+        {
+            ArgumentNullException.ThrowIfNull(source);
+            _source = source;
+            int brushCount = source.Brushes.Count;
+            int totalFaces = 0;
+            for (int i = 0; i < brushCount; i++)
+                totalFaces += source.Brushes[i].Faces.Count;
+            _brushes = new BrushSnap[brushCount];
+            _faces = new FaceSnap[totalFaces];
+        }
+
+        public bool IsComplete => _entities is not null;
+
+        /// <summary>Copy up to <paramref name="brushBudget"/> brushes; returns <c>true</c> once complete.</summary>
+        public bool Step(int brushBudget = 4096)
+        {
+            if (_entities is not null)
+                return true;
+
+            int end = Math.Min(_brushes.Length, _brushCursor + Math.Max(1, brushBudget));
+            int fi = _faceCursor;
+            for (int i = _brushCursor; i < end; i++)
+            {
+                VmapBrush b = _source.Brushes[i];
+                int fc = b.Faces.Count;
+                ulong planeHash = b.ComputePlaneHash();
+                VmapBrush.WindingsCacheEntry? cachedW = Volatile.Read(ref b.CachedWindings);
+                if (cachedW is not null && cachedW.PlaneHash != planeHash)
+                    cachedW = null;
+                _brushes[i] = new BrushSnap(b.Id, b.ContentFlags, b.SubmodelIndex, b.IsDetail, b.IsToolBrush,
+                    planeHash, cachedW, fi, fc);
+                for (int f = 0; f < fc; f++)
+                {
+                    VmapFace face = b.Faces[f];
+                    _faces[fi++] = new FaceSnap(face.Plane, face.Material, face.SurfaceFlags);
+                }
+            }
+            _brushCursor = end;
+            _faceCursor = fi;
+
+            if (_brushCursor < _brushes.Length)
+                return false;
+
+            CaptureEntities(_source, out _entities, out _brushEntityCenters);
+            return true;
+        }
+
+        internal void Extract(
+            out BrushSnap[] brushes,
+            out FaceSnap[] faces,
+            out VmapEntity[] entities,
+            out Dictionary<int, Vector3>? brushEntityCenters)
+        {
+            if (_entities is null)
+                Step(_brushes.Length - _brushCursor + 1);
+            brushes = _brushes;
+            faces = _faces;
+            entities = _entities!;
+            brushEntityCenters = _brushEntityCenters;
+        }
+    }
+
     public VmapMapCheckJob(
         VmapDocument source,
         EntityDefs? defs = null,
         int maxIssuesPerCategory = VmapMapChecker.DefaultMaxIssuesPerCategory)
     {
         ArgumentNullException.ThrowIfNull(source);
-        // Copy into two flat struct arrays on the calling thread (2 allocations instead of millions of
-        // VmapFace + List<VmapFaceLayer> objects), then hydrate a private VmapDocument on the worker.
-        CaptureFlat(source, out BrushSnap[] brushes, out FaceSnap[] faces, out VmapEntity[] entities);
-        CancellationToken token = _cts.Token;
-        _task = Task.Run<IReadOnlyList<MapCheckIssue>?>(() =>
+        // Copy into two flat struct arrays on the calling thread while reusing plane-hash-validated brush
+        // windings, then validate directly against those flat arrays on the worker (zero VmapBrush / VmapFace /
+        // VmapFaceLayer hydration and zero redundant winding clipping for unchanged brushes).
+        CaptureFlat(source, out BrushSnap[] brushes, out FaceSnap[] faces, out VmapEntity[] entities,
+            out Dictionary<int, Vector3>? brushEntityCenters);
+        _task = StartWorker(brushes, faces, entities, brushEntityCenters, defs, maxIssuesPerCategory, _cts.Token);
+    }
+
+    public VmapMapCheckJob(
+        IncrementalCapture completedCapture,
+        EntityDefs? defs = null,
+        int maxIssuesPerCategory = VmapMapChecker.DefaultMaxIssuesPerCategory)
+    {
+        ArgumentNullException.ThrowIfNull(completedCapture);
+        completedCapture.Extract(out BrushSnap[] brushes, out FaceSnap[] faces, out VmapEntity[] entities,
+            out Dictionary<int, Vector3>? brushEntityCenters);
+        _task = StartWorker(brushes, faces, entities, brushEntityCenters, defs, maxIssuesPerCategory, _cts.Token);
+    }
+
+    private static Task<IReadOnlyList<MapCheckIssue>?> StartWorker(
+        BrushSnap[] brushes,
+        FaceSnap[] faces,
+        VmapEntity[] entities,
+        Dictionary<int, Vector3>? brushEntityCenters,
+        EntityDefs? defs,
+        int maxIssuesPerCategory,
+        CancellationToken token)
+        => Task.Run<IReadOnlyList<MapCheckIssue>?>(() =>
         {
             try
             {
-                VmapDocument snapshot = Hydrate(brushes, faces, entities, token);
-                return VmapMapChecker.Check(snapshot, defs, maxIssuesPerCategory, token);
+                return VmapMapChecker.CheckFlat(brushes, faces, entities, brushEntityCenters, defs, maxIssuesPerCategory, token);
             }
             catch (OperationCanceledException)
             {
                 return null;
             }
         });
-    }
 
     public static bool ShouldRunInBackground(VmapDocument doc)
         => doc.Brushes.Count >= LargeMapBrushThreshold;
@@ -112,7 +221,7 @@ public sealed class VmapMapCheckJob
     public static VmapDocument CaptureSnapshot(VmapDocument source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        CaptureFlat(source, out BrushSnap[] brushes, out FaceSnap[] faces, out VmapEntity[] entities);
+        CaptureFlat(source, out BrushSnap[] brushes, out FaceSnap[] faces, out VmapEntity[] entities, out _);
         return Hydrate(brushes, faces, entities, CancellationToken.None);
     }
 
@@ -120,7 +229,8 @@ public sealed class VmapMapCheckJob
         VmapDocument source,
         out BrushSnap[] brushes,
         out FaceSnap[] faces,
-        out VmapEntity[] entities)
+        out VmapEntity[] entities,
+        out Dictionary<int, Vector3>? brushEntityCenters)
     {
         int brushCount = source.Brushes.Count;
         int totalFaces = 0;
@@ -134,7 +244,12 @@ public sealed class VmapMapCheckJob
         {
             VmapBrush b = source.Brushes[i];
             int fc = b.Faces.Count;
-            brushes[i] = new BrushSnap(b.Id, b.ContentFlags, b.SubmodelIndex, b.IsDetail, b.IsToolBrush, fi, fc);
+            ulong planeHash = b.ComputePlaneHash();
+            VmapBrush.WindingsCacheEntry? cachedW = Volatile.Read(ref b.CachedWindings);
+            if (cachedW is not null && cachedW.PlaneHash != planeHash)
+                cachedW = null;
+            brushes[i] = new BrushSnap(b.Id, b.ContentFlags, b.SubmodelIndex, b.IsDetail, b.IsToolBrush,
+                planeHash, cachedW, fi, fc);
             for (int f = 0; f < fc; f++)
             {
                 VmapFace face = b.Faces[f];
@@ -142,10 +257,30 @@ public sealed class VmapMapCheckJob
             }
         }
 
+        CaptureEntities(source, out entities, out brushEntityCenters);
+    }
+
+    private static void CaptureEntities(
+        VmapDocument source,
+        out VmapEntity[] entities,
+        out Dictionary<int, Vector3>? brushEntityCenters)
+    {
         int entityCount = source.Entities.Count;
         entities = new VmapEntity[entityCount];
+        brushEntityCenters = null;
         for (int i = 0; i < entityCount; i++)
-            entities[i] = source.Entities[i].Clone();
+        {
+            VmapEntity e = source.Entities[i];
+            entities[i] = e.Clone();
+            if (e.IsBrushEntity
+                && (VmapMapChecker.IsJumpPadClass(e.ClassName)
+                    || (e.Fields.TryGetValue("targetname", out string? tn) && !string.IsNullOrWhiteSpace(tn)))
+                && VmapEdit.TryGetSelectionBounds(source, e.BrushIds, e.PatchIds, null, null, out Vector3 lo, out Vector3 hi))
+            {
+                brushEntityCenters ??= new Dictionary<int, Vector3>(8);
+                brushEntityCenters[e.Id] = (lo + hi) * 0.5f;
+            }
+        }
     }
 
     private static VmapDocument Hydrate(
@@ -169,6 +304,7 @@ public sealed class VmapMapCheckJob
                 ContentFlags = b.ContentFlags,
                 SubmodelIndex = b.SubmodelIndex,
                 IsToolBrush = b.IsToolBrush,
+                CachedWindings = b.CachedWindings,
             };
             bc.Faces.Capacity = b.FaceCount;
             int end = b.FaceStart + b.FaceCount;

@@ -72,13 +72,14 @@ public static class DpText
     private static readonly Dictionary<string, FontFile> FontFiles = new(StringComparer.Ordinal);
     private static readonly Dictionary<string, LegacyFontMetrics?> FontMetrics = new(StringComparer.Ordinal);
     private static readonly Dictionary<long, LegacyGlyphAtlas.Glyph> Glyphs = new();
+    private static readonly Dictionary<long, float> Advances = new();
     private static readonly Dictionary<long, CachedLayout> Layouts = new();
     private static readonly LegacyGlyphAtlas GlyphAtlas = new();
     private static readonly List<string> Argv = new();
 
     private static VirtualFileSystem? _vfs;
     private static CvarService? _cvars;
-    private static bool _dirty = true, _hooked;
+    private static bool _dirty = true, _hooked, _flushHooked, _flushPending;
     private static int _hinting = -1, _atlasGlyphs;
     // r_font_kerning: "Use kerning if available" (DarkPlaces' default, and Xonotic leaves it on).
     private static bool _kerning = true;
@@ -178,6 +179,7 @@ public static class DpText
         GlyphAtlas.SetPostprocess(Cvar("r_font_postprocess_outline", 0), Cvar("r_font_postprocess_blur", 0),
             Cvar("r_font_postprocess_shadow_x", 0), Cvar("r_font_postprocess_shadow_y", 0), Cvar("r_font_postprocess_shadow_z", 0));
         Glyphs.Clear();
+        Advances.Clear();
         Layouts.Clear();
         _atlasGlyphs = GlyphAtlas.GlyphCount;
 
@@ -410,6 +412,66 @@ public static class DpText
         return layout;
     }
 
+    private static void ScheduleFlush()
+    {
+        if (!_flushHooked && DisplayServer.GetName() != "headless")
+        {
+            _flushHooked = true;
+            RenderingServer.FramePreDraw += OnFramePreDraw;
+        }
+        _flushPending = true;
+    }
+
+    private static void OnFramePreDraw()
+    {
+        if (!_flushPending) return;
+        _flushPending = false;
+        GlyphAtlas.Flush();
+    }
+
+    /// <summary>Pre-rasterize common ASCII HUD glyphs for the active window resolution behind the loading screen
+    /// and upload the glyph atlas page once, eliminating first-HUD-frame FreeType/postprocess stalls and 4 MB
+    /// page-duplicate hitches during gameplay.</summary>
+    public static void PrewarmHudGlyphs()
+    {
+        if (DisplayServer.GetName() == "headless")
+            return;
+        Ensure();
+        ReadOnlySpan<int> slots = [Hud, HudBold];
+        ReadOnlySpan<float> virtualSizes = [10f, 12f, 14f, 16f, 20f, 24f];
+        float ppu = MathF.Max(0.25f, PixelsPerUnit);
+        var warmedPairs = new HashSet<(int Slot, int PixelSize)>();
+        for (int si = 0; si < slots.Length; si++)
+        {
+            int slot = slots[si];
+            if (State(slot).Faces.Length == 0)
+                continue;
+            for (int vi = 0; vi < virtualSizes.Length; vi++)
+            {
+                LegacyTextLayout layout = Layout(slot, virtualSizes[vi] * ppu, out _);
+                int px = layout.PixelSize;
+                if (px < 4 || px > 48 || !warmedPairs.Add((slot, px)))
+                    continue;
+                for (int rune = 33; rune <= 126; rune++)
+                    _ = GlyphFor(slot, px, rune);
+            }
+        }
+        _flushPending = false;
+        GlyphAtlas.Flush();
+    }
+
+    private static float AdvanceFor(int slot, int pixelSize, int rune)
+    {
+        long key = ((long)(slot & 0xFF) << 40) | ((long)(pixelSize & 0x3FF) << 24) | (uint)(rune & 0x1FFFFF);
+        if (Glyphs.TryGetValue(key, out LegacyGlyphAtlas.Glyph g)) return g.Advance;
+        if (Advances.TryGetValue(key, out float adv)) return adv;
+        FontFile[] faces = State(slot).Faces;
+        float value = LegacyGlyphAtlas.FaceFor(faces, rune) is { } face ? GlyphAtlas.Advance(face, pixelSize, rune) : 0f;
+        if (Advances.Count > 32768) Advances.Clear();
+        Advances[key] = value;
+        return value;
+    }
+
     private static LegacyGlyphAtlas.Glyph GlyphFor(int slot, int pixelSize, int rune)
     {
         long key = ((long)(slot & 0xFF) << 40) | ((long)(pixelSize & 0x3FF) << 24) | (uint)(rune & 0x1FFFFF);
@@ -418,7 +480,11 @@ public static class DpText
         LegacyGlyphAtlas.Glyph glyph = default;
         if (LegacyGlyphAtlas.FaceFor(faces, rune) is { } face) glyph = GlyphAtlas.Get(face, pixelSize, rune);
         // The atlas starts over when it is full; every picture handed out before that is stale.
-        if (GlyphAtlas.GlyphCount < _atlasGlyphs || Glyphs.Count > 32768) Glyphs.Clear();
+        if (GlyphAtlas.GlyphCount < _atlasGlyphs || Glyphs.Count > 32768)
+        {
+            Glyphs.Clear();
+            Advances.Clear();
+        }
         _atlasGlyphs = GlyphAtlas.GlyphCount;
         Glyphs[key] = glyph;
         return glyph;
@@ -447,7 +513,7 @@ public static class DpText
                 previous = 0;
                 continue;
             }
-            raster += KerningFor(slot, layout.PixelSize, previous, rune.Value) + GlyphFor(slot, layout.PixelSize, rune.Value).Advance;
+            raster += KerningFor(slot, layout.PixelSize, previous, rune.Value) + AdvanceFor(slot, layout.PixelSize, rune.Value);
             previous = rune.Value;
         }
         return layout.Width(raster);
@@ -498,52 +564,12 @@ public static class DpText
             float drop = pass == 1 ? _look.Shadow : 0;
             float pen = 0;
             int previous = 0;
-            Texture2D? batchTex = null;
-            float invTw = 0f, invTh = 0f;
-            int batchCount = 0;
-            Rect2 singleDst = default, singleSrc = default;
-            s_glyphVerts.Clear();
-            s_glyphUvs.Clear();
-            Rid itemRid = target.GetCanvasItem();
-
-            void FlushGlyphs()
-            {
-                if (batchCount == 0 || batchTex is null) return;
-                if (batchCount == 1)
-                {
-                    target.DrawTextureRectRegion(batchTex, singleDst, singleSrc, modulate);
-                }
-                else
-                {
-                    int vc = batchCount * 4;
-                    int ic = batchCount * 6;
-                    var indices = new int[ic];
-                    var pts = new Vector2[vc];
-                    var uvs = new Vector2[vc];
-                    var cols = new Color[vc];
-                    for (int q = 0; q < batchCount; q++)
-                    {
-                        int v = q * 4, o = q * 6;
-                        indices[o] = v; indices[o + 1] = v + 1; indices[o + 2] = v + 2;
-                        indices[o + 3] = v; indices[o + 4] = v + 2; indices[o + 5] = v + 3;
-                    }
-                    s_glyphVerts.CopyTo(0, pts, 0, vc);
-                    s_glyphUvs.CopyTo(0, uvs, 0, vc);
-                    for (int i = 0; i < vc; i++) cols[i] = modulate;
-                    RenderingServer.CanvasItemAddTriangleArray(itemRid, indices, pts, cols, uvs, null, null, batchTex.GetRid());
-                }
-                batchCount = 0;
-                batchTex = null;
-                s_glyphVerts.Clear();
-                s_glyphUvs.Clear();
-            }
 
             foreach (Rune rune in text.EnumerateRunes())
             {
                 if (rune.Value < ' ') continue;
                 if (rune.Value is >= 0xE000 and <= 0xE0FF)
                 {
-                    FlushGlyphs();
                     // Its cell of the 16 x 16 bitmap font, as wide as the width table says, in the text's colour
                     // ("s = (ch & 15)*0.0625f + (0.5f / tw)", "u = 0.0625f * thisw - (1.0f / tw)").
                     int g = rune.Value - 0xE000;
@@ -566,49 +592,23 @@ public static class DpText
                 LegacyGlyphAtlas.Glyph glyph = GlyphFor(slot, pixelSize, rune.Value);
                 if (glyph.Texture is not null)
                 {
+                    // Emit ITEM_COMMAND_TYPE_RECT (zero managed allocations): Godot 4's Forward+ canvas
+                    // renderer batches consecutive rects sharing the same glyph-atlas page across ALL strings
+                    // AND sibling CanvasItems into a single instanced draw call (whereas CanvasItemAddTriangleArray
+                    // emitted unbatchable POLYGON commands and allocated 4 arrays per string).
                     Rect2 rect = exact
                         ? new Rect2(x + pen + glyph.Offset.X + drop, baseline + glyph.Offset.Y + drop, glyph.Region.Size)
                         : new Rect2(x + (pen + glyph.Offset.X) * sx + drop, baseline + glyph.Offset.Y * sy + drop, glyph.Region.Size.X * sx, glyph.Region.Size.Y * sy);
-                    if (!ReferenceEquals(glyph.Texture, batchTex))
-                    {
-                        FlushGlyphs();
-                        batchTex = glyph.Texture;
-                        Vector2 ts = batchTex.GetSize();
-                        invTw = ts.X > 0f ? 1f / ts.X : 0f;
-                        invTh = ts.Y > 0f ? 1f / ts.Y : 0f;
-                    }
-                    if (batchCount == 0)
-                    {
-                        singleDst = rect;
-                        singleSrc = glyph.Region;
-                    }
-                    float x0 = rect.Position.X, y0 = rect.Position.Y;
-                    float x1 = x0 + rect.Size.X, y1 = y0 + rect.Size.Y;
-                    float u0 = glyph.Region.Position.X * invTw, v0 = glyph.Region.Position.Y * invTh;
-                    float u1 = (glyph.Region.Position.X + glyph.Region.Size.X) * invTw;
-                    float v1 = (glyph.Region.Position.Y + glyph.Region.Size.Y) * invTh;
-                    s_glyphVerts.Add(new Vector2(x0, y0));
-                    s_glyphVerts.Add(new Vector2(x1, y0));
-                    s_glyphVerts.Add(new Vector2(x1, y1));
-                    s_glyphVerts.Add(new Vector2(x0, y1));
-                    s_glyphUvs.Add(new Vector2(u0, v0));
-                    s_glyphUvs.Add(new Vector2(u1, v0));
-                    s_glyphUvs.Add(new Vector2(u1, v1));
-                    s_glyphUvs.Add(new Vector2(u0, v1));
-                    batchCount++;
+                    target.DrawTextureRectRegion(glyph.Texture, rect, glyph.Region, modulate);
                 }
                 pen += glyph.Advance;
             }
-            FlushGlyphs();
             if (pass == 0)
             {
-                GlyphAtlas.Flush();
+                ScheduleFlush();
                 return pen * MathF.Abs(sx);
             }
         }
         return 0;
     }
-
-    private static readonly List<Vector2> s_glyphVerts = new(128);
-    private static readonly List<Vector2> s_glyphUvs = new(128);
 }

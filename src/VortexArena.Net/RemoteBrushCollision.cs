@@ -16,32 +16,15 @@ public sealed class RemoteBrushCollision(IEntityService entities,
     public void Sync(IReadOnlyDictionary<int, NetEntityState> colliders)
     {
         _seen.Clear();
-        foreach (var (id, state) in colliders)
+        if (colliders is Dictionary<int, NetEntityState> concrete)
         {
-            if (state.Kind != NetEntityKind.BrushCollider || (state.Flags & NetEntityFlags.NonSolidBrush) != 0
-                || string.IsNullOrEmpty(state.Model) || state.Model[0] != '*'
-                || !models.TryGetValue(state.Model, out var model))
-                continue;
-            if (!float.IsFinite(state.Origin.LengthSquared()) || !float.IsFinite(state.Angles.LengthSquared()))
-                continue;
-
-            _seen.Add(id);
-            if (!_brushes.TryGetValue(id, out Entity? brush))
-            {
-                brush = entities.Spawn();
-                brush.Solid = Solid.Bsp;
-                _brushes.Add(id, brush);
-            }
-
-            if (brush.Model == state.Model && brush.Origin == state.Origin && brush.Angles == state.Angles)
-                continue;
-            if (brush.Model != state.Model)
-                entities.SetModel(brush, state.Model);
-
-            brush.Angles = state.Angles;
-            (brush.Mins, brush.Maxs) = MapMover.RotationBounds(model.Mins, model.Maxs, state.Angles, default);
-            brush.Size = brush.Maxs - brush.Mins;
-            entities.SetOrigin(brush, state.Origin);
+            foreach (var (id, state) in concrete)
+                SyncOne(id, in state);
+        }
+        else
+        {
+            foreach (var (id, state) in colliders)
+                SyncOne(id, in state);
         }
 
         _removed.Clear();
@@ -54,5 +37,33 @@ public sealed class RemoteBrushCollision(IEntityService entities,
         }
         foreach (int id in _removed)
             _brushes.Remove(id);
+    }
+
+    private void SyncOne(int id, in NetEntityState state)
+    {
+        if (state.Kind != NetEntityKind.BrushCollider || (state.Flags & NetEntityFlags.NonSolidBrush) != 0
+            || string.IsNullOrEmpty(state.Model) || state.Model[0] != '*'
+            || !models.TryGetValue(state.Model, out var model))
+            return;
+        if (!float.IsFinite(state.Origin.LengthSquared()) || !float.IsFinite(state.Angles.LengthSquared()))
+            return;
+
+        _seen.Add(id);
+        if (!_brushes.TryGetValue(id, out Entity? brush))
+        {
+            brush = entities.Spawn();
+            brush.Solid = Solid.Bsp;
+            _brushes.Add(id, brush);
+        }
+
+        if (brush.Model == state.Model && brush.Origin == state.Origin && brush.Angles == state.Angles)
+            return;
+        if (brush.Model != state.Model)
+            entities.SetModel(brush, state.Model);
+
+        brush.Angles = state.Angles;
+        (brush.Mins, brush.Maxs) = MapMover.RotationBounds(model.Mins, model.Maxs, state.Angles, default);
+        brush.Size = brush.Maxs - brush.Mins;
+        entities.SetOrigin(brush, state.Origin);
     }
 }

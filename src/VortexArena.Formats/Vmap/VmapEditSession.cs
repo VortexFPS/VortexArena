@@ -105,6 +105,9 @@ public sealed class VmapEditSession
     private VmapSelection[] _selBaseline = Array.Empty<VmapSelection>();
     private long _timelineSeq;
     private readonly VmapIncrementalTracker _incremental = new();
+    private readonly HashSet<int> _idsBeforeScratch = new();
+    private readonly HashSet<int> _patchIdsBeforeScratch = new();
+    private readonly HashSet<int> _entityIdsBeforeScratch = new();
 
     /// <summary>Maximum retained undo steps; older entries are dropped from the bottom.</summary>
     public int UndoLimit { get; set; } = 256;
@@ -240,19 +243,32 @@ public sealed class VmapEditSession
             }
         }
 
-        // These two write only the decoration. On a large map listing every brush twice was a third of such an edit.
-        bool listsAll = op is not (SetDecorStateOp or SetDecorCorrectionOp);
-        var idsBefore = listsAll ? new HashSet<int>(Document.Brushes.Count) : null;
-        var patchIdsBefore = listsAll ? new HashSet<int>(Document.Patches.Count) : null;
-        var entityIdsBefore = listsAll ? new HashSet<int>(Document.Entities.Count) : null;
+        // Pure block-only, decor-only, and CreateBoxBrushOp never remove brushes/patches/entities.
+        // Fast-pathing CreateBoxBrushOp avoids building and tearing down a 75,000-entry HashSet on huge maps.
+        bool isSingleBoxCreate = op is CreateBoxBrushOp;
+        int brushCountBeforeCreate = Document.Brushes.Count;
+        bool listsAll = !isSingleBoxCreate && op is not (SetDecorStateOp or SetDecorCorrectionOp
+            or SetBlockOp or FillBlocksOp or ReplaceBlocksOp or SetBlockSizeOp or SetBlocksBatchOp);
+        HashSet<int>? idsBefore = null;
+        HashSet<int>? patchIdsBefore = null;
+        HashSet<int>? entityIdsBefore = null;
         if (listsAll)
         {
+            idsBefore = _idsBeforeScratch;
+            patchIdsBefore = _patchIdsBeforeScratch;
+            entityIdsBefore = _entityIdsBeforeScratch;
+            idsBefore.Clear();
+            patchIdsBefore.Clear();
+            entityIdsBefore.Clear();
+            idsBefore.EnsureCapacity(Document.Brushes.Count);
+            patchIdsBefore.EnsureCapacity(Document.Patches.Count);
+            entityIdsBefore.EnsureCapacity(Document.Entities.Count);
             for (int i = 0; i < Document.Brushes.Count; i++)
-                idsBefore!.Add(Document.Brushes[i].Id);
+                idsBefore.Add(Document.Brushes[i].Id);
             for (int i = 0; i < Document.Patches.Count; i++)
-                patchIdsBefore!.Add(Document.Patches[i].Id);
+                patchIdsBefore.Add(Document.Patches[i].Id);
             for (int i = 0; i < Document.Entities.Count; i++)
-                entityIdsBefore!.Add(Document.Entities[i].Id);
+                entityIdsBefore.Add(Document.Entities[i].Id);
         }
         List<(int Id, int Width, int Height)>? blendLayoutBefore = CaptureBlendLayout(Document);
         List<(int Id, string Name, bool Hidden)>? groupLayoutBefore = CaptureGroupLayout(Document);
@@ -272,7 +288,13 @@ public sealed class VmapEditSession
 
         // Fold in anything the op created or removed that its declared set did not cover.
         // Removing surviving ids from *IdsBefore leaves exactly the removed ids in O(N) instead of O(N^2) Find* scans.
-        if (listsAll)
+        if (isSingleBoxCreate && op is CreateBoxBrushOp createdBox && createdBox.CreatedBrushId != 0
+            && Document.Brushes.Count == brushCountBeforeCreate + 1
+            && !before.ContainsKey(createdBox.CreatedBrushId))
+        {
+            before[createdBox.CreatedBrushId] = null;
+        }
+        else if (listsAll)
         {
             foreach (VmapBrush b in Document.Brushes)
                 if (!idsBefore!.Remove(b.Id))
@@ -329,6 +351,9 @@ public sealed class VmapEditSession
             RecordDirtyTransition(before, after, patchBefore, patchAfter, requiresFullRebuild);
             RecordDirtyMeshes(meshBefore, meshAfter);
             GeometryVersion++;
+            bool patchesOrEnts = patchBefore.Count > 0 || patchAfter.Count > 0
+                || entityBefore.Count > 0 || entityAfter.Count > 0;
+            GeometryDelta?.Invoke(before.Keys, patchesOrEnts, requiresFullRebuild);
         }
 
         LastTransitionTouchedBrushes = touchedBrushes;
@@ -373,6 +398,13 @@ public sealed class VmapEditSession
     /// call sites had to remember. Fires AFTER the apply, so a create's assigned id is already in the op.
     /// </summary>
     public event Action<IVmapOp>? Applied;
+
+    /// <summary>
+    /// Raised after an <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated brush, patch,
+    /// entity, or group geometry, carrying the exact touched brush IDs so spatial pick indexes
+    /// (<see cref="VmapPickIndex"/>) can patch small edits in O(k) without rescanning 75,000+ brushes.
+    /// </summary>
+    public event Action<IReadOnlyCollection<int>, bool, bool>? GeometryDelta;
 
     // =============================================================================================
     //  History (design doc §11.9) — the journal as something you can look at and travel through
@@ -522,6 +554,9 @@ public sealed class VmapEditSession
             RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
             RecordDirtyMeshes(e.MeshesAfter, e.MeshesBefore);
             GeometryVersion++;
+            bool patchesOrEnts = e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
+                || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+            GeometryDelta?.Invoke(e.Before.Keys, patchesOrEnts, requiresFull);
         }
 
         LastTransitionTouchedBrushes = touchedBrushes;
@@ -572,6 +607,9 @@ public sealed class VmapEditSession
             RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
             RecordDirtyMeshes(e.MeshesBefore, e.MeshesAfter);
             GeometryVersion++;
+            bool patchesOrEnts = e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
+                || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+            GeometryDelta?.Invoke(e.Before.Keys, patchesOrEnts, requiresFull);
         }
 
         LastTransitionTouchedBrushes = touchedBrushes;
@@ -621,13 +659,30 @@ public sealed class VmapEditSession
     /// </summary>
     public List<int> SelectedBrushIds()
     {
-        var ids = new List<int>();
-        foreach (VmapSelection s in Selection)
+        int n = Selection.Count;
+        var ids = new List<int>(Math.Min(n, 64));
+        if (n <= 8)
         {
+            for (int i = 0; i < n; i++)
+            {
+                VmapSelection s = Selection[i];
+                if (s.Kind is not (VmapSelectionKind.Brush or VmapSelectionKind.Face
+                                   or VmapSelectionKind.Vertex or VmapSelectionKind.Edge))
+                    continue;
+                if (s.BrushId != 0 && !ids.Contains(s.BrushId))
+                    ids.Add(s.BrushId);
+            }
+            return ids;
+        }
+
+        var seen = new HashSet<int>(n);
+        for (int i = 0; i < n; i++)
+        {
+            VmapSelection s = Selection[i];
             if (s.Kind is not (VmapSelectionKind.Brush or VmapSelectionKind.Face
                                or VmapSelectionKind.Vertex or VmapSelectionKind.Edge))
                 continue;
-            if (s.BrushId != 0 && !ids.Contains(s.BrushId))
+            if (s.BrushId != 0 && seen.Add(s.BrushId))
                 ids.Add(s.BrushId);
         }
         return ids;
@@ -1246,17 +1301,11 @@ public sealed class VmapEditSession
         if (ids.Count == 0)
             return new Dictionary<int, VmapBrush?>();
         var map = new Dictionary<int, VmapBrush?>(ids.Count);
-        if (ids.Count > 8)
+        for (int i = 0; i < ids.Count; i++)
         {
-            var byId = new Dictionary<int, VmapBrush>(Document.Brushes.Count);
-            for (int i = 0; i < Document.Brushes.Count; i++)
-                byId[Document.Brushes[i].Id] = Document.Brushes[i];
-            foreach (int id in ids)
-                map[id] = byId.TryGetValue(id, out VmapBrush? b) ? b.Clone() : null;
-            return map;
-        }
-        foreach (int id in ids)
+            int id = ids[i];
             map[id] = Document.FindBrush(id)?.Clone();
+        }
         return map;
     }
 
@@ -1266,17 +1315,11 @@ public sealed class VmapEditSession
         if (ids.Count == 0)
             return new Dictionary<int, VmapPatch?>();
         var map = new Dictionary<int, VmapPatch?>(ids.Count);
-        if (ids.Count > 8)
+        for (int i = 0; i < ids.Count; i++)
         {
-            var byId = new Dictionary<int, VmapPatch>(Document.Patches.Count);
-            for (int i = 0; i < Document.Patches.Count; i++)
-                byId[Document.Patches[i].Id] = Document.Patches[i];
-            foreach (int id in ids)
-                map[id] = byId.TryGetValue(id, out VmapPatch? p) ? p.Clone() : null;
-            return map;
-        }
-        foreach (int id in ids)
+            int id = ids[i];
             map[id] = Document.FindPatch(id)?.Clone();
+        }
         return map;
     }
 
@@ -1286,17 +1329,11 @@ public sealed class VmapEditSession
         if (ids.Count == 0)
             return new Dictionary<int, VmapEntity?>();
         var map = new Dictionary<int, VmapEntity?>(ids.Count);
-        if (ids.Count > 8)
+        for (int i = 0; i < ids.Count; i++)
         {
-            var byId = new Dictionary<int, VmapEntity>(Document.Entities.Count);
-            for (int i = 0; i < Document.Entities.Count; i++)
-                byId[Document.Entities[i].Id] = Document.Entities[i];
-            foreach (int id in ids)
-                map[id] = byId.TryGetValue(id, out VmapEntity? e) ? e.Clone() : null;
-            return map;
-        }
-        foreach (int id in ids)
+            int id = ids[i];
             map[id] = Document.FindEntity(id)?.Clone();
+        }
         return map;
     }
 
@@ -1306,16 +1343,17 @@ public sealed class VmapEditSession
     /// </summary>
     private void RestoreEntities(Dictionary<int, VmapEntity?> snapshot)
     {
+        if (snapshot.Count == 0)
+            return;
+        HashSet<int>? toRemove = null;
         foreach ((int id, VmapEntity? saved) in snapshot)
         {
-            VmapEntity? live = Document.FindEntity(id);
             if (saved is null)
             {
-                if (live is not null)
-                    Document.Entities.Remove(live);
+                (toRemove ??= new HashSet<int>()).Add(id);
                 continue;
             }
-
+            VmapEntity? live = Document.FindEntity(id);
             if (live is null)
             {
                 Document.Entities.Add(saved.Clone());
@@ -1332,21 +1370,24 @@ public sealed class VmapEditSession
             live.PatchIds.AddRange(saved.PatchIds);
             live.GroupId = saved.GroupId;
         }
+        if (toRemove is not null)
+            Document.Entities.RemoveAll(e => toRemove.Contains(e.Id));
     }
 
     /// <summary>Restore a patch snapshot, mirroring <see cref="Restore"/>'s replace / re-add / remove cases.</summary>
     private void RestorePatches(Dictionary<int, VmapPatch?> snapshot)
     {
+        if (snapshot.Count == 0)
+            return;
+        HashSet<int>? toRemove = null;
         foreach ((int id, VmapPatch? saved) in snapshot)
         {
-            VmapPatch? live = Document.FindPatch(id);
             if (saved is null)
             {
-                if (live is not null)
-                    Document.Patches.Remove(live);
+                (toRemove ??= new HashSet<int>()).Add(id);
                 continue;
             }
-
+            VmapPatch? live = Document.FindPatch(id);
             if (live is null)
             {
                 Document.Patches.Add(saved.Clone());
@@ -1366,21 +1407,24 @@ public sealed class VmapEditSession
             live.ControlUvs.AddRange(saved.ControlUvs);
             live.GroupId = saved.GroupId;
         }
+        if (toRemove is not null)
+            Document.Patches.RemoveAll(p => toRemove.Contains(p.Id));
     }
 
     /// <summary>Restore a snapshot: replace present brushes, re-add missing ones, remove ones that should not exist.</summary>
     private void Restore(Dictionary<int, VmapBrush?> snapshot)
     {
+        if (snapshot.Count == 0)
+            return;
+        HashSet<int>? toRemove = null;
         foreach ((int id, VmapBrush? saved) in snapshot)
         {
-            VmapBrush? live = Document.FindBrush(id);
             if (saved is null)
             {
-                if (live is not null)
-                    Document.Brushes.Remove(live);
+                (toRemove ??= new HashSet<int>()).Add(id);
                 continue;
             }
-
+            VmapBrush? live = Document.FindBrush(id);
             if (live is null)
             {
                 Document.Brushes.Add(saved.Clone());
@@ -1399,5 +1443,7 @@ public sealed class VmapEditSession
             live.IsToolBrush = saved.IsToolBrush;
             live.GroupId = saved.GroupId;
         }
+        if (toRemove is not null)
+            Document.Brushes.RemoveAll(b => toRemove.Contains(b.Id));
     }
 }

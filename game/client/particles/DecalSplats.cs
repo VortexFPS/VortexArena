@@ -360,33 +360,80 @@ public sealed partial class DecalSplats : Node3D
         }
     }
 
+    private readonly struct PendingPointSplat
+    {
+        public readonly NVec3 Org;
+        public readonly float MaxDist, HalfSize, Alpha;
+        public readonly Color Removal;
+        public readonly int Texnum;
+
+        public PendingPointSplat(NVec3 org, float maxDist, float halfSize, Color removal, float alpha, int texnum)
+        {
+            Org = org; MaxDist = maxDist; HalfSize = halfSize; Removal = removal; Alpha = alpha; Texnum = texnum;
+        }
+    }
+
+    private const int MaxPointSplatsPerFrame = 4;
+    private const int PendingPointSplatCap = 64;
+    private readonly PendingPointSplat[] _pendingPointSplats = new PendingPointSplat[PendingPointSplatCap];
+    private int _pendingPointHead;
+    private int _pendingPointCount;
+    private int _pointSplatsThisFrame;
+
     /// <summary>
     /// DP CL_SpawnDecalParticleForPoint (cl_particles.c:981): probe 32 random rays out to
     /// <paramref name="maxDist"/>, keep the nearest non-NOMARKS hit, and splat on that surface. Used by
     /// effectinfo <c>type decal</c> blocks (originjitter[0] is the reach). No surface → no mark.
+    ///
+    /// Excess calls within a single heavy combat burst (dozens of simultaneous blood/stain impacts inside
+    /// particles.join) are deferred into a bounded ring drained at <see cref="MaxPointSplatsPerFrame"/> per
+    /// frame (~3-6 ms latency at 300+ FPS — visually identical while eliminating 17-23 ms combat hitches).
     /// </summary>
     public void SplatPoint(NVec3 org, float maxDist, float halfSize, Color removal, float alpha, int texnum)
+    {
+        if (Api.Services is null)
+            return;
+        if (_pointSplatsThisFrame >= MaxPointSplatsPerFrame)
+        {
+            int slot = (_pendingPointHead + _pendingPointCount) % PendingPointSplatCap;
+            if (_pendingPointCount == PendingPointSplatCap)
+                _pendingPointHead = (_pendingPointHead + 1) % PendingPointSplatCap;
+            else
+                _pendingPointCount++;
+            _pendingPointSplats[slot] = new PendingPointSplat(org, maxDist, halfSize, removal, alpha, texnum);
+            return;
+        }
+        _pointSplatsThisFrame++;
+        ExecuteSplatPoint(org, maxDist, halfSize, removal, alpha, texnum);
+    }
+
+    private void ExecuteSplatPoint(NVec3 org, float maxDist, float halfSize, Color removal, float alpha, int texnum)
     {
         if (Api.Services is null)
             return;
         float dist = MathF.Max(maxDist, 4f);
 
         bool found = false;
-        float bestFrac = 1f;
+        float bestDist = dist;
         NVec3 bestPos = org, bestNormal = new(0f, 0f, 1f);
+        ITraceService tracer = Api.Trace;
         for (int i = 0; i < 32; i++)
         {
             NVec3 d = RandomUnitVector();
-            TraceResult tr = Api.Trace.Trace(org, NVec3.Zero, NVec3.Zero, org + d * dist, MoveFilter.WorldOnly, null);
-            if (tr.Fraction >= bestFrac)
+            // Shorten each subsequent ray to the current closest hit distance so the BIH/grid rejects
+            // everything farther than bestDist immediately (exact same nearest-hit result, far fewer nodes).
+            TraceResult tr = tracer.Trace(org, NVec3.Zero, NVec3.Zero, org + d * bestDist, MoveFilter.WorldOnly, null);
+            if (tr.Fraction >= 1f)
                 continue;
             if ((tr.DpHitContents & SuperContents.Sky) != 0 ||
                 (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.NoMarks) != 0)
                 continue;
-            bestFrac = tr.Fraction;
+            bestDist *= tr.Fraction;
             bestPos = tr.EndPos;
             bestNormal = tr.PlaneNormal;
             found = true;
+            if (bestDist <= 0.5f)
+                break;
         }
         if (found)
             Splat(bestPos, bestNormal, halfSize, removal, alpha, texnum);
@@ -400,8 +447,13 @@ public sealed partial class DecalSplats : Node3D
         _triCursor = 0;
         _visibleTris = 0;
         _maxLiveUntil = 0f;
+        _pendingPointHead = 0;
+        _pendingPointCount = 0;
+        _pointSplatsThisFrame = 0;
         if (_mergedMultiMesh is not null)
             RenderingServer.MultimeshSetVisibleInstances(_mergedMultiMesh.GetRid(), 0);
+        if (_mergedNode is not null && GodotObject.IsInstanceValid(_mergedNode))
+            _mergedNode.Visible = false;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -702,6 +754,7 @@ public sealed partial class DecalSplats : Node3D
             GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             // Splats span the whole map inside one MultiMesh — never let Godot cull on a stale AABB.
             CustomAabb = new Aabb(new Vector3(-16384f, -16384f, -16384f), new Vector3(32768f, 32768f, 32768f)),
+            Visible = false,
         };
         AddChild(_mergedNode);
     }
@@ -815,8 +868,11 @@ public sealed partial class DecalSplats : Node3D
             : Math.Min(MaxTriangles, _visibleTris + triCount);
         if (newVisible != _visibleTris)
         {
+            bool wasVis = _visibleTris > 0;
             _visibleTris = newVisible;
             RenderingServer.MultimeshSetVisibleInstances(mmRid, _visibleTris);
+            if (!wasVis && _visibleTris > 0 && _mergedNode is not null)
+                _mergedNode.Visible = true;
         }
 
         float liveUntil = _now + DecalTime + FadeTime;
@@ -831,6 +887,20 @@ public sealed partial class DecalSplats : Node3D
     public void TickFrame(double delta)
     {
         _now += ClientRenderTime.ScaleDelta((float)delta);
+        _pointSplatsThisFrame = 0;
+        if (_pendingPointCount > 0)
+        {
+            using var _drainScope = VortexArena.Game.Client.FrameProfiler.Scope("decals.splat");
+            int drain = Math.Min(_pendingPointCount, MaxPointSplatsPerFrame);
+            for (int i = 0; i < drain; i++)
+            {
+                PendingPointSplat p = _pendingPointSplats[_pendingPointHead];
+                _pendingPointHead = (_pendingPointHead + 1) % PendingPointSplatCap;
+                _pendingPointCount--;
+                _pointSplatsThisFrame++;
+                ExecuteSplatPoint(p.Org, p.MaxDist, p.HalfSize, p.Removal, p.Alpha, p.Texnum);
+            }
+        }
         if (_visibleTris == 0)
             return;
         if (_now > _maxLiveUntil)

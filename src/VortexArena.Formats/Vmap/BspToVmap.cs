@@ -77,13 +77,45 @@ public static class BspToVmap
         var faceIndex = new RenderFaceIndex(bsp);
 
         // ----- brushes: one VmapBrush per BSP brush, faces from its brush sides -----
-        for (int bi = 0; bi < bsp.Brushes.Length; bi++)
+        int brushCount = bsp.Brushes.Length;
+        if (brushCount >= 256)
         {
-            VmapBrush? brush = ImportBrush(bsp, bi, faceIndex);
-            if (brush is not null)
+            var built = new VmapBrush?[brushCount];
+            var opts = new System.Threading.Tasks.ParallelOptions
             {
-                brush.SubmodelIndex = brushSubmodel.TryGetValue(bi, out int mi2) ? mi2 : 0;
-                doc.Brushes.Add(brush);
+                MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount, 8)),
+            };
+            System.Threading.Tasks.Parallel.For(
+                0,
+                brushCount,
+                opts,
+                () => faceIndex.Fork(),
+                (bi, _, localFaceIndex) =>
+                {
+                    VmapBrush? brush = ImportBrush(bsp, bi, localFaceIndex);
+                    if (brush is not null)
+                    {
+                        brush.SubmodelIndex = brushSubmodel.TryGetValue(bi, out int mi2) ? mi2 : 0;
+                        built[bi] = brush;
+                    }
+                    return localFaceIndex;
+                },
+                static _ => { });
+            doc.Brushes.Capacity = Math.Max(doc.Brushes.Capacity, brushCount);
+            for (int bi = 0; bi < brushCount; bi++)
+                if (built[bi] is { } b)
+                    doc.Brushes.Add(b);
+        }
+        else
+        {
+            for (int bi = 0; bi < brushCount; bi++)
+            {
+                VmapBrush? brush = ImportBrush(bsp, bi, faceIndex);
+                if (brush is not null)
+                {
+                    brush.SubmodelIndex = brushSubmodel.TryGetValue(bi, out int mi2) ? mi2 : 0;
+                    doc.Brushes.Add(brush);
+                }
             }
         }
 
@@ -321,6 +353,15 @@ public static class BspToVmap
         private readonly List<(int Rank, float Distance, int FaceIndex)> _candidates = new();
 
         private readonly record struct Entry(float Dist, Vector3 Normal, int TextureIndex, int FaceIndex, Vector3 Centre);
+
+        private RenderFaceIndex(BspData bsp, Entry[] entries)
+        {
+            _bsp = bsp;
+            _entries = entries;
+        }
+
+        /// <summary>Thread-local fork sharing immutable sorted face entries with its own candidate scratch list.</summary>
+        public RenderFaceIndex Fork() => new(_bsp, _entries);
 
         public RenderFaceIndex(BspData bsp)
         {

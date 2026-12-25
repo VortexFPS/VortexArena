@@ -47,6 +47,9 @@ public sealed class PlayerAnimation
     internal A Action { get; private set; }
     internal L Locomotion => _lastLoco;
     internal bool ChangingStride => _lower.Fading && Striding(_lastLoco);
+    /// <summary>True when a dead player's death clip has finished playing and both tracks have settled on the
+    /// final static corpse frame (pose matrices will not change until respawn).</summary>
+    public bool DeadPoseSettled { get; private set; }
     private float _stanceWeight;
     internal float GroundStride { get; private set; }
     private int StanceFrame => _legClips[(int)(_lastLoco >= L.DuckIdle ? L.DuckIdle : L.Idle)].FirstFrame;
@@ -255,6 +258,20 @@ public sealed class PlayerAnimation
         public bool Mixed => Fading || _last.Stance.Weight > 0;
         public IqmSkeletalModel.Blend Current => new(model, _last);
 
+        public void Reset()
+        {
+            _last = default;
+            _interrupted = false;
+            _current = default;
+            _previous = default;
+            _time = 0f;
+            _previousTime = 0f;
+            _elapsed = 0f;
+            _duration = 0f;
+            _action = false;
+            Array.Clear(_snapshot);
+        }
+
         public SkeletonAnim Sample(FrameGroup clip, float time, float dt, float blendTime, float moveBlend, bool timed = false,
             (int Frame, float Weight) stance = default)
         {
@@ -304,6 +321,35 @@ public sealed class PlayerAnimation
                 Outgoing = _interrupted ? _snapshot : null
             };
         }
+    }
+
+    /// <summary>Reset all playback clocks, transition blends, and motion springs so a pooled
+    /// <see cref="PlayerAnimation"/> starts a fresh life / entity cleanly with zero state leakage.</summary>
+    public void Reset()
+    {
+        _lastLoco = (L)(-1);
+        _legsTime = 0f;
+        _lower.Reset();
+        _upper.Reset();
+        _fallSpeed = 0f;
+        _impact = 0f;
+        _landingTime = 0f;
+        _leanDriver = default;
+        Compression = 0f;
+        Lean = default;
+        Clock = 0d;
+        LastReset = 0d;
+        Support = 0f;
+        Grip = default;
+        LowerWeapon = 0f;
+        Action = A.None;
+        DeadPoseSettled = false;
+        _stanceWeight = 0f;
+        GroundStride = 0f;
+        Gait = null;
+        _gait?.Reset();
+        Carriage.Reset();
+        FreeHand = 0f;
     }
 
     /// <summary>Advance both tracks. Consume the layers before the next call, as
@@ -390,8 +436,13 @@ public sealed class PlayerAnimation
             // Death is one full-body state. Missing action data (e.g. a local demo) uses the local clock.
             bool timed = (action is A.Die1 or A.Die2) && float.IsFinite(phase);
             FrameGroup death = _actionClips[(int)(action == A.Die2 ? A.Die2 : A.Die1)] with { Loop = false };
-            return Whole(death, timed ? MathF.Max(0f, phase) : _legsTime, timed: true);
+            float tDead = timed ? MathF.Max(0f, phase) : _legsTime;
+            var res = Whole(death, tDead, timed: true);
+            float dur = death.Fps > 0f && death.FrameCount > 1 ? (death.FrameCount - 1) / death.Fps : 0f;
+            DeadPoseSettled = !_lower.Fading && !_upper.Fading && tDead >= dur;
+            return res;
         }
+        DeadPoseSettled = false;
 
         FrameGroup legs = _legClips[(int)loco];
         if (loco is L.Jump or L.DuckJump)

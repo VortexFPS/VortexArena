@@ -47,6 +47,7 @@ public partial class ProjectileRenderer : Node3D
         public string? SegmentTrail;          // faithful per-segment trail effect (DP CL_ParticleTrail); null = legacy emitters
         public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
+        internal IEntityPresence? Presence;   // cached presence adapter reused across pooled projectile spawns
     }
 
     private readonly Dictionary<int, Visual> _visuals = new();
@@ -159,7 +160,8 @@ public partial class ProjectileRenderer : Node3D
                 if (recycled.DpLoop is not null && GodotObject.IsInstanceValid(recycled.DpLoop))
                     recycled.DpLoop.StartLoop();
                 _visuals[entity.Index] = recycled;
-                entity.Presence ??= new ProjectilePresence(recycled.Root);
+                recycled.Presence ??= new ProjectilePresence(recycled.Root);
+                entity.Presence ??= recycled.Presence;
                 return recycled;
             }
         }
@@ -247,7 +249,9 @@ public partial class ProjectileRenderer : Node3D
         _visuals[entity.Index] = visual;
 
         // Bind as the entity's presence link so the sim can find its node (mirrors EntityNode.Bind).
-        entity.Presence ??= new ProjectilePresence(visual.Root);
+        var presence = new ProjectilePresence(visual.Root);
+        visual.Presence = presence;
+        entity.Presence ??= presence;
         return visual;
     }
 

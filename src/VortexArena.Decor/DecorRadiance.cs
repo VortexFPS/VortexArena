@@ -127,7 +127,9 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
             return (new Vector3(tex[k],tex[k+1],tex[k+2])+new Vector3(tex[k+3]*.2f))/255*tones[b];
         }
         var emitters = solution.Lights.Concat(DecorRoomLight.Spill(solution.Pieces)).ToArray();
-        Parallel.For(0, sites.Count, index =>
+        Parallel.For(0, sites.Count,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) },
+            index =>
         {
             var c = sites[index].Position;
             var lamps = new List<Lamp>();

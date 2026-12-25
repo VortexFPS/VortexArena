@@ -90,8 +90,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
     private static readonly System.Random FootstepJitterRng = new();
 
     // --- crouch hull (sv_player_crouch_mins/maxs) ---
-    private static readonly Vector3 CrouchMins = new(-16f, -16f, -24f);
-    private static readonly Vector3 CrouchMaxs = new(16f, 16f, 25f);
+    public static readonly Vector3 CrouchMins = new(-16f, -16f, -24f);
+    public static readonly Vector3 CrouchMaxs = new(16f, 16f, 25f);
 
     // --- view offset, standing vs crouched (sv_player_viewoffset '0 0 35' / sv_player_crouch_viewoffset '0 0 20').
     //     QC PM_ClientMovement_UpdateStatus sets this.view_ofs to STAT(PL_VIEW_OFS) / STAT(PL_CROUCH_VIEW_OFS) on the
@@ -102,7 +102,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// (ViewOfs 0) until the first crouch-leave edge — firing the shot ~35u too LOW (the "shot low until I crouch
     /// once" bug). Public so <see cref="VortexArena.Common.Gameplay.Player.SpawnSystem"/> seeds the same value.</summary>
     public static readonly Vector3 StandViewOfs = new(0f, 0f, 35f);
-    private static readonly Vector3 CrouchViewOfs = new(0f, 0f, 20f);
+    public static readonly Vector3 CrouchViewOfs = new(0f, 0f, 20f);
 
     // --- spectator free-flight speed ladder (ecs/systems/sv_physics.qc:3-5) ---
     // sv_spectator_speed_multiplier has NO inline default in QC (autocvar float → 0 when the cvar is unset;

@@ -224,7 +224,7 @@ public sealed class Hagar : Weapon
         // QC missile.projectiledeathtype = m_id | HITTYPE_SECONDARY (a bounced rocket later ORs HITTYPE_BOUNCE).
         string secDeath = Damage.DeathTypes.WithHitType(Damage.DeathTypes.FromWeapon(NetName), Damage.DeathTypes.Secondary);
 
-        float deathTime = Api.Clock.Time + Secondary.LifetimeMin + Prandom.Float() * Secondary.LifetimeRand;
+        float deathTime = Api.Clock.Time + Secondary.LifetimeMin + WeaponShot.SeededFloat() * Secondary.LifetimeRand;
         missile.Touch = (self, other) => BounceTouch(self, other);
         missile.Think = self => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, BounceDeath(self, secDeath));
         missile.NextThink = deathTime;
@@ -405,7 +405,7 @@ public sealed class Hagar : Weapon
             missile.BotDodge = true;
             missile.BotDodgeRating = Secondary.Damage;
 
-            float deathTime = Api.Clock.Time + Secondary.LifetimeMin + Prandom.Float() * Secondary.LifetimeRand;
+            float deathTime = Api.Clock.Time + Secondary.LifetimeMin + WeaponShot.SeededFloat() * Secondary.LifetimeRand;
             // QC settouch(missile, W_Hagar_Touch) — "not bouncy": the loaded salvo flies straight and bursts on
             // contact (no bounce), so the deathtype stays HITTYPE_SECONDARY without HITTYPE_BOUNCE.
             missile.Touch = (self, other) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, secDeath);

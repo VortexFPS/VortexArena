@@ -49,9 +49,13 @@ internal sealed class PredictedWeaponsRig
     /// <summary>How much time each command claims to cover, relative to the time that passed.</summary>
     public float TimeClaimed { get; init; } = 1f;
     public float Yaw { get; set; }
+    public float Pitch { get; set; }
 
     /// <summary>Called on the server after each tick, before the answer is sent.</summary>
     public Action? ServerTicked { get; set; }
+
+    /// <summary>The other players in the client's world, updated by hand (<see cref="ShowToClient"/>).</summary>
+    public RemotePlayerStandIns Others { get; }
 
     public double Now => _now;
 
@@ -97,6 +101,7 @@ internal sealed class PredictedWeaponsRig
         ClientWorld = EngineServices.ForPrediction(World.Services, [], store);
         var services = new PredictionServices(ClientWorld);
         Client = new WeaponPredictor(new PredictionContext(services) { PlayerCvars = store }, services);
+        Others = new RemotePlayerStandIns(ClientWorld.Entities);
         _movement = new PlayerPhysicsStep(new Vector3(-16f, -16f, -24f), new Vector3(16f, 16f, 45f));
         _body = Body(Shooter);
     }
@@ -112,6 +117,34 @@ internal sealed class PredictedWeaponsRig
             Shooter.SetResourceExplicit(ammo, 150f);
         Inventory.SwitchWeapon(Shooter, Weapons.ByName(weapon)!);
         Run(1.5);
+    }
+
+    /// <summary>Another player, standing still at <paramref name="origin"/> on the server.</summary>
+    public Player AddOther(string name, Vector3 origin)
+    {
+        Player other = World.Clients.ClientConnect(isBot: false, netName: name).Player;
+        World.Clients.Join(other);
+        World.Services.Entities.SetOrigin(other, origin);
+        other.Velocity = Vector3.Zero;
+        other.SpawnShieldExpire = 0f;
+        return other;
+    }
+
+    /// <summary>Tell the client about these players, the way the game does before each frame's commands.</summary>
+    public void ShowToClient(params Player[] others)
+    {
+        Others.Begin();
+        for (int i = 0; i < others.Length; i++)
+        {
+            Player p = others[i];
+            var state = new NetEntityState
+            {
+                Kind = NetEntityKind.Player, Origin = p.Origin, Velocity = p.Velocity, Colormap = (int)p.Team,
+                Flags = (p.IsDead ? NetEntityFlags.Dead : 0) | (p.IsDucked ? NetEntityFlags.Crouched : 0),
+            };
+            Others.Place(i + 2, state, p.Origin);
+        }
+        Others.End();
     }
 
     /// <summary>Let <paramref name="seconds"/> pass with the given buttons held.</summary>
@@ -150,7 +183,7 @@ internal sealed class PredictedWeaponsRig
 
         uint next = Inputs.Push(new InputCommand
         {
-            ViewAngles = new Vector3(0f, Yaw, 0f), Buttons = (int)buttons, Impulse = impulse, Forward = forward,
+            ViewAngles = new Vector3(Pitch, Yaw, 0f), Buttons = (int)buttons, Impulse = impulse, Forward = forward,
             DeltaTime = (float)dt * TimeClaimed,
         });
         Inputs.TryGet(next, out InputCommand command);
@@ -209,6 +242,7 @@ internal sealed class PredictedWeaponsRig
             Locked = WeaponFireDriver.WeaponLocked(Shooter),
             RateFactor = Weapon.WeaponRateFactor(Shooter),
             SpeedFactor = WeaponFiring.WeaponSpeedFactor(Shooter),
+            SpreadKey = Shooter.WeaponSpreadKey,
         };
         state.Capture(Shooter);
         var writer = new BitWriter();

@@ -24,6 +24,7 @@ public static class WeaponCommandStep
     {
         WeaponTime.Advance(player, dt, serverTime);
         player.WeaponCommandSeq = seq;
+        WeaponShot.Begin(player, seq);
     }
 
     /// <summary>Run the weapons for the command <see cref="Begin"/> started, then close it.</summary>
@@ -36,6 +37,10 @@ public static class WeaponCommandStep
         if (vortex is not null && player.ActiveWeaponId == vortex.RegistryId)
             vortex.ChargeAlwaysRegen(player, slot, dt);
 
+        // A command that is run again after a correction must not swing twice.
+        if (PredictionContext.Current is not { Silent: true })
+            player.WeaponState(slot).Swing?.Step(dt);
+
         WeaponFireDriver.FrameForCommand(player, command);
 
         // QC PlayerThink's second slot loop: the charge falls back toward its limit after the weapon frame.
@@ -43,6 +48,7 @@ public static class WeaponCommandStep
         // by finishing a switch, one command early or late.
         vortex?.RotCharge(player, slot, player.ActiveWeaponId == vortex.RegistryId, dt);
         player.WeaponCommandSeq = 0;
+        WeaponShot.End();
     }
 
     /// <summary>

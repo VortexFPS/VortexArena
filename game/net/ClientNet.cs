@@ -350,11 +350,15 @@ public sealed class ClientNet : IDisposable
         public readonly bool FirstPersonCasing;
         public readonly ArcPath? ArcPath;
         public readonly MuzzleFlashSource Flash;
+        /// <summary>The local player's own muzzle flash, to be drawn on the gun in their hands. The server sends it
+        /// for a shot of theirs that this client did not show itself.</summary>
+        public readonly bool OwnFlash;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
 
         public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
-            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default, ArcPath? arcPath = null)
+            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default, ArcPath? arcPath = null,
+            bool ownFlash = false)
         {
             Effect = effect;
             EffectName = effectName;
@@ -366,6 +370,7 @@ public sealed class ClientNet : IDisposable
             FirstPersonCasing = firstPersonCasing;
             ArcPath = arcPath;
             Flash = flash;
+            OwnFlash = ownFlash;
         }
     }
 
@@ -739,6 +744,7 @@ public sealed class ClientNet : IDisposable
         using (VortexArena.Common.Diagnostics.Prof.Sample("cn.sample"))
             cmd = _sampleInput();
         cmd.ViewAngles = ViewFrame.ToCommand(cmd.ViewAngles);
+        cmd.ViewTime = cmd.FireHeld ? PlayerRenderTime : 0f;
         uint seq = _inputBuffer.Push(cmd);
         DbgPush++; // net_input_trace diagnostic
         _pushedSinceSend++;
@@ -2024,6 +2030,8 @@ public sealed class ClientNet : IDisposable
     private void HandleEventBundle(ref BitReader r)
     {
         int count = r.ReadUShort();
+        uint shot = 0; // the own command the following effects belong to
+        bool ownFlash = false;
         for (int i = 0; i < count; i++)
         {
             int effectId = r.ReadUShort();
@@ -2036,12 +2044,20 @@ public sealed class ClientNet : IDisposable
                 if (Accepted && AttachedDamageWire.Read(body) is { } hit && hit.WeaponId < Weapons.Count)
                     AttachedDamageReceived?.Invoke(hit);
             }
+            else if (effectId == ShotTag.EffectRecordId)
+            {
+                (int tag, ownFlash) = ShotTag.ReadEffectRecord(body);
+                shot = ShotTag.Resolve(tag, _inputBuffer.NextSeq - 1);
+            }
             else if (effectId == EffectNetProtocol.ByNameSentinelId)
-                DecodeEffectByName(body);
+                DecodeEffectByName(body, shot, ownFlash);
             else
-                DecodeEffect(effectId, body);
+                DecodeEffect(effectId, body, shot, ownFlash);
         }
     }
+
+    /// <summary>Whether the prediction of the player's own shots has already shown this (section 4.4 of the spec).</summary>
+    private bool AlreadyShown(uint shot, long key) => shot != 0 && Predictor is { } weapons && weapons.Shots.Covers(shot, key);
 
     /// <summary>
     /// Decode an engine-fallback by-name effect record (the QC <c>Send_Effect_</c> →
@@ -2050,7 +2066,7 @@ public sealed class ClientNet : IDisposable
     /// is carried verbatim so the renderer can look it up in the effectinfo.txt catalog (DP's _particleeffectnum
     /// equivalent), exactly as the listen-server in-process mirror already does.
     /// </summary>
-    private void DecodeEffectByName(ReadOnlySpan<byte> body)
+    private void DecodeEffectByName(ReadOnlySpan<byte> body, uint shot, bool ownFlash)
     {
         var br = new BitReader(body);
         string name = br.ReadString();
@@ -2072,8 +2088,11 @@ public sealed class ClientNet : IDisposable
         var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead || string.IsNullOrEmpty(name))
             return;
+        if (AlreadyShown(shot, PredictedShotLedger.EffectKey(null, name)))
+            return;
 
-        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax, flash: flash));
+        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax,
+            flash: flash, ownFlash: ownFlash));
     }
 
     /// <summary>
@@ -2082,7 +2101,7 @@ public sealed class ClientNet : IDisposable
     /// by the flags — velocity (3 floats), color-min triple, color-max triple, and (point effects only) a
     /// count byte. Trail effects carry no count.
     /// </summary>
-    private void DecodeEffect(int effectId, ReadOnlySpan<byte> body)
+    private void DecodeEffect(int effectId, ReadOnlySpan<byte> body, uint shot, bool ownFlash)
     {
         Effect? effect = (effectId >= 0 && effectId < Effects.Count) ? Effects.ById(effectId) : null;
         var br = new BitReader(body);
@@ -2106,12 +2125,14 @@ public sealed class ClientNet : IDisposable
         var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead)
             return;
+        if (AlreadyShown(shot, PredictedShotLedger.EffectKey(effect, "")))
+            return;
 
         ArcPath? path = (flags & ArcPathWire.Flag) != 0 && trail
             ? ArcPathWire.Read(ref br, origin, velocity) : null;
         bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
         EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
-            colorMin, colorMax, firstPersonCasing, flash, path));
+            colorMin, colorMax, firstPersonCasing, flash, path, ownFlash));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.
@@ -2137,6 +2158,12 @@ public sealed class ClientNet : IDisposable
             VortexArena.Net.SoundWire rec = VortexArena.Net.SoundWire.Read(ref r);
             if (r.BadRead)
                 return;
+            // Naming one of this player's own commands, a sound without a source is an impact and one with
+            // another source is that player's or thing's own voice, which is never predicted.
+            if (rec.Shot != 0 && (rec.SourceNetId == 0 || rec.SourceNetId == LocalNetId)
+                && AlreadyShown(ShotTag.Resolve(rec.Shot, _inputBuffer.NextSeq - 1),
+                    PredictedShotLedger.SoundKey(rec.Channel, rec.SourceNetId != 0)))
+                continue;
             SoundReceived?.Invoke(new SoundEvent(rec.Sample, rec.Origin, rec.Volume, rec.Attenuation,
                 rec.Channel, rec.SourceNetId, rec.Loop, rec.Stop, rec.Pitch));
         }

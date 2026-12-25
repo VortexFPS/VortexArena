@@ -435,6 +435,7 @@ public sealed class Machinegun : Weapon
     {
         if (Api.Services is not null && Api.Cvars.GetFloat("g_norecoil") != 0f)
             return;
+        using var shotRandom = WeaponShot.SeededDraw();
         Vector3 p = actor.PunchAngle;
         p.X = Prandom.Float() - 0.5f;
         p.Y = Prandom.Float() - 0.5f;

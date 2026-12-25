@@ -248,6 +248,8 @@ public struct NetEntityState
     /// The client maps 0 → opaque, 255 → hidden (-1), else <c>Alpha/255</c>.
     /// </summary>
     public int Alpha;
+    /// <summary>The <see cref="Alpha"/> of something that must not be drawn at all (QC alpha -1).</summary>
+    public const int HiddenAlpha = 255;
     public NetEntityFlags Flags;
     public int Owner;            // owning player's entnum (view-models / nameplates / projectiles); 0 = none
     // KIND-SELECTED semantics — mirror any change at ALL THREE sites: ServerNet encode, ClientEntityView

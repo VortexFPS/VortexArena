@@ -136,6 +136,9 @@ public sealed class WeaponSlotState
     /// <summary>QC <c>.state</c> (WS_*): the raise/ready/fire/drop lifecycle phase of this slot.</summary>
     public WeaponFireState State = WeaponFireState.Clear;
 
+    /// <summary>The melee swing this slot's commands are moving on, or null.</summary>
+    public Shotgun.MeleeSwing? Swing;
+
     /// <summary>
     /// QC <c>ATTACK_FINISHED(actor, weaponentity)</c> (the per-slot attack-finished server time). A fire is
     /// only allowed once <c>time &gt;= AttackFinished</c>; <see cref="WeaponFireDriver"/> advances it by the

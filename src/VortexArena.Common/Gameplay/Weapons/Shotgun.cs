@@ -335,54 +335,139 @@ public sealed class Shotgun : Weapon
         // W_Shotgun_Melee_Think, nextthink = time + melee_delay * rate. The think then runs over melee_time,
         // doing a batch of swing traces each server frame so a target can move out of a partially-completed
         // swing and the slap lands after the 0.25s wind-up rather than instantly.
+        //
+        // A player whose weapons follow their input commands swings with those commands too (MeleeSwing.Step), so
+        // that their own client can make the same swing ahead of the server. The entity then only stands by, in
+        // case the commands stop.
+        bool followsCommands = actor.HasWeaponClock;
+        if (followsCommands && PredictionContext.Current is { Silent: true })
+            return; // a command being run again: the swing it started the first time is still going
+        var swing = new MeleeSwing(this, actor, rate) { Elapsed = -Secondary.MeleeDelay * rate };
+        if (followsCommands)
+        {
+            swing.FollowsCommands = true;
+            swing.Slot = slot;
+            swing.LastCommand = Api.Clock.Time;
+            actor.WeaponState(slot).Swing = swing;
+            if (PredictionContext.Active)
+                return;
+        }
+
         Entity meleetemp = Api.Entities.Spawn();
         meleetemp.ClassName = "meleetemp";
         meleetemp.Owner = actor;          // QC realowner
         meleetemp.MoveType = MoveType.None; // only runs its think (SimulationLoop MOVETYPE_NONE path)
         meleetemp.Solid = Solid.Not;
-
-        // Swing state carried across the multi-frame think (QC .cnt / .swing_prev / .swing_alreadyhit). Held in
-        // a closure-captured holder rather than on the shared Entity so no scratch fields leak onto every entity.
-        var swing = new MeleeSwingState();
-        meleetemp.Think = self => MeleeThink(self, actor, rate, swing);
-        meleetemp.NextThink = Api.Clock.Time + Secondary.MeleeDelay * rate;
+        meleetemp.Think = self => MeleeThink(self, swing);
+        meleetemp.NextThink = followsCommands ? Api.Clock.Time : Api.Clock.Time + Secondary.MeleeDelay * rate;
     }
 
-    /// <summary>Swing state for the multi-frame melee think (QC <c>.cnt</c>/<c>.swing_prev</c>/<c>.swing_alreadyhit</c>).</summary>
-    private sealed class MeleeSwingState
+    /// <summary>A melee swing in progress (QC <c>.cnt</c>/<c>.swing_prev</c>/<c>.swing_alreadyhit</c>).</summary>
+    public sealed class MeleeSwing
     {
-        public float Cnt;            // swing start time (0 until the first think run sets it)
-        public float SwingPrev;      // the next trace index to start from
-        public Entity? AlreadyHit;   // multihit dedupe across frames
-    }
+        private readonly Shotgun _weapon;
+        internal readonly Entity Actor;
+        internal readonly float Rate;
 
-    // W_Shotgun_Melee_Think — shotgun.qc:88-191. Runs each server frame across melee_time, performing the
-    // batch of swing-arc traces due this frame (swing_prev..f) and applying swing-scaled damage; re-schedules
-    // itself until melee_time elapses, then frees the think entity.
-    private void MeleeThink(Entity self, Entity actor, float rate, MeleeSwingState swing)
-    {
-        float now = Api.Clock.Time;
-
-        if (swing.Cnt == 0f) // QC: if (!this.cnt) — set the swing start + play the strength sound
+        internal MeleeSwing(Shotgun weapon, Entity actor, float rate)
         {
-            swing.Cnt = now;
+            _weapon = weapon;
+            Actor = actor;
+            Rate = rate;
+        }
+
+        internal WeaponSlot Slot;
+        internal float Cnt;            // swing start time (0 until the first think run sets it)
+        internal float SwingPrev;      // the next trace index to start from
+        internal Entity? AlreadyHit;   // multihit dedupe across frames
+        internal bool Started;
+        /// <summary>Whether input commands move the swing on, rather than server ticks.</summary>
+        internal bool FollowsCommands;
+        /// <summary>Time since the arc began; below 0 during the wind-up. Only used while commands drive the swing.</summary>
+        internal float Elapsed;
+        /// <summary>When a command last moved this swing on.</summary>
+        internal float LastCommand;
+
+        /// <summary>Move the swing on by one input command of <paramref name="dt"/> seconds.</summary>
+        internal void Step(float dt)
+        {
+            LastCommand = Api.Clock.Time;
+            Elapsed += dt;
+            if (Elapsed >= 0f && _weapon.SwingTo(this, Elapsed))
+                Actor.WeaponState(Slot).Swing = null;
+        }
+    }
+
+    /// <summary>How long a player's commands may stay away before their swing goes on without them.</summary>
+    private const float SwingCommandGap = 0.5f;
+
+    // W_Shotgun_Melee_Think — shotgun.qc:88-191. Runs each server frame across melee_time until the swing is over,
+    // then frees the think entity.
+    private void MeleeThink(Entity self, MeleeSwing swing)
+    {
+        Entity actor = swing.Actor;
+        float now = Api.Clock.Time;
+        float elapsed;
+        if (swing.FollowsCommands)
+        {
+            bool current = ReferenceEquals(actor.WeaponState(swing.Slot).Swing, swing);
+            if (!current && swing.Elapsed >= 0f)
+            {
+                Api.Entities.Remove(self); // the commands finished it
+                return;
+            }
+            if (current && actor.DeadState == DeadFlag.No && now - swing.LastCommand < SwingCommandGap)
+            {
+                self.NextThink = now;
+                return;
+            }
+            swing.Elapsed += Api.Clock.FrameTime;
+            elapsed = swing.Elapsed;
+        }
+        else
+        {
+            if (swing.Cnt == 0f) // QC: if (!this.cnt) — set the swing start
+                swing.Cnt = now;
+            elapsed = now - swing.Cnt;
+        }
+
+        if (elapsed >= 0f && SwingTo(swing, elapsed))
+        {
+            WeaponSlotState st = actor.WeaponState(swing.Slot);
+            if (ReferenceEquals(st.Swing, swing))
+                st.Swing = null;
+            Api.Entities.Remove(self);
+            return;
+        }
+
+        // set up next frame (QC: this.nextthink = time) — the SimulationLoop re-runs us next tick.
+        self.NextThink = now;
+    }
+
+    /// <summary>
+    /// Perform the swing-arc traces due by <paramref name="elapsed"/> seconds into the arc (swing_prev..f) and
+    /// apply their swing-scaled damage. True when the swing is over.
+    /// </summary>
+    private bool SwingTo(MeleeSwing swing, float elapsed)
+    {
+        Entity actor = swing.Actor;
+        if (!swing.Started)
+        {
+            swing.Started = true;
             MutatorHooks.FireWPlayStrengthSound(actor);
         }
 
         // QC: give up now if the owner died mid-swing (melee_no_doubleslap, shotgun.qc:104-108).
         if (actor.DeadState != DeadFlag.No && Secondary.MeleeNoDoubleslap)
-        {
-            Api.Entities.Remove(self);
-            return;
-        }
+            return true;
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out Vector3 right, out Vector3 up);
         Vector3 eye = actor.Origin + actor.ViewOfs;
 
         // swing percentage based on elapsed time (shotgun.qc:99-101): the swing fans the traces out over
         // melee_time so later frames do later (lower-index) traces.
-        float meleetime = Secondary.MeleeTime * rate;
-        float swingPct = QMath.Clamp((swing.Cnt + meleetime - now) / meleetime, 0f, 10f);
+        float meleetime = Secondary.MeleeTime * swing.Rate;
+        float swingPct = QMath.Clamp((meleetime - elapsed) / meleetime, 0f, 10f);
         float f = (1f - swingPct) * Secondary.MeleeTraces;
 
         // QC tags every melee Damage() with WEP_SHOTGUN.m_id | HITTYPE_SECONDARY (shotgun.qc:152), which selects
@@ -433,9 +518,7 @@ public sealed class Shotgun : Weapon
                         swing.AlreadyHit = victim; // allow multiple hits per swing, but never the same target twice
                         continue;
                     }
-                    // single hit per swing -> done
-                    Api.Entities.Remove(self);
-                    return;
+                    return true; // single hit per swing -> done
                 }
             }
             swing.SwingPrev = i;
@@ -445,14 +528,7 @@ public sealed class Shotgun : Weapon
             LagComp.End();
         }
 
-        if (now >= swing.Cnt + meleetime)
-        {
-            Api.Entities.Remove(self); // swing finished
-            return;
-        }
-
-        // set up next frame (QC: this.nextthink = time) — the SimulationLoop re-runs us next tick.
-        self.NextThink = now;
+        return elapsed >= meleetime;
     }
 
     // METHOD(Shotgun, wr_checkammo1) — shotgun.qc:354-359: have ammo if the shared pool OR the persistent

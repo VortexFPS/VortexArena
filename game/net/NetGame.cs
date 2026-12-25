@@ -3011,6 +3011,7 @@ public sealed partial class NetGame : Node3D
             // spatial AudioStreamPlayer3D (DP SV_StartSound). Announcer voices are wired separately in
             // SetupCameraAndHud (they need a HUD host); other notification text still goes to the console.
             _client.EffectReceived += OnEffectReceived;
+            _render.EffectsArriveInBundles = true;
             _client.FireballBlastReceived += OnFireballBlastReceived;
             _client.AttachedDamageReceived += _render.OnAttachedDamage;
             _render.DamageSpawnParity = id => _client.TryGetViewedState(id, out NetEntityState state)
@@ -6237,6 +6238,7 @@ public sealed partial class NetGame : Node3D
             _client.ImmediateButtons = _immediateButtonsCv;
             // (perf 2.0) ng.input: the per-frame prediction + input transmit — the using's embedded
             // statement is the whole if/else, so both cadence paths are covered by one scope.
+            PlaceOthersForWeapons();
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.input"))
             if (_perFrameInput)
             {
@@ -6291,6 +6293,7 @@ public sealed partial class NetGame : Node3D
                     ConsumePredictedFixAngle(); // teleporter view-snap, inside the loop so a 2nd tick samples it
                 }
             }
+            ShowPredictedShots();
         }
 
         // The fixed --observe camera can be positioned before the handshake. Keep the loading screen
@@ -15466,9 +15469,12 @@ public sealed partial class NetGame : Node3D
         // switchdelay_drop, then the new gun raises for switchdelay_raise): the server slot is in the Drop/Raise
         // state and cannot fire, so don't predict flash/sound through it. Both press edges still latch for the
         // server, so the input stream is unaffected — only the local FX skip.
-        if (_switchDropLeft >= 0f || _switchRaiseLeft >= 0f)
+        // A weapon the client runs itself (WeaponPredictor) needs none of the guessing below either: its flashes
+        // and sounds come from the shots themselves, or from the server when prediction is off.
+        if (_switchDropLeft >= 0f || _switchRaiseLeft >= 0f || WeaponShowsItsOwnShots)
         {
             _orbFlashes.Cancel();
+            _burstFlashesLeft = 0;
             bool a2Drop = BindTable.Attack2Held;
             if (a2Drop && !_attack2Held)
                 _attack2Latch = true;
@@ -16378,6 +16384,12 @@ public sealed partial class NetGame : Node3D
         string name = e.Effect?.Name ?? e.EffectName ?? "";
         if (string.IsNullOrEmpty(name))
             return;
+        if (e.OwnFlash)
+        {
+            ShowOwnFlash(e.Flash.ShooterId > 0 && e.Flash.WeaponId < Weapons.Count ? Weapons.ById(e.Flash.WeaponId) : null,
+                e.Flash.Mode);
+            return;
+        }
         Color? tint = (e.ColorMin != default || e.ColorMax != default)
             ? new Color((e.ColorMin.X + e.ColorMax.X) * 0.5f, (e.ColorMin.Y + e.ColorMax.Y) * 0.5f, (e.ColorMin.Z + e.ColorMax.Z) * 0.5f)
             : (Color?)null;

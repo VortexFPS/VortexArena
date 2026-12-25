@@ -26,10 +26,11 @@ public static class LagComp
     public static ILagCompensation? Provider;
 
     // [sv-antilag.solidmask.corpse] The shooter whose dphitcontentsmask we widened, and its saved value, so
-    // End can restore it. Single-threaded server trace path (the bracket never nests across shooters; the
-    // takeback's _lagCompActive guard already forbids re-entrant rewind), so a single saved slot suffices.
-    private static Entity? _maskShooter;
-    private static int _savedMask;
+    // End can restore it. The bracket never nests across shooters (the takeback's _lagCompActive guard already
+    // forbids re-entrant rewind), so one saved slot suffices for each thread: a listen host predicts its own
+    // shots beside the server's thread.
+    [System.ThreadStatic] private static Entity? _maskShooter;
+    [System.ThreadStatic] private static int _savedMask;
 
     /// <summary>
     /// Rewind other players to <paramref name="shooter"/>'s view-time AND temporarily widen the shooter's
@@ -38,9 +39,6 @@ public static class LagComp
     /// </summary>
     public static void Begin(Entity shooter, bool force = false)
     {
-        // A predicting client already traces against the other players where it draws them.
-        if (PredictionContext.Active) return;
-
         // [sv-antilag.solidmask.corpse] Port of tracebox_antilag_force_wz (antilag.qc:177-180) +
         // W_SetupShot (tracing.qc:44/50): Base temporarily sets the trace SOURCE's dphitcontentsmask to
         // SOLID|BODY|CORPSE so the shot can hit corpses (a live player's own trace mask is SOLID|BODY|
@@ -56,6 +54,9 @@ public static class LagComp
             shooter.DpHitContentsMask = SuperContentsSolid | SuperContentsBody | SuperContentsCorpse;
         }
 
+        // A predicting client already traces against the other players where it draws them.
+        if (PredictionContext.Active) return;
+
         if (force)
             Provider?.BeginForced(shooter);
         else
@@ -65,8 +66,8 @@ public static class LagComp
     /// <summary>Restore the rewound players to their authoritative positions and the shooter's hit mask.</summary>
     public static void End()
     {
-        if (PredictionContext.Active) return;
-        Provider?.End();
+        if (!PredictionContext.Active)
+            Provider?.End();
 
         // [sv-antilag.solidmask.corpse] Restore the shooter's original dphitcontentsmask (antilag.qc:196-197).
         if (_maskShooter is not null)

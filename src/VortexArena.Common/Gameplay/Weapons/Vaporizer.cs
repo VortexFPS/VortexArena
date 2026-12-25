@@ -390,7 +390,7 @@ public sealed class Vaporizer : Weapon
         float speed = Cvar("g_rm_laser_speed", 6000f);
         // QC vaporizer.qc:256: spread = g_rm_laser_spread * (g_rm_laser_spread_random ? random() : 1).
         float spread = Cvar("g_rm_laser_spread", 0.05f);
-        if (Cvar("g_rm_laser_spread_random", 0f) != 0f) spread *= Prandom.Float();
+        if (Cvar("g_rm_laser_spread_random", 0f) != 0f) spread *= WeaponShot.SeededFloat();
         float zspread = Cvar("g_rm_laser_zspread", 0f);
         float lifetime = Cvar("g_rm_laser_lifetime", 30f);
         // QC vaporizer.qc:263: W_CalculateProjectileVelocity(actor, actor.velocity, vel, /*forceAbsolute*/true).
@@ -440,7 +440,7 @@ public sealed class Vaporizer : Weapon
             {
                 float lat = ((i + 0.5f) / count) * 2f - 1f;
                 v = (shot.Dir + lat * right * spread) * speed;
-                v.Z += zspread * (Prandom.Float() - 0.5f);
+                v.Z += zspread * (WeaponShot.SeededFloat() - 0.5f);
             }
             else
                 v = shot.Dir * speed;

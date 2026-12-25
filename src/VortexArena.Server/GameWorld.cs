@@ -3091,6 +3091,7 @@ public sealed class GameWorld
         bool weaponsPerCommand = batch is not null && WeaponsFollowCommands(p);
         if (batch is null || !PredictsWeapons)
             WeaponTime.Release(p);
+        UpdateSpreadKey(p, weaponsPerCommand);
         if (batch is not null && !weaponsPerCommand && !p.IsObserver)
             for (int i = 0; i < batch.Count; i++)
                 DispatchWeaponImpulse(p, batch[i]);
@@ -3426,6 +3427,19 @@ public sealed class GameWorld
     public bool WeaponsFollowCommands(Player p)
         => !p.IsBot && !p.IsDead && !p.IsObserver && p.Vehicle is null && !MatchEnded && !Intermission.Running
             && !GameStopped && Time >= GameStartTime && PredictsWeapons;
+
+    /// <summary>
+    /// Give <paramref name="p"/> the secret their spread is drawn from, or take it away. Their client learns it
+    /// with their weapon state and draws the same spread, so its tracers land where the server's do.
+    /// sv_predict_spread 0 keeps the spread to the server.
+    /// </summary>
+    private void UpdateSpreadKey(Player p, bool weaponsPerCommand)
+    {
+        if (!weaponsPerCommand || Services.Cvars.GetFloat("sv_predict_spread") == 0f)
+            p.WeaponSpreadKey = 0;
+        else if (p.WeaponSpreadKey == 0)
+            p.WeaponSpreadKey = (uint)System.Security.Cryptography.RandomNumberGenerator.GetInt32(1, int.MaxValue);
+    }
 
     /// <summary>
     /// Apply the weapon impulse a command carries, if any, through the same gated command path as every other

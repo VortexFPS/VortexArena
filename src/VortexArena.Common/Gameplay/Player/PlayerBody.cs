@@ -10,6 +10,9 @@ public static class PlayerBody
     public const string ClassName = "body";
     private const float CorpseScale = 0.235f;
 
+    /// <summary>The eye of a dead player, near the floor (player.qc).</summary>
+    public static readonly Vector3 CorpseViewOfs = new(0f, 0f, -8f);
+
     /// <summary>Resize at the end of the death tick, after same-tick damage has used the live hull.</summary>
     public static void FinishDeathFrame(Player player)
     {
@@ -19,11 +22,16 @@ public static class PlayerBody
         if (!player.IsCorpse || player.IsObserver)
             return;
 
+        Api.Entities.SetSize(player, player.Mins, CorpseMaxs(player.Mins, player.Maxs));
+    }
+
+    /// <summary>The top of the hull a player's body has, from the hull they died with.</summary>
+    public static Vector3 CorpseMaxs(Vector3 mins, Vector3 maxs)
+    {
         // world.qc: round the scaled sum of the vertical extents up to one decimal place.
-        Vector3 maxs = player.Maxs;
-        float height = MathF.Ceiling((player.Mins.Z + maxs.Z) * CorpseScale * 10f) / 10f;
-        maxs.Z = MathF.Max(height, player.Mins.Z + 1f);
-        Api.Entities.SetSize(player, player.Mins, maxs);
+        float height = MathF.Ceiling((mins.Z + maxs.Z) * CorpseScale * 10f) / 10f;
+        maxs.Z = MathF.Max(height, mins.Z + 1f);
+        return maxs;
     }
 
     public static int GetCloneOrdinal(Entity body) => body.BodyCloneOrdinal;

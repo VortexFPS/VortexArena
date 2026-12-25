@@ -74,6 +74,8 @@ public sealed class OwnerWeaponState
     public float RateFactor = 1f;
     /// <summary>The projectile speed multiplier from powerups and mutators.</summary>
     public float SpeedFactor = 1f;
+    /// <summary>What the player's spread is drawn from (<see cref="Entity.WeaponSpreadKey"/>), 0 while the server keeps it to itself.</summary>
+    public uint SpreadKey;
 
     // --- compared ---
 
@@ -275,6 +277,7 @@ public sealed class OwnerWeaponState
         Locked = other.Locked;
         RateFactor = other.RateFactor;
         SpeedFactor = other.SpeedFactor;
+        SpreadKey = other.SpreadKey;
         Clock = other.Clock;
         WeaponBits = other.WeaponBits;
         UnlimitedAmmo = other.UnlimitedAmmo;
@@ -315,7 +318,7 @@ public sealed class OwnerWeaponState
     }
 
     private const byte FlagPerCommand = 1, FlagActive = 2, FlagForbidden = 4, FlagLocked = 8, FlagFactors = 16,
-        FlagLoads = 32;
+        FlagLoads = 32, FlagSpreadKey = 64;
 
     /// <summary>Append the block. One byte while the server does not run this player's weapons per command.</summary>
     public void Write(BitWriter w)
@@ -331,7 +334,8 @@ public sealed class OwnerWeaponState
                 loads++;
         bool factors = RateFactor != 1f || SpeedFactor != 1f;
         w.WriteByte(FlagPerCommand | (Active ? FlagActive : 0) | (FireForbidden ? FlagForbidden : 0)
-            | (Locked ? FlagLocked : 0) | (factors ? FlagFactors : 0) | (loads != 0 ? FlagLoads : 0));
+            | (Locked ? FlagLocked : 0) | (factors ? FlagFactors : 0) | (loads != 0 ? FlagLoads : 0)
+            | (SpreadKey != 0 ? FlagSpreadKey : 0));
         ulong clock = (ulong)System.BitConverter.DoubleToInt64Bits(Clock);
         w.WriteULong((uint)clock);
         w.WriteULong((uint)(clock >> 32));
@@ -340,6 +344,8 @@ public sealed class OwnerWeaponState
             w.WriteFloat(RateFactor);
             w.WriteFloat(SpeedFactor);
         }
+        if (SpreadKey != 0)
+            w.WriteULong(SpreadKey);
 
         uint wholeMask = 0, realMask = 0;
         for (int i = 0; i < _whole.Length; i++)
@@ -384,6 +390,7 @@ public sealed class OwnerWeaponState
         bool factors = (flags & FlagFactors) != 0;
         RateFactor = factors ? r.ReadFloat() : 1f;
         SpeedFactor = factors ? r.ReadFloat() : 1f;
+        SpreadKey = (flags & FlagSpreadKey) != 0 ? r.ReadULong() : 0u;
 
         uint wholeMask = r.ReadULong();
         uint realMask = (uint)r.ReadUShort();

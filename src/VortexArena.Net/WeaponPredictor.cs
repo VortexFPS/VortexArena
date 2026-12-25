@@ -49,7 +49,8 @@ public sealed class WeaponPredictor
         for (int i = 0; i < _states.Length; i++)
             _states[i] = new OwnerWeaponState();
         // The client flag is what marks a player to the shared code, for one so that ammo has an upper limit.
-        Player = new Player { Health = 100f, Flags = EntFlags.Client };
+        // Its solidity decides what its own traces stop at, as it does for the server's player.
+        Player = new Player { Health = 100f, Flags = EntFlags.Client, Solid = Solid.SlideBox };
     }
 
     /// <summary>The stand-in the weapon code runs on. Never in a server's or the client's own entity table.</summary>
@@ -57,6 +58,9 @@ public sealed class WeaponPredictor
 
     public PredictionContext Context => _context;
     public PredictionServices Services => _services;
+
+    /// <summary>What the predicted shots have shown, against which the server's reports are checked.</summary>
+    public PredictedShotLedger Shots { get; } = new();
 
     /// <summary>The player's and the server's settings together allow it. Turning it off keeps the server's state.</summary>
     public bool Enabled { get; set; } = true;
@@ -66,6 +70,12 @@ public sealed class WeaponPredictor
 
     /// <summary>The predicted weapons are being used: the player is alive, on foot, and the match is on.</summary>
     public bool Active => Running && _rules.Active;
+
+    /// <summary>
+    /// The server fires this player's shots per command and says which command each came from, whether or not
+    /// this client predicts them. Its own report of a shot is then enough to show the ones that were not predicted.
+    /// </summary>
+    public bool ServerNamesShots => _known && _rules.PerCommand;
 
     /// <summary>The state after the newest command. Only meaningful while <see cref="Running"/>.</summary>
     public OwnerWeaponState State => _states[_latest & Mask];
@@ -83,6 +93,7 @@ public sealed class WeaponPredictor
         _known = false;
         _latest = 0;
         System.Array.Clear(_history);
+        Shots.Clear();
         Player.WeaponCommandSeq = 0;
     }
 
@@ -181,16 +192,21 @@ public sealed class WeaponPredictor
                 p.IsDucked = entry.Shape.Ducked;
                 p.ViewAngles = p.Angles = entry.Body.WarpFrame.ToRoom(command.ViewAngles);
                 p.FrozenStat = _rules.Locked ? 1 : 0;
+                p.WeaponSpreadKey = _rules.SpreadKey;
                 _input.Set(command, p.ViewAngles);
 
                 WeaponCommandStep.Begin(p, command.Seq, command.DeltaTime, serverTime: null);
                 _services.Time = (float)p.WeaponClock;
                 _services.FrameTime = command.DeltaTime;
+                if (!silent)
+                    Shots.CommandRan(command.Seq, p.WeaponClock);
                 if (WeaponImpulses.IsPredictable(command.Impulse)
                     && !(command.Impulse == ReloadImpulse && _rules.FireForbidden))
                     WeaponImpulses.Handle(p, command.Impulse);
                 WeaponCommandStep.Run(p, _input);
             }
+            else
+                p.WeaponState(new WeaponSlot(0)).Swing = null;
             result.CopyFrom(_rules);
             result.Capture(p);
             if (!silent)

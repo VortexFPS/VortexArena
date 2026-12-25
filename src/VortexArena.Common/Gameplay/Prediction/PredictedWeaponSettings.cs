@@ -17,6 +17,7 @@ public static class PredictedWeaponSettings
     {
         // Where a shot starts and how it is aimed (WeaponFiring.SetupShot).
         "g_trueaim_minrange", "g_shootfromeye", "g_shootfromcenter", "g_shootfromfixedorigin", "g_norecoil",
+        "g_casings",
         // Global weapon multipliers (WeaponFireGate / WeaponFiring).
         "g_weaponratefactor", "g_weaponspeedfactor", "g_weaponspreadfactor", "g_weapondamagefactor",
         "g_weaponforcefactor",

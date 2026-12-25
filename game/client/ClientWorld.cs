@@ -98,6 +98,12 @@ public partial class ClientWorld : Node3D
     /// per-peer except pass. Null on a pure client (no in-process emission to mirror).</summary>
     public VortexArena.Common.Gameplay.Player? LocalHostPlayer { get; set; }
 
+    /// <summary>
+    /// Effects reach this renderer in the server's bundles, on a listen host as well, so the in-process mirror
+    /// must leave those to the bundle. Drawn from both, each would show twice.
+    /// </summary>
+    public bool EffectsArriveInBundles { get; set; }
+
     /// <summary>cl_predict_weapons: when true, suppress the local host player's own in-process fire effects (they are
     /// predicted locally). False = render them (the host sees the networked copy, e.g. cl_predict_weapons 0).</summary>
     public bool SuppressOwnFireEffects { get; set; }
@@ -3186,18 +3192,18 @@ public partial class ClientWorld : Node3D
             if (!GodotObject.IsInstanceValid(_world))
                 return;
 
-            // A listen host receives other players' model flashes in its loopback bundle,
-            // including the particles. Mirroring those here would also light the muzzle twice.
-            if (request.FlashWeapon is not null && _world.LocalHostPlayer is { } host
-                && !ReferenceEquals(request.Except, host))
+            // The bundle has everything but two kinds: what the wire cannot carry (a point effect without a count,
+            // such as a lightning bolt), and the host's own muzzle flash for a shot the bundle does not name.
+            bool ownFlash = request.Except is not null && ReferenceEquals(request.Except, _world.LocalHostPlayer);
+            if (_world.EffectsArriveInBundles && (request.IsTrail || request.Count != 0)
+                && (!ownFlash || WeaponShot.Seq != 0))
                 return;
 
             // Drop the local host player's OWN excepted effect (their muzzle flash) — it's predicted locally on the
             // refire clock (cl_predict_weapons), so rendering the in-process copy here would double it. The networked
             // path already excludes the shooter (Send_Effect_Except → ServerNet's per-peer pass), so remote players
             // are unaffected; this only fixes the listen-server in-process mirror, which otherwise ignores Except.
-            if (_world.SuppressOwnFireEffects && request.Except is not null
-                && ReferenceEquals(request.Except, _world.LocalHostPlayer))
+            if (_world.SuppressOwnFireEffects && ownFlash)
                 return;
 
             // Render on the client. Defer onto the node's thread — emission can come from a sim tick, and

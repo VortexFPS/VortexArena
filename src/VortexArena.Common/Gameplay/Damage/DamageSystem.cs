@@ -873,7 +873,7 @@ public sealed class DamageSystem : IDamageSystem
         victim.Alpha = MutatorHooks.DefaultPlayerAlpha; // QC default_player_alpha (player.qc:540) — corpse inherits the cloaked seed
         victim.Angles = new Vector3(0f, victim.Angles.Y, 0f); // upright, untilted
         victim.AVelocity = Vector3.Zero;      // don't spin
-        victim.ViewOfs = new Vector3(0f, 0f, -8f); // view from the floor
+        victim.ViewOfs = PlayerBody.CorpseViewOfs; // view from the floor
 
         if (victim.MoveType == MoveType.Noclip)
             victim.Velocity = Vector3.Zero;   // don't toss a noclip corpse (can get stuck/void)

@@ -230,7 +230,7 @@ public sealed class ServerNet : IDisposable
     private readonly SortedDictionary<int, WarpzoneCamera.Pose?> _cameraPoseOverrides = new();
 
     /// <summary>Per-frame captured fire-and-forget effects (broadcast unreliable in the event bundle).</summary>
-    private readonly List<EffectRequest> _effectQueue = new();
+    private readonly List<CapturedEffect> _effectQueue = new();
     private readonly List<EncodedEffect> _encodedEffects = new();
     private const float FireballAvailabilitySeconds = 0.1f;
     private readonly record struct LinkedFireballBlast(FireballBlastEffect Effect, float ExpiresAt, bool Published = false);
@@ -351,6 +351,10 @@ public sealed class ServerNet : IDisposable
         /// (antilag.qh: <c>CS(e).ping * 0.001</c>) consumes to rewind. 0 on a LAN/listen/bot client (fully caught up).</summary>
         public float MeasuredRtt;
         public bool HasRtt;
+        /// <summary>The mean deviation of the round trip samples from <see cref="MeasuredRtt"/>, in seconds.</summary>
+        public float RttJitter;
+        /// <summary>When this client's recent commands arrived and what it was drawing, for hit rewinding.</summary>
+        public readonly VortexArena.Net.ShotViewTimes ViewTimes = new();
 
         /// <summary>[T47] QC <c>CS(this).cmd_floodtime</c> (server/command/cmd.qc): the per-client command-flood
         /// bucket cursor — the absolute sim time the client's command budget is "used up to". A new command is
@@ -2688,7 +2692,11 @@ public sealed class ServerNet : IDisposable
             float rtt = _world.Time - echoedServerTime;
             if (rtt < 0f) rtt = 0f;                 // clock/order skew → no rewind (antilag_getlag lag<0.001 → 0)
             if (!st.HasRtt) { st.MeasuredRtt = rtt; st.HasRtt = true; }
-            else st.MeasuredRtt += (rtt - st.MeasuredRtt) * RttSmoothing; // 1st-order low-pass
+            else
+            {
+                st.RttJitter += (MathF.Abs(rtt - st.MeasuredRtt) - st.RttJitter) * RttSmoothing;
+                st.MeasuredRtt += (rtt - st.MeasuredRtt) * RttSmoothing; // 1st-order low-pass
+            }
         }
 
         // Per-frame (variable-dt) input mode for this client (see PeerState.PerFrameInput). Client-authoritative
@@ -2697,11 +2705,19 @@ public sealed class ServerNet : IDisposable
         st.PerFrameInput = r.ReadByte() != 0;
 
         int count = r.ReadByte();
+        _receivedCommands.Clear();
+        float age = 0f; // the newest command was made as the datagram left; each one before it is that much older
         for (int i = 0; i < count; i++)
         {
             InputCommand cmd = InputCommand.Deserialize(ref r);
             if (r.BadRead)
                 break;
+            _receivedCommands.Add(cmd);
+            age += ClampCommandTime(cmd.DeltaTime);
+        }
+        foreach (InputCommand cmd in _receivedCommands)
+        {
+            age -= ClampCommandTime(cmd.DeltaTime);
             DbgRecv++;            // net_input_trace diagnostic
             // dedup by seq: the client sends a redundant tail; only enqueue commands we haven't processed and
             // haven't already queued (keep the queue monotonic in seq).
@@ -2709,10 +2725,17 @@ public sealed class ServerNet : IDisposable
             {
                 st.Pending.Enqueue(cmd);
                 st.HighestQueuedSeq = cmd.Seq;
+                st.ViewTimes.Record(cmd.Seq, _world.Time, MathF.Max(0f, age), cmd.ViewTime);
                 DbgEnqueued++;     // net_input_trace diagnostic
             }
         }
     }
+
+    // The commands of the input frame being read; reused between frames.
+    private readonly List<InputCommand> _receivedCommands = new();
+
+    private static float ClampCommandTime(float dt)
+        => dt < PerFrameMinCommandDt ? PerFrameMinCommandDt : dt > PerFrameMaxCommandDt ? PerFrameMaxCommandDt : dt;
 
     // =====================================================================================
     //  Input feed (GameWorld.InputProvider)
@@ -2895,8 +2918,7 @@ public sealed class ServerNet : IDisposable
             InputCommand cmd = st.Pending.Dequeue();
             // Clamp this command's dt server-side (untrusted client); the client clamps to the same bounds, so an
             // honest command is unchanged → prediction stays in lockstep.
-            float dt = cmd.DeltaTime;
-            dt = dt < PerFrameMinCommandDt ? PerFrameMinCommandDt : (dt > PerFrameMaxCommandDt ? PerFrameMaxCommandDt : dt);
+            float dt = ClampCommandTime(cmd.DeltaTime);
             cmd.DeltaTime = dt;
             consumed += dt;
 
@@ -4157,7 +4179,7 @@ public sealed class ServerNet : IDisposable
     private static int QuantizeAlpha(float alpha)
     {
         if (alpha < 0f)
-            return 255; // QC -1 "don't render" sentinel — hidden, distinct from opaque (Running Guns player)
+            return NetEntityState.HiddenAlpha; // QC -1 "don't render" sentinel — hidden, distinct from opaque (Running Guns player)
         if (alpha >= 1f)
             return 0;   // opaque — not networked
         return System.Math.Clamp((int)MathF.Round(alpha * 255f), 1, 254);
@@ -4461,6 +4483,7 @@ public sealed class ServerNet : IDisposable
             weapons.Locked = WeaponFireDriver.WeaponLocked(p);
             weapons.RateFactor = Weapon.WeaponRateFactor(p);
             weapons.SpeedFactor = WeaponFiring.WeaponSpeedFactor(p);
+            weapons.SpreadKey = p.WeaponSpreadKey;
             weapons.Capture(p);
         }
         weapons.Write(w);
@@ -4510,10 +4533,16 @@ public sealed class ServerNet : IDisposable
             _antilagMode != 2 || _world.Commands.GetClientCvarBool(sp, "cl_noantilag"))
             return;
         _lagCompActive = true;
-        // Rewind depth is the shooter's measured latency alone: ANTILAG_LATENCY(e) = min(0.4, ping) (antilag.qh),
-        // with NO added ticrate (the "add one ticrate?" there is a commented-out musing). The single frame-of-lag
-        // compensation QC applies is on the RECORD side (altime = time + frametime*(1+nudge), see RecordTime).
-        float t = LagCompensation.ComputeTakebackTime(_world.Time, latency, 0f);
+        // Base's rewind depth is the shooter's measured latency alone: ANTILAG_LATENCY(e) = min(0.4, ping)
+        // (antilag.qh), with NO added ticrate (the "add one ticrate?" there is a commented-out musing). The single
+        // frame-of-lag compensation QC applies is on the RECORD side (altime = time + frametime*(1+nudge), see
+        // RecordTime). For a shot that belongs to an input command, the time the client was drawing refines it.
+        PeerState peer = _byPlayer[sp];
+        uint command = ReferenceEquals(WeaponShot.Actor, sp) ? WeaponShot.Seq : 0u;
+        float t = peer.ViewTimes.Resolve(command, _world.Time, latency, peer.RttJitter,
+            snapshotInterval: _world.Simulation.TickSeconds,
+            recordShift: LagCompensation.RecordTime(0f, SimulationLoopTicRate, _antilagNudge),
+            limit: _world.Services.Cvars.GetFloat("sv_antilag_viewtime_max"));
 
         // players (FOREACH_CLIENT IS_PLAYER && it != ignore → antilag_takeback(it, CS(it), time - lag)).
         _antilagRestore.Clear();
@@ -4583,11 +4612,11 @@ public sealed class ServerNet : IDisposable
         public CapturedNotification(in NotificationDispatch d) { Dispatch = d; }
     }
 
-    private readonly struct CapturedSound
-    {
-        public readonly VortexArena.Engine.Simulation.SoundEvent Event;
-        public CapturedSound(in VortexArena.Engine.Simulation.SoundEvent e) { Event = e; }
-    }
+    /// <summary>A sound, and the player's input command it came out of, if one did.</summary>
+    private readonly record struct CapturedSound(VortexArena.Engine.Simulation.SoundEvent Event, Entity? Shooter, int Shot);
+
+    /// <summary>An effect, and the player's input command it came out of, if one did.</summary>
+    private readonly record struct CapturedEffect(EffectRequest Request, Entity? Shooter, int Shot);
 
     internal void CaptureEffect(in EffectRequest request)
     {
@@ -4616,13 +4645,14 @@ public sealed class ServerNet : IDisposable
             if (!hasRecipient)
                 return;
         }
-        _effectQueue.Add(request);
+        _effectQueue.Add(new CapturedEffect(request, WeaponShot.Actor, VortexArena.Net.ShotTag.For(WeaponShot.Seq)));
     }
 
     internal void CaptureNotification(in NotificationDispatch d) => _notifyQueue.Add(new CapturedNotification(d));
 
     /// <summary>SoundService.Broadcast handler — queue a server-emitted sound for this frame's sound bundle.</summary>
-    private void OnSoundEmitted(VortexArena.Engine.Simulation.SoundEvent e) => _soundQueue.Add(new CapturedSound(e));
+    private void OnSoundEmitted(VortexArena.Engine.Simulation.SoundEvent e) 
+        => _soundQueue.Add(new CapturedSound(e, WeaponShot.Actor, VortexArena.Net.ShotTag.For(WeaponShot.Seq)));
 
     private void OnSoundPrecached(string sample)
     {
@@ -4709,7 +4739,7 @@ public sealed class ServerNet : IDisposable
     }
 
     private readonly record struct EncodedEffect(Entity? Except, int CasingQueueIndex,
-        int Offset, int FirstPersonOffset, int Length);
+        int Offset, int FirstPersonOffset, int Length, Entity? Shooter, int Shot);
 
     private void FlushEffects()
     {
@@ -4725,19 +4755,19 @@ public sealed class ServerNet : IDisposable
             int dpos = ReserveCount(_scratchWriter);
             int dn = 0;
             for (int i = 0; i < _effectQueue.Count; i++)
-                if (WriteEffect(_scratchWriter, _effectQueue[i])) dn++;
+                if (WriteEffect(_scratchWriter, _effectQueue[i].Request)) dn++;
             PatchCount(_scratchWriter, dpos, dn);
             if (dn > 0)
                 DemoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: false);
         }
 
-        if (_effectQueue.Exists(static request => request.Except is not null || request.CasingOwner is not null))
+        if (_effectQueue.Exists(static e => e.Request.Except is not null || e.Request.CasingOwner is not null || e.Shot != 0))
         {
             // Encode once, then filter in queue order so casings stay in sequence with shared gib splashes.
             _effectRecordsWriter.Reset();
             for (int i = 0; i < _effectQueue.Count; i++)
             {
-                EffectRequest request = _effectQueue[i];
+                EffectRequest request = _effectQueue[i].Request;
                 int offset = _effectRecordsWriter.Length;
                 if (!WriteEffect(_effectRecordsWriter, request))
                     continue;
@@ -4746,7 +4776,8 @@ public sealed class ServerNet : IDisposable
                 if (request.CasingOwner is not null)
                     WriteEffect(_effectRecordsWriter, request, firstPersonCasing: true);
                 int casingQueueIndex = request.CasingOwner is not null ? i : -1;
-                _encodedEffects.Add(new EncodedEffect(request.Except, casingQueueIndex, offset, viewOffset, length));
+                _encodedEffects.Add(new EncodedEffect(request.Except, casingQueueIndex, offset, viewOffset, length,
+                    _effectQueue[i].Shooter, _effectQueue[i].Shot));
             }
 
             foreach (PeerState peer in _peers.Values)
@@ -4763,9 +4794,9 @@ public sealed class ServerNet : IDisposable
             _eventWriter.WriteByte((byte)NetControl.EventBundle);
             int countPosition = ReserveCount(_eventWriter);
             int count = 0;
-            foreach (EffectRequest request in _effectQueue)
+            foreach (CapturedEffect effect in _effectQueue)
             {
-                if (WriteEffect(_eventWriter, request))
+                if (WriteEffect(_eventWriter, effect.Request))
                     count++;
             }
             PatchCount(_eventWriter, countPosition, count);
@@ -4783,9 +4814,15 @@ public sealed class ServerNet : IDisposable
         int countPosition = ReserveCount(_eventWriter);
         int count = 0;
         int deliveryIndex = 0;
+        (int Shot, bool OwnFlash) marked = default;
         foreach (EncodedEffect effect in _encodedEffects)
         {
-            if (ReferenceEquals(effect.Except, recipient))
+            // The shooter is told which command their effects came from, so that their client leaves out what it
+            // has shown already. That goes for the muzzle flash too, which they are otherwise not sent: a shot
+            // their client did not see coming would have no flash at all.
+            int shot = ReferenceEquals(effect.Shooter, recipient) ? effect.Shot : 0;
+            bool ownFlash = ReferenceEquals(effect.Except, recipient);
+            if (ownFlash && shot == 0)
                 continue;
 
             int offset = effect.Offset;
@@ -4803,6 +4840,12 @@ public sealed class ServerNet : IDisposable
                     offset = effect.FirstPersonOffset;
             }
 
+            if (marked != (shot, ownFlash))
+            {
+                marked = (shot, ownFlash);
+                VortexArena.Net.ShotTag.WriteEffectRecord(_eventWriter, shot, ownFlash);
+                count++;
+            }
             _eventWriter.WriteBytes(_effectRecordsWriter.WrittenSpan.Slice(offset, effect.Length));
             count++;
         }
@@ -4871,23 +4914,55 @@ public sealed class ServerNet : IDisposable
         if (_soundQueue.Count == 0)
             return;
 
-        _eventWriter.Reset();
-        _eventWriter.WriteByte((byte)NetControl.SoundBundle);
-        int countPos = ReserveCount(_eventWriter);
-        int n = 0;
-        for (int i = 0; i < _soundQueue.Count; i++)
-            if (WriteSound(_eventWriter, _soundQueue[i].Event)) n++;
-        PatchCount(_eventWriter, countPos, n);
-        if (n > 0)
+        // The players whose shots made some of these sounds get the same records with their commands named.
+        // BroadcastPacket and SendPacket, NOT _transport directly — on the threaded path this runs on the sim
+        // worker and the Godot ENet peer is main-thread-affine (the outbox funnel; see the cross-thread crash fix).
+        bool named = false;
+        foreach (PeerState peer in _peers.Values)
+            if (peer.Accepted && peer.Player is { } player && MadeASound(player))
+            {
+                named = true;
+                WriteSounds(player);
+                SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
+            }
+
+        if (WriteSounds(null) > 0)
         {
-            // BroadcastPacket, NOT _transport.Broadcast — on the threaded path this runs on the sim worker and
-            // the Godot ENet peer is main-thread-affine (the outbox funnel; see the cross-thread crash fix).
-            BroadcastPacket(_eventWriter.WrittenSpan, reliable: false);
+            if (!named)
+                BroadcastPacket(_eventWriter.WrittenSpan, reliable: false);
+            else
+                foreach (PeerState peer in _peers.Values)
+                    if (peer.Accepted && !(peer.Player is { } player && MadeASound(player)))
+                        SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
             // [T62] Demo tap: DP sound() is a pure broadcast, so the shared bundle IS the omniscient record.
             DemoSink?.RecordEventPacket(_eventWriter.WrittenSpan, reliable: false);
         }
 
         _soundQueue.Clear();
+    }
+
+    private bool MadeASound(Player player)
+    {
+        foreach (CapturedSound sound in _soundQueue)
+            if (sound.Shot != 0 && ReferenceEquals(sound.Shooter, player))
+                return true;
+        return false;
+    }
+
+    /// <summary>Write the queued sounds, with <paramref name="shooter"/>'s own commands named on them.</summary>
+    private int WriteSounds(Player? shooter)
+    {
+        _eventWriter.Reset();
+        _eventWriter.WriteByte((byte)NetControl.SoundBundle);
+        int countPos = ReserveCount(_eventWriter);
+        int n = 0;
+        foreach (CapturedSound sound in _soundQueue)
+        {
+            int shot = shooter is not null && ReferenceEquals(sound.Shooter, shooter) ? sound.Shot : 0;
+            if (WriteSound(_eventWriter, sound.Event, shot)) n++;
+        }
+        PatchCount(_eventWriter, countPos, n);
+        return n;
     }
 
     /// <summary>
@@ -4899,7 +4974,7 @@ public sealed class ServerNet : IDisposable
     /// the bundle count stays accurate; a STOP record is always written though its sample is empty. Inverse of
     /// <c>ClientNet.HandleSoundBundle</c>.
     /// </summary>
-    private bool WriteSound(BitWriter w, in VortexArena.Engine.Simulation.SoundEvent e)
+    private bool WriteSound(BitWriter w, in VortexArena.Engine.Simulation.SoundEvent e, int shot)
     {
         if (!e.Stop && string.IsNullOrEmpty(e.Sample))
             return false;
@@ -4914,6 +4989,7 @@ public sealed class ServerNet : IDisposable
             Loop = e.Loop,
             Stop = e.Stop,
             Pitch = e.Pitch,
+            Shot = shot,
         };
         rec.Write(w);
         return true;

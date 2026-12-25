@@ -665,7 +665,8 @@ public static class WeaponFiring
         // 3D falloff), so we emit one positional whoosh per real client AT that client's nearest-beam-point —
         // each client's own 3D attenuation then makes it loud only for the player the rail nearly grazed,
         // reproducing the per-recipient effect. Bots/the shooter are skipped (QC IS_REAL_CLIENT && it != this).
-        if (Api.Services is not null)
+        // The server's alone: it is the other players who hear it.
+        if (Api.Services is not null && !PredictionContext.Active)
         {
             // QC `endpoint` / `length` — the beam's effective end is the first world surface (warpzone-aware so
             // pre-warp start and post-warp end never span two different rooms in one straight segment).
@@ -1061,6 +1062,7 @@ public static class WeaponFiring
         spread *= WeaponSpreadFactor;
         if (spread <= 0f) return mustNormalize ? QMath.Normalize(dir) : dir;
 
+        using var shotRandom = WeaponShot.SeededDraw();
         Vector3 v1, v2;
         float sigma, dx, dy, r;
         switch (spreadStyle)
@@ -1140,7 +1142,11 @@ public static class WeaponFiring
         float yawDeg = 360f * (0.75f + (counter - 0.5f) / (total - 1));
         QMath.AngleVectors(new Vector3(0f, yawDeg, 0f), out Vector3 fwd, out _, out _);
         Vector3 s = new(0f, fwd.X, fwd.Y);
-        if (bias != 0f) s *= (1f - bias) + Prandom.Float() * bias;
+        if (bias != 0f)
+        {
+            using var shotRandom = WeaponShot.SeededDraw();
+            s *= (1f - bias) + Prandom.Float() * bias;
+        }
         return s;
     }
 

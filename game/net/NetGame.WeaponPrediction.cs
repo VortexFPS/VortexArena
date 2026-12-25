@@ -20,6 +20,8 @@ public sealed partial class NetGame
     private WeaponPredictor? _weapons;
     private CollisionWorld? _weaponsMap;
     private RemoteBrushCollision? _weaponsBrushes;
+    private RemotePlayerStandIns? _weaponsOthers;
+    private PredictedShotOutput? _weaponsOutput;
     private IReadOnlyList<BspCollisionBuilder.Submodel>? _clientSubmodels;
     private bool _predictWeaponsCv = true;
 
@@ -60,12 +62,39 @@ public sealed partial class NetGame
             DefaultWeaponPriority = own.GetDefault("cl_weaponpriority"),
         };
         _weapons = new WeaponPredictor(context, services);
+        _weaponsOutput = new PredictedShotOutput(_weapons.Shots, _weapons.Player);
+        context.Effects = _weaponsOutput;
+        services.SoundOutput = _weaponsOutput;
         _weaponsMap = source.CollisionWorld;
         _weaponsBrushes = new RemoteBrushCollision(world.Entities,
             submodels.ToDictionary(m => m.Name, m => (m.Mins, m.Maxs)));
         client.BrushesChanged += _weaponsBrushes.Sync;
         _weaponsBrushes.Sync(client.BrushModels);
+        _weaponsOthers = new RemotePlayerStandIns(world.Entities);
         client.Predictor = _weapons;
+    }
+
+    /// <summary>
+    /// Put the other players into the prediction's world where this frame draws them. Called right before the
+    /// frame's commands are issued.
+    /// </summary>
+    private void PlaceOthersForWeapons()
+    {
+        if (_weapons is not { Active: true } weapons || _weaponsOthers is not { } others || _client is not { } client)
+            return;
+        using var scope = VortexArena.Game.Client.FrameProfiler.Scope("ng.weapons.others");
+        weapons.Player.Team = client.LocalState?.Colormap ?? 0;
+        float now = client.PlayerRenderTime;
+        others.Begin();
+        foreach (int id in client.RemoteIdKeys)
+        {
+            if (!client.TryGetRemoteState(id, out NetEntityState state) || !RemotePlayerStandIns.Concerns(state.Kind))
+                continue;
+            if (!client.SampleRemote(id, now, out var origin, out _))
+                origin = state.Origin;
+            others.Place(id, state, origin);
+        }
+        others.End();
     }
 
     private void CloseWeaponPrediction()
@@ -77,9 +106,63 @@ public sealed partial class NetGame
                 _client.BrushesChanged -= _weaponsBrushes.Sync;
         }
         _weapons = null;
+        _weaponsOutput = null;
         _weaponsMap = null;
         _weaponsBrushes = null;
+        _weaponsOthers = null;
     }
+
+    /// <summary>
+    /// Draw and play what the shots of this frame's commands produced. Called right after the commands were
+    /// issued, so a shot shows in the same frame as the click.
+    /// </summary>
+    private void ShowPredictedShots()
+    {
+        if (_weaponsOutput is not { IsEmpty: false } output || _client is not { } client)
+            return;
+
+        foreach (EffectRequest effect in output.Effects)
+        {
+            if (output.IsOwnFlash(effect))
+            {
+                ShowOwnFlash(effect.FlashWeapon, effect.FlashMode);
+                continue;
+            }
+            // The rules the server applies to the casings it sends their shooter.
+            bool casing = effect.CasingOwner is not null;
+            if (casing && (CvOr("cl_casings", 1f) == 0f || (int)CvOr("r_drawviewmodel", 1f) == 0))
+                continue;
+            OnEffectReceived(new ClientNet.EffectEvent(effect.Effect, effect.EffectName, effect.Origin, effect.Velocity,
+                effect.Count, effect.ColorMin, effect.ColorMax, firstPersonCasing: casing, arcPath: effect.ArcPath));
+        }
+        foreach (PredictedShotOutput.Sound sound in output.Sounds)
+            _render?.OnSound(sound.Sample, sound.Origin, sound.Volume, sound.Attenuation, (int)sound.Channel,
+                sound.FromPlayer ? client.LocalNetId : 0, sound.Pitch);
+        output.Clear();
+    }
+
+    /// <summary>The player's own muzzle flash, on the gun in their hands.</summary>
+    /// <param name="weapon">The weapon that fired, or null for the one in hand and its primary attack.</param>
+    private void ShowOwnFlash(Weapon? weapon, FireMode mode)
+    {
+        _hud?.PulseFire();
+        if (_viewModel is null)
+            return;
+        if (weapon is null)
+        {
+            _viewModel.Fire();
+            return;
+        }
+        WeaponFlash flash = WeaponFlash.For(weapon, mode);
+        _viewModel.Fire(flash.Effect, flash.Model);
+    }
+
+    /// <summary>
+    /// The weapon in hand shows its own shots, predicted or as the server reports them, and the refire clock
+    /// below (<see cref="UpdateLocalFireFeedback"/>) must not guess at them as well.
+    /// </summary>
+    private bool WeaponShowsItsOwnShots
+        => _weapons is { ServerNamesShots: true } && _client is { } client && PredictsWeapon(client.ActiveWeaponId);
 
     /// <summary>
     /// The player whose weapon state the screen shows: the predicted one while it runs and the weapon in hand

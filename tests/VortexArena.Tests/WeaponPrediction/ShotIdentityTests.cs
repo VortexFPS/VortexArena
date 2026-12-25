@@ -1,0 +1,260 @@
+using System.Numerics;
+using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
+using VortexArena.Net;
+using Xunit;
+
+namespace VortexArena.Tests.WeaponPrediction;
+
+/// <summary>
+/// The small parts that let the client and the server talk about the same shot: the command's name on the wire,
+/// the list of what was already shown, and how far back the server looks for a shot
+/// (planning/specs/predicted-weapons.md, sections 4.4 and 7).
+/// </summary>
+public class ShotIdentityTests
+{
+    private const long Flash = 1, Impact = 2;
+
+    // --- the ledger ---
+
+    [Fact]
+    public void Only_What_Was_Shown_For_A_Command_Is_Left_Out()
+    {
+        PredictedShotLedger ledger = Ledger(commands: 20);
+        ledger.Showed(5, Flash);
+
+        Assert.True(ledger.Covers(5, Flash));
+        Assert.True(ledger.Covers(5, Flash)); // a shotgun's pellets each have an impact of the same kind
+        Assert.False(ledger.Covers(5, Impact)); // the client saw no impact, so the server's is news
+        Assert.False(ledger.Covers(0, Flash));
+        Assert.False(ledger.Covers(4000, Flash)); // never issued
+    }
+
+    [Fact]
+    public void A_Shot_The_Server_Fired_A_Few_Commands_Later_Is_Still_The_Same_Shot()
+    {
+        PredictedShotLedger ledger = Ledger(commands: 40);
+        ledger.Showed(10, Flash);
+        ledger.Showed(10, Impact);
+
+        Assert.True(ledger.Covers(13, Flash));
+        Assert.True(ledger.Covers(13, Impact));
+        Assert.False(ledger.Covers(15, Flash)); // another shot: the client's was already matched
+    }
+
+    [Fact]
+    public void Shots_Too_Far_Apart_Are_Different_Shots()
+    {
+        PredictedShotLedger ledger = Ledger(commands: 40);
+        ledger.Showed(10, Flash);
+        Assert.False(ledger.Covers(10 + 16, Flash)); // 0.16 s later
+    }
+
+    [Fact]
+    public void Two_Shots_Close_Together_Are_Told_Apart()
+    {
+        PredictedShotLedger ledger = Ledger(commands: 40);
+        ledger.Showed(10, Flash);
+        ledger.Showed(18, Flash);
+
+        Assert.True(ledger.Covers(11, Flash));
+        Assert.True(ledger.Covers(19, Flash));
+        Assert.False(ledger.Covers(27, Flash));
+    }
+
+    private static PredictedShotLedger Ledger(uint commands)
+    {
+        var ledger = new PredictedShotLedger();
+        for (uint seq = 1; seq <= commands; seq++)
+            ledger.CommandRan(seq, seq * 0.01);
+        return ledger;
+    }
+
+    // --- names on the wire ---
+
+    [Theory]
+    [InlineData(1u, 1u)]
+    [InlineData(70000u, 70000u)]
+    [InlineData(65535u, 65600u)]
+    [InlineData(65536u, 65700u)]
+    [InlineData(4294967290u, 4294967295u)]
+    public void The_Command_Is_Found_Again_From_Its_Low_Bits(uint seq, uint newest)
+    {
+        int sent = ShotTag.For(seq);
+        Assert.NotEqual(0, sent);
+        Assert.Equal(seq, ShotTag.Resolve(ShotTag.FromWire(sent & 0xFFFF), newest));
+        Assert.Equal(0u, ShotTag.Resolve(ShotTag.For(0), newest));
+    }
+
+    [Theory]
+    [InlineData(1234u, true)]
+    [InlineData(65536u, false)]
+    [InlineData(0u, false)]
+    public void An_Effect_Marker_Survives_The_Wire(uint seq, bool ownFlash)
+    {
+        var w = new BitWriter();
+        ShotTag.WriteEffectRecord(w, ShotTag.For(seq), ownFlash);
+        Assert.Equal(ShotTag.EffectRecordSize, w.WrittenSpan.Length);
+
+        var r = new BitReader(w.WrittenSpan);
+        Assert.Equal(ShotTag.EffectRecordId, r.ReadUShort());
+        int length = r.ReadUShort();
+        var (tag, flash) = ShotTag.ReadEffectRecord(w.WrittenSpan.Slice(4, length));
+        Assert.Equal(ShotTag.For(seq), tag);
+        Assert.Equal(ownFlash, flash);
+        Assert.Equal((0, false), ShotTag.ReadEffectRecord(w.WrittenSpan.Slice(4, 1)));
+    }
+
+    [Theory]
+    [InlineData(0u, 1f)]
+    [InlineData(777u, 1f)]
+    [InlineData(777u, 1.2f)]
+    public void A_Sound_Carries_Its_Command(uint seq, float pitch)
+    {
+        var w = new BitWriter();
+        new SoundWire { Sample = "weapons/uzi_fire.wav", Volume = 1f, Pitch = pitch, Shot = ShotTag.For(seq) }.Write(w);
+        w.WriteByte(99);
+        var r = new BitReader(w.WrittenSpan);
+        SoundWire got = SoundWire.Read(ref r);
+        Assert.Equal(ShotTag.For(seq), got.Shot);
+        Assert.Equal(pitch, got.Pitch, 2);
+        Assert.Equal(99, r.ReadByte());
+    }
+
+    [Theory]
+    [InlineData(InputButtons.Attack, 12.5f)]
+    [InlineData(InputButtons.Attack2 | InputButtons.Jump, 12.5f)]
+    [InlineData(InputButtons.Jump, 0f)]
+    public void The_View_Time_Travels_Only_While_Firing(InputButtons buttons, float expected)
+    {
+        var w = new BitWriter();
+        new InputCommand { Seq = 9, Buttons = (int)buttons, DeltaTime = 0.01f, ViewTime = 12.5f }.Serialize(w);
+        w.WriteByte(99);
+        var r = new BitReader(w.WrittenSpan);
+        Assert.Equal(expected, InputCommand.Deserialize(ref r).ViewTime);
+        Assert.Equal(99, r.ReadByte());
+    }
+
+    // --- how far back the server looks ---
+
+    private const float Now = 100f, RoundTrip = 0.08f, Interval = 1f / 64f, Automatic = -1f;
+
+    /// <summary>What the server would use without the player's report.</summary>
+    private const float Own = Now - RoundTrip;
+
+    [Fact]
+    public void An_Honest_Report_Is_Used()
+    {
+        var times = new ShotViewTimes();
+        times.Record(1, received: Now, age: 0f, viewTime: Own - 0.01f);
+        Assert.Equal(Own - 0.01f, Look(times, 1), 4);
+        Assert.Equal(Own - 0.01f + Interval, Look(times, 1, recordShift: Interval), 4);
+    }
+
+    [Theory]
+    [InlineData(-0.05f)]
+    [InlineData(0.05f)]
+    [InlineData(-5f)]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    public void A_Report_Too_Far_From_The_Servers_Measurement_Is_Refused(float off)
+    {
+        var times = new ShotViewTimes();
+        times.Record(1, Now, 0f, Own + off);
+        Assert.Equal(Own, Look(times, 1), 4);
+    }
+
+    [Fact]
+    public void Zero_Ignores_The_Report_And_A_Number_Is_The_Limit()
+    {
+        var times = new ShotViewTimes();
+        times.Record(1, Now, 0f, Own - 0.01f);
+        Assert.Equal(Own, Look(times, 1, limit: 0f), 4);
+        times.Record(2, Now, 0f, Own - 0.09f);
+        Assert.Equal(Own - 0.09f, Look(times, 2, limit: 0.1f), 4);
+        times.Record(3, Now, 0f, Own - 0.12f);
+        Assert.Equal(Own, Look(times, 3, limit: 0.1f), 4);
+    }
+
+    [Fact]
+    public void Jitter_Widens_The_Automatic_Limit_Only_So_Far()
+    {
+        var times = new ShotViewTimes();
+        times.Record(1, Now, 0f, Own - 0.03f);
+        Assert.Equal(Own, Look(times, 1), 4);
+        Assert.Equal(Own - 0.03f, Look(times, 1, jitter: 0.02f), 4);
+        times.Record(2, Now, 0f, Own - 0.1f);
+        Assert.Equal(Own, Look(times, 2, jitter: 10f), 4);
+    }
+
+    [Fact]
+    public void Nobody_Is_Rewound_Further_Than_The_Stock_Cap()
+    {
+        var times = new ShotViewTimes();
+        times.Record(1, Now, 0f, Now - 0.6f);
+        Assert.Equal(Now - LagCompensation.MaxDelay, Look(times, 1, roundTrip: 0.6f), 4);
+        times.Record(2, Now, 0f, Now + 0.05f);
+        Assert.Equal(Now, Look(times, 2, roundTrip: 0f, limit: 0.1f), 4);
+    }
+
+    [Fact]
+    public void A_Shot_After_The_Button_Was_Let_Go_Uses_The_Last_Report()
+    {
+        var times = new ShotViewTimes();
+        times.Record(1, Now, 0f, Own - 0.01f);
+        Look(times, 1);
+        times.Record(2, Now + 0.1f, 0f, 0f);
+        Assert.Equal(Own + 0.1f - 0.01f, Look(times, 2, now: Now + 0.1f), 4);
+        times.Record(3, Now + 5f, 0f, 0f);
+        Assert.Equal(Own + 5f, Look(times, 3, now: Now + 5f), 4);
+    }
+
+    [Fact]
+    public void A_Command_That_Waited_For_Its_Datagram_Is_Judged_From_When_It_Was_Made()
+    {
+        var times = new ShotViewTimes();
+        times.Record(1, Now, age: 0.03f, viewTime: Own - 0.03f);
+        Assert.Equal(Own - 0.03f, Look(times, 1), 4);
+    }
+
+    private static float Look(ShotViewTimes times, uint seq, float now = Now, float roundTrip = RoundTrip,
+        float jitter = 0f, float recordShift = 0f, float limit = Automatic)
+        => times.Resolve(seq, now, roundTrip, jitter, Interval, recordShift, limit);
+}
+
+/// <summary>The solid stand-ins for the other players in the client's own shooting world.</summary>
+[Collection("GlobalState")]
+public class RemotePlayerStandInTests
+{
+    private readonly RemotePlayerStandIns _others = new PredictedWeaponsRig().Others;
+
+    [Fact]
+    public void Everyone_Drawn_Is_There_And_Nobody_Else()
+    {
+        var player = new NetEntityState { Kind = NetEntityKind.Player, Colormap = 5 };
+        _others.Begin();
+        _others.Place(2, player, new Vector3(100f, 0f, 24f));
+        _others.Place(3, player with { Flags = NetEntityFlags.Crouched }, new Vector3(200f, 0f, 24f));
+        _others.Place(4, new NetEntityState { Kind = NetEntityKind.Body, Flags = NetEntityFlags.Dead }, new Vector3(300f, 0f, 24f));
+        _others.Place(5, new NetEntityState { Kind = NetEntityKind.Body, Flags = NetEntityFlags.Dead, Alpha = NetEntityState.HiddenAlpha }, default);
+        _others.Place(6, new NetEntityState { Kind = NetEntityKind.Nameplate }, default);
+        _others.End();
+
+        Entity standing = _others.Of(2)!, crouched = _others.Of(3)!, body = _others.Of(4)!;
+        Assert.Equal((Solid.SlideBox, 45f, 5f), (standing.Solid, standing.Maxs.Z, standing.Team));
+        Assert.Equal((Solid.SlideBox, 25f), (crouched.Solid, crouched.Maxs.Z));
+        Assert.Equal((Solid.Corpse, 5f, true), (body.Solid, body.Maxs.Z, body.IsCorpse));
+        Assert.Null(_others.Of(5));
+        Assert.Null(_others.Of(6));
+        Assert.Equal(3, _others.IdOf(crouched));
+        Assert.Equal(0, _others.IdOf(null));
+
+        _others.Begin();
+        _others.Place(2, player, new Vector3(150f, 0f, 24f));
+        _others.End();
+        Assert.Same(standing, _others.Of(2));
+        Assert.Equal(150f, standing.Origin.X);
+        Assert.Null(_others.Of(3));
+        Assert.True(crouched.IsFreed);
+    }
+}

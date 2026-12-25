@@ -77,6 +77,21 @@ public class ViewModelDepthHackTests
         Assert.Contains("POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);", src);
     }
 
+    /// <summary>A model with a single frame starts no clip, so the branch that handles it is the only place its
+    /// mesh gets built. Without the call every one-frame view weapon (v_shotgun.md3 is one) and pickup loads,
+    /// attaches and draws nothing.</summary>
+    [Fact]
+    public void A_Single_Frame_Md3_Still_Builds_Its_Mesh()
+    {
+        string? src = SourceText("game", "loaders", "models", "Md3Builder.cs");
+        if (src is null) return;
+
+        int start = src.IndexOf("if (_md3.FrameCount <= 1)", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        int end = src.IndexOf('}', start);
+        Assert.Contains("ApplyFrame(0, 0, 0f);", src[start..end]);
+    }
+
     [Fact]
     public void RenderFx_Applies_DPs_Exact_Fraction_And_A_Dedicated_Layer()
     {

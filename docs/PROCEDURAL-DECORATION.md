@@ -8,8 +8,8 @@ Open an editable map, press **F8**, and choose a style. The editor reads the lay
 
 **Style → Map lighting** selects the saved light model. A decorated map without a saved choice uses Enhanced at the Balanced quality (`enhanced 24 8 6 2 1`), because the themes are lit for it. Choosing Original saves that choice and is respected. A map without a theme, one with the theme `none`, or one that keeps its own lights still defaults to Original. The q3map2 path draws the exact offline compiler scene, which excludes generated overlays. See [Lighting paths](LIGHTING-PATHS.md) for compiler bakes, enhanced shadows, quality controls and measured differences.
 
-1. Choose a card in the gallery. It contains 20 themes with three variants apiece and a separate **None (Greybox)** option. The [theme inventory](../data/licenses/decor-themes.txt) lists their IDs, variants and texture sets.
-2. Enter a signed integer in **Seed** and click **Pristine** or **Reclaimed**. Both choose a variant and all six controls in one undoable edit. Pristine favours clean, sparsely furnished spaces. Reclaimed adds wear, vegetation and clutter where the theme has rules for them. An empty seed field generates a new number. Copy the displayed seed to repeat a roll with the same generator, theme and map.
+1. Choose a card in the gallery. It contains 40 themes with eight color schemes apiece and a separate **None (Greybox)** option. A color scheme is stored as a variant of the theme. Each button under **Color scheme** shows the wall, frame, accent and light of its scheme. The [theme inventory](../data/licenses/decor-themes.txt) lists the IDs, variants and texture sets.
+2. Enter a signed integer in **Seed** and click **Pristine** or **Reclaimed**. Both choose a color scheme and all six controls in one undoable edit. Pristine favours clean, sparsely furnished spaces. Reclaimed adds wear, vegetation and clutter where the theme has rules for them. An empty seed field generates a new number. Copy the displayed seed to repeat a roll with the same generator, theme and map.
 3. Press Enter in the seed field to change placement, material phase and ornamental variation without resetting the dials. **Shuffle** and the numbered rolls also preserve the current dials. The slider readout follows a drag and the editor regenerates on release.
 4. On the **Edit** page, change single decorations or whole rooms. **Finish** shows the result of the fairness checks. Hold **C** for the source map, press **V** for a split comparison, or use **Solid** to inspect collision.
 
@@ -21,6 +21,8 @@ Open an editable map, press **F8**, and choose a style. The editor reads the lay
 | Greenery | Growth in the material masks, vine and fern placement, and plant size |
 | Light warmth | Hue of generated light |
 | Brightness | Lighting intensity |
+| Districts | Which rooms share a paint scheme. See [Divide a map into districts](#divide-a-map-into-districts) |
+| Team colors | How strongly each base of a team map is painted and lit in its team's color. 0 turns it off |
 
 Keep switches can preserve existing textures and lighting. Generated detail is visual. Collision stays locked, and the solver can adjust or remove geometry around movement routes and gameplay entities. Inspect the result after a major layout change. Changing the geometry can also change room and anchor IDs. An edit whose decoration no longer exists waits in the map until the decoration returns. **Edit → Drop all edits by hand** removes every edit.
 
@@ -121,6 +123,17 @@ A comma-separated list of styles saves a label image, the undecorated editable i
 
 Sky, triggers, clips and no-draw faces are hidden in the diagnostic view. Small brightness changes separate adjacent components. Check stairs and corner cuts at eye level. Compare how openings, silhouettes and sightlines read in the original and themed views. The selected views sample the map and cannot certify every room.
 
+## How the editor finds rooms
+
+The interpreter fills the playable air with a grid, starts at the player spawns and splits what it reaches into rooms at narrow places. A surface is decorated when it belongs to a room. A surface without a room keeps the texture of the original map, so four rules look after the awkward cases:
+
+* **Grates and gaps.** The search goes on behind glass and grates, so the space behind them gets the same paint. It does not pass a hairline gap between two brushes, which would join rooms that a player sees as separate.
+* **Thin walls.** A wall thinner than a grid cell still closes the cells it passes through, also when it leans or stands at an angle to the grid. Otherwise two rooms would run into each other through it.
+* **Pockets.** An alcove too small for a room of its own belongs to the room that opens into it.
+* **Shallow niches.** The sides of a niche, a slit or a lintel are often closer together than one grid cell. Such a face looks for open air in steps of 8 units, up to 48 units away, and takes the room it arrives in. A face that is shut in finds nothing and stays unpainted.
+
+A warpzone counts as a doorway between the rooms on its two sides. Doors, lifts and trains are not walls: their travel stays free of pieces, and what they uncover is painted.
+
 ## How the editor identifies an opening
 
 The interpreter checks connections between rooms and looks under horizontal lintels, including ones on diagonal walls and within a single room. It measures the opening from the floor and side walls. When several brushes form one lintel, the reader measures the full depth between the two mounting faces and checks that the sides and underside continue between them. The three outcomes appear separately under **Fix detection** and in the map audit.
@@ -139,7 +152,6 @@ Route checks use the [game collision service](../src/VortexArena.Engine/Collisio
 
 * `platform` visits the Final Rage platform, the magnified curve, a marker lens, the column foot, the lower room and both approaches to the Vortex passage. `atrium` selects only the overview in addition to spawn.
 * `check-models` checks lit regions on original brush models in a matched, non-cycle spawn comparison. A model is sampled only where its compiled face is visible and the unthemed image is bright enough. Zero reference samples means that this camera cannot assess the regression.
-* `threshold` looks back across the junction with the sloping deck nearest spawn. Use a map with a fitted ramp, such as Fuse.
 * `litter` looks for a supported, visible close view of a themed debris cluster.
 * `travel` warms a three-second lateral camera move, then measures another pass with no image readbacks. The scene reports median and 95th percentile graphics processor times and a separate wall-clock interval. Run with `--fixed-fps 60` for consistent motion.
 * `reel` adds a separate repeat of that path, exporting every second frame to a numbered WebP sequence. `mist` selects the optional low density volumetric fog setting on Forward+. The regular timing comparison leaves global volumetric fog disabled.
@@ -148,18 +160,39 @@ Route checks use the [game collision service](../src/VortexArena.Engine/Collisio
 
 The generator works from the whole map down to the single wall. Earlier versions chose decoration wall by wall, which left mouldings that stopped in the middle of a wall and the same panel in every bay.
 
-1. **Districts.** Each theme has three districts, for example the nave, the lady chapel and the crypt of Cathedral. A district sets the colours of wall, dado, frame, metal and accent, the paving, the ceiling, the bay rhythm, the wall motif and the tint of the light. The map is cut where the building is narrowest, at a passage, a doorway or a corner, into at most seven quarters. The paint therefore changes where the architecture does. All districts of a theme share its materials, profiles and lamps.
-2. **Trim plan.** All base and head mouldings of a map are laid out in one go. Edges that follow on from each other, round corners and curves, up stairs and across material seams, form one circuit. A circuit gets one section, height and colour. A moulding ends in a mitre, against a solid, under a frame, or with a return into the wall. A stretch too short to read as a moulding is left out.
-3. **Wall order.** Every tall enough wall gets a composition across its full length: piers, a rail, a dado and framed fields, with the same bay width along the whole elevation. The theme names one of eight orders. Curved walls get bent bays with mitred joints, stairs get raked ones and leaning walls get panels in their own plane. Low, wide walls get long low fields. Each stretch between two corners or openings gets an odd number of bays, so it has a middle. Wall lamps hang on alternate piers at one height.
+1. **Districts.** Each theme has three districts, for example the nave, the lady chapel and the crypt of Cathedral. A district sets the colours of wall, dado, frame, metal and accent, the paving, the ceiling, the bay rhythm, the wall motif and the tint of the light. The unit is the place, a whole room in most maps, so the paint changes at a passage or a doorway and never from one wall of a room to the next. A wall that is mostly seen from the next room, across a gallery or over a low roof, takes the paint of that room. A small wall face or floor offcut that runs on into a larger one takes the paint of the larger one. All districts of a theme share its materials, profiles and lamps. [Divide a map into districts](#divide-a-map-into-districts) lists the ways to choose them.
+2. **Trim plan.** All base and head mouldings of a map are laid out in one go. Edges that follow on from each other, round corners and curves, up stairs and across material seams, form one circuit. A circuit gets one section, height and colour. A moulding ends in a mitre, against a solid, under a frame, or with a return into the wall. A moulding on a ledge runs through where the ledge narrows for a short stretch. A stretch too short to read as a moulding is left out.
+3. **Wall order.** Every tall enough wall gets a composition across its full length: piers, a rail, a dado and framed fields, with the same bay width along the whole elevation. The theme names one of eight orders. Curved walls get bent bays with mitred joints, stairs get raked ones and leaning walls get panels in their own plane. Low, wide walls get long low fields. Each stretch between two corners or openings gets an odd number of bays, so it has a middle. Wall lamps hang on alternate piers at one height. The motif of a district is panelling that may run round a whole room. Its emblem, such as a medallion, a porthole or a rose, stands only on the axis of a few walls, at least 512 units from the next emblem or focal panel. A large room gets up to six and a small one gets one.
 4. **Focal panels.** Each theme has one large panel, such as the lancet of Cathedral or the gears of Brassworks. It stands on a few well visible walls and replaces the field of its bay. Two of them keep a distance from each other.
 5. **Floors and ceilings.** A distance field of all flat floors and ceilings gives each paving its walls and drops. A floor has a border along its edges, a field aligned with its walls and, in a large space, a rose in the middle. Ceilings get coffers, panels or boards on the same grid.
 6. **Lamps.** Ceiling lamps are spaced across the whole map and stand in the middle of coffers or under beams. Each theme has a flush lamp for low ceilings, a pendant, and a large one for high halls. Tunnels and dead ends that no lamp or sky reaches get one of their own.
 7. **Natural ground.** Cliffs, dunes and banks are recognised by their shape and the material they share with their neighbours. They take the rock and soil of the theme and no panels, mouldings or paving. Light follows the rounded shape instead of the flat faces of the mesh.
 8. **Fairness, contact and light.** The fairness pass moves or removes whatever stands in a route or on a pickup. Then the light is baked.
 
+### Divide a map into districts
+
+**Style → Districts** in the editor and `--districts` on the command line choose how rooms are given their district. The choice is saved in the map.
+
+| Choice | `--districts` | Which rooms look alike |
+|---|---|---|
+| Auto | `auto` | On a team map, both bases alike and the middle apart, or one district for each half where the map is open. On any other map, neighbouring rooms that are seen together |
+| Area | `area` | Neighbouring rooms that are seen together form one area |
+| Room | `room` | Each room for itself, with a different district next door where possible |
+| Floor level | `floor` | Rooms whose floors lie at a similar height |
+| Ceiling height | `ceiling` | Rooms of a similar clear height, so halls differ from corridors |
+| Quadrant | `quadrant` | Rooms in the same quarter of the map, seen from above |
+| Sides | `side` | Both bases alike, and the middle of the map apart from them. On an open map, one district for each half |
+| One style | `single` | The first district everywhere |
+
+A map counts as a team map when flags, goals, generators or team spawns belong to at least two teams. Each room belongs to the team whose base is clearly the shorter walk away. The ground between is shared. It keeps the colours of the theme, with strong red and blue toned down so that it does not look like a base. The rooms of a side get their frames, accents and light shifted toward the colour of the team: red for team 1, blue for team 2, yellow for team 3 and pink for team 4. The two bases of a map get the same district and differ only in this colour. An open team map, with no doors between its bases, is the exception: Implosion, Catharsis and Nexball Arena are examples. There each half gets one district in the colour of its team, and the style changes once, on the middle line. **Team colors**, or `--team-colors` from 0 to 1, sets the strength. The default is 0.6.
+
+### Water
+
+Water, slime and lava are drawn by [VmapLiquids](../game/vmap/VmapLiquids.cs) on every map that is drawn from an editable document, decorated or not. The colour of water deepens with the distance that light travels through it, so a shallow edge stays clear. Moving caustics fall on whatever lies below the surface, shorelines and pillars get a rim of foam, and the view below the surface is tinted by the same water. The [theme](#write-a-theme) can set the colour and the clarity of water. Slime and lava keep the colours of the map. A falling sheet of any of the three flows downward and is drawn from one side. Teleporter sheets and light beams are not liquids and keep the shaders of the map.
+
 ### Write a theme
 
-A `.vtheme` file in `data/decor/themes` holds the districts, the natural ground and the kit rules. Leave an empty line in front of every `ground`, `district` and `kit` block.
+A `.vtheme` file in `data/decor/themes` holds the districts, the natural ground and the kit rules. Leave an empty line in front of every `ground`, `water`, `craft`, `district` and `kit` block, and keep them in this order.
 
 ```text
   ground {
@@ -167,6 +200,19 @@ A `.vtheme` file in `data/decor/themes` holds the districts, the natural ground 
     soil 0.16 0.135 0.105
     cover 0.4
     grain 0.62
+  }
+
+  water {
+    body 0.014 0.17 0.17
+    clarity 1.9
+  }
+
+  craft {
+    like "sun_temple"
+    lamps "jungle_ruin"
+    crest "aedicule"
+    walls Travertine
+    floors Travertine
   }
 
   district "crypt" {
@@ -186,18 +232,30 @@ A `.vtheme` file in `data/decor/themes` holds the districts, the natural ground 
   }
 ```
 
-Colours are linear pigments. `bays` scales the bay width, `motif` selects one of the wall motifs of the order, and `cover` and `grain` set how much soil lies on the rock and how coarse it is. The pavings are Flag, Checker, Hex, Herringbone, Parquet, Tatami, Plate, Octagon, Cobble, Lozenge and Plank for floors, and Coffer, Panel and Board for ceilings. Keep the light close to neutral and put the colour into the pigments and accents. Strongly coloured light takes the contrast out of the materials of a room.
+Colours are linear pigments. `bays` scales the bay width, `motif` selects one of the wall motifs of the order, and `cover` and `grain` set how much soil lies on the rock and how coarse it is. The pavings are Flag, Checker, Hex, Herringbone, Parquet, Tatami, Plate, Octagon, Cobble, Lozenge and Plank for floors, and Coffer, Panel and Board for ceilings. `body` is the colour that deep water scatters, and `clarity` is 1 for a clear pool, less for silt and more for spring water. Leave the `water` block out to keep the hue of the map's own water. Keep the light close to neutral and put the colour into the pigments and accents. Strongly coloured light takes the contrast out of the materials of a room.
+
+The joinery, lamps and carvings are drawn by code. A `craft` block says whose a theme uses. `like` names a built-in theme for frames, fittings, props and mouldings, and `paint` one for wear and stains. `lamps` and `crest` name a lamp style and the centrepiece of a long wall. `walls` and `floors` select a generated material. The validator lists the names it knows when one is wrong.
+
+A variant can repaint the districts, which makes it a color scheme. Put a `paint` block for each district at the end of the variant, sorted by the ID of the district. Name only the colours that change.
+
+```text
+    paint "crypt" {
+      wall 0.12 0.16 0.24
+      accent 0.62 0.34 0.05
+      light 0.92 0.95 1
+    }
+```
 
 | Order | Themes |
 |---|---|
-| `order_plate` | Brassworks, Foundry, Undercity |
-| `order_timber` | Canopy Lab, Dojo |
-| `order_gothic` | Cathedral, Infernal |
-| `order_deco` | Deco Tower, Salt Palace |
-| `order_masonry` | Elder Runic, Frozen Keep, Jungle Ruin, Stone Keep, Sun Temple |
-| `order_organic` | Hive |
-| `order_module` | Installation, Neon District, Orbital Station, Void Platforms |
-| `order_tile` | Tideglass |
+| `order_plate` | Brassworks, Foundry, Ironclad, Reactor Core, Undercity |
+| `order_timber` | Canopy Lab, Dojo, Dragon Court, Longhall, Mycelium Grove |
+| `order_gothic` | Cathedral, Infernal, Ossuary |
+| `order_deco` | Deco Tower, Grand Library, Marble Forum, Observatory, Salt Palace, Sugarworks, Velvet Opera |
+| `order_masonry` | Adobe Pueblo, Cloud Monastery, Crystal Hollow, Elder Runic, Frozen Keep, Jungle Ruin, Stone Keep, Sun Temple |
+| `order_organic` | Coral Grotto, Hive |
+| `order_module` | Installation, Modernist Gallery, Neon District, Orbital Station, Polar Station, Sunset Arcade, Void Platforms |
+| `order_tile` | Atomic Age, Azulejo Court, Tideglass |
 
 ### Where it still falls short
 
@@ -214,8 +272,8 @@ The generator knows geometry and not intent. Rooms of the source map that are on
 * **Finish.** The six panel profiles are `lancet`, `lattice`, `sunburst`, `heat_sink`, `conduit` and `carapace`. The rule's `width` sets the size of the panel. Its `secondary_role` supplies the second texture and `light_color` supplies the inlay colour. The inlays share the frame's draw call and emit without allocating a light per panel. `emits_light` controls fixture placement separately. Broad courses use derivative-filtered joints. Rust, wear and damp follow edges, joints and the foot of a wall. The secondary texture adds fine grain. The seed changes colour, wear and fine detail. Edges affect the normal, metallic and roughness response.
 * **Original materials.** [DecorMaterials](../src/VortexArena.Decor/DecorMaterials.cs) generates milled alloy, oxidised brass, travertine, slate, ice, cedar, porcelain and chitin. The renderer creates a pair of 512 × 512 textures on first use and shares them across rooms. One stores linear colour and metalness. The other stores two normal components derived from wrapped height differences, height and roughness. The textures occupy about 2.7 MiB per set with mipmaps. The cache stores the choice of set.
 * **Shading.** A triangular grid blends three offset samples with explicit texture gradients to break repetition across brush seams. The same offsets drive colour, normal, roughness and near-field parallax. At high Detail the generated material covers the field continuously across plates. Recesses darken where trim meets its mount. Other styles without a generated set retain the diffuse-based relief estimate. Overlays blend in three world-space projections. Seeded streaks, splatter and damp highlights add local variation. Folded leaves and fern leaflets flex in the vertex shader. Luminous layers and fixture lenses emit light.
-* **Lighting.** After fairness corrections, Enhanced lighting traces fixture contributions across visible openings and blocks them at solid walls. Glowing strips and panels light the surfaces near them. A lamp throws a paler light than the colour of its glass. The light of a face is sampled only where a room can see it, so a stair string or a ledge does not take the darkness of the hollow behind it. A limited set of live lights adds highlights. Dim interiors get neutral ambient fill to retain shadow detail. The theme controls sun shadows, atmospheric colour and fog while active. Themed lighting uses the visibility atlas for ambient occlusion. Enhanced lighting on Forward+ at quality 1 or higher uses screen reflections and a bounded off-screen reflection estimate when the theme owns the lighting. The Compatibility renderer retains the baked visibility, lighting and debris contact data. Themed lighting disables the stock screen-space ambient occlusion pass, which turned unmodified submodels almost black on Stormkeep. Quality 1 and above on Forward+ use a bounded short-range depth pass for small contacts. It leaves at least 45% of the linear radiance even in a tight corner. The original settings return on comparison or clear.
-* **Responsiveness.** The walls and light samples of a map are worked out on several processor cores. A solve takes between a few seconds and about 20 on the largest map. Most of that is the light bake, which uses half the cores and is stored in the baked cache. At 256 or more surface runs the editor snapshots geometry and queues preview solves off the main thread. New edits supersede queued recipes. Only the latest completed result is published. Meshes and textures that are the same as on screen stay on the graphics card, so a new result after an edit uploads little more than the light that changed. Interpretation, scene upload and runtime cache misses can still take time. Save a baked cache for repeated loads of a large map.
+* **Lighting.** After fairness corrections, Enhanced lighting traces fixture contributions across visible openings and blocks them at solid walls. Glowing strips and panels light the surfaces near them. A lamp throws a paler light than the colour of its glass. The light of a face is sampled only where a room can see it, so a stair string or a ledge does not take the darkness of the hollow behind it. A limited set of live lights adds highlights. Dim interiors get neutral ambient fill to retain shadow detail. The theme controls sun shadows, atmospheric colour and fog while active. Themed lighting uses the visibility atlas for ambient occlusion. Enhanced lighting on Forward+ at quality 1 or higher mirrors a baked picture of the room in polished surfaces when the theme owns the lighting. Quality 2 adds screen reflections. The Compatibility renderer retains the baked visibility, lighting and debris contact data. Themed lighting disables the stock screen-space ambient occlusion pass, which turned unmodified submodels almost black on Stormkeep. Quality 2 on Forward+ uses a bounded short-range depth pass for small contacts. It leaves at least 45% of the linear radiance even in a tight corner. The original settings return on comparison or clear.
+* **Responsiveness.** The walls and light samples of a map are worked out on several processor cores. A solve takes between a few seconds and about 20 on the largest map. Most of that is the light bake, which uses half the cores and is stored in the baked cache. At 256 or more surface runs the editor snapshots geometry and queues preview solves off the main thread. New edits supersede queued recipes. Only the latest completed result is published. An edit to one room solves that room alone and measures the light again only there, in the rooms next door and where its lamps reach. That takes about half the time of a full solve. Lamps that other rooms would move in answer to the edit stay where they are until the next full solve, which the game and the saved cache always use. Meshes and textures that are the same as on screen stay on the graphics card, so a new result after an edit uploads little more than the light that changed. Interpretation, scene upload and runtime cache misses can still take time. Save a baked cache for repeated loads of a large map.
 
 ## Save a generated map from the command line
 
@@ -226,7 +284,9 @@ The generator knows geometry and not intent. Rooms of the source map that are on
   --out greenhouse.vmap --bake-cache greenhouse.vmap.cache
 ```
 
-The generated geometry, masks, projections and lighting are derived from the recipe. Version 17 of the decoration cache stores the room finish and material set, fitting directions, portal reveal coordinates, generated meshes and masks. It uses Brotli compression and a SHA-256 checksum. A cache miss, including an older blob, regenerates decoration from the saved map. The cache accepts up to 256 MiB of decoded decoration. Larger solutions can still render from the recipe. `--bake-materials` writes material layers onto brush faces. Preserve the recipe to retain curved skins and props.
+The generated geometry, masks, projections and lighting are derived from the recipe. Version 24 of the decoration cache stores the room finish and material set, fitting directions, portal reveal coordinates, generated meshes and masks. It uses Brotli compression and a SHA-256 checksum. A cache miss, including an older blob, regenerates decoration from the saved map. The cache accepts up to 256 MiB of decoded decoration. Larger solutions can still render from the recipe. `--bake-materials` writes material layers onto brush faces. Preserve the recipe to retain curved skins and props.
+
+Add `--districts <choice>`, `--team-colors <0–1>` or `--lighting "enhanced 24 8 6 0 0"` to save those choices too. The last one selects Fast lighting, which draws a decorated map quickest. See [What a decorated map costs](LIGHTING-QUALITY.md#what-a-decorated-map-costs).
 
 ## Profile the Windows release
 

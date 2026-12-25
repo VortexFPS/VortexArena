@@ -58,16 +58,56 @@ internal sealed class DecorGround
         }
         foreach (var run in wild)
             if (run.IsPatch || !Square(run)) Take(run);
-        while (open.TryDequeue(out var run))
+        Spread();
+        Boulders();
+
+        void Spread()
         {
-            // The corners each neighbour has in common with this one. A curve has none of its own, only a box.
-            var shared = run.IsPatch
-                ? wild.Where(o => !o.IsNatural && Vector3.Max(o.BoundsMin, run.BoundsMin - new Vector3(4)) is var lo && Vector3.Min(o.BoundsMax, run.BoundsMax + new Vector3(4)) is var hi
-                        && lo.X <= hi.X && lo.Y <= hi.Y && lo.Z <= hi.Z)
-                    .Select(o => (Run: o, At: outline[o].Where(p => Vector3.Clamp(p, run.BoundsMin - new Vector3(4), run.BoundsMax + new Vector3(4)) == p)))
-                : outline[run].SelectMany(p => corners[Cell(p)].Select(o => (Run: o, At: p))).Where(o => !o.Run.IsNatural).GroupBy(o => o.Run, o => o.At).Select(g => (Run: g.Key, At: g.AsEnumerable()));
-            foreach (var (other, at) in shared.ToArray())
-                if (other.Class != SurfaceClass.Wall || Fill(other) < .9f || run.Class == SurfaceClass.Wall && Post(at.ToArray())) Take(other);
+            while (open.TryDequeue(out var run))
+            {
+                // The corners each neighbour has in common with this one. A curve has none of its own, only a box.
+                var shared = run.IsPatch
+                    ? wild.Where(o => !o.IsNatural && Vector3.Max(o.BoundsMin, run.BoundsMin - new Vector3(4)) is var lo && Vector3.Min(o.BoundsMax, run.BoundsMax + new Vector3(4)) is var hi
+                            && lo.X <= hi.X && lo.Y <= hi.Y && lo.Z <= hi.Z)
+                        .Select(o => (Run: o, At: outline[o].Where(p => Vector3.Clamp(p, run.BoundsMin - new Vector3(4), run.BoundsMax + new Vector3(4)) == p)))
+                    : outline[run].SelectMany(p => corners[Cell(p)].Select(o => (Run: o, At: p))).Where(o => !o.Run.IsNatural).GroupBy(o => o.Run, o => o.At).Select(g => (Run: g.Key, At: g.AsEnumerable()));
+                foreach (var (other, at) in shared.ToArray())
+                    if (other.Class != SurfaceClass.Wall || Fill(other) < .9f || run.Class == SurfaceClass.Wall && Post(at.ToArray())) Take(other);
+            }
+        }
+
+        // A mapper sets a plain box of rock into a cave where a ledge is wanted. Alone in a hall the same box is a plinth.
+        void Boulders()
+        {
+            const float Largest = 420;
+            var seen = new HashSet<InterpretedSurfaceRun>();
+            foreach (var top in wild.Where(r => !r.IsNatural && r.Normal.Z > .99f).OrderBy(r => r.Id).ToArray())
+            {
+                if (!seen.Add(top)) continue;
+                var box = new List<InterpretedSurfaceRun> { top };
+                Vector3 lo = top.BoundsMin, hi = top.BoundsMax;
+                for (int i = 0; i < box.Count; i++)
+                    foreach (var other in outline[box[i]].SelectMany(p => corners[Cell(p)]).Distinct())
+                        if (!other.IsNatural && other.DominantMaterial == top.DominantMaterial && seen.Add(other))
+                        {
+                            box.Add(other);
+                            lo = Vector3.Min(lo, other.BoundsMin);
+                            hi = Vector3.Max(hi, other.BoundsMax);
+                        }
+                // Sides that fall away from the top. The floor of a pit has walls that rise from it.
+                if (!box.Any(r => r.Class == SurfaceClass.Wall && r.BoundsMax.Z < top.BoundsMin.Z + 4) || hi.X - lo.X > Largest || hi.Y - lo.Y > Largest) continue;
+                if (wild.Any(r => r.IsNatural && r.DominantMaterial == top.DominantMaterial && Meets(r, lo, hi))) foreach (var r in box) Take(r);
+            }
+            Spread();
+        }
+
+        // The face passes through the box, or touches it.
+        static bool Meets(InterpretedSurfaceRun r, Vector3 lo, Vector3 hi)
+        {
+            if (r.BoundsMin.X > hi.X + 2 || r.BoundsMax.X < lo.X - 2 || r.BoundsMin.Y > hi.Y + 2 || r.BoundsMax.Y < lo.Y - 2 || r.BoundsMin.Z > hi.Z + 2 || r.BoundsMax.Z < lo.Z - 2) return false;
+            if (r.IsPatch || r.Polygons.Count == 0) return true;
+            Vector3 half = (hi - lo) / 2, n = r.Normal;
+            return MathF.Abs(Vector3.Dot((lo + hi) / 2 - r.Polygons[0][0], n)) <= Vector3.Dot(half, Vector3.Abs(n)) + 2;
         }
 
         static (int, int, int) Cell(Vector3 p) => ((int)MathF.Floor(p.X / 4 + .5f), (int)MathF.Floor(p.Y / 4 + .5f), (int)MathF.Floor(p.Z / 4 + .5f));

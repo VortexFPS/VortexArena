@@ -77,7 +77,7 @@ public sealed partial class DecorRenderer
 
     /// <summary>The leaf pattern above a theme's open sky, or 0 when the theme has none.</summary>
     private static int SkylightRoof(DecorSolution solution, VmapDocument? doc, MapLighting lighting) =>
-        doc == null || lighting.Quality == 0 || doc.Decor.Recipe.KeepCustomTextures ? 0 : solution.ThemeId switch
+        doc == null || lighting.Quality == 0 || doc.Decor.Recipe.KeepCustomTextures ? 0 : solution.Joinery switch
         {
             "dojo" => 1,
             "canopy_lab" or "jungle_ruin" => 2,

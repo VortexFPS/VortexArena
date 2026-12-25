@@ -13,7 +13,7 @@ internal sealed partial class WeatherSound : Node
 {
     private const int Rate = 32000;
 
-    private sealed record Set(AudioStreamWav Rain, AudioStreamWav Roof, AudioStreamWav Wind, AudioStreamWav Hail, AudioStreamWav[] Thunder);
+    private new sealed record Set(AudioStreamWav Rain, AudioStreamWav Roof, AudioStreamWav Wind, AudioStreamWav Hail, AudioStreamWav[] Thunder);
 
     private static Task<Set>? _making;
 

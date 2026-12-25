@@ -80,6 +80,30 @@ public sealed class VmapSurface
     /// </summary>
     public List<int> Indices { get; } = new();
 
+    /// <summary>
+    /// Which face each run of vertices came from, in vertex order: a brush and its face index, or 0 and the id of a
+    /// patch. No vertex is shared by two faces, so this also tells the triangles apart. Meshes are (0, -1).
+    /// </summary>
+    public List<(int FirstVertex, int BrushId, int FaceIndex)> Sources { get; } = new();
+
+    /// <summary>The face that <paramref name="vertex"/> belongs to, see <see cref="Sources"/>.</summary>
+    public (int BrushId, int FaceIndex) SourceOf(int vertex) => SourceOf(Sources, vertex);
+
+    public static (int BrushId, int FaceIndex) SourceOf(
+        List<(int FirstVertex, int BrushId, int FaceIndex)> sources, int vertex)
+    {
+        int low = 0, high = sources.Count - 1;
+        if (high < 0)
+            return (0, -1);
+        while (low < high)
+        {
+            int middle = (low + high + 1) / 2;
+            if (sources[middle].FirstVertex <= vertex) low = middle;
+            else high = middle - 1;
+        }
+        return (sources[low].BrushId, sources[low].FaceIndex);
+    }
+
     public int VertexCount => Positions.Count;
     public int TriangleCount => Indices.Count / 3;
 
@@ -152,7 +176,7 @@ public sealed class VmapSurface
 /// answers: the editor's view wants only the brushes belonging to the selected gametype and only their visible
 /// skin, while collision wants every solid volume intact.
 /// </summary>
-public sealed class VmapSurfaceOptions
+public sealed record VmapSurfaceOptions
 {
     /// <summary>Keep sky-flagged faces as drawable geometry (wireframe/Base render modes).</summary>
     public bool IncludeSky { get; init; }
@@ -166,6 +190,12 @@ public sealed class VmapSurfaceOptions
     /// slabs belonging to modes that are not running.
     /// </summary>
     public IReadOnlySet<int>? HiddenSubmodels { get; init; }
+
+    /// <summary>
+    /// Patches to leave out by id. A patch carries no submodel index of its own (its entity lists it), so hiding
+    /// a door's submodel needs this for the curved parts of the door.
+    /// </summary>
+    public IReadOnlySet<int>? HiddenPatches { get; init; }
 
     /// <summary>Draw caulk/hint/clip scaffolding volumes too (an explicit editor toggle).</summary>
     public bool IncludeToolBrushes { get; init; }
@@ -211,11 +241,22 @@ public sealed class VmapSurfaceOptions
         return Visibility?.IsBrushVisible(brush) ?? true;
     }
 
-    /// <summary>Whether a patch belongs to the view. Always true without a <see cref="Visibility"/>.</summary>
+    /// <summary>Whether a patch belongs to the view.</summary>
     public bool IsPatchVisible(VmapPatch patch)
     {
         ArgumentNullException.ThrowIfNull(patch);
+        if (HiddenPatches?.Contains(patch.Id) == true)
+            return false;
         return Visibility?.IsPatchVisible(patch) ?? true;
+    }
+
+    /// <summary>Whether a compiled mesh belongs to the view.</summary>
+    public bool IsMeshVisible(VmapMesh mesh)
+    {
+        ArgumentNullException.ThrowIfNull(mesh);
+        if (mesh.SubmodelIndex != 0 && HiddenSubmodels?.Contains(mesh.SubmodelIndex) == true)
+            return false;
+        return Visibility?.IsMeshVisible(mesh) ?? true;
     }
 }
 
@@ -272,10 +313,10 @@ public static class VmapGeometryBuilder
     public static IReadOnlyList<VmapSurface> BuildSurfaces(VmapDocument doc, VmapSurfaceOptions options)
         => BuildSurfaces(doc, options, trace: false);
 
-    // BSP overlays are drawable, but a non-solid translucent surface with
-    // SURF_NOLIGHTMAP must not create an opaque wall in a static ray query.
+    // BSP overlays are drawable, but a sheet that one walks through, or a non-solid translucent surface with
+    // SURF_NOLIGHTMAP, must not create an opaque wall in a static ray query.
     private static bool IsLightOverlay(int surfaceFlags, int contents)
-        => (surfaceFlags & 0x400) != 0 && (contents & 0x2000_0001) == 0x2000_0000;
+        => VmapBrush.IsPassable(surfaceFlags, contents) || (surfaceFlags & 0x400) != 0 && (contents & 0x2000_0001) == 0x2000_0000;
 
     internal static IReadOnlyList<VmapSurface> BuildSurfaces(VmapDocument doc, VmapSurfaceOptions options, bool trace)
     {
@@ -334,6 +375,16 @@ public static class VmapGeometryBuilder
             AppendPatch(patch, byMaterial, options.IncludeSky, options.PatchSubdivisions);
         }
 
+        foreach (VmapMesh mesh in doc.Meshes)
+        {
+            if (!options.IsMeshVisible(mesh) || !mesh.IsValid || !IsDrawable(mesh.SurfaceFlags, options.IncludeSky))
+                continue;
+            // Leaves, glass and water let light through; terrain and crates do not.
+            if (trace && (mesh.ContentFlags & 0x2000_0001) != 1)
+                continue;
+            AppendMesh(mesh, byMaterial);
+        }
+
         var result = new List<VmapSurface>(byMaterial.Count);
         // Deterministic output order so two builds of the same document produce identical meshes.
         foreach (string key in byMaterial.Keys.OrderBy(k => k, StringComparer.Ordinal))
@@ -353,7 +404,8 @@ public static class VmapGeometryBuilder
         VmapDocument doc,
         VmapSurfaceOptions options,
         IReadOnlySet<(int X, int Y, int Z)> targetCells,
-        float cellSize)
+        float cellSize,
+        int maxParallelism = -1)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(options);
@@ -430,9 +482,11 @@ public static class VmapGeometryBuilder
         }
 
         var builtCandidates = new (bool Ok, Vector3[][] Windings, Vector3 Min, Vector3 Max, VmapDirtyRegion FaceRegion)[passedBox.Count];
-        if (passedBox.Count >= 32)
+        bool useParallel = passedBox.Count >= 32 && maxParallelism != 1;
+        if (useParallel)
         {
-            Parallel.For(0, passedBox.Count, i =>
+            var pOpts = maxParallelism > 1 ? new ParallelOptions { MaxDegreeOfParallelism = maxParallelism } : new ParallelOptions();
+            Parallel.For(0, passedBox.Count, pOpts, i =>
             {
                 VmapBrush brush = passedBox[i];
                 Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
@@ -477,7 +531,7 @@ public static class VmapGeometryBuilder
         // 3. Build occlusion culler scoped to all solids overlapping the candidate brushes' bounds,
         // reusing already-computed candidate bounds so those brushes are not wound a second time.
         VmapFaceCulling? culling = options.CullOccludedFaces && candidateBrushes.Count > 0
-            ? new VmapFaceCulling(doc, Visible, occluderRegions, candidateBounds)
+            ? new VmapFaceCulling(doc, Visible, occluderRegions, candidateBounds, maxParallelism)
             : null;
 
         // 4. Build the full blend atlas so atlas pages and UV2 slots match BuildSurfaces verbatim.
@@ -500,10 +554,11 @@ public static class VmapGeometryBuilder
 
         // 5. Cut candidate brush faces in parallel (identical order to serial), skipping faces whose winding
         // AABB cannot reach targetCells, then emit those whose triangle centroids land in targetCells.
-        if (culling is not null && candidateBrushes.Count >= 32)
+        if (culling is not null && candidateBrushes.Count >= 32 && maxParallelism != 1)
         {
             var cutPieces = new List<(int Face, IReadOnlyList<Vector3> Polygon)>[candidateBrushes.Count];
-            Parallel.For(0, candidateBrushes.Count, () => culling.Fork(), (bIdx, _, own) =>
+            var pOpts = maxParallelism > 1 ? new ParallelOptions { MaxDegreeOfParallelism = maxParallelism } : new ParallelOptions();
+            Parallel.For(0, candidateBrushes.Count, pOpts, () => culling.Fork(), (bIdx, _, own) =>
             {
                 (VmapBrush brush, Vector3[][] windings) = candidateBrushes[bIdx];
                 cutPieces[bIdx] = CutBrushWindings(brush, windings, options.IncludeSky, own, targetCells, cellSize);
@@ -546,6 +601,15 @@ public static class VmapGeometryBuilder
                 continue;
 
             AppendPatchForCells(patch, byMaterial, options.PatchSubdivisions, targetCells, cellSize);
+        }
+
+        foreach (VmapMesh mesh in doc.Meshes)
+        {
+            if (!options.IsMeshVisible(mesh) || !mesh.IsValid || !IsDrawable(mesh.SurfaceFlags, options.IncludeSky)
+                || !mesh.TryGetBounds(out Vector3 mMin, out Vector3 mMax)
+                || !OverlapsAnyTargetCell(mMin, mMax, targetCells, cellSize, eps: 0.05f))
+                continue;
+            AppendMesh(mesh, byMaterial, targetCells, cellSize);
         }
 
         var result = new List<VmapSurface>(byMaterial.Count);
@@ -618,7 +682,7 @@ public static class VmapGeometryBuilder
     }
 
     /// <summary>Keep a compact set (at most 8) of merged AABB clusters covering every candidate brush.</summary>
-    private static void MergeOccluderRegion(List<VmapDirtyRegion> clusters, VmapDirtyRegion region)
+    internal static void MergeOccluderRegion(List<VmapDirtyRegion> clusters, VmapDirtyRegion region)
     {
         const float clusterSlack = 4f;
         VmapDirtyRegion expanded = region.Expanded(clusterSlack);
@@ -677,7 +741,7 @@ public static class VmapGeometryBuilder
         return true;
     }
 
-    private static bool TryGetTargetFacesBounds(
+    internal static bool TryGetTargetFacesBounds(
         VmapBrush brush,
         Vector3[][] windings,
         bool includeSky,
@@ -841,6 +905,7 @@ public static class VmapGeometryBuilder
             ? face.Projection
             : VmapTexProjection.AxialFor(n);
 
+        b.From(brushId, faceIndex);
         Span<int> remap = count <= 64 ? stackalloc int[count] : new int[count];
         remap.Fill(-1);
 
@@ -895,9 +960,9 @@ public static class VmapGeometryBuilder
     {
         int patchesX = (patch.Width - 1) / 2;
         int patchesY = (patch.Height - 1) / 2;
-        int steps = Math.Max(1, subdivisions);
-        int stride = steps + 1;
-        int gridCount = stride * stride;
+        (int across, int down) = PatchSteps(patch, subdivisions);
+        int stride = across + 1;
+        int gridCount = stride * (down + 1);
 
         var gridPos = new Vector3[gridCount];
         var gridNorm = new Vector3[gridCount];
@@ -911,12 +976,12 @@ public static class VmapGeometryBuilder
             int col = px * 2;
             int row = py * 2;
 
-            for (int i = 0; i <= steps; i++)
+            for (int i = 0; i <= down; i++)
             {
-                float t = (float)i / steps;
-                for (int j = 0; j <= steps; j++)
+                float t = (float)i / down;
+                for (int j = 0; j <= across; j++)
                 {
-                    float s = (float)j / steps;
+                    float s = (float)j / across;
 
                     Vector3 pos = Vector3.Zero;
                     Vector2 uv = Vector2.Zero;
@@ -952,8 +1017,8 @@ public static class VmapGeometryBuilder
 
             Array.Fill(remap, -1);
 
-            for (int i = 0; i < steps; i++)
-            for (int j = 0; j < steps; j++)
+            for (int i = 0; i < down; i++)
+            for (int j = 0; j < across; j++)
             {
                 int v0 = i * stride + j;
                 int v1 = v0 + 1;
@@ -964,6 +1029,7 @@ public static class VmapGeometryBuilder
                 if (targetCells.Contains(CellKey((gridPos[v0] + gridPos[v2] + gridPos[v1]) / 3f, cellSize)))
                 {
                     builder ??= Get(byMaterial, patch.Material, patch.SurfaceFlags);
+                    builder.From(0, patch.Id);
                     builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v0));
                     builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v2));
                     builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v1));
@@ -972,6 +1038,7 @@ public static class VmapGeometryBuilder
                 if (targetCells.Contains(CellKey((gridPos[v1] + gridPos[v2] + gridPos[v3]) / 3f, cellSize)))
                 {
                     builder ??= Get(byMaterial, patch.Material, patch.SurfaceFlags);
+                    builder.From(0, patch.Id);
                     builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v1));
                     builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v2));
                     builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v3));
@@ -1000,6 +1067,10 @@ public static class VmapGeometryBuilder
         VmapBrush brush, bool includeSky, VmapFaceCulling? culling, bool trace)
     {
         var pieces = new List<(int, IReadOnlyList<Vector3>)>();
+        // Light passes a brush that one walks through: a sheet of light, a grate, water.
+        if (trace && brush.ContentFlags != 0 && (brush.ContentFlags & 1) == 0)
+            return pieces;
+
         Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
         for (int i = 0; i < windings.Length; i++)
         {
@@ -1063,6 +1134,7 @@ public static class VmapGeometryBuilder
 
         Builder b = Get(byMaterial, face.Material, face.SurfaceFlags,
             face.IsLayered ? face.Layers.Skip(1).ToArray() : null, blendPage, lightmapPage);
+        b.From(brushId, faceIndex);
         int baseIndex = b.Positions.Count;
         Vector3 n = face.Plane.Normal;
         VmapTexProjection proj = face.Projection.IsValid
@@ -1102,36 +1174,113 @@ public static class VmapGeometryBuilder
         }
     }
 
+    /// <summary>Copy a compiled mesh, whole or only the triangles whose centre lies in the wanted cells.</summary>
+    private static void AppendMesh(VmapMesh mesh, Dictionary<string, Builder> byMaterial,
+        IReadOnlySet<(int X, int Y, int Z)>? cells = null, float cellSize = 0f)
+    {
+        Builder b = Get(byMaterial, mesh.Material, mesh.SurfaceFlags);
+        b.From(0, -1);
+        int baseIndex = b.Positions.Count;
+        b.Positions.AddRange(mesh.Positions);
+        b.Normals.AddRange(mesh.Normals);
+        b.Uvs.AddRange(mesh.Uvs);
+        for (int i = 0; i + 2 < mesh.Indices.Count; i += 3)
+        {
+            int i0 = mesh.Indices[i], i1 = mesh.Indices[i + 1], i2 = mesh.Indices[i + 2];
+            if (cells is not null
+                && !cells.Contains(CellKey((mesh.Positions[i0] + mesh.Positions[i1] + mesh.Positions[i2]) / 3f, cellSize)))
+                continue;
+            b.Indices.Add(baseIndex + i0);
+            b.Indices.Add(baseIndex + i1);
+            b.Indices.Add(baseIndex + i2);
+        }
+    }
+
     private static void AppendPatch(VmapPatch patch, Dictionary<string, Builder> byMaterial, bool includeSky, int subdivisions)
     {
         if (!patch.IsValid || !IsDrawable(patch.SurfaceFlags, includeSky))
             return;
 
         Builder b = Get(byMaterial, patch.Material, patch.SurfaceFlags);
+        b.From(0, patch.Id);
         int patchesX = (patch.Width - 1) / 2;
         int patchesY = (patch.Height - 1) / 2;
-        int steps = Math.Max(1, subdivisions);
+        (int across, int down) = PatchSteps(patch, subdivisions);
 
         for (int py = 0; py < patchesY; py++)
         for (int px = 0; px < patchesX; px++)
-            TessellateBiquadratic(patch, px * 2, py * 2, steps, b);
+            TessellateBiquadratic(patch, px * 2, py * 2, across, down, b);
     }
 
     /// <summary>
-    /// Tessellate one 3x3 biquadratic bezier control block into a (steps+1)^2 vertex grid. Standard Quake 3
+    /// The steps each control block of <paramref name="patch"/> is cut into along its columns and its rows: one
+    /// along a direction in which the surface runs straight, <paramref name="subdivisions"/> along one in which it
+    /// bends. Most curves are pipes and arches, which bend one way only; cutting them both ways draws eight times
+    /// the triangles for the same shape, normals and texture.
+    /// </summary>
+    public static (int Across, int Down) PatchSteps(VmapPatch patch, int subdivisions = DefaultPatchSubdivisions)
+    {
+        ArgumentNullException.ThrowIfNull(patch);
+        int steps = Math.Max(1, subdivisions);
+        return steps == 1 ? (1, 1) : (RunsStraight(patch, true) ? 1 : steps, RunsStraight(patch, false) ? 1 : steps);
+    }
+
+    private static bool RunsStraight(VmapPatch patch, bool across)
+    {
+        int count = across ? patch.Width : patch.Height, lines = across ? patch.Height : patch.Width;
+        int Index(int along, int line) => across ? line * patch.Width + along : along * patch.Width + line;
+
+        for (int line = 0; line < lines; line++)
+            for (int i = 0; i + 2 < count; i += 2)
+            {
+                int a = Index(i, line), m = Index(i + 1, line), b = Index(i + 2, line);
+                if (Vector3.DistanceSquared(patch.Controls[m], (patch.Controls[a] + patch.Controls[b]) * .5f) > 1e-4f
+                    || Vector2.DistanceSquared(patch.ControlUvs[m], (patch.ControlUvs[a] + patch.ControlUvs[b]) * .5f) > 1e-6f)
+                    return false;
+            }
+
+        // Straight lines can still turn from one end to the other, as the slats of a twisted ramp do.
+        for (int line = 0; line + 2 < lines; line += 2)
+            for (int i = 0; i + 2 < count; i += 2)
+                for (int k = 0; k <= 4; k++)
+                {
+                    Vector3 from = Normal(i, line, 0, k * .25f), to = Normal(i, line, 1, k * .25f);
+                    if (from != Vector3.Zero && to != Vector3.Zero && Vector3.Dot(from, to) < .9998f)
+                        return false;
+                }
+        return true;
+
+        Vector3 Normal(int along, int line, float s, float t)
+        {
+            Vector3 ds = Vector3.Zero, dt = Vector3.Zero;
+            for (int j = 0; j < 3; j++)
+                for (int i = 0; i < 3; i++)
+                {
+                    Vector3 p = patch.Controls[Index(along + i, line + j)];
+                    ds += p * (BernsteinDerivative(i, s) * Bernstein(j, t));
+                    dt += p * (Bernstein(i, s) * BernsteinDerivative(j, t));
+                }
+            Vector3 n = Vector3.Cross(ds, dt);
+            float length = n.Length();
+            return length > 1e-6f ? n / length : Vector3.Zero;
+        }
+    }
+
+    /// <summary>
+    /// Tessellate one 3x3 biquadratic bezier control block into a (down+1)x(across+1) vertex grid. Standard Quake 3
     /// patch evaluation: quadratic Bernstein basis in both parameters.
     /// </summary>
-    private static void TessellateBiquadratic(VmapPatch patch, int col, int row, int steps, Builder b)
+    private static void TessellateBiquadratic(VmapPatch patch, int col, int row, int across, int down, Builder b)
     {
         int baseIndex = b.Positions.Count;
-        int stride = steps + 1;
+        int stride = across + 1;
 
-        for (int i = 0; i <= steps; i++)
+        for (int i = 0; i <= down; i++)
         {
-            float t = (float)i / steps;
-            for (int j = 0; j <= steps; j++)
+            float t = (float)i / down;
+            for (int j = 0; j <= across; j++)
             {
-                float s = (float)j / steps;
+                float s = (float)j / across;
 
                 Vector3 pos = Vector3.Zero;
                 Vector2 uv = Vector2.Zero;
@@ -1164,8 +1313,8 @@ public static class VmapGeometryBuilder
             }
         }
 
-        for (int i = 0; i < steps; i++)
-        for (int j = 0; j < steps; j++)
+        for (int i = 0; i < down; i++)
+        for (int j = 0; j < across; j++)
         {
             int v0 = baseIndex + i * stride + j;
             int v1 = v0 + 1;
@@ -1304,6 +1453,19 @@ public static class VmapGeometryBuilder
         public List<Vector2> BlendUvs { get; } = new();
         public List<Vector2> LightmapUvs { get; } = new();
         public List<int> Indices { get; } = new();
+        private readonly List<(int FirstVertex, int BrushId, int FaceIndex)> _sources = new();
+
+        /// <summary>Name the face that the vertices added from here on belong to.</summary>
+        public void From(int brushId, int faceIndex)
+        {
+            if (_sources.Count > 0)
+            {
+                var last = _sources[^1];
+                if (last.BrushId == brushId && last.FaceIndex == faceIndex) return;
+                if (last.FirstVertex == Positions.Count) _sources.RemoveAt(_sources.Count - 1);
+            }
+            _sources.Add((Positions.Count, brushId, faceIndex));
+        }
 
         public VmapSurface ToSurface()
         {
@@ -1324,6 +1486,7 @@ public static class VmapGeometryBuilder
             if (LightmapUvs.Count > 0)
                 s.LightmapUvs.AddRange(LightmapUvs);
             s.Indices.AddRange(Indices);
+            s.Sources.AddRange(_sources);
             return s;
         }
     }

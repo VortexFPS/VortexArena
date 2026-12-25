@@ -6,7 +6,6 @@ namespace VortexArena.Decor;
 /// <summary>One material, one weather atlas and one mesh for a spatially coherent set of skins.</summary>
 public sealed record DecorSkinBatch(DecorSolvedSurface[] Runs, DecorSurfaceSkinMesh Skin, byte[]? Atlas, byte[]? LightingRgba, int Size)
 {
-    public IReadOnlyList<DecorRampEnd> RampEnds { get; init; } = [];
 }
 
 public static class DecorSkinBatcher
@@ -89,7 +88,6 @@ public static class DecorSkinBatcher
             foreach (var runs in Pages(group))
             {
                 var included = new List<DecorSolvedSurface>(runs.Length);
-                var ends = new List<DecorRampEnd>();
                 var mesh = new DecorSurfaceSkinMesh { RoomId = group.Key.RoomId, SurfaceRunId = runs[0].SurfaceRunId };
                 var (size, tiles) = group.Key.Field ? Shelve(runs) : (0, []);
                 byte[]? atlas = size > 0 ? new byte[size * size * 4] : null;
@@ -120,7 +118,7 @@ public static class DecorSkinBatcher
                             }
                         }
                         if (local == null && runs[i].SurfaceRole == SurfaceRole.Ramp && !DecorGround.Is(runs[i].Finish.Material) && support == DecorSupport.Field)
-                            local = DecorRamp.Coordinates(source, ends);
+                            local = DecorRamp.Coordinates(source);
                         if (local is null)
                         {
                             // A complete vessel returns to its first control
@@ -170,7 +168,7 @@ public static class DecorSkinBatcher
                     foreach (var uv in source.Uv2)
                         mesh.Uv2.Add((new Vector2(left, top) + uv * res) / size);
                 }
-                if (!mesh.IsEmpty) yield return new(included.ToArray(), mesh, atlas, lighting, size) { RampEnds = ends };
+                if (!mesh.IsEmpty) yield return new(included.ToArray(), mesh, atlas, lighting, size);
             }
         }
     }

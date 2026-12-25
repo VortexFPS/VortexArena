@@ -48,6 +48,9 @@ public partial class ViewEffects : CanvasLayer
     private readonly System.Random _gentleRng = new();
 
     // ---- HUD_Damage state (view.qc: myhealth / myhealth_flash / myhealth_prev) ----
+    public float DamageFlash => Mathf.Clamp(_myHealthFlash, 0f, 1f);
+    public float UnderwaterFraction => Mathf.Clamp(_contentAvgAlpha, 0f, 1f);
+
     private float _myHealthFlash;   // the decaying damage accumulator
     private float _myHealthPrev;    // last frame's health (to detect respawn / death edges)
     private float _time;            // frametime-accumulated clock — QC's `time` in the pain-threshold sin-pulse
@@ -477,7 +480,9 @@ public partial class ViewEffects : CanvasLayer
         float a = Mathf.Clamp(dt / Mathf.Max(0.0001f, fadeTime), 0f, 1f);
         _contentAvgAlpha = _contentAvgAlpha * (1f - a) + inContent * a;
 
-        SetAlpha(_contents, ref _visContents, ref _colContents, _liquidColorPrev, _contentAvgAlpha * _liquidAlphaPrev);
+        SetAlpha(_contents, ref _visContents, ref _colContents, _liquidColorPrev,
+            // Worlds that draw the depth of their own pools only need a hint of the flat tint. Lava stays blinding.
+            _contentAvgAlpha * _liquidAlphaPrev * (Vmap.VmapLiquids.DrawsDepth && _liquidColorPrev != LavaColor ? .25f : 1f));
     }
 
     public void UpdateFrozenOverlay(bool frozen, float reviveProgress)

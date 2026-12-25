@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="bw3.css"><div id="s"></div>
+<script type="module">
+// ?s=<screen>&k=<size, 1 = the round-three size>&slot=<home slot state>. The page is laid out on a bigger canvas and zoomed down, as the game's own menu size setting would.
+const q=new URLSearchParams(location.search),s=q.get('s')||'home',k=+(q.get('k')||.75);const m=await import('./bw3.js');const e=document.getElementById('s');
+e.className='bw2 bw3 '+s;e.style.cssText=`zoom:${k};width:${m.VW}px;height:${m.VH}px`;e.innerHTML=m.screens[s]();
+for(const x of e.querySelectorAll('*'))if([...x.childNodes].some(c=>c.nodeType==3&&c.textContent.trim())&&parseFloat(getComputedStyle(x).fontSize)*k<12)x.style.fontSize=12/k+'px';
+await document.fonts.ready;document.title='ready'</script>

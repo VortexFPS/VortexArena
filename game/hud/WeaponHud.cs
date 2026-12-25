@@ -60,51 +60,108 @@ public static class WeaponHud
         _ => netName,
     };
 
+    private static string? s_iconCacheSkin;
+    private static int s_iconCacheTexGen = -1;
+    private static readonly System.Collections.Generic.Dictionary<string, Texture2D?> s_iconCache = new(System.StringComparer.Ordinal);
+    private static readonly System.Collections.Generic.Dictionary<System.Type, ResourceType> s_ammoTypeCache = new();
+    private static readonly System.Collections.Generic.Dictionary<System.Type, System.Func<Weapon, bool>> s_chargeAccessorCache = new();
+
+    public static void ClearCache()
+    {
+        s_iconCache.Clear();
+        s_iconCacheTexGen = -1;
+    }
+
     /// <summary>Resolve the weapon's HUD icon texture, or null if no art is present yet (QC model2 pic).</summary>
-    public static Texture2D? Icon(Weapon w) =>
-        w is null ? null : TextureCache.GetFirst(IconPaths(w.NetName));
+    public static Texture2D? Icon(Weapon w)
+    {
+        if (w is null || string.IsNullOrEmpty(w.NetName)) return null;
+        string skin = !string.IsNullOrEmpty(HudSkin) && HudSkin != "luma"
+            ? HudSkin
+            : global::VortexArena.Game.Hud.HudSkin.SkinName;
+        int gen = TextureCache.Generation;
+        if (s_iconCacheTexGen != gen || !string.Equals(s_iconCacheSkin, skin, System.StringComparison.Ordinal))
+        {
+            s_iconCacheTexGen = gen;
+            s_iconCacheSkin = skin;
+            s_iconCache.Clear();
+        }
+        if (s_iconCache.TryGetValue(w.NetName, out Texture2D? cached) && (cached is null || GodotObject.IsInstanceValid(cached)))
+            return cached;
+        string icon = IconName(w.NetName);
+        Texture2D? tex = TextureCache.GetFirst(
+            $"gfx/hud/{skin}/weapon{icon}",
+            $"gfx/hud/default/weapon{icon}",
+            $"res://art/hud/weapons/{w.NetName}.png");
+        s_iconCache[w.NetName] = tex;
+        return tex;
+    }
 
     /// <summary>
     /// The ammo <see cref="ResourceType"/> a weapon consumes. Reads the concrete weapon's public
-    /// <c>AmmoType</c> field (QC <c>wep.ammo_type</c>) by reflection; weapons without one (Blaster, Tuba,
-    /// Porto, Hook in some modes) report <see cref="ResourceType.None"/>.
+    /// <c>AmmoType</c> field (QC <c>wep.ammo_type</c>) once per concrete weapon type and caches the result.
     /// </summary>
     public static ResourceType AmmoType(Weapon w)
     {
         if (w is null) return ResourceType.None;
-        FieldInfo? f = w.GetType().GetField("AmmoType", BindingFlags.Public | BindingFlags.Instance);
+        System.Type t = w.GetType();
+        if (s_ammoTypeCache.TryGetValue(t, out ResourceType cached))
+            return cached;
+        ResourceType result = ResourceType.None;
+        FieldInfo? f = t.GetField("AmmoType", BindingFlags.Public | BindingFlags.Instance);
         if (f is not null && f.FieldType == typeof(ResourceType) && f.GetValue(w) is ResourceType rt)
-            return rt;
-        return ResourceType.None;
+            result = rt;
+        s_ammoTypeCache[t] = result;
+        return result;
     }
 
     /// <summary>
     /// Whether a weapon supports a charge mechanic (QC <c>g_balance_&lt;wep&gt;_charge</c>) — true for the
-    /// Vortex/Vaporizer rail family. Detected by a public <c>bool Charge</c> on the weapon or a
-    /// <c>Charge</c> field on its nested balance struct (<c>Cvars</c>/<c>Primary</c>).
+    /// Vortex/Vaporizer rail family. Caches the field accessor per concrete type and reads the live value so
+    /// runtime <c>ConfigureAll()</c> cvar changes take effect immediately.
     /// </summary>
     public static bool IsChargeWeapon(Weapon w)
     {
         if (w is null) return false;
         System.Type t = w.GetType();
+        if (!s_chargeAccessorCache.TryGetValue(t, out System.Func<Weapon, bool>? getter))
+        {
+            getter = BuildChargeAccessor(t);
+            s_chargeAccessorCache[t] = getter;
+        }
+        return getter(w);
+    }
 
-        // direct: public bool Charge;
+    private static System.Func<Weapon, bool> BuildChargeAccessor(System.Type t)
+    {
         FieldInfo? direct = t.GetField("Charge", BindingFlags.Public | BindingFlags.Instance);
-        if (direct is not null && direct.FieldType == typeof(bool) && direct.GetValue(w) is bool b0)
-            return b0;
+        if (direct is not null && direct.FieldType == typeof(bool))
+            return weapon => direct.GetValue(weapon) is bool b && b;
 
-        // nested balance block: Cvars.Charge / Primary.Charge (a public struct field on the weapon).
+        var nested = new System.Collections.Generic.List<(FieldInfo Block, FieldInfo Charge)>(2);
         foreach (string blockName in new[] { "Cvars", "Primary", "Secondary" })
         {
             FieldInfo? block = t.GetField(blockName, BindingFlags.Public | BindingFlags.Instance);
             if (block is null) continue;
-            object? blockVal = block.GetValue(w);
-            if (blockVal is null) continue;
             FieldInfo? charge = block.FieldType.GetField("Charge", BindingFlags.Public | BindingFlags.Instance);
-            if (charge is not null && charge.FieldType == typeof(bool) && charge.GetValue(blockVal) is bool b1 && b1)
-                return true;
+            if (charge is not null && charge.FieldType == typeof(bool))
+                nested.Add((block, charge));
         }
-        return false;
+        if (nested.Count == 0)
+            return static _ => false;
+        if (nested.Count == 1)
+        {
+            (FieldInfo bField, FieldInfo cField) = nested[0];
+            return weapon => bField.GetValue(weapon) is { } bv && cField.GetValue(bv) is bool cb && cb;
+        }
+        (FieldInfo Block, FieldInfo Charge)[] arr = nested.ToArray();
+        return weapon =>
+        {
+            for (int i = 0; i < arr.Length; i++)
+                if (arr[i].Block.GetValue(weapon) is { } bv && arr[i].Charge.GetValue(bv) is bool cb && cb)
+                    return true;
+            return false;
+        };
     }
 
     /// <summary>Convert a weapon's sim-side <see cref="System.Numerics.Vector3"/> color to a Godot color.</summary>

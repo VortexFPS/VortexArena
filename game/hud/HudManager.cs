@@ -77,6 +77,10 @@ public partial class Hud : CanvasLayer
     /// by the net/match layer so <see cref="NotifyPanel"/> can dim to 0.5 alpha when overlapping it.</summary>
     public Rect2 ScoreboardRect { get; set; }
 
+    /// <summary>The scoreboard leaves room around itself: only the panels it stands on fade, so health, ammo and
+    /// the crosshair stay in view. Off for the classic look, which clears the whole HUD as Xonotic does.</summary>
+    public bool ScoreboardLeavesRoom { get; set; }
+
     /// <summary>Global HUD fade (QC <c>hud_fade_alpha</c>; 1 = opaque). Settable by the host if it wants the HUD
     /// to dim under a menu; defaults to fully on.</summary>
     public float HudFadeAlpha { get; set; } = 1f;
@@ -161,7 +165,7 @@ public partial class Hud : CanvasLayer
     // refreshes their cvar layout, it never sets their Visible (else it would fight them frame-to-frame).
     // (FpsPanel used to be here too. It moved to EngineOverlay — DP draws showfps from the engine screen pass,
     // so it must survive outside a match; see HudRegistry.EngineGlobal.)
-    private static readonly HashSet<Type> SelfManaged = new() { typeof(PingPanel), typeof(PositionPanel) };
+    private static readonly HashSet<Type> SelfManaged = new() { typeof(PingPanel), typeof(PositionPanel), typeof(ClockPanel) };
 
     // Panels conditionally shown by the net/match layer or by a gameplay event (kept hidden until shown), and
     // the newly-discovered Radar (no data wiring yet). Matches the old manager's `{ Visible = false }` set.
@@ -170,7 +174,7 @@ public partial class Hud : CanvasLayer
     private static readonly HashSet<string> StartHiddenIds = new()
     {
         "racetimer", "checkpoints", "vote", "modicons", "itemstime", "mapvote",
-        "vehicle", "ping", "position", "radar",
+        "vehicle", "ping", "position", "clock", "radar",
     };
 
     private string _skin = "luma";
@@ -280,17 +284,18 @@ public partial class Hud : CanvasLayer
             if (StartHiddenIds.Contains(p.PanelId))
                 p.Visible = false;
 
-        // The minigame board overlay + menu aren't HudPanels (they capture clicks/keys) — add them directly.
-        Minigame = new MinigameRenderer { Name = "Minigame" };
+        // The minigame board overlay + menu aren't HudPanels (they capture clicks/keys) — add them directly
+        // at ZIndex = 2 so overlays always draw cleanly over gameplay panels (Z=0 icons, Z=1 deferred text).
+        Minigame = new MinigameRenderer { Name = "Minigame", ZIndex = 2 };
         AddChild(Minigame);
-        MinigameMenu = new MinigameMenu { Name = "MinigameMenu" };
+        MinigameMenu = new MinigameMenu { Name = "MinigameMenu", ZIndex = 2 };
         AddChild(MinigameMenu);
 
         SyncSkin();
 
         // The HUD configure-mode editor overlay (QC hud_config.qc). Added last so it draws over every panel
         // (QC HUD_Configure_PostDraw runs after the panel draws). Input is routed in from NetGame._UnhandledInput.
-        ConfigEditor = new HudConfigEditor(this);
+        ConfigEditor = new HudConfigEditor(this) { ZIndex = 2 };
         AddChild(ConfigEditor);
 
         ApplyPlayer();
@@ -318,23 +323,26 @@ public partial class Hud : CanvasLayer
 
     // ---- the redraw cap (hud_redraw_maxfps) ----
     private long _redrawInterval;        // Stopwatch ticks between redraws of one panel; 0 = every frame
-    private long _redrawIntervalReadAt;  // when the cvar and the display were last asked
+    private int _redrawIntervalCvarVer = int.MinValue;
+    private double _cachedDisplayRefreshHz;
     private bool _redrawIntervalKnown;
 
     /// <summary>
     /// The least time between two redraws of one panel, in <c>Stopwatch</c> ticks; 0 for no cap.
     /// <c>hud_redraw_maxfps</c>: 0 (the default) follows the display - its refresh rate, and 240 when the
     /// display reports none; a positive number is that many redraws a second; a negative number is no cap,
-    /// which is what the HUD did before. Read once a second: the refresh-rate query is a round trip to the
-    /// display server on some platforms.
+    /// which is what the HUD did before. Cached across frames and refreshed only when cvars change or the
+    /// viewport resizes, avoiding a 1 Hz synchronous X11/XRandR roundtrip during gameplay.
     /// </summary>
     private long RedrawIntervalTicks(long now)
     {
-        if (_redrawIntervalKnown && now - _redrawIntervalReadAt < System.Diagnostics.Stopwatch.Frequency)
+        _ = now;
+        var cvars = global::VortexArena.Game.Menu.MenuState.Cvars;
+        int ver = cvars.ChangeVersion;
+        if (_redrawIntervalKnown && ver != 0 && ver == _redrawIntervalCvarVer)
             return _redrawInterval;
         _redrawIntervalKnown = true;
-        _redrawIntervalReadAt = now;
-        var cvars = global::VortexArena.Game.Menu.MenuState.Cvars;
+        _redrawIntervalCvarVer = ver;
         float want = string.IsNullOrWhiteSpace(cvars.GetString("hud_redraw_maxfps")) ? 0f : cvars.GetFloat("hud_redraw_maxfps");
         double hz;
         if (want < 0f)
@@ -343,9 +351,12 @@ public partial class Hud : CanvasLayer
             hz = want;
         else
         {
-            hz = DisplayServer.ScreenGetRefreshRate();
-            if (!(hz > 1.0)) hz = 240.0;      // unknown (or NaN): assume a fast monitor rather than a slow one
-            else if (hz < 60.0) hz = 60.0;
+            if (!(_cachedDisplayRefreshHz > 1.0))
+            {
+                double raw = DisplayServer.ScreenGetRefreshRate();
+                _cachedDisplayRefreshHz = !(raw > 1.0) ? 240.0 : (raw < 60.0 ? 60.0 : raw);
+            }
+            hz = _cachedDisplayRefreshHz;
         }
         // A hair under the period, so a game running AT the cap redraws every frame instead of every other one.
         return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9);
@@ -533,14 +544,17 @@ public partial class Hud : CanvasLayer
             if (!vis) continue;
 
             // Non-scoreboard panels fade out as the scoreboard fades in (QC panel_fade_alpha).
-            float panelFade = pe.WithScoreboard ? 1f : 1f - sbFade;
+            // The compact board repeats the match clock, but not the separate round countdown.
+            bool duplicateClock = ScoreboardLeavesRoom && p == Timer && !Timer.HasRoundClock;
+            bool keep = pe.WithScoreboard || ScoreboardLeavesRoom && !p.PanelRect.Intersects(ScoreboardRect);
+            float panelFade = keep && !duplicateClock ? 1f : 1f - sbFade;
 
             // (R8) While the scoreboard is fully up a non-WithScoreboard panel renders at ~0 alpha. Each panel's
             // NeedsRedraw carries the fade alpha, so it has already drawn its final near-transparent frame on the
             // way down; stop re-resolving (LoadConfig) and re-recording it entirely until the scoreboard begins
             // closing (panelFade rises). Crosshair-style panels draw with their OWN alpha (crosshair_alpha), not
             // panelFade, so they must keep updating — never skip those.
-            if (panelFade <= 0.004f && !pe.DrawsWithOwnAlpha)
+            if (panelFade <= 0.004f && !pe.DrawsWithOwnAlpha && !duplicateClock)
                 continue;
 
             p.LoadConfig(vp, fade, panelFade);
@@ -755,6 +769,8 @@ public partial class Hud : CanvasLayer
     private void OnViewportResized()
     {
         _cachedViewport = Vector2.Zero;
+        _cachedDisplayRefreshHz = 0.0;
+        _redrawIntervalKnown = false;
         foreach (HudPanel p in _panels) p.InvalidateConfig();
     }
 
@@ -798,6 +814,14 @@ public partial class Hud : CanvasLayer
         else
         {
             AddChild(panel);
+            if (panel is ScoreboardPanel or VotePanel or MapVotePanel or QuickMenuPanel or MinigameHelpPanel)
+            {
+                panel.ZIndex = 2;
+            }
+            else if (panel is not (CrosshairPanel or RadarPanel or VehicleHud or ShownamesPanel))
+            {
+                panel.EnableDeferredTextLayer();
+            }
         }
         _panels.Add(panel);
         _panelByType[panel.GetType()] = panel;

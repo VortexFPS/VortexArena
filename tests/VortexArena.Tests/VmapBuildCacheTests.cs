@@ -836,4 +836,36 @@ public sealed class VmapBuildCacheTests : IDisposable
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(badIndexOcc.AsSpan(badIndexOcc.Length - 4), 99);
         Assert.False(VmapBuildCache.TryDecodeOccluderBlob(badIndexOcc, out _, out _));
     }
+
+    /// <summary>Hiding the parts of a wall that decoration covers needs to know which face each triangle came from, also from the cache.</summary>
+    [Fact]
+    public void EveryVertexKnowsItsFaceAlsoFromTheCache()
+    {
+        var doc = new VmapDocument();
+        for (int i = 0; i < 4; i++)
+            doc.Brushes.Add(MakeBox(i + 1, new Vector3(i * 100, 0, 0), new Vector3(i * 100 + 64, 64, 64)));
+        IReadOnlyList<VmapSurface> built = VmapGeometryBuilder.BuildSurfaces(doc);
+        Assert.NotEmpty(built);
+        Check(built);
+
+        VmapBuildCache.SaveDerived(_tempRoot, "hash", "key", built);
+        Assert.True(VmapBuildCache.TryLoadDerived(_tempRoot, "hash", "key", out IReadOnlyList<VmapSurface> loaded));
+        Assert.Equal(built.Select(s => s.Sources.Count), loaded.Select(s => s.Sources.Count));
+        Check(loaded);
+
+        void Check(IReadOnlyList<VmapSurface> surfaces)
+        {
+            var seen = new HashSet<(int, int)>();
+            foreach (VmapSurface s in surfaces)
+                for (int v = 0; v < s.VertexCount; v++)
+                {
+                    (int id, int face) = s.SourceOf(v);
+                    VmapFace from = doc.Brushes.Single(b => b.Id == id).Faces[face];
+                    Assert.Equal(from.Plane.Normal, s.Normals[v]);
+                    Assert.InRange(Vector3.Dot(from.Plane.Normal, s.Positions[v]) - from.Plane.Dist, -.01f, .01f);
+                    seen.Add((id, face));
+                }
+            Assert.Equal(4 * 6, seen.Count);
+        }
+    }
 }

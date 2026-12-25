@@ -1,41 +1,32 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Godot;
-using VortexArena.Formats.Vfs;
-using VortexArena.Game.Loaders;
 using VortexArena.Game.Menu;
+using VortexArena.Game.Menu.Vortex;
 
 namespace VortexArena.Game;
 
 /// <summary>
-/// The Darkplaces-style loading screen: a full-screen overlay showing the <c>gfx/loading.tga</c>
-/// background image (centered and aspect-fit scaled), a blue progress bar at the bottom, and a
-/// status text line above it. Replaces the plain black connect overlay with the authentic Xonotic
-/// loading experience.
+/// What is on screen while a match loads: the menu scene behind a centered band with the map preview
+/// that says where you are going (map, mode, server), how far along it is, what wins the mode, and a tip.
 ///
 /// <para>Created by <see cref="Shell"/> before a match enters the tree, and passed to
 /// <see cref="Net.NetGame"/> (or <see cref="GameDemo"/>) which updates progress during its load
 /// sequence and dismisses it when the player spawns.</para>
-///
-/// <para>Layout mirrors DP <c>SCR_DrawLoadingScreen</c> + <c>SCR_DrawLoadingStack</c>: the image
-/// is scaled to fit the viewport (DP <c>scr_loadingscreen_scale_limit 2</c> — scale until the
-/// last edge hits the screen edge, i.e. contain/aspect-fit), the progress bar is a solid blue
-/// rect at the very bottom (<c>scr_loadingscreen_barcolor "0 0 1"</c>, height 8 console-pixels),
-/// and the status text sits centered above it.</para>
 /// </summary>
 public sealed partial class LoadingScreen : Control
 {
-    // DP defaults
-    private static readonly Color BarColor = new(0f, 0f, 1f); // scr_loadingscreen_barcolor "0 0 1"
-    private const float BarHeight = 10f; // slightly larger than DP's 8 for Godot's higher-res viewports
+    private const int Blocks = 40;
 
-    private TextureRect _background = null!;
-    private ColorRect _barBg = null!;
-    private ColorRect _bar = null!;
-    private Label _statusLabel = null!;
-    private Label _mapLabel = null!;
+    private Control _band = null!;
+    private string _map = "", _gametype = "", _server = "";
+    private int _shownBlocks = -1, _shownPercent = -1;
+    private string _shownStatus = "";
+    private readonly string _tip = Tips[(int)(GD.Randi() % (uint)Tips.Length)];
 
     private float _progress;
-    private string _status = "Loading...";
+    private string _status = "Loading";
 
     // Stage animation state — see BeginStage. When _animating is true, _Process advances _progress
     // asymptotically from _stageStartProgress toward _stageTargetProgress over _stageExpectedSeconds:
@@ -52,103 +43,172 @@ public sealed partial class LoadingScreen : Control
     // until the next stage explicitly takes over. Roughly 96% of the allotted range.
     private const float StageMaxFraction = 0.96f;
 
+    /// <summary>What wins each mode, in a sentence.</summary>
+    private static readonly Dictionary<string, string> Goals = new(StringComparer.Ordinal)
+    {
+        ["dm"] = "Everyone against everyone. The most frags wins.",
+        ["duel"] = "One against one. Control the armor and the health, and the frags follow.",
+        ["tdm"] = "Your team against theirs. The team with the most frags wins.",
+        ["ctf"] = "Take the enemy flag to your own base. Your flag has to be at home for the capture to count.",
+        ["ca"] = "Rounds without pickups: everyone starts with all weapons and nobody comes back until the next round.",
+        ["ft"] = "A fragged player freezes. Stand next to a frozen teammate to thaw them, and freeze the whole enemy team to win the round.",
+        ["kh"] = "Every team starts with a key. Bring all the keys together on your team to score.",
+        ["ka"] = "Hold the ball: frags only count for the player who has it.",
+        ["tka"] = "Hold the ball: frags only count for the team that has it.",
+        ["lms"] = "Everyone has a number of lives. The last one with any left wins.",
+        ["dom"] = "Hold the control points. They score for your team as long as they are yours.",
+        ["ons"] = "Capture the control points that lead to the enemy generator, then destroy it.",
+        ["as"] = "One team attacks a line of objectives against the clock, the other defends. Then they change sides.",
+        ["nb"] = "Shoot the ball into the other team's goal.",
+        ["rc"] = "The fastest around the track wins.",
+        ["cts"] = "Alone against the clock, from start to finish as fast as you can.",
+        ["inv"] = "Work together and survive the waves of monsters.",
+        ["surv"] = "Hunters hide among the survivors. Find out who they are before nobody is left.",
+        ["mayhem"] = "Damage and frags both score. Everyone starts with all weapons.",
+        ["tmayhem"] = "Damage and frags both score for your team. Everyone starts with all weapons.",
+    };
+
+    /// <summary>One of these a load. <c>{command}</c> becomes the key it is on; a tip whose command has none is told without it.</summary>
+    private static readonly string[] Tips =
+    {
+        "Hold {+jump} before you land and you jump again at once, without losing speed.",
+        "Fire the Blaster at the ground while you jump to get much higher.",
+        "Turn in the air while you hold a strafe key and you gain speed with every jump.",
+        "Mega Health and Mega Armor come back on a fixed time. Whoever is there when they do leads the fight.",
+        "The Vortex does its damage in one shot. Take your time to aim it.",
+        "The Devastator's rocket follows your aim while you hold the fire button.",
+        "The Mortar bounces: use it around corners and down stairs.",
+        "Health above 100 drains away slowly. Do not wait to use it.",
+        "Listen. Jumps, pickups and steps tell you where somebody is.",
+        "A crouched player makes no steps. {+crouch} is for when you want to be quiet.",
+        "Hold {+showscores} to see how the match stands.",
+        "Press {messagemode} to write to everyone, {messagemode2} to write to your team.",
+        "Every key can be changed under Settings, Keys.",
+    };
+
+    private static string FillTip(string tip)
+    {
+        string s = Localization.Tr(tip);
+        for (int at; (at = s.IndexOf('{')) >= 0;)
+        {
+            int end = s.IndexOf('}', at);
+            if (end < 0) break;
+            string command = s[(at + 1)..end];
+            string key = QcKeyBinder.KeysFor(command) is { Count: > 0 } keys ? keys[0] : "";
+            s = s[..at] + (key.Length == 0 ? Localization.Tr("the key for it") : key.Length == 1 ? key.ToUpperInvariant() : char.ToUpperInvariant(key[0]) + key[1..].ToLowerInvariant()) + s[(end + 1)..];
+        }
+        return s;
+    }
+
     public override void _Ready()
     {
-        // Parent is a sizeless CanvasLayer — `SetAnchorsPreset(FullRect)` alone sets anchors to 0,0,1,1
-        // but leaves offsets at 0 in a way that the runtime resolves to a (0,0) rect. The "AndOffsets"
-        // variant also sets offsets to fill the anchor area, which DOES resolve to the full viewport
-        // rect. Without this the whole tree below was 0×0 and nothing painted.
+        // The parent is a CanvasLayer without a size: only the variant that also sets the offsets fills the window.
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Stop;
+        Resized += Build;
+        Build();
+    }
 
-        var blackBg = new ColorRect { Name = "BlackBg", Color = Colors.Black };
-        blackBg.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
-        AddChild(blackBg);
+    /// <summary>Where the player is going. Any part may be empty and told later, once the server says so.</summary>
+    public void Describe(string map, string gametype, string server)
+    {
+        if ((map, gametype, server) == (_map, _gametype, _server)) return;
+        (_map, _gametype, _server) = (map, gametype, server);
+        if (IsInsideTree()) Build();
+    }
 
-        // The loading image — centered, aspect-fit (DP scr_loadingscreen_scale_limit 2: scale until
-        // the image fills the viewport in one dimension, letterboxed in the other).
-        _background = new TextureRect
+    /// <summary>The server has said which map and mode it is; its name stays as the menu knew it, unless it had none.</summary>
+    public void Found(string map, string gametype, string server) => Describe(map, gametype, _server.Length > 0 && !_server.Contains(':') ? _server : server);
+
+    private void Build()
+    {
+        foreach (Node n in GetChildren()) { RemoveChild(n); n.QueueFree(); }
+        Vector2 window = GetViewportRect().Size;
+        Vx.Fit(window);
+        Theme = Vx.Theme;
+
+        AddChild(new ColorRect { Color = Vx.Ink, MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f));
+        Texture2D? map = Vx.MapPicture(_map);
+        AddChild(new TextureRect
         {
-            Name = "Background",
-            StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
-            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
-        };
-        _background.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
-        AddChild(_background);
+            Texture = MenuSkin.Image("menu/stage/pickup"), StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered,
+            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, MouseFilter = MouseFilterEnum.Ignore, Modulate = new Color(0.67f, 0.67f, 0.72f),
+        }.At(0f, 0f, 0f, 0f));
 
-        // Try to load gfx/loading.tga from the mounted VFS
-        LoadBackgroundImage();
+        float wide = window.X / Vx.S, inner = Mathf.Min(1600f, wide - 128f), side = (wide - inner) * 0.5f;
+        var logo = Vx.Row(12f, Mark("emblem", 40f), Mark("wordmark", 34f));
+        var top = new ColorRect { Color = Vx.A(Vx.Ink, 0.96f) }.At(0f, 0f, 0f, null, h: VortexMenu.TopBar);
+        top.AddChild(logo.At(48f, 0f, null, 0f));
+        AddChild(top);
 
-        // Progress bar background (dark, full width at bottom)
-        _barBg = new ColorRect
+        string title = VxServers.MapTitle(_map), mode = VxServers.ModeName(_gametype), below = string.Join(", ", new[] { title.Length > 0 ? mode : "", _server }.Where(x => x.Length > 0));
+        if (title.Length == 0) title = mode.Length > 0 ? mode : Localization.Tr("Loading");
+        Texture2D? icon = _gametype.Length > 0 ? Vx.ModeIcon(_gametype) : null;
+
+        const float head = 206f;
+        _band = new Control { CustomMinimumSize = new Vector2(0f, Vx.F(head)), MouseFilter = MouseFilterEnum.Ignore };
+        _band.Draw += () =>
         {
-            Name = "BarBg",
-            Color = new Color(0f, 0f, 0f, 0.7f),
-            AnchorLeft = 0f, AnchorRight = 1f,
-            AnchorTop = 1f, AnchorBottom = 1f,
-            OffsetTop = -BarHeight, OffsetBottom = 0f,
-            OffsetLeft = 0f, OffsetRight = 0f,
-        };
-        AddChild(_barBg);
-
-        // Progress bar fill (blue, grows from left)
-        _bar = new ColorRect
-        {
-            Name = "Bar",
-            Color = BarColor,
-            AnchorLeft = 0f, AnchorRight = 0f,
-            AnchorTop = 1f, AnchorBottom = 1f,
-            OffsetTop = -BarHeight, OffsetBottom = 0f,
-            OffsetLeft = 0f, OffsetRight = 0f,
-        };
-        AddChild(_bar);
-
-        // Status text (centered, just above the progress bar)
-        _statusLabel = new Label
-        {
-            Name = "Status",
-            Text = _status,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            AnchorLeft = 0f, AnchorRight = 1f,
-            AnchorTop = 1f, AnchorBottom = 1f,
-            OffsetTop = -BarHeight - 28f, OffsetBottom = -BarHeight - 4f,
-            OffsetLeft = 0f, OffsetRight = 0f,
-        };
-        AddChild(_statusLabel);
-
-        // Map name (centered, above the status text)
-        _mapLabel = new Label
-        {
-            Name = "MapName",
-            Text = "",
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            AnchorLeft = 0f, AnchorRight = 1f,
-            AnchorTop = 1f, AnchorBottom = 1f,
-            OffsetTop = -BarHeight - 52f, OffsetBottom = -BarHeight - 28f,
-            OffsetLeft = 0f, OffsetRight = 0f,
-        };
-        AddThemeColorOverride(_mapLabel, "font_color", new Color(0.7f, 0.7f, 0.7f));
-        AddChild(_mapLabel);
-
-        // DP cl_screen.c SCR_DrawLoadingScreen / SCR_InfoBar draw their text in FONT_INFOBAR (font-xolonium.cfg:
-        // Xolonium regular, maps for 8, 12, $scr_loadingscreen_barheight and $scr_infobar_height virtual units)
-        // at scr_loadingscreen_barheight - with the baked outline, like all of Xonotic's text.
-        if (VortexArena.Game.Text.DpText.Faces(VortexArena.Game.Text.DpText.Infobar).Count > 0)
-        {
-            float barHeight = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("scr_loadingscreen_barheight");
-            if (!(barHeight > 0f)) barHeight = 12f;
-            int key = Mathf.Max(6, Mathf.RoundToInt(barHeight * VortexArena.Game.Text.DpText.PixelsPerUnit));
-            FontFile infobar = VortexArena.Game.Text.DpBitmapFont.Screen(VortexArena.Game.Text.DpText.Infobar, barHeight, key);
-            foreach (Label label in new[] { _statusLabel, _mapLabel })
+            float x = 0f, end = _band.Size.X, cy = Vx.F(90);
+            if (icon is not null)
             {
-                label.AddThemeFontOverride("font", infobar);
-                label.AddThemeFontSizeOverride("font_size", key);
+                float size = Vx.F(78);
+                _band.DrawTextureRect(icon, new Rect2(0f, Mathf.Round(cy - size * 0.5f), size, size), false, Vx.Frost);
+                x = size + Vx.F(26);
             }
-        }
+            float right = Vx.F(480);
+            Vx.Text(_band, x, below.Length > 0 ? cy - Vx.F(19) : cy, title, Vx.Face.Display, 50f, Vx.Frost, end - x - right);
+            Vx.Text(_band, x, cy + Vx.F(32), below, Vx.Face.Semi, 23f, Vx.ChipText, end - x - right);
+            Vx.Text(_band, end - right, cy - Vx.F(19), $"{_shownPercent}%", Vx.Face.Display, 60f, Vx.Frost, right, 1);
+            Vx.Text(_band, end - right, cy + Vx.F(36), _shownStatus, Vx.Face.Semi, 23f, Vx.ChipText, right, 1);
+            float gap = Vx.L(4), w = (end + gap) / Blocks, y = Vx.F(162), h = Vx.F(12);
+            for (int i = 0; i < Blocks; i++)
+            {
+                float a = Mathf.Round(i * w), b = Mathf.Round((i + 1) * w - gap);
+                _band.DrawRect(new Rect2(a, y, b - a, h), i < _shownBlocks ? Vx.Cyan : Vx.Light(0.16f));
+            }
+        };
 
+        string goal = Goals.GetValueOrDefault(_gametype == "freezetag" ? "ft" : _gametype, "");
+        Control words = Vx.Row(64f, goal.Length > 0 ? Words("How to win", Localization.Tr(goal)) : null, Words("Tip", FillTip(_tip)), goal.Length > 0 ? null : Vx.Spring());
+        VBoxContainer col = Vx.Col(0f, _band, words);
+        MarginContainer pad = Vx.Pad(col, side, 0f, side, 52f);
+
+        var back = new PanelContainer { MouseFilter = MouseFilterEnum.Ignore };
+        back.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
+        back.Draw += () =>
+        {
+            var area = new Rect2(Vector2.Zero, back.Size);
+            back.DrawRect(area, Vx.A(Vx.Ink, 0.97f));
+            if (map is not null)
+            {
+                var preview = new Rect2(area.Size.X * 0.49f, 0f, area.Size.X * 0.51f, area.Size.Y);
+                VxPaint.Cover(back, map, preview);
+                Vx.GradientFill(back, preview, Vx.Ink, Vx.A(Vx.Ink, 0.45f));
+                Vx.GradientFill(back, preview, Vx.A(Vx.Ink, 0.02f), Vx.A(Vx.Ink, 0.94f), vertical: true);
+            }
+            back.DrawRect(new Rect2(0f, 0f, area.Size.X, Vx.L(4)), Vx.Blue);
+            back.DrawRect(new Rect2(0f, area.Size.Y - 1f, area.Size.X, 1f), Vx.Line);
+        };
+        back.AddChild(pad);
+        AddChild(Vx.Col(0f, Vx.Spring(), back, Vx.Spring()).At(0f, 0f, 0f, 0f));
+        _shownBlocks = _shownPercent = -1;
         ApplyProgress();
+    }
+
+    private static Control Mark(string name, float h) => new TextureRect
+    {
+        Texture = Vx.Svg(name, h), StretchMode = TextureRect.StretchModeEnum.KeepCentered, MouseFilter = MouseFilterEnum.Ignore, SizeFlagsVertical = SizeFlags.ShrinkCenter,
+    };
+
+    private static Control Words(string label, string text)
+    {
+        Label body = Vx.Data(text, Vx.Face.Body, 21f, Vx.ChipText, wrap: true);
+        body.VerticalAlignment = VerticalAlignment.Top;
+        body.CustomMinimumSize = new Vector2(0f, Vx.F(62));       // two lines, so nothing moves when a text is short
+        VBoxContainer c = Vx.Col(6f, Vx.T(label, Vx.Face.Display, 22f, Vx.Cyan), body);
+        c.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+        return c;
     }
 
     /// <summary>Update the progress bar and status text. <paramref name="fraction"/> is 0..1.
@@ -173,7 +233,7 @@ public sealed partial class LoadingScreen : Control
     /// position to wherever the bar is now and aims at the new target — so a stage that finishes early just
     /// hands a partial range to the next one cleanly, with no visual snap-back.
     /// </summary>
-    /// <param name="status">User-facing status line ("Loading map…", "Precaching weapon models…").</param>
+    /// <param name="status">User-facing status line ("Loading the map", "Loading weapons").</param>
     /// <param name="targetProgress">0..1 — where this stage WANTS to end up (the next stage will start here).</param>
     /// <param name="expectedSeconds">Best-guess duration. Tunes the curve so the bar paces itself; if the stage
     /// runs long, the bar slows but keeps creeping forward (never stalls — that's the asymptote).</param>
@@ -210,65 +270,14 @@ public sealed partial class LoadingScreen : Control
         }
     }
 
-    /// <summary>Set the map name displayed above the status text.</summary>
-    public void SetMapName(string mapName)
-    {
-        if (_mapLabel is not null && IsInsideTree())
-            _mapLabel.Text = string.IsNullOrWhiteSpace(mapName) ? "" : mapName;
-    }
-
     private void ApplyProgress()
     {
-        if (_bar is null || _statusLabel is null)
-            return;
-
-        // The bar fill width is a fraction of the viewport width
-        float viewWidth = GetViewportRect().Size.X;
-        _bar.OffsetRight = viewWidth * _progress;
-
-        _statusLabel.Text = _status;
-    }
-
-    private void LoadBackgroundImage()
-    {
-        VirtualFileSystem? vfs = MenuState.Vfs;
-        if (vfs is null)
-            return;
-
-        try
-        {
-            // DP scr_loadingscreen_picture "gfx/loading" + random variant selection
-            // We load the base image; multiple variants could be supported later via scr_loadingscreen_count
-            string baseName = "gfx/loading";
-            string? vpath = vfs.ResolveImage(baseName);
-            if (vpath is null)
-                return;
-
-            byte[] bytes = vfs.ReadBytes(vpath);
-            string ext = System.IO.Path.GetExtension(vpath).TrimStart('.').ToLowerInvariant();
-            Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : null;
-            if (img is null)
-            {
-                img = new Image();
-                Error err = ext switch
-                {
-                    "png" => img.LoadPngFromBuffer(bytes),
-                    "jpg" or "jpeg" => img.LoadJpgFromBuffer(bytes),
-                    _ => img.LoadTgaFromBuffer(bytes),
-                };
-                if (err != Error.Ok)
-                    return;
-            }
-            _background.Texture = ImageTexture.CreateFromImage(img);
-        }
-        catch (Exception ex)
-        {
-            GD.PrintErr($"[LoadingScreen] failed to load background: {ex.Message}");
-        }
-    }
-
-    private static void AddThemeColorOverride(Label label, string name, Color color)
-    {
-        label.AddThemeColorOverride(name, color);
+        if (_band is null) return;
+        // Redrawn only when something on it reads differently.
+        int blocks = Mathf.RoundToInt(_progress * Blocks), percent = Mathf.RoundToInt(_progress * 100f);
+        string status = Localization.Tr(_status);
+        if (blocks == _shownBlocks && percent == _shownPercent && status == _shownStatus) return;
+        (_shownBlocks, _shownPercent, _shownStatus) = (blocks, percent, status);
+        _band.QueueRedraw();
     }
 }

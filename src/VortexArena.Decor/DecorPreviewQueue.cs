@@ -44,6 +44,7 @@ public sealed class DecorPreviewQueue
         var doc = new VmapDocument();
         doc.Brushes.AddRange(_snapshot.Brushes);
         doc.Patches.AddRange(_snapshot.Patches);
+        doc.Meshes.AddRange(_snapshot.Meshes);
         doc.Entities.AddRange(_snapshot.Entities);
         if (_snapshot.Blocks.TotalBlockCount > 0)
         {

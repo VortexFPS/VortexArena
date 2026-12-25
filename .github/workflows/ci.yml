@@ -26,6 +26,12 @@ on:
     branches: [main]
   workflow_dispatch: {}
 
+# Cancel superseded runs on the same pull request so rapid pushes do not stack competing macos-latest
+# runner requests, while never cancelling push runs on main or release tags.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   DOTNET_NOLOGO: "1"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"

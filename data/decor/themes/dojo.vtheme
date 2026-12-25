@@ -372,11 +372,276 @@ theme "dojo" {
     sky "textures/skies/calm_sea"
   }
 
+  variant "ink" {
+    display_name "Alabaster and Ink"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.04
+    }
+    dirt_bias 0.65
+    wear_bias 0.65
+    greenery_bias 0.9
+    light_warmth 0.65
+    brightness 1.06
+    sun_color 1.088 0.966 0.858
+    sun_direction -0.41 0.31 0.86
+    ambient_color 0.214 0.232 0.27
+    fog_color 0.14 0.17 0.24
+    fog_density 0.00038
+    sky "textures/skies/calm_sea"
+    paint "courtyard" {
+      wall 0.66 0.65 0.63
+      dado 0.03 0.03 0.032
+      frame 0.56 0.55 0.53
+      metal 0.4 0.4 0.41
+      accent 0.5 0.02 0.015
+      light 1 1 1
+      floor 0.44 0.43 0.415
+      tile 0.03 0.03 0.033
+    }
+    paint "indigo_hall" {
+      wall 0.36 0.355 0.345
+      dado 0.05 0.05 0.052
+      frame 0.62 0.61 0.59
+      metal 0.4 0.4 0.41
+      accent 0.46 0.03 0.02
+      light 1 1 1
+      floor 0.2 0.198 0.195
+      tile 0.09 0.09 0.092
+    }
+    paint "tea_house" {
+      wall 0.05 0.051 0.055
+      dado 0.018 0.018 0.02
+      frame 0.6 0.59 0.57
+      metal 0.5 0.5 0.51
+      accent 0.6 0.59 0.56
+      light 1 1 1.02
+      floor 0.34 0.335 0.325
+      tile 0.04 0.04 0.043
+    }
+  }
+
+  variant "blossom" {
+    display_name "Blossom"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.04
+    }
+    dirt_bias 0.65
+    wear_bias 0.65
+    greenery_bias 0.9
+    light_warmth 0.65
+    brightness 1.06
+    sun_color 1.088 0.966 0.858
+    sun_direction -0.41 0.31 0.86
+    ambient_color 0.214 0.232 0.27
+    fog_color 0.14 0.17 0.24
+    fog_density 0.00038
+    sky "textures/skies/calm_sea"
+    paint "courtyard" {
+      wall 0.62 0.42 0.4
+      dado 0.06 0.028 0.032
+      frame 0.64 0.6 0.56
+      metal 0.6 0.38 0.2
+      accent 0.5 0.06 0.12
+      light 1.04 0.96 0.92
+      floor 0.38 0.33 0.3
+      tile 0.13 0.06 0.062
+    }
+    paint "indigo_hall" {
+      wall 0.36 0.15 0.16
+      dado 0.045 0.03 0.034
+      frame 0.58 0.52 0.48
+      metal 0.58 0.36 0.18
+      accent 0.62 0.42 0.3
+      light 1.02 0.92 0.86
+      floor 0.27 0.22 0.2
+      tile 0.1 0.05 0.052
+    }
+    paint "tea_house" {
+      wall 0.64 0.58 0.53
+      dado 0.2 0.07 0.08
+      frame 0.3 0.16 0.13
+      metal 0.6 0.38 0.2
+      accent 0.55 0.18 0.2
+      light 1.05 0.98 0.92
+      floor 0.36 0.3 0.27
+      tile 0.2 0.11 0.1
+    }
+  }
+
+  variant "malachite" {
+    display_name "Malachite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.04
+    }
+    dirt_bias 0.65
+    wear_bias 0.65
+    greenery_bias 0.9
+    light_warmth 0.65
+    brightness 1.06
+    sun_color 1.088 0.966 0.858
+    sun_direction -0.41 0.31 0.86
+    ambient_color 0.214 0.232 0.27
+    fog_color 0.14 0.17 0.24
+    fog_density 0.00038
+    sky "textures/skies/calm_sea"
+    paint "courtyard" {
+      wall 0.055 0.2 0.135
+      dado 0.018 0.05 0.038
+      frame 0.55 0.5 0.4
+      metal 0.66 0.4 0.11
+      accent 0.5 0.28 0.06
+      light 1.03 0.95 0.8
+      floor 0.3 0.28 0.22
+      tile 0.03 0.09 0.065
+    }
+    paint "indigo_hall" {
+      wall 0.19 0.28 0.2
+      dado 0.03 0.042 0.038
+      frame 0.5 0.46 0.37
+      metal 0.5 0.3 0.1
+      accent 0.45 0.08 0.03
+      light 0.98 1.02 0.86
+      floor 0.16 0.16 0.14
+      tile 0.08 0.1 0.085
+    }
+    paint "tea_house" {
+      wall 0.52 0.5 0.4
+      dado 0.03 0.13 0.085
+      frame 0.42 0.4 0.33
+      metal 0.66 0.4 0.11
+      accent 0.03 0.26 0.16
+      light 1.02 1 0.86
+      floor 0.34 0.31 0.24
+      tile 0.05 0.13 0.09
+    }
+  }
+
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.04
+    }
+    dirt_bias 0.65
+    wear_bias 0.65
+    greenery_bias 0.9
+    light_warmth 0.65
+    brightness 1.06
+    sun_color 1.088 0.966 0.858
+    sun_direction -0.41 0.31 0.86
+    ambient_color 0.214 0.232 0.27
+    fog_color 0.14 0.17 0.24
+    fog_density 0.00038
+    sky "textures/skies/calm_sea"
+    paint "courtyard" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+    paint "indigo_hall" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+    paint "tea_house" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+  }
+
+  variant "sage_linen" {
+    display_name "Sage and Linen"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.04
+    }
+    dirt_bias 0.65
+    wear_bias 0.65
+    greenery_bias 0.9
+    light_warmth 0.65
+    brightness 1.06
+    sun_color 1.088 0.966 0.858
+    sun_direction -0.41 0.31 0.86
+    ambient_color 0.214 0.232 0.27
+    fog_color 0.14 0.17 0.24
+    fog_density 0.00038
+    sky "textures/skies/calm_sea"
+    paint "courtyard" {
+      wall 0.6 0.57 0.48
+      dado 0.13 0.17 0.11
+      frame 0.33 0.33 0.27
+      metal 0.42 0.34 0.2
+      accent 0.2 0.32 0.13
+      light 1.02 1 0.88
+      floor 0.36 0.32 0.25
+      tile 0.17 0.19 0.14
+    }
+    paint "indigo_hall" {
+      wall 0.45 0.36 0.25
+      dado 0.1 0.06 0.035
+      frame 0.5 0.47 0.39
+      metal 0.46 0.36 0.2
+      accent 0.11 0.24 0.12
+      light 1.04 0.97 0.82
+      floor 0.24 0.16 0.095
+      tile 0.14 0.09 0.055
+    }
+    paint "tea_house" {
+      wall 0.31 0.38 0.27
+      dado 0.07 0.09 0.062
+      frame 0.55 0.53 0.45
+      metal 0.42 0.34 0.2
+      accent 0.6 0.32 0.08
+      light 0.98 1.03 0.86
+      floor 0.3 0.27 0.2
+      tile 0.13 0.15 0.105
+    }
+  }
+
   ground {
     rock 0.155 0.16 0.165
     soil 0.34 0.325 0.29
     cover 0.35
     grain 0.5
+  }
+
+  water {
+    body 0.022 0.095 0.065
+    clarity 0.8
   }
 
   district "courtyard" {

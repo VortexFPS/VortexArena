@@ -335,11 +335,13 @@ public static class QcLook
             if (e is InputEventMouseButton { ButtonIndex: MouseButton.Left } mb)
             {
                 s.Held = mb.Pressed;
+                if (mb.Pressed && c is not BaseButton { Disabled: true })
+                    MenuSounds.Click(c is Godot.Range ? "slide" : c is Godot.CheckBox or OptionButton ? "select" : "execute");
                 c.QueueRedraw();
             }
         };
         c.MouseExited += () => { s.Held = false; c.QueueRedraw(); };
-        c.MouseEntered += c.QueueRedraw;
+        c.MouseEntered += () => { if (c is not BaseButton { Disabled: true }) MenuSounds.Hover(); c.QueueRedraw(); };
         c.FocusEntered += c.QueueRedraw;
         c.FocusExited += c.QueueRedraw;
         return s;

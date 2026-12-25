@@ -60,7 +60,7 @@ public static partial class DecorSolver
         {
             if (clear < 92 || ctx.Theme.KitRules.FirstOrDefault(r => r.TargetClass == DecorTargetClass.CeilingCenter && HasLampPlan(ctx, r)) is not { } rule) return null;
             // A light panel is a long rectangle. Every other flat fitting is round.
-            float radius = DecorKitGeometry.LampRadius(ctx.Theme.Id, LampForm.Flush), broad = DecorKitGeometry.LampIsPanel(ctx.Theme.Id) ? 23 : radius;
+            float radius = DecorKitGeometry.LampRadius(ctx.Theme.LampStyle, LampForm.Flush), broad = DecorKitGeometry.LampIsPanel(ctx.Theme.LampStyle) ? 23 : radius;
             // Stand in the middle of the passage, or where the ceiling between its ribs and beams is even.
             var middle = Centred(ground + Vector3.UnitZ * (clear - 12));
             var along = Run(middle);
@@ -82,7 +82,7 @@ public static partial class DecorSolver
                 }
                 if (!even || DecorFairnessChecker.Crowds(map, seat.At - new Vector3(radius, radius, 20), seat.At + new Vector3(radius, radius, 0))) continue;
                 if (Put(ctx, rule, run, seat.At, -seat.Up, clear, "ceiling_pendant", (material, grade, _) =>
-                    DecorKitGeometry.GenerateLamp(ctx.Theme.Id, LampForm.Flush, seat.At, along, 0, material, grade, seat.Up)) is { } lamp) return lamp;
+                    DecorKitGeometry.GenerateLamp(ctx.Theme.LampStyle, LampForm.Flush, seat.At, along, 0, material, grade, seat.Up)) is { } lamp) return lamp;
             }
             return null;
         }
@@ -130,7 +130,7 @@ public static partial class DecorSolver
             if (host.Piece is { } h && sampler.HasBacking(wall.At + across * host.Off, wall.Normal, 1.5f) && !Crowds(wall.At + across * host.Off, wall.Normal))
                 wall.At += across * host.Off + wall.Normal * (host.Pier ? h.Mesh.Vertices.Max(v => Vector3.Dot(v - wall.At, wall.Normal)) - .4f : 1.2f);
             return Put(ctx, rule, run, wall.At, wall.Normal, height, rule.ProfileOrModuleId, (material, grade, seed) =>
-                DecorKitGeometry.GenerateWallLamp(rule.ProfileOrModuleId, ctx.Theme.Id, wall.At, wall.Normal, .85f, false, material, grade, seed));
+                DecorKitGeometry.GenerateWallLamp(rule.ProfileOrModuleId, ctx.Theme.LampStyle, wall.At, wall.Normal, .85f, false, material, grade, seed));
         }
 
         // A wall lamp reaches some 20 units into the room and hangs from 24 below to 18 above its plate.

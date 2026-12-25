@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
 using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Decor;
 using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Loaders;
+using VortexArena.Game.Vmap;
 
 namespace VortexArena.Game.Decor;
 
@@ -43,6 +45,11 @@ public sealed partial class DecorRenderer
         public readonly Dictionary<int, ShaderMaterial> ResolvedSurfaces = new();
         public readonly Dictionary<(int BrushId, int FaceIndex), ShaderMaterial> ResolvedFaces = new();
         public readonly Dictionary<string, DecorSolvedPiece> PiecesById = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Faces of the map that lie wholly behind an opaque skin.</summary>
+        public readonly HashSet<(int BrushId, int FaceIndex)> SkinnedFaces = new();
+        public readonly List<SunReceiver> Sunlit = new();
+        public CancellationTokenSource? Shading;
     }
 
     // The picture every method below and in the other parts of this class works on. It is the one on screen,
@@ -78,6 +85,7 @@ public sealed partial class DecorRenderer
     private Dictionary<int, ShaderMaterial> _resolvedSurfaceMaterials => _picture.ResolvedSurfaces;
     private Dictionary<(int BrushId, int FaceIndex), ShaderMaterial> _resolvedFaceMaterials => _picture.ResolvedFaces;
     private Dictionary<string, DecorSolvedPiece> _piecesById => _picture.PiecesById;
+    private HashSet<(int BrushId, int FaceIndex)> _skinnedFaces => _picture.SkinnedFaces;
 
     private sealed class Build(Picture picture, IEnumerator<bool> steps)
     {
@@ -181,6 +189,9 @@ public sealed partial class DecorRenderer
         if (Enhanced || next.MapLighting.Path == LightingPath.Enhanced)
             RestoreAtmosphere();
         Replace(next);
+        StyleLiquids();
+        // The faces behind the skins would be shaded only to be painted over.
+        VmapMapBuilder.CoverFaces(_skinnedFaces, visible: ShowsMapBehindSkins);
         if (_mutatedWhileBuilding.Count > 0)
         {
             var taintedRooms = new HashSet<int>();
@@ -219,6 +230,7 @@ public sealed partial class DecorRenderer
 
     private void Discard(Picture picture)
     {
+        picture.Shading?.Cancel();
         foreach (var root in (ReadOnlySpan<Node3D?>)[picture.PiecesRoot, picture.SurfacesRoot, picture.LightsRoot, picture.Scatter?.Node])
         {
             if (root is null || !GodotObject.IsInstanceValid(root)) continue;

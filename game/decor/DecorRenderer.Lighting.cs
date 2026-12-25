@@ -28,8 +28,38 @@ public sealed partial class DecorRenderer
             sites[i] = new Vector4(v.X,v.Y,v.Z,site.Extents.X);
         }
         _surroundings = (texture,sites,n);
-        foreach (var mat in _surfaceMaterials) ReflectSurroundings(mat);
         GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
+    }
+
+    // Only the screen-space mirror of High needs the engine's own ambient pass.
+    private bool OwnAmbient => Enhanced && EnhancedShadows.Forward && _mapLighting.Quality <= 1;
+
+    /// <summary>The engine's constant light, for surfaces that leave it out and add it themselves.</summary>
+    private Vector3 AmbientLight()
+    {
+        if (_targetEnv is not { AmbientLightSource: Godot.Environment.AmbientSource.Color } env) return Vector3.Zero;
+        var c = env.AmbientLightColor.SrgbToLinear();
+        return new Vector3(c.R,c.G,c.B)*env.AmbientLightEnergy;
+    }
+
+    private void PassAmbient()
+    {
+        if (!OwnAmbient) return;
+        var light = AmbientLight();
+        foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("own_ambient_light", light);
+    }
+
+    /// <summary>Tells a surface how this map's lighting reaches it.</summary>
+    private void LightSurface(ShaderMaterial mat)
+    {
+        ReflectSurroundings(mat);
+        if (!Enhanced || !EnhancedShadows.Forward || _lightingConfig.PreserveOriginalMapLights) return;
+        // Fast: with every light in the bake there is no highlight for the grain of a surface to move,
+        // and the room is not mirrored in it.
+        if (!MirrorsRooms(_mapLighting)) mat.SetShaderParameter("baked_light", _mapLighting.Shadows == 0);
+        if (!OwnAmbient) return;
+        mat.SetShaderParameter("own_ambient", true);
+        mat.SetShaderParameter("own_ambient_light", AmbientLight());
     }
 
     private void ReflectSurroundings(ShaderMaterial mat)
@@ -103,7 +133,7 @@ public sealed partial class DecorRenderer
 
     private void LightMachinery(DecorRoomLight.TaskLight lamp)
     {
-        Color tint = _solution?.ThemeId switch
+        Color tint = _solution?.Joinery switch
         {
             "sun_temple" or "deco_tower" => new(1,.81f,.51f),
             "stone_keep" or "infernal" => new(1,.48f,.21f),
@@ -119,10 +149,10 @@ public sealed partial class DecorRenderer
             SpotRange = Math.Clamp(origin.DistanceTo(target)*2.42f,420,800),
             SpotAngle = 36, SpotAngleAttenuation = .86f, SpotAttenuation = .11f,
             ShadowEnabled = true, ShadowNormalBias = .6f, ShadowBias = .037f,
-            ShadowBlur = 1.37f, LightSize = 3
+            ShadowBlur = 1.37f, LightSize = _mapLighting.Quality > 1 ? 3 : 0
         };
         if (EnhancedShadows.Forward && _mapLighting.Quality >= 1 &&
-            _solution?.ThemeId is "brassworks" or "installation" or "sun_temple" or "deco_tower")
+            _solution?.Joinery is "brassworks" or "installation" or "sun_temple" or "deco_tower")
         {
             var aperture=WorkLightMask();
             light.LightProjector=aperture;
@@ -134,7 +164,7 @@ public sealed partial class DecorRenderer
         }
         _lightsRoot!.AddChild(light);
         light.LookAt(target,Vector3.Up);
-        if (_solution?.ThemeId is "brassworks" or "stone_keep" or "infernal")
+        if (_solution?.Joinery is "brassworks" or "stone_keep" or "infernal")
         {
             foreach (var casing in _solution.Pieces)
             {
@@ -142,7 +172,7 @@ public sealed partial class DecorRenderer
                     System.Numerics.Vector3.DistanceSquared((casing.BoundsMin+casing.BoundsMax)*.5f,lamp.Target) > .01f) continue;
                 var outwards = Coords.ToGodot(casing.AnchorNormal).Normalized();
                 var axis = (Vector3.Up+outwards*.57f+outwards.Cross(Vector3.Up)*.42f).Normalized();
-                var vapour = _solution.ThemeId == "brassworks" ? new Vector3(.65f,.81f,.92f) : new Vector3(.71f,.24f,.061f);
+                var vapour = _solution.Joinery == "brassworks" ? new Vector3(.65f,.81f,.92f) : new Vector3(.71f,.24f,.061f);
                 LocalAir(target + outwards*6, axis, 49, 138, vapour,.024f);
                 break;
             }
@@ -152,7 +182,7 @@ public sealed partial class DecorRenderer
 
     private bool ProjectWindow(DecorWindowCast cast, IReadOnlyList<DecorSkinBatch> skins)
     {
-        bool volcanic = _solution?.ThemeId is "infernal", highland = _solution?.ThemeId is "stone_keep" or "elder_runic";
+        bool volcanic = _solution?.Joinery is "infernal", highland = _solution?.Joinery is "stone_keep" or "elder_runic";
         if (!EnhancedShadows.Forward ||
             LoadSurface(cast.Foliage ? "conservatory" : volcanic ? "caldera" : highland ? Valley : "vespers") is not { } image)
             return false;

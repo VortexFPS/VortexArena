@@ -127,6 +127,10 @@ public sealed class BoundedGateTracer : ITraceService
         return _staticOnly.PointContents(point);
     }
 
+    /// <summary>Lock-free static-world PointContents query (e.g. audio underwater filter) that never stalls
+    /// on the server simulation gate when the worker is mid-tick.</summary>
+    public int PointContentsWorldOnly(Vector3 point) => _staticOnly.PointContents(point);
+
     /// <summary>Try to acquire the sim gate under the per-trace timeout AND the per-frame wait budget.
     /// Charges the actual wall time waited (success or not) against the frame budget; once blown, later
     /// calls use a zero timeout — free-gate and reentrant-owner acquisitions still succeed instantly.</summary>

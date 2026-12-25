@@ -23,6 +23,7 @@ public partial class NetGame
     private VmapDocument? _lightingDoc;
     private (int Geometry, uint Session, uint Blocks, uint Decor, int Blend, bool Lit) _lightingRevision;
     private CancellationTokenSource? _cancelLighting;
+    private VmapDocumentSnapshot.IncrementalCapture? _lightingCapture;
     private Task<(VmapLightmapAtlas? Atlas, CompiledLight? Compiler, string Hash, string Message)>? _lightingJob;
     private CompiledLight? _editorCompiler;
     private VmapBakedCache? _openingCompilerCache;
@@ -88,8 +89,10 @@ public partial class NetGame
         _cancelLighting?.Cancel();
         _cancelLighting?.Dispose();
         _cancelLighting = null;
+        _lightingCapture = null;
         _lightingJob = null;
         _snapshotAt = 0;
+        Vmap.VmapMapBuilder.CancelRecolor();
         _lightingDoc = null;
         _mapAtlas = null;
         _previewHash = null;
@@ -123,12 +126,24 @@ public partial class NetGame
                     _cancelLighting?.Cancel();
                     _cancelLighting?.Dispose();
                     _cancelLighting = null;
+                    _lightingCapture = null;
                     _lightingJob = null;
                     _snapshotAt = Godot.Time.GetTicksMsec() + 400;
                 }
             }
-            if (_snapshotAt != 0 && Godot.Time.GetTicksMsec() >= _snapshotAt)
+            if (_lightingCapture is not null)
+            {
+                if (_lightingCapture.Step())
+                {
+                    VmapDocumentSnapshot snap = _lightingCapture.Result!;
+                    _lightingCapture = null;
+                    LaunchMapLightingJob(doc, snap);
+                }
+            }
+            else if (_snapshotAt != 0 && Godot.Time.GetTicksMsec() >= _snapshotAt)
+            {
                 StartMapLightingJob(doc);
+            }
             if (_lightingJob is { IsCompleted: true } done)
             {
                 var result = done.GetAwaiter().GetResult();
@@ -186,6 +201,7 @@ public partial class NetGame
             EditorLightBake.End();
             EditorLightBake.ClearFinished();
             EditorLightBake.TakeFinishedAtlas();
+            Vmap.VmapMapBuilder.CancelRecolor();
             // A finished bake outlives a style that brings its own lights: removing the style shows it again.
             if (!sameMap)
                 EditorLightBake.CacheReset();
@@ -226,6 +242,22 @@ public partial class NetGame
     private void StartMapLightingJob(VmapDocument doc)
     {
         _snapshotAt = 0;
+        if (doc.Brushes.Count >= VmapDocumentSnapshot.IncrementalCaptureThreshold)
+        {
+            _lightingCapture = new VmapDocumentSnapshot.IncrementalCapture(doc);
+            if (_lightingCapture.Step())
+            {
+                VmapDocumentSnapshot snap = _lightingCapture.Result!;
+                _lightingCapture = null;
+                LaunchMapLightingJob(doc, snap);
+            }
+            return;
+        }
+        LaunchMapLightingJob(doc, VmapDocumentSnapshot.Capture(doc));
+    }
+
+    private void LaunchMapLightingJob(VmapDocument doc, VmapDocumentSnapshot docSnapshot)
+    {
         _decorEditedSincePreview = false;
         var settings = _lighting;
         bool force = _ignoreLightCache;
@@ -234,7 +266,6 @@ public partial class NetGame
         string? diskHash = ReferenceEquals(doc, _preloadedEditorDoc) ? _beforeCollisionHash : null;
         string? loadedHash = _afterCollisionHash;
         var packaged = _openingCompilerCache;
-        string snapshot = VmapText.Write(doc);
         _cancelLighting = new();
         var token = _cancelLighting.Token;
         Log.Info($"[MapLighting] {settings.Path} preview at {settings.Luxel} units");
@@ -243,7 +274,8 @@ public partial class NetGame
             try
             {
                 token.ThrowIfCancellationRequested();
-                var copy = VmapText.Read(snapshot);
+                VmapDocument copy = docSnapshot.Hydrate(token);
+                token.ThrowIfCancellationRequested();
                 string current = VmapBuildCache.ComputeDocumentHash(copy);
                 string hash = diskHash != null && current == loadedHash ? diskHash : current;
                 VmapBakedCache? cached = null;
@@ -371,7 +403,7 @@ public partial class NetGame
             MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy) return;
         var sun = GetNodeOrNull<DirectionalLight3D>("Sun");
         if (sun != null && _hasRuntimeAtlas)
-            sun.LightCullMask &= ~EditorLighting.WorldLayerMask;
+            sun.LightCullMask &= ~EditorLighting.WorldLayers;
         // Players and items stand in the same sun as the lightmaps.
         if (sun != null && _hasRuntimeAtlas && SkyBake.Of(_vmapDoc)?.Sun is { } lamp)
         {
@@ -396,7 +428,7 @@ public partial class NetGame
                 OmniRange = Math.Clamp(MathF.Sqrt(e.Photons) * .36f, 48, 1200),
                 OmniAttenuation = 1.65f, ShadowEnabled = shadow,
                 // Lights outside the shadow budget illuminate models only.
-                LightCullMask = shadow ? 0xFFFFFu : 0xFFFFFu & ~EditorLighting.WorldLayerMask,
+                LightCullMask = shadow ? 0xFFFFFu : 0xFFFFFu & ~EditorLighting.WorldLayers,
                 DistanceFadeEnabled = true, DistanceFadeBegin = 1800, DistanceFadeLength = 600,
             };
             if (shadow) EnhancedShadows.Local(light, settings);

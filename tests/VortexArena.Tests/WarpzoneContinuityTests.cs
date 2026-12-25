@@ -366,10 +366,15 @@ public class WarpzoneContinuityTests
         Assert.True(texelsPerUnitX >= screenPxPerUnit * 0.95f,
             $"Blur detected at offset={lateralOffset}, dist={planeDist}: {texelsPerUnitX:F2} tex/u vs {screenPxPerUnit:F2} px/u (size={result.TargetWidth}x{result.TargetHeight})");
 
-        // Flat-floor 45/60 deg views should use a non-square viewport to avoid rendering wasted vertical pixels.
+        // Oblique views with tight off-axis frustums center on the portal aperture and stay compact instead
+        // of inflating horizontally to a huge symmetric cone.
         if (lateralOffset >= 300f)
-            Assert.True(result.TargetWidth > result.TargetHeight,
-                $"Expected wide viewport for lateral oblique view, got {result.TargetWidth}x{result.TargetHeight}");
+        {
+            Assert.True(MathF.Abs(result.FrustumCenterX) >= lateralOffset * 0.8f,
+                $"Expected off-axis FrustumCenterX near {lateralOffset}, got {result.FrustumCenterX:F1}");
+            Assert.True(result.TargetWidth <= 1024,
+                $"Expected compact off-axis width at offset={lateralOffset}, got {result.TargetWidth}x{result.TargetHeight}");
+        }
     }
 
     [Theory]

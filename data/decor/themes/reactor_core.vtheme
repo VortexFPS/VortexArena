@@ -1,0 +1,1208 @@
+// vtheme 1
+theme "reactor_core" {
+  display_name "Reactor Core"
+  version 1
+  category Industrial
+  asset_source ShippedOnly
+  description "Poured concrete, hazard yellow and a green glow behind the plugs of the reactor lid."
+  tags "nuclear" "concrete" "hazard" "yellow" "green" "turbine"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/trak5x/floor/floor_floor2a"
+      tex_scale 1
+      grade {
+        tint 0.99 1.002 1.01
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.809
+      }
+      layer {
+        texture "textures/exx/base/base_metal06rust"
+        channel Rust
+        blend Vertex
+        strength 0.42
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.05 0.78 0.58
+          hue_shift 0
+          saturation 1.12
+          contrast 1.12
+          brightness 0.9
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Grime
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.8
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.64 0.6 0.54
+          hue_shift 0
+          saturation 0.75
+          contrast 1.15
+          brightness 0.8
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/ex2x/trim/trim_warn1"
+      tex_scale 1
+      grade {
+        tint 0.996 1.002 0.996
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.862
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Grime
+        blend Multiply
+        strength 0.3
+        contrast 1.2
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.76 0.74 0.7
+          hue_shift 0
+          saturation 0.6
+          contrast 1.1
+          brightness 0.86
+        }
+      }
+    }
+    role WallLower {
+      base_texture "textures/trak4x/base/base_concrete5a"
+      tex_scale 1
+      grade {
+        tint 1.244 0.979 0.486
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.99
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust1"
+        channel Rust
+        blend Vertex
+        strength 0.48
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 56
+        grade {
+          tint 1.08 0.76 0.54
+          hue_shift 0
+          saturation 1.15
+          contrast 1.12
+          brightness 0.88
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.38
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 40
+        grade {
+          tint 0.62 0.58 0.52
+          hue_shift 0
+          saturation 0.75
+          contrast 1.1
+          brightness 0.8
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/narmorx/base/concrete02"
+      tex_scale 1
+      grade {
+        tint 1.001 1.001 0.981
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.037
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Rust
+        blend Vertex
+        strength 0.38
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 112
+        grade {
+          tint 1.06 0.78 0.58
+          hue_shift 0
+          saturation 1.1
+          contrast 1.12
+          brightness 0.9
+        }
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.34
+        contrast 1.25
+        scale 1.3
+        height_min 48
+        height_max 224
+        grade {
+          tint 0.68 0.66 0.64
+          hue_shift 0
+          saturation 0.55
+          contrast 1.18
+          brightness 0.82
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/narmorx/base/concrete04"
+      tex_scale 1
+      grade {
+        tint 1.001 1.001 0.981
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.037
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.44
+        contrast 1.3
+        scale 1.4
+        height_min 96
+        height_max 320
+        grade {
+          tint 0.64 0.62 0.6
+          hue_shift 0
+          saturation 0.5
+          contrast 1.15
+          brightness 0.82
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak5x/panel/panel_ceil1a"
+      tex_scale 1
+      grade {
+        tint 1.001 1.001 0.981
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.037
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.42
+        contrast 1.25
+        scale 1.3
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.62 0.6 0.6
+          hue_shift 0
+          saturation 0.45
+          contrast 1.15
+          brightness 0.8
+        }
+      }
+    }
+    role Pillar {
+      base_texture "textures/metaltechx/wall/alu_base"
+      tex_scale 1
+      grade {
+        tint 0.989 1.001 1.019
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.758
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust1a"
+        channel Rust
+        blend Vertex
+        strength 0.44
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 128
+        grade {
+          tint 1.06 0.74 0.52
+          hue_shift 0
+          saturation 1.15
+          contrast 1.12
+          brightness 0.88
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/trak5x/base/base_base1c"
+      tex_scale 1
+      grade {
+        tint 0.989 1.001 1.019
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.758
+      }
+    }
+    role StairTread {
+      base_texture "textures/phillipk1x/floors/pk01_gra_floor01"
+      tex_scale 1.2
+      grade {
+        tint 0.99 1.002 1.01
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.809
+      }
+      layer {
+        texture "textures/exx/base/base_metal07rust"
+        channel Rust
+        blend Vertex
+        strength 0.34
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.04 0.74 0.52
+          hue_shift 0
+          saturation 1.1
+          contrast 1.1
+          brightness 0.9
+        }
+      }
+    }
+    role StairRiser {
+      base_texture "textures/trak5x/trim/trim_stair1a"
+      tex_scale 1
+      grade {
+        tint 0.996 1.002 0.996
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.862
+      }
+    }
+    role Ramp {
+      base_texture "textures/trak5x/floor/floor_floor1a"
+      tex_scale 1
+      grade {
+        tint 0.99 1.002 1.01
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.809
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Wear
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.02 0.8 0.6
+          hue_shift 0
+          saturation 1.05
+          contrast 1.12
+          brightness 0.92
+        }
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/phillipk1x/trim/pk01_door01a"
+      tex_scale 1
+      grade {
+        tint 0.989 1.001 1.019
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.758
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust1"
+        channel Rust
+        blend Vertex
+        strength 0.32
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 80
+        grade {
+          tint 1.08 0.74 0.5
+          hue_shift 0
+          saturation 1.12
+          contrast 1.12
+          brightness 0.88
+        }
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/trak6x/trim/trim_trim2"
+      tex_scale 1
+      grade {
+        tint 0.989 1.001 1.019
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.758
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/trak5x/misc/misc_glass"
+      tex_scale 1
+      grade {
+        tint 0.986 1.007 0.969
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/trak5x/trim/trim_basictrim1a"
+      tex_scale 1
+      grade {
+        tint 0.989 1.001 1.019
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.758
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/trak5x/base/base_pipe1a"
+      tex_scale 1
+      grade {
+        tint 0.986 1.002 1.019
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.987
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust2"
+        channel Rust
+        blend Vertex
+        strength 0.36
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.08 0.72 0.48
+          hue_shift 0
+          saturation 1.15
+          contrast 1.12
+          brightness 0.9
+        }
+      }
+    }
+    role Detail {
+      base_texture "textures/trak5x/panel/panel_crate1a"
+      tex_scale 1
+      grade {
+        tint 0.553 1.168 0.655
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.122
+      }
+    }
+  }
+
+  variant "criticality" {
+    display_name "Criticality"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.7
+    wear_bias 0.7
+    greenery_bias 0.05
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.06 0.96 0.8
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.225 0.215 0.2
+    fog_color 0.17 0.15 0.11
+    fog_density 0.0005
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "moonlit" {
+    display_name "Moonlit"
+    grade {
+      tint 0.84 0.9 1.06
+      hue_shift 0
+      saturation 0.92
+      contrast 1.05
+      brightness 0.96
+    }
+    dirt_bias 0.9
+    wear_bias 0.9
+    greenery_bias 1
+    light_warmth -0.4
+    brightness 0.92
+    sun_color 0.58 0.68 0.92
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.195 0.24
+    fog_color 0.05 0.07 0.12
+    fog_density 0.0005
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "worn" {
+    display_name "Worn"
+    grade {
+      tint 0.98 0.95 0.9
+      hue_shift 0
+      saturation 0.84
+      contrast 1.08
+      brightness 0.94
+    }
+    dirt_bias 1.9
+    wear_bias 2.1
+    greenery_bias 0.9
+    light_warmth 0.1
+    brightness 0.94
+    sun_color 0.96 0.88 0.78
+    sun_direction 0.49 -0.39 0.78
+    ambient_color 0.2 0.19 0.185
+    fog_color 0.13 0.12 0.1
+    fog_density 0.0006
+    sky "textures/skies/polluted_earth"
+  }
+
+  variant "graphite" {
+    display_name "Graphite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.7
+    wear_bias 0.7
+    greenery_bias 0.05
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.06 0.96 0.8
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.225 0.215 0.2
+    fog_color 0.17 0.15 0.11
+    fog_density 0.0005
+    sky "textures/skies/distant_sunset"
+    paint "containment" {
+      wall 0.095 0.1 0.108
+      dado 0.028 0.03 0.034
+      frame 0.5 0.51 0.52
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.95 0.98 1.04
+      floor 0.085 0.09 0.098
+      tile 0.13 0.135 0.143
+    }
+    paint "control_room" {
+      wall 0.2 0.208 0.22
+      dado 0.03 0.032 0.036
+      frame 0.42 0.43 0.44
+      metal 0.5 0.51 0.53
+      accent 0.62 0.62 0.6
+      light 0.9 0.97 1.1
+      floor 0.06 0.063 0.07
+      tile 0.1 0.104 0.112
+    }
+    paint "turbine_hall" {
+      wall 0.44 0.45 0.46
+      dado 0.045 0.048 0.054
+      frame 0.07 0.074 0.08
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.97 0.99 1.02
+      floor 0.16 0.165 0.172
+      tile 0.06 0.062 0.067
+    }
+  }
+
+  variant "signal" {
+    display_name "Signal Orange"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.7
+    wear_bias 0.7
+    greenery_bias 0.05
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.06 0.96 0.8
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.225 0.215 0.2
+    fog_color 0.17 0.15 0.11
+    fog_density 0.0005
+    sky "textures/skies/distant_sunset"
+    paint "containment" {
+      wall 0.6 0.61 0.61
+      dado 0.42 0.12 0.015
+      frame 0.11 0.12 0.135
+      metal 0.42 0.44 0.46
+      accent 0.8 0.24 0.015
+      light 0.97 1 1.05
+      floor 0.16 0.17 0.185
+      tile 0.09 0.097 0.11
+    }
+    paint "control_room" {
+      wall 0.2 0.225 0.25
+      dado 0.03 0.07 0.16
+      frame 0.5 0.51 0.52
+      metal 0.42 0.44 0.46
+      accent 0.03 0.26 0.62
+      light 0.88 0.98 1.16
+      floor 0.1 0.108 0.12
+      tile 0.06 0.07 0.095
+    }
+    paint "turbine_hall" {
+      wall 0.55 0.56 0.54
+      dado 0.06 0.066 0.075
+      frame 0.14 0.145 0.155
+      metal 0.42 0.44 0.46
+      accent 0.78 0.5 0.02
+      light 0.98 1 1.02
+      floor 0.14 0.145 0.15
+      tile 0.2 0.2 0.195
+    }
+  }
+
+  variant "ember_ash" {
+    display_name "Ember and Ash"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.7
+    wear_bias 0.7
+    greenery_bias 0.05
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.06 0.96 0.8
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.225 0.215 0.2
+    fog_color 0.17 0.15 0.11
+    fog_density 0.0005
+    sky "textures/skies/distant_sunset"
+    paint "containment" {
+      wall 0.19 0.16 0.145
+      dado 0.035 0.029 0.027
+      frame 0.09 0.08 0.076
+      metal 0.42 0.2 0.06
+      accent 0.75 0.2 0.015
+      light 1.04 0.85 0.62
+      floor 0.095 0.084 0.08
+      tile 0.062 0.055 0.053
+    }
+    paint "control_room" {
+      wall 0.4 0.345 0.29
+      dado 0.05 0.04 0.037
+      frame 0.1 0.09 0.085
+      metal 0.44 0.23 0.08
+      accent 0.6 0.11 0.015
+      light 1.04 0.9 0.72
+      floor 0.2 0.175 0.155
+      tile 0.09 0.07 0.062
+    }
+    paint "turbine_hall" {
+      wall 0.36 0.135 0.05
+      dado 0.042 0.03 0.027
+      frame 0.12 0.105 0.1
+      metal 0.46 0.22 0.06
+      accent 0.78 0.36 0.03
+      light 1.02 0.86 0.66
+      floor 0.13 0.11 0.1
+      tile 0.07 0.052 0.046
+    }
+  }
+
+  variant "ice_slate" {
+    display_name "Ice and Slate"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.7
+    wear_bias 0.7
+    greenery_bias 0.05
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.06 0.96 0.8
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.225 0.215 0.2
+    fog_color 0.17 0.15 0.11
+    fog_density 0.0005
+    sky "textures/skies/distant_sunset"
+    paint "containment" {
+      wall 0.5 0.55 0.58
+      dado 0.05 0.085 0.13
+      frame 0.2 0.24 0.28
+      metal 0.42 0.46 0.5
+      accent 0.03 0.3 0.5
+      light 0.88 1 1.14
+      floor 0.2 0.23 0.26
+      tile 0.12 0.15 0.185
+    }
+    paint "control_room" {
+      wall 0.34 0.38 0.41
+      dado 0.045 0.055 0.07
+      frame 0.14 0.165 0.19
+      metal 0.46 0.48 0.5
+      accent 0.62 0.2 0.03
+      light 0.93 1 1.08
+      floor 0.14 0.155 0.175
+      tile 0.085 0.1 0.12
+    }
+    paint "turbine_hall" {
+      wall 0.2 0.32 0.4
+      dado 0.03 0.055 0.085
+      frame 0.52 0.56 0.58
+      metal 0.4 0.45 0.5
+      accent 0.1 0.5 0.58
+      light 0.82 1 1.18
+      floor 0.3 0.34 0.37
+      tile 0.1 0.15 0.19
+    }
+  }
+
+  variant "malachite" {
+    display_name "Malachite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.7
+    wear_bias 0.7
+    greenery_bias 0.05
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.06 0.96 0.8
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.225 0.215 0.2
+    fog_color 0.17 0.15 0.11
+    fog_density 0.0005
+    sky "textures/skies/distant_sunset"
+    paint "containment" {
+      wall 0.055 0.2 0.135
+      dado 0.018 0.05 0.038
+      frame 0.55 0.5 0.4
+      metal 0.66 0.4 0.11
+      accent 0.5 0.28 0.06
+      light 1.03 0.95 0.8
+      floor 0.3 0.28 0.22
+      tile 0.03 0.09 0.065
+    }
+    paint "control_room" {
+      wall 0.19 0.28 0.2
+      dado 0.03 0.042 0.038
+      frame 0.5 0.46 0.37
+      metal 0.5 0.3 0.1
+      accent 0.45 0.08 0.03
+      light 0.98 1.02 0.86
+      floor 0.16 0.16 0.14
+      tile 0.08 0.1 0.085
+    }
+    paint "turbine_hall" {
+      wall 0.52 0.5 0.4
+      dado 0.03 0.13 0.085
+      frame 0.42 0.4 0.33
+      metal 0.66 0.4 0.11
+      accent 0.03 0.26 0.16
+      light 1.02 1 0.86
+      floor 0.34 0.31 0.24
+      tile 0.05 0.13 0.09
+    }
+  }
+
+  ground {
+    rock 0.23 0.23 0.225
+    soil 0.16 0.16 0.15
+    cover 0.4
+    grain 0.6
+  }
+
+  water {
+    body 0.012 0.17 0.12
+    clarity 1.3
+  }
+
+  craft {
+    like "foundry"
+    lamps "foundry"
+    crest "reactor_ring"
+    walls Slate
+    floors Alloy
+  }
+
+  district "containment" {
+    display_name "Containment"
+    wall 0.4 0.4 0.385
+    dado 0.48 0.32 0.022
+    frame 0.09 0.092 0.095
+    metal 0.32 0.33 0.34
+    accent 0.1 0.7 0.2
+    light 0.98 1.02 0.95
+    bays 1
+    motif 0
+    paving Plate
+    floor 0.13 0.133 0.135
+    tile 0.18 0.182 0.18
+    soffit Panel
+  }
+
+  district "turbine_hall" {
+    display_name "Turbine Hall"
+    wall 0.07 0.235 0.2
+    dado 0.5 0.34 0.025
+    frame 0.12 0.125 0.125
+    metal 0.4 0.4 0.39
+    accent 0.75 0.46 0.02
+    light 1 1.01 0.95
+    bays 1.1
+    motif 1
+    paving Checker
+    floor 0.17 0.175 0.17
+    tile 0.1 0.105 0.103
+    soffit Panel
+  }
+
+  district "control_room" {
+    display_name "Control Room"
+    wall 0.24 0.52 0.41
+    dado 0.6 0.52 0.36
+    frame 0.16 0.16 0.15
+    metal 0.42 0.42 0.41
+    accent 0.6 0.06 0.02
+    light 1.01 1.01 0.95
+    bays 0.9
+    motif 2
+    paving Hex
+    floor 0.26 0.26 0.24
+    tile 0.12 0.15 0.15
+    soffit Panel
+  }
+
+  kit {
+    rule "reactor_core_order_plate" {
+      kind Module
+      target WallField
+      profile "order_plate"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 204
+      height 44
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Riveted plates give every wall one order."
+    }
+    rule "reactor_core_heat_sink" {
+      kind Module
+      target Panel
+      profile "heat_sink"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 7.5
+      width 120
+      height 144
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.26 0.05
+      reason "Ribbed cooling fins fill the machine bays."
+    }
+    rule "reactor_core_service_bay" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
+    rule "reactor_core_skirting_heavy" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role WallLower
+      secondary_role Trim
+      relief_depth 7
+      width 18
+      height 18
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A heavy plinth grounds the walls."
+    }
+    rule "reactor_core_cornice_stepped" {
+      kind Sweep
+      target WallHead
+      profile "cornice_stepped"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 12
+      width 18
+      height 18
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A stepped cornice finishes the wall below the ceiling."
+    }
+    rule "reactor_core_pipe_twin" {
+      kind Sweep
+      target WallHead
+      profile "pipe_twin"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 14
+      width 18
+      height 20
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 104
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Paired service pipes follow the walls."
+    }
+    rule "reactor_core_pipe_single" {
+      kind Sweep
+      target CornerEdge
+      profile "pipe_single"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 6
+      width 12
+      height 12
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A single service pipe follows the walls."
+    }
+    rule "reactor_core_rail_bar" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role FloorTrim
+      relief_depth 5
+      width 8
+      height 30
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "A plain rail guards the open edges."
+    }
+    rule "reactor_core_industrial_frame" {
+      kind Module
+      target Doorway
+      profile "industrial_frame"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Bolted steel frames mark the passages."
+    }
+    rule "reactor_core_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "reactor_core_pillar_tech_brace" {
+      kind Module
+      target Pillar
+      profile "pillar_tech_brace"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Clamped braces dress the free-standing columns."
+    }
+    rule "reactor_core_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role MetalAccent
+      secondary_role Ceiling
+      relief_depth 20
+      width 192
+      height 28
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Girders carry the ceilings."
+    }
+    rule "reactor_core_wall_lamp_tech" {
+      kind LightFixture
+      target WallBay
+      profile "wall_lamp_tech"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 6
+      width 14
+      height 24
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 1.019 1.02 0.893
+      light_intensity 1.4
+      light_radius 320
+      reason "Wall lamps light the corridors."
+    }
+    rule "reactor_core_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 16
+      width 24
+      height 36
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.019 1.02 0.893
+      light_intensity 1.65
+      light_radius 380
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "reactor_core_pipe_valve" {
+      kind Prop
+      target WallBay
+      profile "pipe_valve"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 20
+      height 20
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 48
+      density_weight 0.75
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Valves mark the ends of the pipes."
+    }
+    rule "reactor_core_vent_grate" {
+      kind Prop
+      target WallBay
+      profile "vent_grate"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 4
+      width 32
+      height 24
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 32
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Vents break up the lower walls."
+    }
+    rule "reactor_core_barrel_cyl" {
+      kind Prop
+      target FloorMargin
+      profile "barrel_cyl"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 24
+      width 24
+      height 36
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 0.7
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Barrels stand in the corners."
+    }
+    rule "reactor_core_workshop_spill" {
+      kind Prop
+      target FloorMargin
+      profile "workshop_spill"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 95
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Swarf and grit gather at the foot of the walls."
+    }
+  }
+}

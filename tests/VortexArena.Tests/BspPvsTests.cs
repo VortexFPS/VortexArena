@@ -48,6 +48,20 @@ public class BspPvsTests
         Assert.Equal(1, pvs.LeafCluster(pvs.FindLeaf(Back)));
     }
 
+    /// <summary>Something drawn that no face of the file stands for is found by the box around it.</summary>
+    [Fact]
+    public void BoxClusters_Finds_Every_Room_A_Box_Reaches_Into()
+    {
+        var pvs = new BspPvs(TwoClusterBsp());
+        Assert.Equal([0], pvs.BoxClusters(new(5, -1, -1), new(20, 1, 1)));
+        Assert.Equal([1], pvs.BoxClusters(new(-20, -1, -1), new(-5, 1, 1)));
+        Assert.Equal([0, 1], pvs.BoxClusters(new(-20, -1, -1), new(20, 1, 1)).Order());
+        // A wall lies exactly on the plane between its room and what is behind it.
+        Assert.Equal([0, 1], pvs.BoxClusters(new(0, -9, -9), new(0, 9, 9)).Order());
+        // Without visibility data nothing may be hidden, and no cluster means visible.
+        Assert.Empty(new BspPvs(new BspData()).BoxClusters(new(-20), new(20)));
+    }
+
     /// <summary>
     /// Regression for the §12.8 world-cell PVS culler: <see cref="BspPvs.FindLeaf"/> descends the tree in
     /// QUAKE space (Z-up), so a point expressed in Godot axes (Y-up) must be converted back first. The map

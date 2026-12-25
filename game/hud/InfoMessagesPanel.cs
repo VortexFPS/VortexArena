@@ -635,7 +635,7 @@ public partial class InfoMessagesPanel : HudPanel
         foreach (HudText.Run run in HudText.Parse(line, baseColor))
         {
             if (string.IsNullOrEmpty(run.Text)) continue;
-            cx += DpText.Draw(this, font, new Vector2(cx, origin.Y), run.Text, size, run.Color, PanelRect.Position);
+            cx += DrawTextSlot(font, new Vector2(cx, origin.Y), run.Text, run.Color, size);
         }
     }
 

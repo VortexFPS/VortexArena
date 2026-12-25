@@ -13,6 +13,9 @@ namespace VortexArena.Server;
 /// </summary>
 public sealed class ServerPlayerState
 {
+    /// <summary>Server mods have been told that this client connected, so they must hear when it leaves.</summary>
+    public bool AnnouncedToMods;
+
     // NOTE: the regen/rot pause timers (QC .pauseregen_finished / .pauserot{health,armor,fuel}_finished) used to
     // live here, but the damage path / pickup path / spawn path all write the Entity-side copies
     // (DamageEntityState.PauseRegenFinished etc.). The regen tick now reads those, so the duplicates were removed

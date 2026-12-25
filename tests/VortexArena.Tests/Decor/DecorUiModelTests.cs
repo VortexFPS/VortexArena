@@ -206,13 +206,13 @@ public sealed class DecorUiModelTests
     // =============================================================================================
 
     [Fact]
-    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll21ShippedThemes()
+    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll41ShippedThemes()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(21, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
 
         IReadOnlyList<DecorThemePack> all = DecorWorkspaceModel.FilterThemes(catalog);
-        Assert.Equal(21, all.Count);
+        Assert.Equal(41, all.Count);
 
         // Plain-word search
         IReadOnlyList<DecorThemePack> gothicMatches = DecorWorkspaceModel.FilterThemes(catalog, search: "gothic");
@@ -584,7 +584,7 @@ public sealed class DecorUiModelTests
         InterpretedRoom room1 = map.Rooms[0];
         InterpretedRoom room2 = map.Rooms[1];
 
-        DecorSolution baseSol = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog);
+        DecorSolution baseSol = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog, keepEditable: true);
         DecorRoomCardModel cardInitial = DecorWorkspaceModel.BuildRoomCardModel(doc, room1, baseSol);
         Assert.False(cardInitial.HasAnyOverride);
         Assert.False(cardInitial.DetailOverridden);
@@ -603,7 +603,7 @@ public sealed class DecorUiModelTests
 
         // Toggle Sweep layer hidden in Room 1 ONLY and run incremental SolveRoom
         Assert.True(session.Apply(DecorWorkspaceModel.BuildToggleRoomLayerVisibilityOp(doc, room1.Id, DecorKitRuleKind.Sweep, visible: false)));
-        DecorSolution hiddenSweepSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution hiddenSweepSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.Equal(0, hiddenSweepSol.Pieces.Count(p => p.RoomId == room1.Id && p.LayerKind == DecorKitRuleKind.Sweep));
         Assert.True(hiddenSweepSol.Pieces.Any(p => p.RoomId == room2.Id && p.LayerKind == DecorKitRuleKind.Sweep),
             "Hiding Sweeps in Room 1 must not hide Sweeps in Room 2.");
@@ -658,7 +658,7 @@ public sealed class DecorUiModelTests
     {
         (VmapDocument doc, VmapEditSession session, InterpretedMap map, DecorThemeCatalog catalog, DecorThemePack cathedral) = CreateSolvedFixture();
         InterpretedRoom room1 = map.Rooms[0];
-        DecorSolution baseSol = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog);
+        DecorSolution baseSol = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog, keepEditable: true);
 
         // Pick a real solved surface run in Room 1 and a real piece in Room 1.
         DecorSolvedSurface? targetSurf = baseSol.Surfaces.FirstOrDefault(s => s.RoomId == room1.Id && s.BlendMaskRgba is { Length: > 0 });
@@ -671,7 +671,7 @@ public sealed class DecorUiModelTests
             doc, DecorMaskBrushKind.Wear, surfCenter, radius: 128f, strength: 0.9f, roomId: room1.Id)));
         Assert.Single(doc.Decor.Recipe.PaintedMasks);
         Assert.Equal("wear", doc.Decor.Recipe.PaintedMasks[0].Channel);
-        DecorSolution wearSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution wearSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.NotEqual(baseSol.SolutionFingerprint, wearSol.SolutionFingerprint);
 
         // 2. Paint Moss
@@ -692,18 +692,18 @@ public sealed class DecorUiModelTests
         Assert.True(session.Apply(DecorWorkspaceModel.BuildPaintDecorMaskOp(
             doc, DecorMaskBrushKind.NoDecoration, victimCenter, radius: 128f, strength: 1.0f, roomId: room1.Id)));
         Assert.Equal("no_decoration", doc.Decor.Recipe.PaintedMasks[^1].Channel);
-        DecorSolution noDecorSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution noDecorSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.Null(DecorWorkspaceModel.FindPieceById(noDecorSol, victim.PieceId));
 
         // 5. Paint Erase right over the NoDecoration stamp -> stamp removed, piece comes back!
         Assert.True(session.Apply(DecorWorkspaceModel.BuildPaintDecorMaskOp(
             doc, DecorMaskBrushKind.Erase, victimCenter, radius: 128f, strength: 1.0f, roomId: room1.Id)));
-        DecorSolution erasedSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution erasedSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.NotNull(DecorWorkspaceModel.FindPieceById(erasedSol, victim.PieceId));
 
         // Undo Erase -> piece suppressed again!
         Assert.True(session.Undo());
-        DecorSolution afterUndoErase = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution afterUndoErase = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.Null(DecorWorkspaceModel.FindPieceById(afterUndoErase, victim.PieceId));
 
         // Clear all painted masks in 1 undoable step, then undo!

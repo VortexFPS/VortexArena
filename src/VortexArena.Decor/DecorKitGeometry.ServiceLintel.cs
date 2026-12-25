@@ -17,13 +17,11 @@ internal readonly record struct ServiceLintel(Vector3 Origin, Vector3 Normal, Ve
         foreach (var wall in surfaces)
         {
             if (wall.Class != SurfaceClass.Wall || wall.IsPatch || Math.Abs(wall.Normal.Z)>.001f ||
-                Math.Abs(Vector3.Dot(wall.Normal,pipe.Axis))>.001f ||
-                !wall.DominantMaterial.Contains("panel-q20",StringComparison.OrdinalIgnoreCase)) continue;
+                Math.Abs(Vector3.Dot(wall.Normal,pipe.Axis))>.001f) continue;
             var n = wall.Normal;
             var r = Vector3.Cross(n,Vector3.UnitZ);
             float depth = Vector3.Dot(middle-wall.Center,n);
-            if (depth-radius is < 3 or > 16 || wall.BoundsMax.Z-middle.Z < radius ||
-                wall.BoundsMax.Z-middle.Z > 2*radius) continue;
+            if (depth-radius is < 3 or > 16 || !Chase(wall,pipe,middle-n*depth,radius,sampler)) continue;
             float h = Math.Min(56,2*radius);
             var centre = middle-n*depth-Vector3.UnitZ*(6.45f*radius);
             bool Support(float x,float z)
@@ -56,6 +54,32 @@ internal readonly record struct ServiceLintel(Vector3 Origin, Vector3 Normal, Ve
             return true;
         }
         return false;
+    }
+
+    // A chase is panelled below the pipe, with a joint in the wall close above it. The wall itself may go on up into the
+    // hall overhead.
+    private static bool Chase(InterpretedSurfaceRun wall,PipeMount pipe,Vector3 middle,float radius,DecorFieldSampler sampler)
+    {
+        const int Steps = 14;
+        int joint = 0, inside = 0;
+        var materials = new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+        for (int i=0;i<Steps;i++)
+        {
+            var p = middle+pipe.Axis*(pipe.Length*((i+.5f)/Steps-.5f));
+            float at = Vector3.Dot(p,pipe.Axis);
+            if (wall.Polygons.Any(q => q.Min(v => Vector3.Dot(v,pipe.Axis))<at && q.Max(v => Vector3.Dot(v,pipe.Axis))>at &&
+                (q.Max(v => v.Z)-p.Z >= radius && q.Max(v => v.Z)-p.Z <= 2*radius ||
+                 q.Min(v => v.Z)-p.Z >= radius && q.Min(v => v.Z)-p.Z <= 2*radius))) joint++;
+            for (float z=p.Z-1.3f*radius; z>wall.BoundsMin.Z; z-=16)
+            {
+                if (sampler.MaterialAt(wall,p with { Z=z }) is not { } material) continue;
+                inside++;
+                int slot = material.LastIndexOf('/')+1;
+                string name = material.AsSpan(slot).StartsWith("panel-q20",StringComparison.OrdinalIgnoreCase) ? "panel-q20" : material;
+                materials[name] = materials.GetValueOrDefault(name)+1;
+            }
+        }
+        return joint*2>=Steps && inside>0 && materials.TryGetValue("panel-q20",out int panels) && materials.Values.Max()==panels;
     }
 }
 

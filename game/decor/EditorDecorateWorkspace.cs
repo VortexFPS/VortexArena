@@ -81,9 +81,9 @@ public sealed partial class EditorDecorateWorkspace : Control
     private VmapDocument? _document;
     private EditorController? _controller;
     private InterpretedMap? _interpretedMap;
-    private DecorFieldSampler? _fieldSampler;
     private DecorPreviewQueue? _preview;
     private DecorInterpretJob? _interpreting;
+    private VmapDocumentSnapshot.IncrementalCapture? _interpretCapture;
     private DecorInterpretJob.Result? _interpreted;
     private bool _previewFailed;
     private DecorSolution? _solution;
@@ -108,7 +108,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     private int? _pendingRoomSolveId;
     private bool _forceResolve;
     internal bool MaintainLighting { get; set; }
-    internal bool LightingPending => _interpreting != null || _preview?.Pending == true || _hiddenRefreshAt != 0 || _relightAt != 0;
+    internal bool LightingPending => _interpreting != null || _interpretCapture != null || _preview?.Pending == true || _hiddenRefreshAt != 0 || _relightAt != 0;
     private ulong _hiddenRefreshAt;
     private uint _submittedDecorVer;
     private (int Geometry, uint Blocks, uint Decor, string Sky) _hiddenRequest;
@@ -241,59 +241,112 @@ public sealed partial class EditorDecorateWorkspace : Control
         _pipelineRow.AddChild(_atmosphereBtn);
 
         // =========================================================================
-        //  Pages
+        //  Pages (StylePanel eager; secondary pages & heavy StyleEditorPanel lazy)
         // =========================================================================
-        UnderstandPanel = new EditorDecorUnderstandPanel();
-        UnderstandPanel.RereadRequested += OnUnderstandRereadRequested;
-        UnderstandPanel.CutawayChanged += (_, _) => EmitUnderstandStateIfChanged();
-        UnderstandPanel.ColorblindChanged += _ => EmitUnderstandStateIfChanged();
-        UnderstandPanel.HighlightChanged += _ => EmitUnderstandStateIfChanged();
-        UnderstandPanel.ProceedToStyleRequested += () => SetStep(_beforeFix);
-        UnderstandPanel.CorrectionCommitted += _ =>
-        {
-            _forceReinterpret = true;
-            RefreshLiveIfVisible();
-        };
-        AddChild(UnderstandPanel);
-
         StylePanel = new EditorDecorStylePanel();
         StylePanel.OpSubmitted += op => CommitDecorOp(op, roomScopeHint: null);
         StylePanel.OpenStyleEditorRequested += pack => OpenStyleEditor(pack);
         StylePanel.ProceedToRefineRequested += () => SetStep(DecorateStep.Refine);
         AddChild(StylePanel);
 
-        RoomPanel = new EditorDecorRoomPanel();
-        RoomPanel.OpSubmitted += (op, roomHint) => CommitDecorOp(op, roomHint);
-        RoomPanel.FlyToRequested += (pos, look) => _flyToCallback?.Invoke(pos, look);
-        RoomPanel.FixDetectionRequested += () => SetStep(DecorateStep.Understand);
-        AddChild(RoomPanel);
-
-        EditPanel = new EditorDecorEditPanel(Edit, State);
-        EditPanel.OpSubmitted += (op, roomHint) => CommitDecorOp(op, roomHint);
-        EditPanel.FinishRequested += () => SetStep(DecorateStep.Finish);
-        EditPanel.StyleRequested += () => SetStep(DecorateStep.Style);
-        AddChild(EditPanel);
-
         _hintBar = new EditorDecorHintBar();
         AddChild(_hintBar);
 
-        FinishPanel = new EditorDecorFinishPanel();
-        FinishPanel.OpSubmitted += op => CommitDecorOp(op, roomScopeHint: null);
-        FinishPanel.HoldOriginalChanged += SetHoldCompareOriginal;
-        FinishPanel.SplitCompareToggled += enabled => SetSplitCompare(enabled);
-        FinishPanel.SplitPositionChanged += SetSplitCompareX;
-        FinishPanel.SolidViewToggled += SetSolidView;
-        FinishPanel.OpenStyleEditorRequested += pack => OpenStyleEditor(pack);
-        FinishPanel.PlaytestRequested += () => _commandSink?.Invoke("editor_workspace play");
-        AddChild(FinishPanel);
-
-        StyleEditorPanel = new EditorStyleEditorPanel();
-        StyleEditorPanel.ThemeDraftChanged += OnStyleEditorDraftChanged;
-        StyleEditorPanel.ThemeSaved += OnStyleEditorThemeSaved;
-        StyleEditorPanel.Closed += OnStyleEditorClosed;
-        AddChild(StyleEditorPanel);
-
         ApplyChrome();
+    }
+
+    private EditorDecorUnderstandPanel? _understandPanel;
+    private EditorDecorRoomPanel? _roomPanel;
+    private EditorDecorEditPanel? _editPanel;
+    private EditorDecorFinishPanel? _finishPanel;
+    private EditorStyleEditorPanel? _styleEditorPanel;
+
+    private EditorDecorUnderstandPanel EnsureUnderstandPanel()
+    {
+        if (_understandPanel is not null)
+            return _understandPanel;
+        var p = new EditorDecorUnderstandPanel();
+        p.RereadRequested += OnUnderstandRereadRequested;
+        p.CutawayChanged += (_, _) => EmitUnderstandStateIfChanged();
+        p.ColorblindChanged += _ => EmitUnderstandStateIfChanged();
+        p.HighlightChanged += _ => EmitUnderstandStateIfChanged();
+        p.ProceedToStyleRequested += () => SetStep(_beforeFix);
+        p.CorrectionCommitted += _ =>
+        {
+            _forceReinterpret = true;
+            RefreshLiveIfVisible();
+        };
+        p.ApplyOpSink = _applyOpSink;
+        p.FlyToCallback = _flyToCallback;
+        AddChild(p);
+        p.ApplyHudScale(_hudScale);
+        p.SetInteractive(_interactive);
+        p.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, _hudScale);
+        _understandPanel = p;
+        return p;
+    }
+
+    private EditorDecorRoomPanel EnsureRoomPanel()
+    {
+        if (_roomPanel is not null)
+            return _roomPanel;
+        var p = new EditorDecorRoomPanel();
+        p.OpSubmitted += (op, roomHint) => CommitDecorOp(op, roomHint);
+        p.FlyToRequested += (pos, look) => _flyToCallback?.Invoke(pos, look);
+        p.FixDetectionRequested += () => SetStep(DecorateStep.Understand);
+        AddChild(p);
+        p.ApplyHudScale(_hudScale);
+        p.SetInteractive(_interactive);
+        _roomPanel = p;
+        return p;
+    }
+
+    private EditorDecorEditPanel EnsureEditPanel()
+    {
+        if (_editPanel is not null)
+            return _editPanel;
+        var p = new EditorDecorEditPanel(Edit, State);
+        p.OpSubmitted += (op, roomHint) => CommitDecorOp(op, roomHint);
+        p.FinishRequested += () => SetStep(DecorateStep.Finish);
+        p.StyleRequested += () => SetStep(DecorateStep.Style);
+        AddChild(p);
+        p.ApplyHudScale(_hudScale);
+        p.SetInteractive(_interactive);
+        _editPanel = p;
+        return p;
+    }
+
+    private EditorDecorFinishPanel EnsureFinishPanel()
+    {
+        if (_finishPanel is not null)
+            return _finishPanel;
+        var p = new EditorDecorFinishPanel();
+        p.OpSubmitted += op => CommitDecorOp(op, roomScopeHint: null);
+        p.HoldOriginalChanged += SetHoldCompareOriginal;
+        p.SplitCompareToggled += enabled => SetSplitCompare(enabled);
+        p.SplitPositionChanged += SetSplitCompareX;
+        p.SolidViewToggled += SetSolidView;
+        p.OpenStyleEditorRequested += pack => OpenStyleEditor(pack);
+        p.PlaytestRequested += () => _commandSink?.Invoke("editor_workspace play");
+        AddChild(p);
+        p.ApplyHudScale(_hudScale);
+        p.SetInteractive(_interactive);
+        _finishPanel = p;
+        return p;
+    }
+
+    private EditorStyleEditorPanel EnsureStyleEditorPanel()
+    {
+        if (_styleEditorPanel is not null)
+            return _styleEditorPanel;
+        var p = new EditorStyleEditorPanel();
+        p.ThemeDraftChanged += OnStyleEditorDraftChanged;
+        p.ThemeSaved += OnStyleEditorThemeSaved;
+        p.Closed += OnStyleEditorClosed;
+        AddChild(p);
+        p.ApplyHudScale(_hudScale);
+        _styleEditorPanel = p;
+        return p;
     }
 
     // =============================================================================================
@@ -314,14 +367,14 @@ public sealed partial class EditorDecorateWorkspace : Control
     public InterpretedMap? InterpretedMap => _interpretedMap;
     public DecorSolution? CurrentSolution => _solution;
 
-    public EditorDecorUnderstandPanel UnderstandPanel { get; }
+    public EditorDecorUnderstandPanel UnderstandPanel => EnsureUnderstandPanel();
     public EditorDecorStylePanel StylePanel { get; }
-    public EditorDecorRoomPanel RoomPanel { get; }
-    public EditorDecorEditPanel EditPanel { get; }
-    public EditorDecorFinishPanel FinishPanel { get; }
-    public EditorStyleEditorPanel StyleEditorPanel { get; }
+    public EditorDecorRoomPanel RoomPanel => EnsureRoomPanel();
+    public EditorDecorEditPanel EditPanel => EnsureEditPanel();
+    public EditorDecorFinishPanel FinishPanel => EnsureFinishPanel();
+    public EditorStyleEditorPanel StyleEditorPanel => EnsureStyleEditorPanel();
 
-    public bool IsStyleEditorOpen => StyleEditorPanel.IsOpen;
+    public bool IsStyleEditorOpen => _styleEditorPanel is { IsOpen: true };
 
     public bool HasTextInputFocus
     {
@@ -329,18 +382,18 @@ public sealed partial class EditorDecorateWorkspace : Control
         {
             if (!Visible)
                 return false;
-            if (UnderstandPanel.Visible && UnderstandPanel.HasTextInputFocus)
+            if (_understandPanel is { Visible: true } up && up.HasTextInputFocus)
                 return true;
             if (StylePanel.Visible && StylePanel.HasTextInputFocus)
                 return true;
-            if (RoomPanel.Visible && RoomPanel.HasTextInputFocus)
+            if (_roomPanel is { Visible: true } rp && rp.HasTextInputFocus)
                 return true;
-            if (FinishPanel.Visible && FinishPanel.HasTextInputFocus)
+            if (_finishPanel is { Visible: true } fp && fp.HasTextInputFocus)
                 return true;
-            if (StyleEditorPanel.IsOpen && StyleEditorPanel.IsInsideTree()
-                && StyleEditorPanel.GetViewport()?.GuiGetFocusOwner() is Control focused
+            if (_styleEditorPanel is { IsOpen: true } sep && sep.IsInsideTree()
+                && sep.GetViewport()?.GuiGetFocusOwner() is Control focused
                 && focused is LineEdit or TextEdit
-                && StyleEditorPanel.IsAncestorOf(focused))
+                && sep.IsAncestorOf(focused))
             {
                 return true;
             }
@@ -360,7 +413,8 @@ public sealed partial class EditorDecorateWorkspace : Control
         set
         {
             _applyOpSink = value;
-            UnderstandPanel.ApplyOpSink = value;
+            if (_understandPanel is not null)
+                _understandPanel.ApplyOpSink = value;
         }
     }
 
@@ -370,7 +424,8 @@ public sealed partial class EditorDecorateWorkspace : Control
         set
         {
             _flyToCallback = value;
-            UnderstandPanel.FlyToCallback = value;
+            if (_understandPanel is not null)
+                _understandPanel.FlyToCallback = value;
         }
     }
 
@@ -402,11 +457,54 @@ public sealed partial class EditorDecorateWorkspace : Control
     //  Catalog Loading & Public Workspace Actions
     // =============================================================================================
 
+    private static readonly object s_catalogPreloadLock = new();
+    private static System.Threading.Tasks.Task<DecorThemeCatalog>? s_preloadedCatalogTask;
+    private static string? s_preloadedCatalogKey;
+
+    /// <summary>
+    /// Pre-load the default shipped + user decor <c>.vtheme</c> catalog on a background thread when entering an
+    /// editor session so opening the Decorate workspace (<c>F8</c>) never blocks the main thread on disk I/O.
+    /// </summary>
+    public static void PreloadDefaultCatalogAsync()
+    {
+        string[] dirs = GetDefaultThemeDirectoriesArray();
+        string key = string.Join('|', dirs);
+        lock (s_catalogPreloadLock)
+        {
+            if (s_preloadedCatalogTask is not null && string.Equals(s_preloadedCatalogKey, key, StringComparison.Ordinal))
+                return;
+            s_preloadedCatalogKey = key;
+            s_preloadedCatalogTask = System.Threading.Tasks.Task.Run(() => DecorThemeCatalog.LoadFromDirectories(dirs));
+        }
+    }
+
     /// <summary>Load or reload all shipped (<c>data/decor/themes</c>) and user (<c>decor/themes</c>) <c>.vtheme</c> packs.</summary>
     public DecorThemeCatalog ReloadCatalog(IEnumerable<string>? directories = null)
     {
-        IEnumerable<string> dirs = directories ?? GetDefaultThemeDirectories();
-        _catalog = DecorThemeCatalog.LoadFromDirectories(dirs);
+        if (directories is null)
+        {
+            string[] defDirs = GetDefaultThemeDirectoriesArray();
+            string key = string.Join('|', defDirs);
+            System.Threading.Tasks.Task<DecorThemeCatalog>? preloaded = null;
+            lock (s_catalogPreloadLock)
+            {
+                if (s_preloadedCatalogTask is not null && string.Equals(s_preloadedCatalogKey, key, StringComparison.Ordinal))
+                {
+                    preloaded = s_preloadedCatalogTask;
+                    s_preloadedCatalogTask = null; // consume once; an explicit ReloadCatalog picks up new user themes
+                }
+            }
+            if (preloaded is not null)
+            {
+                _catalog = preloaded.GetAwaiter().GetResult();
+                _catalogLoaded = true;
+                if (_catalog.LoadErrors.Count > 0)
+                    Log.Warn($"decor catalog: loaded {_catalog.Packs.Count} style(s) with {_catalog.LoadErrors.Count} error(s)");
+                return _catalog;
+            }
+            directories = defDirs;
+        }
+        _catalog = DecorThemeCatalog.LoadFromDirectories(directories);
         _catalogLoaded = true;
         if (_catalog.LoadErrors.Count > 0)
             Log.Warn($"decor catalog: loaded {_catalog.Packs.Count} style(s) with {_catalog.LoadErrors.Count} error(s)");
@@ -467,15 +565,15 @@ public sealed partial class EditorDecorateWorkspace : Control
     /// <summary>Close the D21 Style Editor if open.</summary>
     public void CloseStyleEditor()
     {
-        if (!StyleEditorPanel.IsOpen)
+        if (_styleEditorPanel is not { IsOpen: true } sep)
             return;
-        StyleEditorPanel.Close();
+        sep.Close();
     }
 
     /// <summary>Toggle the D21 Style Editor open or closed.</summary>
     public void ToggleStyleEditor()
     {
-        if (StyleEditorPanel.IsOpen)
+        if (IsStyleEditorOpen)
             CloseStyleEditor();
         else
             OpenStyleEditor();
@@ -636,25 +734,25 @@ public sealed partial class EditorDecorateWorkspace : Control
 
         _hudScale = clamped;
         _pipelineBar.ApplyHudScale(_hudScale);
-        UnderstandPanel.ApplyHudScale(_hudScale);
+        _understandPanel?.ApplyHudScale(_hudScale);
         StylePanel.ApplyHudScale(_hudScale);
-        RoomPanel.ApplyHudScale(_hudScale);
-        EditPanel.ApplyHudScale(_hudScale);
+        _roomPanel?.ApplyHudScale(_hudScale);
+        _editPanel?.ApplyHudScale(_hudScale);
         _hintBar.ApplyHudScale(_hudScale);
-        FinishPanel.ApplyHudScale(_hudScale);
-        StyleEditorPanel.ApplyHudScale(_hudScale);
+        _finishPanel?.ApplyHudScale(_hudScale);
+        _styleEditorPanel?.ApplyHudScale(_hudScale);
         ApplyChrome();
     }
 
     public void RefreshChrome()
     {
         _pipelineBar.RefreshChrome();
-        UnderstandPanel.RefreshChrome();
+        _understandPanel?.RefreshChrome();
         StylePanel.RefreshChrome();
-        RoomPanel.RefreshChrome();
-        EditPanel.RefreshChrome();
-        FinishPanel.RefreshChrome();
-        StyleEditorPanel.RefreshChrome();
+        _roomPanel?.RefreshChrome();
+        _editPanel?.RefreshChrome();
+        _finishPanel?.RefreshChrome();
+        _styleEditorPanel?.RefreshChrome();
         ApplyChrome();
     }
 
@@ -662,30 +760,31 @@ public sealed partial class EditorDecorateWorkspace : Control
     {
         _interactive = interactive;
         _pipelineBar.SetInteractive(interactive);
-        UnderstandPanel.SetInteractive(interactive);
+        _understandPanel?.SetInteractive(interactive);
         StylePanel.SetInteractive(interactive);
-        RoomPanel.SetInteractive(interactive);
-        EditPanel.SetInteractive(interactive);
-        FinishPanel.SetInteractive(interactive);
-        if (StyleEditorPanel.IsOpen)
-            StyleEditorPanel.SetInteractive(true);
+        _roomPanel?.SetInteractive(interactive);
+        _editPanel?.SetInteractive(interactive);
+        _finishPanel?.SetInteractive(interactive);
+        if (_styleEditorPanel is { IsOpen: true } sep)
+            sep.SetInteractive(true);
     }
 
     public bool IsPointOverInteractiveChrome(Vector2 screenPos)
     {
         if (!Visible)
             return false;
-        if (StyleEditorPanel.IsOpen && StyleEditorPanel.ContainsPoint(screenPos))
+        if (_styleEditorPanel is { IsOpen: true } sep && sep.ContainsPoint(screenPos))
             return true;
         if (_pipelineBar.ContainsPoint(screenPos))
             return true;
-        if (UnderstandPanel.Visible && UnderstandPanel.ContainsPoint(screenPos))
+        if (_understandPanel is { Visible: true } up && up.ContainsPoint(screenPos))
             return true;
         if (StylePanel.Visible && StylePanel.ContainsPoint(screenPos))
             return true;
-        if (RoomPanel.ContainsPoint(screenPos) || EditPanel.ContainsPoint(screenPos))
+        if ((_roomPanel is not null && _roomPanel.ContainsPoint(screenPos))
+            || (_editPanel is not null && _editPanel.ContainsPoint(screenPos)))
             return true;
-        if (FinishPanel.Visible && FinishPanel.ContainsPoint(screenPos))
+        if (_finishPanel is { Visible: true } fp && fp.ContainsPoint(screenPos))
             return true;
         return false;
     }
@@ -696,7 +795,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         if (!Visible)
             return false;
 
-        if (StyleEditorPanel.IsOpen)
+        if (IsStyleEditorOpen)
         {
             CloseStyleEditor();
             return true;
@@ -749,7 +848,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _wasMaintained = MaintainLighting;
         if (!visible || controller == null || doc == null)
         {
-            if (StyleEditorPanel.IsOpen)
+            if (IsStyleEditorOpen)
                 CloseStyleEditor();
             if (Visible)
             {
@@ -770,18 +869,19 @@ public sealed partial class EditorDecorateWorkspace : Control
             }
             if (Visible)
                 Visible = false;
-            UnderstandPanel.Visible = false;
+            if (_understandPanel is not null) _understandPanel.Visible = false;
             StylePanel.Visible = false;
-            RoomPanel.Visible = false;
-            EditPanel.Visible = false;
+            if (_roomPanel is not null) _roomPanel.Visible = false;
+            if (_editPanel is not null) _editPanel.Visible = false;
             _hintBar.Visible = false;
-            FinishPanel.Visible = false;
+            if (_finishPanel is not null) _finishPanel.Visible = false;
             EmitUnderstandStateIfChanged();
             // A mapper can switch to Play while a large map is still generating. Publish
             // only to the original, unchanged document, never to its replacement.
             if (clearLighting)
             {
                 _interpreting = null;
+                _interpretCapture = null;
                 _preview = null;
                 _solution = _shown = null;
                 _relightAt = 0;
@@ -805,12 +905,13 @@ public sealed partial class EditorDecorateWorkspace : Control
                 }
             }
             // The same goes for a map still being read: finish it, then solve and publish.
-            if (_interpreting != null && !ReferenceEquals(doc, _interpretedDoc))
+            if ((_interpreting != null || _interpretCapture != null) && !ReferenceEquals(doc, _interpretedDoc))
             {
                 _interpreting = null;
+                _interpretCapture = null;
                 _forceReinterpret = true;
             }
-            if ((!MaintainLighting && _interpreting == null) || controller == null || doc == null)
+            if ((!MaintainLighting && _interpreting == null && _interpretCapture == null) || controller == null || doc == null)
             {
                 _hiddenRefreshAt = 0;
                 return;
@@ -820,7 +921,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             var key = (controller.GeometryVersion, doc.Blocks.BlockVersion, doc.Decor.DecorVersion, SkyBake.Signature(doc));
             if (ReferenceEquals(doc, _solvedDoc) &&
                 key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer, _solvedSky) && !_forceReinterpret &&
-                _interpreting == null)
+                _interpreting == null && _interpretCapture == null)
             {
                 _hiddenRefreshAt = 0;
                 Relight();
@@ -866,7 +967,6 @@ public sealed partial class EditorDecorateWorkspace : Control
             changed = false;
             _interpretedGeomVer = geomVer;
             _preview = null;
-            _fieldSampler = null;
             if (_solution == null) _forceResolve = true;
             else _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs;
         }
@@ -878,11 +978,24 @@ public sealed partial class EditorDecorateWorkspace : Control
             if (!changed) AdoptInterpretation(read.Take());
         }
 
-        if (_interpreting is null && (changed || _interpretedMap is null))
+        if (_interpretCapture is not null)
+        {
+            if (changed || !ReferenceEquals(_interpretCapture.Document, doc))
+            {
+                _interpretCapture = null;
+            }
+            else if (_interpretCapture.Step())
+            {
+                VmapDocumentSnapshot snap = _interpretCapture.Result!;
+                _interpretCapture = null;
+                _interpreting = new DecorInterpretJob(snap);
+            }
+        }
+
+        if (_interpreting is null && _interpretCapture is null && (changed || _interpretedMap is null))
         {
             _forceReinterpret = false;
             _interpreted = null;
-            _fieldSampler = null;
             // Saved lighting was loaded for this very map, so it stays on screen until the style has been generated.
             bool saved = _interpretedDoc is null && ReferenceEquals(doc, _solvedDoc) && geomVer == _interpretedGeomVer && blockVer == _interpretedBlockVer;
             // The room list keeps showing the previous reading of the same map until the new one arrives.
@@ -904,7 +1017,17 @@ public sealed partial class EditorDecorateWorkspace : Control
             _interpretedCorrectionsHash = corrHash;
             _interpretedBuilding = DecorFormerPieces.BuildingKey(doc);
             _snapshotGeomVer = geomVer;
-            if (DecorInterpretJob.Worthwhile(doc))
+            if (doc.Brushes.Count >= VmapDocumentSnapshot.IncrementalCaptureThreshold)
+            {
+                _interpretCapture = new VmapDocumentSnapshot.IncrementalCapture(doc);
+                if (_interpretCapture.Step())
+                {
+                    VmapDocumentSnapshot snap = _interpretCapture.Result!;
+                    _interpretCapture = null;
+                    _interpreting = new DecorInterpretJob(snap);
+                }
+            }
+            else if (DecorInterpretJob.Worthwhile(doc))
             {
                 _interpreting = new DecorInterpretJob(doc);
             }
@@ -924,7 +1047,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         string draftHash = _liveDraftHash;
         string sky = SkyBake.Signature(doc);
 
-        bool needSolve = _interpreting is null && (_forceResolve
+        bool needSolve = _interpreting is null && _interpretCapture is null && (_forceResolve
             || !ReferenceEquals(doc, _solvedDoc)
             || !string.Equals(mapFp, _solvedMapFp, StringComparison.Ordinal)
             || decorVer != _solvedDecorVer
@@ -971,25 +1094,13 @@ public sealed partial class EditorDecorateWorkspace : Control
                     && string.Equals(_solution.ThemeId, theme.Id, StringComparison.OrdinalIgnoreCase);
 
                 InterpretedMap interpreted = _interpretedMap!;
-                if (interpreted.Surfaces.Count >= 256)
-                {
-                    Queue(doc, interpreted).Submit(doc.Decor.Recipe, theme, _catalog, settings,
-                        canRoomSolve ? roomSolveId : null, canRoomSolve ? _solution : null, PrepareFor(doc),
-                        world: doc.Worldspawn());
-                    // The old decoration stays on screen, but nobody can edit or finish it any more.
-                    _solution = null;
-                }
-                else
-                {
-                    _fieldSampler ??= new DecorFieldSampler(doc, interpreted);
-                    _preview = null;
-                    _solution = _shown = canRoomSolve
-                        ? DecorSolver.SolveRoom(doc, interpreted, roomSolveId!.Value, theme, existing: _solution,
-                            fields: _fieldSampler, themeCatalog: _catalog, fairnessSettings: settings, keepEditable: true)
-                        : DecorSolver.Solve(doc, interpreted, theme, fields: _fieldSampler,
-                            themeCatalog: _catalog, fairnessSettings: settings, keepEditable: true);
-                    SolutionChanged?.Invoke(_solution, null);
-                }
+                // Always solve asynchronously off the main thread so switching themes or opening Decorate
+                // never stalls a live frame regardless of surface count.
+                Queue(doc, interpreted).Submit(doc.Decor.Recipe, theme, _catalog, settings,
+                    canRoomSolve ? roomSolveId : null, canRoomSolve ? _solution : null, PrepareFor(doc),
+                    world: doc.Worldspawn());
+                // The old decoration stays on screen, but nobody can edit or finish it any more.
+                _solution = null;
             }
 
             _solvedDoc = doc;
@@ -1085,7 +1196,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     {
         // The recipe decides part of the lighting, and the queue's map copy still holds an older one.
         var lighting = MapLighting.Read(doc);
-        bool reflections = EnhancedShadows.Forward && !doc.Decor.Recipe.KeepCustomLights;
+        bool reflections = DecorRenderer.MirrorsRooms(lighting) && !doc.Decor.Recipe.KeepCustomLights;
         return (map, solved) => DecorRenderer.Prepared.Build(solved, map, lighting, reflections, background: true);
     }
 
@@ -1093,7 +1204,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     {
         // Lights compiled by q3map2 replace this preview, so there is nothing on screen to edit.
         bool compiled = _document != null && MapLighting.Read(_document).Path == LightingPath.Q3Map2;
-        Edit.SetContext(_document, compiled ? null : _solution, _interpretedMap, generating: !compiled && _solution == null && (_interpreting != null || _preview?.Pending == true));
+        Edit.SetContext(_document, compiled ? null : _solution, _interpretedMap, generating: !compiled && _solution == null && (_interpreting != null || _interpretCapture != null || _preview?.Pending == true));
     }
 
     private void EnsureCatalogLoaded()
@@ -1132,19 +1243,43 @@ public sealed partial class EditorDecorateWorkspace : Control
         DecorThemePack? activeTheme = ResolveActiveTheme();
         DecorateStep step = State.ActiveStep;
 
-        UnderstandPanel.Sync(_document, _interpretedMap, visible: !_atmosphereOpen && step == DecorateStep.Understand);
-        if (step == DecorateStep.Understand)
-            UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, _hudScale);
+        bool showUnderstand = !_atmosphereOpen && step == DecorateStep.Understand;
+        if (showUnderstand)
+        {
+            EditorDecorUnderstandPanel up = EnsureUnderstandPanel();
+            up.Sync(_document, _interpretedMap, visible: true);
+            up.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, _hudScale);
+        }
+        else if (_understandPanel is not null)
+        {
+            _understandPanel.Sync(_document, _interpretedMap, visible: false);
+        }
 
         StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: !_atmosphereOpen && step == DecorateStep.Style,
-            generating: _solution == null && (_interpreting != null || _preview?.Pending == true), failed: _previewFailed);
-        RoomPanel.Sync(_document, _interpretedMap, _catalog, _solution ?? _shown, State, visible: !_atmosphereOpen && step == DecorateStep.Refine && activeTheme != null);
-        EditPanel.Sync(_document, _interpretedMap, activeTheme, _solution, visible: !_atmosphereOpen && step == DecorateStep.Refine);
+            generating: _solution == null && (_interpreting != null || _interpretCapture != null || _preview?.Pending == true), failed: _previewFailed);
+
+        bool showRoom = !_atmosphereOpen && step == DecorateStep.Refine && activeTheme != null;
+        if (showRoom)
+            EnsureRoomPanel().Sync(_document, _interpretedMap, _catalog, _solution ?? _shown, State, visible: true);
+        else if (_roomPanel is not null)
+            _roomPanel.Sync(_document, _interpretedMap, _catalog, _solution ?? _shown, State, visible: false);
+
+        bool showEdit = !_atmosphereOpen && step == DecorateStep.Refine;
+        if (showEdit)
+            EnsureEditPanel().Sync(_document, _interpretedMap, activeTheme, _solution, visible: true);
+        else if (_editPanel is not null)
+            _editPanel.Sync(_document, _interpretedMap, activeTheme, _solution, visible: false);
+
         if (!_atmosphereOpen && step is DecorateStep.Style or DecorateStep.Refine && !IsStyleEditorOpen && activeTheme != null)
             _hintBar.Sync(Edit, generating: _solution == null && (_interpreting != null || _preview?.Pending == true), onlySelect: step == DecorateStep.Style);
         else if (_hintBar.Visible)
             _hintBar.Visible = false;
-        FinishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: !_atmosphereOpen && step == DecorateStep.Finish);
+
+        bool showFinish = !_atmosphereOpen && step == DecorateStep.Finish;
+        if (showFinish)
+            EnsureFinishPanel().Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: true);
+        else if (_finishPanel is not null)
+            _finishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: false);
     }
 
     private void RefreshLiveIfVisible()
@@ -1220,9 +1355,9 @@ public sealed partial class EditorDecorateWorkspace : Control
     private void EmitUnderstandStateIfChanged()
     {
         bool showOverlay = Visible && State.ActiveStep == DecorateStep.Understand && _interpretedMap is not null;
-        float cutawayZ = UnderstandPanel.EffectiveOverlayCutawayZ;
-        bool colorblind = UnderstandPanel.ColorblindPalette;
-        string? highlight = UnderstandPanel.HighlightedTargetKey;
+        float cutawayZ = _understandPanel?.EffectiveOverlayCutawayZ ?? float.NaN;
+        bool colorblind = _understandPanel?.ColorblindPalette ?? false;
+        string? highlight = _understandPanel?.HighlightedTargetKey;
         string hlKey = highlight ?? string.Empty;
         string mapFp = _interpretedMap is not null ? _interpretedMapFp : string.Empty;
 
@@ -1259,10 +1394,13 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickSolidBtn.HudScale = s;
         _quickStyleEditorBtn.HudScale = s;
         _atmosphereBtn.HudScale = s;
-        UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, s);
+        if (_understandPanel is not null)
+            _understandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, s);
     }
 
-    private static IEnumerable<string> GetDefaultThemeDirectories()
+    internal static IEnumerable<string> GetDefaultThemeDirectories() => GetDefaultThemeDirectoriesArray();
+
+    private static string[] GetDefaultThemeDirectoriesArray()
     {
         string shipped = Path.Combine(DataPaths.ContentRoot, "decor", "themes");
         string user = Path.Combine(UserPaths.GameDir, "decor", "themes");

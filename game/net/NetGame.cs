@@ -1327,7 +1327,12 @@ public sealed partial class NetGame : Node3D
         bool unifyStore = _sharedCvars is not null && !wantThreaded;
 
         _serverWorld = new GameWorld(collision, mapEntities,
-            sharedCvars: unifyStore ? _sharedCvars : null) { MapName = _map, MatchLimitOverrides = _matchLimitOverrides };
+            sharedCvars: unifyStore ? _sharedCvars : null)
+        {
+            MapName = _map,
+            MatchLimitOverrides = _matchLimitOverrides,
+            OperatorCvars = _sharedCvars, // names the server mods to load; Boot, below, loads them
+        };
         // B3: on the interactive client-hosted path (a windowed listen server), clamp the per-render-frame
         // catch-up so a hitch isn't followed by a frame running 16× the sim — that second spike would miss
         // another vblank. The small backlog drains over the next few frames instead. A headless dedicated host

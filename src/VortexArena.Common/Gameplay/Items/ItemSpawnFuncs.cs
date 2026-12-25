@@ -161,13 +161,27 @@ public static class ItemSpawnFuncs
 
         // ---- weapon_* (QC weapon_defaultspawnfunc): one spawnfunc per Weapon registry entry ----
         foreach (Weapon w in Weapons.All)
-        {
-            string cls = "weapon_" + w.NetName;
-            Weapon wep = w; // capture
-            SpawnFuncs.Register(cls, e => WeaponSpawn(e, wep));
-            // weapon items have no item_*-style NetName; their canonical classname is weapon_<netname>.
-            _netNameToClassName[w.NetName] = cls;
-        }
+            RegisterWeapon(w);
+    }
+
+    /// <summary>
+    /// The <c>weapon_&lt;netname&gt;</c> spawnfunc of one weapon. Also called on its own for a weapon that a
+    /// server mod adds after <see cref="Register"/> has run. Returns the classname.
+    /// </summary>
+    internal static string RegisterWeapon(Weapon w)
+    {
+        string cls = "weapon_" + w.NetName;
+        SpawnFuncs.Register(cls, e => WeaponSpawn(e, w));
+        // weapon items have no item_*-style NetName; their canonical classname is weapon_<netname>.
+        _netNameToClassName[w.NetName] = cls;
+        return cls;
+    }
+
+    /// <summary>Undo <see cref="RegisterWeapon"/> for a mod's weapon.</summary>
+    internal static void UnregisterWeapon(Weapon w)
+    {
+        SpawnFuncs.Unregister("weapon_" + w.NetName);
+        _netNameToClassName.Remove(w.NetName);
     }
 
     // The 13 QC buffs that carry an item_buff_<type> map spawnfunc (buffs.qh BUFF_SPAWNFUNCS calls, one per
@@ -240,6 +254,9 @@ public static class ItemSpawnFuncs
         if (!_netNameToClassName.ContainsKey(netName))
             _netNameToClassName[netName] = className; // first classname registered is canonical
     }
+
+    /// <summary>The <c>item_&lt;netname&gt;</c> spawnfunc of a pickup that a server mod registered.</summary>
+    internal static void SpawnModItem(Entity e, string netName) => ItemSpawn(e, netName);
 
     // Register an ALIAS classname pointing at the same def (does NOT override the canonical classname).
     private static void AliasItem(string className, string netName)

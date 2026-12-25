@@ -321,6 +321,18 @@ public sealed class PlayerPhysics : IPlayerPhysics
         if (player.SpeedMultiplier != 1f)
             mp.ApplyHighSpeed(player.SpeedMultiplier);
 
+        // ----- server mods: per-step speed/gravity/air-control factors, or a whole movement step of their own -----
+        bool customStep = false;
+        if (GameHooks.PlayerPhysicsModify.Count > 0)
+        {
+            GameHooks.PlayerPhysicsModifyArgs mod = GameHooks.FirePlayerPhysicsModify(player, dt, input.Predicted);
+            mp.ApplyHighSpeed(mod.MaxSpeedMultiplier);   // no-op at 1
+            mp.Gravity *= mod.GravityMultiplier;
+            mp.AirAccelerate *= mod.AirAccelMultiplier;
+            mp.AirStrafeAccelerate *= mod.AirAccelMultiplier;
+            customStep = mod.CustomStepHandled;
+        }
+
         // ----- spectator free-flight speed control (QC ecs/systems/physics.qc:58-62) -----
         // QC: `float maxspeed_mod = 1; ...; if (!IS_PLAYER(this)) { sys_phys_spectator_control(this);
         //      maxspeed_mod = STAT(SPECTATORSPEED, this); } sys_phys_fixspeed(this, maxspeed_mod);`
@@ -371,7 +383,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // maxspeed_mod branch above: an observer reports no-jetpack (false), matching QC where CheckPlayerJump —
         // and thus the jetpack activation it owns — is simply never reached for !IS_PLAYER. (A dead player keeps
         // IS_PLAYER true and would still run it in QC, so do NOT widen this guard to IsDead.)
-        bool jetpackActive = (player is Player { IsObserver: true })
+        // A mod that made the whole step itself has decided about jumping too.
+        bool jetpackActive = (customStep || player is Player { IsObserver: true })
             ? false
             : CheckPlayerJump(player, input, mp, move);
 
@@ -379,7 +392,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
         bool onground = DetermineOnGround(player, mp);
 
         // ===== branch selection (QC sys_phys_update) =====
-        if ((player.Flags & EntFlags.WaterJump) != 0)
+        if (customStep)
+        {
+            // A server mod moved the player (GameHooks.PlayerPhysicsModify); only the bookkeeping below is left.
+        }
+        else if ((player.Flags & EntFlags.WaterJump) != 0)
         {
             // climbing out of water: hold the horizontal push, finish when clear/timeout.
             Vector3 v = player.Velocity;

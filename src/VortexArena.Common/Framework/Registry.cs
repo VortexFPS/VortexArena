@@ -31,6 +31,10 @@ public static class Registry<T> where T : class, IRegistered
     private static readonly List<T> _all = new();
     private static readonly Dictionary<string, T> _byName = new(StringComparer.Ordinal);
 
+    // Entries added by a server mod after boot. Kept apart so Sort() can place them after the built-in ones;
+    // empty (and never consulted by a lookup) unless a mod is loaded.
+    private static readonly HashSet<T> _modItems = new(ReferenceEqualityComparer.Instance);
+
     public static IReadOnlyList<T> All => _all;
     public static int Count => _all.Count;
 
@@ -46,10 +50,50 @@ public static class Registry<T> where T : class, IRegistered
         _byName[item.RegistryName] = item;
     }
 
-    /// <summary>Sort by RegistryName (ordinal) and renumber, for deterministic CL/SV ordering.</summary>
+    /// <summary>
+    /// Register an entry that a server mod brought along. It sorts after every built-in entry, so loading a mod
+    /// never renumbers built-in content: <see cref="IRegistered.RegistryId"/> goes over the network (weapon ids,
+    /// the owned-weapon bit set), and a client without the mod would otherwise read each id as another weapon.
+    /// Returns false when the name is empty or already taken. Call <see cref="Sort"/> afterwards.
+    /// </summary>
+    internal static bool RegisterMod(T item)
+    {
+        if (string.IsNullOrEmpty(item.RegistryName) || _byName.ContainsKey(item.RegistryName)) return false;
+        Register(item);
+        _modItems.Add(item);
+        return true;
+    }
+
+    /// <summary>Remove one entry a mod registered. Call <see cref="Sort"/> afterwards to renumber.</summary>
+    internal static bool UnregisterMod(T item)
+    {
+        if (!_modItems.Remove(item)) return false;
+        _all.Remove(item);
+        // A mod may have changed its entry's name since; remove by reference, not by the current name.
+        foreach ((string name, T value) in _byName)
+        {
+            if (!ReferenceEquals(value, item)) continue;
+            _byName.Remove(name);
+            break;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Sort by RegistryName (ordinal) and renumber, for deterministic CL/SV ordering. Entries from server mods
+    /// follow the built-in ones, in the same order among themselves.
+    /// </summary>
     public static void Sort()
     {
-        _all.Sort(static (a, b) => string.CompareOrdinal(a.RegistryName, b.RegistryName));
+        _all.Sort(static (a, b) =>
+        {
+            if (_modItems.Count > 0)
+            {
+                int byOrigin = _modItems.Contains(a).CompareTo(_modItems.Contains(b));
+                if (byOrigin != 0) return byOrigin;
+            }
+            return string.CompareOrdinal(a.RegistryName, b.RegistryName);
+        });
         for (int i = 0; i < _all.Count; i++) _all[i].RegistryId = i;
     }
 
@@ -66,5 +110,6 @@ public static class Registry<T> where T : class, IRegistered
     {
         _all.Clear();
         _byName.Clear();
+        _modItems.Clear();
     }
 }

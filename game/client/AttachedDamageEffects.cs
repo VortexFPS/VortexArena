@@ -32,6 +32,9 @@ internal sealed class AttachedDamageEffects
 
     public void Queue(AttachedDamageWire hit)
     {
+        // A weapon of a server mod this client does not have.
+        if (hit.WeaponId >= Weapons.Count)
+            return;
         if (Mode() == 0 || ClientWorld.CvarF("cl_gentle", 0f) != 0f
             || ClientWorld.CvarF("cl_gentle_damage", 0f) != 0f)
             return;

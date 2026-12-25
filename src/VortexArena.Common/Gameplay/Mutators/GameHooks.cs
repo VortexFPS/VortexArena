@@ -103,4 +103,271 @@ public static class GameHooks
     /// (QC PlayerDamage_SplitHealthArmor). Used here by the vampire mutator to heal the attacker.
     /// </summary>
     public static readonly HookChain<PlayerDamageArgs> PlayerDamageSplitHealthArmor = new();
+
+    // ----------------------------------------------------------------------------------------------
+    //  Chains for server mods (VortexArena.Common.Modding)
+    //
+    //  These cover what a full-conversion mod needs without touching the engine. Each has a Fire*
+    //  method that first checks whether anyone is subscribed, so an unused chain costs one compare.
+    //  For the chains with a Handled field, a handler takes the event over by setting that field or
+    //  by returning true; later handlers still run and can see the field.
+    //
+    //  Handlers run on the simulation thread. PlayerPhysicsModify is the one exception: see there.
+    // ----------------------------------------------------------------------------------------------
+
+    /// <summary>A map entity is about to be spawned by its classname.</summary>
+    public struct MapEntitySpawnArgs
+    {
+        public readonly string ClassName;
+        public readonly Vector3 Origin;
+        public readonly Vector3 Angles;
+        /// <summary>All key/value pairs of the entity in the map file.</summary>
+        public readonly IReadOnlyDictionary<string, string> Fields;
+        /// <summary>True when the entity is taken care of; the built-in spawn function is then skipped.</summary>
+        public bool Handled;
+        /// <summary>
+        /// The entity, already created with its map fields applied. A handler may set this up, or put its own
+        /// entity (or null, for "nothing here") in its place; the original is then removed.
+        /// </summary>
+        public Entity? SpawnedEntity;
+
+        public MapEntitySpawnArgs(string className, Vector3 origin, Vector3 angles,
+            IReadOnlyDictionary<string, string> fields, Entity? entity)
+        {
+            ClassName = className;
+            Origin = origin;
+            Angles = angles;
+            Fields = fields;
+            Handled = false;
+            SpawnedEntity = entity;
+        }
+    }
+
+    /// <summary>Fired for each entity of the map before its built-in spawn function runs.</summary>
+    public static readonly HookChain<MapEntitySpawnArgs> MapEntitySpawn = new();
+
+    /// <summary>Start of a server frame.</summary>
+    public struct ServerTickArgs
+    {
+        public readonly float Dt;
+        public readonly float ServerTime;
+        public ServerTickArgs(float dt, float serverTime) { Dt = dt; ServerTime = serverTime; }
+    }
+
+    /// <summary>Fired once per server frame, before the frame's movement and thinks.</summary>
+    public static readonly HookChain<ServerTickArgs> ServerTick = new();
+
+    /// <summary>A player entered play.</summary>
+    public struct PlayerSpawnArgs
+    {
+        public readonly Player Player;
+        public PlayerSpawnArgs(Player player) { Player = player; }
+    }
+
+    /// <summary>Fired after a player (or bot) has spawned with loadout and position set.</summary>
+    public static readonly HookChain<PlayerSpawnArgs> PlayerSpawn = new();
+
+    /// <summary>Per-player think, before or after the player's own processing for one input frame.</summary>
+    public struct PlayerThinkArgs
+    {
+        public readonly Player Player;
+        public readonly float Dt;
+        public PlayerThinkArgs(Player player, float dt) { Player = player; Dt = dt; }
+    }
+
+    /// <summary>Fired before a player's input frame is processed, also for dead players and observers.</summary>
+    public static readonly HookChain<PlayerThinkArgs> PlayerPreThink = new();
+
+    /// <summary>Fired after a player's input frame was processed; pairs with <see cref="PlayerPreThink"/>.</summary>
+    public static readonly HookChain<PlayerThinkArgs> PlayerPostThink = new();
+
+    /// <summary>A player died.</summary>
+    public struct PlayerDeathArgs
+    {
+        public readonly Player Victim;
+        /// <summary>Who is to blame; null for the world (lava, falling, a map hazard).</summary>
+        public readonly Entity? Attacker;
+        /// <summary>What did the damage, such as a projectile.</summary>
+        public readonly Entity? Inflictor;
+        public readonly string DeathType;
+        public PlayerDeathArgs(Player victim, Entity? attacker, Entity? inflictor, string deathType)
+        {
+            Victim = victim;
+            Attacker = attacker;
+            Inflictor = inflictor;
+            DeathType = deathType;
+        }
+    }
+
+    /// <summary>Fired once the death is certain (no gametype revived the player), before the corpse is set up.</summary>
+    public static readonly HookChain<PlayerDeathArgs> PlayerDeath = new();
+
+    /// <summary>A player pressed a key bound to an impulse.</summary>
+    public struct PlayerImpulseArgs
+    {
+        public readonly Player Player;
+        public readonly int Impulse;
+        /// <summary>True when the impulse was used; the built-in meaning is then skipped.</summary>
+        public bool Handled;
+        public PlayerImpulseArgs(Player player, int impulse) { Player = player; Impulse = impulse; Handled = false; }
+    }
+
+    /// <summary>Fired before an impulse gets its built-in meaning. Not during intermission, map vote or a pause.</summary>
+    public static readonly HookChain<PlayerImpulseArgs> PlayerImpulse = new();
+
+    /// <summary>A client joined or left.</summary>
+    public struct ClientArgs
+    {
+        /// <summary>The server's id of the connection, or -1 for a bot (and where no network is running).</summary>
+        public readonly int PeerId;
+        public readonly Player Player;
+        public ClientArgs(int peerId, Player player) { PeerId = peerId; Player = player; }
+    }
+
+    /// <summary>Fired when a client or bot has connected. It is an observer until <see cref="PlayerSpawn"/>.</summary>
+    public static readonly HookChain<ClientArgs> ClientConnected = new();
+
+    /// <summary>Fired when a connected client or bot leaves, while its player still exists.</summary>
+    public static readonly HookChain<ClientArgs> ClientDisconnected = new();
+
+    /// <summary>A client sent a console command to the server.</summary>
+    public struct ClientCommandArgs
+    {
+        public readonly int PeerId;
+        public readonly Player Player;
+        /// <summary>The command word, in lower case.</summary>
+        public readonly string Command;
+        /// <summary>The words after the command.</summary>
+        public readonly IReadOnlyList<string> Args;
+        /// <summary>Everything after the command, as typed.</summary>
+        public readonly string RawArgs;
+        /// <summary>Prints a line to that client's console.</summary>
+        public readonly Action<string> Reply;
+        /// <summary>True when the command was carried out; the built-in one is then skipped.</summary>
+        public bool Handled;
+        public ClientCommandArgs(int peerId, Player player, string command, IReadOnlyList<string> args,
+            string rawArgs, Action<string> reply)
+        {
+            PeerId = peerId;
+            Player = player;
+            Command = command;
+            Args = args;
+            RawArgs = rawArgs;
+            Reply = reply;
+            Handled = false;
+        }
+    }
+
+    /// <summary>
+    /// Fired before a client's command is looked up, after the ban and flood checks. Clients choose the text, so
+    /// treat it as untrusted. Commands that only an administrator may use never get here.
+    /// </summary>
+    public static readonly HookChain<ClientCommandArgs> ClientCommand = new();
+
+    /// <summary>The movement values of one player for one step.</summary>
+    public struct PlayerPhysicsModifyArgs
+    {
+        public readonly Entity Player;
+        public readonly float Dt;
+        /// <summary>
+        /// True when a client is predicting its own movement rather than the server deciding it. Prediction runs
+        /// on the main thread and may repeat a step several times, and <see cref="Player"/> is then the client's
+        /// stand-in, not the server's player. So on such a call only write to these args and to the entity.
+        /// </summary>
+        public readonly bool Predicted;
+        /// <summary>Factor on the top speeds (as the Speed powerup does); starts at 1.</summary>
+        public float MaxSpeedMultiplier;
+        /// <summary>Factor on gravity; starts at 1.</summary>
+        public float GravityMultiplier;
+        /// <summary>Factor on acceleration in the air; starts at 1.</summary>
+        public float AirAccelMultiplier;
+        /// <summary>
+        /// True when the handler moved the player itself: jumping, acceleration, gravity and collision of the
+        /// built-in step are then skipped.
+        /// </summary>
+        public bool CustomStepHandled;
+        public PlayerPhysicsModifyArgs(Entity player, float dt, bool predicted)
+        {
+            Player = player;
+            Dt = dt;
+            Predicted = predicted;
+            MaxSpeedMultiplier = 1f;
+            GravityMultiplier = 1f;
+            AirAccelMultiplier = 1f;
+            CustomStepHandled = false;
+        }
+    }
+
+    /// <summary>
+    /// Fired in each movement step of a living player or an observer, once powerups and gametype have had their
+    /// say. A remote client does not have the mod, so it predicts without these changes and is corrected by the
+    /// server; on the server's own machine the prediction calls the chain too (see
+    /// <see cref="PlayerPhysicsModifyArgs.Predicted"/>).
+    /// </summary>
+    public static readonly HookChain<PlayerPhysicsModifyArgs> PlayerPhysicsModify = new();
+
+    /// <summary>
+    /// Fire <see cref="MapEntitySpawn"/>. True when a handler took the entity over; <paramref name="entity"/> is
+    /// then what it left in place, possibly null.
+    /// </summary>
+    public static bool FireMapEntitySpawn(string className, Vector3 origin, Vector3 angles,
+        IReadOnlyDictionary<string, string> fields, ref Entity? entity)
+    {
+        if (MapEntitySpawn.Count == 0) return false;
+        var a = new MapEntitySpawnArgs(className, origin, angles, fields, entity);
+        if (!(MapEntitySpawn.Call(ref a) | a.Handled)) return false;
+        entity = a.SpawnedEntity;
+        return true;
+    }
+
+    public static void FireServerTick(float dt, float serverTime)
+    {
+        if (ServerTick.Count == 0) return;
+        var a = new ServerTickArgs(dt, serverTime);
+        ServerTick.Call(ref a);
+    }
+
+    public static void FirePlayerSpawn(Player player)
+    {
+        if (PlayerSpawn.Count == 0) return;
+        var a = new PlayerSpawnArgs(player);
+        PlayerSpawn.Call(ref a);
+    }
+
+    public static void FirePlayerPreThink(Player player, float dt)
+    {
+        if (PlayerPreThink.Count == 0) return;
+        var a = new PlayerThinkArgs(player, dt);
+        PlayerPreThink.Call(ref a);
+    }
+
+    public static void FirePlayerPostThink(Player player, float dt)
+    {
+        if (PlayerPostThink.Count == 0) return;
+        var a = new PlayerThinkArgs(player, dt);
+        PlayerPostThink.Call(ref a);
+    }
+
+    public static void FirePlayerDeath(Player victim, Entity? attacker, Entity? inflictor, string deathType)
+    {
+        if (PlayerDeath.Count == 0) return;
+        var a = new PlayerDeathArgs(victim, attacker, inflictor, deathType);
+        PlayerDeath.Call(ref a);
+    }
+
+    /// <summary>Fire <see cref="PlayerImpulse"/>. True when a handler used the impulse.</summary>
+    public static bool FirePlayerImpulse(Player player, int impulse)
+    {
+        if (PlayerImpulse.Count == 0) return false;
+        var a = new PlayerImpulseArgs(player, impulse);
+        return PlayerImpulse.Call(ref a) | a.Handled;
+    }
+
+    /// <summary>Fire <see cref="PlayerPhysicsModify"/>, asking the handlers for changes to one movement step.</summary>
+    public static PlayerPhysicsModifyArgs FirePlayerPhysicsModify(Entity player, float dt, bool predicted)
+    {
+        var a = new PlayerPhysicsModifyArgs(player, dt, predicted);
+        if (PlayerPhysicsModify.Call(ref a)) a.CustomStepHandled = true;
+        return a;
+    }
 }

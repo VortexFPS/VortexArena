@@ -43,6 +43,20 @@ public class ShotIdentityTests
     }
 
     [Fact]
+    public void A_Shot_The_Client_Did_Not_Fire_Is_Shown_Even_Next_To_Ones_It_Did()
+    {
+        // The server's clock was one shot ahead: it fires on 13, 20 and 27, the client only on 20 and 27.
+        PredictedShotLedger ledger = Ledger(commands: 40);
+        ledger.Showed(20, Flash);
+        ledger.Showed(27, Flash);
+
+        int shown = 0;
+        foreach (uint seq in new uint[] { 13, 20, 27 })
+            if (!ledger.Covers(seq, Flash)) shown++;
+        Assert.Equal(1, shown);
+    }
+
+    [Fact]
     public void Shots_Too_Far_Apart_Are_Different_Shots()
     {
         PredictedShotLedger ledger = Ledger(commands: 40);

@@ -110,7 +110,8 @@ public sealed class PredictedShotLedger
         if (seq == 0 || !TimeOf(seq, out double time))
             return false;
 
-        if (Find(seq) is { } own)
+        // Each of the client's shots stands for one of the server's: when the server fired one more, that is shown.
+        if (Find(seq) is { } own && (own.ServerSeq == 0 || own.ServerSeq == seq))
         {
             own.ServerSeq = seq;
             return own.Shown.Contains(key);

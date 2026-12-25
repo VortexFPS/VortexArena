@@ -361,6 +361,23 @@ public class ModPackScopeTests
     }
 
     [Fact]
+    public void ADirectory_SkipsDotFilesAndDotDirectoriesBeforeCounting()
+    {
+        using ModTempDir dir = new();
+        dir.Write("mod/.env", [1, 2]);
+        dir.Write("mod/.git/config", [1, 2]);
+        dir.Write("mod/data/.notes", [1, 2]);
+        dir.Write("mod/data/.cache/sub/file", [1, 2]);
+        dir.Write("mod/data/v1.2/game.p8", [3]);
+
+        var limits = ModPackLimits.Default with { MaxEntriesPerPack = 1, MaxTotalUncompressedBytes = 1 };
+        using ModPackScope scope = ModPackScope.Open([dir.Sub("mod")], limits);
+        Assert.Equal(1, scope.EntryCount);
+        Assert.Equal(1, scope.TotalUncompressedBytes);
+        Assert.Equal("data/v1.2/game.p8", Assert.Single(scope.ListFiles("")));
+    }
+
+    [Fact]
     public void ManyThreadsMayRead_AndAClosedScopeIsEmpty()
     {
         using ModTempDir dir = new();

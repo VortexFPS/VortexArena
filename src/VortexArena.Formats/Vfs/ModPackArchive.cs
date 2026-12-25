@@ -160,19 +160,35 @@ public sealed class ModPackArchive : IDisposable
 
     // ---- indexing ---------------------------------------------------------------------------------------
 
+    private static IEnumerable<FileInfo> EnumeratePackFiles(string root)
+    {
+        var options = new EnumerationOptions
+        {
+            // A link could lead out of the directory.
+            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System,
+        };
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(root));
+        while (pending.TryPop(out var directory))
+        {
+            foreach (FileSystemInfo item in directory.EnumerateFileSystemInfos("*", options))
+            {
+                // Windows does not mark dot names as hidden. Skip them before descending into e.g. .git.
+                if (item.Name.StartsWith('.')) continue;
+                if (item is DirectoryInfo child) pending.Push(child);
+                else if (item is FileInfo file) yield return file;
+            }
+        }
+    }
+
     private void IndexDirectory(long recordsLeft, long bytesLeft)
     {
         string root = Path.GetFullPath(SourcePath);
-        var options = new EnumerationOptions
-        {
-            RecurseSubdirectories = true,
-            // A link could lead out of the directory; dot-directories (.git) are never part of a pack.
-            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System,
-        };
-        foreach (string full in Directory.EnumerateFiles(root, "*", options))
+        foreach (FileInfo file in EnumeratePackFiles(root))
         {
             Count(1, recordsLeft);
-            long size = new FileInfo(full).Length;
+            string full = file.FullName;
+            long size = file.Length;
             string name = Path.GetRelativePath(root, full);
             string key = CheckPath(name);
             AddBytes(name, size, bytesLeft);

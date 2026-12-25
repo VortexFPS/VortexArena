@@ -844,7 +844,7 @@ public sealed partial class Commands
         Register("bot_add", "bot_add [name] [skill] — add an AI player", CmdBotAdd);
         Register("bot_remove", "bot_remove [name] — remove a bot", CmdBotRemove);
         Register("bot_neural_status", "bot_neural_status — what the learned locomotion policy is doing (or why it is not)", CmdBotNeuralStatus);
-        Register("bot_policy_apply", "bot_policy_apply <classic|weights.vxpw> — switch bot locomotion live", CmdBotPolicyApply);
+        Register("bot_policy_apply", "bot_policy_apply <classic|auto|weights.vxpw> — switch bot locomotion live", CmdBotPolicyApply);
         Register("bot_directed_add", "bot_directed_add [name] — spawn a bot that only follows your HERE markers", CmdBotDirectedAdd);
         Register("setbots", "setbots <n> — keep this many bots on the server", CmdSetBots);
         Register("removebots", "removebots — remove all bots", CmdRemoveBots);
@@ -1415,7 +1415,7 @@ public sealed partial class Commands
     {
         if (ctx.ArgCount < 2)
         {
-            ctx.Print("usage: bot_policy_apply <classic|weights.vxpw>");
+            ctx.Print("usage: bot_policy_apply <classic|auto|weights.vxpw>");
             return true;
         }
         ctx.Print(_world.ApplyBotPolicy(ctx.ArgTail(1)));

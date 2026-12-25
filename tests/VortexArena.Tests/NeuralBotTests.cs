@@ -36,6 +36,26 @@ public class NeuralBotTests
         Cvars.RegisterDefaults();
     }
 
+    [Fact]
+    public void MovementWeapons_FollowTheActiveRegistryAfterReset()
+    {
+        GameRegistries.Bootstrap();
+        var loco = new NeuralLocomotor(PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size))
+        {
+            UseExternalAction = true,
+            DeferObservationBuild = true,
+            PendingExternalAction = new NeuralAction { WeaponSelect = 0 },
+        };
+        loco.Think(new Player(), new MoveIntent { WeaponMovementAllowed = true }, null, null,
+            Vector3.Zero, 0, 1f / 16, 320, traceFan: false);
+        var original = loco.RequestedWeapon();
+        Assert.Same(Weapons.ByName("blaster"), original);
+        GameRegistries.Reset();
+        GameRegistries.Bootstrap();
+        Assert.NotSame(original, Weapons.ByName("blaster"));
+        Assert.Same(Weapons.ByName("blaster"), loco.RequestedWeapon());
+    }
+
     // =============================================================================================
     // NavField
     // =============================================================================================
@@ -596,6 +616,87 @@ public class NeuralBotTests
     // =============================================================================================
     // service wiring
     // =============================================================================================
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BotPopulation_DefaultPolicyAndLiveSwitchWorkFromEitherStartupMode(bool startEnabled)
+    {
+        Assert.Equal("auto", Cvars.String("bot_neural_weights"));
+        Assert.Equal(16, Cvars.Int("bot_neural_hz"));
+        foreach (string name in new[] { "bot_neural", "bot_neural_expert_aim_ownership",
+                     "bot_neural_settle_guard", "bot_neural_bake", "bot_neural_tracefan" })
+            Assert.True(Cvars.Bool(name), name);
+
+        var world = new GameWorld(Room(), new List<EntityDict>
+        {
+            new("worldspawn"), new("info_player_deathmatch", new Vector3(0, 0, 32)),
+        });
+        world.Boot("dm", applyStartupOverrides: cv =>
+        {
+            if (!startEnabled) cv.Set("bot_neural", "0");
+            cv.Set("bot_join_empty", "1");
+            cv.Set("bot_number", "1");
+        });
+        for (int i = 0; i < 72 * 4; i++) world.Frame(SimulationLoop.TicRate);
+        BotBrain brain = Assert.Single(world.Bots.Brains);
+        Assert.Equal(startEnabled, brain.Locomotor is not null);
+        if (!startEnabled)
+        {
+            Assert.Null(world.NeuralBots);
+            Cvars.Set("bot_neural", "1");
+            world.Frame(SimulationLoop.TicRate);
+        }
+        Assert.NotNull(brain.Locomotor);
+        var service = world.NeuralBots!;
+        Assert.Equal(PolicyCatalog.Best().Entry!.Path, service.LoadedWeightsPath);
+        Assert.Null(service.LoadError);
+        service.WaitForBake(TimeSpan.FromSeconds(10));
+        Assert.NotNull(service.Field);
+        Cvars.Set("bot_neural", "0");
+        world.Frame(SimulationLoop.TicRate);
+        Assert.Null(brain.Locomotor);
+        Assert.Contains("Classic", world.NeuralStatus);
+        Cvars.Set("bot_neural", "1");
+        world.Frame(SimulationLoop.TicRate);
+        Assert.Same(service, brain.Neural);
+        Assert.NotNull(brain.Locomotor);
+        Cvars.Set("bot_neural_weights", "missing.vxpw");
+        world.Frame(SimulationLoop.TicRate);
+        Assert.NotNull(service.LoadError);
+        Assert.NotNull(brain.Locomotor);
+        world.ApplyBotPolicy(NeuralBotService.DefaultWeightsPath);
+        world.Frame(SimulationLoop.TicRate);
+        Assert.Null(service.LoadError);
+        Assert.Equal("wave9-mastery-v1-s6", brain.Neural!.Network!.Label);
+    }
+
+    [Fact]
+    public void BotPopulation_NeuralSteeringWorksWithoutCacheAndBakeCanBeEnabledLive()
+    {
+        var world = new GameWorld(Room(), new List<EntityDict>
+        {
+            new("worldspawn"), new("info_player_deathmatch", new Vector3(0, 0, 32)),
+        });
+        world.Boot("dm", applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural_bake", "0");
+            cv.Set("bot_neural_weights", NeuralBotService.DefaultWeightsPath);
+            cv.Set("bot_join_empty", "1");
+            cv.Set("bot_number", "1");
+        });
+        for (int i = 0; i < 72 * 5; i++) world.Frame(SimulationLoop.TicRate);
+        var brain = Assert.Single(world.Bots.Brains);
+        Assert.Null(world.NeuralBots!.Field);
+        Assert.NotNull(brain.Locomotor);
+        Assert.True(float.IsFinite(brain.LastInput.ViewAngles.Y));
+        Cvars.Set("bot_neural_bake", "1");
+        world.Frame(SimulationLoop.TicRate);
+        Assert.NotNull(brain.Locomotor);
+        world.NeuralBots.WaitForBake(TimeSpan.FromSeconds(10));
+        Assert.NotNull(world.NeuralBots.Field);
+        Assert.Same(world.NeuralBots, brain.Neural);
+    }
 
     [Fact]
     public void Service_WithNoWeightFile_StaysNotReadyAndSaysWhy()

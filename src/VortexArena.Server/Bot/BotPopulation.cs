@@ -93,9 +93,8 @@ public sealed class BotPopulation
     /// Attach or detach the learned locomotor across every live brain, following <c>bot_neural</c> and the
     /// service's readiness.
     ///
-    /// <para>Re-evaluated each frame rather than latched at spawn, because the field bake finishes
-    /// asynchronously: a bot that spawned during the bake starts on the classic steer and picks up the
-    /// policy the moment the field lands, with no respawn and no reconnect.</para>
+    /// <para>Re-evaluated each frame rather than latched at spawn, so a bot can switch movement
+    /// or pick up replacement weights without a respawn or reconnect.</para>
     /// </summary>
     private int _syncedNeuralCvarVersion = -1;
     private int _syncedNeuralBrainCount = -1;
@@ -333,7 +332,8 @@ public sealed class BotPopulation
         // max 17.1ms, all strategy walks) into a flat O(budget) cost.
         BotTracewalk.ResetTickBudget();
 
-        // Follow bot_neural and the async field bake. Cheap: an early-out compare unless something changed.
+        // Apply menu and console edits on the simulation thread before attaching this tick's locomotors.
+        _world.SyncBotPolicyIfChanged();
         SyncNeuralLocomotors();
 
         // (a) intermission (bot.qc:691-702): after the match ends bots STAY unless every human left — then all

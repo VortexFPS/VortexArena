@@ -17,74 +17,143 @@ public static class PolicyCatalog
     public sealed record Entry(
         string Path, string Run, string Artifact, int Stage, long StageSteps, int Update,
         double? ArrivalRate, double? MeanArrivalSeconds, string Phase, DateTime ModifiedUtc,
-        double? KeeperRate = null)
+        double? KeeperRate = null, int Version = 0, int GruSize = 0, long Parameters = 0, string Label = "")
     {
-        public string DisplayName => $"{Run} / {Artifact}";
+        public bool Bundled => Path.EndsWith("/data/neural/policy.vxpw".Replace('/', System.IO.Path.DirectorySeparatorChar),
+            StringComparison.OrdinalIgnoreCase);
+        private bool IsWave9 => Bundled && Label.StartsWith("wave9-", StringComparison.OrdinalIgnoreCase);
+        public string DisplayName => IsWave9 ? $"Wave 9 GRU-{GruSize}  (bundled)" : $"{Run} / {Artifact}";
+        public string ListName => IsWave9 ? "Wave 9 (bundled)" : DisplayName;
+        public string Architecture => Version == 2 ? $"v2  GRU-{GruSize}" : "v1  MLP";
     }
 
-    /// <summary>Find likely run roots from a checkout, exported executable, or an explicit override.</summary>
+    private static readonly StringComparer Paths = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    /// <summary>Game host's mounted loose content folder, including explicit --data overrides.</summary>
+    public static string? DataRoot { get; set; }
+
+    private static IEnumerable<string> Ancestors()
+    {
+        foreach (string start in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+            for (var at = new DirectoryInfo(start); at is not null; at = at.Parent)
+                yield return at.FullName;
+    }
+
+    /// <summary>Include loose game content and training runs beside the project or exported host.</summary>
     public static IReadOnlyList<string> DefaultRoots()
     {
-        var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var roots = new HashSet<string>(Paths);
         string? configured = Environment.GetEnvironmentVariable("VORTEX_POLICY_ROOT");
-        if (!string.IsNullOrWhiteSpace(configured)) roots.Add(Path.GetFullPath(configured));
-        AddAncestors(roots, Directory.GetCurrentDirectory());
-        AddAncestors(roots, AppContext.BaseDirectory);
+        if (!string.IsNullOrWhiteSpace(configured) && Directory.Exists(configured))
+            roots.Add(Path.GetFullPath(configured));
+        if (DataRoot is { } data)
+        {
+            roots.Add(Path.Combine(data, "neural"));
+            roots.Add(Path.GetFullPath(Path.Combine(data, "..", "runs")));
+        }
+        foreach (string dir in Ancestors())
+        {
+            roots.Add(Path.Combine(dir, "data", "neural"));
+            roots.Add(Path.Combine(dir, "runs"));
+        }
         return roots.Where(Directory.Exists).ToArray();
     }
 
-    private static void AddAncestors(HashSet<string> roots, string start)
+    public static bool IsAuto(string path) => string.IsNullOrWhiteSpace(path)
+        || path.Equals("auto", StringComparison.OrdinalIgnoreCase)
+        || path.Equals("best", StringComparison.OrdinalIgnoreCase);
+
+    public static string ResolvePath(string path)
     {
-        DirectoryInfo? at;
-        try { at = new DirectoryInfo(Path.GetFullPath(start)); }
-        catch { return; }
-        for (int i = 0; at is not null && i < 8; i++, at = at.Parent)
+        if (Path.IsPathRooted(path)) return File.Exists(path) ? Path.GetFullPath(path) : path;
+        if (DataRoot is { } data && path.Replace('\\', '/').StartsWith("data/", StringComparison.OrdinalIgnoreCase))
         {
-            string runs = Path.Combine(at.FullName, "runs");
-            if (Directory.Exists(runs)) roots.Add(runs);
+            string mounted = Path.Combine(data, path[5..]);
+            if (File.Exists(mounted)) return Path.GetFullPath(mounted);
         }
+        foreach (string dir in Ancestors())
+        {
+            string candidate = Path.Combine(dir, path);
+            if (File.Exists(candidate)) return Path.GetFullPath(candidate);
+        }
+        return path;
     }
 
-    public static IReadOnlyList<Entry> Scan(IEnumerable<string>? roots = null)
+    public static PolicyNetwork? LoadCompatible(string path, out string? error)
     {
-        var found = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+        PolicyNetwork? net = PolicyNetwork.Load(path, out error);
+        if (net is null) return null;
+        if (net.InputSize == NeuralObservation.Size && net.OutputSize == ActionSpace.Size) return net;
+        error = $"{path} is {net.InputSize}x{net.OutputSize}, this build needs " +
+            $"{NeuralObservation.Size}x{ActionSpace.Size} — refusing to load";
+        return null;
+    }
+
+    // Read only the header for ranking. The game stops at the first fully validated candidate, while
+    // the model picker enumerates the whole list off-thread and keeps only the small descriptions.
+    public static IReadOnlyList<Entry> Scan(IEnumerable<string>? roots = null)
+        => Compatible(roots).Select(pair => pair.Entry).ToArray();
+
+    public static (Entry? Entry, PolicyNetwork? Network) Best(IEnumerable<string>? roots = null)
+        => Compatible(roots).FirstOrDefault();
+
+    private static IEnumerable<(Entry Entry, PolicyNetwork Network)> Compatible(IEnumerable<string>? roots)
+    {
+        var found = new Dictionary<string, Entry>(Paths);
+        var metadata = new Dictionary<string, RunMeta>(Paths);
+        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint };
         foreach (string root in roots ?? DefaultRoots())
         {
             if (!Directory.Exists(root)) continue;
-            IEnumerable<string> files;
-            try { files = Directory.EnumerateFiles(root, "*.vxpw", SearchOption.AllDirectories); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
-
-            foreach (string file in files)
+            try
             {
-                try
+                foreach (string file in Directory.EnumerateFiles(root, "*.vxpw", options))
                 {
-                    var info = new FileInfo(file);
-                    if (info.Length == 0) continue;
-                    string dir = info.DirectoryName ?? root;
-                    RunMeta meta = ReadMeta(dir);
-                    string artifact = Path.GetFileNameWithoutExtension(file);
-                    bool isBest = artifact.Contains("best", StringComparison.OrdinalIgnoreCase);
-                    double? rate = isBest
-                        ? meta.KeeperRate ?? meta.BestRate
-                        : meta.LastRate ?? meta.KeeperRate ?? meta.BestRate;
-                    double? time = isBest
-                        ? meta.BestTime
-                        : (meta.StateHasLastRate ? meta.LastTime : (meta.LastTime ?? meta.BestTime));
-                    string full = info.FullName;
-                    found[full] = new Entry(full, meta.Run ?? new DirectoryInfo(dir).Name, artifact,
-                        meta.Stage, meta.StageSteps, meta.Update, rate, time, meta.Phase ?? "", info.LastWriteTimeUtc,
-                        meta.KeeperRate);
+                    try
+                    {
+                        var info = new FileInfo(file);
+                        if (found.ContainsKey(info.FullName) || info.Length < 8) continue;
+                        using var reader = new BinaryReader(File.OpenRead(file));
+                        reader.ReadUInt32(); // PolicyNetwork.Read checks magic and v2 fingerprint below.
+                        int version = reader.ReadInt32();
+                        if (version is not (PolicyNetwork.Version1 or PolicyNetwork.Version2)) continue;
+                        string dir = info.DirectoryName!;
+                        if (!metadata.TryGetValue(dir, out RunMeta? meta))
+                        {
+                            // Partial/malformed trainer metadata must not hide otherwise usable weights.
+                            try { meta = ReadMeta(dir); }
+                            catch (Exception e) when (e is JsonException or InvalidOperationException or IOException
+                                or UnauthorizedAccessException) { meta = new RunMeta(); }
+                            metadata[dir] = meta;
+                        }
+                        string artifact = Path.GetFileNameWithoutExtension(file);
+                        bool best = artifact.Contains("best", StringComparison.OrdinalIgnoreCase);
+                        double? rate = best ? meta.KeeperRate ?? meta.BestRate
+                            : meta.LastRate ?? meta.KeeperRate ?? meta.BestRate;
+                        double? time = best ? meta.BestTime
+                            : meta.StateHasLastRate ? meta.LastTime : meta.LastTime ?? meta.BestTime;
+                        found[info.FullName] = new Entry(info.FullName, meta.Run ?? new DirectoryInfo(dir).Name,
+                            artifact, meta.Stage, meta.StageSteps, meta.Update, rate is >= 0 and <= 1 ? rate : null,
+                            time is >= 0 ? time : null, meta.Phase ?? "", info.LastWriteTimeUtc, meta.KeeperRate, version);
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
             }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
 
-        return found.Values
-            .OrderByDescending(e => e.ArrivalRate ?? -1d)
+        foreach (Entry entry in found.Values.OrderByDescending(e => e.Version)
+            .ThenByDescending(e => e.ArrivalRate ?? -1d)
             .ThenBy(e => e.MeanArrivalSeconds ?? double.MaxValue)
             .ThenByDescending(e => e.ModifiedUtc)
-            .ToArray();
+            .ThenBy(e => e.Path, Paths))
+        {
+            if (LoadCompatible(entry.Path, out _) is not { } net) continue;
+            yield return (entry with { Version = net.FileVersion, GruSize = net.GruHiddenSize,
+                Parameters = net.ParameterCount, Label = net.Label }, net);
+        }
     }
 
     private sealed class RunMeta

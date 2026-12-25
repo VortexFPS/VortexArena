@@ -115,6 +115,10 @@ public static class MenuCommand
     /// </summary>
     public static Func<bool>? InMatch;
 
+    // Only local hosts have a policy service. Never send local model paths to a remote server.
+    public static Func<string?>? BotStatus;
+    public static Action? RefreshBotPolicy;
+
     /// <summary>
     /// The display names of everyone on the server right now, colour codes included — DP's <c>cl.scores[].name</c>
     /// as consumed by <c>Nicks_CompleteCountPossible</c> (console.c:2570). Feeds the console's nick completion, so

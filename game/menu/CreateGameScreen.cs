@@ -170,7 +170,7 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
         _fragLabel = tab.TD(1, 1, new QcLabel("Frag limit:"));
         _fragCell = tab.TD(1, 2, new Control { MouseFilter = MouseFilterEnum.Pass });
 
-        tab.GotoRC(16.5f, 0f);
+        tab.GotoRC(16f, 0f);
         _teamsLabel = tab.TD(1, 1, new QcLabel("Teams:"));
         _teamsCell = tab.TD(1, 2, new Control { MouseFilter = MouseFilterEnum.Pass });
         tab.TR();
@@ -198,6 +198,13 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
         tab.TDempty(0.1f);
         tab.TD(1, 2.9f, QcLook.CheckBox(Widgets.CheckBox("bot_vs_human", "Bots against humans",
             "Force humans to play on the same team against an equal-sized team of bots")));
+
+        tab.TR();
+        tab.TD(1, 1, new QcLabel("Bot brain:") { Bold = true, Color = MenuSkin.Accent });
+        tab.TD(1, 1, QcLook.Slider(Widgets.MixedSlider("bot_neural", "Switch between waypoint steering and learned movement")
+            .Add("Classic", 0).Add("Neural", 1).Finish(), valueSpace: 0.54f));
+        tab.TD(1, 1, Button("Models...", "Choose a neural model and adjust bot behavior (F11)",
+            () => Menu?.Push(new DialogBotPolicies())));
 
         // --- the right half -----------------------------------------------------------------------------
         tab.GotoRC(0.5f, 3.2f);

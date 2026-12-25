@@ -13,22 +13,21 @@ namespace VortexArena.Server.Bot.Neural;
 /// Server-wide owner of everything the neural bots share: the policy weights, the map's baked navigation
 /// field, and the map feature list. One instance per <see cref="GameWorld"/>.
 ///
-/// <para><b>Failure is always a fallback, never an exception.</b> A missing weight file, a stale field, a
-/// bake that has not finished: each of these leaves <see cref="Ready"/> false and the bots on the classic
-/// steer. A neural bot feature that can stop a match from running is worse than no neural bots.</para>
+/// <para><b>Failure is always a fallback, never an exception.</b> Missing weights leave bots on classic
+/// steering. Until geometry is available the policy can use local observations without a route ribbon.</para>
 /// </summary>
 public sealed class NeuralBotService
 {
-    /// <summary>Where a weight file lives when <c>bot_neural_weights</c> is a bare name.</summary>
+    /// <summary>Portable path for explicitly pinning the bundled policy.</summary>
     public const string DefaultWeightsPath = "data/neural/policy.vxpw";
 
-    private PolicyNetwork? _net;
-    private NavField? _field;
+    private volatile PolicyNetwork? _net;
+    private volatile NavField? _field;
     private MapFeatures? _features;
     private Task? _bakeTask;
     private CancellationTokenSource? _bakeCancel;
-    private string? _loadedWeightsPath;
-    private bool _loadFailureLogged;
+    public string? LoadedWeightsPath { get; private set; }
+    public string? LoadError { get; private set; }
     private string _mapName = "";
     private float _lastFeatureRefreshTime = float.NaN;
 
@@ -41,10 +40,12 @@ public sealed class NeuralBotService
     }
 
     /// <summary>Diagnostics for the <c>bot_neural_status</c> console command.</summary>
-    public string StatusLine { get; private set; } = "not initialised";
+    public string StatusLine => DescribeStatus();
 
-    /// <summary>True when a policy is loaded AND its geometry is available: the bots may use it.</summary>
-    public bool Ready => _net is not null && _field is not null;
+    /// <summary>The policy accepts a null field while the map bakes. Only missing weights require classic steering.</summary>
+    public bool Ready => _net is not null;
+
+    public bool Baking => _field is null && _bakeTask is { IsCompleted: false };
 
     /// <summary>The shared policy, or null.</summary>
     public PolicyNetwork? Network => _net;
@@ -87,16 +88,15 @@ public sealed class NeuralBotService
             _field = field,
             _features = features,
             _mapName = mapName,
-            _loadedWeightsPath = "(supplied)",
+            LoadedWeightsPath = "(supplied)",
             _lastFeatureRefreshTime = float.NaN,
         };
-        svc.UpdateStatus();
         return svc;
     }
 
     /// <summary>
     /// Load or bake everything for a map. Returns immediately; a bake that has to run happens on the thread
-    /// pool and <see cref="Ready"/> flips when it lands.
+    /// pool and publishes the complete <see cref="Field"/> when it lands.
     /// </summary>
     public void BeginMap(string mapName, CollisionWorld world, IReadOnlyList<Entity> entities, string weightsPath,
         bool allowBake = true, IReadOnlyList<Warpzone>? warpzones = null)
@@ -121,7 +121,6 @@ public sealed class NeuralBotService
         {
             NavDistanceField.RegisterWarps(cached, _features);
             _field = cached;
-            UpdateStatus();
             return;
         }
         if (cached is not null)
@@ -129,12 +128,11 @@ public sealed class NeuralBotService
 
         if (!allowBake)
         {
-            UpdateStatus();
             Log?.Invoke($"neural: no compatible cached nav field for {mapName}; bot_neural_bake is 0");
             return;
         }
 
-        // Bake off-thread. Bots run the classic steer until this lands; see NavFieldBaker's cost note and
+        // Bake off-thread while bots use local observations; see NavFieldBaker's cost note and
         // parity finding D1 for why this must not block the load.
         var cts = new CancellationTokenSource();
         _bakeCancel = cts;
@@ -151,13 +149,10 @@ public sealed class NeuralBotService
             BakeMilliseconds = sw.Elapsed.TotalMilliseconds;
             FieldWasBaked = true;
             _field = baked;
-            UpdateStatus();
             Log?.Invoke($"neural: baked nav field for {mapName} in {sw.Elapsed.TotalMilliseconds:F0} ms " +
                         $"({baked.OccupiedColumns} columns, {baked.SpanCount} spans, {baked.ApproxBytes / 1024} KB)");
             TryWriteCachedField(mapName, baked);
         }, cts.Token);
-
-        UpdateStatus();
     }
 
     /// <summary>Stop an in-flight bake (map change, shutdown).</summary>
@@ -178,59 +173,55 @@ public sealed class NeuralBotService
     }
 
     /// <summary>
-    /// (Re)load the policy weights. A failure logs once and leaves the previous network in place, so a typo
-    /// in the cvar does not silently disarm bots that were working a second ago.
+    /// Resolve once per request. Keep a working network on a bad live override, and surface the error.
     /// </summary>
     public bool LoadWeights(string path)
     {
-        if (string.IsNullOrWhiteSpace(path)) path = DefaultWeightsPath;
-        if (_net is not null && string.Equals(path, _loadedWeightsPath, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        PolicyNetwork? net = PolicyNetwork.Load(path, out string? error);
+        PolicyNetwork? net;
+        string? error;
+        if (PolicyCatalog.IsAuto(path))
+        {
+            var best = PolicyCatalog.Best();
+            net = best.Network;
+            path = best.Entry?.Path ?? path;
+            error = "no compatible .vxpw found in data/neural or runs";
+        }
+        else
+        {
+            path = PolicyCatalog.ResolvePath(path);
+            net = PolicyCatalog.LoadCompatible(path, out error);
+        }
         if (net is null)
         {
-            if (!_loadFailureLogged)
-            {
-                Log?.Invoke($"neural: {error} — bots stay on the classic steer");
-                _loadFailureLogged = true;
-            }
-            UpdateStatus();
+            if (LoadError != error)
+                Log?.Invoke($"neural: {error} — " + (_net is null ? "bots stay on the classic steer" : "keeping previous policy"));
+            LoadError = error;
             return false;
         }
 
-        if (net.InputSize != NeuralObservation.Size || net.OutputSize != ActionSpace.Size)
-        {
-            Log?.Invoke($"neural: {path} is {net.InputSize}x{net.OutputSize}, this build needs " +
-                        $"{NeuralObservation.Size}x{ActionSpace.Size} — refusing to load");
-            UpdateStatus();
-            return false;
-        }
-
+        LoadedWeightsPath = path;
+        LoadError = null;
         _net = net;
-        _loadedWeightsPath = path;
-        _loadFailureLogged = false;
-        string arch = net.IsRecurrent ? $" v2 GRU({net.GruHiddenSize})" : "";
-        Log?.Invoke($"neural: loaded policy '{net.Label}'{arch} ({net.ParameterCount} parameters) from {path}");
-        UpdateStatus();
+        Log?.Invoke($"neural: loaded policy '{net.Label}' v{net.FileVersion} ({net.ParameterCount} parameters) from {path}");
         return true;
     }
 
     private NavField? TryReadCachedField(string mapName)
     {
+        if (string.IsNullOrWhiteSpace(mapName) || Path.GetFileName(mapName) != mapName) return null;
         string vfsPath = NavFieldIo.FileNameFor(mapName);
         try
         {
+            string disk = Path.Combine(PolicyCatalog.DataRoot ?? "data", vfsPath);
+            if (File.Exists(disk))
+            {
+                using FileStream fs = File.OpenRead(disk);
+                if (NavFieldIo.Read(fs) is { } field) return field;
+            }
             if (VfsReader?.Invoke(vfsPath) is { } bytes)
             {
                 using var ms = new MemoryStream(bytes, writable: false);
                 return NavFieldIo.Read(ms);
-            }
-            string disk = Path.Combine("data", vfsPath);
-            if (File.Exists(disk))
-            {
-                using FileStream fs = File.OpenRead(disk);
-                return NavFieldIo.Read(fs);
             }
         }
         catch (IOException) { /* fall through to a bake */ }
@@ -244,24 +235,33 @@ public sealed class NeuralBotService
         // boot bakes again, which is a few seconds off the sim thread, not a failure.
         try
         {
-            string disk = Path.Combine("data", NavFieldIo.FileNameFor(mapName));
+            if (string.IsNullOrWhiteSpace(mapName) || Path.GetFileName(mapName) != mapName) return;
+            string disk = Path.Combine(PolicyCatalog.DataRoot ?? "data", NavFieldIo.FileNameFor(mapName));
             string? dir = Path.GetDirectoryName(disk);
             if (dir is null || !Directory.Exists(dir)) return;
-            using FileStream fs = File.Create(disk);
-            NavFieldIo.Write(fs, field);
+            string temp = disk + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (FileStream fs = File.Create(temp))
+                    NavFieldIo.Write(fs, field);
+                File.Move(temp, disk, overwrite: true);
+            }
+            finally { File.Delete(temp); }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
 
-    private void UpdateStatus()
+    private string DescribeStatus()
     {
-        string weights = _net is null ? "no policy" : $"policy '{_net.Label}' ({_net.ParameterCount} params)";
+        string weights = _net is null ? "classic steering" :
+            $"verified '{_net.Label}' v{_net.FileVersion} ({_net.ParameterCount:N0} parameters)";
+        if (LoadError is { } error) weights += $" ({error})";
         string geo = _field is null
-            ? (_bakeTask is { IsCompleted: false } ? "field baking" : "no field")
+            ? (Baking ? "field baking" : _bakeTask is { IsFaulted: true } ? "bake failed" : "no field")
             : $"field {_field.OccupiedColumns} cols / {_field.SpanCount} spans" +
               (FieldWasBaked ? $" (baked {BakeMilliseconds:F0} ms)" : " (cached)");
         string feats = _features is null ? "no features" : $"{_features.Count} features";
-        StatusLine = $"{(Ready ? "ready" : "inactive")}: {weights}; {geo}; {feats}; map {_mapName}";
+        return $"{(Ready ? "ready" : "inactive")}: {weights}; {geo}; {feats}; map {_mapName}";
     }
 }

@@ -39,8 +39,8 @@ public sealed class PolicyCatalogTests
         {
             string dir = Path.Combine(root, "run-final");
             Directory.CreateDirectory(dir);
-            File.WriteAllBytes(Path.Combine(dir, "policy.vxpw"), new byte[] { 0x56, 0x58, 0x50, 0x57 });
-            File.WriteAllBytes(Path.Combine(dir, "stage6-best.vxpw"), new byte[] { 0x56, 0x58, 0x50, 0x57 });
+            WritePolicy(Path.Combine(dir, "policy.vxpw"));
+            WritePolicy(Path.Combine(dir, "stage6-best.vxpw"));
 
             // Final end-of-stage state.json at update 200 (after intermediate eval_completed at update 160).
             File.WriteAllText(Path.Combine(dir, "state.json"), JsonSerializer.Serialize(new
@@ -87,11 +87,72 @@ public sealed class PolicyCatalogTests
         }
     }
 
+    [Fact]
+    public void AutoBest_SkipsCorruptAndIncompatiblePoliciesThenRanksRecurrentBeforeLegacy()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            string root = temp.FullName;
+            foreach (var (name, score) in new[] { ("classic-v1", .99), ("best-v2", .91), ("old-v2", .83),
+                         ("stale", .96), ("corrupt", .97), ("bad-meta", .93) })
+            {
+                WriteRun(root, name, score, 4);
+                string path = Path.Combine(root, name, "policy.vxpw");
+                if (name != "classic-v1") WritePolicy(path, recurrent: true, wrongSize: name == "stale");
+                if (name == "corrupt")
+                {
+                    using var file = File.OpenWrite(path);
+                    file.SetLength(24);
+                }
+                if (name == "bad-meta") File.WriteAllText(Path.Combine(root, name, "state.json"), "{");
+            }
+
+            var rows = PolicyCatalog.Scan([root, root]);
+            Assert.Equal(new[] { "best-v2", "old-v2", "bad-meta", "classic-v1" }, rows.Select(p => p.Run));
+            var best = PolicyCatalog.Best([root]);
+            Assert.Equal(rows[0], best.Entry);
+            Assert.Equal(2, best.Network!.FileVersion);
+            Assert.Equal(best.Network.ParameterCount, rows[0].Parameters);
+            Assert.Equal("v2  GRU-32", rows[0].Architecture);
+            Assert.Equal(1, rows[^1].Version);
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void BundledModel_IsDiscoverableFromTestOutputAndCanBePinned()
+    {
+        string path = PolicyCatalog.ResolvePath(NeuralBotService.DefaultWeightsPath);
+        Assert.True(Path.IsPathFullyQualified(path));
+        Assert.Contains(Path.GetDirectoryName(path)!, PolicyCatalog.DefaultRoots());
+        var entry = Assert.Single(PolicyCatalog.Scan([Path.GetDirectoryName(path)!]), e => e.Path == path);
+        Assert.True(entry.Bundled);
+        Assert.Contains("Wave 9 GRU-128", entry.DisplayName);
+        Assert.Equal(689303, entry.Parameters);
+        Assert.Equal(0.85625, entry.ArrivalRate);
+        var service = new NeuralBotService();
+        Assert.True(service.LoadWeights(NeuralBotService.DefaultWeightsPath));
+        Assert.Equal(path, service.LoadedWeightsPath);
+        Assert.Equal(entry.Label, service.Network!.Label);
+        Assert.True(service.LoadWeights("BEST"));
+        Assert.Equal(PolicyCatalog.Best().Entry!.Path, service.LoadedWeightsPath);
+    }
+
+    private static void WritePolicy(string path, bool recurrent = false, bool wrongSize = false)
+    {
+        int size = NeuralObservation.Size - (wrongSize ? 1 : 0);
+        PolicyNetwork net = recurrent ? PolicyNetwork.CreateUntrainedRecurrent(size, ActionSpace.Size)
+            : PolicyNetwork.CreateUntrained(size, ActionSpace.Size);
+        using var fs = File.Create(path);
+        net.Write(fs);
+    }
+
     private static void WriteRun(string root, string name, double rate, double seconds)
     {
         string dir = Path.Combine(root, name);
         Directory.CreateDirectory(dir);
-        File.WriteAllBytes(Path.Combine(dir, "policy.vxpw"), new byte[] { 0x56, 0x58, 0x50, 0x57 });
+        WritePolicy(Path.Combine(dir, "policy.vxpw"));
         File.WriteAllText(Path.Combine(dir, "state.json"), JsonSerializer.Serialize(new
         {
             run = name, phase = "training", stage = 3, stage_steps = 1234, update = 9,

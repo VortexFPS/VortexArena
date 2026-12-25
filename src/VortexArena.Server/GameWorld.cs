@@ -186,7 +186,7 @@ public sealed class GameWorld
 
     /// <summary>
     /// The learned-locomotion resources for this map (policy weights, baked navigation field, map feature
-    /// list), or null when <c>bot_neural</c> is off. See <c>planning/neural-bots-2026-08-07.md</c>.
+    /// list), retained while disabled so switching back reuses the map field. See <c>planning/neural-bots-2026-08-07.md</c>.
     /// </summary>
     public Bot.Neural.NeuralBotService? NeuralBots { get; private set; }
 
@@ -196,6 +196,14 @@ public sealed class GameWorld
     /// what the test suite wants.
     /// </summary>
     public System.Action<string>? NeuralLog { get; set; }
+    public Func<string, byte[]?>? NavFieldReader { get; set; }
+    private volatile bool _policyDirty;
+
+    public string NeuralStatus => Services.Cvars.GetFloat("bot_neural") == 0
+        ? "Classic waypoint steering" : NeuralBots?.StatusLine ?? "Loading neural policy";
+
+    // Menu changes may come from a different thread. Only the simulation may replace live bot resources.
+    public void RequestPolicyRefresh() => _policyDirty = true;
 
     /// <summary>The round flow state machine (round-based modes); spawned lazily via <see cref="EnableRounds"/>.</summary>
     public RoundHandler? Rounds { get; private set; }
@@ -1248,24 +1256,8 @@ public sealed class GameWorld
         if (Cvars.Bool("g_campaign") && !Campaign.Aborted)
             Campaign.PostInit();
 
-        // 6c) neural bots: load the policy weights and get the map's navigation field either off disk or from
-        //     an off-thread bake (planning/neural-bots-2026-08-07.md). Nothing here can fail the boot — a
-        //     missing weight file or an unfinished bake simply leaves the bots on the classic waypoint steer.
-        //     Placed after the entity lump so the feature scan sees every jumppad, teleporter and hurt volume,
-        //     and after InitMapZones so warpzone brushes carry their linked planes.
-        if (Cvars.Bool("bot_neural"))
-        {
-            NeuralBots = new Bot.Neural.NeuralBotService
-            {
-                // The host owns the console; a headless world leaves this null and stays silent.
-                Log = NeuralLog,
-                VfsReader = ConfigReader is null ? null : p => ConfigReader(p) is { } t ? System.Text.Encoding.UTF8.GetBytes(t) : null,
-            };
-            NeuralBots.BeginMap(MapName ?? "", Collision, Services.EntityTable.All,
-                Cvars.String("bot_neural_weights"), allowBake: Cvars.Bool("bot_neural_bake"),
-                warpzones: Warpzones.Zones);
-            Bots.Neural = NeuralBots;
-        }
+        // The feature scan needs the full entity lump and linked warpzones. Training supplies its own service.
+        if (!TrainingMode) SyncBotPolicy();
 
         // 7) wire the fixed-tick frame callbacks (QC StartFrame / per-client PreThink-move-PostThink / world end).
         Simulation.StartFrame = OnStartFrame;
@@ -1275,7 +1267,7 @@ public sealed class GameWorld
         // 8) console commands + warmup + voting (QC server/command/ + warmup_stage + the vote bus).
         WireCommandsWarmupVoting();
         // After step 8, because Commands does not exist until WireCommandsWarmupVoting constructs it.
-        Commands.NeuralStatusHandler = () => NeuralBots?.StatusLine;
+        Commands.NeuralStatusHandler = () => NeuralStatus;
 
         Commands.Replies.BuildCvarChanges();
 
@@ -1293,34 +1285,41 @@ public sealed class GameWorld
     }
 
     /// <summary>
-    /// Switch locomotion implementations in a running match. <paramref name="weightsPath"/> null/blank means
-    /// classic HavocBot; a path creates (or replaces) the map service and begins loading its policy/geometry.
-    /// Loading is fail-soft: an invalid policy leaves the bots on classic movement and reports through
-    /// <c>bot_neural_status</c>.
+    /// Switch the same cvars as the menu and report the result to the console immediately.
     /// </summary>
     public string ApplyBotPolicy(string? weightsPath)
     {
-        if (string.IsNullOrWhiteSpace(weightsPath)
-            || string.Equals(weightsPath, "classic", StringComparison.OrdinalIgnoreCase))
-        {
-            Cvars.Set("bot_neural", "0");
-            Bots.Neural = NeuralBots;
-            return "bot movement: classic HavocBot";
-        }
+        bool classic = string.IsNullOrWhiteSpace(weightsPath)
+            || string.Equals(weightsPath, "classic", StringComparison.OrdinalIgnoreCase);
+        if (!classic) Cvars.Set("bot_neural_weights", weightsPath!);
+        Cvars.Set("bot_neural", classic ? "0" : "1");
+        RequestPolicyRefresh();
+        SyncBotPolicy();
+        return NeuralStatus;
+    }
 
-        Cvars.Set("bot_neural_weights", weightsPath);
-        Cvars.Set("bot_neural", "1");
-        NeuralBots?.CancelBake();
-        NeuralBots = new Bot.Neural.NeuralBotService
+    internal void SyncBotPolicyIfChanged()
+    {
+        if (_policyDirty) SyncBotPolicy();
+    }
+
+    private void SyncBotPolicy()
+    {
+        _policyDirty = false;
+        if (!Cvars.Bool("bot_neural")) return;
+        // Eval harnesses can inject an already prepared map and policy into the population.
+        if (Bots.Neural is not null && Bots.Neural != NeuralBots) return;
+
+        string weights = Cvars.String("bot_neural_weights");
+        bool bake = Cvars.Bool("bot_neural_bake");
+        if (NeuralBots is null || (bake && NeuralBots.Field is null && !NeuralBots.Baking))
         {
-            Log = NeuralLog,
-            VfsReader = ConfigReader is null ? null : p => ConfigReader(p) is { } t
-                ? System.Text.Encoding.UTF8.GetBytes(t) : null,
-        };
-        NeuralBots.BeginMap(MapName ?? "", Collision, Services.EntityTable.All, weightsPath,
-            allowBake: Cvars.Bool("bot_neural_bake"), warpzones: Warpzones.Zones);
-        Bots.Neural = NeuralBots;
-        return $"bot movement: requested policy {weightsPath}; {NeuralBots.StatusLine}";
+            var service = new Bot.Neural.NeuralBotService { Log = NeuralLog, VfsReader = NavFieldReader };
+            service.BeginMap(MapName, Collision, Services.EntityTable.All, weights, bake, Warpzones.Zones);
+            Bots.Neural = NeuralBots = service;
+        }
+        else
+            NeuralBots.LoadWeights(weights);
     }
 
     /// <summary>
@@ -2307,6 +2306,9 @@ public sealed class GameWorld
     /// the ambient facade.</summary>
     private void OnServerCvarChanged(string name)
     {
+        if (name is "bot_neural" or "bot_neural_weights"
+            || (name == "bot_neural_bake" && Services.Cvars.GetFloat(name) != 0 && NeuralBots?.Field is null))
+            RequestPolicyRefresh();
         if (name.StartsWith("g_balance", System.StringComparison.Ordinal))
             _weaponBalanceDirty = true;
         // QC: the engine doesn't clear serverflags on map change, but readlevelcvars re-derives the two
@@ -2353,6 +2355,7 @@ public sealed class GameWorld
         if (TrainingMode)
             PlayerPhysics.SuppressMovementSounds = false;
 
+        NeuralBots?.CancelBake();
         Commands?.ShutdownMatrix();
         _hitPlots?.Dispose();
         _hitPlots = null;

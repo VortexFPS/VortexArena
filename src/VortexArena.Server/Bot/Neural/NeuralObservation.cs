@@ -106,6 +106,7 @@ public sealed class NeuralObservation
     // Cached movement Weapon objects (O6): resolved lazily once the weapon registry is populated so the
     // per-think observation and action-decode paths avoid repeated dictionary lookups by string.
     private static Weapon?[]? _movementWeaponCache;
+    private static int _movementWeaponGeneration;
 
     // Precomputed trace-fan trigonometry and ledge-ray normalization (O6).
     private static readonly float[] TraceFanAngles = { 0f, 0.5f, -0.5f, 1.4f, -1.4f, 0f };
@@ -621,6 +622,13 @@ public sealed class NeuralObservation
     internal static Weapon? MovementWeaponAt(int index)
     {
         if ((uint)index >= (uint)MovementWeapons.Length) return null;
+        // Both switch commitment and movement-fire eligibility compare weapon objects by identity.
+        // Reusing a descriptor across a registry reset makes an equipped weapon look unequipped.
+        if (_movementWeaponGeneration != GameRegistries.ResetGeneration)
+        {
+            _movementWeaponCache = null;
+            _movementWeaponGeneration = GameRegistries.ResetGeneration;
+        }
         Weapon?[]? cache = _movementWeaponCache;
         if (cache is not null && cache[index] is { } cached) return cached;
         Weapon? w = Weapons.ByName(MovementWeapons[index]);

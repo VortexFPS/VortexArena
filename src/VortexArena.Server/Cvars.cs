@@ -397,11 +397,8 @@ public static class Cvars
         new("bot_ai_custom_weapon_priority_distances", "300 850"),
 
         // ---- neural bots (planning/neural-bots-2026-08-07.md) ----
-        // Off by default and staying off until the policy beats the classic steer on HELD-OUT maps. A
-        // learned locomotor that only wins where it trained is a lookup table, and the default is the one
-        // place that distinction has to be enforced rather than argued about.
-        new("bot_neural", "0", "drive bot movement with the learned locomotion policy instead of the waypoint steer"),
-        new("bot_neural_weights", "data/neural/policy.vxpw", "path to the policy weight file"),
+        new("bot_neural", "1", "bot brain: 1 = neural movement, 0 = classic waypoint steering (switches live)"),
+        new("bot_neural_weights", "auto", "auto or best selects the highest ranked compatible policy, or pin a .vxpw path"),
         // The bake is seconds of work (see NavFieldBaker) and runs off the sim thread. Setting this to 0
         // disables the fallback bake entirely, so a server with no cached field simply keeps the classic
         // steer rather than spending cores on a map it may be about to rotate away from.

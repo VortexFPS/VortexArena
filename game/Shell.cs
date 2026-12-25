@@ -700,6 +700,8 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
+        MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
 
         // QC m_goto(name, false): open OVER the menu, keep the menu open on close (nexposee/servers/profile/…).
         MenuCommand.OpenDialogOverlay = name => OpenMenuDialog(name, [], resumeOnClose: false);
@@ -816,6 +818,8 @@ public partial class Shell : Node
         CreateGameScreen.StartGameRequested -= OnStartGame;
         MultiplayerScreen.Browser.ConnectRequested -= OnConnect;
         MultiplayerScreen.LegacyConnectRequested = null;
+        MenuCommand.BotStatus = null;
+        MenuCommand.RefreshBotPolicy = null;
 
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();

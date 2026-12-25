@@ -802,6 +802,9 @@ public static class MenuSkin
                 return null;
             byte[] bytes = vfs.ReadBytes(vpath);
             string ext = System.IO.Path.GetExtension(vpath).TrimStart('.').ToLowerInvariant();
+            // The VFS can prefer a cached DDS over a map's original JPEG.
+            if (ext == "dds")
+                return DdsDecoder.Decode(bytes) is { } dds ? ImageTexture.CreateFromImage(dds) : null;
             Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : null;
             if (img == null)
             {

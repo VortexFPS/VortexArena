@@ -1035,7 +1035,9 @@ public sealed class PolicyNetwork
     private static PolicyNetwork? ReadV1(BinaryReader r, out string? error)
     {
         error = null;
-        string label = r.ReadString();
+        int length = r.Read7BitEncodedInt();
+        if (length < 0 || length > MaxLabelBytes) return Fail("implausible v1 label length", out error);
+        string label = Encoding.UTF8.GetString(r.ReadBytes(length));
         int inputSize = r.ReadInt32();
         int layerCount = r.ReadInt32();
         if (inputSize <= 0 || inputSize > MaxDim || layerCount <= 0 || layerCount > MaxLayers)
@@ -1043,10 +1045,11 @@ public sealed class PolicyNetwork
 
         var mean = new float[inputSize];
         var invStd = new float[inputSize];
-        for (int i = 0; i < inputSize; i++) mean[i] = r.ReadSingle();
+        if (!ReadFiniteVector(r, mean, inputSize, "observation mean", out error)) return null;
         for (int i = 0; i < inputSize; i++)
         {
             float sd = r.ReadSingle();
+            if (!float.IsFinite(sd)) return Fail("non-finite observation scale", out error);
             invStd[i] = MathF.Abs(sd) < 1e-6f ? 1f : 1f / sd;
         }
 
@@ -1054,39 +1057,11 @@ public sealed class PolicyNetwork
         int prev = inputSize;
         for (int li = 0; li < layerCount; li++)
         {
-            int outSize = r.ReadInt32();
-            var act = (Activation)r.ReadByte();
-            if (outSize <= 0 || outSize > MaxDim)
-                return Fail($"layer {li} has {outSize} outputs", out error);
-
-            int paddedIn = Pad8(prev);
-            int paddedOut = Pad8(outSize);
-            long paddedCount = (long)paddedIn * outSize;
-            if (paddedCount <= 0 || paddedCount > int.MaxValue)
-                return Fail($"layer {li} is too large", out error);
-
-            var layer = new Layer
-            {
-                InSize = prev,
-                OutSize = outSize,
-                PaddedInSize = paddedIn,
-                PaddedOutSize = paddedOut,
-                Act = act,
-                PaddedWeights = new float[paddedCount],
-                Biases = new float[paddedOut],
-            };
-
-            for (int o = 0; o < outSize; o++)
-            {
-                int row = o * paddedIn;
-                for (int i = 0; i < prev; i++)
-                    layer.PaddedWeights[row + i] = r.ReadSingle();
-            }
-            for (int o = 0; o < outSize; o++)
-                layer.Biases[o] = r.ReadSingle();
-
+            Layer? layer = ReadLayer(r, r.BaseStream, prev, $"layer {li}", requireNoneActivation: false,
+                expectedOutSize: null, out error);
+            if (layer is null) return null;
             layers[li] = layer;
-            prev = outSize;
+            prev = layer.OutSize;
         }
 
         return new PolicyNetwork(layers, mean, invStd, label);
@@ -1160,7 +1135,7 @@ public sealed class PolicyNetwork
         int prev = inputSize;
         for (int li = 0; li < trunkLayerCount; li++)
         {
-            Layer? layer = ReadV2Layer(r, stream, prev, $"trunk layer {li}", requireNoneActivation: false, expectedOutSize: null, out error);
+            Layer? layer = ReadLayer(r, stream, prev, $"trunk layer {li}", requireNoneActivation: false, expectedOutSize: null, out error);
             if (layer is null) return null;
             trunkLayers[li] = layer;
             prev = layer.OutSize;
@@ -1215,7 +1190,7 @@ public sealed class PolicyNetwork
 
         // 14. Output head layer.
         int headIn = skipConcat ? checked(trunkOut + gruHidden) : gruHidden;
-        Layer? headLayer = ReadV2Layer(r, stream, headIn, "output head", requireNoneActivation: true, expectedOutSize: outputSize, out error);
+        Layer? headLayer = ReadLayer(r, stream, headIn, "output head", requireNoneActivation: true, expectedOutSize: outputSize, out error);
         if (headLayer is null) return null;
 
         // 15. Strict EOF check — reject any trailing bytes.
@@ -1232,7 +1207,7 @@ public sealed class PolicyNetwork
     private static bool HasRemainingBytes(Stream stream, long needed)
         => !stream.CanSeek || (stream.Length - stream.Position) >= needed;
 
-    private static Layer? ReadV2Layer(BinaryReader r, Stream stream, int inSize, string name,
+    private static Layer? ReadLayer(BinaryReader r, Stream stream, int inSize, string name,
         bool requireNoneActivation, int? expectedOutSize, out string? error)
     {
         error = null;

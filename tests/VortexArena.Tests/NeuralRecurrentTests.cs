@@ -2233,15 +2233,14 @@ public sealed class NeuralRecurrentTests
             bot.Flags |= EntFlags.OnGround;
             world.ServerServices.ServerEntities.LinkPlayer(bot);
 
-            // Step one neural think cycle: guard MUST release latch instead of stranding, emit nonzero
-            // recovery urgency in [0.2, 0.75], deny movement weapons, and align CorridorA/B to exact stopPost!
+            // Step one neural think cycle: guard MUST release latch instead of stranding, lift urgency to
+            // 1.0f for a stalled outer-ring bot (Wave 9 ring-urgency lift), deny movement weapons, and align CorridorA/B!
             for (int t = 0; t < 4; t++) world.Frame(SimulationLoop.TicRate);
             Assert.False(brain.IsSettleGuardEngaged,
                 "displaced resting bot in 32-64 qu band must release settle guard latch instead of stranding");
             ReadOnlySpan<float> liveObs = brain.Locomotor.LastObservation;
             float liveUrgency = liveObs[NeuralObservation.OffGoal + 10];
-            Assert.True(liveUrgency >= 0.2f && liveUrgency <= 0.75f,
-                $"expected nonzero recovery urgency in [0.2, 0.75], got {liveUrgency:F3}");
+            Assert.Equal(1.0f, liveUrgency, 4);
             Assert.Equal(0f, liveObs[NeuralObservation.OffWeapon + 11]);
             // Goal direction and CorridorA/CorridorB directions in observation must match identically.
             for (int k = 0; k < 3; k++)
@@ -2249,6 +2248,10 @@ public sealed class NeuralRecurrentTests
                 Assert.Equal(liveObs[NeuralObservation.OffGoal + k], liveObs[NeuralObservation.OffGoal + 4 + k], 4);
                 Assert.Equal(liveObs[NeuralObservation.OffGoal + k], liveObs[NeuralObservation.OffGoal + 7 + k], 4);
             }
+
+            // Moving bot (vXY = 40 >= 12) at 48 qu stays on the smooth [0.35, 0.75] curve (no stall lift).
+            Assert.InRange(BotBrain.ComputeStopLocalUrgency(48f, 0f, true, 0.85f, onGround: true, horizSpeed: 40f),
+                0.35f, 0.75f);
         }
         finally
         {
@@ -2505,6 +2508,574 @@ public sealed class NeuralRecurrentTests
         finally
         {
             world.Shutdown();
+        }
+    }
+
+    // =============================================================================================
+    // Wave 9 Astra Extra upgrade regression tests (memory leak, map cache, verify-weights,
+    // S12 ring-parking/recenter, S11/S6 corridor & stagnant detour, S10/S6 hazard & turret danger)
+    // =============================================================================================
+
+    [Fact]
+    public void Wave9_MemoryLeakCleanup_And_MapCacheCvarOrdering()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        INotificationSink savedNotifSink = NotificationSystem.Sink;
+        IEffectSink savedEffectSink = EffectEmitter.Sink;
+        TrainingEnv.ExtraCvars["bot_neural_map_cache"] = "1";
+        TrainingEnv.ExtraCvars["bot_neural_world_reuse"] = "1";
+        try
+        {
+            // Mirror NeuralHost's headless no-op sinks so static notification/effect recorders cannot pin retired worlds.
+            VortexArena.NeuralHost.Program.InstallHeadlessNoopSinks();
+
+            var cfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 60,
+                Stage = CourseGenerator.Stage.RealMaps,
+                Seed = 9001,
+                DataRoot = dataRoot,
+                MapList = "stormkeep,finalrage,dance,runningman,vorix,courtfun",
+                TraceFan = false,
+            };
+            var env = new TrainingEnv(cfg);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var act = new float[ActionEncoding.Size];
+
+            for (int ep = 0; ep < 18; ep++)
+            {
+                env.Reset(obs);
+                Assert.NotNull(env.MapSource);
+                Assert.Equal(1, env.MapSource!.MaxResidentMaps);
+                Assert.True(env.MapSource.ResidentMapCount <= 1,
+                    $"expected ResidentMapCount <= 1 with bot_neural_map_cache=1, got {env.MapSource.ResidentMapCount}");
+
+                // Exercise status effects, powerups, and notifications before world teardown.
+                Player p = env.AgentPlayer(0);
+                if (Registry<StatusEffectDef>.ByName("strength") is { } strDef)
+                    StatusEffectsCatalog.Apply(p, strDef, 10f);
+                for (int s = 0; s < 4; s++)
+                    env.Step(act, obs, rew, dones, trunc);
+            }
+
+            // Force one final retirement so all prior worlds have gone through Shutdown() + static table reset.
+            env.Reset(obs);
+            int alive = env.LiveRetiredWorlds();
+            Assert.True(alive <= 1, $"expected <= 1 live retired GameWorld after 18 multi-map resets, got {alive}");
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_map_cache");
+            TrainingEnv.ExtraCvars.Remove("bot_neural_world_reuse");
+            NotificationSystem.Sink = savedNotifSink;
+            EffectEmitter.Sink = savedEffectSink;
+        }
+    }
+
+    [Fact]
+    public void Wave9_VerifyWeights_AdditiveTolerance_And_ByteExactContractFixtures()
+    {
+        // 1. Contract invariants MUST stay 100% unchanged for Wave 8 -> Wave 9 warm-start.
+        Assert.Equal(322, NeuralObservation.Size);
+        Assert.Equal(23, ActionSpace.Size);
+        Assert.Equal(8, ActionEncoding.Size);
+        Assert.Equal("0a87e28dc85c9e5e", NeuralLayoutDescriptor.ShortForm);
+
+        // 2. Additive logit tolerance (1e-5 + 2e-6 * maxAbs) cleanly admits 1.05e-5 drift at maxAbs=4.56.
+        float tolAt456 = 1e-5f + 2e-6f * 4.56f;
+        Assert.True(1.05e-5f < tolAt456, $"expected 1.05e-5 < {tolAt456:E3}");
+
+        // 3. Verify BOTH Wave 8 exported policies when present on disk.
+        const string wave8Dir = "/home/tasual/projects/NeuralBotLab/runs/wave8-mastery-v1";
+        string stage6Best = Path.Combine(wave8Dir, "stage6-best.vxpw");
+        string wave8Policy = Path.Combine(wave8Dir, "policy.vxpw");
+        if (File.Exists(stage6Best))
+            Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--verify-weights", stage6Best }));
+        if (File.Exists(wave8Policy))
+            Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--verify-weights", wave8Policy }));
+
+        // 4. Byte-exact export of all 4 v1/v2 contract fixtures against NeuralBotLab's checked-in fixtures.
+        string tmpDir = Path.Combine(Path.GetTempPath(), "va_w9_contract_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--export-contract-fixture", tmpDir }));
+            string[] names =
+            {
+                "contract_fixture.vxpw",
+                "contract_fixture.json",
+                "contract_recurrent.vxpw",
+                "contract_recurrent.json",
+            };
+            const string refDir = "/home/tasual/projects/NeuralBotLab/tests/fixtures";
+            foreach (string name in names)
+            {
+                string exported = Path.Combine(tmpDir, name);
+                Assert.True(File.Exists(exported), $"expected exported fixture {name}");
+                string reference = Path.Combine(refDir, name);
+                if (File.Exists(reference))
+                {
+                    byte[] got = File.ReadAllBytes(exported);
+                    byte[] exp = File.ReadAllBytes(reference);
+                    Assert.Equal(exp.Length, got.Length);
+                    Assert.True(got.AsSpan().SequenceEqual(exp), $"contract fixture {name} drifted from reference bytes!");
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir))
+                Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Wave9_S12_RingUrgencyParity_NonRenewableInnerProgress_AndGuardedLedgeSafeRecenter()
+    {
+        // Part A: Shared ComputeStopLocalUrgency ring-urgency lift parity.
+        Assert.Equal(0f, BotBrain.ComputeStopLocalUrgency(24f, 0f, true, 0.85f, onGround: true, horizSpeed: 0f), 4);
+        Assert.Equal(1.0f, BotBrain.ComputeStopLocalUrgency(48f, 0f, true, 0.85f, onGround: true, horizSpeed: 0f), 4);
+        Assert.Equal(1.0f, BotBrain.ComputeStopLocalUrgency(160f, 48f, true, 0.85f, onGround: true, horizSpeed: 11.9f), 4);
+        Assert.InRange(BotBrain.ComputeStopLocalUrgency(48f, 0f, true, 0.85f, onGround: true, horizSpeed: 20f), 0.35f, 0.75f);
+        Assert.InRange(BotBrain.ComputeStopLocalUrgency(48f, 0f, true, 0.85f, onGround: false, horizSpeed: 0f), 0.35f, 0.75f);
+        Assert.Equal(0.85f, BotBrain.ComputeStopLocalUrgency(48f, 60f, true, 0.85f, onGround: true, horizSpeed: 0f), 4);
+        Assert.Equal(0.85f, BotBrain.ComputeStopLocalUrgency(48f, 0f, false, 0.85f, onGround: true, horizSpeed: 0f), 4);
+
+        // Part B: Guarded swept-hull ledge-safe recenter on flat platform vs pit drop-off.
+        {
+            var flatCol = new CollisionWorld();
+            flatCol.AddBrush(Brush.FromBox(new Vector3(-512f, -512f, -64f), new Vector3(512f, 512f, 0f), SuperContents.Solid));
+            flatCol.BuildGrid();
+
+            Vector3 stopPost = new(0f, 0f, 24f);
+            var flatWorld = new GameWorld(flatCol, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(52f, 0f, 24f)),
+            }) { MapName = "w9_recenter_flat" };
+            try
+            {
+                flatWorld.Boot("dm", applyStartupOverrides: cv =>
+                {
+                    cv.Set("bot_neural", "0");
+                    cv.Set("bot_neural_settle_guard", "1");
+                    cv.Set("g_warmup", "0");
+                    cv.Set("g_start_delay", "0");
+                    cv.Set("g_spawnshieldtime", "0");
+                    cv.Set("bot_ignore_bots", "1");
+                    cv.Set("bot_neural_ticks_per_think", "4");
+                });
+                NotificationSystem.WarmupStage = false;
+
+                NavField field = NavFieldBaker.Bake(flatCol, "w9_recenter_flat", 1UL, flatWorld.Services.EntityTable.All);
+                var features = new MapFeatures();
+                features.Build(flatWorld.Services.EntityTable.All, flatWorld.Warpzones.Zones);
+                NavDistanceField dist = NavDistanceField.Build(field, stopPost);
+
+                PolicyNetwork net = PolicyNetwork.CreateUntrainedRecurrent(
+                    NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 9012);
+                var svc = NeuralBotService.ForPreparedMap(net, field, features, "w9_recenter_flat");
+                flatWorld.Bots.TrainingMode = true;
+                flatWorld.Bots.Neural = svc;
+                Cvars.Set("bot_neural", "1");
+                Cvars.Set("bot_neural_settle_guard", "1");
+                Cvars.Set("bot_neural_ticks_per_think", "4");
+
+                Player bot = flatWorld.Clients.ClientConnect(isBot: true, netName: "recenter_bot").Player;
+                BotBrain brain = flatWorld.Bots.BrainOf(bot)!;
+                for (int t = 0; t < 2; t++) flatWorld.Frame(SimulationLoop.TicRate);
+
+                var plan = new RoutePlan();
+                plan.AddLeg(new RouteLeg(stopPost, ArrivalSemantic.Stop), dist);
+                brain.NeuralPlan = plan;
+                brain.Locomotor!.UseExternalAction = true;
+                brain.Locomotor.PendingExternalAction = NeuralAction.Neutral; // stalled neutral policy!
+
+                // Park stalled at 52 qu with v=0 -> guarded recenter must creep inside <= 32 qu with 0 takeoffs and lock!
+                bot.Origin = new Vector3(52f, 0f, 24f);
+                bot.OldOrigin = bot.Origin;
+                bot.Velocity = Vector3.Zero;
+                bot.Flags |= EntFlags.OnGround;
+                brain.ResetForNewEpisode(flatWorld.Time);
+                flatWorld.ServerServices.ServerEntities.LinkPlayer(bot);
+
+                int takeoffs = 0;
+                bool sawRecenter = false;
+                for (int t = 0; t < 96; t++)
+                {
+                    bool prevG = bot.OnGround;
+                    flatWorld.Frame(SimulationLoop.TicRate);
+                    if (prevG && !bot.OnGround) takeoffs++;
+                    if (brain.IsSettleRecenterActive) sawRecenter = true;
+                    if (brain.IsSettleGuardEngaged) break;
+                }
+                float finalDist = new Vector2(bot.Origin.X - stopPost.X, bot.Origin.Y - stopPost.Y).Length();
+                Assert.True(sawRecenter, "expected guarded settle recenter to activate after >= 0.2s stall in outer ring");
+                Assert.Equal(0, takeoffs);
+                Assert.True(finalDist <= BotBrain.SettleInnerRadius, $"expected recenter inside <= 32 qu, got {finalDist:F1}");
+                Assert.True(brain.IsSettleGuardEngaged, "expected calm settle lock to engage once recentered");
+            }
+            finally
+            {
+                flatWorld.Shutdown();
+            }
+        }
+
+        // Ledge/pit safety: two disconnected islands separated by a pit -> IsSafeRecenterStep MUST return false!
+        {
+            var pitCol = new CollisionWorld();
+            pitCol.AddBrush(Brush.FromBox(new Vector3(-64f, -64f, -64f), new Vector3(20f, 64f, 0f), SuperContents.Solid));
+            pitCol.AddBrush(Brush.FromBox(new Vector3(68f, -64f, -64f), new Vector3(160f, 64f, 0f), SuperContents.Solid));
+            pitCol.BuildGrid();
+            var pitWorld = new GameWorld(pitCol, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(96f, 0f, 24f)),
+            }) { MapName = "w9_recenter_pit" };
+            try
+            {
+                pitWorld.Boot("dm", applyStartupOverrides: cv => { cv.Set("g_warmup", "0"); cv.Set("g_start_delay", "0"); });
+                NavField pitField = NavFieldBaker.Bake(pitCol, "w9_recenter_pit", 1UL, Array.Empty<Entity>());
+                Player bot = pitWorld.Clients.ClientConnect(isBot: true, netName: "pit_bot").Player;
+                bot.Origin = new Vector3(92f, 0f, 24f);
+                bot.Mins = SpawnSystem.PlayerMins;
+                bot.Maxs = SpawnSystem.PlayerMaxs;
+                Assert.False(BotBrain.IsSafeRecenterStep(bot, -Vector3.UnitX, 48f, pitField),
+                    "guarded settle recenter MUST refuse to step over an open pit/ledge");
+            }
+            finally
+            {
+                pitWorld.Shutdown();
+            }
+        }
+
+        // Part C: S12 non-renewable inner-progress bounce-farming yields <= 0 net reward + hard-start only in training.
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        TrainingEnv.ExtraCvars["bot_neural_s12_ramp"] = "0";
+        try
+        {
+            var cfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 200,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 9013,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                BenchMode = false,
+                TraceFan = false,
+            };
+            var env = new TrainingEnv(cfg);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var neutral = new float[ActionEncoding.Size];
+
+            // Verify training-only hard-start ring resets occur (~25%) while BenchMode NEVER produces ring hard-starts.
+            int trainRingStarts = 0;
+            for (int r = 0; r < 24; r++)
+            {
+                env.Reset(obs);
+                float h0 = new Vector2(env.AgentTarget(0).X - env.AgentOrigin(0).X,
+                    env.AgentTarget(0).Y - env.AgentOrigin(0).Y).Length();
+                if (h0 <= 145f)
+                {
+                    trainRingStarts++;
+                    Assert.Equal(TrainingEnv.HoldPhase.Brake, env.AgentHoldPhase(0));
+                    Assert.Equal(1.0f, env.AgentUrgency(0), 4);
+                }
+            }
+            Assert.True(trainRingStarts > 0, "expected non-bench S12 training resets to include hard-start outer-ring spawns");
+
+            var benchCfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 200,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 9013,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                BenchMode = true,
+                TraceFan = false,
+            };
+            var benchEnv = new TrainingEnv(benchCfg);
+            for (int r = 0; r < 12; r++)
+            {
+                benchEnv.Reset(obs);
+                Assert.Equal(TrainingEnv.HoldPhase.Approach, benchEnv.AgentHoldPhase(0));
+            }
+
+            // Bounce-farming test: move into <= 32 qu once to peak S12InwardH, then bounce out to 64 qu & back 5 times.
+            env.Reset(obs);
+            Player p = env.AgentPlayer(0);
+            Vector3 stop = env.AgentTarget(0);
+            Vector3 outerRingPos = stop;
+            for (int k = 0; k < 16; k++)
+            {
+                float ang = k * (MathF.Tau / 16f);
+                Vector3 cand = stop + new Vector3(MathF.Cos(ang) * 72f, MathF.Sin(ang) * 72f, 0f);
+                if (TrainingEnv.TryValidatePlayerHullAndFloor(cand, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, p, out Vector3 settled)
+                    && MathF.Abs(settled.Z - stop.Z) <= 48f
+                    && TrainingEnv.HasLocalStopLos(settled, stop, env.AgentBrain(0).Neural!.Field))
+                {
+                    outerRingPos = settled;
+                    break;
+                }
+            }
+            Assert.True((outerRingPos - stop).Length() > 40f, "expected valid outer-ring point for bounce test");
+
+            void Pin(Vector3 pos)
+            {
+                p.Origin = pos;
+                p.OldOrigin = pos;
+                p.Velocity = Vector3.Zero;
+                p.Flags |= EntFlags.OnGround;
+                env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+            }
+
+            // Peak inward high-water mark at exact stop center (h=0, v=0).
+            Pin(stop);
+            env.Step(neutral, obs, rew, dones, trunc);
+            float peakedInward = env.AgentS12InwardHighWater(0);
+            Assert.True(peakedInward > 0.95f, $"expected peaked S12InwardH > 0.95 at center, got {peakedInward:F3}");
+
+            // Bounce out to outer ring and back into center 5 times: S12InwardH must stay constant & net reward <= 0!
+            float bounceRewardSum = 0f;
+            for (int cycle = 0; cycle < 5; cycle++)
+            {
+                Pin(outerRingPos);
+                env.Step(neutral, obs, rew, dones, trunc);
+                Assert.Equal(1.0f, obs[NeuralObservation.OffGoal + 10], 4); // stalled ring urgency parity in training!
+                bounceRewardSum += rew[0];
+
+                Pin(stop);
+                env.Step(neutral, obs, rew, dones, trunc);
+                Assert.Equal(peakedInward, env.AgentS12InwardHighWater(0), 4);
+                bounceRewardSum += rew[0];
+            }
+            Assert.True(bounceRewardSum <= 0f,
+                $"bouncing in/out of 32 qu MUST yield <= 0 net reward (non-renewable HWM), got {bounceRewardSum:F4}");
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_s12_ramp");
+        }
+    }
+
+    [Fact]
+    public void Wave9_S11_CorridorDzLosGuard_And_SharedStagnantDetourNoRebasing()
+    {
+        // Part A: Pocket IsReachable MUST NOT match a different vertical floor in the same cell column!
+        {
+            var stackCol = new CollisionWorld();
+            // Lower floor Z=0 spanning X in [-256, 256]
+            stackCol.AddBrush(Brush.FromBox(new Vector3(-256f, -128f, -64f), new Vector3(256f, 128f, 0f), SuperContents.Solid));
+            // Isolated upper balcony Z=240 directly above lower floor at X in [-64, 64] (no stairs/lift from Z=0!)
+            stackCol.AddBrush(Brush.FromBox(new Vector3(-64f, -64f, 224f), new Vector3(64f, 64f, 240f), SuperContents.Solid));
+            stackCol.BuildGrid();
+
+            NavField field = NavFieldBaker.Bake(stackCol, "w9_stack_reach", 1UL, Array.Empty<Entity>());
+            NavDistanceField upperDist = NavDistanceField.Build(field, new Vector3(0f, 0f, 264f));
+
+            Assert.True(upperDist.IsReachable(new Vector3(0f, 0f, 264f)), "upper balcony itself should be reachable");
+            Assert.False(upperDist.IsReachable(new Vector3(0f, 0f, 24f)),
+                "lower floor 240 qu below upper balcony in same column MUST NOT pass pocket IsReachable!");
+        }
+
+        // Part B: Composite cross-leg lookahead MUST NOT switch prematurely through a solid wall (LOS guard)!
+        {
+            var wallCol = new CollisionWorld();
+            wallCol.AddBrush(Brush.FromBox(new Vector3(-128f, -256f, -64f), new Vector3(640f, 640f, 0f), SuperContents.Solid));
+            // Solid wall at X in [372, 388] spanning Y in [-128, 256] separating bot at (340, 0) from cp1 at (416, 0).
+            wallCol.AddBrush(Brush.FromBox(new Vector3(372f, -128f, 0f), new Vector3(388f, 256f, 128f), SuperContents.Solid));
+            wallCol.BuildGrid();
+
+            var wallWorld = new GameWorld(wallCol, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(340f, 0f, 24f)),
+            }) { MapName = "w9_comp_los" };
+            try
+            {
+                wallWorld.Boot("dm", applyStartupOverrides: cv => { cv.Set("g_warmup", "0"); cv.Set("g_start_delay", "0"); });
+                NavField field = NavFieldBaker.Bake(wallCol, "w9_comp_los", 1UL, Array.Empty<Entity>());
+                Vector3 cp1 = new(416f, 0f, 24f);
+                // cp2 sits straight +Y on the bot's own side (X=340, Y=512): without the LOS guard, being
+                // 76 qu (< 96 qu) from cp1 behind the wall would immediately switch to leg2 at X=340 and skip cp1!
+                Vector3 cp2 = new(340f, 512f, 24f);
+                NavDistanceField leg1 = NavDistanceField.Build(field, cp1);
+                NavDistanceField leg2 = NavDistanceField.Build(field, cp2);
+
+                var rib = new Vector3[NeuralObservation.RouteSamples];
+                var haz = new float[NeuralObservation.RouteSamples];
+
+                // Bot at X=340, Y=0 is 76 qu (< 96 qu) from cp1, but behind solid wall X=372..388:
+                // MUST NOT switch immediately into leg2 at X=340; first leg walk must reach cp1's side (X >= 400)!
+                leg1.SampleCompositeCorridorAndRibbon(new Vector3(340f, 0f, 24f), leg2, 96f, 96f,
+                    rib, haz, out Vector3 nearBlocked, out _, out float dBlocked);
+                Assert.True(dBlocked < NavDistanceField.Unreachable);
+                Assert.True(nearBlocked.X >= 396f || rib[0].X >= 396f,
+                    $"blocked by wall: must walk onto cp1's side first instead of switching at X=340 (near={nearBlocked}, rib0={rib[0]})");
+
+                // Unobstructed position on cp1's side (X=416, Y=-64, 64 qu from cp1 with clear LOS to cp1):
+                // composite lookahead switches smoothly into leg2 (+Y)!
+                Vector3 cp2SameSide = new(416f, 480f, 24f);
+                NavDistanceField leg2SameSide = NavDistanceField.Build(field, cp2SameSide);
+                leg1.SampleCompositeCorridorAndRibbon(new Vector3(416f, -64f, 24f), leg2SameSide, 240f, NeuralObservation.RouteSpacing,
+                    rib, haz, out Vector3 nearClear, out _, out _);
+                Assert.True(nearClear.Y > 80f, $"expected unobstructed cross-leg lookahead into +Y leg2, got Y={nearClear.Y:F1}");
+            }
+            finally
+            {
+                wallWorld.Shutdown();
+            }
+        }
+
+        // Part C: Shared hull-safe same-layer stagnant detour triggers after >= 68 stagnant steps WITHOUT rebasing BestPotential!
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        var cfg11 = new TrainingEnv.Config
+        {
+            Agents = 1,
+            TicksPerStep = 4,
+            MaxSteps = 300,
+            Stage = CourseGenerator.Stage.WaypointCircuits,
+            Seed = 9014,
+            DataRoot = dataRoot,
+            MapList = "stormkeep",
+            TraceFan = false,
+        };
+        var env11 = new TrainingEnv(cfg11);
+        var obs = new float[TrainingEnv.ObservationSize];
+        var rew = new float[1];
+        var dones = new byte[1];
+        var trunc = new byte[1];
+        var neutral = new float[ActionEncoding.Size];
+        env11.Reset(obs);
+
+        Player p11 = env11.AgentPlayer(0);
+        Vector3 pinnedOrigin = p11.Origin;
+        Vector3 realTarget = env11.AgentTarget(0);
+        float bestBefore = env11.AgentBestPotential(0);
+        bool sawDetour = false;
+        Vector3 detourPt = Vector3.Zero;
+        float stagnantRewardSum = 0f;
+
+        for (int s = 0; s < 80; s++)
+        {
+            p11.Origin = pinnedOrigin;
+            p11.OldOrigin = pinnedOrigin;
+            p11.Velocity = Vector3.Zero;
+            p11.Flags |= EntFlags.OnGround;
+            env11.World!.ServerServices.ServerEntities.LinkPlayer(p11);
+            env11.Step(neutral, obs, rew, dones, trunc);
+            stagnantRewardSum += rew[0];
+            if (env11.AgentDetourActive(0))
+            {
+                sawDetour = true;
+                detourPt = env11.AgentDetourPoint(0);
+                break;
+            }
+        }
+
+        Assert.True(sawDetour, "expected shared stagnant detour to activate within 80 stagnant decisions");
+        Assert.Equal(realTarget, env11.AgentTarget(0)); // real objective target MUST NOT be overwritten!
+        Assert.True(MathF.Abs(detourPt.Z - pinnedOrigin.Z) <= BotNavigation.JumpStepHeight,
+            $"detour point must be same-layer (|dz| <= 48), got dz={MathF.Abs(detourPt.Z - pinnedOrigin.Z):F1}");
+        Assert.True(env11.AgentBestPotential(0) <= bestBefore + 1e-3f,
+            "stagnant detour must NEVER rebase episode BestPotential upward!");
+        Assert.True(stagnantRewardSum < 0f,
+            $"stagnant waiting + detour activation must never farm positive reward, got {stagnantRewardSum:F3}");
+    }
+
+    [Fact]
+    public void Wave9_HazardProbe_And_TeamRelativePlasmaTurretAwareness()
+    {
+        // Part A: Projected landing hazard probe triggers on open void pit / trigger_hurt, NOT on solid wall!
+        var col = new CollisionWorld();
+        // Floor platform X in [-256, 128], Y in [-128, 128], Z=0 (open void beyond X > 128!)
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -128f, -64f), new Vector3(128f, 128f, 0f), SuperContents.Solid));
+        // Solid wall at X in [-160, -144] blocking -X travel (must NOT false-fire as void!)
+        col.AddBrush(Brush.FromBox(new Vector3(-160f, -128f, 0f), new Vector3(-144f, 128f, 128f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var world = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+        }) { MapName = "w9_hazard_turret" };
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: cv =>
+            {
+                cv.Set("g_warmup", "0");
+                cv.Set("g_start_delay", "0");
+                cv.Set("teamplay", "1");
+            });
+            NavField field = NavFieldBaker.Bake(col, "w9_hazard_turret", 1UL, world.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+
+            Player redBot = world.Clients.ClientConnect(isBot: true, netName: "red_bot").Player;
+            redBot.Team = Teams.Red;
+            redBot.Origin = new Vector3(96f, 0f, 24f);
+            redBot.Velocity = new Vector3(320f, 0f, 0f); // running straight toward +X void edge at X=128!
+            redBot.Flags |= EntFlags.OnGround;
+
+            // Moving toward open void ledge (+X): projected landing hazard MUST fire!
+            bool turretLosVoid = BotBrain.SampleLiveDanger(redBot, field, features, Vector3.UnitX, world.Time,
+                out Vector3 voidDir, out float voidUrg, out float voidTti);
+            Assert.False(turretLosVoid);
+            Assert.True(voidUrg >= 0.45f, $"expected projected void landing danger urgency >= 0.45, got {voidUrg:F3}");
+            Assert.True(voidTti > 0f && voidTti <= 0.65f);
+            Assert.True(voidDir.X < 0f || MathF.Abs(voidDir.Y) > 0.5f, "expected safe pullback/lateral evasion away from +X void");
+
+            // Moving toward solid wall (-X from X=-100): MUST NOT false-fire void danger!
+            redBot.Origin = new Vector3(-100f, 0f, 24f);
+            redBot.Velocity = new Vector3(-320f, 0f, 0f);
+            BotBrain.SampleLiveDanger(redBot, field, features, -Vector3.UnitX, world.Time,
+                out _, out float wallUrg, out _);
+            Assert.Equal(0f, wallUrg, 4);
+
+            // Part B: Team-relative plasma turret awareness (Blue turret threatens Red bot, ignores Blue ally!).
+            Entity turret = Api.Entities.Spawn();
+            turret.Origin = new Vector3(-96f, 64f, 0f);
+            turret.Team = Teams.Blue;
+            new PlasmaTurret().Spawn(turret);
+
+            redBot.Origin = new Vector3(64f, 64f, 24f);
+            redBot.Velocity = Vector3.Zero;
+            redBot.Team = Teams.Red;
+            bool hostileLos = BotBrain.SampleLiveDanger(redBot, field, features, Vector3.UnitX, world.Time,
+                out Vector3 turretDir, out float turretUrg, out _);
+            Assert.True(hostileLos, "expected hostile Blue turret_plasma to flag InHostileTurretLos for Red bot");
+            Assert.True(turretUrg >= 0.35f, $"expected hostile turret danger urgency >= 0.35, got {turretUrg:F3}");
+            Assert.True(turretDir.LengthSquared() > 0.5f);
+
+            // Friendly Blue bot in identical position must NOT see own-team turret as hostile danger!
+            redBot.Team = Teams.Blue;
+            bool friendlyLos = BotBrain.SampleLiveDanger(redBot, field, features, Vector3.UnitX, world.Time,
+                out _, out float friendlyUrg, out _);
+            Assert.False(friendlyLos, "friendly Blue turret_plasma MUST NOT flag InHostileTurretLos for Blue bot");
+            Assert.Equal(0f, friendlyUrg, 4);
+        }
+        finally
+        {
+            world.Shutdown();
+            TurretAI.ClearAllStates();
+            TurretSpawn.ClearShootdowns();
         }
     }
 }

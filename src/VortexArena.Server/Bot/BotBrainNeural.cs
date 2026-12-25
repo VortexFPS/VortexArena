@@ -5,6 +5,7 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 using VortexArena.Server.Bot.Neural;
 
 namespace VortexArena.Server.Bot;
@@ -75,16 +76,20 @@ public sealed partial class BotBrain
     /// </summary>
     public static bool SettleGuardEnabled => Cvars.FloatOr("bot_neural_settle_guard", 1f) != 0f;
 
-    // ---- Shared arrival & settle-guard radii (Wave 7 F9 / Finding #7) ----
-    internal const float SettleInnerRadius = 32f;
+    // ---- Shared arrival & settle-guard radii (Wave 7 F9 / Finding #7 / Wave 9 ring recenter) ----
+    public const float SettleInnerRadius = 32f;
     internal const float SettleExitRadius = 64f;
     internal const float SettleMaxVerticalDelta = 48f;
     internal const float SettleSpeedThreshold = 12f;
     internal const float SettleStableDuration = 0.2f;
+    internal const float RingRecenterMaxRadius = 160f;
+    internal const float RingRecenterCounterbrakeRadius = 28f;
 
     private bool _settleGuardEngaged;
     private float _settleStableSince = -1f;
     private Vector3 _settleGoal;
+    private float _settleRingStallSince = -1f;
+    private bool _settleRecenterActive;
 
     /// <summary>
     /// Authoritative frozen scenario decision computed BEFORE writing an observation on Stages 9–12 and
@@ -123,6 +128,12 @@ public sealed partial class BotBrain
     /// <summary>True when the programmatic settle guard is actively holding neutral posture.</summary>
     public bool IsSettleGuardEngaged => _settleGuardEngaged;
 
+    /// <summary>True when the guarded settle recenter is nudging a stalled ring-parked bot inward.</summary>
+    public bool IsSettleRecenterActive => _settleRecenterActive;
+
+    /// <summary>True when a hostile team-relative turret has clear LOS to this bot on the latest decision.</summary>
+    public bool InHostileTurretLos { get; private set; }
+
     /// <summary>
     /// Count of thinks where the programmatic settle guard actively suppressed a non-neutral policy move,
     /// jump, camera turn, or weapon request while settled (Wave 7 F9 evaluation telemetry).
@@ -141,6 +152,11 @@ public sealed partial class BotBrain
         _settleGuardEngaged = false;
         _settleStableSince = -1f;
         _settleGoal = Vector3.Zero;
+        _settleRingStallSince = -1f;
+        _settleRecenterActive = false;
+        _liveStagnantDetour.ClearActive();
+        _liveDetourGoal = Vector3.Zero;
+        InHostileTurretLos = false;
         LastControlMode = NeuralControlMode.FreeTraversal;
     }
 
@@ -172,6 +188,8 @@ public sealed partial class BotBrain
     private Vector3 _neuralProgressGoal;
     private float _neuralBestRouteDist = float.MaxValue;
     private float _neuralNoProgressSince;
+    private readonly NeuralStagnantDetour _liveStagnantDetour = new();
+    private Vector3 _liveDetourGoal;
 
     /// <summary>Drop every neural routing artifact derived from a superseded directed destination.</summary>
     private void NeuralHardRetarget(Vector3 goal)
@@ -183,6 +201,8 @@ public sealed partial class BotBrain
         _routeBuild = null;
         _neuralBestRouteDist = float.MaxValue;
         _neuralNoProgressSince = 0f;
+        _liveStagnantDetour.Reset(Bot.Origin);
+        _liveDetourGoal = goal;
         Locomotor?.SnapGoal(goal);
     }
 
@@ -269,6 +289,8 @@ public sealed partial class BotBrain
         {
             _settleGuardEngaged = false;
             _settleStableSince = -1f;
+            _settleRingStallSince = -1f;
+            _settleRecenterActive = false;
             return false;
         }
 
@@ -277,6 +299,8 @@ public sealed partial class BotBrain
             _settleGoal = intent.GoalPos;
             _settleGuardEngaged = false;
             _settleStableSince = -1f;
+            _settleRingStallSince = -1f;
+            _settleRecenterActive = false;
         }
 
         Vector3 delta = bot.Origin - intent.GoalPos;
@@ -316,6 +340,8 @@ public sealed partial class BotBrain
             if (now - _settleStableSince >= SettleStableDuration)
             {
                 _settleGuardEngaged = true;
+                _settleRecenterActive = false;
+                _settleRingStallSince = -1f;
                 return true;
             }
         }
@@ -324,6 +350,157 @@ public sealed partial class BotBrain
             _settleStableSince = -1f;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Swept-hull + ledge-checked safety verification along <paramref name="dir"/> for guarded settle recenter
+    /// (Wave 9): rejects walls, drops, missing floors, and lethal/harmful/void spans before nudging inward.
+    /// </summary>
+    public static bool IsSafeRecenterStep(Player bot, Vector3 dir, float probeDist, NavField? field)
+    {
+        if (probeDist <= 1f || dir.LengthSquared() < 1e-4f)
+            return false;
+        if (Api.Services is null)
+            return field is null || (field.TrySampleBelow(bot.Origin + dir * probeDist, out FloorSpan s0)
+                && s0.Has(NavContent.Standable)
+                && !s0.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void));
+
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+        Vector3 start = bot.Origin + new Vector3(0f, 0f, 8f);
+        Vector3 end = start + dir * probeDist;
+
+        TraceResult wallTr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, bot);
+        if (wallTr.StartSolid)
+        {
+            start = bot.Origin;
+            end = start + dir * probeDist;
+            wallTr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, bot);
+        }
+        if (wallTr.StartSolid || wallTr.AllSolid || wallTr.Fraction < 0.95f)
+            return false;
+
+        Span<float> checkDists = stackalloc float[2];
+        int checkCount = probeDist > 24f ? 2 : 1;
+        checkDists[0] = checkCount == 2 ? probeDist * 0.5f : probeDist;
+        checkDists[1] = probeDist;
+
+        for (int i = 0; i < checkCount; i++)
+        {
+            Vector3 sample = start + dir * checkDists[i];
+            TraceResult floorTr = Api.Trace.Trace(sample, mins, maxs,
+                sample - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, bot);
+            if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)
+                return false;
+            if (MathF.Abs(floorTr.EndPos.Z - bot.Origin.Z) > BotNavigation.StepHeight)
+                return false;
+            if (field is not null)
+            {
+                if (!field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
+                    || !under.Has(NavContent.Standable)
+                    || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Wave 9 guarded settle recenter (ONLY active when <c>bot_neural_settle_guard=1</c>):
+    /// when a bot is grounded with valid LOS and <c>|dz| &lt;= 48</c>, stalled (<c>vXY &lt; 12</c> for
+    /// <c>&gt;= 0.2s</c>) in the outer ring <c>(32, 160]</c> qu, perform a swept-hull + ledge-checked short
+    /// inward nudge with counterbrake inside <c>&lt;= 28</c> qu and zero jump.
+    /// </summary>
+    private bool TryComputeGuardedRecenterMove(Player bot, in MoveIntent intent, NavField? field,
+        float viewYaw, float now, out Vector3 moveValues)
+    {
+        moveValues = Vector3.Zero;
+        bool guardEligible = SettleGuardEnabled
+            && !_settleGuardEngaged
+            && intent.StopAtGoal
+            && intent.ArrivalMode != ArrivalSemantic.PassThrough;
+        if (!guardEligible)
+        {
+            _settleRecenterActive = false;
+            _settleRingStallSince = -1f;
+            return false;
+        }
+
+        Vector3 toGoal = intent.GoalPos - bot.Origin;
+        float horizDist = MathF.Sqrt(toGoal.X * toGoal.X + toGoal.Y * toGoal.Y);
+        float dz = MathF.Abs(toGoal.Z);
+        float horizSpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+        bool hasThreat = intent.DangerUrgency > 0.25f;
+        bool validLos = TrainingEnv.HasLocalStopLos(bot.Origin, intent.GoalPos, field);
+
+        if (!bot.OnGround || hasThreat || dz > SettleMaxVerticalDelta || !validLos
+            || horizDist > RingRecenterMaxRadius + 16f)
+        {
+            _settleRecenterActive = false;
+            _settleRingStallSince = -1f;
+            return false;
+        }
+
+        if (!_settleRecenterActive)
+        {
+            if (horizDist > SettleInnerRadius && horizDist <= RingRecenterMaxRadius
+                && horizSpeed < SettleSpeedThreshold)
+            {
+                if (_settleRingStallSince < 0f)
+                    _settleRingStallSince = now;
+                if (now - _settleRingStallSince >= SettleStableDuration)
+                    _settleRecenterActive = true;
+                else
+                    return false;
+            }
+            else
+            {
+                _settleRingStallSince = -1f;
+                return false;
+            }
+        }
+
+        Vector3 wishWorld;
+        if (horizDist <= RingRecenterCounterbrakeRadius)
+        {
+            // Inside <= 28 qu: at creep speeds (<= 150 qu/s), neutral zero wishmove lets Xonotic ground
+            // friction (~600 qu/s^2) stop monotonically to exact 0 qu/s within ~12 qu without oscillating
+            // across 4-tick neural intervals; only apply mild counterbrake if moving faster than 150 qu/s.
+            if (horizSpeed > 150f)
+            {
+                float brakeMag = MathF.Min(80f, (horizSpeed - 120f) * 0.5f);
+                wishWorld = new Vector3(-bot.Velocity.X, -bot.Velocity.Y, 0f) * (brakeMag / horizSpeed);
+            }
+            else
+            {
+                wishWorld = Vector3.Zero;
+            }
+        }
+        else
+        {
+            Vector3 dir = new(toGoal.X / horizDist, toGoal.Y / horizDist, 0f);
+            float probeDist = MathF.Min(horizDist, 48f);
+            if (!IsSafeRecenterStep(bot, dir, probeDist, field))
+            {
+                _settleRecenterActive = false;
+                _settleRingStallSince = -1f;
+                return false;
+            }
+            float creepSpeed = Math.Clamp(horizDist * 2.0f, 90f, 150f);
+            wishWorld = dir * creepSpeed;
+        }
+
+        if (wishWorld.LengthSquared() > 1e-4f)
+        {
+            VortexArena.Common.Math.QMath.AngleVectors(new Vector3(0f, viewYaw, 0f), out Vector3 vf, out Vector3 vr, out _);
+            moveValues = new Vector3(
+                VortexArena.Common.Math.QMath.Dot(wishWorld, vf),
+                VortexArena.Common.Math.QMath.Dot(wishWorld, vr),
+                0f);
+        }
+        return true;
     }
 
     private static bool CanFireMovementWeapon(Player bot, in MoveIntent intent, float now, float thinkDt)
@@ -436,82 +613,209 @@ public sealed partial class BotBrain
     }
 
     /// <summary>
-    /// Scan incoming <see cref="Entity.BotDodge"/> projectiles/hazards (and hurt volumes if standing inside one)
-    /// to populate the tactical evasion vector, urgency, and time-to-impact for live play.
+    /// Scan incoming <see cref="Entity.BotDodge"/> projectiles, hostile <c>turret_projectile</c> bolts,
+    /// hostile team-relative turrets with LOS, active hurt/lava volumes, and projected landing hazards along
+    /// velocity/intended motion to populate existing 322-float tactical danger channels (Wave 9 S6/S10).
+    /// Returns true when the bot is currently exposed in a hostile team-relative turret's LOS fire line.
     /// </summary>
-    private static void SampleLiveDanger(Player bot, MapFeatures? features,
+    public static bool SampleLiveDanger(Player bot, NavField? field, MapFeatures? features,
+        Vector3 intendedDir, float now,
         out Vector3 dangerDir, out float urgency, out float timeToImpact)
     {
         dangerDir = Vector3.Zero;
         urgency = 0f;
         timeToImpact = 0f;
+        bool inHostileTurretLos = false;
 
-        IReadOnlyList<Entity>? all = Api.Entities.All;
+        Vector3 origin = bot.Origin;
+        Vector3 botEye = origin + (bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : new Vector3(0f, 0f, 24f));
+
+        IReadOnlyList<Entity>? all = Api.Services is not null ? Api.Entities.All : null;
         if (all is not null)
         {
-            Vector3 origin = bot.Origin;
             for (int i = 0; i < all.Count; i++)
             {
                 Entity head = all[i];
-                if (head.IsFreed || !head.BotDodge) continue;
-                if (ReferenceEquals(head.Owner, bot)) continue;
+                if (head.IsFreed) continue;
 
-                float rating = head.BotDodgeRating > 0f ? head.BotDodgeRating : 100f;
-                float vl = head.Velocity.Length();
-                if (vl > 120f)
+                // 1. Incoming BotDodge projectiles & hostile turret projectiles (e.g. courtfun plasma balls).
+                bool isTurretProj = !head.BotDodge && head.ClassName == "turret_projectile";
+                if (head.BotDodge || isTurretProj)
                 {
-                    Vector3 n = head.Velocity / vl;
-                    Vector3 toBot = origin - head.Origin;
-                    float along = Vector3.Dot(toBot, n);
-                    if (along <= -rating || along >= vl * 2.0f + rating) continue;
+                    if (ReferenceEquals(head.Owner, bot)) continue;
+                    if (isTurretProj && bot.Team > 0f && head.Team > 0f && Teams.SameTeam(bot, head)) continue;
 
-                    Vector3 lateral = toBot - n * along;
-                    float latDist = lateral.Length();
-                    float radius = MathF.Max(rating, 120f);
-                    if (latDist >= radius) continue;
+                    float rating = head.BotDodgeRating > 0f ? head.BotDodgeRating : (isTurretProj ? 150f : 100f);
+                    float vl = head.Velocity.Length();
+                    if (vl > 120f)
+                    {
+                        Vector3 n = head.Velocity / vl;
+                        Vector3 toBot = origin - head.Origin;
+                        float along = Vector3.Dot(toBot, n);
+                        if (along <= -rating || along >= vl * 2.0f + rating) continue;
 
-                    float tti = MathF.Max(0f, along / vl);
-                    float prox = 1f - latDist / radius;
-                    float timeFactor = Math.Clamp(1f - tti / 2f, 0f, 1f);
-                    float u = Math.Clamp(prox * (0.35f + 0.65f * timeFactor) * MathF.Min(rating / 40f, 1.5f), 0f, 1f);
+                        Vector3 lateral = toBot - n * along;
+                        float latDist = lateral.Length();
+                        float radius = MathF.Max(rating, 120f);
+                        if (latDist >= radius) continue;
+
+                        float tti = MathF.Max(0f, along / vl);
+                        float prox = 1f - latDist / radius;
+                        float timeFactor = Math.Clamp(1f - tti / 2f, 0f, 1f);
+                        float u = Math.Clamp(prox * (0.35f + 0.65f * timeFactor) * MathF.Min(rating / 40f, 1.5f), 0f, 1f);
+                        if (u > urgency)
+                        {
+                            urgency = u;
+                            timeToImpact = tti;
+                            Vector3 evade = new(lateral.X, lateral.Y, 0f);
+                            dangerDir = evade.LengthSquared() > 1f
+                                ? Vector3.Normalize(evade)
+                                : new Vector3(-n.Y, n.X, 0f);
+                        }
+                    }
+                    else
+                    {
+                        Vector3 away = origin - head.Origin;
+                        float dist = away.Length();
+                        float radius = MathF.Max(rating * 2f, 160f);
+                        if (dist >= radius) continue;
+
+                        float u = Math.Clamp(1f - dist / radius, 0f, 1f);
+                        if (u > urgency)
+                        {
+                            urgency = u;
+                            timeToImpact = 0.25f;
+                            Vector3 evade = new(away.X, away.Y, 0f);
+                            dangerDir = evade.LengthSquared() > 1e-4f ? Vector3.Normalize(evade) : Vector3.UnitX;
+                        }
+                    }
+                    continue;
+                }
+
+                // 2. Hostile team-relative turrets (e.g. courtfun turret_plasma) with clear LOS.
+                if (head.ClassName.Length > 7
+                    && head.ClassName[0] == 't'
+                    && head.ClassName.StartsWith("turret_", StringComparison.Ordinal)
+                    && head.DeadState == DeadFlag.No
+                    && head.Health > 0f
+                    && TurretAI.TryGetState(head, out TurretState ts)
+                    && ts.Active)
+                {
+                    if (bot.Team > 0f && head.Team > 0f && Teams.SameTeam(bot, head))
+                        continue; // friendly turret
+
+                    Vector3 shotOrg = ts.ShotOrg != Vector3.Zero ? ts.ShotOrg : TurretAI.ShotOrigin(head);
+                    Vector3 fromTurret = botEye - shotOrg;
+                    float distSq = fromTurret.LengthSquared();
+                    if (distSq < 1f || distSq > 2400f * 2400f)
+                        continue;
+
+                    TraceResult los = Api.Trace.Trace(shotOrg, Vector3.Zero, Vector3.Zero, botEye,
+                        MoveFilter.NoMonsters, head);
+                    if (los.StartSolid || los.AllSolid || los.Fraction < 0.99f)
+                        continue;
+
+                    inHostileTurretLos = true;
+                    float dist = MathF.Sqrt(distSq);
+                    float u = Math.Clamp(1f - dist / 2400f, 0.35f, 0.85f);
+                    if (ReferenceEquals(head.Enemy, bot))
+                        u = Math.Clamp(u + 0.15f, 0.50f, 0.95f);
+                    float tti = MathF.Min(2f, dist / 2000f + MathF.Max(0f, ts.AttackFinished - now));
                     if (u > urgency)
                     {
                         urgency = u;
                         timeToImpact = tti;
-                        Vector3 evade = new(lateral.X, lateral.Y, 0f);
-                        dangerDir = evade.LengthSquared() > 1f
-                            ? Vector3.Normalize(evade)
-                            : new Vector3(-n.Y, n.X, 0f);
-                    }
-                }
-                else
-                {
-                    Vector3 away = origin - head.Origin;
-                    float dist = away.Length();
-                    float radius = MathF.Max(rating * 2f, 160f);
-                    if (dist >= radius) continue;
-
-                    float u = Math.Clamp(1f - dist / radius, 0f, 1f);
-                    if (u > urgency)
-                    {
-                        urgency = u;
-                        timeToImpact = 0.25f;
-                        Vector3 evade = new(away.X, away.Y, 0f);
-                        dangerDir = evade.LengthSquared() > 1e-4f ? Vector3.Normalize(evade) : Vector3.UnitX;
+                        Vector3 horiz = new(fromTurret.X, fromTurret.Y, 0f);
+                        float hLen = horiz.Length();
+                        Vector3 perp = hLen > 1e-3f
+                            ? new Vector3(-horiz.Y / hLen, horiz.X / hLen, 0f)
+                            : Vector3.UnitX;
+                        if (intendedDir.X * perp.X + intendedDir.Y * perp.Y < 0f)
+                            perp = -perp;
+                        dangerDir = perp;
                     }
                 }
             }
         }
 
-        // If no projectile threat is present, report immediate escape direction when inside a hurt volume.
-        if (urgency <= 0f && features is not null
-            && features.TryFind(bot.Origin, MapFeatureKind.Hurt, out MapFeature hurt))
+        // 3. Immediate hurt volume or lava underfoot.
+        if (urgency < 1f && features is not null
+            && features.TryFind(origin, MapFeatureKind.Hurt, out MapFeature hurt))
         {
-            Vector3 away = new(bot.Origin.X - hurt.Centre.X, bot.Origin.Y - hurt.Centre.Y, 0f);
+            Vector3 away = new(origin.X - hurt.Centre.X, origin.Y - hurt.Centre.Y, 0f);
             dangerDir = away.LengthSquared() > 1e-4f ? Vector3.Normalize(away) : Vector3.UnitX;
             urgency = 1f;
             timeToImpact = 0f;
         }
+        else if (urgency < 1f && Api.Services is not null
+                 && (Api.Trace.PointContents(origin) & SuperContents.Lava) != 0)
+        {
+            Vector3 back = new(-bot.Velocity.X, -bot.Velocity.Y, 0f);
+            dangerDir = back.LengthSquared() > 1e-3f ? Vector3.Normalize(back) : Vector3.UnitX;
+            urgency = 1f;
+            timeToImpact = 0f;
+        }
+
+        // 4. Projected landing hazard probe ahead along velocity (go void ledges, afterslime lava/slime).
+        // Only fires while actively moving toward an unobstructed void/lava/hurt drop (never on walls,
+        // stationary/settled bots, or mid-jump-pad launches).
+        if (!bot.IsDead && urgency < 0.95f
+            && bot.JumpPadCount == 0 && bot.Velocity.Z <= 260f
+            && (field is not null || features is not null)
+            && !(features is not null && features.TryFind(origin, MapFeatureKind.JumpPad, out _)))
+        {
+            float vXY = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+            if (vXY >= 60f)
+            {
+                Vector3 probeDir = new(bot.Velocity.X / vXY, bot.Velocity.Y / vXY, 0f);
+                ReadOnlySpan<float> probeTimes = stackalloc float[] { 0.16f, 0.32f, 0.48f };
+                for (int pi = 0; pi < probeTimes.Length; pi++)
+                {
+                    float dt = probeTimes[pi];
+                    float dist = Math.Clamp(vXY * dt, 40f, 176f);
+                    float zProj = bot.OnGround
+                        ? origin.Z
+                        : origin.Z + bot.Velocity.Z * dt - 400f * dt * dt;
+                    Vector3 projPt = new(origin.X + probeDir.X * dist, origin.Y + probeDir.Y * dist, zProj);
+                    if (!NeuralObservation.IsProjectedLandingHazardous(origin, projPt, field, features))
+                        continue;
+
+                    float u = Math.Clamp(1f - dt / 0.65f, 0.45f, 0.95f);
+                    if (u > urgency)
+                    {
+                        urgency = u;
+                        timeToImpact = dt;
+                        dangerDir = PickSafeHazardEvasionDir(origin, probeDir, field);
+                    }
+                    break;
+                }
+            }
+        }
+
+        return inHostileTurretLos;
+    }
+
+    private static Vector3 PickSafeHazardEvasionDir(Vector3 origin, Vector3 hazardDir, NavField? field)
+    {
+        Vector3 back = -hazardDir;
+        if (field is null)
+            return back;
+
+        Vector3 left = new(-hazardDir.Y, hazardDir.X, 0f);
+        Vector3 right = -left;
+        ReadOnlySpan<Vector3> candidates = stackalloc Vector3[] { back, left, right };
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            Vector3 probe = origin + candidates[i] * 64f;
+            if (field.TrySampleBelow(probe, out FloorSpan sp)
+                && sp.Has(NavContent.Standable)
+                && !sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                && MathF.Abs(sp.FloorZ + NavDistanceField.OriginAboveFloor - origin.Z) <= BotNavigation.JumpStepHeight)
+            {
+                return candidates[i];
+            }
+        }
+        return back;
     }
 
     private MovementInput NeuralThinkProduce(Player bot, float dt, float now, bool jumpHeld)
@@ -587,6 +891,16 @@ public sealed partial class BotBrain
                 _jumpTime = float.NegativeInfinity;
                 bool holdCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
                 return Emit(bot, Vector3.Zero, jump: false, crouch: holdCrouch, attack: false, attack2: false, dt);
+            }
+
+            if (!ovSettled && !ovExpertAim
+                && TryComputeGuardedRecenterMove(bot, in ovIntent, svc.Field, Aim.ViewAngles.Y, now, out Vector3 ovRecenterMove))
+            {
+                SettleGuardEngagedThinks++;
+                SettleGuardInterventions++;
+                _jumpTime = float.NegativeInfinity;
+                bool holdCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
+                return Emit(bot, ovRecenterMove, jump: false, crouch: holdCrouch, attack: false, attack2: false, dt);
             }
 
             ApplyMovementWeaponRequest(bot, in ovIntent, loco, in ovInput, now);
@@ -724,7 +1038,7 @@ public sealed partial class BotBrain
             wantAttack2 = false;
         }
 
-        // ---- 9. settled hold posture enforcement (Wave 7 F9) ----
+        // ---- 9. settled hold posture enforcement (Wave 7 F9) & guarded ring recenter (Wave 9) ----
         Vector3 finalMove = input.MoveValues;
         bool finalJump;
         bool finalCrouch;
@@ -744,6 +1058,18 @@ public sealed partial class BotBrain
             _jumpTime = float.NegativeInfinity;
             finalJump = false;
             finalCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
+        }
+        else if (!combatTracking
+                 && TryComputeGuardedRecenterMove(bot, in intent, svc.Field, Aim.ViewAngles.Y, now, out Vector3 recenterMove))
+        {
+            SettleGuardEngagedThinks++;
+            SettleGuardInterventions++;
+            finalMove = recenterMove;
+            _jumpTime = float.NegativeInfinity;
+            finalJump = false;
+            finalCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
+            wantAttack = false;
+            wantAttack2 = false;
         }
         else
         {
@@ -900,9 +1226,6 @@ public sealed partial class BotBrain
         if (Vitality(bot) <= WeaponMovementMinHealth)
             intent.WeaponMovementAllowed = false;
 
-        // ---- 2b. live tactical danger perception ----
-        SampleLiveDanger(bot, svc.Features, out intent.DangerDir, out intent.DangerUrgency, out intent.DangerTimeToImpact);
-
         // ---- 3. the destination (live tactician, expert route plan, or scenario provider) ----
         if (ScenarioDestinationProvider is not null)
         {
@@ -944,9 +1267,11 @@ public sealed partial class BotBrain
                 Vector3 toGoal = curLeg.GoalPos - bot.Origin;
                 float dGoal = MathF.Sqrt(toGoal.X * toGoal.X + toGoal.Y * toGoal.Y);
                 float dzGoal = MathF.Abs(toGoal.Z);
+                float hSpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
                 bool validLocalLos = TrainingEnv.HasLocalStopLos(bot.Origin, curLeg.GoalPos, svc.Field);
                 intent.WeaponMovementAllowed = false;
-                intent.Urgency = ComputeStopLocalUrgency(dGoal, dzGoal, validLocalLos, ResolveUrgency(enemy));
+                intent.Urgency = ComputeStopLocalUrgency(dGoal, dzGoal, validLocalLos, ResolveUrgency(enemy),
+                    bot.OnGround, hSpeed);
                 intent.ArrivalMode = (dGoal <= SettleInnerRadius && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
                     ? ArrivalSemantic.Hold
                     : ArrivalSemantic.Stop;
@@ -957,6 +1282,7 @@ public sealed partial class BotBrain
             }
 
             PopulateLiveCorridor(bot.Origin, curLeg.GoalPos, route, nextRoute, svc.Field, ref intent);
+            ApplyLiveStagnantDetour(bot, svc.Field, route, curLeg.GoalPos, ref intent);
         }
         else
         {
@@ -982,6 +1308,7 @@ public sealed partial class BotBrain
                 Vector3 toGoal = goal - bot.Origin;
                 float dGoal = MathF.Sqrt(toGoal.X * toGoal.X + toGoal.Y * toGoal.Y);
                 float dzGoal = MathF.Abs(toGoal.Z);
+                float hSpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
                 bool validLocalLos = TrainingEnv.HasLocalStopLos(bot.Origin, goal, svc.Field);
                 bool allowDirectedWeap = directedStop && Cvars.Bool("bot_directed_weapon_movement")
                     && !(dGoal <= 256f && dzGoal <= SettleMaxVerticalDelta && validLocalLos);
@@ -991,7 +1318,7 @@ public sealed partial class BotBrain
                 float farUrg = directedStop
                     ? Math.Clamp(dGoal / 256f, 0.45f, 0.85f)
                     : ResolveUrgency(enemy);
-                intent.Urgency = ComputeStopLocalUrgency(dGoal, dzGoal, validLocalLos, farUrg);
+                intent.Urgency = ComputeStopLocalUrgency(dGoal, dzGoal, validLocalLos, farUrg, bot.OnGround, hSpeed);
                 intent.ArrivalMode = (dGoal <= SettleInnerRadius && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
                     ? ArrivalSemantic.Hold
                     : ArrivalSemantic.Stop;
@@ -1002,7 +1329,14 @@ public sealed partial class BotBrain
             }
 
             PopulateLiveCorridor(bot.Origin, goal, route, nextRoute: null, svc.Field, ref intent);
+            if (hasGoal)
+                ApplyLiveStagnantDetour(bot, svc.Field, route, goal, ref intent);
         }
+
+        // ---- 3b. live tactical danger perception (projectiles, hostile turrets, hurt/lava, projected landing hazards) ----
+        Vector3 intendedDir = intent.CorridorA != Vector3.Zero ? intent.CorridorA - bot.Origin : intent.GoalPos - bot.Origin;
+        InHostileTurretLos = SampleLiveDanger(bot, svc.Field, svc.Features, intendedDir, now,
+            out intent.DangerDir, out intent.DangerUrgency, out intent.DangerTimeToImpact);
 
         bool settled = UpdateSettleGuard(bot, in intent, now);
         return new FrozenScenarioDecision
@@ -1015,6 +1349,28 @@ public sealed partial class BotBrain
             CombatTracking = combatTracking,
             Settled = settled,
         };
+    }
+
+    private void ApplyLiveStagnantDetour(Player bot, NavField? field, NavDistanceField? route,
+        Vector3 realGoal, ref MoveIntent intent)
+    {
+        if (intent.StopAtGoal || field is null)
+        {
+            _liveStagnantDetour.ClearActive();
+            return;
+        }
+        if ((realGoal - _liveDetourGoal).LengthSquared() > 96f * 96f)
+        {
+            _liveDetourGoal = realGoal;
+            float initDist = route is not null ? route.DistanceAt(bot.Origin) : float.MaxValue;
+            _liveStagnantDetour.Reset(bot.Origin, initDist);
+        }
+        if (_liveStagnantDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 detourPt))
+        {
+            intent.GoalPos = detourPt;
+            intent.CorridorA = detourPt;
+            intent.CorridorB = route is not null ? route.PointAlongRoute(detourPt, 320f) : realGoal;
+        }
     }
 
     private void PopulateLiveCorridor(Vector3 origin, Vector3 goal, NavDistanceField? route,
@@ -1079,14 +1435,19 @@ public sealed partial class BotBrain
 
     /// <summary>
     /// Shared local Stop/Hold urgency curve used identically by live BotBrainNeural and Stage 12
-    /// ArrivalHold training across Approach, Brake, and Dwell recovery (Astra F1).
+    /// ArrivalHold training across Approach, Brake, and Dwell recovery (Astra F1 / Wave 9 ring-urgency lift).
+    /// When grounded with valid LOS, <c>|dz| &lt;= 48</c>, stalled (<c>vXY &lt; 12</c>) in <c>(32, 160]</c> qu,
+    /// lifts urgency to <c>1.0f</c> so ring-parked bots unambiguously move inward.
     /// </summary>
-    internal static float ComputeStopLocalUrgency(float horizDist, float dz, bool validLocalLos, float farUrgency)
+    public static float ComputeStopLocalUrgency(float horizDist, float dz, bool validLocalLos, float farUrgency,
+        bool onGround = false, float horizSpeed = float.PositiveInfinity)
     {
         if (!validLocalLos || dz > SettleMaxVerticalDelta)
             return farUrgency;
         if (horizDist <= SettleInnerRadius)
             return 0f;
+        if (onGround && horizDist <= RingRecenterMaxRadius && horizSpeed < SettleSpeedThreshold)
+            return 1f;
         if (horizDist <= 256f)
             return Math.Clamp(horizDist / 192f, 0.35f, 0.75f);
         return farUrgency;

@@ -147,6 +147,9 @@ public sealed partial class TrainingEnv
         public float DwellAccumulated;
         public float DwellH;
         public float DwellHPrev;
+        public float S12InwardH;
+        public float S12ReleaseH;
+        public float S12ReleaseStartDist;
         public bool DwellReachedTargetInStep;
         public bool HadMeasuredDwellTickThisStep;
         public bool DwellCompleted;
@@ -358,6 +361,12 @@ public sealed partial class TrainingEnv
     /// <summary>Stage 12 episode dwell high-water mark H in [0, 1] for agent <paramref name="index"/> (for tests).</summary>
     public float AgentDwellHighWater(int index) => _agents[index].DwellH;
 
+    /// <summary>Stage 12 episode inward-settling high-water mark in [0, 1] for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentS12InwardHighWater(int index) => _agents[index].S12InwardH;
+
+    /// <summary>Stage 12 post-dwell release progress high-water mark in [0, 1] for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentS12ReleaseHighWater(int index) => _agents[index].S12ReleaseH;
+
     /// <summary>Stage 12 remaining dwell grace window (seconds) for agent <paramref name="index"/> (for tests).</summary>
     public float AgentDwellGraceRemaining(int index) => _agents[index].DwellGraceRemaining;
 
@@ -507,6 +516,9 @@ public sealed partial class TrainingEnv
         a.DwellAccumulated = 0f;
         a.DwellH = 0f;
         a.DwellHPrev = 0f;
+        a.S12InwardH = 0f;
+        a.S12ReleaseH = 0f;
+        a.S12ReleaseStartDist = 0f;
         a.DwellReachedTargetInStep = false;
         a.HadMeasuredDwellTickThisStep = false;
         a.DwellGraceRemaining = 0.35f;
@@ -973,6 +985,18 @@ public sealed partial class TrainingEnv
         }
 
         Vector3 spawn = validSpawns[_rng.Next(validSpawns.Count)];
+
+        // Optional training-only return-leg / hazard-crossing approach start (disabled by default and in BenchMode
+        // to preserve strict team-side spawn invariants unless explicitly opted in via cvar).
+        float returnStartChance = (!_cfg.BenchMode && _evalPolicy is null)
+            ? ReadTrainingCvar("bot_neural_ctf_return_start_chance", 0f)
+            : 0f;
+        if (returnStartChance > 0f && _rng.NextDouble() < returnStartChance)
+        {
+            if (TryFindCtfReturnApproachSpawn(_currentMap!, enemyFlag.HomeOrigin, enemyField, homeField, out Vector3 nearEnemy))
+                spawn = nearEnemy;
+        }
+
         a.Spawn = spawn;
         a.Target = enemyFlag.HomeOrigin;
         a.Distance = a.CtfEnemyField;
@@ -982,6 +1006,32 @@ public sealed partial class TrainingEnv
         a.Urgency = _evalPolicy is null ? 0.85f + (float)_rng.NextDouble() * 0.15f : 1f;
         a.ArrivalMode = ArrivalSemantic.PassThrough;
         a.StopAtGoal = false;
+    }
+
+    private bool TryFindCtfReturnApproachSpawn(MapCourseSource.PreparedMap map, Vector3 enemyFlagOrigin,
+        NavDistanceField enemyField, NavDistanceField homeField, out Vector3 settled)
+    {
+        settled = Vector3.Zero;
+        int n = map.Anchors.Count;
+        if (n == 0) return false;
+        int off = _rng.Next(n);
+        for (int i = 0; i < n; i++)
+        {
+            Vector3 raw = map.Anchors[(off + i) % n];
+            float d2 = (raw - enemyFlagOrigin).LengthSquared();
+            if (d2 < 240f * 240f || d2 > 640f * 640f) continue;
+            if (!TryValidatePlayerHullAndFloor(raw, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, null, out Vector3 s))
+                continue;
+            if (_field.TrySampleBelow(s, out FloorSpan under)
+                && ((NavContent)under.Content & (NavContent.Harmful | NavContent.Lethal | NavContent.Void)) != 0)
+                continue;
+            if (enemyField.DistanceAt(s) >= NavDistanceField.Unreachable
+                || homeField.DistanceAt(s) >= NavDistanceField.Unreachable)
+                continue;
+            settled = s;
+            return true;
+        }
+        return false;
     }
 
     private NavDistanceField ResolveLiveCtfField(Vector3 goalPos, NavDistanceField? homeFallback)
@@ -1390,10 +1440,31 @@ public sealed partial class TrainingEnv
         a.Urgency = a.ApproachUrgency;
         a.StopAtGoal = true;
         a.ArrivalMode = ArrivalSemantic.Stop;
+
+        // Wave 9 training-only hard-start ring recovery (~25% of non-bench training resets):
+        // spawn on a hull/floor/LOS-validated outer-ring point in (34, 140] qu so the policy receives
+        // dense gradient signal on creeping cleanly into <= 32 qu and holding calm without overshooting.
+        if (!_cfg.BenchMode && _evalPolicy is null && _rng.NextDouble() < 0.25)
+        {
+            if (TryFindValidatedS12RingSpawn(map.Field, bestStop, bestStopDist, out Vector3 ringSpawn))
+            {
+                a.Spawn = ringSpawn;
+                Vector3 toStopRing = bestStop - ringSpawn;
+                float ringH = MathF.Sqrt(toStopRing.X * toStopRing.X + toStopRing.Y * toStopRing.Y);
+                float ringDz = MathF.Abs(toStopRing.Z);
+                a.Phase = HoldPhase.Brake;
+                a.Urgency = BotBrain.ComputeStopLocalUrgency(ringH, ringDz, validLocalLos: true,
+                    a.ApproachUrgency, onGround: true, horizSpeed: 0f);
+            }
+        }
+
         a.DwellGraceRemaining = 0.35f;
         a.DwellAccumulated = 0f;
         a.DwellH = 0f;
         a.DwellHPrev = 0f;
+        a.S12InwardH = 0f;
+        a.S12ReleaseH = 0f;
+        a.S12ReleaseStartDist = 0f;
         a.DwellReachedTargetInStep = false;
         a.HadMeasuredDwellTickThisStep = false;
         a.DwellCompleted = false;
@@ -1402,6 +1473,80 @@ public sealed partial class TrainingEnv
 
         a.WeaponPermit = _rng.NextDouble() < 0.5;
         a.PermitFlipStep = -1;
+    }
+
+    private bool TryFindValidatedS12RingSpawn(NavField field, Vector3 settledStop,
+        NavDistanceField stopDist, out Vector3 ringSpawn)
+    {
+        ringSpawn = Vector3.Zero;
+        const int bearings = 16;
+        int startOff = _rng.Next(bearings);
+        for (int i = 0; i < bearings; i++)
+        {
+            float ang = ((startOff + i) % bearings) * (MathF.Tau / bearings)
+                + (float)(_rng.NextDouble() * 0.25 - 0.125);
+            float rad = 38f + (float)_rng.NextDouble() * 98f; // (34, 140] qu
+            Vector3 cand = settledStop + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 0f);
+            if (!TryValidateS12Anchor(field, cand, out Vector3 settled))
+                continue;
+            Vector3 delta = settledStop - settled;
+            float hDist = MathF.Sqrt(delta.X * delta.X + delta.Y * delta.Y);
+            float dz = MathF.Abs(delta.Z);
+            if (hDist <= 34f || hDist > 140f || dz > BotBrain.SettleMaxVerticalDelta)
+                continue;
+            if (stopDist.DistanceAt(settled) >= NavDistanceField.Unreachable)
+                continue;
+            if (!HasLocalStopLos(settled, settledStop, field))
+                continue;
+            ringSpawn = settled;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Bounded, strictly non-renewable S12 inward settling progress potential in [0, 1] (Wave 9):
+    /// rewards geodesic closing toward 160 qu, steep linear closing across (32, 160] qu (zero calm bonus
+    /// outside 32 qu), and calm centering (distance-to-center + velocity residual) inside &lt;= 32 qu.
+    /// </summary>
+    internal static float ComputeS12InwardPotential(
+        float horizDist, float dz, float horizSpeed, float navDist, bool onGround, bool validLos)
+    {
+        float finiteD = (navDist >= NavDistanceField.Unreachable || !float.IsFinite(navDist))
+            ? 8000f
+            : MathF.Max(0f, navDist);
+        float outerFrac = 0.25f * (256f / (256f + MathF.Max(0f, finiteD - BotBrain.RingRecenterMaxRadius)));
+        if (!validLos || dz > BotBrain.SettleMaxVerticalDelta)
+            return Math.Clamp(outerFrac, 0f, 1f);
+
+        float ringFrac = 0.50f * Math.Clamp(
+            (BotBrain.RingRecenterMaxRadius - horizDist)
+            / (BotBrain.RingRecenterMaxRadius - BotBrain.SettleInnerRadius),
+            0f, 1f);
+
+        float innerCalmFrac = 0f;
+        if (horizDist <= BotBrain.SettleInnerRadius && onGround)
+        {
+            float centerTerm = 1f - Math.Clamp(horizDist / BotBrain.SettleInnerRadius, 0f, 1f);
+            float velResidual = MathF.Max(0f, horizSpeed - BotBrain.SettleSpeedThreshold);
+            float calmTerm = 1f - Math.Clamp(velResidual / 180f, 0f, 1f);
+            innerCalmFrac = 0.25f * (0.35f * centerTerm + 0.65f * calmTerm);
+        }
+
+        return Math.Clamp(outerFrac + ringFrac + innerCalmFrac, 0f, 1f);
+    }
+
+    private void InitializeS12InwardHighWater(Agent a)
+    {
+        Vector3 toStop = a.StopTarget - a.Player.Origin;
+        float h = MathF.Sqrt(toStop.X * toStop.X + toStop.Y * toStop.Y);
+        float z = MathF.Abs(toStop.Z);
+        float v = MathF.Sqrt(a.Player.Velocity.X * a.Player.Velocity.X + a.Player.Velocity.Y * a.Player.Velocity.Y);
+        float rawD = a.Distance.DistanceAt(a.Player.Origin);
+        bool validLos = HasLocalStopLos(a.Player.Origin, a.StopTarget, _field);
+        a.S12InwardH = ComputeS12InwardPotential(h, z, v, rawD, a.Player.OnGround, validLos);
+        a.S12ReleaseH = 0f;
+        a.S12ReleaseStartDist = 0f;
     }
 
     // =============================================================================================
@@ -1870,7 +2015,7 @@ public sealed partial class TrainingEnv
     {
         float now = _world.Time;
         MoveIntent intent = liveBase;
-        intent.GoalPos = a.Target;
+        intent.GoalPos = a.DetourActive ? a.DetourPoint : a.Target;
         intent.Route = a.Distance;
         intent.NextRoute = a.NextDistance;
         intent.CorridorA = a.CorridorNear;
@@ -2104,6 +2249,11 @@ public sealed partial class TrainingEnv
         float vit = Vitality(p);
         if (vit < a.PrevHealth) r -= (a.PrevHealth - vit) * 0.004f;
         a.PrevHealth = vit;
+
+        // --- bounded hostile team-relative turret fire-line exposure cost (Wave 9 S10/S9) ---
+        // Strictly bounded (-0.015/step) so flag pickup (+8) and capture (+25..+55) credit remain untouched.
+        if (a.Brain.InHostileTurretLos)
+            r -= 0.015f * dtScale;
 
         // --- calibrated Wave 7 smoothness penalties (Astra §5 table) ---
         NeuralAction act = a.Loco.LastAction;
@@ -2708,9 +2858,27 @@ public sealed partial class TrainingEnv
         }
         Q = Math.Clamp(Q, 0f, 1f);
 
-        // 3. Episode dwell high-water mark deltaH (non-renewable; max sum 1.0 -> +1.5 per episode).
+        // 3. Episode dwell & inward/release high-water marks (strictly non-renewable: bouncing in/out yields 0!).
         float deltaH = MathF.Max(0f, a.DwellH - a.DwellHPrev);
         a.DwellHPrev = a.DwellH;
+
+        float deltaInward = 0f;
+        if (!a.DwellCompleted && a.Phase != HoldPhase.Release)
+        {
+            float pInward = ComputeS12InwardPotential(h, z, v, rawD, p.OnGround, validLos);
+            deltaInward = MathF.Max(0f, pInward - a.S12InwardH);
+            if (deltaInward > 0f)
+                a.S12InwardH = pInward;
+        }
+
+        float deltaRelease = 0f;
+        if (a.Phase == HoldPhase.Release && a.S12ReleaseStartDist > 0f)
+        {
+            float relFrac = Math.Clamp(1f - D / MathF.Max(128f, a.S12ReleaseStartDist), 0f, 1f);
+            deltaRelease = MathF.Max(0f, relFrac - a.S12ReleaseH);
+            if (deltaRelease > 0f)
+                a.S12ReleaseH = relFrac;
+        }
 
         // 4. Explicit phase state machine — Approach NEVER falls through into Brake or Dwell.
         bool firstComplete = false;
@@ -2726,7 +2894,7 @@ public sealed partial class TrainingEnv
                 if (h <= brakeDist && z <= BotBrain.SettleMaxVerticalDelta && validLos)
                 {
                     a.Phase = HoldPhase.Brake;
-                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency);
+                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency, p.OnGround, v);
                 }
                 else
                 {
@@ -2753,7 +2921,7 @@ public sealed partial class TrainingEnv
                 else
                 {
                     a.ArrivalMode = ArrivalSemantic.Stop;
-                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency);
+                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency, p.OnGround, v);
                 }
                 break;
 
@@ -2787,6 +2955,8 @@ public sealed partial class TrainingEnv
                     a.ArrivalMode = ArrivalSemantic.PassThrough;
                     a.Urgency = a.ApproachUrgency;
                     TransitionLegPreservingRecurrentState(a, a.ReleaseTarget, a.ReleaseDistance!, nextLookahead: null);
+                    a.S12ReleaseStartDist = MathF.Max(128f, Potential(a, p.Origin));
+                    a.S12ReleaseH = 0f;
                 }
                 else if (h <= BotBrain.SettleInnerRadius && z <= BotBrain.SettleMaxVerticalDelta && validLos)
                 {
@@ -2796,10 +2966,10 @@ public sealed partial class TrainingEnv
                 }
                 else
                 {
-                    // Displaced outside 32 qu (including 32–64 qu band) or invalid LOS: shared live urgency curve.
+                    // Displaced outside 32 qu (including 32–160 qu ring) or invalid LOS: shared live urgency curve.
                     a.StopAtGoal = true;
                     a.ArrivalMode = ArrivalSemantic.Stop;
-                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency);
+                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency, p.OnGround, v);
                 }
                 break;
 
@@ -2818,9 +2988,12 @@ public sealed partial class TrainingEnv
                 break;
         }
 
-        // 5. Exact bounded finite-horizon S12 step reward (live cost applies on ALL phases including grace).
+        // 5. Exact bounded finite-horizon S12 step reward (live cost applies on ALL phases including grace;
+        // total non-renewable pre-dwell shaping 0.75 * deltaInward + 0.75 * deltaH <= 1.50 preserves all bounds).
         float r = -(4.5f / maxSteps) * (1f - 0.9f * Q)
-            + 1.5f * deltaH
+            + 0.75f * deltaInward
+            + 0.75f * deltaH
+            + 1.0f * deltaRelease
             + (firstComplete ? 15f : 0f)
             + (releaseArrival ? (10f + 30f * budgetLeft) : 0f);
 
@@ -2858,6 +3031,9 @@ public sealed partial class TrainingEnv
         a.Target = nextGoal;
         a.Distance = nextField;
         a.NextDistance = nextLookahead;
+        a.DetourActive = false;
+        a.DetourPoint = Vector3.Zero;
+        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin));
         a.Loco.SnapGoal(nextGoal);
         RefreshCorridor(a);
         a.PrevPotential = Potential(a, a.Player.Origin);

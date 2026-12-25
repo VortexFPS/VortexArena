@@ -232,6 +232,12 @@ public sealed partial class TrainingEnv
         public readonly float[] RibbonHazards = new float[NeuralObservation.RouteSamples];
         public float LastDistanceHere = NavDistanceField.Unreachable;
         public bool HasPrecomputedRibbon;
+
+        // Shared hull-safe same-layer stagnant escape detour (Wave 9 S6/S9/S11; NEVER rebases reward potential!).
+        public readonly NeuralStagnantDetour StagnantDetour = new();
+        public bool DetourActive;
+        public Vector3 DetourPoint;
+        public bool InHostileTurretLos;
     }
 
     public const string SingleLearnerObjectiveStageError =
@@ -289,6 +295,15 @@ public sealed partial class TrainingEnv
 
     /// <summary>Active <see cref="BotBrain"/> for agent <paramref name="index"/> (for tests).</summary>
     public BotBrain AgentBrain(int index) => _agents[index].Brain;
+
+    /// <summary>Whether a temporary stagnant escape detour is currently active for agent <paramref name="index"/> (for tests).</summary>
+    public bool AgentDetourActive(int index) => _agents[index].DetourActive;
+
+    /// <summary>Active temporary stagnant escape detour point for agent <paramref name="index"/> (for tests).</summary>
+    public Vector3 AgentDetourPoint(int index) => _agents[index].DetourPoint;
+
+    /// <summary>Best episode geodesic potential tracked for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentBestPotential(int index) => _agents[index].BestPotential;
 
     /// <summary>Active <see cref="MapCourseSource"/> (for tests).</summary>
     public MapCourseSource? MapSource => _mapSource;
@@ -453,8 +468,10 @@ public sealed partial class TrainingEnv
             cv.Set("g_rocket_flying", "0");
             cv.Set("g_melee_only", "0");
             cv.Set("g_superspectate", "0");
-            // Spectator HUD item-timer panel: zero gameplay/physics effect, avoids per-tick full-entity scan.
+            // Spectator HUD item-timer panel and floating damage-text events: zero gameplay/physics effect,
+            // avoids per-tick full-entity scans and static entity retention in headless training.
             cv.Set("sv_itemstime", "0");
+            cv.Set("sv_damagetext", "0");
             foreach (KeyValuePair<string, string> kv in ExtraCvars)
                 if (!string.Equals(kv.Key, "bot_neural", StringComparison.OrdinalIgnoreCase))
                     cv.Set(kv.Key, kv.Value);
@@ -518,6 +535,9 @@ public sealed partial class TrainingEnv
         Cvars.Set("g_balance_devastator_weaponthrowable", "0");
         Cvars.Set("g_balance_shotgun_weaponthrowable", "0");
 
+        // Suppress floating damage-text event queueing in headless training unless explicitly overridden.
+        Cvars.Set("sv_damagetext", "0");
+
         // Exact integer-tick cadence matching TicksPerStep and the world's real sys_ticrate (A2).
         float tickSec = TickSeconds > 1e-4f ? TickSeconds : SimulationLoop.TicRate;
         Cvars.Set("bot_neural_ticks_per_think", _cfg.TicksPerStep.ToString(CultureInfo.InvariantCulture));
@@ -575,13 +595,16 @@ public sealed partial class TrainingEnv
             throw new InvalidOperationException(
                 "AllowHeldOutForEvalOnly is strictly permitted only with an evaluation policy (SetEvalPolicy), never in training mode.");
 
+        int mapCacheLimit = Math.Max(1, (int)MathF.Round(ReadTrainingCvar("bot_neural_map_cache", 32f)));
         _mapSource ??= new MapCourseSource(
             _cfg.DataRoot, _cfg.MapList,
-            allowHeldOutForEvalOnly: _cfg.AllowHeldOutForEvalOnly && _evalPolicy is not null)
+            allowHeldOutForEvalOnly: _cfg.AllowHeldOutForEvalOnly && _evalPolicy is not null,
+            maxResidentMaps: mapCacheLimit)
         {
             Log = Log,
             FiltersEnabled = _cfg.CourseFilters,
         };
+        _mapSource.MaxResidentMaps = mapCacheLimit;
 
         (string[] maps, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
         if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
@@ -632,7 +655,8 @@ public sealed partial class TrainingEnv
         else
         {
             // S12 ArrivalHold mixes short approaches (250..700 qu, ~35%) with standard routes (700..2200 qu).
-            // Astra Wave 8 F4: bias 30% of S6 RealMaps training draws to >= 2500 qu (normal fallback).
+            // Wave 9 S6 long-route curriculum: bias 30% of S6 RealMaps training draws to >= 4000 qu
+            // (with clean fallback to >= 2500 qu -> normal draw when a map lacks >= 4000 qu routes).
             float effMin = minRoute;
             float effMax = maxRoute;
             bool biasedLongS6 = _cfg.Stage == CourseGenerator.Stage.RealMaps
@@ -646,9 +670,11 @@ public sealed partial class TrainingEnv
             }
             else if (biasedLongS6)
             {
-                effMin = MathF.Max(minRoute, 2500f);
+                effMin = MathF.Max(minRoute, 4000f);
             }
             var draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
+            if (draw is null && biasedLongS6)
+                draw = _mapSource.NextEpisode(_rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp);
             if (draw is null && biasedLongS6)
                 draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
             if (draw is null)
@@ -777,6 +803,16 @@ public sealed partial class TrainingEnv
         if (_world is null) return;
 
         _world.Shutdown();
+
+        // Clear process-wide static/singleton entity tables that otherwise pin Player -> BotBrainSlot -> GameWorld
+        // across multi-map episode resets (Wave 9 memory leak fix, t-2ef7570f).
+        StatusEffectsCatalog.ResetNetworkState();
+        PowerupsMutator.ResetStaticState();
+        DamagetextMutator.ResetStaticState();
+        TurretAI.ClearAllStates();
+        TurretSpawn.ClearShootdowns();
+        MapVolumes.ResetTracking();
+        MutatorActivation.SettempCvarHandler = null;
 
         _world.ConfigReader = null;
         _world.BrushModels = Array.Empty<BspCollisionBuilder.Submodel>();
@@ -914,8 +950,10 @@ public sealed partial class TrainingEnv
             && !_cfg.BenchMode && _evalPolicy is null
             && _rng.NextDouble() < 0.30;
         var draw = biasedLongS6
-            ? _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp, distBuf, nextBuf)
+            ? _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 4000f), maxRoute, maxStepUp, distBuf, nextBuf)
             : null;
+        if (draw is null && biasedLongS6)
+            draw = _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp, distBuf, nextBuf);
         draw ??= _mapSource.NextRouteOn(_currentMap, _rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf);
         if (draw is null)
         {
@@ -1176,6 +1214,9 @@ public sealed partial class TrainingEnv
 
         a.EpisodeStartTime = _world.Time;
         a.RouteStartTime = _world.Time;
+        a.DetourActive = false;
+        a.DetourPoint = Vector3.Zero;
+        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin));
         RefreshCorridor(a);
         a.PrevPotential = a.LastDistanceHere >= NavDistanceField.Unreachable
             ? (a.Player.Origin - a.Target).Length() * 1.5f
@@ -1190,6 +1231,8 @@ public sealed partial class TrainingEnv
         a.PrevViewPitch = a.Player.ViewAngles.X;
         a.GuardInterventionsAtStart = a.Brain.SettleGuardInterventions;
         a.GuardEngagedThinksAtStart = a.Brain.SettleGuardEngagedThinks;
+        if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
+            InitializeS12InwardHighWater(a);
     }
 
     /// <summary>
@@ -1276,6 +1319,33 @@ public sealed partial class TrainingEnv
                 a.CorridorFar = a.Target;
             }
         }
+
+        // Wave 9 shared hull-safe same-layer stagnant escape detour on S6/S9/S10/S11 (matching live play):
+        // nudges the transient corridor/intent WITHOUT rebasing a.Target, a.Distance, a.PrevPotential, or a.BestPotential.
+        bool allowStagnantDetour = !a.StopAtGoal
+            && _cfg.Stage is CourseGenerator.Stage.RealMaps
+                or CourseGenerator.Stage.CombatTraversal
+                or CourseGenerator.Stage.RealCtf
+                or CourseGenerator.Stage.WaypointCircuits;
+        if (allowStagnantDetour
+            && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt))
+        {
+            a.DetourActive = true;
+            a.DetourPoint = detourPt;
+            a.CorridorNear = detourPt;
+            a.CorridorFar = a.Distance.PointAlongRoute(detourPt, 320f);
+            if (a.RibbonPoints.Length > 0)
+            {
+                a.RibbonPoints[0] = detourPt;
+                a.RibbonHazards[0] = _field.TrySampleBelow(detourPt, out FloorSpan ds) ? NavField.HazardScore(ds) : 0f;
+            }
+        }
+        else
+        {
+            a.DetourActive = false;
+            if (!allowStagnantDetour)
+                a.StagnantDetour.ClearActive();
+        }
     }
 
     private MoveIntent BuildIntent(Agent a)
@@ -1299,9 +1369,24 @@ public sealed partial class TrainingEnv
             dangerTti = MathF.Max(0f, fracLeft * 1.5f);
         }
 
+        // Wave 9 real-map projected landing hazard & hostile team-relative turret perception on S6/real maps.
+        a.InHostileTurretLos = false;
+        if (_currentMap is not null)
+        {
+            a.InHostileTurretLos = BotBrain.SampleLiveDanger(a.Player, _field, _features,
+                a.CorridorNear - a.Player.Origin, now,
+                out Vector3 liveDir, out float liveUrg, out float liveTti);
+            if (liveUrg > dangerUrgency)
+            {
+                dangerDir = liveDir;
+                dangerUrgency = liveUrg;
+                dangerTti = liveTti;
+            }
+        }
+
         return new MoveIntent
         {
-            GoalPos = a.Target,
+            GoalPos = a.DetourActive ? a.DetourPoint : a.Target,
             Route = a.Distance,
             CorridorA = a.CorridorNear,
             CorridorB = a.CorridorFar,
@@ -1804,6 +1889,10 @@ public sealed partial class TrainingEnv
         float vit = Vitality(p);
         if (vit < a.PrevHealth) r -= (a.PrevHealth - vit) * 0.004f;
         a.PrevHealth = vit;
+
+        // --- bounded hostile turret LOS exposure shaping (Wave 9) ---
+        if (a.InHostileTurretLos)
+            r -= 0.015f;
 
         // --- aim constraint ---
         if (a.AimConstraint && !BotBrain.ExpertAimOwnershipEnabled)

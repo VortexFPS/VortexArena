@@ -109,7 +109,24 @@ public sealed class MapCourseSource
     /// biggest measured effect. Tunable at runtime via <c>bot_neural_map_cache</c> so host count can be
     /// traded against cache depth without a rebuild.</para>
     /// </summary>
-    public int MaxResidentMaps = (int)Cvars.FloatOr("bot_neural_map_cache", 32f);
+    private int _maxResidentMaps = Math.Max(1, (int)Cvars.FloatOr("bot_neural_map_cache", 32f));
+
+    /// <summary>
+    /// How many prepared maps to keep resident. Least-recently-used beyond this are dropped.
+    /// Updating this value clamps to <c>&gt;= 1</c> and immediately evicts excess cached maps.
+    /// </summary>
+    public int MaxResidentMaps
+    {
+        get => _maxResidentMaps;
+        set
+        {
+            _maxResidentMaps = Math.Max(1, value);
+            Evict();
+        }
+    }
+
+    /// <summary>Number of prepared maps currently resident in memory (for cache/soak diagnostics and tests).</summary>
+    public int ResidentMapCount => _prepared.Count;
 
     private readonly Dictionary<string, PreparedMap> _prepared = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Preparation order, oldest first. Used to pick the eviction victim.</summary>
@@ -279,10 +296,13 @@ public sealed class MapCourseSource
         return !name.Contains("..", StringComparison.Ordinal);
     }
 
-    public MapCourseSource(string dataRoot, string mapList = "", bool allowHeldOutForEvalOnly = false)
+    public MapCourseSource(string dataRoot, string mapList = "", bool allowHeldOutForEvalOnly = false,
+        int? maxResidentMaps = null)
     {
         _dataRoot = dataRoot;
         IncludesHeldOutForEval = allowHeldOutForEvalOnly;
+        if (maxResidentMaps.HasValue)
+            _maxResidentMaps = Math.Max(1, maxResidentMaps.Value);
         if (!_vfs.MountContentRoot(dataRoot))
             throw new InvalidOperationException($"no content at {dataRoot}");
 
@@ -496,11 +516,16 @@ public sealed class MapCourseSource
     /// <summary>Drop least-recently-used maps until at most <see cref="MaxResidentMaps"/> remain.</summary>
     private void Evict()
     {
-        while (_residentOrder.Count > MaxResidentMaps && _residentOrder.Count > 1)
+        while (_residentOrder.Count > _maxResidentMaps && _residentOrder.Count > 1)
         {
             string victim = _residentOrder[0];
             _residentOrder.RemoveAt(0);
-            _prepared.Remove(victim);
+            if (_prepared.Remove(victim, out PreparedMap? evicted) && ReferenceEquals(evicted.Field, _distCacheField))
+            {
+                _distCache.Clear();
+                _distCacheField = null;
+                _distCacheWarpToken = null;
+            }
             Log?.Invoke($"[maps] evicted {victim} ({_residentOrder.Count} resident)");
         }
     }

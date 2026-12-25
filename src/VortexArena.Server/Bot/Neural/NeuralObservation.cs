@@ -4,6 +4,7 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
 
@@ -302,7 +303,7 @@ public sealed class NeuralObservation
 
         // ---- the live trace fan ----
         if (traceFan)
-            WriteTraceFan(bot, intent, fx, fy, dest.Slice(OffTraceFan, TraceFanFloats));
+            WriteTraceFan(bot, intent, field, features, fx, fy, dest.Slice(OffTraceFan, TraceFanFloats));
 
         // ---- orientation (offsets 302..306) ----
         w = OffOrientation;
@@ -474,7 +475,62 @@ public sealed class NeuralObservation
     /// sweep costs (<c>TracePerfBench</c>) that is 51 ms/s, about 5% of a core. It stays inside the existing
     /// 96-traces-per-tick discipline in <see cref="BotTracewalk"/>.</para>
     /// </summary>
-    private static void WriteTraceFan(Player bot, in MoveIntent intent, float fx, float fy, Span<float> dest)
+    /// <summary>
+    /// True when <paramref name="probe"/> along an unobstructed open-air path from <paramref name="origin"/>
+    /// lands over a genuine lethal hazard: open void/sky drop (&gt; 512 qu or <see cref="SuperContents.Sky"/>),
+    /// lava/slime liquid, a <c>trigger_hurt</c> volume, or a baked <see cref="NavContent.Lethal"/>/<see cref="NavContent.Void"/>
+    /// span. Never false-fires on solid walls or geometry blocking the path.
+    /// </summary>
+    internal static bool IsProjectedLandingHazardous(Vector3 origin, Vector3 probe, NavField? field, MapFeatures? features)
+    {
+        float floorZ = probe.Z;
+        if (Api.Services is not null)
+        {
+            Vector3 start = new(origin.X, origin.Y, origin.Z + 16f);
+            Vector3 horizEnd = new(probe.X, probe.Y, origin.Z + 16f);
+            TraceResult horiz = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, horizEnd, MoveFilter.NoMonsters, null);
+            if (horiz.StartSolid || horiz.AllSolid || horiz.Fraction < 0.99f)
+                return false;
+
+            if ((Api.Trace.PointContents(horizEnd) & SuperContents.Solid) != 0)
+                return false;
+
+            Vector3 downEnd = new(probe.X, probe.Y, origin.Z - 512f);
+            TraceResult down = Api.Trace.Trace(horizEnd, Vector3.Zero, Vector3.Zero, downEnd, MoveFilter.NoMonsters, null);
+            if (down.StartSolid || down.AllSolid)
+                return false;
+            if (down.Fraction >= 1f || (down.DpHitContents & SuperContents.Sky) != 0)
+                return true;
+
+            floorZ = down.EndPos.Z;
+            int pc = Api.Trace.PointContents(new Vector3(probe.X, probe.Y, floorZ + 8f));
+            if ((pc & SuperContents.Lava) != 0)
+                return true;
+            if ((pc & SuperContents.Slime) != 0 && origin.Z - floorZ > 16f)
+                return true;
+        }
+
+        if (features is not null)
+        {
+            if (features.TryFind(probe, MapFeatureKind.Hurt, out _)
+                || features.TryFind(new Vector3(probe.X, probe.Y, floorZ + 8f), MapFeatureKind.Hurt, out _))
+                return true;
+        }
+
+        if (field is not null
+            && field.TrySampleBelow(new Vector3(probe.X, probe.Y, MathF.Max(origin.Z, probe.Z)), out FloorSpan span))
+        {
+            if (span.Has(NavContent.Lethal | NavContent.Void))
+                return true;
+            if (span.Has(NavContent.Harmful) && origin.Z - span.FloorZ > 32f)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static void WriteTraceFan(Player bot, in MoveIntent intent, NavField? field, MapFeatures? features,
+        float fx, float fy, Span<float> dest)
     {
         const float reach = TraceFanReach;
 
@@ -508,6 +564,36 @@ public sealed class NeuralObservation
         {
             dest[i * 2] = fracs[i];
             dest[i * 2 + 1] = normalZs[i];
+        }
+
+        // Wave 9 projected landing hazard check folded into ray 5's existing (frac, normalZ) slot:
+        // warns on void drops, trigger_hurt pits, and lava along velocity without false-firing on walls or pads.
+        if (bot.JumpPadCount == 0 && bot.Velocity.Z <= 260f)
+        {
+            int ledgeIdx = (TraceFanRays - 1) * 2;
+            bool ledgeHaz = false;
+            if (fracs[TraceFanRays - 1] < 0.99f)
+            {
+                Vector3 hitPos = eye + (ends[TraceFanRays - 1] - eye) * fracs[TraceFanRays - 1];
+                ledgeHaz = IsProjectedLandingHazardous(bot.Origin, hitPos, field, features);
+            }
+            float vXY = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+            if (!ledgeHaz && vXY >= 60f && (field is not null || features is not null))
+            {
+                float mx = bot.Velocity.X / vXY;
+                float my = bot.Velocity.Y / vXY;
+                float projDist = Math.Clamp(vXY * 0.30f, 48f, 160f);
+                float zProj = bot.OnGround ? bot.Origin.Z : bot.Origin.Z + bot.Velocity.Z * 0.30f - 36f;
+                Vector3 midPt = new(bot.Origin.X + mx * (projDist * 0.5f), bot.Origin.Y + my * (projDist * 0.5f), bot.Origin.Z);
+                Vector3 endPt = new(bot.Origin.X + mx * projDist, bot.Origin.Y + my * projDist, zProj);
+                ledgeHaz = IsProjectedLandingHazardous(bot.Origin, midPt, field, features)
+                    || IsProjectedLandingHazardous(bot.Origin, endPt, field, features);
+            }
+            if (ledgeHaz)
+            {
+                dest[ledgeIdx] = 1f;
+                dest[ledgeIdx + 1] = -1f;
+            }
         }
     }
 

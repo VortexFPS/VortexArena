@@ -545,8 +545,12 @@ public sealed class NavDistanceField
         if (!_field.TryCell(from, out int cx, out int cy)) return false;
 
         foreach (FloorSpan s in _field.Column(cx, cy))
+        {
+            // Guard same-column pocket reachability against matching another vertical floor (Wave 9 S11 fix).
+            if (MathF.Abs(s.FloorZ + OriginAboveFloor - from.Z) > BotNavigation.JumpStepHeight) continue;
             if (DistanceAt(new Vector3(from.X, from.Y, s.FloorZ + OriginAboveFloor)) < Unreachable)
                 return true;
+        }
 
         for (int dy = -1; dy <= 1; dy++)
         {
@@ -589,6 +593,79 @@ public sealed class NavDistanceField
     private const float TransitHopDistSq = (MaxJumpCells * NavField.CellSize * 1.5f) * (MaxJumpCells * NavField.CellSize * 1.5f);
 
     /// <summary>
+    /// Find the closest reachable, standable, same-layer (<c>|dz| &lt;= JumpStepHeight</c>) span in the
+    /// 3x3 cell neighborhood around <paramref name="origin"/> when the exact cell/span is unreachable.
+    /// </summary>
+    private bool TryFindNearbyReachableSameLayerSpan(Vector3 origin, int cx, int cy, out int bestSpanIdx)
+    {
+        bestSpanIdx = -1;
+        float bestMetric = float.MaxValue;
+        float bestRouteDist = float.MaxValue;
+        int w = _field.Width, h = _field.Height;
+
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            int ny = cy + dy;
+            if ((uint)ny >= (uint)h) continue;
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int nx = cx + dx;
+                if ((uint)nx >= (uint)w) continue;
+                int c = ny * w + nx;
+                int colStart = _index.Start[c];
+                ReadOnlySpan<FloorSpan> col = _field.Column(nx, ny);
+                for (int i = 0; i < col.Length; i++)
+                {
+                    if (!col[i].Has(NavContent.Standable)) continue;
+                    int idx = colStart + i;
+                    float d = _dist[idx];
+                    if (d >= Unreachable) continue;
+                    float posZ = col[i].FloorZ + OriginAboveFloor;
+                    float dz = MathF.Abs(posZ - origin.Z);
+                    if (dz > BotNavigation.JumpStepHeight) continue;
+                    float ox = _index.FlatWorldX[idx] - origin.X;
+                    float oy = _index.FlatWorldY[idx] - origin.Y;
+                    float metric = ox * ox + oy * oy + dz * dz * 4f;
+                    if (metric < bestMetric - 1e-3f || (MathF.Abs(metric - bestMetric) <= 1e-3f && d < bestRouteDist))
+                    {
+                        bestMetric = metric;
+                        bestRouteDist = d;
+                        bestSpanIdx = idx;
+                    }
+                }
+            }
+        }
+        return bestSpanIdx >= 0;
+    }
+
+    private bool TryResolveStartSpan(Vector3 origin, int cx, int cy,
+        out int startIdx, out Vector3 startPos, out float rawDistHere)
+    {
+        int rawIdx = SpanIndexUnder(cx, cy, origin.Z);
+        rawDistHere = rawIdx < 0 ? Unreachable : _dist[rawIdx];
+        if (rawIdx >= 0 && rawDistHere < Unreachable)
+        {
+            startIdx = rawIdx;
+            startPos = origin;
+            return true;
+        }
+
+        startIdx = -1;
+        startPos = origin;
+        if (!PocketTolerantReach)
+            return false;
+
+        if (TryFindNearbyReachableSameLayerSpan(origin, cx, cy, out int nearIdx))
+        {
+            startIdx = nearIdx;
+            startPos = new Vector3(_index.FlatWorldX[nearIdx], _index.FlatWorldY[nearIdx],
+                _index.FlatFloorZ[nearIdx] + OriginAboveFloor);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Follow verified shortest-path parent pointers from <paramref name="from"/> and return the point roughly
     /// <paramref name="lookahead"/> Quake units along the route to the goal. O(1) per hop, cycle-free, and
     /// follows jump-pad, teleporter, and warpzone links without multi-floor jumps or oscillation.
@@ -596,10 +673,11 @@ public sealed class NavDistanceField
     public Vector3 PointAlongRoute(Vector3 from, float lookahead)
     {
         if (!_field.TryCell(from, out int cx, out int cy)) return from;
-        int curIdx = SpanIndexUnder(cx, cy, from.Z);
-        if (curIdx < 0 || _dist[curIdx] >= Unreachable) return from;
+        if (!TryResolveStartSpan(from, cx, cy, out int curIdx, out Vector3 startPos, out _)) return from;
 
-        return WalkFromSpan(from, curIdx, lookahead, out _);
+        float initTravel = startPos == from ? 0f : (startPos - from).Length();
+        if (initTravel >= lookahead) return startPos;
+        return WalkFromSpan(startPos, curIdx, lookahead - initTravel, out _);
     }
 
     /// <summary>
@@ -623,10 +701,9 @@ public sealed class NavDistanceField
             return;
         }
 
-        int startIdx = SpanIndexUnder(cx, cy, origin.Z);
-        if (startIdx < 0 || _dist[startIdx] >= Unreachable)
+        if (!TryResolveStartSpan(origin, cx, cy, out int startIdx, out Vector3 startPos, out float rawDistHere))
         {
-            distanceHere = Unreachable;
+            distanceHere = rawDistHere;
             corridorNear = origin;
             corridorFar = origin;
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
@@ -635,7 +712,7 @@ public sealed class NavDistanceField
             return;
         }
 
-        distanceHere = _dist[startIdx];
+        distanceHere = rawDistHere;
 
         // Shared first walk: capture Ribbon[0] at ribbonSpacing and CorridorNear at corridorDist in one pass.
         float[] flatWorldX = _index.FlatWorldX;
@@ -644,16 +721,16 @@ public sealed class NavDistanceField
         int[] nextSpan = _nextSpan;
 
         float maxWalk = MathF.Max(corridorDist, ribbonSpacing);
-        float travelled = 0f;
-        Vector3 cur = origin;
+        float travelled = startPos == origin ? 0f : (startPos - origin).Length();
+        Vector3 cur = startPos;
         int curIdx = startIdx;
         int steps = 0;
 
-        bool gotR0 = false;
-        Vector3 r0 = origin;
+        bool gotR0 = travelled >= ribbonSpacing;
+        Vector3 r0 = startPos;
         int r0Idx = startIdx;
-        bool gotNear = false;
-        Vector3 near = origin;
+        bool gotNear = travelled >= corridorDist;
+        Vector3 near = startPos;
         int nearIdx = startIdx;
 
         while (travelled < maxWalk && steps++ < 96)
@@ -757,10 +834,9 @@ public sealed class NavDistanceField
             return;
         }
 
-        int startIdx = SpanIndexUnder(cx, cy, origin.Z);
-        if (startIdx < 0 || _dist[startIdx] >= Unreachable)
+        if (!TryResolveStartSpan(origin, cx, cy, out int startIdx, out Vector3 startPos, out float rawDistHere))
         {
-            distanceHere = Unreachable;
+            distanceHere = rawDistHere;
             corridorNear = origin;
             corridorFar = origin;
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
@@ -769,36 +845,55 @@ public sealed class NavDistanceField
             return;
         }
 
-        distanceHere = _dist[startIdx];
+        distanceHere = rawDistHere;
 
         NavDistanceField active = this;
         bool switched = false;
         int curIdx = startIdx;
-        Vector3 cur = origin;
-        float travelled = 0f;
+        Vector3 cur = startPos;
+        float travelled = startPos == origin ? 0f : (startPos - origin).Length();
 
-        bool gotNear = false;
-        bool gotFar = false;
-        corridorNear = origin;
-        corridorFar = origin;
+        bool gotNear = travelled >= corridorDist;
+        bool gotFar = travelled >= corridorDist * 2f;
+        corridorNear = startPos;
+        corridorFar = startPos;
 
         int nextRibbon = 0;
         float farDist = corridorDist * 2f;
         float safeSpacing = MathF.Max(1f, ribbonSpacing);
         float maxTarget = MathF.Max(farDist, ribbonPoints.Length * safeSpacing);
+        while (nextRibbon < ribbonPoints.Length && travelled >= (nextRibbon + 1) * safeSpacing)
+        {
+            ribbonPoints[nextRibbon] = startPos;
+            ribbonHazards[nextRibbon] = active.HazardAtSample(startPos, startIdx);
+            nextRibbon++;
+        }
         int steps = 0;
 
         while (travelled < maxTarget && steps++ < 256)
         {
-            // Transition smoothly into nextRoute only once the trace actually reaches the geometric
-            // checkpoint touch volume (true 3D Euclidean radius + vertical floor match) or the seed span,
-            // never prematurely on cell-quantized Dijkstra cost before physical touch (Astra #4).
-            bool atGoalTouch = active._nextSpan[curIdx] < 0
-                || ((cur - active.Goal).LengthSquared() <= transitionRadius * transitionRadius
-                    && MathF.Abs(cur.Z - active.Goal.Z) <= 48f);
-            if (!switched && !ReferenceEquals(active, nextRoute) && atGoalTouch)
+            // Transition smoothly into nextRoute ONLY when physically inside the checkpoint touch volume
+            // (3D Euclidean radius + |dz| <= 48 qu + clear LOS) so exhausted seeds or off-layer/walled
+            // cells never veer off prematurely, and defer premature cliff drops (> 128 qu) until the seed.
+            bool withinTouchAndLayer = (cur - active.Goal).LengthSquared() <= transitionRadius * transitionRadius
+                && MathF.Abs(cur.Z - active.Goal.Z) <= 48f;
+            bool atSeed = active._nextSpan[curIdx] < 0;
+            if (!switched && !ReferenceEquals(active, nextRoute) && withinTouchAndLayer
+                && HasCompositeCheckpointLos(cur, active.Goal)
+                && TrySwitchCompositeField(nextRoute, cur, out int switchedIdx))
             {
-                if (TrySwitchCompositeField(nextRoute, cur, out int switchedIdx))
+                bool abruptDrop = false;
+                if (!atSeed)
+                {
+                    int nextHop = nextRoute._nextSpan[switchedIdx];
+                    if (nextHop >= 0)
+                    {
+                        float nextHopZ = nextRoute._index.FlatFloorZ[nextHop] + OriginAboveFloor;
+                        if (nextHopZ - cur.Z < -128f)
+                            abruptDrop = true;
+                    }
+                }
+                if (!abruptDrop)
                 {
                     active = nextRoute;
                     curIdx = switchedIdx;
@@ -810,10 +905,13 @@ public sealed class NavDistanceField
             if (nxt < 0)
             {
                 if (!switched && !ReferenceEquals(active, nextRoute)
-                    && TrySwitchCompositeField(nextRoute, cur, out int switchedIdx))
+                    && (cur - active.Goal).LengthSquared() <= transitionRadius * transitionRadius
+                    && MathF.Abs(cur.Z - active.Goal.Z) <= 48f
+                    && HasCompositeCheckpointLos(cur, active.Goal)
+                    && TrySwitchCompositeField(nextRoute, cur, out int switchedIdx2))
                 {
                     active = nextRoute;
-                    curIdx = switchedIdx;
+                    curIdx = switchedIdx2;
                     switched = true;
                     continue;
                 }
@@ -917,16 +1015,40 @@ public sealed class NavDistanceField
         }
     }
 
+    private static bool HasCompositeCheckpointLos(Vector3 cur, Vector3 goal)
+    {
+        if (VortexArena.Common.Services.Api.Services is null)
+            return true;
+        if ((goal - cur).LengthSquared() <= 4f)
+            return true;
+        var trOrigin = VortexArena.Common.Services.Api.Trace.Trace(
+            cur, Vector3.Zero, Vector3.Zero, goal, VortexArena.Common.Framework.MoveFilter.NoMonsters, null);
+        if (!trOrigin.StartSolid && !trOrigin.AllSolid && trOrigin.Fraction >= 0.99f)
+            return true;
+        Vector3 eye = new(0f, 0f, 24f);
+        var trEye = VortexArena.Common.Services.Api.Trace.Trace(
+            cur + eye, Vector3.Zero, Vector3.Zero, goal + eye, VortexArena.Common.Framework.MoveFilter.NoMonsters, null);
+        return !trEye.StartSolid && !trEye.AllSolid && trEye.Fraction >= 0.99f;
+    }
+
     private static bool TrySwitchCompositeField(NavDistanceField nextField, Vector3 at, out int switchedIdx)
     {
         switchedIdx = -1;
         if (!nextField._field.TryCell(at, out int ncx, out int ncy))
             return false;
         int idx = nextField.SpanIndexUnder(ncx, ncy, at.Z);
-        if (idx < 0 || nextField._dist[idx] >= Unreachable)
-            return false;
-        switchedIdx = idx;
-        return true;
+        if (idx >= 0 && nextField._dist[idx] < Unreachable
+            && MathF.Abs(nextField._index.FlatFloorZ[idx] + OriginAboveFloor - at.Z) <= BotNavigation.JumpStepHeight)
+        {
+            switchedIdx = idx;
+            return true;
+        }
+        if (PocketTolerantReach && nextField.TryFindNearbyReachableSameLayerSpan(at, ncx, ncy, out int nearIdx))
+        {
+            switchedIdx = nearIdx;
+            return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -943,8 +1065,7 @@ public sealed class NavDistanceField
             ribbonHazards.Fill(h0);
             return;
         }
-        int curIdx = SpanIndexUnder(cx, cy, origin.Z);
-        if (curIdx < 0 || _dist[curIdx] >= Unreachable)
+        if (!TryResolveStartSpan(origin, cx, cy, out int curIdx, out Vector3 startPos, out _))
         {
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
             ribbonPoints.Fill(origin);
@@ -952,7 +1073,8 @@ public sealed class NavDistanceField
             return;
         }
 
-        Vector3 rp = origin;
+        Vector3 rp = startPos;
+        float firstRemaining = startPos == origin ? spacing : MathF.Max(0f, spacing - (startPos - origin).Length());
         for (int i = 0; i < ribbonPoints.Length; i++)
         {
             if (i > 0)
@@ -969,7 +1091,9 @@ public sealed class NavDistanceField
                     return;
                 }
             }
-            rp = WalkFromSpan(rp, curIdx, spacing, out curIdx);
+            float stepDist = i == 0 ? firstRemaining : spacing;
+            if (stepDist > 0f)
+                rp = WalkFromSpan(rp, curIdx, stepDist, out curIdx);
             ribbonPoints[i] = rp;
             ribbonHazards[i] = HazardAtSample(rp, curIdx);
         }

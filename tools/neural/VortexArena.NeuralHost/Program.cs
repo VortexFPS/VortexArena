@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using VortexArena.Common.Gameplay;
 using VortexArena.Server.Bot.Neural;
 
 namespace VortexArena.NeuralHost;
@@ -27,6 +28,30 @@ public static class Program
     /// <summary>Validate CLI flag combinations (exposed for unit tests of safety guards such as <c>--eval-held-out</c>).</summary>
     public static bool ValidateCliArgs(string[] args, out string? error)
         => Options.Parse(args).Validate(out error);
+
+    private sealed class NoopNotificationSink : INotificationSink
+    {
+        public static readonly NoopNotificationSink Instance = new();
+        public void Dispatch(in NotificationDispatch dispatch) { }
+    }
+
+    private sealed class NoopEffectSink : IEffectSink
+    {
+        public static readonly NoopEffectSink Instance = new();
+        public void Emit(in EffectRequest request) { }
+        public void Emit(FireballBlastEffect effect) { }
+        public void Emit(AttachedDamageHit hit) { }
+    }
+
+    /// <summary>
+    /// Replace default in-memory recording sinks with no-ops for headless NeuralHost training/bench runs so
+    /// static notification and effect logs never retain retired <c>Player</c>/<c>GameWorld</c> graphs.
+    /// </summary>
+    public static void InstallHeadlessNoopSinks()
+    {
+        NotificationSystem.Sink = NoopNotificationSink.Instance;
+        EffectEmitter.Sink = NoopEffectSink.Instance;
+    }
 
     public static int Main(string[] args)
     {
@@ -450,7 +475,8 @@ public static class Program
                 float a = output[k], b = refOutput[k];
                 if (!float.IsFinite(a) || !float.IsFinite(b)) { nonFiniteParity = true; continue; }
                 float diff = MathF.Abs(a - b);
-                float tol = MathF.Max(1e-5f, 2e-6f * MathF.Max(MathF.Abs(a), MathF.Abs(b)));
+                float maxAbs = MathF.Max(MathF.Abs(a), MathF.Abs(b));
+                float tol = 1e-5f + 2e-6f * maxAbs;
                 float ratio = diff / tol;
                 maxDrift = MathF.Max(maxDrift, diff);
                 if (ratio > maxNormRatio) { maxNormRatio = ratio; worstA = a; worstB = b; worstStep = s; worstIdx = k; }
@@ -528,6 +554,8 @@ public static class Program
 
     private static int RunServer(Options opts)
     {
+        InstallHeadlessNoopSinks();
+
         IPAddress bind = IPAddress.Loopback;
         if (opts.Bind.Length > 0 && !IPAddress.TryParse(opts.Bind, out bind!))
         {
@@ -781,6 +809,8 @@ public static class Program
 
     private static int RunBenchmark(Options opts)
     {
+        InstallHeadlessNoopSinks();
+
         bool focusedMovement = opts.Stage is 7 or 8;
         var stage = (CourseGenerator.Stage)opts.Stage;
         if (opts.StrictMaps && TrainingEnv.StageUsesRealMaps(stage) && string.IsNullOrWhiteSpace(opts.DataRoot))

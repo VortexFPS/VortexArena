@@ -119,6 +119,11 @@ public static class MenuCommand
     public static Func<string, bool>? SettingReaches => _reaches?.Invoke();
     internal static Func<Func<string, bool>?>? _reaches;
 
+    /// <summary>What the server of the running match says about one of the player's settings: 0 = off for everyone,
+    /// 1 = the player's choice (also outside a match), 2 = on for everyone.</summary>
+    public static int ServerRule(string cvar) => _serverRule?.Invoke(cvar) ?? 1;
+    internal static Func<string, int>? _serverRule;
+
     /// <summary>
     /// The display names of everyone on the server right now, colour codes included — DP's <c>cl.scores[].name</c>
     /// as consumed by <c>Nicks_CompleteCountPossible</c> (console.c:2570). Feeds the console's nick completion, so

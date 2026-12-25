@@ -43,6 +43,21 @@ public partial class DialogSettingsMisc : QcTab
             foreach (int mib in new[] { 1, 2, 4, 8 })
                 speed.Add(string.Format(Localization.Tr("{0} MiB/s"), mib), mib * 1024);
             TD(1, 2, speed.Add("Unlimited", 0).Done());
+        // Not in the QC tab: this port's own.
+        TR();
+        TR();
+            TD(1, 3, Qc.Header("Weapon prediction"));
+        TR();
+            TD(1, 1.5f, Predict("cl_predict_weapons", "Fire at once",
+                "Shots, ammo and weapon changes show without waiting for the server"));
+            TD(1, 1.5f, Predict("cl_predict_push", "Rocket jumps", "Your own explosions push you without waiting for the server"));
+        TR();
+            TD(1, 1.5f, Predict("cl_predict_hits", "Hits", "Hit sounds and damage numbers come with the shot"));
+            TD(1, 1.5f, Predict("cl_predict_kills", "Kills", "The server has to allow it, because the game then knows the health of enemies in view"));
+        TR();
+            TD(1, 1, Qc.Label("Projectiles:"));
+            TD(1, 2, Qc.Mixed("cl_predict_projectiles", "Whether your own projectiles ease back to where the server has them or stay ahead")
+                .Add("From the server", 0).Add("At once, eased", 1).Add("At once, kept ahead", 2).Done());
 
         GotoRC(0, 3.2f); SetFirstColumn(CurrentColumn);
             TD(1, 3, Qc.Header("Other"));
@@ -84,5 +99,23 @@ public partial class DialogSettingsMisc : QcTab
 
         GotoRC(Rows - 1, 0);
             TD(1, Columns, apply);
+    }
+
+    /// <summary>A check box that says so when the server of the running match decides the setting for everyone.</summary>
+    private static CvarValueCheckBox Predict(string cvar, string text, string tooltip)
+    {
+        CvarValueCheckBox box = Qc.Check(0, cvar, text, tooltip);
+        string own = box.Text;
+        int shown = 1;
+        return box.DepFunc(() =>
+        {
+            int rule = MenuCommand.ServerRule(cvar);
+            if (rule != shown)
+            {
+                shown = rule;
+                box.Text = rule == 1 ? own : $"{own} {Localization.Tr(rule == 0 ? "(server: off)" : "(server: on)")}";
+            }
+            return true;
+        });
     }
 }

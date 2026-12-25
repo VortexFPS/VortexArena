@@ -75,15 +75,20 @@ public sealed class VxSetting
     public VxSetting From(string when) { _from = when; return this; }
 
     /// <summary>When the setting starts to count, if that is not at once: a few words for its line. "" for most.</summary>
-    public string Takes => Elsewhere ? "Not on this server" : _from.Length > 0 ? _from : Array.IndexOf(ClientSettings.MapBuildApplyCvars, Name) >= 0 ? "Next map" : "";
+    public string Takes => Elsewhere ? "Not on this server" : Rule == 0 ? "Off on this server" : Rule == 2 ? "Server keeps it on" : _from.Length > 0 ? _from : Array.IndexOf(ClientSettings.MapBuildApplyCvars, Name) >= 0 ? "Next map" : "";
 
     /// <summary>The match is on a stock Xonotic server, whose own program draws it and has nothing for this setting.</summary>
     public bool Elsewhere => Name.Length > 0 && MenuCommand.SettingReaches is { } reaches && !reaches(Name.TrimStart('!'));
+
+    /// <summary>What the match's server says: 0 = off for everyone, 1 = the player's choice, 2 = on for everyone.</summary>
+    private int Rule => Name.Length > 0 ? MenuCommand.ServerRule(Name) : 1;
 
     public string TakesHelp => Takes switch
     {
         "" => "",
         "Not on this server" => "This server runs the original Xonotic, which has no such setting. It counts again in your next match on a Vortex Arena server.",
+        "Off on this server" => "This server has turned it off for everyone. Your choice counts again elsewhere.",
+        "Server keeps it on" => "This server has turned it on for everyone. Your choice counts again elsewhere.",
         "Next map" => "It is built into a map when the map loads, so it shows from the next one on.",
         _ => "It counts from your next match on.",
     };

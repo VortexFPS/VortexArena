@@ -72,6 +72,14 @@ public sealed partial class NetGame
             TraceWeapons(client, weapons);
     }
 
+    /// <summary>What the server says about one of the player's <c>cl_predict_*</c> settings, for the menus.</summary>
+    public int PredictionRule(string playerSetting)
+    {
+        EngineServices? source = _serverWorld?.Services ?? _world as EngineServices;
+        return source is null || _client is not { } client || !(client.SharesServerSettings || client.HasWeaponBalance)
+            ? 1 : PredictedWeaponSettings.RuleFor(playerSetting, source.CvarsImpl.GetFloat);
+    }
+
     /// <summary><c>net_weapon_trace 1</c>: one line a second, and one for each correction (docs/NET-DEBUGGING.md).</summary>
     private void TraceWeapons(ClientNet client, WeaponPredictor weapons)
     {

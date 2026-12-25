@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Godot;
+using VortexArena.Common.Gameplay.Prediction;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
 using S = VortexArena.Game.Menu.Vortex.VxSetting;
@@ -243,23 +244,38 @@ public sealed partial class SettingsPage
 
     // ----------------------------------------------------------------------------------------------- weapons
 
-    private List<S> Weapons() => new()
+    private List<S> Weapons()
     {
-        S.Group("Choosing"),
-        new() { Type = S.Kind.Do, Label = "Order of preference", Help = "Which weapons you would rather hold. It decides what the best weapon key and automatic switching pick.", Open = OpenWeapons },
-        S.Toggle("Switch to better weapons", "cl_autoswitch", "Picking up a weapon higher in your order takes it in hand."),
-        S.Choice("Switch in a race", "cl_autoswitch_cts", "The same, in race modes.", ("Never", "0"), ("As above", "-1"), ("Always", "1")),
-        S.Toggle("Number keys go through a group", "cl_weaponimpulsemode", "Pressing a number again takes the next weapon with that number.", "0", "1"),
-        S.Toggle("Stop firing when changing", "cl_unpress_attack_on_weapon_switch", "You press fire again for the new weapon, so it does not go off by surprise."),
+        static bool Attached() => S.Num("cl_weaponfx_attach") != 0f;
+        static bool Ahead() => Allowed("cl_predict_weapons");
+        static bool Allowed(string cvar) => PredictedWeaponSettings.Allows(MenuCommand.ServerRule(cvar), S.Num(cvar) != 0f);
+        return new List<S>
+        {
+            S.Group("Choosing"),
+            new() { Type = S.Kind.Do, Label = "Order of preference", Help = "Which weapons you would rather hold. It decides what the best weapon key and automatic switching pick.", Open = OpenWeapons },
+            S.Toggle("Switch to better weapons", "cl_autoswitch", "Picking up a weapon higher in your order takes it in hand."),
+            S.Choice("Switch in a race", "cl_autoswitch_cts", "The same, in race modes.", ("Never", "0"), ("As above", "-1"), ("Always", "1")),
+            S.Toggle("Number keys go through a group", "cl_weaponimpulsemode", "Pressing a number again takes the next weapon with that number.", "0", "1"),
+            S.Toggle("Stop firing when changing", "cl_unpress_attack_on_weapon_switch", "You press fire again for the new weapon, so it does not go off by surprise."),
 
-        S.Group("In your hands"),
-        S.Toggle("Show the weapon", "r_drawviewmodel", "Off leaves the view clear."),
-        S.Choice("Held", "cl_gunalign", "Which hand the weapon is in.", ("On the left", "4"), ("In the middle", "1"), ("On the right", "3")).If("r_drawviewmodel").From("Next match"),
-        S.Slide("How solid", "cl_viewmodel_alpha", 0.05f, 1f, 0.05f, "Lower lets you see through it.", Share).If("r_drawviewmodel"),
-        S.Toggle("Moves with you", "cl_followmodel", "It lags behind a little as you turn.").Also("cl_leanmodel").If("r_drawviewmodel"),
-        S.Toggle("Sways while running", "cl_bobmodel", "It swings with each step.").If("r_drawviewmodel"),
-        S.Choice("Trails in team colors", "cl_tracers_teamcolor", "Beams and trails take the color of the team that fired.", ("Never", "0"), ("In team games", "1"), ("Always", "2")),
-    };
+            S.Group("In your hands"),
+            S.Toggle("Show the weapon", "r_drawviewmodel", "Off leaves the view clear."),
+            S.Choice("Held", "cl_gunalign", "Which hand the weapon is in.", ("On the left", "4"), ("In the middle", "1"), ("On the right", "3")).If("r_drawviewmodel").From("Next match"),
+            S.Slide("How solid", "cl_viewmodel_alpha", 0.05f, 1f, 0.05f, "Lower lets you see through it.", Share).If("r_drawviewmodel"),
+            S.Toggle("Moves with you", "cl_followmodel", "It lags behind a little as you turn.").Also("cl_leanmodel").If("r_drawviewmodel"),
+            S.Toggle("Sways while running", "cl_bobmodel", "It swings with each step.").If("r_drawviewmodel"),
+            S.Choice("Trails in team colors", "cl_tracers_teamcolor", "Beams and trails take the color of the team that fired.", ("Never", "0"), ("In team games", "1"), ("Always", "2")),
+            S.Toggle("Smoke and flashes stay with the gun", "cl_weaponfx_attach", "Flash, smoke, beams and trails follow the weapon as it moves. Off leaves them where the shot was fired."),
+            S.Slide("Smoke moves with you", "cl_weaponfx_inherit_velocity", 0f, 2f, 0.1f, "How much of your own speed smoke and shells take along.", Share).If(Attached),
+
+            S.Group("Ahead of the server"),
+            S.Toggle("Fire at once", "cl_predict_weapons", "Shots, ammo and weapon changes show the moment you press. The server still decides what you hit."),
+            S.Choice("Your projectiles", "cl_predict_projectiles", "Eased, they slow down slightly until they are where the server has them. Kept ahead, they fly evenly but can pass through somebody before the hit is known.", ("From the server", "0"), ("At once, eased", "1"), ("At once, kept ahead", "2")).If(Ahead),
+            S.Toggle("Push from your own shots", "cl_predict_push", "Blaster and rocket jumps lift you at once.").If(Ahead),
+            S.Toggle("Hits", "cl_predict_hits", "Hit sound, crosshair flash and damage numbers come with the shot. A wrong guess is taken back quietly.").If(Ahead),
+            S.Toggle("Kills", "cl_predict_kills", "The sound and message of a kill too. A server has to allow it, because your game then knows the health of enemies you see.").If(() => Ahead() && Allowed("cl_predict_hits")),
+        };
+    }
 
     // --------------------------------------------------------------------------------------------- crosshair
 

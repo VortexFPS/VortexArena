@@ -58,6 +58,30 @@ public static class PredictedWeaponSettings
     /// </summary>
     public static bool Allows(float server, bool player) => (int)server >= 2 || ((int)server == 1 && player);
 
+    /// <summary>
+    /// What the server says about one of the player's <c>cl_predict_*</c> settings, as the menus show it: 0 = off for
+    /// everyone, 1 = the player's choice, 2 = on for everyone. Hits need predicted weapons and kills need predicted
+    /// hits, so turning off either turns off what builds on it.
+    /// </summary>
+    public static int RuleFor(string playerSetting, Func<string, float> server)
+    {
+        int weapons = Rule("sv_predict_weapons");
+        switch (playerSetting)
+        {
+            case "cl_predict_weapons":
+                return weapons;
+            case "cl_predict_projectiles" or "cl_predict_push":
+                return weapons == 0 ? 0 : 1;
+            case "cl_predict_hits" or "cl_predict_kills":
+                int hits = weapons == 0 ? 0 : Rule("sv_predict_hits");
+                return playerSetting == "cl_predict_hits" || hits == 0 ? hits : Rule("sv_predict_kills");
+            default:
+                return 1;
+        }
+
+        int Rule(string name) => System.Math.Clamp((int)server(name), 0, 2);
+    }
+
     /// <summary>Whether <paramref name="name"/> is one of these settings. Used on both ends.</summary>
     public static bool Covers(string name)
     {

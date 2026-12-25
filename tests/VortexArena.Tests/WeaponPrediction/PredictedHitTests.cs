@@ -388,6 +388,27 @@ public sealed class PredictedHitTests(ITestOutputHelper output)
     public void The_Server_Decides_Or_Leaves_It_To_The_Player(float server, bool player, bool expected)
         => Assert.Equal(expected, PredictedWeaponSettings.Allows(server, player));
 
+    [Theory]
+    [InlineData(1, 1, 0, 1, 1, 1, 0)]
+    [InlineData(1, 1, 1, 1, 1, 1, 1)]
+    [InlineData(1, 0, 2, 1, 1, 0, 0)]
+    [InlineData(0, 2, 2, 0, 0, 0, 0)]
+    [InlineData(2, 2, 2, 2, 1, 2, 2)]
+    public void The_Menu_Shows_What_The_Server_Decided(int weapons, int hits, int kills,
+        int fire, int projectiles, int hit, int kill)
+    {
+        float Server(string name) => name switch
+        {
+            "sv_predict_weapons" => weapons, "sv_predict_hits" => hits, "sv_predict_kills" => kills, _ => 0f,
+        };
+        Assert.Equal(fire, PredictedWeaponSettings.RuleFor("cl_predict_weapons", Server));
+        Assert.Equal(projectiles, PredictedWeaponSettings.RuleFor("cl_predict_projectiles", Server));
+        Assert.Equal(projectiles, PredictedWeaponSettings.RuleFor("cl_predict_push", Server));
+        Assert.Equal(hit, PredictedWeaponSettings.RuleFor("cl_predict_hits", Server));
+        Assert.Equal(kill, PredictedWeaponSettings.RuleFor("cl_predict_kills", Server));
+        Assert.Equal(1, PredictedWeaponSettings.RuleFor("cl_hitsound", Server));
+    }
+
     [Fact]
     public void Enemy_Health_Is_Sent_Only_When_Kills_May_Be_Predicted()
     {

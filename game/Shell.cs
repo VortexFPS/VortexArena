@@ -742,6 +742,7 @@ public partial class Shell : Node
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
+        MenuCommand._serverRule = name => _netGame?.PredictionRule(name) ?? 1;
 
         // QC m_goto(name, false): open OVER the menu, keep the menu open on close (nexposee/servers/profile/…).
         MenuCommand.OpenDialogOverlay = name => OpenMenuDialog(name, [], resumeOnClose: false);

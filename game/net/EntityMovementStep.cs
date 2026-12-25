@@ -88,9 +88,7 @@ public sealed class EntityMovementStep : IMovementStep
 
         // Seed the angles before movement so view-location yaw and trigger rotations apply in order.
         _carrier.Angles = input.ViewAngles;
-        Movement.Move(_carrier, input);
-        (MapWarpzones ?? WarpzoneTrace.AmbientManager)?.MovePlayer(_carrier, state.Origin,
-            predicted: true, VortexArena.Common.Services.Api.Services?.Trace);
+        Movement.Move(_carrier, input, MapWarpzones ?? WarpzoneTrace.AmbientManager);
         state.WarpFrame = _carrier.WarpFrame;
 
         // Client-side jump-pad prediction (CSQC trigger_push): after the move, apply the launch of any jump-pad

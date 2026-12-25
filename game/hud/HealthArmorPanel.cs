@@ -192,6 +192,7 @@ public partial class HealthArmorPanel : HudPanel
         Color oxygenCol = GlobalColor("hud_progressbar_oxygen_color", DefaultOxygenColor);
         float pbAlpha = GlobalF("hud_progressbar_alpha", 0.6f) * LiveFgAlpha;
 
+        _queuedNums.Clear();
         if (combined)
             DrawCombined(pos, mySize, health, armor, fuel, airTime, maxHealth, maxArmor, baralign, iconalign,
                 progressbar, text, healthCol, armorCol, fuelCol, oxygenCol, pbAlpha, fuelAlpha, airAlpha);
@@ -199,7 +200,15 @@ public partial class HealthArmorPanel : HudPanel
             DrawSplit(pos, mySize, health, armor, pHealth, pArmor, fuel, airTime, maxHealth, maxArmor,
                 baralign, iconalign, progressbar, text, healthCol, armorCol, fuelCol, oxygenCol, pbAlpha,
                 fuelAlpha, airAlpha);
+        for (int i = 0; i < _queuedNums.Count; i++)
+        {
+            var n = _queuedNums[i];
+            DrawTextCentered(n.Pos, n.Width, n.Text, n.Color, n.FontPx);
+        }
+        _queuedNums.Clear();
     }
+
+    private readonly System.Collections.Generic.List<(Vector2 Pos, float Width, string Text, Color Color, int FontPx)> _queuedNums = new(2);
 
     // =================================================================================================
     //  Effects state machine (QC value-cache block: smooth lerp + damage ghost-bar)
@@ -557,7 +566,7 @@ public partial class HealthArmorPanel : HudPanel
             // already carries the icon-width offset (numPos = newPos + eY*newSize.x), so add only the recenter.
             float numH = half * 0.7f;
             numPos.Y += (half - numH) * 0.5f;
-            DrawTextCentered(numPos, newSize.X, txt, color, NumberSize(numH));
+            _queuedNums.Add((numPos, newSize.X, txt, color, NumberSize(numH)));
         }
         else
         {
@@ -581,7 +590,7 @@ public partial class HealthArmorPanel : HudPanel
             float numW = 2f * newSize.Y;
             int size = NumberSize(newSize.Y);
             float topY = numPos.Y + (newSize.Y - size) * 0.5f;
-            DrawTextCentered(new Vector2(numPos.X, topY), numW, txt, color, size);
+            _queuedNums.Add((new Vector2(numPos.X, topY), numW, txt, color, size));
         }
     }
 

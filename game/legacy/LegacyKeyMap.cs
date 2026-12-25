@@ -4,6 +4,8 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Input;
+using VortexArena.Game.Console;
 using VortexArena.Legacy.Csqc;
 
 namespace VortexArena.Game.Legacy;
@@ -88,6 +90,10 @@ public static class LegacyKeyMap
         _ => -1,
     };
 
+    /// <summary>The number of the gamepad button or trigger an event presses or lets go (K_X360_A ...), or -1.</summary>
+    public static int PadNumber(InputEvent e, out bool down) =>
+        PadInput.KeyOf(e, out down) is { } key ? CsqcKeys.StringToKeynum(key) : -1;
+
     /// <summary>
     /// A DarkPlaces key number as the string the player's bind table is keyed by (the spelling
     /// <c>BindInput</c> gives a live event), or null for a key the table cannot hold. This is the
@@ -105,6 +111,7 @@ public static class LegacyKeyMap
             case 517: return "MOUSE4";
             case 518: return "MOUSE5";
         }
+        if (keyNumber >= 768) return GamepadKeys.Canonical(CsqcKeys.KeynumToString(keyNumber));
         if (NumberToKey.TryGetValue(keyNumber, out Key named)) return OS.GetKeycodeString(named);
         if (keyNumber is >= 'a' and <= 'z') return ((char)(keyNumber - 32)).ToString();
         if (keyNumber is > 32 and < 127) return ((char)keyNumber).ToString();
@@ -118,5 +125,6 @@ public static class LegacyKeyMap
             if (c is not (>= 'A' and <= 'Z')) yield return c;
         foreach (int number in NumberToKey.Keys) yield return number;
         for (int mouse = 512; mouse <= 518; mouse++) yield return mouse;
+        foreach (string pad in GamepadKeys.Names) yield return CsqcKeys.StringToKeynum(pad);
     }
 }

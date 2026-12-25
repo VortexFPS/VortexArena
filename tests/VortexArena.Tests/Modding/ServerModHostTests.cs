@@ -101,6 +101,18 @@ public sealed class ServerModHostTests : IDisposable
     }
 
     [Fact]
+    public void ReplayDoesNotLoadLiveServerMods()
+    {
+        var mod = new ProbeMod();
+        _world = new GameWorld(new CollisionWorld()) { ReplayMode = true };
+        _world.InProcessMods.Add(mod);
+        _world.Boot("dm");
+
+        Assert.Null(_world.Mods);
+        Assert.Empty(mod.Log);
+    }
+
+    [Fact]
     public void MonsterStatusEffectsExpireAndShutdownReleasesPendingUpdates()
     {
         GameWorld world = Boot([]);

@@ -9,7 +9,7 @@ using VortexArena.Game.Editor.Hud;
 namespace VortexArena.Game.Decor;
 
 /// <summary>
-/// Step 4 ("Finish &amp; Compare") panel for the Decorate workspace (backlog D15, overhaul plan §11.4, Mockup 10).
+/// The last page ("Finish"): panel for the Decorate workspace (backlog D15, overhaul plan §11.4, Mockup 10).
 ///
 /// <para>Provides:</para>
 /// <list type="bullet">

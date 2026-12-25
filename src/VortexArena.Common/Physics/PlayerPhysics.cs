@@ -141,7 +141,9 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// </summary>
     public static System.Func<Entity, bool>? RoundMoveForbidden { get; set; }
 
-    public void Move(Entity player, IMovementInput input)
+    public void Move(Entity player, IMovementInput input) => Move(player, input, null);
+
+    internal void Move(Entity player, IMovementInput input, WarpzoneManager? zones)
     {
         float dt = input.FrameTime;
         if (dt <= 0f)
@@ -408,7 +410,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 player.Flags &= ~EntFlags.WaterJump;
                 player.TeleportTime = 0f;
             }
-            WalkMove(player, mp, dt, applyGravity: true, viewAngles);
+            WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else if (MutatorHooks.PMPhysics.Count > 0 && CallPmPhysics(player, maxspeedMod, dt))
         {
@@ -426,35 +428,35 @@ public sealed class PlayerPhysics : IPlayerPhysics
             // the last `||` term) FORCES this branch even on a walking player (e.g. a mutator that grants
             // temporary flight). Count>0 gate keeps it inert by default.
             FlyBranch(player, mp, dt, viewAngles, move);
-            Integrate(player, mp, dt, viewAngles, applyGravity: false, noCollide: player.MoveType == MoveType.Noclip);
+            Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: player.MoveType == MoveType.Noclip);
         }
         else if (player.WaterLevel >= WaterLevelSwimming)
         {
             SwimMove(player, mp, dt, input, viewAngles, move);
             player.JumpPadCount = 0;
-            Integrate(player, mp, dt, viewAngles, applyGravity: false, noCollide: false);
+            Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: false);
         }
         else if (player.LadderEntity is not null)
         {
             // The ladder branch adds +gravity to its velocity to cancel the gravity the WalkMove
             // integrator then applies (QC com_phys_gravity), netting gravity-free climbing.
             LadderMove(player, mp, dt, viewAngles, move);
-            WalkMove(player, mp, dt, applyGravity: true, viewAngles);
+            WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else if (jetpackActive)
         {
             PMJetpack(player, input, mp, dt, viewAngles, move, maxspeedMod);
-            Integrate(player, mp, dt, viewAngles, applyGravity: false, noCollide: false);
+            Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: false);
         }
         else if (onground && (!player.OnSlick || !SlickApplyGravity))
         {
             GroundBranch(player, mp, dt, viewAngles, move);
-            WalkMove(player, mp, dt, applyGravity: true, viewAngles);
+            WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else
         {
             AirBranch(player, mp, dt, viewAngles, move);
-            WalkMove(player, mp, dt, applyGravity: true, viewAngles);
+            WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
 
         // ----- end-of-tick bookkeeping (QC sys_phys_postupdate) -----
@@ -1395,7 +1397,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
     // ===============================================================================================
     //  Integration for the gravity-free branches (water/ladder/jetpack/fly/noclip)
     // ===============================================================================================
-    private void Integrate(Entity player, in MovementParameters mp, float dt, Vector3 viewAngles, bool applyGravity, bool noCollide)
+    private void Integrate(Entity player, in MovementParameters mp, float dt, Vector3 viewAngles, WarpzoneManager? zones, bool predicted, bool applyGravity, bool noCollide)
     {
         if (noCollide)
         {
@@ -1404,7 +1406,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             return;
         }
         // Slide-and-step move (no gravity here; the branch already integrated buoyancy/thrust).
-        WalkMove(player, mp, dt, applyGravity, viewAngles);
+        WalkMove(player, mp, dt, applyGravity, viewAngles, zones, predicted);
     }
 
     // ===============================================================================================
@@ -1464,7 +1466,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
     // ===============================================================================================
     //  WalkMove / FlyMove — SV_WalkMove + SV_FlyMove slide-and-step (movetypes.qc / walk.qc)
     // ===============================================================================================
-    private void WalkMove(Entity player, in MovementParameters mp, float dt, bool applyGravity, Vector3 viewAngles = default)
+    private void WalkMove(Entity player, in MovementParameters mp, float dt, bool applyGravity, Vector3 viewAngles, WarpzoneManager? zones, bool predicted)
     {
         bool oldOnGround = (player.Flags & EntFlags.OnGround) != 0;
         Vector3 startOrigin = player.Origin;
@@ -1472,7 +1474,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         // Primary slide (with immediate stair-stepping when stepmultipletimes is on). steppedUp latches if the
         // in-loop stair-step actually lifted the hull over an obstacle this tick (for the step-up velocity clamp).
-        int clip = FlyMove(player, mp, dt, applyGravity, StepMultipleTimes ? mp.StepHeight : 0f, out Vector3 stepNormal, out bool steppedUp);
+        int clip = FlyMove(player, mp, dt, applyGravity, StepMultipleTimes ? mp.StepHeight : 0f, out Vector3 stepNormal, out bool steppedUp, zones, predicted);
+        if ((clip & 8) != 0) return;
+        // Grounded motion can pass over a floor portal without any downward sweep.
+        if (zones is not null && player.OnGround && player.Velocity.Z <= 0f
+            && zones.CrossGunPortal(player, Vector3.UnitZ, predicted, Api.Trace)) return;
 
         // DOWNTRACEONGROUND: re-acquire the floor if the slide didn't register one (walk.qc:30-55). NOTE:
         // this only KEEPS an existing on-ground state alive (clip |= 1 suppresses the clear below) and
@@ -1669,7 +1675,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// <paramref name="stepNormal"/> receives the wall plane normal on a step (for wall friction).
     /// </summary>
     private int FlyMove(Entity player, in MovementParameters mp, float dt, bool applyGravity, float stepheight,
-        out Vector3 stepNormal, out bool steppedUp)
+        out Vector3 stepNormal, out bool steppedUp, WarpzoneManager? zones = null, bool predicted = false)
     {
         stepNormal = Vector3.Zero;
         steppedUp = false; // latches when the in-loop stair-step lifts the hull over an obstacle (for the up-speed clamp)
@@ -1724,6 +1730,16 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 break;
 
             timeLeft *= 1f - trace.Fraction;
+
+            if (zones is not null && !trace.StartSolid && trace.Ent is null
+                && Vector3.Dot(player.Velocity, trace.PlaneNormal) < 0
+                && zones.CrossGunPortal(player, trace.PlaneNormal, predicted, Api.Trace))
+            {
+                numplanes = 0;
+                originalVelocity = primalVelocity = restoreVelocity = player.Velocity;
+                blockedflag = 8;
+                continue;
+            }
 
             float myFraction = trace.Fraction;
             Vector3 myPlaneNormal = trace.PlaneNormal;

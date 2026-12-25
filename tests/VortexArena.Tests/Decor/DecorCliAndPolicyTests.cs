@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Text;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Decor;
 using VortexArena.Engine.Collision;
 using VortexArena.Formats.Vmap;
@@ -42,7 +43,7 @@ public sealed class DecorCliAndPolicyTests
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(21, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
         return catalog;
     }
 
@@ -181,6 +182,59 @@ public sealed class DecorCliAndPolicyTests
         fields[MapLighting.Key] = "enhanced 32 3 2 1";
         doc.Brushes.RemoveAt(0);
         Assert.Null(Load());
+    }
+
+    // The two rooms with an opening to the sky over the side room.
+    private static VmapDocument BuildOpenArena(string sky)
+    {
+        var doc = BuildTwoRoomArena();
+        doc.Brushes.RemoveAll(b => b.Faces.Any(f => f.Plane.Normal.Z < 0 && f.Plane.Dist == -224f));
+        doc.Brushes.Add(MakeBox(doc.NextBrushId(), new(-32, -32, 224), new(416, 416, 256)));
+        var open = MakeBox(doc.NextBrushId(), new(416, -32, 224), new(800, 416, 256), "textures/skies/test");
+        foreach (var face in open.Faces) face.SurfaceFlags |= VmapGeometryBuilder.SurfaceSky;
+        doc.Brushes.Add(open);
+        doc.Worldspawn()!.Fields[AtmoKeys.Sky] = sky;
+        return doc;
+    }
+
+    [Fact]
+    public void MapLighting_SkyLightsOpenGroundAndCastsShadows()
+    {
+        // The sun stands to the east at half height, so the 224 unit wall shades the eastern half of the side room.
+        var doc = BuildOpenArena("clear_noon sun_az=0 sun_el=45");
+        var fields = doc.Worldspawn()!.Fields;
+        foreach (string settings in new[] { "enhanced 32 32 0 0", "enhanced 32 0 0 0 0" })
+        {
+            fields[MapLighting.Key] = settings;
+            var bake = new MapBake(doc);
+            float Floor(float x) => bake.Sample(new(x, 192, 0), Vector3.UnitZ).Light.X;
+            float sunny = Floor(480), shaded = Floor(700), indoors = Floor(96);
+            Assert.True(sunny > shaded * 1.4f && shaded > indoors * 2f, $"{settings}: {sunny} {shaded} {indoors}");
+            Assert.InRange(sunny, .3f, 1.2f);
+            fields[AtmoKeys.Light] = SkyLighting.KeepMapLight;
+            Assert.True(new MapBake(doc).Sample(new(480, 192, 0), Vector3.UnitZ).Light.X < shaded);
+            fields.Remove(AtmoKeys.Light);
+        }
+    }
+
+    [Fact]
+    public void DecorationTakesItsDaylightFromTheProceduralSky()
+    {
+        var doc = BuildOpenArena("clear_noon sun_az=0 sun_el=45");
+        var catalog = LoadShippedCatalog();
+        Assert.True(catalog.TryGetById("jungle_ruin", out var theme));
+        DecorReviewSettings.Configure(doc, theme);
+        var map = MapInterpreter.Interpret(doc);
+        var noon = DecorSolver.Solve(doc, map, theme!).EffectiveVariant;
+        Assert.InRange(Vector3.Distance(noon.SunDirection, SkyRadiance.Direction(0, 45)), 0, .001f);
+        doc.Worldspawn()!.Fields[AtmoKeys.Sky] = "clear_noon sun_az=0 sun_el=2";
+        var dusk = DecorSolver.Solve(doc, map, theme!).EffectiveVariant;
+        Assert.True(dusk.SunColor.X / dusk.SunColor.Z > noon.SunColor.X / noon.SunColor.Z);
+        doc.Worldspawn()!.Fields[AtmoKeys.Light] = SkyLighting.KeepMapLight;
+        var own = DecorSolver.Solve(doc, map, theme!).EffectiveVariant;
+        doc.Worldspawn()!.Fields.Remove(AtmoKeys.Sky);
+        Assert.Equal(DecorSolver.Solve(doc, map, theme!).EffectiveVariant.SunColor, own.SunColor);
+        Assert.NotEqual(noon.SunDirection, own.SunDirection);
     }
 
     [Fact]
@@ -390,6 +444,27 @@ public sealed class DecorCliAndPolicyTests
         Assert.True(warm.CacheHit);
         Assert.Equal(initial.SolutionFingerprint, loaded!.SolutionFingerprint);
         Assert.Equal(initial.Surfaces.Select(s => s.Finish), loaded.Surfaces.Select(s => s.Finish));
+    }
+
+    /// <summary>A match reads the stored decoration on another thread while collision still names the moving parts of the map.</summary>
+    [Fact]
+    public void StoredDecorationIsReadAheadFromACopy()
+    {
+        var catalog = LoadShippedCatalog();
+        var doc = BuildTwoRoomArena();
+        doc.Decor.Recipe.ThemeId = "stone_keep";
+        var cache = new VmapBakedCache { DocumentHash = VmapBuildCache.ComputeDocumentHash(doc) };
+        cache.SetBlob("other", [1, 2, 3], 7);
+        var copy = cache.Copy();
+        int waited = 0;
+        var solved = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var cold, bakedCache: copy, beforeSolving: () => waited++);
+        // Solving reads the whole map, so it waits for the collision. What it found went into the copy alone.
+        Assert.Equal((1, false, true), (waited, cold.CacheHit, cold.CachePopulated));
+        Assert.Equal(["other"], cache.Blobs.Keys);
+        Assert.Equal((cache.DocumentHash, 7), (copy.DocumentHash, copy.GetBlobVersion("other")));
+        var read = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var warm, bakedCache: copy.Copy(), beforeSolving: () => waited++);
+        Assert.Equal((1, true), (waited, warm.CacheHit));
+        Assert.Equal(solved!.SolutionFingerprint, read!.SolutionFingerprint);
     }
 
     [Fact]
@@ -623,7 +698,7 @@ public sealed class DecorCliAndPolicyTests
     // =============================================================================================
 
     [Fact]
-    public void DecorHeadlessRunner_ListStyles_ReturnsAll21ShippedThemes()
+    public void DecorHeadlessRunner_ListStyles_ReturnsAll41ShippedThemes()
     {
         DecorHeadlessResult res = DecorHeadlessRunner.Run(new DecorHeadlessOptions
         {
@@ -635,7 +710,7 @@ public sealed class DecorCliAndPolicyTests
         Assert.Equal(0, res.ExitCode);
         Assert.True(res.IsListStyles);
         Assert.Empty(res.CatalogLoadErrors);
-        Assert.Equal(21, res.Styles.Count);
+        Assert.Equal(41, res.Styles.Count);
         Assert.Contains(res.Styles, s => s.Id == "cathedral");
         Assert.Contains(res.Styles, s => s.Id == "installation");
         Assert.Contains(res.Styles, s => s.Id == "foundry");
@@ -860,6 +935,29 @@ public sealed class DecorCliAndPolicyTests
     }
 
     [Fact]
+    public void DecorHeadlessRunner_WritesHowTheMapIsDivided()
+    {
+        string tempDir = CreateTempDir("districts");
+        try
+        {
+            string input = Path.Combine(tempDir, "in.vmap"), output = Path.Combine(tempDir, "out.vmap");
+            VmapPackage.Write(BuildTwoRoomArena("divided"), input);
+            DecorHeadlessResult made = DecorHeadlessRunner.Run(new DecorHeadlessOptions
+            {
+                InputPath = input, OutPath = output, StyleId = "cathedral", ThemesDir = ShippedThemesDir,
+                Districts = DecorDistrictMode.Room, TeamColours = .3f,
+            });
+            Assert.True(made.Success, made.ErrorMessage);
+            var recipe = VmapPackage.Read(output).Decor.Recipe;
+            Assert.Equal((DecorDistrictMode.Room, .3f), (recipe.Districts, recipe.TeamColours));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void DecorHeadlessRunner_RejectsUnknownStyleUnknownVariantMissingFileAndBadArgs()
     {
         string tempDir = CreateTempDir("errors");
@@ -913,6 +1011,17 @@ public sealed class DecorCliAndPolicyTests
             });
             Assert.False(badDial.Success);
             Assert.Equal(2, badDial.ExitCode);
+
+            // More team colour than there is
+            DecorHeadlessResult badTint = DecorHeadlessRunner.Run(new DecorHeadlessOptions
+            {
+                InputPath = validVmap,
+                StyleId = "cathedral",
+                TeamColours = 2,
+                ThemesDir = ShippedThemesDir,
+            });
+            Assert.False(badTint.Success);
+            Assert.Equal(2, badTint.ExitCode);
 
             // Conflicting --in-place and --out
             DecorHeadlessResult conflict = DecorHeadlessRunner.Run(new DecorHeadlessOptions

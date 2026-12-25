@@ -19,12 +19,13 @@ public sealed class VmapDocument
 {
     /// <summary>
     /// Highest on-disk format version this build can read. 1 was the JSON sections, 2 added painted blend
-    /// maps to them, 3 is the single text file (<see cref="VmapText"/>) and is what gets written.
+    /// maps to them, 3 is the single text file (<see cref="VmapText"/>), 4 adds compiled meshes to it. A
+    /// document without meshes is still written as 3, so an older build can open it.
     ///
     /// The older two are still READ — see <c>VmapPackage.ReadFromDirectory</c> — because a mapper with saves
     /// on disk should not lose them to a format change.
     /// </summary>
-    public const int CurrentFormatVersion = 3;
+    public const int CurrentFormatVersion = 4;
 
     /// <summary>Format version this document was loaded from (or <see cref="CurrentFormatVersion"/> when built in memory).</summary>
     public int FormatVersion { get; set; } = CurrentFormatVersion;
@@ -37,6 +38,12 @@ public sealed class VmapDocument
 
     /// <summary>Bezier patch meshes (Q3 patchDef2/patchDef3 and BSP <c>BspFaceType.Patch</c> faces).</summary>
     public List<VmapPatch> Patches { get; } = new();
+
+    /// <summary>
+    /// Models that were compiled into the source <c>.bsp</c> (terrain, rocks, crates, plants). Empty on a map
+    /// that has none, and omitted completely from <see cref="VmapText"/> output then.
+    /// </summary>
+    public List<VmapMesh> Meshes { get; } = new();
 
     /// <summary>
     /// Entities, including <c>worldspawn</c> at index 0 by convention. A brush entity (func_door, trigger_*)
@@ -121,13 +128,217 @@ public sealed class VmapDocument
         return max + 1;
     }
 
+    // Self-validating O(1) lookup caches. External callers mutate Brushes/Patches/Entities lists directly,
+    // so every hit verifies the live slot matches by ID (zero stale references ever) and mismatches or
+    // count/boundary-ID changes trigger a single O(N) refresh.
+    private Dictionary<int, int>? _brushIdxById;
+    private int _brushIdxCount = -1;
+    private int _brushIdxSig;
+    private int _brushIdxFirstId;
+    private int _brushIdxMidPos;
+    private int _brushIdxMidId;
+    private int _brushIdxPrevTailId;
+    private int _brushIdxTailId;
+
+    private Dictionary<int, int>? _patchIdxById;
+    private int _patchIdxCount = -1;
+    private int _patchIdxSig;
+
+    private Dictionary<int, int>? _entityIdxById;
+    private int _entityIdxCount = -1;
+    private int _entityIdxSig;
+    private int _worldspawnIdx = -1;
+
+    private Dictionary<int, int>? _brushOwnerIdxById;
+    private Dictionary<int, int>? _patchOwnerIdxById;
+    private int _ownerEntityCount = -1;
+    private int _ownerLinkChecksum;
+
+    private int BrushListSig()
+    {
+        int n = Brushes.Count;
+        return n == 0 ? 0 : unchecked((Brushes[0].Id * 31) ^ (Brushes[n >> 1].Id * 17) ^ Brushes[n - 1].Id);
+    }
+
+    private int PatchListSig()
+    {
+        int n = Patches.Count;
+        return n == 0 ? 0 : unchecked((Patches[0].Id * 31) ^ (Patches[n >> 1].Id * 17) ^ Patches[n - 1].Id);
+    }
+
+    private int EntityListSig()
+    {
+        int n = Entities.Count;
+        return n == 0 ? 0 : unchecked((Entities[0].Id * 31) ^ (Entities[n >> 1].Id * 17) ^ Entities[n - 1].Id);
+    }
+
+    private void RebuildBrushIndex()
+    {
+        int n = Brushes.Count;
+        _brushIdxById ??= new Dictionary<int, int>(n);
+        _brushIdxById.Clear();
+        for (int i = 0; i < n; i++)
+            _brushIdxById[Brushes[i].Id] = i;
+        _brushIdxCount = n;
+        _brushIdxSig = BrushListSig();
+        _brushIdxFirstId = n > 0 ? Brushes[0].Id : 0;
+        _brushIdxMidPos = n >> 1;
+        _brushIdxMidId = n > 0 ? Brushes[_brushIdxMidPos].Id : 0;
+        _brushIdxPrevTailId = n > 1 ? Brushes[n - 2].Id : 0;
+        _brushIdxTailId = n > 0 ? Brushes[n - 1].Id : 0;
+    }
+
+    private bool TrySyncBrushIndexTail(int n)
+    {
+        if (_brushIdxById is null)
+            return false;
+        if (n == _brushIdxCount + 1)
+        {
+            if (_brushIdxCount == 0
+                || (Brushes[0].Id == _brushIdxFirstId
+                    && Brushes[_brushIdxMidPos].Id == _brushIdxMidId
+                    && Brushes[n - 2].Id == _brushIdxTailId))
+            {
+                int newId = Brushes[n - 1].Id;
+                _brushIdxById[newId] = n - 1;
+                _brushIdxPrevTailId = _brushIdxCount > 0 ? _brushIdxTailId : 0;
+                _brushIdxTailId = newId;
+                _brushIdxCount = n;
+                _brushIdxSig = BrushListSig();
+                _brushIdxFirstId = Brushes[0].Id;
+                _brushIdxMidPos = n >> 1;
+                _brushIdxMidId = Brushes[_brushIdxMidPos].Id;
+                return true;
+            }
+        }
+        else if (n == _brushIdxCount - 1 && n > 0)
+        {
+            if (Brushes[0].Id == _brushIdxFirstId
+                && (_brushIdxMidPos >= n || Brushes[_brushIdxMidPos].Id == _brushIdxMidId)
+                && Brushes[n - 1].Id == _brushIdxPrevTailId)
+            {
+                if (_brushIdxById.TryGetValue(_brushIdxTailId, out int oldIdx) && oldIdx == n)
+                    _brushIdxById.Remove(_brushIdxTailId);
+                _brushIdxCount = n;
+                _brushIdxSig = BrushListSig();
+                _brushIdxFirstId = Brushes[0].Id;
+                _brushIdxMidPos = n >> 1;
+                _brushIdxMidId = Brushes[_brushIdxMidPos].Id;
+                _brushIdxPrevTailId = n > 1 ? Brushes[n - 2].Id : 0;
+                _brushIdxTailId = Brushes[n - 1].Id;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void RebuildPatchIndex()
+    {
+        int n = Patches.Count;
+        _patchIdxById ??= new Dictionary<int, int>(n);
+        _patchIdxById.Clear();
+        for (int i = 0; i < n; i++)
+            _patchIdxById[Patches[i].Id] = i;
+        _patchIdxCount = n;
+        _patchIdxSig = PatchListSig();
+    }
+
+    private void RebuildEntityIndex()
+    {
+        int n = Entities.Count;
+        _entityIdxById ??= new Dictionary<int, int>(n);
+        _entityIdxById.Clear();
+        _worldspawnIdx = -1;
+        for (int i = 0; i < n; i++)
+        {
+            VmapEntity e = Entities[i];
+            _entityIdxById[e.Id] = i;
+            if (_worldspawnIdx < 0 && string.Equals(e.ClassName, "worldspawn", StringComparison.OrdinalIgnoreCase))
+                _worldspawnIdx = i;
+        }
+        _entityIdxCount = n;
+        _entityIdxSig = EntityListSig();
+    }
+
+    private int ComputeOwnerChecksum()
+    {
+        int sum = 17;
+        unchecked
+        {
+            for (int i = 0; i < Entities.Count; i++)
+            {
+                VmapEntity e = Entities[i];
+                int bc = e.BrushIds.Count;
+                int pc = e.PatchIds.Count;
+                if (bc == 0 && pc == 0)
+                    continue;
+                int entMix = e.Id * 397 ^ i;
+                sum = sum * 31 + entMix;
+                for (int b = 0; b < bc; b++)
+                    sum = sum * 31 + (entMix ^ e.BrushIds[b]);
+                sum = sum * 31 + (bc << 16) + pc;
+                for (int p = 0; p < pc; p++)
+                    sum = sum * 31 + (entMix ^ e.PatchIds[p]);
+            }
+        }
+        return sum;
+    }
+
+    private void EnsureOwnerIndexes()
+    {
+        int n = Entities.Count;
+        int chk = ComputeOwnerChecksum();
+        if (_brushOwnerIdxById is not null && _patchOwnerIdxById is not null
+            && _ownerEntityCount == n && _ownerLinkChecksum == chk)
+        {
+            return;
+        }
+        _brushOwnerIdxById ??= new Dictionary<int, int>();
+        _patchOwnerIdxById ??= new Dictionary<int, int>();
+        _brushOwnerIdxById.Clear();
+        _patchOwnerIdxById.Clear();
+        for (int i = 0; i < n; i++)
+        {
+            VmapEntity e = Entities[i];
+            for (int b = 0; b < e.BrushIds.Count; b++)
+                _brushOwnerIdxById.TryAdd(e.BrushIds[b], i);
+            for (int p = 0; p < e.PatchIds.Count; p++)
+                _patchOwnerIdxById.TryAdd(e.PatchIds[p], i);
+        }
+        _ownerEntityCount = n;
+        _ownerLinkChecksum = chk;
+    }
+
     /// <summary>Look up a brush by its stable <see cref="VmapBrush.Id"/> (ids survive edits; list order does not).</summary>
     public VmapBrush? FindBrush(int id)
     {
-        for (int i = 0; i < Brushes.Count; i++)
-            if (Brushes[i].Id == id)
-                return Brushes[i];
-        return null;
+        int n = Brushes.Count;
+        if (n == 0)
+            return null;
+        if (_brushIdxById is not null
+            && ((_brushIdxCount == n && BrushListSig() == _brushIdxSig) || TrySyncBrushIndexTail(n)))
+        {
+            if (_brushIdxById.TryGetValue(id, out int idx) && (uint)idx < (uint)n && Brushes[idx].Id == id)
+                return Brushes[idx];
+            // Never trust a negative cache miss if external code could have replaced an unsampled interior element:
+            // verify linearly (only on misses) and refresh the index if the id actually exists.
+            if (!_brushIdxById.ContainsKey(id))
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (Brushes[i].Id == id)
+                    {
+                        RebuildBrushIndex();
+                        return Brushes[i];
+                    }
+                }
+                return null;
+            }
+        }
+        RebuildBrushIndex();
+        return _brushIdxById!.TryGetValue(id, out int found) && (uint)found < (uint)n && Brushes[found].Id == id
+            ? Brushes[found]
+            : null;
     }
 
     /// <summary>The next unused brush id — allocation point for editor ops that create geometry.</summary>
@@ -143,10 +354,42 @@ public sealed class VmapDocument
     /// <summary>Look up a patch by its stable <see cref="VmapPatch.Id"/>.</summary>
     public VmapPatch? FindPatch(int id)
     {
-        for (int i = 0; i < Patches.Count; i++)
-            if (Patches[i].Id == id)
-                return Patches[i];
-        return null;
+        int n = Patches.Count;
+        if (n == 0)
+            return null;
+        if (_patchIdxById is not null && _patchIdxCount == n && PatchListSig() == _patchIdxSig)
+        {
+            if (_patchIdxById.TryGetValue(id, out int idx) && (uint)idx < (uint)n && Patches[idx].Id == id)
+                return Patches[idx];
+            if (!_patchIdxById.ContainsKey(id))
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (Patches[i].Id == id)
+                    {
+                        RebuildPatchIndex();
+                        return Patches[i];
+                    }
+                }
+                return null;
+            }
+        }
+        RebuildPatchIndex();
+        return _patchIdxById!.TryGetValue(id, out int found) && (uint)found < (uint)n && Patches[found].Id == id
+            ? Patches[found]
+            : null;
+    }
+
+    /// <summary>Find a mesh by its stable id, or null.</summary>
+    public VmapMesh? FindMesh(int id) => Meshes.Find(m => m.Id == id);
+
+    /// <summary>The next free mesh id.</summary>
+    public int NextMeshId()
+    {
+        int max = 0;
+        foreach (VmapMesh mesh in Meshes)
+            max = Math.Max(max, mesh.Id);
+        return max + 1;
     }
 
     /// <summary>The next unused patch id. Independent of the brush sequence — the two never collide.</summary>
@@ -162,10 +405,30 @@ public sealed class VmapDocument
     /// <summary>Look up an entity by its stable <see cref="VmapEntity.Id"/>.</summary>
     public VmapEntity? FindEntity(int id)
     {
-        for (int i = 0; i < Entities.Count; i++)
-            if (Entities[i].Id == id)
-                return Entities[i];
-        return null;
+        int n = Entities.Count;
+        if (n == 0)
+            return null;
+        if (_entityIdxById is not null && _entityIdxCount == n && EntityListSig() == _entityIdxSig)
+        {
+            if (_entityIdxById.TryGetValue(id, out int idx) && (uint)idx < (uint)n && Entities[idx].Id == id)
+                return Entities[idx];
+            if (!_entityIdxById.ContainsKey(id))
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (Entities[i].Id == id)
+                    {
+                        RebuildEntityIndex();
+                        return Entities[i];
+                    }
+                }
+                return null;
+            }
+        }
+        RebuildEntityIndex();
+        return _entityIdxById!.TryGetValue(id, out int found) && (uint)found < (uint)n && Entities[found].Id == id
+            ? Entities[found]
+            : null;
     }
 
     /// <summary>The next unused entity id.</summary>
@@ -181,9 +444,29 @@ public sealed class VmapDocument
     /// <summary>The worldspawn entity (classname <c>worldspawn</c>), or null if the map has none.</summary>
     public VmapEntity? Worldspawn()
     {
-        for (int i = 0; i < Entities.Count; i++)
+        int n = Entities.Count;
+        if (n == 0)
+            return null;
+        // Worldspawn is almost always at index 0; check cached slot or slot 0 in O(1).
+        if ((uint)_worldspawnIdx < (uint)n
+            && string.Equals(Entities[_worldspawnIdx].ClassName, "worldspawn", StringComparison.OrdinalIgnoreCase))
+        {
+            return Entities[_worldspawnIdx];
+        }
+        if (string.Equals(Entities[0].ClassName, "worldspawn", StringComparison.OrdinalIgnoreCase))
+        {
+            _worldspawnIdx = 0;
+            return Entities[0];
+        }
+        for (int i = 1; i < n; i++)
+        {
             if (string.Equals(Entities[i].ClassName, "worldspawn", StringComparison.OrdinalIgnoreCase))
+            {
+                _worldspawnIdx = i;
                 return Entities[i];
+            }
+        }
+        _worldspawnIdx = -1;
         return null;
     }
 
@@ -196,19 +479,67 @@ public sealed class VmapDocument
     /// </summary>
     public VmapEntity? OwnerOfBrush(int brushId)
     {
-        for (int i = 0; i < Entities.Count; i++)
-            if (Entities[i].BrushIds.Contains(brushId))
-                return Entities[i];
+        if (Entities.Count == 0)
+            return null;
+        EnsureOwnerIndexes();
+        if (_brushOwnerIdxById!.TryGetValue(brushId, out int idx)
+            && (uint)idx < (uint)Entities.Count)
+        {
+            VmapEntity live = Entities[idx];
+            if (live.BrushIds.Contains(brushId))
+                return live;
+        }
         return null;
     }
 
     /// <summary>The brush entity that owns a patch, or null when it belongs to worldspawn.</summary>
     public VmapEntity? OwnerOfPatch(int patchId)
     {
-        for (int i = 0; i < Entities.Count; i++)
-            if (Entities[i].PatchIds.Contains(patchId))
-                return Entities[i];
+        if (Entities.Count == 0)
+            return null;
+        EnsureOwnerIndexes();
+        if (_patchOwnerIdxById!.TryGetValue(patchId, out int idx)
+            && (uint)idx < (uint)Entities.Count)
+        {
+            VmapEntity live = Entities[idx];
+            if (live.PatchIds.Contains(patchId))
+                return live;
+        }
         return null;
+    }
+
+    /// <summary>
+    /// Deep copy of the entire document (manifest, groups, brushes, patches, meshes, entities, blend maps, blocks, and
+    /// decoration state) so a background writer can serialize it without racing against live editor edits.
+    /// </summary>
+    public VmapDocument Clone()
+    {
+        var copy = new VmapDocument
+        {
+            FormatVersion = FormatVersion,
+            Manifest = Manifest.Clone(),
+            Blocks = Blocks.Clone(),
+        };
+        copy.Brushes.Capacity = Brushes.Count;
+        for (int i = 0; i < Brushes.Count; i++)
+            copy.Brushes.Add(Brushes[i].Clone());
+        copy.Patches.Capacity = Patches.Count;
+        for (int i = 0; i < Patches.Count; i++)
+            copy.Patches.Add(Patches[i].Clone());
+        copy.Meshes.Capacity = Meshes.Count;
+        for (int i = 0; i < Meshes.Count; i++)
+            copy.Meshes.Add(Meshes[i].Clone());
+        copy.Entities.Capacity = Entities.Count;
+        for (int i = 0; i < Entities.Count; i++)
+            copy.Entities.Add(Entities[i].Clone());
+        copy.BlendMaps.Capacity = BlendMaps.Count;
+        for (int i = 0; i < BlendMaps.Count; i++)
+            copy.BlendMaps.Add(BlendMaps[i].Clone());
+        copy.Groups.Capacity = Groups.Count;
+        for (int i = 0; i < Groups.Count; i++)
+            copy.Groups.Add(Groups[i].Clone());
+        copy.Decor.CopyFrom(Decor);
+        return copy;
     }
 }
 
@@ -360,6 +691,15 @@ public sealed class VmapManifest
     /// keyed against the geometry it was built from. Hex, lower-case; empty when authored natively.
     /// </summary>
     public string SourceHash { get; set; } = string.Empty;
+
+    public VmapManifest Clone() => new()
+    {
+        Name = Name,
+        Title = Title,
+        SourceKind = SourceKind,
+        SourcePath = SourcePath,
+        SourceHash = SourceHash,
+    };
 }
 
 /// <summary>
@@ -556,7 +896,17 @@ public sealed class VmapFace
     /// The layer stack, base first. Never empty: a face always has a base layer even when it is untextured,
     /// so <see cref="Material"/> and <see cref="Projection"/> always have somewhere to read and write.
     /// </summary>
-    public List<VmapFaceLayer> Layers { get; } = new() { new VmapFaceLayer() };
+    public List<VmapFaceLayer> Layers { get; }
+
+    public VmapFace()
+    {
+        Layers = new List<VmapFaceLayer>(1) { new VmapFaceLayer() };
+    }
+
+    private VmapFace(List<VmapFaceLayer> layers)
+    {
+        Layers = layers;
+    }
 
     /// <summary>The base layer — what a single-textured face is, and what an export flattens a stack to.</summary>
     public VmapFaceLayer Base
@@ -609,7 +959,13 @@ public sealed class VmapFace
     /// <summary>Deep copy, layer stack included.</summary>
     public VmapFace Clone()
     {
-        var copy = new VmapFace
+        int count = Layers.Count;
+        var layers = new List<VmapFaceLayer>(count > 0 ? count : 1);
+        for (int i = 0; i < count; i++)
+            layers.Add(Layers[i].Clone());
+        if (layers.Count == 0)
+            layers.Add(new VmapFaceLayer());
+        return new VmapFace(layers)
         {
             Plane = Plane,
             CompilerSource = CompilerSource,
@@ -617,12 +973,6 @@ public sealed class VmapFace
             ContentFlags = ContentFlags,
             BlendMapId = BlendMapId,
         };
-        copy.Layers.Clear();
-        foreach (VmapFaceLayer l in Layers)
-            copy.Layers.Add(l.Clone());
-        if (copy.Layers.Count == 0)
-            copy.Layers.Add(new VmapFaceLayer());
-        return copy;
     }
 }
 
@@ -635,8 +985,58 @@ public sealed class VmapBrush
     /// <summary>Stable identifier, unique within the document.</summary>
     public int Id { get; set; }
 
+    /// <summary>Cached exact winding bounds keyed by a 64-bit hash of the face planes (thread-safe reference swap).</summary>
+    internal BoundsCacheEntry? CachedBounds;
+
+    /// <summary>Cached immutable face windings + bounds keyed by the same 64-bit plane hash (shared across
+    /// picking, map checking, and geometry queries so unchanged brushes never re-clip planes).</summary>
+    internal WindingsCacheEntry? CachedWindings;
+
+    internal sealed record BoundsCacheEntry(ulong PlaneHash, bool Ok, Vector3 Mins, Vector3 Maxs);
+
+    internal sealed record WindingsCacheEntry(
+        ulong PlaneHash,
+        Vector3[][] Windings,
+        bool HasBounds,
+        Vector3 Mins,
+        Vector3 Maxs);
+
+    /// <summary>
+    /// Fast 64-bit FNV-1a hash over this brush's face count and face planes. Used to validate cached bounds
+    /// and picking windings across edits without requiring manual invalidation at every plane mutation site.
+    /// </summary>
+    internal ulong ComputePlaneHash()
+    {
+        const ulong offsetBasis = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        ulong h = offsetBasis ^ (uint)Faces.Count;
+        h *= prime;
+        for (int i = 0; i < Faces.Count; i++)
+        {
+            VmapPlane p = Faces[i].Plane;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.X)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Y)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Z)) * prime;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Dist)) * prime;
+        }
+        return h;
+    }
+
     /// <summary>The bounding faces (>= 4 for a closed volume).</summary>
-    public List<VmapFace> Faces { get; } = new();
+    public List<VmapFace> Faces { get; }
+
+    public VmapBrush()
+    {
+        Faces = new List<VmapFace>();
+    }
+
+    private VmapBrush(int faceCapacity)
+    {
+        Faces = new List<VmapFace>(faceCapacity);
+    }
+
+    /// <summary>The polygons these faces enclosed when last asked for. <see cref="VmapWinding"/> checks and renews it.</summary>
+    internal VmapWinding.BrushOutline? Outline;
 
     /// <summary>
     /// True when this brush is a q3map2 DETAIL brush (does not seal the world / take part in vis).
@@ -644,8 +1044,31 @@ public sealed class VmapBrush
     /// </summary>
     public bool IsDetail { get; set; }
 
-    /// <summary>Brush-wide Q3 NATIVE content flags (union of the faces' content flags at import time).</summary>
+    /// <summary>Brush-wide Q3 NATIVE content flags, those of the shader the compiler chose for the whole brush. Zero means
+    /// that nobody has set any, and such a brush is solid.</summary>
     public int ContentFlags { get; set; }
+
+    /// <summary>
+    /// What <see cref="ContentFlags"/> holds for a brush that the compiler left without contents, such as a grate or a
+    /// sheet of light with a <c>nodrawnonsolid</c> side. One walks through it, so it must not read as "not set". The
+    /// translucent bit blocks nothing.
+    /// </summary>
+    public const int NoContents = 0x2000_0000;
+
+    /// <summary>
+    /// Settles a brush read from a file. Older imports wrote 0 for a brush without contents. The editor has never
+    /// written 0, so a brush with that and a side one walks through is such a brush.
+    /// </summary>
+    internal void MarkNoContents()
+    {
+        if (ContentFlags != 0) return;
+        foreach (VmapFace f in Faces)
+        {
+            if (!IsPassable(f.SurfaceFlags, f.ContentFlags)) continue;
+            ContentFlags = NoContents;
+            return;
+        }
+    }
 
     /// <summary>
     /// Which inline brush model owns this brush: 0 = worldspawn, N = the entity whose <c>model</c> is "*N".
@@ -673,6 +1096,18 @@ public sealed class VmapBrush
     /// would make "which group does clicking this select" a question with several answers.
     /// </summary>
     public int GroupId { get; set; }
+
+    /// <summary>
+    /// A surface flag of our own, above the ones Quake 3 uses: the face belongs to a brush that was made from a
+    /// decoration. As a face flag it is saved, sent to co-editors, copied and cut like the rest of the face.
+    /// </summary>
+    public const int SurfaceFromDecoration = 0x01000000;
+
+    /// <summary>
+    /// True for a brush made from a decoration. It is an ornament and not part of the building, so the generator
+    /// leaves it out: otherwise the decorations around it would change to fit it.
+    /// </summary>
+    public bool IsFromDecoration => Faces.Exists(static f => (f.SurfaceFlags & SurfaceFromDecoration) != 0);
 
     /// <summary>
     /// Classify from the faces: every face draws nothing (Q3 SURF_NODRAW) or names a <c>common/</c> tool
@@ -707,6 +1142,8 @@ public sealed class VmapBrush
             return true;
         if (material.Equals("noshader", StringComparison.OrdinalIgnoreCase))
             return true;
+        if (IsWarpzoneWindow(material))
+            return false;
         ReadOnlySpan<char> m = material.AsSpan();
         int slash = m.LastIndexOf('/');
         ReadOnlySpan<char> leaf = slash >= 0 ? m[(slash + 1)..] : m;
@@ -723,6 +1160,32 @@ public sealed class VmapBrush
     }
 
     /// <summary>
+    /// True for the opening of a warpzone, through which the place it leads to is seen. The plain one is named like
+    /// the tool shaders (<c>common/warpzone</c>), yet it is drawn.
+    /// </summary>
+    public static bool IsWarpzoneWindow(string? material)
+        => !string.IsNullOrEmpty(material)
+            && (material.EndsWith("common/warpzone", StringComparison.OrdinalIgnoreCase)
+                || material.EndsWith("effects_warpzone/wavy", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>True when a face of this brush is a <see cref="IsWarpzoneWindow">warpzone's opening</see>, so it
+    /// hides nothing even though the compiler called the brush solid.</summary>
+    public bool HasWarpzoneWindow()
+    {
+        foreach (VmapFace f in Faces)
+            if (IsWarpzoneWindow(f.Material))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// True for a face or sheet that one walks straight through (<c>surfaceparm nonsolid</c>): a beam of light, the glow
+    /// round a warpzone, a jump pad's column, ivy, a logo laid on a wall. It is drawn, but it is no wall or floor, and it
+    /// casts no baked shadow.
+    /// </summary>
+    public static bool IsPassable(int surfaceFlags, int contentFlags) => (surfaceFlags & 0x4000) != 0 && (contentFlags & 1) == 0;
+
+    /// <summary>
     /// Deep copy, used by the editor's undo journal to snapshot a brush before an op mutates it. Undo by
     /// snapshot rather than by inverse op: a vertex drag re-derives planes through a least-squares fit, so
     /// "drag back the other way" is not an exact inverse and would let geometry drift with every undo cycle.
@@ -734,7 +1197,7 @@ public sealed class VmapBrush
         // submodel silently moves a gametype-conditional func_wall into worldspawn, and dropping the tool flag
         // makes a caulk volume pickable. Undo restores from a clone, so an omission here surfaces as "undoing a
         // delete brought the brush back subtly different".
-        var copy = new VmapBrush
+        var copy = new VmapBrush(Faces.Count)
         {
             Id = Id,
             IsDetail = IsDetail,
@@ -746,8 +1209,8 @@ public sealed class VmapBrush
         // Through VmapFace.Clone so the whole LAYER STACK comes along. Copying Material/Projection by hand
         // would silently flatten a layered face to its base every time undo snapshotted it — the same class of
         // omission as the classification fields above, and harder to see because the face still looks right.
-        foreach (VmapFace f in Faces)
-            copy.Faces.Add(f.Clone());
+        for (int i = 0; i < Faces.Count; i++)
+            copy.Faces.Add(Faces[i].Clone());
         return copy;
     }
 }
@@ -771,10 +1234,22 @@ public sealed class VmapPatch
     public int Height { get; set; }
 
     /// <summary>Control-point positions, row-major, <see cref="Width"/> * <see cref="Height"/> entries.</summary>
-    public List<Vector3> Controls { get; } = new();
+    public List<Vector3> Controls { get; }
 
     /// <summary>Control-point texture coordinates, parallel to <see cref="Controls"/>.</summary>
-    public List<Vector2> ControlUvs { get; } = new();
+    public List<Vector2> ControlUvs { get; }
+
+    public VmapPatch()
+    {
+        Controls = new List<Vector3>();
+        ControlUvs = new List<Vector2>();
+    }
+
+    private VmapPatch(int controlCount, int uvCount)
+    {
+        Controls = new List<Vector3>(controlCount);
+        ControlUvs = new List<Vector2>(uvCount);
+    }
 
     /// <summary>Q3 surface flags for the patch's shader.</summary>
     public int SurfaceFlags { get; set; }
@@ -799,7 +1274,7 @@ public sealed class VmapPatch
     /// <summary>Deep copy, for the undo journal and the clipboard. Same contract as <see cref="VmapBrush.Clone"/>.</summary>
     public VmapPatch Clone()
     {
-        var copy = new VmapPatch
+        var copy = new VmapPatch(Controls.Count, ControlUvs.Count)
         {
             Id = Id,
             Material = Material,
@@ -828,13 +1303,27 @@ public sealed class VmapEntity
     public string ClassName { get; set; } = string.Empty;
 
     /// <summary>All key/values including <c>classname</c>, <c>origin</c>, <c>angle</c>, targets, spawnflags.</summary>
-    public Dictionary<string, string> Fields { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> Fields { get; }
 
     /// <summary>Ids of brushes owned by this entity (empty for a point entity).</summary>
-    public List<int> BrushIds { get; } = new();
+    public List<int> BrushIds { get; }
 
     /// <summary>Ids of patches owned by this entity.</summary>
-    public List<int> PatchIds { get; } = new();
+    public List<int> PatchIds { get; }
+
+    public VmapEntity()
+    {
+        Fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        BrushIds = new List<int>();
+        PatchIds = new List<int>();
+    }
+
+    private VmapEntity(int fieldCount, int brushCount, int patchCount)
+    {
+        Fields = new Dictionary<string, string>(fieldCount, StringComparer.OrdinalIgnoreCase);
+        BrushIds = new List<int>(brushCount);
+        PatchIds = new List<int>(patchCount);
+    }
 
     /// <summary>True when this entity owns geometry (a brush entity rather than a point entity).</summary>
     public bool IsBrushEntity => BrushIds.Count > 0 || PatchIds.Count > 0;
@@ -861,7 +1350,12 @@ public sealed class VmapEntity
     /// </summary>
     public VmapEntity Clone()
     {
-        var copy = new VmapEntity { Id = Id, ClassName = ClassName, GroupId = GroupId };
+        var copy = new VmapEntity(Fields.Count, BrushIds.Count, PatchIds.Count)
+        {
+            Id = Id,
+            ClassName = ClassName,
+            GroupId = GroupId,
+        };
         foreach (KeyValuePair<string, string> kv in Fields)
             copy.Fields[kv.Key] = kv.Value;
         copy.BrushIds.AddRange(BrushIds);

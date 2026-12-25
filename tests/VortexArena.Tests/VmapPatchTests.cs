@@ -450,4 +450,34 @@ public class VmapPatchTests
         var session = new VmapEditSession(doc);
         Assert.False(session.Apply(new ModifyPatchOp(99, PatchOperation.Invert)));
     }
+
+    /// <summary>A curve is cut only along the way it bends; a pipe cut lengthwise too would cost many times the triangles.</summary>
+    [Fact]
+    public void AStraightDirectionTakesOneStep()
+    {
+        static VmapPatch Sheet(Func<int, int, Vector3> at)
+        {
+            var p = new VmapPatch { Width = 3, Height = 3 };
+            for (int row = 0; row < 3; row++)
+                for (int col = 0; col < 3; col++)
+                {
+                    p.Controls.Add(at(col, row));
+                    p.ControlUvs.Add(new Vector2(col * .5f, row * .5f));
+                }
+            return p;
+        }
+
+        Assert.Equal((1, 1), VmapGeometryBuilder.PatchSteps(Sheet((x, y) => new(x * 64, y * 64, 0)), 8));
+        Assert.Equal((8, 1), VmapGeometryBuilder.PatchSteps(Sheet((x, y) => new(x * 64, y * 64, x == 1 ? 40 : 0)), 8));
+        Assert.Equal((1, 8), VmapGeometryBuilder.PatchSteps(Sheet((x, y) => new(x * 64, y * 64, y == 1 ? 40 : 0)), 8));
+        Assert.Equal((8, 8), VmapGeometryBuilder.PatchSteps(Sheet((x, y) => new(x * 64, y * 64, x == 1 && y == 1 ? 40 : 0)), 8));
+
+        // Straight lines both ways, but the slats turn like those of a spiral ramp.
+        Assert.NotEqual((1, 1), VmapGeometryBuilder.PatchSteps(Sheet((x, y) => new(x * 64, y * 64, (x - 1) * (y - 1) * 40)), 8));
+
+        // Flat, but the picture on it is stretched.
+        VmapPatch stretched = Sheet((x, y) => new(x * 64, y * 64, 0));
+        for (int row = 0; row < 3; row++) stretched.ControlUvs[row * 3 + 1] += new Vector2(.2f, 0);
+        Assert.Equal((8, 1), VmapGeometryBuilder.PatchSteps(stretched, 8));
+    }
 }

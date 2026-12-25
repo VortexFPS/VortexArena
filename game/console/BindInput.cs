@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using Godot;
 using VortexArena.Common.Config;
+using VortexArena.Common.Input;
 using VortexArena.Engine.Console;
 using VortexArena.Game.Menu;
 
@@ -104,7 +105,7 @@ public static class BindInput
                 return;
             string? key = TranslateEngineKey(argv[1]);
             if (key is null)
-                return; // an unmappable key (e.g. JOY*) — silently skip rather than store an unusable bind
+                return; // an unmappable key (e.g. JOY1) — silently skip rather than store an unusable bind
             // join the tail so both `bind x "+forward"` (one quoted token) and `bind x say hi` (many) work.
             BindTable.Bind(key, JoinTail(argv, 2));
         });
@@ -207,7 +208,7 @@ public static class BindInput
     }
 
     /// <summary>
-    /// Feed one keyboard/mouse-button event to the bind table: encode the key, drop OS auto-repeat, and let
+    /// Feed one keyboard, mouse-button or gamepad-button event to the bind table: encode the key, drop OS auto-repeat, and let
     /// <see cref="BindTable.HandleBind"/> update the held button or run the one-shot command. No-op for unbound
     /// keys, repeats, and non-key events.
     /// </summary>
@@ -243,6 +244,10 @@ public static class BindInput
                 if (mk != null)
                     BindTable.HandleBind(mk, m.Pressed, runCommand);
                 break;
+            default:
+                if (PadInput.KeyOf(ev, out bool down) is { } pk)
+                    BindTable.HandleBind(pk, down, runCommand);
+                break;
         }
     }
 
@@ -266,19 +271,19 @@ public static class BindInput
                 string? mk = MouseString(m.ButtonIndex);
                 return string.IsNullOrEmpty(mk) ? null : NullIfEmpty(BindTable.Get(mk));
             default:
-                return null;
+                return PadInput.KeyOf(ev, out bool down) is { } pk && down ? NullIfEmpty(BindTable.Get(pk)) : null;
         }
     }
 
     private static string? NullIfEmpty(string s) => string.IsNullOrEmpty(s) ? null : s;
 
-    /// <summary>The bind-table key a key or mouse-button press encodes to (what <see cref="BindTable"/> is keyed
+    /// <summary>The bind-table key a key, mouse-button or gamepad-button press encodes to (what <see cref="BindTable"/> is keyed
     /// by), or null for anything else — for the menu's key binder, which binds the next key pressed.</summary>
     public static string? EventKey(InputEvent ev) => ev switch
     {
         InputEventKey k => KeyString(k),
         InputEventMouseButton m => MouseString(m.ButtonIndex),
-        _ => null,
+        _ => PadInput.KeyOf(ev, out _),
     };
 
     /// <summary>
@@ -359,6 +364,8 @@ public static class BindInput
             names.Add(c.ToString());
         for (char c = '0'; c <= '9'; c++)
             names.Add(c.ToString());
+        foreach (string pad in GamepadKeys.Names)
+            names.Add(pad);
         foreach (Key godot in EngineNameToGodotKey.Values)
         {
             string s = OS.GetKeycodeString(godot);
@@ -376,8 +383,8 @@ public static class BindInput
     /// Translate a <c>binds-xonotic.cfg</c> key token (the engine names from keys.c) into the canonical string
     /// a live <see cref="InputEvent"/> encodes to (so the cfg bind matches a real press). Letters/digits and
     /// already-canonical mouse names (<c>MOUSE1</c>..<c>MOUSE5</c>, <c>MWHEELUP/DOWN</c>) pass through; named
-    /// keys map to Godot's <see cref="OS.GetKeycodeString"/> spelling; joystick (<c>JOY*</c>) and other keys
-    /// the client can't produce return null (skipped). Case-insensitive on the engine name.
+    /// keys map to Godot's <see cref="OS.GetKeycodeString"/> spelling; gamepad buttons keep their DarkPlaces names
+    /// (<c>X360_A</c>); <c>JOY1</c>..<c>JOY12</c> and other keys the client can't produce return null (skipped). Case-insensitive on the engine name.
     /// </summary>
     public static string? TranslateEngineKey(string engineName)
     {
@@ -405,6 +412,9 @@ public static class BindInput
             return n; // digits "0".."9" and symbols ("`", "~") encode to themselves
         }
 
+        if (GamepadKeys.Canonical(n) is { } pad)
+            return pad;
+
         // Named keys (keys.c) → the Godot keycode name (what OS.GetKeycodeString returns for that Key).
         if (EngineNameToGodotKey.TryGetValue(n, out Key godot))
             return OS.GetKeycodeString(godot);
@@ -414,7 +424,8 @@ public static class BindInput
         if (OS.FindKeycodeFromString(n) != Key.None)
             return n;
 
-        // JOY1..JOY12 (gamepad — the client doesn't synthesise these) and anything unknown: skip.
+        // JOY1..JOY12 (DarkPlaces' numbered buttons of a pad it does not know; ours all have names) and anything
+        // unknown: skip.
         return null;
     }
 

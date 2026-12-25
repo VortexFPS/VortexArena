@@ -44,15 +44,25 @@ public static class EditorWorldShader
     public static readonly StringName AtlasEncodeRangeParam = "atlas_encode_range";
 
     private static Shader? _shader;
+    private static Shader? _megaShader;
+    private static Shader? _megaMaskedShader;
     private static Shader? _overlayMix;
     private static Shader? _overlayAdd;
     private static Shader? _overlayMul;
     private static Shader? _atlasShader;
+    private static Shader? _megaAtlasShader;
+    private static Shader? _megaAtlasMaskedShader;
     private static Shader? _atlasOverlayMix;
     private static Shader? _atlasOverlayAdd;
     private static Shader? _atlasOverlayMul;
 
     public static Shader Instance => _shader ??= new Shader { Code = Code };
+
+    /// <summary>Texture2DArray mega-batch variant of <see cref="Instance"/> (opaque baked vertex lighting).</summary>
+    public static Shader MegaBatchInstance => _megaShader ??= new Shader { Code = MegaBatchCode };
+
+    /// <summary>Texture2DArray mega-batch variant of <see cref="Instance"/> with per-vertex alpha scissor cutoff.</summary>
+    public static Shader MegaBatchMaskedInstance => _megaMaskedShader ??= new Shader { Code = MegaBatchMaskedCode };
 
     /// <summary>
     /// Cached lightmap-atlas spatial shader (backlog P3): samples precomputed RGBA8 <c>lightmap_tex</c> and
@@ -60,6 +70,12 @@ public static class EditorWorldShader
     /// <c>COLOR</c>/<c>CUSTOM0</c>.
     /// </summary>
     public static Shader LightmapAtlasInstance => _atlasShader ??= new Shader { Code = LightmapAtlasCode };
+
+    /// <summary>Texture2DArray mega-batch variant of <see cref="LightmapAtlasInstance"/> (opaque Enhanced / atlas).</summary>
+    public static Shader MegaBatchAtlasInstance => _megaAtlasShader ??= new Shader { Code = MegaBatchAtlasCode };
+
+    /// <summary>Texture2DArray mega-batch variant of <see cref="LightmapAtlasInstance"/> with per-vertex alpha scissor.</summary>
+    public static Shader MegaBatchAtlasMaskedInstance => _megaAtlasMaskedShader ??= new Shader { Code = MegaBatchAtlasMaskedCode };
 
     /// <summary>
     /// Cached lightmap-atlas overlay shader for an extra unweighted face layer blended over an atlas-lit base pass.
@@ -229,6 +245,82 @@ void fragment() {
         + ShaderBody
         + "}\n";
 
+    private const string MegaBatchBodyPrefix = @"
+uniform sampler2DArray albedo_arr : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray normal_arr : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray glow_arr : source_color, filter_linear_mipmap, repeat_enable;
+
+varying vec3 v_deluxe;
+varying flat float v_alpha_cutoff;
+varying flat vec4 v_layers;
+
+global uniform float editor_bake_scale;
+global uniform float editor_bake_ambient;
+global uniform float editor_bake_gamma;
+global uniform float editor_bake_range;
+global uniform float editor_deluxe;
+
+const float DELUXE_FLOOR = 0.55;
+const float DELUXE_CEIL = 1.6;
+const float DELUXE_SOFT = 0.25;
+
+void vertex() {
+    v_deluxe = CUSTOM0.xyz;
+    v_alpha_cutoff = CUSTOM0.w;
+    v_layers = CUSTOM1;
+}
+
+void fragment() {
+    vec4 t = texture(albedo_arr, vec3(UV, v_layers.x));
+";
+
+    private const string MegaBatchBodySuffix = @"
+    vec3 base = t.rgb;
+    ALBEDO = base;
+    ROUGHNESS = 0.9;
+    METALLIC = 0.0;
+
+    vec3 stored = max(COLOR.rgb, vec3(0.0));
+    vec3 baked = pow(stored * stored * editor_bake_range, vec3(editor_bake_gamma)) * editor_bake_scale;
+
+    if (v_layers.y >= 0.0 && editor_deluxe > 0.0) {
+        vec3 nm = texture(normal_arr, vec3(UV, v_layers.y)).xyz * 2.0 - 1.0;
+        vec3 n_view = normalize(TANGENT * nm.x + BINORMAL * nm.y + NORMAL * nm.z);
+        vec3 n_world = normalize((INV_VIEW_MATRIX * vec4(n_view, 0.0)).xyz);
+        vec3 flat_world = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
+        vec3 ldir = normalize(v_deluxe);
+
+        float nd_flat = max(dot(flat_world, ldir), 0.0) + DELUXE_SOFT;
+        float nd_px = max(dot(n_world, ldir), 0.0) + DELUXE_SOFT;
+        float k = clamp(nd_px / nd_flat, DELUXE_FLOOR, DELUXE_CEIL);
+        baked *= mix(1.0, k, editor_deluxe);
+    }
+
+    vec3 glow_col = vec3(0.0);
+    if (v_layers.w > 0.0) {
+        if (v_layers.z >= 0.0) {
+            glow_col = texture(glow_arr, vec3(UV, v_layers.z)).rgb * v_layers.w;
+        } else if (v_layers.z < -1.5) {
+            glow_col = base * v_layers.w;
+        }
+    }
+    EMISSION = base * (baked + vec3(editor_bake_ambient)) + glow_col;
+}
+";
+
+    public const string MegaBatchCode =
+        ShaderHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + MegaBatchBodyPrefix
+        + MegaBatchBodySuffix;
+
+    public const string MegaBatchMaskedCode =
+        ShaderHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + MegaBatchBodyPrefix
+        + "    if (v_alpha_cutoff > 0.0 && t.a < v_alpha_cutoff) { discard; }\n"
+        + MegaBatchBodySuffix;
+
     private const string AtlasShaderHeader = @"// Vortex Arena editor world (baked lightmap atlas + deluxemap via UV2). Generated in C#.
 shader_type spatial;
 // ambient_light_disabled: the baked lightmap atlas already accounts for direct + indirect bounce lighting.
@@ -334,4 +426,94 @@ void fragment() {
         + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
         + AtlasShaderBody
         + "}\n";
+
+    private const string MegaBatchAtlasBodyPrefix = MapLightFunctions + @"
+uniform sampler2DArray albedo_arr : source_color, filter_linear_mipmap_anisotropic;
+uniform sampler2DArray normal_arr : hint_normal, filter_linear_mipmap_anisotropic;
+uniform sampler2DArray glow_arr : source_color, filter_linear_mipmap_anisotropic;
+
+uniform sampler2D lightmap_tex : hint_default_black, filter_linear, repeat_disable;
+uniform sampler2D deluxemap_tex : hint_default_black, filter_linear, repeat_disable;
+uniform bool has_deluxemap = false;
+uniform bool map_lighting = false;
+uniform float atlas_encode_range = 0.0;
+
+varying flat vec4 v_layers;
+varying flat float v_alpha_cutoff;
+
+global uniform float editor_bake_scale;
+global uniform float editor_bake_ambient;
+global uniform float editor_bake_gamma;
+global uniform float editor_bake_range;
+global uniform float editor_deluxe;
+
+const float DELUXE_FLOOR = 0.55;
+const float DELUXE_CEIL = 1.6;
+const float DELUXE_SOFT = 0.25;
+
+void vertex() {
+    v_alpha_cutoff = CUSTOM0.w;
+    v_layers = CUSTOM1;
+}
+
+void fragment() {
+    vec4 t = texture(albedo_arr, vec3(UV, v_layers.x));
+";
+
+    private const string MegaBatchAtlasBodySuffix = @"
+    vec3 base = t.rgb;
+    ROUGHNESS = 0.9;
+    METALLIC = 0.0;
+
+    vec3 stored = max(texture(lightmap_tex, UV2).rgb, vec3(0.0));
+    float decode_range = atlas_encode_range > 0.0 ? atlas_encode_range : editor_bake_range;
+    vec3 irradiance = stored * stored * decode_range;
+    vec3 baked = map_lighting ? irradiance : pow(irradiance, vec3(editor_bake_gamma)) * editor_bake_scale;
+
+    if (has_deluxemap && v_layers.y >= 0.0 && editor_deluxe > 0.0) {
+        vec3 nm = texture(normal_arr, vec3(UV, v_layers.y)).xyz * 2.0 - 1.0;
+        vec3 n_view = normalize(TANGENT * nm.x + BINORMAL * nm.y + NORMAL * nm.z);
+        vec3 n_world = normalize((INV_VIEW_MATRIX * vec4(n_view, 0.0)).xyz);
+        vec3 flat_world = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
+
+        vec3 dq = texture(deluxemap_tex, UV2).rgb * 2.0 - 1.0;
+        vec3 dg = vec3(dq.x, dq.z, -dq.y);
+        float dg_len = length(dg);
+        vec3 ldir = dg_len > 1e-4 ? dg / dg_len : flat_world;
+
+        float nd_flat = max(dot(flat_world, ldir), 0.0) + DELUXE_SOFT;
+        float nd_px = max(dot(n_world, ldir), 0.0) + DELUXE_SOFT;
+        float k = clamp(nd_px / nd_flat, DELUXE_FLOOR, DELUXE_CEIL);
+        baked *= mix(1.0, k, editor_deluxe);
+    }
+
+    vec3 glow_col = vec3(0.0);
+    if (v_layers.w > 0.0) {
+        if (v_layers.z >= 0.0) {
+            glow_col = texture(glow_arr, vec3(UV, v_layers.z)).rgb * v_layers.w;
+        } else if (v_layers.z < -1.5) {
+            glow_col = base * v_layers.w;
+        }
+    }
+    if (map_lighting) {
+        EMISSION = map_light(base, baked, glow_col);
+    } else {
+        EMISSION = base * (baked + vec3(editor_bake_ambient)) + glow_col;
+    }
+    ALBEDO = base;
+}
+";
+
+    public const string MegaBatchAtlasCode =
+        AtlasShaderHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + MegaBatchAtlasBodyPrefix
+        + MegaBatchAtlasBodySuffix;
+
+    public const string MegaBatchAtlasMaskedCode =
+        AtlasShaderHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + MegaBatchAtlasBodyPrefix
+        + "    if (v_alpha_cutoff > 0.0 && t.a < v_alpha_cutoff) { discard; }\n"
+        + MegaBatchAtlasBodySuffix;
 }

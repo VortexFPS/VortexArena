@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using VortexArena.Decor;
+using VortexArena.Formats.Vmap;
 
 namespace Vx.Commands;
 
@@ -168,6 +169,24 @@ internal static class Decorate
                     if (!TryConsumeFloat(args, ref i, flag, inlineVal, out float brightVal, out error))
                         return false;
                     options.Brightness = brightVal;
+                    break;
+
+                case "--districts":
+                    if (!TryConsumeValue(args, ref i, flag, inlineVal, out string? districtsVal, out error))
+                        return false;
+                    if (!Enum.TryParse(districtsVal, ignoreCase: true, out DecorDistrictMode districts) || !Enum.IsDefined(districts) || int.TryParse(districtsVal, out _))
+                    {
+                        error = $"Unknown way to divide a map: '{districtsVal}'. Use one of {string.Join(", ", Enum.GetNames<DecorDistrictMode>()).ToLowerInvariant()}.";
+                        return false;
+                    }
+                    options.Districts = districts;
+                    break;
+
+                case "--team-colors":
+                case "--team-colours":
+                    if (!TryConsumeFloat(args, ref i, flag, inlineVal, out float teamVal, out error))
+                        return false;
+                    options.TeamColours = teamVal;
                     break;
 
                 case "--keep-items":
@@ -529,6 +548,8 @@ internal static class Decorate
               --greenery <0..1>        Moss / vines / foliage dial.
               --warmth <-1..1>         Lighting warmth shift (-1 cool .. 0 neutral .. +1 warm).
               --brightness <0.1..2.5>  Overall lighting intensity multiplier (default: 1.0).
+              --districts <mode>       Which rooms share a district: auto, area, room, floor, ceiling, quadrant, side, single.
+              --team-colors <0..1>     How strongly the sides of a team map wear their colors (default: 0.6).
               --keep-items [bool]      Preserve gameplay item presentation (default: true).
               --keep-custom-textures [bool]
                                        Preserve hand-textured non-greybox brush faces.

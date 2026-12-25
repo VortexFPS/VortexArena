@@ -51,7 +51,9 @@ public static class WarpzoneProjection
         int TargetWidth,
         int TargetHeight,
         float ProjectedScreenPx,
-        float MatchedNear);
+        float MatchedNear,
+        float FrustumCenterX = 0f,
+        float FrustumCenterY = 0f);
 
     // A screen-aligned render uses the visible screen's pixel grid, with one
     // common scale to preserve the field of view even at the texture size cap.
@@ -135,7 +137,8 @@ public static class WarpzoneProjection
         }
 
         float nearestZ = float.PositiveInfinity, farthestZ = 0f;
-        float maxRx = 0f, maxRy = 0f;
+        float minRx = float.PositiveInfinity, maxRx = float.NegativeInfinity;
+        float minRy = float.PositiveInfinity, maxRy = float.NegativeInfinity;
         float minDist = float.PositiveInfinity;
         float minNdcX = 1f, maxNdcX = -1f, minNdcY = 1f, maxNdcY = -1f;
         // The eye can get within 0.056 units of a window. A fixed 0.25 floor
@@ -150,8 +153,12 @@ public static class WarpzoneProjection
             // Keep sub-unit offsets camera-relative even on large maps.
             Vector3 rel = input.Transform.Rotate(input.CamRight * v.X
                 + input.CamUp * v.Y + input.CamForward * v.Z);
-            maxRx = MathF.Max(maxRx, MathF.Abs(Vector3.Dot(rel, input.Transform.OutRight)));
-            maxRy = MathF.Max(maxRy, MathF.Abs(Vector3.Dot(rel, input.Transform.OutUp)));
+            float rx = Vector3.Dot(rel, input.Transform.OutRight);
+            float ry = Vector3.Dot(rel, input.Transform.OutUp);
+            if (rx < minRx) minRx = rx;
+            if (rx > maxRx) maxRx = rx;
+            if (ry < minRy) minRy = ry;
+            if (ry > maxRy) maxRy = ry;
 
             // Main-camera perspective divides by view-space depth v.Z, so using v.Z (clamped below at
             // 0.6 * planeDist to prevent near-plane blowup at extreme sideways angles) preserves 1:1
@@ -186,14 +193,34 @@ public static class WarpzoneProjection
         if (!float.IsFinite(minDist) || minDist <= 0f)
             minDist = MathF.Max(planeDist, 0.25f);
 
-        float reqTanX = System.Math.Clamp((maxRx / planeDist) * ConePad, MinTan, MaxTan);
-        float reqTanY = System.Math.Clamp((maxRy / planeDist) * ConePad, MinTan, MaxTan);
+        // Tight off-axis frustum covering ONLY [minRx, maxRx] x [minRy, maxRy] instead of a symmetric
+        // [-max(|rx|), +max(|rx|)] cone: preserves exact 1:1 native texel density while eliminating 4x-16x
+        // wasted off-aperture geometry/fill-rate when viewing portals obliquely (space-elevator, solarium).
+        // Fall back cleanly to symmetric (center = 0) at extreme grazing slopes (> 32) so Godot's
+        // RenderingLightCuller::prepare_camera plane intersections never go degenerate.
+        float frustumCenterX = 0.5f * (minRx + maxRx);
+        float frustumCenterY = 0.5f * (minRy + maxRy);
+        float halfRx = MathF.Max(0.5f * (maxRx - minRx), 1e-3f);
+        float halfRy = MathF.Max(0.5f * (maxRy - minRy), 1e-3f);
+        float reqTanX = System.Math.Clamp((halfRx / planeDist) * ConePad, MinTan, MaxTan);
+        float reqTanY = System.Math.Clamp((halfRy / planeDist) * ConePad, MinTan, MaxTan);
+        float maxSlopeX = (MathF.Abs(frustumCenterX) / planeDist) + reqTanX;
+        float maxSlopeY = (MathF.Abs(frustumCenterY) / planeDist) + reqTanY;
+        if (!float.IsFinite(maxSlopeX) || !float.IsFinite(maxSlopeY) || maxSlopeX > 28f || maxSlopeY > 28f)
+        {
+            frustumCenterX = 0f;
+            frustumCenterY = 0f;
+            float symRx = MathF.Max(MathF.Abs(minRx), MathF.Abs(maxRx));
+            float symRy = MathF.Max(MathF.Abs(minRy), MathF.Abs(maxRy));
+            reqTanX = System.Math.Clamp((symRx / planeDist) * ConePad, MinTan, MaxTan);
+            reqTanY = System.Math.Clamp((symRy / planeDist) * ConePad, MinTan, MaxTan);
+        }
 
         float projPx = usedFallback
             ? 2f * focalPx * MathF.Max(input.HalfRight, input.HalfUp) / MathF.Max(planeDist, 0.25f)
             : MathF.Max((maxNdcX - minNdcX) * 0.5f * screenW, (maxNdcY - minNdcY) * 0.5f * screenH);
 
-        // Exact 1:1 native texel size for the full portal frustum so that even the closest point on the
+        // Exact 1:1 native texel size for the off-axis portal frustum so that even the closest point on the
         // portal quad receives at least 1 portal texel per main-screen pixel (scaled by resScale):
         //   texels_per_unit = W / (2 * planeDist * reqTanX) >= focalPx / minDist * resScale
         //   => W = 2 * focalPx * reqTanX * (planeDist / minDist) * resScale
@@ -202,11 +229,10 @@ public static class WarpzoneProjection
         float wantW = reqTanX * densityScale;
         float wantH = reqTanY * densityScale;
 
-        // Allow up to 1.5x the main screen's long edge (clamped to [1024, 4096]) so a close off-center
-        // symmetric cone still achieves full native pixel sharpness across the visible subrect.
+        // Cap dimension relative to the main screen's long edge (no forced 1024px floor on low-res viewports).
         int maxDim = System.Math.Clamp(
             QuantizeBucket(MathF.Max(screenW, screenH) * 1.5f * MathF.Max(resScale, 1f), 4096),
-            1024, 4096);
+            256, 4096);
         int targetW = QuantizeBucket(wantW, maxDim);
         int targetH = QuantizeBucket(wantH, maxDim);
         ClampAspect(ref targetW, ref targetH, maxDim);
@@ -243,7 +269,9 @@ public static class WarpzoneProjection
             TargetWidth: targetW,
             TargetHeight: targetH,
             ProjectedScreenPx: projPx,
-            MatchedNear: matchedNear);
+            MatchedNear: matchedNear,
+            FrustumCenterX: frustumCenterX,
+            FrustumCenterY: frustumCenterY);
     }
 
     /// <summary>

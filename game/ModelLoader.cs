@@ -70,6 +70,129 @@ public static class ModelLoader
         var mesh = new ArrayMesh();
         int frameCount = md3.FrameCount;
 
+        // When textured (assets != null), many stock MD3 models split geometry into 3-9 surfaces that share
+        // the exact same resolved Material (e.g. item_armor_large 4->1, xonlight04 8->2, relic 8->3, gibs 5->1).
+        // Merge duplicate-material surfaces into one ArrayMesh surface to cut draw calls across main + portal
+        // + water viewports with bit-exact identical geometry and shading. Keep untextured builds (assets == null)
+        // one-surface-per-MD3-surface for legacy callers/tests.
+        if (assets is not null && md3.Surfaces.Length > 1)
+        {
+            var resolved = new System.Collections.Generic.List<(Md3Surface Surf, Material? Mat, int Frame)>(md3.Surfaces.Length);
+            bool hasDuplicateMat = false;
+            for (int si = 0; si < md3.Surfaces.Length; si++)
+            {
+                Md3Surface surface = md3.Surfaces[si];
+                int vcount = surface.VertexCount;
+                if (vcount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0)
+                    continue;
+                string shader = surface.Shaders.Length > 0 ? surface.Shaders[0] : surface.Name;
+                bool visible = true;
+                if (skin is not null && skin.MeshToTexture.TryGetValue(surface.Name, out string? remap))
+                {
+                    if (SkinFile.IsNoDraw(remap))
+                        visible = false;
+                    else if (!string.IsNullOrEmpty(remap))
+                        shader = remap;
+                }
+                if (!visible)
+                    continue;
+                int f = Math.Clamp(frame, 0, surface.FrameVertices.Length - 1);
+                if (surface.FrameVertices[f].Length < vcount)
+                    continue;
+                Material? mat = assets.ResolveModelMaterial(shader);
+                if (!hasDuplicateMat && mat is not null)
+                {
+                    for (int prev = 0; prev < resolved.Count; prev++)
+                    {
+                        if (ReferenceEquals(resolved[prev].Mat, mat))
+                        {
+                            hasDuplicateMat = true;
+                            break;
+                        }
+                    }
+                }
+                resolved.Add((surface, mat, f));
+            }
+
+            if (hasDuplicateMat)
+            {
+                var emitted = new bool[resolved.Count];
+                int mergedSurfaceIndex = 0;
+                for (int i = 0; i < resolved.Count; i++)
+                {
+                    if (emitted[i])
+                        continue;
+                    emitted[i] = true;
+                    Material? mat = resolved[i].Mat;
+                    int totalVerts = resolved[i].Surf.VertexCount;
+                    int totalIdx = resolved[i].Surf.Triangles.Length;
+                    int groupCount = 1;
+                    if (mat is not null)
+                    {
+                        for (int j = i + 1; j < resolved.Count; j++)
+                        {
+                            if (!emitted[j] && ReferenceEquals(resolved[j].Mat, mat))
+                            {
+                                totalVerts += resolved[j].Surf.VertexCount;
+                                totalIdx += resolved[j].Surf.Triangles.Length;
+                                groupCount++;
+                            }
+                        }
+                    }
+
+                    var positions = new Vector3[totalVerts];
+                    var normals = new Vector3[totalVerts];
+                    var uvs = new Vector2[totalVerts];
+                    var indices = new int[totalIdx];
+                    int vBase = 0;
+                    int iBase = 0;
+
+                    for (int j = i; j < resolved.Count; j++)
+                    {
+                        if (j != i && (emitted[j] || mat is null || !ReferenceEquals(resolved[j].Mat, mat)))
+                            continue;
+                        emitted[j] = true;
+                        (Md3Surface surf, _, int f) = resolved[j];
+                        int vc = surf.VertexCount;
+                        Md3Vertex[] fv = surf.FrameVertices[f];
+                        for (int v = 0; v < vc; v++)
+                        {
+                            positions[vBase + v] = Coords.ToGodot(fv[v].Position);
+                            normals[vBase + v] = Coords.ToGodot(fv[v].Normal);
+                            uvs[vBase + v] = v < surf.TexCoords.Length
+                                ? new Vector2(surf.TexCoords[v].X, surf.TexCoords[v].Y)
+                                : Vector2.Zero;
+                        }
+                        int[] tris = surf.Triangles;
+                        for (int t = 0; t < tris.Length; t++)
+                        {
+                            int idx = tris[t];
+                            indices[iBase + t] = vBase + ((idx >= 0 && idx < vc) ? idx : 0);
+                        }
+                        vBase += vc;
+                        iBase += tris.Length;
+                        if (groupCount == 1)
+                            break;
+                    }
+
+                    var arrays = new Godot.Collections.Array();
+                    arrays.Resize((int)Mesh.ArrayType.Max);
+                    arrays[(int)Mesh.ArrayType.Vertex] = positions;
+                    arrays[(int)Mesh.ArrayType.Normal] = normals;
+                    arrays[(int)Mesh.ArrayType.TexUV] = uvs;
+                    arrays[(int)Mesh.ArrayType.Index] = indices;
+
+                    mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
+                    if (mat is not null)
+                        mesh.SurfaceSetMaterial(mergedSurfaceIndex, mat);
+                    mergedSurfaceIndex++;
+                }
+
+                _ = frameCount;
+                return mesh;
+            }
+        }
+
         int surfaceIndex = 0;
         foreach (Md3Surface surface in md3.Surfaces)
         {

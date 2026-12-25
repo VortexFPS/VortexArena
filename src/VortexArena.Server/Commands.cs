@@ -844,6 +844,8 @@ public sealed partial class Commands
         // ---- match flow (QC GameCommand restart/endmatch/reducematchtime/extendmatchtime) ----
         Register("restart", "restart — restart the match (warmup → countdown → live)", CmdRestart);
         Register("endmatch", "endmatch — end the current match immediately (go to intermission)", CmdEndMatch);
+        Register("weather", "weather [<preset> [key=value ...] | <preset:seconds ...> | map | list] [over <seconds>] — change the weather for everyone",
+            CmdWeather);
         // QC GameCommand_reduce/extendmatchtime: delta = ±timelimit_increment/decrement*60s (sv_cmd.qc:752/1297).
         Register("reducematchtime", "reducematchtime — reduce the match time limit",
             ctx => ChangeMatchTime(ctx, -Cvars.FloatOr("timelimit_decrement", 5f) * 60f));
@@ -1150,6 +1152,37 @@ public sealed partial class Commands
     {
         _world.RestartMatch();
         ctx.Print("match restarted");
+        return true;
+    }
+
+    private bool CmdWeather(CommandContext ctx)
+    {
+        int count = ctx.ArgCount;
+        float fade = VortexArena.Common.Gameplay.TargetWeather.DefaultFade;
+        if (count >= 4 && ctx.Arg(count - 2).Equals("over", StringComparison.OrdinalIgnoreCase))
+        {
+            fade = ctx.ArgFloat(count - 1);
+            count -= 2;
+        }
+        string text = string.Join(' ', ctx.Argv.Skip(1).Take(count - 1));
+        if (text.Equals("list", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var preset in VortexArena.Common.Atmosphere.AtmoCatalog.Weathers.Presets)
+                ctx.Print($"  {preset.Id} - {preset.Title}. {preset.Help}");
+            return true;
+        }
+        if (text.Length == 0)
+        {
+            var now = VortexArena.Common.Gameplay.MapWeather.Order;
+            ctx.Print("weather: " + (now.IsEmpty ? "none" : now.Cycle.Length > 0 ? now.Cycle : now.To));
+            return true;
+        }
+        if (!VortexArena.Common.Gameplay.MapWeather.Change(text, fade, _world.Time))
+        {
+            ctx.Print($"unknown weather '{text}'. 'weather list' shows the presets.");
+            return true;
+        }
+        ctx.Print($"weather: {text}");
         return true;
     }
 

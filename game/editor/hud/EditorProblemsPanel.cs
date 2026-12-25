@@ -156,6 +156,8 @@ public sealed partial class EditorProblemsPanel : EditorHudPanel
     /// <summary>Raised whenever the panel opens or closes.</summary>
     public event Action<bool>? OpenChanged;
 
+    private bool _rowsDirty;
+
     /// <summary>Show the panel and expand it if collapsed.</summary>
     public void Open()
     {
@@ -163,6 +165,11 @@ public sealed partial class EditorProblemsPanel : EditorHudPanel
         Visible = true;
         if (IsCollapsed)
             SetCollapsed(false);
+        if (_rowsDirty)
+        {
+            _rowsDirty = false;
+            RebuildRows();
+        }
         if (!wasVisible)
             OpenChanged?.Invoke(true);
     }
@@ -200,7 +207,15 @@ public sealed partial class EditorProblemsPanel : EditorHudPanel
             ? "Map Problems — Clean"
             : string.Create(CultureInfo.InvariantCulture, $"Map Problems ({_issues.Count})"));
 
-        RebuildRows();
+        if (Visible)
+        {
+            _rowsDirty = false;
+            RebuildRows();
+        }
+        else
+        {
+            _rowsDirty = true;
+        }
     }
 
     private EditorHudButton MakeFilterButton(string label, SeverityFilter filter, string tooltip)
@@ -220,7 +235,15 @@ public sealed partial class EditorProblemsPanel : EditorHudPanel
             return;
         _filter = filter;
         UpdateFilterButtonStates();
-        RebuildRows();
+        if (Visible)
+        {
+            _rowsDirty = false;
+            RebuildRows();
+        }
+        else
+        {
+            _rowsDirty = true;
+        }
     }
 
     private void UpdateFilterButtonStates()

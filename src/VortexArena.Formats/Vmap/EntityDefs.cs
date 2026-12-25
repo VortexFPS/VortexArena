@@ -305,6 +305,31 @@ public sealed class EntityDefs
         return defs;
     }
 
+    /// <summary>Add the entities of this game that the map data's own definition file does not know.</summary>
+    public EntityDefs WithOwnEntities()
+    {
+        if (_byName.ContainsKey("target_weather"))
+            return this;
+        Add(new EntityClassDef
+        {
+            Name = "target_weather",
+            Color = new Vector3(0.3f, 0.6f, 1f),
+            HasBox = true,
+            Mins = new Vector3(-8f),
+            Maxs = new Vector3(8f),
+            Description = "Changes the weather of the map for all players when it is triggered.",
+            Keys =
+            [
+                new EntityKeyDef { Key = "targetname", Name = "Name", Kind = EntityKeyKind.TargetName, Help = "Give a button or a trigger this name as its target." },
+                new EntityKeyDef { Key = "atmo_weather", Name = "Weather", Kind = EntityKeyKind.String, Help = "A weather preset such as rain, thunderstorm, snow, blizzard, acid_rain, ashfall, sandstorm or clear. Values may follow it: rain amount=0.8 wind=6. Leave it empty to return to the map's own weather." },
+                new EntityKeyDef { Key = "fade_time", Name = "Fade time", Kind = EntityKeyKind.Real, Help = "Seconds the change takes. The default is 10." },
+            ],
+            Flags = [new EntityFlagDef { Name = "Toggle", Bit = 0, Help = "The second trigger returns to the map's own weather." }],
+            Category = "target",
+        });
+        return this;
+    }
+
     private void Add(EntityClassDef def)
     {
         // Later definitions win, matching how the file would be read top-to-bottom by Radiant.

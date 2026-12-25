@@ -142,26 +142,76 @@ public sealed class DecorPieceOverride
 {
     public string PieceId { get; set; } = string.Empty;
     public bool Pinned { get; set; }
-    public bool Removed { get; set; }
+    public bool Removed
+    {
+        get => _removed;
+        set
+        {
+            _removed = value;
+            if (!value) BecameBrushes = false;
+        }
+    }
+    private bool _removed;
+
+    /// <summary>
+    /// Removed because brushes of the map took its place (<see cref="FreezeDecorPieceOp"/>). Its neighbours keep the
+    /// gap for it, and bringing back removed pieces leaves it out.
+    /// </summary>
+    public bool BecameBrushes { get; private set; }
+
+    /// <summary>Takes the piece out for good, in favour of brushes in the same place.</summary>
+    public void LeaveToBrushes()
+    {
+        Removed = BecameBrushes = true;
+        Pinned = false;
+    }
+
+    /// <summary><see cref="Removed"/> and <see cref="BecameBrushes"/> as one number, for files and messages.</summary>
+    public int RemovedCode
+    {
+        get => BecameBrushes ? 2 : Removed ? 1 : 0;
+        set
+        {
+            Removed = value != 0;
+            BecameBrushes = value == 2;
+        }
+    }
     public string SwapModuleOrPropId { get; set; } = string.Empty;
     public Vector3 NudgeOffset { get; set; }
+
+    /// <summary>Turn in degrees: around the surface normal on a wall, around the vertical on a floor or ceiling.</summary>
     public float YawOffsetDeg { get; set; }
     public float? LightIntensityOverride { get; set; }
 
+    /// <summary>Where a person put the piece. Null leaves it where the generator put it.</summary>
+    public Vector3? MovedTo { get; set; }
+
+    /// <summary>Outward normal of the surface at <see cref="MovedTo"/>.</summary>
+    public Vector3 MovedNormal { get; set; }
+
+    /// <summary>Uniform size relative to the generated piece.</summary>
+    public float Scale { get; set; } = 1f;
+
+    /// <summary>True when the piece keeps its shape but stands elsewhere, turned or resized.</summary>
+    public bool IsPlacedByHand =>
+        MovedTo is not null || Scale != 1f || NudgeOffset != Vector3.Zero || YawOffsetDeg != 0f;
+
     public bool IsDefault =>
         !Pinned && !Removed && SwapModuleOrPropId.Length == 0
-        && NudgeOffset == Vector3.Zero && YawOffsetDeg == 0f
-        && LightIntensityOverride is null;
+        && !IsPlacedByHand && LightIntensityOverride is null;
 
     public DecorPieceOverride Clone() => new()
     {
         PieceId = PieceId,
         Pinned = Pinned,
-        Removed = Removed,
+        RemovedCode = RemovedCode,
         SwapModuleOrPropId = SwapModuleOrPropId,
         NudgeOffset = NudgeOffset,
         YawOffsetDeg = YawOffsetDeg,
         LightIntensityOverride = LightIntensityOverride,
+        MovedTo = MovedTo,
+        MovedNormal = MovedNormal,
+        Scale = Scale,
     };
 
     public bool ContentEquals(DecorPieceOverride? other)
@@ -170,14 +220,62 @@ public sealed class DecorPieceOverride
             return false;
         return string.Equals(PieceId, other.PieceId, StringComparison.Ordinal)
             && Pinned == other.Pinned
-            && Removed == other.Removed
+            && RemovedCode == other.RemovedCode
             && string.Equals(SwapModuleOrPropId, other.SwapModuleOrPropId, StringComparison.Ordinal)
             && DecorRoomOverride.FloatEquals(NudgeOffset.X, other.NudgeOffset.X)
             && DecorRoomOverride.FloatEquals(NudgeOffset.Y, other.NudgeOffset.Y)
             && DecorRoomOverride.FloatEquals(NudgeOffset.Z, other.NudgeOffset.Z)
             && DecorRoomOverride.FloatEquals(YawOffsetDeg, other.YawOffsetDeg)
-            && DecorRoomOverride.NullableFloatEquals(LightIntensityOverride, other.LightIntensityOverride);
+            && DecorRoomOverride.NullableFloatEquals(LightIntensityOverride, other.LightIntensityOverride)
+            && MovedTo == other.MovedTo
+            && MovedNormal == other.MovedNormal
+            && DecorRoomOverride.FloatEquals(Scale, other.Scale);
     }
+}
+
+/// <summary>
+/// One decoration a person added by hand. It belongs to no generated anchor, so seeds, dials and style switches
+/// leave it where it is; the style in force only decides its material.
+/// </summary>
+public sealed class DecorPlacedPiece
+{
+    /// <summary>Prefix of every <see cref="Id"/>, which generated piece ids never use.</summary>
+    public const string IdPrefix = "hand:";
+
+    public string Id { get; set; } = string.Empty;
+
+    /// <summary>Kit prop id, such as <c>hanging_vines</c>.</summary>
+    public string KitId { get; set; } = string.Empty;
+    public Vector3 Position { get; set; }
+
+    /// <summary>Outward normal of the surface it sits on.</summary>
+    public Vector3 Normal { get; set; } = Vector3.UnitZ;
+
+    /// <summary>Turn in degrees: around the surface normal on a wall, around the vertical on a floor or ceiling.</summary>
+    public float YawDeg { get; set; }
+    public float Scale { get; set; } = 1f;
+
+    /// <summary>Chooses the individual shape: another seed grows another vine.</summary>
+    public int Seed { get; set; }
+
+    /// <summary>Brightness of a lamp. Null takes the one the style gives it.</summary>
+    public float? LightIntensity { get; set; }
+
+    public static bool IsPlacedId(string? pieceId)
+        => pieceId is not null && pieceId.StartsWith(IdPrefix, StringComparison.OrdinalIgnoreCase);
+
+    public DecorPlacedPiece Clone() => (DecorPlacedPiece)MemberwiseClone();
+
+    public bool ContentEquals(DecorPlacedPiece? other)
+        => other is not null
+            && string.Equals(Id, other.Id, StringComparison.Ordinal)
+            && string.Equals(KitId, other.KitId, StringComparison.Ordinal)
+            && Position == other.Position
+            && Normal == other.Normal
+            && DecorRoomOverride.FloatEquals(YawDeg, other.YawDeg)
+            && DecorRoomOverride.FloatEquals(Scale, other.Scale)
+            && Seed == other.Seed
+            && DecorRoomOverride.NullableFloatEquals(LightIntensity, other.LightIntensity);
 }
 
 /// <summary>
@@ -225,6 +323,30 @@ public sealed class DecorPaintedMaskChannel
 }
 
 /// <summary>
+/// What decides which district of a theme each room of a map belongs to. The names are saved in map files.
+/// </summary>
+public enum DecorDistrictMode
+{
+    /// <summary>By side on a map with teams, by area on any other.</summary>
+    Auto,
+    /// <summary>Rooms that open into each other form an area, and doors part them.</summary>
+    Area,
+    /// <summary>Every room for itself, unlike the one next door.</summary>
+    Room,
+    /// <summary>By the level of the floor: cellars, main floor, upper decks.</summary>
+    Floor,
+    /// <summary>By the height of the ceiling: low passages, rooms, halls.</summary>
+    Ceiling,
+    /// <summary>By the corner of the map a room lies in.</summary>
+    Quadrant,
+    /// <summary>Both bases alike, the middle of the map apart from them.</summary>
+    Side,
+    /// <summary>The first district everywhere.</summary>
+    Single,
+}
+
+
+/// <summary>
 /// Complete procedural decoration recipe persisted inside a <c>.vmap</c> file (plan §11.2, §11.3, §11.7).
 /// Consumed directly by the D13 solver and D15/D16 UI panels.
 /// </summary>
@@ -240,6 +362,7 @@ public sealed class DecorRecipeState
     public const bool DefaultKeepItems = true;
     public const bool DefaultKeepCustomTextures = false;
     public const bool DefaultKeepCustomLights = false;
+    public const float DefaultTeamColours = 0.6f;
 
     public string ThemeId { get; set; } = string.Empty;
     public string VariantId { get; set; } = string.Empty;
@@ -253,10 +376,17 @@ public sealed class DecorRecipeState
     public bool KeepItems { get; set; } = DefaultKeepItems;
     public bool KeepCustomTextures { get; set; } = DefaultKeepCustomTextures;
     public bool KeepCustomLights { get; set; } = DefaultKeepCustomLights;
+    /// <summary>What decides which district of the theme a room belongs to.</summary>
+    public DecorDistrictMode Districts { get; set; }
+    /// <summary>How strongly the sides of a team map wear the colours of their team, 0 to 1. Maps without teams ignore it.</summary>
+    public float TeamColours { get; set; } = DefaultTeamColours;
 
     public List<DecorRoomOverride> RoomOverrides { get; } = new();
     public List<DecorPieceOverride> PieceOverrides { get; } = new();
     public List<DecorPaintedMaskChannel> PaintedMasks { get; } = new();
+
+    /// <summary>Decorations added by hand, in the order they were added.</summary>
+    public List<DecorPlacedPiece> PlacedPieces { get; } = new();
 
     /// <summary>True when every field is at its factory default and all override lists are empty.</summary>
     public bool IsDefault =>
@@ -272,9 +402,12 @@ public sealed class DecorRecipeState
         && KeepItems == DefaultKeepItems
         && KeepCustomTextures == DefaultKeepCustomTextures
         && KeepCustomLights == DefaultKeepCustomLights
+        && Districts == DecorDistrictMode.Auto
+        && DecorRoomOverride.FloatEquals(TeamColours, DefaultTeamColours)
         && RoomOverrides.Count == 0
         && PieceOverrides.Count == 0
-        && PaintedMasks.Count == 0;
+        && PaintedMasks.Count == 0
+        && PlacedPieces.Count == 0;
 
     public void ResetToDefaults()
     {
@@ -290,9 +423,12 @@ public sealed class DecorRecipeState
         KeepItems = DefaultKeepItems;
         KeepCustomTextures = DefaultKeepCustomTextures;
         KeepCustomLights = DefaultKeepCustomLights;
+        Districts = DecorDistrictMode.Auto;
+        TeamColours = DefaultTeamColours;
         RoomOverrides.Clear();
         PieceOverrides.Clear();
         PaintedMasks.Clear();
+        PlacedPieces.Clear();
     }
 
     public DecorRecipeState Clone()
@@ -311,6 +447,8 @@ public sealed class DecorRecipeState
             KeepItems = KeepItems,
             KeepCustomTextures = KeepCustomTextures,
             KeepCustomLights = KeepCustomLights,
+            Districts = Districts,
+            TeamColours = TeamColours,
         };
         for (int i = 0; i < RoomOverrides.Count; i++)
             copy.RoomOverrides.Add(RoomOverrides[i].Clone());
@@ -318,6 +456,8 @@ public sealed class DecorRecipeState
             copy.PieceOverrides.Add(PieceOverrides[i].Clone());
         for (int i = 0; i < PaintedMasks.Count; i++)
             copy.PaintedMasks.Add(PaintedMasks[i].Clone());
+        for (int i = 0; i < PlacedPieces.Count; i++)
+            copy.PlacedPieces.Add(PlacedPieces[i].Clone());
         return copy;
     }
 
@@ -336,6 +476,8 @@ public sealed class DecorRecipeState
         KeepItems = source.KeepItems;
         KeepCustomTextures = source.KeepCustomTextures;
         KeepCustomLights = source.KeepCustomLights;
+        Districts = source.Districts;
+        TeamColours = source.TeamColours;
 
         RoomOverrides.Clear();
         for (int i = 0; i < source.RoomOverrides.Count; i++)
@@ -346,6 +488,9 @@ public sealed class DecorRecipeState
         PaintedMasks.Clear();
         for (int i = 0; i < source.PaintedMasks.Count; i++)
             PaintedMasks.Add(source.PaintedMasks[i].Clone());
+        PlacedPieces.Clear();
+        for (int i = 0; i < source.PlacedPieces.Count; i++)
+            PlacedPieces.Add(source.PlacedPieces[i].Clone());
     }
 
     public bool ContentEquals(DecorRecipeState? other)
@@ -364,9 +509,12 @@ public sealed class DecorRecipeState
             || KeepItems != other.KeepItems
             || KeepCustomTextures != other.KeepCustomTextures
             || KeepCustomLights != other.KeepCustomLights
+            || Districts != other.Districts
+            || !DecorRoomOverride.FloatEquals(TeamColours, other.TeamColours)
             || RoomOverrides.Count != other.RoomOverrides.Count
             || PieceOverrides.Count != other.PieceOverrides.Count
-            || PaintedMasks.Count != other.PaintedMasks.Count)
+            || PaintedMasks.Count != other.PaintedMasks.Count
+            || PlacedPieces.Count != other.PlacedPieces.Count)
             return false;
 
         if (RoomOverrides.Count > 0)
@@ -387,6 +535,9 @@ public sealed class DecorRecipeState
         }
         for (int i = 0; i < PaintedMasks.Count; i++)
             if (!PaintedMasks[i].ContentEquals(other.PaintedMasks[i]))
+                return false;
+        for (int i = 0; i < PlacedPieces.Count; i++)
+            if (!PlacedPieces[i].ContentEquals(other.PlacedPieces[i]))
                 return false;
         return true;
     }
@@ -708,5 +859,74 @@ public sealed class SetDecorStateOp : IVmapDecorOp
         doc.Decor.CopyFrom(_newState);
         _lastDelta = new VmapDecorDelta(before, doc.Decor.Clone());
         return true;
+    }
+}
+
+/// <summary>
+/// Turns one decoration into ordinary map objects in a single undoable step: adds the brushes (and a light, when it
+/// shone) and takes the piece out of the recipe, so that it is not generated again (wire verb <c>decorfreeze</c>).
+/// </summary>
+public sealed class FreezeDecorPieceOp : IVmapDecorOp
+{
+    /// <summary>Field of the light entity that names the decoration it came from.</summary>
+    public const string LightSourceField = "_decor_frozen_from";
+
+    public FreezeDecorPieceOp(string pieceId, string kitId, AddObjectsOp objects)
+    {
+        ArgumentNullException.ThrowIfNull(objects);
+        PieceId = pieceId?.Trim() ?? string.Empty;
+        KitId = kitId?.Trim() ?? string.Empty;
+        Objects = objects;
+    }
+
+    public string PieceId { get; }
+    public string KitId { get; }
+    public AddObjectsOp Objects { get; }
+
+    public IReadOnlyList<int> CreatedBrushIds => Objects.CreatedBrushIds;
+    public int CreatedLightEntityId => Objects.CreatedEntityIds.Count > 0 ? Objects.CreatedEntityIds[0] : 0;
+
+    // The session finds the new brushes and entities itself.
+    public IReadOnlyList<int> TouchedBrushIds => [];
+    public VmapDecorDelta? LastDecorDelta { get; private set; }
+
+    public string Describe() => $"Turn decoration '{KitId}' into brushes ({PieceId})";
+
+    public bool Apply(VmapDocument doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        if (PieceId.Length == 0 || Objects.Brushes.Count == 0)
+            return false;
+
+        // Two people can convert the same piece at the same moment. The second one finds it gone.
+        DecorRecipeState recipe = doc.Decor.Recipe;
+        bool placed = DecorPlacedPiece.IsPlacedId(PieceId);
+        DecorPieceOverride? existing = doc.Decor.FindPieceOverride(PieceId);
+        if (placed ? !recipe.PlacedPieces.Exists(IsThis) : existing is { Removed: true })
+            return false;
+
+        VmapDecorState before = doc.Decor.Clone();
+        if (!Objects.Apply(doc))
+            return false;
+
+        if (placed)
+        {
+            recipe.PlacedPieces.RemoveAll(IsThis);
+        }
+        else
+        {
+            if (existing is null)
+            {
+                recipe.PieceOverrides.Add(existing = new DecorPieceOverride { PieceId = PieceId });
+                recipe.PieceOverrides.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.PieceId, b.PieceId));
+            }
+            existing.LeaveToBrushes();
+        }
+
+        doc.Decor.BumpDecorVersion();
+        LastDecorDelta = new VmapDecorDelta(before, doc.Decor.Clone());
+        return true;
+
+        bool IsThis(DecorPlacedPiece p) => p.Id.Equals(PieceId, StringComparison.OrdinalIgnoreCase);
     }
 }

@@ -66,10 +66,10 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
     //  Per-gametype menu config — QC gt.m_configuremenu → GameType_ConfigureSliders (label, cvar, range,
     //  teams cvar). Modes not listed fall back to the plain frag limit; "" frag cvar = no limit (cts).
     // ---------------------------------------------------------------------------------------------------
-    private sealed record ModeMenu(string FragLabel, string FragCvar, float Min, float Max, float Step,
+    internal sealed record ModeMenu(string FragLabel, string FragCvar, float Min, float Max, float Step,
         string? TeamsCvar, string Tooltip = "");
 
-    private static readonly Dictionary<string, ModeMenu> ModeMenus = new(StringComparer.OrdinalIgnoreCase)
+    internal static readonly Dictionary<string, ModeMenu> ModeMenus = new(StringComparer.OrdinalIgnoreCase)
     {
         ["dm"]      = new("Frag limit:", "fraglimit_override", 5, 100, 5, null),
         ["duel"]    = new("Frag limit:", "fraglimit_override", 5, 100, 5, null),
@@ -99,7 +99,7 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
                 ? "The amount of points needed before the match will end" : "How much score is needed before the match will end");
 
     // QC: only "priority" gametypes show unless menu_create_show_all, in the QC menu order (the stock list).
-    private static readonly string[] DefaultGametypeOrder =
+    internal static readonly string[] DefaultGametypeOrder =
     {
         "dm", "tdm", "ctf", "ca", "freezetag", "mayhem", "tmayhem", "ka", "tka", "kh", "lms", "dom",
     };
@@ -115,10 +115,10 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
     /// <c>maxplayers</c> command is the way to ask for more than a listen server sensibly hosts.
     /// <para>Twice the shipped default (32, vortex-server.cfg) rather than equal to it — a slider whose default
     /// sits on its own maximum can only ever be dragged down, which is not a control.</para></summary>
-    private const int MenuMaxSlots = 64;
+    internal const int MenuMaxSlots = 64;
 
     // Bot skill rungs, copied from the QC "skill" mixed-slider labels.
-    private static readonly string[] BotSkillNames =
+    internal static readonly string[] BotSkillNames =
     {
         "Botlike", "Beginner", "You will win", "You can win", "You might win",
         "Advanced", "Expert", "Pro", "Assassin", "Unhuman", "Godlike",
@@ -361,12 +361,12 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
 
     /// <summary>The current selection, read through the store: it may live in a file rather than the
     /// cvar (a selection too long for one), and an unset list means every installed map.</summary>
-    private static HashSet<string> MaplistSet()
+    internal static HashSet<string> MaplistSet()
         => new(VortexArena.Server.MapListStore.Resolve(MapList.Available), StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Saves the selection, to the cvar when it fits and to the list file when it does not.
     /// Always a deliberate edit &#8212; "add all" pins the current set on purpose.</summary>
-    private static void SaveMaplist(IEnumerable<string> maps)
+    internal static void SaveMaplist(IEnumerable<string> maps)
     {
         var list = new List<string>(maps);
         if (VortexArena.Server.MapListStore.Save(list) == VortexArena.Server.MapListStore.Source.Cvar)
@@ -487,14 +487,19 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
             GD.Print("[Menu] Start game: no gametype selected.");
             return;
         }
+        StartMatch(gametype, _selectedMap);
+    }
 
+    /// <summary>Host a match of this mode on this map with the match settings now in the cvars.</summary>
+    internal static void StartMatch(string gametype, string map)
+    {
         // The match settings live in the same cvars the QC writes; gather the MatchConfig from them.
         float timeLimit = MenuState.Cvars.GetFloat("timelimit_override");
         float fragLimit = PointLimitSettings.For(gametype) is null ? MenuState.Cvars.GetFloat("fraglimit_override") : 0;
         var config = new MatchConfig
         {
-            Gametype = gametype!,
-            Map = _selectedMap,
+            Gametype = gametype,
+            Map = map,
             BotCount = (int)MenuState.Cvars.GetFloat("bot_number"),
             BotSkill = (int)MenuState.Cvars.GetFloat("skill"),
             TimeLimit = timeLimit > 0 ? (int)timeLimit : 0,
@@ -513,7 +518,7 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
     /// fit them AND you, so the two sliders can never be set to a contradiction where the fill silently loses
     /// bots. <c>minplayers_per_team * 4</c> is upstream's fixed four-team worst case, not a live team count.</para>
     /// </summary>
-    private static int MenuSlotCount()
+    internal static int MenuSlotCount()
     {
         VortexArena.Common.Services.ICvarService cv = MenuState.Cvars;
         int slots = (int)cv.GetFloat("menu_maxplayers");

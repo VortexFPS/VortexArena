@@ -10,6 +10,18 @@ namespace VortexArena.Net;
 public static class WarpzoneStateWire
 {
     public const int MaxZones = 256;
+    // The high bit distinguishes runtime windows from inline BSP models.
+    // The low bit selects a colour, so each owner's two slots survive re-firing.
+    public const int GunBit = 0x8000;
+
+    public static Entry GunEntry(Warpzone zone, int ownerId)
+    {
+        int id = GunBit | ((ownerId & 0x3fff) << 1) | (zone.IsInPortal ? 0 : 1);
+        var extent = new Vector3(PortalAperture.Radius);
+        return new(id, zone.Linked ? id ^ 1 : 0, zone.InOrigin, default,
+            -extent, extent, zone.InOrigin, zone.InAngles);
+    }
+
     private const int EntryBytes = 4 + 6 * 12;
 
     public readonly record struct Entry(int Model, int Destination, Vector3 Origin, Vector3 Angles,
@@ -43,6 +55,7 @@ public static class WarpzoneStateWire
         public WarpzoneManager Manager { get; private set; } = new();
         public bool Received { get; private set; }
         public event Action? MembershipChanged;
+        public bool MapBindingsChanged { get; private set; }
 
         public bool Receive(ref BitReader reader)
         {
@@ -63,7 +76,9 @@ public static class WarpzoneStateWire
                     return false;
             }
             foreach (var z in _pending.Values)
-                if (z.Destination != 0 && !_pending.ContainsKey(z.Destination))
+                if (z.Destination != 0 && (!_pending.TryGetValue(z.Destination, out var dest)
+                    || ((z.Model ^ z.Destination) & GunBit) != 0
+                    || ((z.Model & GunBit) != 0 && (z.Destination != (z.Model ^ 1) || dest.Destination != z.Model))))
                     return false;
 
             bool changed = !Received || _zones.Count != count;
@@ -71,10 +86,22 @@ public static class WarpzoneStateWire
                 if (!_zones.ContainsKey(z.Model)) changed = true;
             if (changed)
             {
+                // Gun shots must not invalidate every authored window and viewport.
+                MapBindingsChanged = !Received
+                    || _zones.Keys.Any(id => (id & GunBit) == 0 && !_pending.ContainsKey(id))
+                    || _pending.Keys.Any(id => (id & GunBit) == 0 && !_zones.ContainsKey(id));
+                var previous = new Dictionary<int, Warpzone>(_zones);
                 _zones.Clear();
                 Manager = new WarpzoneManager();
                 foreach (var id in _pending.Keys)
-                    _zones.Add(id, Manager.Add(new Warpzone { Trigger = new Entity { Model = "*" + id, Solid = Solid.Trigger } }));
+                {
+                    bool gun = (id & GunBit) != 0;
+                    _zones.Add(id, Manager.Add(previous.GetValueOrDefault(id) ?? new Warpzone
+                    {
+                        IsGunPortal = gun, IsInPortal = gun && (id & 1) == 0,
+                        Trigger = new Entity { Model = gun ? "" : "*" + id, Solid = Solid.Trigger }
+                    }));
+                }
             }
 
             foreach (var z in _pending.Values)

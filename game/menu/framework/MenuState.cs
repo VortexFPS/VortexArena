@@ -131,7 +131,7 @@ public static class MenuState
         // self-quit through the normal Shell teardown), --no-save-config = the explicit opt-out.
         foreach (string a in OS.GetCmdlineArgs())
         {
-            if (a is "--no-save-config" or "--quit-after-seconds" or "--camera-trace" or "--screenshot")
+            if (a is "--no-save-config" or "--quit-after-seconds" or "--camera-trace" or "--screenshot" or "--menu-script")
             {
                 ConfigSaveSuppressedBy = a;
                 VortexArena.Common.Diagnostics.Log.Info(
@@ -323,6 +323,7 @@ public static class MenuState
             }
         if (!freshCvars)
             LoadUserConfig();
+        SeedGamepadBinds();
 
         // --- i18n: load the active language's gettext catalog so the menu builds translated (menu.qc m_init +
         //     the engine's PRVM_PO_Load at progs load). prvm_language defaults to "en" (xonotic-client.cfg:91);
@@ -422,6 +423,26 @@ public static class MenuState
         {
             BindInput.SeedFromActions(KeyBindings.Defaults);
         }
+    }
+
+    /// <summary>
+    /// Give a config from before the gamepad could be bound the default gamepad binds, once. A saved config starts with
+    /// <c>unbindall</c>, so it would never get them. Only buttons the player has not bound are touched, and once this
+    /// has run a button they cleared stays cleared.
+    /// </summary>
+    private static void SeedGamepadBinds()
+    {
+        const string done = "_cl_gamepad_binds";
+        if (_vfs is null || _cvars is null || _cvars.GetFloat(done) != 0f) return;
+        var scratch = new ConfigInterpreter(new CvarService(), p => _vfs.Exists(p) ? _vfs.ReadText(p) : null);
+        scratch.RegisterCommand("bind", argv =>
+        {
+            if (argv.Count >= 3 && VortexArena.Common.Input.GamepadKeys.Canonical(argv[1]) is { } key)
+                VortexArena.Engine.Console.BindTable.BindIfFree(key, argv[2]);
+        });
+        scratch.ExecuteFile("vortex-binds.cfg");
+        _cvars.Set(done, "1");
+        _cvars.MarkArchived(done);
     }
 
     /// <summary>

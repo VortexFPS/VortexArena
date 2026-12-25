@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Engine.Collision;
@@ -57,14 +59,38 @@ public static class VmapCollisionBuilder
                 claimedPatches.Add(id);
         }
 
-        foreach (VmapBrush brush in doc.Brushes)
+        var candidateBrushes = new List<VmapBrush>(doc.Brushes.Count);
+        for (int i = 0; i < doc.Brushes.Count; i++)
         {
+            VmapBrush brush = doc.Brushes[i];
             if (claimedBrushes.Contains(brush.Id))
                 continue;
             if (hasDropped && brush.SubmodelIndex != 0 && droppedSubmodels!.Contains(brush.SubmodelIndex))
                 continue;
-            if (TryBuildBrush(brush, out Brush? built))
-                world.AddBrush(built!);
+            candidateBrushes.Add(brush);
+        }
+
+        if (candidateBrushes.Count >= 128)
+        {
+            var builtArr = new Brush?[candidateBrushes.Count];
+            var opts = new System.Threading.Tasks.ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount, 8)),
+            };
+            System.Threading.Tasks.Parallel.For(0, candidateBrushes.Count, opts, i =>
+            {
+                if (TryBuildBrush(candidateBrushes[i], out Brush? b))
+                    builtArr[i] = b;
+            });
+            for (int i = 0; i < builtArr.Length; i++)
+                if (builtArr[i] is { } b)
+                    world.AddBrush(b);
+        }
+        else
+        {
+            for (int i = 0; i < candidateBrushes.Count; i++)
+                if (TryBuildBrush(candidateBrushes[i], out Brush? built))
+                    world.AddBrush(built!);
         }
 
         foreach (VmapPatch patch in doc.Patches)
@@ -131,6 +157,7 @@ public static class VmapCollisionBuilder
             }
 
             var brushes = new List<Brush>(e.BrushIds.Count);
+            var surfaces = new List<ModelSurface>();
             Vector3 mins = new(float.MaxValue), maxs = new(float.MinValue);
             bool any = false;
 
@@ -143,6 +170,7 @@ public static class VmapCollisionBuilder
                     continue;
                 if (!TryBuildBrush(vb, out Brush? built))
                     continue;
+                AppendSurfaces(vb, surfaces);
                 brushes.Add(built!);
                 mins = Vector3.Min(mins, built!.Mins);
                 maxs = Vector3.Max(maxs, built.Maxs);
@@ -151,10 +179,10 @@ public static class VmapCollisionBuilder
 
             foreach (int id in e.PatchIds)
             {
-                VmapPatch? patch = doc.Patches.FirstOrDefault(p => p.Id == id);
+                VmapPatch? patch = doc.FindPatch(id);
                 if (patch is null)
                     continue;
-                foreach (Brush slab in BuildPatchBrushes(patch))
+                foreach (Brush slab in GetOrBuildPatchBrushes(patch))
                 {
                     brushes.Add(slab);
                     mins = Vector3.Min(mins, slab.Mins);
@@ -186,10 +214,42 @@ public static class VmapCollisionBuilder
                 nextModelIndex++;
             }
 
-            submodels.Add(new BspCollisionBuilder.Submodel(name, mins, maxs, brushes.ToArray()));
+            submodels.Add(new BspCollisionBuilder.Submodel(name, mins, maxs, brushes.ToArray()) { Surfaces = surfaces });
         }
 
         return new BspCollisionBuilder.Result { World = world, Submodels = submodels };
+    }
+
+    /// <summary>
+    /// The drawn faces of an inline model's brush. A <c>trigger_warpzone</c> finds its plane from these; without them
+    /// it cannot, and the warpzone never opens.
+    /// </summary>
+    private static void AppendSurfaces(VmapBrush brush, List<ModelSurface> surfaces)
+    {
+        Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+        for (int f = 0; f < windings.Length; f++)
+        {
+            VmapFace face = brush.Faces[f];
+            Vector3[] points = windings[f];
+            if (points.Length < 3 || (face.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) != 0
+                || VmapBrush.IsToolMaterial(face.Material))
+                continue;
+
+            VmapTexProjection projection = face.Projection.IsValid
+                ? face.Projection : VmapTexProjection.AxialFor(face.Plane.Normal);
+            var triangles = new int[(points.Length - 2) * 3];
+            for (int t = 0; t < points.Length - 2; t++)
+                (triangles[t * 3], triangles[t * 3 + 1], triangles[t * 3 + 2]) = (0, t + 1, t + 2);
+            surfaces.Add(new ModelSurface
+            {
+                Points = points,
+                Normals = Enumerable.Repeat(face.Plane.Normal, points.Length).ToArray(),
+                TexCoords = points.Select(projection.Evaluate).ToArray(),
+                Triangles = triangles,
+                Texture = face.Material,
+                PlaneNormal = face.Plane.Normal,
+            });
+        }
     }
 
     /// <summary>Convenience mirror of <see cref="BspCollisionBuilder.BuildAndRegister"/>.</summary>
@@ -198,6 +258,261 @@ public static class VmapCollisionBuilder
         BspCollisionBuilder.Result r = Build(doc);
         BspCollisionBuilder.RegisterSubmodels(r.Submodels, models);
         return r.World;
+    }
+
+    /// <summary>
+    /// Time-sliced main-thread collector that harvests immutable cached <see cref="Brush"/> instances directly
+    /// from the live <see cref="VmapDocument"/> (hitting <see cref="s_brushCollisionCache"/> for unchanged
+    /// brushes with zero document cloning or hydration), then builds the <see cref="CollisionWorld"/> spatial
+    /// grid on a background worker thread. Avoids ~300 MB hydration GC storms on 75,000+ brush maps while
+    /// keeping <c>editor_playtest</c> swaps under a millisecond.
+    /// </summary>
+    public sealed class IncrementalSnapshot
+    {
+        private readonly VmapDocument _doc;
+        private readonly IReadOnlySet<int>? _droppedSubmodels;
+        private readonly bool _hasDropped;
+        private readonly HashSet<int> _claimedBrushes = new();
+        private readonly HashSet<int> _claimedPatches = new();
+        private readonly List<Brush> _staticBrushes;
+        private List<BspCollisionBuilder.Submodel>? _submodels;
+        private VmapBlockLayer? _blocksCopy;
+        private int _brushCursor;
+        private bool _completed;
+
+        public IncrementalSnapshot(VmapDocument doc, IReadOnlySet<int>? droppedSubmodels)
+        {
+            ArgumentNullException.ThrowIfNull(doc);
+            _doc = doc;
+            _droppedSubmodels = droppedSubmodels is { Count: > 0 } ? new HashSet<int>(droppedSubmodels) : null;
+            _hasDropped = _droppedSubmodels is not null;
+            _staticBrushes = new List<Brush>(doc.Brushes.Count);
+
+            foreach (VmapEntity e in doc.Entities)
+            {
+                if (!e.IsBrushEntity)
+                    continue;
+                foreach (int id in e.BrushIds)
+                    _claimedBrushes.Add(id);
+                foreach (int id in e.PatchIds)
+                    _claimedPatches.Add(id);
+            }
+        }
+
+        public VmapDocument Document => _doc;
+        public bool IsCompleted => _completed;
+
+        /// <summary>
+        /// Advance collection by up to <paramref name="brushBudget"/> brushes on the main thread.
+        /// Returns <c>true</c> once ready to call <see cref="BuildResultOffThread"/> on a worker thread.
+        /// </summary>
+        public bool Step(int brushBudget = 4096)
+        {
+            if (_completed)
+                return true;
+
+            int budget = Math.Max(256, brushBudget);
+            List<VmapBrush> docBrushes = _doc.Brushes;
+            int total = docBrushes.Count;
+            int end = Math.Min(total, _brushCursor + budget);
+
+            for (int i = _brushCursor; i < end; i++)
+            {
+                VmapBrush brush = docBrushes[i];
+                if (_claimedBrushes.Contains(brush.Id))
+                    continue;
+                if (_hasDropped && brush.SubmodelIndex != 0 && _droppedSubmodels!.Contains(brush.SubmodelIndex))
+                    continue;
+                if (TryBuildBrush(brush, out Brush? built) && built is not null)
+                    _staticBrushes.Add(built);
+            }
+
+            _brushCursor = end;
+            if (_brushCursor < total)
+                return false;
+
+            // Static patches (cached per patch signature).
+            foreach (VmapPatch patch in _doc.Patches)
+            {
+                if (_claimedPatches.Contains(patch.Id))
+                    continue;
+                AppendPatchBrushes(patch, _staticBrushes.Add);
+            }
+
+            // Brush entity submodels (also updates any missing "*N" model keys on the main thread).
+            var submodels = new List<BspCollisionBuilder.Submodel>();
+            var takenModelNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (VmapEntity e in _doc.Entities)
+                if (e.IsBrushEntity && e.Fields.TryGetValue("model", out string? held) && held.StartsWith('*'))
+                    takenModelNames.Add(held);
+
+            int nextModelIndex = 1;
+            foreach (VmapEntity e in _doc.Entities)
+            {
+                if (!e.IsBrushEntity)
+                    continue;
+                if (_hasDropped
+                    && e.Fields.TryGetValue("model", out string? modelVal)
+                    && modelVal.Length > 1 && modelVal[0] == '*'
+                    && int.TryParse(modelVal.AsSpan(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int smIdx)
+                    && _droppedSubmodels!.Contains(smIdx))
+                {
+                    continue;
+                }
+
+                var brushes = new List<Brush>(e.BrushIds.Count);
+                var surfaces = new List<ModelSurface>();
+                Vector3 mins = new(float.MaxValue), maxs = new(float.MinValue);
+                bool any = false;
+
+                foreach (int id in e.BrushIds)
+                {
+                    VmapBrush? vb = _doc.FindBrush(id);
+                    if (vb is null)
+                        continue;
+                    if (_hasDropped && vb.SubmodelIndex != 0 && _droppedSubmodels!.Contains(vb.SubmodelIndex))
+                        continue;
+                    if (!TryBuildBrush(vb, out Brush? built) || built is null)
+                        continue;
+                    AppendSurfaces(vb, surfaces);
+                    brushes.Add(built);
+                    mins = Vector3.Min(mins, built.Mins);
+                    maxs = Vector3.Max(maxs, built.Maxs);
+                    any = true;
+                }
+
+                foreach (int id in e.PatchIds)
+                {
+                    VmapPatch? patch = _doc.FindPatch(id);
+                    if (patch is null)
+                        continue;
+                    foreach (Brush slab in GetOrBuildPatchBrushes(patch))
+                    {
+                        brushes.Add(slab);
+                        mins = Vector3.Min(mins, slab.Mins);
+                        maxs = Vector3.Max(maxs, slab.Maxs);
+                        any = true;
+                    }
+                }
+
+                if (!any)
+                    mins = maxs = Vector3.Zero;
+
+                string name;
+                if (e.Fields.TryGetValue("model", out string? existing) && existing.StartsWith('*'))
+                {
+                    name = existing;
+                }
+                else
+                {
+                    while (takenModelNames.Contains($"*{nextModelIndex}"))
+                        nextModelIndex++;
+                    name = $"*{nextModelIndex}";
+                    takenModelNames.Add(name);
+                    e.Fields["model"] = name;
+                    nextModelIndex++;
+                }
+
+                submodels.Add(new BspCollisionBuilder.Submodel(name, mins, maxs, brushes.ToArray()) { Surfaces = surfaces });
+            }
+
+            _submodels = submodels;
+            _blocksCopy = _doc.Blocks.TotalBlockCount > 0 ? _doc.Blocks.Clone() : null;
+            CapturedBlockVersion = _doc.Blocks.BlockVersion;
+            CapturedBlockSize = _doc.Blocks.BlockSize;
+            CapturedBlockChunkStamps = new Dictionary<ChunkCoord, ulong>(_doc.Blocks.Chunks.Count);
+            foreach (KeyValuePair<ChunkCoord, VmapBlockChunk> kv in _doc.Blocks.Chunks)
+                CapturedBlockChunkStamps[kv.Key] = kv.Value.ChunkStamp;
+            _completed = true;
+            return true;
+        }
+
+        public uint CapturedBlockVersion { get; private set; }
+        public int CapturedBlockSize { get; private set; } = VmapBlockLayer.DefaultBlockSize;
+        public Dictionary<ChunkCoord, ulong>? CapturedBlockChunkStamps { get; private set; }
+
+        /// <summary>Assemble the <see cref="CollisionWorld"/> spatial grid on a worker thread (touches no live document objects).</summary>
+        public BspCollisionBuilder.Result BuildResultOffThread()
+        {
+            if (!_completed || _submodels is null)
+                throw new InvalidOperationException("IncrementalSnapshot must finish Step() before BuildResultOffThread().");
+
+            var world = new CollisionWorld();
+            for (int i = 0; i < _staticBrushes.Count; i++)
+                world.AddBrush(_staticBrushes[i]);
+            world.BuildGrid();
+
+            if (_blocksCopy is { TotalBlockCount: > 0 } blocks)
+            {
+                float chunkWorldSize = VmapBlockLayer.ChunkSize * (float)blocks.BlockSize;
+                var sortedChunks = new List<ChunkCoord>(blocks.Chunks.Keys);
+                sortedChunks.Sort();
+                for (int i = 0; i < sortedChunks.Count; i++)
+                {
+                    ChunkCoord coord = sortedChunks[i];
+                    List<Brush> chunkBrushes = VmapBlockCollision.BuildChunkBrushes(blocks, coord);
+                    if (chunkBrushes.Count > 0)
+                        world.SetChunkBrushes(coord.Cx, coord.Cy, coord.Cz, chunkWorldSize, chunkBrushes.ToArray());
+                }
+            }
+
+            return new BspCollisionBuilder.Result { World = world, Submodels = _submodels };
+        }
+    }
+
+    private sealed class CachedCollisionBrush
+    {
+        public ulong Sig;
+        public bool Valid;
+        public Brush? Brush;
+    }
+
+    private sealed class CachedPatchCollision
+    {
+        public ulong Sig;
+        public Brush[] Brushes = Array.Empty<Brush>();
+    }
+
+    private static readonly ConditionalWeakTable<VmapBrush, CachedCollisionBrush> s_brushCollisionCache = new();
+    private static readonly ConditionalWeakTable<VmapPatch, CachedPatchCollision> s_patchCollisionCache = new();
+
+    private static ulong ComputeCollisionBrushSig(VmapBrush brush)
+    {
+        ulong h = 14695981039346656037UL;
+        h = (h ^ (ulong)(uint)brush.Faces.Count) * 1099511628211UL;
+        h = (h ^ (ulong)(uint)brush.ContentFlags) * 1099511628211UL;
+        for (int i = 0; i < brush.Faces.Count; i++)
+        {
+            VmapFace f = brush.Faces[i];
+            VmapPlane p = f.Plane;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.X)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Y)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Normal.Z)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(p.Dist)) * 1099511628211UL;
+            h = (h ^ (ulong)(uint)f.SurfaceFlags) * 1099511628211UL;
+            if (!string.IsNullOrEmpty(f.Material))
+                h = (h ^ (ulong)(uint)StringComparer.Ordinal.GetHashCode(f.Material)) * 1099511628211UL;
+        }
+        return h;
+    }
+
+    private static ulong ComputeCollisionPatchSig(VmapPatch patch)
+    {
+        ulong h = 14695981039346656037UL;
+        h = (h ^ (ulong)(uint)patch.Width) * 1099511628211UL;
+        h = (h ^ (ulong)(uint)patch.Height) * 1099511628211UL;
+        h = (h ^ (ulong)(uint)patch.ContentFlags) * 1099511628211UL;
+        h = (h ^ (ulong)(uint)patch.SurfaceFlags) * 1099511628211UL;
+        if (!string.IsNullOrEmpty(patch.Material))
+            h = (h ^ (ulong)(uint)StringComparer.Ordinal.GetHashCode(patch.Material)) * 1099511628211UL;
+        for (int i = 0; i < patch.Controls.Count; i++)
+        {
+            Vector3 c = patch.Controls[i];
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(c.X)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(c.Y)) * 1099511628211UL;
+            h = (h ^ (uint)BitConverter.SingleToInt32Bits(c.Z)) * 1099511628211UL;
+        }
+        return h;
     }
 
     /// <summary>
@@ -213,6 +528,14 @@ public static class VmapCollisionBuilder
         if (brush.Faces.Count < 4)
             return false;
 
+        ulong sig = ComputeCollisionBrushSig(brush);
+        if (s_brushCollisionCache.TryGetValue(brush, out CachedCollisionBrush? cached) && cached.Sig == sig)
+        {
+            result = cached.Brush;
+            return cached.Valid;
+        }
+
+        // A new brush has no contents yet and is solid. One that the compiler left without any has VmapBrush.NoContents.
         int contents = SuperContents.FromQ3Native(brush.ContentFlags != 0 ? brush.ContentFlags : Q3Contents.Solid);
 
         // The brush-wide texture (DP colbrushf_t.texture->name) is what world.qc compares to "common/caulk";
@@ -235,11 +558,36 @@ public static class VmapCollisionBuilder
 
         Vector3[] points = VmapWinding.BrushPoints(brush);
         if (points.Length < 4)
+        {
+            s_brushCollisionCache.AddOrUpdate(brush, new CachedCollisionBrush { Sig = sig, Valid = false, Brush = null });
             return false; // degenerate / open plane set
+        }
 
-        Vector3[] edgeDirs = ComputeEdgeDirs(sides);
+        Vector3[] edgeDirs = IsExactAxialBox(sides) ? s_axialEdgeDirs : ComputeEdgeDirs(sides);
         result = new Brush(sides, points, edgeDirs, contents, surfaceFlags, isAabb: false, texture: brushTexture);
+        s_brushCollisionCache.AddOrUpdate(brush, new CachedCollisionBrush { Sig = sig, Valid = true, Brush = result });
         return true;
+    }
+
+    private static readonly Vector3[] s_axialEdgeDirs = { Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ };
+
+    private static bool IsExactAxialBox(BrushPlane[] sides)
+    {
+        if (sides.Length != 6)
+            return false;
+        int mask = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            Vector3 n = sides[i].Normal;
+            if (n.X == 1f && n.Y == 0f && n.Z == 0f)       mask |= 1;
+            else if (n.X == -1f && n.Y == 0f && n.Z == 0f) mask |= 2;
+            else if (n.X == 0f && n.Y == 1f && n.Z == 0f)  mask |= 4;
+            else if (n.X == 0f && n.Y == -1f && n.Z == 0f) mask |= 8;
+            else if (n.X == 0f && n.Y == 0f && n.Z == 1f)  mask |= 16;
+            else if (n.X == 0f && n.Y == 0f && n.Z == -1f) mask |= 32;
+            else return false;
+        }
+        return mask == 63;
     }
 
     /// <summary>
@@ -278,10 +626,25 @@ public static class VmapCollisionBuilder
     //  (the same technique BspCollisionBuilder uses; without it patch floors and grates are intangible).
     // =============================================================================================
 
-    private static void AppendPatchBrushes(VmapPatch patch, Action<Brush> sink)
+    public static void AppendPatchBrushes(VmapPatch patch, Action<Brush> sink)
     {
-        foreach (Brush b in BuildPatchBrushes(patch))
+        foreach (Brush b in GetOrBuildPatchBrushes(patch))
             sink(b);
+    }
+
+    private static Brush[] GetOrBuildPatchBrushes(VmapPatch patch)
+    {
+        if (!patch.IsValid || (patch.SurfaceFlags & Q3SurfaceFlags.NonSolid) != 0)
+            return Array.Empty<Brush>();
+        ulong sig = ComputeCollisionPatchSig(patch);
+        if (s_patchCollisionCache.TryGetValue(patch, out CachedPatchCollision? cached) && cached.Sig == sig)
+            return cached.Brushes;
+        var built = new List<Brush>();
+        foreach (Brush b in BuildPatchBrushes(patch))
+            built.Add(b);
+        Brush[] arr = built.Count == 0 ? Array.Empty<Brush>() : built.ToArray();
+        s_patchCollisionCache.AddOrUpdate(patch, new CachedPatchCollision { Sig = sig, Brushes = arr });
+        return arr;
     }
 
     private static IEnumerable<Brush> BuildPatchBrushes(VmapPatch patch)

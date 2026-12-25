@@ -165,6 +165,28 @@ public partial class ClientWorld
 
     private int _dpMuteCvarVer = int.MinValue;
     private int _dpMuteIdle = 1;
+    private bool _dpWindowFocused = true;
+    private bool _dpWindowMinimized;
+
+    /// <summary>Event-driven window focus/minimize tracking so <see cref="DpFrame"/> never calls synchronous
+    /// X11 roundtrips (<c>Window.HasFocus</c>/<c>Window.Mode</c>) during gameplay (which stalled 14-31 ms).</summary>
+    public override void _Notification(int what)
+    {
+        if (what == NotificationWMWindowFocusOut || what == NotificationApplicationFocusOut)
+        {
+            _dpWindowFocused = false;
+        }
+        else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
+        {
+            _dpWindowFocused = true;
+            _dpWindowMinimized = false;
+        }
+        else if (what == NotificationWMSizeChanged)
+        {
+            if (GetWindow() is { } w)
+                _dpWindowMinimized = w.Mode == Window.ModeEnum.Minimized;
+        }
+    }
 
     // S_Update, once a frame.
     private void DpFrame(float delta)
@@ -183,9 +205,10 @@ public partial class ClientWorld
             _dpMuteIdle = (int)CvarF("snd_mutewhenidle", 1f);
         }
         int idle = _dpMuteIdle;
-        Window? window = GetWindow();
-        audio.Blocked = !s_dpNoIdleMute && window is not null
-            && ((idle == 1 && !window.HasFocus()) || (idle == 2 && window.Mode == Window.ModeEnum.Minimized));
+        if (!s_dpNoIdleMute && (idle == 1 || idle == 2))
+            audio.Blocked = (idle == 1 && !_dpWindowFocused) || (idle == 2 && _dpWindowMinimized);
+        else
+            audio.Blocked = false;
         audio.GameFrame = Godot.Engine.GetProcessFrames();
         sound.Settings = DpNative.Settings;
         sound.World = _dpWorld;
@@ -193,8 +216,13 @@ public partial class ClientWorld
         DpListener listener = DpListenerNow();
         // cl.view_underwater (view.c V_CalcViewBlend): "CL_PointSuperContents(vieworigin) & SUPERCONTENTS_LIQUIDSMASK",
         // the contents of the point the view is drawn from - water, slime or lava. It drives snd_waterfx.
-        bool underwater = Api.Services is not null
-            && (Api.Trace.PointContents(listener.Origin) & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
+        // Use the lock-free static-world twin on threaded listen servers so audio never waits 2 ms on the sim gate.
+        int listenerContents = Api.Services is null
+            ? 0
+            : Api.Trace is VortexArena.Engine.Collision.BoundedGateTracer bgt
+                ? bgt.PointContentsWorldOnly(listener.Origin)
+                : Api.Trace.PointContents(listener.Origin);
+        bool underwater = (listenerContents & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
         sound.Update(listener, Math.Clamp(delta, 0f, 0.25f), underwater);
 
         // A loop its emitter stopped refreshing ends (the keep-alive of the native netcode, as before).

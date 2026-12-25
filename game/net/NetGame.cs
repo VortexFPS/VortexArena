@@ -2690,6 +2690,8 @@ public sealed partial class NetGame : Node3D
             _client.OnslaughtDestructionChanged += OnOnslaughtDestructionChanged;
             _client.SoundReceived += OnSoundReceived;
             _client.SoundPrecacheReceived += _render.PrecacheSound;
+            _client.EditorSnapshotReceived += OnEditorSnapshotReceived;
+            _client.EditorOpReceived += OnEditorOpReceived;
 
             // Looping positional sounds (Arc beam, vehicle engines) follow their emitter each frame: resolve a
             // net id → its live origin (the local player from prediction, remotes from their interpolated pose).
@@ -4983,6 +4985,8 @@ public sealed partial class NetGame : Node3D
             _client.OnslaughtRadarRequested -= ToggleClickRadar;
             _client.SoundReceived -= OnSoundReceived;
             _client.SoundPrecacheReceived -= _render.PrecacheSound;
+            _client.EditorSnapshotReceived -= OnEditorSnapshotReceived;
+            _client.EditorOpReceived -= OnEditorOpReceived;
             _client.NotificationReceived -= OnNotificationReceived;
             _client.MinigameStateReceived -= OnMinigameStateReceived;
             _client.PrintReceived -= OnServerPrintForMinigame;
@@ -7951,6 +7955,7 @@ public sealed partial class NetGame : Node3D
             // (E6) Apply what other mappers submitted. Here, on the main thread, because this is where the
             // document is written from — the packet thread only queues.
             DrainEditorOps();
+            PumpEditorSnapshotHandshakes();
 
             // Session opens with the GAMETYPE, not with the first free-fly frame: the world swap to the
             // document happens before the player ever sees the compiled BSP, and playtest is in the
@@ -10461,6 +10466,21 @@ public sealed partial class NetGame : Node3D
     /// <summary>True once <see cref="WireEditorReplication"/> has run for the current session.</summary>
     private bool _editorReplicationWired;
 
+    /// <summary>Host-side in-flight background snapshot encode for a joining co-editor peer.</summary>
+    private sealed class PendingSnapshotEncode(int peerId, System.Threading.Tasks.Task<byte[]> task)
+    {
+        public readonly int PeerId = peerId;
+        public readonly System.Threading.Tasks.Task<byte[]> Task = task;
+        public readonly List<string> TrailingOps = new();
+    }
+
+    private readonly List<PendingSnapshotEncode> _pendingSnapshotEncodes = new();
+    private byte[]? _pendingGuestSnapshot;
+    private bool _guestSnapshotReceived;
+    private ulong _guestSnapshotWaitStartMsec;
+    private readonly List<string> _queuedGuestEditorOps = new();
+    private const ulong GuestSnapshotGraceMs = 3000;
+
     /// <summary>
     /// True when this process owns the authoritative document — a listen host or a solo editing session.
     ///
@@ -10504,18 +10524,13 @@ public sealed partial class NetGame : Node3D
         }
 
         // A guest submits and waits. Nothing is applied locally, so there is no Applied hook here: the only
-        // thing that changes this document is an op arriving from the server.
+        // thing that changes this document is the host snapshot and ops arriving from the server.
         editor.OpSubmit = SubmitEditorOp;
-        if (_client is not null)
-            _client.EditorOpReceived += OnEditorOpReceived;
 
-        // The guest built its document by importing the same BSP, not by receiving the host's. That matches
-        // whenever the host is editing the compiled map, and does NOT when the host opened a saved .vmap — the
-        // ids would be numbered differently and every replicated op would land on the wrong brush. Said out
-        // loud because the failure is otherwise invisible until the geometry is already wrong.
-        VortexArena.Common.Diagnostics.Log.Info(
-            "editor: joined as a guest — edits are submitted to the server; "
-            + "the document is the locally imported map (no document handshake yet)");
+        VortexArena.Common.Diagnostics.Log.Info(_guestSnapshotReceived
+            ? "editor: joined as a guest — synced document snapshot from host; edits are submitted to the server"
+            : "editor: joined as a guest — edits are submitted to the server; "
+              + "using locally imported map (no host snapshot received)");
     }
 
     /// <summary>
@@ -10585,10 +10600,13 @@ public sealed partial class NetGame : Node3D
                 session.DecorRestored -= OnEditorDecorRestored;
             }
         }
-        if (_client is not null)
-            _client.EditorOpReceived -= OnEditorOpReceived;
         if (_serverWorld is not null)
             _serverWorld.Commands.EditorOps = null;
+        _pendingSnapshotEncodes.Clear();
+        _pendingGuestSnapshot = null;
+        _queuedGuestEditorOps.Clear();
+        _guestSnapshotReceived = false;
+        _guestSnapshotWaitStartMsec = 0;
     }
 
     /// <summary>Send an op that just changed the authoritative document out to every connected editor.</summary>
@@ -10626,12 +10644,144 @@ public sealed partial class NetGame : Node3D
         if (_server is not { } server)
             return;
 
+        // Record the op for any joining peer whose initial snapshot is currently compressing off-thread so
+        // it is sent right after the snapshot (while ServerNet holds AwaitingEditorSnapshot for that peer).
+        for (int i = 0; i < _pendingSnapshotEncodes.Count; i++)
+            _pendingSnapshotEncodes[i].TrailingOps.Add(line);
+
         object? gate = server.SimGate;
         if (gate is null)
             server.BroadcastEditorOp(line);
         else
             lock (gate)
                 server.BroadcastEditorOp(line);
+    }
+
+    /// <summary>
+    /// Host-side co-edit handshake: clone the live document on the main thread when a remote co-editor joins,
+    /// gzip-encode it on a background worker, and send the compressed snapshot plus any ops applied during
+    /// encoding atomically on the reliable channel.
+    /// </summary>
+    private void PumpEditorSnapshotHandshakes()
+    {
+        if (!IsEditorAuthority || _server is not { } server || _editor?.Session is not { } session)
+            return;
+
+        while (server.TryDequeueEditorSnapshotPeer(out int peerId))
+        {
+            VortexArena.Formats.Vmap.VmapDocument clone = session.Document.Clone();
+            System.Threading.Tasks.Task<byte[]> encodeTask = System.Threading.Tasks.Task.Run(
+                () => VortexArena.Formats.Vmap.VmapSnapshotWire.Encode(clone));
+            _pendingSnapshotEncodes.Add(new PendingSnapshotEncode(peerId, encodeTask));
+        }
+
+        for (int i = _pendingSnapshotEncodes.Count - 1; i >= 0; i--)
+        {
+            PendingSnapshotEncode entry = _pendingSnapshotEncodes[i];
+            if (!entry.Task.IsCompleted)
+                continue;
+            _pendingSnapshotEncodes.RemoveAt(i);
+
+            if (entry.Task.IsCompletedSuccessfully)
+            {
+                byte[] payload = entry.Task.Result;
+                bool sent = SendEditorSnapshotGated(server, entry.PeerId, payload, entry.TrailingOps);
+                if (sent)
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        $"editor: sent document snapshot to peer {entry.PeerId} ({payload.Length:N0} B compressed, " +
+                        $"{entry.TrailingOps.Count} trailing op(s))");
+            }
+            else
+            {
+                VortexArena.Common.Diagnostics.Log.Warn(
+                    $"editor: failed to encode document snapshot for peer {entry.PeerId}: " +
+                    $"{entry.Task.Exception?.GetBaseException().Message}");
+                ClearAwaitingEditorSnapshotGated(server, entry.PeerId);
+            }
+        }
+    }
+
+    private static bool SendEditorSnapshotGated(
+        ServerNet server, int peerId, byte[] compressedSnapshot, List<string> trailingOps)
+    {
+        object? gate = server.SimGate;
+        if (gate is null)
+            return server.SendEditorSnapshot(peerId, compressedSnapshot, trailingOps);
+        lock (gate)
+            return server.SendEditorSnapshot(peerId, compressedSnapshot, trailingOps);
+    }
+
+    private static void ClearAwaitingEditorSnapshotGated(ServerNet server, int peerId)
+    {
+        object? gate = server.SimGate;
+        if (gate is null)
+            server.ClearAwaitingEditorSnapshot(peerId);
+        else
+            lock (gate)
+                server.ClearAwaitingEditorSnapshot(peerId);
+    }
+
+    /// <summary>
+    /// Guest-side co-edit handshake: receive the host's compressed <see cref="VortexArena.Formats.Vmap.VmapDocument"/>
+    /// snapshot, either staging it for <see cref="EnsureEditorSession"/> or replacing a fallback session in place.
+    /// </summary>
+    private void OnEditorSnapshotReceived(byte[] compressed)
+    {
+        if (IsEditorAuthority)
+            return;
+
+        if (_editor?.Session is null)
+        {
+            _pendingGuestSnapshot = compressed;
+            return;
+        }
+
+        VortexArena.Formats.Vmap.VmapDocument? doc =
+            VortexArena.Formats.Vmap.VmapSnapshotWire.Decode(compressed, out string? error);
+        if (doc is null)
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: could not decode host document snapshot ({error})");
+            return;
+        }
+
+        ReplaceGuestEditorSession(doc);
+    }
+
+    private void ReplaceGuestEditorSession(VortexArena.Formats.Vmap.VmapDocument doc)
+    {
+        if (_editor is null)
+            return;
+
+        _guestSnapshotReceived = true;
+        _editor.OpenSession(doc);
+        _editorMapVersion = -1;
+        _editorMapModeKey = -1;
+        _editorMapGeometryVersion = -1;
+        _editorMapDocument = null;
+        _lastEditorBlendVersion = -1;
+        _editorCollisionVersion = -1;
+        ResetMapLighting();
+        CancelBackgroundWorldBuild();
+        Vmap.EditorWorldCollision.SeedBlockChunkVersions(
+            doc.Blocks, _syncedCollisionBlockChunks, out _syncedCollisionBlockSize);
+        _lastEditorBlockCollisionVersion = doc.Blocks.BlockVersion;
+        _editor.SetGametypeFilter(_gametype, _droppedSubmodels);
+        VortexArena.Common.Diagnostics.Log.Info(
+            $"editor: adopted host document snapshot ({doc.Brushes.Count} brushes, {doc.Patches.Count} patches, " +
+            $"{doc.Entities.Count} entities)");
+        DrainQueuedGuestEditorOps();
+        RefreshEditorWorld();
+    }
+
+    private void DrainQueuedGuestEditorOps()
+    {
+        if (_queuedGuestEditorOps.Count == 0 || _editor?.Session is null)
+            return;
+
+        string[] pending = _queuedGuestEditorOps.ToArray();
+        _queuedGuestEditorOps.Clear();
+        for (int i = 0; i < pending.Length; i++)
+            OnEditorOpReceived(pending[i]);
     }
 
     /// <summary>
@@ -10690,8 +10840,13 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void OnEditorOpReceived(string line)
     {
-        if (IsEditorAuthority || _editor?.Session is not { } session)
+        if (IsEditorAuthority)
             return;
+        if (_editor?.Session is not { } session)
+        {
+            _queuedGuestEditorOps.Add(line);
+            return;
+        }
 
         VortexArena.Formats.Vmap.IVmapOp? op =
             VortexArena.Formats.Vmap.VmapOpWire.Deserialize(line, session.Document);
@@ -10752,32 +10907,66 @@ public sealed partial class NetGame : Node3D
 
         try
         {
-            string? existing = Vmap.VmapService.FindPackage(_map);
-            VortexArena.Formats.Vmap.VmapDocument doc;
-            if (_preloadedEditorDoc is not null)
+            VortexArena.Formats.Vmap.VmapDocument? doc = null;
+            if (!IsEditorAuthority)
             {
-                // The listen host already imported the document at load (it is what collision was built
-                // from). The session MUST edit that same instance — a copy would let the render and the
-                // playtest collision drift apart.
-                doc = _preloadedEditorDoc;
+                byte[]? snapshotBytes = _pendingGuestSnapshot ?? _client?.TakePendingEditorSnapshot();
+                _pendingGuestSnapshot = null;
+                if (snapshotBytes is not null)
+                {
+                    doc = VortexArena.Formats.Vmap.VmapSnapshotWire.Decode(snapshotBytes, out string? error);
+                    if (doc is not null)
+                    {
+                        _guestSnapshotReceived = true;
+                        VortexArena.Common.Diagnostics.Log.Info(
+                            $"editor: received host document snapshot ({doc.Brushes.Count} brushes, " +
+                            $"{doc.Patches.Count} patches, {doc.Entities.Count} entities)");
+                    }
+                    else
+                    {
+                        VortexArena.Common.Diagnostics.Log.Warn(
+                            $"editor: could not decode host document snapshot ({error}); falling back to local map");
+                    }
+                }
+                else if (!_guestSnapshotReceived)
+                {
+                    ulong nowMs = Time.GetTicksMsec();
+                    if (_guestSnapshotWaitStartMsec == 0)
+                        _guestSnapshotWaitStartMsec = nowMs;
+                    // Give the host a short grace window to send its snapshot (and keep waiting while chunks
+                    // are actively streaming) so we don't waste seconds importing a stale local BSP first.
+                    if (_client?.IsReceivingEditorSnapshot == true || (nowMs - _guestSnapshotWaitStartMsec) < GuestSnapshotGraceMs)
+                        return;
+                }
             }
-            else if (existing is not null)
-            {
-                doc = VortexArena.Formats.Vmap.VmapPackage.Read(existing);
-                VortexArena.Common.Diagnostics.Log.Info($"editor: opened {existing}");
-            }
-            else if (_bsp is not null)
-            {
-                doc = VortexArena.Formats.Vmap.BspToVmap.Import(
-                    _bsp, _map, $"maps/{_map}.bsp", sourceHash: "", droppedSubmodels: _droppedSubmodels);
-                VortexArena.Common.Diagnostics.Log.Info(
-                    $"editor: imported {_map} from BSP ({doc.Brushes.Count} brushes) — vmap_import to keep it");
-                LogEditorFaceHistogram(doc);
 
-            }
-            else
+            if (doc is null)
             {
-                return;
+                string? existing = Vmap.VmapService.FindPackage(_map);
+                if (_preloadedEditorDoc is not null)
+                {
+                    // The listen host already imported the document at load (it is what collision was built
+                    // from). The session MUST edit that same instance — a copy would let the render and the
+                    // playtest collision drift apart.
+                    doc = _preloadedEditorDoc;
+                }
+                else if (existing is not null)
+                {
+                    doc = VortexArena.Formats.Vmap.VmapPackage.Read(existing);
+                    VortexArena.Common.Diagnostics.Log.Info($"editor: opened {existing}");
+                }
+                else if (_bsp is not null)
+                {
+                    doc = VortexArena.Formats.Vmap.BspToVmap.Import(
+                        _bsp, _map, $"maps/{_map}.bsp", sourceHash: "", droppedSubmodels: _droppedSubmodels);
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        $"editor: imported {_map} from BSP ({doc.Brushes.Count} brushes) — vmap_import to keep it");
+                    LogEditorFaceHistogram(doc);
+                }
+                else
+                {
+                    return;
+                }
             }
             _editor.OpenSession(doc);
             WireEditorReplication();
@@ -10795,6 +10984,7 @@ public sealed partial class NetGame : Node3D
             Menu.MenuState.Interp?.RegisterCommand("editor_rebake", CmdEditorRebake);
             Menu.MenuState.Interp?.RegisterCommand("editor_bake_atlas", CmdEditorBakeAtlas);
             RegisterEditorCommands();
+            DrainQueuedGuestEditorOps();
         }
         catch (Exception ex)
         {
@@ -16760,6 +16950,16 @@ public sealed partial class NetGame : Node3D
             if (TryLoadMapVmap(mapName, out VortexArena.Formats.Vmap.ResolvedMap resolvedVmap) is { } vmapDoc)
             {
                 LoadClientVmapFromServer(vmapDoc, resolvedVmap, gametype);
+                return;
+            }
+            if (string.Equals(gametype, "editor", StringComparison.OrdinalIgnoreCase))
+            {
+                // Host may be editing a saved or unsaved .vmap not installed on the guest: enter editor mode
+                // anyway so EnsureEditorNodes() runs and receives the host's document snapshot.
+                _clientMapLoaded = true;
+                _map = mapName;
+                _gametype = gametype;
+                GD.Print($"[NetGame] client: map '{mapName}' not installed locally — waiting for host editor snapshot.");
                 return;
             }
             GD.PrintErr($"[NetGame] client: server map '{mapName}' not found in the VFS — staying on the flat " +

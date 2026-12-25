@@ -232,6 +232,7 @@ public sealed class ServerNet : IDisposable
         public int NetId;               // the small stable entity id sent on the wire (not the raw ENet peer id)
         public Player? Player;          // null until the handshake completes
         public bool Accepted;
+        public bool AwaitingEditorSnapshot;
         public bool SentVisibleWaypoints;
         public uint WaypointSequence;
         // Session-owned and naturally ordered by effect index. Reused after each send.
@@ -1626,8 +1627,15 @@ public sealed class ServerNet : IDisposable
         _transport.Flush();
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentQueue<int> _pendingEditorSnapshotPeers = new();
+
+    /// <summary>Dequeue the next remote co-editor peer waiting for its initial <see cref="NetControl.EditorSnapshot"/>.</summary>
+    public bool TryDequeueEditorSnapshotPeer(out int peerId)
+        => _pendingEditorSnapshotPeers.TryDequeue(out peerId);
+
     /// <summary>
-    /// Broadcast one applied map-editor op to every accepted client (design doc §11.7, phase E6).
+    /// Broadcast one applied map-editor op to every accepted client that has already received its initial
+    /// document snapshot (design doc §11.7, phase E6).
     ///
     /// The line is the op as it was APPLIED, so a create carries the id the server assigned rather than a
     /// request for one — that is what keeps every peer's document numbered identically. Sent to the sender too:
@@ -1652,9 +1660,69 @@ public sealed class ServerNet : IDisposable
             _scratchWriter.WriteByte(at + len < wireLine.Length ? (byte)1 : (byte)0);   // more to come
             _scratchWriter.WriteString(wireLine.Substring(at, len));
             foreach (PeerState st in _peers.Values)
-                if (st.Accepted)
+                if (st.Accepted && !st.AwaitingEditorSnapshot)
                     SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
+    }
+
+    private void SendEditorOpToPeer(int peerId, string wireLine)
+    {
+        if (string.IsNullOrEmpty(wireLine))
+            return;
+
+        for (int at = 0; at < wireLine.Length; at += EditorOpChunkChars)
+        {
+            int len = Math.Min(EditorOpChunkChars, wireLine.Length - at);
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.EditorOp);
+            _scratchWriter.WriteByte(at + len < wireLine.Length ? (byte)1 : (byte)0);
+            _scratchWriter.WriteString(wireLine.Substring(at, len));
+            SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+    }
+
+    /// <summary>
+    /// Send a compressed <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/> document snapshot to one
+    /// joining co-editor peer, followed atomically by any <paramref name="trailingOps"/> applied while the
+    /// snapshot was encoding, then clear its <see cref="PeerState.AwaitingEditorSnapshot"/> gate so future
+    /// <see cref="BroadcastEditorOp"/> calls reach it normally.
+    /// </summary>
+    public bool SendEditorSnapshot(int peerId, byte[] compressedSnapshot, IReadOnlyList<string>? trailingOps = null)
+    {
+        if (compressedSnapshot is null || compressedSnapshot.Length == 0)
+            return false;
+        if (!_peers.TryGetValue(peerId, out PeerState? st) || !st.Accepted)
+            return false;
+
+        foreach ((byte flags, int totalBytes, ReadOnlyMemory<byte> chunk) in
+                 VortexArena.Formats.Vmap.VmapSnapshotWire.SplitChunks(compressedSnapshot))
+        {
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.EditorSnapshot);
+            _scratchWriter.WriteByte(flags);
+            if ((flags & VortexArena.Formats.Vmap.VmapSnapshotWire.FlagFirst) != 0)
+                _scratchWriter.WriteLong(totalBytes);
+            _scratchWriter.WriteUShort(chunk.Length);
+            _scratchWriter.WriteBytes(chunk.Span);
+            SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+
+        if (trailingOps is not null)
+        {
+            for (int i = 0; i < trailingOps.Count; i++)
+                SendEditorOpToPeer(peerId, trailingOps[i]);
+        }
+
+        st.AwaitingEditorSnapshot = false;
+        _transport.Flush();
+        return true;
+    }
+
+    /// <summary>Release a peer from <see cref="PeerState.AwaitingEditorSnapshot"/> if snapshot encoding failed.</summary>
+    public void ClearAwaitingEditorSnapshot(int peerId)
+    {
+        if (_peers.TryGetValue(peerId, out PeerState? st))
+            st.AwaitingEditorSnapshot = false;
     }
 
     /// <summary>
@@ -2542,6 +2610,11 @@ public sealed class ServerNet : IDisposable
         st.Player = info.Player;
         st.NetId = NetIdFor(info.Player);
         st.Accepted = true;
+        if (_world.GameType is EditorMode && peerId != NetTransport.LocalLoopbackPeerId)
+        {
+            st.AwaitingEditorSnapshot = true;
+            _pendingEditorSnapshotPeers.Enqueue(peerId);
+        }
         if (_world.Services.Cvars.GetString("sv_join_notices").Length > 0)
             st.JoinNoticeAt = _world.Time + 1f;
         _byPlayer[info.Player] = st;

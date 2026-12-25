@@ -677,4 +677,218 @@ public class VmapCoEditTests
         Assert.True(VmapWinding.TryGetBounds(doc.Brushes[0], out Vector3 back, out _));
         Assert.Equal(0f, back.Z, 3);
     }
+
+    // ---------------------------------------------------------------- join-time document snapshot handshake
+
+    [Fact]
+    public void VmapSnapshotWire_RoundTripsFullDocumentWithIdsDecorBlocksAndBlendMaps()
+    {
+        var doc = new VmapDocument();
+        doc.Manifest.Name = "custom_coedit_arena";
+        doc.Groups.Add(new VmapGroup { Id = 4, Name = "trims", Hidden = true });
+        var b1 = Box(new Vector3(0, 0, 0), new Vector3(64, 64, 64), id: 10);
+        b1.GroupId = 4;
+        var b2 = Box(new Vector3(128, 0, 0), new Vector3(192, 64, 64), id: 42);
+        doc.Brushes.Add(b1);
+        doc.Brushes.Add(b2);
+        doc.Patches.Add(FlatPatch(id: 7));
+
+        var world = new VmapEntity { Id = 1, ClassName = "worldspawn" };
+        world.Fields["classname"] = "worldspawn";
+        world.Fields["message"] = "Snapshot Handshake Arena";
+        var door = new VmapEntity { Id = 9, ClassName = "func_door" };
+        door.Fields["classname"] = "func_door";
+        door.BrushIds.Add(42);
+        doc.Entities.Add(world);
+        doc.Entities.Add(door);
+
+        var blend = new VmapBlendMap
+        {
+            Id = 5,
+            Width = 2,
+            Height = 2,
+            UnitsPerTexel = 8f,
+            Texels = new byte[] { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160 },
+        };
+        doc.BlendMaps.Add(blend);
+        b1.Faces[0].BlendMapId = 5;
+
+        ushort stone = doc.Blocks.InternMaterial("stone");
+        doc.Blocks.SetCell(1, 2, 3, new BlockCell(stone, BlockShape.Pillar, 1));
+
+        doc.Decor.Recipe.ThemeId = "brassworks";
+        doc.Decor.Recipe.Seed = 77;
+        doc.Decor.Recipe.PieceOverrides.Add(new DecorPieceOverride
+        {
+            PieceId = "room:6/trim/1",
+            Removed = true,
+        });
+        doc.Decor.Recipe.PlacedPieces.Add(new DecorPlacedPiece
+        {
+            Id = "hand:1",
+            KitId = "hanging_vines",
+            Position = new Vector3(32, 32, 48),
+            Normal = new Vector3(0, 0, -1),
+            YawDeg = 45f,
+            Scale = 1.25f,
+            Seed = 9,
+        });
+
+        byte[] encoded = VmapSnapshotWire.Encode(doc);
+        Assert.NotEmpty(encoded);
+
+        VmapDocument? decoded = VmapSnapshotWire.Decode(encoded, out string? error);
+        Assert.Null(error);
+        Assert.NotNull(decoded);
+
+        Assert.Equal("custom_coedit_arena", decoded!.Manifest.Name);
+        Assert.Equal(new[] { 10, 42 }, decoded.Brushes.Select(b => b.Id).ToArray());
+        Assert.Equal(43, decoded.NextBrushId());
+        Assert.Equal(4, decoded.FindBrush(10)!.GroupId);
+        Assert.Equal(5, decoded.FindBrush(10)!.Faces[0].BlendMapId);
+        Assert.Equal(7, Assert.Single(decoded.Patches).Id);
+        Assert.Equal(new[] { 1, 9 }, decoded.Entities.Select(e => e.Id).ToArray());
+        Assert.Equal("Snapshot Handshake Arena", decoded.Entities[0].Fields["message"]);
+        Assert.Equal(42, Assert.Single(decoded.Entities[1].BrushIds));
+        Assert.Equal("trims", Assert.Single(decoded.Groups).Name);
+        Assert.True(decoded.Groups[0].Hidden);
+        Assert.Equal(blend.Texels, Assert.Single(decoded.BlendMaps).Texels);
+        Assert.Equal("stone", decoded.Blocks.GetSnapshot(new BlockCoord(1, 2, 3)).Material);
+        Assert.Equal(BlockShape.Pillar, decoded.Blocks.GetCell(1, 2, 3).Shape);
+        Assert.Equal("brassworks", decoded.Decor.Recipe.ThemeId);
+        Assert.Equal(77, decoded.Decor.Recipe.Seed);
+        Assert.True(Assert.Single(decoded.Decor.Recipe.PieceOverrides).Removed);
+        Assert.Equal("hanging_vines", Assert.Single(decoded.Decor.Recipe.PlacedPieces).KitId);
+        Assert.Equal(1.25f, decoded.Decor.Recipe.PlacedPieces[0].Scale, 3);
+    }
+
+    [Fact]
+    public void VmapSnapshotWire_MultiChunkAndSingleChunkReassembly_Succeeds()
+    {
+        var doc = new VmapDocument();
+        for (int i = 1; i <= 25; i++)
+            doc.Brushes.Add(Box(new Vector3(i * 96, 0, 0), new Vector3(i * 96 + 64, 64, 64), id: i));
+
+        byte[] encoded = VmapSnapshotWire.Encode(doc);
+
+        // Multi-chunk transfer (force small chunk size so we exercise first, middle, and final frames).
+        var multi = new VmapSnapshotWire.Reassembler();
+        byte[]? completed = null;
+        int chunkCount = 0;
+        foreach ((byte flags, int total, ReadOnlyMemory<byte> chunk) in VmapSnapshotWire.SplitChunks(encoded, chunkBytes: 64))
+        {
+            chunkCount++;
+            Assert.True(multi.Feed(flags, total, chunk.Span, out completed, out string? feedError), feedError);
+            if ((flags & VmapSnapshotWire.FlagMore) != 0)
+            {
+                Assert.Null(completed);
+                Assert.True(multi.IsReceiving);
+            }
+        }
+        Assert.True(chunkCount >= 3, $"expected multi-chunk transfer, got {chunkCount} chunk(s)");
+        Assert.False(multi.IsReceiving);
+        Assert.Equal(encoded, completed);
+
+        VmapDocument? decoded = VmapSnapshotWire.Decode(completed!, out string? decodeError);
+        Assert.Null(decodeError);
+        Assert.Equal(25, decoded!.Brushes.Count);
+
+        // Single-chunk transfer (FlagFirst only, no FlagMore).
+        var single = new VmapSnapshotWire.Reassembler();
+        (byte singleFlags, int singleTotal, ReadOnlyMemory<byte> singleChunk) =
+            Assert.Single(VmapSnapshotWire.SplitChunks(encoded, chunkBytes: Math.Max(encoded.Length, 16)));
+        Assert.Equal(VmapSnapshotWire.FlagFirst, singleFlags);
+        Assert.True(single.Feed(singleFlags, singleTotal, singleChunk.Span, out byte[]? singleCompleted, out string? singleError), singleError);
+        Assert.False(single.IsReceiving);
+        Assert.Equal(encoded, singleCompleted);
+    }
+
+    [Fact]
+    public void VmapSnapshotWire_MalformedAndOversizedStreams_AreRejectedCleanly()
+    {
+        var r = new VmapSnapshotWire.Reassembler();
+
+        // Orphaned continuation chunk before any FlagFirst.
+        Assert.False(r.Feed(0, 0, new byte[] { 1, 2 }, out _, out string? err));
+        Assert.NotNull(err);
+        Assert.False(r.IsReceiving);
+
+        // Zero, negative, or oversized total size.
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, 0, new byte[] { 1 }, out _, out _));
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, -10, new byte[] { 1 }, out _, out _));
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, VmapSnapshotWire.MaxCompressedBytes + 1, new byte[] { 1 }, out _, out _));
+
+        // Empty chunk.
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, 4, ReadOnlySpan<byte>.Empty, out _, out _));
+
+        // Truncated stream (FlagMore cleared before declared total reached).
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, 10, new byte[] { 1, 2, 3 }, out _, out _));
+        Assert.False(r.IsReceiving);
+
+        // FlagMore still set after exact declared total received.
+        Assert.False(r.Feed((byte)(VmapSnapshotWire.FlagFirst | VmapSnapshotWire.FlagMore), 3, new byte[] { 1, 2, 3 }, out _, out _));
+        Assert.False(r.IsReceiving);
+
+        // Overflow past declared total on continuation chunk.
+        Assert.True(r.Feed((byte)(VmapSnapshotWire.FlagFirst | VmapSnapshotWire.FlagMore), 4, new byte[] { 1, 2 }, out _, out _));
+        Assert.False(r.Feed(0, 0, new byte[] { 3, 4, 5 }, out _, out _));
+        Assert.False(r.IsReceiving);
+
+        // Decode rejects empty and corrupt gzip payloads cleanly without throwing.
+        Assert.Null(VmapSnapshotWire.Decode(ReadOnlySpan<byte>.Empty, out string? emptyErr));
+        Assert.NotNull(emptyErr);
+        Assert.Null(VmapSnapshotWire.Decode(new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }, out string? corruptErr));
+        Assert.NotNull(corruptErr);
+    }
+
+    [Fact]
+    public void VmapSnapshotWire_MidSessionJoinWithTrailingOps_MatchesHostDocument()
+    {
+        // Simulate a host that already applied a style and converted a piece before a guest connects, then
+        // applies two more edits while the snapshot is encoding off-thread. The guest decodes the snapshot
+        // and replays the trailing ops: both documents must converge to identical IDs, bounds, and decor state.
+        VmapDocument host = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+        var hostSession = new VmapEditSession(host);
+        var hostServer = new VmapEditServer(hostSession);
+
+        var preJoinCreate = new CreateBoxBrushOp(new Vector3(128, 0, 0), new Vector3(192, 64, 64), "textures/test/wall");
+        Assert.Equal(VmapEditServer.Result.Applied, hostServer.Submit(1, preJoinCreate, out _));
+        var preJoinFreeze = new FreezeDecorPieceOp("room:6/trim/1", "trim", new AddObjectsOp(
+            [Box(new Vector3(256, 0, 0), new Vector3(272, 16, 64), id: 0)], [], []));
+        Assert.Equal(VmapEditServer.Result.Applied, hostServer.Submit(1, preJoinFreeze, out _));
+
+        // Capture snapshot at join time.
+        byte[] snapshotBytes = VmapSnapshotWire.Encode(host);
+
+        // Host performs concurrent edits while the snapshot encodes (recorded as trailingOps).
+        var trailingOps = new List<string>();
+        Assert.Equal(VmapEditServer.Result.Applied, hostServer.Submit(
+            1, new CreateBoxBrushOp(new Vector3(320, 0, 0), new Vector3(384, 64, 64), "textures/test/wall"), out string? echo1));
+        trailingOps.Add(echo1!);
+        Assert.Equal(VmapEditServer.Result.Applied, hostServer.Submit(
+            1, new TranslateBrushesOp(new[] { preJoinCreate.CreatedBrushId }, new Vector3(0, 32, 0)), out string? echo2));
+        trailingOps.Add(echo2!);
+
+        // Guest decodes snapshot and replays trailing ops in order.
+        VmapDocument guest = VmapSnapshotWire.Decode(snapshotBytes, out string? decodeErr)!;
+        Assert.Null(decodeErr);
+        Assert.NotNull(guest);
+        var guestSession = new VmapEditSession(guest);
+        foreach (string line in trailingOps)
+        {
+            IVmapOp? op = VmapOpWire.Deserialize(line, guest);
+            Assert.NotNull(op);
+            Assert.True(guestSession.Apply(op!));
+        }
+
+        Assert.Equal(host.Brushes.Select(b => b.Id).Order(), guest.Brushes.Select(b => b.Id).Order());
+        Assert.Equal(host.NextBrushId(), guest.NextBrushId());
+        Assert.True(VmapWinding.TryGetBounds(host.FindBrush(preJoinCreate.CreatedBrushId)!, out Vector3 hMin, out Vector3 hMax));
+        Assert.True(VmapWinding.TryGetBounds(guest.FindBrush(preJoinCreate.CreatedBrushId)!, out Vector3 gMin, out Vector3 gMax));
+        Assert.True((hMin - gMin).Length() < 1e-4f);
+        Assert.True((hMax - gMax).Length() < 1e-4f);
+        Assert.Equal(
+            host.Decor.Recipe.PieceOverrides.Select(o => (o.PieceId, o.Removed)),
+            guest.Decor.Recipe.PieceOverrides.Select(o => (o.PieceId, o.Removed)));
+    }
 }

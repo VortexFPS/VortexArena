@@ -376,4 +376,11 @@ public enum NetControl : byte
     /// <summary>Server → client (reliable): the weather, as a <c>WeatherOrder</c> on the server's clock. Sent on join
     /// and when the weather is changed. Clients work out every moment of a change or a cycle themselves.</summary>
     Weather = 40,
+
+    /// <summary>Server → joining co-editor (reliable, chunked): the host's current
+    /// <see cref="VortexArena.Formats.Vmap.VmapDocument"/> encoded via
+    /// <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/>. Sent once when a remote peer joins an editor
+    /// session so mid-session joiners and saved <c>.vmap</c> hosts start with matching document state and IDs
+    /// before subsequent <see cref="EditorOp"/> broadcasts apply.</summary>
+    EditorSnapshot = 41,
 }

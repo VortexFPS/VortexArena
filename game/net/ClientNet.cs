@@ -839,6 +839,7 @@ public sealed class ClientNet : IDisposable
                     Weather = weather;
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
+            case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
             case NetControl.ModFrame: HandleModFrame(data); break;
             case NetControl.JoinNotice:
                 if (Accepted && JoinNotice.Read(ref r) is { } notice)
@@ -1343,6 +1344,53 @@ public sealed class ClientNet : IDisposable
     /// validated it, so a line arriving here is an edit that HAPPENED, not one being proposed.
     /// </summary>
     public event Action<string>? EditorOpReceived;
+
+    /// <summary>
+    /// Raised with a complete compressed <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/> document
+    /// snapshot sent by an editor host when joining a co-editing session.
+    /// </summary>
+    public event Action<byte[]>? EditorSnapshotReceived;
+
+    private readonly VortexArena.Formats.Vmap.VmapSnapshotWire.Reassembler _editorSnapshot = new();
+    private byte[]? _pendingEditorSnapshot;
+
+    /// <summary>True while a multi-chunk <see cref="NetControl.EditorSnapshot"/> transfer is in flight.</summary>
+    public bool IsReceivingEditorSnapshot => _editorSnapshot.IsReceiving;
+
+    /// <summary>Take any snapshot that arrived before <see cref="EditorSnapshotReceived"/> was wired.</summary>
+    public byte[]? TakePendingEditorSnapshot()
+    {
+        byte[]? snap = _pendingEditorSnapshot;
+        _pendingEditorSnapshot = null;
+        return snap;
+    }
+
+    private void HandleEditorSnapshot(ref BitReader r)
+    {
+        byte flags = (byte)r.ReadByte();
+        int totalBytes = (flags & VortexArena.Formats.Vmap.VmapSnapshotWire.FlagFirst) != 0 ? r.ReadLong() : 0;
+        int chunkLen = r.ReadUShort();
+        ReadOnlySpan<byte> chunk = r.ReadBytes(chunkLen);
+        if (r.BadRead)
+        {
+            _editorSnapshot.Reset();
+            return;
+        }
+
+        if (!_editorSnapshot.Feed(flags, totalBytes, chunk, out byte[]? completed, out string? error))
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: dropped malformed host snapshot chunk ({error})");
+            return;
+        }
+
+        if (completed is null)
+            return;
+
+        if (EditorSnapshotReceived is { } handler)
+            handler(completed);
+        else
+            _pendingEditorSnapshot = completed;
+    }
 
     /// <summary>
     /// Longest op line we will reassemble. An op that large is not something a mapper produced, and without a

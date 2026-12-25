@@ -5,6 +5,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Gameplay.Prediction;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
+using VortexArena.Game.Client;
 using VortexArena.Net;
 
 namespace VortexArena.Game.Net;
@@ -214,8 +215,11 @@ public sealed partial class NetGame
             bool casing = effect.CasingOwner is not null;
             if (casing && (CvOr("cl_casings", 1f) == 0f || (int)CvOr("r_drawviewmodel", 1f) == 0))
                 continue;
-            OnEffectReceived(new ClientNet.EffectEvent(effect.Effect, effect.EffectName, effect.Origin, effect.Velocity,
-                effect.Count, effect.ColorMin, effect.ColorMax, firstPersonCasing: casing, arcPath: effect.ArcPath));
+            string name = effect.Effect?.Name ?? effect.EffectName;
+            if (!string.IsNullOrEmpty(name))
+                ShowEffect(new ClientNet.EffectEvent(effect.Effect, effect.EffectName, effect.Origin, effect.Velocity,
+                    effect.Count, effect.ColorMin, effect.ColorMax, firstPersonCasing: casing, arcPath: effect.ArcPath),
+                    name, MuzzleAnchors.Own);
         }
         foreach (PredictedShotOutput.Sound sound in output.Sounds)
             _render?.OnSound(sound.Sample, sound.Origin, sound.Volume, sound.Attenuation, (int)sound.Channel,
@@ -300,6 +304,8 @@ public sealed partial class NetGame
         }
         WeaponFlash flash = WeaponFlash.For(weapon, mode);
         _viewModel.Fire(flash.Effect, flash.Model);
+        if (_entityView is { ShowLocalBody: true } bodies && _client is { } client)
+            bodies.Flash(new MuzzleFlashSource(client.LocalNetId, weapon.RegistryId, mode));
     }
 
     /// <summary>

@@ -15,7 +15,7 @@ public sealed partial class NativeWeaponFx : Node3D
 {
     private enum Kind { Arc, Burst, Vortex, VortexHit, Crylink, Join, Link, Electro, Orb, Combo, Muzzle, Compression }
     private readonly record struct Shot(Kind Kind, Vector3 Start, Vector3 End, Color Tint,
-        float Born, float Duration, ArcPath? Path);
+        float Born, float Duration, ArcPath? Path, MuzzleHandle Muzzle);
     private readonly record struct Flight(PType Type, Vector3 Center, Vector3 Velocity, float Alpha);
     private readonly List<Shot> _shots = new(64);
     private readonly List<Flight> _flight = new(64);
@@ -26,8 +26,11 @@ public sealed partial class NativeWeaponFx : Node3D
     private static readonly Color Red = new(1, .035f, .092f);
     private float _clock;
 
+    /// <summary>The guns that flashes and Arc beams stay on.</summary>
+    internal MuzzleAnchors? Muzzles { get; set; }
+
     // Consume the matching native events here so the stock flash does not obscure the new impact.
-    internal bool Receive(string name, NVec3 from, NVec3 to, Color? tint, ArcPath? path)
+    internal bool Receive(string name, NVec3 from, NVec3 to, Color? tint, ArcPath? path, MuzzleHandle muzzle = default)
     {
         Kind kind;
         Color color;
@@ -81,7 +84,7 @@ public sealed partial class NativeWeaponFx : Node3D
         }
         if (!float.IsFinite(from.LengthSquared() + to.LengthSquared())) return true;
         if (from == to && kind is Kind.Arc or Kind.Burst or Kind.Vortex or Kind.Compression) return true;
-        var shot = new Shot(kind, Coords.ToGodot(from), Coords.ToGodot(to), color, _clock, duration, path);
+        var shot = new Shot(kind, Coords.ToGodot(from), Coords.ToGodot(to), color, _clock, duration, path, muzzle);
         if (path is not null)
         {
             // Refresh the existing channel even when several simulation ticks arrive together.
@@ -117,6 +120,7 @@ public sealed partial class NativeWeaponFx : Node3D
             Shot s = _shots[i];
             float age = _clock - s.Born;
             if (age >= s.Duration) { _shots.RemoveAt(i); continue; }
+            if (!s.Muzzle.IsNone && Follow(ref s)) _shots[i] = s;
             float fade = 1 - age / s.Duration;
             switch (s.Kind)
             {
@@ -137,6 +141,18 @@ public sealed partial class NativeWeaponFx : Node3D
         _clock += ClientRenderTime.ScaleDelta((float)delta);
     }
 
+    // A flash and the near end of an Arc beam stay on the drawn muzzle. Everything else keeps its place, as do these
+    // two once the gun is gone.
+    private bool Follow(ref Shot s)
+    {
+        if (s.Kind is not (Kind.Muzzle or Kind.Arc or Kind.Burst) || s.Path is { Section: > 0 }
+            || Muzzles is null || !Muzzles.TryGet(s.Muzzle, out MuzzlePose pose))
+            return false;
+        s = s with { Start = Coords.ToGodot(pose.Origin) };
+        if (s.Kind == Kind.Muzzle) s = s with { End = Coords.ToGodot(pose.Forward) * s.End.Length() };
+        return true;
+    }
+
     private static Vector3 Side(Vector3 n) =>
         n.Cross(MathF.Abs(n.Y) < .94f ? Vector3.Up : Vector3.Right).Normalized();
 
@@ -148,12 +164,14 @@ public sealed partial class NativeWeaponFx : Node3D
         float width = s.Kind == Kind.Burst ? 1.65f : 1;
         float phase = _clock * 28 + (s.Path?.Shooter ?? 0);
         Vector3 start = s.Start;
+        // The path bends from the drawn muzzle onto the server's, over its own length.
+        Vector3 shift = points is null ? default : start - Coords.ToGodot(points[0]);
         float distance = 0, nextLight = 108;
         Illuminate(s.Start, s.Tint, 192, 1.55f * fade);
         Illuminate(s.End.MoveToward(s.Start, 22), s.Tint, 250, 2.1f * fade);
         for (int i = 1; i <= segments; i++)
         {
-            Vector3 end = points is null ? s.End : Coords.ToGodot(points[i]);
+            Vector3 end = points is null ? s.End : Coords.ToGodot(points[i]) + shift * (1 - (float)i / segments);
             Vector3 d = end - start;
             float length = d.Length();
             if (length < .01f) continue;

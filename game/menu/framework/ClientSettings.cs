@@ -459,6 +459,9 @@ public static class ClientSettings
         // push them at once, for blaster and rocket jumps.
         c.Register("cl_predict_projectiles", "1");
         c.Register("cl_predict_push", "1");
+        c.Register("cl_weaponfx_attach", "1");           // flashes, smoke, beams and trails follow the drawn gun
+        c.Register("cl_weaponfx_inherit_velocity", "1"); // share of the shooter's speed that smoke and shells keep
+        c.Register("cl_weaponfx_trail_attach", "0.1");   // seconds a projectile's trail stays joined to the muzzle
         // Release +attack/+attack2 (until a physical re-press) when the server FORCE-switches a weapon that ran
         // DRY while the trigger is still down, so the switched-to weapon doesn't surprise-fire the moment it
         // raises. Port addition, default ON: Base's cl_unpress_attack_on_weapon_switch covers EVERY switch and

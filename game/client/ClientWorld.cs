@@ -479,6 +479,7 @@ public partial class ClientWorld : Node3D
         AddChild(weapons);
         Effects = new EffectSystem { Name = "Effects", WeaponsFx = weapons };
         AddChild(Effects);
+        Effects.Muzzles = Muzzles;
         // The host set Assets before AddChild (so before this _Ready), when Effects was still null; now that it
         // exists, push the particlefont/effectinfo loaders into it so the real sprites/decals are used.
         WireEffectAssets();
@@ -659,10 +660,15 @@ public partial class ClientWorld : Node3D
     //  Public API — called by the networking layer
     // =================================================================================================
 
-    /// <summary>A networked particle effect fired at a point (Send_Effect). Names are EFFECT_* or effectinfo.</summary>
-    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null, ArcPath? path = null)
+    /// <summary>The guns whose muzzles weapon effects start from and stay on. The host supplies their places.</summary>
+    public MuzzleAnchors Muzzles { get; } = new();
+
+    /// <summary>A networked particle effect fired at a point (Send_Effect). Names are EFFECT_* or effectinfo.
+    /// <paramref name="shooter"/> names the gun that made it, if one did (see <see cref="MuzzleAnchors"/>).</summary>
+    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null, ArcPath? path = null,
+        int shooter = MuzzleAnchors.Nobody)
     {
-        Effects.Spawn(name, origin, velocity, count, color, path);
+        Effects.SpawnAtMuzzle(shooter, name, origin, velocity, count, color, path);
     }
 
     /// <summary>Effect fired from a decoded <see cref="EffectRequest"/> (the wire form).</summary>
@@ -1578,11 +1584,15 @@ public partial class ClientWorld : Node3D
         } // cw.process
 
         // Pump DpFrame + ClientWorld's 17 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
-        // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
+        // FrameProfiler.TopLevelNodeScopes never double-counts them, in scene-tree order but for the projectiles.
         if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
+        // The view and every gun are in place by now, so the effects of this frame's shots can start at the muzzles.
+        Muzzles.Update(ClientRenderTime.ScaleDelta((float)delta));
+        Effects.FlushMuzzleSpawns();
+        // Before the particles' own step, as in DarkPlaces, so a trail is drawn right up to its projectile.
+        Projectiles.TickFrame(delta);
         Effects.TickFrame(delta);
         Effects.TickChildren(delta);
-        Projectiles.TickFrame(delta);
         Effects.WeaponsFx?.TickFrame(delta);
         Lasers.TickFrame(delta);
         _lightBudget.TickFrame(delta);

@@ -40,6 +40,8 @@ public sealed class ParticleSimRunner : IDisposable
     private float _time;
     private ParticleSim.UpdateSettings _settings;
     private Action? _afterUpdate;
+    private ParticleCarrier[] _carriers = [];
+    private int _carrierCount;
 
     private readonly struct SpawnRequest
     {
@@ -49,12 +51,15 @@ public sealed class ParticleSimRunner : IDisposable
         public readonly uint Tint;
         public readonly bool WantTrail;
         public readonly ParticleSim.SpawnSettings Settings;
+        public readonly ParticleTie Tie;
 
         public SpawnRequest(IReadOnlyList<ParticleEmitterInfo> blocks, float count, Vector3 originMins, Vector3 originMaxs,
-            Vector3 velocityMins, Vector3 velocityMaxs, uint tint, float fade, bool wantTrail, in ParticleSim.SpawnSettings settings)
+            Vector3 velocityMins, Vector3 velocityMaxs, uint tint, float fade, bool wantTrail, in ParticleSim.SpawnSettings settings,
+            in ParticleTie tie)
         {
             Blocks = blocks; Count = count; OriginMins = originMins; OriginMaxs = originMaxs;
             VelocityMins = velocityMins; VelocityMaxs = velocityMaxs; Tint = tint; Fade = fade; WantTrail = wantTrail; Settings = settings;
+            Tie = tie;
         }
     }
 
@@ -108,30 +113,39 @@ public sealed class ParticleSimRunner : IDisposable
     /// <see cref="ParticleSim.SpawnEffect(IReadOnlyList{ParticleEmitterInfo}, float, Vector3, Vector3, Vector3, Vector3, uint, float, bool)"/>,
     /// recorded for the worker (or applied now when not <see cref="Threaded"/>). The cvars are read here; the
     /// block list is kept by reference until the request is applied.
+    /// <para>A spawn with a <paramref name="tie"/> is always recorded, threaded or not: it takes its place from the
+    /// carriers that the next <see cref="Begin"/> brings.</para>
     /// </summary>
     public void Spawn(IReadOnlyList<ParticleEmitterInfo> blocks, float count, Vector3 originMins, Vector3 originMaxs,
-        Vector3 velocityMins, Vector3 velocityMaxs, uint tint = 0xFFFFFFFFu, float fade = 1f, bool wantTrail = false)
+        Vector3 velocityMins, Vector3 velocityMaxs, uint tint = 0xFFFFFFFFu, float fade = 1f, bool wantTrail = false,
+        in ParticleTie tie = default)
     {
         if (blocks is null || blocks.Count == 0) return;
         ParticleSim.SpawnSettings settings = _sim.ReadSpawnSettings();
-        if (!Threaded)
+        if (!Threaded && tie.Mode == ParticleTieMode.None)
         {
             _sim.SpawnEffect(blocks, count, originMins, originMaxs, velocityMins, velocityMaxs, tint, fade, wantTrail, settings);
             return;
         }
-        _pending.Add(new SpawnRequest(blocks, count, originMins, originMaxs, velocityMins, velocityMaxs, tint, fade, wantTrail, settings));
+        _pending.Add(new SpawnRequest(blocks, count, originMins, originMaxs, velocityMins, velocityMaxs, tint, fade, wantTrail, settings, tie));
     }
 
     /// <summary>
-    /// Starts, on the worker: the spawns recorded so far, in order; then <c>sim.Update(time, settings)</c>; then
+    /// Starts, on the worker: the move of the particles tied to <paramref name="carriers"/> (copied here); the
+    /// spawns recorded so far, in order; then <c>sim.Update(time, settings)</c>; then
     /// <paramref name="afterUpdate"/> (the owner's reading of the pool for drawing - it must touch nothing the
     /// owner's thread uses before Join). Joins a run still in flight first.
     /// </summary>
-    public void Begin(float time, in ParticleSim.UpdateSettings settings, Action? afterUpdate = null)
+    public void Begin(float time, in ParticleSim.UpdateSettings settings, Action? afterUpdate = null,
+        ReadOnlySpan<ParticleCarrier> carriers = default)
     {
         Join();
+        if (_carriers.Length < carriers.Length) Array.Resize(ref _carriers, carriers.Length);
+        carriers.CopyTo(_carriers);
+        _carrierCount = carriers.Length;
         if (!Threaded)
         {
+            _sim.MoveCarriers(_carriers.AsSpan(0, _carrierCount), time);
             Apply(_pending);
             _sim.Update(time, settings);
             afterUpdate?.Invoke();
@@ -195,7 +209,7 @@ public sealed class ParticleSimRunner : IDisposable
         for (int i = 0; i < requests.Count; i++)
         {
             SpawnRequest s = requests[i];
-            _sim.SpawnEffect(s.Blocks, s.Count, s.OriginMins, s.OriginMaxs, s.VelocityMins, s.VelocityMaxs, s.Tint, s.Fade, s.WantTrail, s.Settings);
+            _sim.SpawnEffect(s.Blocks, s.Count, s.OriginMins, s.OriginMaxs, s.VelocityMins, s.VelocityMaxs, s.Tint, s.Fade, s.WantTrail, s.Settings, s.Tie);
         }
         requests.Clear();
     }
@@ -209,6 +223,7 @@ public sealed class ParticleSimRunner : IDisposable
             if (_stop) return;
             try
             {
+                _sim.MoveCarriers(_carriers.AsSpan(0, _carrierCount), _time);
                 Apply(_working);
                 _sim.Update(_time, _settings);
                 _afterUpdate?.Invoke();

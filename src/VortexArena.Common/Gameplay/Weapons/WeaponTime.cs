@@ -52,6 +52,12 @@ namespace VortexArena.Common.Gameplay
         public const double MaxLead = 0.25;
 
         /// <summary>
+        /// Where a clock that ran past <see cref="MaxLead"/> is put. A server that cannot keep up leaves time out,
+        /// and a clock left right at the limit would be cut, and the client corrected, with nearly every packet.
+        /// </summary>
+        public const double LeadAfterCut = 0.15;
+
+        /// <summary>
         /// How far a weapon clock may fall behind before it is set to the server's time. Commands lost for good,
         /// time spent dead and the countdown before a match all leave it behind. It is moved all the way, since a
         /// clock held at the edge would be moved again by every hiccup, and the client corrected each time.
@@ -80,7 +86,7 @@ namespace VortexArena.Common.Gameplay
             }
             double clock = actor.WeaponClock + dt;
             if (serverTime is { } now)
-                clock = clock < now - MaxLag ? now : System.Math.Min(clock, now + MaxLead);
+                clock = clock < now - MaxLag ? now : clock > now + MaxLead ? now + LeadAfterCut : clock;
             actor.WeaponClock = clock;
             actor.WeaponFrameDt = dt;
         }

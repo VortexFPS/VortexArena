@@ -217,6 +217,9 @@ internal sealed class PredictedWeaponsRig
     /// </summary>
     public void Stall(double seconds, InputButtons buttons = 0) => Frame(buttons, stall: seconds);
 
+    /// <summary>The server's computer cannot keep up and leaves <paramref name="seconds"/> out of its own time.</summary>
+    public void ServerFallsBehind(double seconds) => _serverTimeOwed -= seconds;
+
     /// <summary>One rendered frame of the client, with the server ticks and packets that fall into it.</summary>
     public void Frame(InputButtons buttons = 0, int impulse = 0, float forward = 0f, double stall = 0)
     {

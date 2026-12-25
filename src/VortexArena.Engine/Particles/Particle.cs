@@ -57,4 +57,6 @@ public struct Particle
     public Vector3 LastTraced;     // where the budgeted bounce trace last CHECKED this particle (ParticleSim
                                    // trace ring): the next sweep resumes from here, so movement on skipped
                                    // frames still gets collision-checked (no tunnel between eligible frames)
+
+    public bool Tied;              // held by a gun's muzzle, or still carrying its velocity (ParticleSim.Ties)
 }

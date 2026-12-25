@@ -107,8 +107,16 @@ public sealed partial class ClientEntityView : Node
 
     internal void Flash(in MuzzleFlashSource source)
     {
-        if (source.ShooterId != _net.LocalNetId)
+        if (source.ShooterId != _net.LocalNetId || ShowLocalBody)
             _viewEntities.Flash(source);
+    }
+
+    /// <summary>Where the muzzle of this player's gun is drawn on their body. False while no gun is drawn there.</summary>
+    internal bool TryGetMuzzlePose(int id, out MuzzlePose pose)
+    {
+        NVec3 velocity = id == _net.LocalNetId ? _net.PredictedVelocity
+            : _net.TryGetRemoteState(id, out NetEntityState s) ? s.Velocity : default;
+        return _viewEntities.TryGetMuzzlePose(id, velocity, out pose);
     }
 
     internal Func<int, bool>? LocalBgmModel { get; set; }

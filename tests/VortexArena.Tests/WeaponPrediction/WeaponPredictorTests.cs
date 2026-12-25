@@ -175,6 +175,28 @@ public class WeaponPredictorTests
         Assert.Equal(left, Ammo(rig.Shooter));
     }
 
+    /// <summary>
+    /// A server that cannot keep up leaves time out, so the client's weapon clock reaches its limit. It must be set
+    /// right once and then left alone, not nudged again with every packet.
+    /// </summary>
+    [Fact]
+    public void A_Server_That_Falls_Behind_Corrects_The_Clock_Only_Now_And_Then()
+    {
+        var rig = new PredictedWeaponsRig { Latency = 0.1, Jitter = 0.01 };
+        rig.Arm("machinegun");
+        rig.Run(1.0, InputButtons.Attack2);
+        int before = rig.Client.Corrections;
+        for (int i = 0; i < 20; i++)
+        {
+            rig.ServerFallsBehind(0.03);
+            rig.Run(0.25, InputButtons.Attack2);
+        }
+        rig.Run(1.0, InputButtons.Attack2);
+        _out.WriteLine($"{rig.Client.Corrections - before} corrections for 20 delays");
+        Assert.InRange(rig.Client.Corrections - before, 1, 6);
+        Assert.Equal(Ammo(rig.Shooter), Ammo(rig.Client.Player), 6f);
+    }
+
     /// <summary>A client that claims more time than passed must not fire faster for it.</summary>
     [Fact]
     public void Counting_Time_Too_Fast_Gains_One_Head_Start_And_No_Fire_Rate()

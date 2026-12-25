@@ -5,6 +5,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Game.Client;
 using VortexArena.Engine.Simulation;
 using VortexArena.Net;
+using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Net;
 
@@ -87,6 +88,32 @@ public sealed class ViewEntityRenderer
 
         WeaponFlash flash = WeaponFlash.For(Weapons.ById(source.WeaponId), source.Mode);
         held.Flash.Play(socket, FlashModelFactory, flash.Model, firstPerson: false);
+    }
+
+    /// <summary>
+    /// Where the muzzle of the gun in this player's hands is drawn. False while the player shows none.
+    /// </summary>
+    public bool TryGetMuzzlePose(int playerId, NVec3 velocity, out MuzzlePose pose)
+    {
+        pose = default;
+        if (!_held.TryGetValue(playerId, out Held? held) || held.Muzzle is not { } socket
+            || !GodotObject.IsInstanceValid(socket) || !socket.IsVisibleInTree())
+            return false;
+        Transform3D muzzle = socket.GlobalTransform;
+        Vector3 grip = held.Holder.GlobalPosition;
+        // The model's own axes: +X forward, +Y up, -Z left.
+        Vector3 up = muzzle.Basis.Y.Normalized();
+        pose = new MuzzlePose
+        {
+            Origin = Coords.ToQuake(muzzle.Origin),
+            Forward = Coords.ToQuake(muzzle.Basis.X.Normalized()),
+            Left = Coords.ToQuake(-muzzle.Basis.Z.Normalized()),
+            Up = Coords.ToQuake(up),
+            Velocity = velocity,
+            Eject = Coords.ToQuake(grip.Lerp(muzzle.Origin, 0.35f) + up * 2f),
+            Gun = held.WeaponId,
+        };
+        return true;
     }
 
     /// <summary>

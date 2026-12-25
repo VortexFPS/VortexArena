@@ -314,9 +314,27 @@ public sealed partial class ParticleSim
         IReadOnlyList<ParticleEmitterInfo> blocks, float pcount,
         Vector3 originMins, Vector3 originMaxs,
         Vector3 velocityMins, Vector3 velocityMaxs,
-        uint tintRgba, float fade, bool wantTrail, in SpawnSettings settings)
+        uint tintRgba, float fade, bool wantTrail, in SpawnSettings settings) =>
+        SpawnEffect(blocks, pcount, originMins, originMaxs, velocityMins, velocityMaxs, tintRgba, fade, wantTrail, settings, default);
+
+    /// <summary>
+    /// The same spawn tied to a carrier (<see cref="MoveCarriers"/>). A burst takes its place and direction from
+    /// the muzzle; the origin and velocity given are then only for when the carrier is gone. The default
+    /// <paramref name="tie"/> is the plain spawn.
+    /// </summary>
+    public void SpawnEffect(
+        IReadOnlyList<ParticleEmitterInfo> blocks, float pcount,
+        Vector3 originMins, Vector3 originMaxs,
+        Vector3 velocityMins, Vector3 velocityMaxs,
+        uint tintRgba, float fade, bool wantTrail, in SpawnSettings settings, in ParticleTie tie)
     {
         if (blocks == null || blocks.Count == 0) return;
+        ParticleTieMode tieMode = TryCarrier(tie, out ParticleCarrier carrier) ? tie.Mode : ParticleTieMode.None;
+        if (tieMode == ParticleTieMode.Muzzle)
+        {
+            originMins = originMaxs = carrier.Origin;
+            velocityMins = velocityMaxs = carrier.Forward * velocityMins.Length();
+        }
         // DP gates cl_particles per block, AFTER the decal and beam branches (1702): a decal still marks the
         // wall with particles switched off.
         bool particlesOn = settings.Particles;
@@ -528,6 +546,9 @@ public sealed partial class ParticleSim
             if (info.ParticleAccumulator < 0) info.ParticleAccumulator = 0;
             if (info.ParticleAccumulator > 16384) info.ParticleAccumulator = 16384;
 
+            bool muzzleSmoke = tieMode == ParticleTieMode.Muzzle && IsMuzzleSmoke(info);
+            int number = 0;
+
             // drain whole particles (1754-1781).
             for (; info.ParticleAccumulator >= 1; info.ParticleAccumulator -= 1.0)
             {
@@ -580,7 +601,13 @@ public sealed partial class ParticleSim
                 // DP passes the effect CENTER as every burst particle's sortorigin (1773 first arg) — the
                 // whole burst sorts as one group and composites in pool/spawn order within it.
                 if (idx >= 0)
+                {
                     _pool[idx].SortOrg = center;
+                    if (tieMode == ParticleTieMode.Muzzle)
+                        TieToMuzzle(idx, tie, muzzleSmoke, number++);
+                    else if (tieMode == ParticleTieMode.Trail)
+                        TieToTrail(idx, tie, carrier, traillen > 0f ? number++ * trailstep / traillen : 0f);
+                }
 
                 // CL_ImmediateBloodStain (:935-956): up to TWO splats along the particle's velocity — the
                 // staintex mark with the COMPLEMENTED staincolor (1 − staincolor is the removal), and for
@@ -1075,6 +1102,7 @@ public sealed partial class ParticleSim
         Array.Clear(_pool, 0, _highWater);
         _highWater = 0;
         _freeParticle = 0;
+        _tiedCount = 0;
         LiveCount = 0;
         // Atlas changes can clear a live pool while the render clock keeps running.
         _updateTime = _currentTime;

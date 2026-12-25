@@ -54,9 +54,10 @@ public sealed class ParticleRouter
     /// Route one effectinfo-defined spawn. Returns true if a backend handled it (the caller must NOT also run
     /// the legacy GPU path); false if no backend is available (caller falls back). <paramref name="origin"/>/
     /// <paramref name="velocity"/> are Quake space; for trails <paramref name="velocity"/> is the END point.
+    /// Only the faithful backend can tie particles to a gun (<paramref name="tie"/>).
     /// </summary>
     public bool Route(string effectName, IReadOnlyList<EffectInfoEmitter> blocks,
-        NVec3 origin, NVec3 velocity, float count, bool isTrail, Color? color)
+        NVec3 origin, NVec3 velocity, float count, bool isTrail, Color? color, in ParticleTie tie = default)
     {
         if (Faithful is null && Modern is null)
             return false;
@@ -76,7 +77,7 @@ public sealed class ParticleRouter
             bool nosdf = Cv(ParticleCvars.ModernNoSdf) != 0f;
             if (!coverage && !nosdf && Faithful is not null)
             {
-                SpawnFaithful(effectName, blocks, style, preset, origin, velocity, count, isTrail, color);
+                SpawnFaithful(effectName, blocks, style, preset, origin, velocity, count, isTrail, color, tie);
                 return true;
             }
 
@@ -87,7 +88,7 @@ public sealed class ParticleRouter
         if (Faithful is not null)
         {
             SpawnFaithful(effectName, blocks, style, ResolvePreset(style, blocks),
-                origin, velocity, count, isTrail, color);
+                origin, velocity, count, isTrail, color, tie);
             return true;
         }
 
@@ -95,14 +96,15 @@ public sealed class ParticleRouter
         if (Modern is null && Faithful is not null)
         {
             SpawnFaithful(effectName, blocks, style, ResolvePreset(style, blocks),
-                origin, velocity, count, isTrail, color);
+                origin, velocity, count, isTrail, color, tie);
             return true;
         }
         return false;
     }
 
     private void SpawnFaithful(string effectName, IReadOnlyList<EffectInfoEmitter> blocks,
-        EffectStyleEntry style, ModernPreset preset, NVec3 origin, NVec3 velocity, float count, bool isTrail, Color? color)
+        EffectStyleEntry style, ModernPreset preset, NVec3 origin, NVec3 velocity, float count, bool isTrail, Color? color,
+        in ParticleTie tie)
     {
         // The blocks passed in are the effect's REAL effectinfo definition (Route is only called with a
         // non-empty upstream lookup) — the faithful backend always renders those verbatim, even when the
@@ -113,9 +115,9 @@ public sealed class ParticleRouter
         // smoke blocks with synthesized defaults — white-dot explosions.
         uint tint = PackTint(color);
         if (isTrail)
-            Faithful!.Trail(blocks, origin, velocity, NVec3.Zero, count, tint);
+            Faithful!.Trail(blocks, origin, velocity, NVec3.Zero, count, tint, tie: tie);
         else
-            Faithful!.Spawn(blocks, origin, velocity, count, tint);
+            Faithful!.Spawn(blocks, origin, velocity, count, tint, tie);
     }
 
     /// <summary>Resolve the backend per §D.2: mode 0 faithful, mode 2 modern, mode 1 by authored style.</summary>

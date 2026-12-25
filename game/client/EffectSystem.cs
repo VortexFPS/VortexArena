@@ -236,8 +236,10 @@ public partial class EffectSystem : Node3D
     /// e.g. the electro trail's −0.1 backward drift). The faithful sim steps each trailspacing block along
     /// the segment with the shared fractional accumulator, so per-frame calls compose into a continuous,
     /// speed-independent trail exactly like DP. Returns false when the faithful path is off (mode 2).
+    /// The segment can be tied to the gun the projectile left (<paramref name="tie"/>).
     /// </summary>
-    public bool SpawnTrailSegment(string effectName, NVec3 from, NVec3 to, NVec3 velocity, float opacity = 1f)
+    public bool SpawnTrailSegment(string effectName, NVec3 from, NVec3 to, NVec3 velocity, float opacity = 1f,
+        in ParticleTie tie = default)
     {
         if (!UseFaithfulTrails)
             return false;
@@ -251,7 +253,7 @@ public partial class EffectSystem : Node3D
         {
             float fade = MathF.Sqrt(opacity);
             uint tint = 0xFFFFFF00u | (uint)MathF.Round(fade * 255f);
-            FaithfulParticles.Trail(blocks, from, to, velocity, 1, tint, fade);
+            FaithfulParticles.Trail(blocks, from, to, velocity, 1, tint, fade, tie);
         }
         return true;
     }
@@ -714,15 +716,18 @@ public partial class EffectSystem : Node3D
     /// from the catalog) <paramref name="velocity"/> is treated as the trail END point. A non-null
     /// <paramref name="color"/> tints the particles (QC eent_net_color override).
     /// Returns the created node (already added to the tree), or null if the name is empty/Null.
+    /// An effect that starts at a gun's <paramref name="muzzle"/> stays with it as its kind asks
+    /// (<see cref="MuzzleEffects"/>); see <see cref="SpawnAtMuzzle"/>.
     /// </summary>
-    public Node3D? Spawn(string effectName, NVec3 origin, NVec3 velocity = default, float count = 1f, Color? color = null, ArcPath? path = null)
+    public Node3D? Spawn(string effectName, NVec3 origin, NVec3 velocity = default, float count = 1f, Color? color = null, ArcPath? path = null,
+        MuzzleHandle muzzle = default)
     {
         using var spawnScope = VortexArena.Common.Diagnostics.Prof.Sample("effects.spawn");
         if (string.IsNullOrEmpty(effectName))
             return null;
 
         // Only ClientWorld installs this renderer. Legacy presentation uses its own effectinfo unmodified.
-        if (WeaponsFx?.Receive(effectName, origin, velocity, color, path) == true)
+        if (WeaponsFx?.Receive(effectName, origin, velocity, color, path, muzzle) == true)
             return null;
 
         // (F9 wiring) cl_spawn_event_particles: the Base gate over the spawn-in flash (client/spawnpoints.qc
@@ -875,13 +880,13 @@ public partial class EffectSystem : Node3D
             // per cl_particles_modern + the effect's authored style. The backend owns the spawn (the faithful
             // pool / modern emitter is persistent, not a per-call node), so a handled route returns null. Only
             // an unwired backend falls through to the legacy GpuParticles3D path below.
-            if (Router is not null && Router.Route(effectName, blocks, origin, velocity, count, isTrail, color))
+            if (Router is not null && Router.Route(effectName, blocks, origin, velocity, count, isTrail, color, ParticleTieFor(effectName, muzzle)))
             {
                 // DP spawns each block's dlight INDEPENDENT of the particles (cl_particles.c:1631-1652, before
                 // the spawnparticles gate) — the routed backend draws only sprites, so the light flash that
                 // sells an explosion (electro_impact's blue 'lightcolor 3.1 4.4 10' room-wash, the muzzle
                 // flashes, the combo's radius-400 burst) still belongs to this layer.
-                SpawnRoutedBlockLights(blocks, origin, velocity, isTrail, color);
+                SpawnRoutedBlockLights(blocks, origin, velocity, isTrail, color, isTrail ? default : muzzle);
                 return null;
             }
 
@@ -2306,7 +2311,7 @@ public partial class EffectSystem : Node3D
     /// The flashes are pool-backed (§11 R3) and fade/recycle via this system's <see cref="_Process"/>.
     /// </summary>
     private void SpawnRoutedBlockLights(IReadOnlyList<EffectInfoEmitter> blocks, NVec3 origin, NVec3 velocity,
-        bool isTrail, Color? colorOverride)
+        bool isTrail, Color? colorOverride, MuzzleHandle muzzle)
     {
         NVec3 end = isTrail && velocity != default ? velocity : origin;
         NVec3 center = (origin + end) * 0.5f;
@@ -2328,7 +2333,7 @@ public partial class EffectSystem : Node3D
                 if (info.NotUnderwater && underwater) continue;
             }
 
-            SpawnInfoLight(info, isTrail ? end : center, colorOverride);
+            SpawnInfoLight(info, isTrail ? end : center, colorOverride, muzzle);
         }
     }
 
@@ -2356,7 +2361,7 @@ public partial class EffectSystem : Node3D
     //  several blocks each). The flashes are short (≤1.5 s) and DP itself recycles a fixed dlight slot
     //  array, so a small reused pool + one per-frame fade pass replaces all of it; saturation steals
     //  the OLDEST (most-faded) flash. Lights are absolute-positioned children of this system — a flash
-    //  is a positional snapshot (DP CL_AllocLightFlash), it never follows a mover.
+    //  is a positional snapshot (DP CL_AllocLightFlash); only a muzzle flash's light follows its gun.
     // ---------------------------------------------------------------------------------------------
 
     private sealed class FxLight
@@ -2367,6 +2372,7 @@ public partial class EffectSystem : Node3D
         public float Energy0;
         public float Radius0;
         public bool Shrinks;
+        public MuzzleHandle Muzzle;
     }
 
     /// <summary>Hard cap on simultaneously-live effect flashes (the oldest is recycled past this).</summary>
@@ -2395,7 +2401,7 @@ public partial class EffectSystem : Node3D
 
     /// <summary>Light the flash an effectinfo block requests (lightradius/lightcolor/lightradiusfade) at an
     /// absolute Quake-space position. Pool-backed; faded and recycled by <see cref="_Process"/>.</summary>
-    private void SpawnInfoLight(EffectInfoEmitter info, NVec3 atQuake, Color? colorOverride)
+    private void SpawnInfoLight(EffectInfoEmitter info, NVec3 atQuake, Color? colorOverride, MuzzleHandle muzzle = default)
     {
         // DP color scales lightcolor by the tint; we use the parsed lightcolor (or the override hue) directly.
         Color lcol = colorOverride is { } c
@@ -2405,6 +2411,7 @@ public partial class EffectSystem : Node3D
         float maxc = MathF.Max(1f, MathF.Max(lcol.R, MathF.Max(lcol.G, lcol.B)));
 
         FxLight l = AcquireFxLight();
+        l.Muzzle = muzzle;
         l.Node.Position = Coords.ToGodot(atQuake);
         l.Node.OmniRange = Math.Clamp(info.LightRadius, 1f, 2000f);
         // (A legacy session on display values: the colour as the engine must be given it, and DarkPlaces'
@@ -2527,6 +2534,8 @@ public partial class EffectSystem : Node3D
                 _freeFxLights.Enqueue(l);
                 continue;
             }
+            if (!l.Muzzle.IsNone && Muzzles is not null && Muzzles.TryGet(l.Muzzle, out MuzzlePose pose))
+                l.Node.Position = Coords.ToGodot(pose.Origin);
             l.Node.LightEnergy = l.Energy0 * frac;
             if (l.Shrinks) l.Node.OmniRange = MathF.Max(1f, l.Radius0 * frac);
         }

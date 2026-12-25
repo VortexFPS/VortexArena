@@ -3538,6 +3538,8 @@ public sealed partial class NetGame : Node3D
         _viewModel.FlashModelFactory = BuildFlashModel;
         _camera.AddChild(_viewModel);
         _render.ViewModel = _viewModel;
+        _render.Muzzles.Source = TryGetMuzzlePose;
+        _render.Projectiles.ShooterOf = ShooterOfProjectile;
 
         // Porto_Draw aim-trajectory preview: feed it the local player's view angles, active weapon id, and the
         // alive/spectating/intermission gate (QC Porto_Draw early-return). The preview node itself reads the
@@ -5106,7 +5108,7 @@ public sealed partial class NetGame : Node3D
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(weaponId);
         string vModel = WeaponVModelPath(w);
         Node3D? model = string.IsNullOrEmpty(vModel) ? null : _assets.LoadModel(vModel);
-        if (model is not null && WeaponFlash.For(w, FireMode.Primary).Model.Length != 0)
+        if (model is not null)
         {
             string rig = vModel.Replace("/v_", "/h_").Replace(".md3", ".iqm");
             if (_assets.LoadExteriorMuzzle(vModel, rig) is { } origin)
@@ -5295,6 +5297,7 @@ public sealed partial class NetGame : Node3D
         if (!_managedPumpAttached) return;
         _joinNoticeOverlay?.TickFrame(delta);
         _entityView?.TickFrame(delta);
+        _viewModel?.TickFrame(delta); // before the renderer, which puts weapon effects on the drawn guns
         _render?.TickFrame(delta);
         _streamer?.TickFrame(delta);
         if (WorldPvsCuller.Instance is { } pvs)
@@ -5307,7 +5310,6 @@ public sealed partial class NetGame : Node3D
             pvs.TickFrame(delta);
         }
         _musicPlayer?.TickFrame(delta);
-        _viewModel?.TickFrame(delta);
         _fullHud?.TickFrame(delta);
         _damageText?.TickFrame(delta);
         _hud?.TickFrame(delta);
@@ -16386,6 +16388,14 @@ public sealed partial class NetGame : Node3D
                 e.Flash.Mode);
             return;
         }
+        ShowEffect(e, name, ShooterOf(e, name));
+    }
+
+    /// <param name="shooter">Whose gun made the effect, as <see cref="MuzzleAnchors"/> counts them.</param>
+    private void ShowEffect(in ClientNet.EffectEvent e, string name, int shooter)
+    {
+        if (_render is null || !GodotObject.IsInstanceValid(_render))
+            return;
         Color? tint = (e.ColorMin != default || e.ColorMax != default)
             ? new Color((e.ColorMin.X + e.ColorMax.X) * 0.5f, (e.ColorMin.Y + e.ColorMax.Y) * 0.5f, (e.ColorMin.Z + e.ColorMax.Z) * 0.5f)
             : (Color?)null;
@@ -16397,9 +16407,9 @@ public sealed partial class NetGame : Node3D
             Basis basis = _camera.GlobalBasis;
             origin += Coords.ToQuake(-basis.Z * offset.X - basis.X * offset.Y + basis.Y * offset.Z);
         }
-        if (e.Flash.ShooterId > 0)
+        if (e.Flash.ShooterId > 0 && !ShowWatchedFlash(e.Flash))
             _entityView?.Flash(e.Flash);
-        _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint, e.ArcPath);
+        _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint, e.ArcPath, shooter);
     }
 
     /// <summary>A decoded positional sound (DP SV_StartSound) → play it on the renderer. Routes by the wire flags:

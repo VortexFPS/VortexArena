@@ -4972,7 +4972,8 @@ public sealed class ServerNet : IDisposable
         w.WriteBytes(body.Slice(0, length));
         if (shooter > 0)
             new MuzzleFlashSource(shooter, r.FlashWeapon!.RegistryId, r.FlashMode).Write(w);
-        if (r.ArcPath is { } path) ArcPathWire.Write(w, path);
+        // The weapon knows its shooter by entity number, clients know players by net id.
+        if (r.ArcPath is { } path) ArcPathWire.Write(w, path with { Shooter = NetIdOfPlayer(path.Shooter) });
         if (byName) PatchCount(w, sizePos, w.Length - sizePos - sizeof(ushort));
         return true;
     }
@@ -5082,6 +5083,15 @@ public sealed class ServerNet : IDisposable
         if (e is Player p) return NetIdFor(p);
         int id = EntityNetBase + e.Index;
         return id <= ushort.MaxValue ? id : 0;
+    }
+
+    /// <summary>The net id of the player with this entity number, or 0.</summary>
+    private int NetIdOfPlayer(int entity)
+    {
+        IReadOnlyList<Player> players = _world.Clients.Players;
+        for (int i = 0; i < players.Count; i++)
+            if (players[i].Index == entity) return NetIdFor(players[i]);
+        return 0;
     }
 
     private void FlushNotifications()

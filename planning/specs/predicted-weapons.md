@@ -96,8 +96,9 @@ which command fires.
 Fire rate stays under server control:
 
 - The weapon clock advances only by the clamped command time that movement already uses.
-- It may not run ahead of server time by more than a small fixed allowance, so sending commands faster
-  gains nothing.
+- It may not run ahead of server time by more than a small fixed allowance (0.25 s), so sending commands
+  faster gains nothing. A clock that passes it is put back to 0.15 s, and one that falls more than 0.5 s
+  behind is set to server time. Both leave room, so an overloaded server does not correct every packet.
 - When no command arrives, the server does not invent shots.
 
 Weapons that are not converted yet (section 11.1) still run once per tick, as do bots. They use the same

@@ -67,7 +67,7 @@ public sealed class ConfigInterpreter
     {
         "bind", "unbind", "unbindall", "in_bind", "in_bindmap", "in_releaseall", "bindlist",
         "sv_cmd", "cl_cmd", "menu_cmd", "cmd", "rcon", "rcon_secure",
-        "map", "changelevel", "gotomap", "gametype", "kill", "give", "god", "noclip",
+        "map", "changelevel", "gotomap", "gametype", "kill", "give", "god", "noclip", "impulse",
         "say", "say_team", "tell", "name", "color", "playermodel", "playerskin",
         "kick", "ban", "banlist", "status", "quit", "disconnect", "connect", "reconnect",
         // `maxplayers <n>` (DP host_cmd.c:2517) is a COMMAND, not a cvar — xonotic-server.cfg:31 ships one and

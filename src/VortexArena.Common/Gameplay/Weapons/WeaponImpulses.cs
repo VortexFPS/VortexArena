@@ -59,6 +59,121 @@ public static class WeaponImpulses
     public static bool IsPredictable(int imp) => ActsOnWeapons(imp) && imp != Drop;
 
     /// <summary>
+    /// Map a weapon console/bind command (e.g. <c>weapnext</c>, <c>weapon_devastator</c>, <c>weapon_group_9</c>,
+    /// <c>weapon_priority_0_best</c>, <c>weapon_byid_0</c>, <c>impulse 9</c>) to its Xonotic impulse number
+    /// (common/impulses/all.qh), or 0 for anything else. <paramref name="useForCycling"/> mirrors
+    /// <c>cl_weaponpriority_useforcycling</c> (0 = by group, 1 = by priority, 2 = by id).
+    /// </summary>
+    public static int CommandToImpulse(string command, int useForCycling = 0)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+            return 0;
+        ReadOnlySpan<char> trimmed = command.AsSpan().Trim();
+
+        if (trimmed.StartsWith("impulse ", StringComparison.OrdinalIgnoreCase))
+        {
+            ReadOnlySpan<char> arg = trimmed["impulse ".Length..].Trim();
+            int sp = arg.IndexOfAny(' ', '\t');
+            if (sp >= 0) arg = arg[..sp];
+            return int.TryParse(arg, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out int num) && num > 0
+                ? num
+                : 0;
+        }
+
+        if (trimmed.StartsWith("weapon_group_", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(trimmed["weapon_group_".Length..], System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out int group)
+            && group is >= 0 and <= 9)
+            return group == 0 ? Group0 : group;
+
+        if (trimmed.StartsWith("weapon_byid_", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(trimmed["weapon_byid_".Length..], System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out int byid)
+            && byid is >= 0 and <= (ByIdLast - ByIdFirst))
+            return ByIdFirst + byid;
+
+        if (trimmed.StartsWith("weapon_priority_", StringComparison.OrdinalIgnoreCase))
+        {
+            ReadOnlySpan<char> tail = trimmed["weapon_priority_".Length..];
+            if (tail.Length >= 3 && tail[0] >= '0' && tail[0] <= '9' && tail[1] == '_')
+            {
+                int slot = tail[0] - '0';
+                ReadOnlySpan<char> dir = tail[2..];
+                if (dir.Equals("prev", StringComparison.OrdinalIgnoreCase)) return PriorityPrevFirst + slot;
+                if (dir.Equals("best", StringComparison.OrdinalIgnoreCase)) return PriorityBestFirst + slot;
+                if (dir.Equals("next", StringComparison.OrdinalIgnoreCase)) return PriorityNextFirst + slot;
+            }
+        }
+
+        if (trimmed.Equals("weapnext", StringComparison.OrdinalIgnoreCase))
+            return useForCycling switch { 1 => NextByPriority, 2 => NextById, _ => NextByGroup };
+        if (trimmed.Equals("weapprev", StringComparison.OrdinalIgnoreCase))
+            return useForCycling switch { 1 => PrevByPriority, 2 => PrevById, _ => PrevByGroup };
+
+        if (trimmed.Equals("weapon_next_bygroup", StringComparison.OrdinalIgnoreCase)) return NextByGroup;
+        if (trimmed.Equals("weapon_prev_bygroup", StringComparison.OrdinalIgnoreCase)) return PrevByGroup;
+        if (trimmed.Equals("weapon_next_bypriority", StringComparison.OrdinalIgnoreCase)) return NextByPriority;
+        if (trimmed.Equals("weapon_prev_bypriority", StringComparison.OrdinalIgnoreCase)) return PrevByPriority;
+        if (trimmed.Equals("weapon_next_byid", StringComparison.OrdinalIgnoreCase)) return NextById;
+        if (trimmed.Equals("weapon_prev_byid", StringComparison.OrdinalIgnoreCase)) return PrevById;
+        if (trimmed.Equals("weapon_last", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("weaplast", StringComparison.OrdinalIgnoreCase)) return Last;
+        if (trimmed.Equals("weapon_best", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("weapbest", StringComparison.OrdinalIgnoreCase)) return Best;
+        if (trimmed.Equals("weapon_drop", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("dropweapon", StringComparison.OrdinalIgnoreCase)) return Drop;
+        if (trimmed.Equals("weapon_reload", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("reload", StringComparison.OrdinalIgnoreCase)) return Reload;
+
+        if (trimmed.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase))
+            return WeaponOrder.NamedWeaponImpulse(trimmed["weapon_".Length..]);
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Every named weapon console command that maps onto a client impulse (excluding <c>impulse</c> itself,
+    /// which takes a numeric argument). Registered on the client console interpreter so typing commands or
+    /// running them via <c>+command</c> / scripts routes through the same impulse + prediction path as key binds.
+    /// </summary>
+    public static System.Collections.Generic.IEnumerable<(string Name, string Help)> ConsoleCommandNames()
+    {
+        yield return ("weapnext", "switch to the next weapon (respects cl_weaponpriority_useforcycling)");
+        yield return ("weapprev", "switch to the previous weapon (respects cl_weaponpriority_useforcycling)");
+        yield return ("weapon_next_bygroup", "switch to the next weapon by impulse group");
+        yield return ("weapon_prev_bygroup", "switch to the previous weapon by impulse group");
+        yield return ("weapon_next_bypriority", "switch to the next weapon by priority order");
+        yield return ("weapon_prev_bypriority", "switch to the previous weapon by priority order");
+        yield return ("weapon_next_byid", "switch to the next weapon by weapon id");
+        yield return ("weapon_prev_byid", "switch to the previous weapon by weapon id");
+        yield return ("weapon_last", "switch to the previously held weapon");
+        yield return ("weaplast", "switch to the previously held weapon");
+        yield return ("weapon_best", "switch to your highest-priority owned weapon");
+        yield return ("weapbest", "switch to your highest-priority owned weapon");
+        yield return ("weapon_drop", "drop the currently held weapon");
+        yield return ("dropweapon", "drop the currently held weapon");
+        yield return ("weapon_reload", "reload the currently held weapon");
+        yield return ("reload", "reload the currently held weapon");
+
+        for (int g = 0; g <= 9; g++)
+            yield return ($"weapon_group_{g}", $"cycle weapons in impulse group {g}");
+
+        for (int p = 0; p <= 9; p++)
+        {
+            yield return ($"weapon_priority_{p}_prev", $"previous weapon in cl_weaponpriority{p}");
+            yield return ($"weapon_priority_{p}_best", $"best weapon in cl_weaponpriority{p}");
+            yield return ($"weapon_priority_{p}_next", $"next weapon in cl_weaponpriority{p}");
+        }
+
+        for (int id = 0; id <= ByIdLast - ByIdFirst; id++)
+            yield return ($"weapon_byid_{id}", $"switch directly to weapon by-id slot {id}");
+
+        foreach (Weapon w in WeaponOrder.ByIdOrder())
+            yield return ($"weapon_{w.NetName}", $"switch to {w.DisplayName}");
+    }
+
+    /// <summary>
     /// Route a raw client impulse (QC <c>ImpulseCommands</c> → the IMPULSES registry handler) onto the weapon
     /// selection/reload API. Returns true if the impulse was a weapon impulse and was handled (so the host can
     /// stop dispatch), false to let the host try its other impulse handlers (waypoints/cheats/etc.).
@@ -174,10 +289,9 @@ public static class WeaponImpulses
         Weapon? w = WeaponOrder.WeaponByIdIndex(idx);
         if (w is null) return; // out of range / impulse-unreachable (QC Weapon_from_impulse → WEP_Null → no-op)
         // QC W_SwitchWeapon_TryOthers: switch; if not owned and cl_weapon_switch_fallback_to_impulse, fall back to
-        // cycling that weapon's impulse group. Base registers cl_weapon_switch_fallback_to_impulse as 1 (main.qc:101),
-        // so the fallback fires by default; this reads the live cvar (!=0f) so it tracks whatever the client set.
+        // cycling that weapon's impulse group (read per-client via Inventory.SwitchFallbackToImpulseProvider).
         if (!Inventory.SwitchWeaponWithComplain(actor, w)
-            && Api.Services is not null && Api.Cvars.GetFloat("cl_weapon_switch_fallback_to_impulse") != 0f)
+            && Inventory.SwitchFallbackToImpulseEnabled(actor))
         {
             Inventory.NextWeaponOnImpulse(actor, w.Impulse);
         }

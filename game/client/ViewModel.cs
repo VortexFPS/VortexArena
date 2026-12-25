@@ -246,7 +246,21 @@ public partial class ViewModel : Node3D
         };
         AddChild(_fillLight);
 
+        _drawViewModel = CvarFloat(VortexArena.Game.Menu.MenuState.Cvars, "r_drawviewmodel", 1f) != 0f;
+        ApplyDrawVisibility();
         ApplyRestPlacement();
+    }
+
+    private bool _drawViewModel = true;
+
+    private void ApplyDrawVisibility()
+    {
+        if (_modelRoot is not null && GodotObject.IsInstanceValid(_modelRoot))
+            _modelRoot.Visible = _drawViewModel;
+        if (_fillLight is not null && GodotObject.IsInstanceValid(_fillLight))
+            _fillLight.Visible = _drawViewModel && !_gridOn;
+        if (!_drawViewModel)
+            _flash.Clear();
     }
 
     /// <summary>
@@ -586,7 +600,7 @@ public partial class ViewModel : Node3D
         // lights entirely (EMISSION output), so leaving the omni on would only spill onto nearby world
         // geometry through the camera.
         if (_fillLight is not null && GodotObject.IsInstanceValid(_fillLight))
-            _fillLight.Visible = !on;
+            _fillLight.Visible = _drawViewModel && !on;
         PushGridLight();
     }
 
@@ -629,7 +643,7 @@ public partial class ViewModel : Node3D
         string effect = effectOverride ?? MuzzleEffect;
         if (effect.Length != 0)
             EmitMuzzleParticles(effect);
-        if (_muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
+        if (_drawViewModel && _muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
             _flash.Play(_muzzleMarker, FlashModelFactory, modelOverride ?? MuzzleModelPath, firstPerson: true);
         _recoil = Mathf.Min(_recoil + RecoilKick, RecoilKick * 2f);
         FindFireClip();
@@ -678,7 +692,7 @@ public partial class ViewModel : Node3D
     public bool TryGetMuzzlePose(out MuzzlePose pose)
     {
         pose = default;
-        if (ViewStateProvider is null || !IsInsideTree() || !IsVisibleInTree()) return false;
+        if (!_drawViewModel || ViewStateProvider is null || !IsInsideTree() || !IsVisibleInTree()) return false;
         ViewState view = ViewStateProvider();
         Vector3 shot = MovedirAligned();
         Vector3 eye = GlobalPosition;
@@ -1046,6 +1060,14 @@ public partial class ViewModel : Node3D
         if (ver != 0 && ver == _vmCvarVer)
             return;
         _vmCvarVer = ver;
+
+        // r_drawviewmodel (default 1): hide the weapon mesh + fill light when 0; muzzle effects fall back cleanly.
+        bool draw = CvarFloat(cv, "r_drawviewmodel", 1f) != 0f;
+        if (draw != _drawViewModel)
+        {
+            _drawViewModel = draw;
+            ApplyDrawVisibility();
+        }
 
         // cl_gunalign: 3 = right (default), 4 = left, 1/2 = center. Rebuild the rest placement when it changes.
         int align = (int)CvarFloat(cv, "cl_gunalign", GunAlign);

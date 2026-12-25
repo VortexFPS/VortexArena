@@ -183,22 +183,32 @@ public partial class MenuAssetWarmer : Node
         //     though neither depends on the map. ModelGibs.AllModelPaths is the same list the load-time pass
         //     iterates; the item paths are built with StartItem.ResolveModelPath exactly as a live spawn does,
         //     so the warm fills the cache entry the real load will ask for. ---
-        var worldModels = new List<string>();
-        foreach (string g in VortexArena.Game.Client.ModelGibs.AllModelPaths)
-            if (!worldModels.Contains(g))
-                worldModels.Add(g);
+        var worldModels = new List<(string Path, int Skin)>();
+        var worldSeen = new HashSet<(string, int)>();
+        void AddWorld(string path, int skin = 0)
+        {
+            if (!string.IsNullOrEmpty(path) && worldSeen.Add((path.ToLowerInvariant(), skin)))
+                worldModels.Add((path, skin));
+        }
+        foreach ((string g, int skin) in VortexArena.Game.Client.ModelGibs.AllModelSkins)
+            AddWorld(g, skin);
+        AddWorld("models/flash.md3");
+        AddWorld("models/uziflash.md3");
+        AddWorld("models/casing_bronze.iqm");
+        AddWorld("models/casing_shell.mdl");
+        AddWorld("models/sphere/sphere.md3");
         foreach (VortexArena.Common.Gameplay.Pickup def in
                  VortexArena.Common.Framework.Registry<VortexArena.Common.Gameplay.Pickup>.All)
         {
             string? path = VortexArena.Common.Gameplay.StartItem.ResolveModelPath(def);
-            if (!string.IsNullOrEmpty(path) && !worldModels.Contains(path!))
-                worldModels.Add(path!);
+            if (!string.IsNullOrEmpty(path))
+                AddWorld(path!);
         }
 
         foreach (string m in weaponModels)
             { string v = m; _pending.Enqueue(done => WarmModel(assets, v, skeletal: false, done)); }
-        foreach (string m in worldModels)
-            { string v = m; _pending.Enqueue(done => WarmModel(assets, v, skeletal: false, done)); }
+        foreach ((string m, int skin) in worldModels)
+            { string v = m; int s = skin; _pending.Enqueue(done => WarmModel(assets, v, skeletal: false, done, s)); }
         foreach (string m in playerModels)
             { string v = m; _pending.Enqueue(done => WarmModel(assets, v, skeletal: true, done)); }
         int weapons = weaponModels.Count, players = playerModels.Count, world = worldModels.Count;
@@ -286,7 +296,7 @@ public partial class MenuAssetWarmer : Node
     /// parse cache <see cref="AssetLoader.PrepareModel"/> fills — off-thread — while handing back the material
     /// names the eventual build will resolve.
     /// </summary>
-    private void WarmModel(AssetLoader assets, string model, bool skeletal, Action done)
+    private void WarmModel(AssetLoader assets, string model, bool skeletal, Action done, int skin = 0)
     {
         if (skeletal)
         {
@@ -296,7 +306,7 @@ public partial class MenuAssetWarmer : Node
             // No box: the streamer calls back exactly once now, null included, so a failed parse advances
             // the chain instead of stranding every unit behind it.
             _streamer.Request(
-                () => assets.ParseSkeletalModel(model, 0),                        // worker: IQM + sidecars + anims
+                () => assets.ParseSkeletalModel(model, skin),                     // worker: IQM + sidecars + anims
                 parse => WarmMaterials(assets, model,
                     parse is null ? Array.Empty<string>() : AssetLoader.EffectiveMaterials(parse), done),
                 BackgroundAssetStreamer.Priority.Low, $"menu-warm {model}");
@@ -305,7 +315,7 @@ public partial class MenuAssetWarmer : Node
         // Worker: read + parse + sidecars. An empty list (a miss, or a main-thread-only MDL) still reaches
         // the main phase and is still counted.
         _streamer.Request(
-            () => assets.PrepareModel(model, 0),
+            () => assets.PrepareModel(model, skin),
             mats => WarmMaterials(assets, model, mats ?? Array.Empty<string>(), done),
             BackgroundAssetStreamer.Priority.Low, $"menu-warm {model}");
     }

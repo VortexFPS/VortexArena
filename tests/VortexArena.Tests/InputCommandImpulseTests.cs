@@ -133,4 +133,46 @@ public class InputCommandImpulseTests
         Assert.True(unzoomed < 90f, "the *0.75 normalize keeps the vertical fov below the horizontal base");
         Assert.True(unzoomed > ComputeVerticalFov(90f, 0.5f), "unzoomed is wider than any partial zoom");
     }
+
+    [Fact]
+    public void Weapon_Console_Commands_Map_To_Expected_Impulses()
+    {
+        VortexArena.Common.Gameplay.GameRegistries.Bootstrap();
+
+        Assert.Equal(9, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("impulse 9"));
+        Assert.Equal(99, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("impulse 99"));
+        Assert.Equal(0, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("impulse"));
+        Assert.Equal(0, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("impulse -1"));
+
+        Assert.Equal(18, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapnext", useForCycling: 0));
+        Assert.Equal(15, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapnext", useForCycling: 1));
+        Assert.Equal(10, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapnext", useForCycling: 2));
+        Assert.Equal(19, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapprev", useForCycling: 0));
+        Assert.Equal(16, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapprev", useForCycling: 1));
+        Assert.Equal(12, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapprev", useForCycling: 2));
+
+        Assert.Equal(1, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_group_1"));
+        Assert.Equal(9, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_group_9"));
+        Assert.Equal(14, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_group_0"));
+        Assert.Equal(200, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_priority_0_prev"));
+        Assert.Equal(213, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_priority_3_best"));
+        Assert.Equal(229, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_priority_9_next"));
+        Assert.Equal(230, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_byid_0"));
+        Assert.Equal(239, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_devastator"));
+        Assert.Equal(20, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapon_reload"));
+        Assert.Equal(17, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("dropweapon"));
+        Assert.Equal(11, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weaplast"));
+        Assert.Equal(13, VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse("weapbest"));
+
+        var names = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach ((string name, _) in VortexArena.Common.Gameplay.WeaponImpulses.ConsoleCommandNames())
+        {
+            Assert.True(VortexArena.Common.Gameplay.WeaponImpulses.CommandToImpulse(name) > 0,
+                $"registered weapon command '{name}' must resolve to a positive impulse");
+            names.Add(name);
+        }
+        Assert.Contains("weapnext", names);
+        Assert.Contains("weapon_devastator", names);
+        Assert.Contains("weapon_group_9", names);
+    }
 }

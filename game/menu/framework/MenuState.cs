@@ -204,6 +204,9 @@ public static class MenuState
         // --- publish the process-wide facade so Api.Cvars resolves to the shared store at the menu ---
         Api.Services = new EngineServices(new CollisionWorld(), _cvars);
         VortexArena.Server.Cvars.RegisterDefaults();
+        // DP engine cvar whose default is 1: must exist before xonotic-client.cfg runs `makesaved r_drawviewmodel`,
+        // otherwise `seta r_drawviewmodel "${r_drawviewmodel ?}"` creates it as "" (0 = hidden) before ClientSettings runs.
+        _cvars.Register("r_drawviewmodel", "1", CvarFlags.Save, "draw your first-person weapon model");
 
         // --- load authentic defaults: the client master cfg (settings/binds/hud/crosshairs/effects) + the
         //     server gameplay tree (balance/physics/gametypes/mutators) + the notification table. The interpreter

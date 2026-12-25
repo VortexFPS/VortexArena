@@ -435,7 +435,7 @@ public partial class Main : Node
     {
         if (!OperatingSystem.IsLinux())
             return false;
-        if (OS.HasFeature("editor") || DisplayServer.GetName() == "headless")
+        if (Godot.Engine.IsEditorHint() || DisplayServer.GetName() == "headless")
             return false;
         if (System.Environment.GetEnvironmentVariable("VORTEX_DISABLE_LINUX_EXIT_WORKAROUND") == "1")
             return false;
@@ -447,13 +447,21 @@ public partial class Main : Node
         if (major > 4 || (major == 4 && minor >= 9))
             return false;
 
+        // Running the game with the stock editor binary (`vx run debug`, i.e. `godot --path .`) has
+        // OS.HasFeature("editor") == true even though it is a standalone game process and STILL hits the
+        // unpatched 4.6.3 RenderingDevice::finalize() SIGSEGV on exit. Only skip when running inside the
+        // editor UI itself or attached to an editor remote debugger so debugger teardown completes cleanly.
         string[] args = OS.GetCmdlineArgs();
-        for (int i = 0; i + 1 < args.Length; i++)
+        bool? renderThreadSeparate = null;
+        for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--render-thread")
-                return args[i + 1].Equals("separate", StringComparison.OrdinalIgnoreCase);
+            if (args[i] is "--editor" or "-e" or "--remote-debug")
+                return false;
+            if (args[i] == "--render-thread" && i + 1 < args.Length)
+                renderThreadSeparate = args[i + 1].Equals("separate", StringComparison.OrdinalIgnoreCase);
         }
-        return ProjectSettings.GetSetting("rendering/driver/threads/thread_model").AsInt32() == 2;
+        return renderThreadSeparate
+            ?? ProjectSettings.GetSetting("rendering/driver/threads/thread_model").AsInt32() == 2;
     }
 
     private static class NativeLinuxExit

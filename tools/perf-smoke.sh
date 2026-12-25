@@ -37,9 +37,9 @@ for arg in "$@"; do
 done
 
 echo "=== perf-smoke: headless benches (budget-asserting) ==="
-if ! dotnet test "$ROOT/tests/VortexArena.Tests/VortexArena.Tests.csproj" \
+if ! VA_PERF_REQUIRE_MAP=1 dotnet test "$ROOT/tests/VortexArena.Tests/VortexArena.Tests.csproj" \
         --filter "ServerTickPerfBench" -l "console;verbosity=detailed" --nologo; then
-    echo "perf bench budgets FAILED — a server-tick regression landed" >&2
+    echo "perf-smoke FAILED — see output above (missing atelier map or server-tick budget regression)" >&2
     exit 1
 fi
 

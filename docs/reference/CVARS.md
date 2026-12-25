@@ -37,7 +37,7 @@ cvars are merely *read* through one facade (`Api.Cvars` / the `Cvars.*` helpers 
 | ~30 per-subsystem `RegisterDefaults` | every HUD panel, `crosshair_*`, vignette, reticle, chat, frame-profiler, … |
 | read-only (no registration) | the balance corpus + many `sv_*` movement tunables — values come from `.cfg` or `MovementParameters` fallbacks |
 
-**1498 of the 2208 are read but never registered in C#.** Most are intentional (the
+**3163 of the 4221 are read but never registered in C#.** Most are intentional (the
 balance corpus and the per-tick `sv_*` movement tunables, whose single source of
 truth is [`MovementParameters.FromCvars`](../../src/VortexArena.Common/Physics/MovementParameters.cs)
 fallbacks + the shipped cfgs). `--show-rejects` and the "read but never registered"
@@ -74,29 +74,29 @@ are both normal; see [Cross-boundary cvars](#cross-boundary-cvars).
 
 | Prefix | Meaning / should-mean | Authority | Count | Example |
 |---|---|---|---|---|
-| `g_` | **Gameplay logic** — match rules, balance, mutators, items/powerups, bans, chat policy, maplist | Server | 1278 | `g_balance_*`, `g_instagib`, `g_maplist`, `g_friendlyfire` |
-| `hud_panel_` | Per-panel HUD layout/behaviour (`hud_panel_<id>_*`) | Client | 214 | `hud_panel_physics_speed_max` |
-| `cl_` | **Client settings / preferences / feel** | Client | 200 | `cl_particles`, `cl_zoomfactor`, `cl_weaponpriority` |
-| `sv_` | **Server settings + movement physics** | Server | 140 | `sv_gravity`, `sv_maxspeed`, `sv_vote_*` |
-| `hud_` | Global HUD config (skin, dock, colorset, progressbars) | Client | 75 | `hud_skin`, `hud_progressbar_alpha` |
-| `crosshair_` | Crosshair appearance/behaviour | Client | 48 | `crosshair_ring_vortex` |
-| `bot_` | Bot management & AI tuning | Server | 53 | `bot_number`, `bot_ai_thinkinterval` |
-| `menu_` | Menu / server-browser UI state | Client | 46 | `menu_slist_showfull`, `menu_skin` |
-| `r_` | Renderer | Client | 43 | `r_drawparticles_*`, `r_map_tint`, `r_weather` |
-| `snd_` | Sound mixer / spatialization | Client | 20 | `snd_channel0volume`, `snd_attenuation_exponent` |
-| `vid_` | Video / display mode | Client | 9 | `vid_fullscreen`, `vid_vsync` |
-| `scr_` | Screen / screenshot | Client | 8 | `scr_screenshot_jpeg` |
-| `con_` | Console (chat overlay) | Client | 5 | `con_chatsize` |
-| `in_` | Input bindings | Client | 5 | `in_bind`, `in_pitch_min` |
-| `m_` | Mouse input | Client | 5 | `m_pitch` |
-| `gl_` | OpenGL / texture quality | Client | 4 | `gl_picmip`, `gl_texturecompression` |
-| `sys_` | System / OS | Client | 4 | `sys_priority_boost` |
-| `net_` | Networking | Both | 3 | `net_slist_pause` |
-| `music_` | Media-player playlist | Client | 2 | `music_playlist_list0` |
-| `joy_` | Joystick | Client | 2 | `joy_enable` |
-| `prvm_` | QuakeC VM | Engine | 1 | `prvm_language` |
-| `_`-leading | **Private / internal / transient** — set by code, not user-facing | Either | 16 | `_cl_name`, `_hud_configure`, `_campaign_index` |
-| *(bare)* | **Legacy Quake-era** cvars predating the prefix convention | Mixed | 38 | `timelimit`, `teamplay`, `skill`, `fov`, `developer` |
+| `g_` | **Gameplay logic** — match rules, balance, mutators, items/powerups, bans, chat policy, maplist | Server | 1778 | `g_balance_*`, `g_instagib`, `g_maplist`, `g_friendlyfire` |
+| `cl_` | **Client settings / preferences / feel** | Client | 624 | `cl_particles`, `cl_zoomfactor`, `cl_weaponpriority` |
+| `r_` | Renderer | Client | 474 | `r_drawparticles_*`, `r_map_tint`, `r_weather` |
+| `sv_` | **Server settings + movement physics** | Server | 314 | `sv_gravity`, `sv_maxspeed`, `sv_vote_*` |
+| `hud_panel_` | Per-panel HUD layout/behaviour (`hud_panel_<id>_*`) | Client | 238 | `hud_panel_physics_speed_max` |
+| `hud_` | Global HUD config (skin, dock, colorset, progressbars) | Client | 86 | `hud_skin`, `hud_progressbar_alpha` |
+| `snd_` | Sound mixer / spatialization | Client | 82 | `snd_channel0volume`, `snd_attenuation_exponent` |
+| `menu_` | Menu / server-browser UI state | Client | 78 | `menu_slist_showfull`, `menu_skin` |
+| *(bare)* | **Legacy Quake-era** cvars predating the prefix convention | Mixed | 75 | `timelimit`, `teamplay`, `skill`, `fov`, `developer` |
+| `bot_` | Bot management & AI tuning | Server | 73 | `bot_number`, `bot_ai_thinkinterval` |
+| `crosshair_` | Crosshair appearance/behaviour | Client | 55 | `crosshair_ring_vortex` |
+| `joy_` | Joystick | Client | 44 | `joy_enable` |
+| `music_` | Media-player playlist | Client | 41 | `music_playlist_list0` |
+| `scr_` | Screen / screenshot | Client | 40 | `scr_screenshot_jpeg` |
+| `gl_` | OpenGL / texture quality | Client | 39 | `gl_picmip`, `gl_texturecompression` |
+| `vid_` | Video / display mode | Client | 36 | `vid_fullscreen`, `vid_vsync` |
+| `net_` | Networking | Both | 32 | `net_slist_pause` |
+| `m_` | Mouse input | Client | 25 | `m_pitch` |
+| `_`-leading | **Private / internal / transient** — set by code, not user-facing | Either | 24 | `_cl_name`, `_hud_configure`, `_campaign_index` |
+| `con_` | Console (chat overlay) | Client | 23 | `con_chatsize` |
+| `prvm_` | QuakeC VM | Engine | 20 | `prvm_language` |
+| `sys_` | System / OS | Client | 14 | `sys_priority_boost` |
+| `in_` | Input bindings | Client | 6 | `in_bind`, `in_pitch_min` |
 
 ## The authority model & the two replication paths
 
@@ -115,8 +115,9 @@ Cvars cross the client/server line through two deliberate mechanisms:
   **allowlisted** `cl_*` cvar to the server, stored **per-client** (never the world
   store — privilege separation, see
   [`CvarReplicationTests`](../../tests/VortexArena.Tests/CvarReplicationTests.cs)). The
-  allowlist is `cl_weaponpriority`(`0`–`9`), `cl_autoswitch`(`_cts`), `cl_noantilag`,
-  `cl_physics`, `cl_movement_track_canjump`, `cl_jetpack_jump`, plus the
+  allowlist is `cl_weaponpriority`(`0`–`9`), `cl_autoswitch`(`_cts`),
+  `cl_weapon_switch_reload`, `cl_weaponimpulsemode`, `cl_weapon_switch_fallback_to_impulse`,
+  `cl_noantilag`, `cl_physics`, `cl_movement_track_canjump`, `cl_jetpack_jump`, plus the
   `notification_<CHOICE>` set. Client-authoritative; server reads a replicated copy.
 
 - **Weapon balance flows DOWN.** `g_balance_<weapon>_*` and the settings named in
@@ -127,7 +128,7 @@ Cvars cross the client/server line through two deliberate mechanisms:
 
 ## Cross-boundary cvars
 
-The scanner flags **71** cvars read in *both* a client-only dir
+The scanner flags **119** cvars read in *both* a client-only dir
 (`game/client|hud|menu|console`) and a server/shared dir
 (`src/VortexArena.Server|Common|Engine`). They decompose into by-design patterns,
 not violations:
@@ -163,7 +164,7 @@ not violations:
 - Bare gameplay/match cvars that are `g_`/`sv_` in spirit: `timelimit*`, `fraglimit`,
   `leadlimit`, `teamplay(_mode)`, `skill(_auto)`, `samelevel`, `lastlevel`,
   `minplayers(_per_team)`, `pausable`.
-- `crosshair_*` (48) and `fov` sit outside `cl_`; audio is split across bare
+- `crosshair_*` (55) and `fov` sit outside `cl_`; audio is split across bare
   `volume`/`bgmvolume`/`mastervolume` and the `snd_*` family.
 
 **Minor**
@@ -2520,7 +2521,7 @@ _Generated by `python tools/find-cvars.py` - 4221 distinct cvars._
 - `r_drawparticles_nearclip_max`  _( unregistered )_
 - `r_drawparticles_nearclip_min`  _( unregistered )_
 - `r_drawportals`  _( unregistered )_
-- `r_drawviewmodel`  _( unregistered, cross-boundary )_
+- `r_drawviewmodel`  _( cross-boundary )_
 - `r_drawworld`  _( unregistered )_
 - `r_dumpmaterials`  _( unregistered )_
 - `r_dynamic`  _( unregistered )_
@@ -4500,3 +4501,4 @@ _Generated by `python tools/find-cvars.py` - 4221 distinct cvars._
 - `bot_usemodelnames`
 - `bot_vs_human`  _( cross-boundary )_
 - `bot_wander_enable`
+

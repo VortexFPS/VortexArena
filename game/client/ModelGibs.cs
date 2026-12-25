@@ -57,16 +57,21 @@ public sealed partial class ModelGibs : Node3D
 
     /// <summary>
     /// Every distinct gib model the client can ever spawn — the limb set plus the three
-    /// <see cref="Splash"/> always tosses. Map-independent and fixed, so it is also the work-list the
-    /// MENU-time asset warm uses (<c>MenuAssetWarmer</c>) and the source
-    /// <see cref="BuildWarmupInstances"/> iterates, which is what keeps the warmed set and the spawnable
-    /// set from drifting apart. Deduplicated (arm.md3 appears twice in <see cref="LimbModels"/>, once per arm).
+    /// <see cref="Splash"/> always tosses and the clusterbomb fragment. Deduplicated.
     /// </summary>
     public static IReadOnlyList<string> AllModelPaths { get; } = BuildAllModelPaths();
 
+    /// <summary>
+    /// Every (model, skin) pair the gib renderer can ever spawn across all <see cref="ModelSpecies"/> variants:
+    /// Human/RobotSolid/Alien (skins 0, 1, 2) on organic limbs + skull, RobotRusty/RobotShiny (skins 0, 1) on
+    /// robot fragments, plus skin-0 eye, chunk, and raptor clusterbomb fragments. Prewarmers iterate this list so
+    /// the first non-human gib splash never stalls compressing <c>meat_robot*</c>/<c>meat_alien*</c> mid-combat.
+    /// </summary>
+    public static IReadOnlyList<(string Path, int Skin)> AllModelSkins { get; } = BuildAllModelSkins();
+
     private static string[] BuildAllModelPaths()
     {
-        var all = new List<string>(LimbModels.Length + 3);
+        var all = new List<string>(LimbModels.Length + 4 + RobotFragments.Length);
         void Add(string p) { if (!all.Contains(p, StringComparer.OrdinalIgnoreCase)) all.Add(p); }
         foreach (var limb in LimbModels) Add(limb.Path);
         Add("models/gibs/eye.md3");
@@ -74,6 +79,40 @@ public sealed partial class ModelGibs : Node3D
         Add("models/gibs/chunk.mdl");
         Add("models/gibs/robo.md3");
         foreach (string m in RobotFragments) Add(m);
+        Add("models/vehicles/clusterbomb_fragment.md3");
+        return all.ToArray();
+    }
+
+    private static (string Path, int Skin)[] BuildAllModelSkins()
+    {
+        var all = new List<(string Path, int Skin)>(48);
+        var seen = new HashSet<(string, int)>();
+        void Add(string p, int skin)
+        {
+            if (seen.Add((p.ToLowerInvariant(), skin)))
+                all.Add((p, skin));
+        }
+
+        // Organic limbs + skull carry skins 0 (human), 1 (robot solid), and 2 (alien).
+        foreach (var limb in LimbModels)
+            for (int skin = 0; skin <= 2; skin++)
+                Add(limb.Path, skin);
+        for (int skin = 0; skin <= 2; skin++)
+            Add("models/gibs/bloodyskull.md3", skin);
+
+        Add("models/gibs/eye.md3", 0);
+        Add("models/gibs/chunk.mdl", 0);
+
+        // Robot head + fragments carry skins 0 (rusty) and 1 (shiny).
+        Add("models/gibs/robo.md3", 0);
+        Add("models/gibs/robo.md3", 1);
+        foreach (string m in RobotFragments)
+        {
+            Add(m, 0);
+            Add(m, 1);
+        }
+
+        Add("models/vehicles/clusterbomb_fragment.md3", 0);
         return all.ToArray();
     }
 
@@ -377,12 +416,12 @@ public sealed partial class ModelGibs : Node3D
     public List<Node3D> BuildWarmupInstances()
     {
         var list = new List<Node3D>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string mdl in AllModelPaths)
+        var seen = new HashSet<(string, int)>();
+        foreach ((string mdl, int skin) in AllModelSkins)
         {
-            if (!seen.Add(mdl))
+            if (!seen.Add((mdl.ToLowerInvariant(), skin)))
                 continue;
-            (Mesh mesh, Material? mat, Transform3D baseXf) = ResolveMesh(mdl);
+            (Mesh mesh, Material? mat, Transform3D baseXf) = ResolveMesh(mdl, skin);
             var mm = new MultiMesh
             {
                 TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
@@ -393,7 +432,7 @@ public sealed partial class ModelGibs : Node3D
             mm.SetInstanceTransform(0, baseXf);
             list.Add(new MultiMeshInstance3D
             {
-                Name = "gib_warm_" + System.IO.Path.GetFileNameWithoutExtension(mdl),
+                Name = $"gib_warm_{System.IO.Path.GetFileNameWithoutExtension(mdl)}_s{skin}",
                 Multimesh = mm,
                 MaterialOverride = mat,
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,

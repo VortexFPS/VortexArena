@@ -346,10 +346,12 @@ public sealed partial class NetGame : Node3D
     private bool _inputActive;                   // tracks the active→inactive edge to release held buttons (pause/console)
     private bool _nadeDarknessActive;            // tracks the 0→positive darkness-remaining edge so SND_BLIND plays once per blind onset
 
-    // C2S impulse (QC usercmd.impulse): a one-shot weapon-switch/reload number a weapon bind set this frame.
-    // Edge-triggered — SampleInput stamps it onto the next InputCommand then clears it, so it is sent (and
-    // processed server-side) exactly once. 0 = nothing pending.
+    // C2S impulse (QC usercmd.impulse): a one-shot weapon-switch/reload number a weapon bind or console command
+    // set this frame. Edge-triggered — SampleInput stamps it onto the next InputCommand then clears it, so it is
+    // sent (and processed server-side) exactly once. 0 = nothing pending. Console-originated impulses bypass the
+    // GameplayInputActive gate so typing `weapnext` / `weapon_devastator` / `impulse 9` in the open console works.
     private int _pendingImpulse;
+    private bool _pendingImpulseFromConsole;
 
     // Spawn-zoom edge (QC cl_spawnzoom): the net path has no Teleport, so derive the (re)spawn from a Health
     // 0→>0 transition and arm the shared view's spawn-zoom on that edge. -1 until the first health snapshot.
@@ -6251,13 +6253,18 @@ public sealed partial class NetGame : Node3D
                 _inputAccum = 0f;
                 float frameDt = dt * slowmo;
                 if (frameDt > MaxInputFrameDt) frameDt = MaxInputFrameDt; // spiral guard: cap a multi-100ms hitch
-                while (frameDt > 1e-5f)
+                if (frameDt > 1e-5f)
                 {
-                    float sub = frameDt > MaxSubStepDt ? MaxSubStepDt : frameDt; // collision-stable sub-step split
-                    _inputDeltaTime = sub;
-                    _client.SendInput(_renderClock);
-                    ConsumePredictedFixAngle();
-                    frameDt -= sub;
+                    // Split evenly into <= MaxSubStepDt chunks clamped to ServerNet.PerFrameMinCommandDt (0.0005 s)
+                    // so a >50 ms frame never emits a tiny <0.0005 s tail that the server would clamp up and drift WeaponClock.
+                    int steps = frameDt > MaxSubStepDt ? (int)MathF.Ceiling(frameDt / MaxSubStepDt) : 1;
+                    float sub = MathF.Max(frameDt / steps, 0.0005f);
+                    for (int s = 0; s < steps; s++)
+                    {
+                        _inputDeltaTime = sub;
+                        _client.SendInput(_renderClock);
+                        ConsumePredictedFixAngle();
+                    }
                 }
             }
             else
@@ -9696,23 +9703,37 @@ public sealed partial class NetGame : Node3D
         int imp = WeaponCommandToImpulse(command);
         if (imp != 0)
         {
-            _pendingImpulse = imp; // edge-triggered: SampleInput consumes it on the next command, then clears it
-            // Instant local feedback: begin lowering the gun the moment a weapon-SELECT key is pressed, so the
-            // switch starts visibly the same frame instead of waiting for the server round-trip (EquipNetworkedWeapon
-            // then raises the new gun when the change confirms). Only weapon-select impulses (group/next/prev/last/
-            // best/by-id) — NOT drop (17) or reload (20) — and only when the switch could actually succeed
-            // (SwitchCouldSucceedNow, playtest #31): Base plays NO animation on a denied switch, just the
-            // "weapons/unavailable" sound. Auto-recovers if the server still denies (pure-client fallback).
-            // With the weapons predicted the switch itself happens on the next command, so nothing is guessed here.
-            if (IsWeaponSwitchImpulse(imp) && _client?.PredictedWeapons is null && SwitchCouldSucceedNow(imp)
-                && _viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
-                _viewModel.PlayHolster();
+            TryQueueImpulse(imp, fromConsole: false);
             return;
         }
 
         // Not a weapon command — forward to the shared interpreter (kill/say/team/…). Unknown commands there are
         // just counted (DP Cmd_ForwardToServer is not wired for the net path), so this is a no-op for them.
         RunCommand?.Invoke(command);
+    }
+
+    /// <summary>
+    /// Queue a one-shot client impulse onto the next <see cref="InputCommand"/> so both client-side weapon
+    /// prediction and the server see it through the same path as bound weapon keys. Returns false when no local
+    /// client is active (e.g. a dedicated server) or <paramref name="imp"/> is non-positive.
+    /// </summary>
+    public bool TryQueueImpulse(int imp, bool fromConsole = false)
+    {
+        if (imp <= 0 || _client is null)
+            return false;
+        _pendingImpulse = imp; // edge-triggered: SampleInput consumes it on the next command, then clears it
+        _pendingImpulseFromConsole |= fromConsole;
+        // Instant local feedback: begin lowering the gun the moment a weapon-SELECT key is pressed, so the
+        // switch starts visibly the same frame instead of waiting for the server round-trip (EquipNetworkedWeapon
+        // then raises the new gun when the change confirms). Only weapon-select impulses (group/next/prev/last/
+        // best/by-id) — NOT drop (17) or reload (20) — and only when the switch could actually succeed
+        // (SwitchCouldSucceedNow, playtest #31): Base plays NO animation on a denied switch, just the
+        // "weapons/unavailable" sound. Auto-recovers if the server still denies (pure-client fallback).
+        // With the weapons predicted the switch itself happens on the next command, so nothing is guessed here.
+        if (IsWeaponSwitchImpulse(imp) && _client.PredictedWeapons is null && SwitchCouldSucceedNow(imp)
+            && _viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
+            _viewModel.PlayHolster();
+        return true;
     }
 
     private bool HandleGameplayHudCommand(IReadOnlyList<string> args)
@@ -15174,40 +15195,19 @@ public sealed partial class NetGame : Node3D
     /// <c>weapon_reload</c>/<c>reload</c> (20), and <c>weapon_byid_N</c> (230+N). Returns 0 for a non-weapon
     /// command. Case-insensitive.
     /// </summary>
-    private static int WeaponCommandToImpulse(string command)
+    private int WeaponCommandToImpulse(string command)
     {
-        // weapon_group_N (the 1..9 keys via binds-xonotic.cfg) → impulse N (group 0 → 14).
-        if (command.StartsWith("weapon_group_", StringComparison.OrdinalIgnoreCase)
-            && int.TryParse(command.AsSpan("weapon_group_".Length), out int group) && group is >= 0 and <= 9)
-            return group == 0 ? 14 : group;
-
-        // weapon_byid_N → 230+N (direct weapon by unique id).
-        if (command.StartsWith("weapon_byid_", StringComparison.OrdinalIgnoreCase)
-            && int.TryParse(command.AsSpan("weapon_byid_".Length), out int byid) && byid is >= 0 and <= 23)
-            return 230 + byid;
-
-        return command.ToLowerInvariant() switch
-        {
-            "weapnext" => 10,
-            "weapprev" => 12,
-            "weapon_last" or "weaplast" => 11,
-            "weapon_best" or "weapbest" => 13,
-            "weapon_drop" or "dropweapon" => 17,
-            "weapon_reload" or "reload" => 20,
-            _ when command.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase)
-                => VortexArena.Common.Gameplay.WeaponOrder.NamedWeaponImpulse(command.AsSpan("weapon_".Length)),
-            _ => 0,
-        };
+        int useForCycling = (int)(_sharedCvars?.GetFloat("cl_weaponpriority_useforcycling") ?? 0f);
+        return WeaponImpulses.CommandToImpulse(command, useForCycling);
     }
 
     /// <summary>
     /// True when an impulse number is a weapon-SELECT action (so the viewmodel should lower-then-raise): the
-    /// group keys + next/prev/last/best (1..14, matching <see cref="WeaponCommandToImpulse"/>: groups 1..9, 10
-    /// next, 11 last, 12 prev, 13 best, 14 group-0) and the direct weapon_byid_N (230+). Excludes drop (17) and
-    /// reload (20), which keep the current weapon shown.
+    /// group keys + next/prev/last/best (1..16, 18..19), priority groups (200..229), and direct weapon_byid_N
+    /// (230..253). Excludes drop (17) and reload (20), which keep the current weapon shown.
     /// </summary>
     private static bool IsWeaponSwitchImpulse(int imp)
-        => (imp >= 1 && imp <= 14) || (imp >= 230 && imp <= 253);
+        => WeaponImpulses.ActsOnWeapons(imp) && imp != 17 && imp != 20;
 
     /// <summary>
     /// Whether a weapon-select impulse could actually change the weapon — the gate for the keypress-predicted
@@ -15237,8 +15237,7 @@ public sealed partial class NetGame : Node3D
                 return false; // out of range → QC WEP_Null no-op, nothing to animate
             if (w.RegistryId != currentId && Inventory.ClientHasWeapon(p, w, andAmmo: true, complain: false))
                 return true;
-            bool fallback = Api.Services is not null
-                && Api.Cvars.GetFloat("cl_weapon_switch_fallback_to_impulse") != 0f;
+            bool fallback = CvOr("cl_weapon_switch_fallback_to_impulse", 1f) != 0f;
             return fallback && AnyOtherUsableWeapon(p, currentId, w.Impulse);
         }
 
@@ -15846,6 +15845,7 @@ public sealed partial class NetGame : Node3D
                 // agent can drive weapon switches etc. at a running bot-player session.
                 int bpImpulse = _pendingImpulse;
                 _pendingImpulse = 0;
+                _pendingImpulseFromConsole = false;
                 return new InputCommand
                 {
                     ViewAngles = bp.ViewAngles,
@@ -16004,8 +16004,9 @@ public sealed partial class NetGame : Node3D
         // clear the pending value so it rides exactly one InputCommand — the redundant input tail re-sends the
         // same Seq (carrying the impulse), but the server's Seq-dedup processes it once, and the server zeroes it
         // on the cached command so the starve-repeat can't re-fire it. Suppressed while input is inactive.
-        int impulse = active ? _pendingImpulse : 0;
+        int impulse = (active || _pendingImpulseFromConsole) ? _pendingImpulse : 0;
         _pendingImpulse = 0;
+        _pendingImpulseFromConsole = false;
 
         if (_client is { IsObserving: false, SpectatingNetId: 0,
             ActiveViewLocation: { SideScroll: true, FreeAim: false } region } && !ObserverCamera.Active)

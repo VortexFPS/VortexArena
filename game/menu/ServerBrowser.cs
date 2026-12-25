@@ -132,7 +132,7 @@ public sealed class MatchConfig
     public int CampaignIndex;
 
     public override string ToString() =>
-        $"gametype={Gametype} map={Map} bots={BotCount} skill={BotSkill} " +
+        $"gametype={Gametype} map={Map} bots={BotCount} skill={(BotSkill >= 0 ? BotSkill.ToString() : "default")} " +
         $"timelimit={TimeLimit} fraglimit={FragLimit}" +
         (CampaignId.Length > 0 ? $" campaign={CampaignId}#{CampaignIndex}" : "");
 }

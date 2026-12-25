@@ -282,6 +282,28 @@ public sealed class PredictedProjectileTests : IDisposable
         Assert.DoesNotContain(output.Effects, e => e.EffectName.Contains("explode"));
     }
 
+    [Fact]
+    public void A_Refused_Projectile_Does_Not_Wait_In_Front_Of_Anybody()
+    {
+        PredictedWeaponsRig rig = Rig("devastator", 0.05);
+        Player other = rig.AddOther("other", rig.Shooter.Origin + new Vector3(230f, 0f, 0f));
+        rig.Run(0.3);
+        rig.ShowToClient(other);
+        rig.Shooter.SetResourceExplicit(ResourceType.Rockets, 0f);
+
+        rig.Run(0.03, InputButtons.Attack);
+        PredictedProjectiles.Flight flight = Assert.Single(rig.Flights.Flights);
+        for (int i = 0; i < 60; i++)
+        {
+            rig.Frame();
+            Assert.NotEqual(PredictedProjectiles.FlightState.Waiting, flight.State);
+        }
+
+        Assert.True(flight.IsGone);
+        Assert.InRange(flight.Origin.X, rig.Shooter.Origin.X + 150f, other.Origin.X); // it came close enough to be stopped
+        Assert.Equal(1, rig.Flights.RefusedCount);
+    }
+
     [Theory]
     [InlineData("devastator", 0.05)]
     [InlineData("blaster", 0.05)]

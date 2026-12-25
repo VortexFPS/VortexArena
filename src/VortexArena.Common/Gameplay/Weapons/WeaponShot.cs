@@ -180,6 +180,18 @@ namespace VortexArena.Common.Gameplay
             return Prandom.Float();
         }
 
+        /// <summary>
+        /// One uniform value in [0,1) that both sides get for the same shot, outside its stream, so only one side
+        /// may ask for it too. For something the shot does now and then. When the client cannot know the server's
+        /// value it gets 1, and leaves it to the server.
+        /// </summary>
+        public static float Chance()
+        {
+            if (_actor is { WeaponSpreadKey: not 0 } actor)
+                return (Mix(actor.WeaponSpreadKey, _seq, uint.MaxValue - 1 - (uint)_index) >> 8) / 16777216f;
+            return PredictionContext.Current is null ? Prandom.Float() : 1f;
+        }
+
         /// <summary>Stir the key, the command and the draw into one seed (the finishing step of splitmix64).</summary>
         private static uint Mix(uint key, uint seq, uint draw)
         {

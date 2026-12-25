@@ -49,9 +49,11 @@ public sealed class PredictedShotTests : IDisposable
         public void Play(Entity e, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f,
             bool loop = false, float pitch = 1f)
         {
-            // The rare ricochet is rolled by each side on its own: one more or less does no harm.
-            if (!loop && ReferenceEquals(e, shooter) && ReferenceEquals(WeaponShot.Actor, shooter) && !sample.Contains("/ric"))
-                Items.Add(new Shown(WeaponShot.Seq, WeaponShot.Index, PredictedShotLedger.SoundKey((int)channel, true), sample, default, default, 0));
+            if (loop || !ReferenceEquals(e, shooter) || !ReferenceEquals(WeaponShot.Actor, shooter))
+                return;
+            if (sample.Contains("/ric"))
+                sample = Ricochet; // each side picks one of several
+            Items.Add(new Shown(WeaponShot.Seq, WeaponShot.Index, PredictedShotLedger.SoundKey((int)channel, true), sample, default, default, 0));
         }
 
         public void PlayAt(Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f)
@@ -63,6 +65,8 @@ public sealed class PredictedShotTests : IDisposable
 
         public void Stop(Entity e, SoundChannel channel) { }
     }
+
+    private const string Ricochet = "ricochet";
 
     private readonly ITestOutputHelper _out;
     private readonly IEffectSink _savedSink = EffectEmitter.Sink;
@@ -133,6 +137,33 @@ public sealed class PredictedShotTests : IDisposable
             left.Remove(here!.Value);
         }
         Assert.Empty(left);
+    }
+
+    /// <summary>One bullet in twenty or so is heard to ricochet, and both sides must mean the same one.</summary>
+    [Theory]
+    [InlineData("1")]
+    [InlineData("0")]
+    public void A_Ricochet_Is_Heard_Once(string sharedSpread)
+    {
+        var rig = new PredictedWeaponsRig(cvars =>
+        {
+            cvars.Set("sv_predict_spread", sharedSpread);
+            cvars.Set("g_use_ammunition", "0");
+        }) { Latency = 0.03 };
+        rig.Arm("machinegun");
+        var (server, client) = Watch(rig);
+        for (int i = 0; i < 60; i++)
+        {
+            rig.Run(0.6, InputButtons.Attack);
+            rig.Run(0.4);
+        }
+
+        List<uint> there = server.Items.Where(i => i.Name == Ricochet).Select(i => i.Seq).ToList();
+        List<uint> here = client.Items.Where(i => i.Name == Ricochet).Select(i => i.Seq).ToList();
+        _out.WriteLine($"{there.Count} on the server, {here.Count} on the client");
+        Assert.NotEmpty(there);
+        // The client cannot know the server's secret numbers: it then plays the server's ricochets as they arrive.
+        Assert.Equal(sharedSpread == "1" ? there : new List<uint>(), here);
     }
 
     [Fact]

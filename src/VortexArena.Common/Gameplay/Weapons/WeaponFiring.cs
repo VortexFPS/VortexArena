@@ -798,7 +798,7 @@ public static class WeaponFiring
         float now = Api.Services is null ? 0f : Api.Clock.Time;
         if (!silent && actor is not null && now - actor.PrevRic > 0.25f)
         {
-            if (Prandom.Float() < 0.05f)
+            if (WeaponShot.Chance() < 0.05f)
                 SoundSystem.PlayRic(actor);
             actor.PrevRic = now;
         }

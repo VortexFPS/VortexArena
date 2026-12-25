@@ -292,6 +292,11 @@ public sealed class PredictedProjectiles
         if (flight.Acknowledged && !flight.IgnoresPeople && Others is not null
             && _stepper.Ahead(e, TickLength) is { } met && Others.IdOf(met) != 0)
         {
+            if (flight.State == FlightState.Refused)
+            {
+                End(flight); // nothing is going to happen here that it could wait for
+                return;
+            }
             flight.State = FlightState.Waiting;
             flight.WaitStep = flight.Steps + 1;
             return;

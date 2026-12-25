@@ -179,6 +179,42 @@
         "",
         "Ships in vortex5 (pinned 2026-12-22)."
       ]
+    },
+    {
+      "file": "godot-4.6.3-rd-buffer-sync-and-depth-copy.patch",
+      "sha256": "2747a30aa7af71a02d6eaaeef6ad5f867b721d526a7158c3d93e8a8f3bf9f374",
+      "bytes": 2271,
+      "upstream": "the depth copy: already fixed on master the same way (copy_depth_to_rect). The buffer ordering: none yet - found here 2026-12-24, still in master, not reported upstream",
+      "drop_at_engine": "depth copy: any engine whose _render_buffers_copy_depth_texture calls copy_depth_to_rect. Buffer ordering: when RenderingDeviceGraph::_add_command_to_graph orders a buffer write after a write from an earlier frame",
+      "$comment": [
+        "Two mistakes the Vulkan validation layer reports in every match. Both are undefined behaviour, so what",
+        "happens is up to the graphics driver.",
+        "renderer_scene_render_rd.cpp: the depth back buffer was filled by copy_to_rect, whose shader declares",
+        "an rgba16f image, while the target is r32f. copy_depth_to_rect is the variant written for it.",
+        "rendering_device_graph.cpp: a buffer written in two consecutive frames with no read between them got",
+        "no barrier, because the tracker forgets its last writer at the start of each frame.",
+        "",
+        "CROSS-PLATFORM (servers/). NO binary marker: it adds no symbol or string. Verify it with the Vulkan",
+        "validation layer; see README.md.",
+        "",
+        "Ships in vortex6."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-release-lost-device-report.patch",
+      "sha256": "59e9ecf6b3de3ee777bc0ccd3948a1f2b3751477121a1d4576a535a0da99e5eb",
+      "bytes": 9721,
+      "upstream": "none - deliberate deviation: upstream records and prints breadcrumbs in debug builds only",
+      "drop_at_engine": "never (re-check on engine upgrades that the DEBUG_ENABLED guards are still there)",
+      "$comment": [
+        "Removes the DEBUG_ENABLED/DEV_ENABLED guards around the render breadcrumbs, in rendering_device_graph,",
+        "the Vulkan driver and the --accurate-breadcrumbs option (core/config, main), so a release build that",
+        "loses the graphics device prints which render passes the card was running. Without it a player's log ends at 'Vulkan device was lost'.",
+        "",
+        "CROSS-PLATFORM (servers/, drivers/vulkan/). It does nothing under Metal or Direct3D 12.",
+        "",
+        "Ships in vortex6."
+      ]
     }
   ],
   "unpinned_presets": {

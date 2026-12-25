@@ -1,0 +1,29 @@
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 7beceab..ddd9437 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -434,7 +434,7 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
+ 		RID depth_back_texture = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, v, 0);
+ 
+ 		if (can_use_storage) {
+-			copy_effects->copy_to_rect(depth_texture, depth_back_texture, Rect2i(0, 0, size.x, size.y));
++			copy_effects->copy_depth_to_rect(depth_texture, depth_back_texture, Rect2i(0, 0, size.x, size.y));
+ 		} else {
+ 			RID depth_back_fb = FramebufferCacheRD::get_singleton()->get_cache(depth_back_texture);
+ 			if (p_use_msaa) {
+diff --git a/servers/rendering/rendering_device_graph.cpp b/servers/rendering/rendering_device_graph.cpp
+index 1af1cbb..4e11106 100644
+--- a/servers/rendering/rendering_device_graph.cpp
++++ b/servers/rendering/rendering_device_graph.cpp
+@@ -551,7 +551,10 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
+ 		ResourceTracker *search_tracker = resource_has_parent ? resource_tracker->parent : resource_tracker;
+ 		bool different_usage = resource_tracker->usage != new_resource_usage;
+ 		bool write_usage_after_write = (write_usage && search_tracker->write_command_or_list_index >= 0);
+-		if (different_usage || write_usage_after_write) {
++		// The write index only covers the current frame. A buffer whose last usage was this same write in an earlier frame, with no other usage in
++		// between, still needs a barrier: submission order alone doesn't order the two writes. An unchanged write usage implies that earlier write.
++		bool buffer_write_after_earlier_frame = write_usage && !different_usage && resource_tracker->buffer_driver_id.id != 0;
++		if (different_usage || write_usage_after_write || buffer_write_after_earlier_frame) {
+ 			// A barrier must be pushed if the usage is different of it's a write usage and there was already a command that wrote to this resource previously.
+ 			if (resource_tracker->texture_driver_id.id != 0) {
+ 				if (resource_tracker->usage_access.is_empty()) {

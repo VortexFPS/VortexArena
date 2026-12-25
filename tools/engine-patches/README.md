@@ -119,6 +119,37 @@ preset added later cannot go unchecked.
   Verify it with the reproduction in `planning/csharp-handle-error-2026-12-22.md`: three errors without the patch,
   none with it. Drop it when upstream checks the handle in both functions.
 
+- **godot-4.6.3-rd-buffer-sync-and-depth-copy.patch** (2026-12-24, template `vortex6`) — two
+  mistakes in how the renderer talks to Vulkan, both reported by the Vulkan validation layer (the
+  Khronos tool that checks a program's Vulkan calls) in every match. Vulkan leaves the result of
+  either one undefined. They were found while looking into a graphics-card hang; nothing proves that
+  either caused it.
+  - *Depth copy* (`servers/rendering/renderer_rd/renderer_scene_render_rd.cpp`). The copy of the depth
+    buffer that shaders read used `copy_to_rect`, whose compute shader declares an `rgba16f` image,
+    while the target is `r32f`. It now uses `copy_depth_to_rect`, Godot's own variant for this. `master`
+    has the same change, so drop this half at the first engine that contains it.
+  - *Buffer ordering* (`servers/rendering/rendering_device_graph.cpp`). The render graph forgets a
+    buffer's last writer at the start of each frame, so a buffer written in two consecutive frames with
+    no read between them got no barrier, and the two writes could overlap on the card. The first
+    write of a frame now gets one when the previous use was also a write. `master` still has the
+    mistake. An upstream candidate.
+
+  Cross-platform (`servers/`), no binary marker. To verify: run a match with
+  `VK_LAYER_KHRONOS_validation` and synchronization validation on, and check that neither
+  `SYNC-HAZARD-WRITE-AFTER-WRITE` on `vkCmdCopyBuffer` nor
+  `Undefined-Value-StorageImage-FormatMismatch-ImageView` is reported.
+
+- **godot-4.6.3-release-lost-device-report.patch** (2026-12-24, template `vortex6`) — a release
+  build that loses the graphics device now prints what the card was doing. Godot marks each render pass
+  with a "breadcrumb" and lists the last ones when the device is lost, but compiles that into debug
+  builds only, so a player's log used to end at `Vulkan device was lost`. The patch removes those
+  `DEBUG_ENABLED` guards from `rendering_device_graph.h/.cpp` and
+  `drivers/vulkan/rendering_device_driver_vulkan.h/.cpp`, and lets a release build take
+  `--accurate-breadcrumbs` (`core/config/engine.h/.cpp`, `main/main.cpp`). Two limits: only render
+  passes are marked, not compute work, and the list is approximate unless the game is started with
+  `--accurate-breadcrumbs`, which is slower. Vulkan only; Metal and Direct3D 12 ignore the marks. A deliberate deviation from
+  upstream, so re-check the guards on every engine upgrade.
+
 ## Rebuilding the template
 
 **Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of the

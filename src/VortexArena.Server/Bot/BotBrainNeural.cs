@@ -946,21 +946,10 @@ public sealed partial class BotBrain
                 float dzGoal = MathF.Abs(toGoal.Z);
                 bool validLocalLos = TrainingEnv.HasLocalStopLos(bot.Origin, curLeg.GoalPos, svc.Field);
                 intent.WeaponMovementAllowed = false;
-                if (dGoal <= SettleInnerRadius && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
-                {
-                    intent.Urgency = 0f;
-                    intent.ArrivalMode = ArrivalSemantic.Hold;
-                }
-                else if (dGoal <= 256f && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
-                {
-                    intent.Urgency = Math.Clamp(dGoal / 192f, 0.2f, 0.75f);
-                    intent.ArrivalMode = ArrivalSemantic.Stop;
-                }
-                else
-                {
-                    intent.Urgency = ResolveUrgency(enemy);
-                    intent.ArrivalMode = ArrivalSemantic.Stop;
-                }
+                intent.Urgency = ComputeStopLocalUrgency(dGoal, dzGoal, validLocalLos, ResolveUrgency(enemy));
+                intent.ArrivalMode = (dGoal <= SettleInnerRadius && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
+                    ? ArrivalSemantic.Hold
+                    : ArrivalSemantic.Stop;
             }
             else
             {
@@ -999,23 +988,13 @@ public sealed partial class BotBrain
                 if (!allowDirectedWeap)
                     intent.WeaponMovementAllowed = false;
 
-                if (dGoal <= SettleInnerRadius && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
-                {
-                    intent.Urgency = 0f;
-                    intent.ArrivalMode = ArrivalSemantic.Hold;
-                }
-                else if (dGoal <= 256f && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
-                {
-                    intent.Urgency = Math.Clamp(dGoal / 192f, 0.2f, 0.75f);
-                    intent.ArrivalMode = ArrivalSemantic.Stop;
-                }
-                else
-                {
-                    intent.Urgency = directedStop
-                        ? Math.Clamp(dGoal / 256f, 0.45f, 0.85f)
-                        : ResolveUrgency(enemy);
-                    intent.ArrivalMode = ArrivalSemantic.Stop;
-                }
+                float farUrg = directedStop
+                    ? Math.Clamp(dGoal / 256f, 0.45f, 0.85f)
+                    : ResolveUrgency(enemy);
+                intent.Urgency = ComputeStopLocalUrgency(dGoal, dzGoal, validLocalLos, farUrg);
+                intent.ArrivalMode = (dGoal <= SettleInnerRadius && dzGoal <= SettleMaxVerticalDelta && validLocalLos)
+                    ? ArrivalSemantic.Hold
+                    : ArrivalSemantic.Stop;
             }
             else
             {
@@ -1096,6 +1075,21 @@ public sealed partial class BotBrain
         }
         return tr.Fraction >= 1f || ReferenceEquals(tr.Ent, enemy)
                || (tr.Ent is not null && ShouldAttack(Bot, tr.Ent));
+    }
+
+    /// <summary>
+    /// Shared local Stop/Hold urgency curve used identically by live BotBrainNeural and Stage 12
+    /// ArrivalHold training across Approach, Brake, and Dwell recovery (Astra F1).
+    /// </summary>
+    internal static float ComputeStopLocalUrgency(float horizDist, float dz, bool validLocalLos, float farUrgency)
+    {
+        if (!validLocalLos || dz > SettleMaxVerticalDelta)
+            return farUrgency;
+        if (horizDist <= SettleInnerRadius)
+            return 0f;
+        if (horizDist <= 256f)
+            return Math.Clamp(horizDist / 192f, 0.2f, 0.75f);
+        return farUrgency;
     }
 
     private float ResolveUrgency(Entity? enemy)

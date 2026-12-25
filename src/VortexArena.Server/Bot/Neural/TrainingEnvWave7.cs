@@ -1398,7 +1398,7 @@ public sealed partial class TrainingEnv
         a.HadMeasuredDwellTickThisStep = false;
         a.DwellCompleted = false;
         a.DisplacementApplied = false;
-        a.DisplacementStep = _evalPolicy is null && tier == 2 && _rng.NextDouble() < 0.25 ? 1 : -1;
+        a.DisplacementStep = !_cfg.BenchMode && _evalPolicy is null && tier == 2 && _rng.NextDouble() < 0.25 ? 1 : -1;
 
         a.WeaponPermit = _rng.NextDouble() < 0.5;
         a.PermitFlipStep = -1;
@@ -2427,9 +2427,18 @@ public sealed partial class TrainingEnv
         _circuitCheckpoints++;
 
         // Record timestamped [-250 ms, 0) pre-checkpoint speed median (excluding crossing sample itself).
+        // Exclude incomplete overlapping post-windows (< 250 ms elapsed) rather than finalizing early (Astra F5).
         float crossTime = _world.Time;
-        if (a.PendingCkptActive && a.PendingCkptPostCount > 0)
-            FinalizePendingCheckpointPostWindow(a);
+        if (a.PendingCkptActive)
+        {
+            if (crossTime - a.PendingCkptCrossTime >= CheckpointSpeedWindowSeconds - 1e-4f && a.PendingCkptPostCount > 0)
+                FinalizePendingCheckpointPostWindow(a);
+            else
+            {
+                a.PendingCkptActive = false;
+                a.PendingCkptPostCount = 0;
+            }
+        }
         float preMedian = MedianPreCheckpointSpeed(a, crossTime);
 
         if (a.Plan.Advance())
@@ -2702,9 +2711,7 @@ public sealed partial class TrainingEnv
                 if (h <= brakeDist && z <= BotBrain.SettleMaxVerticalDelta && validLos)
                 {
                     a.Phase = HoldPhase.Brake;
-                    a.Urgency = h <= BotBrain.SettleInnerRadius
-                        ? 0f
-                        : Math.Clamp(h / MathF.Max(brakeDist, 1f), 0.2f, a.ApproachUrgency);
+                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency);
                 }
                 else
                 {
@@ -2731,16 +2738,14 @@ public sealed partial class TrainingEnv
                 else
                 {
                     a.ArrivalMode = ArrivalSemantic.Stop;
-                    a.Urgency = h <= BotBrain.SettleInnerRadius
-                        ? 0f
-                        : Math.Clamp(h / MathF.Max(brakeDist, 1f), 0.2f, a.ApproachUrgency);
+                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency);
                 }
                 break;
 
             case HoldPhase.Dwell:
-                // Deferred displacement impulse: strict Tier 2 training ONLY, when currently grounded & calm.
+                // Deferred displacement impulse: strict Tier 2 training ONLY (never in BenchMode), when grounded & calm.
                 if (a.DisplacementStep > 0 && !a.DisplacementApplied
-                    && _evalPolicy is null && a.S12Tier == 2
+                    && !_cfg.BenchMode && _evalPolicy is null && a.S12Tier == 2
                     && a.DwellAccumulated >= a.DwellDuration * 0.45f
                     && !a.DwellReachedTargetInStep
                     && p.OnGround
@@ -2776,12 +2781,10 @@ public sealed partial class TrainingEnv
                 }
                 else
                 {
-                    // Displaced outside 32 qu (including 32–64 qu band) or invalid LOS: restore nonzero urgency cleanly.
+                    // Displaced outside 32 qu (including 32–64 qu band) or invalid LOS: shared live urgency curve.
                     a.StopAtGoal = true;
                     a.ArrivalMode = ArrivalSemantic.Stop;
-                    a.Urgency = (!validLos || z > BotBrain.SettleMaxVerticalDelta)
-                        ? a.ApproachUrgency
-                        : Math.Clamp(h / 192f, 0.2f, 0.75f);
+                    a.Urgency = BotBrain.ComputeStopLocalUrgency(h, z, validLos, a.ApproachUrgency);
                 }
                 break;
 

@@ -878,6 +878,8 @@ public static class Program
         int[] bucketAttempts = new int[TrainingEnv.RouteBuckets.Length];
         var obsSamples = new List<float[]>();
         int outArrived = 0, outDied = 0, outFell = 0, outTimedOut = 0;
+        double completedRewardSum = 0;
+        TrainingEnv.TelemetrySnapshot? completedTel = null;
 
         while (opts.BenchEpisodes > 0 ? episodes < opts.BenchEpisodes && steps < opts.BenchSteps
                                       : steps < opts.BenchSteps)
@@ -922,6 +924,8 @@ public static class Program
                     Console.Error.WriteLine($"[bench] episode {episodes}: {arrived}/{completed} arrived, " +
                                             $"mean arrival {meanTime:F1}s, mean distance left {meanRemaining:F0} qu");
                 episodes++;
+                completedRewardSum = rewardSum;
+                completedTel = env.GetTelemetry();
                 Console.Error.WriteLine($"[progress] steps {steps}/{opts.BenchSteps} episodes {episodes}/{opts.BenchEpisodes}");
 
                 // Stop immediately once requested episodes (or step budget) finish so no trailing reset
@@ -1007,14 +1011,17 @@ public static class Program
         Console.WriteLine($"agent-steps/s  {agentStepsPerSec:F0}");
         Console.WriteLine($"realtime x     {simSecondsPerSec:F1}");
         Console.WriteLine($"cadence        {env.CadenceConsumptions} ok, {env.CadenceMismatches} mismatches");
+        double reportRewardSum = (opts.BenchEpisodes > 0 && episodes > 0) ? completedRewardSum : rewardSum;
         Console.WriteLine($"mean reward    {rewardSum / Math.Max(1, steps * cfg.Agents):F4}");
-        Console.WriteLine($"mean return    {rewardSum / Math.Max(1, agentEpisodes):F3} per agent-episode");
+        Console.WriteLine($"mean return    {reportRewardSum / Math.Max(1, agentEpisodes):F3} per agent-episode");
         Console.WriteLine($"arrival rate   {arrivedTotal / (double)Math.Max(1, agentEpisodes):P1} " +
                           $"({arrivedTotal}/{agentEpisodes} agent-episodes)");
         Console.WriteLine($"arrival time   {arrivalSecondsTotal / Math.Max(1, arrivedTotal):F3} s mean among arrivals");
         Console.WriteLine($"distance left  {remainingSum / Math.Max(1, episodes):F0} qu mean at episode end");
 
-        TrainingEnv.TelemetrySnapshot tel = env.GetTelemetry();
+        TrainingEnv.TelemetrySnapshot tel = (opts.BenchEpisodes > 0 && completedTel.HasValue)
+            ? completedTel.Value
+            : env.GetTelemetry();
         Console.WriteLine($"[bench] smoothness: dwell_takeoffs={tel.DwellTakeoffs} dwell_s={tel.DwellSeconds:F1} " +
                           $"dwell_p95_spd={tel.DwellSpeedP95:F1} ang_jerk_p95={tel.AngularJerkP95:F0} " +
                           $"move_rev_per_s={tel.MoveReversalsPerSec:F2} guard_suppressed={tel.GuardSuppressedCount} " +

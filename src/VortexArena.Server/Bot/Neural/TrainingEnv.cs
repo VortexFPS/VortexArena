@@ -943,8 +943,11 @@ public sealed partial class TrainingEnv
     private void AssignAgentRouteAndEpisodeParams(Agent a, bool useSharedEpisodeRoute)
     {
         a.NextDistance = null;
-        if (IsObjectiveStage(_cfg.Stage) && _currentMap is not null)
+        if (IsObjectiveStage(_cfg.Stage))
         {
+            if (_currentMap is null)
+                throw new InvalidOperationException(
+                    $"Stage {_cfg.Stage} requires real map data (--data with maps/*.pk3); generated Flat fallback is not supported.");
             AssignWave7ObjectiveParams(a, useSharedEpisodeRoute);
             return;
         }

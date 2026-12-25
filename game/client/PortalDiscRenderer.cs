@@ -9,6 +9,8 @@ namespace VortexArena.Game.Client;
 internal static class PortalDiscRenderer
 {
     private static Shader? _waiting;
+    internal static Shader WaitingShaderForWarmup => _waiting ??= new Shader { Code = WaitingShader };
+
     private const string WaitingShader = """
         shader_type spatial;
         render_mode unshaded, cull_disabled;
@@ -26,10 +28,22 @@ internal static class PortalDiscRenderer
 
     public static MeshInstance3D Create(Warpzone zone)
     {
-        var material = new ShaderMaterial { Shader = _waiting ??= new Shader { Code = WaitingShader } };
+        var material = new ShaderMaterial { Shader = WaitingShaderForWarmup };
         material.SetShaderParameter("rim", Tint(zone));
         return new MeshInstance3D
         {
+            Mesh = new QuadMesh { Size = Vector2.One * (2 * PortalAperture.Radius), Material = material },
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
+        };
+    }
+
+    internal static MeshInstance3D BuildWarmupInstance()
+    {
+        var material = new ShaderMaterial { Shader = WaitingShaderForWarmup };
+        material.SetShaderParameter("rim", new Vector3(1f, 0.045f, 0.012f));
+        return new MeshInstance3D
+        {
+            Name = "WarmPortalGunWaitingDisc",
             Mesh = new QuadMesh { Size = Vector2.One * (2 * PortalAperture.Radius), Material = material },
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
         };

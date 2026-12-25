@@ -73,15 +73,38 @@ public partial class GpuWarmPass : Node
 
     /// <summary>Append per-item MultiMesh PSO warmups, Tier-1 packed-dlight/WorldMegaBatch/skinned/MultiMesh
     /// warmups, and the fake-shadow MultiMesh warmup into a caller-managed unified <see cref="WarmNodes"/> list.</summary>
-    internal static void AppendExtraMultiMeshAndTier1Warmups(IReadOnlyList<Node3D> itemInstances, List<Node3D> dst)
+    internal static void AppendExtraMultiMeshAndTier1Warmups(
+        IReadOnlyList<Node3D> itemInstances,
+        List<Node3D> dst,
+        bool portalGunExpected = false)
     {
         if (DisplayServer.GetName() == "headless")
             return;
         if (itemInstances is not null && itemInstances.Count > 0)
             AddExtraMultiMeshWarmups(itemInstances, dst);
         if (DisplayFramebuffer.Active)
-            dst.AddRange(BuildDlightTier1WarmupInstances());
+            dst.AddRange(BuildDlightTier1WarmupInstances(portalGunExpected));
+        else if (portalGunExpected)
+            dst.AddRange(BuildPortalGunWarmupInstances());
         dst.Add(FakeShadowRenderer.BuildWarmupInstance());
+    }
+
+    /// <summary>Build warmup meshes for the Portal Gun's waiting-disc shader and rimmed portal window shader.
+    /// Called only when the Portal Gun is expected to be usable in the match.</summary>
+    internal static List<Node3D> BuildPortalGunWarmupInstances()
+    {
+        WorldTint.EnsureRegistered();
+        var waiting = PortalDiscRenderer.BuildWarmupInstance();
+        var rimMat = new ShaderMaterial { Shader = PortalRenderer.SharedPortalShaderForWarmup };
+        rimMat.SetShaderParameter("gun_rim", new Vector3(1f, 0.045f, 0.012f));
+        var linked = new MeshInstance3D
+        {
+            Name = "WarmPortalGunRimWindow",
+            Mesh = new QuadMesh { Size = Vector2.One * (2 * Common.Gameplay.PortalAperture.Radius) },
+            MaterialOverride = rimMat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+        return new List<Node3D>(2) { waiting, linked };
     }
 
     private static void AddExtraMultiMeshWarmups(IReadOnlyList<Node3D> extra, List<Node3D> dst)
@@ -132,7 +155,7 @@ public partial class GpuWarmPass : Node
             Walk(extra[i]);
     }
 
-    private static List<Node3D> BuildDlightTier1WarmupInstances()
+    private static List<Node3D> BuildDlightTier1WarmupInstances(bool portalGunExpected = false)
     {
         var list = new List<Node3D>(16);
         var quad = new QuadMesh { Size = new Vector2(8f, 8f) };
@@ -166,9 +189,10 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmMd3MorphSkinShaded", Mesh = md3MorphTri, MaterialOverride = skinShadedMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
 
         // Warpzone-straddling clip shaders (WarpzoneModels.cs) + live portal window shader (PortalRenderer.cs):
-        // warming these during load eliminates the 100+ ms SYNC[surface] compile hitch the first time a bot or
-        // player straddles a warpzone mid-match on maps like space-elevator.
-        if (PortalRenderer.ActiveMapHasPortals)
+        // warming these during load eliminates the SYNC[surface] compile hitch the first time a player or bot
+        // straddles a warpzone or fires the Portal Gun mid-match.
+        bool warmPortals = PortalRenderer.ActiveMapHasPortals || portalGunExpected;
+        if (warmPortals)
         {
             var portalMat = new ShaderMaterial { Shader = PortalRenderer.SharedPortalShaderForWarmup };
             var warpSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.GetWarpClipShader(unshaded: true) };
@@ -179,6 +203,8 @@ public partial class GpuWarmPass : Node
             list.Add(new MeshInstance3D { Name = "WarmWarpSkinNoShad", Mesh = tangentTri, MaterialOverride = warpSkinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
             list.Add(new MeshInstance3D { Name = "WarmWarpMd3Morph", Mesh = md3MorphTri, MaterialOverride = warpMorphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         }
+        if (portalGunExpected)
+            list.AddRange(BuildPortalGunWarmupInstances());
 
         // 1b. CsqcModelEffects + ghost-item flat material variants (including CastShadow=On and GPU Md3Morph
         //     layout used by 30-frame Strength/Invincible respawn ghosts) + ClientWorld.DuotoneVariant emission
@@ -257,7 +283,7 @@ public partial class GpuWarmPass : Node
         AddSkinnedWarm("WarmSkinnedHairAlphaNoShad", skelMeshNoTan, skelHairMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
         AddSkinnedWarm("WarmSkinnedHairBlend", skelMeshNoTan, skelHairBlendMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedHairBlendAlpha", skelMeshNoTan, skelHairBlendMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
-        if (PortalRenderer.ActiveMapHasPortals)
+        if (warmPortals)
         {
             var warpSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.GetWarpClipShader(unshaded: true) };
             AddSkinnedWarm("WarmWarpSkinnedTan", skelMeshTan, warpSkinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);

@@ -507,4 +507,163 @@ public sealed class Porto : Weapon
     // METHOD(PortoLaunch, wr_checkammo1/2) — porto.qc (infinite ammo).
     public bool CheckAmmoPrimary(Entity actor) => true;
     public bool CheckAmmoSecondary(Entity actor) => true;
+
+    /// <summary>
+    /// Whether the Portal Gun (<c>porto</c>) is expected to be usable in a match, given the server cvars,
+    /// active gametype, map entity classnames, and any already-spawned world entities. Used by client GPU
+    /// shader prewarming so matches without the Portal Gun pay zero prewarm cost.
+    /// </summary>
+    public static bool IsExpectedInMatch(
+        ICvarService? cvars,
+        string? gametype = null,
+        IEnumerable<string>? mapEntityClassNames = null,
+        IEnumerable<Entity>? liveEntities = null)
+    {
+        if (liveEntities is not null)
+        {
+            foreach (Entity ent in liveEntities)
+                if (!ent.IsFreed && string.Equals(ent.ClassName, "weapon_porto", StringComparison.OrdinalIgnoreCase))
+                    return true;
+        }
+
+        if (cvars is null)
+            return HasMapPortoPickup(mapEntityClassNames);
+
+        // Replacement mutators suppress normal start loadouts and map weapon pickups.
+        if (cvars.GetFloat("g_instagib") != 0f
+            || cvars.GetFloat("g_overkill") != 0f
+            || cvars.GetFloat("g_nix") != 0f
+            || cvars.GetFloat("g_melee_only") != 0f)
+            return false;
+
+        // Weapon arena (explicit g_weaponarena or gametype default arena) replaces start loadout & map pickups.
+        string arena = ResolveEffectiveWeaponArena(cvars, gametype);
+        if (!string.IsNullOrEmpty(arena)
+            && arena != "0"
+            && !arena.Equals("off", StringComparison.OrdinalIgnoreCase))
+        {
+            if (arena.Equals("all", StringComparison.OrdinalIgnoreCase)
+                || arena == "1"
+                || arena.Equals("all_available", StringComparison.OrdinalIgnoreCase)
+                || arena.Equals("devall", StringComparison.OrdinalIgnoreCase)
+                || arena.Equals("devall_available", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (arena.Equals("most", StringComparison.OrdinalIgnoreCase)
+                || arena.Equals("most_available", StringComparison.OrdinalIgnoreCase)
+                || arena.Equals("none", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            return ContainsWeaponToken(arena, "porto");
+        }
+
+        // Start loadout (g_balance_porto_weaponstartoverride overrides g_balance_porto_weaponstart when >= 0).
+        string ovRaw = cvars.GetString("g_balance_porto_weaponstartoverride");
+        bool startHasPorto = !string.IsNullOrWhiteSpace(ovRaw)
+            && float.TryParse(ovRaw, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float over)
+            && over >= 0f
+            ? (((int)over & 1) != 0)
+            : cvars.GetFloat("g_balance_porto_weaponstart") != 0f;
+        if (startHasPorto)
+            return true;
+
+        // Warmup stage with all-guns enabled grants every non-hidden, non-mutator-blocked weapon (including porto).
+        if (cvars.GetFloat("g_warmup") != 0f)
+        {
+            string allGunsRaw = cvars.GetString("g_warmup_allguns");
+            if (string.IsNullOrWhiteSpace(allGunsRaw) || cvars.GetFloat("g_warmup_allguns") != 0f)
+                return true;
+        }
+
+        // Random start weapons pool.
+        if (cvars.GetFloat("g_random_start_weapons_count") > 0f
+            && ContainsWeaponToken(cvars.GetString("g_random_start_weapons"), "porto"))
+            return true;
+
+        // Random items / random loot mutators.
+        if (cvars.GetFloat("g_random_items") != 0f
+            && cvars.GetFloat("g_random_items_weapon_porto_probability") > 0f)
+            return true;
+        if (cvars.GetFloat("g_random_loot") != 0f
+            && cvars.GetFloat("g_random_loot_weapon_porto_probability") > 0f)
+            return true;
+
+        // Map weapon pickups and per-weapon replacement cvars.
+        if (mapEntityClassNames is not null)
+        {
+            const string prefix = "weapon_";
+            foreach (string cls in mapEntityClassNames)
+            {
+                if (string.IsNullOrEmpty(cls) || !cls.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string wep = cls.Substring(prefix.Length);
+                string replace = cvars.GetString($"g_balance_{wep}_weaponreplace");
+                if (wep.Equals("porto", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.IsNullOrWhiteSpace(replace) || ContainsWeaponToken(replace, "porto"))
+                        return true;
+                }
+                else if (ContainsWeaponToken(replace, "porto"))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasMapPortoPickup(IEnumerable<string>? mapEntityClassNames)
+    {
+        if (mapEntityClassNames is null) return false;
+        foreach (string cls in mapEntityClassNames)
+            if (string.Equals(cls, "weapon_porto", StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    private static string ResolveEffectiveWeaponArena(ICvarService cvars, string? gametype)
+    {
+        string arena = cvars.GetString("g_weaponarena").Trim();
+        if (!string.IsNullOrEmpty(arena) && arena != "0" && !arena.Equals("off", StringComparison.OrdinalIgnoreCase))
+            return arena;
+
+        if (string.IsNullOrWhiteSpace(gametype))
+            return string.Empty;
+
+        string gt = gametype.Trim().ToLowerInvariant();
+        (string? cvar, string fallback) = gt switch
+        {
+            "ca" => ("g_ca_weaponarena", "most"),
+            "ft" or "freezetag" => ("g_freezetag_weaponarena", "most_available"),
+            "lms" => ("g_lms_weaponarena", "most_available"),
+            "mayhem" => ("g_mayhem_weaponarena", "most_available"),
+            "tmayhem" => ("g_tmayhem_weaponarena", "most_available"),
+            "editor" => (null, "most"),
+            _ => (null, string.Empty),
+        };
+        if (string.IsNullOrEmpty(fallback))
+            return string.Empty;
+        if (cvar is not null)
+        {
+            string val = cvars.GetString(cvar).Trim();
+            if (!string.IsNullOrEmpty(val))
+                return val;
+        }
+        return fallback;
+    }
+
+    private static bool ContainsWeaponToken(string? list, string weaponNetName)
+    {
+        if (string.IsNullOrWhiteSpace(list)) return false;
+        string prefixed = "weapon_" + weaponNetName;
+        foreach (string tok in list.Split(new[] { ' ', '\t', ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (tok.Equals(weaponNetName, StringComparison.OrdinalIgnoreCase)
+                || tok.Equals(prefixed, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
 }

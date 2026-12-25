@@ -234,4 +234,53 @@ public sealed class PortalGunTests : IDisposable
         _zones.ClearAllPortoPortals(_owner);
         Assert.Empty(Replicate().Zones);
     }
+
+    [Fact]
+    public void PortalGunPrewarmGateMatchesExpectedMatchAvailability()
+    {
+        static CvarService Cvars(params (string Key, string Value)[] pairs)
+        {
+            var c = new CvarService();
+            foreach (var (k, v) in pairs) c.Set(k, v);
+            return c;
+        }
+
+        // Plain DM without weapon_porto or overrides should skip prewarming.
+        Assert.False(Porto.IsExpectedInMatch(Cvars(), "dm", ["weapon_shotgun", "weapon_devastator"]));
+
+        // Start loadout overrides & weaponstart.
+        Assert.True(Porto.IsExpectedInMatch(Cvars(("g_balance_porto_weaponstartoverride", "1")), "dm"));
+        Assert.True(Porto.IsExpectedInMatch(Cvars(("g_balance_porto_weaponstart", "1")), "dm"));
+        Assert.False(Porto.IsExpectedInMatch(
+            Cvars(("g_balance_porto_weaponstart", "1"), ("g_balance_porto_weaponstartoverride", "0")), "dm"));
+
+        // Weapon arena & gametype arena defaults.
+        Assert.True(Porto.IsExpectedInMatch(Cvars(("g_weaponarena", "all")), "dm"));
+        Assert.True(Porto.IsExpectedInMatch(Cvars(("g_weaponarena", "porto blaster")), "dm"));
+        Assert.False(Porto.IsExpectedInMatch(Cvars(("g_weaponarena", "most")), "dm", ["weapon_porto"]));
+        Assert.False(Porto.IsExpectedInMatch(Cvars(), "ca", ["weapon_porto"]));
+        Assert.True(Porto.IsExpectedInMatch(Cvars(("g_ca_weaponarena", "porto")), "ca"));
+
+        // Replacement mutators suppress normal loadouts and pickups.
+        Assert.False(Porto.IsExpectedInMatch(
+            Cvars(("g_instagib", "1"), ("g_balance_porto_weaponstartoverride", "1")), "dm", ["weapon_porto"]));
+        Assert.False(Porto.IsExpectedInMatch(Cvars(("g_overkill", "1")), "dm", ["weapon_porto"]));
+        Assert.False(Porto.IsExpectedInMatch(Cvars(("g_nix", "1")), "dm", ["weapon_porto"]));
+        Assert.False(Porto.IsExpectedInMatch(Cvars(("g_melee_only", "1")), "dm", ["weapon_porto"]));
+
+        // Map pickups and weaponreplace.
+        Assert.True(Porto.IsExpectedInMatch(Cvars(), "dm", ["weapon_porto"]));
+        Assert.False(Porto.IsExpectedInMatch(
+            Cvars(("g_balance_porto_weaponreplace", "blaster")), "dm", ["weapon_porto"]));
+        Assert.True(Porto.IsExpectedInMatch(
+            Cvars(("g_balance_shotgun_weaponreplace", "porto")), "dm", ["weapon_shotgun"]));
+
+        // Warmup all-guns & random items/loot.
+        Assert.True(Porto.IsExpectedInMatch(Cvars(("g_warmup", "1")), "dm"));
+        Assert.False(Porto.IsExpectedInMatch(Cvars(("g_warmup", "1"), ("g_warmup_allguns", "0")), "dm"));
+        Assert.True(Porto.IsExpectedInMatch(
+            Cvars(("g_random_items", "1"), ("g_random_items_weapon_porto_probability", "1")), "dm"));
+        Assert.False(Porto.IsExpectedInMatch(
+            Cvars(("g_random_items", "1"), ("g_random_items_weapon_porto_probability", "0")), "dm"));
+    }
 }

@@ -852,7 +852,8 @@ public sealed partial class NetGame : Node3D
                         var itemWarms = BuildItemWarmupInstances();
                         _deferredGpuWarmNodes.AddRange(itemWarms);
                         _render.Water.PrepareForGpuWarm(GetViewport(), _deferredGpuWarmNodes);
-                        VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(itemWarms, _deferredGpuWarmNodes);
+                        VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(
+                            itemWarms, _deferredGpuWarmNodes, portalGunExpected: IsPortalGunExpectedInMatch());
                     }
                 }
                 // All prewarmed assets are now consumed; shut down load worker threads before GPU PSO warm.
@@ -4560,8 +4561,67 @@ public sealed partial class NetGame : Node3D
 
         // The blaster is granted on spawn in essentially every stock gametype — always include it.
         set.Add("blaster");
+        if (IsPortalGunExpectedInMatch())
+            set.Add("porto");
 
         return set;
+    }
+
+    private bool IsPortalGunExpectedInMatch()
+    {
+        if (!_isListenServer || _serverWorld is null)
+            return false;
+
+        IEnumerable<string>? mapClassNames = null;
+        if (_bsp is not null)
+        {
+            var names = new List<string>();
+            foreach (IReadOnlyDictionary<string, string> dict in _bsp.Entities)
+                if (dict.TryGetValue("classname", out string? cls) && !string.IsNullOrEmpty(cls))
+                    names.Add(cls);
+            mapClassNames = names;
+        }
+        else if (_vmapDoc is not null)
+        {
+            var names = new List<string>();
+            foreach (VortexArena.Formats.Vmap.VmapEntity ent in _vmapDoc.Entities)
+                if (!string.IsNullOrEmpty(ent.ClassName))
+                    names.Add(ent.ClassName);
+            mapClassNames = names;
+        }
+
+        return VortexArena.Common.Gameplay.Porto.IsExpectedInMatch(
+            _serverWorld.Services.Cvars,
+            _gametype,
+            mapClassNames,
+            _serverWorld.Services.Entities.All);
+    }
+
+    private void WarmRemotePortalGunIfExpected(IEnumerable<string> mapClassNames)
+    {
+        if (_render is null || DisplayServer.GetName() == "headless")
+            return;
+        bool hasPickup = false;
+        foreach (string cls in mapClassNames)
+        {
+            if (string.Equals(cls, "weapon_porto", StringComparison.OrdinalIgnoreCase))
+            {
+                hasPickup = true;
+                break;
+            }
+        }
+        bool hasActiveGunPortals = _client is not null
+            && _client.MapPortals.Manager.Zones.Any(z => z.IsGunPortal);
+        if (!hasPickup && !hasActiveGunPortals)
+            return;
+
+        List<Node3D> nodes = VortexArena.Game.Client.GpuWarmPass.BuildPortalGunWarmupInstances();
+        VortexArena.Game.Client.GpuWarmPass.WarmNodes(_render, nodes, () =>
+        {
+            foreach (Node3D r in nodes)
+                if (GodotObject.IsInstanceValid(r))
+                    r.QueueFree();
+        });
     }
 
     /// <summary>
@@ -16475,6 +16535,7 @@ public sealed partial class NetGame : Node3D
                 };
             }
             _portalRenderer.Setup(_mapRoot, _camera, _view.MapWarpzones, MonitorPose);
+            WarmRemotePortalGunIfExpected(bsp.Entities.Select(e => e.TryGetValue("classname", out string? c) ? c : string.Empty));
         }
 
         GD.Print($"[NetGame] client loaded map '{_map}' ({_gametype}) for render + prediction collision.");
@@ -16565,6 +16626,7 @@ public sealed partial class NetGame : Node3D
                 _client.MapPortals.MembershipChanged += AdoptGunWindows;
             }
             _portalRenderer.Setup(_mapRoot, _camera);
+            WarmRemotePortalGunIfExpected(doc.Entities.Select(e => e.ClassName ?? string.Empty));
         }
 
         GD.Print($"[NetGame] client loaded .vmap '{_map}' ({_gametype}) for render + prediction collision.");

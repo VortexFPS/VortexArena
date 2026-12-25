@@ -2,7 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
 
@@ -459,7 +462,9 @@ public sealed class NavDistanceField
         if (total == 0) return result;
 
         if (!field.TryCell(goal, out int gx, out int gy)) return result;
-        int seed = result.SpanIndexUnder(gx, gy, goal.Z);
+        int seed = result.SpanIndexUnder(gx, gy, goal.Z, enforceSameLayer: true);
+        if (seed < 0)
+            seed = result.SpanIndexUnder(gx, gy, goal.Z, enforceSameLayer: false);
         if (seed < 0) return result;
 
         dist[seed] = 0f;
@@ -529,8 +534,16 @@ public sealed class NavDistanceField
         int c = cy * _field.Width + cx;
         float feet = FeetResolution ? z - OriginAboveFloor : z;
         float probe = feet + BotNavigation.StepHeight;
+        float originOffset = FeetResolution ? OriginAboveFloor : 0f;
         for (int i = 0; i < col.Length; i++)
-            if (col[i].FloorZ <= probe) return _dist[_index.Start[c] + i];
+        {
+            if (col[i].FloorZ <= probe)
+            {
+                if (MathF.Abs(col[i].FloorZ + originOffset - z) > BotNavigation.JumpStepHeight)
+                    return Unreachable;
+                return _dist[_index.Start[c] + i];
+            }
+        }
         return Unreachable;
     }
 
@@ -539,34 +552,11 @@ public sealed class NavDistanceField
     /// </summary>
     public bool IsReachable(Vector3 from)
     {
-        if (DistanceAt(from) < Unreachable) return true;
-        if (!PocketTolerantReach) return false;
-
         if (!_field.TryCell(from, out int cx, out int cy)) return false;
-
-        foreach (FloorSpan s in _field.Column(cx, cy))
-        {
-            // Guard same-column pocket reachability against matching another vertical floor (Wave 9 S11 fix).
-            if (MathF.Abs(s.FloorZ + OriginAboveFloor - from.Z) > BotNavigation.JumpStepHeight) continue;
-            if (DistanceAt(new Vector3(from.X, from.Y, s.FloorZ + OriginAboveFloor)) < Unreachable)
-                return true;
-        }
-
-        for (int dy = -1; dy <= 1; dy++)
-        {
-            for (int dx = -1; dx <= 1; dx++)
-            {
-                if (dx == 0 && dy == 0) continue;
-                float px = from.X + dx * NavField.CellSize, py = from.Y + dy * NavField.CellSize;
-                if (!_field.TryCell(new Vector3(px, py, from.Z), out int nx, out int ny)) continue;
-                foreach (FloorSpan s in _field.Column(nx, ny))
-                {
-                    if (MathF.Abs(s.FloorZ + OriginAboveFloor - from.Z) > BotNavigation.JumpStepHeight) continue;
-                    if (DistanceAt(new Vector3(px, py, s.FloorZ + OriginAboveFloor)) < Unreachable) return true;
-                }
-            }
-        }
-        return false;
+        int rawIdx = SpanIndexUnder(cx, cy, from.Z, enforceSameLayer: true);
+        if (rawIdx >= 0 && _dist[rawIdx] < Unreachable) return true;
+        if (!PocketTolerantReach) return false;
+        return TryFindNearbyReachableSameLayerSpan(from, cx, cy, out _);
     }
 
     /// <summary>Set false to restore the single-cell reachability test, for A/B.</summary>
@@ -578,14 +568,22 @@ public sealed class NavDistanceField
     /// <summary>Set false to restore the pre-S6 resolution, for A/B.</summary>
     public static bool FeetResolution = true;
 
-    private int SpanIndexUnder(int cx, int cy, float z)
+    private int SpanIndexUnder(int cx, int cy, float z, bool enforceSameLayer = true)
     {
         int c = cy * _field.Width + cx;
         ReadOnlySpan<FloorSpan> col = _field.Column(cx, cy);
         float feet = FeetResolution ? z - OriginAboveFloor : z;
         float probe = feet + BotNavigation.StepHeight;
+        float originOffset = FeetResolution ? OriginAboveFloor : 0f;
         for (int i = 0; i < col.Length; i++)
-            if (col[i].FloorZ <= probe) return _index.Start[c] + i;
+        {
+            if (col[i].FloorZ <= probe)
+            {
+                if (enforceSameLayer && MathF.Abs(col[i].FloorZ + originOffset - z) > BotNavigation.JumpStepHeight)
+                    return -1;
+                return _index.Start[c] + i;
+            }
+        }
         return -1;
     }
 
@@ -593,8 +591,101 @@ public sealed class NavDistanceField
     private const float TransitHopDistSq = (MaxJumpCells * NavField.CellSize * 1.5f) * (MaxJumpCells * NavField.CellSize * 1.5f);
 
     /// <summary>
-    /// Find the closest reachable, standable, same-layer (<c>|dz| &lt;= JumpStepHeight</c>) span in the
-    /// 3x3 cell neighborhood around <paramref name="origin"/> when the exact cell/span is unreachable.
+    /// Verify clear line-of-sight, passable corridor clearance, and continuous walkable floor between
+    /// <paramref name="origin"/> and a candidate 3x3 recovery span <paramref name="candPos"/> so pocket
+    /// recovery never points straight through a solid wall or across a pit/lava gap.
+    /// </summary>
+    private bool HasNeighborRecoveryClearance(Vector3 origin, Vector3 candPos)
+    {
+        Vector3 delta = candPos - origin;
+        float horizSq = delta.X * delta.X + delta.Y * delta.Y;
+
+        if (horizSq < 4f)
+        {
+            if (Api.Services is null || MathF.Abs(delta.Z) <= 2f)
+                return true;
+            TraceResult vTr = Api.Trace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, null);
+            return !vTr.StartSolid && !vTr.AllSolid && vTr.Fraction >= 0.999f;
+        }
+
+        bool originAlreadyHarmful = _field.TrySampleBelow(origin, out FloorSpan origSpan)
+            && origSpan.Has(NavContent.Harmful);
+        float maxZ = MathF.Max(origin.Z, candPos.Z);
+        float horizDist = MathF.Sqrt(horizSq);
+        int floorSamples = horizDist > 48f ? 2 : 1;
+
+        for (int s = 1; s <= floorSamples; s++)
+        {
+            float t = s / (float)(floorSamples + 1);
+            Vector3 mid = Vector3.Lerp(origin, candPos, t);
+            if (!_field.TrySampleBelow(new Vector3(mid.X, mid.Y, maxZ), out FloorSpan midSpan)
+                || !midSpan.Has(NavContent.Standable)
+                || midSpan.Has(NavContent.Lethal | NavContent.Void)
+                || (!originAlreadyHarmful && midSpan.Has(NavContent.Harmful))
+                || MathF.Abs(midSpan.FloorZ + OriginAboveFloor - origin.Z) > BotNavigation.JumpStepHeight)
+            {
+                return false;
+            }
+        }
+
+        if (Api.Services is null)
+            return true;
+
+        // 1. Unobstructed LOS at origin and torso (+16 qu) heights rejects solid walls/partitions.
+        TraceResult losLow = Api.Trace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, null);
+        if (losLow.StartSolid || losLow.AllSolid || losLow.Fraction < 0.999f)
+            return false;
+
+        Vector3 torsoOffset = new(0f, 0f, 16f);
+        TraceResult losHigh = Api.Trace.Trace(origin + torsoOffset, Vector3.Zero, Vector3.Zero,
+            candPos + torsoOffset, MoveFilter.NoMonsters, null);
+        if (losHigh.StartSolid || losHigh.AllSolid || losHigh.Fraction < 0.999f)
+            return false;
+
+        // 2. Clearance box sweep (24x24x40) rejects narrow cracks/slits through walls while tolerating corner contact.
+        var clearMins = new Vector3(-12f, -12f, -16f);
+        var clearMaxs = new Vector3(12f, 12f, 24f);
+        Vector3 sweepStart = new(origin.X, origin.Y, maxZ + 8f);
+        Vector3 sweepEnd = new(candPos.X, candPos.Y, maxZ + 8f);
+        TraceResult sweep = Api.Trace.Trace(sweepStart, clearMins, clearMaxs, sweepEnd, MoveFilter.NoMonsters, null);
+        if (sweep.StartSolid)
+        {
+            sweepStart = new Vector3(origin.X, origin.Y, maxZ);
+            sweepEnd = new Vector3(candPos.X, candPos.Y, maxZ);
+            sweep = Api.Trace.Trace(sweepStart, clearMins, clearMaxs, sweepEnd, MoveFilter.NoMonsters, null);
+        }
+        if (sweep.StartSolid || sweep.AllSolid || sweep.Fraction < 0.999f)
+            return false;
+
+        // 3. Physical downward floor & liquid probes at midpoint(s) reject pits, voids, and lava trenches.
+        for (int s = 1; s <= floorSamples; s++)
+        {
+            float t = s / (float)(floorSamples + 1);
+            Vector3 mid = Vector3.Lerp(origin, candPos, t);
+            Vector3 downStart = new(mid.X, mid.Y, maxZ + 8f);
+            Vector3 downEnd = new(mid.X, mid.Y, maxZ - 88f);
+            TraceResult down = Api.Trace.Trace(downStart, Vector3.Zero, Vector3.Zero, downEnd, MoveFilter.NoMonsters, null);
+            if (down.StartSolid || down.AllSolid || down.Fraction >= 1f || down.PlaneNormal.Z <= 0.7f)
+                return false;
+            if ((down.DpHitContents & (SuperContents.Lava | SuperContents.Sky)) != 0)
+                return false;
+            if (!originAlreadyHarmful && (down.DpHitContents & SuperContents.Slime) != 0)
+                return false;
+            if (MathF.Abs(down.EndPos.Z + OriginAboveFloor - origin.Z) > BotNavigation.JumpStepHeight)
+                return false;
+            int pc = Api.Trace.PointContents(down.EndPos + new Vector3(0f, 0f, 4f));
+            if ((pc & (SuperContents.Lava | SuperContents.Sky)) != 0)
+                return false;
+            if (!originAlreadyHarmful && (pc & SuperContents.Slime) != 0)
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Find the closest reachable, standable, same-layer (<c>|dz| &lt;= JumpStepHeight</c>), LOS/clearance-verified
+    /// span in the 3x3 cell neighborhood around <paramref name="origin"/> when the exact cell/span is unreachable.
     /// </summary>
     private bool TryFindNearbyReachableSameLayerSpan(Vector3 origin, int cx, int cy, out int bestSpanIdx)
     {
@@ -617,6 +708,7 @@ public sealed class NavDistanceField
                 for (int i = 0; i < col.Length; i++)
                 {
                     if (!col[i].Has(NavContent.Standable)) continue;
+                    if (col[i].Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)) continue;
                     int idx = colStart + i;
                     float d = _dist[idx];
                     if (d >= Unreachable) continue;
@@ -628,6 +720,9 @@ public sealed class NavDistanceField
                     float metric = ox * ox + oy * oy + dz * dz * 4f;
                     if (metric < bestMetric - 1e-3f || (MathF.Abs(metric - bestMetric) <= 1e-3f && d < bestRouteDist))
                     {
+                        var candPos = new Vector3(_index.FlatWorldX[idx], _index.FlatWorldY[idx], posZ);
+                        if (!HasNeighborRecoveryClearance(origin, candPos))
+                            continue;
                         bestMetric = metric;
                         bestRouteDist = d;
                         bestSpanIdx = idx;
@@ -641,7 +736,7 @@ public sealed class NavDistanceField
     private bool TryResolveStartSpan(Vector3 origin, int cx, int cy,
         out int startIdx, out Vector3 startPos, out float rawDistHere)
     {
-        int rawIdx = SpanIndexUnder(cx, cy, origin.Z);
+        int rawIdx = SpanIndexUnder(cx, cy, origin.Z, enforceSameLayer: true);
         rawDistHere = rawIdx < 0 ? Unreachable : _dist[rawIdx];
         if (rawIdx >= 0 && rawDistHere < Unreachable)
         {

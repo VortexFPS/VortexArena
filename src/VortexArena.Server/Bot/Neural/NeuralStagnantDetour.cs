@@ -3,6 +3,7 @@ using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
 
@@ -18,7 +19,7 @@ namespace VortexArena.Server.Bot.Neural;
 /// <see cref="MoveIntent"/> passed to the policy — never rebasing <c>Target</c>, <c>Distance</c>,
 /// <c>PrevPotential</c>, or episode <c>BestPotential</c> — so stalling never farms duplicate progress reward.</para>
 /// </summary>
-internal sealed class NeuralStagnantDetour
+public sealed class NeuralStagnantDetour
 {
     /// <summary>Consecutive stagnant decisions (~4.25 s at 16 Hz) before triggering an escape detour.</summary>
     public const int StagnantThreshold = 68;
@@ -34,6 +35,15 @@ internal sealed class NeuralStagnantDetour
 
     /// <summary>Cooldown decisions after a detour completes before another may trigger.</summary>
     public const int DetourCooldownSteps = 16;
+
+    /// <summary>Single-decision displacement (qu) treated as a warp/pad/teleport transit that clears active detours.</summary>
+    public const float TransitDisplacementThreshold = 128f;
+
+    /// <summary>Maximum horizontal spacing (qu) between dense floor/hazard probes along a candidate detour path.</summary>
+    public const float FloorSampleSpacing = 32f;
+
+    /// <summary>Minimum unobstructed hull sweep fraction required to accept a candidate escape detour.</summary>
+    public const float HullSweepMinFraction = 0.999f;
 
     // Bearing offsets (radians) ordered to break out of corners sideways/backwards before trying straight ahead.
     private static readonly float[] EscapeBearings =
@@ -51,6 +61,10 @@ internal sealed class NeuralStagnantDetour
 
     private Vector3 _anchor;
     private bool _anchorPrimed;
+    private Vector3 _prevOrigin;
+    private bool _hasPrevOrigin;
+    private float _lastTeleportTime;
+    private bool _teleportTimePrimed;
     private float _bestDist = float.MaxValue;
     private int _stagnantCount;
     private int _cooldown;
@@ -71,10 +85,22 @@ internal sealed class NeuralStagnantDetour
     public int StagnantDecisions => _stagnantCount;
 
     /// <summary>Reset all stagnation and detour state on episode start or legitimate leg advance.</summary>
-    public void Reset(Vector3 origin, float initialDist = float.MaxValue)
+    public void Reset(Vector3 origin, float initialDist = float.MaxValue, float? lastTeleportTime = null)
     {
         _anchor = origin;
         _anchorPrimed = true;
+        _prevOrigin = origin;
+        _hasPrevOrigin = true;
+        if (lastTeleportTime.HasValue)
+        {
+            _lastTeleportTime = lastTeleportTime.Value;
+            _teleportTimePrimed = true;
+        }
+        else
+        {
+            _lastTeleportTime = 0f;
+            _teleportTimePrimed = false;
+        }
         _bestDist = float.IsFinite(initialDist) ? initialDist : float.MaxValue;
         _stagnantCount = 0;
         _cooldown = 0;
@@ -93,17 +119,49 @@ internal sealed class NeuralStagnantDetour
     }
 
     /// <summary>
+    /// Apply an active temporary detour waypoint identically across live play (<see cref="BotBrain"/>) and
+    /// training (<see cref="TrainingEnv"/>): routes <paramref name="corridorNear"/> and ribbon sample 0 to
+    /// <paramref name="detourPoint"/>, projects <paramref name="corridorFar"/> along <paramref name="route"/>
+    /// from <paramref name="detourPoint"/>, and never rebases the real objective target or episode progress.
+    /// </summary>
+    public static void ApplyToCorridorAndRibbon(
+        Vector3 detourPoint,
+        Vector3 realGoal,
+        NavField? field,
+        NavDistanceField? route,
+        Vector3[]? ribbonPoints,
+        float[]? ribbonHazards,
+        out Vector3 corridorNear,
+        out Vector3 corridorFar)
+    {
+        corridorNear = detourPoint;
+        corridorFar = route is not null ? route.PointAlongRoute(detourPoint, 320f) : realGoal;
+        if (ribbonPoints is { Length: > 0 })
+        {
+            ribbonPoints[0] = detourPoint;
+            if (ribbonHazards is { Length: > 0 })
+            {
+                ribbonHazards[0] = field is not null && field.TrySampleBelow(detourPoint, out FloorSpan ds)
+                    ? NavField.HazardScore(ds)
+                    : 0f;
+            }
+        }
+    }
+
+    /// <summary>
     /// Advance stagnation tracking by one decision and return true with a hull-checked, floor-checked,
     /// same-layer escape waypoint whenever a temporary detour is active.
     /// </summary>
     public bool Update(Player bot, NavField? field, NavDistanceField? route, Vector3 realGoal,
-        bool enabled, out Vector3 detourPoint)
+        bool enabled, out Vector3 detourPoint, MapFeatures? features = null)
     {
         detourPoint = Vector3.Zero;
         if (!enabled || bot.IsDead || bot.Health <= 0f || field is null)
         {
             _active = false;
             _stepsRemaining = 0;
+            _hasPrevOrigin = false;
+            _teleportTimePrimed = false;
             return false;
         }
 
@@ -117,7 +175,37 @@ internal sealed class NeuralStagnantDetour
         {
             _anchor = origin;
             _anchorPrimed = true;
+            _prevOrigin = origin;
+            _hasPrevOrigin = true;
+            _lastTeleportTime = bot.LastTeleportTime;
+            _teleportTimePrimed = true;
             _bestDist = curDist;
+            return false;
+        }
+
+        // Immediately invalidate any active detour on jump-pad launch, teleporter/warpzone transit,
+        // or sudden large displacement / vertical jump (> 128 qu step or > 1.5 * JumpStepHeight vertical step).
+        bool padLaunch = bot.JumpPadCount > 0;
+        bool teleported = _teleportTimePrimed && bot.LastTeleportTime > 0f && bot.LastTeleportTime != _lastTeleportTime;
+        bool largeDisplacement = _hasPrevOrigin
+            && ((origin - _prevOrigin).LengthSquared() > TransitDisplacementThreshold * TransitDisplacementThreshold
+                || MathF.Abs(origin.Z - _prevOrigin.Z) > BotNavigation.JumpStepHeight * 1.5f);
+
+        _prevOrigin = origin;
+        _hasPrevOrigin = true;
+        _lastTeleportTime = bot.LastTeleportTime;
+        _teleportTimePrimed = true;
+
+        if (padLaunch || teleported || largeDisplacement)
+        {
+            if (_active)
+                _cooldown = Math.Max(_cooldown, DetourCooldownSteps);
+            _active = false;
+            _stepsRemaining = 0;
+            _anchor = origin;
+            _stagnantCount = 0;
+            if (curDist < _bestDist)
+                _bestDist = curDist;
             return false;
         }
 
@@ -169,7 +257,7 @@ internal sealed class NeuralStagnantDetour
 
         if (_cooldown <= 0 && _stagnantCount >= StagnantThreshold)
         {
-            if (TrySelectEscapeWaypoint(bot, field, route, realGoal, _attempts, out Vector3 selected))
+            if (TrySelectEscapeWaypoint(bot, field, route, realGoal, _attempts, out Vector3 selected, features))
             {
                 _attempts++;
                 _active = true;
@@ -194,7 +282,7 @@ internal sealed class NeuralStagnantDetour
     /// <paramref name="bot"/>. Prefers reachable, dry, lower-geodesic-distance cells on the same floor.
     /// </summary>
     public static bool TrySelectEscapeWaypoint(Player bot, NavField field, NavDistanceField? route,
-        Vector3 realGoal, int attemptOffset, out Vector3 escapePoint)
+        Vector3 realGoal, int attemptOffset, out Vector3 escapePoint, MapFeatures? features = null)
     {
         escapePoint = Vector3.Zero;
         Vector3 origin = bot.Origin;
@@ -229,7 +317,7 @@ internal sealed class NeuralStagnantDetour
                 if (!TryFindSameLayerStandableSpan(field, candXY, out FloorSpan span, out Vector3 candPos))
                     continue;
 
-                if (!IsHullAndFloorSafe(bot, origin, candPos, mins, maxs, field))
+                if (!IsHullAndFloorSafe(bot, origin, candPos, mins, maxs, field, features))
                     continue;
 
                 // Score candidate: prioritize reachable route cells, distance reduction, dry ground,
@@ -303,15 +391,37 @@ internal sealed class NeuralStagnantDetour
         return found;
     }
 
-    private static bool IsHullAndFloorSafe(Player bot, Vector3 origin, Vector3 candPos,
-        Vector3 mins, Vector3 maxs, NavField field)
+    public static bool IsHullAndFloorSafe(Player bot, Vector3 origin, Vector3 candPos,
+        Vector3 mins, Vector3 maxs, NavField field, MapFeatures? features = null)
     {
+        float horizLen = MathF.Sqrt(
+            (candPos.X - origin.X) * (candPos.X - origin.X)
+            + (candPos.Y - origin.Y) * (candPos.Y - origin.Y));
+        int samples = Math.Max(2, (int)MathF.Ceiling(horizLen / FloorSampleSpacing));
+
         if (Api.Services is null)
+        {
+            for (int k = 1; k <= samples; k++)
+            {
+                float t = k / (float)samples;
+                Vector3 p = Vector3.Lerp(origin, candPos, t);
+                if (!field.TrySampleBelow(p, out FloorSpan sp)
+                    || !sp.Has(NavContent.Standable)
+                    || sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                    || MathF.Abs(sp.FloorZ + NavDistanceField.OriginAboveFloor - origin.Z) > BotNavigation.JumpStepHeight)
+                {
+                    return false;
+                }
+                if (features is not null && features.TryFind(p, MapFeatureKind.Hurt, out _))
+                    return false;
+            }
             return true;
+        }
 
         Vector3 start = origin + new Vector3(0f, 0f, 8f);
         Vector3 end = new(candPos.X, candPos.Y, MathF.Max(origin.Z, candPos.Z) + 8f);
 
+        // Require a clean, unobstructed full-hull sweep (>= 0.999f) so detours never clip walls or corners.
         TraceResult sweep = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, bot);
         if (sweep.StartSolid)
         {
@@ -319,33 +429,74 @@ internal sealed class NeuralStagnantDetour
             end = new Vector3(candPos.X, candPos.Y, MathF.Max(origin.Z, candPos.Z));
             sweep = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, bot);
         }
-        if (sweep.StartSolid || sweep.AllSolid || sweep.Fraction < 0.95f)
+        if (sweep.StartSolid || sweep.AllSolid || sweep.Fraction < HullSweepMinFraction)
             return false;
 
-        // Verify continuous same-layer standable floor at midpoint and endpoint (no pits/lava/void).
-        Span<Vector3> checks = stackalloc Vector3[2];
-        checks[0] = (start + end) * 0.5f;
-        checks[1] = end;
-
-        for (int i = 0; i < checks.Length; i++)
+        // Dense floor + hazard verification every <= 32 qu along the entire candidate segment (including endpoint).
+        float prevFloorZ = origin.Z;
+        for (int k = 1; k <= samples; k++)
         {
-            Vector3 c = checks[i];
+            float t = k / (float)samples;
+            Vector3 c = Vector3.Lerp(start, end, t);
+
             TraceResult floorTr = Api.Trace.Trace(c, mins, maxs,
                 c - new Vector3(0f, 0f, 72f), MoveFilter.NoMonsters, bot);
             if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)
                 return false;
-            if (MathF.Abs(floorTr.EndPos.Z - origin.Z) > BotNavigation.JumpStepHeight)
+            if ((floorTr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
                 return false;
-            if (!field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
-                || !under.Has(NavContent.Standable)
-                || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+
+            float sampleZ = floorTr.EndPos.Z;
+            if (MathF.Abs(sampleZ - origin.Z) > BotNavigation.JumpStepHeight
+                || MathF.Abs(sampleZ - prevFloorZ) > BotNavigation.JumpStepHeight)
+                return false;
+
+            // Point-down probe catches sub-hull-width cracks, void gaps, and lava trenches.
+            Vector3 ptStart = new(c.X, c.Y, sampleZ);
+            TraceResult ptDown = Api.Trace.Trace(ptStart, Vector3.Zero, Vector3.Zero,
+                ptStart - new Vector3(0f, 0f, 96f), MoveFilter.NoMonsters, bot);
+            if (ptDown.StartSolid || ptDown.AllSolid || ptDown.Fraction >= 1f || ptDown.PlaneNormal.Z <= 0.7f)
+                return false;
+            if ((ptDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+            if (MathF.Abs(ptDown.EndPos.Z + NavDistanceField.OriginAboveFloor - origin.Z) > BotNavigation.JumpStepHeight)
+                return false;
+
+            int pcFeet = Api.Trace.PointContents(new Vector3(c.X, c.Y, sampleZ + mins.Z + 4f));
+            int pcBody = Api.Trace.PointContents(floorTr.EndPos);
+            int pcFloor = Api.Trace.PointContents(ptDown.EndPos + new Vector3(0f, 0f, 4f));
+            if (((pcFeet | pcBody | pcFloor) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            if (features is not null
+                && (features.TryFind(c, MapFeatureKind.Hurt, out _)
+                    || features.TryFind(floorTr.EndPos, MapFeatureKind.Hurt, out _)
+                    || features.TryFind(new Vector3(c.X, c.Y, sampleZ + mins.Z + 8f), MapFeatureKind.Hurt, out _)))
             {
                 return false;
             }
+
+            if (!field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
+                || !under.Has(NavContent.Standable)
+                || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                || MathF.Abs(under.FloorZ + NavDistanceField.OriginAboveFloor - sampleZ) > BotNavigation.JumpStepHeight)
+            {
+                return false;
+            }
+
+            prevFloorZ = sampleZ;
         }
 
-        // Verify destination hull itself is completely free of solid overlap.
+        // Verify destination hull itself is completely free of solid overlap and hazards.
         TraceResult destOverlap = Api.Trace.Trace(candPos, mins, maxs, candPos, MoveFilter.NoMonsters, bot);
-        return !destOverlap.StartSolid && !destOverlap.AllSolid;
+        if (destOverlap.StartSolid || destOverlap.AllSolid)
+            return false;
+        int destPc = Api.Trace.PointContents(candPos)
+            | Api.Trace.PointContents(new Vector3(candPos.X, candPos.Y, candPos.Z + mins.Z + 4f));
+        if ((destPc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            return false;
+        if (features is not null && features.TryFind(candPos, MapFeatureKind.Hurt, out _))
+            return false;
+        return true;
     }
 }

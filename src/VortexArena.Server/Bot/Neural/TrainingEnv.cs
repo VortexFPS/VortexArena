@@ -1216,7 +1216,7 @@ public sealed partial class TrainingEnv
         a.RouteStartTime = _world.Time;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
-        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin));
+        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime);
         RefreshCorridor(a);
         a.PrevPotential = a.LastDistanceHere >= NavDistanceField.Unreachable
             ? (a.Player.Origin - a.Target).Length() * 1.5f
@@ -1328,17 +1328,14 @@ public sealed partial class TrainingEnv
                 or CourseGenerator.Stage.RealCtf
                 or CourseGenerator.Stage.WaypointCircuits;
         if (allowStagnantDetour
-            && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt))
+            && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt, _features))
         {
             a.DetourActive = true;
             a.DetourPoint = detourPt;
-            a.CorridorNear = detourPt;
-            a.CorridorFar = a.Distance.PointAlongRoute(detourPt, 320f);
-            if (a.RibbonPoints.Length > 0)
-            {
-                a.RibbonPoints[0] = detourPt;
-                a.RibbonHazards[0] = _field.TrySampleBelow(detourPt, out FloorSpan ds) ? NavField.HazardScore(ds) : 0f;
-            }
+            NeuralStagnantDetour.ApplyToCorridorAndRibbon(
+                detourPt, a.Target, _field, a.Distance,
+                a.RibbonPoints, a.RibbonHazards,
+                out a.CorridorNear, out a.CorridorFar);
         }
         else
         {
@@ -1416,15 +1413,16 @@ public sealed partial class TrainingEnv
         };
     }
 
-    private void RunLocomotor(Agent a)
+    private void RunLocomotor(Agent a, bool advanceSlew = false)
     {
         // Astra #7: ALWAYS build the opening observation without running Think() during reset/settle
         // (both training and eval), so eval never discards a phantom action into prev_action before tick 0.
         MoveIntent intent = IsObjectiveStage(_cfg.Stage)
             ? BuildWave7ObservationIntent(a)
             : BuildIntent(a);
+        float slewDt = advanceSlew ? TickSeconds * _cfg.TicksPerStep : 0f;
         a.Loco.BuildObservationOnly(a.Player, intent, _field, _features,
-            a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
+            a.Player.ViewAngles, _world.Time, _cfg.TraceFan, slewDt);
     }
 
     // =============================================================================================
@@ -1499,6 +1497,7 @@ public sealed partial class TrainingEnv
         // Astra #1/#6: in O5 auto-reset mode, perform terminal respawns for ALL agents first (pass 1) before
         // building post-step/post-reset observations (pass 2), so no agent's trace fan sees a peer before respawn.
         Span<bool> emitObs = stackalloc bool[_agents.Count];
+        Span<bool> freshlyReset = stackalloc bool[_agents.Count];
 
         for (int i = 0; i < _agents.Count; i++)
         {
@@ -1566,6 +1565,7 @@ public sealed partial class TrainingEnv
                     RecordCompletedAgent(a);
                     LogReachIfNeeded(a);
                     ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: _currentMap is null, respawnPlayer: true);
+                    freshlyReset[i] = true;
                     emitObs[i] = true;
                 }
                 else
@@ -1622,7 +1622,7 @@ public sealed partial class TrainingEnv
             if (!emitObs[i]) continue;
             Agent a = _agents[i];
             if (_evalPolicy is null)
-                RunLocomotor(a);
+                RunLocomotor(a, advanceSlew: !freshlyReset[i]);
             a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
         }
     }

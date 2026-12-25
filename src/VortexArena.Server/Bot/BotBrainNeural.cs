@@ -131,6 +131,12 @@ public sealed partial class BotBrain
     /// <summary>True when the guarded settle recenter is nudging a stalled ring-parked bot inward.</summary>
     public bool IsSettleRecenterActive => _settleRecenterActive;
 
+    /// <summary>True when a live stagnant escape detour is currently active for this bot.</summary>
+    public bool IsLiveStagnantDetourActive => _liveStagnantDetour.IsActive;
+
+    /// <summary>Current live stagnant escape detour waypoint (valid when <see cref="IsLiveStagnantDetourActive"/> is true).</summary>
+    public Vector3 LiveStagnantDetourPoint => _liveStagnantDetour.DetourPoint;
+
     /// <summary>True when a hostile team-relative turret has clear LOS to this bot on the latest decision.</summary>
     public bool InHostileTurretLos { get; private set; }
 
@@ -201,7 +207,7 @@ public sealed partial class BotBrain
         _routeBuild = null;
         _neuralBestRouteDist = float.MaxValue;
         _neuralNoProgressSince = 0f;
-        _liveStagnantDetour.Reset(Bot.Origin);
+        _liveStagnantDetour.Reset(Bot.Origin, float.MaxValue, Bot.LastTeleportTime);
         _liveDetourGoal = goal;
         Locomotor?.SnapGoal(goal);
     }
@@ -353,17 +359,40 @@ public sealed partial class BotBrain
     }
 
     /// <summary>
-    /// Swept-hull + ledge-checked safety verification along <paramref name="dir"/> for guarded settle recenter
-    /// (Wave 9): rejects walls, drops, missing floors, and lethal/harmful/void spans before nudging inward.
+    /// Swept-hull (&gt;= 0.999f) + dense floor/void/lava/hurt safety verification along <paramref name="dir"/>
+    /// for guarded settle recenter (Wave 9): rejects walls/corners, drops, missing floors, lava/slime/void,
+    /// <c>trigger_hurt</c> volumes, and immediate post-step ledge drop-offs before nudging inward.
     /// </summary>
-    public static bool IsSafeRecenterStep(Player bot, Vector3 dir, float probeDist, NavField? field)
+    public static bool IsSafeRecenterStep(Player bot, Vector3 dir, float probeDist, NavField? field,
+        MapFeatures? features = null)
     {
-        if (probeDist <= 1f || dir.LengthSquared() < 1e-4f)
+        dir = new Vector3(dir.X, dir.Y, 0f);
+        float dirLen = dir.Length();
+        if (probeDist <= 1f || dirLen < 1e-4f)
             return false;
+        dir /= dirLen;
+
+        const float floorSampleSpacing = 16f;
+        int checkCount = Math.Max(2, (int)MathF.Ceiling(probeDist / floorSampleSpacing));
+
         if (Api.Services is null)
-            return field is null || (field.TrySampleBelow(bot.Origin + dir * probeDist, out FloorSpan s0)
-                && s0.Has(NavContent.Standable)
-                && !s0.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void));
+        {
+            for (int i = 1; i <= checkCount; i++)
+            {
+                Vector3 sample = bot.Origin + dir * (probeDist * (i / (float)checkCount));
+                if (field is not null
+                    && (!field.TrySampleBelow(sample, out FloorSpan sp)
+                        || !sp.Has(NavContent.Standable)
+                        || sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                        || MathF.Abs(sp.FloorZ + NavDistanceField.OriginAboveFloor - bot.Origin.Z) > BotNavigation.StepHeight))
+                {
+                    return false;
+                }
+                if (features is not null && features.TryFind(sample, MapFeatureKind.Hurt, out _))
+                    return false;
+            }
+            return true;
+        }
 
         Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
         Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
@@ -377,44 +406,101 @@ public sealed partial class BotBrain
             end = start + dir * probeDist;
             wallTr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, bot);
         }
-        if (wallTr.StartSolid || wallTr.AllSolid || wallTr.Fraction < 0.95f)
+        if (wallTr.StartSolid || wallTr.AllSolid || wallTr.Fraction < 0.999f)
             return false;
 
-        Span<float> checkDists = stackalloc float[2];
-        int checkCount = probeDist > 24f ? 2 : 1;
-        checkDists[0] = checkCount == 2 ? probeDist * 0.5f : probeDist;
-        checkDists[1] = probeDist;
-
-        for (int i = 0; i < checkCount; i++)
+        float prevFloorZ = bot.Origin.Z;
+        Vector3 lastSafeFloor = bot.Origin;
+        for (int i = 1; i <= checkCount; i++)
         {
-            Vector3 sample = start + dir * checkDists[i];
+            float dist = probeDist * (i / (float)checkCount);
+            Vector3 sample = start + dir * dist;
             TraceResult floorTr = Api.Trace.Trace(sample, mins, maxs,
                 sample - new Vector3(0f, 0f, 64f), MoveFilter.NoMonsters, bot);
             if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)
                 return false;
-            if (MathF.Abs(floorTr.EndPos.Z - bot.Origin.Z) > BotNavigation.StepHeight)
+            if ((floorTr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
                 return false;
+
+            float sampleZ = floorTr.EndPos.Z;
+            if (MathF.Abs(sampleZ - bot.Origin.Z) > BotNavigation.StepHeight
+                || MathF.Abs(sampleZ - prevFloorZ) > BotNavigation.StepHeight)
+                return false;
+
+            // Narrow point-down probe catches sub-hull-width cracks, void gaps, and lava trenches.
+            Vector3 ptStart = new(sample.X, sample.Y, sampleZ);
+            TraceResult ptDown = Api.Trace.Trace(ptStart, Vector3.Zero, Vector3.Zero,
+                ptStart - new Vector3(0f, 0f, 88f), MoveFilter.NoMonsters, bot);
+            if (ptDown.StartSolid || ptDown.AllSolid || ptDown.Fraction >= 1f || ptDown.PlaneNormal.Z <= 0.7f)
+                return false;
+            if ((ptDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+            if (MathF.Abs(ptDown.EndPos.Z + NavDistanceField.OriginAboveFloor - bot.Origin.Z) > BotNavigation.StepHeight)
+                return false;
+
+            int pc = Api.Trace.PointContents(floorTr.EndPos)
+                | Api.Trace.PointContents(new Vector3(sample.X, sample.Y, sampleZ + mins.Z + 4f))
+                | Api.Trace.PointContents(ptDown.EndPos + new Vector3(0f, 0f, 4f));
+            if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            if (features is not null
+                && (features.TryFind(sample, MapFeatureKind.Hurt, out _)
+                    || features.TryFind(floorTr.EndPos, MapFeatureKind.Hurt, out _)
+                    || features.TryFind(new Vector3(sample.X, sample.Y, sampleZ + mins.Z + 8f), MapFeatureKind.Hurt, out _)))
+            {
+                return false;
+            }
+
             if (field is not null)
             {
                 if (!field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
                     || !under.Has(NavContent.Standable)
-                    || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+                    || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                    || MathF.Abs(under.FloorZ + NavDistanceField.OriginAboveFloor - sampleZ) > BotNavigation.JumpStepHeight)
                 {
                     return false;
                 }
             }
+
+            prevFloorZ = sampleZ;
+            lastSafeFloor = floorTr.EndPos;
         }
+
+        // Verify destination hull is free of solid overlap.
+        TraceResult destOverlap = Api.Trace.Trace(lastSafeFloor, mins, maxs, lastSafeFloor, MoveFilter.NoMonsters, bot);
+        if (destOverlap.StartSolid || destOverlap.AllSolid)
+            return false;
+
+        // Open-air runoff ledge guard (+24 qu past probeDist): if nothing blocks the space past probeDist,
+        // verify there is no immediate ledge drop-off, void, lava, or trigger_hurt right beyond the nudge.
+        Vector3 runoffProbe = lastSafeFloor + dir * 24f;
+        TraceResult runoffHoriz = Api.Trace.Trace(lastSafeFloor + new Vector3(0f, 0f, 8f), Vector3.Zero, Vector3.Zero,
+            runoffProbe + new Vector3(0f, 0f, 8f), MoveFilter.NoMonsters, bot);
+        if (!runoffHoriz.StartSolid && !runoffHoriz.AllSolid && runoffHoriz.Fraction >= 0.99f)
+        {
+            if (NeuralObservation.IsProjectedLandingHazardous(lastSafeFloor, runoffProbe, field, features))
+                return false;
+            TraceResult runoffDown = Api.Trace.Trace(runoffProbe + new Vector3(0f, 0f, 8f), Vector3.Zero, Vector3.Zero,
+                runoffProbe - new Vector3(0f, 0f, 96f), MoveFilter.NoMonsters, bot);
+            if (runoffDown.StartSolid || runoffDown.AllSolid || runoffDown.Fraction >= 1f || runoffDown.PlaneNormal.Z <= 0.7f
+                || MathF.Abs(runoffDown.EndPos.Z + NavDistanceField.OriginAboveFloor - lastSafeFloor.Z) > BotNavigation.JumpStepHeight)
+            {
+                return false;
+            }
+        }
+
         return true;
     }
 
     /// <summary>
     /// Wave 9 guarded settle recenter (ONLY active when <c>bot_neural_settle_guard=1</c>):
     /// when a bot is grounded with valid LOS and <c>|dz| &lt;= 48</c>, stalled (<c>vXY &lt; 12</c> for
-    /// <c>&gt;= 0.2s</c>) in the outer ring <c>(32, 160]</c> qu, perform a swept-hull + ledge-checked short
-    /// inward nudge with counterbrake inside <c>&lt;= 28</c> qu and zero jump.
+    /// <c>&gt;= 0.2s</c>) in the outer ring <c>(32, 160]</c> qu, perform a swept-hull + dense-floor +
+    /// ledge/hazard-checked short inward nudge with counterbrake inside <c>&lt;= 28</c> qu and zero jump.
     /// </summary>
     private bool TryComputeGuardedRecenterMove(Player bot, in MoveIntent intent, NavField? field,
-        float viewYaw, float now, out Vector3 moveValues)
+        MapFeatures? features, float viewYaw, float now, out Vector3 moveValues)
     {
         moveValues = Vector3.Zero;
         bool guardEligible = SettleGuardEnabled
@@ -433,9 +519,12 @@ public sealed partial class BotBrain
         float dz = MathF.Abs(toGoal.Z);
         float horizSpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
         bool hasThreat = intent.DangerUrgency > 0.25f;
+        bool inHazard = bot.WaterLevel > 0 || bot.JumpPadCount > 0
+            || (features is not null && features.TryFind(bot.Origin, MapFeatureKind.Hurt, out _))
+            || (Api.Services is not null && (Api.Trace.PointContents(bot.Origin) & (SuperContents.Lava | SuperContents.Slime)) != 0);
         bool validLos = TrainingEnv.HasLocalStopLos(bot.Origin, intent.GoalPos, field);
 
-        if (!bot.OnGround || hasThreat || dz > SettleMaxVerticalDelta || !validLos
+        if (!bot.OnGround || hasThreat || inHazard || dz > SettleMaxVerticalDelta || !validLos
             || horizDist > RingRecenterMaxRadius + 16f)
         {
             _settleRecenterActive = false;
@@ -481,8 +570,8 @@ public sealed partial class BotBrain
         else
         {
             Vector3 dir = new(toGoal.X / horizDist, toGoal.Y / horizDist, 0f);
-            float probeDist = MathF.Min(horizDist, 48f);
-            if (!IsSafeRecenterStep(bot, dir, probeDist, field))
+            float probeDist = MathF.Min(horizDist, 64f);
+            if (!IsSafeRecenterStep(bot, dir, probeDist, field, features))
             {
                 _settleRecenterActive = false;
                 _settleRingStallSince = -1f;
@@ -894,7 +983,7 @@ public sealed partial class BotBrain
             }
 
             if (!ovSettled && !ovExpertAim
-                && TryComputeGuardedRecenterMove(bot, in ovIntent, svc.Field, Aim.ViewAngles.Y, now, out Vector3 ovRecenterMove))
+                && TryComputeGuardedRecenterMove(bot, in ovIntent, svc.Field, svc.Features, Aim.ViewAngles.Y, now, out Vector3 ovRecenterMove))
             {
                 SettleGuardEngagedThinks++;
                 SettleGuardInterventions++;
@@ -1060,7 +1149,7 @@ public sealed partial class BotBrain
             finalCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
         }
         else if (!combatTracking
-                 && TryComputeGuardedRecenterMove(bot, in intent, svc.Field, Aim.ViewAngles.Y, now, out Vector3 recenterMove))
+                 && TryComputeGuardedRecenterMove(bot, in intent, svc.Field, svc.Features, Aim.ViewAngles.Y, now, out Vector3 recenterMove))
         {
             SettleGuardEngagedThinks++;
             SettleGuardInterventions++;
@@ -1282,7 +1371,7 @@ public sealed partial class BotBrain
             }
 
             PopulateLiveCorridor(bot.Origin, curLeg.GoalPos, route, nextRoute, svc.Field, ref intent);
-            ApplyLiveStagnantDetour(bot, svc.Field, route, curLeg.GoalPos, ref intent);
+            ApplyLiveStagnantDetour(bot, svc.Field, route, svc.Features, curLeg.GoalPos, ref intent);
         }
         else
         {
@@ -1330,7 +1419,7 @@ public sealed partial class BotBrain
 
             PopulateLiveCorridor(bot.Origin, goal, route, nextRoute: null, svc.Field, ref intent);
             if (hasGoal)
-                ApplyLiveStagnantDetour(bot, svc.Field, route, goal, ref intent);
+                ApplyLiveStagnantDetour(bot, svc.Field, route, svc.Features, goal, ref intent);
         }
 
         // ---- 3b. live tactical danger perception (projectiles, hostile turrets, hurt/lava, projected landing hazards) ----
@@ -1352,7 +1441,7 @@ public sealed partial class BotBrain
     }
 
     private void ApplyLiveStagnantDetour(Player bot, NavField? field, NavDistanceField? route,
-        Vector3 realGoal, ref MoveIntent intent)
+        MapFeatures? features, Vector3 realGoal, ref MoveIntent intent)
     {
         if (intent.StopAtGoal || field is null)
         {
@@ -1363,13 +1452,15 @@ public sealed partial class BotBrain
         {
             _liveDetourGoal = realGoal;
             float initDist = route is not null ? route.DistanceAt(bot.Origin) : float.MaxValue;
-            _liveStagnantDetour.Reset(bot.Origin, initDist);
+            _liveStagnantDetour.Reset(bot.Origin, initDist, bot.LastTeleportTime);
         }
-        if (_liveStagnantDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 detourPt))
+        if (_liveStagnantDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 detourPt, features))
         {
             intent.GoalPos = detourPt;
-            intent.CorridorA = detourPt;
-            intent.CorridorB = route is not null ? route.PointAlongRoute(detourPt, 320f) : realGoal;
+            NeuralStagnantDetour.ApplyToCorridorAndRibbon(
+                detourPt, realGoal, field, route,
+                intent.PrecomputedRibbonPoints, intent.PrecomputedRibbonHazards,
+                out intent.CorridorA, out intent.CorridorB);
         }
     }
 
@@ -1378,21 +1469,15 @@ public sealed partial class BotBrain
     {
         if (route is not null)
         {
-            if (nextRoute is not null)
-            {
-                route.SampleCompositeCorridorAndRibbon(
-                    origin, nextRoute, 320f, NeuralObservation.RouteSpacing,
-                    _liveRibbonPoints, _liveRibbonHazards,
-                    out intent.CorridorA, out intent.CorridorB, out intent.PrecomputedDistanceHere);
-                intent.PrecomputedRibbonPoints = _liveRibbonPoints;
-                intent.PrecomputedRibbonHazards = _liveRibbonHazards;
-                intent.HasPrecomputedDistanceHere = true;
-            }
-            else
-            {
-                intent.CorridorA = route.PointAlongRoute(origin, 320f);
-                intent.CorridorB = route.PointAlongRoute(intent.CorridorA, 320f);
-            }
+            // Always fuse corridor + route ribbon identically to TrainingEnv.RefreshCorridor so live
+            // stagnant-detour mutations overwrite ribbon[0] in exact parity with training.
+            route.SampleCompositeCorridorAndRibbon(
+                origin, nextRoute, 320f, NeuralObservation.RouteSpacing,
+                _liveRibbonPoints, _liveRibbonHazards,
+                out intent.CorridorA, out intent.CorridorB, out intent.PrecomputedDistanceHere);
+            intent.PrecomputedRibbonPoints = _liveRibbonPoints;
+            intent.PrecomputedRibbonHazards = _liveRibbonHazards;
+            intent.HasPrecomputedDistanceHere = true;
         }
         else
         {

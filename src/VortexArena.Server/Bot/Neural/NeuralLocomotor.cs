@@ -42,6 +42,16 @@ public sealed class NeuralLocomotor
     /// <summary>The goal-frame forward used for the last decision, needed to project the wishmove.</summary>
     private Vector3 _lastFrame = Vector3.UnitX;
 
+    /// <summary>The goal-frame forward locked by <see cref="BuildObservationOnly"/> for deferred action decoding.</summary>
+    private Vector3 _deferredFrame = Vector3.UnitX;
+    private bool _hasDeferredFrame;
+
+    /// <summary>Reference frame used to project the most recently decoded action.</summary>
+    public Vector3 LastFrame => _lastFrame;
+
+    /// <summary>Reference frame that built the most recent observation.</summary>
+    public Vector3 LastObservationFrame => _hasDeferredFrame ? _deferredFrame : _lastFrame;
+
     /// <summary>
     /// TRAINING ONLY. When true, <see cref="Think"/> still builds the observation but takes its action from
     /// <see cref="PendingExternalAction"/> instead of evaluating the network.
@@ -98,13 +108,34 @@ public sealed class NeuralLocomotor
     /// <summary>
     /// Build the observation for the current state without producing an action. The training environment
     /// calls this once per step, after the physics, so the observation it returns is exactly the state the
-    /// next action will be applied to. See <see cref="DeferObservationBuild"/>.
+    /// next action will be applied to. When <paramref name="dt"/> &gt; 0, advances <see cref="SlewGoal"/>
+    /// identically to <see cref="Think"/> and caches the resulting reference frame so the subsequent deferred
+    /// <see cref="Think"/> decodes the external action against the EXACT frame that built this observation.
+    /// See <see cref="DeferObservationBuild"/>.
     /// </summary>
     public void BuildObservationOnly(Player bot, in MoveIntent intent, NavField? field, MapFeatures? features,
-        Vector3 currentView, float now, bool traceFan)
+        Vector3 currentView, float now, bool traceFan, float dt = 0f)
     {
+        Vector3 goal;
+        if (dt > 0f)
+        {
+            goal = SlewGoal(intent.GoalPos, dt);
+        }
+        else if (!_goalPrimed)
+        {
+            _smoothedGoal = intent.GoalPos;
+            _goalPrimed = true;
+            goal = intent.GoalPos;
+        }
+        else
+        {
+            goal = _smoothedGoal;
+        }
+
         MoveIntent seen = intent;
-        seen.GoalPos = _goalPrimed ? _smoothedGoal : intent.GoalPos;
+        seen.GoalPos = goal;
+        _deferredFrame = ResolveFrame(bot, goal, currentView, intent.CorridorA);
+        _hasDeferredFrame = true;
         _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
     }
 
@@ -114,6 +145,9 @@ public sealed class NeuralLocomotor
         _obs.Reset(bot.Velocity, bot.OnGround, now);
         _scratch.Reset();
         _goalPrimed = false;
+        _hasDeferredFrame = false;
+        _lastFrame = Vector3.UnitX;
+        _deferredFrame = Vector3.UnitX;
         LastAction = NeuralAction.Neutral;
         RawRequestedAction = NeuralAction.Neutral;
     }
@@ -123,6 +157,7 @@ public sealed class NeuralLocomotor
     {
         _smoothedGoal = goal;
         _goalPrimed = true;
+        _hasDeferredFrame = false;
     }
 
     /// <summary>
@@ -159,19 +194,29 @@ public sealed class NeuralLocomotor
         Vector3 currentView, float now, float dt, float maxSpeed, bool traceFan = true,
         Vector3? finalViewOverride = null)
     {
-        Vector3 goal = SlewGoal(intent.GoalPos, dt);
+        if (DeferObservationBuild && _hasDeferredFrame)
+        {
+            // Decode the external action against the EXACT reference frame that built the deferred
+            // observation at the step boundary (eliminating post-observation goal-slew mismatch).
+            _lastFrame = _deferredFrame;
+            _hasDeferredFrame = false;
+        }
+        else
+        {
+            Vector3 goal = SlewGoal(intent.GoalPos, dt);
 
-        MoveIntent seen = intent;
-        seen.GoalPos = goal;
+            MoveIntent seen = intent;
+            seen.GoalPos = goal;
 
-        // The frame everything is expressed in, recomputed here so the action projection at the end uses
-        // exactly the frame the observation was built in.
-        _lastFrame = ResolveFrame(bot, goal, currentView, intent.CorridorA);
+            // The frame everything is expressed in, recomputed here so the action projection at the end uses
+            // exactly the frame the observation was built in.
+            _lastFrame = ResolveFrame(bot, goal, currentView, intent.CorridorA);
 
-        // The environment builds the observation itself when it is driving the step boundary; see
-        // DeferObservationBuild.
-        if (!DeferObservationBuild)
-            _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
+            // The environment builds the observation itself when it is driving the step boundary; see
+            // DeferObservationBuild.
+            if (!DeferObservationBuild)
+                _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
+        }
 
         NeuralAction rawAction;
         if (UseExternalAction)

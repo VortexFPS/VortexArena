@@ -1505,6 +1505,18 @@ public sealed partial class TrainingEnv
     }
 
     /// <summary>
+    /// Exact non-renewable S12 episode shaping weights across inward settling, continuous dwell, and
+    /// post-dwell release. Their sum is strictly <c>1.50</c> so every documented finite-horizon return bound
+    /// holds across all phases (death w/o dwell &lt;= -6.5, timeout w/o dwell in [-4.5, 1.5], death after
+    /// dwell in [4, 8.5], timeout after dwell in [12, 16.5], full success &lt; 56.5).
+    /// </summary>
+    public const float S12InwardShapingWeight = 0.5f;
+    public const float S12DwellShapingWeight = 0.5f;
+    public const float S12ReleaseShapingWeight = 0.5f;
+    public const float S12MaxShapingBudget =
+        S12InwardShapingWeight + S12DwellShapingWeight + S12ReleaseShapingWeight;
+
+    /// <summary>
     /// Bounded, strictly non-renewable S12 inward settling progress potential in [0, 1] (Wave 9):
     /// rewards geodesic closing toward 160 qu, steep linear closing across (32, 160] qu (zero calm bonus
     /// outside 32 qu), and calm centering (distance-to-center + velocity residual) inside &lt;= 32 qu.
@@ -2989,11 +3001,12 @@ public sealed partial class TrainingEnv
         }
 
         // 5. Exact bounded finite-horizon S12 step reward (live cost applies on ALL phases including grace;
-        // total non-renewable pre-dwell shaping 0.75 * deltaInward + 0.75 * deltaH <= 1.50 preserves all bounds).
+        // total non-renewable episode shaping 0.50*deltaInward + 0.50*deltaH + 0.50*deltaRelease <= 1.50
+        // strictly preserves every documented finite-horizon return bound across all phases).
         float r = -(4.5f / maxSteps) * (1f - 0.9f * Q)
-            + 0.75f * deltaInward
-            + 0.75f * deltaH
-            + 1.0f * deltaRelease
+            + S12InwardShapingWeight * deltaInward
+            + S12DwellShapingWeight * deltaH
+            + S12ReleaseShapingWeight * deltaRelease
             + (firstComplete ? 15f : 0f)
             + (releaseArrival ? (10f + 30f * budgetLeft) : 0f);
 
@@ -3033,7 +3046,7 @@ public sealed partial class TrainingEnv
         a.NextDistance = nextLookahead;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
-        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin));
+        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime);
         a.Loco.SnapGoal(nextGoal);
         RefreshCorridor(a);
         a.PrevPotential = Potential(a, a.Player.Origin);

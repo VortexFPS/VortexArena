@@ -14,6 +14,7 @@ Guides for playing, developing, operating dedicated servers, and debugging Vorte
 - **[Developer Console](CONSOLE.md)** — `search`/`apropos`, `cvar_changes`, Tab completion, shortcuts, `+command` boot flags, and alias dispatch
 - **[Client Mods (WebAssembly)](MODDING.md)** — enabling, consenting to, testing, and serving sandboxed WebAssembly client mods (see also [`modding-sdk/README.md`](../modding-sdk/README.md))
 - **[Legacy Xonotic Mode](LEGACY-MODE.md)** — joining stock DarkPlaces/Xonotic servers, configuration isolation, DarkPlaces audio mixer, and renderer comparison commands
+- **[Weapon Prediction & Effects](WEAPON-PREDICTION.md)** — shots, hits and projectiles shown ahead of the server, and what players and servers can choose
 - **[Skies & Weather](ATMOSPHERE.md)** — procedural sky and weather presets, the editor panel, map keys, `target_weather`, and the quality settings
 
 ## Server Operators & Releases

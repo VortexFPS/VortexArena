@@ -1,6 +1,8 @@
 # Spec — Predicted Weapons and Weapon-Coupled Effects
 
-**Status:** Owner decisions recorded 2026-12-24 (section 12). Nothing here is implemented yet.
+**Status:** Owner decisions recorded 2026-12-24 (section 12). Stages 1 to 6 are built for the core weapons and wait
+for the owner's playtest. Stage 7 (the other weapons) and stage 8 (cleanup) are not started. For players and server
+hosts: [WEAPON-PREDICTION.md](../../docs/WEAPON-PREDICTION.md).
 **Roadmap item:** `alpha-netcode-prediction` in `docs/roadmap.yaml`.
 **Builds on:** [ADR-0005](../decisions/ADR-0005-custom-netcode.md) (custom authoritative netcode),
 [ADR-0010](../decisions/ADR-0010-determinism-and-numerics.md) (determinism),
@@ -29,7 +31,7 @@ while it moves, and carry some of the player's motion.
   drawn frame. Each has a sequence number.
 - **Tick:** one step of the server simulation, 1/64 s with the shipped `sys_ticrate`.
 
-## 2. Where the code is today
+## 2. Where the code was before this work
 
 | Area | Today | Gap |
 |---|---|---|
@@ -220,8 +222,10 @@ kill prediction **and** the player has turned it on, and only for enemies in vie
 and your projectile share a timeline, so the client can apply that push at once and check it against the
 server like any other movement.
 
-**Still to check while building:** projectile catch-up after a late join, other players' projectile trails
-starting at their gun, and explosion effects for projectiles removed outside your view.
+**Checked while building:** Projectiles of other players are drawn from the server's updates, so one that was
+already flying when you join, or that flies into view, appears where it is. Its trail starts at its owner's gun only
+if it is just ahead of that gun. Explosions reach every player whether or not they saw the projectile. Your own
+projectiles are always sent to you, in view or not.
 
 **Unchanged:** where shots go. `g_projectiles_newton_style`, the rule that adds player velocity to
 projectile motion, stays at its shipped value of 0.

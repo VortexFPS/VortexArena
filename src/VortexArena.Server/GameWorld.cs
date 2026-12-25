@@ -2334,11 +2334,8 @@ public sealed class GameWorld
     private void OnServerCvarChanged(string name)
     {
         // Clients that predict their shots hold a copy of these settings; ServerNet sends the new values.
-        if (name.StartsWith("g_", System.StringComparison.Ordinal) || name.StartsWith("sv_pr", System.StringComparison.Ordinal))
-        {
-            if (VortexArena.Common.Gameplay.Prediction.PredictedWeaponSettings.Covers(name))
-                System.Threading.Interlocked.Increment(ref _weaponSettingsVersion);
-        }
+        if (VortexArena.Common.Gameplay.Prediction.PredictedWeaponSettings.Covers(name))
+            System.Threading.Interlocked.Increment(ref _weaponSettingsVersion);
 
         if (name.StartsWith("g_balance", System.StringComparison.Ordinal))
             _weaponBalanceDirty = true;

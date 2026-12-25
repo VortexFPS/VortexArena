@@ -105,6 +105,24 @@ public class WeaponBalanceBlockTests
         Assert.False(overlay.Active);
     }
 
+    [Fact]
+    public void Every_Shared_Setting_Is_Sent_Again_When_It_Changes()
+    {
+        var world = new VortexArena.Server.GameWorld(new CollisionWorld());
+        world.Boot();
+        string[] names = PredictedWeaponSettings.ExtraNames.Append("g_balance_vortex_primary_refire").ToArray();
+        foreach (string name in names)
+        {
+            int before = world.WeaponSettingsVersion;
+            world.Services.Cvars.Set(name, "0.125");
+            Assert.True(world.WeaponSettingsVersion > before, $"a change of {name} went unnoticed");
+        }
+
+        int still = world.WeaponSettingsVersion;
+        world.Services.Cvars.Set("rcon_password", "x");
+        Assert.Equal(still, world.WeaponSettingsVersion);
+    }
+
     private static byte[] Deflate(string text)
     {
         using var output = new MemoryStream();

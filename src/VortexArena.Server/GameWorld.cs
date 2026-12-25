@@ -3208,9 +3208,7 @@ public sealed class GameWorld
                         }
                         p.ViewAngles = p.Angles = command.ViewAngles;
                     }
-                    var start = p.Origin;
-                    Movement.Move(p, command);
-                    Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
+                    Movement.Move(p, command, Warpzones);
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
                     AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
@@ -3221,9 +3219,7 @@ public sealed class GameWorld
                 // Legacy fixed-tick (or bot, or no net layer): one merged command at the sim FrameTime. sysFrametime
                 // mirrors frametime; slowmo arg carries the live time scale (1 = real time) so the speed detectors
                 // stay correct under slowmo.
-                var start = p.Origin;
-                Movement.Move(p, input);
-                Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
+                Movement.Move(p, input, Warpzones);
                 if (!p.IsBot)
                     AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
             }

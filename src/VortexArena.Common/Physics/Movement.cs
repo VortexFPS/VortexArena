@@ -120,5 +120,19 @@ public static class Movement
 
     public static IPlayerPhysics System { get; set; } = new NoMovement();
 
-    public static void Move(Entity player, IMovementInput input) => System.Move(player, input);
+    public static void Move(Entity player, IMovementInput input, Gameplay.WarpzoneManager? zones = null)
+    {
+        var start = player.Origin;
+        var frame = player.WarpFrame;
+        if (zones is null || zones.Zones.Count == 0)
+        {
+            System.Move(player, input);
+            return;
+        }
+        if (System is PlayerPhysics physics) physics.Move(player, input, zones);
+        else System.Move(player, input);
+        // Never interpret the discontinuity of a gun crossing as a long map sweep.
+        if (frame == player.WarpFrame)
+            zones.MovePlayer(player, start, input.Predicted, Services.Api.Services?.Trace);
+    }
 }

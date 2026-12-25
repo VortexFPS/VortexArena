@@ -63,6 +63,30 @@ public static class WeaponFireDriver
     /// <param name="input">This tick's input (supplies <see cref="IMovementInput.ButtonAttack1"/>/2).</param>
     public static void Frame(Entity player, IMovementInput? input)
     {
+        if (player.GetResource(ResourceType.Health) < 1f)
+            return;
+        PublishOffhand(player, input);
+        FrameForCommand(player, input);
+    }
+
+    /// <summary>
+    /// QC W_WeaponFrame (weaponsystem.qc:608-618): publish the +hook / offhand-fire button onto the player so the
+    /// offhand-weapon think runs this tick — the grapple hook, the offhand blaster, and the nade prime/throw all
+    /// read <see cref="Entity.OffhandFirePressed"/> from their PlayerPreThink hook (the headless analogue of the
+    /// engine offhand_think dispatch). QC gates the key on <c>!actor.vehicle</c> and weaponUseForbidden.
+    /// Those readers run once per server tick, so this does too, from the tick's combined input, even when the
+    /// weapons themselves run once per command.
+    /// </summary>
+    public static void PublishOffhand(Entity player, IMovementInput? input)
+        => player.OffhandFirePressed = player.Vehicle is null && (input?.ButtonHook ?? false)
+            && !WeaponUseForbidden(player);
+
+    /// <summary>
+    /// Drive the player's weapon slots for one weapon step: a server tick, or one input command of a player
+    /// whose weapons follow <see cref="WeaponTime"/>. The client that predicts its own weapons calls this too.
+    /// </summary>
+    public static void FrameForCommand(Entity player, IMovementInput? input)
+    {
         // QC: dead players can't use weapons (W_WeaponFrame returns if health < 1). The caller already gates
         // on game-stopped + dead, but stay defensive.
         if (player.GetResource(ResourceType.Health) < 1f)
@@ -74,21 +98,12 @@ public static class WeaponFireDriver
         // while scoped. Mirrored onto the slot below alongside the fire buttons so the fire path can read it.
         bool buttonZoom = input?.ButtonZoom ?? false;
 
-        // QC W_WeaponFrame (weaponsystem.qc:608-618): publish the +hook / offhand-fire button onto the player so
-        // the offhand-weapon think runs this tick — the grapple hook, the offhand blaster, and the nade
-        // prime/throw all read Entity.OffhandFirePressed from their PlayerPreThink hook (the headless analogue of
-        // the engine offhand_think dispatch). QC gates the key on `!actor.vehicle` and weaponUseForbidden; the
-        // forbidden gate below zeroes it alongside the fire buttons. The caller (WeaponThink) already returns while
-        // seated, but honor the `!actor.vehicle` gate explicitly here too so this PostThink write can never leave a
-        // stale un-gated press for a future seated consumer (matching the authoritative publish in OnClientMove).
-        player.OffhandFirePressed = player.Vehicle is null && (input?.ButtonHook ?? false);
-
         // QC W_WeaponFrame: weaponUseForbidden(actor) zeroes the fire buttons (round active-but-not-started OR
         // the ForbidWeaponUse mutator hook) but still allows weapon switching. The round_handler / Forbid
         // WeaponUse state isn't reachable from this driver, but honor the contract: a forbidden frame must not
         // fire while the switch machine below keeps running.
         if (WeaponUseForbidden(player))
-            buttonAtck = buttonAtck2 = player.OffhandFirePressed = false;
+            buttonAtck = buttonAtck2 = false;
 
         // QC W_WeaponFrame: if weaponLocked(actor) && state != WS_CLEAR -> run ONLY w_ready (become ready, no
         // fire, no switch) and return. weaponLocked covers game_stopped / player_blocked / Frozen / LockWeapon;
@@ -106,6 +121,7 @@ public static class WeaponFireDriver
                     // so a re-fire stream pending when the freeze lands (Electro orbs, MG burst) does NOT resume
                     // when the player thaws.
                     lockedSt.WeaponThink = null;
+                    lockedSt.ThinkTag = WeaponThinkTag.None;
                     lockedSt.WeaponNextThink = 0f;
                 }
             }
@@ -162,13 +178,25 @@ public static class WeaponFireDriver
             // the net effect on the READY gate is the same once ATTACK_FINISHED is the authority). The pending
             // indicator is the think delegate itself (a 0 next-think time at sim time 0 is still valid).
             if (st.WeaponThink is not null
-                && Api.Clock.Time + WeaponFrameTime() * 0.5f >= st.WeaponNextThink)
+                && WeaponTime.Now(player) + WeaponTime.Frame(player) * 0.5f >= st.WeaponNextThink)
             {
                 var think = st.WeaponThink;
+                st.RunningThinkDue = st.WeaponNextThink;
                 st.WeaponThink = null;
+                st.ThinkTag = WeaponThinkTag.None;
                 st.WeaponNextThink = 0f;
                 using (VortexArena.Common.Diagnostics.Prof.Sample("wf.sched"))
                     think(player, slot);
+                st.RunningThinkDue = null;
+            }
+
+            // Per command, only the weapons that support it fire. The rest get their buttons once per server
+            // tick from TickUnpredicted, because their continuous effects are written against the tick length;
+            // on a client they do not fire at all and wait for the server.
+            if (player.HasWeaponClock && !weapon.SupportsPrediction)
+            {
+                ClearButtons(st);
+                continue;
             }
 
             // ---- call wr_think with the held fire mode(s) (QC e.wr_think(..., button bits)) ----
@@ -183,21 +211,47 @@ public static class WeaponFireDriver
             //   * WrThink(Secondary) is called only when ATK2 is held, so the secondary acts without
             //     double-running the shared top-of-wr_think upkeep already done in the Primary call.
             // The recorded buttons are the authority PrepareAttack / the continuous weapons read.
-            // (perf 2.1) First-use breadcrumb: the mp.weapon melts cluster like one-per-weapon-per-match —
-            // a timestamped first-fire line correlates them with a specific weapon's cold path in the log.
-            // PER PROCESS, not per match, and deliberately so: the latch is static and never cleared, and
-            // the caches whose cold cost this is pointing at (effects, sounds, material pipelines) now
-            // persist across maps too (cl_persist_asset_cache). A second map's first fire is already warm,
-            // so re-arming this per match would just add a line with nothing behind it.
-            if (buttonAtck && !_firstFireLogged.ContainsKey(weapon.RegistryId) && _firstFireLogged.TryAdd(weapon.RegistryId, 0))
-                VortexArena.Common.Diagnostics.Log.Info($"[wf] first attack this session: {weapon.NetName}");
-            using (VortexArena.Common.Diagnostics.Prof.Sample(WfScopeName(weapon)))
-            {
-                weapon.WrThink(player, slot, FireMode.Primary);
-                if (buttonAtck2)
-                    weapon.WrThink(player, slot, FireMode.Secondary);
-            }
+            CallWrThink(player, slot, weapon, buttonAtck, buttonAtck2);
             ClearButtons(st);
+        }
+    }
+
+    /// <summary>
+    /// The firing half of the weapon frame for a held weapon that cannot run per command, called once per server
+    /// tick for a player whose switching and scheduled steps already ran per command. See
+    /// <see cref="WeaponCommandStep.RunTick"/>.
+    /// </summary>
+    internal static void TickUnpredicted(Entity player, IMovementInput? input)
+    {
+        if (WeaponLocked(player))
+            return;
+        var slot = new WeaponSlot(0);
+        WeaponSlotState st = player.WeaponState(slot);
+        if (CurrentWeaponOf(st) is not { SupportsPrediction: false } weapon)
+            return;
+        bool allowed = !WeaponUseForbidden(player);
+        bool attack = allowed && (input?.ButtonAttack1 ?? false);
+        bool attack2 = allowed && (input?.ButtonAttack2 ?? false);
+        SetButtons(st, attack, attack2, input?.ButtonZoom ?? false);
+        CallWrThink(player, slot, weapon, attack, attack2);
+        ClearButtons(st);
+    }
+
+    private static void CallWrThink(Entity player, WeaponSlot slot, Weapon weapon, bool attack, bool attack2)
+    {
+        // (perf 2.1) First-use breadcrumb: the mp.weapon melts cluster like one-per-weapon-per-match —
+        // a timestamped first-fire line correlates them with a specific weapon's cold path in the log.
+        // PER PROCESS, not per match, and deliberately so: the latch is static and never cleared, and
+        // the caches whose cold cost this is pointing at (effects, sounds, material pipelines) now
+        // persist across maps too (cl_persist_asset_cache). A second map's first fire is already warm,
+        // so re-arming this per match would just add a line with nothing behind it.
+        if (attack && !_firstFireLogged.ContainsKey(weapon.RegistryId) && _firstFireLogged.TryAdd(weapon.RegistryId, 0))
+            VortexArena.Common.Diagnostics.Log.Info($"[wf] first attack this session: {weapon.NetName}");
+        using (VortexArena.Common.Diagnostics.Prof.Sample(WfScopeName(weapon)))
+        {
+            weapon.WrThink(player, slot, FireMode.Primary);
+            if (attack2)
+                weapon.WrThink(player, slot, FireMode.Secondary);
         }
     }
 
@@ -292,7 +346,7 @@ public static class WeaponFireDriver
                 // overwrote wframe; mirror that by clearing the reload latch as the switch begins (otherwise the
                 // stale latch blocks every future reload on this slot — Reloading would stay true forever).
                 st.Reloading = false;
-                ScheduleThink(st, dropDelay, static (pl, sl) => pl.WeaponState(sl).State = WeaponFireState.Clear);
+                ScheduleThink(st, dropDelay, DropDone, WeaponThinkTag.DropDone);
                 return CurrentWeaponOf(st);
             }
         }
@@ -351,8 +405,22 @@ public static class WeaponFireDriver
 
         // weapon_thinkf(actor, weaponentity, WFRAME_DONTCHANGE, newwep.switchdelay_raise, w_ready)
         float raiseDelay = newwep.SwitchDelayRaise();
-        ScheduleThink(st, raiseDelay, static (pl, sl) => pl.WeaponState(sl).State = WeaponFireState.Ready);
+        ScheduleThink(st, raiseDelay, RaiseDone, WeaponThinkTag.RaiseDone);
     }
+
+    internal static readonly Action<Entity, WeaponSlot> RaiseDone
+        = static (pl, sl) => pl.WeaponState(sl).State = WeaponFireState.Ready;
+
+    internal static readonly Action<Entity, WeaponSlot> DropDone
+        = static (pl, sl) => pl.WeaponState(sl).State = WeaponFireState.Clear;
+
+    /// <summary>QC <c>w_ready</c> after a firing animation: settle to READY unless a switch has moved the slot on.</summary>
+    public static readonly Action<Entity, WeaponSlot> FireDone = static (pl, sl) =>
+    {
+        WeaponSlotState st = pl.WeaponState(sl);
+        if (st.State == WeaponFireState.InUse)
+            st.State = WeaponFireState.Ready;
+    };
 
     /// <summary>QC <c>w_ready</c>/<c>w_clear</c>: settle the slot to READY (has weapon) or CLEAR (empty).</summary>
     private static void BecomeReadyOrClear(WeaponSlotState st, bool ready)
@@ -362,11 +430,28 @@ public static class WeaponFireDriver
     /// QC <c>weapon_thinkf</c> (the scheduling half): defer <paramref name="think"/> until
     /// <c>time + delay</c>. The animtime/refire scaling is applied by the caller (PrepareAttack already folds
     /// in the weapon-rate factor). Overwrites any pending think (QC the last weapon_thinkf wins).
+    ///
+    /// <para>For a player on the weapon clock, a step scheduled from inside another counts from when that one
+    /// was due rather than from when it ran. Otherwise every shot of a stream would lose what was left of the
+    /// command it fell into, and the fire rate would depend on the player's frame rate.</para>
     /// </summary>
-    internal static void ScheduleThink(WeaponSlotState st, float delay, Action<Entity, WeaponSlot> think)
+    internal static void ScheduleThink(WeaponSlotState st, float delay, Action<Entity, WeaponSlot> think,
+        byte tag = WeaponThinkTag.None)
     {
-        st.WeaponNextThink = Api.Clock.Time + MathF.Max(0f, delay);
+        float from;
+        if (st.Owner is { HasWeaponClock: true } owner)
+        {
+            from = WeaponTime.Now(owner);
+            if (st.RunningThinkDue is { } due && MathF.Abs(from - due) <= WeaponTime.Frame(owner) * 1.5f)
+                from = due;
+        }
+        else
+        {
+            from = Api.Clock.Time;
+        }
+        st.WeaponNextThink = from + MathF.Max(0f, delay);
         st.WeaponThink = think;
+        st.ThinkTag = tag;
     }
 
     /// <summary>
@@ -380,7 +465,7 @@ public static class WeaponFireDriver
     /// </summary>
     public static Func<Entity, bool>? RoundFireForbidden { get; set; }
 
-    private static bool WeaponUseForbidden(Entity player)
+    public static bool WeaponUseForbidden(Entity player)
         => PredictionContext.Current is { } prediction
             ? prediction.FireForbidden
             : RoundFireForbidden?.Invoke(player) ?? false;
@@ -395,7 +480,7 @@ public static class WeaponFireDriver
     /// gametype freeze stat (<see cref="Entity.FrozenStat"/>, e.g. Freeze Tag) OR the
     /// <c>STATUSEFFECT_Frozen</c> status effect. A frozen player must not fire.
     /// </summary>
-    private static bool WeaponLocked(Entity player)
+    public static bool WeaponLocked(Entity player)
     {
         if (player.FrozenStat != 0)
             return true;

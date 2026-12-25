@@ -175,6 +175,10 @@ public static class Inventory
     /// </summary>
     public static string WeaponPriority(Entity e)
     {
+        if (PredictionContext.Current is { } prediction)
+            return WeaponOrder.FixWeaponOrderForceComplete(
+                WeaponOrder.NumberWeaponOrder((prediction.PlayerCvars ?? Api.Cvars).GetString("cl_weaponpriority")),
+                prediction.DefaultWeaponPriority);
         string? per = PriorityProvider?.Invoke(e);
         if (!string.IsNullOrEmpty(per))
             return per;
@@ -206,7 +210,10 @@ public static class Inventory
         if (number is < 0 or > 9)
             return WeaponPriority(e);
 
-        string? per = PriorityProviderForGroup?.Invoke(e, number);
+        string? per = PredictionContext.Current is { } prediction // the client's own list, corrected as the server does
+            ? WeaponOrder.FixWeaponOrder(WeaponOrder.NumberWeaponOrder(
+                (prediction.PlayerCvars ?? Api.Cvars).GetString("cl_weaponpriority" + number)), complete: false)
+            : PriorityProviderForGroup?.Invoke(e, number);
         if (!string.IsNullOrEmpty(per))
             return per;
 
@@ -235,7 +242,7 @@ public static class Inventory
     /// </summary>
     public static string WeaponOrderByImpulse(Entity e)
     {
-        string? per = WeaponOrderByImpulseProvider?.Invoke(e);
+        string? per = PredictionContext.Active ? null : WeaponOrderByImpulseProvider?.Invoke(e);
         return string.IsNullOrEmpty(per) ? WeaponOrderByImpulseDefault : per;
     }
 
@@ -312,7 +319,7 @@ public static class Inventory
     public static bool ClientHasWeapon(Entity e, Weapon? w, bool andAmmo, bool complain)
     {
         var st = e.WeaponState(new WeaponSlot(0));
-        float now = Api.Services is not null ? Api.Clock.Time : 0f;
+        float now = WeaponTime.Now(e);
         if (now < st.HasWeaponComplainSpam)
             complain = false;
         if (complain)
@@ -345,7 +352,7 @@ public static class Inventory
         // spawn somewhere on the map (weaponsInMap & WepSet), point the player at it with WP_Weapon spawn-markers
         // (Weapon_whereis) instead of the "you don't have it" complaint. The port has no cached weaponsInMap flag,
         // so Weapon_whereis scans the live item set directly (same answer: a marker per matching spawn, or none).
-        if (complain && e is Player { IsBot: false })
+        if (complain && e is Player { IsBot: false } && !PredictionContext.Active)
         {
             // QC selection.qc:109-112: g_showweaponspawns < 3 → just this weapon; == 3 → every weapon sharing the
             // pressed weapon's impulse group (so all alternatives bound to the same key are revealed).

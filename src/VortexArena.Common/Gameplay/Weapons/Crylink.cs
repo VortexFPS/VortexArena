@@ -149,6 +149,8 @@ public sealed class Crylink : Weapon
     public float PrimaryJoinDelay = 0.1f;
     public float SecondaryJoinDelay = 0f;
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Crylink, wr_think) — common/weapons/weapon/crylink.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {

@@ -651,7 +651,7 @@ public sealed class Arc : Weapon
         ++st.MiscBulletCounter;
         if (st.MiscBulletCounter == 0)
         {
-            st.AttackFinished = Api.Clock.Time + Bolt.Refire2 * rate;
+            st.AttackFinished = WeaponTime.Now(actor) + Bolt.Refire2 * rate;
             WeaponFireDriver.ScheduleThink(st, Bolt.Refire * rate, static (pl, sl) =>
             {
                 WeaponSlotState s2 = pl.WeaponState(sl);

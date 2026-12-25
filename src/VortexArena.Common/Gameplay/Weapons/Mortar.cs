@@ -111,6 +111,8 @@ public sealed class Mortar : Weapon
     /// <summary>g_balance_mortar_remote_minbouncecnt — bounces a primary must make before remote detonation.</summary>
     public int RemoteMinBounceCount;
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Mortar, wr_think) — common/weapons/weapon/mortar.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {

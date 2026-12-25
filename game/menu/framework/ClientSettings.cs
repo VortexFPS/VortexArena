@@ -445,7 +445,10 @@ public static class ClientSettings
         // smooth-feeling controls — vsync ON and a hard-engaged cap — share). 0 = off. An explicit cl_maxfps
         // remains the upper bound; floor 60.
         c.Register("cl_frame_governor", "0");
-        c.Register("cl_predictfire", "1");       // intentionally default ON (NetGame: unset → on)
+        // Run the player's own weapons ahead of the server: firing, ammo, refire, reloading and switching answer at
+        // once, and the server's word replaces the guess when the two differ. The server can turn it off or on for
+        // everyone (sv_predict_weapons).
+        c.Register("cl_predict_weapons", "1");
         // Release +attack/+attack2 (until a physical re-press) when the server FORCE-switches a weapon that ran
         // DRY while the trigger is still down, so the switched-to weapon doesn't surprise-fire the moment it
         // raises. Port addition, default ON: Base's cl_unpress_attack_on_weapon_switch covers EVERY switch and

@@ -64,6 +64,24 @@ public sealed class EngineServices : IEngineServices
         SurfacesImpl = new SurfaceService(ModelsImpl);
         EntityTable.Models = ModelsImpl; // setmodel resolves index + brush bounds through the model catalog
     }
+
+    /// <summary>
+    /// A second world over the same map for code that runs ahead of the server, such as a client's own weapons:
+    /// the map's collision is shared, and everything that can change belongs to it alone. Its entity table starts
+    /// empty, so nothing it does can touch a live match, and it needs no lock against one on another thread.
+    /// </summary>
+    /// <param name="like">The services of the world being predicted: its map and how it traces.</param>
+    /// <param name="submodels">The map's inline brush models, for entities the caller adds.</param>
+    /// <param name="cvars">The settings the predicted code reads.</param>
+    public static EngineServices ForPrediction(EngineServices like,
+        IEnumerable<BspCollisionBuilder.Submodel> submodels, CvarService cvars)
+    {
+        var world = new EngineServices(like.CollisionWorld.ShareForThread(followChunkUpdates: true), cvars);
+        world.TraceImpl.DarkPlacesArithmetic = like.TraceImpl.DarkPlacesArithmetic;
+        world.TraceImpl.MissileGrowsOnlyAgainstMonsters = like.TraceImpl.MissileGrowsOnlyAgainstMonsters;
+        BspCollisionBuilder.RegisterSubmodels(submodels, world.ModelsImpl);
+        return world;
+    }
 }
 
 /// <summary>

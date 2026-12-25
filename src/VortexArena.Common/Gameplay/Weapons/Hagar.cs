@@ -121,6 +121,8 @@ public sealed class Hagar : Weapon
         SecondaryLoad = BalBool("g_balance_hagar_secondary_load", true);
     }
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Hagar, wr_think) — common/weapons/weapon/hagar.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -286,7 +288,7 @@ public sealed class Hagar : Weapon
         bool stopped = loaded || !enoughAmmo;
 
         float rate = WeaponRateFactor(actor);
-        float now = Api.Clock.Time;
+        float now = WeaponTime.Now(actor);
 
         if (atck2)
         {
@@ -424,14 +426,9 @@ public sealed class Hagar : Weapon
         // QC: schedule WFRAME_FIRE2 for load_animtime then w_ready, set hagar_loadstep = time + refire*rate, clear load.
         float rate = WeaponRateFactor(actor);
         st.FireAnimFrame = WFrameFire2;
-        st.AttackFinished = Api.Clock.Time + Secondary.Refire * rate;
-        WeaponFireDriver.ScheduleThink(st, Secondary.LoadAnimtime * rate, static (pl, sl) =>
-        {
-            WeaponSlotState s2 = pl.WeaponState(sl);
-            if (s2.State == WeaponFireState.InUse)
-                s2.State = WeaponFireState.Ready;
-        });
-        st.HagarLoadStep = Api.Clock.Time + Secondary.Refire * rate;
+        st.AttackFinished = WeaponTime.Now(actor) + Secondary.Refire * rate;
+        WeaponFireDriver.ScheduleThink(st, Secondary.LoadAnimtime * rate, WeaponFireDriver.FireDone, WeaponThinkTag.FireDone);
+        st.HagarLoadStep = WeaponTime.Now(actor) + Secondary.Refire * rate;
         st.HagarLoad = 0;
     }
 

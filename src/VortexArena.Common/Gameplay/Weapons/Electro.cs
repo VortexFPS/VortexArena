@@ -196,6 +196,15 @@ public sealed class Electro : Weapon
         return PrepareAttack(actor, slot, fire, attackTime);
     }
 
+    public override bool SupportsPrediction => true;
+
+    private const byte TagCheckAttack = WeaponThinkTag.WeaponFirst;
+    private Action<Entity, WeaponSlot>? _checkAttackThink;
+    private Action<Entity, WeaponSlot> CheckAttackThink => _checkAttackThink ??= CheckAttack;
+
+    protected override Action<Entity, WeaponSlot>? ResolveWeaponThink(byte tag)
+        => tag == TagCheckAttack ? CheckAttackThink : null;
+
     // METHOD(Electro, wr_think) — common/weapons/weapon/electro.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -207,7 +216,7 @@ public sealed class Electro : Weapon
             // QC: if (time >= electro_secondarytime + refire2*rate && weapon_prepareattack(..., refire)) {...}
             // The refire2 interlock keeps the primary briefly locked out after lobbing an orb so the two modes
             // don't overlap; primary itself uses the shared ATTACK_FINISHED (positive attacktime).
-            if (Api.Clock.Time >= st.ElectroSecondaryTime + Secondary.Refire2 * rate
+            if (WeaponTime.Now(actor) >= st.ElectroSecondaryTime + Secondary.Refire2 * rate
                 && ReadyToFire(actor, slot, fire, attackTime: Primary.Refire))
                 AttackBolt(actor, slot);
         }
@@ -217,12 +226,12 @@ public sealed class Electro : Weapon
             // the FIRST orb, set electro_count = count, electro_secondarytime = time, and schedule
             // W_Electro_CheckAttack after animtime to stream the rest one-per-tick while ATCK2 stays held.
             // attacktime = -1: the secondary runs on its private electro_secondarytime, not ATTACK_FINISHED.
-            if (Api.Clock.Time >= st.ElectroSecondaryTime + Secondary.Refire * rate
+            if (WeaponTime.Now(actor) >= st.ElectroSecondaryTime + Secondary.Refire * rate
                 && ReadyToFire(actor, slot, fire, attackTime: -1f))
             {
                 AttackOrb(actor, slot);
                 st.ElectroCount = (int)MathF.Max(1f, Secondary.Count);
-                st.ElectroSecondaryTime = Api.Clock.Time;
+                st.ElectroSecondaryTime = WeaponTime.Now(actor);
                 ScheduleCheckAttack(actor, slot);
             }
         }
@@ -238,7 +247,7 @@ public sealed class Electro : Weapon
         {
             AttackOrb(actor, slot);
             --st.ElectroCount;
-            st.ElectroSecondaryTime = Api.Clock.Time;
+            st.ElectroSecondaryTime = WeaponTime.Now(actor);
             ScheduleCheckAttack(actor, slot);
             return;
         }
@@ -252,7 +261,7 @@ public sealed class Electro : Weapon
     {
         var st = actor.WeaponState(slot);
         float animtime = MathF.Max(0f, Secondary.Animtime) * WeaponRateFactor(actor);
-        WeaponFireDriver.ScheduleThink(st, animtime, (pl, sl) => CheckAttack(pl, sl));
+        WeaponFireDriver.ScheduleThink(st, animtime, CheckAttackThink, TagCheckAttack);
     }
 
     // Refire/animtime from the (cvar-seeded) per-mode balance blocks.

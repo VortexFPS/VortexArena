@@ -124,6 +124,8 @@ public sealed class Vortex : Weapon
         Cvars.ReloadAmmo = Bal("g_balance_vortex_reload_ammo", 0f);
     }
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Vortex, wr_think) — common/weapons/weapon/vortex.qc:185-276.
     //
     // dt: QC runs wr_think TWICE per server frame with frametime/W_TICSPERFRAME (weaponsystem.qc:595,
@@ -132,7 +134,7 @@ public sealed class Vortex : Weapon
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
         var st = actor.WeaponState(slot);
-        float dt = Api.Clock.FrameTime;
+        float dt = WeaponTime.Frame(actor);
 
         if (fire == FireMode.Primary)
         {
@@ -161,7 +163,7 @@ public sealed class Vortex : Weapon
             // below full, the PLAYER's health-regen pause is continuously pushed out.
             if (Cvars.SecondaryChargePool && st.VortexChargePoolAmmo < 1f)
             {
-                if (actor.VortexChargepoolPauseRegenFinished < Api.Clock.Time)
+                if (actor.VortexChargepoolPauseRegenFinished < WeaponTime.Now(actor))
                     st.VortexChargePoolAmmo = MathF.Min(1f, st.VortexChargePoolAmmo + Cvars.ChargePoolRegen * dt);
                 actor.PauseRegenFinished = MathF.Max(actor.PauseRegenFinished,
                     Api.Clock.Time + Cvars.ChargePoolPauseRegen);
@@ -187,7 +189,7 @@ public sealed class Vortex : Weapon
             if (Cvars.Charge)
             {
                 // ---- the charging ladder (vortex.qc:214-265) ----
-                st.VortexChargeRotTime = Api.Clock.Time + Cvars.ChargeRotPause;
+                st.VortexChargeRotTime = WeaponTime.Now(actor) + Cvars.ChargeRotPause;
                 if (st.VortexCharge < 1f)
                 {
                     if (Cvars.SecondaryChargePool)
@@ -200,7 +202,7 @@ public sealed class Vortex : Weapon
 
                             float cdt = MathF.Min(dt, (1f - st.VortexCharge) / Cvars.ChargeRate);
                             actor.VortexChargepoolPauseRegenFinished =
-                                Api.Clock.Time + Cvars.ChargePoolPauseRegen;
+                                WeaponTime.Now(actor) + Cvars.ChargePoolPauseRegen;
                             cdt = QMath.Clamp(cdt, 0f, st.VortexChargePoolAmmo);
 
                             st.VortexCharge += cdt * Cvars.ChargeRate;
@@ -280,7 +282,7 @@ public sealed class Vortex : Weapon
             chargerate = Cvars.ChargeRotUnequippedRate;
         }
 
-        if (chargerate != 0f && st.VortexCharge > chargelimit && st.VortexChargeRotTime < Api.Clock.Time)
+        if (chargerate != 0f && st.VortexCharge > chargelimit && st.VortexChargeRotTime < WeaponTime.Now(actor))
             st.VortexCharge = QMath.Bound(chargelimit,
                 st.VortexCharge - chargerate * frametime / WTicsPerFrame, 1f);
     }

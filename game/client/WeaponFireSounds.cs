@@ -3,7 +3,7 @@ using System.Collections.Generic;
 namespace VortexArena.Game.Client;
 
 /// <summary>
-/// Client-side map of the sound a weapon's PRIMARY press makes, for local fire prediction (cl_predictfire): the
+/// Client-side map of the sound a weapon's PRIMARY press makes, for local fire prediction (cl_predict_weapons): the
 /// client plays this the instant the local player fires (on the refire clock) and drops the matching networked
 /// copy of that same shot (<see cref="VortexArena.Net.PredictedFireSoundLedger"/>) so it isn't doubled. Mirrors
 /// the <c>Api.Sound.Play(actor, …)</c> sample and volume in each weapon's attack

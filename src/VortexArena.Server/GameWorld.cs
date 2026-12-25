@@ -3083,6 +3083,18 @@ public sealed class GameWorld
         using (Prof.Sample("move.in"))
             input = p.IsBot ? Bots.InputFor(p, Simulation.FrameTime) : InputProvider(p);
 
+        // Per-frame mode: the commands drained this tick, each with its own length (see the movement step below).
+        IReadOnlyList<IMovementInput>? batch = p.IsBot ? null : TickMovementBatch?.Invoke(p);
+        // Weapons run once per command too, each right after its command moved the player, so that a client can
+        // run the same steps ahead of the server and get the same shots. sv_predict_weapons 0 keeps them once
+        // per tick, after the whole batch.
+        bool weaponsPerCommand = batch is not null && WeaponsFollowCommands(p);
+        if (batch is null || !PredictsWeapons)
+            WeaponTime.Release(p);
+        if (batch is not null && !weaponsPerCommand && !p.IsObserver)
+            for (int i = 0; i < batch.Count; i++)
+                DispatchWeaponImpulse(p, batch[i]);
+
         // QC ecs/systems/sv_physics.qc sys_phys_monitor (parm_idlesince update):
         // When the player is NOT typing/chatting, any change to buttons, wish-move, or view-angle counts as
         // "active" and resets parm_idlesince to now. The idle clock is only tracked for real (non-bot) clients.
@@ -3193,7 +3205,6 @@ public sealed class GameWorld
             // rubberband — Path B; ListenServerDiagnosisTests proves command-driven drives the per-frame reconcile
             // correction to 0 at any fps). Legacy mode (or bot, or no net layer) → null batch → a single Move with
             // this tick's one merged command.
-            IReadOnlyList<IMovementInput>? batch = p.IsBot ? null : TickMovementBatch?.Invoke(p);
             if (batch is not null)
             {
                 // QC anticheat_physics (ecs/systems/sv_physics): run the statistical detectors PER COMMAND, not once
@@ -3228,6 +3239,20 @@ public sealed class GameWorld
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
                     AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
+
+                    if (!weaponsPerCommand)
+                        continue;
+                    // With warpzones on the map the angles were set before the move, which may have turned them.
+                    if (Warpzones.Zones.Count == 0)
+                        p.ViewAngles = p.Angles = command.ViewAngles;
+                    using (Prof.Sample("mp.weapon"))
+                    {
+                        WeaponCommandStep.Begin(p, command.CommandSeq, ft, Time);
+                        DispatchWeaponImpulse(p, command);
+                        WeaponCommandStep.Run(p, command);
+                    }
+                    if (p.IsDead)
+                        break; // killed by their own shot: the dead do not walk through the rest of the batch
                 }
             }
             else
@@ -3343,7 +3368,14 @@ public sealed class GameWorld
             // g_balance_vortex_charge_always set, wr_think's per-tick regen is gated off and THIS path charges the
             // held Vortex every frame instead. Stock charge_always 0 → no-op. The single active weapon lives on
             // slot 0 (WeaponFireDriver populatedSlots == 1), so we drive the held Vortex's slot-0 charge here.
-            if (Weapons.ByName("vortex") is Vortex vortexWep)
+            // A player whose weapons ran per command in OnClientMove only has the once-per-tick rest left here.
+            if (p.HasWeaponClock)
+            {
+                if (p.Vehicle is null)
+                    using (Prof.Sample("mp.weapon"))
+                        WeaponCommandStep.RunTick(p, input);
+            }
+            else if (Weapons.ByName("vortex") is Vortex vortexWep)
             {
                 var vortexSlot = new WeaponSlot(0);
                 bool vortexEquipped = p.ActiveWeaponId == vortexWep.RegistryId;
@@ -3382,6 +3414,27 @@ public sealed class GameWorld
         // above (a latched script on a now-dead player simply no-ops until it re-arms). Without this pump a
         // target_voicescript latches on .use (first line plays) but never advances — the feature was dead.
         VoiceScript.Next(p);
+    }
+
+    /// <summary>Whether players' weapons run once per input command, so clients can predict them.</summary>
+    public bool PredictsWeapons => Services.Cvars.GetFloat("sv_predict_weapons") != 0f;
+
+    /// <summary>
+    /// Whether <paramref name="p"/>'s next command would run their weapons: alive, on foot, and the match is on.
+    /// Sent with the player's weapon state, so that their client predicts only while the server does the same.
+    /// </summary>
+    public bool WeaponsFollowCommands(Player p)
+        => !p.IsBot && !p.IsDead && !p.IsObserver && p.Vehicle is null && !MatchEnded && !Intermission.Running
+            && !GameStopped && Time >= GameStartTime && PredictsWeapons;
+
+    /// <summary>
+    /// Apply the weapon impulse a command carries, if any, through the same gated command path as every other
+    /// impulse. ServerNet has already dispatched the impulses that do not act on weapons.
+    /// </summary>
+    private void DispatchWeaponImpulse(Player p, IMovementInput command)
+    {
+        if (command.Impulse != 0 && WeaponImpulses.ActsOnWeapons(command.Impulse))
+            Commands.Execute($"impulse {command.Impulse}", isServerConsole: false, caller: p);
     }
 
     /// <summary>

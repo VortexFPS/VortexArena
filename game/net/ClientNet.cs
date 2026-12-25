@@ -148,7 +148,9 @@ public sealed class ClientNet : IDisposable
     /// IT_UNLIMITED_AMMO + the STAT_ITEMS flag bits) — feeds the full HUD's ammo/weapons/powerups panels on a
     /// pure remote client (NetGame's HUD mirror player). One struct, read in lockstep with the server's
     /// <c>OwnerInventory.Write</c>.</summary>
-    public VortexArena.Net.OwnerInventory LocalInventory { get; private set; } = VortexArena.Net.OwnerInventory.None;
+    /// <remarks>The ammo and weapons are the predicted ones while the weapons are predicted.</remarks>
+    public VortexArena.Net.OwnerInventory LocalInventory => PredictedWeapons?.ToInventory() ?? _serverInventory;
+    private VortexArena.Net.OwnerInventory _serverInventory = VortexArena.Net.OwnerInventory.None;
 
     /// <summary>Whether the PREDICTED local player is on the ground this frame (the reconciler's live predicted
     /// state, seeded from the owner block's onground bool) — feeds the HUD mirror's OnGround flag so the
@@ -201,9 +203,27 @@ public sealed class ClientNet : IDisposable
     private bool _wasAliveLastSnap;
     private bool _settlingAfterSpawn;
 
+    /// <summary>
+    /// Runs the local player's weapons ahead of the server, or null while there is no map to run them in. The host
+    /// installs it with the map. Fed here with every command issued and every weapon state the server reports.
+    /// </summary>
+    public VortexArena.Net.WeaponPredictor? Predictor { get; set; }
+
+    private readonly VortexArena.Net.OwnerWeaponState _incomingWeapons = new();
+
+    /// <summary>The state of the local player's weapons to show: predicted if that is running, or null.</summary>
+    public VortexArena.Net.OwnerWeaponState? PredictedWeapons
+        => SpectateeStatus == 0 && Predictor is { Running: true } weapons ? weapons.State : null;
+
     /// <summary>The local player's active weapon id (registry id; -1 = none/holstered), from the owner block —
     /// the first-person viewmodel selector (QC wepent m_weapon → viewmodels[slot].activeweapon).</summary>
-    public int ActiveWeaponId { get; private set; } = -1;
+    /// <remarks>The predicted one while the weapons are predicted. A weapon that is still busy defers the switch,
+    /// so until it is done the gun shown is the one in hand; the server applies the same rule to what it sends.</remarks>
+    public int ActiveWeaponId => PredictedWeapons is { } mine
+        ? mine.Phase == VortexArena.Common.Framework.WeaponFireState.InUse && mine.HeldWeaponId >= 0
+            ? mine.HeldWeaponId : mine.ActiveWeaponId
+        : _serverActiveWeaponId;
+    private int _serverActiveWeaponId = -1;
 
     /// <summary>The last networked scoreboard (per-player columns + team totals), for the client scoreboard HUD. Null until first received.</summary>
     public VortexArena.Net.ScoreboardWire? LatestScoreboard { get; private set; }
@@ -728,6 +748,15 @@ public sealed class ClientNet : IDisposable
         // state we have; if none yet, the reconciler simply replays from the current predicted state.
         using (VortexArena.Common.Diagnostics.Prof.Sample("cn.predict"))
             Predict(now);
+
+        // The weapons run for the command right after it moved the player, as they do on the server. This is where
+        // the player's own shot happens; the server's version of it arrives a round trip later.
+        if (Predictor is { } weapons)
+            using (VortexArena.Common.Diagnostics.Prof.Sample("cn.weapons"))
+            {
+                cmd.Seq = seq;
+                weapons.Step(cmd, _reconciler.Predicted, _entityMovement?.Body);
+            }
 
         // Send the redundant tail (unreliable): a single dropped datagram won't strand an input. Lead with the
         // newest snapshot we decoded so the server can delta the next snapshot against a baseline we hold. The
@@ -1651,6 +1680,8 @@ public sealed class ClientNet : IDisposable
 
         var localWeaponRings = VortexArena.Net.OwnerWeaponRings.Read(ref r);
         var localInventory = VortexArena.Net.OwnerInventory.Read(ref r);
+        _incomingWeapons.Read(ref r);
+        _incomingWeapons.SetInventory(localInventory);
 
         if (!r.BadRead && !stale)
         {
@@ -1660,14 +1691,14 @@ public sealed class ClientNet : IDisposable
             _ownerTime = serverTime;
             Health = health;
             Armor = armor;
-            ActiveWeaponId = activeWeaponId;
+            _serverActiveWeaponId = activeWeaponId;
             RespawnTimeStat = respawnTimeStat;
             OwnerPressedKeys = ownerPressedKeys;
             PunchAngle = punchAngle;
             PunchVector = punchVector;
             LocalSpeedMultiplier = localSpeedMultiplier;
             LocalWeaponRings = localWeaponRings;
-            LocalInventory = localInventory;
+            _serverInventory = localInventory;
         }
 
         // movevars: when the server's physics changed, stamp the replicated values into our cvar store.
@@ -1800,6 +1831,11 @@ public sealed class ClientNet : IDisposable
             // Reconcile immediately so prediction error is measured + smoothing armed the moment the ack lands.
             _reconciler.Reconcile(_serverState, _serverAckedSeq, _vars, serverTime, _previousPredictionAtAck);
         }
+        // The weapons have no view to smooth, so the hold above does not apply: they always follow the newest ack.
+        // After the brushes and the players' stand-ins moved, because the commands since the ack may run again.
+        if (Predictor is { } weapons)
+            using (VortexArena.Common.Diagnostics.Prof.Sample("cn.weapons"))
+                weapons.OnServerState(_incomingWeapons, ackedSeq, _inputBuffer);
 
         // Spawn/respawn settle-snap: a freshly spawned player teleports to its spawn point and FALLS to the floor.
         // The client predicts that whole fall in one replay (it lands instantly) while the server descends one tick

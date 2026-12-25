@@ -124,6 +124,16 @@ public sealed class Shotgun : Weapon
         Secondary.MeleeTraces = Bal("g_balance_shotgun_secondary_melee_traces", 10f);
     }
 
+    public override bool SupportsPrediction => true;
+
+    private const byte TagFrame1 = WeaponThinkTag.WeaponFirst, TagFrame2 = WeaponThinkTag.WeaponFirst + 1;
+    private Action<Entity, WeaponSlot>? _frame1Think, _frame2Think;
+    private Action<Entity, WeaponSlot> Frame1Think => _frame1Think ??= Attack3Frame1;
+    private Action<Entity, WeaponSlot> Frame2Think => _frame2Think ??= Attack3Frame2;
+
+    protected override Action<Entity, WeaponSlot>? ResolveWeaponThink(byte tag)
+        => tag == TagFrame1 ? Frame1Think : tag == TagFrame2 ? Frame2Think : null;
+
     // METHOD(Shotgun, wr_think) — common/weapons/weapon/shotgun.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -138,11 +148,11 @@ public sealed class Shotgun : Weapon
             // shotgun_primarytime, a private gate it checks first.
             //   if (time >= shotgun_primarytime)
             //   if (weapon_prepareattack(..., false, WEP_CVAR_PRI(animtime))) { ...; shotgun_primarytime = ...; }
-            if (Api.Clock.Time >= st.ShotgunPrimaryTime
+            if (WeaponTime.Now(actor) >= st.ShotgunPrimaryTime
                 && PrepareAttack(actor, slot, fire, attackTime: Primary.Animtime))
             {
                 Attack(actor, slot);
-                st.ShotgunPrimaryTime = Api.Clock.Time + Primary.Refire * rate;
+                st.ShotgunPrimaryTime = WeaponTime.Now(actor) + Primary.Refire * rate;
             }
         }
         else if (fire == FireMode.Secondary)
@@ -159,15 +169,14 @@ public sealed class Shotgun : Weapon
                 // schedule uses the same WeaponFireDriver.ScheduleThink seam that weapon_thinkf uses — the last
                 // write wins, so scheduling Frame1 here OVERWRITES the w_ready that PrepareAttack just parked
                 // (PrepareAttack schedules animtime for ready; we replace it with animtime for Frame1).
-                if (Api.Clock.Time >= st.ShotgunPrimaryTime
+                if (WeaponTime.Now(actor) >= st.ShotgunPrimaryTime
                     && PrepareAttack(actor, slot, fire, attackTime: Secondary.AltAnimtime))
                 {
                     Attack(actor, slot);
-                    st.ShotgunPrimaryTime = Api.Clock.Time + Secondary.AltRefire * rate;
+                    st.ShotgunPrimaryTime = WeaponTime.Now(actor) + Secondary.AltRefire * rate;
                     // Schedule Frame1 (overwrites the w_ready PrepareAttack parked — QC weapon_thinkf last-wins).
                     float frameDelay = Secondary.AltAnimtime * rate;
-                    WeaponFireDriver.ScheduleThink(st, frameDelay,
-                        (pl, sl) => Attack3Frame1(pl, sl));
+                    WeaponFireDriver.ScheduleThink(st, frameDelay, Frame1Think, TagFrame1);
                 }
             }
         }
@@ -188,7 +197,7 @@ public sealed class Shotgun : Weapon
             && !unlimited;
         if (Secondary.Secondary == 1
             && (fire == FireMode.Secondary || emptyPrimaryAutoMelee)
-            && (!Secondary.MeleeBlockedByFiring || Api.Clock.Time >= st.ShotgunPrimaryTime)
+            && (!Secondary.MeleeBlockedByFiring || WeaponTime.Now(actor) >= st.ShotgunPrimaryTime)
             // QC weapon_prepareattack(thiswep, actor, weaponentity, true, refire): the `true` selects the
             // SECONDARY ammo check (wr_checkammo2 -> melee -> always available) + the secondary refire, while
             // the button was already gated upstream by the `fire` bitmask. So commit the secondary MODE but
@@ -286,7 +295,7 @@ public sealed class Shotgun : Weapon
         // Schedule Frame2 after alt_animtime (QC: weapon_thinkf(..., alt_animtime, W_Shotgun_Attack3_Frame2)).
         float rate = WeaponRateFactor(actor);
         WeaponFireDriver.ScheduleThink(actor.WeaponState(slot), Secondary.AltAnimtime * rate,
-            (pl, sl) => Attack3Frame2(pl, sl));
+            Frame2Think, TagFrame2);
     }
 
     // W_Shotgun_Attack3_Frame2 — third (final) blast of the alt triple-shot. shotgun.qc:207-234.
@@ -309,12 +318,7 @@ public sealed class Shotgun : Weapon
         // QC: weapon_thinkf(actor, weaponentity, WFRAME_FIRE1, alt_animtime, w_ready) — return to ready.
         float rate = WeaponRateFactor(actor);
         WeaponFireDriver.ScheduleThink(actor.WeaponState(slot), Secondary.AltAnimtime * rate,
-            static (pl, sl) =>
-            {
-                WeaponSlotState s3 = pl.WeaponState(sl);
-                if (s3.State == WeaponFireState.InUse)
-                    s3.State = WeaponFireState.Ready;
-            });
+            WeaponFireDriver.FireDone, WeaponThinkTag.FireDone);
     }
 
     // W_Shotgun_Attack2 — start a melee swing. shotgun.qc:193-204. Plays the swing sound and schedules the

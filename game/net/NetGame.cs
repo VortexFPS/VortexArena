@@ -322,7 +322,7 @@ public sealed partial class NetGame : Node3D
     private readonly BindTable.TapLatch _tapLatch = new();
     private readonly BindTable.ShiftFlyGuard _shiftFly = new();
 
-    // Local fire prediction (cl_predictfire, default on): a client-side refire clock that fires the view-model
+    // Local fire prediction (cl_predict_weapons, default on): a client-side refire clock that fires the view-model
     // muzzle flash + a local fire SOUND on every shot the moment the player fires (not just the first), so
     // sustained fire feels instant; the local player's own networked fire-sound/muzzle-flash is then suppressed
     // so it isn't doubled. _fireClock is a monotonic frame accumulator. _weaponReadyTime is a PERSISTENT
@@ -4334,7 +4334,7 @@ public sealed partial class NetGame : Node3D
                 // client / for a spectated charge. Same vortex_glowcolor ramp either way.
                 int specNet = _client?.SpectatingNetId ?? 0;
                 float? charge = null;
-                if (LocalServerPlayer is { } p && specNet == 0)
+                if (ShownWeaponPlayer is { } p && specNet == 0)
                 {
                     if (!p.IsDead && !p.IsObserver)
                         charge = p.WeaponState(new WeaponSlot(0)).VortexCharge;
@@ -4430,7 +4430,7 @@ public sealed partial class NetGame : Node3D
         if (_viewModel is null || !GodotObject.IsInstanceValid(_viewModel))
             return;
         bool reloading = false;
-        if (LocalServerPlayer is { } p && !p.IsDead && !p.IsObserver)
+        if (ShownWeaponPlayer is { } p && !p.IsDead && !p.IsObserver)
         {
             WeaponSlotState st = p.WeaponState(new WeaponSlot(0));
             // clip_load == -1 = QC reload-in-progress sentinel; clip_size>0 guards non-reloadable weapons (clip 0).
@@ -4444,9 +4444,11 @@ public sealed partial class NetGame : Node3D
             // ATTACK_FINISHED bump: every shot pushes it forward. An int-frame rising edge can't re-trigger
             // during sustained fire; the AttackFinished VALUE change can.
             float af = st.AttackFinished;
-            if (!reloading && af > _viewmodelLastAttackFinished && _serverWorld is { } sw && af > (float)sw.Time)
+            // The refire timer follows the player's weapon clock, or the server's time while it has none.
+            float weaponNow = p.HasWeaponClock ? WeaponTime.Now(p) : _serverWorld?.Time ?? 0f;
+            if (!reloading && af > _viewmodelLastAttackFinished && af > weaponNow)
                 _viewModel.PlayFireClip(fire2: st.FireAnimFrame == VortexArena.Common.Gameplay.Weapon.WFrameFire2);
-            else if (_serverWorld is { } sw2 && af <= (float)sw2.Time)
+            else if (af <= weaponNow)
                 // Attack window closed (refire expired, no new shot): re-assert idle like Base's weapon state
                 // machine does explicitly (w_ready → weapon_thinkf(WFRAME_IDLE)). Needed because SOME fire
                 // clips are authored LOOPING (h_hagar fire loop=1) — the end-of-clip idle recovery never
@@ -4523,7 +4525,7 @@ public sealed partial class NetGame : Node3D
         int watched;
         if (_client.SpectatingNetId != 0)
             watched = _client.SpectatingNetId;            // following another player → their networked anim frame
-        else if (LocalServerPlayer is null)
+        else if (ShownWeaponPlayer is null)
             watched = _client.LocalNetId;                 // pure client (no local slot) → our own networked anim frame
         else
             return;                                        // listen host: the host-derived reload anim owns the frame
@@ -5447,6 +5449,7 @@ public sealed partial class NetGame : Node3D
         // Same reasoning for the editor's thumbnail grid: free its textures HERE rather than leaving them to
         // the finalizer thread, which would race the renderer.
         _editorThumbs?.Clear();
+        CloseWeaponPrediction();
         _client?.Dispose();
         // S5: join the server-sim worker BEFORE disposing ServerNet/the world, so the socket + world teardown is
         // single-threaded and no in-flight tick races the Dispose (the worker holds the gate around its whole
@@ -5488,7 +5491,6 @@ public sealed partial class NetGame : Node3D
     // With no shared store (bare CLI client) the seeds match the old per-frame defaults.
     private bool _processCvarsHooked;
     private float _bgmVolumeCv = 1f;
-    private bool _predictFireCv = true;
     private bool _perFrameInputCv;
     // Path A send model. cl_netfps (DP-faithful, default 72) = datagram send rate; cl_movement_send_all (default 0):
     // 0 = BASE-FAITHFUL — transmit gated at 1/cl_netfps with bounded redundancy (intermediate frames coalesce above
@@ -5532,7 +5534,7 @@ public sealed partial class NetGame : Node3D
     private void OnProcessCvarChanged(string name)
     {
         if (name.Equals("bgmvolume", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("cl_predictfire", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("cl_predict_weapons", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_movement_perframe", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_netfps", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_movement_send_all", StringComparison.OrdinalIgnoreCase)
@@ -5561,8 +5563,8 @@ public sealed partial class NetGame : Node3D
     private void RefreshProcessCvars()
     {
         _bgmVolumeCv = CvOr("bgmvolume", 1f);   // unset → DP's default 1; an explicit 0 mutes the music
-        // cl_predictfire defaults ON: unset GetString reads "" → treat anything but "0" as on.
-        _predictFireCv = (_sharedCvars?.GetString("cl_predictfire") ?? "") != "0";
+        // On by default: unset GetString reads "" → treat anything but "0" as on.
+        _predictWeaponsCv = (_sharedCvars?.GetString("cl_predict_weapons") ?? "") != "0";
         _perFrameInputCv = _sharedCvars?.GetFloat("cl_movement_perframe") is float pf && pf != 0f;
         _netFpsCv = _sharedCvars?.GetFloat("cl_netfps") is float nf && nf > 0f ? nf : 64f; // paired with the 64 Hz tick
         _sendAllCv = _sharedCvars?.GetFloat("cl_movement_send_all") is float sa && sa != 0f;
@@ -6203,15 +6205,16 @@ public sealed partial class NetGame : Node3D
             // Local fire feedback runs EVERY render frame (before the input drain below), so the muzzle flash,
             // recoil, sound and HUD pulse pop the same frame as the click rather than waiting for the next 1/72 s
             // input tick — the felt "snap" on high-refresh displays. It also latches the press for the next sampled
-            // command so a sub-tick tap can't be dropped, and (cl_predictfire) drives the predicted refire clock.
-            // cl_predictfire defaults ON (cached; refreshed via the Changed hook).
-            _predictFire = _predictFireCv;
+            // command so a sub-tick tap can't be dropped, and (cl_predict_weapons) drives the predicted refire
+            // clock of the weapons WeaponPredictor does not run yet (cached; refreshed via the Changed hook).
+            _predictFire = _predictWeaponsCv;
             // Tell the in-process effect mirror to drop the host's own muzzle flash (predicted locally) when on.
             if (_render is not null && GodotObject.IsInstanceValid(_render))
             {
                 _render.SuppressOwnFireEffects = _predictFire;
                 _render.LocalHostPlayer = LocalServerPlayer;
             }
+            UpdateWeaponPrediction();
             UpdateLocalFireFeedback(dt);
 
             // Input cadence. The client tells the server which mode it's in (PerFrameInput rides the input-frame
@@ -7220,7 +7223,7 @@ public sealed partial class NetGame : Node3D
     private void UpdateCrosshairWeaponRings()
     {
         CrosshairPanel x = _fullHud.Crosshair;
-        Player? p = LocalServerPlayer;
+        Player? p = ShownWeaponPlayer;
 
         // [W-wepent-view smoke consumer] when following another player, read the watched player's networked wepent
         // view-state (charge/clip/heat) off the entity stream and drive the same crosshair rings — previously a
@@ -9699,7 +9702,8 @@ public sealed partial class NetGame : Node3D
             // best/by-id) — NOT drop (17) or reload (20) — and only when the switch could actually succeed
             // (SwitchCouldSucceedNow, playtest #31): Base plays NO animation on a denied switch, just the
             // "weapons/unavailable" sound. Auto-recovers if the server still denies (pure-client fallback).
-            if (IsWeaponSwitchImpulse(imp) && SwitchCouldSucceedNow(imp)
+            // With the weapons predicted the switch itself happens on the next command, so nothing is guessed here.
+            if (IsWeaponSwitchImpulse(imp) && _client?.PredictedWeapons is null && SwitchCouldSucceedNow(imp)
                 && _viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
                 _viewModel.PlayHolster();
             return;
@@ -15420,10 +15424,10 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>
     /// Per-render-frame local fire prediction + feedback, decoupled from the 1/72 s input cadence. With
-    /// cl_predictfire (default on) a client-side REFIRE CLOCK fires the view-model muzzle flash + a local fire
+    /// cl_predict_weapons (default on) a client-side REFIRE CLOCK fires the view-model muzzle flash + a local fire
     /// SOUND on every shot the instant the player fires (first on the press edge, then every <c>refire</c> s while
     /// held), gated on the active weapon / alive / ammo — so sustained fire feels instant; the local player's own
-    /// NETWORKED fire-sound + muzzle-flash are suppressed elsewhere so they aren't doubled. With cl_predictfire 0
+    /// NETWORKED fire-sound + muzzle-flash are suppressed elsewhere so they aren't doubled. With cl_predict_weapons 0
     /// it falls back to a single muzzle flash on the press edge (the networked sustained FX play). Both modes gate
     /// every predicted shot on a PERSISTENT per-weapon ready clock (<see cref="_weaponReadyTime"/>, a client mirror
     /// of the server's ATTACK_FINISHED) so spamming / wheel-firing the button can't out-run the weapon's real
@@ -15487,7 +15491,7 @@ public sealed partial class NetGame : Node3D
                 _rlReleaseMirror = true; // QC wr_setup: rl_release = 1 on equip
             }
 
-            // cl_predictfire on: predict the view-model flash + local fire sound on every shot (first on the press
+            // cl_predict_weapons on: predict the view-model flash + local fire sound on every shot (first on the press
             // edge, then one per `refire` s while held) — but ONLY once the weapon's persistent ready clock has
             // elapsed, so a burst of taps / wheel-fire can't out-run the refire rate. FirePredictReady + the
             // MarkFirePredicted cadence are the client mirror of the server's ATTACK_FINISHED gate.
@@ -15504,7 +15508,7 @@ public sealed partial class NetGame : Node3D
                  && TryActiveRefire(VortexArena.Common.Gameplay.FireMode.Primary, out int widOff, out float refireOff)
                  && FirePredictReady(widOff))
         {
-            // cl_predictfire off: a single muzzle flash on the press edge (Phase 1; the networked sustained FX play),
+            // cl_predict_weapons off: a single muzzle flash on the press edge (Phase 1; the networked sustained FX play),
             // still gated by the ready clock so tap-spam can't repeat it faster than the refire rate.
             _hud?.PulseFire();
             _viewModel?.Fire();
@@ -15711,7 +15715,7 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>The active weapon's id + refire interval for <paramref name="mode"/>, or false when there's no
     /// active weapon. Unlike <see cref="TryActivePrimaryFire"/> this needs no fire-sound entry, so it also serves
-    /// weapons that aren't sound-predicted (the cl_predictfire-off press-edge flash + the secondary flash) — the
+    /// weapons that aren't sound-predicted (the cl_predict_weapons-off press-edge flash + the secondary flash) — the
     /// refire only feeds the ready clock. Both modes key the SAME ready slot (Base ATTACK_FINISHED is per-slot).</summary>
     private bool TryActiveRefire(VortexArena.Common.Gameplay.FireMode mode, out int weaponId, out float refire)
     {
@@ -16400,7 +16404,7 @@ public sealed partial class NetGame : Node3D
             return;
 
         // Drop the local player's OWN fire sound when it is the echo of a shot already played locally
-        // (cl_predictfire). Only samples a primary press can predict are checked, and only from the local player;
+        // (cl_predict_weapons). Only samples a primary press can predict are checked, and only from the local player;
         // the ledger then drops the sound ONLY if it pairs with a predicted copy still waiting for its echo. A
         // secondary attack that shares a primary's sample (Machinegun burst, Mortar/Hagar/HLAC secondaries, the
         // Vaporizer laser) has no predicted partner and plays — the old sample-only match silenced all of those
@@ -16981,6 +16985,7 @@ public sealed partial class NetGame : Node3D
 
     private void AttachRemoteBrushCollision(VortexArena.Engine.Simulation.EngineServices es, BspCollisionBuilder.Result built)
     {
+        _clientSubmodels = built.Submodels;
         // Only the pure client needs mirrors. The listen server already has live
         // brush entities, and duplicating them would block a door at its old pose.
         if (_client is not null)

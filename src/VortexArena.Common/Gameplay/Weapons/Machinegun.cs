@@ -108,6 +108,18 @@ public sealed class Machinegun : Weapon
         Cvars.SpreadCrouchmod = Bal("g_balance_machinegun_spread_crouchmod", 1f); // bal-wep-xonotic.cfg: 1
     }
 
+    public override bool SupportsPrediction => true;
+
+    private const byte TagBurst = WeaponThinkTag.WeaponFirst, TagFrame = WeaponThinkTag.WeaponFirst + 1;
+    private Action<Entity, WeaponSlot>? _burstThink, _frameThink;
+    private Action<Entity, WeaponSlot> BurstThink
+        => _burstThink ??= (pl, sl) => AttackBurst(pl, sl, pl.WeaponState(sl));
+    private Action<Entity, WeaponSlot> FrameThink
+        => _frameThink ??= (pl, sl) => AttackFrame(pl, sl, pl.WeaponState(sl));
+
+    protected override Action<Entity, WeaponSlot>? ResolveWeaponThink(byte tag)
+        => tag == TagBurst ? BurstThink : tag == TagFrame ? FrameThink : null;
+
     // METHOD(MachineGun, wr_think) — common/weapons/weapon/machinegun.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -181,12 +193,7 @@ public sealed class Machinegun : Weapon
                         // would have blocked the burst. Don't enter AttackBurst (counter 0 would never re-reach 0
                         // → infinite self-reschedule); just return the slot to READY after the fire anim.
                         float rate = WeaponRateFactor(actor);
-                        WeaponFireDriver.ScheduleThink(st, Cvars.BurstAnimtime * rate, static (pl, sl) =>
-                        {
-                            WeaponSlotState s2 = pl.WeaponState(sl);
-                            if (s2.State == WeaponFireState.InUse)
-                                s2.State = WeaponFireState.Ready;
-                        });
+                        WeaponFireDriver.ScheduleThink(st, Cvars.BurstAnimtime * rate, WeaponFireDriver.FireDone, WeaponThinkTag.FireDone);
                     }
                 }
             }
@@ -205,8 +212,7 @@ public sealed class Machinegun : Weapon
                     st.MiscBulletCounter = 1;
                     AttackSingle(actor, slot, st, secondary: false);
                     float rate = WeaponRateFactor(actor);
-                    WeaponFireDriver.ScheduleThink(st, Cvars.SustainedRefire * rate,
-                        (pl, sl) => AttackFrame(pl, sl, pl.WeaponState(sl)));
+                    WeaponFireDriver.ScheduleThink(st, Cvars.SustainedRefire * rate, FrameThink, TagFrame);
                 }
             }
             else if (fire == FireMode.Secondary && Cvars.First)
@@ -260,7 +266,7 @@ public sealed class Machinegun : Weapon
             wep: this, maxDamage: Cvars.SustainedDamage);
         Recoil(actor);
 
-        UpdateSpread(st);
+        UpdateSpread(actor, st);
         float spreadAccum = st.MachinegunSpreadAccumulation;
         float heat = Heat(spreadAccum);
 
@@ -293,7 +299,7 @@ public sealed class Machinegun : Weapon
             wep: this, maxDamage: Cvars.SustainedDamage);
         Recoil(actor); // per-round punchangle kick (QC sets it every W_MachineGun_Attack_Burst call)
 
-        UpdateSpread(st);
+        UpdateSpread(actor, st);
         float heat = Heat(st.MachinegunSpreadAccumulation);
 
         // burst_spread, reduced when crouched+grounded (QC spread_crouchmod).
@@ -307,20 +313,14 @@ public sealed class Machinegun : Weapon
         if (st.MiscBulletCounter == 0)
         {
             // Last round fired: enforce the after-burst cooldown and return to READY after the fire anim.
-            st.AttackFinished = Api.Clock.Time + Cvars.BurstRefire2 * rate;
-            WeaponFireDriver.ScheduleThink(st, Cvars.BurstAnimtime * rate, static (pl, sl) =>
-            {
-                WeaponSlotState s2 = pl.WeaponState(sl);
-                if (s2.State == WeaponFireState.InUse)
-                    s2.State = WeaponFireState.Ready;
-            });
+            st.AttackFinished = WeaponTime.Now(actor) + Cvars.BurstRefire2 * rate;
+            WeaponFireDriver.ScheduleThink(st, Cvars.BurstAnimtime * rate, WeaponFireDriver.FireDone, WeaponThinkTag.FireDone);
         }
         else
         {
             // More rounds to go: fire the next one after burst_refire (QC weapon_thinkf(..., burst_refire,
             // W_MachineGun_Attack_Burst)).
-            WeaponFireDriver.ScheduleThink(st, Cvars.BurstRefire * rate, (pl, sl) =>
-                AttackBurst(pl, sl, pl.WeaponState(sl)));
+            WeaponFireDriver.ScheduleThink(st, Cvars.BurstRefire * rate, BurstThink, TagBurst);
         }
     }
 
@@ -353,7 +353,7 @@ public sealed class Machinegun : Weapon
 
         // QC W_MachineGun_Attack (machinegun.qc:68): every mode-0 round re-parks ATTACK_FINISHED at
         // first_refire — the after-stream cooldown floor the held-fire frame loop runs above.
-        st.AttackFinished = Api.Clock.Time + Cvars.FirstRefire * WeaponRateFactor(actor);
+        st.AttackFinished = WeaponTime.Now(actor) + Cvars.FirstRefire * WeaponRateFactor(actor);
     }
 
     // W_MachineGun_Attack_Frame (machinegun.qc:121) — the mode-0 primary held-fire self-continuation. While the
@@ -370,20 +370,14 @@ public sealed class Machinegun : Weapon
         if (switching || !held || !hasAmmo)
         {
             // QC weapon_thinkf(..., sustained_refire, w_ready): settle to READY after the fire anim.
-            WeaponFireDriver.ScheduleThink(st, Cvars.SustainedRefire * rate, static (pl, sl) =>
-            {
-                WeaponSlotState s2 = pl.WeaponState(sl);
-                if (s2.State == WeaponFireState.InUse)
-                    s2.State = WeaponFireState.Ready;
-            });
+            WeaponFireDriver.ScheduleThink(st, Cvars.SustainedRefire * rate, WeaponFireDriver.FireDone, WeaponThinkTag.FireDone);
             return;
         }
 
         ++st.MiscBulletCounter;            // QC: ++misc_bulletcounter (>1 now => sustained values)
         AttackSingle(actor, slot, st, secondary: false);
         // QC weapon_thinkf(..., sustained_refire, W_MachineGun_Attack_Frame): keep streaming.
-        WeaponFireDriver.ScheduleThink(st, Cvars.SustainedRefire * rate,
-            (pl, sl) => AttackFrame(pl, sl, pl.WeaponState(sl)));
+        WeaponFireDriver.ScheduleThink(st, Cvars.SustainedRefire * rate, FrameThink, TagFrame);
     }
 
     // fireBullet_falloff with the machinegun's solid penetration + force.
@@ -418,13 +412,13 @@ public sealed class Machinegun : Weapon
 
     // Port of MachineGun_Update_Spread (machinegun.qc): time-based decay model, or the legacy
     // counter-based accumulation when spread_decay is 0 (Nexuiz balance, our default).
-    private void UpdateSpread(WeaponSlotState st)
+    private void UpdateSpread(Entity actor, WeaponSlotState st)
     {
         float spectrum = MathF.Abs(Cvars.SpreadMax - Cvars.SpreadMin);
         float accum;
         if (Cvars.SpreadDecay > 0f)
         {
-            float dt = Api.Clock.Time - st.SpreadUpdateTime;
+            float dt = WeaponTime.Now(actor) - st.SpreadUpdateTime;
             accum = QMath.Clamp(st.MachinegunSpreadAccumulation - dt * Cvars.SpreadDecay, 0f, spectrum);
         }
         else
@@ -432,7 +426,7 @@ public sealed class Machinegun : Weapon
             accum = QMath.Clamp(Cvars.SpreadAdd * st.MiscBulletCounter, Cvars.SpreadMin, Cvars.SpreadMax);
         }
         st.MachinegunSpreadAccumulation = accum;
-        st.SpreadUpdateTime = Api.Clock.Time;
+        st.SpreadUpdateTime = WeaponTime.Now(actor);
     }
 
     // QC recoil: punchangle gets a small random kick, gated by !autocvar_g_norecoil (machinegun.qc:61,165,218).

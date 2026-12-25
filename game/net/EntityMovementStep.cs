@@ -25,6 +25,9 @@ public sealed class EntityMovementStep : IMovementStep
     private readonly Entity _carrier;
     public WarpzoneManager? MapWarpzones { get; set; }
 
+    /// <summary>The local player's body as the newest prediction left it: hull, eye height and crouch.</summary>
+    public Entity Body => _carrier;
+
     public EntityMovementStep(Entity carrier) => _carrier = carrier;
 
     public void SetViewLocation(ViewLocationState? region) => _carrier.PredictedViewLocation = region;

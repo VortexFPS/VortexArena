@@ -132,6 +132,8 @@ public sealed class Devastator : Weapon
         Cvars.SpeedStart = Bal("g_balance_devastator_speedstart", 1000f);
     }
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Devastator, wr_think) — common/weapons/weapon/devastator.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {

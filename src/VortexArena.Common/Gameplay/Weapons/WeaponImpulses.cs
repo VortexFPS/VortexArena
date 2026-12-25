@@ -45,6 +45,20 @@ public static class WeaponImpulses
     private const int Use = 21;       // IMPULSE(use) = 21 (all.qh:130) -> PlayerUseKey
 
     /// <summary>
+    /// Whether impulse <paramref name="imp"/> acts on the weapons (selection, reload, drop), so it has to take
+    /// effect at its own command, between the shots of the commands around it. The rest, use included, act on the
+    /// world and are handled as soon as the server reads them.
+    /// </summary>
+    public static bool ActsOnWeapons(int imp)
+        => imp is (>= GroupFirst and <= Reload) or (>= PriorityPrevFirst and <= ByIdLast);
+
+    /// <summary>
+    /// The impulses a client may run ahead of the server: <see cref="ActsOnWeapons"/> without the drop, which
+    /// puts an item into the world.
+    /// </summary>
+    public static bool IsPredictable(int imp) => ActsOnWeapons(imp) && imp != Drop;
+
+    /// <summary>
     /// Route a raw client impulse (QC <c>ImpulseCommands</c> → the IMPULSES registry handler) onto the weapon
     /// selection/reload API. Returns true if the impulse was a weapon impulse and was handled (so the host can
     /// stop dispatch), false to let the host try its other impulse handlers (waypoints/cheats/etc.).

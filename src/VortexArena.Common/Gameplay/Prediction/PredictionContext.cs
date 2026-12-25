@@ -58,6 +58,18 @@ public sealed class PredictionContext
     /// <summary>The server refuses this player's attacks right now (round countdown and the like).</summary>
     public bool FireForbidden { get; set; }
 
+    /// <summary>
+    /// The shipped <c>cl_weaponpriority</c>, which fills up the player's own list the way the server does when
+    /// it receives it (<see cref="WeaponOrder.FixWeaponOrderForceComplete"/>).
+    /// </summary>
+    public string DefaultWeaponPriority { get; set; } = "";
+
+    /// <summary>
+    /// Where the player's own settings live. On a listen host the services above read the server's, which is a
+    /// different store.
+    /// </summary>
+    public ICvarService? PlayerCvars { get; set; }
+
     /// <summary>The player's own <c>cl_gunalign</c>.</summary>
     public int GunAlign { get; set; } = 3;
 

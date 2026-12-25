@@ -88,7 +88,7 @@ public partial class Entity
         _weaponSlots ??= new Dictionary<int, WeaponSlotState>(2);
         if (!_weaponSlots.TryGetValue(slot.Index, out var s))
         {
-            s = new WeaponSlotState();
+            s = new WeaponSlotState { Owner = this };
             _weaponSlots[slot.Index] = s;
         }
         return s;
@@ -161,6 +161,21 @@ public sealed class WeaponSlotState
     /// scheduled state transition — usually "become READY"). Null when nothing is scheduled.
     /// </summary>
     public Action<Entity, WeaponSlot>? WeaponThink;
+
+    /// <summary>
+    /// Which step <see cref="WeaponThink"/> is (<see cref="WeaponThinkTag"/>), so the slot can be sent to the
+    /// client that predicts it. 0 while nothing is scheduled, or for a weapon that cannot be predicted yet.
+    /// </summary>
+    public byte ThinkTag;
+
+    /// <summary>
+    /// When the scheduled step now running was due, or null outside one. A step that schedules the next one
+    /// counts from here, so a stream of shots keeps its rate however long the commands driving it are.
+    /// </summary>
+    public float? RunningThinkDue;
+
+    /// <summary>The actor this slot belongs to; its weapon clock is the one the slot's timers are on.</summary>
+    public Entity? Owner;
 
     /// <summary>QC <c>.bulletcounter</c>: total shots fired with this slot since it was raised (burst logic).</summary>
     public int BulletCounter;

@@ -2907,9 +2907,11 @@ public sealed class ServerNet : IDisposable
             // Impulse: dispatch once per command (the enqueue Seq-dedup already drops the redundant tail), then zero
             // it on st.Last so the starve-repeat can't re-fire it — exactly the legacy path, per command. Observers
             // keep the impulse on the dequeued cmd (it rides the batch entry into SpectatorControl's speed ladder).
+            // A weapon impulse rides the batch too: GameWorld applies it at its own command, between the shots of
+            // the commands around it.
             if (cmd.Impulse != 0)
             {
-                if (!p.IsObserver)
+                if (!p.IsObserver && !WeaponImpulses.ActsOnWeapons(cmd.Impulse))
                     _world.Commands.Execute($"impulse {cmd.Impulse}", isServerConsole: false, caller: p);
                 InputCommand z = st.Last; z.Impulse = 0; st.Last = z;
             }
@@ -3051,6 +3053,7 @@ public sealed class ServerNet : IDisposable
             // value is simply ignored by the player movement path (no double-processing). For an OBSERVER
             // ProvideInput skips that weapon dispatch, so the speed-step impulse (1-19/200-229) survives here.
             Impulse = c.Impulse,
+            CommandSeq = c.Seq,
         };
     }
 
@@ -4447,7 +4450,23 @@ public sealed class ServerNet : IDisposable
             UnlimitedAmmo = p.UnlimitedAmmo,
             ItemFlags = p.Items,
         }.Write(w);
+
+        // The state of the weapons after the acknowledged command, for the client that predicts them.
+        VortexArena.Net.OwnerWeaponState weapons = _ownerWeapons;
+        weapons.PerCommand = p.HasWeaponClock && !p.IsObserver;
+        if (weapons.PerCommand)
+        {
+            weapons.Active = _world.WeaponsFollowCommands(p);
+            weapons.FireForbidden = WeaponFireDriver.WeaponUseForbidden(p);
+            weapons.Locked = WeaponFireDriver.WeaponLocked(p);
+            weapons.RateFactor = Weapon.WeaponRateFactor(p);
+            weapons.SpeedFactor = WeaponFiring.WeaponSpeedFactor(p);
+            weapons.Capture(p);
+        }
+        weapons.Write(w);
     }
+
+    private readonly VortexArena.Net.OwnerWeaponState _ownerWeapons = new();
 
     // =====================================================================================
     //  Lag compensation (antilag.qc) — rewind other players to the shooter's view time at fire

@@ -72,6 +72,8 @@ public sealed class Blaster : Weapon
         Primary.ShotAngle   = Bal("g_balance_blaster_primary_shotangle", 0f);
     }
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Blaster, wr_think) — common/weapons/weapon/blaster.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {

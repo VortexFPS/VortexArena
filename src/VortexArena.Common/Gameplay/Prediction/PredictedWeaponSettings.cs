@@ -20,6 +20,8 @@ public static class PredictedWeaponSettings
         // Global weapon multipliers (WeaponFireGate / WeaponFiring).
         "g_weaponratefactor", "g_weaponspeedfactor", "g_weaponspreadfactor", "g_weapondamagefactor",
         "g_weaponforcefactor",
+        // The most ammo a player keeps; a shot taken with more than that brings it down to this.
+        "g_pickup_shells_max", "g_pickup_nails_max", "g_pickup_rockets_max", "g_pickup_cells_max",
         // Bullets.
         "g_hitscan_spread_style",
         "g_ballistics_solidpenetration_exponent", "g_ballistics_penetrate_clips", "g_ballistics_mindistance",

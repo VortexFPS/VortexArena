@@ -1,4 +1,4 @@
-// Client fire-sound prediction bookkeeping (cl_predictfire). Pure C# (no Godot) so the matching rules are
+// Client fire-sound prediction bookkeeping (cl_predict_weapons). Pure C# (no Godot) so the matching rules are
 // unit-testable; NetGame owns one and consults it from UpdateLocalFireFeedback and OnSoundReceived.
 
 using System.Collections.Generic;

@@ -98,8 +98,8 @@ public partial class ClientWorld : Node3D
     /// per-peer except pass. Null on a pure client (no in-process emission to mirror).</summary>
     public VortexArena.Common.Gameplay.Player? LocalHostPlayer { get; set; }
 
-    /// <summary>cl_predictfire: when true, suppress the local host player's own in-process fire effects (they are
-    /// predicted locally). False = render them (the host sees the networked copy, e.g. cl_predictfire 0).</summary>
+    /// <summary>cl_predict_weapons: when true, suppress the local host player's own in-process fire effects (they are
+    /// predicted locally). False = render them (the host sees the networked copy, e.g. cl_predict_weapons 0).</summary>
     public bool SuppressOwnFireEffects { get; set; }
 
     /// <summary>Per-entity render nodes for non-projectile networked entities (players/monsters/items).</summary>
@@ -3193,7 +3193,7 @@ public partial class ClientWorld : Node3D
                 return;
 
             // Drop the local host player's OWN excepted effect (their muzzle flash) — it's predicted locally on the
-            // refire clock (cl_predictfire), so rendering the in-process copy here would double it. The networked
+            // refire clock (cl_predict_weapons), so rendering the in-process copy here would double it. The networked
             // path already excludes the shooter (Send_Effect_Except → ServerNet's per-peer pass), so remote players
             // are unaffected; this only fixes the listen-server in-process mirror, which otherwise ignores Except.
             if (_world.SuppressOwnFireEffects && request.Except is not null

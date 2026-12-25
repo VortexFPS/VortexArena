@@ -76,6 +76,12 @@ public interface IMovementInput
     /// predictor (<c>EntityMovementStep</c>) sets it true.
     /// </summary>
     bool Predicted => false;
+
+    /// <summary>
+    /// The number the client gave this command, or 0 when the input is not one received command (a bot's, or a
+    /// whole tick's combined input). A player's weapons run once per numbered command.
+    /// </summary>
+    uint CommandSeq => 0;
 }
 
 /// <summary>A plain, fillable <see cref="IMovementInput"/> (used by the sim, the net layer, and tests).</summary>
@@ -96,6 +102,7 @@ public struct MovementInput : IMovementInput
     public bool Typing { get; set; }
     public int Impulse { get; set; }
     public bool Predicted { get; set; }
+    public uint CommandSeq { get; set; }
 }
 
 /// <summary>

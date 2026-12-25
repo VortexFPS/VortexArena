@@ -257,7 +257,7 @@ public sealed class Rifle : Weapon
         bool budgetOk = Api.Clock.Time >= st.RifleAccumulator + bal.Burstcost;
 
         float af = st.AttackFinished;               // save (rifle.qc:62)
-        st.AttackFinished = Api.Clock.Time;         // rifle.qc:64
+        st.AttackFinished = WeaponTime.Now(actor);         // rifle.qc:64
         // weapon_prepareattack(..., frame==WFRAME_FIRE2, refire) — gated on the button still held + ammo +
         // refire elapsed. Use the explicit-refire overload so the secondary keeps the primary-refire quirk.
         bool fired = budgetOk

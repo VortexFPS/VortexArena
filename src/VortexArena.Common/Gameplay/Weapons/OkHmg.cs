@@ -178,7 +178,7 @@ public sealed class OkHmg : Weapon
         WeaponFiring.EjectCasing(actor, shot.Origin, WeaponFiring.CasingType.Bullet);
 
         float rate = WeaponRateFactor(actor);
-        st.AttackFinished = Api.Clock.Time + Cvars.Refire * rate;
+        st.AttackFinished = WeaponTime.Now(actor) + Cvars.Refire * rate;
         WeaponFireDriver.ScheduleThink(st, Cvars.Refire * rate, (pl, sl) =>
         {
             WeaponSlotState s2 = pl.WeaponState(sl);

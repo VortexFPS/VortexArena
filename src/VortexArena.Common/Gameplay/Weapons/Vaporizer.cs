@@ -80,6 +80,8 @@ public sealed class Vaporizer : Weapon
         Primary.Refire = Bal("g_balance_vaporizer_primary_refire", 1f);
     }
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Vaporizer, wr_think) — common/weapons/weapon/vaporizer.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -145,24 +147,24 @@ public sealed class Vaporizer : Weapon
                 // loaded) fires the mode-0 FAN and arms hagar_load + jump_interval2 (rapid_delay). While held,
                 // once jump_interval2 elapses, fire a single mode-1 bolt on the faster rapid_refire cadence.
                 bool rapid = Cvar("g_rm_laser_rapid", 1f) != 0f;
-                if (st.JumpInterval <= Api.Clock.Time && st.HagarLoad == 0)
+                if (st.JumpInterval <= WeaponTime.Now(actor) && st.HagarLoad == 0)
                 {
                     if (rapid) st.HagarLoad = 1; // hagar_load (the RM "held_down" latch; reused as a 0/1 flag)
-                    st.JumpInterval = Api.Clock.Time + Cvar("g_rm_laser_refire", 0.7f);
-                    st.JumpInterval2 = Api.Clock.Time + Cvar("g_rm_laser_rapid_delay", 0.6f);
+                    st.JumpInterval = WeaponTime.Now(actor) + Cvar("g_rm_laser_refire", 0.7f);
+                    st.JumpInterval2 = WeaponTime.Now(actor) + Cvar("g_rm_laser_rapid_delay", 0.6f);
                     RocketMinstaLaserBarrage(actor, slot, mode: 0);
                 }
-                else if (rapid && st.JumpInterval2 <= Api.Clock.Time && st.HagarLoad != 0)
+                else if (rapid && st.JumpInterval2 <= WeaponTime.Now(actor) && st.HagarLoad != 0)
                 {
-                    st.JumpInterval2 = Api.Clock.Time + Cvar("g_rm_laser_rapid_refire", 0.35f);
+                    st.JumpInterval2 = WeaponTime.Now(actor) + Cvar("g_rm_laser_rapid_refire", 0.35f);
                     RocketMinstaLaserBarrage(actor, slot, mode: 1);
                 }
             }
-            else if (st.JumpInterval <= Api.Clock.Time)
+            else if (st.JumpInterval <= WeaponTime.Now(actor))
             {
                 // QC vaporizer.qc:340: jump_interval = time + WEP_CVAR_PRI(WEP_BLASTER, refire) *
                 // W_WeaponRateFactor(actor) — the sv_weaponrate (+ Speed powerup/buff) scaling.
-                st.JumpInterval = Api.Clock.Time + 0.7f * WeaponRateFactor(actor); // WEP_CVAR_PRI(WEP_BLASTER, refire)
+                st.JumpInterval = WeaponTime.Now(actor) + 0.7f * WeaponRateFactor(actor); // WEP_CVAR_PRI(WEP_BLASTER, refire)
 
                 // QC vaporizer.qc:343-344: W_DecreaseAmmo(thiswep, actor, WEP_CVAR_PRI(WEP_BLASTER, ammo), weaponentity)
                 // only fires when the Blaster primary_ammo cvar is set (default 0 — no ammo cost). Harmless at default

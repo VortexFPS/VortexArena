@@ -117,7 +117,7 @@ public static class WepentResolver
                 WeaponFireState.Raise => 3,
                 WeaponFireState.Drop => 4,
                 // fire: 1 = WFRAME_FIRE1, 5 = WFRAME_FIRE2 (the Shotgun melee swing, most secondaries)
-                WeaponFireState.InUse => wst.AttackFinished > now ? (wst.FireAnimFrame == Weapon.WFrameFire2 ? 5 : 1) : 0,
+                WeaponFireState.InUse => wst.AttackFinished > (p.HasWeaponClock ? WeaponTime.Now(p) : now) ? (wst.FireAnimFrame == Weapon.WFrameFire2 ? 5 : 1) : 0,
                 _ => 0, // idle (READY/CLEAR)
             };
 

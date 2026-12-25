@@ -157,7 +157,7 @@ public sealed class Hlac : Weapon
     {
         var st = actor.WeaponState(slot);
         float rate = WeaponRateFactor(actor);
-        st.AttackFinished = Api.Clock.Time + Primary.Refire * rate;
+        st.AttackFinished = WeaponTime.Now(actor) + Primary.Refire * rate;
         WeaponFireDriver.ScheduleThink(st, Primary.Refire * rate, (pl, sl) =>
         {
             WeaponSlotState s2 = pl.WeaponState(sl);

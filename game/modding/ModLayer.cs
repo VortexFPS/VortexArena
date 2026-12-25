@@ -321,7 +321,7 @@ public partial class ModLayer : Control, IModHost
         if (session.Sandbox is not null)
         {
             BeginModFrame();
-            DeliverKeyboard(session.DeliverClientEvent);
+            DeliverKeyboard();
             session.Frame((float)delta, now);
             Present();
         }
@@ -552,7 +552,7 @@ public partial class ModLayer : Control, IModHost
         }
         BeginModFrame();
         _devGuestCalling = true;
-        DeliverKeyboard(_sandbox.DeliverClientEvent);
+        DeliverKeyboard();
         bool ran = _sandbox.Frame((float)delta);
         _devGuestCalling = false;
         if (!ran)

@@ -124,6 +124,22 @@ public class ModClientEventTests
     }
 
     [Fact]
+    public void DroppingAndReclaimingTheKeyboardInsideAlloc_DoesNotRevealText()
+    {
+        if (!WasmModSandbox.IsAvailable) return;
+        Host host = new();
+        using WasmModSandbox sandbox = Start(host, 1, """
+            (func (export "mod_alloc") (param i32) (result i32)
+              (call $capture (i32.const 0))
+              (call $capture (i32.const 1))
+              (i32.const 2052))
+            """ + OnEvent(Report));
+        Assert.False(sandbox.DeliverClientEvent(ModAbi.ClientEventText, "a"u8));
+        Assert.Empty(host.Events);
+        Assert.True(sandbox.Event(1, "a"u8));
+    }
+
+    [Fact]
     public void TheServersPath_CannotCarryAClientEvent_AndTheClientsPathNothingElse()
     {
         if (!WasmModSandbox.IsAvailable) return;
@@ -175,17 +191,38 @@ public class ModClientEventTests
     }
 
     [Fact]
+    public void KeyboardDelivery_AllocatesNothingInSteadyState()
+    {
+        if (!WasmModSandbox.IsAvailable) return;
+        using WasmModSandbox sandbox = Start(new Host(), 1, Alloc + OnEvent(""), budgetMs: 2000);
+        ModKeyboardFeed feed = new();
+        ModKeyboardFeed.Sink sink = sandbox.DeliverClientEvent;
+        void Type()
+        {
+            feed.KeyDown(KeyA, 'é', false);
+            feed.KeyUp(KeyA);
+            feed.Deliver(sink);
+        }
+        Type();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 8; i++) Type();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(0, allocated);
+        Assert.Equal(ModSandboxState.Running, sandbox.State);
+    }
+
+    [Fact]
     public void ASlowHandler_CostsAFrameOneBudgetInAll_NotOnePerEvent()
     {
         if (!WasmModSandbox.IsAvailable) return;
         Host host = new();
-        // Each event takes 80 ms of a 200 ms budget: the third uses it up, and the other 29 must not run.
+        // Each event takes 80 ms of a 200 ms budget: there is no room for another after two.
         using WasmModSandbox sandbox = Start(host, 1, Alloc + OnEvent("""
             (local.set $until (f64.add (call $now) (f64.const 0.08)))
             (loop $wait (br_if $wait (f64.lt (call $now) (local.get $until))))
             """), budgetMs: 200);
         int delivered = Enumerable.Range(0, 32).Count(_ => sandbox.DeliverClientEvent(ModAbi.ClientEventKey, Key(A, Down)));
-        Assert.InRange(delivered, 1, 3);
+        Assert.InRange(delivered, 1, 2);
         Assert.Equal(ModSandboxState.Running, sandbox.State);
         Assert.True(sandbox.Frame(0f), sandbox.DisabledReason);
         Assert.True(sandbox.DeliverClientEvent(ModAbi.ClientEventKey, Key(A, Up)));
@@ -400,6 +437,19 @@ public class ModClientEventTests
         rig.Feed.Suspend();
         Assert.Equal(new[] { $"{AName} up" }, rig.Deliver());  // back: 'a' was let go meanwhile, and 'b' is never told
         Assert.Empty(rig.Deliver());
+    }
+
+    [Fact]
+    public void Feed_DiscardsRepeatsAcrossFocusLossEvenWhenTheKeyIsStillDown()
+    {
+        FeedRig rig = new();
+        rig.Feed.KeyDown(KeyA, 'a', false);
+        rig.Deliver(KeyA);
+        rig.Feed.Suspend();
+        rig.Feed.KeyDown(KeyA, 'a', true);
+        Assert.Equal(new[] { $"{AName} up" }, rig.Deliver(KeyA));
+        rig.Feed.KeyDown(KeyA, 'a', false);
+        Assert.Equal(new[] { $"{AName} down", "'a'" }, rig.Deliver(KeyA));
     }
 
     [Fact]

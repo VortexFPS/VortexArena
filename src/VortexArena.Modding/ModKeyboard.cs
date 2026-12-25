@@ -120,11 +120,12 @@ public sealed class ModKeyboardFeed
     // Text is default (U+0000) for a key event. For text, Key is the key that typed it.
     private readonly record struct Pending(ModKeyCode Key, ModKeyFlags Flags, Rune Text);
 
-    private readonly Queue<Pending> _pending = new();
-    private readonly HashSet<ModKeyCode> _down = new();
+    private readonly Queue<Pending> _pending = new(ModAbi.MaxClientEventsPerFrame);
+    private readonly HashSet<ModKeyCode> _down = new(128);
+    private bool _releaseAll;
     private int _generation;
 
-    public bool HasPending => _pending.Count > 0;
+    public bool HasPending => _releaseAll || _pending.Count > 0;
 
     /// <param name="key">The key, or <see cref="ModKeyCode.None"/> for one without a code: then only what it typed is reported.</param>
     /// <param name="unicode">The character it typed, or 0.</param>
@@ -152,6 +153,7 @@ public sealed class ModKeyboardFeed
     /// <summary>Releases what the mod still believes is down although it is not.</summary>
     public void Reconcile(Func<ModKeyCode, bool> isPressed)
     {
+        if (_releaseAll) return;
         foreach (ModKeyCode key in _down)
             if (!isPressed(key)) KeyUp(key);
     }
@@ -163,6 +165,24 @@ public sealed class ModKeyboardFeed
     public void Deliver(Sink sink)
     {
         Span<byte> payload = stackalloc byte[ModAbi.ClientKeyEventBytes];
+        // A key held now may have been re-pressed in chat. End the previous capture before
+        // considering any repeats or text, even if the OS still reports the same key down.
+        if (_releaseAll)
+        {
+            int before = _generation;
+            payload.Clear();
+            foreach (ModKeyCode key in _down)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(payload, (int)key);
+                if (!sink(ModAbi.ClientEventKey, payload) || before != _generation)
+                {
+                    _pending.Clear();
+                    return;
+                }
+                _down.Remove(key); // Remove does not invalidate a HashSet enumerator on .NET Core.
+            }
+            _releaseAll = false;
+        }
         while (_pending.TryDequeue(out Pending next))
         {
             bool known = _down.Contains(next.Key);
@@ -185,12 +205,17 @@ public sealed class ModKeyboardFeed
     }
 
     /// <summary>The client has the keyboard now: drops what was not delivered yet. Releases follow once the mod has it back.</summary>
-    public void Suspend() => _pending.Clear();
+    public void Suspend()
+    {
+        _pending.Clear();
+        _releaseAll = _down.Count != 0;
+    }
 
     /// <summary>The mod gave the keyboard up, or stopped.</summary>
     public void Reset()
     {
         _generation++;
+        _releaseAll = false;
         _pending.Clear();
         _down.Clear();
     }

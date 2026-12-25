@@ -221,12 +221,13 @@ modifiers and in lower case (`a` = 97, `1` = 49, space = 32). The others:
   open, or the window is not focused.
 - Text holds no control characters: Enter, Tab and Backspace are Key events only. Nothing pressed with Ctrl held
   gives text. A key with no code (`é` on a French keyboard) gives Text without a Key event, once per press.
-- A press you were told about is followed by a release. If the console opened in between, or the release was
-  dropped, it comes when your mod next has the keyboard. If you end the capture yourself, no release follows:
-  forget which keys were down.
+- A press you were told about is followed by a release. After focus loss or a client menu, releases come before
+  new presses when your mod next has the keyboard, even for keys that are still physically down.
+  If you end the capture yourself, no release follows.
+  Forget which keys were down.
 - **Limits:** 32 of these events a frame, both kinds together, and 8 ms of your time for all of them together. The
-  rest of that frame's events are dropped, not delayed. Overrunning the budget in a single call disables the mod,
-  as for any other call.
+  allocator and handler share the remaining time. The client drops the rest of a burst if another event like the
+  last would not fit. If a call exceeds the remaining watchdog deadline the mod is disabled.
 
 ## Budgets
 

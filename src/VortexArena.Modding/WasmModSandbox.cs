@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Wasmtime;
@@ -117,7 +118,8 @@ public sealed class WasmModSandbox : IDisposable
 
     // Client events (keys, text) since the last frame: how many, and the time the guest spent on them.
     private int _clientEventsThisFrame;
-    private TimeSpan _clientEventTime;
+    private TimeSpan _clientEventTime, _lastClientEventTime;
+    private int _keyboardGeneration;
 
     private Memory _memory = null!;
     private Action? _initialize, _init, _shutdown;
@@ -276,9 +278,9 @@ public sealed class WasmModSandbox : IDisposable
     {
         if (State != ModSandboxState.Running) return false;
         _clientEventsThisFrame = 0;
-        _clientEventTime = TimeSpan.Zero;
-        Action<float> frame = _frame;
-        return Call(Limits.FrameBudgetMs, ModAbi.ExportFrame, () => frame(deltaSeconds));
+        _clientEventTime = _lastClientEventTime = TimeSpan.Zero;
+        return Call(Limits.FrameBudgetMs, ModAbi.ExportFrame, (_frame, deltaSeconds),
+            static args => { args._frame(args.deltaSeconds); return 0; }, out _);
     }
 
     /// <summary>
@@ -306,38 +308,52 @@ public sealed class WasmModSandbox : IDisposable
             ModAbi.ClientEventText => ModKeyboard.IsTextPayload(payload),
             _ => false,
         };
-        if (!valid || _clientEventsThisFrame >= ModAbi.MaxClientEventsPerFrame || _clientEventTime.TotalMilliseconds >= Limits.FrameBudgetMs) return false;
+        if (!valid || _clientEventsThisFrame >= ModAbi.MaxClientEventsPerFrame) return false;
 
+        // Drop the tail of a slow burst before starting another call unlikely to fit. The watchdog
+        // still enforces the remaining share if the next handler is slower than the previous one.
+        TimeSpan remaining = TimeSpan.FromMilliseconds(Limits.FrameBudgetMs) - _clientEventTime;
+        if (remaining <= _lastClientEventTime) return false;
         _clientEventsThisFrame++;
-        long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        bool delivered = Deliver(eventId, payload);
-        _clientEventTime += System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        long started = Stopwatch.GetTimestamp();
+        bool delivered = Deliver(eventId, payload, started, remaining);
+        _lastClientEventTime = Stopwatch.GetElapsedTime(started);
+        _clientEventTime += _lastClientEventTime;
         return delivered;
     }
 
-    private bool Deliver(int eventId, ReadOnlySpan<byte> payload)
+    private bool Deliver(int eventId, ReadOnlySpan<byte> payload, long started = 0, TimeSpan remaining = default)
     {
         if (State != ModSandboxState.Running || _event is null) return false;
         if (payload.Length > Limits.MaxCommandBytes) return false;
 
-        int pointer = 0;
-        if (payload.Length > 0)
+        int pointer = 0, length = payload.Length;
+        int budget = Limits.FrameBudgetMs;
+        if (length > 0)
         {
-            if (_alloc is null) return false;
-            Func<int, int> alloc = _alloc;
-            int length = payload.Length;
-            if (!Call(Limits.FrameBudgetMs, ModAbi.ExportAlloc, () => pointer = alloc(length))) return false;
+            if (_alloc is not { } alloc) return false;
+            int generation = _keyboardGeneration;
+            if (eventId < 0) budget = (int)Math.Ceiling(remaining.TotalMilliseconds);
+            if (!Call(budget, ModAbi.ExportAlloc, (alloc, length), static args => args.alloc(args.length), out pointer)) return false;
             if (pointer <= 0 || (long)pointer + length > _memory.GetLength())
             {
                 Disable($"{ModAbi.ExportAlloc} returned a buffer outside guest memory");
                 return false;
             }
+            if (eventId < 0)
+            {
+                // mod_alloc is guest code too. It can give up capture (even reclaim it) or
+                // exhaust the share. Do not put a single byte of the key in memory then.
+                if (generation != _keyboardGeneration) return false;
+                remaining -= Stopwatch.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero) return false;
+                budget = (int)Math.Ceiling(remaining.TotalMilliseconds);
+            }
             payload.CopyTo(_memory.GetSpan(pointer, length));
         }
 
-        Action<int, int, int> handler = _event;
-        int ptr = pointer, len = payload.Length;
-        return Call(Limits.FrameBudgetMs, ModAbi.ExportEvent, () => handler(eventId, ptr, len));
+        return Call(budget, ModAbi.ExportEvent, (_event, eventId, pointer, length),
+            static args => { args._event(args.eventId, args.pointer, args.length); return 0; }, out _);
     }
 
     /// <summary>Best-effort <c>mod_shutdown</c>, under the init budget. Safe to call in any state.</summary>
@@ -628,6 +644,8 @@ public sealed class WasmModSandbox : IDisposable
         _linker.DefineFunction(m, "input_capture", (Caller _, int flags) =>
         {
             flags &= (int)ModInputCapture.All;
+            if ((_capture & ModInputCapture.Keyboard) != 0 && ((ModInputCapture)flags & ModInputCapture.Keyboard) == 0)
+                _keyboardGeneration++;
             _capture = (ModInputCapture)flags;
             _host.SetInputCapture(flags);
         });
@@ -705,8 +723,13 @@ public sealed class WasmModSandbox : IDisposable
         _alloc = instance.GetFunction<int, int>(ModAbi.ExportAlloc);
     }
 
-    private bool Call(int budgetMs, string what, Action invoke)
+    private bool Call(int budgetMs, string what, Action invoke) =>
+        Call(budgetMs, what, invoke, static action => { action(); return 0; }, out _);
+
+    // Pass arguments by value so mod_alloc, mod_event and mod_frame need no closures.
+    private bool Call<T>(int budgetMs, string what, T args, Func<T, int> invoke, out int result)
     {
+        result = 0;
         if (_disposed || State == ModSandboxState.Disabled) return false;
         if (_inGuest) throw new InvalidOperationException("the sandbox was re-entered from inside a host import");
 
@@ -715,7 +738,7 @@ public sealed class WasmModSandbox : IDisposable
         try
         {
             _store.SetEpochDeadline(Ticks(budgetMs));
-            invoke();
+            result = invoke(args);
             return true;
         }
         catch (Exception e) when (e is not OutOfMemoryException)

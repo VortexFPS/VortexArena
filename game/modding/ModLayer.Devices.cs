@@ -220,6 +220,8 @@ public partial class ModLayer
     private ModInputState _input;
     private readonly ModKeyboardFeed _keyboard = new();   // keys and text for the mod, while it has the keyboard
 
+    private ModKeyboardFeed.Sink? _keyboardSink;
+
     private bool KeyboardCaptured => ((ModInputCapture)_capture & ModInputCapture.Keyboard) != 0;
 
     /// <summary>
@@ -260,6 +262,12 @@ public partial class ModLayer
         _input = default;
     }
 
+    public override void _Notification(int what)
+    {
+        // A focus round trip can happen entirely between two samples.
+        if (_listening && (what == NotificationWMWindowFocusOut || what == NotificationApplicationFocusOut)) ForgetInput();
+    }
+
     private void ForgetInput()
     {
         _held.Clear();
@@ -276,7 +284,7 @@ public partial class ModLayer
     /// up to a frame after the window loses it.
     /// </summary>
     private bool InputBelongsToTheClient() =>
-        ConsoleState.IsOpen || ChatPrompt.IsOpen || _promptFor is not null || MouseCapture.MenuWantsCursor
+        ConsoleState.IsOpen || ChatPrompt.IsOpen || _promptFor is not null || _prompt?.IsOpen == true || MouseCapture.MenuWantsCursor
         || Shell.IsTreePaused || LocalPlayerProvider is null || Input.MouseMode != Input.MouseModeEnum.Captured
         || !MouseCapture.WindowReallyFocused();
 
@@ -293,8 +301,9 @@ public partial class ModLayer
             return;
         }
 
-        // Shell owns both Escape edges and toggles on release. Never consume either.
-        if (@event is InputEventKey { Keycode: Key.Escape }) return;
+        // Check both layout and physical codes before mapping an unknown key to text-only.
+        // Shell owns both Escape edges. Neither edge of a reserved key belongs to a mod.
+        if (@event is InputEventKey key && (Reserved(key.Keycode) || Reserved(key.PhysicalKeycode))) return;
         switch (@event)
         {
             case InputEventMouseMotion motion when (_capture & (int)ModInputCapture.MouseCursor) != 0:
@@ -328,10 +337,10 @@ public partial class ModLayer
             {
                 // Always the player's: the way out, the console, the function keys (votes, screenshots) and
                 // window-manager combinations. The mod is not told about these either.
-                string? command = BindInput.ResolvePress(down);
-                if (down.Keycode is Key.Quoteleft or (>= Key.F1 and <= Key.F35) || down.PhysicalKeycode == Key.Quoteleft
-                    || down.AltPressed || down.MetaPressed
-                    || string.Equals(command, "toggleconsole", StringComparison.OrdinalIgnoreCase)) break;
+                if (down.AltPressed || down.MetaPressed) break;
+                // ResolvePress ignores auto-repeat. A rebound console key stays reserved on repeats too.
+                string? command = BindInput.EventKey(down) is { } name ? BindTable.Get(name) : null;
+                if (string.Equals(command, "toggleconsole", StringComparison.OrdinalIgnoreCase)) break;
                 if (!down.Echo) Press(down.Keycode, MouseButton.None, KeyBits(down.Keycode) | CommandBits(command));
                 if (!KeyboardCaptured) break;
                 // Ctrl with a letter is a shortcut, not text.
@@ -341,6 +350,9 @@ public partial class ModLayer
             }
         }
     }
+
+    private static bool Reserved(Key code) =>
+        code is Key.Escape or Key.Quoteleft or (Key)'~' or Key.Alt or Key.Meta or (>= Key.F1 and <= Key.F35);
 
     private void Press(Key key, MouseButton button, int bits)
     {
@@ -362,7 +374,7 @@ public partial class ModLayer
     /// Gives the mod the keys and text of the last frame, just before its <c>mod_frame</c>. Asks again who has
     /// the keyboard: the console may have opened since the key was pressed.
     /// </summary>
-    private void DeliverKeyboard(ModKeyboardFeed.Sink sink)
+    private void DeliverKeyboard()
     {
         if (!KeyboardCaptured) return;
         if (InputBelongsToTheClient())
@@ -371,7 +383,19 @@ public partial class ModLayer
             return;
         }
         _keyboard.Reconcile(s_isKeyDown);
-        _keyboard.Deliver(sink);
+        _keyboard.Deliver(_keyboardSink ??= DeliverKey);
+    }
+
+    private bool DeliverKey(int id, ReadOnlySpan<byte> payload)
+    {
+        if (!KeyboardCaptured || InputBelongsToTheClient())
+        {
+            _keyboard.Suspend();
+            return false;
+        }
+        // A developer mod can still run while a server session waits for its first offer.
+        return _devGuestCalling ? _sandbox?.DeliverClientEvent(id, payload) == true
+            : _session?.DeliverClientEvent(id, payload) == true;
     }
 
     /// <summary>Makes this frame's <see cref="ModInputState"/>, once, so that every read in the frame agrees about what was just pressed.</summary>
@@ -421,16 +445,18 @@ public partial class ModLayer
     });
 
     // The player's own movement and fire binds count as the matching buttons, whatever keys they are on.
-    private static int CommandBits(string? command) => (int)(command?.ToLowerInvariant() switch
+    private static readonly Dictionary<string, ModInputButtons> s_commands = new(StringComparer.OrdinalIgnoreCase)
     {
-        "+forward" => ModInputButtons.Up,
-        "+back" or "+backward" => ModInputButtons.Down,
-        "+moveleft" or "+left" => ModInputButtons.Left,
-        "+moveright" or "+right" => ModInputButtons.Right,
-        "+fire" or "+attack" => ModInputButtons.PrimaryFire,
-        "+fire2" or "+attack2" or "+altattack" => ModInputButtons.SecondaryFire,
-        _ => ModInputButtons.None,
-    });
+        ["+forward"] = ModInputButtons.Up,
+        ["+back"] = ModInputButtons.Down, ["+backward"] = ModInputButtons.Down,
+        ["+moveleft"] = ModInputButtons.Left, ["+left"] = ModInputButtons.Left,
+        ["+moveright"] = ModInputButtons.Right, ["+right"] = ModInputButtons.Right,
+        ["+fire"] = ModInputButtons.PrimaryFire, ["+attack"] = ModInputButtons.PrimaryFire,
+        ["+fire2"] = ModInputButtons.SecondaryFire, ["+attack2"] = ModInputButtons.SecondaryFire, ["+altattack"] = ModInputButtons.SecondaryFire,
+    };
+
+    private static int CommandBits(string? command) =>
+        command is not null && s_commands.TryGetValue(command, out var bits) ? (int)bits : 0;
 
     // Fixed keys; the table in modding-sdk/ABI.md ("Input") is this one.
     private static int KeyBits(Key key) => (int)(key switch

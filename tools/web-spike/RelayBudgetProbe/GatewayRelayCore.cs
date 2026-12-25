@@ -65,6 +65,13 @@ public sealed class MinimalGatewayRelay
 {
     public const int MaxCreditFramePayload = 4096;
 
+    /// <summary>
+    /// Minimum proactive receive-credit runway recommended by live stock Xonotic 0.8.6 captures:
+    /// 3,200 B dropped a 1,408 B signon burst datagram (619 B deficit), while 8,192 B achieved 0 drops
+    /// across both 0-bot and 4-bot matches.
+    /// </summary>
+    public const int DefaultCreditHeadroomBytes = 8192;
+
     public RelayBudgetMode Mode { get; }
     public PassiveCurlObserver Observer { get; } = new();
 

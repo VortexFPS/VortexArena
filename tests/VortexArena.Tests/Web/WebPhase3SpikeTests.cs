@@ -80,6 +80,30 @@ public class WebPhase3SpikeTests
     }
 
     [Fact]
+    public void GatewayRelay_Default8KiBHeadroomSustainsMultiDatagramSignonBurstWithoutDrops()
+    {
+        Assert.Equal(8192, MinimalGatewayRelay.DefaultCreditHeadroomBytes);
+        var relay = new MinimalGatewayRelay(RelayBudgetMode.StrictWithCredit);
+
+        // Pre-fund the default 8,192 B headroom runway in MaxCreditFramePayload chunks.
+        int remaining = MinimalGatewayRelay.DefaultCreditHeadroomBytes;
+        while (remaining > 0)
+        {
+            int chunk = Math.Min(MinimalGatewayRelay.MaxCreditFramePayload, remaining);
+            Assert.Null(relay.OnBrowserFrame(MinimalGatewayRelay.FrameCredit(chunk), 0.0));
+            remaining -= chunk;
+        }
+
+        // Stock Xonotic 0.8.6 signon 2->4 bursts can deliver 4-5 consecutive 1,408 B datagrams between client frames.
+        byte[] burstPacket = new byte[1408];
+        for (int i = 0; i < 5; i++)
+            Assert.True(relay.TryForwardServerDatagram(burstPacket, 0.01 + i * 0.001));
+
+        Assert.Equal(0, relay.TotalS2CDroppedDatagrams);
+        Assert.True(relay.TotalS2CForwardedBytes <= relay.TotalC2SAuthenticatedBytes);
+    }
+
+    [Fact]
     public void PassiveCurlObserver_ReassemblesFragmentedAdvertisement_AndFailsClosedOnSequenceGap()
     {
         var chan = new DpNetChannel(0);

@@ -5,6 +5,11 @@ using System.Net.Sockets;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
+using VortexArena.Common.Config;
+using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Vfs;
+using VortexArena.Legacy;
+using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Protocol;
 using VortexArena.Net;
 
@@ -15,10 +20,17 @@ internal static class Program
     private sealed record ArmResult(
         string Mode,
         string ServerKind,
+        string FinalState,
+        string? LastError,
         bool HandshakeAccepted,
         int FinalSignonStage,
+        int CsprogsRawBytes,
+        int CsprogsWireBytes,
         bool DownloadCompleted,
         int EntityFramesReceived,
+        bool ObserverSynced,
+        int ObserverReliableFragments,
+        int ObserverReliableMessages,
         bool CurlAdvertisementObserved,
         string[] AuthorizedCurlUrls,
         long TotalC2SDatagramBytes,
@@ -55,16 +67,26 @@ internal static class Program
     public static int Main(string[] args)
     {
         string? externalTarget = null;
+        string? legacyDataDir = null;
         int csprogsRawKb = 96;
         int cryptoBlobBytes = 96; // Realistic d0_blind_id challenge suffix on stock Xonotic servers
         int gameplaySeconds = 3;
         int snapshotHz = 20;
         int snapshotPayloadBytes = 420;
+        double externalTimeoutSec = 90.0;
+        int clientRate = 40000; // Matches stock Xonotic _cl_rate 40000 (default DpSignonConfig 20000 takes ~40s for 782 kB csprogs)
+        int creditHeadroomBytes = MinimalGatewayRelay.DefaultCreditHeadroomBytes;
+        bool skipNoCredit = false;
         string? jsonOut = null;
 
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--target" && i + 1 < args.Length) externalTarget = args[++i];
+            else if (args[i] == "--data" && i + 1 < args.Length) legacyDataDir = args[++i];
+            else if (args[i] == "--timeout" && i + 1 < args.Length) externalTimeoutSec = double.Parse(args[++i], CultureInfo.InvariantCulture);
+            else if (args[i] == "--rate" && i + 1 < args.Length) clientRate = int.Parse(args[++i], CultureInfo.InvariantCulture);
+            else if (args[i] == "--headroom" && i + 1 < args.Length) creditHeadroomBytes = int.Parse(args[++i], CultureInfo.InvariantCulture);
+            else if (args[i] == "--skip-nocredit") skipNoCredit = true;
             else if (args[i] == "--csprogs-kb" && i + 1 < args.Length) csprogsRawKb = int.Parse(args[++i], CultureInfo.InvariantCulture);
             else if (args[i] == "--crypto-blob" && i + 1 < args.Length) cryptoBlobBytes = int.Parse(args[++i], CultureInfo.InvariantCulture);
             else if (args[i] == "--seconds" && i + 1 < args.Length) gameplaySeconds = int.Parse(args[++i], CultureInfo.InvariantCulture);
@@ -73,12 +95,29 @@ internal static class Program
             else if (args[i] == "--json" && i + 1 < args.Length) jsonOut = args[++i];
         }
 
-        var results = new List<ArmResult>();
-        foreach (var mode in new[] { RelayBudgetMode.Unconstrained, RelayBudgetMode.StrictNoCredit, RelayBudgetMode.StrictWithCredit })
+        if (legacyDataDir is not null && !Directory.Exists(legacyDataDir))
         {
-            results.Add(externalTarget is not null
-                ? RunAgainstExternalUdp(externalTarget, mode, gameplaySeconds)
-                : RunAgainstLocalUdpDp7Server(mode, csprogsRawKb, cryptoBlobBytes, gameplaySeconds, snapshotHz, snapshotPayloadBytes));
+            Console.Error.WriteLine($"ERROR: --data directory does not exist: {legacyDataDir}");
+            return 2;
+        }
+
+        var modes = skipNoCredit
+            ? new[] { RelayBudgetMode.Unconstrained, RelayBudgetMode.StrictWithCredit }
+            : new[] { RelayBudgetMode.Unconstrained, RelayBudgetMode.StrictNoCredit, RelayBudgetMode.StrictWithCredit };
+
+        var results = new List<ArmResult>();
+        foreach (var mode in modes)
+        {
+            if (externalTarget is not null)
+            {
+                results.Add(legacyDataDir is not null
+                    ? RunAgainstExternalLegacySession(externalTarget, legacyDataDir, mode, gameplaySeconds, externalTimeoutSec, clientRate, creditHeadroomBytes)
+                    : RunAgainstExternalUdp(externalTarget, mode, gameplaySeconds, externalTimeoutSec, clientRate, creditHeadroomBytes));
+            }
+            else
+            {
+                results.Add(RunAgainstLocalUdpDp7Server(mode, csprogsRawKb, cryptoBlobBytes, gameplaySeconds, snapshotHz, snapshotPayloadBytes, creditHeadroomBytes));
+            }
         }
 
         PrintTable(results);
@@ -89,21 +128,39 @@ internal static class Program
             File.WriteAllText(jsonOut, JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
         }
 
-        // Verify expected probe invariants on local harness:
-        // 1) Unconstrained completes full sign-on + download + snapshots + fragmented curl observation.
-        // 2) StrictWithCredit completes full sign-on + download + snapshots with 0 budget drops and s2c <= c2s_total.
-        var unconstrained = results[0];
-        var strictWithCredit = results[2];
-        if (!unconstrained.HandshakeAccepted || !strictWithCredit.HandshakeAccepted || strictWithCredit.TotalS2CDroppedDatagrams != 0)
+        // Verify expected probe invariants:
+        // 1) Unconstrained and StrictWithCredit both reach signon 4/4, verify csprogs.dat, and receive entity frames.
+        // 2) StrictWithCredit incurs 0 budget drops and strictly obeys S->C <= C->S (datagrams + credit).
+        // 3) StrictNoCredit (when run) drops amplification and never reaches signon 4/4.
+        var unconstrained = results.First(r => r.Mode == nameof(RelayBudgetMode.Unconstrained));
+        var strictWithCredit = results.First(r => r.Mode == nameof(RelayBudgetMode.StrictWithCredit));
+        var strictNoCredit = results.FirstOrDefault(r => r.Mode == nameof(RelayBudgetMode.StrictNoCredit));
+
+        bool unconstrainedOk = unconstrained.HandshakeAccepted
+            && unconstrained.FinalSignonStage == DpProtocol.Signons
+            && unconstrained.DownloadCompleted
+            && unconstrained.EntityFramesReceived > 0;
+        bool strictWithCreditOk = strictWithCredit.HandshakeAccepted
+            && strictWithCredit.FinalSignonStage == DpProtocol.Signons
+            && strictWithCredit.DownloadCompleted
+            && strictWithCredit.EntityFramesReceived > 0
+            && strictWithCredit.TotalS2CDroppedDatagrams == 0
+            && strictWithCredit.TotalS2CForwardedBytes <= strictWithCredit.TotalC2SDatagramBytes + strictWithCredit.TotalC2SCreditBytes;
+        bool strictNoCreditOk = strictNoCredit is null
+            || (strictNoCredit.TotalS2CDroppedDatagrams > 0 && strictNoCredit.FinalSignonStage < DpProtocol.Signons);
+
+        if (!unconstrainedOk || !strictWithCreditOk || !strictNoCreditOk)
         {
-            Console.Error.WriteLine("ERROR: expected unconstrained and strict-with-credit arms to complete cleanly.");
+            Console.Error.WriteLine("ERROR: probe invariants failed (require signon 4/4, verified csprogs.dat, entity frames > 0, and 0 budget drops under StrictWithCredit).");
+            if (externalTarget is not null && legacyDataDir is null && (unconstrained.LastError?.Contains("CL_ParseTempEntity", StringComparison.Ordinal) == true || strictWithCredit.LastError?.Contains("CL_ParseTempEntity", StringComparison.Ordinal) == true))
+                Console.Error.WriteLine("HINT: Stock Xonotic servers send custom CSQC tempentities (TE_CSQC) during signon stage 2; pass --data <xonotic-data-dir> to run with LegacyClientSession + CsqcHost.");
             return 1;
         }
         return 0;
     }
 
     private static ArmResult RunAgainstLocalUdpDp7Server(
-        RelayBudgetMode mode, int csprogsRawKb, int cryptoBlobBytes, int gameplaySeconds, int snapshotHz, int snapshotPayloadBytes)
+        RelayBudgetMode mode, int csprogsRawKb, int cryptoBlobBytes, int gameplaySeconds, int snapshotHz, int snapshotPayloadBytes, int creditHeadroomBytes)
     {
         using var server = new LocalUdpDp7Server(csprogsRawKb, cryptoBlobBytes, snapshotHz, snapshotPayloadBytes);
         using var relayUdp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
@@ -154,11 +211,11 @@ internal static class Program
             foreach (byte[] dgram in outgoing)
                 SendBrowserDatagramThroughRelay(relay, relayUdp, dgram, now);
 
-            // In StrictWithCredit mode, browser proactively tops up a bounded credit runway (up to 4 KiB
+            // In StrictWithCredit mode, browser proactively tops up a bounded credit runway (default 8 KiB
             // ahead of forwarded bytes) via locally-consumed ReceiveCredit frames so bursty sign-on /
             // download / snapshot datagrams are never dropped while keeping S->C <= C->S strictly true.
             if (mode == RelayBudgetMode.StrictWithCredit)
-                TopUpReceiveCredit(relay, now, desiredHeadroomBytes: 3200);
+                TopUpReceiveCredit(relay, now, desiredHeadroomBytes: creditHeadroomBytes);
 
             // Pump local UDP server (reads from its real UDP socket, runs DP7 state machine, replies via UDP).
             server.Pump(now);
@@ -174,17 +231,14 @@ internal static class Program
             if (tick % 8 == 0) Thread.Sleep(1);
         }
 
-        return BuildArmResult(mode, $"local-udp-dp7 (127.0.0.1, csprogs={csprogsRawKb}KB raw / {server.CsprogsWireBytes}B deflated, cryptoBlob={cryptoBlobBytes}B)",
-            client, handler, relay);
+        return BuildArmResult(mode, $"local-udp-dp7 (127.0.0.1, csprogs={csprogsRawKb}KB raw / {server.CsprogsWireBytes}B deflated, cryptoBlob={cryptoBlobBytes}B, headroom={creditHeadroomBytes}B)",
+            client, handler.EntityFrames, client.Signon.LastDownload?.WireSize ?? server.CsprogsWireBytes, relay);
     }
 
-    private static ArmResult RunAgainstExternalUdp(string target, RelayBudgetMode mode, int gameplaySeconds)
+    private static ArmResult RunAgainstExternalUdp(
+        string target, RelayBudgetMode mode, int gameplaySeconds, double timeoutSec, int clientRate, int creditHeadroomBytes)
     {
-        var parts = target.Split(':');
-        var host = parts[0];
-        int port = parts.Length > 1 ? int.Parse(parts[1], CultureInfo.InvariantCulture) : 26000;
-        var addr = Dns.GetHostAddresses(host).First(a => a.AddressFamily == AddressFamily.InterNetwork);
-        var remote = new IPEndPoint(addr, port);
+        var remote = ResolveTarget(target);
 
         using var relayUdp = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
         relayUdp.Connect(remote);
@@ -193,17 +247,23 @@ internal static class Program
         var handler = new CountingHandler();
         var cfg = new DpClientConfig { NetFps = 64, ConnectTries = 5, ConnectTimeout = 8 };
         cfg.Signon.Name = "WebSpikeProbe";
+        cfg.Signon.Rate = clientRate;
         var client = new DpClient(handler, cfg);
         var relay = new MinimalGatewayRelay(mode, startSec: 0);
 
         var sw = Stopwatch.StartNew();
         double inGameAt = -1;
+        int dlWire = 0;
         client.Connect(0);
-        while (sw.Elapsed.TotalSeconds < 15.0)
+        while (sw.Elapsed.TotalSeconds < timeoutSec)
         {
             double now = sw.Elapsed.TotalSeconds;
             if (client.State == DpClientState.Connecting) relay.EnterPhase("handshake", now);
-            else if (client.Download.Active) relay.EnterPhase("csprogs_download", now);
+            else if (client.Download.Active)
+            {
+                if (client.Download.ExpectedSize > 0) dlWire = client.Download.ExpectedSize;
+                relay.EnterPhase("csprogs_download", now);
+            }
             else if (client.Signon.Stage < DpProtocol.Signons) relay.EnterPhase("signon", now);
             else
             {
@@ -219,15 +279,147 @@ internal static class Program
                 SendBrowserDatagramThroughRelay(relay, relayUdp, dgram, now);
 
             if (mode == RelayBudgetMode.StrictWithCredit)
-                TopUpReceiveCredit(relay, now, desiredHeadroomBytes: 3200);
+                TopUpReceiveCredit(relay, now, desiredHeadroomBytes: creditHeadroomBytes);
 
             DrainServerUdp(relay, relayUdp, client, now);
             if (client.State is DpClientState.Rejected or DpClientState.TimedOut or DpClientState.Failed)
                 break;
-            Thread.Sleep(5);
+            Thread.Sleep(2);
         }
 
-        return BuildArmResult(mode, $"external-udp ({remote})", client, handler, relay);
+        return BuildArmResult(mode, $"external-udp ({remote}, rate={clientRate}, headroom={creditHeadroomBytes}B)",
+            client, handler.EntityFrames, client.Signon.LastDownload?.WireSize ?? dlWire, relay);
+    }
+
+    /// <summary>
+    /// Full <see cref="LegacyClientSession"/> + <see cref="CsqcHost"/> external probe mode (<c>--data</c>)
+    /// for unmodified stock DarkPlaces/Xonotic servers that emit custom CSQC tempentities (<c>TE_CSQC</c>)
+    /// and <c>svc_csqcentities</c> during signon stage 2 and live gameplay.
+    /// </summary>
+    private static ArmResult RunAgainstExternalLegacySession(
+        string target, string dataDir, RelayBudgetMode mode, int gameplaySeconds, double timeoutSec, int clientRate, int creditHeadroomBytes)
+    {
+        var remote = ResolveTarget(target);
+        using var vfs = new VirtualFileSystem();
+        if (!vfs.MountGameDir(dataDir))
+            throw new InvalidOperationException($"Failed to mount game data directory: {dataDir}");
+
+        var cvars = new CvarService();
+        var interp = new ConfigInterpreter(cvars, path => vfs.Exists(path) ? vfs.ReadText(path) : null);
+        CsqcEngineCvars.Register(cvars);
+        cvars.Register("pr_checkextension", "1");
+        cvars.Register("utf8_enable", "1");
+        cvars.Register("developer", "0");
+        interp.ExecuteFile("default.cfg");
+
+        string writeRoot = Path.Combine(Path.GetTempPath(), "relay-probe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(writeRoot);
+        try
+        {
+            var services = new LegacyQcHost(cvars, vfs) { WriteRoot = writeRoot };
+            var presentation = new HeadlessLegacyPresentation(vfs);
+            var options = new LegacyClientOptions
+            {
+                AlwaysDownloadProgram = true,
+                Host = new CsqcHostOptions { KeepRunningAfterFault = true },
+            };
+            options.Client.Signon.Name = $"WebSpike_{mode}";
+            options.Client.Signon.Rate = clientRate;
+            options.Client.Signon.RateBurstSize = 1024;
+            options.Client.NetFps = 64;
+            options.PredictMovement = true;
+
+            using var session = new LegacyClientSession(services, interp, presentation, options);
+            using var transport = new DpUdpTransport(remote);
+            var client = session.Client;
+            var relay = new MinimalGatewayRelay(mode, startSec: 0);
+            var sw = Stopwatch.StartNew();
+
+            void SendThroughRelay(byte[] dgram, double now)
+            {
+                byte[] framed = MinimalGatewayRelay.FrameDatagram(dgram);
+                byte[]? toUdp = relay.OnBrowserFrame(framed, now);
+                if (toUdp is not null) transport.Send(toUdp);
+            }
+
+            presentation.ModelData.Working = () =>
+            {
+                double now = sw.Elapsed.TotalSeconds;
+                foreach (byte[] d in session.KeepAlive(now)) SendThroughRelay(d, now);
+                if (mode == RelayBudgetMode.StrictWithCredit)
+                    TopUpReceiveCredit(relay, now, desiredHeadroomBytes: creditHeadroomBytes);
+            };
+
+            session.Connect(0);
+            double inGameAt = -1;
+            int dlWire = 0;
+            bool joined = false;
+
+            while (sw.Elapsed.TotalSeconds < timeoutSec)
+            {
+                double now = sw.Elapsed.TotalSeconds;
+                if (client.State == DpClientState.Connecting)
+                    relay.EnterPhase("handshake", now);
+                else if (client.Download.Active)
+                {
+                    if (client.Download.ExpectedSize > 0) dlWire = client.Download.ExpectedSize;
+                    relay.EnterPhase("csprogs_download", now);
+                }
+                else if (client.Signon.Stage < DpProtocol.Signons)
+                    relay.EnterPhase("signon", now);
+                else
+                {
+                    if (inGameAt < 0) inGameAt = now;
+                    relay.EnterPhase("gameplay", now);
+                    if (now - inGameAt >= gameplaySeconds) break;
+                }
+
+                session.BeginFrame(now);
+                while (transport.TryReceive(out byte[] dgram))
+                {
+                    if (relay.TryForwardServerDatagram(dgram, now))
+                        session.Receive(dgram, now);
+                }
+
+                LegacyInput input = default;
+                if (inGameAt >= 0)
+                {
+                    if (!joined && now - inGameAt >= 0.5)
+                    {
+                        joined = true;
+                        client.SendStringCommand("join");
+                    }
+                    input.ForwardMove = 360;
+                }
+
+                foreach (byte[] d in session.Frame(now, input))
+                    SendThroughRelay(d, now);
+
+                if (mode == RelayBudgetMode.StrictWithCredit)
+                    TopUpReceiveCredit(relay, now, desiredHeadroomBytes: creditHeadroomBytes);
+
+                if (client.State is DpClientState.Rejected or DpClientState.TimedOut or DpClientState.Failed or DpClientState.Disconnected)
+                    break;
+
+                Thread.Sleep(2);
+            }
+
+            return BuildArmResult(mode, $"external-legacy-session ({remote}, rate={clientRate}, headroom={creditHeadroomBytes}B)",
+                client, (int)session.EntityFrames, client.Signon.LastDownload?.WireSize ?? dlWire, relay);
+        }
+        finally
+        {
+            try { Directory.Delete(writeRoot, true); } catch { }
+        }
+    }
+
+    private static IPEndPoint ResolveTarget(string target)
+    {
+        var parts = target.Split(':');
+        var host = parts[0];
+        int port = parts.Length > 1 ? int.Parse(parts[1], CultureInfo.InvariantCulture) : 26000;
+        var addr = Dns.GetHostAddresses(host).First(a => a.AddressFamily == AddressFamily.InterNetwork);
+        return new IPEndPoint(addr, port);
     }
 
     private static void SendBrowserDatagramThroughRelay(MinimalGatewayRelay relay, UdpClient udp, byte[] dgram, double now)
@@ -263,7 +455,7 @@ internal static class Program
         }
     }
 
-    private static ArmResult BuildArmResult(RelayBudgetMode mode, string serverKind, DpClient client, CountingHandler handler, MinimalGatewayRelay relay)
+    private static ArmResult BuildArmResult(RelayBudgetMode mode, string serverKind, DpClient client, int entityFrames, int csprogsWireBytes, MinimalGatewayRelay relay)
     {
         var phases = relay.Phases.Select(p => new PhaseSummary(
             Phase: p.Phase,
@@ -287,10 +479,17 @@ internal static class Program
         return new ArmResult(
             Mode: mode.ToString(),
             ServerKind: serverKind,
+            FinalState: client.State.ToString(),
+            LastError: client.LastError,
             HandshakeAccepted: client.State == DpClientState.Connected,
             FinalSignonStage: client.Signon.Stage,
+            CsprogsRawBytes: client.Signon.CsprogsData?.Length ?? 0,
+            CsprogsWireBytes: csprogsWireBytes,
             DownloadCompleted: client.Signon.CsprogsVerified,
-            EntityFramesReceived: handler.EntityFrames,
+            EntityFramesReceived: entityFrames,
+            ObserverSynced: relay.Observer.ObserverSynced,
+            ObserverReliableFragments: relay.Observer.ReliableFragmentsObserved,
+            ObserverReliableMessages: relay.Observer.ReliableMessagesCompleted,
             CurlAdvertisementObserved: relay.Observer.AuthorizedDownloads.Count > 0,
             AuthorizedCurlUrls: relay.Observer.AuthorizedDownloads.Select(d => d.Url).ToArray(),
             TotalC2SDatagramBytes: relay.TotalC2SDatagramBytes,
@@ -311,8 +510,8 @@ internal static class Program
         foreach (var r in results)
         {
             Console.WriteLine($"=== ARM: {r.Mode} ({r.ServerKind}) ===");
-            Console.WriteLine($"  handshake={r.HandshakeAccepted} signonStage={r.FinalSignonStage}/4 csprogsVerified={r.DownloadCompleted} entityFrames={r.EntityFramesReceived}");
-            Console.WriteLine($"  passiveCurlObserved={r.CurlAdvertisementObserved} urls=[{string.Join(", ", r.AuthorizedCurlUrls)}]");
+            Console.WriteLine($"  state={r.FinalState} err={r.LastError ?? "none"} handshake={r.HandshakeAccepted} signonStage={r.FinalSignonStage}/4 csprogs={r.CsprogsRawBytes}B raw / {r.CsprogsWireBytes}B wire verified={r.DownloadCompleted} entityFrames={r.EntityFramesReceived}");
+            Console.WriteLine($"  observerSynced={r.ObserverSynced} (frags={r.ObserverReliableFragments}, msgs={r.ObserverReliableMessages}) passiveCurlObserved={r.CurlAdvertisementObserved} urls=[{string.Join(", ", r.AuthorizedCurlUrls)}]");
             Console.WriteLine($"  totals: C2S_dgram={r.TotalC2SDatagramBytes}B  C2S_credit={r.TotalC2SCreditBytes}B  S2C_rx={r.TotalS2CReceivedBytes}B  S2C_fwd={r.TotalS2CForwardedBytes}B  drops={r.TotalS2CDroppedDatagrams} ({r.TotalS2CDroppedBytes}B)");
             if (r.FirstDropPhase is not null)
                 Console.WriteLine($"  firstBudgetDrop: phase={r.FirstDropPhase} kind={r.FirstDropKind} pktSize={r.FirstDropPacketSize}B deficit={r.FirstDropDeficit}B");

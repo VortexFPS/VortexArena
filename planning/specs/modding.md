@@ -458,7 +458,7 @@ In this order, each step looking at more of the server's input than the one befo
    match the manifest. Anything else — a gap, a repeat, a wrong file, one byte too many, a wrong hash —
    ends the download with `Decline(DownloadFailed)` and deletes the temporary file. A download that
    receives nothing for 30 s, or is not finished after 10 minutes, ends with `Decline(Timeout)`.
-9. With every file cached, the module is read back, **hashed again**, compiled (on a worker thread in
+9. With every file cached, the asset packs are opened and checked (§9.8), then the module is read back, **hashed again**, compiled (on a worker thread in
    the game, §4.1) and loaded into a `WasmModSandbox` under the manifest's limits clamped to the client's
    ceiling. A module the sandbox
    refuses, or that fails or overruns its budget while starting, → `Decline(LoadFailed)`. A cached file
@@ -575,10 +575,9 @@ Each is the conservative choice; each has a test.
 10. **Negative `mod_event` ids are the client's own** (console commands and the like); a server cannot
     send one.
 11. **The whole module is re-hashed when it is loaded**, not only when it was stored.
-12. **Asset packs are downloaded and verified but not yet mounted.** Mounting needs the per-mod
-    virtual-filesystem scope (TODO `MS-6`): without it a pack's files would shadow the base game's. A
-    server-offered mod can therefore use only pictures and sounds the base game already has, until then.
-    Archive-bomb limits (entry count, expanded size) belong to that mounting step and are not built.
+12. **Asset packs are mounted in a scope of their own, below everything else** (§9.8). The session opens
+    and checks them before any of the mod's code runs. The game side (`ModLayer`) does not use them yet, so
+    in the running game a mod can still use only pictures and sounds the base game already has.
 
 Added when the flow was connected and first run (2026-10-08, later the same day):
 
@@ -610,6 +609,35 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
     connection are kept, so if the same connection object reconnects (`ClientNet.Reconnect`, which nothing
     calls yet) an "allow once" still stands. Leaving the server, or connecting afresh, forgets them.
 
+### 9.8 Asset packs (2026-12-24)
+
+One reader, `ModPackArchive` in `VortexArena.Formats`, opens every pack a mod brings. It serves both users:
+`ModPackScope` (only the mod's files, for answering the mod's own look-ups) and
+`VirtualFileSystem.MountModPackOverlay` (the mod's files added to the game's, for the engine's loaders).
+A set of packs mounts completely or not at all.
+
+| Limit (`ModPackLimits.Default`) | Value |
+|---|---|
+| Entries per pack / in all packs | 16,384 / 65,536 |
+| Uncompressed size of one file / of all packs | 64 MiB / 512 MiB |
+| Compression ratio of a file that expands to more than 1 MiB | 100:1 |
+| Length of a path | 256 characters |
+
+- **The sizes in a zip are claims.** They are checked when the pack is opened, and a read then stops at the
+  declared size: a file that holds more, or less, than it declares is an error, never extra data.
+- **Refused outright:** absolute paths, `..`, drive letters, control characters, symbolic links, encryption,
+  Zip64, methods other than stored and deflate, and a directory that does not match its end record.
+- **The ratio applies above 1 MiB, not above 64 KiB.** Blank textures compress enormously: a 352 KiB glow
+  map in the Quake champions pack is 652:1. Below the floor the size limits already bound the cost.
+- **A mod cannot replace a base file**, also not indirectly: every image name and format of the base game is
+  tried before any of the mod's, a mod's `.ogg`/`.wav`/`.flac` or `.bsp`/`.vmap` is hidden when the base game
+  has the same name in the other format, and shader scripts from mods are read last. *What remains:* a mod can
+  add a companion file the base game lacks (a `_norm` or `_glow` map), which changes how a base texture looks
+  while the mod is mounted.
+- **A bad pack declines the offer** (`LoadFailed`, naming the pack) and nothing of the mod runs. The packs are
+  then hashed again, so one that was damaged on the player's disk is removed and downloaded afresh.
+- **Unmounted** when the mod stops for any reason: disconnect, level change, withdrawal, fault, mods off.
+
 ## 10. Threat table
 
 | Threat | Mitigation | Tested |
@@ -638,7 +666,7 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
 | Server floods the mod with messages | Client-side rate limit, bounded queue, four deliveries per frame | yes |
 | Mod (or a forged client) floods the server | Size and rate limits at the client, again at the server; protocol violations disconnect | yes |
 | Client requests files to exhaust the server | Only the manifest's files, each once per offer, at a capped upload rate | yes |
-| Archive bomb inside an asset pack | Entry-count and expanded-size limits at mount time | **not built** (packs are not mounted yet, MS-6) |
+| Archive bomb inside an asset pack | Entry-count and expanded-size limits at mount time | Built (§9.8); tested with forged headers, bombs and 3,000 randomly damaged packs |
 | State bleed between matches | Fresh sandbox per match; a level change stops the mod | yes |
 | A planted or altered compiled module in the compile cache | Separate directory no download reaches; names computed by the client; a keyed checksum on every entry; Wasmtime's own version and settings check; anything doubtful is deleted and recompiled (§4.1) | yes |
 | A required mod used to lock the operator out of their own server, or to take a dedicated server down | Never enforced against the host's own client (§9.7, item 13) | seen in a two-process run; no unit test (the code is in `game/net`) |
@@ -664,7 +692,7 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
 - [x] The offer flow is connected to `game/net` (§9.6) and a mod has been offered by a real server to a
       real client. Done 2026-10-08, two processes on one machine over 127.0.0.1; not yet across a real
       network.
-- [ ] Asset packs are mounted in a per-mod scope with archive-bomb limits (MS-6).
+- [ ] Asset packs are mounted in a per-mod scope with archive-bomb limits (MS-6). *The library half is done (§9.8); `ModLayer` does not use it yet.*
 - [ ] The `IModHost` implementation in `game/modding/` has been reviewed member by member.
 
 ## 12. Status (2026-10-08)
@@ -680,7 +708,7 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
 | Offer protocol, download, verification, consent rules, mod channel, lifecycle — both ends (§9) | **Built and tested** as a Godot-free library, **and connected to `game/net`** (§9.6) |
 | Godot bridge (`game/modding/`): draw replay, clip rectangles, pictures, sounds, `mod_load`, server sessions, consent prompt, `sv_mod_*` | **Built into the host and run in a window** (below) |
 | State a mod reads (local player, entities, match, screen) | **Wired** from the native game (`NetGame.WireModState`). The local player's speed was seen to follow the player; entity and match records are wired but no guest has read them yet |
-| Per-mod asset scope and pack mounting | Not started (MS-6) |
+| Per-mod asset scope and pack mounting | Library built and tested (§9.8); not connected to `ModLayer`, not seen in the game (MS-6) |
 | HTTP download of mod files | Deliberately not built (§9.7) |
 | Platforms other than Windows x64 | Not exercised |
 

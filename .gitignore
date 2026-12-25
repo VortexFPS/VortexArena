@@ -102,6 +102,7 @@ runs/
 *.pt
 *.ckpt
 *.vxpw
+!data/neural/policy.vxpw
 
 # Points the trainer at a built env host (va_neural/env.py, VX_NEURAL_HOST's file equivalent). Untracked for
 # the same reason as /override.cfg above: it holds a path that is true on one machine, and a machine-specific

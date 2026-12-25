@@ -33,6 +33,7 @@ public partial class PlayerModel : Node3D
     private int _skel;
 
     private PlayerAnimation _animation = null!;
+    private PlayerCorpse _corpse = null!;
 
     // 3.3: off-screen / distant pose-cull state (gated by cl_pose_cull at the call site). The notifier tracks
     // whether this model is on-screen; when culling is enabled we skip the interop pose PUSH for an off-screen
@@ -50,6 +51,9 @@ public partial class PlayerModel : Node3D
     // is in the same space as the posed bones (worldGodot[]); PushBones sets its local transform from the
     // resolved BoneWeapon. Null when the weapon bone is unresolved (the caller falls back to old behavior).
     private Node3D? _tagWeapon;
+    private static readonly Aabb StandingBounds = new(new Vector3(-32f, -8f, -32f), new Vector3(64f, 88f, 64f));
+    private static readonly Aabb LyingBounds = new(new Vector3(-110f, -90f, -110f), new Vector3(220f, 200f, 220f));
+    private bool _limp;
     private int _boneWeaponIndex; // 0-based index into the Skeleton3D bones (BoneWeapon - 1); -1 = unresolved
 
     /// <summary>The marker tracking the resolved weapon bone, or null when the bone is unresolved / not skeletal.
@@ -160,6 +164,7 @@ public partial class PlayerModel : Node3D
         _player = new PlayerSkeleton(_mgr, model, cfg);
 
         _animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0);
+        _corpse = new PlayerCorpse(_animation);
 
         // QW1: wire the weapon-tag marker once the poser knows the resolved weapon bone. BoneWeapon is a 1-based
         // bonenum (0 = unresolved); the Skeleton3D bones are 0-based in the SAME order, so the index is
@@ -185,13 +190,15 @@ public partial class PlayerModel : Node3D
         // generously (ducked..standing with margin so a mid-air or limb-extended player isn't culled early).
         // In a headless/smoke context (no viewport) the notifier never fires ScreenExited, so _onScreen stays
         // true and nothing is skipped; combined with cl_pose_cull defaulting OFF this is doubly safe.
-        var aabb = new Aabb(new Vector3(-32f, -8f, -32f), new Vector3(64f, 88f, 64f));
-        _visNotifier = new VisibleOnScreenNotifier3D { Name = "PoseCull", Aabb = aabb };
+        _visNotifier = new VisibleOnScreenNotifier3D { Name = "PoseCull", Aabb = StandingBounds };
         _visNotifier.ScreenEntered += () => { _onScreen = true; _forcePush = true; };
         _visNotifier.ScreenExited += () => { _onScreen = false; };
         _farPhase = (_farPhaseSeq++) & 1;
         AddChild(_visNotifier);
     }
+
+    /// <summary>A ragdoll moves this player, who may lie some way from their origin.</summary>
+    public bool Limp => _limp;
 
     /// <summary>
     /// Pose the skeleton for this frame from the entity's movement + view pitch. <paramref name="dt"/> advances
@@ -205,12 +212,16 @@ public partial class PlayerModel : Node3D
     /// default so existing callers (the <c>--skeleton-smoke</c> test) keep cull OFF and push every frame.
     /// </para>
     /// </summary>
+    /// <param name="ground">Finds the floor for the boots of walking players; flat ground without it.</param>
+    /// <param name="riding">The player stands on a moving lift or train (see <see cref="PlayerGait.Body"/>).</param>
+    /// <param name="ragdolls">What dead players fall on; they play their death clip without it.</param>
     /// <param name="hidden">The model is not drawn at all this frame (the caller hid the node: a player
     /// outside the server's view set, or the one the camera sits inside). Its clocks still advance, but the
     /// pose is neither synthesised nor sent - see the note where the push is decided.</param>
     public void Pose(Entity e, float dt, bool cullEnabled = false, bool isLocal = false,
         float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN,
-        bool hidden = false, float blendTime = 0.05f, float moveBlend = 0.11f)
+        bool hidden = false, float blendTime = 0.05f, float moveBlend = 0.11f,
+        bool proceduralLegs = true, GroundProbe? ground = null, bool riding = false, RagdollStage? ragdolls = null)
     {
         // Render the networked per-entity alpha (Cloaked / fades) when visible, before the skeletal early-out so
         // a non-skeletal static prop / streaming placeholder also fades. Skipped while hidden (PVS-culled or
@@ -221,9 +232,23 @@ public partial class PlayerModel : Node3D
         if (!Active) return;
 
         bool dead = e.DeadState is DeadFlag.Dying or DeadFlag.Dead || (e.Health <= 0f && e.MaxHealth > 0f);
+        bool limp;
+        using (FrameProfiler.Scope("cw.player.ragdoll"))
+            limp = _corpse.Advance(e, dead, dt, ragdolls);
+        if (limp != _limp)
+        {
+            _limp = limp;
+            // A body can slide or roll some way from where the player stood.
+            _visNotifier!.Aabb = limp ? LyingBounds : StandingBounds;
+            _forcePush = true;
+        }
+        bool last = _corpse.WantsLivePose; // the pose they died in, even if nobody is looking
         // Resolve the animation tracks even when culled so the next visible pose has current
         // clip times and transitions. Skip the skeleton build and upload when nothing is drawn.
-        var (lower, upper) = _animation.Pose(e, dead, FrozenHold, dt, serverNow, blendTime, moveBlend);
+        SkeletonAnim lower, upper;
+        using (FrameProfiler.Scope("cw.player.gait"))
+            (lower, upper) = _animation.Pose(e, dead && !last, FrozenHold, dt, serverNow, blendTime, moveBlend,
+                proceduralLegs, hidden ? null : ground, riding); // nobody sees where a hidden player's boots land
         bool doPush;
         if (hidden) doPush = false;
         else if (!cullEnabled || isLocal) doPush = true;
@@ -232,8 +257,16 @@ public partial class PlayerModel : Node3D
         else if (cullDistSq > 0f && distSqToView > cullDistSq) doPush = ((_frameTick & 1) == _farPhase);
         else doPush = true;
         _frameTick++;
-        if (!doPush)
+        if (!doPush && !last)
             return;
+        if (limp)
+        {
+            if (_corpse.Still(e) && !_forcePush) return;
+            using (FrameProfiler.Scope("cw.player.ragdoll"))
+                PushBones(_corpse.Bones(e));
+            _forcePush = false;
+            return;
+        }
 
         // Aim-bone pitch for the torso/arms. Remote players come through ClientEntityView, which renders the BODY
         // yaw-only (#50, e.Angles.X forced to 0) and parks the view pitch on the render-only ViewPitch field (#7)
@@ -241,12 +274,18 @@ public partial class PlayerModel : Node3D
         // never passed through that choke point, so its pitch still rides Angles.X and ViewPitch is 0; fall back to
         // Angles.X there. The two are never both non-zero, so this can't double-count.
         float aimPitch = e.ViewPitch != 0f ? e.ViewPitch : e.Angles.X;
+        // One O(N) pass for the model-space transforms of all bones, kept for the moment the player dies.
+        BoneMatrix[] pose = _corpse.Next(_boneCount >= 0 ? _boneCount : _boneCount = _skeleton.GetBoneCount());
         using (FrameProfiler.Scope("cw.player.pose"))
-            _player.FromAnimation(lower, upper, aimPitch, dead, _animation);
+        {
+            _player.FromAnimation(lower, upper, aimPitch, dead && !last, _animation);
+            _player.ComputeAllBoneAbs(pose);
+        }
+        _corpse.Keep(e);
 
         // Clear _forcePush only after a successful push, so a regain that lands on an off-screen-again frame
         // still pushes once it's actually drawn.
-        PushBones();
+        PushBones(pose);
         _forcePush = false;
     }
 
@@ -415,6 +454,9 @@ public partial class PlayerModel : Node3D
     private static readonly bool s_disableDirectSkinning =
         System.Environment.GetEnvironmentVariable("VORTEX_NO_DIRECT_SKINNING") == "1";
 
+    /// <summary>Whether the legs were placed by the procedural gait on the last pose, not by a clip.</summary>
+    internal bool LegsAreProcedural => _animation?.Gait is not null;
+
     /// <summary>Zero-interop read of the latest posed bone global transform in Skeleton3D space (used by
     /// <see cref="AttachedDamageEffects"/> so it never queries <c>Skeleton3D.GetBoneGlobalPose</c>).</summary>
     public bool TryGetBoneGlobalPose(int boneIndex, out Transform3D pose)
@@ -548,18 +590,15 @@ public partial class PlayerModel : Node3D
     private Transform3D[]? _bonePushed;
 
     /// <summary>Push each CPU bone's posed model-space transform directly to RenderingServer (or fallback Skeleton3D).</summary>
-    private void PushBones()
+    private void PushBones(ReadOnlySpan<BoneMatrix> absBones)
     {
         int n = _boneCount >= 0 ? _boneCount : (_boneCount = _skeleton.GetBoneCount());
         if (_worldGodot is null || _worldGodot.Length != n)
             _worldGodot = new Transform3D[n];
         Transform3D[] worldGodot = _worldGodot;
 
-        // Single O(N) topological forward pass for all bone model-space transforms (avoids O(N*depth)
-        // repeated ancestor chain walks inside GetBoneAbs), then direct algebraic Quake->Godot similarity
-        // transform M * W * M^-1 where M(x,y,z) = (x,z,-y) with 0 matrix multiplies!
-        Span<BoneMatrix> absBones = n <= 256 ? stackalloc BoneMatrix[n] : new BoneMatrix[n];
-        _player.ComputeAllBoneAbs(absBones);
+        // Direct algebraic Quake->Godot similarity transform M * W * M^-1 where M(x,y,z) = (x,z,-y), with no
+        // matrix multiplies.
         for (int i = 0; i < n; i++)
         {
             ref readonly BoneMatrix abs = ref absBones[i];

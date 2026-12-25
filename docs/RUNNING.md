@@ -175,6 +175,7 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
 | `--check-models` | Build every shipped `.md3`, list any that would draw nothing, and exit (0 = all fine). Works headless; `ci/ci.sh` runs it |
 | `--model <name>` | Open the player-model viewer on `models/player/<name>.iqm` |
+| `--model <name> --anim-lab <routine>` | Run a player model through a scripted movement routine on a gridded floor, seen from the side and the front, then quit: `run`, `walk`, `directions`, `turn`, `jump`, `hop`, `bunnyhop`, `crouch`, `terrain`, `switch` (changes guns standing, running and in a jump), `fight`, or the deaths: `die` (standing), `dierun` (running and strafing), `dieblast` (rockets and charged shots) and `dieplaces` (a ledge, a ramp, steps, a wall). `weapons` instead shows three guns at three distances, to judge `cl_player_weapon_scale` by. Add Godot's own `--write-movie out.avi --fixed-fps 60` to film it frame for frame, and `--anim-lab-csv <file>` to write the joint positions |
 | `--menu-script "<steps>"` | Press keys, click, change page and take pictures in the menu, then quit: `"wait 60; go settings/keys; press Down; shot keys.png"` (all steps: `game/MenuScript.cs`) |
 | `--menu-screen <id>` | Open a specific menu dialog for inspection (`settings:Audio`, `multiplayer`, `nexposee:Multiplayer:Create`, etc.) |
 

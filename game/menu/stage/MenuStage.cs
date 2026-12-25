@@ -675,7 +675,10 @@ public sealed partial class MenuStage : Node3D
         if (f.Weapon.Length > 0)
         {
             if (_assets.LoadModel($"models/weapons/{f.Weapon}.md3") is { } gun && pm.TagWeaponMarker is { } hand)
+            {
+                gun.Scale = Vector3.One * MenuState.Cvars.GetFloat("cl_player_weapon_scale");
                 hand.AddChild(gun);
+            }
         }
 
         foreach (MeshInstance3D mi in Meshes(pm))
@@ -699,7 +702,9 @@ public sealed partial class MenuStage : Node3D
     {
         bool still = f.Air || f.Action != 0 || body.Velocity != default;
         // Anyone caught mid-move stays caught; only a standing player is allowed to breathe.
-        pm.Pose(body, still && _clock > 0f ? 0f : dt, isLocal: true, serverNow: f.Action != 0 ? f.Time : float.NaN, blendTime: 0f);
+        // A step has to be walked into, so the frozen ones use the model's own clips.
+        pm.Pose(body, still && _clock > 0f ? 0f : dt, isLocal: true, serverNow: f.Action != 0 ? f.Time : float.NaN, blendTime: 0f,
+            proceduralLegs: !still);
     }
 
     // --------------------------------------------------------------------------------------------- effects

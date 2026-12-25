@@ -63,6 +63,7 @@ public sealed class ViewEntityRenderer
 
         // [W14a QW5] Remote weapon-switch render state (decoded from the wepent block onto the proxy Entity).
         public byte SwitchPhase;       // last seen WepPhase (0 ready, 1 = WS_RAISE, 2 = WS_DROP)
+        public float Scale = 1f;       // size the holder has in the hand, see PlayerAnimation.HeldWeaponScale
         public float SwitchOffset;     // [0,1] raise/lower lerp: 0 = fully raised (rest), 1 = fully lowered
 
         // [#36] Owner colormap last pushed onto the weapon's skin-shader instance uniforms (Base
@@ -76,6 +77,13 @@ public sealed class ViewEntityRenderer
     private static readonly StringName s_tagWeaponName = "tag_weapon";
 
     public ViewEntityRenderer(ClientWorld render) => _render = render;
+
+    // The bone pose IS the gun pose, apart from the size the fingers are fitted to as well.
+    private static void SeatInHand(Held h)
+    {
+        h.Scale = PlayerAnimation.HeldWeaponScale;
+        h.Holder.Transform = new Transform3D(Basis.FromScale(Vector3.One * h.Scale), Vector3.Zero);
+    }
 
     /// <summary>Use the actual attack. A late packet must never flash the replacement gun.</summary>
     public void Flash(in MuzzleFlashSource source)
@@ -124,6 +132,8 @@ public sealed class ViewEntityRenderer
             if (marker is not null && ReferenceEquals(h.AttachedTo, marker))
             {
                 // Already attached to this live hand marker — bone pose IS the gun pose; nothing to reparent.
+                if (h.Scale != PlayerAnimation.HeldWeaponScale)
+                    SeatInHand(h);
             }
             else
             {
@@ -134,7 +144,7 @@ public sealed class ViewEntityRenderer
                     if (h.Holder.GetParent() != marker)
                     {
                         h.Holder.Reparent(marker!, keepGlobalTransform: false);
-                        h.Holder.Transform = Transform3D.Identity; // the bone pose IS the gun pose
+                        SeatInHand(h);
                     }
                     h.AttachedTo = marker;
                     h.RestOffset = Vector3.Zero;

@@ -321,7 +321,7 @@ public class PlayerMotionTests
             e.Velocity = default;
             e.UpperAction = (byte)A.Taunt;
             e.AnimActionTime = 2;
-            var gesture = anim.Pose(e, false, false, 0.5f, 2.5f, blendTime: 0);
+            var gesture = anim.Pose(e, false, false, 0.5f, 2.5f, blendTime: 0, procedural: false);
             sk.FromAnimation(gesture.Lower, gesture.Upper, 0, false, anim);
             Vector3 released = sk.GetBoneAbs(wrist).Origin;
             sk.FromLayers(gesture.Lower, gesture.Upper, 0, false);

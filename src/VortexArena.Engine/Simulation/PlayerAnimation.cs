@@ -25,12 +25,25 @@ public sealed class PlayerAnimation
     private Vector3 _leanDriver;
     public float Compression { get; private set; }
     public Vector3 Lean { get; private set; }
+    /// <summary>The procedural legs, when they are what moves this player now.</summary>
+    public PlayerGait? Gait { get; private set; }
+    private readonly PlayerGait? _gait;
+    internal RagdollRig? RagdollRig { get; }
+    private readonly float[] _clipPhase = new float[(int)L.DuckJump + 1];
+    private float _standTime;
     internal int IdleFrame => _legClips[(int)L.Idle].FirstFrame;
     internal double Clock { get; private set; }
     internal double LastReset { get; private set; }
     internal float Support { get; private set; }
     internal WeaponGrip Grip { get; private set; }
+    /// <summary>Size of the guns players hold, against the size of their models. The hands close around that size;
+    /// whoever draws the gun has to scale it the same.</summary>
+    public static float HeldWeaponScale { get; set; } = 0.75f;
     internal float LowerWeapon { get; private set; }
+    /// <summary>How far the left hand has let go of the gun during a weapon change.</summary>
+    internal float FreeHand { get; private set; }
+    internal PlayerCarriage Carriage { get; } = new();
+    private bool _lowering;
     internal A Action { get; private set; }
     internal L Locomotion => _lastLoco;
     internal bool ChangingStride => _lower.Fading && Striding(_lastLoco);
@@ -40,15 +53,19 @@ public sealed class PlayerAnimation
 
     /// <summary>Shared exterior switch timing for rigged arms and the fallback mesh offset.</summary>
     public static float AdvanceWeaponDip(float current, byte phase, float dt) =>
-        Math.Clamp(current + (phase == 2 ? dt / 0.10f : -dt / 0.15f), 0f, 1f);
+        Math.Clamp(current + (phase == 2 ? dt / 0.17f : -dt / 0.24f), 0f, 1f);
 
     private void UpdateSupport(bool grip, float dt)
     {
         // Ease the hand off the weapon for authored gestures and back onto
         // the foregrip on recovery. A new life has no previous hand target.
-        float target = grip ? 1f : 0f;
-        Support = Clock == LastReset ? target
-            : float.Lerp(Support, target, 1f - MathF.Exp(-32f * dt));
+        // Weapons change in the right hand alone: the left one lets go as the
+        // old gun goes down and takes hold once the new one is nearly up.
+        bool change = Gait != null && LowerWeapon > (_lowering ? 0.02f : 0.42f);
+        float target = grip && !change ? 1f : 0f, follow = Clock == LastReset ? 1f : 1f - MathF.Exp(-(change ? 26f : 18f) * dt);
+        if (Gait == null && Clock != LastReset) follow = 1f - MathF.Exp(-32f * dt);
+        Support = float.Lerp(Support, target, follow);
+        FreeHand = float.Lerp(FreeHand, change ? 1f : 0f, follow);
     }
 
     private static bool Striding(L l) => l is >= L.Run and <= L.BackRight
@@ -155,7 +172,31 @@ public sealed class PlayerAnimation
                 pairs[j] = new(m.Transform(bones[left].Translate), m.Transform(bones[right].Translate));
             }
             _footprints[i] = pairs;
+            // Where in the clip the left boot is highest, from the first harmonic of the height difference.
+            float x = 0f, y = 0f;
+            for (int j = 0; j < pairs.Length; j++)
+            {
+                var (s, c) = MathF.SinCos(MathF.Tau * j / pairs.Length);
+                x += (pairs[j].Left.Z - pairs[j].Right.Z) * c;
+                y += (pairs[j].Left.Z - pairs[j].Right.Z) * s;
+            }
+            _clipPhase[i] = MathF.Atan2(y, x) / MathF.Tau;
         }
+    }
+
+    // Keep the clip of a run in step with the procedural legs, so the shoulders swing against the right hip. The
+    // clip only ever plays forward: it hurries or waits instead of jumping.
+    private float FollowGait(PlayerGait gait, L loco, float dt)
+    {
+        var clip = _legClips[(int)loco];
+        float cycle = clip.FrameCount / clip.Fps;
+        float now = loco == _lastLoco ? _legsTime / cycle : 0f;
+        const float leftHighest = 0.55f;
+        float gap = gait.Phase - leftHighest + _clipPhase[(int)loco] - now;
+        gap -= MathF.Floor(gap);
+        if (loco != _lastLoco) return gap * cycle;
+        if (gap > 0.5f) gap -= 1f;
+        return _legsTime + MathF.Max(0f, gait.Rate * dt + gap * (1f - MathF.Exp(-10f * dt))) * cycle;
     }
 
     private float EnterStride(L loco, float dt, float blend)
@@ -268,22 +309,37 @@ public sealed class PlayerAnimation
     /// <summary>Advance both tracks. Consume the layers before the next call, as
     /// interrupted transitions reuse the player's pose buffers.</summary>
     public (SkeletonAnim Lower, SkeletonAnim Upper) Pose(Entity e, bool dead, bool frozen,
-        float dt, float serverNow, float blendTime = 0.05f, float moveBlend = 0.11f)
+        float dt, float serverNow, float blendTime = 0.05f, float moveBlend = 0.11f,
+        bool procedural = true, GroundProbe? ground = null, bool riding = false)
     {
         dt = MathF.Max(0f, dt);
         bool clone = !dead && e.ClassName == PlayerBody.ClassName;
         L loco = dead ? L.Dead : frozen ? L.Idle
             : clone ? (L)System.Math.Clamp((int)e.Frame, (int)L.Idle, (int)L.DuckJump)
             : LocomotionBlend.SelectLegsDirectional(e.Velocity, e.Angles, e.OnGround, e.IsDucked, false);
+        Gait = procedural && !dead && !frozen && !clone ? _gait : null;
+        // Legs and trunk make the jump themselves. The arms keep the hold they had: the jump clips lift the gun
+        // in front of the face.
+        if (Gait != null && loco is L.Jump or L.DuckJump)
+        {
+            var (rest, jump) = e.IsDucked ? (L.DuckIdle, L.DuckJump) : (L.Idle, L.Jump);
+            loco = _lastLoco >= rest && _lastLoco < jump ? _lastLoco : rest;
+        }
         // Changing crouch in midair changes the clip but does not restart the jump.
         bool sameJump = (loco is L.Jump or L.DuckJump) && (_lastLoco is L.Jump or L.DuckJump);
         UpdateMotion(e, dt, dead || frozen || clone || _lastLoco == L.Dead, blendTime > 0);
         float rate = StrideRate(loco, e.Velocity, blendTime > 0 && moveBlend > 0 ? dt : 0);
+        if (Gait != null)
+            Gait.Advance(new(e.Origin, e.Velocity, e.Angles.Y * (MathF.PI / 180f), e.OnGround, e.IsDucked, riding), dt, ground);
+        else
+            _gait?.Reset();
         if (clone || frozen)
         {
             _legsTime = 0;
             _stanceWeight = 0;
         }
+        else if (Gait != null && Striding(loco) && _footprints[(int)loco] != null && _legClips[(int)loco].Fps > 0)
+            _legsTime = FollowGait(Gait, loco, dt);
         else if (loco == _lastLoco || sameJump)
             _legsTime += dt * rate;
         else if (Striding(loco) && _lastLoco >= L.Idle)
@@ -295,12 +351,13 @@ public sealed class PlayerAnimation
         Clock += dt;
         if (blendTime <= 0 || moveBlend <= 0 || dead || _lastLoco == (L)(-1))
             LastReset = Clock;
-        float grounded = loco is >= L.Run and <= L.BackRight && !clone ? 1f : 0f;
+        float grounded = loco is >= L.Run and <= L.BackRight && e.OnGround && !clone ? 1f : 0f;
         GroundStride = LastReset == Clock ? grounded
             : float.Lerp(GroundStride, grounded, 1f - MathF.Exp(-20f * dt));
-        Grip = dead || clone || frozen ? default : WeaponGrip.For(e);
+        Grip = dead || clone || frozen ? default : WeaponGrip.For(e, HeldWeaponScale);
         // Match the exterior drop/raise timing. Keep advancing off screen.
         LowerWeapon = Grip == default ? 0f : AdvanceWeaponDip(LowerWeapon, e.WepPhase, dt);
+        _lowering = e.WepPhase == 2;
         Action = A.None;
         _lastLoco = loco;
 
@@ -311,11 +368,25 @@ public sealed class PlayerAnimation
         (SkeletonAnim, SkeletonAnim) Whole(FrameGroup clip, float time, bool timed = false)
             => (Sample(_lower, clip, time, timed), Sample(_upper, clip, time, timed));
 
+        // Procedural legs only need a stance to start from, not a run cycle.
+        SkeletonAnim Legs(FrameGroup clip) => Gait == null ? Sample(_lower, clip, _legsTime)
+            : _lower.Sample(_legClips[(int)(e.IsDucked ? L.DuckIdle : L.Idle)], _standTime, dt, blendTime, moveBlend);
+
+        _standTime += dt;
         A action = (A)e.UpperAction;
         float phase = clone ? e.AnimActionTime : serverNow - e.AnimActionTime;
+        if (Gait != null)
+        {
+            Carriage.Advance(Gait.Drive, Gait.Posture.ArmLag, action is A.Shoot or A.Melee && phase is >= 0f and < 0.2f,
+                LowerWeapon, (uint)e.Index + 1u, dt);
+            // Nobody needs two arms to draw a gun; the change of weapons is made above.
+            if (action == A.Draw && Grip != default) action = A.None;
+        }
+        else
+            Carriage.Reset();
         if (dead)
         {
-            Support = 0f;
+            Support = FreeHand = 0f;
             // Death is one full-body state. Missing action data (e.g. a local demo) uses the local clock.
             bool timed = (action is A.Die1 or A.Die2) && float.IsFinite(phase);
             FrameGroup death = _actionClips[(int)(action == A.Die2 ? A.Die2 : A.Die1)] with { Loop = false };
@@ -339,11 +410,11 @@ public sealed class PlayerAnimation
                 if (loco == L.Idle || (!_splitBody && loco < L.DuckIdle))
                     return Whole(upper, phase, timed: true);
                 if (_splitBody)
-                    return (Sample(_lower, legs, _legsTime), Sample(_upper, upper, phase, timed: true));
+                    return (Legs(legs), Sample(_upper, upper, phase, timed: true));
             }
         }
         UpdateSupport(!clone && !frozen, dt);
-        return Whole(legs, _legsTime);
+        return (Legs(legs), Sample(_upper, legs, _legsTime));
     }
 
     // The Base animdecide FIXED-INDEX player animation registry (common/animdecide.qh REGISTER_ANIMATION
@@ -449,6 +520,11 @@ public sealed class PlayerAnimation
         _legClips[(int)L.DuckJump] = Pick(Slot.DuckJump, Slot.Jump, "duckjump", "jump");
 
         FindFootprints(iqm);
+        if (splitBody && PlayerLegRig.For(iqm, idle, duckidle, duckwalk) is { } rig)
+        {
+            _gait = new PlayerGait(rig);
+            RagdollRig = RagdollRig.For(iqm, rig, idle.FirstFrame);
+        }
 
         // animfixfps uses the model's actual duration. The ANIM_VEC rates are only defaults.
         _actionClips[(int)A.Draw] = Pick(Slot.Draw, Slot.Draw, "draw", "raise");

@@ -45,6 +45,9 @@ public partial class Shell : Node
     /// <summary>If set at boot (CLI <c>--model &lt;name&gt;</c>), skip the menu and open the no-net player-model
     /// viewer on that hero model (windowed visual-QA capture; <c>tools/visual-qa.sh</c> drives the sweep).</summary>
     public string? BootModel { get; set; }
+    /// <summary><c>--anim-lab &lt;routine&gt;</c>: run <see cref="BootModel"/> through a scripted movement routine.</summary>
+    public string? BootAnimLab { get; set; }
+    public string? AnimLabCsv { get; set; }
 
     /// <summary>CLI <c>--check-models</c>: build every shipped .md3, report any that draw nothing, and exit.</summary>
     public bool CheckModels { get; set; }
@@ -553,6 +556,8 @@ public partial class Shell : Node
             // Game / --host use, just unattended + bot-free). The old no-net GameDemo path is gone; one entry
             // path now, so a test/capture run exercises exactly what real play does.
             StartListenServer(new MatchConfig { Map = BootMap!, Gametype = BootGametype, BotCount = 0 });
+        else if (!string.IsNullOrWhiteSpace(BootAnimLab))
+            StartAnimLab(BootAnimLab!);                     // --anim-lab: scripted movement on a grid (animation QA)
         else if (!string.IsNullOrWhiteSpace(BootModel))
             StartModelViewer(BootModel!);                   // --model: no-net player-model viewer (visual QA)
         else if (CheckModels)
@@ -1050,6 +1055,24 @@ public partial class Shell : Node
 
         // The viewer builds synchronously in _Ready; just reveal the stage (mouse stays free — there's no
         // gameplay to capture the pointer for).
+        _menu.Visible = false;
+        _paused = false;
+        SetTreePaused(false);
+        MouseCapture.SetWantCapture(false);
+    }
+
+    /// <summary>Open the no-net <see cref="AnimLab"/> (CLI <c>--model &lt;name&gt; --anim-lab &lt;routine&gt;</c>).</summary>
+    private void StartAnimLab(string routine)
+    {
+        TeardownGame();
+        AddChild(new AnimLab
+        {
+            Name = "AnimLab",
+            ModelName = string.IsNullOrWhiteSpace(BootModel) ? "erebus" : BootModel!,
+            Routine = routine,
+            CsvPath = AnimLabCsv,
+            SharedVfs = MenuState.Vfs,
+        });
         _menu.Visible = false;
         _paused = false;
         SetTreePaused(false);

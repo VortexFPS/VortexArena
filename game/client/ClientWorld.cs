@@ -116,6 +116,8 @@ public partial class ClientWorld : Node3D
 
     /// <summary>Per-player skeletal models (IQM + CPU upper/lower split + view-pitch aim), driven each frame.</summary>
     private readonly Dictionary<int, PlayerModel> _playerModels = new();
+    private readonly PlayerGround _playerGround = new();
+    private readonly RagdollStage _ragdolls = new() { Platform = PlayerGround.Under };
 
     private int _chaseBodyId;
     private float _chaseBodyAlpha = 1f;
@@ -1357,9 +1359,17 @@ public partial class ClientWorld : Node3D
     internal Func<string, int, string?>? DamageModelSpecies { get; set; }
     internal Func<int, bool?>? DamageSpawnParity { get; set; }
 
-    internal void OnAttachedDamage(VortexArena.Net.AttachedDamageWire hit) => _attachedDamage.Queue(hit);
+    internal void OnAttachedDamage(VortexArena.Net.AttachedDamageWire hit)
+    {
+        _attachedDamage.Queue(hit);
+        _ragdolls.Hit(hit.TargetId, hit.HitOffset); // where a player who dies of it was struck
+    }
     internal bool HasAttachedDamage(int id) => _attachedDamage.HasTarget(id);
-    internal void ClearAttachedDamage() => _attachedDamage.Clear();
+    internal void ClearAttachedDamage()
+    {
+        _attachedDamage.Clear();
+        _ragdolls.Clear();
+    }
 
     internal bool TryGetDamageTarget(int id, out Entity owner, out Node3D root)
     {
@@ -1498,6 +1508,13 @@ public partial class ClientWorld : Node3D
         float serverNow = ServerTimeProvider?.Invoke() ?? float.NaN;
         float blendTime = CvarF("cl_nolerp", 0f) != 0f ? 0f : CvarF("cl_lerpanim_maxdelta_framegroups", 0.05f);
         float moveBlend = Mathf.Clamp(CvarF("cl_player_locomotion_blend", 0.11f), 0f, 0.3f);
+        bool proceduralLegs = CvarF("cl_player_procedural_motion", 1f) != 0f;
+        PlayerAnimation.HeldWeaponScale = Mathf.Clamp(CvarF("cl_player_weapon_scale", 0.75f), 0.4f, 1.5f);
+        _playerGround.NextFrame(dtAnim);
+        _ragdolls.Trace ??= TraceRagdoll;
+        _ragdolls.Submerged ??= at => Effects.WorldTrace is { } water && (water.PointContents(at) & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
+        _ragdolls.Most = CvarF("cl_ragdoll", 1f) != 0f && Effects.WorldTrace != null ? Mathf.Clamp((int)CvarF("cl_ragdoll_max", 8f), 0, 32) : 0;
+        _ragdolls.NextFrame(dtAnim);
         Godot.Vector3 viewG = ListenerPos();
         using (FrameProfiler.Scope("cw.players"))
         foreach (PlayerModel pm in _playerModels.Values)
@@ -1513,11 +1530,12 @@ public partial class ClientWorld : Node3D
                 EntityNode? en = null;
                 bool pvsVisible = isLocal || !_entityNodes.TryGetValue(e.Index, out en) || en.EffectiveVisible;
                 bool frustumHidden = !isLocal && playerFrustumCull && en is not null
-                    && CameraFrustumCache.SphereOutsideGodot(en.CachedTransform.Origin + new Godot.Vector3(0f, 24f, 0f), 96f);
+                    && CameraFrustumCache.SphereOutsideGodot(en.CachedTransform.Origin + new Godot.Vector3(0f, 24f, 0f), pm.Limp ? 144f : 96f);
                 float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                 pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
-                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow,
-                    hidden: !wantVisible || !pvsVisible || frustumHidden, blendTime: blendTime, moveBlend: moveBlend);
+                bool hidden = !wantVisible || !pvsVisible || frustumHidden;
+                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden, blendTime, moveBlend,
+                    proceduralLegs, _playerGround.Probe, proceduralLegs && !hidden && _playerGround.Rides(e), _ragdolls);
                 _cosmetics.Drive(e, pm);
             }
         }
@@ -1538,7 +1556,7 @@ public partial class ClientWorld : Node3D
                     if (e.Index == _viewedFirstPersonNetId || _graceHidden.Contains(e.Index)
                         || !_csqc.TryGetValue(e.Index, out var state) || !state.IsPlayerModel) continue;
                     // Include the head, extended limbs and the held model in the broad phase.
-                    var zone = WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), new NVec3(48, 48, 52));
+                    var zone = WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), PlayerReach(e));
                     if (zone is null) continue;
                     var halves = _warpModels.Draw(this, CsqcModelEffects.GetCachedMeshes(state.Effects, node), zone.Transform);
                     if (halves.Count == 0) continue;
@@ -1592,6 +1610,18 @@ public partial class ClientWorld : Node3D
         PortoPreview.TickFrame(delta);
         HookRope.TickFrame(delta);
         _frustumProbe.TickFrame(delta);
+    }
+
+    // Head, stretched limbs and the held gun included. A ragdoll may lie some way from where the player died.
+    private NVec3 PlayerReach(Entity e)
+        => _playerModels.TryGetValue(e.Index, out PlayerModel? pm) && pm.Limp ? new NVec3(96, 96, 72) : new NVec3(48, 48, 52);
+
+    // Ragdolls fall on the static map alone. Its tracer sees no players and takes no lock, so a pile of bodies stays cheap.
+    private RagdollHit TraceRagdoll(NVec3 from, NVec3 to, out NVec3 point, out NVec3 normal)
+    {
+        TraceResult hit = Effects.WorldTrace!.Trace(from, NVec3.Zero, NVec3.Zero, to, MoveFilter.WorldOnly, null);
+        (point, normal) = (hit.EndPos, hit.PlaneNormal);
+        return hit.StartSolid ? RagdollHit.Inside : hit.Fraction < 1f ? RagdollHit.Surface : RagdollHit.Clear;
     }
 
     private void DriveChaseBodyAlpha(float delta)
@@ -1715,7 +1745,7 @@ public partial class ClientWorld : Node3D
             // A straddling player's other half can be visible even if their origin is outside the PVS.
             if (!pvsVis && _csqc.TryGetValue(e.Index, out var state) && state.IsPlayerModel
                 && (MapWarpzones ?? WarpzoneTrace.AmbientManager) is { } zones
-                && WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), new NVec3(48, 48, 52)) != null)
+                && WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), PlayerReach(e)) != null)
                 pvsVis = true;
             node.SetPvsVisible(pvsVis && !firstPerson);
 

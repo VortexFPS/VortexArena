@@ -107,7 +107,13 @@ public sealed class WasmModSandbox : IDisposable
     private readonly object _engineLock = new();
     private bool _disposed;
     private bool _inGuest;
-    private int _logLinesThisCall;
+    private int _logLinesThisCall, _textureCreatesThisCall, _pcmPushesThisCall;
+
+    // What the guest has made the host hold for it, so that it can be handed back when the guest stops
+    // for any reason - including a failed start, after which nobody else knows these ids.
+    private readonly Dictionary<int, int> _textureBytes = new();   // id -> width * height * 4
+    private int _boundTexture;
+    private bool _capturingInput;
 
     private Memory _memory = null!;
     private Action? _initialize, _init, _shutdown;
@@ -313,6 +319,7 @@ public sealed class WasmModSandbox : IDisposable
             if (_disposed) return;
             _disposed = true;
         }
+        ReleaseHostResources();
         _watchdog.Dispose();
         _store.Dispose();
         _linker.Dispose();
@@ -490,6 +497,14 @@ public sealed class WasmModSandbox : IDisposable
         ["text_width"] = "(i32,f32,i32,i32)->f32",
         ["time_now"] = "()->f64",
         ["send_to_server"] = "(i32,i32)->i32",
+        ["texture_create"] = "(i32,i32)->i32",
+        ["texture_update"] = "(i32,i32,i32)->i32",
+        ["texture_destroy"] = "(i32)",
+        ["viewmodel_screen_bind"] = "(i32,i32)",
+        ["data_read"] = "(i32,i32,i32,i32)->i32",
+        ["data_list"] = "(i32,i32,i32,i32)->i32",
+        ["input_capture"] = "(i32)",
+        ["audio_pcm_push"] = "(i32,i32,i32,i32)->i32",
     };
 
     private void DefineVortexImports()
@@ -536,6 +551,104 @@ public sealed class WasmModSandbox : IDisposable
 
         _linker.DefineFunction(m, "send_to_server", (Caller caller, int ptr, int len) =>
             _host.SendToServer(GuestBytes(caller, ptr, len, Limits.MaxCommandBytes)) ? 1 : 0);
+
+        // For the imports below, a pointer range outside guest memory is a violation as everywhere else,
+        // but a wrong size or an id the guest does not hold is an answer (0), not a fault.
+
+        _linker.DefineFunction(m, "texture_create", (Caller _, int width, int height) => CreateTexture(width, height));
+
+        _linker.DefineFunction(m, "texture_update", (Caller caller, int id, int ptr, int len) =>
+        {
+            ReadOnlySpan<byte> pixels = GuestBytes(caller, ptr, len, int.MaxValue);
+            if (!_textureBytes.TryGetValue(id, out int expected) || pixels.Length != expected) return 0;
+            return _host.UpdateDynamicTexture(id, pixels) ? 1 : 0;
+        });
+
+        _linker.DefineFunction(m, "texture_destroy", (Caller _, int id) =>
+        {
+            if (!_textureBytes.Remove(id)) return;
+            if (_boundTexture == id) BindViewmodelScreen(0, 0);
+            _host.DestroyDynamicTexture(id);
+        });
+
+        _linker.DefineFunction(m, "viewmodel_screen_bind", (Caller _, int id, int slot) =>
+        {
+            if (id == 0) BindViewmodelScreen(0, 0);
+            else if (_textureBytes.ContainsKey(id) && slot is >= 0 and < ModAbi.ViewmodelScreenSlots) BindViewmodelScreen(id, slot);
+        });
+
+        _linker.DefineFunction(m, "data_read", (Caller caller, int pathPtr, int pathLen, int outPtr, int capacity) =>
+        {
+            string path = GuestString(caller, pathPtr, pathLen);
+            return Math.Max(-1, _host.ReadModData(path, DataDestination(caller, outPtr, capacity)));
+        });
+
+        _linker.DefineFunction(m, "data_list", (Caller caller, int prefixPtr, int prefixLen, int outPtr, int capacity) =>
+        {
+            string prefix = GuestString(caller, prefixPtr, prefixLen);
+            return Math.Max(-1, _host.ListModData(prefix, DataDestination(caller, outPtr, capacity)));
+        });
+
+        _linker.DefineFunction(m, "input_capture", (Caller _, int flags) =>
+        {
+            flags &= (int)ModInputCapture.All;
+            _capturingInput = flags != 0;
+            _host.SetInputCapture(flags);
+        });
+
+        _linker.DefineFunction(m, "audio_pcm_push", (Caller caller, int channel, int sampleRate, int ptr, int len) =>
+        {
+            ReadOnlySpan<byte> pcm = GuestBytes(caller, ptr, len, int.MaxValue);
+            if (channel is < 0 or >= ModAbi.PcmChannels) return 0;
+            if (sampleRate is < ModAbi.MinPcmSampleRate or > ModAbi.MaxPcmSampleRate) return 0;
+            if (pcm.IsEmpty || (pcm.Length & 1) != 0 || pcm.Length > Limits.MaxPcmPushBytes) return 0;
+            if (_pcmPushesThisCall++ >= Limits.MaxPcmPushesPerCall) return 0;
+            return _host.PushAudioPcm(channel, sampleRate, pcm) ? 1 : 0;
+        });
+    }
+
+    private int CreateTexture(int width, int height)
+    {
+        if (width < 1 || height < 1 || width > Limits.MaxDynamicTextureDim || height > Limits.MaxDynamicTextureDim) return 0;
+        long bytes = (long)width * height * 4;
+        if (bytes > Limits.MaxDynamicTextureBytes || _textureBytes.Count >= Limits.MaxDynamicTextures) return 0;
+        if (_textureCreatesThisCall >= Limits.MaxTextureCreatesPerCall) return 0;
+        _textureCreatesThisCall++;
+
+        int id = _host.CreateDynamicTexture(width, height);
+        if (id <= 0) return 0;
+        _textureBytes[id] = (int)bytes;
+        return id;
+    }
+
+    private void BindViewmodelScreen(int id, int slot)
+    {
+        if (id == 0 && _boundTexture == 0) return;
+        _boundTexture = id;
+        _host.BindViewmodelScreenTexture(id, slot);
+    }
+
+    /// <summary>The guest's output buffer, cut to what one call may copy. All of it must be the guest's own memory.</summary>
+    private Span<byte> DataDestination(Caller caller, int ptr, int capacity)
+    {
+        Span<byte> destination = GuestBytes(caller, ptr, capacity, int.MaxValue);
+        return destination.Length > Limits.MaxDataReadBytes ? destination[..Limits.MaxDataReadBytes] : destination;
+    }
+
+    /// <summary>
+    /// Gives back everything the guest had the host hold: its input capture first, because a mod that has
+    /// stopped must not keep the player's keys. Safe to call more than once.
+    /// </summary>
+    private void ReleaseHostResources()
+    {
+        if (_capturingInput)
+        {
+            _capturingInput = false;
+            _host.SetInputCapture(0);
+        }
+        BindViewmodelScreen(0, 0);
+        foreach (int id in _textureBytes.Keys) _host.DestroyDynamicTexture(id);
+        _textureBytes.Clear();
     }
 
     private void Instantiate()
@@ -561,7 +674,7 @@ public sealed class WasmModSandbox : IDisposable
         if (_disposed || State == ModSandboxState.Disabled) return false;
         if (_inGuest) throw new InvalidOperationException("the sandbox was re-entered from inside a host import");
 
-        _logLinesThisCall = 0;
+        _logLinesThisCall = _textureCreatesThisCall = _pcmPushesThisCall = 0;
         _inGuest = true;
         try
         {
@@ -590,6 +703,7 @@ public sealed class WasmModSandbox : IDisposable
         if (State == ModSandboxState.Disabled) return;
         State = ModSandboxState.Disabled;
         DisabledReason = reason;
+        ReleaseHostResources();
     }
 
     private static string Describe(Exception e)

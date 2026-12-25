@@ -5,7 +5,7 @@ using VortexArena.Game.Hud;
 
 namespace VortexArena.Game.Modding;
 
-internal enum ModDrawKind : byte { Rect, Pic, Text, SetClip, ResetClip }
+internal enum ModDrawKind : byte { Rect, Pic, Text, SetClip, ResetClip, SubPic, Line }
 
 /// <summary>One recorded draw command of a mod, in the mod's virtual 2D coordinates.</summary>
 internal struct ModDrawOp
@@ -15,7 +15,12 @@ internal struct ModDrawOp
     public Color Color;
     public Texture2D? Texture;
     public string? Text;
+    /// <summary>Text size, or the thickness of a line.</summary>
     public float Size;
+    /// <summary>SubPic: the part of the texture to draw, 0 to 1 across it. A negative size mirrors.</summary>
+    public Rect2 Source;
+    /// <summary>Line: the far end; the near one is <see cref="Rect"/>'s position.</summary>
+    public Vector2 To;
 }
 
 /// <summary>
@@ -91,6 +96,16 @@ public partial class ModDrawSegment : Control
                     break;
                 case ModDrawKind.Pic when op.Texture is not null:
                     if (op.Rect.HasArea()) DrawTextureRect(op.Texture, op.Rect, false, op.Color);
+                    break;
+                case ModDrawKind.SubPic when op.Texture is not null:
+                    if (op.Rect.HasArea() && op.Source.Size.X != 0f && op.Source.Size.Y != 0f)
+                    {
+                        Vector2 pixels = op.Texture.GetSize();
+                        DrawTextureRectRegion(op.Texture, op.Rect, new Rect2(op.Source.Position * pixels, op.Source.Size * pixels), op.Color);
+                    }
+                    break;
+                case ModDrawKind.Line:
+                    DrawLine(op.Rect.Position, op.To, op.Color, op.Size);
                     break;
                 case ModDrawKind.Text when op.Text is not null:
                 {

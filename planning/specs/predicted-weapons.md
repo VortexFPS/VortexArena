@@ -343,6 +343,21 @@ The predictor and the anchors each get a `Prof.Sample` scope registered in
 `FrameProfiler.TopLevelNodeScopes`, and `./vx perf-smoke` runs before each merge. Prediction runs once per
 command and re-runs only after a mismatch. It must not allocate memory in steady play.
 
+**Measured 2026-12-25** on a shared 6-core Linux host with no screen, Debug build, before the owner's playtest:
+
+- Server, stormkeep with 8 players: 0.34 to 0.45 ms per tick with this work, 0.35 to 0.43 ms before it, idle or
+  firing. The runs overlap, so no slowdown is visible.
+- Client, 5 bots at 60 ms round trip: weapon prediction takes at most 0.1 ms per frame.
+- A command that fires bullets allocates nothing. Holding the secondary button allocates 104 bytes per command with
+  the Blaster and 64 with the Devastator. Every fired projectile costs one new entity, about 3.6 KB.
+- Machine Gun at 5 bots, 100 ms round trip, three runs: 93 predicted hits, 85 confirmed, 8 taken back. One correction
+  in total. It concerned the bullet count only, so the shots themselves agreed.
+- Electro at moving bots, 100 ms, close range: 3 of 6 predicted projectile hits were taken back (section 7 does not cover
+  projectiles).
+
+Not measured: a release export (this host cannot make one), a real display, and `./vx perf-smoke`, which reports
+success without measuring when the map atelier is missing, as it is here.
+
 ### 11.4 Main risks
 
 - **Per-command weapons change feel slightly.** Shots leave at the exact click instead of the next tick.

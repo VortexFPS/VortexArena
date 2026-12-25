@@ -447,7 +447,8 @@ public sealed partial class BotBrain
             if (features is not null
                 && (features.TryFind(sample, MapFeatureKind.Hurt, out _)
                     || features.TryFind(floorTr.EndPos, MapFeatureKind.Hurt, out _)
-                    || features.TryFind(new Vector3(sample.X, sample.Y, sampleZ + mins.Z + 8f), MapFeatureKind.Hurt, out _)))
+                    || features.TryFind(new Vector3(sample.X, sample.Y, sampleZ + mins.Z + 8f), MapFeatureKind.Hurt, out _)
+                    || features.SweptHullOverlapsHurt(lastSafeFloor, floorTr.EndPos, mins, maxs)))
             {
                 return false;
             }
@@ -473,12 +474,14 @@ public sealed partial class BotBrain
             return false;
 
         // Open-air runoff ledge guard (+24 qu past probeDist): if nothing blocks the space past probeDist,
-        // verify there is no immediate ledge drop-off, void, lava, or trigger_hurt right beyond the nudge.
+        // verify there is no immediate ledge drop-off, void, lava, or trigger_hurt hull overlap right beyond the nudge.
         Vector3 runoffProbe = lastSafeFloor + dir * 24f;
         TraceResult runoffHoriz = Api.Trace.Trace(lastSafeFloor + new Vector3(0f, 0f, 8f), Vector3.Zero, Vector3.Zero,
             runoffProbe + new Vector3(0f, 0f, 8f), MoveFilter.NoMonsters, bot);
         if (!runoffHoriz.StartSolid && !runoffHoriz.AllSolid && runoffHoriz.Fraction >= 0.99f)
         {
+            if (features is not null && features.SweptHullOverlapsHurt(lastSafeFloor, runoffProbe, mins, maxs))
+                return false;
             if (NeuralObservation.IsProjectedLandingHazardous(lastSafeFloor, runoffProbe, field, features))
                 return false;
             TraceResult runoffDown = Api.Trace.Trace(runoffProbe + new Vector3(0f, 0f, 8f), Vector3.Zero, Vector3.Zero,
@@ -487,6 +490,12 @@ public sealed partial class BotBrain
                 || MathF.Abs(runoffDown.EndPos.Z + NavDistanceField.OriginAboveFloor - lastSafeFloor.Z) > BotNavigation.JumpStepHeight)
             {
                 return false;
+            }
+            if (features is not null)
+            {
+                Vector3 runoffSettled = new(runoffProbe.X, runoffProbe.Y, runoffDown.EndPos.Z + NavDistanceField.OriginAboveFloor);
+                if (features.SweptHullOverlapsHurt(lastSafeFloor, runoffSettled, mins, maxs))
+                    return false;
             }
         }
 

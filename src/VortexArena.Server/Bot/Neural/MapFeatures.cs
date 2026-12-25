@@ -498,4 +498,37 @@ public sealed class MapFeatures
         found = default;
         return false;
     }
+
+    /// <summary>
+    /// Returns true if the world AABB [<paramref name="boxMins"/>, <paramref name="boxMaxs"/>] overlaps any
+    /// <see cref="MapFeatureKind.Hurt"/> volume (matching <c>TriggerTouch</c> bounding-box overlap semantics,
+    /// including overhead hurt triggers that intersect the upper standing hull 40–50 qu above floor).
+    /// </summary>
+    public bool OverlapsHurtBox(Vector3 boxMins, Vector3 boxMaxs)
+    {
+        // Match TriggerTouch.Run's 1-qu DP areagrid expansion (SV_LinkEdict_TouchAreaGrid).
+        for (int i = 0; i < _features.Count; i++)
+        {
+            MapFeature f = _features[i];
+            if (f.Kind != MapFeatureKind.Hurt) continue;
+            if (boxMins.X - 1f <= f.Maxs.X && boxMaxs.X + 1f >= f.Mins.X
+                && boxMins.Y - 1f <= f.Maxs.Y && boxMaxs.Y + 1f >= f.Mins.Y
+                && boxMins.Z - 1f <= f.Maxs.Z && boxMaxs.Z + 1f >= f.Mins.Z)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true if a hull [<paramref name="hullMins"/>, <paramref name="hullMaxs"/>] swept linearly from
+    /// <paramref name="from"/> to <paramref name="to"/> overlaps any <see cref="MapFeatureKind.Hurt"/> volume.
+    /// </summary>
+    public bool SweptHullOverlapsHurt(Vector3 from, Vector3 to, Vector3 hullMins, Vector3 hullMaxs)
+    {
+        Vector3 boxMins = Vector3.Min(from, to) + hullMins;
+        Vector3 boxMaxs = Vector3.Max(from, to) + hullMaxs;
+        return OverlapsHurtBox(boxMins, boxMaxs);
+    }
 }

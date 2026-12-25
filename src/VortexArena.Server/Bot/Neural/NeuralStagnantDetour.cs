@@ -412,14 +412,23 @@ public sealed class NeuralStagnantDetour
                 {
                     return false;
                 }
-                if (features is not null && features.TryFind(p, MapFeatureKind.Hurt, out _))
+                if (features is not null
+                    && (features.TryFind(p, MapFeatureKind.Hurt, out _)
+                        || features.OverlapsHurtBox(p + mins, p + maxs)))
                     return false;
             }
+            if (features is not null && features.SweptHullOverlapsHurt(origin, candPos, mins, maxs))
+                return false;
             return true;
         }
 
         Vector3 start = origin + new Vector3(0f, 0f, 8f);
         Vector3 end = new(candPos.X, candPos.Y, MathF.Max(origin.Z, candPos.Z) + 8f);
+
+        if (features is not null
+            && (features.SweptHullOverlapsHurt(origin, candPos, mins, maxs)
+                || features.SweptHullOverlapsHurt(start, end, mins, maxs)))
+            return false;
 
         // Require a clean, unobstructed full-hull sweep (>= 0.999f) so detours never clip walls or corners.
         TraceResult sweep = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, bot);
@@ -471,7 +480,8 @@ public sealed class NeuralStagnantDetour
             if (features is not null
                 && (features.TryFind(c, MapFeatureKind.Hurt, out _)
                     || features.TryFind(floorTr.EndPos, MapFeatureKind.Hurt, out _)
-                    || features.TryFind(new Vector3(c.X, c.Y, sampleZ + mins.Z + 8f), MapFeatureKind.Hurt, out _)))
+                    || features.TryFind(new Vector3(c.X, c.Y, sampleZ + mins.Z + 8f), MapFeatureKind.Hurt, out _)
+                    || features.OverlapsHurtBox(floorTr.EndPos + mins, floorTr.EndPos + maxs)))
             {
                 return false;
             }
@@ -495,7 +505,9 @@ public sealed class NeuralStagnantDetour
             | Api.Trace.PointContents(new Vector3(candPos.X, candPos.Y, candPos.Z + mins.Z + 4f));
         if ((destPc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
             return false;
-        if (features is not null && features.TryFind(candPos, MapFeatureKind.Hurt, out _))
+        if (features is not null
+            && (features.TryFind(candPos, MapFeatureKind.Hurt, out _)
+                || features.OverlapsHurtBox(candPos + mins, candPos + maxs)))
             return false;
         return true;
     }

@@ -3000,10 +3000,11 @@ public sealed partial class TrainingEnv
                 break;
         }
 
-        // 5. Exact bounded finite-horizon S12 step reward (live cost applies on ALL phases including grace;
-        // total non-renewable episode shaping 0.50*deltaInward + 0.50*deltaH + 0.50*deltaRelease <= 1.50
-        // strictly preserves every documented finite-horizon return bound across all phases).
-        float r = -(4.5f / maxSteps) * (1f - 0.9f * Q)
+        // 5. Exact bounded finite-horizon S12 step reward (live cost in [-(3.0/N), -(0.45/N)] applies on ALL
+        // phases including grace; total non-renewable episode shaping 0.50*deltaInward + 0.50*deltaH +
+        // 0.50*deltaRelease <= 1.50 guarantees BOTH lower and upper finite-horizon bounds unconditionally:
+        // death-after-dwell in [4.5, 8.5] and timeout-after-dwell in [12.5, 16.5], even on worst-case late dwell).
+        float r = -(3.0f / maxSteps) * (1f - 0.85f * Q)
             + S12InwardShapingWeight * deltaInward
             + S12DwellShapingWeight * deltaH
             + S12ReleaseShapingWeight * deltaRelease

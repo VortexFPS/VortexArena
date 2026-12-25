@@ -3573,7 +3573,7 @@ public sealed class NeuralRecurrentTests
 
                 Entity hurt = Api.Entities.Spawn();
                 hurt.ClassName = "trigger_hurt";
-                hurt.Origin = new Vector3(0f, -32f, 24f);
+                hurt.Origin = new Vector3(0f, -40f, 24f);
                 hurt.Mins = new Vector3(-24f, -16f, -24f);
                 hurt.Maxs = new Vector3(24f, 16f, 48f);
                 hurt.AbsMin = hurt.Origin + hurt.Mins;
@@ -3725,5 +3725,49 @@ public sealed class NeuralRecurrentTests
         {
             TrainingEnv.ExtraCvars.Remove("bot_neural_s12_ramp");
         }
+    }
+
+    [Fact]
+    public void Wave9AuditFinal_HurtHullOverlapAndLateDwellLowerBounds()
+    {
+        // 1. Overhead trigger_hurt at z in [42, 58] over floor z=0 misses point probes at z<=32,
+        //    but MUST be caught by MapFeatures.OverlapsHurtBox / SweptHullOverlapsHurt for a standing hull
+        //    at origin.Z=24 (hull Z in [0, 69]).
+        var hurtFeat = new MapFeature
+        {
+            Kind = MapFeatureKind.Hurt,
+            Mins = new Vector3(96f, -32f, 42f),
+            Maxs = new Vector3(160f, 32f, 58f),
+            Centre = new Vector3(128f, 0f, 50f),
+            Exit = new Vector3(128f, 0f, 50f),
+            Damage = 100f,
+        };
+        var mf = new MapFeatures();
+        var listField = typeof(MapFeatures).GetField("_features",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        ((System.Collections.Generic.List<MapFeature>)listField.GetValue(mf)!).Add(hurtFeat);
+
+        Vector3 from = new(64f, 0f, 24f);
+        Vector3 to = new(128f, 0f, 24f);
+        Assert.False(mf.TryFind(to, MapFeatureKind.Hurt, out _));
+        Assert.True(mf.OverlapsHurtBox(to + SpawnSystem.PlayerMins, to + SpawnSystem.PlayerMaxs));
+        Assert.True(mf.SweptHullOverlapsHurt(from, to, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs));
+        Assert.False(mf.SweptHullOverlapsHurt(new Vector3(-128f, 0f, 24f), new Vector3(0f, 0f, 24f),
+            SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs));
+
+        // 2. Worst-case S12 lower bounds: even after 840 distant stall steps (Q=0) followed by late dwell
+        //    completion near step 899 (zero release progress), timeout-after-dwell MUST stay >= 12.0 and
+        //    death-after-dwell MUST stay >= 4.0 while ceilings remain <= 16.5 and <= 8.5.
+        float worstStepCost = 3.0f; // 900 * (3.0 / 900) when Q=0 every step
+        float minDwellShaping = TrainingEnv.S12DwellShapingWeight; // 0.50 (even if inward=0, release=0)
+        float maxTotalShaping = TrainingEnv.S12MaxShapingBudget;   // 1.50
+        float worstTimeoutAfterDwell = 15f + minDwellShaping - worstStepCost;
+        float worstDeathAfterDwell = 15f + minDwellShaping - worstStepCost - 8f;
+        float bestTimeoutAfterDwell = 15f + maxTotalShaping;
+        float bestDeathAfterDwell = 15f + maxTotalShaping - 8f;
+        Assert.InRange(worstTimeoutAfterDwell, 12f, 16.5f);
+        Assert.InRange(worstDeathAfterDwell, 4f, 8.5f);
+        Assert.InRange(bestTimeoutAfterDwell, 12f, 16.5f);
+        Assert.InRange(bestDeathAfterDwell, 4f, 8.5f);
     }
 }

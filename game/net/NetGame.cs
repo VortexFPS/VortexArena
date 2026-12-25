@@ -1504,6 +1504,7 @@ public sealed partial class NetGame : Node3D
         {
             _serverWorld.Services.EntityTable.MeshModels = new ModelCollisionCache(_vfs);
             _serverWorld.ConfigReader = path => _vfs.Exists(path) ? _vfs.ReadText(path) : null;
+            _serverWorld.ContentReader = path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null;
             if (bspPath is not null)
                 _serverWorld.HasQ3MapCompanion = VortexArena.Formats.Bsp.MapInfoCatalog.HasQ3Companion(_vfs, bspPath);
         }
@@ -5622,6 +5623,7 @@ public sealed partial class NetGame : Node3D
     private bool _interpCushionCv = true;  // cl_interp_cushion: full measured-interval slew target (DP boundmode-5 parity; see InterpBias)
     private bool _netClockDp5Cv;           // cl_netclock_dp5: DP boundmode-5 stepped correction law instead of the rate slew (A/B)
     private bool _frameGovernorCv = false; // cl_frame_governor: adaptive frame pacing (r16; default OFF — opt-in experiment)
+    private NVec3? _deadView; // what the camera of a dead player looks at
     private bool _clMovementCv = true;     // DP cl_movement: 0 = no client prediction (view rides the server owner state)
     private bool _noLerpCv;                // DP cl_nolerp: 1 = remote entities render raw newest snapshots
     private bool _immediateButtonsCv = true; // cl_netimmediatebuttons: send fire/jump/impulse immediately past the rate gate (DP)
@@ -16695,6 +16697,11 @@ public sealed partial class NetGame : Node3D
         // bhop-timing jitter; the proper fix (a gravity-correct partial-tic sub-step, like DP) supersedes it.
         if (CvarOr(Api.Cvars, "cl_movement_subtic_extrapolate", 1f) != 0f)
             predicted += viewVelocity * _inputAccum;
+
+        // The camera follows the body of the dead player, which tumbles and slides in the server's steps.
+        if (!localDead) _deadView = null;
+        else predicted = (_deadView = _deadView is { } was && NVec3.DistanceSquared(was, predicted) < 250f * 250f
+            ? NVec3.Lerp(was, predicted, 1f - MathF.Exp(-dt / 0.07f)) : predicted).Value;
 
         // cl_movement_smoothing_faithful (default 1): route the view smoothing through the FAITHFUL Base algorithm
         // (CSQCPlayer_ApplySmoothing — bound()-based stairsmoothz glide + viewheightavg eye-height blend, error

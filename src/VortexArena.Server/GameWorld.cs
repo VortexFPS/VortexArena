@@ -375,6 +375,15 @@ public sealed class GameWorld
     /// </summary>
     public Func<string, string?>? ConfigReader { get; set; }
 
+    /// <summary>
+    /// Optional reader for any game file, called from background threads. With it the server simulates the ragdolls of dead
+    /// players (<see cref="PlayerRagdolls"/>), for which it needs their models.
+    /// </summary>
+    public Func<string, byte[]?>? ContentReader { get; set; }
+
+    private PlayerRagdolls? _ragdolls;
+    internal PlayerRagdolls? Ragdolls => _ragdolls;
+
     public MapInfo? AuthoredMapInfo { get; private set; }
 
     public MapClientVisualSettings MapVisualSuggestions { get; private set; }
@@ -2141,12 +2150,10 @@ public sealed class GameWorld
     internal void UpdatePlayerSpecies(Player p)
     {
         // FixPlayermodel reads the final model and skin, including a bot's selected appearance.
-        string model = p.Model;
-        int extension = model.LastIndexOf('.');
-        if (extension >= 5 && (model.AsSpan(extension - 5, 5).SequenceEqual("_lod1")
-            || model.AsSpan(extension - 5, 5).SequenceEqual("_lod2")))
-            model = model.Remove(extension - 5, 5);
+        string model = PlayerRagdolls.BaseModel(p.Model);
         int skin = (int)p.Skin;
+        if (ContentReader is { } read)
+            (_ragdolls ??= new PlayerRagdolls(Simulation.Physics, read)).Prepare(model, skin);
         string? modelInfo = model.Length == 0 ? null : ConfigReader?.Invoke($"{model}_{skin}.txt");
         if (modelInfo is null && model.Length != 0 && skin != 0)
             modelInfo = ConfigReader?.Invoke($"{model}_0.txt");
@@ -3466,10 +3473,12 @@ public sealed class GameWorld
             Player source = p.Spectatee ?? p;
             VortexArena.Common.Gameplay.Damage.DamageSystem.StampHitSoundStats(p, source, Time);
         }
+        if (_ragdolls is not null) _ragdolls.Most = (int)Cvars.Float("g_ragdolls");
         foreach (Player p in Clients.Players)
         {
             VortexArena.Common.Gameplay.Damage.DamageSystem.ClearHitSoundAccumulators(p);
             PlayerBody.FinishDeathFrame(p);
+            _ragdolls?.EndTick(p);
         }
 
         // 5) the post-resolution server hook (QC the tail of the server frame).

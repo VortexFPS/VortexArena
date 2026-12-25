@@ -5,8 +5,8 @@ using VortexArena.Common.Math;
 namespace VortexArena.Engine.Simulation;
 
 /// <summary>
-/// What all ragdolls of a match share: the world they fall on, how many may move at once, and the hits that this
-/// client heard of.
+/// What all ragdolls that this client draws share: the world they fall on, how many it may simulate by itself, and the
+/// hits it heard of.
 /// </summary>
 public sealed class RagdollStage
 {
@@ -19,6 +19,8 @@ public sealed class RagdollStage
         public PlayerCorpse Owner = owner;
         public Vector3 Origin;
         public float Used;
+        /// <summary>The server moves this body.</summary>
+        public bool Led;
     }
 
     private readonly List<Fall> _falls = new();
@@ -32,6 +34,8 @@ public sealed class RagdollStage
     public Func<Entity, RagdollPlatform?>? Platform { get; set; }
     /// <summary>How many bodies may move at once; a player who dies beyond that plays the death clip. None turns ragdolls off.</summary>
     public int Most { get; set; } = 8;
+    /// <summary>The server time that players are drawn at, for bodies that the server simulates.</summary>
+    public float ServerTime { get; set; } = float.NaN;
     public float Now { get; private set; }
     /// <summary>How many bodies are moving.</summary>
     public int Awake { get; private set; }
@@ -45,7 +49,7 @@ public sealed class RagdollStage
         Awake = 0;
         for (int i = _falls.Count - 1; i >= 0; i--)
             if (Now - _falls[i].Used > Unclaimed) _falls.RemoveAt(i);
-            else if (!_falls[i].Body.Asleep) Awake++;
+            else if (!_falls[i].Body.Asleep && !_falls[i].Led) Awake++;
     }
 
     /// <summary>A player was hit <paramref name="offset"/> away from their origin.</summary>
@@ -97,10 +101,11 @@ public sealed class PlayerCorpse
     private float _yaw, _yawBefore, _time, _keptAt = float.NegativeInfinity, _between;
     private int _tick, _keptTick = int.MinValue / 2;
     private bool _alive, _refused, _written;
-    private Vector3 _velocity, _facing;
+    private Vector3 _velocity, _facing, _from;
     private bool _grounded;
     private RagdollStage? _stage;
     private RagdollStage.Fall? _fall;
+    private readonly RagdollTrack _track = new();
 
     public PlayerCorpse(PlayerAnimation animation) => _rig = animation.RagdollRig;
 
@@ -109,10 +114,21 @@ public sealed class PlayerCorpse
     /// <summary>The player just died, and nobody drew them lately. Pose them as if alive and hand that to <see cref="Keep"/>.</summary>
     public bool WantsLivePose { get; private set; }
     /// <summary>Nothing changed since the last <see cref="Bones"/>.</summary>
-    public bool Still(Entity e) => _fall is { Body.Asleep: true } && _written && e.Angles == _facing;
+    public bool Still(Entity e) => _fall != null && _written && (_fall.Body.Asleep ? e.Angles == _facing
+        : _fall.Led && _fall.Body.Settled && e.Angles == _facing && e.Origin == _from);
     internal Ragdoll? Body => _fall?.Body;
     // Whether this player was handed the body by somebody else, who then no longer can give it away.
     internal bool Kept { get; private set; }
+
+    /// <summary>
+    /// The server says this player is dead, but players are drawn a moment behind it, and at that moment they still
+    /// lived. Call before <see cref="Advance"/>, which then has to be told that they are alive.
+    /// </summary>
+    public bool NotYet(Entity e, RagdollStage? stage)
+    {
+        _track.Add(e.RagdollPose);
+        return _alive && stage is { Most: > 0 } && e.RagdollPose != null && stage.ServerTime < _track.Since;
+    }
 
     /// <summary>Call every frame, before the player is posed. Returns <see cref="Limp"/>.</summary>
     public bool Advance(Entity e, bool dead, float dt, RagdollStage? stage)
@@ -125,6 +141,7 @@ public sealed class PlayerCorpse
         {
             (_fall, _alive, _refused, Kept) = (null, true, false, false);
             (_velocity, _grounded) = (e.Velocity, e.OnGround);
+            if (e.RagdollPose == null) _track.Clear();
             return false;
         }
         if (_rig == null || stage is not { Most: > 0 } || e.Alpha < 0f || e.ScaleFactor is not (0f or 1f))
@@ -134,14 +151,16 @@ public sealed class PlayerCorpse
         }
 
         _stage = stage;
+        _track.Add(e.RagdollPose);
+        bool led = e.RagdollPose != null && !_track.Empty, ghost = (e.Effects & CsqcModelEffectFlags.CSQCMODEL_EF_RESPAWNGHOST) != 0;
         if (_fall == null && !_refused)
         {
             if (!_alive && stage.Left(this, _rig, e.Origin) is { } left)
             {
                 (_fall, left.Owner, Kept, _written) = (left, this, true, false);
-                if ((e.Effects & CsqcModelEffectFlags.CSQCMODEL_EF_RESPAWNGHOST) != 0) left.Body.Rest(Of(e));
+                if (ghost) left.Body.Rest(Of(e));
             }
-            else if (stage.Awake >= stage.Most) _refused = true;
+            else if (!led && stage.Awake >= stage.Most) _refused = true;
             else if (_alive && _tick - _keptTick <= 2) Start(e, limp: false);
             else WantsLivePose = _alive;
         }
@@ -150,9 +169,20 @@ public sealed class PlayerCorpse
 
         if (_fall.Owner == this)
         {
-            if (!_fall.Body.Asleep) _written = false;
-            _fall.Body.Advance(dt, stage.Trace, Of(e));
-            if (!_fall.Body.Asleep) _written = false;
+            if (!_fall.Body.Asleep && !(_fall.Led && _fall.Body.Settled)) _written = false;
+            _fall.Led = led && !ghost;
+            if (_fall.Led) _fall.Body.Follow(_track, stage.ServerTime, dt);
+            else
+            {
+                if (led && !_fall.Body.Asleep)
+                {
+                    // A ghost takes the body along as it lay, wherever its own flight has got to.
+                    _fall.Body.Follow(_track, float.PositiveInfinity, 0f);
+                    _fall.Body.Rest(Of(e));
+                }
+                _fall.Body.Advance(dt, stage.Trace, Of(e));
+            }
+            if (!_fall.Body.Asleep && !(_fall.Led && _fall.Body.Settled)) _written = false;
             _fall.Origin = e.Origin;
             _fall.Used = stage.Now;
         }
@@ -215,7 +245,7 @@ public sealed class PlayerCorpse
     {
         // Whoever was handed the body has never been posed.
         if (_pose.Length != _rig!.BodyOf.Length) _pose = new BoneMatrix[_rig.BodyOf.Length];
-        _fall!.Body.Write(_pose, e.Origin, _facing = e.Angles);
+        _fall!.Body.Write(_pose, _from = e.Origin, _facing = e.Angles);
         _written = true;
         return _pose;
     }

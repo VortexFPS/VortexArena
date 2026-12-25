@@ -10,7 +10,7 @@ using R = VortexArena.Engine.Simulation.RagdollRig;
 namespace VortexArena.Tests;
 
 /// <summary>Players who die and fall as a ragdoll, on the shipped models.</summary>
-public class PlayerRagdollTests
+public partial class PlayerRagdollTests
 {
     private const float Dt = 1f / 60f, Deg = MathF.PI / 180f;
 

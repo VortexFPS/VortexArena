@@ -3452,6 +3452,7 @@ public sealed class ServerNet : IDisposable
                 // render-only angle transform the client composes onto the body basis. Zero for a player at
                 // constant velocity / with lean disabled, so the EntityField.Lean bit stays clear then.
                 Lean = p.LeanAngles,
+                Ragdoll = p.RagdollPose,
                 // The remote player's velocity drives the client-side locomotion pick (LocomotionBlend.SelectLegs
                 // → run/walk/idle) for the skeletal PlayerModel — exactly as CSQC's animdecide derives walk/run
                 // from the networked velocity. Without it every remote velocity reads 0 and (combined with the
@@ -3681,6 +3682,7 @@ public sealed class ServerNet : IDisposable
                 Colors = kind == NetEntityKind.Body ? e.Colors : 0,
                 UpperAction = kind == NetEntityKind.Body ? (byte)e.AnimUpperAction : (byte)0,
                 AnimActionTime = kind == NetEntityKind.Body ? e.AnimActionStart : 0f,
+                Ragdoll = e.RagdollPose,
                 Origin = modelOrigin,
                 Angles = modelAngles,
                 Velocity = e.Velocity,             // static entities keep 0 → the delta never sends it

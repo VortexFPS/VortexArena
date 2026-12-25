@@ -66,6 +66,11 @@ public sealed class PhysicsContext
     public bool NudgeOutOfSolid = true;
 
     /// <summary>
+    /// Moves a dead player as something better than a tossed box. Returns false for whoever has to be tossed after all.
+    /// </summary>
+    public Func<Entity, bool>? MoveCorpse { get; set; }
+
+    /// <summary>
     /// Emit a server sound (DP SV_StartSound) — used by the movetype integrators for splash / land /
     /// hit-ground events. Wired to the SoundService by the loop; a no-op by default so the engine never
     /// depends on the ambient <see cref="VortexArena.Common.Services.Api"/>.

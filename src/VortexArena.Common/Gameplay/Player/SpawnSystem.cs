@@ -1060,6 +1060,8 @@ public static class SpawnSystem
         // Playermodel lean (QC lean_players PutClientInServer: leanangle_damage_force = '0 0 0'): a fresh
         // spawn stands straight — clear the networked offset and the working state (the velocity tracker
         // seeds at rest so the first tick reads zero acceleration, not a spawn-teleport spike).
+        p.ClearRagdoll();
+        p.LiveKnown = false;
         p.LeanAngles = Vector3.Zero;
         p.LeanAvgVel = Vector3.Zero;
         p.LeanDmgLoc = Vector3.Zero;

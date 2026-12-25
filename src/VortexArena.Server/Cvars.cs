@@ -332,6 +332,7 @@ public static class Cvars
         new("g_respawn_ghosts_time", "4.5"),
         new("g_respawn_ghosts_fadetime", "1.5"),
         new("g_respawn_ghosts_alpha", "1"),
+        new("g_ragdolls", "8", "how many dead players the server moves as ragdolls at once, so that everybody sees them lie in the same place; more than that, or 0, leaves ragdolls to each client"),
 
         // ---- playermodel lean (the never-merged Base branch mirceakitsune/lean_players, 2011; recovered
         //      from tip c3fe0de24 — see PlayerLean.cs for the port + fixes). Defaults are the original

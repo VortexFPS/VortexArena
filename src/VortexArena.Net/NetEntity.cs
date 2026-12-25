@@ -178,6 +178,9 @@ public enum EntityField : uint
     // contaminating them with lean would tilt aim. Zero (no lean) keeps the bit clear, so a stationary/
     // disabled player costs nothing on the wire. Bit 29, verified free.
     Lean = 1 << 29,
+
+    // The body of a dead player as the server simulates it: a blob that only the client's ragdoll code looks into.
+    Ragdoll = 1 << 30,
 }
 
 /// <summary>
@@ -307,6 +310,9 @@ public struct NetEntityState
     /// content); the client decodes it with <c>StatusEffectsCatalog.Read</c> to drive the burning/frozen overlays.
     /// </summary>
     public byte[]? StatusEffects;
+
+    /// <summary>A dead player's body (<see cref="EntityField.Ragdoll"/>), or null. Never written into once it is here.</summary>
+    public byte[]? Ragdoll;
 
     /// <summary>Latched player action. Clients expire it using their displayed model's clip length.</summary>
     public byte UpperAction;
@@ -477,6 +483,7 @@ public struct NetEntityState
                 || Quantize.EncodeAngle8(baseline.Lean.Y) != Quantize.EncodeAngle8(current.Lean.Y)
                 || Quantize.EncodeAngle8(baseline.Lean.Z) != Quantize.EncodeAngle8(current.Lean.Z)))
             m |= EntityField.Lean;
+        if (!ReferenceEquals(baseline.Ragdoll, current.Ragdoll) && !StatusBlobEqual(baseline.Ragdoll, current.Ragdoll)) m |= EntityField.Ragdoll;
         return m;
     }
 
@@ -499,7 +506,7 @@ public struct NetEntityState
 /// the changed fields; <see cref="ReadDelta"/> applies them on top of the baseline. A spawn is just a delta
 /// against <see cref="NetEntityState.Empty"/>; an idle entity is a single zero mask. The append-only tail beyond
 /// the original 16-bit set is, in wire order: StatusEffects(16), Alpha(17), AnimAction(18), Wepent(19),
-/// WepentView(20), TurretHead(21), ObjState(22), NadeOrbState(23), VehicleView(24) — every new field MUST be
+/// WepentView(20), TurretHead(21), ObjState(22), NadeOrbState(23), VehicleView(24), Lean(29), Ragdoll(30) — every new field MUST be
 /// appended AFTER the existing blocks in both WriteDelta and ReadDelta or every later field desyncs. (The
 /// NadeDarknessTime/NadeBonus/NadeBonusType/NadeBonusScore nade owner-stats are appended INSIDE the Feedback(14)
 /// block after ReviveProgress, in lockstep on both sides.)
@@ -616,8 +623,15 @@ public static class EntityStateCodec
         }
         // [W-vehicleview] per-player vehicle HUD view-state (fixed 11-byte VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) VehicleViewCodec.Write(w, current.VehicleView);
-        // [lean] playermodel lean offset — the FINAL block, appended after VehicleView (8i angles, 3 bytes).
+        // [lean] playermodel lean offset, appended after VehicleView (8i angles, 3 bytes).
         if ((mask & EntityField.Lean) != 0) w.WriteAngles(current.Lean, NetPrecision.Low);
+        // A dead player's body: the FINAL block. No length means there is none (any more).
+        if ((mask & EntityField.Ragdoll) != 0)
+        {
+            byte[] body = current.Ragdoll ?? System.Array.Empty<byte>();
+            w.WriteByte((byte)body.Length);
+            if (body.Length > 0) w.WriteBytes(body);
+        }
         return mask;
     }
 
@@ -713,8 +727,14 @@ public static class EntityStateCodec
         }
         // [W-vehicleview] per-player vehicle HUD view-state (SAME fixed VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) s.VehicleView = VehicleViewCodec.Read(ref r);
-        // [lean] playermodel lean offset — the FINAL block, SAME order as WriteDelta (8i angles).
+        // [lean] playermodel lean offset, SAME order as WriteDelta (8i angles).
         if ((mask & EntityField.Lean) != 0) s.Lean = r.ReadAngles(NetPrecision.Low);
+        // A dead player's body: the FINAL block, SAME order as WriteDelta.
+        if ((mask & EntityField.Ragdoll) != 0)
+        {
+            int n = r.ReadByte();
+            s.Ragdoll = n > 0 ? r.ReadBytes(n).ToArray() : null;
+        }
         return s;
     }
 }

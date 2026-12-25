@@ -1608,6 +1608,7 @@ public partial class ClientWorld : Node3D
         _ragdolls.Trace ??= TraceRagdoll;
         _ragdolls.Submerged ??= at => Effects.WorldTrace is { } water && (water.PointContents(at) & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
         _ragdolls.Most = Effects.WorldTrace != null ? _cvRagdolls : 0;
+        _ragdolls.ServerTime = serverNow;
         _ragdolls.NextFrame(dtAnim);
         Godot.Vector3 viewG = ListenerPos();
         using (FrameProfiler.Scope("cw.players"))

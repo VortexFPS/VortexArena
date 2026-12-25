@@ -6,8 +6,10 @@ namespace VortexArena.Engine.Simulation;
 
 /// <summary>
 /// The body of a dead player: it takes over from the last live pose with the speed that every limb had, reacts to
-/// what killed it (<see cref="DeathReaction"/>), goes limp and comes to rest on whatever it lands on. It is drawn on
-/// this client only. The corpse that the server knows stays the thing that can be hit, and the ragdoll keeps near it.
+/// what killed it (<see cref="DeathReaction"/>), goes limp and comes to rest on whatever it lands on.
+/// <para>The server simulates the bodies (<see cref="Fall"/>) and sends them to everybody, who then draw them in the same
+/// place (<see cref="Follow"/>). A client only simulates one itself (<see cref="Advance"/>) when the server sends none,
+/// and then keeps it near the corpse that the server knows.</para>
 /// </summary>
 public sealed class Ragdoll
 {
@@ -39,6 +41,12 @@ public sealed class Ragdoll
     private double _clock, _simulated;
     private float _still;
     private int _touched;
+    private Vector3 _leadOff;                     // how far this body was from the one it follows, when it began to
+    private Quaternion[]? _leadTurns;
+    private float _leadAge;
+
+    private readonly Vector3[] _marks = new Vector3[2 * R.Count]; // where both ends of every part were at _markedAt
+    private double _markedAt = double.NegativeInfinity;
 
     /// <summary>Whether the body has come to rest. It then stays put, except that it moves along with its corpse.</summary>
     public bool Asleep { get; private set; }
@@ -155,6 +163,7 @@ public sealed class Ragdoll
         Asleep = false;
         _still = 0f;
         _simulated = _clock;
+        _markedAt = double.NegativeInfinity;
     }
 
     /// <summary>Move on by <paramref name="dt"/> seconds.</summary>
@@ -174,15 +183,170 @@ public sealed class Ragdoll
         _clock += Math.Clamp(dt, 0f, 0.1f);
         while (_simulated < _clock - 1e-6)
         {
-            _simulated += RagdollSolver.Step;
             Steer(corpse);
-            _reaction.Drive(_solver.Touching > 0 ? ++_touched : _touched = 0);
-            _solver.Advance(trace);
+            Step(trace, corpse.Submerged);
             if (!Resting()) continue;
             Rest(corpse);
             break;
         }
     }
+
+    private void Step(RagdollTrace? trace, bool submerged)
+    {
+        _simulated += RagdollSolver.Step;
+        bool lying = _solver.Touching > 3 && _touched > 30;
+        float rest = Math.Clamp((Age - 1.5f) / 4f, 0f, 1f);
+        _solver.Gravity = new Vector3(0, 0, submerged ? -110f : -800f);
+        _solver.Drag = (submerged ? 2.2f : 0.12f) + (lying ? 0.4f + 5f * rest : 0f);
+        _solver.SpinDrag = (submerged ? 3f : 0.7f) + (lying ? 1.5f + 8f * rest : 0f);
+        _reaction.Drive(_solver.Touching > 0 ? ++_touched : _touched = 0);
+        _solver.Advance(trace);
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    //  The server's body
+    // ------------------------------------------------------------------------------------------------
+
+    /// <summary>Move on by <paramref name="dt"/> seconds with nothing but the world to hold the body.</summary>
+    internal void Fall(float dt, RagdollTrace trace, bool submerged)
+    {
+        if (Asleep) return;
+        _clock += Math.Clamp(dt, 0f, 0.1f);
+        while (_simulated < _clock - 1e-6)
+        {
+            Step(trace, submerged);
+            if (!Resting()) continue;
+            Rest(default);
+            break;
+        }
+    }
+
+    /// <summary>The trunk is down, though the body may still slide or roll.</summary>
+    internal bool Down => Asleep || _touched > 6 && _solver.Touching > 3;
+
+    /// <summary>Something carried the body away, or turned it by <paramref name="yaw"/> degrees about <paramref name="about"/>.</summary>
+    internal void Carry(Vector3 by, Vector3 about, float yaw)
+    {
+        // Far from the solver's zero numbers get coarse, so that is what moves.
+        _base += by;
+        _solver.Offset = _base;
+        _solver.Shift(default); // forgets what it touched
+        if (yaw == 0f) return;
+        Quaternion turn = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, yaw * (MathF.PI / 180f));
+        Vector3 middle = about - _base;
+        foreach (ref RagdollSolver.Body b in _solver.Bodies.AsSpan())
+        {
+            b.At = b.LastAt = middle + Vector3.Transform(b.At - middle, turn);
+            b.Turn = b.LastTurn = Quaternion.Normalize(turn * b.Turn);
+            b.Velocity = Vector3.Transform(b.Velocity, turn);
+            b.Spin = Vector3.Transform(b.Spin, turn);
+        }
+    }
+
+    /// <summary>Every part gets <paramref name="gained"/> faster, as on a jump pad.</summary>
+    internal void Launch(Vector3 gained)
+    {
+        Wake();
+        foreach (ref RagdollSolver.Body b in _solver.Bodies.AsSpan()) b.Velocity += gained;
+    }
+
+    /// <summary>Lie down again somewhere else, because what the body lay on is gone.</summary>
+    internal void Drop() => Wake();
+
+    internal Vector3 Velocity
+    {
+        get
+        {
+            Vector3 sum = default;
+            float mass = 0f;
+            foreach (ref readonly RagdollSolver.Body b in _solver.Bodies.AsSpan())
+            {
+                sum += b.Velocity / b.InvMass;
+                mass += 1f / b.InvMass;
+            }
+            return sum / mass;
+        }
+    }
+
+    /// <summary>The middle of the trunk, and the box around all of the body but its arms and feet, in the world.</summary>
+    internal (Vector3 Middle, Vector3 Low, Vector3 High) Bounds()
+    {
+        RagdollSolver.Body[] bodies = _solver.Bodies;
+        Vector3 low = new(float.MaxValue), high = new(float.MinValue);
+        float floor = float.MaxValue;
+        foreach (ref readonly RagdollSolver.Ball ball in _solver.Balls.AsSpan())
+        {
+            Vector3 at = bodies[ball.Body].Point(ball.Offset);
+            floor = MathF.Min(floor, at.Z - ball.Radius);
+            if (ball.Body is >= R.UpperArm and < R.Thigh or R.Foot or R.Foot + R.RightLeg) continue;
+            low = Vector3.Min(low, at - new Vector3(ball.Radius));
+            high = Vector3.Max(high, at + new Vector3(ball.Radius));
+        }
+        low.Z = floor;
+        Vector3 middle = (bodies[R.Pelvis].At + bodies[R.Abdomen].At + bodies[R.Chest].At) / 3f;
+        ref readonly RagdollSolver.Body pelvis = ref bodies[R.Pelvis];
+        Vector3 at0 = _base + Vector3.Lerp(pelvis.LastAt, pelvis.At, Reached) - pelvis.At;
+        return (middle + at0, low + at0, high + at0);
+    }
+
+    /// <summary>The body as it is now, to be sent.</summary>
+    internal RagdollFrame Frame(float time, bool still)
+    {
+        float t = Reached;
+        ref readonly RagdollSolver.Body pelvis = ref _solver.Bodies[R.Pelvis];
+        var frame = new RagdollFrame { Time = time, Still = still, Pelvis = _base + Vector3.Lerp(pelvis.LastAt, pelvis.At, t) };
+        for (int i = 0; i < R.Count; i++) frame.Turns[i] = Quaternion.Slerp(_solver.Bodies[i].LastTurn, _solver.Bodies[i].Turn, t);
+        return frame;
+    }
+
+    // The solver's steps do not end where the caller's do. How much of the last one has passed.
+    private float Reached => Asleep ? 1f : Math.Clamp(1f - (float)((_simulated - _clock) / RagdollSolver.Step), 0f, 1f);
+
+    // ------------------------------------------------------------------------------------------------
+    //  Everybody else's
+    // ------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Go where the server has the body at <paramref name="time"/>. The pose that the player died in on this client is
+    /// never quite the server's, so the difference fades out over the first moments of the fall.
+    /// </summary>
+    internal void Follow(RagdollTrack track, float time, float dt)
+    {
+        Span<Quaternion> turns = stackalloc Quaternion[R.Count];
+        if (!track.Sample(time, turns, out Vector3 pelvis, out bool still)) return;
+        RagdollSolver.Body[] bodies = _solver.Bodies;
+        _clock += Math.Clamp(dt, 0f, 0.1f);
+        _simulated = _clock;
+        if (_leadTurns == null)
+        {
+            _leadTurns = new Quaternion[R.Count];
+            _leadOff = _limp ? default : bodies[R.Pelvis].At + _base - pelvis;
+            for (int i = 0; i < R.Count; i++)
+                _leadTurns[i] = _limp ? Quaternion.Identity : Quaternion.Normalize(bodies[i].Turn * Quaternion.Conjugate(turns[i]));
+        }
+        else _leadAge += dt;
+
+        float own = Math.Clamp(1f - _leadAge / LeadFades, 0f, 1f);
+        own = own * own * (3f - 2f * own);
+        for (int i = 0; i < R.Count; i++)
+        {
+            ref RagdollSolver.Body b = ref bodies[i];
+            b.Turn = own > 0f ? Quaternion.Normalize(Quaternion.Slerp(Quaternion.Identity, _leadTurns[i], own) * turns[i]) : turns[i];
+            if (i == 0) b.At = pelvis + _leadOff * own - _base;
+            else
+            {
+                ref readonly RagdollSolver.Joint j = ref _solver.Joints[i - 1];
+                b.At = bodies[j.Parent].Point(j.ParentAnchor) - Vector3.Transform(j.ChildAnchor, b.Turn);
+            }
+            (b.LastAt, b.LastTurn) = (b.At, b.Turn);
+        }
+        Settled = still && own == 0f && _clock > 1f;
+    }
+
+    private const float LeadFades = 0.35f;
+
+    /// <summary>The body that this one follows has come to rest.</summary>
+    internal bool Settled { get; private set; }
 
     /// <summary>Stop moving. From here on the body goes wherever its corpse is carried.</summary>
     internal void Rest(in Corpse corpse)
@@ -226,12 +390,21 @@ public sealed class Ragdoll
         _solver.Brake = !going && far > 8f ? flat * (-Brake * MathF.Min(1f, (far - 8f) / Leash) / far) : default;
         _solver.Platform = corpse.On is not { } on ? null : new RagdollPlatform(on.Top - _base.Z,
             on.Min - new Vector2(_base.X, _base.Y), on.Max - new Vector2(_base.X, _base.Y));
+    }
 
-        bool lying = _solver.Touching > 3 && _touched > 30;
-        float age = Age, rest = Math.Clamp((age - 1.5f) / 4f, 0f, 1f);
-        _solver.Gravity = new Vector3(0, 0, corpse.Submerged ? -110f : -800f);
-        _solver.Drag = (corpse.Submerged ? 2.2f : 0.12f) + (lying ? 0.4f + 5f * rest : 0f);
-        _solver.SpinDrag = (corpse.Submerged ? 3f : 0.7f) + (lying ? 1.5f + 8f * rest : 0f);
+    // A limb that is wedged somewhere can tremble or creep for seconds. Nobody sees it as moving.
+    private bool Stuck()
+    {
+        if (_simulated - _markedAt < 0.4) return false;
+        bool stuck = _simulated - _markedAt < 0.5;
+        for (int i = 0; i < R.Count; i++)
+        {
+            Vector3 end = _solver.Bodies[i].Point(new Vector3(0f, 0f, 6f)), at = _solver.Bodies[i].At;
+            stuck &= Vector3.DistanceSquared(at, _marks[2 * i]) < 2.5f * 2.5f && Vector3.DistanceSquared(end, _marks[2 * i + 1]) < 2.5f * 2.5f;
+            (_marks[2 * i], _marks[2 * i + 1]) = (at, end);
+        }
+        _markedAt = _simulated;
+        return stuck;
     }
 
     private bool Resting()
@@ -248,7 +421,7 @@ public sealed class Ragdoll
             spin = MathF.Max(spin, b.Spin.LengthSquared());
         }
         _still = speed < 7f * 7f && spin < 0.6f * 0.6f ? _still + RagdollSolver.Step : 0f;
-        return _still > SettleAfter || Age > GiveUpAfter && speed < 40f * 40f;
+        return _still > SettleAfter || Stuck() || Age > GiveUpAfter && speed < 40f * 40f;
     }
 
     /// <summary>
@@ -257,8 +430,7 @@ public sealed class Ragdoll
     /// </summary>
     internal void Write(Span<BoneMatrix> pose, Vector3 origin, Vector3 angles)
     {
-        float t = Asleep ? 1f : 1f - (float)((_simulated - _clock) / RagdollSolver.Step);
-        t = Math.Clamp(t, 0f, 1f);
+        float t = Reached;
         EntityRenderAxes.Axes(angles, reversePitch: true, out Vector3 fwd, out Vector3 left, out Vector3 up);
         BoneMatrix view = new BoneMatrix(fwd, left, up, Vector3.Zero).InverseOrthonormal();
         // A resting body goes where its corpse is carried. It may lie well away from the corpse's origin, so it turns about

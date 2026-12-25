@@ -291,11 +291,9 @@ public partial class PlayerModel : Node3D
         // unconditionally re-enables set_process_internal(true).
         SetupDirectSkinning(iqmRoot, skel);
         AddChild(iqmRoot);
-        if (_directSkinningActive)
-        {
-            skel.SetProcessInternal(false);
-            skel.SetProcess(false);
-        }
+        // A streamed model gets here while this node is already in the tree. Its meshes have just entered, which made
+        // Godot drop their skeleton, and our own _EnterTree will not run again to notice: they would stay in the bind pose.
+        RebindDirectSkinning();
         (GetParent() as EntityNode)?.BumpModelGeneration();
         var model = new IqmSkeletalModel(iqm);
         _mgr = new SkeletonManager();
@@ -392,6 +390,8 @@ public partial class PlayerModel : Node3D
         if (!Active) return false;
 
         bool dead = e.DeadState is DeadFlag.Dying or DeadFlag.Dead || (e.Health <= 0f && e.MaxHealth > 0f);
+        if (dead && _corpse.NotYet(e, ragdolls))
+            dead = false;
         if (!dead)
             _deadPoseFrozen = false;
         bool limp;

@@ -37,13 +37,30 @@ public sealed class PredictedHits : IDamageSystem
     /// <summary>Also announce kills ahead (<c>cl_predict_kills</c> and <c>sv_predict_kills</c>).</summary>
     public bool Kills { get; set; }
 
+    /// <summary>Let the player's own explosions push them at once (<c>cl_predict_push</c>).</summary>
+    public bool PushSelf { get; set; }
+
+    /// <summary>Where those pushes go. Null when nobody works out the player's movement.</summary>
+    public PredictedPushes? Pushes { get; set; }
+
+    /// <summary>
+    /// Leave everybody else to the server. Set for a projectile once the server flies it as well: from then on its
+    /// word is there as soon as the hit is (section 5.3).
+    /// </summary>
+    public bool OnlySelf { get; set; }
+
     /// <summary>Raised for a predicted kill with the victim's network id, and whether they were typing.</summary>
     public Action<int, bool>? Killed { get; set; }
 
     float IDamageSystem.Apply(in DamageInfo info)
     {
         Entity target = info.Target;
-        if (!Enabled || WeaponShot.DrewSecretly || target.IsFreed || target.TakeDamage == DamageMode.No)
+        if (ReferenceEquals(target, _player))
+        {
+            Push(info);
+            return 0f;
+        }
+        if (!Enabled || OnlySelf || WeaponShot.DrewSecretly || target.IsFreed || target.TakeDamage == DamageMode.No)
             return 0f;
         int id = _others.IdOf(target);
         if (id == 0 || (GameScores.Teamplay && Teams.SameTeam(target, _player)))
@@ -83,6 +100,16 @@ public sealed class PredictedHits : IDamageSystem
             Killed?.Invoke(id, target.ButtonChat);
         }
         return 0f;
+    }
+
+    private void Push(in DamageInfo info)
+    {
+        if (!PushSelf || Pushes is not { } pushes || WeaponShot.DrewSecretly || !ReferenceEquals(info.Attacker, _player)
+            || DamageSystem.OwnPush(_player, info.Force, PredictionContext.Current?.SelfForceFactor ?? 1f) is not { } delta
+            || !pushes.Add(WeaponShot.Seq, WeaponShot.Index, delta))
+            return;
+        _player.Velocity += delta; // for the next explosion in the same step
+        _player.Flags &= ~EntFlags.OnGround;
     }
 
     /// <summary>Whether everything predicted against the target since the last snapshot, this hit included, kills it.</summary>

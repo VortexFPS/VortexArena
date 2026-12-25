@@ -18,12 +18,17 @@ public sealed class PredictedShotOutput : IEffectSink, ISoundService
         SoundChannel Channel, bool FromPlayer, float Pitch);
 
     private readonly PredictedShotLedger _ledger;
+    private readonly PredictedFlightLedger? _flights;
     private readonly Entity _player;
 
-    public PredictedShotOutput(PredictedShotLedger ledger, Entity player)
+    /// <param name="ledger">Where shots are noted.</param>
+    /// <param name="player">The predictor's player.</param>
+    /// <param name="flights">Where the things projectiles do after the shot are noted.</param>
+    public PredictedShotOutput(PredictedShotLedger ledger, Entity player, PredictedFlightLedger? flights = null)
     {
         _ledger = ledger;
         _player = player;
+        _flights = flights;
     }
 
     /// <summary>What to draw, oldest first. An effect whose <see cref="EffectRequest.Except"/> is the player is their own muzzle flash.</summary>
@@ -55,16 +60,16 @@ public sealed class PredictedShotOutput : IEffectSink, ISoundService
         // The guards the server applies before it sends an effect.
         if (request.Count == 0 && !request.IsTrail)
             return;
-        _ledger.Showed(WeaponShot.Seq, PredictedShotLedger.EffectKey(request.Effect, request.EffectName));
-        Effects.Add(request);
+        if (Note(PredictedShotLedger.EffectKey(request.Effect, request.EffectName), request.Origin))
+            Effects.Add(request);
     }
 
     void IEffectSink.Emit(AttachedDamageHit hit)
     {
         if (Others?.IdOf(hit.Target) is not (> 0 and var id))
             return;
-        _ledger.Showed(WeaponShot.Seq, PredictedShotLedger.HitKey(id, hit.WeaponId));
-        Marks.Add(new AttachedDamageWire(id, hit.WeaponId, hit.HitOffset, hit.Damage, 0f, Others.SpawnParityOf(id)));
+        if (Note(PredictedShotLedger.HitKey(id, hit.WeaponId), default))
+            Marks.Add(new AttachedDamageWire(id, hit.WeaponId, hit.HitOffset, hit.Damage, 0f, Others.SpawnParityOf(id)));
     }
 
     // Not from a weapon that is predicted.
@@ -72,10 +77,9 @@ public sealed class PredictedShotOutput : IEffectSink, ISoundService
 
     void ISoundService.Play(Entity e, SoundChannel channel, string sample, float volume, float attenuation, bool loop, float pitch)
     {
-        // What a projectile sounds like travels with the projectile.
-        if (loop || !ReferenceEquals(e, _player))
-            return;
-        Add(new Sound(sample, e.Origin, volume, attenuation, channel, true, pitch));
+        // What a projectile sounds like in flight travels with the projectile.
+        if (!loop && (ReferenceEquals(e, _player) || WeaponShot.Index != 0))
+            Add(new Sound(sample, e.Origin, volume, attenuation, channel, ReferenceEquals(e, _player), pitch));
     }
 
     void ISoundService.PlayAt(Vector3 point, SoundChannel channel, string sample, float volume, float attenuation)
@@ -85,7 +89,18 @@ public sealed class PredictedShotOutput : IEffectSink, ISoundService
 
     private void Add(in Sound sound)
     {
-        _ledger.Showed(WeaponShot.Seq, PredictedShotLedger.SoundKey((int)sound.Channel, sound.FromPlayer));
-        Sounds.Add(sound);
+        // The player's own gun is where the player is, on either side.
+        if (Note(PredictedShotLedger.SoundKey((int)sound.Channel, sound.FromPlayer), sound.FromPlayer ? default : sound.Origin))
+            Sounds.Add(sound);
+    }
+
+    /// <summary>Note that something is shown. False when the server's copy of it has been shown already.</summary>
+    private bool Note(long key, Vector3 at)
+    {
+        uint seq = WeaponShot.Seq;
+        if (WeaponShot.Index != 0 && _flights is not null)
+            return _flights.Show(seq, _ledger.TimeOf(seq), key, at);
+        _ledger.Showed(seq, key);
+        return true;
     }
 }

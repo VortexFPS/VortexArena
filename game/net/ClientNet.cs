@@ -768,6 +768,8 @@ public sealed class ClientNet : IDisposable
             {
                 cmd.Seq = seq;
                 weapons.Step(cmd, _reconciler.Predicted, _entityMovement?.Body);
+                if (weapons.Pushes.TakeFresh(out NVec3 push))
+                    _reconciler.Push(push); // a rocket jump starts here, not when the server says so
             }
 
         // Send the redundant tail (unreliable): a single dropped datagram won't strand an input. Lead with the
@@ -1844,6 +1846,8 @@ public sealed class ClientNet : IDisposable
             _previousPredictionAtAck = _reconciler.Predicted;
             _serverState = new PredictedState { WarpFrame = warpFrame, Origin = origin, Velocity = velocity, OnGround = onGround };
             _serverAckedSeq = ackedSeq;
+            _reconciler.Pushes = Predictor?.Pushes;
+            _reconciler.Pushes?.OnServer(_incomingWeapons, ackedSeq, _inputBuffer.NextSeq - 1);
 
             // Reconcile immediately so prediction error is measured + smoothing armed the moment the ack lands.
             _reconciler.Reconcile(_serverState, _serverAckedSeq, _vars, serverTime, _previousPredictionAtAck);
@@ -1932,6 +1936,7 @@ public sealed class ClientNet : IDisposable
                     own.TypeHitTime, own.KillTime);
             else
                 predictor.Hits.Clear();
+            predictor.Projectiles?.OnSnapshot(serverTime, ackedSeq, _inputBuffer.NextSeq - 1, LocalNetId, entities);
         }
 
         HasEntitySnapshot = true;
@@ -2050,7 +2055,7 @@ public sealed class ClientNet : IDisposable
     private void HandleEventBundle(ref BitReader r)
     {
         int count = r.ReadUShort();
-        uint shot = 0; // the own command the following effects belong to
+        int shot = 0; // which of the player's own shots the following effects belong to (ShotTag)
         bool ownFlash = false;
         for (int i = 0; i < count; i++)
         {
@@ -2062,13 +2067,12 @@ public sealed class ClientNet : IDisposable
             if (effectId == AttachedDamageWire.EffectRecordId)
             {
                 if (Accepted && AttachedDamageWire.Read(body) is { } hit && hit.WeaponId < Weapons.Count
-                    && !AlreadyShown(shot, PredictedShotLedger.HitKey(hit.TargetId, hit.WeaponId)))
+                    && !AlreadyShown(shot, PredictedShotLedger.HitKey(hit.TargetId, hit.WeaponId), default))
                     AttachedDamageReceived?.Invoke(hit);
             }
             else if (effectId == ShotTag.EffectRecordId)
             {
-                (int tag, ownFlash) = ShotTag.ReadEffectRecord(body);
-                shot = ShotTag.Resolve(tag, _inputBuffer.NextSeq - 1);
+                (shot, ownFlash) = ShotTag.ReadEffectRecord(body);
             }
             else if (effectId == EffectNetProtocol.ByNameSentinelId)
                 DecodeEffectByName(body, shot, ownFlash);
@@ -2092,7 +2096,9 @@ public sealed class ClientNet : IDisposable
     }
 
     /// <summary>Whether the prediction of the player's own shots has already shown this (section 4.4 of the spec).</summary>
-    private bool AlreadyShown(uint shot, long key) => shot != 0 && Predictor is { } weapons && weapons.Shots.Covers(shot, key);
+    private bool AlreadyShown(int shot, long key, NVec3 at)
+        => shot != 0 && Predictor is { } weapons
+            && weapons.Covers(ShotTag.Resolve(shot, _inputBuffer.NextSeq - 1), ShotTag.IndexOf(shot), key, at);
 
     /// <summary>
     /// Decode an engine-fallback by-name effect record (the QC <c>Send_Effect_</c> →
@@ -2101,7 +2107,7 @@ public sealed class ClientNet : IDisposable
     /// is carried verbatim so the renderer can look it up in the effectinfo.txt catalog (DP's _particleeffectnum
     /// equivalent), exactly as the listen-server in-process mirror already does.
     /// </summary>
-    private void DecodeEffectByName(ReadOnlySpan<byte> body, uint shot, bool ownFlash)
+    private void DecodeEffectByName(ReadOnlySpan<byte> body, int shot, bool ownFlash)
     {
         var br = new BitReader(body);
         string name = br.ReadString();
@@ -2123,7 +2129,7 @@ public sealed class ClientNet : IDisposable
         var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead || string.IsNullOrEmpty(name))
             return;
-        if (AlreadyShown(shot, PredictedShotLedger.EffectKey(null, name)))
+        if (AlreadyShown(shot, PredictedShotLedger.EffectKey(null, name), origin))
             return;
 
         EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax,
@@ -2136,7 +2142,7 @@ public sealed class ClientNet : IDisposable
     /// by the flags — velocity (3 floats), color-min triple, color-max triple, and (point effects only) a
     /// count byte. Trail effects carry no count.
     /// </summary>
-    private void DecodeEffect(int effectId, ReadOnlySpan<byte> body, uint shot, bool ownFlash)
+    private void DecodeEffect(int effectId, ReadOnlySpan<byte> body, int shot, bool ownFlash)
     {
         Effect? effect = (effectId >= 0 && effectId < Effects.Count) ? Effects.ById(effectId) : null;
         var br = new BitReader(body);
@@ -2160,7 +2166,7 @@ public sealed class ClientNet : IDisposable
         var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead)
             return;
-        if (AlreadyShown(shot, PredictedShotLedger.EffectKey(effect, "")))
+        if (AlreadyShown(shot, PredictedShotLedger.EffectKey(effect, ""), origin))
             return;
 
         ArcPath? path = (flags & ArcPathWire.Flag) != 0 && trail
@@ -2194,10 +2200,11 @@ public sealed class ClientNet : IDisposable
             if (r.BadRead)
                 return;
             // Naming one of this player's own commands, a sound without a source is an impact and one with
-            // another source is that player's or thing's own voice, which is never predicted.
-            if (rec.Shot != 0 && (rec.SourceNetId == 0 || rec.SourceNetId == LocalNetId)
-                && AlreadyShown(ShotTag.Resolve(rec.Shot, _inputBuffer.NextSeq - 1),
-                    PredictedShotLedger.SoundKey(rec.Channel, rec.SourceNetId != 0)))
+            // another source is that player's or thing's own voice, which is never predicted. One of the
+            // command's projectiles makes its own sounds, such as a bounce.
+            bool fromPlayer = rec.SourceNetId != 0 && rec.SourceNetId == LocalNetId;
+            if (rec.Shot != 0 && (rec.SourceNetId == 0 || fromPlayer || (ShotTag.IndexOf(rec.Shot) != 0 && !rec.Loop && !rec.Stop))
+                && AlreadyShown(rec.Shot, PredictedShotLedger.SoundKey(rec.Channel, fromPlayer), fromPlayer ? default : rec.Origin))
                 continue;
             SoundReceived?.Invoke(new SoundEvent(rec.Sample, rec.Origin, rec.Volume, rec.Attenuation,
                 rec.Channel, rec.SourceNetId, rec.Loop, rec.Stop, rec.Pitch));

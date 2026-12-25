@@ -324,6 +324,19 @@ public sealed class SimulationLoop
         Time += FrameTime;
     }
 
+    /// <summary>
+    /// Let <paramref name="projectile"/>, which has just been fired, fly <paramref name="ticks"/> ticks ahead while
+    /// time stands still for everything else. It can hit things on the way.
+    /// </summary>
+    public void HeadStart(Entity projectile, int ticks)
+    {
+        for (int i = 0; i < ticks && !projectile.IsFreed; i++)
+        {
+            MoveTypePhysics.RunEntity(_physics, projectile, _runThink);
+            VortexArena.Common.Gameplay.WeaponShot.Age(projectile, _tickSeconds);
+        }
+    }
+
     // Every entity in the Clients list carries EntFlags.Client — the flag is set with the list insert and cleared
     // with the removal, both atomically in ClientManager (RegisterClient sets Flags|=Client then Clients.Add;
     // Disconnect does Clients.Remove then Flags&=~Client, in one synchronous method with no tick between). So the
@@ -359,7 +372,8 @@ public sealed class SimulationLoop
             _services.ClockImpl.Time = thinkTime;
             ent.NextThink = 0f;
 
-            ent.Think?.Invoke(ent);
+            using (VortexArena.Common.Gameplay.WeaponShot.Enter(ent)) // what a projectile does belongs to its shot
+                ent.Think?.Invoke(ent);
 
             // restore the frame clock for subsequent code this tick
             _services.ClockImpl.Time = Time;

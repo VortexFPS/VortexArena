@@ -112,6 +112,9 @@ public sealed partial class ClientEntityView : Node
     }
 
     internal Func<int, bool>? LocalBgmModel { get; set; }
+
+    /// <summary>Whether the server's projectile with this network id is one the client draws from its own flight.</summary>
+    internal Func<int, bool>? IsDrawnElsewhere { get; set; }
     internal bool ShowLocalBody { get; set; }
     internal NVec3? LocalBodyOrigin { get; set; }
     internal NVec3 LocalBodyAngles { get; set; }
@@ -191,6 +194,9 @@ public sealed partial class ClientEntityView : Node
                 // A player leaving the PVS can remain on radar. Let CullDeparted
                 // remove its previous model and weapon even though the id still exists.
                 if (s.Kind == NetEntityKind.Nameplate)
+                    continue;
+                // The player's own projectile, which this client flies and draws itself.
+                if (s.Kind == NetEntityKind.Projectile && IsDrawnElsewhere?.Invoke(id) == true)
                     continue;
                 _seen.Add(id);
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))

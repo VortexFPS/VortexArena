@@ -47,6 +47,8 @@ public partial class ProjectileRenderer : Node3D
         public string? SegmentTrail;          // faithful per-segment trail effect (DP CL_ParticleTrail); null = legacy emitters
         public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
+        /// <summary>The caller works out the place for every frame, so it is neither predicted nor smoothed here.</summary>
+        public bool Placed;
     }
 
     private readonly Dictionary<int, Visual> _visuals = new();
@@ -54,6 +56,7 @@ public partial class ProjectileRenderer : Node3D
     private readonly List<(GpuParticles3D Trail, float Remaining)> _tails = new();
     private float _trailScale = 1f;
     private const int MaxPooledPerType = 16;
+    private const float LongestLastTrail = 160f;
 
     /// <summary>Reused per-frame iteration buffer so <see cref="Process"/> never allocates a snapshot list.</summary>
     private readonly List<Visual> _iterBuffer = new();
@@ -108,7 +111,9 @@ public partial class ProjectileRenderer : Node3D
     // =================================================================================================
 
     /// <summary>Begin rendering a projectile entity. Idempotent: re-spawning the same index updates in place.</summary>
-    public Visual? OnSpawn(Entity entity)
+    /// <param name="placed">Draw it exactly at the entity's origin in each frame. For the player's own projectiles,
+    /// which their client flies itself (<see cref="PredictedProjectiles"/>).</param>
+    public Visual? OnSpawn(Entity entity, bool placed = false)
     {
         if (entity is null)
             return null;
@@ -139,6 +144,7 @@ public partial class ProjectileRenderer : Node3D
             if (recycled is not null)
             {
                 recycled.Entity = entity;
+                recycled.Placed = placed;
                 recycled.Type = type;
                 recycled.SpinDegPerSec = desc.SpinDegPerSec;
                 recycled.LastPos = startPos;
@@ -151,6 +157,7 @@ public partial class ProjectileRenderer : Node3D
                     recycled.Body.Scale = desc.ModelScale is > 0f and not 1f ? Vector3.One * desc.ModelScale : Vector3.One;
                 }
                 ApplyCrylinkAlpha(recycled, 1f);
+                SetTransparency(recycled, 0f);
                 recycled.Root.Visible = true;
                 OrientToVelocity(recycled.Root, entity, null, type);
                 // The pool is per type. Preserve the trail light's effectinfo hue from BuildLight.
@@ -231,6 +238,7 @@ public partial class ProjectileRenderer : Node3D
         var visual = new Visual
         {
             Entity = entity,
+            Placed = placed,
             Root = root,
             Body = body,
             Trails = trails,
@@ -281,6 +289,22 @@ public partial class ProjectileRenderer : Node3D
 
     private static readonly StringName ProjectileOpacity = new("effect_opacity");
 
+    /// <summary>Fade a projectile out completely: it was never fired as far as the server is concerned.</summary>
+    public void Fade(int index, float alpha)
+    {
+        if (!_visuals.TryGetValue(index, out Visual? v))
+            return;
+        ApplyCrylinkAlpha(v, alpha);
+        SetTransparency(v, 1f - alpha);
+    }
+
+    private static void SetTransparency(Visual visual, float transparency)
+    {
+        // Unlike the opacity of the effect shader, this works with the materials of the models too.
+        if (visual.Body is MeshInstance3D mesh && mesh.Transparency != transparency)
+            mesh.Transparency = transparency;
+    }
+
     private static void ApplyCrylinkAlpha(Visual visual, float alpha)
     {
         if (visual.FadeAlpha == alpha)
@@ -326,6 +350,11 @@ public partial class ProjectileRenderer : Node3D
         // explode upstream).
         if (!string.IsNullOrEmpty(impactEffect))
             Effects?.Spawn(impactEffect!, origin);
+
+        // The last part of the flight, up to where it ended between two frames.
+        if (v.Placed && v.SegmentTrail is not null
+            && NVec3.DistanceSquared(origin, v.TrailPos) is > 0.01f and < LongestLastTrail * LongestLastTrail)
+            Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, origin, v.Entity.Velocity, v.FadeAlpha);
 
         // Let each active trail layer finish emitting its tail before the node disappears (detach + linger).
         foreach (GpuParticles3D trail in v.Trails)
@@ -426,7 +455,14 @@ public partial class ProjectileRenderer : Node3D
             var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
             Vector3 curPosG;
             NVec3 curPosQ;
-            if (Predict)
+            bool predict = Predict && !v.Placed;
+            if (v.Placed)
+            {
+                curPosQ = v.Entity.Origin;
+                curPosG = Coords.ToGodot(curPosQ);
+                v.Root.Position = curPosG;
+            }
+            else if (predict)
             {
                 // Client-side prediction (CSQC Projectile_Draw): snap to the latest authoritative origin and
                 // extrapolate locally by velocity between snapshots. v.Entity.Origin is the RAW server origin
@@ -479,11 +515,11 @@ public partial class ProjectileRenderer : Node3D
 
             v.DpLoop?.UpdateOriginQuake(curPosQ);
 
-            var velocity = Predict ? v.Predictor.Velocity : v.Entity.Velocity;
+            var velocity = predict ? v.Predictor.Velocity : v.Entity.Velocity;
             OrientToVelocity(v.Root, v.Entity, curPosG - v.LastPos, v.Type, velocity);
             v.LastPos = curPosG;
 
-            if (v.Type is PType.Crylink or PType.CrylinkBouncing)
+            if (!v.Placed && v.Type is PType.Crylink or PType.CrylinkBouncing)
                 ApplyCrylinkAlpha(v, Mathf.Clamp(v.Entity.Alpha, 0f, 1f));
 
             Effects?.WeaponsFx?.Projectile(v.Type, curPosG, velocity, v.FadeAlpha);
@@ -494,7 +530,7 @@ public partial class ProjectileRenderer : Node3D
             if (v.SegmentTrail is not null)
             {
                 NVec3 cur = curPosQ;
-                if (Predict && v.Predictor.EntryPoint is { } entry && v.Predictor.ExitPoint is { } exit)
+                if (predict && v.Predictor.EntryPoint is { } entry && v.Predictor.ExitPoint is { } exit)
                 {
                     Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, entry, v.Entity.Velocity, v.FadeAlpha);
                     v.TrailPos = exit;

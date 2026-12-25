@@ -1,0 +1,399 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Numerics;
+using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
+using VortexArena.Common.Services;
+using VortexArena.Net;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace VortexArena.Tests.WeaponPrediction;
+
+/// <summary>
+/// The player's own projectiles between the click and their end (planning/specs/predicted-weapons.md, section 6):
+/// each shot is one projectile on the screen, it moves without a jump, and what becomes of it is the server's word.
+/// </summary>
+[Collection("GlobalState")]
+public sealed class PredictedProjectileTests : IDisposable
+{
+    private readonly ITestOutputHelper _out;
+    private readonly IEffectSink _savedSink = EffectEmitter.Sink;
+
+    public PredictedProjectileTests(ITestOutputHelper output) => _out = output;
+
+    public void Dispose() => EffectEmitter.Sink = _savedSink;
+
+    /// <summary>What a player would see of their projectiles, frame by frame.</summary>
+    private sealed class Screen
+    {
+        private readonly PredictedWeaponsRig _rig;
+        private readonly Dictionary<int, (Vector3 At, float Speed, double Time)> _last = new();
+        /// <summary>The most projectiles seen at once, and how much further than its speed allows one moved in a frame.</summary>
+        public int Most;
+        public float WorstJump;
+        public double WorstLead, LastLead;
+        public int DoubledFrames;
+
+        public Screen(PredictedWeaponsRig rig)
+        {
+            _rig = rig;
+            rig.ClientDrew += Look;
+        }
+
+        private void Look()
+        {
+            int seen = 0;
+            foreach (PredictedProjectiles.Flight flight in _rig.Flights.Flights)
+            {
+                if (flight.IsGone)
+                    continue;
+                seen++;
+                if (_last.TryGetValue(flight.Id, out var last))
+                {
+                    float speed = MathF.Max(last.Speed, flight.Velocity.Length());
+                    float moved = Vector3.Distance(last.At, flight.Origin);
+                    WorstJump = MathF.Max(WorstJump, moved - speed * 1.3f * (float)(_rig.Now - last.Time));
+                }
+                _last[flight.Id] = (flight.Origin, flight.Velocity.Length(), _rig.Now);
+                if (flight.ServerId != 0)
+                {
+                    WorstLead = Math.Max(WorstLead, flight.Lead);
+                    LastLead = flight.Lead;
+                }
+            }
+            int copies = _rig.ServerFlights.Keys.Count(id => !_rig.Flights.Hides(id));
+            if (seen > 0 && copies > 0)
+                DoubledFrames++;
+            Most = Math.Max(Most, seen + copies);
+        }
+    }
+
+    private static PredictedWeaponsRig Rig(string weapon, double latency, double jitter = 0.004, float headStart = 0f)
+    {
+        var rig = new PredictedWeaponsRig(s => s.Set("sv_projectile_forward_max", headStart.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+            { Latency = latency, Jitter = jitter };
+        rig.Shooter.TakeDamage = rig.Client.Player.TakeDamage = DamageMode.No;
+        rig.World.Services.Entities.SetOrigin(rig.Shooter, new Vector3(-2000f, 0f, 25f));
+        rig.Arm(weapon);
+        return rig;
+    }
+
+    public static IEnumerable<object[]> Flights()
+        => from weapon in new[] { "blaster", "mortar", "electro", "crylink", "hagar", "devastator" }
+           from latency in new[] { 0.0, 0.025, 0.05, 0.1 }
+           select new object[] { weapon, latency };
+
+    [Theory]
+    [MemberData(nameof(Flights))]
+    public void One_Shot_Is_One_Projectile_That_Never_Jumps(string weapon, double latency)
+    {
+        foreach (InputButtons fire in new[] { InputButtons.Attack, InputButtons.Attack2 })
+        {
+            if (fire == InputButtons.Attack2 && weapon is "blaster" or "devastator")
+                continue;
+            PredictedWeaponsRig rig = Rig(weapon, latency);
+            var screen = new Screen(rig);
+            rig.Pitch = -3f;
+            rig.Run(weapon == "hagar" ? 0.35 : 0.1, fire);
+            rig.Run(0.02);
+            int fired = rig.Flights.FiredCount;
+            rig.Run(0.6);
+
+            _out.WriteLine($"{weapon} {fire}: fired {fired}, at most {screen.Most} seen, jump {screen.WorstJump:F2}, "
+                + $"lead {screen.WorstLead * 1000:F0} -> {screen.LastLead * 1000:F0} ms, corrected {rig.Flights.CorrectedCount}, "
+                + $"refused {rig.Flights.RefusedCount}, wrong ends {rig.Flights.WrongEndCount}");
+            Assert.True(fired > 0);
+            Assert.Equal(fired, screen.Most);
+            Assert.Equal(0, screen.DoubledFrames);
+            Assert.Equal(0, rig.Flights.RefusedCount);
+            Assert.Equal(0, rig.Flights.WrongEndCount);
+            Assert.True(screen.WorstJump < 3f, $"moved {screen.WorstJump} units further than its speed allows");
+        }
+    }
+
+    [Theory]
+    [InlineData(1, "blaster", true)]
+    [InlineData(2, "blaster", false)]
+    [InlineData(1, "devastator", false)] // it is still guided while the button is held
+    public void A_Projectile_Returns_To_The_Servers_Time_Unless_It_Is_Controlled(int mode, string weapon, bool returns)
+    {
+        PredictedWeaponsRig rig = Rig(weapon, 0.075, 0);
+        rig.World.Services.Cvars.Set("g_balance_blaster_primary_speed", "1500");
+        rig.Flights.Mode = mode;
+        var screen = new Screen(rig);
+        rig.Pitch = -3f;
+        rig.Run(0.6, weapon == "devastator" ? InputButtons.Attack : 0);
+        if (weapon != "devastator")
+        {
+            rig.Run(0.02, InputButtons.Attack);
+            rig.Run(0.5);
+        }
+
+        _out.WriteLine($"lead {screen.WorstLead * 1000:F0} -> {screen.LastLead * 1000:F0} ms");
+        Assert.InRange(screen.WorstLead, 0.12, 0.2);
+        if (returns)
+            Assert.InRange(screen.LastLead, 0, 0.03);
+        else
+            Assert.InRange(screen.LastLead, 0.12, 0.2);
+    }
+
+    [Theory]
+    [InlineData("mortar", 0.1f, 0.1)]
+    [InlineData("electro", 0.1f, 0.1)]
+    [InlineData("crylink", 0.1f, 0.1)]
+    [InlineData("hagar", 0.1f, 0.1)]
+    [InlineData("devastator", 0.1f, 0.1)]
+    [InlineData("devastator", 0.05f, 0.05)] // no more than the server allows
+    [InlineData("devastator", 1f, 0.1)] // no more than half the round trip
+    [InlineData("devastator", 0f, 0)]
+    public void The_Servers_Head_Start_Shrinks_The_Lead(string weapon, float allowed, double given)
+    {
+        PredictedWeaponsRig rig = Rig(weapon, 0.1, 0, allowed);
+        rig.Flights.Mode = 2; // stay ahead, so that the lead stays what it is at first
+        var screen = new Screen(rig);
+        rig.Pitch = -3f;
+        rig.Run(0.02, InputButtons.Attack);
+        rig.Run(0.6);
+
+        _out.WriteLine($"{weapon}: fired {rig.Flights.FiredCount}, lead {screen.WorstLead * 1000:F0} -> {screen.LastLead * 1000:F0} ms, "
+            + $"corrected {rig.Flights.CorrectedCount}, jump {screen.WorstJump:F1}, wrong ends {rig.Flights.WrongEndCount}");
+        double tick = rig.World.Simulation.TickSeconds;
+        Assert.InRange(screen.LastLead, 0.2 - given - tick, 0.2 - given + 2 * tick);
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+        Assert.Equal(0, rig.Flights.RefusedCount);
+        Assert.Equal(0, screen.DoubledFrames);
+        if (weapon != "crylink") // its spikes are steered by the button's release, which nothing brings forward
+            Assert.Equal(0, rig.Flights.CorrectedCount);
+    }
+
+    [Theory]
+    [InlineData("mortar", InputButtons.Attack2)] // with a fuse
+    [InlineData("electro", InputButtons.Attack2)]
+    [InlineData("devastator", InputButtons.Attack)]
+    [InlineData("crylink", InputButtons.Attack)]
+    public void A_Head_Start_Uses_Up_The_Projectiles_Life(string weapon, InputButtons fire)
+    {
+        double Life(float allowed)
+        {
+            PredictedWeaponsRig rig = Rig(weapon, 0.1, 0, allowed);
+            foreach (string name in new[] { "g_balance_devastator_lifetime", "g_balance_electro_secondary_lifetime",
+                         "g_balance_mortar_secondary_lifetime", "g_balance_crylink_primary_middle_lifetime",
+                         "g_balance_crylink_primary_middle_fadetime", "g_balance_crylink_primary_other_lifetime",
+                         "g_balance_crylink_primary_other_fadetime" })
+                rig.World.Services.Cvars.Set(name, "0.5");
+            foreach (string name in new[] { "g_balance_devastator_speed", "g_balance_devastator_speedstart" })
+                rig.World.Services.Cvars.Set(name, "200");
+            Weapons.ConfigureAll();
+            rig.Pitch = -60f;
+            double born = 0, gone = 0;
+            rig.ServerTicked = () =>
+            {
+                bool any = rig.World.Services.EntityTable.All.Any(e => !e.IsFreed && e.ShotIndex != 0);
+                if (any && born == 0)
+                    born = rig.World.Time;
+                if (!any && born != 0 && gone == 0)
+                    gone = rig.World.Time;
+            };
+            rig.Run(0.02, fire);
+            rig.Run(5.0);
+            Assert.True(gone > born && born > 0);
+            return gone - born;
+        }
+
+        double without = Life(0f), with = Life(0.1f);
+        _out.WriteLine($"{weapon}: {without:F3} s, with a head start {with:F3} s");
+        Assert.InRange(without - with, 0.07, 0.115);
+    }
+
+    [Fact]
+    public void A_Head_Start_Does_Not_Go_Through_Walls()
+    {
+        PredictedWeaponsRig rig = Rig("devastator", 0.1, 0, 0.1f);
+        rig.World.Services.Entities.SetOrigin(rig.Shooter, new Vector3(1900f, 0f, 25f));
+        rig.Run(0.5);
+        int seen = 0;
+        rig.ServerTicked = () => seen += rig.World.Services.EntityTable.All.Count(e => !e.IsFreed && e.ShotIndex != 0);
+        float ammo = rig.Shooter.GetResource(ResourceType.Rockets);
+        rig.Run(0.02, InputButtons.Attack);
+        rig.Run(0.6);
+
+        Assert.True(rig.Shooter.GetResource(ResourceType.Rockets) < ammo);
+        Assert.Equal(0, seen); // it hit the wall in the very tick it was fired
+        Assert.Equal(1, rig.Flights.FiredCount);
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+    }
+
+    [Theory]
+    [InlineData(0.2)]
+    [InlineData(0.4)]
+    [InlineData(1.0)]
+    public void After_A_Stall_The_Copy_Catches_Up_With_The_Server(double stall)
+    {
+        PredictedWeaponsRig rig = Rig("electro", 0.05);
+        rig.Pitch = -20f;
+        rig.Run(0.02, InputButtons.Attack2); // an orb, which stays for seconds
+        rig.Run(0.2);
+        rig.Stall(stall);
+        rig.Run(0.1); // time to catch up in, at a quarter faster than usual
+        int behind = rig.Flights.BehindCount;
+        double least = 1, most = -1;
+        rig.ClientDrew = () =>
+        {
+            foreach (PredictedProjectiles.Flight flight in rig.Flights.Flights)
+                if (!flight.IsGone)
+                {
+                    // Against the newest tick the client has heard of.
+                    double lead = flight.Time - flight.Entity.ShotBorn - (rig.HeardServerTime - rig.ServerFlights[flight.ServerId].Shot.Born);
+                    least = Math.Min(least, lead);
+                    most = Math.Max(most, lead);
+                }
+        };
+        rig.Run(0.5);
+
+        _out.WriteLine($"behind {behind} -> {rig.Flights.BehindCount} times, lead {least * 1000:F0} to {most * 1000:F0} ms, "
+            + $"corrected {rig.Flights.CorrectedCount}, wrong ends {rig.Flights.WrongEndCount}");
+        Assert.Contains(rig.Flights.Flights, f => !f.IsGone);
+        Assert.Equal(behind, rig.Flights.BehindCount);
+        Assert.InRange(least, 0, 0.05);
+        Assert.InRange(most, 0, 0.05);
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+    }
+
+    [Fact]
+    public void A_Projectile_The_Server_Refuses_Fades_Without_Exploding()
+    {
+        PredictedWeaponsRig rig = Rig("devastator", 0.05);
+        var output = new PredictedShotOutput(rig.Client.Shots, rig.Client.Player, rig.Flights.Events);
+        rig.Client.Context.Effects = output;
+        rig.Shooter.SetResourceExplicit(ResourceType.Rockets, 0f); // the client hears of it too late
+
+        rig.Run(0.03, InputButtons.Attack);
+        Assert.Single(rig.Flights.Flights);
+        PredictedProjectiles.Flight flight = rig.Flights.Flights[0];
+        rig.Run(0.12);
+        Assert.Equal(PredictedProjectiles.FlightState.Refused, flight.State);
+        Assert.InRange(flight.Alpha, 0f, 0.99f);
+        rig.Run(0.2);
+
+        Assert.True(flight.IsGone);
+        Assert.Equal(1, rig.Flights.RefusedCount);
+        Assert.DoesNotContain(output.Effects, e => e.EffectName.Contains("explode"));
+    }
+
+    [Theory]
+    [InlineData("devastator", 0.05)]
+    [InlineData("blaster", 0.05)]
+    [InlineData("electro", 0.1)]
+    public void Far_Away_The_Server_Decides_Who_Is_Hit(string weapon, double latency)
+    {
+        PredictedWeaponsRig rig = Rig(weapon, latency);
+        rig.Hits.Enabled = true;
+        Player other = rig.AddOther("other", new Vector3(-400f, 0f, 25f));
+        rig.Run(0.3);
+        rig.ShowToClient(other);
+        var output = new PredictedShotOutput(rig.Client.Shots, rig.Client.Player, rig.Flights.Events) { Others = rig.Others };
+        rig.Client.Context.Effects = output;
+        rig.Client.Services.SoundOutput = output;
+        float health = other.Health;
+        float closest = 1e9f;
+        bool waited = false;
+        rig.ClientDrew = () =>
+        {
+            foreach (PredictedProjectiles.Flight flight in rig.Flights.Flights)
+                if (!flight.IsGone)
+                {
+                    closest = MathF.Min(closest, other.Origin.X - flight.Origin.X);
+                    waited |= flight.State == PredictedProjectiles.FlightState.Waiting;
+                }
+        };
+
+        rig.Run(0.02, InputButtons.Attack);
+        rig.Run(2.0);
+
+        _out.WriteLine($"closest {closest:F1}, waited {waited}, health {health} -> {other.Health}");
+        Assert.True(other.Health < health || other.IsDead);
+        Assert.True(closest > 0f, "it flew through them");
+        Assert.Equal(0, rig.Client.Hits.PredictedCount);
+        Assert.DoesNotContain(output.Effects, e => e.EffectName.Contains("explode") || e.EffectName.Contains("impact"));
+        Assert.All(rig.Flights.Flights, f => Assert.True(f.IsGone));
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+    }
+
+    [Fact]
+    public void Within_The_Round_Trip_The_Hit_Is_Predicted()
+    {
+        PredictedWeaponsRig rig = Rig("blaster", 0.1);
+        rig.Hits.Enabled = true;
+        Player other = rig.AddOther("other", new Vector3(-1700f, 0f, 25f));
+        rig.Run(0.3);
+        rig.ShowToClient(other);
+
+        rig.Run(0.02, InputButtons.Attack);
+        rig.Run(0.1);
+        Assert.Equal(1, rig.Client.Hits.PredictedCount);
+        rig.Run(0.6);
+
+        Assert.Equal(1, rig.Client.Hits.ConfirmedCount);
+        Assert.Equal(0, rig.Client.Hits.TakenBackCount);
+    }
+
+    [Fact]
+    public void Somebody_Who_Stepped_Aside_On_The_Server_Is_Flown_Past()
+    {
+        PredictedWeaponsRig rig = Rig("devastator", 0.05);
+        Player other = rig.AddOther("other", new Vector3(-400f, 0f, 25f));
+        rig.Run(0.3);
+        rig.ShowToClient(other); // and the client never hears that they left
+        rig.World.Services.Entities.SetOrigin(other, new Vector3(-400f, 900f, 25f));
+        bool waited = false;
+        float furthest = -1e9f;
+        rig.ClientDrew = () =>
+        {
+            foreach (PredictedProjectiles.Flight flight in rig.Flights.Flights)
+                if (!flight.IsGone)
+                {
+                    waited |= flight.State == PredictedProjectiles.FlightState.Waiting;
+                    furthest = MathF.Max(furthest, flight.Origin.X);
+                }
+        };
+
+        rig.Run(0.02, InputButtons.Attack);
+        rig.Run(3.5);
+
+        Assert.True(waited);
+        Assert.True(furthest > 1000f, $"it stayed at {furthest}");
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+    }
+
+    [Theory]
+    [InlineData("mortar")]
+    [InlineData("electro")]
+    [InlineData("crylink")]
+    [InlineData("hagar")]
+    [InlineData("devastator")]
+    [InlineData("blaster")]
+    public void Lost_And_Late_Packets_Leave_Nothing_Behind(string weapon)
+    {
+        PredictedWeaponsRig rig = Rig(weapon, 0.05, 0.02);
+        rig.Loss = 0.04;
+        var screen = new Screen(rig);
+        InputButtons[] buttons = { InputButtons.Attack, 0, InputButtons.Attack2, InputButtons.Attack | InputButtons.Attack2, 0 };
+        for (int i = 0; i < 40; i++)
+        {
+            rig.Yaw = i * 2f;
+            rig.Pitch = -10f + i % 7 * 3f;
+            rig.Run(0.13, buttons[i % buttons.Length]);
+        }
+        rig.Loss = 0;
+        rig.Run(11.0); // some fly out of the arena and live for ten seconds
+
+        _out.WriteLine($"{weapon}: fired {rig.Flights.FiredCount}, corrected {rig.Flights.CorrectedCount}, refused "
+            + $"{rig.Flights.RefusedCount}, wrong ends {rig.Flights.WrongEndCount}, jump {screen.WorstJump:F1}, doubled {screen.DoubledFrames}");
+        Assert.True(rig.Flights.FiredCount >= 5);
+        Assert.Empty(rig.Flights.Flights);
+        Assert.Empty(rig.ServerFlights);
+        Assert.DoesNotContain(rig.ClientWorld.EntityTable.All, e => !e.IsFreed && e.ShotIndex != 0);
+    }
+}

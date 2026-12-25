@@ -179,6 +179,38 @@ public enum EntityField : uint
     // contaminating them with lean would tilt aim. Zero (no lean) keeps the bit clear, so a stationary/
     // disabled player costs nothing on the wire. Bit 29, verified free.
     Lean = 1 << 29,
+
+    // Which player's input command fired this projectile, and which of the command's projectiles it is. The
+    // shooter's client flies its own copy from the moment of the click and recognises the server's by this.
+    // Set once, when the projectile appears; clear on everything that no command fired.
+    ProjectileShot = 1 << 30,
+}
+
+/// <summary>
+/// The identity of a projectile fired by an input command (see <see cref="ShotTag"/>).
+/// </summary>
+/// <param name="Shooter">The network id of the player who fired it. It stays when a bounce clears the owner.</param>
+/// <param name="Command">The low 16 bits of the command's sequence number.</param>
+/// <param name="Index">Which of the command's projectiles it is, from 1. 0 for no identity.</param>
+/// <param name="Born">The server time at which it was fired: with the time of the snapshot, how far it has flown.</param>
+public readonly record struct ProjectileShot(ushort Shooter, ushort Command, byte Index, float Born)
+{
+    /// <summary>The <see cref="ShotTag"/> of the projectile, 0 for none.</summary>
+    public int Tag => Index == 0 ? 0 : ShotTag.FromWire(Command, Index);
+
+    /// <summary>The bytes it takes on the wire.</summary>
+    public const int Length = 2 + 2 + 1 + 4;
+
+    internal void Write(BitWriter w)
+    {
+        w.WriteUShort(Shooter);
+        w.WriteUShort(Command);
+        w.WriteByte(Index);
+        w.WriteFloat(Born);
+    }
+
+    internal static ProjectileShot Read(ref BitReader r)
+        => new((ushort)r.ReadUShort(), (ushort)r.ReadUShort(), (byte)r.ReadByte(), r.ReadFloat());
 }
 
 /// <summary>
@@ -230,6 +262,9 @@ public struct NetEntityState
     /// <summary>[lean] The playermodel lean offset (PlayerLean.Step output; Zero = no lean) — a render-only
     /// angle transform the client composes onto the body basis. See <see cref="EntityField.Lean"/>.</summary>
     public Vector3 Lean;
+
+    /// <summary>For a projectile that a player's input command fired: which one it is.</summary>
+    public ProjectileShot Shot;
     public int Effects;          // EF_* render flags bitfield
     public int Colormap;         // player colors (top/bottom) or team tint
     public int Colors;           // [r15 #43] packed 16*shirt+pants clientcolors (0 = colorless, bit stays clear)
@@ -482,6 +517,7 @@ public struct NetEntityState
                 || Quantize.EncodeAngle8(baseline.Lean.Y) != Quantize.EncodeAngle8(current.Lean.Y)
                 || Quantize.EncodeAngle8(baseline.Lean.Z) != Quantize.EncodeAngle8(current.Lean.Z)))
             m |= EntityField.Lean;
+        if (baseline.Shot != current.Shot) m |= EntityField.ProjectileShot;
         return m;
     }
 
@@ -621,8 +657,10 @@ public static class EntityStateCodec
         }
         // [W-vehicleview] per-player vehicle HUD view-state (fixed 11-byte VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) VehicleViewCodec.Write(w, current.VehicleView);
-        // [lean] playermodel lean offset — the FINAL block, appended after VehicleView (8i angles, 3 bytes).
+        // [lean] playermodel lean offset — appended after VehicleView (8i angles, 3 bytes).
         if ((mask & EntityField.Lean) != 0) w.WriteAngles(current.Lean, NetPrecision.Low);
+        // The identity of a projectile that a player's command fired — the FINAL block, appended after Lean.
+        if ((mask & EntityField.ProjectileShot) != 0) current.Shot.Write(w);
         return mask;
     }
 
@@ -718,8 +756,9 @@ public static class EntityStateCodec
         }
         // [W-vehicleview] per-player vehicle HUD view-state (SAME fixed VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) s.VehicleView = VehicleViewCodec.Read(ref r);
-        // [lean] playermodel lean offset — the FINAL block, SAME order as WriteDelta (8i angles).
+        // [lean] playermodel lean offset — SAME order as WriteDelta (8i angles).
         if ((mask & EntityField.Lean) != 0) s.Lean = r.ReadAngles(NetPrecision.Low);
+        if ((mask & EntityField.ProjectileShot) != 0) s.Shot = VortexArena.Net.ProjectileShot.Read(ref r);
         return s;
     }
 }

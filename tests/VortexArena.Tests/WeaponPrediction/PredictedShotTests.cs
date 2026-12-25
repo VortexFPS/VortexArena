@@ -20,7 +20,7 @@ namespace VortexArena.Tests.WeaponPrediction;
 [Collection("GlobalState")]
 public sealed class PredictedShotTests : IDisposable
 {
-    private readonly record struct Shown(uint Seq, long Key, string Name, Vector3 At, Vector3 To, int Count);
+    private readonly record struct Shown(uint Seq, int Index, long Key, string Name, Vector3 At, Vector3 To, int Count);
 
     /// <summary>Everything one side showed for the shooter's shots, by the command it came from.</summary>
     private sealed class Record(Entity shooter) : IEffectSink, ISoundService
@@ -31,7 +31,7 @@ public sealed class PredictedShotTests : IDisposable
         {
             if (!ReferenceEquals(WeaponShot.Actor, shooter) || (request.Count == 0 && !request.IsTrail))
                 return;
-            Items.Add(new Shown(WeaponShot.Seq, PredictedShotLedger.EffectKey(request.Effect, request.EffectName),
+            Items.Add(new Shown(WeaponShot.Seq, WeaponShot.Index, PredictedShotLedger.EffectKey(request.Effect, request.EffectName),
                 request.EffectName, request.Origin, request.Velocity, request.Count));
         }
 
@@ -51,14 +51,14 @@ public sealed class PredictedShotTests : IDisposable
         {
             // The rare ricochet is rolled by each side on its own: one more or less does no harm.
             if (!loop && ReferenceEquals(e, shooter) && ReferenceEquals(WeaponShot.Actor, shooter) && !sample.Contains("/ric"))
-                Items.Add(new Shown(WeaponShot.Seq, PredictedShotLedger.SoundKey((int)channel, true), sample, default, default, 0));
+                Items.Add(new Shown(WeaponShot.Seq, WeaponShot.Index, PredictedShotLedger.SoundKey((int)channel, true), sample, default, default, 0));
         }
 
         public void PlayAt(Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f)
         {
             // The beam's fly-by is for the people it passes, not for the shooter.
             if (ReferenceEquals(WeaponShot.Actor, shooter) && !sample.Contains("nexwhoosh"))
-                Items.Add(new Shown(WeaponShot.Seq, PredictedShotLedger.SoundKey((int)channel, false), "impact sound", point, default, 0));
+                Items.Add(new Shown(WeaponShot.Seq, WeaponShot.Index, PredictedShotLedger.SoundKey((int)channel, false), "impact sound", point, default, 0));
         }
 
         public void Stop(Entity e, SoundChannel channel) { }
@@ -79,8 +79,13 @@ public sealed class PredictedShotTests : IDisposable
         ((SoundService)rig.World.Services.Sound).Broadcast += server.Heard;
         rig.Client.Context.Effects = client;
         rig.Client.Services.SoundOutput = client;
+        Spare(rig);
         return (server, client);
     }
+
+    /// <summary>What the shooter's own explosions do to them is not under test here: it comes from the server.</summary>
+    private static void Spare(PredictedWeaponsRig rig)
+        => rig.Shooter.TakeDamage = rig.Client.Player.TakeDamage = DamageMode.No;
 
     public static IEnumerable<object[]> CoreWeapons() => WeaponPredictorTests.CoreWeapons();
 
@@ -105,14 +110,29 @@ public sealed class PredictedShotTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Shots must be the same in every detail. Projectiles do the same things, but in between the shots at another
+    /// time, and one that the server lets explode in the blast of another flies on for a step on the client.
+    /// </summary>
     private static void AssertSame(List<Shown> server, List<Shown> client)
     {
-        Assert.Equal(server.Select(s => (s.Seq, s.Name, s.Count)), client.Select(s => (s.Seq, s.Name, s.Count)));
-        foreach ((Shown a, Shown b) in server.Zip(client))
+        List<Shown> a = server.FindAll(s => s.Index == 0), b = client.FindAll(s => s.Index == 0);
+        Assert.Equal(a.Select(s => (s.Seq, s.Name, s.Count)), b.Select(s => (s.Seq, s.Name, s.Count)));
+        foreach ((Shown there, Shown here) in a.Zip(b))
         {
-            Assert.True(Vector3.Distance(a.At, b.At) < 0.1f, $"{a} on the server, {b} on the client");
-            Assert.True(Vector3.Distance(a.To, b.To) < 0.1f, $"{a} on the server, {b} on the client");
+            Assert.True(Vector3.Distance(there.At, here.At) < 0.1f, $"{there} on the server, {here} on the client");
+            Assert.True(Vector3.Distance(there.To, here.To) < 0.1f, $"{there} on the server, {here} on the client");
         }
+
+        List<Shown> left = client.FindAll(s => s.Index != 0);
+        foreach (Shown there in server.Where(s => s.Index != 0))
+        {
+            Shown? here = left.Where(s => s.Seq == there.Seq && s.Name == there.Name && s.Count == there.Count)
+                .OrderBy(s => Vector3.Distance(s.At, there.At)).Cast<Shown?>().FirstOrDefault();
+            Assert.True(here is { } found && Vector3.Distance(found.At, there.At) < 40f, $"{there} on the server, {here} on the client");
+            left.Remove(here!.Value);
+        }
+        Assert.Empty(left);
     }
 
     [Fact]
@@ -234,7 +254,7 @@ public sealed class PredictedShotTests : IDisposable
         rig.World.Services.Entities.SetOrigin(rig.Shooter, new Vector3(1700f, 0f, 25f));
         rig.Arm(weapon);
         var (server, _) = Watch(rig);
-        var output = new PredictedShotOutput(rig.Client.Shots, rig.Client.Player);
+        var output = new PredictedShotOutput(rig.Client.Shots, rig.Client.Player, rig.Flights.Events);
         rig.Client.Context.Effects = output;
         rig.Client.Services.SoundOutput = output;
 
@@ -243,10 +263,71 @@ public sealed class PredictedShotTests : IDisposable
         {
             rig.Run(0.05, i % 12 < 8 ? InputButtons.Attack : 0);
             for (; heard < server.Items.Count; heard++)
-                Assert.True(rig.Client.Shots.Covers(server.Items[heard].Seq, server.Items[heard].Key), $"{server.Items[heard]}");
+                Assert.True(rig.Client.Covers(server.Items[heard].Seq, server.Items[heard].Index, server.Items[heard].Key,
+                    server.Items[heard].At), $"{server.Items[heard]}");
         }
         Assert.True(heard > 0);
         Assert.False(output.IsEmpty);
+    }
+
+    /// <summary>
+    /// Projectiles the player still has a hand in after firing them. The server hears of what they do half a
+    /// round trip later, as far into the flight as it was for the client.
+    /// </summary>
+    [Theory]
+    [InlineData("steer", 0.025)]
+    [InlineData("steer", 0.1)]
+    [InlineData("detonate a rocket", 0.1)]
+    [InlineData("detonate a grenade", 0.1)]
+    [InlineData("combo", 0.1)]
+    public void Shots_Under_Control_End_In_The_Same_Place(string what, double latency)
+    {
+        var rig = new PredictedWeaponsRig(s => s.Set("g_balance_mortar_secondary_remote_detonateprimary", "1"))
+            { Latency = latency, Jitter = 0.004 };
+        rig.World.Services.Entities.SetOrigin(rig.Shooter, new Vector3(-1000f, 0f, 25f));
+        rig.Arm(what switch { "detonate a grenade" => "mortar", "combo" => "electro", _ => "devastator" });
+        var (server, client) = Watch(rig);
+        switch (what)
+        {
+            case "steer":
+                for (int i = 0; i < 150; i++)
+                {
+                    rig.Yaw = 25f * MathF.Sin(i * 0.05f);
+                    rig.Pitch = i < 100 ? -2f : 12f; // at last into the ground
+                    rig.Run(0.01, InputButtons.Attack);
+                }
+                break;
+            case "combo":
+                rig.Pitch = 30f;
+                rig.Run(0.02, InputButtons.Attack2);
+                rig.Run(1.2);
+                rig.Pitch = 12f;
+                rig.Run(0.02, InputButtons.Attack);
+                break;
+            default:
+                rig.Pitch = -10f;
+                rig.Run(0.02, InputButtons.Attack);
+                rig.Run(0.4);
+                rig.Run(0.1, InputButtons.Attack2);
+                break;
+        }
+        rig.Run(1.5);
+
+        List<Shown> Blasts(Record record) => record.Items.FindAll(i => i.Index != 0 && i.Count != 0
+            && (i.Name.Contains("explode", StringComparison.OrdinalIgnoreCase) || i.Name.Contains("combo", StringComparison.OrdinalIgnoreCase)
+                || i.Name.Contains("impact", StringComparison.OrdinalIgnoreCase)));
+        List<Shown> there = Blasts(server), here = Blasts(client);
+        _out.WriteLine($"{what}: corrected {rig.Flights.CorrectedCount}, wrong ends {rig.Flights.WrongEndCount}, kinds "
+            + string.Join(", ", client.Items.Select(i => i.Name).Distinct()));
+        foreach (Shown blast in there)
+            _out.WriteLine($"  server {blast.Name} at {blast.At}");
+        foreach (Shown blast in here)
+            _out.WriteLine($"  client {blast.Name} at {blast.At}");
+        Assert.NotEmpty(here);
+        Assert.Equal(there.Select(b => b.Name).Order(), here.Select(b => b.Name).Order());
+        Assert.All(here, b => Assert.Contains(there, s => s.Name == b.Name && Vector3.Distance(s.At, b.At) < 40f));
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+        Assert.Equal(0, rig.Flights.RefusedCount);
     }
 
     [Fact]

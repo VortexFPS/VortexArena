@@ -365,6 +365,7 @@ public sealed class PredictedHitTests(ITestOutputHelper output)
         foreach (DamageNumberWire sent in new[]
                  {
                      new DamageNumberWire(5, 3, 0, 24.5f, 55.5f, 80f, new Vector3(1.5f, -2f, 3f), 0),
+                     new DamageNumberWire(5, 3, 0, 24.5f, 55.5f, 80f, Vector3.One, ShotTag.For(70000, 12)),
                      new DamageNumberWire(300, -1, DamageTextWire.FlagNoArmor | DamageTextWire.FlagSameTeam, 10f, 0f, 12f, Vector3.Zero, ShotTag.For(77)),
                      new DamageNumberWire(5, 0, DamageTextWire.FlagNoArmor | DamageTextWire.FlagNoPotential, 10f, 0f, 10f, Vector3.One, ShotTag.For(70000)),
                  })

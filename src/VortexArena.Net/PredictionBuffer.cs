@@ -236,6 +236,20 @@ public sealed class Reconciler
     // Fallback step-height clamp when StairStepHeight is left unset/0 (keep in sync with MovementParameters.StepHeight).
     private const float MaxStairStepFallback = 31f;
 
+    /// <summary>
+    /// The pushes of the player's own explosions that the server's state does not contain yet. They are added
+    /// again after the same command each time the input is replayed. Null when nothing predicts them.
+    /// </summary>
+    public PredictedPushes? Pushes { get; set; }
+
+    /// <summary>The player was pushed after the newest command. The view follows at once, as with their own input.</summary>
+    public void Push(Vector3 delta)
+    {
+        PredictedState s = Predicted;
+        PredictedPushes.Apply(ref s, delta);
+        Predicted = s;
+    }
+
     public Reconciler(PredictionBuffer input, IMovementStep movement)
     {
         _input = input;
@@ -268,6 +282,7 @@ public sealed class Reconciler
 
         // 1) Unpredict: start from the authoritative state.
         PredictedState s = serverState;
+        Pushes?.Begin(ref s, ackedSeq);
 
         // 2) Replay every unacked input (ackedSeq+1 .. newest), in order.
         uint newest = _input.NextSeq - 1;
@@ -275,6 +290,7 @@ public sealed class Reconciler
         {
             if (!_input.TryGet(seq, out InputCommand cmd)) continue;
             _movement.Step(ref s, in cmd, in vars);
+            Pushes?.After(ref s, seq);
         }
 
         // 3) Measure the prediction error to smooth = the discontinuity AT THE RENDERED (newest) frame between
@@ -380,10 +396,12 @@ public sealed class Reconciler
         }
 
         PredictedState s = serverState;
+        Pushes?.Begin(ref s, ackedSeq);
         for (uint seq = ackedSeq + 1; seq <= newest; seq++)
         {
             if (!_input.TryGet(seq, out InputCommand cmd)) continue;
             _movement.Step(ref s, in cmd, in vars);
+            Pushes?.After(ref s, seq);
         }
 
         Predicted = s;

@@ -419,6 +419,7 @@ public sealed class ServerNet : IDisposable
         // CS(e).ping the lag-comp rewind uses). FixAngle takes ping in MILLISECONDS (it multiplies by 0.001 like
         // QC), but EstimatedPing returns the smoothed round trip in SECONDS, so scale up. 0 for a LAN/bot client.
         _world.AntiCheat.PingProvider = p => EstimatedPing(p) * 1000f;
+        _world.RoundTrip = EstimatedPing;
 
         // Per-player physics resolution (T54, QC Physics_UpdateStats → Physics_ClientOption): the shared sim
         // asks this for each player's preset-resolved movevar vector. Returns null when g_physics_clientselect
@@ -3357,7 +3358,7 @@ public sealed class ServerNet : IDisposable
                 Weapon? weapon = Weapons.ByName(VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(hit.DeathType));
                 new VortexArena.Net.DamageNumberWire(NetIdForEntity(hit.Target), weapon?.RegistryId ?? -1, hit.Flags,
                     hit.Health, hit.Armor, hit.Potential, hit.Position,
-                    own ? VortexArena.Net.ShotTag.For(hit.Seq) : 0).Write(_scratchWriter);
+                    own ? VortexArena.Net.ShotTag.For(hit.Seq, hit.Index) : 0).Write(_scratchWriter);
                 count++;
             }
             if (count == 0)
@@ -3727,6 +3728,9 @@ public sealed class ServerNet : IDisposable
                     ? Crylink.ProjectileRenderAlpha(e, _world.Time, _world.Simulation.TickSeconds)
                     : e.Alpha),
                 Owner = (e.Owner is Player op && _byPlayer.TryGetValue(op, out PeerState? ops)) ? ops.PeerId : 0,
+                Shot = kind == NetEntityKind.Projectile && e.ShotOwner is Player shooter
+                    ? new VortexArena.Net.ProjectileShot((ushort)NetIdFor(shooter), (ushort)e.ShotSeq, (byte)e.ShotIndex, e.ShotBorn)
+                    : default,
                 // QC ItemStatus bits (items.qc). ITS_EXPIRING: a loot item in its despawn-fx window — set the
                 // frame it flips so the client starts the despawn animation. ITS_ANIMATE1/2: the item's static
                 // bob+spin class (set once at spawn from the def) so the client renders the float/rotation and
@@ -3933,11 +3937,13 @@ public sealed class ServerNet : IDisposable
 
             bool isOwn = kv.Key == ownNetId;
             bool modelVisible = true;
+            // To the client that flies its own copy of a projectile, one missing from a snapshot is one that ended.
+            bool ownProjectile = kv.Value.Shot.Index != 0 && kv.Value.Shot.Shooter == ownNetId;
 
             // PVS cull: never cull the recipient's own entity (it ships as the client's LocalState slice); keep anything
             // whose bounds touch a cluster the recipient can see — DIRECTLY or THROUGH a visible portal (the
             // warpzone cluster union above).
-            if (havePvsCull && !isOwn
+            if (havePvsCull && !isOwn && !ownProjectile
                 && _entityBounds.TryGetValue(kv.Key, out (NVec3 Min, NVec3 Max) b))
             {
                 bool anyVisible = false;
@@ -4269,7 +4275,10 @@ public sealed class ServerNet : IDisposable
         // A live projectile: the port marks every projectile with EntFlags.Item (its FL_PROJECTILE stand-in — see
         // every weapon's spawn), so a projectile is that marker PLUS an owner PLUS a projectile movetype
         // (rocket/grenade/bolt/nade/mine/…). Same test as TurretAI.IsMissile; excludes ownerless map geometry.
-        if ((e.Flags & EntFlags.Item) != 0 && e.Owner is not null && IsProjectileMoveType(e.MoveType))
+        // A Crylink spike and a Hagar rocket lose their owner when they bounce, so that they can hurt who fired
+        // them, and fly on.
+        if ((e.Flags & EntFlags.Item) != 0 && IsProjectileMoveType(e.MoveType)
+            && (e.Owner is not null || e.ShotIndex != 0 || cn is "spike" or "missile"))
             return NetEntityKind.Projectile;
         // A placed mine (W_MineLayer_Stick: MOVETYPE_NONE, or FOLLOW on a moving bmodel) and a latched grappling
         // hook stop moving but stay on screen. Keep them on the projectile path, which draws their real model
@@ -4548,6 +4557,7 @@ public sealed class ServerNet : IDisposable
             weapons.DamageFactor = own.Damage;
             weapons.SelfForceFactor = own.SelfForce;
             weapons.SpreadKey = p.WeaponSpreadKey;
+            weapons.CapturePushes(p.OwnPushes, _world.Time);
             weapons.Capture(p);
         }
         weapons.Write(w);
@@ -4602,7 +4612,7 @@ public sealed class ServerNet : IDisposable
         // frame-of-lag compensation QC applies is on the RECORD side (altime = time + frametime*(1+nudge), see
         // RecordTime). For a shot that belongs to an input command, the time the client was drawing refines it.
         PeerState peer = _byPlayer[sp];
-        uint command = ReferenceEquals(WeaponShot.Actor, sp) ? WeaponShot.Seq : 0u;
+        uint command = WeaponShot.Index == 0 && ReferenceEquals(WeaponShot.Actor, sp) ? WeaponShot.Seq : 0u;
         float t = peer.ViewTimes.Resolve(command, _world.Time, latency, peer.RttJitter,
             snapshotInterval: _world.Simulation.TickSeconds,
             recordShift: LagCompensation.RecordTime(0f, SimulationLoopTicRate, _antilagNudge),
@@ -4709,14 +4719,14 @@ public sealed class ServerNet : IDisposable
             if (!hasRecipient)
                 return;
         }
-        _effectQueue.Add(new CapturedEffect(request, WeaponShot.Actor, VortexArena.Net.ShotTag.For(WeaponShot.Seq)));
+        _effectQueue.Add(new CapturedEffect(request, WeaponShot.Actor, VortexArena.Net.ShotTag.Current));
     }
 
     internal void CaptureNotification(in NotificationDispatch d) => _notifyQueue.Add(new CapturedNotification(d));
 
     /// <summary>SoundService.Broadcast handler — queue a server-emitted sound for this frame's sound bundle.</summary>
     private void OnSoundEmitted(VortexArena.Engine.Simulation.SoundEvent e) 
-        => _soundQueue.Add(new CapturedSound(e, WeaponShot.Actor, VortexArena.Net.ShotTag.For(WeaponShot.Seq)));
+        => _soundQueue.Add(new CapturedSound(e, WeaponShot.Actor, VortexArena.Net.ShotTag.Current));
 
     private void OnSoundPrecached(string sample)
     {
@@ -5193,7 +5203,7 @@ public sealed class ServerNet : IDisposable
         public void Emit(FireballBlastEffect effect) => _net.CaptureFireballBlast(effect);
         public void Emit(AttachedDamageHit hit)
             => _net._attachedDamageHits.Add((hit, hit.Target is Player p && p.SpawnParity,
-                WeaponShot.Actor, VortexArena.Net.ShotTag.For(WeaponShot.Seq)));
+                WeaponShot.Actor, VortexArena.Net.ShotTag.Current));
     }
 
     private sealed class NotificationNetSink : INotificationSink

@@ -335,9 +335,9 @@ public sealed class Electro : Weapon
         proj.BotDodge = true;
         proj.BotDodgeRating = Primary.Damage;
 
-        float deathTime = Api.Clock.Time + Primary.Lifetime;
+        proj.ProjectileExpires = Api.Clock.Time + Primary.Lifetime;
         proj.Touch = (self, other) => ExplodeBolt(self, other);
-        proj.Think = self => BoltThink(self, deathTime); // W_Electro_Bolt_Think: midair combo + lifetime
+        proj.Think = BoltThink; // W_Electro_Bolt_Think: midair combo + lifetime
         proj.NextThink = Api.Clock.Time;
 
         // MUTATOR_CALLHOOK(EditProjectile, actor, proj) (electro.qc).
@@ -350,9 +350,9 @@ public sealed class Electro : Weapon
 
     // W_Electro_Bolt_Think — while in flight, trigger nearby orbs into a combo (midaircombo); explode at end
     // of lifetime. electro.qc
-    private void BoltThink(Entity self, float deathTime)
+    private void BoltThink(Entity self)
     {
-        if (Api.Clock.Time >= deathTime)
+        if (Api.Clock.Time >= self.ProjectileExpires)
         {
             ExplodeBolt(self, null);
             return;
@@ -371,11 +371,11 @@ public sealed class Electro : Weapon
                 ExplodeBolt(self, null);
                 return;
             }
-            self.NextThink = MathF.Min(Api.Clock.Time + Primary.MidairComboInterval, deathTime);
+            self.NextThink = MathF.Min(Api.Clock.Time + Primary.MidairComboInterval, self.ProjectileExpires);
             return;
         }
         // QC default branch (midaircombo off): nextthink = ltime — no per-tick think.
-        self.NextThink = deathTime;
+        self.NextThink = self.ProjectileExpires;
     }
 
     /// <summary>

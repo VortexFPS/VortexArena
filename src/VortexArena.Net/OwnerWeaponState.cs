@@ -81,6 +81,28 @@ public sealed class OwnerWeaponState
     /// <summary>What the player's spread is drawn from (<see cref="Entity.WeaponSpreadKey"/>), 0 while the server keeps it to itself.</summary>
     public uint SpreadKey;
 
+    /// <summary>The player's own explosions that lately pushed them, as the server has them (<see cref="OwnPushLog"/>).</summary>
+    public int PushCount { get; private set; }
+    private readonly (ushort Tag, byte Which)[] _pushes = new (ushort, byte)[OwnPushLog.Capacity];
+
+    /// <summary>
+    /// Which shot a push came from: the low bits of its command (<see cref="ShotTag"/>), the projectile, and the
+    /// number of that projectile's earlier pushes.
+    /// </summary>
+    public (ushort Tag, int Index, int Repeat) PushAt(int i)
+        => (_pushes[i].Tag, _pushes[i].Which & WeaponShot.MaxProjectiles, _pushes[i].Which >> 6);
+
+    /// <summary>Take the pushes that are still to be listed at <paramref name="now"/>.</summary>
+    public void CapturePushes(OwnPushLog? log, float now)
+    {
+        PushCount = 0;
+        if (log is null)
+            return;
+        for (int i = 0; i < OwnPushLog.Capacity; i++)
+            if (log.TryGet(i, now, out uint seq, out int index, out int repeat))
+                _pushes[PushCount++] = ((ushort)seq, (byte)(index | repeat << 6));
+    }
+
     // --- compared ---
 
     /// <summary>The weapon clock (<see cref="WeaponTime"/>).</summary>
@@ -284,6 +306,8 @@ public sealed class OwnerWeaponState
         DamageFactor = other.DamageFactor;
         SelfForceFactor = other.SelfForceFactor;
         SpreadKey = other.SpreadKey;
+        PushCount = other.PushCount;
+        System.Array.Copy(other._pushes, _pushes, PushCount);
         Clock = other.Clock;
         WeaponBits = other.WeaponBits;
         UnlimitedAmmo = other.UnlimitedAmmo;
@@ -324,7 +348,7 @@ public sealed class OwnerWeaponState
     }
 
     private const byte FlagPerCommand = 1, FlagActive = 2, FlagForbidden = 4, FlagLocked = 8, FlagFactors = 16,
-        FlagLoads = 32, FlagSpreadKey = 64;
+        FlagLoads = 32, FlagSpreadKey = 64, FlagPushes = 128;
 
     /// <summary>Append the block. One byte while the server does not run this player's weapons per command.</summary>
     public void Write(BitWriter w)
@@ -341,7 +365,7 @@ public sealed class OwnerWeaponState
         bool factors = RateFactor != 1f || SpeedFactor != 1f || DamageFactor != 1f || SelfForceFactor != 1f;
         w.WriteByte(FlagPerCommand | (Active ? FlagActive : 0) | (FireForbidden ? FlagForbidden : 0)
             | (Locked ? FlagLocked : 0) | (factors ? FlagFactors : 0) | (loads != 0 ? FlagLoads : 0)
-            | (SpreadKey != 0 ? FlagSpreadKey : 0));
+            | (SpreadKey != 0 ? FlagSpreadKey : 0) | (PushCount != 0 ? FlagPushes : 0));
         ulong clock = (ulong)System.BitConverter.DoubleToInt64Bits(Clock);
         w.WriteULong((uint)clock);
         w.WriteULong((uint)(clock >> 32));
@@ -371,6 +395,15 @@ public sealed class OwnerWeaponState
             if ((realMask & (1u << i)) != 0)
                 w.WriteFloat(_real[i]);
 
+        if (PushCount != 0)
+        {
+            w.WriteByte(PushCount);
+            for (int i = 0; i < PushCount; i++)
+            {
+                w.WriteUShort(_pushes[i].Tag);
+                w.WriteByte(_pushes[i].Which);
+            }
+        }
         if (loads == 0)
             return;
         w.WriteByte(loads);
@@ -390,6 +423,7 @@ public sealed class OwnerWeaponState
         Active = (flags & FlagActive) != 0;
         FireForbidden = (flags & FlagForbidden) != 0;
         Locked = (flags & FlagLocked) != 0;
+        PushCount = 0;
         if (!PerCommand)
             return;
         ulong clock = r.ReadULong();
@@ -408,6 +442,14 @@ public sealed class OwnerWeaponState
             _whole[i] = (wholeMask & (1u << i)) != 0 ? (short)r.ReadShort() : UsualWhole(i);
         for (int i = 0; i < WireCount; i++)
             _real[i] = (realMask & (1u << i)) != 0 ? r.ReadFloat() : UsualReal(i);
+
+        int pushes = (flags & FlagPushes) != 0 ? r.ReadByte() : 0;
+        for (int i = 0; i < pushes && !r.BadRead; i++)
+        {
+            (ushort, byte) push = ((ushort)r.ReadUShort(), (byte)r.ReadByte());
+            if (PushCount < _pushes.Length)
+                _pushes[PushCount++] = push;
+        }
 
         System.Array.Fill(_loads, NotSeeded);
         if ((flags & FlagLoads) == 0)

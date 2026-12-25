@@ -354,6 +354,13 @@ public abstract partial class Weapon
     /// </summary>
     public virtual bool SupportsPrediction => false;
 
+    /// <summary>
+    /// Whether <paramref name="player"/> can still do something to a projectile this weapon fired, such as steer
+    /// it or set it off. The player's client keeps such a projectile on the player's own time, so that it answers
+    /// at once. All others ease back to the server's time (planning/specs/predicted-weapons.md, section 6).
+    /// </summary>
+    public virtual bool ControlsProjectile(Entity player, WeaponSlotState state, Entity projectile) => false;
+
     /// <summary>The step <paramref name="tag"/> names, for a slot whose state arrived from the server.</summary>
     public Action<Entity, WeaponSlot>? ResolveThink(byte tag) => tag switch
     {

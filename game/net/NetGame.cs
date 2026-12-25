@@ -3003,6 +3003,7 @@ public sealed partial class NetGame : Node3D
             _entityView.WeaponModelFactory = BuildWeaponWorldModel;
             _entityView.FlashModelFactory = BuildFlashModel;
             _entityView.LocalBgmModel = _bgmModels is { } bgmModels ? bgmModels.RendersAlias : null;
+            _entityView.IsDrawnElsewhere = id => _weapons?.Projectiles?.Hides(id) == true;
             AddChild(_entityView);
             // Publish this frame's proxies before ClientWorld poses and splits their meshes.
             MoveChild(_entityView, _render.GetIndex());
@@ -5569,6 +5570,8 @@ public sealed partial class NetGame : Node3D
         _predictWeaponsCv = (_sharedCvars?.GetString("cl_predict_weapons") ?? "") != "0";
         _predictHitsCv = (_sharedCvars?.GetString("cl_predict_hits") ?? "") != "0";
         _predictKillsCv = CvOr("cl_predict_kills", 0f) != 0f;
+        _predictProjectilesCv = (int)CvOr("cl_predict_projectiles", 1f);
+        _predictPushCv = CvOr("cl_predict_push", 1f) != 0f;
         _perFrameInputCv = _sharedCvars?.GetFloat("cl_movement_perframe") is float pf && pf != 0f;
         _netFpsCv = _sharedCvars?.GetFloat("cl_netfps") is float nf && nf > 0f ? nf : 64f; // paired with the 64 Hz tick
         _sendAllCv = _sharedCvars?.GetFloat("cl_movement_send_all") is float sa && sa != 0f;

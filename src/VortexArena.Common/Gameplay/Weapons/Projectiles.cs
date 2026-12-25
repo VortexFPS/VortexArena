@@ -41,6 +41,7 @@ public static class Projectiles
     {
         e.Solid = Solid.Corpse;
         e.DpHitContentsMask = SuperContentsSolid | SuperContentsBody | SuperContentsCorpse;
+        WeaponShot.Number(e);
     }
 
     /// <summary>DP <c>Q3SURFACEFLAG_NOIMPACT</c> (dpextensions.qc): set on sky (and <c>common/noimpact</c>) faces.</summary>

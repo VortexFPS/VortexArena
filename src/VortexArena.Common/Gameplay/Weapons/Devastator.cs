@@ -133,6 +133,7 @@ public sealed class Devastator : Weapon
     }
 
     public override bool SupportsPrediction => true;
+    public override bool ControlsProjectile(Entity player, WeaponSlotState state, Entity projectile) => true;
 
     // METHOD(Devastator, wr_think) — common/weapons/weapon/devastator.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
@@ -238,7 +239,7 @@ public sealed class Devastator : Weapon
         missile.BotDodge = true;
         missile.BotDodgeRating = Cvars.Damage * 2f;
 
-        float deathTime = Api.Clock.Time + Cvars.Lifetime;
+        missile.ProjectileExpires = Api.Clock.Time + Cvars.Lifetime;
         // QC missile.spawnshieldtime (devastator.qc:295-298): detonatedelay >= 0 sets a remote-detonation TIMER
         // gate; < 0 = proximity-safety based. Stored on the entity (Entity.ProjectileDetonateTime) — NOT a
         // closure local — so the Rocket Flying mutator's EditProjectile write (proj.spawnshieldtime = time)
@@ -254,7 +255,7 @@ public sealed class Devastator : Weapon
         if (secondary) missile.DeadState = DeadFlag.Dying; // rl_detonate_later latch (reuse DeadState)
 
         missile.Touch = (self, other) => OnTouch(self, other);
-        missile.Think = self => OnThink(self, actor, slot, deathTime);
+        missile.Think = self => OnThink(self, actor, slot);
         // W_Devastator_Damage -> W_PrepareExplosionByDamage: the shoot-down callback only fires once HP hits 0
         // (Projectiles.MakeShootable runs the W_CheckProjectileDamage gate + RES_HEALTH subtraction first), so a
         // non-lethal graze no longer detonates the rocket. A shot-down rocket carries HITTYPE_BOUNCE (no direct hit).
@@ -282,10 +283,10 @@ public sealed class Devastator : Weapon
 
     // W_Devastator_Think — accelerate toward top speed, laser-guide toward the owner's aim, and handle
     // remote detonation; detonate at end of lifetime. devastator.qc
-    private void OnThink(Entity self, Entity owner, WeaponSlot slot, float deathTime)
+    private void OnThink(Entity self, Entity owner, WeaponSlot slot)
     {
         self.NextThink = Api.Clock.Time;
-        if (Api.Clock.Time > deathTime)
+        if (Api.Clock.Time > self.ProjectileExpires)
         {
             // QC W_Devastator_Think: this.projectiledeathtype |= HITTYPE_BOUNCE on a lifetime-timeout detonation
             // so wr_killmessage classifies it as a SPLASH (not DIRECT) kill.

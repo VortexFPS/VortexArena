@@ -987,24 +987,12 @@ public sealed class DamageSystem : IDamageSystem
     private static void ApplyKnockback(Entity targ, Entity? attacker, Vector3 hitLoc, Vector3 force)
     {
         // QC gate: targ.damageforcescale && force && (!player || !spawnshield || self)
-        float forceScale = targ.DamageForceScale;
-        if (forceScale == 0f)
-        {
-            // Players that haven't had .damageforcescale assigned yet fall back to the player scale so
-            // knockback still works in the headless sim (where spawn doesn't set the field).
-            forceScale = (targ.Flags & EntFlags.Client) != 0 ? Cvar(CvarPlayerForceScale, DefPlayerForceScale) : 0f;
-            if (forceScale == 0f)
-                return;
-        }
-        if (force == Vector3.Zero)
+        if (PushOf(targ, force) is not { } farce)
             return;
 
         bool spawnShielded = IsPlayer(targ) && HasSpawnShield(targ) && !ReferenceEquals(targ, attacker);
         if (spawnShielded)
             return;
-
-        float speedFactor = Cvar(CvarDamagePushSpeed, DefDamagePushSpeed);
-        Vector3 farce = DamageExplosionCalcPush(force * forceScale, targ.Velocity, speedFactor);
 
         if (targ.MoveType == MoveType.Noclip)
         {
@@ -1024,7 +1012,38 @@ public sealed class DamageSystem : IDamageSystem
         }
 
         targ.Flags &= ~EntFlags.OnGround; // QC UNSET_ONGROUND
+
+        // The player's client has moved them by this already; it is told when the server has done so too.
+        if (targ.HasWeaponClock && ReferenceEquals(targ, attacker) && ReferenceEquals(targ, WeaponShot.Actor))
+            (targ.OwnPushes ??= new OwnPushLog()).Add(WeaponShot.Seq, WeaponShot.Index, Now());
     }
+
+    /// <summary>
+    /// What <paramref name="force"/> adds to the velocity of <paramref name="targ"/>, or null when nothing can push
+    /// it. A client that predicts its player's own explosions uses this too.
+    /// </summary>
+    private static Vector3? PushOf(Entity targ, Vector3 force)
+    {
+        float forceScale = targ.DamageForceScale;
+        if (forceScale == 0f)
+        {
+            // Players that haven't had .damageforcescale assigned yet fall back to the player scale so
+            // knockback still works in the headless sim (where spawn doesn't set the field).
+            forceScale = (targ.Flags & EntFlags.Client) != 0 ? Cvar(CvarPlayerForceScale, DefPlayerForceScale) : 0f;
+            if (forceScale == 0f)
+                return null;
+        }
+        if (force == Vector3.Zero)
+            return null;
+        return DamageExplosionCalcPush(force * forceScale, targ.Velocity, Cvar(CvarDamagePushSpeed, DefDamagePushSpeed));
+    }
+
+    /// <summary>
+    /// What an explosion of the player's own weapon adds to their velocity, as <see cref="Apply"/> works it out for
+    /// somebody no mutator but <paramref name="selfForceFactor"/> speaks up for.
+    /// </summary>
+    public static Vector3? OwnPush(Entity player, Vector3 force, float selfForceFactor)
+        => PushOf(player, force * Cvar(CvarWeaponForceFactor, DefWeaponForceFactor) * selfForceFactor);
 
     /// <summary>
     /// QC <c>damage_explosion_calcpush(explosion_f, target_v, speedfactor)</c>

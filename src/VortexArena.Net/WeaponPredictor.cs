@@ -42,7 +42,8 @@ public sealed class WeaponPredictor
     private uint _latest;
     private bool _known;
 
-    public WeaponPredictor(PredictionContext context, PredictionServices services)
+    /// <param name="stepper">The physics of the player's own projectiles, or null to leave those to the server.</param>
+    public WeaponPredictor(PredictionContext context, PredictionServices services, IProjectileStepper? stepper = null)
     {
         _context = context;
         _services = services;
@@ -50,7 +51,14 @@ public sealed class WeaponPredictor
             _states[i] = new OwnerWeaponState();
         // The client flag is what marks a player to the shared code, for one so that ammo has an upper limit.
         // Its solidity decides what its own traces stop at, as it does for the server's player.
-        Player = new Player { Health = 100f, Flags = EntFlags.Client, Solid = Solid.SlideBox };
+        Player = new Player
+        {
+            Health = 100f, Flags = EntFlags.Client, Solid = Solid.SlideBox, TakeDamage = DamageMode.Aim,
+        };
+        services.Self = Player;
+        Pushes = new PredictedPushes(Shots);
+        if (stepper is not null)
+            Projectiles = new PredictedProjectiles(context, services, Player, Shots, stepper);
     }
 
     /// <summary>The stand-in the weapon code runs on. Never in a server's or the client's own entity table.</summary>
@@ -64,6 +72,12 @@ public sealed class WeaponPredictor
 
     /// <summary>The hits of the predicted shots, matched against what the server reports.</summary>
     public PredictedHitLedger Hits { get; } = new();
+
+    /// <summary>What the player's own explosions added to their movement.</summary>
+    public PredictedPushes Pushes { get; }
+
+    /// <summary>The player's projectiles in flight, or null when they are left to the server.</summary>
+    public PredictedProjectiles? Projectiles { get; }
 
     /// <summary>The player's and the server's settings together allow it. Turning it off keeps the server's state.</summary>
     public bool Enabled { get; set; } = true;
@@ -87,8 +101,14 @@ public sealed class WeaponPredictor
     public int Corrections { get; private set; }
     public string? LastDifference { get; private set; }
 
-    /// <summary>Run after each live command with what it spawned still in <see cref="PredictionServices.Spawned"/>.</summary>
-    public System.Action<uint>? CommandRan { get; set; }
+    /// <summary>
+    /// The server reports an effect or a sound of the player's command <paramref name="seq"/>, or of its projectile
+    /// number <paramref name="index"/>. True when the client has shown it already.
+    /// </summary>
+    public bool Covers(uint seq, int index, long key, Vector3 at)
+        => index != 0 && Projectiles is { } projectiles
+            ? projectiles.Events.Covers(seq, Shots.TimeOf(seq), key, at)
+            : Shots.Covers(seq, key);
 
     /// <summary>Forget everything, for a new connection or map.</summary>
     public void Reset()
@@ -98,6 +118,8 @@ public sealed class WeaponPredictor
         System.Array.Clear(_history);
         Shots.Clear();
         Hits.Clear();
+        Projectiles?.Clear();
+        Pushes.Clear();
         Player.WeaponCommandSeq = 0;
     }
 
@@ -120,6 +142,8 @@ public sealed class WeaponPredictor
         _latest = command.Seq;
         if (Running)
             Run(command, entry, silent: false);
+        else
+            Projectiles?.Clear();
     }
 
     /// <summary>
@@ -155,7 +179,10 @@ public sealed class WeaponPredictor
         mine.CopyFrom(server);
         _history[ackedSeq & Mask].Seq = ackedSeq;
         using (_context.Enter())
+        {
             server.Apply(Player);
+            Projectiles?.BeginReplay(Player.WeaponState(new WeaponSlot(0)), ackedSeq);
+        }
         uint newest = inputs.NextSeq - 1;
         if (newest <= ackedSeq)
         {
@@ -181,10 +208,13 @@ public sealed class WeaponPredictor
         _context.RateFactor = _rules.RateFactor;
         _context.SpeedFactor = _rules.SpeedFactor;
         _context.DamageFactor = _rules.DamageFactor;
+        _context.SelfForceFactor = _rules.SelfForceFactor;
         _context.FireForbidden = _rules.FireForbidden;
         _context.Silent = silent;
         using (_context.Enter())
         {
+            // Nobody steers a rocket when they are dead or in a vehicle.
+            p.DeadState = _rules.Active ? DeadFlag.No : DeadFlag.Dead;
             if (_rules.Active)
             {
                 p.Origin = entry.Body.Origin;
@@ -202,7 +232,8 @@ public sealed class WeaponPredictor
 
                 WeaponCommandStep.Begin(p, command.Seq, command.DeltaTime, serverTime: null);
                 _services.Time = (float)p.WeaponClock;
-                _services.FrameTime = command.DeltaTime;
+                // As on the server, where a command runs inside a tick and its own length is on the player.
+                _services.FrameTime = Projectiles?.TickLength ?? command.DeltaTime;
                 if (!silent)
                     Shots.CommandRan(command.Seq, p.WeaponClock);
                 if (WeaponImpulses.IsPredictable(command.Impulse)
@@ -212,10 +243,19 @@ public sealed class WeaponPredictor
             }
             else
                 p.WeaponState(new WeaponSlot(0)).Swing = null;
+            if (Projectiles is { } projectiles)
+            {
+                if (silent)
+                    projectiles.Replayed(p.WeaponState(new WeaponSlot(0)));
+                else
+                {
+                    Pushes.Command = command.Seq;
+                    projectiles.Claim(command.Seq);
+                    projectiles.Advance(command.DeltaTime);
+                }
+            }
             result.CopyFrom(_rules);
             result.Capture(p);
-            if (!silent)
-                CommandRan?.Invoke(command.Seq);
             _services.RemoveSpawned();
         }
         _context.Silent = false;

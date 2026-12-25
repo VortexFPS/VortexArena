@@ -45,13 +45,15 @@ public readonly struct DamageTextEvent
     public readonly Vector3 Position;     // where the target was
     /// <summary>The attacker's input command that did it (<see cref="WeaponShot.Seq"/>), 0 when it was no such shot.</summary>
     public readonly uint Seq;
+    /// <summary>Which of that command's projectiles did it (<see cref="WeaponShot.Index"/>), 0 for the shot itself.</summary>
+    public readonly int Index;
 
     public DamageTextEvent(Entity attacker, Entity target, int flags, string deathType,
-        float health, float armor, float potential, uint seq = 0)
+        float health, float armor, float potential, uint seq = 0, int index = 0)
     {
         Attacker = attacker; Target = target; Flags = flags; DeathType = deathType;
         Health = health; Armor = armor; Potential = potential;
-        Position = target.Origin; Seq = seq;
+        Position = target.Origin; Seq = seq; Index = index;
     }
 }
 
@@ -130,6 +132,7 @@ public sealed class DamagetextMutator : MutatorBase
     private Entity? _prevAttacker, _prevTarget;
     private string _prevDeathType = "";
     private uint _prevSeq;
+    private int _prevIndex;
 
     private void ResetPrevLocked()
     {
@@ -195,7 +198,9 @@ public sealed class DamagetextMutator : MutatorBase
             return false;
 
         float time = Api.Clock.Time;
-        uint seq = attacker is not null && ReferenceEquals(WeaponShot.Actor, attacker) ? WeaponShot.Seq : 0;
+        bool ownShot = attacker is not null && ReferenceEquals(WeaponShot.Actor, attacker);
+        uint seq = ownShot ? WeaponShot.Seq : 0;
+        int index = ownShot ? WeaponShot.Index : 0;
         bool sameTeam = attacker is not null && Teams.SameTeam(hit, attacker);
 
         lock (_pendingLock)
@@ -205,7 +210,7 @@ public sealed class DamagetextMutator : MutatorBase
             bool multiple = _prevTime == time && _prev is int prevIdx
                 && prevIdx >= 0 && prevIdx < _pending.Count
                 && ReferenceEquals(_prevAttacker, attacker) && ReferenceEquals(_prevTarget, hit)
-                && _prevDeathType == deathType && _prevSeq == seq; // one number per shot, for the shooter's client
+                && _prevDeathType == deathType && _prevSeq == seq && _prevIndex == index; // one number per shot, for the shooter's client
 
             if (multiple)
             {
@@ -226,7 +231,7 @@ public sealed class DamagetextMutator : MutatorBase
             if (multiple)
             {
                 // Update the previous event in place (QC rewrites net_text_prev's fields and returns).
-                _pending[_prev!.Value] = new DamageTextEvent(attacker!, hit, flags, deathType, health, armor, potential, seq);
+                _pending[_prev!.Value] = new DamageTextEvent(attacker!, hit, flags, deathType, health, armor, potential, seq, index);
                 return false;
             }
 
@@ -234,7 +239,7 @@ public sealed class DamagetextMutator : MutatorBase
             if (attacker is not null && hit.DentAttackers.Add(attacker))
                 flags |= DamageTextWire.FlagStopAccumulation;
 
-            var ev = new DamageTextEvent(attacker ?? hit, hit, flags, deathType, health, armor, potential, seq);
+            var ev = new DamageTextEvent(attacker ?? hit, hit, flags, deathType, health, armor, potential, seq, index);
             _pending.Add(ev);
 
             _prev = _pending.Count - 1;
@@ -243,6 +248,7 @@ public sealed class DamagetextMutator : MutatorBase
             _prevTarget = hit;
             _prevDeathType = deathType;
             _prevSeq = seq;
+            _prevIndex = index;
         }
         return false;
     }

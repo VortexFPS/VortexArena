@@ -112,6 +112,8 @@ public sealed class Mortar : Weapon
     public int RemoteMinBounceCount;
 
     public override bool SupportsPrediction => true;
+    public override bool ControlsProjectile(Entity player, WeaponSlotState state, Entity projectile)
+        => RemoteDetonatePrimary;
 
     // METHOD(Mortar, wr_think) — common/weapons/weapon/mortar.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
@@ -229,13 +231,13 @@ public sealed class Mortar : Weapon
 
         // cnt = time + lifetime (forced detonation deadline). Primary thinks each frame; secondary uses a
         // single timed think. We model both with one Think that detonates once the deadline passes.
-        float deathTime = Api.Clock.Time + bal.Lifetime;
+        gren.ProjectileExpires = Api.Clock.Time + bal.Lifetime;
 
-        gren.Think = self => OnThink(self, deathTime, damage, edge, radius, force, deathBase);
-        gren.NextThink = secondary ? deathTime : Api.Clock.Time;
+        gren.Think = self => OnThink(self, damage, edge, radius, force, deathBase);
+        gren.NextThink = secondary ? gren.ProjectileExpires : Api.Clock.Time;
 
         gren.Touch = (self, other) =>
-            OnTouch(self, other, type, lifetimeBounce, deathTime,
+            OnTouch(self, other, type, lifetimeBounce,
                 damage, edge, radius, force, deathBase);
 
         // W_Mortar_Grenade_Damage: shot down -> explode. Projectiles.MakeShootable installs the QC
@@ -262,10 +264,10 @@ public sealed class Mortar : Weapon
 
     // W_Mortar_Grenade_Think1 — detonate at the lifetime deadline, or when remote-detonate was requested
     // and the grenade has bounced enough times. mortar.qc
-    private void OnThink(Entity self, float deathTime, float damage, float edge, float radius, float force, string deathBase)
+    private void OnThink(Entity self, float damage, float edge, float radius, float force, string deathBase)
     {
         self.NextThink = Api.Clock.Time;
-        if (Api.Clock.Time > deathTime)
+        if (Api.Clock.Time > self.ProjectileExpires)
         {
             // QC Think1: this.projectiledeathtype |= HITTYPE_BOUNCE on a forced (timeout) detonation.
             Explode(self, damage, edge, radius, force, deathBase, bounced: true, directHit: null);
@@ -278,7 +280,7 @@ public sealed class Mortar : Weapon
 
     // W_Mortar_Grenade_Touch1/2 — explode on player/impact, or bounce (type 1). mortar.qc
     private void OnTouch(Entity self, Entity other, int type, float lifetimeBounce,
-        float deathTime, float damage, float edge, float radius, float force, string deathBase)
+        float damage, float edge, float radius, float force, string deathBase)
     {
         bool hitPlayer = other.TakeDamage == DamageMode.Aim || (other.Flags & EntFlags.Client) != 0;
 
@@ -300,7 +302,7 @@ public sealed class Mortar : Weapon
             if (lifetimeBounce != 0f && self.Count == 1)
             {
                 float fuse = Api.Clock.Time + lifetimeBounce;
-                if (fuse < deathTime)
+                if (fuse < self.ProjectileExpires)
                 {
                     self.NextThink = fuse;
                     self.Think = s => Explode(s, damage, edge, radius, force, deathBase, bounced: true, directHit: null);

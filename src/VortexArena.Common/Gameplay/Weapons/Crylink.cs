@@ -150,6 +150,8 @@ public sealed class Crylink : Weapon
     public float SecondaryJoinDelay = 0f;
 
     public override bool SupportsPrediction => true;
+    public override bool ControlsProjectile(Entity player, WeaponSlotState state, Entity projectile)
+        => state.CrylinkWaitRelease != 0 && state.CrylinkLastGroup is { } head && head.ShotSeq == projectile.ShotSeq;
 
     // METHOD(Crylink, wr_think) — common/weapons/weapon/crylink.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
@@ -338,6 +340,12 @@ public sealed class Crylink : Weapon
         {
             st.CrylinkLastGroup = group[0];
             st.CrylinkWaitRelease = secondary ? 2 : 1;
+            // A predicted volley is taken away without its spikes ever touching anything, which is what
+            // normally ends a group.
+            if (PredictionContext.Active)
+                foreach (Entity head in _groups.Keys)
+                    if (head.IsFreed)
+                        _groups.TryRemove(head, out _);
             _groups[group[0]] = new GroupInfo(group, actor, bal, secondary, baseDeathType);
         }
     }

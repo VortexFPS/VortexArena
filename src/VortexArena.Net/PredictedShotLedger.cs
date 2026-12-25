@@ -18,7 +18,7 @@ public sealed class PredictedShotLedger
     /// <summary>How far apart, in seconds, a shot of the client's and one of the server's may be and still be one shot.</summary>
     public const double PairWindow = 0.15;
 
-    private const int CommandCount = 256; // twice what the client keeps unanswered (PredictionBuffer.Capacity)
+    private const int CommandCount = 4096; // a projectile may still do something seconds after its command
     private const int ShotCount = 64;
 
     private readonly (uint Seq, double Time)[] _commands = new (uint, double)[CommandCount];

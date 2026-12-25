@@ -25,9 +25,13 @@ public sealed partial class NetGame
     private PredictedShotOutput? _weaponsOutput;
     private IReadOnlyList<BspCollisionBuilder.Submodel>? _clientSubmodels;
     private PredictedHits? _weaponsHits;
+    private ProjectileStepper? _weaponsStepper;
+    private PredictedProjectileView? _weaponsProjectiles;
     private bool _predictWeaponsCv = true;
     private bool _predictHitsCv = true;
     private bool _predictKillsCv;
+    private int _predictProjectilesCv = 1;
+    private bool _predictPushCv = true;
     private bool _weaponTraceCv; // net_weapon_trace
     private double _weaponTraceNext;
     private int _weaponTraceCorrections;
@@ -54,9 +58,15 @@ public sealed partial class NetGame
             && PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_weapons"), _predictWeaponsCv);
         PredictedHits hits = _weaponsHits!;
         hits.Enabled = PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_hits"), _predictHitsCv);
+        hits.PushSelf = _predictPushCv;
         hits.Kills = hits.Enabled && PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_kills"), _predictKillsCv);
         weapons.Context.GunAlign = (int)CvOr("cl_gunalign", 3f);
         weapons.Context.Warpzones = _movementStep?.MapWarpzones; // adopted some time after the map is loaded
+        PredictedProjectiles projectiles = weapons.Projectiles!;
+        projectiles.Mode = _predictProjectilesCv;
+        projectiles.TickLength = client.ServerTickRate > 0f ? 1f / client.ServerTickRate : SimulationLoop.TicRate;
+        _weaponsStepper!.Warpzones = weapons.Context.Warpzones;
+        _weaponsStepper.Gravity = server.Has("sv_gravity") ? server.GetFloat("sv_gravity") : 800f;
         if (_weaponTraceCv)
             TraceWeapons(client, weapons);
     }
@@ -76,7 +86,25 @@ public sealed partial class NetGame
         PredictedShotLedger shots = weapons.Shots;
         Godot.GD.Print($"[weapontrace] running={weapons.Running} active={weapons.Active} weapon={client.ActiveWeaponId} "
             + $"shown={shots.ShownCount} covered={shots.CoveredCount} arrived={shots.ArrivedCount} corrections={weapons.Corrections} "
-            + $"hits={weapons.Hits.PredictedCount} confirmed={weapons.Hits.ConfirmedCount} takenback={weapons.Hits.TakenBackCount}");
+            + $"hits={weapons.Hits.PredictedCount} confirmed={weapons.Hits.ConfirmedCount} takenback={weapons.Hits.TakenBackCount} "
+            + $"pushes={weapons.Pushes.PredictedCount}/{weapons.Pushes.ConfirmedCount}/{weapons.Pushes.TakenBackCount} "
+            + ProjectileTrace(weapons.Projectiles!));
+    }
+
+    private static string ProjectileTrace(PredictedProjectiles projectiles)
+    {
+        int flying = 0;
+        double lead = 0;
+        foreach (PredictedProjectiles.Flight flight in projectiles.Flights)
+            if (!flight.IsGone)
+            {
+                flying++;
+                lead = Math.Max(lead, flight.Lead);
+            }
+        PredictedFlightLedger events = projectiles.Events;
+        return $"projectiles={projectiles.FiredCount} flying={flying} lead={lead * 1000:0}ms corrected={projectiles.CorrectedCount} behind={projectiles.BehindCount} "
+            + $"refused={projectiles.RefusedCount} wrongend={projectiles.WrongEndCount} "
+            + $"events={events.ShownCount}/{events.CoveredCount}/{events.ArrivedCount}";
     }
 
     private void BuildWeaponPrediction(ClientNet client, EngineServices source,
@@ -91,8 +119,10 @@ public sealed partial class NetGame
             PlayerCvars = own,
             DefaultWeaponPriority = own.GetDefault("cl_weaponpriority"),
         };
-        _weapons = new WeaponPredictor(context, services);
-        _weaponsOutput = new PredictedShotOutput(_weapons.Shots, _weapons.Player);
+        _weaponsStepper = new ProjectileStepper(world, services);
+        _weapons = new WeaponPredictor(context, services, _weaponsStepper);
+        PredictedProjectiles projectiles = _weapons.Projectiles!;
+        _weaponsOutput = new PredictedShotOutput(_weapons.Shots, _weapons.Player, projectiles.Events);
         context.Effects = _weaponsOutput;
         services.SoundOutput = _weaponsOutput;
         _weaponsMap = source.CollisionWorld;
@@ -105,8 +135,14 @@ public sealed partial class NetGame
             SpeciesOf = _assets is { } assets ? (model, skin) => assets.LoadModelInfo(model, skin)?.Species : null,
         };
         _weaponsOutput.Others = _weaponsOthers;
-        _weaponsHits = new PredictedHits(_weaponsOthers, _weapons.Player, _weapons.Hits) { Killed = OnKillPredicted };
+        _weaponsHits = new PredictedHits(_weaponsOthers, _weapons.Player, _weapons.Hits)
+        {
+            Killed = OnKillPredicted,
+            Pushes = _weapons.Pushes,
+        };
         context.Damage = _weaponsHits;
+        projectiles.Hits = _weaponsHits;
+        projectiles.Others = _weaponsOthers;
         client.Predictor = _weapons;
     }
 
@@ -141,7 +177,9 @@ public sealed partial class NetGame
             if (_weaponsBrushes is not null)
                 _client.BrushesChanged -= _weaponsBrushes.Sync;
         }
+        _weaponsProjectiles?.Clear();
         _weapons = null;
+        _weaponsStepper = null;
         _weaponsOutput = null;
         _weaponsMap = null;
         _weaponsBrushes = null;
@@ -157,6 +195,9 @@ public sealed partial class NetGame
     {
         if (_weapons is not { } weapons || _client is not { } client)
             return;
+        using var _ = VortexArena.Common.Diagnostics.Prof.Sample("ng.shots");
+        if (_render?.Projectiles is { } renderer)
+            (_weaponsProjectiles ??= new PredictedProjectileView(renderer)).Update(weapons.Projectiles!);
         if (weapons.Hits.Numbers.Count > 0)
             ShowPredictedNumbers(weapons.Hits.Numbers);
         if (_weaponsOutput is not { IsEmpty: false } output)

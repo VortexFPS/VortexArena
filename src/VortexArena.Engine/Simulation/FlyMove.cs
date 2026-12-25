@@ -111,6 +111,7 @@ public sealed class PhysicsContext
         if (!e1.IsFreed && !e2.IsFreed && e1.Touch != null && e1.Solid != Solid.Not)
         {
             using (TouchTrace.Begin(trace))
+            using (WeaponShot.Enter(e1))
                 e1.Touch(e1, e2);
         }
 
@@ -120,6 +121,7 @@ public sealed class PhysicsContext
             flipped.PlaneNormal = -trace.PlaneNormal;
             flipped.PlaneDist = -trace.PlaneDist;
             using (TouchTrace.Begin(flipped))
+            using (WeaponShot.Enter(e2))
                 e2.Touch(e2, e1); // e2 is self, e1 is other (DP negates the plane for e2's trace globals)
         }
 

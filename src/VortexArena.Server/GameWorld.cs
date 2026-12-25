@@ -682,6 +682,29 @@ public sealed class GameWorld
     /// </summary>
     public Func<Player, IReadOnlyList<IMovementInput>?>? TickMovementBatch { get; set; }
 
+    /// <summary>
+    /// The round trip to a player in seconds, as the server measures it. Null without a network, which counts as 0.
+    /// </summary>
+    public Func<Player, float>? RoundTrip { get; set; }
+
+    /// <summary>
+    /// Move the projectiles <paramref name="shooter"/> has just fired to where they would be if the command had not
+    /// needed time to get here, but by no more than <c>sv_projectile_forward_max</c> seconds (off at 0).
+    /// </summary>
+    private void GiveHeadStart(Player shooter)
+    {
+        float most = Services.Cvars.GetFloat("sv_projectile_forward_max");
+        if (most <= 0f || RoundTrip is null)
+            return;
+        int ticks = (int)(MathF.Min(RoundTrip(shooter) * 0.5f, most) / Simulation.TickSeconds);
+        if (ticks <= 0)
+            return;
+        // An explosion on the way can take other projectiles with it, but not add to the list.
+        for (int i = 0; i < WeaponShot.Fired.Count; i++)
+            if (!WeaponShot.Fired[i].IsFreed)
+                Simulation.HeadStart(WeaponShot.Fired[i], ticks);
+    }
+
     // FrameTime refreshed per use from the LIVE tick (sys_ticrate); single-writer (the server tick).
     // NOT readonly: MovementInput is a struct, so RefreshZeroInput's field write needs a mutable field.
     private static MovementInput ZeroInput = new() { FrameTime = SimulationLoop.TicRate };
@@ -3251,6 +3274,8 @@ public sealed class GameWorld
                         WeaponCommandStep.Begin(p, command.CommandSeq, ft, Time);
                         DispatchWeaponImpulse(p, command);
                         WeaponCommandStep.Run(p, command);
+                        if (WeaponShot.Fired.Count != 0)
+                            GiveHeadStart(p);
                     }
                     if (p.IsDead)
                         break; // killed by their own shot: the dead do not walk through the rest of the batch

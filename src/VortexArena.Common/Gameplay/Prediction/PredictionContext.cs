@@ -58,6 +58,9 @@ public sealed class PredictionContext
     /// <summary>The multiplier the server's mutators put on the damage this player deals (Strength and the like).</summary>
     public float DamageFactor { get; set; } = 1f;
 
+    /// <summary>The multiplier the server's mutators put on the push of this player's own explosions.</summary>
+    public float SelfForceFactor { get; set; } = 1f;
+
     /// <summary>The server refuses this player's attacks right now (round countdown and the like).</summary>
     public bool FireForbidden { get; set; }
 

@@ -72,10 +72,30 @@ that differed. Your client runs your weapons ahead of the server ([spec](../plan
 | `hits` | Hits on others your client saw coming and showed on the click (`cl_predict_hits`) |
 | `confirmed` | Those for which the server's damage number came |
 | `takenback` | Those the server did not agree with; their number faded out quietly |
+| `pushes` | Pushes from your own explosions (blaster and rocket jumps): predicted / confirmed / taken back |
+| `projectiles` | Projectiles your client fired and flies itself (`cl_predict_projectiles`) |
+| `flying` | How many of them are in the air now |
+| `lead` | How far the one furthest ahead is in front of the server's copy. It starts at your round trip and shrinks to about a tick |
+| `corrected` | Times the server had a projectile somewhere else and yours was moved |
+| `behind` | Times the server was further along with a projectile than you |
+| `refused` | Projectiles the server never fired; they faded out |
+| `wrongend` | Projectiles that ended for you while the server's flew on |
+| `events` | Effects and sounds of projectiles (bounces, explosions): shown by your client / server copies left out / played when the server's came |
 
 In steady play `covered` keeps up with `shown` and `corrections` stands still. A correction now and then is normal
 when you pick something up, die, or lose packets. One for every shot is normal only for a weapon the client does not
 run yet (Fireball, Mine Layer, Arc and the like); for any other it means the two sides run different rules.
+
+What the projectile fields look like when nothing is wrong:
+
+- **`corrected` stands still,** except for the Crylink's primary: its spikes change course when you release the
+  button, and the server hears of that later.
+- **`behind` goes up by one or two per projectile after a hitch.** The client's commands do not cover all of a long
+  frame, so its projectiles have to catch up. A `wrongend` can come of it.
+- **The third number of `events` goes up when an explosion hurts somebody,** yourself included: blood, the cry of
+  pain and the hit mark are the server's.
+- **A push is taken back now and then in mid-air.** At the very edge of a blast, a few units of height decide
+  whether it reaches you.
 
 ---
 

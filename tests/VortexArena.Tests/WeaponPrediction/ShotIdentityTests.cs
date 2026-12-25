@@ -84,41 +84,67 @@ public class ShotIdentityTests
         Assert.NotEqual(0, sent);
         Assert.Equal(seq, ShotTag.Resolve(ShotTag.FromWire(sent & 0xFFFF), newest));
         Assert.Equal(0u, ShotTag.Resolve(ShotTag.For(0), newest));
+
+        int projectile = ShotTag.For(seq, WeaponShot.MaxProjectiles);
+        Assert.Equal(seq, ShotTag.Resolve(projectile, newest));
+        Assert.Equal((0, WeaponShot.MaxProjectiles), (ShotTag.IndexOf(sent), ShotTag.IndexOf(projectile)));
     }
 
     [Theory]
-    [InlineData(1234u, true)]
-    [InlineData(65536u, false)]
-    [InlineData(0u, false)]
-    public void An_Effect_Marker_Survives_The_Wire(uint seq, bool ownFlash)
+    [InlineData(1234u, 0, true)]
+    [InlineData(65536u, 0, false)]
+    [InlineData(0u, 0, false)]
+    [InlineData(1234u, 1, false)]
+    [InlineData(65536u, WeaponShot.MaxProjectiles, true)]
+    public void An_Effect_Marker_Survives_The_Wire(uint seq, int index, bool ownFlash)
     {
         var w = new BitWriter();
-        ShotTag.WriteEffectRecord(w, ShotTag.For(seq), ownFlash);
+        ShotTag.WriteEffectRecord(w, ShotTag.For(seq, index), ownFlash);
         Assert.Equal(ShotTag.EffectRecordSize, w.WrittenSpan.Length);
 
         var r = new BitReader(w.WrittenSpan);
         Assert.Equal(ShotTag.EffectRecordId, r.ReadUShort());
         int length = r.ReadUShort();
         var (tag, flash) = ShotTag.ReadEffectRecord(w.WrittenSpan.Slice(4, length));
-        Assert.Equal(ShotTag.For(seq), tag);
+        Assert.Equal(ShotTag.For(seq, index), tag);
         Assert.Equal(ownFlash, flash);
         Assert.Equal((0, false), ShotTag.ReadEffectRecord(w.WrittenSpan.Slice(4, 1)));
     }
 
     [Theory]
-    [InlineData(0u, 1f)]
-    [InlineData(777u, 1f)]
-    [InlineData(777u, 1.2f)]
-    public void A_Sound_Carries_Its_Command(uint seq, float pitch)
+    [InlineData(0u, 0, 1f)]
+    [InlineData(777u, 0, 1f)]
+    [InlineData(777u, 0, 1.2f)]
+    [InlineData(777u, 9, 1.2f)]
+    public void A_Sound_Carries_Its_Command(uint seq, int index, float pitch)
     {
         var w = new BitWriter();
-        new SoundWire { Sample = "weapons/uzi_fire.wav", Volume = 1f, Pitch = pitch, Shot = ShotTag.For(seq) }.Write(w);
+        new SoundWire { Sample = "weapons/uzi_fire.wav", Volume = 1f, Pitch = pitch, Shot = ShotTag.For(seq, index) }.Write(w);
         w.WriteByte(99);
         var r = new BitReader(w.WrittenSpan);
         SoundWire got = SoundWire.Read(ref r);
-        Assert.Equal(ShotTag.For(seq), got.Shot);
+        Assert.Equal(ShotTag.For(seq, index), got.Shot);
         Assert.Equal(pitch, got.Pitch, 2);
         Assert.Equal(99, r.ReadByte());
+    }
+
+    [Fact]
+    public void A_Projectile_Carries_Its_Shot_Once()
+    {
+        NetEntityState empty = NetEntityState.Empty(300);
+        NetEntityState rocket = empty;
+        rocket.Shot = new ProjectileShot(7, 40000, 3, 12.5f);
+
+        var w = new BitWriter();
+        Assert.Equal(EntityField.ProjectileShot, EntityStateCodec.WriteDelta(w, empty, rocket));
+        var r = new BitReader(w.WrittenSpan);
+        NetEntityState got = EntityStateCodec.ReadDelta(ref r, empty);
+        Assert.False(r.BadRead);
+        Assert.Equal(rocket.Shot, got.Shot);
+        Assert.Equal(ShotTag.For(40000, 3), got.Shot.Tag);
+
+        Assert.Equal(EntityField.None, EntityStateCodec.WriteDelta(new BitWriter(), rocket, rocket));
+        Assert.Equal(0, empty.Shot.Tag);
     }
 
     [Theory]

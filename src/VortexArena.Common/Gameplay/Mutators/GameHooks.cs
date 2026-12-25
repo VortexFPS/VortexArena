@@ -315,7 +315,7 @@ public static class GameHooks
     {
         if (MapEntitySpawn.Count == 0) return false;
         var a = new MapEntitySpawnArgs(className, origin, angles, fields, entity);
-        if (!(MapEntitySpawn.Call(ref a) | a.Handled)) return false;
+        if (!(MapEntitySpawn.Call(ref a, ref a.Handled))) return false;
         entity = a.SpawnedEntity;
         return true;
     }
@@ -360,14 +360,14 @@ public static class GameHooks
     {
         if (PlayerImpulse.Count == 0) return false;
         var a = new PlayerImpulseArgs(player, impulse);
-        return PlayerImpulse.Call(ref a) | a.Handled;
+        return PlayerImpulse.Call(ref a, ref a.Handled);
     }
 
     /// <summary>Fire <see cref="PlayerPhysicsModify"/>, asking the handlers for changes to one movement step.</summary>
     public static PlayerPhysicsModifyArgs FirePlayerPhysicsModify(Entity player, float dt, bool predicted)
     {
         var a = new PlayerPhysicsModifyArgs(player, dt, predicted);
-        if (PlayerPhysicsModify.Call(ref a)) a.CustomStepHandled = true;
+        PlayerPhysicsModify.Call(ref a, ref a.CustomStepHandled);
         return a;
     }
 }

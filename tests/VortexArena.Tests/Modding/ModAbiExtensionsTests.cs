@@ -119,7 +119,7 @@ public class ModAbiExtensionsTests
 
     private static readonly ModLimits FastLimits = ModLimits.Default with { FrameBudgetMs = 100, InitBudgetMs = 500, MaxMemoryBytes = 4 * ModAbi.PageSize };
 
-    private const string Imports = """
+    internal const string Imports = """
         (import "vortex_1" "texture_create" (func $create (param i32 i32) (result i32)))
         (import "vortex_1" "texture_update" (func $update (param i32 i32 i32) (result i32)))
         (import "vortex_1" "texture_destroy" (func $destroy (param i32)))

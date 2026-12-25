@@ -43,15 +43,15 @@ Namespace `vortex_1`:
 | `state_read` | `(kind: i32, index: i32, ptr: i32, cap: i32) -> i32` | Copies a state record into your memory. Returns bytes written, or -1 if there is no such record. |
 | `entity_count` | `() -> i32` | Entities indexable by `state_read(3, i, …)`. |
 | `cvar_get` | `(namePtr, nameLen, outPtr, cap: i32) -> i32` | Returns the value's full length (retry with a bigger buffer if it exceeds `cap`), or -1 if the cvar is not readable by mods. |
-| `asset_id` | `(kind: i32, ptr: i32, len: i32) -> i32` | Resolves a path inside **your mod's own packs**. Kinds: 1 picture, 2 sound, 3 font. Returns 0 if absent. Resolve once in `mod_init`, not per frame. |
+| `asset_id` | `(kind: i32, ptr: i32, len: i32) -> i32` | Resolves a game asset first, then an asset from your mod's packs. Kinds: 1 picture, 2 sound, 3 font. Returns 0 if absent. Resolve once in `mod_init`, not per frame. |
 | `text_width` | `(font: i32, size: f32, ptr: i32, len: i32) -> f32` | |
 | `time_now` | `() -> f64` | Game time, seconds. |
 | `texture_create` | `(width: i32, height: i32) -> i32` | Makes a texture you paint yourself, transparent at first. Returns its id (1 or above), or 0 when a side is under 1 or over 512 pixels, when you hold 16 already, or after 16 creations in one call into your module. |
 | `texture_update` | `(texId: i32, ptr: i32, len: i32) -> i32` | Replaces all of its pixels: rows from the top, bytes R, G, B, A. `len` must be exactly width × height × 4. 1 on success, 0 for a wrong length or an id you do not hold. The last update in a frame is the one shown. |
-| `texture_destroy` | `(texId: i32)` | Frees it, and unbinds it if it is on the weapon screen. Commands already sent this frame still draw it. Whatever you still hold when your mod stops is freed for you. |
-| `viewmodel_screen_bind` | `(texId: i32, surfaceSlot: i32)` | Shows a dynamic texture on the active weapon view model's screen surface (slot 0 to 7); `texId` 0 takes it off. One binding at a time: a new one replaces the old. An unknown id or slot is ignored. |
+| `texture_destroy` | `(texId: i32)` | Frees it, and unbinds it if it is on the weapon screen. Commands already sent this frame still draw the last pixel update. Whatever you still hold when your mod stops is freed for you. |
+| `viewmodel_screen_bind` | `(texId: i32, surfaceSlot: i32)` | Shows a dynamic texture on the active weapon view model's screen surface (slot 0 to 7); `texId` 0 takes it off. One binding at a time. The binding follows weapon swaps and uses the first eligible mesh with that surface. An unknown id or slot is ignored. |
 | `data_read` | `(pathPtr, pathLen, outPtr, cap: i32) -> i32` | Copies a file from **your mod's own packs**, as much as fits in `cap` and at most 4 MiB. Returns the file's full length, or -1 if absent. `cap` 0 just asks for the length. |
-| `data_list` | `(prefixPtr, prefixLen, outPtr, cap: i32) -> i32` | Writes the paths in your own packs that start with the prefix (which may be empty), separated by newlines, under the same limits. Returns the full length in bytes, or -1 on error. A list that did not fit is cut anywhere, also in the middle of a path. |
+| `data_list` | `(prefixPtr, prefixLen, outPtr, cap: i32) -> i32` | Writes sorted, normalized UTF-8 paths in your own packs that start with the prefix (which may be empty), separated by newlines, under the same limits. Returns the full length in bytes, or -1 on error. A list that did not fit is cut anywhere, also in the middle of a path. |
 | `input_capture` | `(flags: i32)` | Takes input from the game until you change it again: see "Input". |
 | `audio_pcm_push` | `(channel: i32, sampleRate: i32, ptr: i32, len: i32) -> i32` | Queues mono signed 16-bit samples on channel 0 to 3. `sampleRate` 8000 to 48000; `len` in bytes, even, 2 to 32,768; at most 8 pushes per call into your module. 1 if queued, 0 if dropped: a bad argument, no room in the queue, or no `sound` capability. It is never queued in part. |
 | `send_to_server` | `(ptr: i32, len: i32) -> i32` | 1 if queued, 0 if dropped. Dropped when the mod did not declare the `net` capability, was not offered by the server the player is on, the message is over 1,024 bytes, or you are over the rate (20 messages and 8 KiB a second, with a burst of twice that). A 0 is never fatal - try again later. |
@@ -142,10 +142,12 @@ What the client fills in:
   number of players in the match. Returns -1 before the server has sent its match clock.
 - **Every `flags` field is 0.** Version 1 reserves the fields and defines no bits yet.
 - **Input** — see "Input" below.
-- **HudExtra** — for the player being shown: the weapon in hand, ammunition, item, powerup and key bits, the
-  seconds each powerup has left (0 without it), frags and score, and the strength of the damage flash and how
-  far the view is under water, both 0 to 1. Returns -1 when the client has none to give; this includes clients
-  that know the record but do not fill it in yet, so always handle -1.
+- **HudExtra** — the viewed player's weapon ID and spawn flags, kills, score and alive flag (1 alive),
+  followed entity ID (0 when local), damage flash and liquid tint alpha (both 0 to 1). Ammunition and
+  item flags are owner-only and zero while following another player. Nails use the bullets count.
+  Powerup bits 0 through 3 indicate strength, shield, invisibility and speed. The first three timers
+  give remaining seconds. Keys and suit time are zero because the snapshot lacks those fields.
+  Returns -1 without a viewed state.
 
 It is what the client itself draws: a mod is told nothing about the world that the screen does not show.
 
@@ -180,7 +182,7 @@ with the same keys you are reading.
 | 0 | Key presses. The game's binds do not see them. |
 | 1 | The mouse. Movement drives `mouseX`, `mouseY` (your cursor, in virtual coordinates, starting mid-screen) instead of the view; buttons and wheel do not reach the binds. The client draws no cursor: draw your own. |
 
-Other bits are ignored. You can never take **Escape**, the console key, the function keys, or combinations with
+Other bits are ignored. You can never take **Escape**, any keyboard or mouse bind to `toggleconsole`, the console key, the function keys, or combinations with
 Alt or the system key: the player can always get out. While a menu, the console, chat or a question from the
 client is open, or the window is not focused, nothing is captured and everything reads as released;
 `captureFlags` says what is in force right now. Capture ends when your mod stops, however it stops.

@@ -2,8 +2,8 @@
 
 Vortex Arena includes a deny-by-default WebAssembly sandbox (powered by Wasmtime) so modded servers can deliver custom HUDs, overlays, audio cues, and UI panels to clients without requiring players to install a custom game build.
 
-- **Security boundary:** Mods can read networked match/player state and submit 2D draw commands, audio cues, and UI—they cannot touch the filesystem, network sockets, OS environment, or authoritative physics/movement.
-- **Current status:** Opt-in during Alpha (`cl_allow_mods 0` by default). Core hosting, in-band download, SHA-256 caching, off-thread compilation, consent prompts, and the C# guest SDK work on Windows x64; remaining Alpha items (connecting per-mod asset packs to the game host, download progress UI, cross-platform packaging verification) are tracked on the [Roadmap](../ROADMAP.md#sandboxed-webassembly-client-mods).
+- **Security boundary:** Client mods can read HUD state, draw, bind a weapon screen and read or capture gameplay input. Escape and console binds remain available. File reads are limited to the mod’s own packs. Client mods cannot access personal files, sockets, the OS environment or authoritative physics.
+- **Current status:** Opt-in during Alpha (`cl_allow_mods 0` by default). Core hosting, in-band download, SHA-256 caching, off-thread compilation, consent prompts, and the C# guest SDK work on Windows x64; remaining Alpha items (download progress UI, cross-platform packaging verification) are tracked on the [Roadmap](../ROADMAP.md#sandboxed-webassembly-client-mods).
 
 ---
 
@@ -41,6 +41,12 @@ mod_unload
 ---
 
 ## For Server Operators
+
+The client verifies each cached pack against its manifest SHA-256 before mounting it, including
+assets-only offers. Game pictures and sounds take priority over downloaded assets. Configuration
+readers ignore downloaded packs. A mod can list and read its own pack files using UTF-8 relative
+paths up to 256 characters. Sound playback and streamed PCM both require the `sound` capability.
+The client clears mod assets and input capture on failure, disconnect or `mod_unload`.
 
 Configure a server-offered mod via `server.cfg` or `--cvar` flags before the map boots. The server hashes the files and generates the manifest automatically:
 

@@ -65,7 +65,7 @@ public sealed class ServerModLoadContext : AssemblyLoadContext
     }
 
     private static bool IsHostName(string name) =>
-        name.StartsWith("VortexArena", StringComparison.Ordinal) || name is "GodotSharp";
+        name.StartsWith("VortexArena", StringComparison.OrdinalIgnoreCase) || string.Equals(name, "GodotSharp", StringComparison.OrdinalIgnoreCase);
 
     // Null when the host has no such assembly: a mod may call its own library VortexArena.Something.
     private static Assembly? FromHost(AssemblyName name)

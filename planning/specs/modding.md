@@ -215,12 +215,17 @@ with the client offering both for as long as mods built against the old one exis
 | `state_read` | `(kind, index, ptr, cap) → i32` | Copy a state record into guest memory; returns bytes written, or -1 if there is no such record. |
 | `entity_count` | `() → i32` | How many entities `state_read(Entity, i)` can index. |
 | `cvar_get` | `(namePtr, nameLen, outPtr, cap) → i32` | Copy a cvar's value; returns its full length, or -1 if the mod may not read it. |
-| `asset_id` | `(kind, ptr, len) → i32` | Resolve a path *inside the mod's own packs* to an id; 0 if absent. Kinds: 1 picture, 2 sound, 3 font. |
+| `asset_id` | `(kind, ptr, len) → i32` | Resolve a game asset first, then a mod asset, to an id; 0 if absent. Kinds: 1 picture, 2 sound, 3 font. |
 | `text_width` | `(font, size: f32, ptr, len) → f32` | Measure a string. |
 | `time_now` | `() → f64` | Game time in seconds. The only clock. |
 | `send_to_server` | `(ptr, len) → i32` | Queue a message to the server half of the mod; 0 if dropped (not running under a server's offer, no `net` capability, over 1,024 bytes, or over the rate limit - §9.5). |
 
-There is no filesystem, socket, process, environment or wall-clock import, and none can be added without
+The additive imports in `modding-sdk/ABI.md` include dynamic texture creation, updates and destruction,
+weapon screen binding, input capture, pack data reads and listings, and PCM playback gated by `sound`.
+The client exposes the Input and HudExtra records. Escape and console binds stay with the client.
+The session clears the developer guest before server startup and releases devices even on failed initialization.
+
+There is no general filesystem, socket, process, environment or wall-clock import, and none can be added without
 changing `IModHost` — the interface *is* the capability list.
 
 **Exports the guest provides**
@@ -458,7 +463,7 @@ In this order, each step looking at more of the server's input than the one befo
    match the manifest. Anything else — a gap, a repeat, a wrong file, one byte too many, a wrong hash —
    ends the download with `Decline(DownloadFailed)` and deletes the temporary file. A download that
    receives nothing for 30 s, or is not finished after 10 minutes, ends with `Decline(Timeout)`.
-9. With every file cached, the asset packs are opened and checked (§9.8), then the module is read back, **hashed again**, compiled (on a worker thread in
+9. With every file cached, the asset packs are rehashed against the manifest, opened and checked (§9.8), then the module is read back, **hashed again**, compiled (on a worker thread in
    the game, §4.1) and loaded into a `WasmModSandbox` under the manifest's limits clamped to the client's
    ceiling. A module the sandbox
    refuses, or that fails or overruns its budget while starting, → `Decline(LoadFailed)`. A cached file
@@ -576,8 +581,8 @@ Each is the conservative choice; each has a test.
     send one.
 11. **The whole module is re-hashed when it is loaded**, not only when it was stored.
 12. **Asset packs are mounted in a scope of their own, below everything else** (§9.8). The session opens
-    and checks them before any of the mod's code runs. The game side (`ModLayer`) does not use them yet, so
-    in the running game a mod can still use only pictures and sounds the base game already has.
+    and checks them before any of the mod's code runs. `ModLayer` mounts the same packs for the game loaders
+    and invalidates asset caches on mount and unmount. Configuration lookups bypass these packs.
 
 Added when the flow was connected and first run (2026-10-08, later the same day):
 
@@ -631,11 +636,13 @@ A set of packs mounts completely or not at all.
   map in the Quake champions pack is 652:1. Below the floor the size limits already bound the cost.
 - **A mod cannot replace a base file**, also not indirectly: every image name and format of the base game is
   tried before any of the mod's, a mod's `.ogg`/`.wav`/`.flac` or `.bsp`/`.vmap` is hidden when the base game
-  has the same name in the other format, and shader scripts from mods are read last. *What remains:* a mod can
+  has the same name in the other format, and the game checks both sound roots before considering a mod.
+  Mod shaders cannot override an existing base shader or base image. Downloaded textures stay out of
+  the persistent compressed texture cache. *What remains:* a mod can
   add a companion file the base game lacks (a `_norm` or `_glow` map), which changes how a base texture looks
   while the mod is mounted.
-- **A bad pack declines the offer** (`LoadFailed`, naming the pack) and nothing of the mod runs. The packs are
-  then hashed again, so one that was damaged on the player's disk is removed and downloaded afresh.
+- **A bad pack declines the offer** (`LoadFailed`, naming the pack) and nothing of the mod runs. The worker
+  verifies every cached pack hash before opening it. A mismatch evicts the file for the next offer.
 - **Unmounted** when the mod stops for any reason: disconnect, level change, withdrawal, fault, mods off.
 
 ## 10. Threat table
@@ -692,7 +699,7 @@ A set of packs mounts completely or not at all.
 - [x] The offer flow is connected to `game/net` (§9.6) and a mod has been offered by a real server to a
       real client. Done 2026-10-08, two processes on one machine over 127.0.0.1; not yet across a real
       network.
-- [ ] Asset packs are mounted in a per-mod scope with archive-bomb limits (MS-6). *The library half is done (§9.8); `ModLayer` does not use it yet.*
+- [x] Asset packs are mounted in a per-mod scope with archive-bomb limits (§9.8).
 - [ ] The `IModHost` implementation in `game/modding/` has been reviewed member by member.
 
 ## 12. Status (2026-10-08)
@@ -708,7 +715,7 @@ A set of packs mounts completely or not at all.
 | Offer protocol, download, verification, consent rules, mod channel, lifecycle — both ends (§9) | **Built and tested** as a Godot-free library, **and connected to `game/net`** (§9.6) |
 | Godot bridge (`game/modding/`): draw replay, clip rectangles, pictures, sounds, `mod_load`, server sessions, consent prompt, `sv_mod_*` | **Built into the host and run in a window** (below) |
 | State a mod reads (local player, entities, match, screen) | **Wired** from the native game (`NetGame.WireModState`). The local player's speed was seen to follow the player; entity and match records are wired but no guest has read them yet |
-| Per-mod asset scope and pack mounting | Library built and tested (§9.8); not connected to `ModLayer`, not seen in the game (MS-6) |
+| Per-mod asset scope and pack mounting | Connected to `ModLayer`. Session and guest tests cover pack access (§9.8). In-game rendering still needs a visual check. |
 | HTTP download of mod files | Deliberately not built (§9.7) |
 | Platforms other than Windows x64 | Not exercised |
 

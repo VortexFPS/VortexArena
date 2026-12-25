@@ -178,10 +178,12 @@ public static class GameRegistries
         if (_modAssemblies.ContainsKey(asm)) return new ModAssemblyResult(0, problems);
 
         var undo = new List<Action>();
+        _modAssemblies[asm] = undo;
         int registered = 0;
         foreach (Type t in ModTypes(asm, problems))
         {
             if (t.IsAbstract || t.ContainsGenericParameters) continue;
+            int checkpoint = undo.Count;
             object? content = null;
             try
             {
@@ -192,12 +194,13 @@ public static class GameRegistries
             }
             catch (Exception e)
             {
+                // One faulty class must not leave half-registered content in a usable assembly.
+                UndoAll(undo, checkpoint);
                 Exception cause = e is TargetInvocationException { InnerException: { } inner } ? inner : e;
                 problems.Add($"{t.FullName}: {cause.GetType().Name}: {cause.Message}");
             }
         }
 
-        _modAssemblies[asm] = undo;
         SortAll();
         foreach (Weapon w in Registry<Weapon>.All)
         {
@@ -225,9 +228,9 @@ public static class GameRegistries
     /// <summary>Whether <see cref="RegisterModAssembly"/> has run for this assembly and was not undone.</summary>
     public static bool IsModAssemblyRegistered(Assembly asm) => _modAssemblies.ContainsKey(asm);
 
-    private static void UndoAll(List<Action> undo)
+    private static void UndoAll(List<Action> undo, int checkpoint = 0)
     {
-        for (int i = undo.Count - 1; i >= 0; i--)
+        for (int i = undo.Count - 1; i >= checkpoint; i--)
         {
             // Unhook/Deactivate are the mod's code: one that throws must not keep the rest registered.
             try { undo[i](); }
@@ -236,6 +239,7 @@ public static class GameRegistries
                 Diagnostics.Log.Warn($"mod content did not unregister cleanly: {e.GetType().Name}: {e.Message}");
             }
         }
+        undo.RemoveRange(checkpoint, undo.Count - checkpoint);
     }
 
     private static bool TryRegisterModContent(object? content, List<Action> undo, [NotNullWhen(false)] out string? problem)

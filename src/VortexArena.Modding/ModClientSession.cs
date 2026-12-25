@@ -97,9 +97,12 @@ public sealed class ModClientSession : IDisposable
     /// <summary>Raised once for every <see cref="PacksMounted"/>, also when the mod then failed to start. No mod code runs after it.</summary>
     public event Action<ModLoadPlan>? PacksUnmounted;
 
+    /// <summary>Before mounting or running any guest code, including the module start function.</summary>
+    public event Action? Starting;
+
     /// <summary>Raised after a plan's module started (or, for an assets-only mod, was accepted).</summary>
     public event Action<ModLoadPlan>? Loaded;
-    /// <summary>Raised when the loaded plan stops being in use, for any reason. The host clears what it drew.</summary>
+    /// <summary>Raised on unload or a failed load attempt. The host clears what it drew.</summary>
     public event Action<ModLoadPlan>? Unloaded;
 
     public void HandleFrame(ReadOnlySpan<byte> frame, double now)
@@ -246,6 +249,9 @@ public sealed class ModClientSession : IDisposable
         ModPackScope? packs = null;
         try
         {
+            foreach (var pack in plan.Packs)
+                if (!IsIntact(pack.Path, pack.Artifact))
+                    return new Prepared(null, null, $"asset pack '{pack.Artifact.Name}' no longer matches its SHA-256", pack.Artifact);
             if (plan.Packs.Count > 0) packs = ModPackScope.Open(plan.Packs.Select(p => p.Path).ToArray(), packLimits);
             if (plan.ModulePath is null) return new Prepared(packs, null);
             if (TryReadVerified(plan.ModulePath, plan.Manifest.ClientModule!, out byte[] module))
@@ -255,9 +261,7 @@ public sealed class ModClientSession : IDisposable
         }
         catch (ModPackException e)
         {
-            // Hashing every pack at every load would cost seconds for a big mod, so it is done only now, to
-            // tell a file that was damaged on this disk (download it again) from one that is simply bad.
-            return new Prepared(null, null, PackError(plan, e), plan.Packs.Where(p => !IsIntact(p.Path, p.Artifact)).Select(p => p.Artifact).ToArray());
+            return new Prepared(null, null, PackError(plan, e));
         }
         catch (ModLoadException e)
         {
@@ -290,6 +294,7 @@ public sealed class ModClientSession : IDisposable
             return;
         }
 
+        Starting?.Invoke();
         if (prepared.Packs is { } packs)
         {
             MountedPacks = packs;
@@ -339,6 +344,7 @@ public sealed class ModClientSession : IDisposable
         void Fail(ModDeclineReason reason, string text)
         {
             UnmountPacks();
+            Unloaded?.Invoke(plan);
             _log($"mod '{name}' not started: {text}");
             Offer.ReportFailure(reason, text);
         }
@@ -383,6 +389,7 @@ public sealed class ModClientSession : IDisposable
     {
         try
         {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
             using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             return stream.Length == artifact.SizeBytes && Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant() == artifact.Sha256;
         }
@@ -435,6 +442,33 @@ public sealed class ModClientSession : IDisposable
         public void PlaySound(int assetId, int channel, float volume, float pitch)
         {
             if (Manifest is { } manifest && manifest.HasCapability(ModCapabilities.Sound)) Host.PlaySound(assetId, channel, volume, pitch);
+        }
+
+        public int CreateDynamicTexture(int width, int height) => Host.CreateDynamicTexture(width, height);
+        public bool UpdateDynamicTexture(int id, ReadOnlySpan<byte> pixels) => Host.UpdateDynamicTexture(id, pixels);
+        public void DestroyDynamicTexture(int id) => Host.DestroyDynamicTexture(id);
+        public void BindViewmodelScreenTexture(int id, int slot) => Host.BindViewmodelScreenTexture(id, slot);
+        public void SetInputCapture(int flags) => Host.SetInputCapture(flags);
+        public bool PushAudioPcm(int channel, int rate, ReadOnlySpan<byte> pcm) =>
+            Manifest?.HasCapability(ModCapabilities.Sound) == true && Host.PushAudioPcm(channel, rate, pcm);
+        public void DrawDynamicTex(int id, float x, float y, float w, float h, uint rgba) =>
+            Host.DrawDynamicTex(id, x, y, w, h, rgba);
+        public void DrawSubPic(int id, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint rgba) =>
+            Host.DrawSubPic(id, x, y, w, h, u0, v0, u1, v1, rgba);
+        public void DrawLine(float x0, float y0, float x1, float y1, float thickness, uint rgba) =>
+            Host.DrawLine(x0, y0, x1, y1, thickness, rgba);
+
+        public int ReadModData(string path, Span<byte> destination)
+        {
+            if (_session.MountedPacks is not { } packs) return Host.ReadModData(path, destination);
+            return packs.TryReadInto(path, destination, out int size) ? size : -1;
+        }
+
+        public int ListModData(string prefix, Span<byte> destination)
+        {
+            if (_session.MountedPacks is not { } packs) return Host.ListModData(prefix, destination);
+            if (prefix.Length != 0 && !AssetPaths.IsSafePath(prefix.Replace('\\', '/'))) return -1;
+            return ModPackScope.CopyListing(packs.ListFiles(prefix), destination);
         }
 
         public void Log(ModLogLevel level, string message) => Host.Log(level, message);

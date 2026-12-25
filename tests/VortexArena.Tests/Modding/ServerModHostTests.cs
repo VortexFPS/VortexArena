@@ -54,7 +54,7 @@ public sealed class ServerModHostTests : IDisposable
         public string Id { get; init; } = "probe";
         public string Name => "Probe";
         public string Version => "1.0";
-        public string Description => "Records what the server tells it";
+        public string Description => Context is null ? "Records what the server tells it" : throw new InvalidOperationException("metadata re-read");
         public string Author => "tests";
 
         public Action<IServerModContext>? Load { get; init; }
@@ -118,6 +118,45 @@ public sealed class ServerModHostTests : IDisposable
         + GameHooks.PlayerPreThink.Count + GameHooks.PlayerPostThink.Count + GameHooks.PlayerDeath.Count
         + GameHooks.PlayerImpulse.Count + GameHooks.ClientConnected.Count + GameHooks.ClientDisconnected.Count
         + GameHooks.ClientCommand.Count + GameHooks.PlayerPhysicsModify.Count;
+
+    [Fact]
+    public void HookSnapshotSurvivesRemovalAndRetainsRegistrationOrder()
+    {
+        HookChain<int> chain = new();
+        List<int> seen = new();
+        for (int i = 0; i < 32; i++)
+        {
+            int value = i;
+            chain.Add((ref int _) => { seen.Add(value); return false; });
+        }
+        chain.Add((ref int _) => { chain.Clear(); return true; }, HookOrder.First);
+        int arg = 0;
+        Assert.True(chain.Call(ref arg));
+        Assert.Equal(Enumerable.Range(0, 32), seen);
+        Assert.Equal(0, chain.Count);
+    }
+
+    [Fact]
+    public void ImpulseHandlersSeeBothReturnedAndWrittenHandledState()
+    {
+        List<bool> seen = new();
+        ProbeMod mod = new()
+        {
+            Load = ctx =>
+            {
+                ctx.AddHook(GameHooks.PlayerImpulse, (ref GameHooks.PlayerImpulseArgs a) =>
+                {
+                    a.Handled = a.Impulse == 2;
+                    return a.Impulse == 1;
+                });
+                ctx.AddHook(GameHooks.PlayerImpulse, (ref GameHooks.PlayerImpulseArgs a) => { seen.Add(a.Handled); return false; });
+            },
+        };
+        Player player = Join(Boot([mod]));
+        Assert.True(GameHooks.FirePlayerImpulse(player, 1));
+        Assert.True(GameHooks.FirePlayerImpulse(player, 2));
+        Assert.Equal(new[] { true, true }, seen);
+    }
 
     [Fact]
     public void WithoutAMod_ThereIsNoManager_AndNoHookIsSubscribed()
@@ -549,6 +588,33 @@ public sealed class ServerModHostTests : IDisposable
     }
 
     [Fact]
+    public void FailedPluginLoadRollsBackRegisteredContent()
+    {
+        var world = Boot([new ProbeMod()]);
+        int weapons = Registry<Weapon>.Count;
+        string path = Compile("BadPlugin", FullModSource.Replace("_ctx = ctx;", "throw new Exception(\"failed to load\");"));
+        Assert.False(world.Mods!.LoadAssembly(path));
+        Assert.Equal(weapons, Registry<Weapon>.Count);
+        Assert.Null(Registry<Weapon>.ByName("aaa_fireflower"));
+        Assert.Null(Registry<Monster>.ByName("goomba"));
+        Assert.False(SpawnFuncs.All.ContainsKey("weapon_aaa_fireflower"));
+        Assert.Single(world.Mods.Mods);
+    }
+
+    [Fact]
+    public void LaterAssemblyCannotRenumberAnEarlierWeapon()
+    {
+        string first = Compile("FirstWeapon", FullModSource.Replace("aaa_fireflower", "zzz_first"));
+        string second = Compile("SecondWeapon", FullModSource.Replace("smb-test", "another-test"));
+        var world = Boot([], assemblies: first);
+        Weapon original = Registry<Weapon>.ByName("zzz_first")!;
+        int retained = original.RegistryId;
+        Assert.True(world.Mods!.LoadAssembly(second));
+        Assert.Same(original, Registry<Weapon>.ById(retained));
+        Assert.True(Registry<Weapon>.ByName("aaa_fireflower")!.RegistryId > retained);
+    }
+
+    [Fact]
     public void RegisterModAssembly_IsRepeatable_AndResetForgetsIt()
     {
         int weapons = Registry<Weapon>.Count, monsters = Registry<Monster>.Count;
@@ -604,6 +670,69 @@ public sealed class ServerModHostTests : IDisposable
     // ---- messages between the two halves of a mod ----
 
     [Fact]
+    public void WasmtimeGuestSendsToPluginAndReceivesItsReply()
+    {
+        List<(int Peer, string Text)> received = new();
+        bool sent = false;
+        ProbeMod mod = null!;
+        mod = new ProbeMod
+        {
+            Message = (peer, bytes) =>
+            {
+                received.Add((peer, Encoding.UTF8.GetString(bytes)));
+                sent = mod.Context.Channel.SendToClient(peer, 12, "reply"u8);
+            },
+        };
+        var manager = Boot([mod]).Mods!;
+        string path = _dir.Sub("roundtrip.wasm");
+        File.WriteAllBytes(path, Wasmtime.Module.ConvertText("""
+            (module
+              (import "vortex_1" "send_to_server" (func $send (param i32 i32) (result i32)))
+              (import "vortex_1" "log" (func $log (param i32 i32 i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "ping")
+              (global $sent (mut i32) (i32.const 0))
+              (func (export "mod_frame") (param f32)
+                (if (i32.eqz (global.get $sent))
+                  (then (global.set $sent (call $send (i32.const 0) (i32.const 4))))))
+              (func (export "mod_alloc") (param i32) (result i32) (i32.const 1024))
+              (func (export "mod_event") (param i32 i32 i32)
+                (if (i32.ne (local.get 0) (i32.const 12)) (then unreachable))
+                (if (i32.ne (local.get 1) (i32.const 1024)) (then unreachable))
+                (call $log (i32.const 1) (local.get 1) (local.get 2))))
+            """));
+        CvarService vars = new();
+        ModServerBridge.RegisterCvars(vars);
+        vars.Set("sv_mod_module", path);
+        vars.Set("sv_mod_id", "roundtrip");
+        vars.Set("sv_mod_title", "Round trip");
+        vars.Set("sv_mod_description", "test");
+        vars.Set("sv_mod_author", "tests");
+        vars.Set("sv_mod_capabilities", "net");
+        using var bridge = ModServerBridge.TryCreate(vars, ModOfferFixture.Protocol, message => { })
+            ?? throw new InvalidOperationException("could not create bridge");
+        manager.AttachTransport(bridge);
+        var host = new ModClientSessionTests.RecordingHost();
+        using ModClientSession session = new(ModOfferFixture.Options(), new ModCache(_dir.Sub("roundtrip")), new ModConsentStore(), host);
+        bridge.PeerAccepted(7, 0);
+        for (double now = 0; now < 5 && host.Logs.Count == 0; now += 0.05)
+        {
+            bridge.Tick(now, (_, frame) => session.HandleFrame(frame, now), (_, why) => Assert.Fail(why));
+            session.Update(now);
+            if (session.Offer.State == ModClientState.AwaitingConsent) session.ResolveConsent(ModConsentDecision.AllowOnce);
+            session.Frame(0.016f, now);
+            while (session.TryDequeueOutbound(out byte[] frame)) bridge.HandleFrame(7, frame, now);
+            manager.PumpMessages();
+        }
+        Assert.Empty(manager.Errors);
+        Assert.True(sent);
+        Assert.Equal((7, "ping"), Assert.Single(received));
+        Assert.Equal("reply", Assert.Single(host.Logs));
+        Assert.Equal(0, host.DirectSends);
+        Assert.Equal(ModClientState.Active, session.Offer.State);
+    }
+
+    [Fact]
     public void Messages_TravelFromTheClientsModToTheServersMod_AndBack()
     {
         List<string> received = new();
@@ -614,7 +743,7 @@ public sealed class ServerModHostTests : IDisposable
             {
                 string text = Encoding.UTF8.GetString(payload);
                 received.Add($"{peer} {text}");
-                Assert.True(mod.Context.Channel.SendToClient(peer, 12, Encoding.UTF8.GetBytes("echo " + text)));
+                mod.Context.Channel.SendToClient(peer, 12, Encoding.UTF8.GetBytes("echo " + text));
             },
         };
         GameWorld world = Boot(new[] { mod });
@@ -665,6 +794,7 @@ public sealed class ServerModHostTests : IDisposable
         Assert.True(first.TrySendToServer("jump"u8, now));
         Assert.True(second.TrySendToServer("duck"u8, now));
         Pump(1);
+        Assert.Empty(world.Mods.Errors);
         Assert.Equal(new[] { "1 jump", "2 duck" }, received.Order());
         Assert.True(first.TryDequeueEvent(out int eventId, out byte[] answer));
         Assert.Equal((12, "echo jump"), (eventId, Encoding.UTF8.GetString(answer)));

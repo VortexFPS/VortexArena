@@ -66,7 +66,7 @@ public sealed class ServerModManager : IServerModChannel, IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ServerModLoadContext? context = null;
-        Assembly assembly;
+        Assembly? assembly = null;
         List<IVortexServerMod> mods;
         try
         {
@@ -84,33 +84,41 @@ public sealed class ServerModManager : IServerModChannel, IDisposable
             context = new ServerModLoadContext(full);
             assembly = context.LoadMod();
             mods = CreateMods(assembly, path);
+            if (mods.Count == 0) return false;
+
+            ModAssemblyResult content = GameRegistries.RegisterModAssembly(assembly);
+            foreach (string problem in content.Problems) ReportError($"server mod '{path}': {problem}");
+            if (mods.Count(mod => LoadMod(mod, assembly, Path.GetDirectoryName(full))) == 0) return false;
+            if (content.Registered > 0) Log($"{Path.GetFileName(path)} registered {content.Registered} weapons, items, monsters or other content", false);
+            _contexts.Add(context);
+            return true;
         }
-        // Whatever a stranger's assembly throws while it loads, the server starts without it.
         catch (Exception e)
         {
             ReportError($"server mod '{path}' cannot be loaded: {e.GetType().Name}: {e.Message}");
-            context?.Unload();
             return false;
         }
-        if (mods.Count == 0)
+        finally
         {
-            context.Unload();
-            return false;
+            if (context is not null && !_contexts.Contains(context))
+            {
+                try
+                {
+                    if (assembly is not null)
+                    {
+                        for (int i = _hosts.Count - 1; i >= 0; i--)
+                        {
+                            if (_hosts[i].ContentAssembly != assembly) continue;
+                            _hosts[i].Unload();
+                            _hosts.RemoveAt(i);
+                        }
+                        GameRegistries.UnregisterModAssembly(assembly);
+                    }
+                }
+                catch (Exception e) { ReportError($"server mod '{path}' rollback failed: {e.Message}"); }
+                finally { context.Unload(); }
+            }
         }
-
-        ModAssemblyResult content = GameRegistries.RegisterModAssembly(assembly);
-        foreach (string problem in content.Problems) ReportError($"server mod '{path}': {problem}");
-
-        int loaded = mods.Count(mod => LoadMod(mod, assembly, Path.GetDirectoryName(context.AssemblyPath)));
-        if (loaded == 0)
-        {
-            GameRegistries.UnregisterModAssembly(assembly);
-            context.Unload();
-            return false;
-        }
-        _contexts.Add(context);
-        if (content.Registered > 0) Log($"{Path.GetFileName(path)} registered {content.Registered} weapons, items, monsters or other content", false);
-        return true;
     }
 
     /// <summary>
@@ -148,11 +156,14 @@ public sealed class ServerModManager : IServerModChannel, IDisposable
 
     private bool LoadMod(IVortexServerMod mod, Assembly? content, string? directory)
     {
-        string id, title;
+        string id, name, version, author, description;
         try
         {
             id = mod.Id;
-            title = $"{mod.Name} {mod.Version} by {mod.Author}";
+            description = mod.Description;
+            name = mod.Name;
+            version = mod.Version;
+            author = mod.Author;
         }
         catch (Exception e)
         {
@@ -170,10 +181,13 @@ public sealed class ServerModManager : IServerModChannel, IDisposable
             return false;
         }
 
-        ServerModHost host = new(this, _world, mod, id, content, directory);
+        ServerModHost host = new(this, _world, mod, id, content, directory)
+        {
+            Name = name, Version = version, Author = author, Description = description,
+        };
         if (!host.Load()) return false;
         _hosts.Add(host);
-        Log($"loaded '{id}': {title}", false);
+        Log($"loaded '{id}': {name} {version} by {author}", false);
         return true;
     }
 
@@ -195,8 +209,7 @@ public sealed class ServerModManager : IServerModChannel, IDisposable
     {
         foreach (ServerModHost host in _hosts)
         {
-            IVortexServerMod mod = host.Mod;
-            ctx.Print($"{host.Id}: {mod.Name} {mod.Version} by {mod.Author} - {mod.Description}");
+            ctx.Print($"{host.Id}: {host.Name} {host.Version} by {host.Author} - {host.Description}");
             foreach ((string name, string help) in host.ClientCommands)
                 ctx.Print($"  cmd {name}{(help.Length > 0 ? " - " + help : "")}");
         }

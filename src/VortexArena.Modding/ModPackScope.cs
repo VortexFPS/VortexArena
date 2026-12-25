@@ -62,7 +62,7 @@ public sealed class ModPackScope : IDisposable
     {
         data = Array.Empty<byte>();
         if (!TryFind(path, out string key, out ModPackArchive? pack) || !pack.TryGetSize(key, out long size)) return false;
-        if (size > Math.Min(maxBytes, _limits.MaxSingleFileUncompressedBytes)) return false;
+        if (size > Math.Min(Math.Min(maxBytes, Array.MaxLength), _limits.MaxSingleFileUncompressedBytes)) return false;
         byte[] buffer = new byte[(int)size];
         if (!TryRead(pack, key, buffer)) return false;
         data = buffer;
@@ -102,6 +102,26 @@ public sealed class ModPackScope : IDisposable
             if (key.StartsWith(start, StringComparison.Ordinal) && key.EndsWith(end, StringComparison.Ordinal)) found.Add(key);
         found.Sort(StringComparer.Ordinal);
         return found;
+    }
+
+    /// <summary>Copy a byte prefix of the UTF-8 listing, returning its full size even on a short read.</summary>
+    public static int CopyListing(IEnumerable<string> paths, Span<byte> destination)
+    {
+        int total = 0;
+        foreach (string path in paths)
+        {
+            if (total > 0)
+            {
+                if (total < destination.Length) destination[total] = (byte)'\n';
+                total++;
+            }
+            int count = System.Text.Encoding.UTF8.GetByteCount(path);
+            int remaining = destination.Length - total;
+            if (remaining >= count) System.Text.Encoding.UTF8.GetBytes(path, destination[total..]);
+            else if (remaining > 0) System.Text.Encoding.UTF8.GetBytes(path).AsSpan(0, remaining).CopyTo(destination[total..]);
+            total = checked(total + count);
+        }
+        return total;
     }
 
     public void Dispose()

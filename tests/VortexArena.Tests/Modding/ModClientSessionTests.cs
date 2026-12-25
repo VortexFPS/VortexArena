@@ -19,7 +19,7 @@ namespace VortexArena.Tests.Modding;
 /// </summary>
 public class ModClientSessionTests
 {
-    private sealed class RecordingHost : IModHost
+    internal sealed class RecordingHost : IModHost
     {
         public readonly List<string> Logs = new();
         public readonly List<string> Draws = new();

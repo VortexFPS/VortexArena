@@ -33,7 +33,8 @@ public static class Registry<T> where T : class, IRegistered
 
     // Entries added by a server mod after boot. Kept apart so Sort() can place them after the built-in ones;
     // empty (and never consulted by a lookup) unless a mod is loaded.
-    private static readonly HashSet<T> _modItems = new(ReferenceEqualityComparer.Instance);
+    private static readonly Dictionary<T, int> _modItems = new(ReferenceEqualityComparer.Instance);
+    private static int _batch;
 
     public static IReadOnlyList<T> All => _all;
     public static int Count => _all.Count;
@@ -58,9 +59,12 @@ public static class Registry<T> where T : class, IRegistered
     /// </summary>
     internal static bool RegisterMod(T item)
     {
-        if (string.IsNullOrEmpty(item.RegistryName) || _byName.ContainsKey(item.RegistryName)) return false;
-        Register(item);
-        _modItems.Add(item);
+        string name = item.RegistryName;
+        if (string.IsNullOrEmpty(name) || _byName.ContainsKey(name)) return false;
+        item.RegistryId = _all.Count;
+        _all.Add(item);
+        _byName.Add(name, item);
+        _modItems.Add(item, _batch);
         return true;
     }
 
@@ -68,7 +72,7 @@ public static class Registry<T> where T : class, IRegistered
     internal static bool UnregisterMod(T item)
     {
         if (!_modItems.Remove(item)) return false;
-        _all.Remove(item);
+        _all.RemoveAll(entry => ReferenceEquals(entry, item));
         // A mod may have changed its entry's name since; remove by reference, not by the current name.
         foreach ((string name, T value) in _byName)
         {
@@ -81,7 +85,7 @@ public static class Registry<T> where T : class, IRegistered
 
     /// <summary>
     /// Sort by RegistryName (ordinal) and renumber, for deterministic CL/SV ordering. Entries from server mods
-    /// follow the built-in ones, in the same order among themselves.
+    /// follow built-ins in load order, sorted by name within each assembly.
     /// </summary>
     public static void Sort()
     {
@@ -89,12 +93,18 @@ public static class Registry<T> where T : class, IRegistered
         {
             if (_modItems.Count > 0)
             {
-                int byOrigin = _modItems.Contains(a).CompareTo(_modItems.Contains(b));
+                int byOrigin = _modItems.GetValueOrDefault(a, -1).CompareTo(_modItems.GetValueOrDefault(b, -1));
                 if (byOrigin != 0) return byOrigin;
+                // Existing mods may even have changed their registry names since OnLoad.
+                if (_modItems.TryGetValue(a, out int batch) && batch != _batch)
+                    return a.RegistryId.CompareTo(b.RegistryId);
             }
             return string.CompareOrdinal(a.RegistryName, b.RegistryName);
         });
-        for (int i = 0; i < _all.Count; i++) _all[i].RegistryId = i;
+        // Freeze this batch before the next assembly registers. Its OnLoad may retain these IDs.
+        _batch++;
+        for (int i = 0; i < _all.Count; i++)
+            if (_all[i].RegistryId != i) _all[i].RegistryId = i;
     }
 
     /// <summary>FNV-1a hash over registry names in order; client and server must match.</summary>
@@ -111,5 +121,6 @@ public static class Registry<T> where T : class, IRegistered
         _all.Clear();
         _byName.Clear();
         _modItems.Clear();
+        _batch = 0;
     }
 }

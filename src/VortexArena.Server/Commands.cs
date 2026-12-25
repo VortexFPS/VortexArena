@@ -693,7 +693,7 @@ public sealed partial class Commands
         for (int i = 0; i < args.Length; i++) args[i] = ctx.Arg(i + 1);
         var a = new GameHooks.ClientCommandArgs(_world.PeerIdOf(caller), caller, ctx.Arg(0).ToLowerInvariant(), args,
             ctx.RawTail(1), ctx.Print);
-        return GameHooks.ClientCommand.Call(ref a) | a.Handled;
+        return GameHooks.ClientCommand.Call(ref a, ref a.Handled);
     }
 
     /// <summary>

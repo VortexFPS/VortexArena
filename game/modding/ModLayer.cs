@@ -6,7 +6,9 @@ using System.Text;
 using Godot;
 using VortexArena.Common.Config;
 using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Vfs;
 using VortexArena.Game.Client;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Hud;
 using VortexArena.Modding;
 
@@ -84,6 +86,8 @@ public partial class ModLayer : Control, IModHost
     /// shell sets it, mods cannot resolve sounds and so cannot play any.
     /// </summary>
     public Func<string, AudioStream?>? SoundLoader { get; set; }
+    internal AssetLoader? MatchAssets { get; set; }
+    internal AssetLoader? SharedAssets { get; set; }
 
     /// <summary>Fills the local player's record; returns false when there is no local player (menu, spectating nothing).</summary>
     public Func<ModLocalPlayerState?>? LocalPlayerProvider { get; set; }
@@ -143,7 +147,7 @@ public partial class ModLayer : Control, IModHost
         interp.RegisterCommand("mod_unload", _ =>
         {
             // A server's mod is stopped by refusing it for the rest of the connection; mods/ ones are just unloaded.
-            if (_session?.Sandbox is not null) _session.StopForConnection();
+            if (_session?.LoadedPlan is not null) _session.StopForConnection();
             Unload("unloaded by command");
         }, "stop the running mod");
         interp.RegisterCommand("mod_status", _ => print(Describe()), "show the mod sandbox's state");
@@ -214,7 +218,23 @@ public partial class ModLayer : Control, IModHost
             CompileCache = CompileCache(),
             CompileOffThread = true,
         };
-        _session.Loaded += OnServerModLoaded;
+        // UnwireModState can clear MatchAssets before ClientNet disposes this session.
+        ModClientSession session = _session;
+        AssetLoader? mounted = null;
+        session.PacksMounted += _ =>
+        {
+            mounted = MatchAssets ?? SharedAssets ?? throw new ModPackException("no game asset loader");
+            mounted.Vfs.MountModPackOverlay(session.MountedPackPaths, session.PackLimits);
+            InvalidateAssets(mounted);
+        };
+        session.PacksUnmounted += _ =>
+        {
+            if (mounted is null) return;
+            mounted.Vfs.UnmountModPacks();
+            InvalidateAssets(mounted);
+            mounted = null;
+        };
+        _session.Starting += () => Unload("replaced by the server's mod");
         _session.Unloaded += OnServerModUnloaded;
         _reportedState = ModClientState.Idle;
     }
@@ -243,20 +263,23 @@ public partial class ModLayer : Control, IModHost
         _session = null;
         _sendToServer = null;
         ClosePrompt();
-        ClearPresentation();
+        if (_sandbox is null) ClearPresentation();
     }
 
-    private void OnServerModLoaded(ModLoadPlan plan)
+    private void InvalidateAssets(AssetLoader loader)
     {
-        // One mod at a time: the server's replaces a developer-loaded one. The asset tables are left
-        // alone - the server's mod has already run its mod_init by now and may hold ids from them.
-        Unload("replaced by the server's mod", clearPresentation: false);
-        // TODO(MS-6): mount plan.Packs in a scope of their own. They are downloaded and verified, but
-        // until the virtual filesystem has per-mod scopes they are not mounted, so a server mod can
-        // only draw rectangles, text and pictures the base game already has.
+        TextureCache.Clear();
+        ViewModelRenderFx.InvalidateMaterialCaches();
+        loader.InvalidateModAssets();
+        if (SharedAssets is { } shared && shared != loader && shared.Vfs == loader.Vfs)
+            shared.InvalidateModAssets();
     }
 
-    private void OnServerModUnloaded(ModLoadPlan plan) => ClearPresentation();
+    private void OnServerModUnloaded(ModLoadPlan plan)
+    {
+        // Preparation can fail before Starting, while a developer guest still owns the layer.
+        if (_sandbox is null) ClearPresentation();
+    }
 
     private void FlushToServer()
     {
@@ -377,7 +400,12 @@ public partial class ModLayer : Control, IModHost
         _pictureIds.Clear();
         _sounds.Clear();
         _soundIds.Clear();
-        foreach (AudioStreamPlayer? voice in _voices) voice?.Stop();
+        foreach (AudioStreamPlayer? voice in _voices)
+        {
+            if (voice is null) continue;
+            voice.Stop();
+            voice.Stream = null;
+        }
         _soundsStarted = 0;
         Present();
         ClearDevices(); // after Present: the segments have let go of the draw list by now
@@ -417,7 +445,7 @@ public partial class ModLayer : Control, IModHost
             _print("mods are off (cl_allow_mods 0)");
             return;
         }
-        if (_session?.Sandbox is not null)
+        if (_session?.LoadedPlan is not null)
         {
             _print("mod_load: this server's mod is running; one mod at a time");
             return;
@@ -446,6 +474,7 @@ public partial class ModLayer : Control, IModHost
     /// <summary>Replaces any running mod with <paramref name="wasm"/>. Never throws; failures are printed.</summary>
     public bool Start(string name, byte[] wasm, ModLimits limits)
     {
+        if (_session?.LoadedPlan is not null) return false;
         Unload("replaced");
         _devGuestCalling = true;
         try { return StartDevGuest(name, wasm, limits); }
@@ -468,6 +497,7 @@ public partial class ModLayer : Control, IModHost
         }
         catch (ModLoadException e)
         {
+            ClearPresentation();
             _print($"mod '{name}' refused: {e.Message}");
             return false;
         }
@@ -484,7 +514,7 @@ public partial class ModLayer : Control, IModHost
     }
 
     /// <summary>Stops the developer-loaded mod (<c>mod_load</c>). A server's mod is stopped through its session.</summary>
-    public void Unload(string? reason, bool clearPresentation = true)
+    public void Unload(string? reason)
     {
         if (_sandbox is null) return;
         string name = _sandbox.Name;
@@ -494,7 +524,7 @@ public partial class ModLayer : Control, IModHost
         _sandbox.Dispose();
         _devGuestCalling = wasCalling;
         _sandbox = null;
-        if (clearPresentation) ClearPresentation();
+        ClearPresentation();
         if (reason is not null) _print($"mod '{name}' {reason}");
     }
 
@@ -714,15 +744,12 @@ public partial class ModLayer : Control, IModHost
         if (_pictureIds.TryGetValue(path, out int id)) return id;
         if (_pictures.Count >= MaxAssets) return 0;
 
-        // TODO(MS-6): resolve inside the mod's own packs only. Until the virtual filesystem has per-mod
-        // scopes this searches all mounted game data, which is every file the game itself may draw.
-        Texture2D? texture = TextureCache.Get(path);
+        Texture2D? texture = MatchAssets is { } assets ? assets.LoadTexture(path) : TextureCache.Get(path);
         if (texture is null) return 0;
         _pictures.Add(texture);
         return _pictureIds[path] = _pictures.Count;
     }
 
-    // TODO(MS-6): like pictures, this searches all mounted game data until per-mod scopes exist.
     private int ResolveSound(string path)
     {
         if (SoundLoader is null) return 0;
@@ -760,11 +787,6 @@ public partial class ModLayer : Control, IModHost
     /// a leading slash and a drive letter as real filesystem paths, so every one of those must be refused
     /// here or a guest could name a file on the player's disk.
     /// </summary>
-    private static bool IsSafeAssetPath(string path)
-    {
-        if (path.Length is 0 or > 200 || path[0] is '/' or '.') return false;
-        foreach (char c in path)
-            if (!(char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.')) return false;
-        return !path.Contains("..", StringComparison.Ordinal) && !path.Contains("//", StringComparison.Ordinal);
-    }
+    private static bool IsSafeAssetPath(string path) =>
+        path.Length <= ModPackLimits.Default.MaxEntryPathLength && AssetPaths.IsSafePath(path.Replace('\\', '/'));
 }

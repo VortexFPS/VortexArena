@@ -678,6 +678,33 @@ public sealed class VirtualFileSystem : IDisposable
             buffer = new byte[length];
     }
 
+    /// <summary>Read configuration from trusted game mounts only. Never fall back to a downloaded pack.</summary>
+    public string? ReadBaseText(string vpath)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        foreach (IMount mount in _mounts)
+        {
+            if (mount is ModPackMount || !mount.Contains(key)) continue;
+            try { return DecodeText(mount.ReadBytes(key)); }
+            catch (Exception e) when (e is not AssetParseException)
+            {
+                throw new AssetParseException($"Failed to read base file '{key}'", e);
+            }
+        }
+        return null;
+    }
+
+    public bool BaseExists(string vpath)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        foreach (IMount mount in _mounts)
+            if (mount is not ModPackMount && mount.Contains(key)) return true;
+        return false;
+    }
+
+    public bool HasBaseImage(string name) =>
+        ResolveImageIn(_mounts, AssetPaths.Normalize(AssetPaths.StripImageExtension(name)), modPacks: false) is not null;
+
     /// <summary>Reads the file as UTF-8 text (BOM-aware). Used for <c>.shader</c>, entity lumps, etc.</summary>
     public string ReadText(string vpath)
     {

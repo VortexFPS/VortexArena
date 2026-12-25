@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
+using System.Linq;
 using Godot;
 using VortexArena.Engine.Console;
 using VortexArena.Game.Console;
@@ -22,9 +22,7 @@ public partial class ModLayer
 {
     // ---- which mod is calling ------------------------------------------------------------------------
 
-    // Two sandboxes can exist for a moment: a server's mod runs its mod_init before the developer-loaded one
-    // is unloaded. True while a call into the DEVELOPER-loaded one is on the stack, so that its clean-up does
-    // not take away what the server's mod has just set up, and so that the sound gate knows whose rules apply.
+    // Developer calls are exempt from the manifest sound gate.
     private bool _devGuestCalling;
 
     /// <summary>A server's mod may make sound only if its manifest said so; a module from the player's own mods/ folder always may.</summary>
@@ -123,9 +121,12 @@ public partial class ModLayer
 
     private void UploadDynamicTextures()
     {
-        foreach (DynamicTexture texture in _dynamicTextures.Values)
+        foreach (DynamicTexture texture in _dynamicTextures.Values) Upload(texture);
+        foreach (DynamicTexture texture in _retiredTextures) Upload(texture);
+
+        static void Upload(DynamicTexture texture)
         {
-            if (!texture.Dirty) continue;
+            if (!texture.Dirty) return;
             texture.Dirty = false;
             texture.Texture.Update(texture.Pixels);
         }
@@ -169,7 +170,6 @@ public partial class ModLayer
     // ---- the weapon screen ---------------------------------------------------------------------------
 
     private int _screenTexId;
-    private bool _screenByDevGuest;
 
     /// <summary>
     /// The texture the running mod wants on the active weapon view model's screen, or null. Its pixels change
@@ -192,11 +192,10 @@ public partial class ModLayer
     {
         if (texId == 0)
         {
-            if (_screenByDevGuest == _devGuestCalling) SetScreen(null, 0, 0);
+            SetScreen(null, 0, 0);
             return;
         }
         if (!_dynamicTextures.TryGetValue(texId, out DynamicTexture? texture)) return;
-        _screenByDevGuest = _devGuestCalling;
         SetScreen(texture.Texture, texId, surfaceSlot);
     }
 
@@ -212,7 +211,6 @@ public partial class ModLayer
     // ---- input ---------------------------------------------------------------------------------------
 
     private int _capture;             // ModInputCapture the mod asked for
-    private bool _captureByDevGuest;
     private bool _listening;          // from the first time a mod asks for input until it stops
     private readonly List<(Key Key, MouseButton Button, int Bits)> _held = new(16);
     private int _tapped;              // bits pressed since the last sample, for presses shorter than a frame
@@ -231,13 +229,11 @@ public partial class ModLayer
     void IModHost.SetInputCapture(int flags)
     {
         flags &= (int)ModInputCapture.All;
-        if (flags == 0 && _captureByDevGuest != _devGuestCalling) return;
-        _captureByDevGuest = _devGuestCalling;
         int added = flags & ~_capture;
         _capture = flags;
         if (flags != 0) Listen();
         // A key held at this moment would otherwise stay down for the game (the console does the same).
-        if ((added & (int)ModInputCapture.GameplayKeys) != 0) BindTable.ReleaseAll();
+        if (added != 0) BindTable.ReleaseAll();
         if ((added & (int)ModInputCapture.MouseCursor) != 0) _cursor = VirtualSize / 2f;
     }
 
@@ -289,6 +285,8 @@ public partial class ModLayer
             return;
         }
 
+        // Shell owns both Escape edges and toggles on release. Never consume either.
+        if (@event is InputEventKey { Keycode: Key.Escape }) return;
         switch (@event)
         {
             case InputEventMouseMotion motion when (_capture & (int)ModInputCapture.MouseCursor) != 0:
@@ -303,13 +301,17 @@ public partial class ModLayer
                 Release(Key.None, up.ButtonIndex);
                 break;
             case InputEventMouseButton down:
+            {
+                string? command = BindInput.ResolvePress(down);
+                if (string.Equals(command, "toggleconsole", StringComparison.OrdinalIgnoreCase)) break;
                 if (down.ButtonIndex is MouseButton.WheelUp or MouseButton.WheelDown)
                     _wheel += (down.ButtonIndex == MouseButton.WheelUp ? 1f : -1f) * (down.Factor > 0f ? down.Factor : 1f);
                 else
                     _mouseTapped |= MouseBit(down.ButtonIndex);
-                Press(Key.None, down.ButtonIndex, CommandBits(BindInput.ResolvePress(down)));
+                Press(Key.None, down.ButtonIndex, CommandBits(command));
                 if ((_capture & (int)ModInputCapture.MouseCursor) != 0) GetViewport().SetInputAsHandled();
                 break;
+            }
             case InputEventKey { Pressed: false } up:
                 Release(up.Keycode, MouseButton.None);
                 break;
@@ -318,7 +320,7 @@ public partial class ModLayer
                 // Always the player's: the way out, the console, the function keys (votes, screenshots) and
                 // window-manager combinations.
                 string? command = BindInput.ResolvePress(down);
-                if (down.Keycode is Key.Escape or Key.Quoteleft or (>= Key.F1 and <= Key.F35) || down.AltPressed || down.MetaPressed
+                if (down.Keycode is Key.Quoteleft or (>= Key.F1 and <= Key.F35) || down.AltPressed || down.MetaPressed
                     || string.Equals(command, "toggleconsole", StringComparison.OrdinalIgnoreCase)) break;
                 Press(down.Keycode, MouseButton.None, KeyBits(down.Keycode) | CommandBits(command));
                 if ((_capture & (int)ModInputCapture.GameplayKeys) != 0) GetViewport().SetInputAsHandled();
@@ -464,6 +466,7 @@ public partial class ModLayer
         public void Stop()
         {
             _player.Stop();
+            _player.Stream = null;
             _playback?.Dispose();
             _playback = null;
             _player.QueueFree();
@@ -493,7 +496,7 @@ public partial class ModLayer
 
     /// <summary>
     /// Returns a file from the running mod's own packs, or null when they do not hold it. The path has been
-    /// checked to be a plain relative one. Until the pack mounting sets this, mods find no files.
+    /// checked to be a plain relative one. Only used for local guests without a mounted scope.
     /// </summary>
     public Func<string, byte[]?>? ModDataReader { get; set; }
 
@@ -522,24 +525,6 @@ public partial class ModLayer
         if (ModDataLister is null || (prefix.Length > 0 && !IsSafeAssetPath(prefix))) return -1;
         if (ModDataLister(prefix) is not { } paths) return -1;
 
-        int total = 0;
-        foreach (string path in paths)
-        {
-            // A name a mod could not ask for anyway; one with a line break in it would also break the list.
-            if (!IsSafeAssetPath(path)) continue;
-            if (total > 0)
-            {
-                if (total < destination.Length) destination[total] = (byte)'\n';
-                total++;
-            }
-            // Safe paths are plain ASCII: one byte per character.
-            if (total < destination.Length)
-            {
-                int fits = Math.Min(path.Length, destination.Length - total);
-                Encoding.ASCII.GetBytes(path.AsSpan(0, fits), destination[total..]);
-            }
-            total += path.Length;
-        }
-        return total;
+        return ModPackScope.CopyListing(paths.Where(IsSafeAssetPath), destination);
     }
 }

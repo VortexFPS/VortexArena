@@ -40,6 +40,10 @@ public sealed class ServerModHost : IServerModContext
 
     public IVortexServerMod Mod { get; }
     public string Id { get; }
+    internal string Name { get; init; } = "";
+    internal string Version { get; init; } = "";
+    internal string Author { get; init; } = "";
+    internal string Description { get; init; } = "";
     public string? ModDirectory { get; }
     public IServerModChannel Channel => _manager;
     public ICvarService Cvars => _world.Services.Cvars;

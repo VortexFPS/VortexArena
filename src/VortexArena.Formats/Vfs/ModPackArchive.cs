@@ -120,6 +120,7 @@ public sealed class ModPackArchive : IDisposable
         try
         {
             ArgumentException.ThrowIfNullOrEmpty(path);
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new ModPackException("the pack is a link");
             if (Directory.Exists(path))
             {
                 var loose = new ModPackArchive(path, limits, null);
@@ -234,6 +235,7 @@ public sealed class ModPackArchive : IDisposable
             throw new ModPackException($"'{Show(name)}' uses the Zip64 format, which mod packs may not");
         if ((flags & 1) != 0) throw new ModPackException($"'{Show(name)}' is encrypted");
         if (method is not (0 or 8)) throw new ModPackException($"'{Show(name)}' uses a compression method other than deflate");
+        if ((U32(directory, at + 38) & (uint)FileAttributes.ReparsePoint) != 0) throw new ModPackException($"'{Show(name)}' is a reparse point");
         if ((unixMode & 0xF000) == 0xA000) throw new ModPackException($"'{Show(name)}' is a symbolic link");
         if (method == 0 && compressed != size) throw Corrupt($"'{Show(name)}' is stored but declares two sizes");
         if ((long)offset + LocalLength + compressed > _dataEnd) throw Corrupt($"'{Show(name)}' lies outside the file");
@@ -286,8 +288,9 @@ public sealed class ModPackArchive : IDisposable
         if (entry.DiskPath is not null)
         {
             var file = new FileInfo(entry.DiskPath);
-            if (!file.Exists) return false;
+            if (!file.Exists || !IsRegularEntry(file)) return false;
             size = file.Length;
+            if (size > _limits.MaxSingleFileUncompressedBytes) return false;
         }
         return true;
     }
@@ -320,9 +323,25 @@ public sealed class ModPackArchive : IDisposable
         }
     }
 
+    // Loose development packs can change after indexing, including a parent becoming a link.
+    private bool IsRegularEntry(FileInfo file)
+    {
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(SourcePath));
+        for (FileSystemInfo? item = file; item is not null; item = item is FileInfo f ? f.Directory : ((DirectoryInfo)item).Parent)
+        {
+            if ((item.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            if (item.FullName == root) return true;
+        }
+        return false;
+    }
+
     private Stream OpenData(string key, Entry entry)
     {
-        if (entry.DiskPath is not null) return new FileStream(entry.DiskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (entry.DiskPath is not null)
+        {
+            if (!IsRegularEntry(new FileInfo(entry.DiskPath))) throw new ModPackException("loose entry is a link");
+            return new FileStream(entry.DiskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        }
 
         byte[] local = new byte[LocalLength];
         ReadAt(local, entry.LocalOffset);

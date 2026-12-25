@@ -151,6 +151,27 @@ public sealed class AssetLoader
     /// <summary>The material/texture resolver shared with the model/map builders.</summary>
     public AssetSystem Assets => _assets;
 
+    private volatile int _assetGeneration;
+
+    internal void InvalidateModAssets()
+    {
+        _assetGeneration++;
+        PlayerSoundResolver.Invalidate(_vfs);
+        lock (_soundCacheGate) _soundCache.Clear();
+        lock (_modelCacheGate) _modelCache.Clear();
+        lock (_skeletalCacheGate) _skeletalParseCache.Clear();
+        _skeletalSkinCache.Clear();
+        _skeletalGeometryCache.Clear();
+        _spriteCache.Clear();
+        _md3Cache.Clear();
+        _muzzleModelCache.Clear();
+        _muzzleOffsetCache.Clear();
+        _rigBucketCache.Clear();
+        _mdlShared.Clear();
+        _quakePalette = null;
+        _assets.InvalidateModAssets();
+    }
+
     private VortexArena.Formats.Images.QuakePalette? _quakePalette;
     // Main thread only (an MDL is never prepared off it).
     private readonly Dictionary<string, MdlShared> _mdlShared = new(StringComparer.Ordinal);
@@ -234,6 +255,7 @@ public sealed class AssetLoader
 
         // Cache key includes the skin variant (different skins build different nodes).
         string cacheKey = skinIndex == 0 ? key : $"{key}#skin{skinIndex}";
+        int generation = _assetGeneration;
         ModelParse? entry;
         lock (_modelCacheGate)
             _modelCache.TryGetValue(cacheKey, out entry);
@@ -243,7 +265,7 @@ public sealed class AssetLoader
             // _skeletalParseCache rule). A race just re-parses; both entries are equivalent.
             entry = BuildModelFactory(key, skinIndex) ?? ModelParse.Failed;
             lock (_modelCacheGate)
-                _modelCache[cacheKey] = entry;
+                if (generation == _assetGeneration) _modelCache[cacheKey] = entry;
         }
         return entry.Factory?.Invoke();
     }
@@ -286,11 +308,12 @@ public sealed class AssetLoader
             if (_modelCache.TryGetValue(cacheKey, out ModelParse? hit))
                 return hit.Materials;
 
+        int generation = _assetGeneration;
         ModelParse? entry = BuildModelFactory(key, skinIndex, offThread: true);
         if (entry is null)
             return Array.Empty<string>();   // MDL — main-thread only; leave the cache empty so LoadModel parses it
         lock (_modelCacheGate)
-            _modelCache[cacheKey] = entry;
+            if (generation == _assetGeneration) _modelCache[cacheKey] = entry;
         return entry.Materials;
     }
 
@@ -731,6 +754,7 @@ public sealed class AssetLoader
         // (hitch-fix) Cache hit: reuse the shared parsed IqmData + AnimationLibrary (the expensive ~360 ms /
         // ~96 MB build); only the per-skin sidecars (Info, Skin) are loaded fresh. This is what collapses the
         // bot-spawn storm — N bots on one model now pay the build ONCE, not N times.
+        int generation = _assetGeneration;
         string geomKey = $"{key}#{skinIndex}";
         lock (_skeletalCacheGate)
         {
@@ -768,6 +792,7 @@ public sealed class AssetLoader
             // shared entry). Parse happened OUTSIDE the lock so it never blocks other models' parses.
             lock (_skeletalCacheGate)
             {
+                if (generation != _assetGeneration) return null;
                 if (_skeletalParseCache.TryGetValue(key, out var raced))
                     (iqm, groups, anims, defaultClip) = (raced.Iqm, raced.Groups, raced.Anims, raced.DefaultClip);
                 else
@@ -1006,6 +1031,7 @@ public sealed class AssetLoader
         if (path.Length == 0)
             return null;
 
+        int generation = _assetGeneration;
         var cacheKey = (path, exactPath);
         lock (_soundCacheGate)
             if (_soundCache.TryGetValue(cacheKey, out AudioStream? cached))
@@ -1035,7 +1061,7 @@ public sealed class AssetLoader
             // had. Publishing the first winner keeps one instance per sample.
             if (_soundCache.TryGetValue(cacheKey, out AudioStream? raced))
                 return raced;
-            _soundCache[cacheKey] = stream; // cache misses too, to avoid re-probing a known-absent sample
+            if (generation == _assetGeneration) _soundCache[cacheKey] = stream; // cache misses too, to avoid re-probing a known-absent sample
         }
         return stream;
     }
@@ -1076,11 +1102,12 @@ public sealed class AssetLoader
         // Root under sound/ unless the caller already did (some QC samples are pre-rooted).
         string underSound = stem.StartsWith("sound/", StringComparison.Ordinal) ? stem : "sound/" + stem;
 
-        foreach (string root in underSound == stem ? new[] { stem } : new[] { underSound, stem })
-        {
-            if (_vfs.Exists(root + ".ogg")) return root + ".ogg";
-            if (_vfs.Exists(root + ".wav")) return root + ".wav";
-        }
+        string bare = underSound["sound/".Length..];
+        string[] candidates = [underSound + ".ogg", underSound + ".wav", bare + ".ogg", bare + ".wav"];
+        foreach (string candidate in candidates)
+            if (_vfs.BaseExists(candidate)) return candidate;
+        foreach (string candidate in candidates)
+            if (_vfs.IsModPackFile(candidate)) return candidate;
         return null;
     }
 

@@ -242,6 +242,7 @@ public class ModPackScopeTests
 
         Assert.Contains("encrypted", Refusal(dir.Write("crypt.pk3", ModPackFixture.Patch16(good, 8, 1))));
         Assert.Contains("other than deflate", Refusal(dir.Write("lzma.pk3", ModPackFixture.Patch16(good, 10, 14))));
+        Assert.Contains("reparse point", Refusal(dir.Write("reparse.pk3", ModPackFixture.Patch32(good, 38, (uint)FileAttributes.ReparsePoint))));
         Assert.Contains("symbolic link", Refusal(dir.Write("link.pk3", ModPackFixture.Patch32(good, 38, 0xA1FF0000))));
         Assert.Contains("outside the file", Refusal(dir.Write("offset.pk3", ModPackFixture.Patch32(good, 42, 1u << 30))));
         Assert.Contains("outside the file", Refusal(dir.Write("length.pk3", ModPackFixture.Patch32(good, 20, 1u << 30))));
@@ -426,6 +427,42 @@ public class VirtualFileSystemModPackTests
     private static string Read(VirtualFileSystem vfs, string path) => vfs.ReadText(path);
 
     [Fact]
+    public void ConfigAndBaseImageChecksIgnoreOverlayOnlyFiles()
+    {
+        using ModTempDir dir = new();
+        using VirtualFileSystem vfs = new();
+        vfs.Mount(dir.Pack("base.pk3", ("settings.cfg", "base"), ("textures/wall.png", "base")));
+        vfs.MountModPackOverlay([dir.Pack("mod.pk3", ("settings.cfg", "mod"), ("extra.cfg", "mod"), ("textures/new.png", "mod"))]);
+        Assert.Equal("base", vfs.ReadBaseText("settings.cfg"));
+        Assert.Equal("mod", vfs.ReadText("extra.cfg"));
+        Assert.Null(vfs.ReadBaseText("extra.cfg"));
+        Assert.True(vfs.HasBaseImage("textures/wall"));
+        Assert.False(vfs.HasBaseImage("textures/new"));
+    }
+
+    [Fact]
+    public void LooseEntryRecheckedBeforeGrowingReadBuffer()
+    {
+        using ModTempDir dir = new();
+        string path = dir.Write("pack/data", [1]);
+        using VirtualFileSystem vfs = new();
+        var limits = ModPackLimits.Default with { MaxSingleFileUncompressedBytes = 4 };
+        vfs.MountModPackOverlay([dir.Sub("pack")], limits);
+        using var scope = ModPackScope.Open([dir.Sub("pack")], limits);
+        File.WriteAllBytes(path, new byte[1024]);
+        byte[]? buffer = null;
+        Assert.Throws<AssetParseException>(() => vfs.ReadBytesInto("data", ref buffer));
+        Assert.Null(buffer);
+        Assert.False(scope.TryReadInto("data", Span<byte>.Empty, out _));
+        if (OperatingSystem.IsWindows()) return; // link creation can require elevated rights
+        File.Delete(path);
+        File.CreateSymbolicLink(path, dir.Write("outside", [9]));
+        Assert.False(scope.TryReadBytes("data", 4, out _));
+        Assert.Throws<AssetParseException>(() => vfs.ReadBytesInto("data", ref buffer));
+        Assert.Null(buffer);
+    }
+
+    [Fact]
     public void TheBaseGameAlwaysWins_AndAModOnlyFileResolvesUntilUnmounted()
     {
         using ModTempDir dir = new();
@@ -580,6 +617,16 @@ public class ModClientSessionPackTests
 
     private sealed class NullHost : IModHost
     {
+        public readonly List<string> Calls = new();
+        public int CreateDynamicTexture(int width, int height) { Calls.Add($"create {width} {height}"); return 17; }
+        public bool UpdateDynamicTexture(int id, ReadOnlySpan<byte> pixels) { Calls.Add($"update {id} {Convert.ToHexString(pixels)}"); return true; }
+        public void DestroyDynamicTexture(int id) => Calls.Add($"destroy {id}");
+        public void BindViewmodelScreenTexture(int id, int slot) => Calls.Add($"screen {id} {slot}");
+        public void SetInputCapture(int flags) => Calls.Add($"capture {flags}");
+        public bool PushAudioPcm(int channel, int rate, ReadOnlySpan<byte> bytes) { Calls.Add($"pcm {channel} {rate} {bytes.Length}"); return true; }
+        public void DrawDynamicTex(int id, float x, float y, float w, float h, uint color) => Calls.Add($"texture {id}");
+        public void DrawSubPic(int id, float x, float y, float w, float h, float u, float v, float u1, float v1, uint color) => Calls.Add($"subpic {id}");
+        public void DrawLine(float x, float y, float x1, float y1, float thickness, uint color) => Calls.Add($"line {color}");
         public Action? OnResolve;
         public void Log(ModLogLevel level, string message) { }
         public int EntityCount => 0;
@@ -608,9 +655,9 @@ public class ModClientSessionPackTests
         public readonly ModOfferPeer Peer;
         public double Now;
 
-        public Rig(string? module, byte[][] packs, bool offThread = false)
+        public Rig(string? module, byte[][] packs, bool offThread = false, params string[] capabilities)
         {
-            ModOffer offer = ModOffer.FromMemory(ModOfferFixture.Description(), module is null ? null : ("client.wasm", Module.ConvertText($"(module {module})")),
+            ModOffer offer = ModOffer.FromMemory(ModOfferFixture.Description(false, capabilities), module is null ? null : ("client.wasm", Module.ConvertText($"(module {module})")),
                 packs.Select((p, i) => ($"pack{i}.pk3", p)).ToArray());
             Session = new ModClientSession(ModOfferFixture.Options(), new ModCache(Dir.Sub("cache")), new ModConsentStore(), Host, Log.Add) { CompileOffThread = offThread };
             Session.PacksMounted += _ => { Log.Add("MOUNTED"); Vfs.MountModPackOverlay(Session.MountedPackPaths); };
@@ -650,6 +697,45 @@ public class ModClientSessionPackTests
     }
 
     private static byte[] Pack(string name, string body) => ModPackFixture.Zip((name, ModPackFixture.Text(body)));
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PackAndDevicesReachServerGuestThroughGate(bool sound)
+    {
+        var writer = new ModCommandWriter();
+        writer.DrawDynamicTex(17, 0, 0, 8, 8, 1);
+        writer.DrawSubPic(1, 0, 0, 8, 8, 0, 0, 1, 1, 2);
+        writer.DrawLine(0, 0, 8, 8, 1, 3);
+        string commands = string.Concat(writer.Written.ToArray().Select(b => $"\\{b:x2}"));
+        string guest = ModAbiExtensionsTests.Imports + $$"""
+            (memory (export "memory") 1)
+            (data (i32.const 128) "{{commands}}")
+            (func (export "mod_init") (local $t i32)
+              ;; Two names "a\né" take four bytes. A short read still returns four.
+              (if (i32.ne (call $list (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 3)) (i32.const 4)) (then unreachable))
+              (if (i32.ne (i32.load (i32.const 0)) (i32.const 0xc30a61)) (then unreachable))
+              (if (i32.ne (call $read (i32.const 0) (i32.const 1) (i32.const 8) (i32.const 4)) (i32.const 5)) (then unreachable))
+              (local.set $t (call $create (i32.const 1) (i32.const 1)))
+              (drop (call $update (local.get $t) (i32.const 8) (i32.const 4)))
+              (call $bind (local.get $t) (i32.const 2))
+              (call $capture (i32.const 3))
+              (if (i32.ne (call $pcm (i32.const 1) (i32.const 22050) (i32.const 8) (i32.const 4))
+                          (i32.const {{(sound ? 1 : 0)}})) (then unreachable)))
+            (func (export "mod_frame") (param f32)
+              (call $commands (i32.const 128) (i32.const {{writer.Written.Length}}))
+              (call $destroy (i32.const 17)))
+            """;
+        using Rig rig = new(guest, [Pack("a", "hello"), Pack("é", "second")], true, sound ? ["sound"] : []);
+        rig.Pump();
+        Assert.True(rig.Session.Frame(0.016f, rig.Now), string.Join("\n", rig.Log));
+        rig.Session.StopForConnection();
+        List<string> expected = ["create 1 1", "update 17 68656C6C", "screen 17 2", "capture 3"];
+        if (sound) expected.Add("pcm 1 22050 4");
+        expected.AddRange(["texture 17", "subpic 1", "line 3", "screen 0 0", "destroy 17", "capture 0"]);
+        Assert.Equal(expected, rig.Host.Calls);
+        rig.AssertNothingMounted();
+    }
+
     private static byte[] Bomb() => ModPackFixture.Zip(("gfx/bomb.tga", new byte[8 << 20]));
 
     [Theory]
@@ -703,6 +789,28 @@ public class ModClientSessionPackTests
         Assert.Equal(new[] { "MOUNTED", "LOADED", "UNMOUNTED", "UNLOADED" }, rig.Events);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedInitReleasesDevicesAndSignalsUnloadOnce(bool withPack)
+    {
+        using Rig rig = new(ModAbiExtensionsTests.Imports + """
+            (memory (export "memory") 1)
+            (func (export "mod_init")
+              (call $capture (i32.const 3))
+              (call $bind (call $create (i32.const 1) (i32.const 1)) (i32.const 1))
+              unreachable)
+            (func (export "mod_frame") (param f32))
+            """, withPack ? [Pack("file", "a")] : []);
+        rig.Pump();
+        Assert.Equal(ModDeclineReason.LoadFailed, rig.Peer.DeclineReason);
+        Assert.Contains("destroy 17", rig.Host.Calls);
+        Assert.Contains("capture 0", rig.Host.Calls);
+        Assert.Contains("screen 0 0", rig.Host.Calls);
+        Assert.Equal(1, rig.Events.Count(name => name == "UNLOADED"));
+        rig.AssertNothingMounted();
+    }
+
     [Fact]
     public void AModThatFaults_OrCannotStart_LeavesNothingMounted()
     {
@@ -720,7 +828,7 @@ public class ModClientSessionPackTests
         {
             rig.Pump();
             Assert.Equal(ModDeclineReason.LoadFailed, rig.Peer.DeclineReason);
-            Assert.Equal(new[] { "MOUNTED", "UNMOUNTED" }, rig.Events);
+            Assert.Equal(new[] { "MOUNTED", "UNMOUNTED", "UNLOADED" }, rig.Events);
             rig.AssertNothingMounted();
         }
         // Refused by the compiler, before anything was mounted.
@@ -728,7 +836,7 @@ public class ModClientSessionPackTests
         {
             rig.Pump();
             Assert.Equal(ModDeclineReason.LoadFailed, rig.Peer.DeclineReason);
-            Assert.Empty(rig.Events);
+            Assert.Equal(new[] { "UNLOADED" }, rig.Events);
             rig.AssertNothingMounted();
         }
     }
@@ -752,7 +860,7 @@ public class ModClientSessionPackTests
         Assert.True(rig.Peer.MayPlay);
         Assert.Contains("pack1.pk3", rig.Session.Offer.DeclineText);
         Assert.Contains(rig.Log, l => l.Contains("not started") && l.Contains("the limit is 100:1"));
-        Assert.Empty(rig.Events);
+        Assert.Equal(new[] { "UNLOADED" }, rig.Events);
         rig.AssertNothingMounted();
         Assert.Equal(3, rig.Dir.Files("cache").Count());            // the files are what the server sent: kept, not fetched again
     }
@@ -767,7 +875,7 @@ public class ModClientSessionPackTests
         string cached = rig.Session.MountedPackPaths.Single();
 
         rig.Session.LevelChanged();
-        File.WriteAllBytes(cached, new byte[new FileInfo(cached).Length]);   // same size, so the cache still offers it
+        File.WriteAllBytes(cached, Pack("a.txt", "b"));   // same size, so the cache still offers it
         rig.Peer.Reoffer(rig.Now += 10);
         rig.Pump();
         Assert.Equal(ModDeclineReason.LoadFailed, rig.Session.Offer.DeclineReason);

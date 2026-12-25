@@ -1071,11 +1071,11 @@ public sealed partial class NetGame : Node3D
         {
             string botFile = _sharedCvars?.GetString("bot_config_file") ?? string.Empty;
             if (string.IsNullOrWhiteSpace(botFile)) botFile = "bots.txt";
-            if (_vfs.Exists(botFile))
+            if (_vfs.BaseExists(botFile))
             {
                 try
                 {
-                    foreach (string rawLine in _vfs.ReadText(botFile).Split('\n'))
+                    foreach (string rawLine in (_vfs.ReadBaseText(botFile) ?? "").Split('\n'))
                     {
                         string line = rawLine.TrimEnd('\r');
                         if (line.Length == 0 || line.StartsWith("//", System.StringComparison.Ordinal)
@@ -1357,7 +1357,7 @@ public sealed partial class NetGame : Node3D
         if (_vfs is not null)
         {
             _serverWorld.Services.EntityTable.MeshModels = new ModelCollisionCache(_vfs);
-            _serverWorld.ConfigReader = path => _vfs.Exists(path) ? _vfs.ReadText(path) : null;
+            _serverWorld.ConfigReader = path => _vfs.ReadBaseText(path);
             if (bspPath is not null)
                 _serverWorld.HasQ3MapCompanion = VortexArena.Formats.Bsp.MapInfoCatalog.HasQ3Companion(_vfs, bspPath);
         }
@@ -2355,7 +2355,9 @@ public sealed partial class NetGame : Node3D
         mods.EntityCountProvider = ModEntityCount;
         mods.EntityProvider = ModEntity;
         mods.MatchProvider = ModMatch;
+        mods.HudExtraProvider = ModHudExtra;
         mods.TimeProvider = () => _client?.LatestServerTime ?? 0.0;
+        mods.MatchAssets = _assets;
         mods.SoundLoader = path => _assets?.LoadSound(path);
     }
 
@@ -2368,8 +2370,60 @@ public sealed partial class NetGame : Node3D
         mods.EntityCountProvider = null;
         mods.EntityProvider = null;
         mods.MatchProvider = null;
+        mods.HudExtraProvider = null;
         mods.TimeProvider = null;
+        mods.MatchAssets = null;
         mods.SoundLoader = null;
+    }
+
+    private ModHudExtraState? ModHudExtra()
+    {
+        if (_client is not { Accepted: true } client) return null;
+        int followed = client.SpectatingNetId;
+        int id = followed != 0 ? followed : client.LocalNetId;
+        if (!client.TryGetViewedState(id, out var state)) return null;
+        var inventory = followed == 0 ? client.LocalInventory : default;
+        int weapon = followed == 0 ? client.ActiveWeaponId : state.Weapon;
+        var hud = new ModHudExtraState
+        {
+            ActiveWeaponId = weapon,
+            ActiveWeaponFlags = (uint)weapon < Registry<Weapon>.Count ? Registry<Weapon>.ById(weapon).SpawnFlags : 0,
+            AmmoShells = (int)inventory.Shells, AmmoNails = (int)inventory.Bullets,
+            AmmoRockets = (int)inventory.Rockets, AmmoCells = (int)inventory.Cells,
+            ItemsMask = inventory.ItemFlags,
+            AliveState = state.Health > 0 ? 1 : 0, SpectatingEntityIndex = followed,
+            DamageFlash = _viewEffects?.DamageFlash ?? 0f,
+            UnderwaterFraction = _viewEffects?.UnderwaterFraction ?? 0f,
+        };
+        byte[]? blob = followed == 0 ? client.LocalState?.StatusEffects : state.StatusEffects;
+        if (blob is { Length: > 0 })
+        {
+            foreach (var (key, effect) in StatusEffectsCatalog.Read(blob))
+            {
+                if ((uint)key >= StatusEffectsCatalog.Count) continue;
+                float left = Math.Max(0f, effect.Time - client.LatestServerTime);
+                switch (StatusEffectsCatalog.All[key].Name)
+                {
+                    case "strength": hud.QuadTime = left; hud.PowerupsMask |= 1; break;
+                    case "shield": hud.InvulnTime = left; hud.PowerupsMask |= 2; break;
+                    case "invisibility": hud.InvisTime = left; hud.PowerupsMask |= 4; break;
+                    case "speed": hud.PowerupsMask |= 8; break;
+                }
+            }
+        }
+        if (client.LatestScoreboard is { } board)
+        {
+            foreach (var row in board.Rows)
+            {
+                if (row.NetId != id) continue;
+                int kills = VortexArena.Common.Gameplay.Scoring.GameScores.Kills.RegistryId;
+                int score = VortexArena.Common.Gameplay.Scoring.GameScores.Score.RegistryId;
+                if ((uint)kills < row.Columns.Length) hud.Frags = row.Columns[kills];
+                if ((uint)score < row.Columns.Length) hud.Score = row.Columns[score];
+                break;
+            }
+        }
+        return hud;
     }
 
     private ModLocalPlayerState? ModLocalPlayer()
@@ -9308,7 +9362,7 @@ public sealed partial class NetGame : Node3D
             string? text = null;
             if (hasFile && _vfs is not null && VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(file))
             {
-                try { text = _vfs.ReadText(file); }
+                try { text = _vfs.ReadBaseText(file); }
                 catch (Formats.AssetParseException) { }
             }
             if (text is not null)
@@ -16424,7 +16478,7 @@ public sealed partial class NetGame : Node3D
 
     private string? ReadMountedMapText(string path)
     {
-        try { return _vfs?.Exists(path) == true ? _vfs.ReadText(path) : null; }
+        try { return _vfs?.ReadBaseText(path); }
         catch (VortexArena.Formats.AssetParseException) { return null; }
     }
 

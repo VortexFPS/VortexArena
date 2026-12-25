@@ -1629,7 +1629,8 @@ public sealed class ClientNet : IDisposable
             _ownerTime = serverTime;
             Health = health;
             Armor = armor;
-            ActiveWeaponId = activeWeaponId;
+            // A server mod may add weapons this client has never heard of; to it, such a one is no weapon.
+            ActiveWeaponId = activeWeaponId < Registry<Weapon>.Count ? activeWeaponId : -1;
             RespawnTimeStat = respawnTimeStat;
             OwnerPressedKeys = ownerPressedKeys;
             PunchAngle = punchAngle;

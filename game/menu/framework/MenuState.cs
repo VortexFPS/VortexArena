@@ -408,7 +408,7 @@ public static class MenuState
     public static void ReloadDefaultBinds()
     {
         VortexArena.Engine.Console.BindTable.UnbindAll();
-        Func<string, string?> reader = p => _vfs is not null && _vfs.Exists(p) ? _vfs.ReadText(p) : null;
+        Func<string, string?> reader = p => _vfs?.ReadBaseText(p);
         if (_vfs is not null)
         {
             var scratch = new ConfigInterpreter(new CvarService(), reader);
@@ -514,7 +514,7 @@ public static class MenuState
         // The writable gamedir is the highest mount. Its startup index predates newly saved configs.
         string local = Path.Combine(UserPaths.BaseDir, UserPaths.GameDirFolderName, filename);
         if (File.Exists(local)) return File.ReadAllText(local);
-        return _vfs?.Exists(filename) == true ? _vfs.ReadText(filename) : null;
+        return _vfs?.ReadBaseText(filename);
     }
 
     private static bool WriteConfig(string relativePath, bool forExec)

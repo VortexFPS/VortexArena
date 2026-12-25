@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Wasmtime;
@@ -107,7 +108,18 @@ public sealed class WasmModSandbox : IDisposable
     private readonly object _engineLock = new();
     private bool _disposed;
     private bool _inGuest;
-    private int _logLinesThisCall;
+    private int _logLinesThisCall, _textureCreatesThisCall, _pcmPushesThisCall;
+
+    // What the guest has made the host hold for it, so that it can be handed back when the guest stops
+    // for any reason - including a failed start, after which nobody else knows these ids.
+    private readonly Dictionary<int, int> _textureBytes = new();   // id -> width * height * 4
+    private int _boundTexture;
+    private ModInputCapture _capture;
+
+    // Client events (keys, text) since the last frame: how many, and the time the guest spent on them.
+    private int _clientEventsThisFrame;
+    private TimeSpan _clientEventTime, _lastClientEventTime;
+    private int _keyboardGeneration;
 
     private Memory _memory = null!;
     private Action? _initialize, _init, _shutdown;
@@ -265,37 +277,83 @@ public sealed class WasmModSandbox : IDisposable
     public bool Frame(float deltaSeconds)
     {
         if (State != ModSandboxState.Running) return false;
-        Action<float> frame = _frame;
-        return Call(Limits.FrameBudgetMs, ModAbi.ExportFrame, () => frame(deltaSeconds));
+        _clientEventsThisFrame = 0;
+        _clientEventTime = _lastClientEventTime = TimeSpan.Zero;
+        return Call(Limits.FrameBudgetMs, ModAbi.ExportFrame, (_frame, deltaSeconds),
+            static args => { args._frame(args.deltaSeconds); return 0; }, out _);
     }
 
     /// <summary>
-    /// Delivers a message (a server-mod payload, a console command) to the guest. The payload is copied
-    /// into a buffer the guest allocates through <c>mod_alloc</c> and then owns.
+    /// Delivers a message from the server half of the mod to the guest. The payload is copied into a buffer
+    /// the guest allocates through <c>mod_alloc</c> and then owns. Ids below zero are the client's own and are
+    /// refused here, whoever asks: see <see cref="DeliverClientEvent"/>.
     /// </summary>
-    public bool Event(int eventId, ReadOnlySpan<byte> payload)
+    public bool Event(int eventId, ReadOnlySpan<byte> payload) => eventId >= 0 && Deliver(eventId, payload);
+
+    /// <summary>
+    /// Delivers one of the client's own events, <see cref="ModAbi.ClientEventKey"/> or
+    /// <see cref="ModAbi.ClientEventText"/>. The last check before a mod learns what is typed, so it depends on
+    /// nothing the host got right: the guest must hold the keyboard at this moment
+    /// (<see cref="ModInputCapture.Keyboard"/>), and the payload must be a key a mod may know about or printable
+    /// text. Returns false when the event was dropped, also once a frame's share is used up:
+    /// <see cref="ModAbi.MaxClientEventsPerFrame"/> events, or one frame budget of the guest's time for all of
+    /// them together. <see cref="Frame"/> starts a new share.
+    /// </summary>
+    public bool DeliverClientEvent(int eventId, ReadOnlySpan<byte> payload)
+    {
+        if (State != ModSandboxState.Running || _event is null || _alloc is null || (_capture & ModInputCapture.Keyboard) == 0) return false;
+        bool valid = eventId switch
+        {
+            ModAbi.ClientEventKey => ModKeyboard.IsKeyPayload(payload),
+            ModAbi.ClientEventText => ModKeyboard.IsTextPayload(payload),
+            _ => false,
+        };
+        if (!valid || _clientEventsThisFrame >= ModAbi.MaxClientEventsPerFrame) return false;
+
+        // Drop the tail of a slow burst before starting another call unlikely to fit. The watchdog
+        // still enforces the remaining share if the next handler is slower than the previous one.
+        TimeSpan remaining = TimeSpan.FromMilliseconds(Limits.FrameBudgetMs) - _clientEventTime;
+        if (remaining <= _lastClientEventTime) return false;
+        _clientEventsThisFrame++;
+        long started = Stopwatch.GetTimestamp();
+        bool delivered = Deliver(eventId, payload, started, remaining);
+        _lastClientEventTime = Stopwatch.GetElapsedTime(started);
+        _clientEventTime += _lastClientEventTime;
+        return delivered;
+    }
+
+    private bool Deliver(int eventId, ReadOnlySpan<byte> payload, long started = 0, TimeSpan remaining = default)
     {
         if (State != ModSandboxState.Running || _event is null) return false;
         if (payload.Length > Limits.MaxCommandBytes) return false;
 
-        int pointer = 0;
-        if (payload.Length > 0)
+        int pointer = 0, length = payload.Length;
+        int budget = Limits.FrameBudgetMs;
+        if (length > 0)
         {
-            if (_alloc is null) return false;
-            Func<int, int> alloc = _alloc;
-            int length = payload.Length;
-            if (!Call(Limits.FrameBudgetMs, ModAbi.ExportAlloc, () => pointer = alloc(length))) return false;
+            if (_alloc is not { } alloc) return false;
+            int generation = _keyboardGeneration;
+            if (eventId < 0) budget = (int)Math.Ceiling(remaining.TotalMilliseconds);
+            if (!Call(budget, ModAbi.ExportAlloc, (alloc, length), static args => args.alloc(args.length), out pointer)) return false;
             if (pointer <= 0 || (long)pointer + length > _memory.GetLength())
             {
                 Disable($"{ModAbi.ExportAlloc} returned a buffer outside guest memory");
                 return false;
             }
+            if (eventId < 0)
+            {
+                // mod_alloc is guest code too. It can give up capture (even reclaim it) or
+                // exhaust the share. Do not put a single byte of the key in memory then.
+                if (generation != _keyboardGeneration) return false;
+                remaining -= Stopwatch.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero) return false;
+                budget = (int)Math.Ceiling(remaining.TotalMilliseconds);
+            }
             payload.CopyTo(_memory.GetSpan(pointer, length));
         }
 
-        Action<int, int, int> handler = _event;
-        int ptr = pointer, len = payload.Length;
-        return Call(Limits.FrameBudgetMs, ModAbi.ExportEvent, () => handler(eventId, ptr, len));
+        return Call(budget, ModAbi.ExportEvent, (_event, eventId, pointer, length),
+            static args => { args._event(args.eventId, args.pointer, args.length); return 0; }, out _);
     }
 
     /// <summary>Best-effort <c>mod_shutdown</c>, under the init budget. Safe to call in any state.</summary>
@@ -313,6 +371,7 @@ public sealed class WasmModSandbox : IDisposable
             if (_disposed) return;
             _disposed = true;
         }
+        ReleaseHostResources();
         _watchdog.Dispose();
         _store.Dispose();
         _linker.Dispose();
@@ -490,6 +549,14 @@ public sealed class WasmModSandbox : IDisposable
         ["text_width"] = "(i32,f32,i32,i32)->f32",
         ["time_now"] = "()->f64",
         ["send_to_server"] = "(i32,i32)->i32",
+        ["texture_create"] = "(i32,i32)->i32",
+        ["texture_update"] = "(i32,i32,i32)->i32",
+        ["texture_destroy"] = "(i32)",
+        ["viewmodel_screen_bind"] = "(i32,i32)",
+        ["data_read"] = "(i32,i32,i32,i32)->i32",
+        ["data_list"] = "(i32,i32,i32,i32)->i32",
+        ["input_capture"] = "(i32)",
+        ["audio_pcm_push"] = "(i32,i32,i32,i32)->i32",
     };
 
     private void DefineVortexImports()
@@ -536,6 +603,106 @@ public sealed class WasmModSandbox : IDisposable
 
         _linker.DefineFunction(m, "send_to_server", (Caller caller, int ptr, int len) =>
             _host.SendToServer(GuestBytes(caller, ptr, len, Limits.MaxCommandBytes)) ? 1 : 0);
+
+        // For the imports below, a pointer range outside guest memory is a violation as everywhere else,
+        // but a wrong size or an id the guest does not hold is an answer (0), not a fault.
+
+        _linker.DefineFunction(m, "texture_create", (Caller _, int width, int height) => CreateTexture(width, height));
+
+        _linker.DefineFunction(m, "texture_update", (Caller caller, int id, int ptr, int len) =>
+        {
+            ReadOnlySpan<byte> pixels = GuestBytes(caller, ptr, len, int.MaxValue);
+            if (!_textureBytes.TryGetValue(id, out int expected) || pixels.Length != expected) return 0;
+            return _host.UpdateDynamicTexture(id, pixels) ? 1 : 0;
+        });
+
+        _linker.DefineFunction(m, "texture_destroy", (Caller _, int id) =>
+        {
+            if (!_textureBytes.Remove(id)) return;
+            if (_boundTexture == id) BindViewmodelScreen(0, 0);
+            _host.DestroyDynamicTexture(id);
+        });
+
+        _linker.DefineFunction(m, "viewmodel_screen_bind", (Caller _, int id, int slot) =>
+        {
+            if (id == 0) BindViewmodelScreen(0, 0);
+            else if (_textureBytes.ContainsKey(id) && slot is >= 0 and < ModAbi.ViewmodelScreenSlots) BindViewmodelScreen(id, slot);
+        });
+
+        _linker.DefineFunction(m, "data_read", (Caller caller, int pathPtr, int pathLen, int outPtr, int capacity) =>
+        {
+            string path = GuestString(caller, pathPtr, pathLen);
+            return Math.Max(-1, _host.ReadModData(path, DataDestination(caller, outPtr, capacity)));
+        });
+
+        _linker.DefineFunction(m, "data_list", (Caller caller, int prefixPtr, int prefixLen, int outPtr, int capacity) =>
+        {
+            string prefix = GuestString(caller, prefixPtr, prefixLen);
+            return Math.Max(-1, _host.ListModData(prefix, DataDestination(caller, outPtr, capacity)));
+        });
+
+        _linker.DefineFunction(m, "input_capture", (Caller _, int flags) =>
+        {
+            flags &= (int)ModInputCapture.All;
+            if ((_capture & ModInputCapture.Keyboard) != 0 && ((ModInputCapture)flags & ModInputCapture.Keyboard) == 0)
+                _keyboardGeneration++;
+            _capture = (ModInputCapture)flags;
+            _host.SetInputCapture(flags);
+        });
+
+        _linker.DefineFunction(m, "audio_pcm_push", (Caller caller, int channel, int sampleRate, int ptr, int len) =>
+        {
+            ReadOnlySpan<byte> pcm = GuestBytes(caller, ptr, len, int.MaxValue);
+            if (channel is < 0 or >= ModAbi.PcmChannels) return 0;
+            if (sampleRate is < ModAbi.MinPcmSampleRate or > ModAbi.MaxPcmSampleRate) return 0;
+            if (pcm.IsEmpty || (pcm.Length & 1) != 0 || pcm.Length > Limits.MaxPcmPushBytes) return 0;
+            if (_pcmPushesThisCall++ >= Limits.MaxPcmPushesPerCall) return 0;
+            return _host.PushAudioPcm(channel, sampleRate, pcm) ? 1 : 0;
+        });
+    }
+
+    private int CreateTexture(int width, int height)
+    {
+        if (width < 1 || height < 1 || width > Limits.MaxDynamicTextureDim || height > Limits.MaxDynamicTextureDim) return 0;
+        long bytes = (long)width * height * 4;
+        if (bytes > Limits.MaxDynamicTextureBytes || _textureBytes.Count >= Limits.MaxDynamicTextures) return 0;
+        if (_textureCreatesThisCall >= Limits.MaxTextureCreatesPerCall) return 0;
+        _textureCreatesThisCall++;
+
+        int id = _host.CreateDynamicTexture(width, height);
+        if (id <= 0) return 0;
+        _textureBytes[id] = (int)bytes;
+        return id;
+    }
+
+    private void BindViewmodelScreen(int id, int slot)
+    {
+        if (id == 0 && _boundTexture == 0) return;
+        _boundTexture = id;
+        _host.BindViewmodelScreenTexture(id, slot);
+    }
+
+    /// <summary>The guest's output buffer, cut to what one call may copy. All of it must be the guest's own memory.</summary>
+    private Span<byte> DataDestination(Caller caller, int ptr, int capacity)
+    {
+        Span<byte> destination = GuestBytes(caller, ptr, capacity, int.MaxValue);
+        return destination.Length > Limits.MaxDataReadBytes ? destination[..Limits.MaxDataReadBytes] : destination;
+    }
+
+    /// <summary>
+    /// Gives back everything the guest had the host hold: its input capture first, because a mod that has
+    /// stopped must not keep the player's keys. Safe to call more than once.
+    /// </summary>
+    private void ReleaseHostResources()
+    {
+        if (_capture != ModInputCapture.None)
+        {
+            _capture = ModInputCapture.None;
+            _host.SetInputCapture(0);
+        }
+        BindViewmodelScreen(0, 0);
+        foreach (int id in _textureBytes.Keys) _host.DestroyDynamicTexture(id);
+        _textureBytes.Clear();
     }
 
     private void Instantiate()
@@ -556,17 +723,22 @@ public sealed class WasmModSandbox : IDisposable
         _alloc = instance.GetFunction<int, int>(ModAbi.ExportAlloc);
     }
 
-    private bool Call(int budgetMs, string what, Action invoke)
+    private bool Call(int budgetMs, string what, Action invoke) =>
+        Call(budgetMs, what, invoke, static action => { action(); return 0; }, out _);
+
+    // Pass arguments by value so mod_alloc, mod_event and mod_frame need no closures.
+    private bool Call<T>(int budgetMs, string what, T args, Func<T, int> invoke, out int result)
     {
+        result = 0;
         if (_disposed || State == ModSandboxState.Disabled) return false;
         if (_inGuest) throw new InvalidOperationException("the sandbox was re-entered from inside a host import");
 
-        _logLinesThisCall = 0;
+        _logLinesThisCall = _textureCreatesThisCall = _pcmPushesThisCall = 0;
         _inGuest = true;
         try
         {
             _store.SetEpochDeadline(Ticks(budgetMs));
-            invoke();
+            result = invoke(args);
             return true;
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -590,6 +762,7 @@ public sealed class WasmModSandbox : IDisposable
         if (State == ModSandboxState.Disabled) return;
         State = ModSandboxState.Disabled;
         DisabledReason = reason;
+        ReleaseHostResources();
     }
 
     private static string Describe(Exception e)

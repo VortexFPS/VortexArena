@@ -388,6 +388,7 @@ public sealed class ServerNet : IDisposable
         _transport.PacketSpanReceived += OnPacket;
 
         // The world asks us for each client's movement input every tick; serve it from that client's queue.
+        _world.PeerIdProvider = PeerIdOf;
         _world.InputProvider = ProvideInput;
         _world.TickMovementBatch = TickMovementBatch;
 
@@ -517,7 +518,15 @@ public sealed class ServerNet : IDisposable
         _modSend = SendModFrame;
         _modDrop = DropForMod;
         _mods = bridge;
+        _world.Mods?.AttachTransport(bridge);
     }
+
+    // A connecting player is not in _byPlayer yet, and a leaving one no longer; this is the peer it belongs to.
+    private int _peerInTransition = -1;
+
+    /// <summary>The peer id of a player for the server mods, -1 for one without a connection.</summary>
+    private int PeerIdOf(Player player) =>
+        _byPlayer.TryGetValue(player, out PeerState? st) ? st.PeerId : _peerInTransition;
 
     /// <summary>True when this server offers a mod.</summary>
     public bool OffersMod => _mods is not null;
@@ -546,11 +555,16 @@ public sealed class ServerNet : IDisposable
         System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
 
     /// <summary>Once per host step: send the offer frames and file pieces that are due, apply the offer
-    /// timeouts, and drop the peers the offer flow says must go. A no-op without a mod.</summary>
+    /// timeouts, and drop the peers the offer flow says must go. Then hand the messages of the clients' mods to
+    /// the server's own mods. A no-op without a mod.</summary>
     private void PumpMods()
     {
         if (_mods is null) return;
-        using (Prof.Sample("net.mods")) _mods.Tick(WallSeconds, _modSend!, _modDrop!);
+        using (Prof.Sample("net.mods"))
+        {
+            _mods.Tick(WallSeconds, _modSend!, _modDrop!);
+            _world.Mods?.PumpMessages();
+        }
     }
 
     private void SendModFrame(int peerId, byte[] frame)
@@ -1469,7 +1483,9 @@ public sealed class ServerNet : IDisposable
             _lastSnapOrigin.Remove(st.Player);
             _statusBlob.Remove(st.Player);
             _playerNetIds.TryRemove(st.Player, out _);
-            _world.Clients.ClientDisconnect(st.Player);
+            _peerInTransition = peerId;
+            try { _world.Clients.ClientDisconnect(st.Player); }
+            finally { _peerInTransition = -1; }
             GD.Print($"[ServerNet] peer {peerId} disconnected ({st.Player.NetName}).");
         }
     }
@@ -2655,10 +2671,16 @@ public sealed class ServerNet : IDisposable
         }
 
         // admit: create the player on the world's client roster (spawns it via PutClientInServer).
-        ClientManager.ClientInfo info = _world.Clients.ClientConnect(isBot: false,
-            netName: string.IsNullOrEmpty(st.PendingName) ? null : st.PendingName,
-            netAddress: st.IsLocalHost ? "local" : st.Address,
-            persistentId: st.IdentityFingerprint);
+        ClientManager.ClientInfo info;
+        _peerInTransition = peerId;
+        try
+        {
+            info = _world.Clients.ClientConnect(isBot: false,
+                netName: string.IsNullOrEmpty(st.PendingName) ? null : st.PendingName,
+                netAddress: st.IsLocalHost ? "local" : st.Address,
+                persistentId: st.IdentityFingerprint);
+        }
+        finally { _peerInTransition = -1; }
         if (!info.IsConnected)
         {
             string reason = _world.Services.Cvars.GetFloat("g_ban_telluser") != 0f
@@ -5146,6 +5168,8 @@ public sealed class ServerNet : IDisposable
         _announce?.Dispose();
         _master?.Dispose();
         _master = null; // a _Process still queued this frame must not poll the closed socket
+        _world.Mods?.AttachTransport(null);
+        _world.PeerIdProvider = null;
         _mods?.Dispose();
         _mods = null;
         _transport.Dispose();

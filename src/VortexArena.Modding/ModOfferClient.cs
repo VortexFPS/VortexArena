@@ -323,7 +323,7 @@ public sealed class ModOfferClient : IDisposable
 
     private void HandleToClient(in ModFrame frame, double now)
     {
-        // Negative ids are the host's own events (console commands); a server may not forge one.
+        // Negative ids are the client's own events (keys and text); a server may not forge one.
         if (State != ModClientState.Active || frame.Sequence != _sequence || frame.EventId < 0
             || Manifest is null || !Manifest.HasCapability(ModCapabilities.Net))
         {

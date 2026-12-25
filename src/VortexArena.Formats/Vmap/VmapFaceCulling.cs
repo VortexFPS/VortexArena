@@ -48,25 +48,43 @@ public sealed class VmapFaceCulling
     private readonly List<Occluder> _occluders;
     private readonly Dictionary<(int X, int Y, int Z), List<int>> _grid;
 
-    /// <summary>An opaque solid that can hide other faces, with its planes and bounds precomputed.</summary>
+    /// <summary>An opaque solid that can hide other faces, with its planes, drawable-face mask, and bounds precomputed.</summary>
     private readonly struct Occluder
     {
-        public Occluder(VmapBrush brush, VmapPlane[] planes, Vector3 min, Vector3 max)
+        public Occluder(
+            VmapBrush? brush,
+            int brushId,
+            VmapPlane[] planes,
+            ulong drawableMask,
+            bool[]? drawableOverflow,
+            Vector3 min,
+            Vector3 max)
         {
             Brush = brush;
+            BrushId = brushId;
             Planes = planes;
+            DrawableMask = drawableMask;
+            DrawableOverflow = drawableOverflow;
             Min = min;
             Max = max;
             Center = (min + max) * 0.5f;
             Extent = (max - min) * 0.5f;
         }
 
-        public VmapBrush Brush { get; }
+        public VmapBrush? Brush { get; }
+        public int BrushId { get; }
         public VmapPlane[] Planes { get; }
+        public ulong DrawableMask { get; }
+        public bool[]? DrawableOverflow { get; }
         public Vector3 Min { get; }
         public Vector3 Max { get; }
         public Vector3 Center { get; }
         public Vector3 Extent { get; }
+
+        public bool FaceDraws(int faceIndex)
+            => faceIndex < 64
+                ? (DrawableMask & (1UL << faceIndex)) != 0
+                : (DrawableOverflow is not null && (uint)(faceIndex - 64) < (uint)DrawableOverflow.Length && DrawableOverflow[faceIndex - 64]);
     }
 
     /// <summary>
@@ -114,6 +132,17 @@ public sealed class VmapFaceCulling
     }
 
     /// <summary>
+    /// Index flat-snapshot opaque solids without hydrating <see cref="VmapBrush"/> or <see cref="VmapFace"/> objects.
+    /// </summary>
+    internal VmapFaceCulling(IEnumerable<(int BrushId, VmapPlane[] Planes, ulong DrawableMask, bool[]? DrawableOverflow, Vector3 Min, Vector3 Max)> precomputed)
+    {
+        _occluders = new();
+        _grid = new();
+        foreach (var item in precomputed)
+            AddOccluderCore(null, item.BrushId, item.Planes, item.DrawableMask, item.DrawableOverflow, item.Min, item.Max);
+    }
+
+    /// <summary>
     /// A second culler over the same finished index with working memory of its own, so several threads can call
     /// <see cref="Subtract"/> at once: one fork each.
     /// </summary>
@@ -146,7 +175,8 @@ public sealed class VmapFaceCulling
         VmapDocument doc,
         Func<VmapBrush, bool>? isVisible,
         IReadOnlyList<VmapDirtyRegion> regions,
-        IReadOnlyDictionary<VmapBrush, (Vector3 Min, Vector3 Max)>? knownBounds)
+        IReadOnlyDictionary<VmapBrush, (Vector3 Min, Vector3 Max)>? knownBounds,
+        int maxParallelism = -1)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(regions);
@@ -208,9 +238,12 @@ public sealed class VmapFaceCulling
             return;
 
         var bounds = new (bool Ok, Vector3 Min, Vector3 Max)[candidates.Count];
-        if (candidates.Count >= 64)
+        if (candidates.Count >= 64 && maxParallelism != 1)
         {
-            Parallel.For(0, candidates.Count, i =>
+            var pOpts = maxParallelism > 1
+                ? new ParallelOptions { MaxDegreeOfParallelism = maxParallelism }
+                : new ParallelOptions();
+            Parallel.For(0, candidates.Count, pOpts, i =>
             {
                 VmapBrush brush = candidates[i];
                 if (knownBounds is not null && knownBounds.TryGetValue(brush, out (Vector3 Min, Vector3 Max) known))
@@ -271,11 +304,43 @@ public sealed class VmapFaceCulling
 
     private void AddOccluderWithPlanes(VmapBrush brush, VmapPlane[] planes, Vector3 min, Vector3 max)
     {
-        int index = _occluders.Count;
-        _occluders.Add(new Occluder(brush, planes, min, max));
-
-        foreach ((int, int, int) cell in CellsFor(min, max))
+        ulong mask = 0UL;
+        bool[]? overflow = brush.Faces.Count > 64 ? new bool[brush.Faces.Count - 64] : null;
+        for (int i = 0; i < brush.Faces.Count; i++)
         {
+            VmapFace f = brush.Faces[i];
+            bool draws = !VmapBrush.IsToolMaterial(f.Material)
+                && (f.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) == 0;
+            if (draws)
+            {
+                if (i < 64) mask |= 1UL << i;
+                else overflow![i - 64] = true;
+            }
+        }
+        AddOccluderCore(brush, brush.Id, planes, mask, overflow, min, max);
+    }
+
+    private void AddOccluderCore(
+        VmapBrush? brush,
+        int brushId,
+        VmapPlane[] planes,
+        ulong drawableMask,
+        bool[]? drawableOverflow,
+        Vector3 min,
+        Vector3 max)
+    {
+        int index = _occluders.Count;
+        _occluders.Add(new Occluder(brush, brushId, planes, drawableMask, drawableOverflow, min, max));
+
+        int x0 = (int)MathF.Floor(min.X / CellSize), x1 = (int)MathF.Floor(max.X / CellSize);
+        int y0 = (int)MathF.Floor(min.Y / CellSize), y1 = (int)MathF.Floor(max.Y / CellSize);
+        int z0 = (int)MathF.Floor(min.Z / CellSize), z1 = (int)MathF.Floor(max.Z / CellSize);
+
+        for (int x = x0; x <= x1; x++)
+        for (int y = y0; y <= y1; y++)
+        for (int z = z0; z <= z1; z++)
+        {
+            var cell = (x, y, z);
             if (!_grid.TryGetValue(cell, out List<int>? bucket))
             {
                 bucket = new List<int>();
@@ -294,6 +359,53 @@ public sealed class VmapFaceCulling
 
     private List<List<Vector3>> _fragments = new();
     private List<List<Vector3>> _scratch = new();
+    // Pool of dead/buried intermediate polygon lists. Surviving fragments returned in `_fragments` are
+    // NEVER returned to this pool, preserving the contract that callers own the returned polygons across calls.
+    private readonly Stack<List<Vector3>> _freePolys = new(32);
+
+    private List<Vector3> RentPoly(int minCap)
+    {
+        if (_freePolys.Count > 0)
+        {
+            List<Vector3> list = _freePolys.Pop();
+            list.Clear();
+            return list;
+        }
+        return new List<Vector3>(Math.Max(minCap, 8));
+    }
+
+    private void ReturnPoly(List<Vector3> list)
+    {
+        if (_freePolys.Count < 128)
+        {
+            list.Clear();
+            _freePolys.Push(list);
+        }
+    }
+
+    /// <summary>
+    /// Zero-allocation boolean occlusion query: returns true when <paramref name="winding"/> is completely
+    /// buried by overlapping solids, recycling all surviving fragment lists back to the internal pool.
+    /// </summary>
+    public bool IsFullyBuried(VmapBrush owner, VmapPlane facePlane, IReadOnlyList<Vector3> winding)
+    {
+        List<List<Vector3>> surviving = Subtract(owner, facePlane, winding);
+        bool buried = surviving.Count == 0;
+        for (int i = 0; i < surviving.Count; i++)
+            ReturnPoly(surviving[i]);
+        surviving.Clear();
+        return buried;
+    }
+
+    internal bool IsFullyBuried(int ownerBrushId, VmapPlane facePlane, IReadOnlyList<Vector3> winding)
+    {
+        List<List<Vector3>> surviving = SubtractCore(null, ownerBrushId, facePlane, winding);
+        bool buried = surviving.Count == 0;
+        for (int i = 0; i < surviving.Count; i++)
+            ReturnPoly(surviving[i]);
+        surviving.Clear();
+        return buried;
+    }
 
     /// <summary>
     /// Subtract every overlapping opaque solid from <paramref name="winding"/>, returning the visible
@@ -308,10 +420,18 @@ public sealed class VmapFaceCulling
     public List<List<Vector3>> Subtract(VmapBrush owner, VmapPlane facePlane, IReadOnlyList<Vector3> winding)
     {
         ArgumentNullException.ThrowIfNull(owner);
+        return SubtractCore(owner, owner.Id, facePlane, winding);
+    }
+
+    private List<List<Vector3>> SubtractCore(VmapBrush? owner, int ownerId, VmapPlane facePlane, IReadOnlyList<Vector3> winding)
+    {
         ArgumentNullException.ThrowIfNull(winding);
 
         _fragments.Clear();
-        _fragments.Add(new List<Vector3>(winding));
+        List<Vector3> init = RentPoly(winding.Count);
+        for (int i = 0; i < winding.Count; i++)
+            init.Add(winding[i]);
+        _fragments.Add(init);
         if (winding.Count < 3 || _occluders.Count == 0)
             return _fragments;
 
@@ -348,7 +468,7 @@ public sealed class VmapFaceCulling
                 _stamp[oi] = _stampEpoch;
 
                 Occluder o = _occluders[oi];
-                if (ReferenceEquals(o.Brush, owner))
+                if (owner is not null ? ReferenceEquals(o.Brush, owner) : o.BrushId == ownerId)
                     continue;
                 if (o.Max.X < fMin.X || o.Min.X > fMax.X || o.Max.Y < fMin.Y || o.Min.Y > fMax.Y
                     || o.Max.Z < fMin.Z || o.Min.Z > fMax.Z)
@@ -362,7 +482,7 @@ public sealed class VmapFaceCulling
                 // it — the two brushes share a skin, and open space is still in front. Exactly one of the
                 // pair may draw or they z-fight, so the loser is chopped by the winner instead, which is
                 // what q3map2's brush CSG does for the same overlap.
-                if (KeepsSharedSurface(owner, o.Brush, facePlane))
+                if (KeepsSharedSurface(ownerId, in o, facePlane))
                     continue;
                 // Boxes overlapping is not volumes overlapping. Most survivors of the bounds test are still
                 // wholly outside one of the occluder's planes, and answering that from the face's box costs a
@@ -393,20 +513,79 @@ public sealed class VmapFaceCulling
     /// The first plane the polygon lies wholly in front of separates it from the volume entirely: Split hands
     /// the whole polygon back as <c>outside</c> with nothing inside, which ends the loop immediately. That is
     /// the early-out for the large majority of pairs that clear the bounds test without really overlapping.
+    ///
+    /// Other pairs only turn out to be apart after a few cuts. The polygon is then handed back whole: kept, those
+    /// cuts multiply with every solid nearby. A compiled-in model has one collision brush for each of its
+    /// triangles, and four crates came to a million slivers that way.
     /// </summary>
-    private static void SubtractOne(List<Vector3> polygon, VmapPlane[] planes, List<List<Vector3>> output)
+    private void SubtractOne(List<Vector3> polygon, VmapPlane[] planes, List<List<Vector3>> output)
     {
+        int start = output.Count;
         List<Vector3> remaining = polygon;
-        foreach (VmapPlane plane in planes)
+        for (int pi = 0; pi < planes.Length; pi++)
         {
-            Split(remaining, plane, out List<Vector3>? outside, out List<Vector3>? inside);
+            Split(remaining, planes[pi], out List<Vector3>? outside, out List<Vector3>? inside);
+            // Never return `polygon` during the loop because Whole() may restore it if inside is null or IsHair.
+            if (!ReferenceEquals(outside, remaining) && !ReferenceEquals(inside, remaining)
+                && !ReferenceEquals(remaining, polygon))
+                ReturnPoly(remaining);
             if (outside is not null)
                 output.Add(outside);
             if (inside is null)
+            {
+                Whole();
                 return;
+            }
             remaining = inside;
         }
-        // `remaining` is inside every plane — buried, so it is deliberately not emitted.
+        // `remaining` is inside every plane — buried, so it is deliberately not emitted. A hair along an edge is
+        // the rounding of two solids that touch.
+        if (output.Count > start && IsHair(remaining))
+        {
+            if (!ReferenceEquals(remaining, polygon))
+                ReturnPoly(remaining);
+            Whole();
+            return;
+        }
+
+        if (!ReferenceEquals(remaining, polygon))
+            ReturnPoly(remaining);
+        bool keptPolygon = false;
+        for (int i = start; i < output.Count; i++)
+        {
+            if (ReferenceEquals(output[i], polygon))
+            {
+                keptPolygon = true;
+                break;
+            }
+        }
+        if (!keptPolygon)
+            ReturnPoly(polygon);
+
+        void Whole()
+        {
+            if (output.Count - start == 1 && ReferenceEquals(output[start], polygon))
+                return;
+            for (int i = start; i < output.Count; i++)
+                if (!ReferenceEquals(output[i], polygon))
+                    ReturnPoly(output[i]);
+            output.RemoveRange(start, output.Count - start);
+            output.Add(polygon);
+        }
+    }
+
+    /// <summary>True for a piece narrower than the tolerance for calling two planes one.</summary>
+    private static bool IsHair(List<Vector3> polygon)
+    {
+        Vector3 twice = Vector3.Zero;
+        float longest = 0;
+        for (int i = 1; i < polygon.Count; i++)
+        {
+            longest = MathF.Max(longest, Vector3.DistanceSquared(polygon[0], polygon[i]));
+            if (i + 1 < polygon.Count)
+                twice += Vector3.Cross(polygon[i] - polygon[0], polygon[i + 1] - polygon[0]);
+        }
+        return twice.LengthSquared() < longest * (4 * CoplanarDistance * CoplanarDistance);
     }
 
     /// <summary>
@@ -417,7 +596,7 @@ public sealed class VmapFaceCulling
     /// brush's top face is coplanar with its neighbour's top plane, so it survives on the neighbour's SIDE
     /// planes instead of being eaten at the seam.
     /// </summary>
-    private static void Split(List<Vector3> polygon, VmapPlane plane, out List<Vector3>? front, out List<Vector3>? back)
+    private void Split(List<Vector3> polygon, VmapPlane plane, out List<Vector3>? front, out List<Vector3>? back)
     {
         int count = polygon.Count;
 
@@ -450,8 +629,8 @@ public sealed class VmapFaceCulling
             return;
         }
 
-        var f = new List<Vector3>(count + 4);
-        var b = new List<Vector3>(count + 4);
+        List<Vector3> f = RentPoly(count + 4);
+        List<Vector3> b = RentPoly(count + 4);
 
         for (int i = 0; i < count; i++)
         {
@@ -471,7 +650,7 @@ public sealed class VmapFaceCulling
             if (sides[i + 1] == 0 || sides[i + 1] == sides[i])
                 continue;
 
-            Vector3 p2 = polygon[(i + 1) % count];
+            Vector3 p2 = polygon[i + 1 < count ? i + 1 : 0];
             float denom = dists[i] - dists[i + 1];
             if (MathF.Abs(denom) < 1e-12f)
                 continue;
@@ -480,8 +659,20 @@ public sealed class VmapFaceCulling
             b.Add(mid);
         }
 
-        front = f.Count >= 3 ? f : null;
-        back = b.Count >= 3 ? b : null;
+        if (f.Count >= 3)
+            front = f;
+        else
+        {
+            ReturnPoly(f);
+            front = null;
+        }
+        if (b.Count >= 3)
+            back = b;
+        else
+        {
+            ReturnPoly(b);
+            back = null;
+        }
     }
 
     /// <summary>
@@ -494,17 +685,18 @@ public sealed class VmapFaceCulling
     /// face would filter it away and leave a hole where the wall should be. When both are drawable the choice
     /// is arbitrary but must be stable across rebuilds, so it breaks on brush id.
     /// </summary>
-    private static bool KeepsSharedSurface(VmapBrush owner, VmapBrush other, VmapPlane facePlane)
+    private static bool KeepsSharedSurface(int ownerId, in Occluder other, VmapPlane facePlane)
     {
-        foreach (VmapFace f in other.Faces)
+        VmapPlane[] planes = other.Planes;
+        for (int i = 0; i < planes.Length; i++)
         {
-            if (Vector3.Dot(f.Plane.Normal, facePlane.Normal) <= CoplanarDot
-                || MathF.Abs(f.Plane.Dist - facePlane.Dist) >= CoplanarDistance)
+            VmapPlane p = planes[i];
+            if (Vector3.Dot(p.Normal, facePlane.Normal) <= CoplanarDot
+                || MathF.Abs(p.Dist - facePlane.Dist) >= CoplanarDistance)
                 continue;
 
-            bool otherDraws = !VmapBrush.IsToolMaterial(f.Material)
-                && (f.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) == 0;
-            return !otherDraws || owner.Id <= other.Id;
+            bool otherDraws = other.FaceDraws(i);
+            return !otherDraws || ownerId <= other.BrushId;
         }
         return false;   // no shared surface: the normal burial rules apply
     }
@@ -535,9 +727,10 @@ public sealed class VmapFaceCulling
         return false;
     }
 
-    /// <summary>Only opaque solids hide anything: water, fog, clip volumes and glass all leave what is behind them visible.</summary>
-    private static bool IsOpaqueSolid(VmapBrush brush)
-        => (brush.ContentFlags & ContentsSolid) != 0 && (brush.ContentFlags & ContentsTranslucent) == 0;
+    /// <summary>Only opaque solids hide anything: water, fog, clip volumes, glass and warpzones all leave what is behind them visible.</summary>
+    internal static bool IsOpaqueSolid(VmapBrush brush)
+        => (brush.ContentFlags & ContentsSolid) != 0 && (brush.ContentFlags & ContentsTranslucent) == 0
+            && !brush.HasWarpzoneWindow();
 
     private static IEnumerable<(int X, int Y, int Z)> CellsFor(Vector3 min, Vector3 max)
     {

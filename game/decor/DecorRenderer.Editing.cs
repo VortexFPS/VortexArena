@@ -22,7 +22,6 @@ public sealed partial class DecorRenderer
 
         /// <summary>Where each piece is in the vertex buffers.</summary>
         public List<(string Id, ArrayMesh Mesh, int Start, int Count)> Drawn { get; } = [];
-        public List<(string Id, int Start, int Count)> Casters { get; } = [];
     }
 
     private readonly HashSet<string> _lifted = new(StringComparer.OrdinalIgnoreCase);
@@ -141,17 +140,19 @@ public sealed partial class DecorRenderer
                 _lifted.Remove(piece);
                 _uploaded.Remove(mesh);
             }
+            _picture.Sunlit.RemoveAll(s => s.Node.GetParent() == kit.Node);
             _piecesRoot!.RemoveChild(kit.Node);
             kit.Node.QueueFree();
         }
         _activeMaterials.RemoveAll(gone.Contains);
         _surfaceMaterials.RemoveAll(gone.Contains);
         var batches = DecorMeshBatcher.BatchPieces(_solution.Pieces.Concat(_former).Where(p => rooms.Contains(p.RoomId)));
-        var kits = Kits.Build(batches, _finishes, _piecesById, _solution.ThemeId, Enhanced);
+        var kits = Kits.Build(batches, _finishes, _piecesById, _solution.Joinery, Enhanced);
         foreach (bool _ in BuildKitGeometryNodes(kits, _assets, ContentKeys.Later(kits.Meshes))) { }
         foreach (int id in rooms)
             if (_rooms.TryGetValue(id, out var kit))
-                foreach (var mat in kit.Materials) ReflectSurroundings(mat);
+                foreach (var mat in kit.Materials)
+                    if (_surfaceMaterials.Contains(mat)) LightSurface(mat);
     }
 
     private void RebuildScatter()
@@ -269,12 +270,12 @@ public sealed partial class DecorRenderer
         {
             if (batch.MergedMesh.IsEmpty) continue;
             var finish = _finishes.Of(batch);
-            if (KitArrays.Build(batch, finish.Levels.X, pieces, _solution?.ThemeId) is not { } kit) continue;
+            if (KitArrays.Build(batch, finish.Levels.X, pieces, _solution?.Joinery) is not { } kit) continue;
             var mesh = UploadKitMesh(kit);
             if (!_ghostMaterials.TryGetValue(batch.Key, out var own))
             {
                 _ghostMaterials[batch.Key] = own = CreateBatchMaterial(batch, _assets, finish);
-                ReflectSurroundings(own);
+                if (!batch.IsGlass) LightSurface(own);
             }
             if (kit.Sways && own.Shader == EditorDecorShader.FixedLitInstance) own.Shader = EditorDecorShader.LitInstance;
             var material = own;

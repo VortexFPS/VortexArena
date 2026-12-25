@@ -92,17 +92,7 @@ public static partial class VmapMapBuilder
         options ??= new VmapSurfaceOptions { CullOccludedFaces = true, LightmapAtlas = activeAtlas };
         VmapSurfaceOptions surfaceOptions = ReferenceEquals(options.LightmapAtlas, activeAtlas)
             ? options
-            : new VmapSurfaceOptions
-            {
-                IncludeSky = options.IncludeSky,
-                PatchSubdivisions = options.PatchSubdivisions,
-                HiddenSubmodels = options.HiddenSubmodels,
-                IncludeToolBrushes = options.IncludeToolBrushes,
-                CullOccludedFaces = options.CullOccludedFaces,
-                Visibility = options.Visibility,
-                BlendAtlasPageSize = options.BlendAtlasPageSize,
-                LightmapAtlas = activeAtlas,
-            };
+            : options with { LightmapAtlas = activeAtlas };
 
         var root = new Node3D { Name = "VmapWorld" };
         int blendPageSize = surfaceOptions.BlendAtlasPageSize > 0
@@ -110,6 +100,10 @@ public static partial class VmapMapBuilder
             : VmapBlendAtlas.DefaultPageSize;
         if (doc.BlendMaps.Count > 0 || _blendPages.Count > 0)
             UploadBlendAtlas(doc, blendPageSize);
+        // A warpzone's opening and a camera's screen belong to their own inline model, so they are drawn apart from
+        // the world: two can share a plane, and each has to know which entity it belongs to.
+        SortedDictionary<int, VmapEntity> openings = Openings(doc, surfaceOptions);
+        surfaceOptions = WithoutOpenings(doc, surfaceOptions, openings);
         IReadOnlyList<VmapSurface> surfaces;
         if (!string.IsNullOrEmpty(cacheDir) && activeAtlas is null)
         {
@@ -156,9 +150,12 @@ public static partial class VmapMapBuilder
 
         LiveCells.Clear();
         _liveCellNodes.Clear();
-        _livePortalCells.Clear();
+        _coveredVisible = true;
+        _livePortalCellHashes.Clear();
+        _liveLiquidCells.Clear();
+        _liveLiquidOverflow = false;
         _liveWorldRoot = root;
-        RecolorRemaining = 0;
+        CancelRecolor();
 
         bool repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
         foreach (VmapSurface surface in surfaces)
@@ -177,8 +174,22 @@ public static partial class VmapMapBuilder
                 AppendPortalNodes(portalRoot, surface, assets, decor: true);
                 continue;
             }
+            if (VmapLiquids.KindOf(assets, surface.Material) != LiquidKind.None)
+                RecordLiquidCells(surface, _liveLiquidCells, ref _liveLiquidOverflow);
 
             VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
+        }
+
+        foreach ((VmapSurface surface, bool portal, bool decor, int submodel, VmapEntity owner) in
+                 OpeningSurfaces(doc, openings, surfaceOptions, assets))
+        {
+            if (!portal)
+            {
+                VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
+                continue;
+            }
+            RecordPortalCells(surface);
+            AppendPortalNodes(portalRoot, surface, assets, decor, submodel, owner);
         }
 
         // Cutting the triangles to the light grid is most of the work, and each cell only fills its own lists.
@@ -191,6 +202,7 @@ public static partial class VmapMapBuilder
                 foreach ((VmapSurface s, int i0, int i1, int i2) in cell.Uncut)
                     AppendBakedTriangle(cell, s, i0, i1, i2);
                 cell.Uncut = [];
+                cell.ClearCutTable();
                 cell.PrepareTangents();
             });
         }
@@ -206,6 +218,10 @@ public static partial class VmapMapBuilder
         // Every vertex is independent and the light/occluder indices are read-only, so this is the one place
         // in the build that parallelises perfectly — and it is where the shadow rays are spent.
         // Atlas-lit cells already hold precomputed luxel textures and skip vertex baking.
+        EditorWorldMegaBatch.Plan? megaPlan = null;
+        if (lit && (baked || activeAtlas is not null))
+            megaPlan = BuildEditorMegaBatchPlan(cells, assets, atlasMode: activeAtlas is not null);
+
         if (EditorLightBake.Active)
         {
             var bakeCells = new List<CellSurface>();
@@ -217,8 +233,6 @@ public static partial class VmapMapBuilder
             if (bakeCells.Count > 0)
             {
                 bool wasResampled = EditorLightBake.Resampling || EditorLightBake.Deferred;
-                if (EditorLightBake.Deferred)
-                    EditorLightBake.CaptureLater(set => { foreach (CellSurface cs in bakeCells) cs.Capture(set); });
                 EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
 
                 // Radiosity's shoot/gather, once: what the direct pass RECEIVED becomes virtual emitters, and a
@@ -230,12 +244,31 @@ public static partial class VmapMapBuilder
                 // for a bake. Only a real bake refills this — a resampled build must not overwrite its own source.
                 if (!wasResampled)
                 {
-                    EditorLightBake.CacheReset();
+                    int totalVerts = 0;
+                    foreach (CellSurface cs in bakeCells)
+                        totalVerts += cs.Positions.Count;
+                    EditorLightBake.CacheBeginBatch(totalVerts);
                     foreach (CellSurface cs in bakeCells)
                         for (int i = 0; i < cs.Positions.Count; i++)
                             EditorLightBake.CacheStore(Coords.ToQuake(cs.Positions[i]), cs.Colors[i]);
+                    EditorLightBake.CacheCommitBatch();
                 }
             }
+        }
+
+        if (megaPlan is not null)
+            FoldCellsWithMegaBatch(cells, megaPlan, retainPerVertexAlbedo: EditorLightBake.Active && EditorLightBake.Deferred);
+        _liveMegaPlan = megaPlan;
+
+        if (EditorLightBake.Active && EditorLightBake.Deferred)
+        {
+            var deferredCells = new List<CellSurface>();
+            foreach (Dictionary<string, CellSurface> byMat in cells.Values)
+            foreach (CellSurface cs in byMat.Values)
+                if (cs.LightmapAtlasPage < 0)
+                    deferredCells.Add(cs);
+            if (deferredCells.Count > 0)
+                EditorLightBake.CaptureLater(set => { foreach (CellSurface cs in deferredCells) cs.Capture(set); });
         }
 
         // Deterministic node order so two builds of the same document produce an identical tree.
@@ -247,10 +280,62 @@ public static partial class VmapMapBuilder
         else
             portalRoot.QueueFree();
 
+        if (VmapLiquids.Volumes(doc, assets, surfaces, out List<LiquidPool> liquidPools) is { } liquids)
+        {
+            RecordLiquidPools(liquidPools, _liveLiquidCells, ref _liveLiquidOverflow);
+            root.AddChild(liquids);
+        }
+
         if (bakedCache is not null && bakedCache.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? occluderBlob))
             TryAttachBakedOccluder(root, occluderBlob, doc.Manifest.Name);
 
         return root;
+    }
+
+    /// <summary>
+    /// One mesh per brush entity that has a pose of its own (doors, lifts, glass), in map coordinates like the
+    /// compiled inline models. Call after <see cref="BuildMap"/>, which sets up the lighting and atlas pages
+    /// these materials use, and leave the same entities out of the map itself.
+    /// </summary>
+    /// <remarks>No face is culled: whatever hides a door's edge today is elsewhere once the door has moved.</remarks>
+    public static IEnumerable<(int Submodel, ArrayMesh Mesh)> BuildSubmodels(VmapDocument doc, AssetSystem assets,
+        IReadOnlySet<int> submodels, VmapSurfaceOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(assets);
+        ArgumentNullException.ThrowIfNull(submodels);
+        ArgumentNullException.ThrowIfNull(options);
+
+        foreach ((int submodel, VmapDocument part) in VmapSubmodels.Extract(doc, submodels))
+        {
+            var byStack = new Dictionary<string, CellSurface>(StringComparer.OrdinalIgnoreCase);
+            foreach (VmapSurface surface in VmapGeometryBuilder.BuildSurfaces(part, options with
+                { HiddenSubmodels = null, HiddenPatches = null, CullOccludedFaces = false }))
+            {
+                var cell = new CellSurface(surface.Material, surface.StackKey, surface.ExtraLayers,
+                    surface.BlendAtlasPage, surface.LightmapAtlasPage);
+                if (EditorLightBake.Active && surface.LightmapAtlasPage < 0)
+                    cell.AlbedoAverage = AverageAlbedo(assets, surface.Material);
+                for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
+                    cell.AddTriangle(surface, surface.Indices[i], surface.Indices[i + 1], surface.Indices[i + 2]);
+                if (cell.Indices.Count == 0)
+                    continue;
+                if (EditorLightBake.Active && cell.LightmapAtlasPage < 0)
+                    cell.BakeColors();
+                byStack[surface.StackKey] = cell;
+            }
+
+            var mesh = new ArrayMesh();
+            foreach (string key in byStack.Keys.OrderBy(k => k, StringComparer.Ordinal))
+            {
+                CellSurface cell = byStack[key];
+                cell.Pack(mesh);
+                mesh.SurfaceSetMaterial(mesh.GetSurfaceCount() - 1, LayeredMaterial(assets, cell.Material,
+                    cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage, cell.LightmapAtlasPage));
+            }
+            if (mesh.GetSurfaceCount() > 0)
+                yield return (submodel, mesh);
+        }
     }
 
     private static void TryAttachBakedOccluder(Node3D root, byte[] occluderBlob, string mapName)
@@ -315,23 +400,51 @@ public static partial class VmapMapBuilder
         if (!IsBlendAtlasCompatible(doc, blendPageSize))
             return false;
 
-        // If any dirty cell overlaps an existing portal/warpzone node, fall back so PortalRenderer rebinds cleanly.
-        if (_livePortalCells.Count > 0)
+        // If any dirty cell previously contained liquid geometry (e.g. deleting the last pool) or now
+        // overlaps a liquid-contents brush, rebuild the whole world so VmapLiquids volumes stay in sync.
+        if (_liveLiquidOverflow)
+            return false;
+        if (_liveLiquidCells.Count > 0)
         {
             foreach ((int X, int Y, int Z) cell in dirtyCells)
-                if (_livePortalCells.Contains(cell))
+                if (_liveLiquidCells.Contains(cell))
                     return false;
         }
+        if (HasLiquidBrushInCells(doc, dirtyCells))
+            return false;
 
         IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfacesForCells(
             doc, options, dirtyCells, CellSize);
 
-        // If any newly generated surface in the dirty region is a portal/warpzone surface, fall back to BuildMap.
+        // Verify that portal/warpzone surfaces inside dirtyCells are unchanged (allowing non-portal brush edits
+        // inside a cell that happens to contain an untouched portal without triggering a full-map rebuild).
+        Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? newPortalHashes = null;
+        bool[]? isPortalSurf = null;
         for (int i = 0; i < surfaces.Count; i++)
         {
             string mat = surfaces[i].Material;
             if (IsPortalCameraShader(assets, mat) || IsWarpzoneDecorShader(assets, mat))
+            {
+                isPortalSurf ??= new bool[surfaces.Count];
+                isPortalSurf[i] = true;
+                newPortalHashes ??= new Dictionary<(int X, int Y, int Z), (int, ulong)>();
+                RecordPortalCells(surfaces[i], newPortalHashes);
+            }
+            // The light around a pool and the view inside it are built from the pool as a whole.
+            if (VmapLiquids.KindOf(assets, mat) != LiquidKind.None)
                 return false;
+        }
+        if (newPortalHashes is not null || _livePortalCellHashes.Count > 0)
+        {
+            foreach ((int X, int Y, int Z) cell in dirtyCells)
+            {
+                _livePortalCellHashes.TryGetValue(cell, out var oldVal);
+                (int TriCount, ulong HashSum) newVal = default;
+                if (newPortalHashes is not null)
+                    newPortalHashes.TryGetValue(cell, out newVal);
+                if (oldVal != newVal)
+                    return false;
+            }
         }
 
         Lit = lit;
@@ -351,8 +464,12 @@ public static partial class VmapMapBuilder
 
         bool repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
         for (int i = 0; i < surfaces.Count; i++)
+        {
+            if (isPortalSurf is not null && isPortalSurf[i])
+                continue;
             if (!repainted || !MapInterpreter.IsPaintedMark(surfaces[i].Material))
                 VmapGeometryBuilder.BucketSurfaceTriangles(cells, surfaces[i], CellSize, createCell, addTriangle);
+        }
 
         if (baked)
         {
@@ -365,6 +482,7 @@ public static partial class VmapMapBuilder
                     foreach ((VmapSurface s, int i0, int i1, int i2) in cell.Uncut)
                         AppendBakedTriangle(cell, s, i0, i1, i2);
                     cell.Uncut = [];
+                    cell.ClearCutTable();
                     cell.PrepareTangents();
                 });
             }
@@ -373,6 +491,7 @@ public static partial class VmapMapBuilder
         if (baked && PhongShading && cells.Count > 0)
             SmoothShadingNormals(cells, assets);
 
+        int? sampledBakeGen = null;
         if (baked && cells.Count > 0)
         {
             var bakeCells = new List<CellSurface>();
@@ -380,36 +499,72 @@ public static partial class VmapMapBuilder
                 bakeCells.AddRange(byMat.Values);
             if (bakeCells.Count > 0)
             {
+                sampledBakeGen = EditorLightBake.CacheGeneration;
                 EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
                 if (!EditorLightBake.Deferred && EditorLightBake.BounceActive && EditorLightBake.BuildBounceLights() > 0)
                     EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].AddBounceColors());
             }
         }
 
+        if (lit && baked && _liveMegaPlan is not null && !_liveMegaPlan.AtlasMode)
+            FoldCellsWithMegaBatch(cells, _liveMegaPlan, retainPerVertexAlbedo: false);
+
         // Detach old VmapCell_X_Y_Z nodes BEFORE adding replacements so Godot keeps the exact canonical node names
         // (QueueFree alone defers detachment until end-of-frame and would auto-rename the replacement).
         foreach ((int X, int Y, int Z) key in dirtyCells)
         {
-            if (_liveCellNodes.Remove(key, out MeshInstance3D? oldNode) && GodotObject.IsInstanceValid(oldNode))
+            if (_liveCellNodes.Remove(key, out var old) && GodotObject.IsInstanceValid(old.Node))
             {
-                worldRoot.RemoveChild(oldNode);
-                oldNode.QueueFree();
+                worldRoot.RemoveChild(old.Node);
+                old.Node.QueueFree();
             }
+        }
+
+        int doneBeforeSwap = RecolorRemaining > 0 ? Math.Max(0, LiveCells.Count - RecolorRemaining) : 0;
+        bool preserveActiveCellProgress = RecolorRemaining > 0
+            && doneBeforeSwap < LiveCells.Count
+            && !dirtyCells.Contains(LiveCells[doneBeforeSwap].Key);
+        int removedBeforeCursor = 0;
+        if (RecolorRemaining > 0)
+        {
+            for (int i = 0; i < doneBeforeSwap && i < LiveCells.Count; i++)
+                if (dirtyCells.Contains(LiveCells[i].Key))
+                    removedBeforeCursor++;
         }
 
         LiveCells.RemoveAll(entry => dirtyCells.Contains(entry.Key));
 
-        // Attach fresh cell nodes ONLY for occupied dirty cells, keeping deterministic order.
-        foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
+        int beforeAdded = LiveCells.Count;
+        int? prevUploadGen = _uploadSampledBakeGen;
+        _uploadSampledBakeGen = sampledBakeGen;
+        try
         {
-            if (!dirtyCells.Contains(key))
-                continue;
-            BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
+            // Attach fresh cell nodes ONLY for occupied dirty cells, keeping deterministic order.
+            foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
+            {
+                if (!dirtyCells.Contains(key))
+                    continue;
+                BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit, LiveCells, _liveCellNodes);
+            }
         }
+        finally
+        {
+            _uploadSampledBakeGen = prevUploadGen;
+        }
+        int addedCount = LiveCells.Count - beforeAdded;
 
-        // Keep an in-progress post-bake recolor valid after LiveCells changed.
+        // Preserve recolor progress across dirty-cell swaps without restarting already-recolored cells
+        // or discarding partial slice progress on an untouched in-flight cell.
         if (RecolorRemaining > 0)
-            RecolorTotal = RecolorRemaining = LiveCells.Count;
+            AdjustRecolorAfterDirtySwap(doneBeforeSwap - removedBeforeCursor, preserveActiveCellProgress);
+        else if (sampledBakeGen is int sg
+            && EditorLightBake.CacheReady && EditorLightBake.CacheGeneration != sg && addedCount > 0)
+        {
+            if (!EditorLightBake.BakeFinished)
+                BeginRecolorTail(addedCount);
+        }
+        else if (addedCount > 0)
+            ReleaseIdleTangents(LiveCells, LiveCells.Count - addedCount);
 
         return true;
     }
@@ -419,10 +574,129 @@ public static partial class VmapMapBuilder
     {
         _liveWorldRoot = null;
         _liveCellNodes.Clear();
-        _livePortalCells.Clear();
+        _livePortalCellHashes.Clear();
+        _liveLiquidCells.Clear();
+        _liveLiquidOverflow = false;
+        _liveMegaPlan = null;
         LiveCells.Clear();
-        RecolorRemaining = 0;
-        RecolorTotal = 0;
+        CancelRecolor();
+    }
+
+    private static EditorWorldMegaBatch.Plan? _liveMegaPlan;
+
+    private static EditorWorldMegaBatch.Plan? BuildEditorMegaBatchPlan(
+        IEnumerable<Dictionary<string, CellSurface>> cellMaps, AssetSystem assets, bool atlasMode = false)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Dictionary<string, CellSurface> byStack in cellMaps)
+        foreach (CellSurface cs in byStack.Values)
+        {
+            if (cs.Indices.Count == 0 || cs.ExtraLayers.Count > 0 || cs.BlendAtlasPage >= 0)
+                continue;
+            // Liquid surfaces must render through VmapLiquids.Material (transparent waves/refraction), never mega-batched.
+            if (VmapLiquids.KindOf(assets, cs.Material) != LiquidKind.None)
+                continue;
+            if (atlasMode)
+            {
+                if (HasUploadedLightmapPage(cs.LightmapAtlasPage))
+                    names.Add(cs.Material);
+            }
+            else if (cs.LightmapAtlasPage < 0)
+            {
+                names.Add(cs.Material);
+            }
+        }
+        if (names.Count < 2)
+            return null;
+
+        bool checkOverlay = Lit && (_enhancedLighting || !_mapLighting);
+        return EditorWorldMegaBatch.TryBuildPlan(
+            assets,
+            names,
+            (a, n) => checkOverlay && UnlitOverlay(a, n) is not null,
+            SurfaceEmit,
+            atlasMode: atlasMode);
+    }
+
+    private static EditorWorldMegaBatch.Plan? BuildEditorMegaBatchPlan(
+        Dictionary<(int X, int Y, int Z), Dictionary<string, CellSurface>> cells, AssetSystem assets, bool atlasMode = false)
+        => BuildEditorMegaBatchPlan(cells.Values, assets, atlasMode);
+
+    private static void FoldCellWithMegaBatch(
+        Dictionary<string, CellSurface> byStack,
+        EditorWorldMegaBatch.Plan plan,
+        bool retainPerVertexAlbedo)
+    {
+        List<(string Key, CellSurface Src, EditorWorldMegaBatch.Slot Slot)>? moves = null;
+        foreach (var kv in byStack)
+        {
+            CellSurface src = kv.Value;
+            if (src.Indices.Count == 0 || src.ExtraLayers.Count > 0 || src.BlendAtlasPage >= 0)
+                continue;
+            if (plan.AtlasMode)
+            {
+                if (!HasUploadedLightmapPage(src.LightmapAtlasPage))
+                    continue;
+            }
+            else if (src.LightmapAtlasPage >= 0)
+            {
+                continue;
+            }
+            if (plan.Slots.TryGetValue(src.Material, out EditorWorldMegaBatch.Slot slot))
+                (moves ??= new()).Add((kv.Key, src, slot));
+        }
+        if (moves is null)
+            return;
+
+        // Deterministic merge order inside each mega bucket.
+        moves.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+
+        for (int i = 0; i < moves.Count; i++)
+        {
+            (string oldKey, CellSurface src, EditorWorldMegaBatch.Slot slot) = moves[i];
+            byStack.Remove(oldKey);
+            int lmPage = plan.AtlasMode ? src.LightmapAtlasPage : -1;
+            string megaKey = plan.AtlasMode
+                ? $"{EditorWorldMegaBatch.KeyPrefix}{slot.BucketId}:{lmPage}"
+                : EditorWorldMegaBatch.KeyPrefix + slot.BucketId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!byStack.TryGetValue(megaKey, out CellSurface? dst))
+            {
+                ShaderMaterial bucketMat;
+                if (plan.AtlasMode)
+                {
+                    Texture2D? deluxeTex = lmPage < _deluxemapPages.Count
+                        && GodotObject.IsInstanceValid(_deluxemapPages[lmPage])
+                        ? _deluxemapPages[lmPage] : null;
+                    bucketMat = plan.GetAtlasMaterial(
+                        slot.BucketId, lmPage, _lightmapPages[lmPage], deluxeTex,
+                        _mapLighting, _lightmapAtlasEncodeRange);
+                }
+                else
+                {
+                    bucketMat = plan.BucketMaterials[slot.BucketId];
+                }
+                dst = new CellSurface(megaKey, megaKey, Array.Empty<VmapFaceLayer>(), lightmapAtlasPage: lmPage)
+                {
+                    MegaBucketMaterial = bucketMat,
+                    MegaCustom1 = new List<float>(src.Positions.Count * 4),
+                    MegaAlphaCutoffs = new List<float>(src.Positions.Count),
+                    MegaTangents = new List<float>(src.Positions.Count * 4),
+                };
+                if (retainPerVertexAlbedo && !plan.AtlasMode)
+                    dst.PerVertexAlbedos = new List<Color>(src.Positions.Count);
+                byStack[megaKey] = dst;
+            }
+            dst.AppendFromForMegaBatch(src, slot, retainPerVertexAlbedo && !plan.AtlasMode);
+        }
+    }
+
+    private static void FoldCellsWithMegaBatch(
+        Dictionary<(int X, int Y, int Z), Dictionary<string, CellSurface>> cells,
+        EditorWorldMegaBatch.Plan plan,
+        bool retainPerVertexAlbedo)
+    {
+        foreach (Dictionary<string, CellSurface> byStack in cells.Values)
+            FoldCellWithMegaBatch(byStack, plan, retainPerVertexAlbedo);
     }
 
     private static void BuildAndAttachCellNode(
@@ -431,56 +705,243 @@ public static partial class VmapMapBuilder
         Dictionary<string, CellSurface> byStack,
         AssetSystem assets,
         bool lit,
-        List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)> liveCells,
-        Dictionary<(int X, int Y, int Z), MeshInstance3D> liveCellNodes)
+        List<((int X, int Y, int Z) Key, CellPart Part)> liveCells,
+        Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)> liveCellNodes)
     {
-        var mesh = new ArrayMesh();
-        var materials = new List<Material>(byStack.Count);
-        var packedCells = new List<CellSurface>(byStack.Count);
+        // Every material would throw its shadow in a draw of its own, in each cascade of the sun and each side of
+        // a lamp. Those that hide what lies behind them all throw the same one, so a single bare mesh does it.
+        var solid = new CellPart();
+        var pierced = new CellPart();
+        // What reads the picture behind it is kept to itself: the engine copies the whole screen for as long as
+        // one such mesh is in view, which must not be for the sake of a window beside a pool.
+        var liquid = new CellPart();
+        var points = new List<Vector3>();
+        var corners = new List<int>();
 
         foreach (string stackKey in byStack.Keys.OrderBy(k => k, StringComparer.Ordinal))
         {
             CellSurface cell = byStack[stackKey];
             if (cell.Indices.Count == 0)
                 continue;
-            cell.Pack(mesh);
-            materials.Add(LayeredMaterial(
-                assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage, cell.LightmapAtlasPage));
-            packedCells.Add(cell);
-            cell.Trim();
+            Material material = cell.MegaBucketMaterial ?? LayeredMaterial(
+                assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage, cell.LightmapAtlasPage);
+            bool plain = ThrowsWholeShadow(material);
+            CellPart part = plain ? solid : ReadsScreen(material) ? liquid : pierced;
+            part.Cells.Add(cell);
+            part.Materials.Add(material);
+            if (!plain)
+                continue;
+            int first = points.Count;
+            points.AddRange(cell.Positions);
+            foreach (int index in cell.Indices)
+                corners.Add(first + index);
         }
-
-        if (mesh.GetSurfaceCount() == 0)
+        if (solid.Cells.Count + pierced.Cells.Count + liquid.Cells.Count == 0)
             return;
+
+        string at = $"{key.X}_{key.Y}_{key.Z}";
+        var node = new Node3D { Name = $"VmapCell_{at}" };
+        // DOUBLE-SIDED shadows, though the materials are cull_back. The occlusion-culled world keeps
+        // only the visible skin, so a roof exists solely as its interior ceiling face — which, seen
+        // from the sun outside the map, is a backface. A one-sided shadow pass skips it and the sun
+        // pours straight through the roof, while walls whose exterior faces happened to survive DO
+        // block: exactly the "wrong geometry casts the shadow" symptom. Double-sided casting makes
+        // every kept face a blocker from both sides.
+        solid.Draw(node, "VmapSolid", GeometryInstance3D.ShadowCastingSetting.Off);
+        pierced.Draw(node, "VmapPierced", GeometryInstance3D.ShadowCastingSetting.DoubleSided);
+        liquid.Draw(node, "VmapLiquid", GeometryInstance3D.ShadowCastingSetting.Off);
+        foreach (CellSurface cell in byStack.Values)
+            cell.Trim();
+        if (corners.Count > 0)
+        {
+            using var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = points.ToArray();
+            arrays[(int)Mesh.ArrayType.Index] = corners.ToArray();
+            var mesh = new ArrayMesh();
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
+            node.AddChild(new MeshInstance3D
+            {
+                Name = "VmapShadow",
+                Mesh = mesh,
+                MaterialOverride = _shadowMaterial ??= new StandardMaterial3D
+                {
+                    ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                    CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+                },
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+                Layers = Lit ? EditorLighting.WorldLayerMask : 1u,
+            });
+        }
 
         // Retained for the post-bake recolour (see LiveCells): the same vertices, relit in place.
         if (lit)
-            liveCells.Add((key, mesh, packedCells, materials));
+            foreach (CellPart part in (ReadOnlySpan<CellPart>)[solid, pierced, liquid])
+                if (part.Cells.Count > 0)
+                    liveCells.Add((key, part));
 
-        var instance = new MeshInstance3D
-        {
-            Name = $"VmapCell_{key.X}_{key.Y}_{key.Z}",
-            Mesh = mesh,
-            // SDFGI only sees geometry that opts in. Static is right even though the map is being edited:
-            // it describes how the surface participates in GI, and a rebuild re-registers it anyway.
-            GIMode = GeometryInstance3D.GIModeEnum.Static,
-            // DOUBLE-SIDED shadows, though the materials are cull_back. The occlusion-culled world keeps
-            // only the visible skin, so a roof exists solely as its interior ceiling face — which, seen
-            // from the sun outside the map, is a backface. A one-sided shadow pass skips it and the sun
-            // pours straight through the roof, while walls whose exterior faces happened to survive DO
-            // block: exactly the "wrong geometry casts the shadow" symptom. Double-sided casting makes
-            // every kept face a blocker from both sides.
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.DoubleSided,
-            // Baked geometry sits on its own layer so real-time lights can skip it — its light is already
-            // in the vertex colours, and receiving the same sun again would double it.
-            Layers = Lit ? EditorLighting.WorldLayerMask : 1u,
-        };
-        for (int s = 0; s < materials.Count; s++)
-            instance.SetSurfaceOverrideMaterial(s, materials[s]);
-
-        root.AddChild(instance);
-        liveCellNodes[key] = instance;
+        root.AddChild(node);
+        liveCellNodes[key] = (node, [solid, pierced, liquid]);
     }
+
+    private static StandardMaterial3D? _shadowMaterial;
+    private static readonly Dictionary<ulong, bool> ShadowKinds = new();
+
+    /// <summary>Whether a surface of this material keeps out all light: it has no holes, is not see-through and is
+    /// drawn where its vertices are.</summary>
+    private static bool ThrowsWholeShadow(Material material)
+    {
+        if (material is BaseMaterial3D standard)
+            return standard.Transparency == BaseMaterial3D.TransparencyEnum.Disabled
+                && standard.BlendMode == BaseMaterial3D.BlendModeEnum.Mix && !standard.Grow
+                && standard.BillboardMode == BaseMaterial3D.BillboardModeEnum.Disabled;
+        if (material is not ShaderMaterial { Shader: { } shader })
+            return false;
+        ulong id = shader.GetInstanceId();
+        if (!ShadowKinds.TryGetValue(id, out bool whole))
+            ShadowKinds[id] = whole = !PiercedShader().IsMatch(shader.Code);
+        return whole;
+    }
+
+    /// <summary>Whether a surface of this material is drawn from a copy of what is behind it.</summary>
+    private static bool ReadsScreen(Material material)
+        => material is ShaderMaterial { Shader: { } shader }
+            && shader.Code.Contains("hint_screen_texture", StringComparison.Ordinal);
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"\bALPHA|\bdiscard\b|\bblend_(add|sub|mul|premul_alpha)\b|\bdepth_draw_never\b|\bshadows_disabled\b|\b(VERTEX|POSITION|MODELVIEW_MATRIX)(\.\w+)?\s*[-+*/]?=[^=]")]
+    private static partial System.Text.RegularExpressions.Regex PiercedShader();
+
+    /// <summary>The surfaces of a cell that throw their shadow in the same way, and the nodes that draw them.</summary>
+    private sealed class CellPart
+    {
+        public readonly List<CellSurface> Cells = new();
+        public readonly List<Material> Materials = new();
+        private MeshInstance3D? _shown, _covered;
+        private IReadOnlySet<(int BrushId, int FaceIndex)>? _faces;
+
+        public bool IsValid => _shown is not null && GodotObject.IsInstanceValid(_shown);
+
+        public void Draw(Node3D cell, string name, GeometryInstance3D.ShadowCastingSetting shadow)
+        {
+            if (Cells.Count == 0)
+                return;
+            _shown = new MeshInstance3D
+            {
+                Name = name,
+                // SDFGI only sees geometry that opts in. Static is right even though the map is being edited:
+                // it describes how the surface participates in GI, and a rebuild re-registers it anyway.
+                GIMode = GeometryInstance3D.GIModeEnum.Static,
+                CastShadow = shadow,
+                // Baked geometry sits on its own layer so real-time lights can skip it — its light is already
+                // in the vertex colours, and receiving the same sun again would double it.
+                Layers = Lit ? EditorLighting.WorldLayerMask : 1u,
+            };
+            Fill(_shown, static (_, _) => true);
+            cell.AddChild(_shown);
+        }
+
+        /// <summary>Move the faces in <paramref name="faces"/> to a mesh of their own, which can be hidden.</summary>
+        public void Cover(IReadOnlySet<(int BrushId, int FaceIndex)> faces, bool visible)
+        {
+            if (_shown is null || !GodotObject.IsInstanceValid(_shown))
+                return;
+            _covered?.QueueFree();
+            _covered = null;
+            bool covers = faces.Count > 0 && Cells.Exists(c => c.Sources.Exists(s => faces.Contains((s.BrushId, s.FaceIndex))));
+            if (!covers && _faces is null)
+                return;
+            _faces = covers ? faces : null;
+            if (covers)
+            {
+                _covered = new MeshInstance3D
+                {
+                    Name = "VmapCovered",
+                    GIMode = _shown.GIMode,
+                    CastShadow = _shown.CastShadow,
+                    Layers = _shown.Layers,
+                };
+                _shown.GetParent().AddChild(_covered);
+                ShowCovered(visible);
+            }
+            Repack();
+        }
+
+        /// <summary>Upload the vertices again, after their colours have changed.</summary>
+        public void Repack()
+        {
+            if (_shown is null || !GodotObject.IsInstanceValid(_shown))
+                return;
+            bool Under(CellSurface cell, int vertex) => _faces?.Contains(cell.SourceOf(vertex)) == true;
+            if (_covered is not null && GodotObject.IsInstanceValid(_covered))
+                Fill(_covered, Under);
+            Fill(_shown, (cell, vertex) => !Under(cell, vertex));
+        }
+
+        public void ShowCovered(bool visible)
+        {
+            if (_covered is null || !GodotObject.IsInstanceValid(_covered) || _shown is null)
+                return;
+            // What stops light goes on doing so while it is out of sight.
+            bool throws = _shown.CastShadow != GeometryInstance3D.ShadowCastingSetting.Off;
+            _covered.Visible = visible || throws;
+            _covered.CastShadow = visible || !throws ? _shown.CastShadow : GeometryInstance3D.ShadowCastingSetting.ShadowsOnly;
+        }
+
+        private void Fill(MeshInstance3D node, Func<CellSurface, int, bool> wanted)
+        {
+            var mesh = new ArrayMesh();
+            var used = new List<Material>(Cells.Count);
+            for (int i = 0; i < Cells.Count; i++)
+            {
+                CellSurface cell = Cells[i];
+                List<int> kept = cell.Indices;
+                for (int t = 0; t < cell.Indices.Count; t += 3)
+                {
+                    bool keep = wanted(cell, cell.Indices[t]);
+                    if (!keep && ReferenceEquals(kept, cell.Indices))
+                        kept = cell.Indices.GetRange(0, t);
+                    else if (keep && !ReferenceEquals(kept, cell.Indices))
+                        kept.AddRange(cell.Indices.GetRange(t, 3));
+                }
+                if (kept.Count == 0)
+                    continue;
+                cell.Pack(mesh, kept);
+                used.Add(Materials[i]);
+            }
+            node.Mesh = mesh;
+            for (int i = 0; i < used.Count; i++)
+                node.SetSurfaceOverrideMaterial(i, used[i]);
+        }
+    }
+
+    /// <summary>
+    /// Say which faces of the world on screen lie wholly behind a decoration skin. They are kept apart and drawn
+    /// only while <paramref name="visible"/>, and go on throwing their shadow. An empty set undoes this. A cell that
+    /// is rebuilt after an edit draws all of its faces until this is called again: its skins are out of date too.
+    /// </summary>
+    public static void CoverFaces(IReadOnlySet<(int BrushId, int FaceIndex)> faces, bool visible)
+    {
+        ArgumentNullException.ThrowIfNull(faces);
+        _coveredVisible = visible;
+        foreach ((_, CellPart[] parts) in _liveCellNodes.Values)
+            foreach (CellPart part in parts)
+                part.Cover(faces, visible);
+    }
+
+    /// <summary>Draw or hide the faces named by <see cref="CoverFaces"/>, for a look at the map as it was.</summary>
+    public static void ShowCoveredFaces(bool visible)
+    {
+        if (_coveredVisible == visible)
+            return;
+        _coveredVisible = visible;
+        foreach ((_, CellPart[] parts) in _liveCellNodes.Values)
+            foreach (CellPart part in parts)
+                part.ShowCovered(visible);
+    }
+
+    private static bool _coveredVisible = true;
 
     private static bool IsBlendAtlasCompatible(VmapDocument doc, int blendPageSize)
     {
@@ -505,9 +966,13 @@ public static partial class VmapMapBuilder
         return true;
     }
 
-    private static void RecordPortalCells(VmapSurface surface, HashSet<(int X, int Y, int Z)>? target = null)
+    private static void RecordLiquidCells(
+        VmapSurface surface,
+        HashSet<(int X, int Y, int Z)> target,
+        ref bool overflow)
     {
-        HashSet<(int X, int Y, int Z)> dst = target ?? _livePortalCells;
+        if (overflow)
+            return;
         for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
         {
             NVec3 p0 = surface.Positions[surface.Indices[i]];
@@ -515,8 +980,105 @@ public static partial class VmapMapBuilder
             NVec3 p2 = surface.Positions[surface.Indices[i + 2]];
             NVec3 lo = NVec3.Min(p0, NVec3.Min(p1, p2));
             NVec3 hi = NVec3.Max(p0, NVec3.Max(p1, p2));
+            if (!new VmapDirtyRegion(lo, hi).TryAddCells(target, CellSize, VmapIncrementalTracker.BoundaryPadding))
+            {
+                overflow = true;
+                return;
+            }
+        }
+    }
+
+    private static void RecordLiquidPools(
+        IReadOnlyList<LiquidPool> pools,
+        HashSet<(int X, int Y, int Z)> target,
+        ref bool overflow)
+    {
+        if (overflow)
+            return;
+        for (int i = 0; i < pools.Count; i++)
+        {
+            var rects = pools[i].Rects;
+            for (int r = 0; r < rects.Count; r++)
+            {
+                (NVec3 min, NVec3 max) = rects[r];
+                if (!new VmapDirtyRegion(min, max).TryAddCells(target, CellSize, VmapIncrementalTracker.BoundaryPadding))
+                {
+                    overflow = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    private static bool HasLiquidBrushInCells(VmapDocument doc, IReadOnlySet<(int X, int Y, int Z)> dirtyCells)
+    {
+        var cells = new HashSet<(int X, int Y, int Z)>();
+        for (int i = 0; i < doc.Brushes.Count; i++)
+        {
+            VmapBrush b = doc.Brushes[i];
+            if (LiquidPool.KindOf(b.ContentFlags) == LiquidKind.None || b.Faces.Count < 4)
+                continue;
+            if (!VmapWinding.TryGetBounds(b, out NVec3 lo, out NVec3 hi))
+                continue;
+            cells.Clear();
+            if (!new VmapDirtyRegion(lo, hi).TryAddCells(cells, CellSize, VmapIncrementalTracker.BoundaryPadding))
+                return true;
+            foreach ((int X, int Y, int Z) c in cells)
+                if (dirtyCells.Contains(c))
+                    return true;
+        }
+        return false;
+    }
+
+    private static void RecordPortalCells(
+        VmapSurface surface,
+        Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? target = null)
+    {
+        Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> dst = target ?? _livePortalCellHashes;
+        ulong matHash = (ulong)(uint)StringComparer.OrdinalIgnoreCase.GetHashCode(surface.Material ?? string.Empty);
+        var triCells = new HashSet<(int X, int Y, int Z)>();
+        bool hasUvs = surface.Uvs.Count == surface.Positions.Count;
+        bool hasNormals = surface.Normals.Count == surface.Positions.Count;
+        static ulong Mix(ulong h, float f) => (h ^ (uint)BitConverter.SingleToInt32Bits(MathF.Round(f * 16f))) * 1099511628211UL;
+        static ulong MixFine(ulong h, float f)
+        {
+            long q = double.IsFinite(f) ? (long)Math.Round((double)f * 65536.0) : 0L;
+            return (h ^ (ulong)q) * 1099511628211UL;
+        }
+        for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
+        {
+            int idx0 = surface.Indices[i], idx1 = surface.Indices[i + 1], idx2 = surface.Indices[i + 2];
+            NVec3 p0 = surface.Positions[idx0];
+            NVec3 p1 = surface.Positions[idx1];
+            NVec3 p2 = surface.Positions[idx2];
+            ulong th = (14695981039346656037UL ^ matHash) * 1099511628211UL;
+            th = Mix(Mix(Mix(th, p0.X), p0.Y), p0.Z);
+            th = Mix(Mix(Mix(th, p1.X), p1.Y), p1.Z);
+            th = Mix(Mix(Mix(th, p2.X), p2.Y), p2.Z);
+            if (hasUvs)
+            {
+                NVec2 u0 = surface.Uvs[idx0], u1 = surface.Uvs[idx1], u2 = surface.Uvs[idx2];
+                th = MixFine(MixFine(th, u0.X), u0.Y);
+                th = MixFine(MixFine(th, u1.X), u1.Y);
+                th = MixFine(MixFine(th, u2.X), u2.Y);
+            }
+            if (hasNormals)
+            {
+                NVec3 n0 = surface.Normals[idx0], n1 = surface.Normals[idx1], n2 = surface.Normals[idx2];
+                th = MixFine(MixFine(MixFine(th, n0.X), n0.Y), n0.Z);
+                th = MixFine(MixFine(MixFine(th, n1.X), n1.Y), n1.Z);
+                th = MixFine(MixFine(MixFine(th, n2.X), n2.Y), n2.Z);
+            }
+            NVec3 lo = NVec3.Min(p0, NVec3.Min(p1, p2));
+            NVec3 hi = NVec3.Max(p0, NVec3.Max(p1, p2));
+            triCells.Clear();
             var region = new VmapDirtyRegion(lo, hi);
-            region.TryAddCells(dst, CellSize, VmapIncrementalTracker.BoundaryPadding);
+            region.TryAddCells(triCells, CellSize, VmapIncrementalTracker.BoundaryPadding);
+            foreach ((int X, int Y, int Z) cell in triCells)
+            {
+                dst.TryGetValue(cell, out var cur);
+                dst[cell] = (cur.TriCount + 1, unchecked(cur.HashSum + th));
+            }
         }
     }
 
@@ -531,6 +1093,8 @@ public static partial class VmapMapBuilder
     /// square pieces whose vertices sit where a lightmap's luxels would, and because the planes are the same
     /// for every face, samples agree along shared edges.
     /// </summary>
+    [ThreadStatic] private static List<NVec3>? s_bakeStrip, s_bakeStrip2, s_bakePiece, s_bakeFinal, s_bakeTri;
+
     private static void AppendBakedTriangle(CellSurface cell, VmapSurface surface, int i0, int i1, int i2, float sampleSpacing = 0f)
     {
         NVec3 a = surface.Positions[i0], b = surface.Positions[i1], c = surface.Positions[i2];
@@ -555,7 +1119,7 @@ public static partial class VmapMapBuilder
         float e2u = Axis(c, axisU) - Axis(a, axisU), e2v = Axis(c, axisV) - Axis(a, axisV);
         float det = e1u * e2v - e2u * e1v;
         bool canInterp = MathF.Abs(det) > 1e-6f;
-        cell.BeginCut(surface, (ub.X - ua.X) * (uc.Y - ua.Y) - (uc.X - ua.X) * (ub.Y - ua.Y) < 0f);
+        cell.BeginCut(surface, i0, (ub.X - ua.X) * (uc.Y - ua.Y) - (uc.X - ua.X) * (ub.Y - ua.Y) < 0f);
 
         float minU = MathF.Min(Axis(a, axisU), MathF.Min(Axis(b, axisU), Axis(c, axisU)));
         float maxU = MathF.Max(Axis(a, axisU), MathF.Max(Axis(b, axisU), Axis(c, axisU)));
@@ -586,11 +1150,13 @@ public static partial class VmapMapBuilder
             return;
         }
 
-        var strip = new List<NVec3>(8);
-        var strip2 = new List<NVec3>(8);
-        var piece = new List<NVec3>(8);
-        var final = new List<NVec3>(8);
-        var tri = new List<NVec3> { a, b, c };
+        var strip = s_bakeStrip ??= new List<NVec3>(16);
+        var strip2 = s_bakeStrip2 ??= new List<NVec3>(16);
+        var piece = s_bakePiece ??= new List<NVec3>(16);
+        var final = s_bakeFinal ??= new List<NVec3>(16);
+        var tri = s_bakeTri ??= new List<NVec3>(4);
+        tri.Clear();
+        tri.Add(a); tri.Add(b); tri.Add(c);
 
         int u0 = (int)MathF.Floor(minU / spacingU), u1 = (int)MathF.Ceiling(maxU / spacingU);
         for (int uu = u0; uu < u1; uu++)
@@ -706,9 +1272,59 @@ public static partial class VmapMapBuilder
         string n = name.ToLowerInvariant();
         // A single downloaded map can lack the shared pack containing dp_camera.
         // Match only the window, never its coplanar edge art or backdrop.
-        return n.EndsWith("/effects_warpzone/wavy", StringComparison.Ordinal)
+        return VmapBrush.IsWarpzoneWindow(n)
             || n.Contains("/portals/") || n.StartsWith("portals/", StringComparison.Ordinal)
             || n.Contains("portals_") || n.Contains("mirror");
+    }
+
+    /// <summary>
+    /// The entities of <paramref name="doc"/> that show another place on their own inline model, by its number.
+    /// One drawn in the editor and not built yet has no model; its opening is then drawn with the world.
+    /// </summary>
+    private static SortedDictionary<int, VmapEntity> Openings(VmapDocument doc, VmapSurfaceOptions options)
+    {
+        var openings = new SortedDictionary<int, VmapEntity>();
+        foreach (VmapEntity entity in doc.Entities)
+            if (entity.ClassName is "trigger_warpzone" or "func_camera" or "func_warpzone_camera"
+                && entity.Fields.TryGetValue("model", out string? model)
+                && Engine.Collision.BspWarpzoneViews.TryInlineModel(model, out int index)
+                && options.HiddenSubmodels?.Contains(index) != true)
+                openings[index] = entity;
+        return openings;
+    }
+
+    private static VmapSurfaceOptions WithoutOpenings(VmapDocument doc, VmapSurfaceOptions options,
+        SortedDictionary<int, VmapEntity> openings)
+    {
+        if (openings.Count == 0)
+            return options;
+        var apart = new HashSet<int>(openings.Keys);
+        HashSet<int> patches = VmapSubmodels.PatchIds(doc, apart);
+        if (options.HiddenSubmodels is not null) apart.UnionWith(options.HiddenSubmodels);
+        if (options.HiddenPatches is not null) patches.UnionWith(options.HiddenPatches);
+        return options with { HiddenSubmodels = apart, HiddenPatches = patches };
+    }
+
+    /// <summary>
+    /// The surfaces of the <paramref name="openings"/>: those that show another place or belong to its frame
+    /// (<c>Portal</c>), and the ordinary ones around them, which go with the world.
+    /// </summary>
+    private static IEnumerable<(VmapSurface Surface, bool Portal, bool Decor, int Submodel, VmapEntity Owner)> OpeningSurfaces(
+        VmapDocument doc, SortedDictionary<int, VmapEntity> openings, VmapSurfaceOptions options, AssetSystem assets)
+    {
+        if (openings.Count == 0)
+            yield break;
+        foreach ((int submodel, VmapDocument part) in VmapSubmodels.Extract(doc, openings.Keys.ToHashSet()))
+        {
+            VmapEntity owner = openings[submodel];
+            bool screen = owner.ClassName != "trigger_warpzone";
+            foreach (VmapSurface surface in VmapGeometryBuilder.BuildSurfaces(part, options with
+                { HiddenSubmodels = null, HiddenPatches = null, CullOccludedFaces = false }))
+            {
+                bool decor = !screen && IsWarpzoneDecorShader(assets, surface.Material);
+                yield return (surface, screen || decor || IsPortalCameraShader(assets, surface.Material), decor, submodel, owner);
+            }
+        }
     }
 
     /// <summary>
@@ -733,7 +1349,10 @@ public static partial class VmapMapBuilder
     /// this needs no plane quantisation to recover the grouping — a regenerated face already carries its exact
     /// plane — but the same 8-unit bucketing is kept so faces that differ by float noise still merge.
     /// </summary>
-    private static void AppendPortalNodes(Node3D portalRoot, VmapSurface surface, AssetSystem assets, bool decor)
+    /// <param name="submodel">The inline model the surface belongs to, or 0 for the world.</param>
+    /// <param name="owner">The entity with that model: a <c>trigger_warpzone</c>, or a camera whose view it shows.</param>
+    private static void AppendPortalNodes(Node3D portalRoot, VmapSurface surface, AssetSystem assets, bool decor,
+        int submodel = 0, VmapEntity? owner = null)
     {
         var groups = new Dictionary<(long, long, long, long), CellSurface>();
         var planes = new Dictionary<(long, long, long, long), (NVec3 NSum, NVec3 OSum, int N)>();
@@ -772,7 +1391,10 @@ public static partial class VmapMapBuilder
 
             var mesh = new ArrayMesh();
             group.Pack(mesh);
-            mesh.SurfaceSetMaterial(0, LayeredMaterial(assets, surface));
+            // A rim only adds light around the opening. Lit like a wall, its sheet would cover the view.
+            mesh.SurfaceSetMaterial(0, decor && UnlitOverlay(assets, surface.Material, rim: true) is { } rim
+                ? rim
+                : LayeredMaterial(assets, surface));
 
             (NVec3 NSum, NVec3 OSum, int N) acc = planes[key];
             NVec3 planeN = acc.NSum.LengthSquared() > 1e-9f ? NVec3.Normalize(acc.NSum) : new NVec3(0f, 0f, 1f);
@@ -795,6 +1417,19 @@ public static partial class VmapMapBuilder
                 // and matches them against WarpzoneManager's zones, which are also Quake. NOT Coords-converted.
                 mi.SetMeta("wz_origin", new Vector3(planeO.X, planeO.Y, planeO.Z));
                 mi.SetMeta("wz_normal", new Vector3(planeN.X, planeN.Y, planeN.Z));
+            }
+
+            if (owner is { ClassName: not "trigger_warpzone" })
+                mi.SetMeta("wz_camera_model", submodel);
+            else
+            {
+                if (!decor)
+                    MapLoader.SetWindowRefraction(mi, assets, surface.Material);
+                if (owner is not null)
+                {
+                    mi.SetMeta("wz_brush", "*" + submodel);
+                    MapLoader.SetWindowFade(mi, owner.Fields);
+                }
             }
 
             portalRoot.AddChild(mi);
@@ -820,6 +1455,56 @@ public static partial class VmapMapBuilder
     /// </summary>
     public static bool PhongShading { get; set; } = true;
 
+    private struct SmoothNormalBucket
+    {
+        public NVec3 N0, N1, N2, N3;
+        public List<NVec3>? Extra;
+        public byte Count;
+
+        public void AddUnique(in NVec3 n)
+        {
+            int c = Count;
+            if (c >= 1 && NVec3.Dot(N0, n) > 0.999f) return;
+            if (c >= 2 && NVec3.Dot(N1, n) > 0.999f) return;
+            if (c >= 3 && NVec3.Dot(N2, n) > 0.999f) return;
+            if (c >= 4 && NVec3.Dot(N3, n) > 0.999f) return;
+            if (Extra is { } ex)
+            {
+                for (int i = 0; i < ex.Count; i++)
+                    if (NVec3.Dot(ex[i], n) > 0.999f)
+                        return;
+            }
+
+            switch (c)
+            {
+                case 0: N0 = n; Count = 1; break;
+                case 1: N1 = n; Count = 2; break;
+                case 2: N2 = n; Count = 3; break;
+                case 3: N3 = n; Count = 4; break;
+                default: (Extra ??= new List<NVec3>(2)).Add(n); break;
+            }
+        }
+
+        public NVec3 Blend(in NVec3 own, float cosLimit)
+        {
+            int c = Count;
+            if (c < 2 && Extra is null)
+                return own;
+            NVec3 sum = NVec3.Zero;
+            if (c >= 1 && NVec3.Dot(own, N0) >= cosLimit) sum += N0;
+            if (c >= 2 && NVec3.Dot(own, N1) >= cosLimit) sum += N1;
+            if (c >= 3 && NVec3.Dot(own, N2) >= cosLimit) sum += N2;
+            if (c >= 4 && NVec3.Dot(own, N3) >= cosLimit) sum += N3;
+            if (Extra is { } ex)
+            {
+                for (int i = 0; i < ex.Count; i++)
+                    if (NVec3.Dot(own, ex[i]) >= cosLimit)
+                        sum += ex[i];
+            }
+            return sum.LengthSquared() > 1e-6f ? NVec3.Normalize(sum) : own;
+        }
+    }
+
     private static void SmoothShadingNormals(
         Dictionary<(int, int, int), Dictionary<string, CellSurface>> cells, AssetSystem assets)
     {
@@ -827,6 +1512,7 @@ public static partial class VmapMapBuilder
         // normals and lights with its own (CellSurface.ShadeNormal).
         var smoothed = new List<(CellSurface Cell, float CosLimit)>();
         var all = new List<CellSurface>();
+        int smoothedVerts = 0;
         foreach (Dictionary<string, CellSurface> byMat in cells.Values)
         foreach (CellSurface cell in byMat.Values)
         {
@@ -834,54 +1520,54 @@ public static partial class VmapMapBuilder
                 continue;
             all.Add(cell);
             if (assets.GetShader(cell.Material.Replace('\\', '/')) is { ShadeAngle: > 0f } sh)
+            {
                 smoothed.Add((cell, MathF.Cos(Mathf.DegToRad(Math.Clamp(sh.ShadeAngle, 0f, 180f)))));
+                smoothedVerts += cell.Positions.Count;
+            }
         }
         if (smoothed.Count == 0)
             return;
 
         // The normals of ALL surfaces that meet at the corners of a smoothed one, including surfaces that are not.
-        var meeting = new Dictionary<(int, int, int), List<NVec3>>();
+        // Inline value-type buckets avoid millions of per-vertex List<NVec3> heap allocations on dense maps.
+        var meeting = new Dictionary<(int, int, int), SmoothNormalBucket>(Math.Min(smoothedVerts, 1 << 18));
         foreach ((CellSurface cell, _) in smoothed)
-            foreach (Vector3 p in cell.Positions)
-                meeting.TryAdd(SmoothKey(Coords.ToQuake(p)), new List<NVec3>(2));
+        {
+            List<Vector3> pos = cell.Positions;
+            for (int i = 0; i < pos.Count; i++)
+                System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
+                    meeting, SmoothKey(Coords.ToQuake(pos[i])), out _);
+        }
         foreach (CellSurface cell in all)
         {
-            for (int i = 0; i < cell.Positions.Count; i++)
+            List<Vector3> pos = cell.Positions;
+            List<Vector3> nrm = cell.Normals;
+            for (int i = 0; i < pos.Count; i++)
             {
-                if (!meeting.TryGetValue(SmoothKey(Coords.ToQuake(cell.Positions[i])), out List<NVec3>? list))
+                ref SmoothNormalBucket bucket = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(
+                    meeting, SmoothKey(Coords.ToQuake(pos[i])));
+                if (System.Runtime.CompilerServices.Unsafe.IsNullRef(ref bucket))
                     continue;
-                NVec3 n = Coords.ToQuake(cell.Normals[i]);
-                bool seen = false;
-                foreach (NVec3 have in list)
-                    if (NVec3.Dot(have, n) > 0.999f)
-                    {
-                        seen = true;
-                        break;
-                    }
-                if (!seen)
-                    list.Add(n);
+                NVec3 n = Coords.ToQuake(nrm[i]);
+                bucket.AddUnique(in n);
             }
         }
 
         foreach ((CellSurface cell, float cosLimit) in smoothed)
         {
+            List<Vector3> pos = cell.Positions;
+            List<Vector3> nrm = cell.Normals;
             cell.ShadeNormals.Clear();
-            for (int i = 0; i < cell.Positions.Count; i++)
+            if (cell.ShadeNormals.Capacity < pos.Count)
+                cell.ShadeNormals.Capacity = pos.Count;
+            for (int i = 0; i < pos.Count; i++)
             {
-                NVec3 own = Coords.ToQuake(cell.Normals[i]);
-                List<NVec3> list = meeting[SmoothKey(Coords.ToQuake(cell.Positions[i]))];
-                if (list.Count < 2)
-                {
-                    cell.ShadeNormals.Add(own);
-                    continue;
-                }
-
-                NVec3 sum = NVec3.Zero;
-                foreach (NVec3 n in list)
-                    if (NVec3.Dot(own, n) >= cosLimit)
-                        sum += n;
-
-                cell.ShadeNormals.Add(sum.LengthSquared() > 1e-6f ? NVec3.Normalize(sum) : own);
+                NVec3 own = Coords.ToQuake(nrm[i]);
+                ref SmoothNormalBucket bucket = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(
+                    meeting, SmoothKey(Coords.ToQuake(pos[i])));
+                cell.ShadeNormals.Add(System.Runtime.CompilerServices.Unsafe.IsNullRef(ref bucket)
+                    ? own
+                    : bucket.Blend(in own, cosLimit));
             }
         }
     }
@@ -898,13 +1584,33 @@ public static partial class VmapMapBuilder
     /// stays usable. Repacking vertex data skips tessellation, occlusion culling, material resolution and
     /// node creation entirely.
     /// </summary>
-    private static readonly List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)> LiveCells
+    private static readonly List<((int X, int Y, int Z) Key, CellPart Part)> LiveCells
         = new();
 
     /// <summary>Live root and per-cell node lookup from the latest <see cref="BuildMap"/> (zero-XG0001 O(1) swap for P7).</summary>
     private static Node3D? _liveWorldRoot;
-    private static readonly Dictionary<(int X, int Y, int Z), MeshInstance3D> _liveCellNodes = new();
-    private static readonly HashSet<(int X, int Y, int Z)> _livePortalCells = new();
+    private static readonly Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)> _liveCellNodes = new();
+    private static readonly Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> _livePortalCellHashes = new();
+    private static readonly HashSet<(int X, int Y, int Z)> _liveLiquidCells = new();
+    private static bool _liveLiquidOverflow;
+    private static int? _uploadSampledBakeGen;
+
+    private static bool ShouldRetainVertexTangents()
+        => EditorLightBake.Deferred
+           || EditorLightBake.BakeBusy
+           || RecolorRemaining > 0
+           || (_uploadSampledBakeGen is int sampledGen
+               && EditorLightBake.CacheReady
+               && EditorLightBake.CacheGeneration != sampledGen);
+
+    private static void ReleaseIdleTangents(IReadOnlyList<((int X, int Y, int Z) Key, CellPart Part)> entries, int startIndex = 0)
+    {
+        if (EditorLightBake.Deferred || EditorLightBake.BakeBusy)
+            return;
+        for (int i = startIndex; i < entries.Count; i++)
+            foreach (CellSurface cell in entries[i].Part.Cells)
+                cell.ReleaseTangentsIfIdle();
+    }
 
     /// <summary>Surfaces still to recolour; 0 when idle.</summary>
     public static int RecolorRemaining { get; private set; }
@@ -912,12 +1618,64 @@ public static partial class VmapMapBuilder
     /// <summary>Cell meshes the current apply started with (for the APPLYING readout).</summary>
     public static int RecolorTotal { get; private set; }
 
+    private static int _recolorSurfIndex;
+    private static int _recolorVertIndex;
+    private static bool _recolorAnyResampled;
+    private static bool _recolorPendingPack;
+
     /// <summary>Begin applying the retained bake to the world on screen.</summary>
-    public static void BeginRecolor() => RecolorTotal = RecolorRemaining = LiveCells.Count;
+    public static void BeginRecolor()
+    {
+        RecolorTotal = RecolorRemaining = LiveCells.Count;
+        _recolorSurfIndex = 0;
+        _recolorVertIndex = 0;
+        _recolorAnyResampled = false;
+        _recolorPendingPack = false;
+    }
+
+    private static void AdjustRecolorAfterDirtySwap(int preservedDoneCount, bool preserveActiveCellProgress = false)
+    {
+        int clampedDone = Math.Clamp(preservedDoneCount, 0, LiveCells.Count);
+        RecolorTotal = LiveCells.Count;
+        RecolorRemaining = LiveCells.Count - clampedDone;
+        if (!preserveActiveCellProgress || RecolorRemaining <= 0)
+        {
+            _recolorSurfIndex = 0;
+            _recolorVertIndex = 0;
+            _recolorAnyResampled = false;
+            _recolorPendingPack = false;
+        }
+    }
+
+    /// <summary>Schedule recoloring for only the newly appended tail cells (e.g. when a background light bake
+    /// finished between a dirty-cell worker resampling colors and its main-thread commit).</summary>
+    private static void BeginRecolorTail(int tailCount)
+    {
+        int clamped = Math.Clamp(tailCount, 0, LiveCells.Count);
+        if (clamped <= 0)
+            return;
+        RecolorTotal = clamped;
+        RecolorRemaining = clamped;
+        _recolorSurfIndex = 0;
+        _recolorVertIndex = 0;
+        _recolorAnyResampled = false;
+        _recolorPendingPack = false;
+    }
+
+    /// <summary>Abort an in-progress legacy vertex recolor (e.g. when switching to Enhanced/q3map2 lighting).</summary>
+    public static void CancelRecolor()
+    {
+        RecolorRemaining = 0;
+        RecolorTotal = 0;
+        _recolorSurfIndex = 0;
+        _recolorVertIndex = 0;
+        _recolorAnyResampled = false;
+        _recolorPendingPack = false;
+    }
 
     /// <summary>
-    /// Recolour up to <paramref name="budget"/> surfaces, resampling the retained bake onto their vertices.
-    /// Called once a frame with a small budget so the cost is spread instead of landing as one hitch.
+    /// Recolour up to <paramref name="maxMillis"/> of work per frame, resampling the retained bake onto
+    /// vertices in budgeted slices so even dense mega-batched cells never cause a single-frame hitch.
     /// </summary>
     public static void RecolorStep(double maxMillis)
     {
@@ -927,31 +1685,90 @@ public static partial class VmapMapBuilder
         while (RecolorRemaining > 0 && Time.GetTicksUsec() < until)
         {
             int index = LiveCells.Count - RecolorRemaining;
-            RecolorRemaining--;
             if ((uint)index >= (uint)LiveCells.Count)
-                continue;
-            (_, ArrayMesh mesh, List<CellSurface> cells, List<Material> materials) = LiveCells[index];
-            if (!GodotObject.IsInstanceValid(mesh))
-                continue;
-
-            // A cell's mesh holds one surface per material, and surfaces are immutable — so the whole mesh
-            // is repacked together and its materials reattached in the order they were built.
-            bool anyResampled = false;
-            foreach (CellSurface cell in cells)
             {
-                if (cell.LightmapAtlasPage >= 0 || cell.Colors.Count == 0)
-                    continue;
-                cell.ResampleColors();
-                anyResampled = true;
+                CancelRecolor();
+                break;
             }
+            CellPart part = LiveCells[index].Part;
+            List<CellSurface> cells = part.Cells;
+            if (!part.IsValid)
+            {
+                RecolorRemaining--;
+                _recolorSurfIndex = 0;
+                _recolorVertIndex = 0;
+                _recolorAnyResampled = false;
+                _recolorPendingPack = false;
+                continue;
+            }
+
+            if (!_recolorPendingPack)
+            {
+                // Resample vertices in 2048-vertex slices so huge mega-batched cells stay inside maxMillis.
+                bool pausedMidCell = false;
+                while (_recolorSurfIndex < cells.Count)
+                {
+                    CellSurface cell = cells[_recolorSurfIndex];
+                    if (cell.LightmapAtlasPage >= 0 || cell.Colors.Count == 0)
+                    {
+                        _recolorSurfIndex++;
+                        _recolorVertIndex = 0;
+                        continue;
+                    }
+
+                    if (_recolorVertIndex == 0)
+                        cell.EnsureDeluxe();
+
+                    int vCount = cell.Positions.Count;
+                    while (_recolorVertIndex < vCount)
+                    {
+                        int sliceEnd = Math.Min(vCount, _recolorVertIndex + 2048);
+                        cell.ResampleColorsRange(_recolorVertIndex, sliceEnd);
+                        _recolorVertIndex = sliceEnd;
+                        _recolorAnyResampled = true;
+                        if (_recolorVertIndex < vCount && Time.GetTicksUsec() >= until)
+                        {
+                            pausedMidCell = true;
+                            break;
+                        }
+                    }
+                    if (pausedMidCell)
+                        break;
+
+                    _recolorSurfIndex++;
+                    _recolorVertIndex = 0;
+                    if (_recolorSurfIndex < cells.Count && Time.GetTicksUsec() >= until)
+                    {
+                        pausedMidCell = true;
+                        break;
+                    }
+                }
+
+                if (pausedMidCell)
+                    break;
+
+                if (_recolorAnyResampled && Time.GetTicksUsec() >= until)
+                {
+                    // Defer ClearSurfaces + GPU mesh upload to the next frame's budget so resampling and
+                    // uploading a dense mega-batched cell never stack into a single-frame spike.
+                    _recolorPendingPack = true;
+                    break;
+                }
+            }
+
+            RecolorRemaining--;
+            bool anyResampled = _recolorAnyResampled;
+            _recolorSurfIndex = 0;
+            _recolorVertIndex = 0;
+            _recolorAnyResampled = false;
+            _recolorPendingPack = false;
+
             if (!anyResampled)
                 continue;
 
-            mesh.ClearSurfaces();
+            part.Repack();
             foreach (CellSurface cell in cells)
-                cell.Pack(mesh);
-            for (int m = 0; m < materials.Count && m < mesh.GetSurfaceCount(); m++)
-                mesh.SurfaceSetMaterial(m, materials[m]);
+                cell.ReleaseTransientAfterRecolor();
         }
     }
 
@@ -972,6 +1789,9 @@ public static partial class VmapMapBuilder
     private static bool _enhancedLighting;
     private static bool _displayFill;
     private static VmapLightmapAtlas? _activeLightmapAtlas;
+
+    /// <summary>True when a baked per-face lightmap atlas is currently bound to the live editor world.</summary>
+    public static bool HasActiveLightmapAtlas => _activeLightmapAtlas is not null;
     private static readonly List<ImageTexture> _lightmapPages = new();
     private static readonly List<ImageTexture> _deluxemapPages = new();
     private static float _lightmapAtlasEncodeRange = EditorWorldShader.BakedColorRange;
@@ -1207,19 +2027,26 @@ public static partial class VmapMapBuilder
         try
         {
             Texture2D? tex = assets.ResolveLightmapDiffuse(shaderName).Texture ?? assets.LoadTexture(shaderName);
-            if (tex?.GetImage() is { } img)
+            if (AssetSystem.TryGetAverageColor(tex, out Color cpuAvg))
             {
-                if (img.IsCompressed())
-                    img.Decompress();
-                img.Resize(4, 4, Image.Interpolation.Bilinear);
-                float r = 0f, g = 0f, b = 0f;
-                for (int y = 0; y < 4; y++)
-                for (int x = 0; x < 4; x++)
+                result = cpuAvg;
+            }
+            else if (tex?.GetImage() is { } img)
+            {
+                using (img)
                 {
-                    Color px = img.GetPixel(x, y);
-                    r += px.R; g += px.G; b += px.B;
+                    if (img.IsCompressed())
+                        img.Decompress();
+                    img.Resize(4, 4, Image.Interpolation.Bilinear);
+                    float r = 0f, g = 0f, b = 0f;
+                    for (int y = 0; y < 4; y++)
+                    for (int x = 0; x < 4; x++)
+                    {
+                        Color px = img.GetPixel(x, y);
+                        r += px.R; g += px.G; b += px.B;
+                    }
+                    result = new Color(r / 16f, g / 16f, b / 16f);
                 }
-                result = new Color(r / 16f, g / 16f, b / 16f);
             }
         }
         catch (Exception)
@@ -1393,13 +2220,17 @@ public static partial class VmapMapBuilder
     // The editable world normally replaces the original shader with a lit
     // albedo. Doing this to a scorch mark or a scrolling glow paints an opaque
     // rectangle. These single-stage overlays composite over the lit surface.
-    private static Material? UnlitOverlay(AssetSystem assets, string name)
+    // A warpzone's rim is one too, though its shader does not say so.
+    private static Material? UnlitOverlay(AssetSystem assets, string name, bool rim = false)
     {
-        if (assets.GetShader(name) is not { Stages.Count: 1 } def || !def.SurfaceParms.Contains("trans")) return null;
+        if (assets.GetShader(name) is not { Stages.Count: 1 } def) return null;
         var stage = def.Stages[0];
+        // The one stage only adds light, so the surface can hide nothing: a light beam does not always say "trans".
+        bool beam = stage is { BlendSrc: BlendFactor.SrcAlpha or BlendFactor.One, BlendDst: BlendFactor.One } && !def.SurfaceParms.Contains("water");
+        if (!(rim || beam || def.SurfaceParms.Contains("trans"))) return null;
         if (stage is { BlendSrc: BlendFactor.One, BlendDst: BlendFactor.One, AnimMap: null } && !def.SurfaceParms.Contains("water") &&
             !string.IsNullOrEmpty(stage.MapTexture) && assets.LoadTexture(stage.MapTexture) is { } picture) return Additive(picture, def, stage);
-        if (!def.SurfaceParms.Contains("nolightmap")) return null;
+        if (!(rim || beam || def.SurfaceParms.Contains("nolightmap"))) return null;
         if (stage.BlendMode == BlendMode.Filter) return assets.ResolveMaterial(name);
         if (stage.BlendSrc != BlendFactor.SrcAlpha || stage.BlendDst != BlendFactor.One ||
             string.IsNullOrEmpty(stage.MapTexture) || stage.AnimMap != null ||
@@ -1448,9 +2279,14 @@ public static partial class VmapMapBuilder
         bool enhanced = Lit && _enhancedLighting;
         bool fill = _displayFill && !useLightmapAtlas && !EditorLightBake.Active;
         string key = (enhanced ? "enhanced:" : "") + ModePrefixFor(lightmapAtlasPage)
-            + (fill && extraPass ? "overlay:" : "") + shaderName;
+            + (extraPass ? "overlay:" : "") + shaderName;
         if (EditorMaterials.TryGetValue(key, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
+
+        // The compiled map's water shader needs the compiled map. Give liquids
+        // their own, in every lighting mode, instead of a still picture.
+        if (!extraPass && VmapLiquids.Material(assets, shaderName) is { } liquid)
+            return EditorMaterials[key] = liquid;
 
         // The legacy lit preview has the same unlit effect surfaces. Keep
         // offline compiler materials and the fullbright editor path separate.
@@ -1537,7 +2373,8 @@ public static partial class VmapMapBuilder
         }
 
         if (fill && !extraPass)
-            return EditorMaterials[key] = DisplayWorldMaterial(diffuse, albedo, SurfaceEmit(assets, shaderName));
+            return EditorMaterials[key] = DisplayWorldMaterial(diffuse, albedo, SurfaceEmit(assets, shaderName),
+                IsBareMetal(shaderName, diffuse.AlphaCutoff > 0));
 
         var mat = new StandardMaterial3D
         {
@@ -1612,18 +2449,37 @@ public static partial class VmapMapBuilder
         return mat;
     }
 
+    private static readonly StringName DecorMetalParam = "decor_metal";
+    private static readonly List<ShaderMaterial> BareMetal = new();
+    private static Vector3 _bareMetal;
+
+    // Leaves and signs are cut out too, and keep their own colours.
+    private static bool IsBareMetal(string name, bool cutout) => (cutout
+            ? new[] { "grate", "grill", "grid", "chainlink", "fence", "mesh" } : ["metal", "trim-", "/trim_", "pipe", "support"])
+        .Any(w => name.Contains(w, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The metal, in display values, of what the decoration leaves in place. Zero gives everything its own colours back.</summary>
+    internal static void StyleMetal(Vector3 metal)
+    {
+        _bareMetal = metal;
+        BareMetal.RemoveAll(m => !GodotObject.IsInstanceValid(m));
+        foreach (var m in BareMetal) m.SetShaderParameter(DecorMetalParam, metal);
+    }
+
     // NativeColour suppresses both ambient and directional light for lightmapped maps.
     // A runtime Enhanced import may exceed the on-load bake budget. Themed maps also
     // leave some of the source visible (grilles, jump pads and narrow recesses).
     // Give only these uncharted world faces a soft sky/ground fill in display space.
     // A scene-wide light would also relight players, baked skins and effects.
     private static ShaderMaterial DisplayWorldMaterial(AssetSystem.LightmapDiffuse diffuse,
-        Texture2D? albedo, float emit)
+        Texture2D? albedo, float emit, bool metal)
     {
         bool cutout = diffuse.AlphaCutoff > 0;
         string cull = cutout ? "cull_disabled" : "cull_back";
         string alpha = cutout ? "if (texel.a < alpha_cutoff) discard;"
             : diffuse.Translucent ? "ALPHA = texel.a;" : "";
+        // Metal the decoration leaves in place, a grate or a model, keeps its pattern and takes the metal of the style around it.
+        string restyle = metal ? $"if (decor_metal.r > 0.0) texel.rgb = decor_metal * ({(cutout ? "0.35" : "0.7")} + 1.9 * dot(texel.rgb, vec3(0.3, 0.59, 0.11)));" : "";
         // Textures already store display values. Sampling without source_color
         // avoids another gamma decode and a CPU readback of each source texture.
         var material = new ShaderMaterial { Shader = ShaderCompiler.SharedShader($$"""
@@ -1635,10 +2491,12 @@ public static partial class VmapMapBuilder
             uniform vec3 albedo_tint = vec3(1.0);
             uniform float alpha_cutoff = 0.0;
             uniform float glow_energy = 0.0;
+            uniform vec3 decor_metal = vec3(0.0);
             void fragment() {
                 vec2 uv = UV * uv_scale;
                 vec4 texel = texture(albedo_tex, uv);
                 {{alpha}}
+                {{restyle}}
                 vec3 n = mat3(INV_VIEW_MATRIX) * NORMAL;
                 float sky = clamp(0.5 + 0.48 * n.y + 0.15 * n.x - 0.13 * n.z, 0.0, 1.0);
                 vec3 fill = mix(vec3(0.38, 0.34, 0.31), vec3(0.77, 0.80, 0.84), sky);
@@ -1654,9 +2512,15 @@ public static partial class VmapMapBuilder
         if (diffuse.UvScale.X != 0 && diffuse.UvScale.Y != 0)
             material.SetShaderParameter(EditorWorldShader.UvScaleParam, diffuse.UvScale);
         if (cutout) material.SetShaderParameter(EditorWorldShader.AlphaCutoffParam, diffuse.AlphaCutoff);
+        if (metal)
+        {
+            material.SetShaderParameter(DecorMetalParam, _bareMetal);
+            BareMetal.RemoveAll(m => !GodotObject.IsInstanceValid(m));
+            BareMetal.Add(material);
+        }
         if (diffuse.Glow is not null || (emit > 0 && albedo is not null))
         {
-            material.SetShaderParameter(EditorWorldShader.GlowTexParam, diffuse.Glow ?? albedo);
+            material.SetShaderParameter(EditorWorldShader.GlowTexParam, (diffuse.Glow ?? albedo)!);
             material.SetShaderParameter(EditorWorldShader.GlowEnergyParam,
                 diffuse.Glow is not null ? 1.1f : Math.Clamp(emit / 1000, .3f, 1.5f));
         }
@@ -1756,10 +2620,451 @@ public static partial class VmapMapBuilder
         return name.Contains("surfacelight", StringComparison.OrdinalIgnoreCase) ? 400f : 0f;
     }
 
+    /// <summary>
+    /// Pre-build 1-triangle / 1-line warmup meshes for all editor world, lightmap-atlas, blend, display-fill,
+    /// and gizmo line shaders so switching into Enhanced Lighting, Lightmap Atlas, or Ortho Wireframe never
+    /// triggers synchronous mid-session Vulkan pipeline compiles (eliminating the 473ms Enhanced + 22ms Ortho hitches).
+    /// </summary>
+    public static List<Node3D> BuildEditorShaderWarmupInstances()
+    {
+        var list = new List<Node3D>(24);
+
+        // Double-wound 32x32 triangle pair (both CW and CCW) facing the warm camera (+Z) so EVERY cull_back
+        // and shadow-casting shader actually rasterizes front-facing pixels across the 32x32..64x64 warm
+        // viewports (a single 1x1 CCW triangle was back-face culled and sub-pixel, skipping PSO specialization!).
+        var triVerts = new Vector3[] { new(-16f, -16f, 0f), new(16f, -16f, 0f), new(-16f, 16f, 0f) };
+        var triNorms = new Vector3[] { Vector3.Back, Vector3.Back, Vector3.Back };
+        var triTans = new float[] { 1f, 0f, 0f, 1f, 1f, 0f, 0f, 1f, 1f, 0f, 0f, 1f };
+        var triUvs = new Vector2[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        var triColors = new Color[] { Colors.White, Colors.White, Colors.White };
+        var triCustom0 = new float[] { 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f };
+        var triCustom1 = new float[] { 0f, -1f, -1f, 0f, 0f, -1f, -1f, 0f, 0f, -1f, -1f, 0f };
+        var triIdx = new int[] { 0, 1, 2, 0, 2, 1 };
+
+        // 1. Baked vertex-lightmap format (Vertex, Normal, Tangent, UV, Color, Custom0) matching CellSurface.Pack
+        //    when hasColors == true.
+        var bakedTri = new ArrayMesh();
+        var bakedArr = new Godot.Collections.Array();
+        bakedArr.Resize((int)Mesh.ArrayType.Max);
+        bakedArr[(int)Mesh.ArrayType.Vertex] = triVerts;
+        bakedArr[(int)Mesh.ArrayType.Normal] = triNorms;
+        bakedArr[(int)Mesh.ArrayType.Tangent] = triTans;
+        bakedArr[(int)Mesh.ArrayType.TexUV] = triUvs;
+        bakedArr[(int)Mesh.ArrayType.Color] = triColors;
+        bakedArr[(int)Mesh.ArrayType.Custom0] = triCustom0;
+        bakedArr[(int)Mesh.ArrayType.Index] = triIdx;
+        bakedTri.AddSurfaceKept(
+            Mesh.PrimitiveType.Triangles,
+            bakedArr,
+            (Mesh.ArrayFormat)(((long)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+                | (long)Mesh.ArrayFormat.FormatCustom0));
+
+        // 1b. Mega-batched baked vertex-lightmap format (Vertex, Normal, Tangent, UV, Color, Custom0, Custom1).
+        var megaBakedTri = new ArrayMesh();
+        var megaBakedArr = new Godot.Collections.Array();
+        megaBakedArr.Resize((int)Mesh.ArrayType.Max);
+        megaBakedArr[(int)Mesh.ArrayType.Vertex] = triVerts;
+        megaBakedArr[(int)Mesh.ArrayType.Normal] = triNorms;
+        megaBakedArr[(int)Mesh.ArrayType.Tangent] = triTans;
+        megaBakedArr[(int)Mesh.ArrayType.TexUV] = triUvs;
+        megaBakedArr[(int)Mesh.ArrayType.Color] = triColors;
+        megaBakedArr[(int)Mesh.ArrayType.Custom0] = triCustom0;
+        megaBakedArr[(int)Mesh.ArrayType.Custom1] = triCustom1;
+        megaBakedArr[(int)Mesh.ArrayType.Index] = triIdx;
+        megaBakedTri.AddSurfaceKept(
+            Mesh.PrimitiveType.Triangles,
+            megaBakedArr,
+            (Mesh.ArrayFormat)(
+                ((long)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+                | (long)Mesh.ArrayFormat.FormatCustom0
+                | ((long)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+                | (long)Mesh.ArrayFormat.FormatCustom1));
+
+        // 2. Lightmap-atlas format (Vertex, Normal, Tangent, UV, UV2 — NO Color/Custom0!) matching CellSurface.Pack
+        //    when hasLightmapUvs == true (Enhanced Lighting + Lightmap Atlas mode). Godot Forward+ keys Vulkan
+        //    surface PSOs on exact vertex-attribute bitmask, so this format MUST be warmed separately!
+        var atlasTri = new ArrayMesh();
+        var atlasArr = new Godot.Collections.Array();
+        atlasArr.Resize((int)Mesh.ArrayType.Max);
+        atlasArr[(int)Mesh.ArrayType.Vertex] = triVerts;
+        atlasArr[(int)Mesh.ArrayType.Normal] = triNorms;
+        atlasArr[(int)Mesh.ArrayType.Tangent] = triTans;
+        atlasArr[(int)Mesh.ArrayType.TexUV] = triUvs;
+        atlasArr[(int)Mesh.ArrayType.TexUV2] = triUvs;
+        atlasArr[(int)Mesh.ArrayType.Index] = triIdx;
+        atlasTri.AddSurfaceKept(Mesh.PrimitiveType.Triangles, atlasArr);
+
+        // 2b. Mega-batched lightmap-atlas format (Vertex, Normal, Tangent, UV, UV2, Custom0, Custom1).
+        var megaAtlasTri = new ArrayMesh();
+        var megaAtlasArr = new Godot.Collections.Array();
+        megaAtlasArr.Resize((int)Mesh.ArrayType.Max);
+        megaAtlasArr[(int)Mesh.ArrayType.Vertex] = triVerts;
+        megaAtlasArr[(int)Mesh.ArrayType.Normal] = triNorms;
+        megaAtlasArr[(int)Mesh.ArrayType.Tangent] = triTans;
+        megaAtlasArr[(int)Mesh.ArrayType.TexUV] = triUvs;
+        megaAtlasArr[(int)Mesh.ArrayType.TexUV2] = triUvs;
+        megaAtlasArr[(int)Mesh.ArrayType.Custom0] = triCustom0;
+        megaAtlasArr[(int)Mesh.ArrayType.Custom1] = triCustom1;
+        megaAtlasArr[(int)Mesh.ArrayType.Index] = triIdx;
+        megaAtlasTri.AddSurfaceKept(
+            Mesh.PrimitiveType.Triangles,
+            megaAtlasArr,
+            (Mesh.ArrayFormat)(
+                ((long)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+                | (long)Mesh.ArrayFormat.FormatCustom0
+                | ((long)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+                | (long)Mesh.ArrayFormat.FormatCustom1));
+
+        // 3. Plain unbaked world format (Vertex, Normal, UV — NO Tangent/UV2/Color) matching CellSurface.Pack
+        //    for unlit/StandardMaterial3D/DisplayWorldMaterial fallback cells while Enhanced atlas is baking.
+        var plainTri = new ArrayMesh();
+        var plainArr = new Godot.Collections.Array();
+        plainArr.Resize((int)Mesh.ArrayType.Max);
+        plainArr[(int)Mesh.ArrayType.Vertex] = triVerts;
+        plainArr[(int)Mesh.ArrayType.Normal] = triNorms;
+        plainArr[(int)Mesh.ArrayType.TexUV] = triUvs;
+        plainArr[(int)Mesh.ArrayType.Index] = triIdx;
+        plainTri.AddSurfaceKept(Mesh.PrimitiveType.Triangles, plainArr);
+
+        // 3b. Plain unbaked world format WITH Tangents (Vertex, Normal, Tangent, UV) for StandardMaterial3D
+        //     lit fallback surfaces carrying a normal map or blend UVs.
+        var plainTanTri = new ArrayMesh();
+        var plainTanArr = new Godot.Collections.Array();
+        plainTanArr.Resize((int)Mesh.ArrayType.Max);
+        plainTanArr[(int)Mesh.ArrayType.Vertex] = triVerts;
+        plainTanArr[(int)Mesh.ArrayType.Normal] = triNorms;
+        plainTanArr[(int)Mesh.ArrayType.Tangent] = triTans;
+        plainTanArr[(int)Mesh.ArrayType.TexUV] = triUvs;
+        plainTanArr[(int)Mesh.ArrayType.Index] = triIdx;
+        plainTanTri.AddSurfaceKept(Mesh.PrimitiveType.Triangles, plainTanArr);
+
+        // 4. 1-line PRIMITIVE_LINES meshes for EditorGizmos overlay (vertex-colored) + ortho wireframe (uniform AlbedoColor).
+        //    MUST use AddSurfaceKept (no FlagCompressAttributes) to match EditorGizmos.RebuildWorldWireframe() and
+        //    EmitOverlaySurfaces() vertex layouts bit-for-bit, avoiding a synchronous SURFACE compile on first ortho toggle.
+        var lineMesh = new ArrayMesh();
+        var lineArr = new Godot.Collections.Array();
+        lineArr.Resize((int)Mesh.ArrayType.Max);
+        lineArr[(int)Mesh.ArrayType.Vertex] = new Vector3[] { Vector3.Zero, Vector3.Right };
+        lineArr[(int)Mesh.ArrayType.Color] = new Color[] { Colors.White, Colors.White };
+        lineMesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, lineArr);
+
+        var wireLineMesh = new ArrayMesh();
+        var wireLineArr = new Godot.Collections.Array();
+        wireLineArr.Resize((int)Mesh.ArrayType.Max);
+        wireLineArr[(int)Mesh.ArrayType.Vertex] = new Vector3[] { Vector3.Zero, Vector3.Right };
+        wireLineMesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, wireLineArr);
+
+        void AddMesh(string name, ArrayMesh mesh, Material mat, bool doubleSidedShadow = true, uint layers = 1u) => list.Add(new MeshInstance3D
+        {
+            Name = name,
+            Mesh = mesh,
+            MaterialOverride = mat,
+            Layers = layers,
+            // Match VmapCell_*'s DoubleSided shadow casting so shadow-pass PSOs are warmed too.
+            CastShadow = doubleSidedShadow
+                ? GeometryInstance3D.ShadowCastingSetting.DoubleSided
+                : GeometryInstance3D.ShadowCastingSetting.Off,
+        });
+
+        // Baked vertex world shader + mega-batch + all overlay blend modes (DoubleSided and Off shadow states).
+        var bakedMat = new ShaderMaterial { Shader = EditorWorldShader.Instance };
+        bakedMat.SetShaderParameter(EditorWorldShader.NormalStrengthParam, 1f);
+        AddMesh("WarmEditorBakedWorld", bakedTri, bakedMat);
+        AddMesh("WarmEditorBakedWorldNoShad", bakedTri, bakedMat, false);
+        AddMesh("WarmEditorMegaBaked", megaBakedTri, new ShaderMaterial { Shader = EditorWorldShader.MegaBatchInstance });
+        AddMesh("WarmEditorMegaBakedNoShad", megaBakedTri, new ShaderMaterial { Shader = EditorWorldShader.MegaBatchInstance }, false);
+        AddMesh("WarmEditorMegaBakedMasked", megaBakedTri, new ShaderMaterial { Shader = EditorWorldShader.MegaBatchMaskedInstance });
+        AddMesh("WarmEditorMegaBakedMaskedNoShad", megaBakedTri, new ShaderMaterial { Shader = EditorWorldShader.MegaBatchMaskedInstance }, false);
+        AddMesh("WarmEditorBakedOverlayMix", bakedTri, new ShaderMaterial { Shader = EditorWorldShader.OverlayInstance(VmapBlend.Alpha) }, false);
+        AddMesh("WarmEditorBakedOverlayAdd", bakedTri, new ShaderMaterial { Shader = EditorWorldShader.OverlayInstance(VmapBlend.Add) }, false);
+        AddMesh("WarmEditorBakedOverlayMul", bakedTri, new ShaderMaterial { Shader = EditorWorldShader.OverlayInstance(VmapBlend.Multiply) }, false);
+
+        // Lightmap atlas world shader + mega-batch atlas shaders (Enhanced Lighting + Lightmap Atlas mode).
+        var warmTex = ImageTexture.CreateFromImage(Image.CreateEmpty(2, 2, false, Image.Format.Rgba8));
+        for (int m = 0; m < 2; m++)
+        {
+            var atlasMat = new ShaderMaterial { Shader = EditorWorldShader.LightmapAtlasInstance };
+            atlasMat.SetShaderParameter(EditorWorldShader.AlbedoTexParam, warmTex);
+            atlasMat.SetShaderParameter(EditorWorldShader.NormalTexParam, warmTex);
+            atlasMat.SetShaderParameter(EditorWorldShader.GlowTexParam, warmTex);
+            atlasMat.SetShaderParameter(EditorWorldShader.LightmapTexParam, warmTex);
+            atlasMat.SetShaderParameter(EditorWorldShader.DeluxemapTexParam, warmTex);
+            atlasMat.SetShaderParameter(EditorWorldShader.HasDeluxemapParam, m == 0);
+            atlasMat.SetShaderParameter(MapLightingParam, m == 0);
+            atlasMat.SetShaderParameter(EditorWorldShader.NormalStrengthParam, m == 0 ? 1f : 0f);
+            AddMesh($"WarmEditorAtlasWorld_{m}", atlasTri, atlasMat);
+            AddMesh($"WarmEditorAtlasWorldNoShad_{m}", atlasTri, atlasMat, false);
+
+            foreach (bool masked in new[] { false, true })
+            {
+                var megaAtlasMat = new ShaderMaterial
+                {
+                    Shader = masked ? EditorWorldShader.MegaBatchAtlasMaskedInstance : EditorWorldShader.MegaBatchAtlasInstance,
+                };
+                megaAtlasMat.SetShaderParameter("albedo_arr", EditorWorldMegaBatch.DummyBlackArray);
+                megaAtlasMat.SetShaderParameter("normal_arr", EditorWorldMegaBatch.DummyNormalArray);
+                megaAtlasMat.SetShaderParameter("glow_arr", EditorWorldMegaBatch.DummyBlackArray);
+                megaAtlasMat.SetShaderParameter(EditorWorldShader.LightmapTexParam, warmTex);
+                megaAtlasMat.SetShaderParameter(EditorWorldShader.DeluxemapTexParam, warmTex);
+                megaAtlasMat.SetShaderParameter(EditorWorldShader.HasDeluxemapParam, m == 0);
+                megaAtlasMat.SetShaderParameter(MapLightingParam, m == 0);
+                AddMesh($"WarmEditorMegaAtlas_{(masked ? "M" : "O")}_{m}", megaAtlasTri, megaAtlasMat);
+                AddMesh($"WarmEditorMegaAtlasNoShad_{(masked ? "M" : "O")}_{m}", megaAtlasTri, megaAtlasMat, false);
+            }
+        }
+        AddMesh("WarmEditorAtlasOverlayMix", atlasTri, new ShaderMaterial { Shader = EditorWorldShader.LightmapAtlasOverlayInstance(VmapBlend.Alpha) }, false);
+        AddMesh("WarmEditorAtlasOverlayAdd", atlasTri, new ShaderMaterial { Shader = EditorWorldShader.LightmapAtlasOverlayInstance(VmapBlend.Add) }, false);
+        AddMesh("WarmEditorAtlasOverlayMul", atlasTri, new ShaderMaterial { Shader = EditorWorldShader.LightmapAtlasOverlayInstance(VmapBlend.Multiply) }, false);
+
+        // Blend-map overlay shaders.
+        AddMesh("WarmEditorBlendBaked", bakedTri, new ShaderMaterial { Shader = EditorBlendShader.BakedInstance(VmapBlend.Vertex) }, false);
+        AddMesh("WarmEditorBlendAtlas", atlasTri, new ShaderMaterial { Shader = EditorBlendShader.LightmapAtlasInstance(VmapBlend.Vertex) }, false);
+        AddMesh("WarmEditorBlendLit", atlasTri, new ShaderMaterial { Shader = EditorBlendShader.LitInstance(VmapBlend.Vertex) }, false);
+
+        // Display-space world fill shader variants (opaque, cutout, translucent) used while Enhanced atlas builds,
+        // plus common UnlitOverlay additive/env shader variants on plainTri + atlasTri so swapping into Enhanced
+        // fallback or atlas compiles zero synchronous SURFACE pipelines.
+        ShaderMaterial displayOpaque = DisplayWorldMaterial(default, null, 0f, metal: false);
+        ShaderMaterial displayMetal = DisplayWorldMaterial(default, null, 0f, metal: true);
+        ShaderMaterial displayCutout = DisplayWorldMaterial(new AssetSystem.LightmapDiffuse { AlphaCutoff = 0.5f }, null, 0f, metal: false);
+        ShaderMaterial displayCutoutMetal = DisplayWorldMaterial(new AssetSystem.LightmapDiffuse { AlphaCutoff = 0.5f }, null, 0f, metal: true);
+        ShaderMaterial displayTrans = DisplayWorldMaterial(new AssetSystem.LightmapDiffuse { Translucent = true }, null, 0f, metal: false);
+        AddMesh("WarmEditorDisplayFillOpaque", plainTri, displayOpaque);
+        AddMesh("WarmEditorDisplayFillOpaqueNoShad", plainTri, displayOpaque, false);
+        AddMesh("WarmEditorDisplayFillMetal", plainTri, displayMetal);
+        AddMesh("WarmEditorDisplayFillCutout", plainTri, displayCutout);
+        AddMesh("WarmEditorDisplayFillCutoutNoShad", plainTri, displayCutout, false);
+        AddMesh("WarmEditorDisplayFillCutoutMetal", plainTri, displayCutoutMetal);
+        AddMesh("WarmEditorDisplayFillTrans", plainTri, displayTrans, false);
+        foreach (string cullMode in new[] { "cull_back", "cull_disabled" })
+        {
+            var addFlat = new ShaderMaterial
+            {
+                Shader = ShaderCompiler.SharedShader(
+                    $"shader_type spatial;\nrender_mode unshaded, blend_add, depth_draw_never, {cullMode};\n"
+                    + "uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;\n"
+                    + "void fragment() {\n    vec2 uv = UV;\n    ALBEDO = texture(albedo_tex, uv).rgb;\n}\n"),
+            };
+            var addEnv = new ShaderMaterial
+            {
+                Shader = ShaderCompiler.SharedShader(
+                    $"shader_type spatial;\nrender_mode unshaded, blend_add, depth_draw_never, {cullMode};\n"
+                    + "uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;\n"
+                    + "void fragment() {\n    vec3 away = (INV_VIEW_MATRIX * vec4(reflect(-VIEW, NORMAL), 0.0)).xyz;\n"
+                    + "    vec2 uv = 0.5 - 0.5 * away.zy;\n    ALBEDO = texture(albedo_tex, uv).rgb;\n}\n"),
+            };
+            var addAlpha = new ShaderMaterial
+            {
+                Shader = ShaderCompiler.SharedShader(
+                    $"shader_type spatial;\nrender_mode unshaded, blend_add, depth_draw_never, {cullMode};\n"
+                    + "uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;\n"
+                    + "void fragment() {\n    vec2 uv = UV;\n    vec4 texel = texture(albedo_tex, uv);\n    ALBEDO = texel.rgb;\n    ALPHA = texel.a;\n}\n"),
+            };
+            AddMesh($"WarmUnlitAddPlain_{cullMode}", plainTri, addFlat, false);
+            AddMesh($"WarmUnlitAddAtlas_{cullMode}", atlasTri, addFlat, false);
+            AddMesh($"WarmUnlitEnvPlain_{cullMode}", plainTri, addEnv, false);
+            AddMesh($"WarmUnlitEnvAtlas_{cullMode}", atlasTri, addEnv, false);
+            AddMesh($"WarmUnlitAlphaPlain_{cullMode}", plainTri, addAlpha, false);
+            AddMesh($"WarmUnlitAlphaAtlas_{cullMode}", atlasTri, addAlpha, false);
+        }
+
+        // StandardMaterial3D unshaded / per-pixel / normal / emission / alpha-scissor / translucent editor
+        // fallback surfaces on plainTri (+ plainTanTri / atlasTri) matching EditorMaterial()'s EXACT
+        // TextureFilter = LinearWithMipmapsAnisotropic shader key (Godot keys StandardMaterial3D shader
+        // variants on TextureFilter — omitting it invalidated all warmup variants!).
+        var dummyTex = warmTex;
+        const BaseMaterial3D.TextureFilterEnum aniso = BaseMaterial3D.TextureFilterEnum.LinearWithMipmapsAnisotropic;
+        var stdUnshadedNoTex = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Roughness = 0.9f, TextureFilter = aniso, AlbedoColor = new Color(0.55f, 0.55f, 0.58f) };
+        var stdLitNoTex = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoColor = new Color(0.55f, 0.55f, 0.58f) };
+        var stdUnshaded = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex };
+        var stdUnshadedUv = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Uv1Scale = new Vector3(2f, 2f, 1f) };
+        var stdLit = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex };
+        var stdLitUv = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Uv1Scale = new Vector3(2f, 2f, 1f) };
+        var stdLitEmit = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, EmissionEnabled = true, EmissionTexture = dummyTex, EmissionOperator = BaseMaterial3D.EmissionOperatorEnum.Multiply };
+        var stdLitUvEmit = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Uv1Scale = new Vector3(2f, 2f, 1f), EmissionEnabled = true, EmissionTexture = dummyTex, EmissionOperator = BaseMaterial3D.EmissionOperatorEnum.Multiply };
+        var stdLitNorm = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, NormalEnabled = true, NormalTexture = dummyTex };
+        var stdLitNormEmit = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, NormalEnabled = true, NormalTexture = dummyTex, EmissionEnabled = true, EmissionTexture = dummyTex, EmissionOperator = BaseMaterial3D.EmissionOperatorEnum.Multiply };
+        var stdLitCutout = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor, AlphaScissorThreshold = 0.5f, CullMode = BaseMaterial3D.CullModeEnum.Disabled };
+        var stdLitCutoutEmit = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor, AlphaScissorThreshold = 0.5f, CullMode = BaseMaterial3D.CullModeEnum.Disabled, EmissionEnabled = true, EmissionTexture = dummyTex, EmissionOperator = BaseMaterial3D.EmissionOperatorEnum.Multiply };
+        var stdLitAlpha = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Transparency = BaseMaterial3D.TransparencyEnum.Alpha };
+        var stdLitAlphaEmit = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.PerPixel, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Transparency = BaseMaterial3D.TransparencyEnum.Alpha, EmissionEnabled = true, EmissionTexture = dummyTex, EmissionOperator = BaseMaterial3D.EmissionOperatorEnum.Multiply };
+        var stdCutout = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor, AlphaScissorThreshold = 0.5f, CullMode = BaseMaterial3D.CullModeEnum.Disabled };
+        var stdAlpha = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Roughness = 0.9f, TextureFilter = aniso, AlbedoTexture = dummyTex, Transparency = BaseMaterial3D.TransparencyEnum.Alpha };
+
+        AddMesh("WarmEditorStdUnshadedNoTex", plainTri, stdUnshadedNoTex);
+        AddMesh("WarmEditorStdLitNoTex", plainTri, stdLitNoTex);
+        AddMesh("WarmEditorStdLitNoTexNoShad", plainTri, stdLitNoTex, false);
+        AddMesh("WarmEditorStdUnshaded", plainTri, stdUnshaded);
+        AddMesh("WarmEditorStdUnshadedUv", plainTri, stdUnshadedUv);
+        AddMesh("WarmEditorStdLit", plainTri, stdLit);
+        AddMesh("WarmEditorStdLitAtlas", atlasTri, stdLit);
+        AddMesh("WarmEditorStdLitNoShad", plainTri, stdLit, false);
+        AddMesh("WarmEditorStdLitUv", plainTri, stdLitUv);
+        AddMesh("WarmEditorStdLitEmit", plainTri, stdLitEmit);
+        AddMesh("WarmEditorStdLitEmitAtlas", atlasTri, stdLitEmit);
+        AddMesh("WarmEditorStdLitUvEmit", plainTri, stdLitUvEmit);
+        AddMesh("WarmEditorStdLitNorm", plainTanTri, stdLitNorm);
+        AddMesh("WarmEditorStdLitNormEmit", plainTanTri, stdLitNormEmit);
+        AddMesh("WarmEditorStdLitCutout", plainTri, stdLitCutout);
+        AddMesh("WarmEditorStdLitCutoutEmit", plainTri, stdLitCutoutEmit);
+        AddMesh("WarmEditorStdLitAlpha", plainTri, stdLitAlpha);
+        AddMesh("WarmEditorStdLitAlphaNoShad", plainTri, stdLitAlpha, false);
+        AddMesh("WarmEditorStdLitAlphaEmit", plainTri, stdLitAlphaEmit);
+        AddMesh("WarmEditorStdCutout", plainTri, stdCutout);
+        AddMesh("WarmEditorStdAlpha", plainTri, stdAlpha);
+        AddMesh("WarmEditorStdAlphaNoShad", plainTri, stdAlpha, false);
+
+        // Gizmo overlay (NoDepthTest, vertex colors) and ortho wireframe (DepthTest, uniform AlbedoColor).
+        list.Add(new MeshInstance3D
+        {
+            Name = "WarmEditorLineOverlay",
+            Mesh = lineMesh,
+            MaterialOverride = EditorGizmos.LineMaterial(depthTest: false),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        });
+        var wireWarmMat = EditorGizmos.LineMaterial(depthTest: true);
+        wireWarmMat.VertexColorUseAsAlbedo = false;
+        list.Add(new MeshInstance3D
+        {
+            Name = "WarmEditorLineWireframe",
+            Mesh = wireLineMesh,
+            MaterialOverride = wireWarmMat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        });
+
+        return list;
+    }
+
+    /// <summary>Warm the current document's exact map-specific <see cref="UnlitOverlay"/> shaders (including
+    /// any per-shader <c>tcMod</c> scroll/turb/scale GLSL) and non-mega <see cref="StandardMaterial3D"/>
+    /// feature variants on both <c>plainTri</c> and <c>atlasTri</c> so switching into Enhanced Lighting
+    /// fallback or Lightmap Atlas compiles zero mid-session SURFACE pipelines.</summary>
+    public static List<Node3D> BuildEditorDocumentOverlayWarmups(VmapDocument doc, AssetSystem assets)
+    {
+        var list = new List<Node3D>();
+        var matNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int b = 0; b < doc.Brushes.Count; b++)
+        {
+            var faces = doc.Brushes[b].Faces;
+            for (int f = 0; f < faces.Count; f++)
+                if (!string.IsNullOrEmpty(faces[f].Material))
+                    matNames.Add(faces[f].Material);
+        }
+        for (int p = 0; p < doc.Patches.Count; p++)
+            if (!string.IsNullOrEmpty(doc.Patches[p].Material))
+                matNames.Add(doc.Patches[p].Material);
+        if (matNames.Count == 0)
+            return list;
+
+        var seenShaders = new HashSet<ulong>();
+        var seenStdKeys = new HashSet<int>();
+        ArrayMesh? plainTri = null, atlasTri = null;
+        void EnsureTris()
+        {
+            if (plainTri is not null)
+                return;
+            var triVerts = new Vector3[] { new(-16f, -16f, 0f), new(16f, -16f, 0f), new(-16f, 16f, 0f) };
+            var triNorms = new Vector3[] { Vector3.Back, Vector3.Back, Vector3.Back };
+            var triTans = new float[] { 1f, 0f, 0f, 1f, 1f, 0f, 0f, 1f, 1f, 0f, 0f, 1f };
+            var triUvs = new Vector2[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+            var triIdx = new int[] { 0, 1, 2, 0, 2, 1 };
+
+            plainTri = new ArrayMesh();
+            var pArr = new Godot.Collections.Array();
+            pArr.Resize((int)Mesh.ArrayType.Max);
+            pArr[(int)Mesh.ArrayType.Vertex] = triVerts;
+            pArr[(int)Mesh.ArrayType.Normal] = triNorms;
+            pArr[(int)Mesh.ArrayType.TexUV] = triUvs;
+            pArr[(int)Mesh.ArrayType.Index] = triIdx;
+            plainTri.AddSurfaceKept(Mesh.PrimitiveType.Triangles, pArr);
+
+            atlasTri = new ArrayMesh();
+            var aArr = new Godot.Collections.Array();
+            aArr.Resize((int)Mesh.ArrayType.Max);
+            aArr[(int)Mesh.ArrayType.Vertex] = triVerts;
+            aArr[(int)Mesh.ArrayType.Normal] = triNorms;
+            aArr[(int)Mesh.ArrayType.Tangent] = triTans;
+            aArr[(int)Mesh.ArrayType.TexUV] = triUvs;
+            aArr[(int)Mesh.ArrayType.TexUV2] = triUvs;
+            aArr[(int)Mesh.ArrayType.Index] = triIdx;
+            atlasTri.AddSurfaceKept(Mesh.PrimitiveType.Triangles, aArr);
+        }
+
+        foreach (string name in matNames)
+        {
+            if (UnlitOverlay(assets, name) is { } mat)
+            {
+                ulong sid = mat is ShaderMaterial sm && sm.Shader is not null ? sm.Shader.GetInstanceId() : mat.GetInstanceId();
+                if (seenShaders.Add(sid))
+                {
+                    EnsureTris();
+                    int idx = seenShaders.Count;
+                    list.Add(new MeshInstance3D { Name = $"WarmDocOverlayPlain_{idx}", Mesh = plainTri!, MaterialOverride = mat, CastShadow = GeometryInstance3D.ShadowCastingSetting.DoubleSided });
+                    list.Add(new MeshInstance3D { Name = $"WarmDocOverlayPlainOff_{idx}", Mesh = plainTri!, MaterialOverride = mat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+                    list.Add(new MeshInstance3D { Name = $"WarmDocOverlayAtlas_{idx}", Mesh = atlasTri!, MaterialOverride = mat, CastShadow = GeometryInstance3D.ShadowCastingSetting.DoubleSided });
+                    list.Add(new MeshInstance3D { Name = $"WarmDocOverlayAtlasOff_{idx}", Mesh = atlasTri!, MaterialOverride = mat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+                }
+                continue;
+            }
+
+            AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(name);
+            Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(name);
+            bool hasUvScale = diffuse.UvScale.X != 0f && diffuse.UvScale.Y != 0f
+                && (MathF.Abs(diffuse.UvScale.X - 1f) > 1e-4f || MathF.Abs(diffuse.UvScale.Y - 1f) > 1e-4f);
+            bool cutout = diffuse.AlphaCutoff > 0f;
+            bool trans = !cutout && diffuse.Translucent;
+            bool hasEmit = diffuse.Glow is not null || (SurfaceEmit(assets, name) > 0f && albedo is not null);
+            bool hasAlb = albedo is not null;
+
+            for (int litPass = 0; litPass < 2; litPass++)
+            {
+                bool lit = litPass == 1;
+                int fkey = (lit ? 1 : 0) | (hasAlb ? 2 : 0) | (hasUvScale ? 4 : 0)
+                    | (cutout ? 8 : 0) | (trans ? 16 : 0) | ((lit && hasEmit) ? 32 : 0);
+                if (!seenStdKeys.Add(fkey))
+                    continue;
+                EnsureTris();
+                var std = new StandardMaterial3D
+                {
+                    ShadingMode = lit ? BaseMaterial3D.ShadingModeEnum.PerPixel : BaseMaterial3D.ShadingModeEnum.Unshaded,
+                    Roughness = 0.9f,
+                    Metallic = 0f,
+                    AlbedoTexture = albedo,
+                    TextureFilter = BaseMaterial3D.TextureFilterEnum.LinearWithMipmapsAnisotropic,
+                    AlbedoColor = albedo is null ? new Color(0.55f, 0.55f, 0.58f) : Colors.White,
+                    CullMode = cutout ? BaseMaterial3D.CullModeEnum.Disabled : BaseMaterial3D.CullModeEnum.Back,
+                };
+                if (hasUvScale)
+                    std.Uv1Scale = new Vector3(diffuse.UvScale.X, diffuse.UvScale.Y, 1f);
+                if (cutout)
+                {
+                    std.Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor;
+                    std.AlphaScissorThreshold = diffuse.AlphaCutoff;
+                }
+                else if (trans)
+                {
+                    std.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
+                }
+                if (lit && hasEmit)
+                {
+                    std.EmissionEnabled = true;
+                    std.Emission = Colors.White;
+                    std.EmissionTexture = diffuse.Glow ?? albedo;
+                    std.EmissionOperator = BaseMaterial3D.EmissionOperatorEnum.Multiply;
+                    std.EmissionEnergyMultiplier = 1.1f;
+                }
+                list.Add(new MeshInstance3D { Name = $"WarmDocStdPlain_{fkey}", Mesh = plainTri!, MaterialOverride = std, CastShadow = GeometryInstance3D.ShadowCastingSetting.DoubleSided });
+                list.Add(new MeshInstance3D { Name = $"WarmDocStdAtlas_{fkey}", Mesh = atlasTri!, MaterialOverride = std, CastShadow = GeometryInstance3D.ShadowCastingSetting.DoubleSided });
+            }
+        }
+        return list;
+    }
+
     /// <summary>Drop cached materials and live blend/lightmap atlas textures (called when a session closes so textures are not pinned forever).</summary>
     public static void ClearMaterialCache()
     {
         EditorMaterials.Clear();
+        EditorWorldMegaBatch.ClearPlanCache();
         _blendPages.Clear();
         _blendAtlas = null;
         _blendScratch = null;
@@ -1778,6 +3083,7 @@ public static partial class VmapMapBuilder
     private sealed class CellSurface
     {
         private readonly Dictionary<int, int> _remap = new();
+        private VmapSurface? _mapSource;
 
         public CellSurface(
             string material, string stackKey, IReadOnlyList<VmapFaceLayer> extraLayers,
@@ -1803,6 +3109,11 @@ public static partial class VmapMapBuilder
         public List<Color> Colors { get; } = new();
         public List<int> Indices { get; } = new();
 
+        /// <summary>The face each run of vertices came from, as in <see cref="VmapSurface.Sources"/>.</summary>
+        public List<(int FirstVertex, int BrushId, int FaceIndex)> Sources { get; } = new();
+
+        public (int BrushId, int FaceIndex) SourceOf(int vertex) => VmapSurface.SourceOf(Sources, vertex);
+
         public void AddTriangle(VmapSurface source, int i0, int i1, int i2)
         {
             Indices.Add(Map(source, i0));
@@ -1822,16 +3133,168 @@ public static partial class VmapMapBuilder
         // and one vertex for all of them is what keeps a large map's build time and memory in hand.
         private readonly Dictionary<(int, int, int, int, int, int, int), int> _cut = new();
         private VmapSurface? _cutSource;
+        private (int BrushId, int FaceIndex) _cutFace;
         private bool _cutMirrored;
 
-        /// <summary>Begin a source triangle: its cut corners are shared with earlier triangles of the same surface,
-        /// but never across a mirrored texture, where one tangent cannot serve both sides.</summary>
-        public void BeginCut(VmapSurface source, bool mirrored)
+        /// <summary>Begin the source triangle at <paramref name="vertex"/>: its cut corners are shared with earlier
+        /// triangles of the same face, but never across a mirrored texture, where one tangent cannot serve both sides.
+        /// </summary>
+        public void BeginCut(VmapSurface source, int vertex, bool mirrored)
         {
-            if (!ReferenceEquals(source, _cutSource))
+            (int BrushId, int FaceIndex) face = source.SourceOf(vertex);
+            if (!ReferenceEquals(source, _cutSource) || face != _cutFace)
                 _cut.Clear();
             _cutSource = source;
+            _cutFace = face;
             _cutMirrored = mirrored;
+            MarkSource(face);
+        }
+
+        /// <summary>Vertices added from here on belong to <paramref name="face"/>.</summary>
+        private void MarkSource((int BrushId, int FaceIndex) face)
+        {
+            if (Sources.Count > 0 && (Sources[^1].BrushId, Sources[^1].FaceIndex) == face)
+                return;
+            if (Sources.Count > 0 && Sources[^1].FirstVertex == Positions.Count)
+                Sources.RemoveAt(Sources.Count - 1);
+            Sources.Add((Positions.Count, face.BrushId, face.FaceIndex));
+        }
+
+        /// <summary>Release the baked-cut vertex deduplication dictionary immediately after cutting a cell so
+        /// dense maps do not keep hundreds of cut dictionaries alive concurrently across Parallel.For.</summary>
+        public void ClearCutTable()
+        {
+            _cut.Clear();
+            _cut.TrimExcess();
+            _cutSource = null;
+        }
+
+        /// <summary>Drop retained vertex tangents when no deferred bake, pending bake result, or recolor needs them.</summary>
+        public void ReleaseTangentsIfIdle()
+        {
+            if (LightmapAtlasPage < 0 && !EditorLightBake.Deferred && !EditorLightBake.BakeBusy)
+                _tangents = null;
+        }
+
+        /// <summary>Drop bake-only shading arrays once post-bake recolouring finishes on this cell.</summary>
+        public void ReleaseTransientAfterRecolor()
+        {
+            if (ShadeNormals.Count > 0) { ShadeNormals.Clear(); ShadeNormals.TrimExcess(); }
+            if (Dirt.Count > 0) { Dirt.Clear(); Dirt.TrimExcess(); }
+            if (PerVertexAlbedos is not null) { PerVertexAlbedos.Clear(); PerVertexAlbedos = null; }
+            if (LightmapAtlasPage < 0 && !EditorLightBake.BakeBusy)
+                _tangents = null;
+        }
+
+        public ShaderMaterial? MegaBucketMaterial;
+        public List<float>? MegaCustom1;
+        public List<float>? MegaAlphaCutoffs;
+        public List<float>? MegaTangents;
+        public List<Color>? PerVertexAlbedos;
+
+        public void AppendFromForMegaBatch(CellSurface src, EditorWorldMegaBatch.Slot slot, bool retainPerVertexAlbedo)
+        {
+            int vBase = Positions.Count;
+            int vCount = src.Positions.Count;
+            if (vCount == 0 || src.Indices.Count == 0)
+                return;
+
+            if (src.Sources.Count > 0)
+            {
+                Sources.EnsureCapacity(Sources.Count + src.Sources.Count);
+                for (int i = 0; i < src.Sources.Count; i++)
+                {
+                    var s = src.Sources[i];
+                    Sources.Add((s.FirstVertex + vBase, s.BrushId, s.FaceIndex));
+                }
+            }
+            else if (Sources.Count > 0)
+            {
+                Sources.Add((vBase, 0, -1));
+            }
+
+            Positions.AddRange(src.Positions);
+            Normals.AddRange(src.Normals);
+            Vector2 uvScale = slot.UvScale;
+            if (uvScale == Vector2.One)
+            {
+                Uvs.AddRange(src.Uvs);
+            }
+            else
+            {
+                Uvs.EnsureCapacity(Uvs.Count + vCount);
+                for (int i = 0; i < vCount; i++)
+                    Uvs.Add(src.Uvs[i] * uvScale);
+            }
+            if (src.LightmapUvs.Count == vCount)
+                LightmapUvs.AddRange(src.LightmapUvs);
+            if (src.Colors.Count > 0)
+                Colors.AddRange(src.Colors);
+
+            // Preserve ShadeNormals aligned across merged surfaces when any contributor has smoothed normals.
+            if (src.ShadeNormals.Count == vCount || ShadeNormals.Count > 0)
+            {
+                if (ShadeNormals.Count < vBase)
+                {
+                    ShadeNormals.EnsureCapacity(vBase + vCount);
+                    for (int i = ShadeNormals.Count; i < vBase; i++)
+                        ShadeNormals.Add(Coords.ToQuake(Normals[i]));
+                }
+                if (src.ShadeNormals.Count == vCount)
+                {
+                    ShadeNormals.AddRange(src.ShadeNormals);
+                }
+                else
+                {
+                    for (int i = 0; i < vCount; i++)
+                        ShadeNormals.Add(Coords.ToQuake(src.Normals[i]));
+                }
+            }
+
+            if (LightmapAtlasPage < 0)
+            {
+                src.EnsureDeluxe();
+                Deluxe.AddRange(src.Deluxe);
+            }
+
+            float[] srcTan = src._tangents ?? src.BuildTangents();
+            src._tangents = null;
+            MegaTangents!.AddRange(srcTan);
+
+            List<float> c1 = MegaCustom1!;
+            List<float> cuts = MegaAlphaCutoffs!;
+            float lA = slot.AlbedoLayer, lN = slot.NormalLayer, lGw = slot.GlowLayer, gE = slot.GlowEnergy;
+            float cutoff = slot.AlphaCutoff;
+            c1.EnsureCapacity(c1.Count + vCount * 4);
+            cuts.EnsureCapacity(cuts.Count + vCount);
+            for (int i = 0; i < vCount; i++)
+            {
+                c1.Add(lA); c1.Add(lN); c1.Add(lGw); c1.Add(gE);
+                cuts.Add(cutoff);
+            }
+
+            if (retainPerVertexAlbedo && PerVertexAlbedos is { } albList)
+            {
+                Color avg = src.AlbedoAverage;
+                albList.EnsureCapacity(albList.Count + vCount);
+                for (int i = 0; i < vCount; i++)
+                    albList.Add(avg);
+            }
+
+            Indices.EnsureCapacity(Indices.Count + src.Indices.Count);
+            for (int i = 0; i < src.Indices.Count; i++)
+                Indices.Add(vBase + src.Indices[i]);
+
+            // Release source lists immediately so folding large maps (e.g. catharsis) does not keep 2x
+            // vertex data live simultaneously across all cells before Trim()/GC.
+            src.Positions.Clear(); src.Positions.TrimExcess();
+            src.Normals.Clear(); src.Normals.TrimExcess();
+            src.Uvs.Clear(); src.Uvs.TrimExcess();
+            src.Colors.Clear(); src.Colors.TrimExcess();
+            src.Indices.Clear(); src.Indices.TrimExcess();
+            src.ShadeNormals.Clear(); src.ShadeNormals.TrimExcess();
+            src.Deluxe.Clear(); src.Deluxe.TrimExcess();
+            src.Dirt.Clear(); src.Dirt.TrimExcess();
         }
 
         /// <summary>Forget the build's lookup tables and spare list capacity: the cell lives as long as the world.</summary>
@@ -1839,8 +3302,11 @@ public static partial class VmapMapBuilder
         {
             _cut.Clear();
             _cut.TrimExcess();
-            _cutSource = null;
-            _tangents = null;
+            _cutSource = _mapSource = null;
+            // A cell lit from the atlas is packed again when a decoration covers some of its faces, and a cell
+            // awaiting a deferred/background vertex bake or pending recolor is repacked by RecolorStep — keep tangents until then.
+            if (LightmapAtlasPage < 0 && !ShouldRetainVertexTangents())
+                _tangents = null;
             _remap.Clear();
             _remap.TrimExcess();
             Positions.TrimExcess();
@@ -1853,6 +3319,10 @@ public static partial class VmapMapBuilder
             ShadeNormals.TrimExcess();
             Deluxe.TrimExcess();
             Dirt.TrimExcess();
+            MegaCustom1?.TrimExcess();
+            MegaAlphaCutoffs?.TrimExcess();
+            MegaTangents?.TrimExcess();
+            PerVertexAlbedos?.TrimExcess();
         }
 
         /// <summary>
@@ -1889,11 +3359,16 @@ public static partial class VmapMapBuilder
 
         private int Map(VmapSurface source, int sourceIndex)
         {
+            // The world and an opening set apart from it can bring a surface each of one material.
+            if (!ReferenceEquals(source, _mapSource))
+                _remap.Clear();
+            _mapSource = source;
             if (_remap.TryGetValue(sourceIndex, out int local))
                 return local;
 
             local = Positions.Count;
             _remap[sourceIndex] = local;
+            MarkSource(source.SourceOf(sourceIndex));
 
             Positions.Add(Coords.ToGodot(source.Positions[sourceIndex]));
             Normals.Add(Coords.ToGodot(source.Normals[sourceIndex]));
@@ -1918,6 +3393,10 @@ public static partial class VmapMapBuilder
         /// </summary>
         public void BakeColors()
         {
+            // A face too big to cut up brings its corners without colours.
+            while (Colors.Count < Positions.Count)
+                Colors.Add(Godot.Colors.Black);
+
             // DEFERRED: hand these vertices to the background bake and show the retained lighting meanwhile.
             // The background bake reads them itself (Capture).
             if (EditorLightBake.Deferred || EditorLightBake.Resampling)
@@ -1954,9 +3433,12 @@ public static partial class VmapMapBuilder
         /// the world is built.</summary>
         public void Capture(EditorLightBake.SampleSet set)
         {
+            List<Color>? perVertAlb = PerVertexAlbedos;
+            bool hasPerVert = perVertAlb is not null && perVertAlb.Count == Positions.Count;
             for (int i = 0; i < Positions.Count; i++)
                 EditorLightBake.Capture(set,
-                    Coords.ToQuake(Positions[i]), ShadeNormal(i), Coords.ToQuake(Normals[i]), AlbedoAverage);
+                    Coords.ToQuake(Positions[i]), ShadeNormal(i), Coords.ToQuake(Normals[i]),
+                    hasPerVert ? perVertAlb![i] : AlbedoAverage);
         }
 
         /// <summary>Per-vertex openness from the direct pass, reused so the bounce is occluded the same way.</summary>
@@ -1997,7 +3479,13 @@ public static partial class VmapMapBuilder
         public void ResampleColors()
         {
             EnsureDeluxe();
-            for (int i = 0; i < Positions.Count; i++)
+            ResampleColorsRange(0, Positions.Count);
+        }
+
+        internal void ResampleColorsRange(int start, int endExclusive)
+        {
+            int limit = Math.Min(endExclusive, Positions.Count);
+            for (int i = start; i < limit; i++)
             {
                 NVec3 p = Coords.ToQuake(Positions[i]);
                 Colors[i] = EditorLightBake.Resample(p, out NVec3 ld);
@@ -2070,7 +3558,7 @@ public static partial class VmapMapBuilder
             return packed;
         }
 
-        public void Pack(ArrayMesh mesh)
+        public void Pack(ArrayMesh mesh, List<int>? indices = null)
         {
             _customFormat = 0;
             var arrays = new Godot.Collections.Array();
@@ -2087,8 +3575,28 @@ public static partial class VmapMapBuilder
                 // Atlas-lit surfaces place lightmap/deluxemap coordinates in UV2 and, when painted with an F2
                 // blend map, carry blend-atlas UVs in CUSTOM1.xy so both atlases coexist cleanly.
                 arrays[(int)Mesh.ArrayType.TexUV2] = LightmapUvs.ToArray();
-                arrays[(int)Mesh.ArrayType.Tangent] = _tangents ?? BuildTangents();
-                if (hasBlendUvs)
+                float[] tangents = _tangents ??= (MegaTangents is { Count: > 0 } mt && mt.Count == Positions.Count * 4
+                    ? mt.ToArray()
+                    : BuildTangents());
+                arrays[(int)Mesh.ArrayType.Tangent] = tangents;
+                if (MegaTangents is not null) { MegaTangents.Clear(); MegaTangents = null; }
+                if (MegaCustom1 is { Count: > 0 } mc1 && mc1.Count == Positions.Count * 4)
+                {
+                    var custom0 = new float[Positions.Count * 4];
+                    List<float>? cuts = MegaAlphaCutoffs;
+                    bool hasCuts = cuts is not null && cuts.Count == Positions.Count;
+                    for (int i = 0; i < Positions.Count; i++)
+                        custom0[i * 4 + 3] = hasCuts ? cuts![i] : 0f;
+                    arrays[(int)Mesh.ArrayType.Custom0] = custom0;
+                    arrays[(int)Mesh.ArrayType.Custom1] = mc1.ToArray();
+                    _customFormat |= ((uint)Mesh.ArrayCustomFormat.RgbaFloat
+                            << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+                        | (uint)Mesh.ArrayFormat.FormatCustom0
+                        | ((uint)Mesh.ArrayCustomFormat.RgbaFloat
+                            << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+                        | (uint)Mesh.ArrayFormat.FormatCustom1;
+                }
+                else if (hasBlendUvs)
                 {
                     var blendCustom = new float[Positions.Count * 2];
                     for (int i = 0; i < Positions.Count; i++)
@@ -2124,17 +3632,20 @@ public static partial class VmapMapBuilder
                 }
                 arrays[(int)Mesh.ArrayType.Color] = packed;
 
-                // Deluxe direction in CUSTOM0, converted to Godot space to match the shader's world basis.
+                // Deluxe direction in CUSTOM0 (plus optional per-vertex alpha cutoff in CUSTOM0.w for mega-batches),
+                // converted to Godot space to match the shader's world basis.
                 if (Deluxe.Count == Positions.Count)
                 {
                     var custom = new float[Positions.Count * 4];
+                    List<float>? cuts = MegaAlphaCutoffs;
+                    bool hasCuts = cuts is not null && cuts.Count == Positions.Count;
                     for (int i = 0; i < Positions.Count; i++)
                     {
                         Vector3 d = Coords.ToGodot(Deluxe[i]).Normalized();
                         custom[i * 4] = d.X;
                         custom[i * 4 + 1] = d.Y;
                         custom[i * 4 + 2] = d.Z;
-                        custom[i * 4 + 3] = 1f;
+                        custom[i * 4 + 3] = hasCuts ? cuts![i] : 1f;
                     }
                     arrays[(int)Mesh.ArrayType.Custom0] = custom;
                     _customFormat |= ((uint)Mesh.ArrayCustomFormat.RgbaFloat
@@ -2142,17 +3653,37 @@ public static partial class VmapMapBuilder
                         | (uint)Mesh.ArrayFormat.FormatCustom0;
                 }
 
+                if (MegaCustom1 is { Count: > 0 } mc1 && mc1.Count == Positions.Count * 4)
+                {
+                    arrays[(int)Mesh.ArrayType.Custom1] = mc1.ToArray();
+                    _customFormat |= ((uint)Mesh.ArrayCustomFormat.RgbaFloat
+                            << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+                        | (uint)Mesh.ArrayFormat.FormatCustom1;
+                }
+
                 // Tangents, because a normal map without them has no frame to be expressed in — the deluxe
                 // term would then shade every pixel against the flat normal and change nothing.
-                arrays[(int)Mesh.ArrayType.Tangent] = _tangents ?? BuildTangents();
-                _tangents = null;
+                // Retain _tangents while a deferred/background bake is pending so RecolorStep never stalls the
+                // main thread recomputing tangents synchronously for hundreds of thousands of vertices.
+                float[] tangents = _tangents ?? (MegaTangents is { Count: > 0 } mt && mt.Count == Positions.Count * 4
+                    ? mt.ToArray()
+                    : BuildTangents());
+                arrays[(int)Mesh.ArrayType.Tangent] = tangents;
+                bool keepTangents = ShouldRetainVertexTangents();
+                _tangents = keepTangents ? tangents : null;
+                // Always drop MegaTangents once extracted into _tangents so we never retain duplicate tangent buffers.
+                if (MegaTangents is not null)
+                {
+                    MegaTangents.Clear();
+                    MegaTangents = null;
+                }
             }
             else if (!hasLightmapUvs && Lit && hasBlendUvs)
             {
                 // Real-time lit blend overlays sample NORMAL_MAP, so provide an orthonormal tangent frame.
                 arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
             }
-            arrays[(int)Mesh.ArrayType.Index] = Indices.ToArray();
+            arrays[(int)Mesh.ArrayType.Index] = (indices ?? Indices).ToArray();
             // The custom channel's FORMAT has to be declared in the surface flags or the attribute is
             // silently dropped — the mesh builds fine and the shader reads zeros.
             mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays, (Mesh.ArrayFormat)_customFormat);

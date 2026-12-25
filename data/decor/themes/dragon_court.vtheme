@@ -1,0 +1,944 @@
+// vtheme 1
+theme "dragon_court" {
+  display_name "Dragon Court"
+  version 1
+  category Ancient
+  asset_source ShippedOnly
+  description "Vermilion walls, jade beams and gold fretwork, with silk lanterns over dark paving."
+  tags "palace" "vermilion" "jade" "gold" "lanterns" "timber"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1
+      grade {
+        tint 1.025 0.997 0.956
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.881
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand02"
+        channel Wear
+        blend Vertex
+        strength 0.24
+        contrast 1.2
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.12 0.98 0.76
+          hue_shift 2
+          saturation 0.92
+          contrast 1.06
+          brightness 0.98
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.019 0.999 0.958
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.813
+      }
+    }
+    role WallLower {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 0.627 1.114 0.967
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.732
+      }
+    }
+    role WallMain {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.4 0.651 0.57
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.799
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.22
+        contrast 1.2
+        scale 1.6
+        height_min 0
+        height_max 48
+        grade {
+          tint 1.04 0.94 0.78
+          hue_shift 2
+          saturation 0.85
+          contrast 1.05
+          brightness 0.98
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.4 0.651 0.57
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.799
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak4x/base/wood1d"
+      tex_scale 1.1
+      grade {
+        tint 1.4 0.651 0.57
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.799
+      }
+    }
+    role Pillar {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.9 0.67
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.699
+      }
+    }
+    role Arch {
+      base_texture "textures/trak4x/base/wood1c"
+      tex_scale 1
+      grade {
+        tint 1.4 0.9 0.67
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.699
+      }
+    }
+    role StairTread {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1.15
+      grade {
+        tint 1.025 0.997 0.956
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.881
+      }
+    }
+    role StairRiser {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.019 0.999 0.958
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.813
+      }
+    }
+    role Ramp {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.1
+      grade {
+        tint 1.025 0.997 0.956
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.881
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.9 0.67
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.699
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/trak4x/base/wood1c"
+      tex_scale 1
+      grade {
+        tint 1.4 0.9 0.67
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.699
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.062 0.992 0.893
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.9 0.67
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.699
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 1.306 0.953 0.563
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.062
+      }
+    }
+    role Detail {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 0.52 1.151 0.917
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.912
+      }
+    }
+  }
+
+  variant "vermilion" {
+    display_name "Vermilion"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.6
+    light_warmth 0.5
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+  }
+
+  variant "moonlit" {
+    display_name "Moonlit"
+    grade {
+      tint 0.84 0.9 1.06
+      hue_shift 0
+      saturation 0.92
+      contrast 1.05
+      brightness 0.96
+    }
+    dirt_bias 0.9
+    wear_bias 0.9
+    greenery_bias 1
+    light_warmth -0.4
+    brightness 0.92
+    sun_color 0.58 0.68 0.92
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.195 0.24
+    fog_color 0.05 0.07 0.12
+    fog_density 0.0005
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "mist" {
+    display_name "Mist"
+    grade {
+      tint 0.96 1 1.02
+      hue_shift 0
+      saturation 0.85
+      contrast 0.98
+      brightness 1.02
+    }
+    dirt_bias 1.1
+    wear_bias 1
+    greenery_bias 1.3
+    light_warmth -0.25
+    brightness 1
+    sun_color 0.9 0.96 1
+    sun_direction 0.44 0.34 0.83
+    ambient_color 0.27 0.29 0.3
+    fog_color 0.2 0.22 0.24
+    fog_density 0.0008
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "ink" {
+    display_name "Alabaster and Ink"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.6
+    light_warmth 0.5
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "gate_hall" {
+      wall 0.66 0.65 0.63
+      dado 0.03 0.03 0.032
+      frame 0.56 0.55 0.53
+      metal 0.4 0.4 0.41
+      accent 0.5 0.02 0.015
+      light 1 1 1
+      floor 0.44 0.43 0.415
+      tile 0.03 0.03 0.033
+    }
+    paint "jade_pavilion" {
+      wall 0.05 0.051 0.055
+      dado 0.018 0.018 0.02
+      frame 0.6 0.59 0.57
+      metal 0.5 0.5 0.51
+      accent 0.6 0.59 0.56
+      light 1 1 1.02
+      floor 0.34 0.335 0.325
+      tile 0.04 0.04 0.043
+    }
+    paint "scholars_court" {
+      wall 0.36 0.355 0.345
+      dado 0.05 0.05 0.052
+      frame 0.62 0.61 0.59
+      metal 0.4 0.4 0.41
+      accent 0.46 0.03 0.02
+      light 1 1 1
+      floor 0.2 0.198 0.195
+      tile 0.09 0.09 0.092
+    }
+  }
+
+  variant "malachite" {
+    display_name "Malachite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.6
+    light_warmth 0.5
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "gate_hall" {
+      wall 0.055 0.2 0.135
+      dado 0.018 0.05 0.038
+      frame 0.55 0.5 0.4
+      metal 0.66 0.4 0.11
+      accent 0.5 0.28 0.06
+      light 1.03 0.95 0.8
+      floor 0.3 0.28 0.22
+      tile 0.03 0.09 0.065
+    }
+    paint "jade_pavilion" {
+      wall 0.52 0.5 0.4
+      dado 0.03 0.13 0.085
+      frame 0.42 0.4 0.33
+      metal 0.66 0.4 0.11
+      accent 0.03 0.26 0.16
+      light 1.02 1 0.86
+      floor 0.34 0.31 0.24
+      tile 0.05 0.13 0.09
+    }
+    paint "scholars_court" {
+      wall 0.19 0.28 0.2
+      dado 0.03 0.042 0.038
+      frame 0.5 0.46 0.37
+      metal 0.5 0.3 0.1
+      accent 0.45 0.08 0.03
+      light 0.98 1.02 0.86
+      floor 0.16 0.16 0.14
+      tile 0.08 0.1 0.085
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.6
+    light_warmth 0.5
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "gate_hall" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "jade_pavilion" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "scholars_court" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+  }
+
+  variant "ivory_gilt" {
+    display_name "Ivory and Gilt"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.6
+    light_warmth 0.5
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "gate_hall" {
+      wall 0.62 0.55 0.42
+      dado 0.17 0.08 0.038
+      frame 0.68 0.62 0.52
+      metal 0.72 0.42 0.1
+      accent 0.36 0.02 0.045
+      light 1.05 0.95 0.8
+      floor 0.42 0.36 0.27
+      tile 0.15 0.07 0.04
+    }
+    paint "jade_pavilion" {
+      wall 0.5 0.41 0.27
+      dado 0.022 0.026 0.034
+      frame 0.62 0.55 0.43
+      metal 0.72 0.42 0.1
+      accent 0.02 0.16 0.3
+      light 1.04 0.94 0.8
+      floor 0.34 0.28 0.2
+      tile 0.03 0.034 0.042
+    }
+    paint "scholars_court" {
+      wall 0.34 0.05 0.045
+      dado 0.045 0.03 0.028
+      frame 0.6 0.52 0.4
+      metal 0.72 0.42 0.1
+      accent 0.62 0.42 0.14
+      light 1 0.9 0.76
+      floor 0.32 0.26 0.19
+      tile 0.12 0.03 0.026
+    }
+  }
+
+  variant "amethyst" {
+    display_name "Amethyst"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.6
+    light_warmth 0.5
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "gate_hall" {
+      wall 0.2 0.1 0.32
+      dado 0.04 0.024 0.068
+      frame 0.54 0.51 0.54
+      metal 0.62 0.4 0.18
+      accent 0.62 0.42 0.12
+      light 0.98 0.92 1.1
+      floor 0.28 0.26 0.29
+      tile 0.075 0.045 0.11
+    }
+    paint "jade_pavilion" {
+      wall 0.5 0.46 0.51
+      dado 0.11 0.05 0.18
+      frame 0.36 0.33 0.38
+      metal 0.56 0.4 0.24
+      accent 0.3 0.07 0.46
+      light 1 0.96 1.06
+      floor 0.3 0.28 0.31
+      tile 0.11 0.07 0.15
+    }
+    paint "scholars_court" {
+      wall 0.09 0.09 0.17
+      dado 0.022 0.022 0.042
+      frame 0.42 0.4 0.46
+      metal 0.5 0.44 0.5
+      accent 0.08 0.5 0.52
+      light 0.86 0.92 1.2
+      floor 0.09 0.088 0.115
+      tile 0.055 0.05 0.08
+    }
+  }
+
+  ground {
+    rock 0.17 0.165 0.155
+    soil 0.3 0.27 0.22
+    cover 0.4
+    grain 0.45
+  }
+
+  water {
+    body 0.02 0.11 0.075
+    clarity 1
+  }
+
+  craft {
+    like "dojo"
+    lamps "silk_lantern"
+    crest "fretwork_gate"
+    walls Cedar
+    floors Slate
+  }
+
+  district "gate_hall" {
+    display_name "Gate Hall"
+    wall 0.42 0.045 0.027
+    dado 0.024 0.09 0.07
+    frame 0.1 0.045 0.022
+    metal 0.68 0.4 0.09
+    accent 0.03 0.3 0.2
+    light 1.05 0.93 0.76
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.21 0.2 0.185
+    tile 0.14 0.135 0.125
+    soffit Board
+  }
+
+  district "jade_pavilion" {
+    display_name "Jade Pavilion"
+    wall 0.2 0.36 0.27
+    dado 0.045 0.05 0.045
+    frame 0.3 0.03 0.018
+    metal 0.66 0.39 0.09
+    accent 0.55 0.04 0.02
+    light 1 0.98 0.84
+    bays 0.9
+    motif 1
+    paving Lozenge
+    floor 0.28 0.27 0.23
+    tile 0.06 0.13 0.1
+    soffit Board
+  }
+
+  district "scholars_court" {
+    display_name "Scholar's Court"
+    wall 0.6 0.53 0.4
+    dado 0.07 0.03 0.017
+    frame 0.26 0.03 0.018
+    metal 0.6 0.35 0.08
+    accent 0.02 0.15 0.24
+    light 1.04 0.95 0.8
+    bays 1.1
+    motif 2
+    paving Plank
+    floor 0.18 0.09 0.045
+    tile 0.12 0.058 0.03
+    soffit Board
+  }
+
+  kit {
+    rule "dragon_court_lattice" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role Trim
+      secondary_role FloorTrim
+      relief_depth 7.5
+      width 124
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.6 0.27
+      reason "A cross-lapped screen of narrow bevelled rails."
+    }
+    rule "dragon_court_skirting_bevel" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_bevel"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 5
+      width 14
+      height 14
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A bevelled base closes the joint between wall and floor."
+    }
+    rule "dragon_court_cornice_cove" {
+      kind Sweep
+      target WallHead
+      profile "cornice_cove"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 12
+      width 18
+      height 18
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A coved cornice softens the turn into the ceiling."
+    }
+    rule "dragon_court_rail_bar" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role DoorFrame
+      secondary_role Trim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "A plain rail guards the open edges."
+    }
+    rule "dragon_court_flat_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role Trim
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Post-and-lintel frames mark the passages."
+    }
+    rule "dragon_court_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 5
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "dragon_court_stained_glass_pane" {
+      kind Module
+      target Window
+      profile "stained_glass_pane"
+      material_role WindowGlass
+      secondary_role WindowFrame
+      relief_depth 2
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Coloured glass fills the windows."
+    }
+    rule "dragon_court_pillar_plinth_cap" {
+      kind Module
+      target Pillar
+      profile "pillar_plinth_cap"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 7
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Plinths and caps finish the free-standing columns."
+    }
+    rule "dragon_court_wall_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 24
+      height 192
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pilasters divide the walls into even bays."
+    }
+    rule "dragon_court_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role Trim
+      secondary_role Ceiling
+      relief_depth 16
+      width 192
+      height 22
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Girders carry the ceilings."
+    }
+    rule "dragon_court_steampunk_lantern" {
+      kind LightFixture
+      target WallBay
+      profile "steampunk_lantern"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 10
+      width 14
+      height 24
+      spacing 192
+      min_span 80
+      max_span 0
+      min_height 80
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.092 0.93 0.714
+      light_intensity 1.4
+      light_radius 310
+      reason "Caged lanterns light the corridors."
+    }
+    rule "dragon_court_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.092 0.93 0.714
+      light_intensity 1.55
+      light_radius 360
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "dragon_court_wall_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role Trim
+      relief_depth 5
+      width 28
+      height 72
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Cloth hangings bring the accent colour to the walls."
+    }
+    rule "dragon_court_autumn_drift" {
+      kind Prop
+      target FloorMargin
+      profile "autumn_drift"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 140
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Fallen leaves gather at the foot of the walls."
+    }
+    rule "dragon_court_order_timber" {
+      kind Module
+      target WallField
+      profile "order_timber"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 188
+      height 46
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Posts and beams give every wall one order."
+    }
+  }
+}

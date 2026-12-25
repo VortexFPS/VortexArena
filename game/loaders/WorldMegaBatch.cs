@@ -25,6 +25,7 @@ public static class WorldMegaBatch
         int NormalLayer,
         int GlossLayer,
         int GlowLayer,
+        int ReflectMaskLayer,
         Vector2 UvScale,
         float DpGlossExponentMod,
         float DpGlossIntensityMod,
@@ -68,6 +69,12 @@ public static class WorldMegaBatch
         public Image? GlowImg;
         public bool GlowOwned;
         public TexSpec? GlowSpec;
+        public Texture2D? ReflectMaskTex;
+        public Image? ReflectMaskImg;
+        public bool ReflectMaskOwned;
+        public TexSpec? ReflectMaskSpec;
+        public Cubemap? ReflectCube;
+        public ulong ReflectCubeId;
 
         public void DisposeImages()
         {
@@ -75,6 +82,7 @@ public static class WorldMegaBatch
             if (NormalOwned) NormalImg?.Dispose();
             if (GlossOwned) GlossImg?.Dispose();
             if (GlowOwned) GlowImg?.Dispose();
+            if (ReflectMaskOwned) ReflectMaskImg?.Dispose();
         }
     }
 
@@ -86,6 +94,9 @@ public static class WorldMegaBatch
         public bool NormRg;
         public TexSpec? GlossSpec;
         public TexSpec? GlowSpec;
+        public Cubemap? ReflectCube;
+        public ulong ReflectCubeId;
+        public TexSpec? ReflectMaskSpec;
         public readonly List<Candidate> Members = new();
     }
 
@@ -114,6 +125,8 @@ public static class WorldMegaBatch
         return cv.GetFloat("r_world_megabatch") != 0f;
     }
 
+    private static readonly bool s_diag = System.Environment.GetEnvironmentVariable("VORTEX_MEGABATCH_DIAG") == "1";
+
     /// <summary>
     /// Inspect all atlas-lightmapped texture indices in the map and build <see cref="Texture2DArray"/> mega-batches
     /// for every compatible group of 2+ materials. Singleton or incompatible materials stay on individual
@@ -128,6 +141,7 @@ public static class WorldMegaBatch
     {
         var candidates = new List<Candidate>();
         var buckets = new List<Bucket>();
+        var skipped = s_diag ? new List<string>() : null;
 
         try
         {
@@ -142,15 +156,24 @@ public static class WorldMegaBatch
                 if (def is not null)
                 {
                     if (def.PolygonOffset)
+                    {
+                        skipped?.Add($"tex#{texIdx} '{shaderName}' -> PolygonOffset");
                         continue;
+                    }
                     if (assets.DarkPlacesRules && DpSurfaceShader.UsesLightmappedDpShader(def))
+                    {
+                        skipped?.Add($"tex#{texIdx} '{shaderName}' -> DpSurfaceShader");
                         continue;
+                    }
                 }
 
                 AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
-                // Keep translucent glass and reflection-cubemap surfaces on LightmapShader.
-                if (diffuse.Translucent || diffuse.Texture is null || (diffuse.ReflectMask is not null && diffuse.ReflectCube is not null))
+                // Keep translucent glass on LightmapShader. Reflection-cubemap surfaces mega-batch by cubemap id.
+                if (diffuse.Translucent || diffuse.Texture is null)
+                {
+                    skipped?.Add($"tex#{texIdx} '{shaderName}' -> {(diffuse.Translucent ? "Translucent" : "NullTex")}");
                     continue;
+                }
 
                 if (!TryReadImage(assets, diffuse.Texture, out Image? albedoImg, out TexSpec albedoSpec, out bool albedoOwned))
                     continue;
@@ -192,6 +215,23 @@ public static class WorldMegaBatch
                     glowSpec = gws;
                 }
 
+                Image? reflectMaskImg = null; TexSpec? reflectMaskSpec = null; bool reflectMaskOwned = false;
+                Cubemap? reflectCube = null; ulong reflectCubeId = 0;
+                if (diffuse.ReflectMask is not null && diffuse.ReflectCube is not null)
+                {
+                    if (!TryReadImage(assets, diffuse.ReflectMask, out reflectMaskImg, out TexSpec rms, out reflectMaskOwned))
+                    {
+                        if (albedoOwned) albedoImg!.Dispose();
+                        if (normOwned) normImg?.Dispose();
+                        if (glossOwned) glossImg?.Dispose();
+                        if (glowOwned) glowImg?.Dispose();
+                        continue;
+                    }
+                    reflectMaskSpec = rms;
+                    reflectCube = diffuse.ReflectCube;
+                    reflectCubeId = reflectCube.GetInstanceId();
+                }
+
                 float expMod = 1.0f, intMod = 1.0f;
                 if (assets.DarkPlacesRules && def is not null)
                 {
@@ -225,22 +265,49 @@ public static class WorldMegaBatch
                     GlowImg = glowImg,
                     GlowOwned = glowOwned,
                     GlowSpec = glowSpec,
+                    ReflectMaskTex = reflectCube is not null ? diffuse.ReflectMask : null,
+                    ReflectMaskImg = reflectMaskImg,
+                    ReflectMaskOwned = reflectMaskOwned,
+                    ReflectMaskSpec = reflectMaskSpec,
+                    ReflectCube = reflectCube,
+                    ReflectCubeId = reflectCubeId,
                 };
                 candidates.Add(cand);
+            }
 
+            // Lossless power-of-two compressed block tiling: merges small/rectangular repeating textures
+            // (e.g. 128x512, 256x512, 256x256, 128x128 -> 512x512; 1024x256, 1024x512, 256x1024 -> 1024x1024)
+            // into standard square Texture2DArray buckets via verbatim 4x4 BC block memcpy + exact UV scaling,
+            // collapsing 10-17 opaque world streams down to ~2-4 with 0 compression loss and identical repeat/mip behavior.
+            TileSmallCandidatesToStandardSizes(candidates);
+
+            // Lossless BC1->BC3 promotion for mixed Dxt1+Dxt5 dimension groups: merges e.g. 512x512 Dxt1
+            // normal/albedo maps with 512x512 Dxt5 maps in the same Texture2DArray with 0 bit loss while
+            // leaving pure-Dxt1 groups untouched (zero extra VRAM where all members are already Dxt1).
+            PromoteMixedDxt1Candidates(candidates);
+
+            for (int ci = 0; ci < candidates.Count; ci++)
+            {
+                Candidate cand = candidates[ci];
                 // Greedy compatibility match: materials without a companion texture join any compatible bucket
-                // (their vertex layer index is -1 so the shader skips sampling that companion array).
+                // (their vertex layer index is -1 / flag bit 0 so the shader skips sampling that companion array).
+                // Non-reflective materials (ReflectCubeId == 0) can share a reflective bucket with zero cost because
+                // their MegaHasReflect bit is clear; two reflective materials only share if they use the same cubemap.
                 Bucket? matched = null;
                 for (int b = 0; b < buckets.Count; b++)
                 {
                     Bucket bk = buckets[b];
                     if (bk.Masked != cand.Masked || bk.AlbedoSpec != cand.AlbedoSpec)
                         continue;
+                    if (cand.ReflectCubeId != 0 && bk.ReflectCubeId != 0 && bk.ReflectCubeId != cand.ReflectCubeId)
+                        continue;
                     if (cand.NormalSpec is { } ns2 && bk.NormalSpec is { } bns && (ns2 != bns || cand.NormRg != bk.NormRg))
                         continue;
                     if (cand.GlossSpec is { } gs2 && bk.GlossSpec is { } bgs && gs2 != bgs)
                         continue;
                     if (cand.GlowSpec is { } gws2 && bk.GlowSpec is { } bgws && gws2 != bgws)
+                        continue;
+                    if (cand.ReflectMaskSpec is { } rms2 && bk.ReflectMaskSpec is { } brms && rms2 != brms)
                         continue;
                     matched = bk;
                     break;
@@ -256,6 +323,9 @@ public static class WorldMegaBatch
                         NormRg = cand.NormRg,
                         GlossSpec = cand.GlossSpec,
                         GlowSpec = cand.GlowSpec,
+                        ReflectCube = cand.ReflectCube,
+                        ReflectCubeId = cand.ReflectCubeId,
+                        ReflectMaskSpec = cand.ReflectMaskSpec,
                     };
                     buckets.Add(matched);
                 }
@@ -270,6 +340,13 @@ public static class WorldMegaBatch
                         matched.GlossSpec = cand.GlossSpec;
                     if (matched.GlowSpec is null && cand.GlowSpec is not null)
                         matched.GlowSpec = cand.GlowSpec;
+                    if (matched.ReflectCubeId == 0 && cand.ReflectCubeId != 0)
+                    {
+                        matched.ReflectCube = cand.ReflectCube;
+                        matched.ReflectCubeId = cand.ReflectCubeId;
+                    }
+                    if (matched.ReflectMaskSpec is null && cand.ReflectMaskSpec is not null)
+                        matched.ReflectMaskSpec = cand.ReflectMaskSpec;
                 }
                 matched.Members.Add(cand);
             }
@@ -280,12 +357,24 @@ public static class WorldMegaBatch
                 Godot.Collections.Array<Image> Norm,
                 Godot.Collections.Array<Image> Gloss,
                 Godot.Collections.Array<Image> Glow,
-                List<(Candidate Cand, int A, int N, int G, int Gw)> MemberSlots)>(buckets.Count);
-            var arrayUploads = new List<(int BucketIdx, int Kind, Godot.Collections.Array<Image> Layers)>(buckets.Count * 3);
+                Godot.Collections.Array<Image> ReflectMask,
+                List<(Candidate Cand, int A, int N, int G, int Gw, int Rm)> MemberSlots)>(buckets.Count);
+            var arrayUploads = new List<(int BucketIdx, int Kind, Godot.Collections.Array<Image> Layers)>(buckets.Count * 4);
 
             for (int b = 0; b < buckets.Count; b++)
             {
                 Bucket bk = buckets[b];
+                if (s_diag)
+                {
+                    string firstName = bk.Members.Count > 0 && bk.Members[0].TextureIndex >= 0 && bk.Members[0].TextureIndex < bsp.Textures.Length
+                        ? bsp.Textures[bk.Members[0].TextureIndex].ShaderName : "?";
+                    GD.Print($"[MegaBatchDiag] bucket#{b} count={bk.Members.Count} masked={bk.Masked} " +
+                             $"alb={bk.AlbedoSpec.Width}x{bk.AlbedoSpec.Height}/{bk.AlbedoSpec.Format}/m{bk.AlbedoSpec.MipmapCount} " +
+                             $"norm={(bk.NormalSpec is { } ns ? $"{ns.Width}x{ns.Height}/{ns.Format}/rg={bk.NormRg}" : "none")} " +
+                             $"gloss={(bk.GlossSpec is { } gs ? $"{gs.Width}x{gs.Height}/{gs.Format}" : "none")} " +
+                             $"glow={(bk.GlowSpec is { } gws ? $"{gws.Width}x{gws.Height}/{gws.Format}" : "none")} " +
+                             $"refl={(bk.ReflectMaskSpec is { } rms ? $"{rms.Width}x{rms.Height}/{rms.Format}" : "none")} first='{firstName}'");
+                }
                 // Only mega-batch when at least 2 distinct materials share the array.
                 if (bk.Members.Count < 2)
                     continue;
@@ -298,8 +387,10 @@ public static class WorldMegaBatch
                 var glossIds = new Dictionary<ulong, int>();
                 var glowList = new Godot.Collections.Array<Image>();
                 var glowIds = new Dictionary<ulong, int>();
+                var reflectMaskList = new Godot.Collections.Array<Image>();
+                var reflectMaskIds = new Dictionary<ulong, int>();
 
-                var memberSlots = new List<(Candidate Cand, int A, int N, int G, int Gw)>(bk.Members.Count);
+                var memberSlots = new List<(Candidate Cand, int A, int N, int G, int Gw, int Rm)>(bk.Members.Count);
                 foreach (Candidate c in bk.Members)
                 {
                     int aIdx = AddUnique(albedoIds, albedoList, c.AlbedoTex, c.AlbedoImg);
@@ -309,15 +400,24 @@ public static class WorldMegaBatch
                         ? AddUnique(glossIds, glossList, c.GlossTex, c.GlossImg) : -1;
                     int gwIdx = c.GlowTex is not null && c.GlowImg is not null
                         ? AddUnique(glowIds, glowList, c.GlowTex, c.GlowImg) : -1;
-                    memberSlots.Add((c, aIdx, nIdx, gIdx, gwIdx));
+                    int rmIdx = c.ReflectMaskTex is not null && c.ReflectMaskImg is not null
+                        ? AddUnique(reflectMaskIds, reflectMaskList, c.ReflectMaskTex, c.ReflectMaskImg) : -1;
+                    memberSlots.Add((c, aIdx, nIdx, gIdx, gwIdx, rmIdx));
                 }
 
                 int eIdx = eligible.Count;
-                eligible.Add((bk, albedoList, normList, glossList, glowList, memberSlots));
+                eligible.Add((bk, albedoList, normList, glossList, glowList, reflectMaskList, memberSlots));
                 arrayUploads.Add((eIdx, 0, albedoList));
                 if (normList.Count > 0) arrayUploads.Add((eIdx, 1, normList));
                 if (glossList.Count > 0) arrayUploads.Add((eIdx, 2, glossList));
                 if (glowList.Count > 0) arrayUploads.Add((eIdx, 3, glowList));
+                if (reflectMaskList.Count > 0) arrayUploads.Add((eIdx, 4, reflectMaskList));
+            }
+
+            if (s_diag && skipped is { Count: > 0 })
+            {
+                foreach (string s in skipped)
+                    GD.Print($"[MegaBatchDiag] skip {s}");
             }
 
             if (eligible.Count == 0)
@@ -325,7 +425,7 @@ public static class WorldMegaBatch
 
             // Upload Texture2DArrays with 2 concurrent transfer workers (matching AssetSystem._loadUploadGate)
             // so RenderingServer's transfer threads overlap without saturating the render thread.
-            var uploaded = new Texture2DArray?[eligible.Count, 4];
+            var uploaded = new Texture2DArray?[eligible.Count, 5];
             if (arrayUploads.Count >= 2 && assets.SupportsParallelTextureUploads)
             {
                 System.Threading.Tasks.Parallel.For(0, arrayUploads.Count,
@@ -347,7 +447,7 @@ public static class WorldMegaBatch
 
             for (int e = 0; e < eligible.Count; e++)
             {
-                var (bk, _, normList, glossList, glowList, memberSlots) = eligible[e];
+                var (bk, _, normList, glossList, glowList, reflectMaskList, memberSlots) = eligible[e];
                 Texture2DArray? albedoArr = uploaded[e, 0];
                 if (albedoArr is null)
                     continue;
@@ -360,17 +460,21 @@ public static class WorldMegaBatch
                 Texture2DArray? glowArr = uploaded[e, 3];
                 if (glowList.Count > 0 && glowArr is null)
                     continue;
+                Texture2DArray? reflectMaskArr = uploaded[e, 4];
+                if (reflectMaskList.Count > 0 && reflectMaskArr is null)
+                    continue;
 
                 int bucketId = plan.BucketMaterials.Count;
                 ShaderMaterial mat = MakeMegaMaterial(
                     albedoArr, lightmapAtlas, deluxeAtlas,
-                    normArr, bk.NormRg, glossArr, glowArr, bk.Masked);
+                    normArr, bk.NormRg, glossArr, glowArr,
+                    reflectMaskArr, bk.ReflectCube, bk.Masked);
                 plan.BucketMaterials.Add(mat);
 
-                foreach (var (c, aIdx, nIdx, gIdx, gwIdx) in memberSlots)
+                foreach (var (c, aIdx, nIdx, gIdx, gwIdx, rmIdx) in memberSlots)
                 {
                     plan.Slots[c.TextureIndex] = new Slot(
-                        bucketId, aIdx, nIdx, gIdx, gwIdx,
+                        bucketId, aIdx, nIdx, gIdx, gwIdx, rmIdx,
                         c.UvScale, c.DpGlossExpMod, c.DpGlossIntMod, c.GlowScale, c.AlphaCutoff);
                     plan.BatchedMaterials++;
                     if (nIdx >= 0) plan.BatchedNormal++;
@@ -384,6 +488,397 @@ public static class WorldMegaBatch
         {
             foreach (Candidate c in candidates)
                 c.DisposeImages();
+        }
+    }
+
+    private static bool IsPow2(int v) => v > 0 && (v & (v - 1)) == 0;
+
+    private static int CompressedBlockBytes(Image.Format fmt) => fmt switch
+    {
+        Image.Format.Dxt1 => 8,
+        Image.Format.Dxt5 => 16,
+        Image.Format.RgtcR => 8,
+        Image.Format.RgtcRg => 16,
+        Image.Format.BptcRgba => 16,
+        _ => 0,
+    };
+
+    private static int ExpectedMipCount(int w, int h)
+    {
+        int m = 0;
+        int cw = w, ch = h;
+        while (cw > 1 || ch > 1)
+        {
+            cw = Math.Max(1, cw >> 1);
+            ch = Math.Max(1, ch >> 1);
+            m++;
+        }
+        return m;
+    }
+
+    /// <summary>
+    /// Losslessly tiles a power-of-two block-compressed mipmapped repeating texture from <c>(srcW, srcH)</c>
+    /// up to <c>(targetW, targetH)</c> by verbatim 4×4 BC block replication across every mip level.
+    /// Returns <c>null</c> if the format, mip chain, or byte layout is unsupported or non-standard.
+    /// </summary>
+    internal static Image? TryTileCompressedImage(Image src, int targetW, int targetH)
+    {
+        int blockBytes = CompressedBlockBytes(src.GetFormat());
+        if (blockBytes == 0 || !src.HasMipmaps())
+            return null;
+
+        int srcW = src.GetWidth(), srcH = src.GetHeight();
+        if (!IsPow2(srcW) || !IsPow2(srcH) || !IsPow2(targetW) || !IsPow2(targetH))
+            return null;
+        if (srcW > targetW || srcH > targetH || (srcW == targetW && srcH == targetH))
+            return null;
+
+        int srcMipTail = ExpectedMipCount(srcW, srcH);
+        if (src.GetMipmapCount() != srcMipTail)
+            return null;
+
+        byte[] raw = src.GetData();
+        int srcLevels = srcMipTail + 1;
+        Span<int> srcOff = stackalloc int[srcLevels];
+        Span<int> srcBx = stackalloc int[srcLevels];
+        Span<int> srcBy = stackalloc int[srcLevels];
+        int offset = 0;
+        for (int m = 0; m < srcLevels; m++)
+        {
+            int mw = Math.Max(1, srcW >> m);
+            int mh = Math.Max(1, srcH >> m);
+            int bx = (mw + 3) >> 2;
+            int by = (mh + 3) >> 2;
+            srcOff[m] = offset;
+            srcBx[m] = bx;
+            srcBy[m] = by;
+            offset += bx * by * blockBytes;
+        }
+        if (offset != raw.Length)
+            return null;
+
+        int dstMipTail = ExpectedMipCount(targetW, targetH);
+        int dstLevels = dstMipTail + 1;
+        int dstTotal = 0;
+        for (int m = 0; m < dstLevels; m++)
+        {
+            int mw = Math.Max(1, targetW >> m);
+            int mh = Math.Max(1, targetH >> m);
+            dstTotal += ((mw + 3) >> 2) * ((mh + 3) >> 2) * blockBytes;
+        }
+
+        byte[] dst = new byte[dstTotal];
+        int dOff = 0;
+        for (int m = 0; m < dstLevels; m++)
+        {
+            int dw = Math.Max(1, targetW >> m);
+            int dh = Math.Max(1, targetH >> m);
+            int dbx = (dw + 3) >> 2;
+            int dby = (dh + 3) >> 2;
+            int dRowBytes = dbx * blockBytes;
+
+            int sm = Math.Min(m, srcLevels - 1);
+            int sbx = srcBx[sm];
+            int sby = srcBy[sm];
+            int sOff = srcOff[sm];
+            int sRowBytes = sbx * blockBytes;
+
+            if (dbx >= sbx && (dbx % sbx) == 0 && dby >= sby && (dby % sby) == 0)
+            {
+                int tilesX = dbx / sbx;
+                int tilesY = dby / sby;
+                for (int y = 0; y < sby; y++)
+                {
+                    int srcRowStart = sOff + y * sRowBytes;
+                    int dstRowBase = dOff + y * dRowBytes;
+                    for (int tx = 0; tx < tilesX; tx++)
+                        Buffer.BlockCopy(raw, srcRowStart, dst, dstRowBase + tx * sRowBytes, sRowBytes);
+                }
+                int tileStripBytes = sby * dRowBytes;
+                for (int ty = 1; ty < tilesY; ty++)
+                    Buffer.BlockCopy(dst, dOff, dst, dOff + ty * tileStripBytes, tileStripBytes);
+            }
+            else
+            {
+                // Tiny tail mip (<= 4x4 px) where rectangular source hasn't yet collapsed to 1x1 block.
+                for (int y = 0; y < dby; y++)
+                {
+                    int sy = y % sby;
+                    for (int x = 0; x < dbx; x++)
+                    {
+                        int sx = x % sbx;
+                        Buffer.BlockCopy(raw, sOff + (sy * sbx + sx) * blockBytes,
+                            dst, dOff + (y * dbx + x) * blockBytes, blockBytes);
+                    }
+                }
+            }
+            dOff += dby * dRowBytes;
+        }
+
+        return Image.CreateFromData(targetW, targetH, true, src.GetFormat(), dst);
+    }
+
+    private static bool TryPickTileTarget(Candidate c, out int targetW, out int targetH)
+    {
+        targetW = 0;
+        targetH = 0;
+        TexSpec a = c.AlbedoSpec;
+        int w = a.Width, h = a.Height;
+        if (!a.HasMipmaps || !IsPow2(w) || !IsPow2(h) || CompressedBlockBytes(a.Format) == 0)
+            return false;
+
+        // Every companion channel must share the exact same (w, h), mipmaps, and a supported BC format
+        // so one uniform UV scale keeps albedo/normal/gloss/glow/reflectMask in lockstep.
+        if (c.NormalSpec is { } ns && (ns.Width != w || ns.Height != h || !ns.HasMipmaps || CompressedBlockBytes(ns.Format) == 0))
+            return false;
+        if (c.GlossSpec is { } gs && (gs.Width != w || gs.Height != h || !gs.HasMipmaps || CompressedBlockBytes(gs.Format) == 0))
+            return false;
+        if (c.GlowSpec is { } gws && (gws.Width != w || gws.Height != h || !gws.HasMipmaps || CompressedBlockBytes(gws.Format) == 0))
+            return false;
+        if (c.ReflectMaskSpec is { } rms && (rms.Width != w || rms.Height != h || !rms.HasMipmaps || CompressedBlockBytes(rms.Format) == 0))
+            return false;
+
+        if (w <= 256 && h <= 256 && (w < 256 || h < 256))
+        {
+            int factor = (256 / w) * (256 / h);
+            if (factor <= 4)
+            {
+                targetW = 256;
+                targetH = 256;
+                return true;
+            }
+        }
+        else if (w <= 512 && h <= 512 && (w < 512 || h < 512))
+        {
+            int factor = (512 / w) * (512 / h);
+            if (factor <= 4)
+            {
+                targetW = 512;
+                targetH = 512;
+                return true;
+            }
+        }
+        else if (w <= 1024 && h <= 1024 && (w == 1024 || h == 1024) && (w < 1024 || h < 1024))
+        {
+            int factor = (1024 / w) * (1024 / h);
+            if (factor <= 4)
+            {
+                targetW = 1024;
+                targetH = 1024;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void TileSmallCandidatesToStandardSizes(List<Candidate> candidates)
+    {
+        // Count how many candidates already live at (or could tile to) 256x256, 512x512, and 1024x1024 so we
+        // never tile a lone singleton into an empty bucket, and cap expansion to <=4x pixel area.
+        int count256 = 0, count512 = 0, count1024 = 0;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Candidate c = candidates[i];
+            if (c.AlbedoSpec.Width == 256 && c.AlbedoSpec.Height == 256) count256++;
+            else if (c.AlbedoSpec.Width == 512 && c.AlbedoSpec.Height == 512) count512++;
+            else if (c.AlbedoSpec.Width == 1024 && c.AlbedoSpec.Height == 1024) count1024++;
+            else if (TryPickTileTarget(c, out int tw, out _))
+            {
+                if (tw == 256) count256++;
+                else if (tw == 512) count512++;
+                else if (tw == 1024) count1024++;
+            }
+        }
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Candidate c = candidates[i];
+            if (!TryPickTileTarget(c, out int tw, out int th))
+                continue;
+            if ((tw == 256 && count256 < 2) || (tw == 512 && count512 < 2) || (tw == 1024 && count1024 < 2))
+                continue;
+
+            int origW = c.AlbedoSpec.Width, origH = c.AlbedoSpec.Height;
+            Image? tAlb = TryTileCompressedImage(c.AlbedoImg, tw, th);
+            if (tAlb is null)
+                continue;
+            Image? tNorm = c.NormalImg is not null ? TryTileCompressedImage(c.NormalImg, tw, th) : null;
+            if (c.NormalImg is not null && tNorm is null)
+            {
+                tAlb.Dispose();
+                continue;
+            }
+            Image? tGloss = c.GlossImg is not null ? TryTileCompressedImage(c.GlossImg, tw, th) : null;
+            if (c.GlossImg is not null && tGloss is null)
+            {
+                tAlb.Dispose(); tNorm?.Dispose();
+                continue;
+            }
+            Image? tGlow = c.GlowImg is not null ? TryTileCompressedImage(c.GlowImg, tw, th) : null;
+            if (c.GlowImg is not null && tGlow is null)
+            {
+                tAlb.Dispose(); tNorm?.Dispose(); tGloss?.Dispose();
+                continue;
+            }
+            Image? tRefl = c.ReflectMaskImg is not null ? TryTileCompressedImage(c.ReflectMaskImg, tw, th) : null;
+            if (c.ReflectMaskImg is not null && tRefl is null)
+            {
+                tAlb.Dispose(); tNorm?.Dispose(); tGloss?.Dispose(); tGlow?.Dispose();
+                continue;
+            }
+
+            int dstMips = ExpectedMipCount(tw, th);
+            if (c.AlbedoOwned) c.AlbedoImg.Dispose();
+            c.AlbedoImg = tAlb; c.AlbedoOwned = true;
+            c.AlbedoSpec = c.AlbedoSpec with { Width = tw, Height = th, MipmapCount = dstMips };
+
+            if (tNorm is not null && c.NormalSpec is { } ns)
+            {
+                if (c.NormalOwned) c.NormalImg!.Dispose();
+                c.NormalImg = tNorm; c.NormalOwned = true;
+                c.NormalSpec = ns with { Width = tw, Height = th, MipmapCount = dstMips };
+            }
+            if (tGloss is not null && c.GlossSpec is { } gs)
+            {
+                if (c.GlossOwned) c.GlossImg!.Dispose();
+                c.GlossImg = tGloss; c.GlossOwned = true;
+                c.GlossSpec = gs with { Width = tw, Height = th, MipmapCount = dstMips };
+            }
+            if (tGlow is not null && c.GlowSpec is { } gws)
+            {
+                if (c.GlowOwned) c.GlowImg!.Dispose();
+                c.GlowImg = tGlow; c.GlowOwned = true;
+                c.GlowSpec = gws with { Width = tw, Height = th, MipmapCount = dstMips };
+            }
+            if (tRefl is not null && c.ReflectMaskSpec is { } rms)
+            {
+                if (c.ReflectMaskOwned) c.ReflectMaskImg!.Dispose();
+                c.ReflectMaskImg = tRefl; c.ReflectMaskOwned = true;
+                c.ReflectMaskSpec = rms with { Width = tw, Height = th, MipmapCount = dstMips };
+            }
+
+            c.UvScale = new Vector2(
+                c.UvScale.X * (origW / (float)tw),
+                c.UvScale.Y * (origH / (float)th));
+        }
+    }
+
+    /// <summary>
+    /// Losslessly transcodes an opaque BC1 (<see cref="Image.Format.Dxt1"/>) image and its full mipmap chain
+    /// into BC3 (<see cref="Image.Format.Dxt5"/>) by prepending an opaque 8-byte alpha block
+    /// (<c>0xFF, 0xFF, 0, 0, 0, 0, 0, 0</c>) ahead of each verbatim 8-byte BC1 color block.
+    /// Returns <c>null</c> if any block uses BC1 3-color-plus-punchthrough mode (<c>c0 &lt; c1</c> with indices 2/3
+    /// or <c>c0 == c1</c> with index 3) so the promotion is guaranteed 100% mathematically bit-exact.
+    /// </summary>
+    internal static Image? TryPromoteDxt1ToDxt5(Image src)
+    {
+        if (src.GetFormat() != Image.Format.Dxt1)
+            return null;
+        byte[] raw = src.GetData();
+        if (raw.Length == 0 || (raw.Length & 7) != 0)
+            return null;
+
+        int blocks = raw.Length >> 3;
+        byte[] dst = new byte[blocks << 4];
+        for (int b = 0; b < blocks; b++)
+        {
+            int s = b << 3;
+            ushort c0 = (ushort)(raw[s] | (raw[s + 1] << 8));
+            ushort c1 = (ushort)(raw[s + 2] | (raw[s + 3] << 8));
+            if (c0 <= c1)
+            {
+                uint idx = (uint)(raw[s + 4] | (raw[s + 5] << 8) | (raw[s + 6] << 16) | (raw[s + 7] << 24));
+                if (c0 == c1)
+                {
+                    if (((idx & (idx >> 1)) & 0x55555555u) != 0u)
+                        return null;
+                }
+                else
+                {
+                    if ((idx & 0xAAAAAAAAu) != 0u)
+                        return null;
+                }
+            }
+
+            int d = b << 4;
+            dst[d] = 0xFF;
+            dst[d + 1] = 0xFF;
+            // Bytes d+2..d+7 remain 0 (all 16 alpha indices select alpha0 = 255).
+            Buffer.BlockCopy(raw, s, dst, d + 8, 8);
+        }
+
+        return Image.CreateFromData(src.GetWidth(), src.GetHeight(), src.HasMipmaps(), Image.Format.Dxt5, dst);
+    }
+
+    private static void PromoteMixedDxt1Candidates(List<Candidate> candidates)
+    {
+        // Track (channelKind, width, height, hasMips, mipCount) keys that already have a Dxt5 member.
+        var hasDxt5 = new HashSet<(int Kind, int W, int H, bool HasMips, int Mips)>();
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Candidate c = candidates[i];
+            if (c.AlbedoSpec.Format == Image.Format.Dxt5)
+                hasDxt5.Add((0, c.AlbedoSpec.Width, c.AlbedoSpec.Height, c.AlbedoSpec.HasMipmaps, c.AlbedoSpec.MipmapCount));
+            if (c.NormalSpec is { Format: Image.Format.Dxt5 } ns)
+                hasDxt5.Add((1, ns.Width, ns.Height, ns.HasMipmaps, ns.MipmapCount));
+            if (c.GlossSpec is { Format: Image.Format.Dxt5 } gs)
+                hasDxt5.Add((2, gs.Width, gs.Height, gs.HasMipmaps, gs.MipmapCount));
+            if (c.GlowSpec is { Format: Image.Format.Dxt5 } gws)
+                hasDxt5.Add((3, gws.Width, gws.Height, gws.HasMipmaps, gws.MipmapCount));
+            if (c.ReflectMaskSpec is { Format: Image.Format.Dxt5 } rms)
+                hasDxt5.Add((4, rms.Width, rms.Height, rms.HasMipmaps, rms.MipmapCount));
+        }
+        if (hasDxt5.Count == 0)
+            return;
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Candidate c = candidates[i];
+            if (c.AlbedoSpec.Format == Image.Format.Dxt1
+                && hasDxt5.Contains((0, c.AlbedoSpec.Width, c.AlbedoSpec.Height, c.AlbedoSpec.HasMipmaps, c.AlbedoSpec.MipmapCount))
+                && TryPromoteDxt1ToDxt5(c.AlbedoImg) is { } pAlb)
+            {
+                if (c.AlbedoOwned) c.AlbedoImg.Dispose();
+                c.AlbedoImg = pAlb;
+                c.AlbedoOwned = true;
+                c.AlbedoSpec = c.AlbedoSpec with { Format = Image.Format.Dxt5 };
+            }
+            if (c.NormalSpec is { Format: Image.Format.Dxt1 } ns && c.NormalImg is not null
+                && hasDxt5.Contains((1, ns.Width, ns.Height, ns.HasMipmaps, ns.MipmapCount))
+                && TryPromoteDxt1ToDxt5(c.NormalImg) is { } pNorm)
+            {
+                if (c.NormalOwned) c.NormalImg.Dispose();
+                c.NormalImg = pNorm;
+                c.NormalOwned = true;
+                c.NormalSpec = ns with { Format = Image.Format.Dxt5 };
+            }
+            if (c.GlossSpec is { Format: Image.Format.Dxt1 } gs && c.GlossImg is not null
+                && hasDxt5.Contains((2, gs.Width, gs.Height, gs.HasMipmaps, gs.MipmapCount))
+                && TryPromoteDxt1ToDxt5(c.GlossImg) is { } pGloss)
+            {
+                if (c.GlossOwned) c.GlossImg.Dispose();
+                c.GlossImg = pGloss;
+                c.GlossOwned = true;
+                c.GlossSpec = gs with { Format = Image.Format.Dxt5 };
+            }
+            if (c.GlowSpec is { Format: Image.Format.Dxt1 } gws && c.GlowImg is not null
+                && hasDxt5.Contains((3, gws.Width, gws.Height, gws.HasMipmaps, gws.MipmapCount))
+                && TryPromoteDxt1ToDxt5(c.GlowImg) is { } pGlow)
+            {
+                if (c.GlowOwned) c.GlowImg.Dispose();
+                c.GlowImg = pGlow;
+                c.GlowOwned = true;
+                c.GlowSpec = gws with { Format = Image.Format.Dxt5 };
+            }
+            if (c.ReflectMaskSpec is { Format: Image.Format.Dxt1 } rms && c.ReflectMaskImg is not null
+                && hasDxt5.Contains((4, rms.Width, rms.Height, rms.HasMipmaps, rms.MipmapCount))
+                && TryPromoteDxt1ToDxt5(c.ReflectMaskImg) is { } pRefl)
+            {
+                if (c.ReflectMaskOwned) c.ReflectMaskImg.Dispose();
+                c.ReflectMaskImg = pRefl;
+                c.ReflectMaskOwned = true;
+                c.ReflectMaskSpec = rms with { Format = Image.Format.Dxt5 };
+            }
         }
     }
 
@@ -442,6 +937,8 @@ public static class WorldMegaBatch
     private static Texture2DArray? s_dummyNormalArr;
     private static Shader? s_litOpaque;
     private static Shader? s_litMasked;
+    private static Shader? s_litReflectOpaque;
+    private static Shader? s_litReflectMasked;
     private static Shader? s_unshadedOpaque;
     private static Shader? s_unshadedMasked;
 
@@ -479,12 +976,13 @@ public static class WorldMegaBatch
     private static readonly Dictionary<uint, Shader> s_unshadedShaders = new();
     private static readonly HashSet<Shader> s_allMegaShaders = new();
 
-    private const uint MegaHasDeluxe = 1u << 0;
-    private const uint MegaHasNormal = 1u << 1;
-    private const uint MegaNormRg    = 1u << 2;
-    private const uint MegaHasGloss  = 1u << 3;
-    private const uint MegaHasGlow   = 1u << 4;
-    private const uint MegaMasked    = 1u << 5;
+    private const uint MegaHasDeluxe  = 1u << 0;
+    private const uint MegaHasNormal  = 1u << 1;
+    private const uint MegaNormRg     = 1u << 2;
+    private const uint MegaHasGloss   = 1u << 3;
+    private const uint MegaHasGlow    = 1u << 4;
+    private const uint MegaMasked     = 1u << 5;
+    private const uint MegaHasReflect = 1u << 6;
 
     private static Shader TrackLocked(Shader shader)
     {
@@ -500,6 +998,16 @@ public static class WorldMegaBatch
     public static Shader LitMaskedShader
     {
         get { lock (s_gate) return s_litMasked ??= TrackLocked(new Shader { Code = FinalLit(LitCode) }); }
+    }
+
+    public static Shader LitReflectShader
+    {
+        get { lock (s_gate) return s_litReflectOpaque ??= TrackLocked(new Shader { Code = FinalLit(LitReflectOpaqueCode) }); }
+    }
+
+    public static Shader LitMaskedReflectShader
+    {
+        get { lock (s_gate) return s_litReflectMasked ??= TrackLocked(new Shader { Code = FinalLit(LitReflectCode) }); }
     }
 
     public static Shader UnshadedShader
@@ -557,6 +1065,8 @@ public static class WorldMegaBatch
             s_unshadedShaders.Clear();
             s_litOpaque = null;
             s_litMasked = null;
+            s_litReflectOpaque = null;
+            s_litReflectMasked = null;
             s_unshadedOpaque = null;
             s_unshadedMasked = null;
         }
@@ -570,8 +1080,11 @@ public static class WorldMegaBatch
         bool normRg,
         Texture2DArray? glossArr,
         Texture2DArray? glowArr,
+        Texture2DArray? reflectMaskArr,
+        Cubemap? reflectCube,
         bool masked)
     {
+        bool hasReflect = reflectMaskArr is not null && reflectCube is not null;
         uint mask = 0;
         if (deluxeAtlas is not null) mask |= MegaHasDeluxe;
         if (normalArr is not null) mask |= MegaHasNormal;
@@ -579,9 +1092,12 @@ public static class WorldMegaBatch
         if (glossArr is not null) mask |= MegaHasGloss;
         if (glowArr is not null) mask |= MegaHasGlow;
         if (masked) mask |= MegaMasked;
+        if (hasReflect) mask |= MegaHasReflect;
 
         Shader fast = GetFastShader(mask);
-        Shader lit = masked ? LitMaskedShader : LitShader;
+        Shader lit = hasReflect
+            ? (masked ? LitMaskedReflectShader : LitReflectShader)
+            : (masked ? LitMaskedShader : LitShader);
         // Compile-time specialize Tier 1 (DlightUnshaded) per bucket mask: each map builds only ~2-6 unique
         // bucket masks at load time, and GpuWarmPass warms all of them before frame 1. Eliminates unused
         // companion samplers, redundant fragment TBN/VERTEX/VIEW built-ins, and INV_VIEW_MATRIX per-pixel math.
@@ -605,6 +1121,11 @@ public static class WorldMegaBatch
         mat.SetShaderParameter("has_gloss_arr", glossArr is not null);
         mat.SetShaderParameter("glow_arr", glowArr ?? DummyBlackArray);
         mat.SetShaderParameter("has_glow_arr", glowArr is not null);
+        if (hasReflect)
+        {
+            mat.SetShaderParameter("reflect_mask_arr", reflectMaskArr!);
+            mat.SetShaderParameter("reflect_cube", reflectCube!);
+        }
         mat.SetShaderParameter("lightmap_scale", 2.0f);
         return mat;
     }
@@ -616,46 +1137,61 @@ public static class WorldMegaBatch
     /// </summary>
     private static string BuildFastCode(uint mask)
     {
-        bool hasDeluxe = (mask & MegaHasDeluxe) != 0;
-        bool hasNormal = (mask & MegaHasNormal) != 0 && hasDeluxe;
-        bool normRg    = hasNormal && (mask & MegaNormRg) != 0;
-        bool hasGloss  = hasDeluxe && (mask & MegaHasGloss) != 0;
-        bool hasGlow   = (mask & MegaHasGlow) != 0;
-        bool masked    = (mask & MegaMasked) != 0;
+        bool hasDeluxe  = (mask & MegaHasDeluxe) != 0;
+        bool hasReflect = (mask & MegaHasReflect) != 0;
+        bool hasNormal  = (mask & MegaHasNormal) != 0 && (hasDeluxe || hasReflect);
+        bool normRg     = hasNormal && (mask & MegaNormRg) != 0;
+        bool hasGloss   = hasDeluxe && (mask & MegaHasGloss) != 0;
+        bool hasGlow    = (mask & MegaHasGlow) != 0;
+        bool masked     = (mask & MegaMasked) != 0;
+        bool needTbn    = hasDeluxe || (hasReflect && hasNormal);
+        bool needMat    = hasGloss || hasReflect || masked;
 
-        var sb = new System.Text.StringBuilder(1800);
+        var sb = new System.Text.StringBuilder(2000);
         sb.Append("// VortexArena Texture2DArray mega-batch shader (Tier 0 zero-dlight). Generated in C#.\n");
         sb.Append("shader_type spatial;\nrender_mode unshaded, cull_back, depth_draw_opaque;\n\n");
         sb.Append("uniform sampler2DArray albedo_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
         sb.Append("uniform sampler2D lightmap_tex : hint_default_white;\n");
-        if (hasDeluxe) sb.Append("uniform sampler2D deluxemap_tex : hint_default_black;\n");
-        if (hasNormal) sb.Append("uniform sampler2DArray normal_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
-        if (hasGloss)  sb.Append("uniform sampler2DArray gloss_arr : filter_linear_mipmap, repeat_enable;\n");
-        if (hasGlow)   sb.Append("uniform sampler2DArray glow_arr : filter_linear_mipmap, repeat_enable;\n");
+        if (hasDeluxe)  sb.Append("uniform sampler2D deluxemap_tex : hint_default_black;\n");
+        if (hasNormal)  sb.Append("uniform sampler2DArray normal_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
+        if (hasGloss)   sb.Append("uniform sampler2DArray gloss_arr : filter_linear_mipmap, repeat_enable;\n");
+        if (hasGlow)    sb.Append("uniform sampler2DArray glow_arr : filter_linear_mipmap, repeat_enable;\n");
+        if (hasReflect)
+        {
+            sb.Append("uniform sampler2DArray reflect_mask_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
+            sb.Append("uniform samplerCube reflect_cube : filter_linear_mipmap;\n");
+        }
         sb.Append("uniform float lightmap_scale = 2.0;\n");
         sb.Append("global uniform vec3 map_tint;\n");
         sb.Append("global uniform float world_lightmap_scale;\n\n");
 
-        if (hasDeluxe)
-        {
-            sb.Append("varying vec3 v_tangent;\nvarying vec3 v_binormal;\nvarying vec3 v_normal;\n");
-            if (hasGloss) sb.Append("varying vec3 v_eye_ts;\n");
-        }
+        if (needTbn)
+            sb.Append("varying vec3 v_tangent;\nvarying vec3 v_binormal;\n");
+        if (needTbn || hasReflect)
+            sb.Append("varying vec3 v_normal;\n");
+        if (hasReflect)
+            sb.Append("varying vec3 v_world_pos;\n");
+        if (hasDeluxe && hasGloss)
+            sb.Append("varying vec3 v_eye_ts;\n");
         sb.Append("varying flat vec4 v_layers;\n");
-        if (hasGloss || hasGlow || masked) sb.Append("varying flat vec4 v_mat;\n");
+        if (needMat) sb.Append("varying flat vec4 v_mat;\n");
 
         sb.Append("\nvoid vertex() {\n");
-        if (hasDeluxe)
+        if (hasReflect)
+            sb.Append("    vec3 world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n    v_world_pos = world_pos;\n");
+        if (needTbn)
+            sb.Append("    v_tangent = TANGENT;\n    v_binormal = -BINORMAL;\n");
+        if (needTbn || hasReflect)
+            sb.Append("    v_normal = NORMAL;\n");
+        if (hasDeluxe && hasGloss)
         {
-            sb.Append("    v_tangent = TANGENT;\n    v_binormal = -BINORMAL;\n    v_normal = NORMAL;\n");
-            if (hasGloss)
-            {
-                sb.Append("    vec3 eye_m = transpose(mat3(MODEL_MATRIX)) * (INV_VIEW_MATRIX[3].xyz - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz);\n");
-                sb.Append("    v_eye_ts = vec3(dot(eye_m, TANGENT), -dot(eye_m, BINORMAL), dot(eye_m, NORMAL));\n");
-            }
+            sb.Append(hasReflect
+                ? "    vec3 eye_m = transpose(mat3(MODEL_MATRIX)) * (INV_VIEW_MATRIX[3].xyz - world_pos);\n"
+                : "    vec3 eye_m = transpose(mat3(MODEL_MATRIX)) * (INV_VIEW_MATRIX[3].xyz - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz);\n");
+            sb.Append("    v_eye_ts = vec3(dot(eye_m, TANGENT), -dot(eye_m, BINORMAL), dot(eye_m, NORMAL));\n");
         }
         sb.Append("    v_layers = CUSTOM0;\n");
-        if (hasGloss || hasGlow || masked) sb.Append("    v_mat = CUSTOM1;\n");
+        if (needMat) sb.Append("    v_mat = CUSTOM1;\n");
         sb.Append("}\n\nvoid fragment() {\n");
         if (masked)
         {
@@ -667,6 +1203,28 @@ public static class WorldMegaBatch
         {
             sb.Append("    vec3 albedo = texture(albedo_arr, vec3(UV, v_layers.x)).rgb;\n");
         }
+        if (hasNormal)
+        {
+            sb.Append("    bool use_n = v_layers.y >= 0.0;\n");
+            sb.Append("    vec3 sn = vec3(0.0, 0.0, 1.0);\n");
+            sb.Append("    if (use_n) {\n");
+            if (normRg)
+                sb.Append("        vec2 nxy = texture(normal_arr, vec3(UV, v_layers.y)).xy * 2.0 - 1.0;\n        sn = vec3(nxy, sqrt(max(0.0, 1.0 - dot(nxy, nxy))));\n");
+            else
+                sb.Append("        sn = normalize(texture(normal_arr, vec3(UV, v_layers.y)).xyz * 2.0 - 1.0);\n");
+            sb.Append("    }\n");
+        }
+        if (hasReflect)
+        {
+            sb.Append("    if (v_mat.z >= 0.0) {\n");
+            sb.Append(hasNormal
+                ? "        vec3 wnrm = use_n ? normalize(v_tangent * sn.x + v_binormal * sn.y + v_normal * sn.z) : normalize(v_normal);\n"
+                : "        vec3 wnrm = normalize(v_normal);\n");
+            sb.Append("        vec3 wview = normalize(INV_VIEW_MATRIX[3].xyz - v_world_pos);\n");
+            sb.Append("        vec3 rw = reflect(-wview, wnrm);\n");
+            sb.Append("        albedo += texture(reflect_mask_arr, vec3(UV, v_mat.z)).rgb * texture(reflect_cube, vec3(rw.x, -rw.z, rw.y)).rgb;\n");
+            sb.Append("    }\n");
+        }
         sb.Append("    vec3 lm = texture(lightmap_tex, UV2).rgb;\n");
         if (hasDeluxe)
         {
@@ -675,20 +1233,9 @@ public static class WorldMegaBatch
             sb.Append("    vec3 lightnormal = normalize(vec3(dot(lm_ms, v_tangent), dot(lm_ms, v_binormal), dot(lm_ms, v_normal)));\n");
             sb.Append("    lm *= (lightmap_scale * world_lightmap_scale) / max(0.25, lightnormal.z);\n");
             if (hasNormal)
-            {
-                sb.Append("    vec3 sn = vec3(0.0, 0.0, 1.0);\n");
-                sb.Append("    if (v_layers.y >= 0.0) {\n");
-                if (normRg)
-                    sb.Append("        vec2 nxy = texture(normal_arr, vec3(UV, v_layers.y)).xy * 2.0 - 1.0;\n        sn = vec3(nxy, sqrt(max(0.0, 1.0 - dot(nxy, nxy))));\n");
-                else
-                    sb.Append("        sn = normalize(texture(normal_arr, vec3(UV, v_layers.y)).xyz * 2.0 - 1.0);\n");
-                sb.Append("    }\n");
                 sb.Append("    float raw_ndl = dot(sn, lightnormal);\n    float ndl = max(raw_ndl, 0.0);\n");
-            }
             else
-            {
                 sb.Append("    float raw_ndl = lightnormal.z;\n    float ndl = clamp(lightnormal.z, 0.0, 1.0);\n");
-            }
             sb.Append("    vec3 col = albedo * (lm * ndl);\n");
             if (hasGloss)
             {
@@ -710,7 +1257,7 @@ public static class WorldMegaBatch
             sb.Append("    vec3 col = albedo * (lm * (lightmap_scale * world_lightmap_scale));\n");
         }
         if (hasGlow)
-            sb.Append("    if (v_layers.w >= 0.0) { col += texture(glow_arr, vec3(UV, v_layers.w)).rgb * v_mat.z; }\n");
+            sb.Append("    if (v_layers.w >= 0.0) { col += texture(glow_arr, vec3(UV, v_layers.w)).rgb; }\n");
         sb.Append("    ALBEDO = clamp(col * map_tint, vec3(0.0), vec3(1.0));\n}\n");
         return sb.ToString();
     }
@@ -724,23 +1271,30 @@ public static class WorldMegaBatch
     /// </summary>
     private static string BuildUnshadedCode(uint mask)
     {
-        bool hasDeluxe = (mask & MegaHasDeluxe) != 0;
-        bool hasNormal = (mask & MegaHasNormal) != 0;
-        bool normRg    = hasNormal && (mask & MegaNormRg) != 0;
-        bool hasGloss  = (mask & MegaHasGloss) != 0;
-        bool hasGlow   = (mask & MegaHasGlow) != 0;
-        bool masked    = (mask & MegaMasked) != 0;
-        bool needTbn   = hasDeluxe || hasNormal;
+        bool hasDeluxe  = (mask & MegaHasDeluxe) != 0;
+        bool hasNormal  = (mask & MegaHasNormal) != 0;
+        bool normRg     = hasNormal && (mask & MegaNormRg) != 0;
+        bool hasGloss   = (mask & MegaHasGloss) != 0;
+        bool hasGlow    = (mask & MegaHasGlow) != 0;
+        bool masked     = (mask & MegaMasked) != 0;
+        bool hasReflect = (mask & MegaHasReflect) != 0;
+        bool needTbn    = hasDeluxe || hasNormal;
+        bool needMat    = hasGloss || hasReflect || masked;
 
-        var sb = new System.Text.StringBuilder(2600);
+        var sb = new System.Text.StringBuilder(2800);
         sb.Append("// VortexArena Texture2DArray mega-batch shader (Tier 1 specialized dlight). Generated in C#.\n");
         sb.Append("shader_type spatial;\nrender_mode unshaded, cull_back, depth_draw_opaque;\n\n");
         sb.Append("uniform sampler2DArray albedo_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
         sb.Append("uniform sampler2D lightmap_tex : hint_default_white;\n");
-        if (hasDeluxe) sb.Append("uniform sampler2D deluxemap_tex : hint_default_black;\n");
-        if (hasNormal) sb.Append("uniform sampler2DArray normal_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
-        if (hasGloss)  sb.Append("uniform sampler2DArray gloss_arr : filter_linear_mipmap, repeat_enable;\n");
-        if (hasGlow)   sb.Append("uniform sampler2DArray glow_arr : filter_linear_mipmap, repeat_enable;\n");
+        if (hasDeluxe)  sb.Append("uniform sampler2D deluxemap_tex : hint_default_black;\n");
+        if (hasNormal)  sb.Append("uniform sampler2DArray normal_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
+        if (hasGloss)   sb.Append("uniform sampler2DArray gloss_arr : filter_linear_mipmap, repeat_enable;\n");
+        if (hasGlow)    sb.Append("uniform sampler2DArray glow_arr : filter_linear_mipmap, repeat_enable;\n");
+        if (hasReflect)
+        {
+            sb.Append("uniform sampler2DArray reflect_mask_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
+            sb.Append("uniform samplerCube reflect_cube : filter_linear_mipmap;\n");
+        }
         sb.Append("uniform float lightmap_scale = 2.0;\n\n");
         sb.Append("global uniform vec3 map_tint;\n");
         sb.Append("global uniform float world_dlight;\n");
@@ -757,7 +1311,7 @@ public static class WorldMegaBatch
         if (hasDeluxe && hasGloss)
             sb.Append("varying vec3 v_eye_ts;\n");
         sb.Append("varying flat vec4 v_layers;\n");
-        if (hasGloss || hasGlow || masked)
+        if (needMat)
             sb.Append("varying flat vec4 v_mat;\n\n");
 
         sb.Append(hasGloss ? Client.DpDynamicLightBuffer.ShaderDecl : Client.DpDynamicLightBuffer.ShaderDeclNoGloss);
@@ -775,7 +1329,7 @@ public static class WorldMegaBatch
             sb.Append("    v_eye_ts = vec3(dot(eye_m, TANGENT), -dot(eye_m, BINORMAL), dot(eye_m, NORMAL));\n");
         }
         sb.Append("    v_layers = CUSTOM0;\n");
-        if (hasGloss || hasGlow || masked)
+        if (needMat)
             sb.Append("    v_mat = CUSTOM1;\n");
         sb.Append("}\n\nvoid fragment() {\n");
 
@@ -809,6 +1363,18 @@ public static class WorldMegaBatch
         }
         if (hasGloss)
             sb.Append("    bool use_gl = v_layers.z >= 0.0 && world_gamma_space < 1.5;\n    vec4 gtex = use_gl ? texture(gloss_arr, vec3(UV, v_layers.z)) : vec4(0.0);\n");
+
+        if (hasReflect)
+        {
+            sb.Append(hasNormal
+                ? "    vec3 wnrm = use_n ? normalize(v_tangent * rts.x + v_binormal * rts.y + v_normal * rts.z) : normalize(v_normal);\n"
+                : "    vec3 wnrm = normalize(v_normal);\n");
+            sb.Append("    vec3 wview = normalize(INV_VIEW_MATRIX[3].xyz - v_world_pos);\n");
+            sb.Append("    if (v_mat.z >= 0.0 && !gl_lm) {\n");
+            sb.Append("        vec3 rw = reflect(-wview, wnrm);\n");
+            sb.Append("        albedo += texture(reflect_mask_arr, vec3(UV, v_mat.z)).rgb * texture(reflect_cube, vec3(rw.x, -rw.z, rw.y)).rgb;\n");
+            sb.Append("    }\n");
+        }
 
         sb.Append("    vec3 spec_accum = vec3(0.0);\n");
         if (hasDeluxe)
@@ -844,24 +1410,28 @@ public static class WorldMegaBatch
             sb.Append("    spec_accum *= 1.0 - world_nolightmaps;\n");
 
         sb.Append("    bool need_dlight = dp_dlight_count > 0.5 && world_dlight > 0.0 && native_debug_lighting.x < 0.5;\n");
-        sb.Append("    vec3 wnrm = vec3(0.0, 1.0, 0.0);\n");
-        sb.Append("    if (need_dlight || native_debug_lighting.x > 0.5) {\n");
-        sb.Append(hasNormal
-            ? "        wnrm = use_n ? normalize(v_tangent * rts.x + v_binormal * rts.y + v_normal * rts.z) : normalize(v_normal);\n"
-            : "        wnrm = normalize(v_normal);\n");
-        sb.Append("    }\n");
+        if (!hasReflect)
+        {
+            sb.Append("    vec3 wnrm = vec3(0.0, 1.0, 0.0);\n");
+            sb.Append("    if (need_dlight || native_debug_lighting.x > 0.5) {\n");
+            sb.Append(hasNormal
+                ? "        wnrm = use_n ? normalize(v_tangent * rts.x + v_binormal * rts.y + v_normal * rts.z) : normalize(v_normal);\n"
+                : "        wnrm = normalize(v_normal);\n");
+            sb.Append("    }\n");
+        }
         sb.Append("    if (native_debug_lighting.x > 0.5) {\n");
         sb.Append("        lm = vec3(native_debug_light(normalize(mat3(VIEW_MATRIX) * wnrm)));\n");
         sb.Append("        spec_accum = vec3(0.0);\n    }\n");
         sb.Append(hasGlow
-            ? "    vec3 combined = (albedo * lm + spec_accum * lm_mul + glow * v_mat.z) * map_tint;\n"
+            ? "    vec3 combined = (albedo * lm + spec_accum * lm_mul + glow) * map_tint;\n"
             : "    vec3 combined = (albedo * lm + spec_accum * lm_mul) * map_tint;\n");
         sb.Append("    vec3 out_col = clamp(combined, vec3(0.0), vec3(1.0));\n");
         sb.Append("    if (need_dlight) {\n");
         if (hasGloss)
         {
             sb.Append("        vec4 light_gloss = use_gl ? vec4(gtex.rgb * v_mat.y, 1.0 + (8.0 * v_mat.x - 1.0) * gtex.a) : vec4(0.0, 0.0, 0.0, 1.0);\n");
-            sb.Append("        vec3 wview = normalize(INV_VIEW_MATRIX[3].xyz - v_world_pos);\n");
+            if (!hasReflect)
+                sb.Append("        vec3 wview = normalize(INV_VIEW_MATRIX[3].xyz - v_world_pos);\n");
             sb.Append("        out_col += dp_eval_dlights(v_world_pos, wnrm, wview, albedo * map_tint, light_gloss, dp_usenormalmap, world_dlight);\n");
         }
         else
@@ -882,6 +1452,17 @@ public static class WorldMegaBatch
         "    if (v_mat.w > 0.0 && base.a < v_mat.w) {\n        discard;\n    }\n", "");
 
     private static readonly string LitOpaqueCode = LitCode.Replace("\r\n", "\n").Replace(
+        "    if (v_mat.w > 0.0 && base.a < v_mat.w) {\n        discard;\n    }\n", "");
+
+    private static readonly string LitReflectCode = LitCode.Replace("\r\n", "\n")
+        .Replace(
+            "uniform bool has_glow_arr = false;\n",
+            "uniform bool has_glow_arr = false;\nuniform sampler2DArray reflect_mask_arr : filter_linear_mipmap_anisotropic, repeat_enable;\nuniform samplerCube reflect_cube : filter_linear_mipmap;\n")
+        .Replace(
+            "    v_light_gloss = (use_gl && dp_exact && world_gamma_space < 1.5)\n        ? vec4(gtex.rgb * v_mat.y, 1.0 + (32.0 * v_mat.x * 0.25 - 1.0) * gtex.a) : vec4(0.0, 0.0, 0.0, 1.0);\n",
+            "    v_light_gloss = (use_gl && dp_exact && world_gamma_space < 1.5)\n        ? vec4(gtex.rgb * v_mat.y, 1.0 + (32.0 * v_mat.x * 0.25 - 1.0) * gtex.a) : vec4(0.0, 0.0, 0.0, 1.0);\n    if (dp_exact && v_mat.z >= 0.0) {\n        vec3 rw = (INV_VIEW_MATRIX * vec4(reflect(-VIEW, rn), 0.0)).xyz;\n        albedo += texture(reflect_mask_arr, vec3(UV, v_mat.z)).rgb * texture(reflect_cube, vec3(rw.x, -rw.z, rw.y)).rgb;\n    }\n");
+
+    private static readonly string LitReflectOpaqueCode = LitReflectCode.Replace(
         "    if (v_mat.w > 0.0 && base.a < v_mat.w) {\n        discard;\n    }\n", "");
 
     private const string UnshadedCode = @"// VortexArena Texture2DArray world mega-batch shader (unshaded + packed DP dlights). Generated in C#.
@@ -1002,7 +1583,7 @@ void fragment() {
         lm = vec3(native_debug_light(rn));
         spec_accum = vec3(0.0);
     }
-    vec3 combined = (albedo * lm + spec_accum * lm_mul + glow * v_mat.z) * map_tint;
+    vec3 combined = (albedo * lm + spec_accum * lm_mul + glow) * map_tint;
     vec3 out_col = clamp(combined, vec3(0.0), vec3(1.0));
     if (need_dlight) {
         vec4 light_gloss = (use_gl && world_gamma_space < 1.5)
@@ -1143,8 +1724,8 @@ void fragment() {
         lm = vec3(native_debug_light(rn));
         spec_accum = vec3(0.0);
     }
-    vec3 combined = (albedo * lm + spec_accum * lm_mul + glow * v_mat.z) * map_tint;
-    v_shadowable = clamp(combined - glow * v_mat.z * map_tint, vec3(0.0), vec3(1.0));
+    vec3 combined = (albedo * lm + spec_accum * lm_mul + glow) * map_tint;
+    v_shadowable = clamp(combined - glow * map_tint, vec3(0.0), vec3(1.0));
     if (dp_framebuffer > 0.5 && dp_usenormalmap > 0.5) { NORMAL = rn; }
     EMISSION = linear_combine ? combined
         : (dp_framebuffer > 0.5 ? clamp(combined, vec3(0.0), vec3(1.0)) : srgb_to_linear(combined));

@@ -374,6 +374,25 @@ public static partial class DecorKitGeometry
         return mesh;
     }
 
+    /// <summary>
+    /// Shades a chord of a bent moulding as part of the bend. Flat chords each catch the light at another angle, and one
+    /// of them always glints like a mirror.
+    /// </summary>
+    internal static void RoundSweep(DecorMeshData mesh, Vector3 a, Vector3 b, Vector3 normal, Vector3 start, Vector3 end)
+    {
+        var along = b - a;
+        float length = along.Length();
+        if (length < .01f || start == normal && end == normal) return;
+        along /= length;
+        for (int i = 0; i < mesh.Normals.Count; i++)
+        {
+            var facing = Vector3.Normalize(Vector3.Lerp(start, end, Math.Clamp(Vector3.Dot(mesh.Vertices[i] - a, along) / length, 0, 1)));
+            float cos = normal.X * facing.X + normal.Y * facing.Y, sin = normal.X * facing.Y - normal.Y * facing.X;
+            var n = mesh.Normals[i];
+            mesh.Normals[i] = Vector3.Normalize(new(n.X * cos - n.Y * sin, n.X * sin + n.Y * cos, n.Z));
+        }
+    }
+
     private static SweepProfileLoop[] BuildSweepProfile(string profileId) => profileId.ToLowerInvariant() switch
     {
         "skirting_bevel" => new[]

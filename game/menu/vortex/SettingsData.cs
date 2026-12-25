@@ -1,0 +1,499 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using Godot;
+using VortexArena.Common.Localization;
+using VortexArena.Common.Menu;
+using S = VortexArena.Game.Menu.Vortex.VxSetting;
+
+namespace VortexArena.Game.Menu.Vortex;
+
+/// <summary>
+/// Every settings page as a list of lines. A setting that this game does not read is left out instead of being shown
+/// and doing nothing (the classic settings, one row away under Other, still have them all).
+/// </summary>
+public sealed partial class SettingsPage
+{
+    private static readonly (string Title, Func<SettingsPage, List<S>> Fill)[] Pages =
+    {
+        ("Video", p => p.Video()), ("Effects", _ => Effects()), ("Audio", _ => Audio()), ("Game", _ => Game()), ("Weapons", p => p.Weapons()),
+        ("Crosshair", p => p.Crosshair()), ("HUD", p => p.Hud()), ("Controls", _ => Mouse()), ("Keys", p => p.Keys()), ("Other", p => p.Other()),
+    };
+
+    private static string Times(float v) => v.ToString("0.##", CultureInfo.InvariantCulture) + "x";
+    private static string Share(float v) => $"{Mathf.RoundToInt(v * 100f)}%";
+    private static string Whole(float v) => v.ToString("0", CultureInfo.InvariantCulture);
+    private static string Secs(float v) => $"{v.ToString("0.#", CultureInfo.InvariantCulture)} s";
+    private static string Units(float v) => $"{v:0} qu";
+
+    // ------------------------------------------------------------------------------------------------- video
+
+    private List<S> Video() => new()
+    {
+        S.Group("Screen"),
+        new() { Type = S.Kind.Choice, Label = "Window", Help = "Full screen lets other windows draw over the game. Exclusive gives the game the whole screen, which avoids some stutter and makes switching away slower. It changes when you press Apply.",
+            Options = { ("Window", "0"), ("Borderless window", "1"), ("Full screen", "2"), ("Exclusive full screen", "3") }, Get = () => WantedMode.ToString(), Set = v => s_mode = int.Parse(v) },
+        new() { Type = S.Kind.Choice, Label = "Resolution", Help = "The size of the window. Full screen always fills the desktop: to draw less there, lower the resolution scaling instead. It changes when you press Apply.",
+            Options = Sizes(), Get = () => $"{WantedSize.X} {WantedSize.Y}", Set = v => { string[] t = v.Split(' '); s_size = new Vector2I(int.Parse(t[0]), int.Parse(t[1])); }, When = () => WantedMode < 2 },
+        S.Slide("Resolution scaling", "r_viewscale", 0.5f, 2f, 0.25f, "How finely the world is drawn, against the size of the window. Below 1x is faster and softer. Above 1x is smoother and costs a lot. Menus and text stay sharp.", Times),
+        S.Choice("Menu size", Vx.SizeCvar, "How large the menus are drawn. It changes nothing in a match.", ("Small", "65"), ("Medium", "75"), ("Large", "85")),
+        S.Choice("Menu finish", Vx.FinishCvar, "Changes the menus, loading screen and Vortex scoreboard.", ("Slipstream", "0"), ("Afterburn", "1"), ("Aurora", "2")),
+        S.Choice("Vertical sync", "vid_vsync", "Stops the picture tearing across the middle. On holds the frame rate to the screen's. Mailbox does not, and adds the least delay.", ("Off", "0"), ("On", "1"), ("Mailbox", "2"), ("Adaptive", "3")),
+
+        S.Group("Picture"),
+        S.Choice("Anti-aliasing", "vid_samples", "Smooths the jagged edges of walls, players and your weapon. 4x is a good middle; 8x costs a lot on a small graphics card.", ("Off", "1"), ("2x", "2"), ("4x", "4"), ("8x", "8")),
+        S.Slide("Brightness", "v_brightness", 0f, 0.5f, 0.02f, "Lifts the darkest parts. Raise it until the second square from the left just shows.").See(Greys),
+        S.Slide("Contrast", "v_contrast", 1f, 3f, 0.05f, "How bright white is. Too high and bright areas lose their detail.").See(Greys),
+        S.Slide("Gamma", "v_gamma", 0.5f, 2f, 0.05f, "Brightens the middle tones and leaves black and white alone.").See(Greys),
+        S.Slide("Contrast boost", "v_contrastboost", 1f, 5f, 0.1f, "Opens up dark corners more than bright ones.").See(Greys),
+        S.Slide("Saturation", "r_glsl_saturation", 0.5f, 2f, 0.05f, "How strong colors are. 1.00 is how the maps were made.").See(Colors),
+        S.Choice("Texture filtering", "gl_texture_anisotropy", "Keeps floors and walls sharp when you look along them. Costs very little.", ("Off", "1"), ("2x", "2"), ("4x", "4"), ("8x", "8"), ("16x", "16")),
+
+        S.Group("Frame rate"),
+        S.Choice("Highest", "cl_maxfps", "A steady rate just under what your computer manages feels smoother than an uneven higher one.", ("128", "128"), ("256", "256"), ("512", "512"), ("1024", "1024"), ("2048", "2048"), ("No limit", "0")),
+        S.Choice("In the background", "cl_maxidlefps", "The highest rate while another window is in front. Low keeps the computer cool and quiet.", ("10", "10"), ("32", "32"), ("60", "60"), ("120", "120"), ("No limit", "0")),
+        S.Toggle("Show frames per second", "showfps", "In the lower right corner during a match."),
+        S.Toggle("Show ping", "showping", "The time to the server and back, above the frame rate."),
+        S.Toggle("Show position", "showposition", "Where you stand on the map, as three numbers. For map makers."),
+
+        S.Group("Menu"),
+        S.Choice("Menu background", Stage.MenuStage.QualityCvar, "The battle behind this menu. Still pictures cost nothing. The others draw it live, with more light and shadow the higher they are.",
+            ("Still pictures", "0"), ("Low", "1"), ("Medium", "2"), ("High", "3")),
+    };
+
+    private static Control Greys() => Strip(8, i => { float v = i * 0.035f + (i > 4 ? (i - 4) * 0.25f : 0f); return new Color(v, v, v); });
+    private static Control Colors() => Strip(6, i => new[] { new Color("b5423a"), new Color("c98a2e"), new Color("6f9a3c"), new Color("3c8f97"), new Color("3f63b0"), new Color("8a4c9c") }[i]);
+
+    private static Control Strip(int n, Func<int, Color> color)
+    {
+        HBoxContainer row = Vx.Row(0f);
+        for (int i = 0; i < n; i++)
+            row.AddChild(new ColorRect { Color = color(i), CustomMinimumSize = new Vector2(0f, Vx.F(48)), SizeFlagsHorizontal = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Ignore });
+        return row;
+    }
+
+    // ----------------------------------------------------------------------------------------------- effects
+
+    private static readonly (string Label, string File)[] Presets = { ("Lowest", "low"), ("Low", "med"), ("Normal", "normal"), ("High", "high"), ("Highest", "ultra") };
+    private static List<(string Name, string Value)>[]? s_presets;
+
+    /// <summary>Which preset the settings match right now: the one whose every line holds, or none.</summary>
+    private static string PresetNow()
+    {
+        s_presets ??= Presets.Select(p => ReadPreset($"effects-{p.File}.cfg")).ToArray();
+        for (int i = 0; i < s_presets.Length; i++)
+            if (s_presets[i].Count > 0 && s_presets[i].All(x => Mathf.IsEqualApprox(S.Num(x.Name), float.TryParse(x.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : 0f)))
+                return Presets[i].File;
+        return "Custom";
+    }
+
+    private static List<(string, string)> ReadPreset(string file)
+    {
+        var l = new List<(string, string)>();
+        if (MenuState.Vfs is not { } vfs || !vfs.Exists(file)) return l;
+        foreach (string raw in vfs.ReadText(file).Split('\n'))
+        {
+            string[] t = raw.Split("//")[0].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (t.Length == 2) l.Add((t[0], t[1].Trim('"')));
+        }
+        return l;
+    }
+
+    /// <summary>The classic menu goes below 0 and far above 4, which look the same as 0 and 4 here.</summary>
+    private static S Textures()
+    {
+        S s = S.Choice("Textures", "gl_picmip", "How detailed surfaces are. Lower uses less graphics memory.", ("Lowest", "4"), ("Very low", "2"), ("Low", "1"), ("Full", "0"));
+        s.Read = v => S.Str(Mathf.Clamp(float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out float n) ? n : 0f, 0f, 4f));
+        return s;
+    }
+
+    private static List<S> Effects()
+    {
+        bool Lit() => S.Num("mod_q3bsp_nolightmaps") == 0f;
+        return new List<S>
+        {
+            new() { Type = S.Kind.Choice, Label = "Everything at once", Help = "Sets this whole page. Change a line afterwards and this one reads Custom.",
+                Options = Presets.Select(p => (p.Label, p.File)).ToList(), Get = PresetNow, Set = v => MenuCommand.Run($"exec effects-{v}.cfg") },
+
+            S.Group("Maps"),
+            Textures(),
+            S.Choice("Texture compression", "gl_texturecompression", "Fits more into graphics memory, for a slightly rougher picture.", ("None", "0"), ("Fast", "1"), ("Good", "2")),
+            S.Choice("Curved surfaces", "r_subdivisions_tolerance", "How round pipes and arches are.", ("Lowest", "16"), ("Low", "8"), ("Normal", "4"), ("Good", "3"), ("Best", "2"), ("Highest", "1")),
+            S.Toggle("Sky", "r_sky", "Off draws black instead, which is a little faster."),
+            S.Choice("Sky detail", "r_sky_quality", "For the skies drawn by the game. Low uses small ready-made pictures.", ("Low", "1"), ("Medium", "2"), ("High", "3")).If("r_sky"),
+            S.Toggle("Baked lighting", "mod_q3bsp_nolightmaps", "The light and shadow made with the map. Off is flat and bright.", "0", "1"),
+            S.Toggle("Light direction", "r_glsl_deluxemapping", "Lets surface detail catch the light.").If(Lit),
+            S.Toggle("Shine", "r_shadow_gloss", "Highlights on metal and wet stone.").If(Lit),
+            S.Toggle("Reflections", "r_water", "Water and mirrors show the world around them."),
+            S.Choice("Reflection sharpness", "r_water_resolutionmultiplier", "How finely reflections are drawn.", ("Blurred", "0.25"), ("Good", "0.5"), ("Sharp", "1")).If("r_water"),
+            S.Toggle("Marks on walls", "cl_decals", "Bullet holes, scorches and blood."),
+            S.Slide("Marks seen from", "r_drawdecals_drawdistance", 200f, 500f, 20f, "Marks farther away than this are not drawn.", Units).If("cl_decals"),
+            S.Slide("Marks last", "cl_decals_fadetime", 1f, 20f, 1f, "How long until they fade.", Secs).If("cl_decals"),
+            S.Toggle("Looks suggested by servers", MapClientVisualSettings.ServerSuggestionsCvar, "Some servers suggest fog, bloom or sky for a map. Off keeps your own."),
+
+            S.Group("Light"),
+            S.Toggle("Light from shots", "r_shadow_realtime_dlight", "Rockets and explosions light up the room."),
+            S.Toggle("Shadows from shots", "r_shadow_realtime_dlight_shadows", "That light also throws shadows. Costs a lot in a big fight.").If("r_shadow_realtime_dlight"),
+            S.Toggle("Live map lights", "r_shadow_realtime_world", "Lights the map again every frame, where the map has lights for it. Costs a lot."),
+            S.Toggle("Shadows from map lights", "r_shadow_realtime_world_shadows", "Those lights throw shadows too.").If("r_shadow_realtime_world"),
+            S.Toggle("Bumpy surfaces", "r_shadow_usenormalmap", "Detail in stone and metal that reacts to light."),
+            S.Slide("Glare", "r_coronas", 0f, 1.5f, 0.1f, "The soft flare around lamps."),
+            S.Toggle("Glare hides behind walls", "r_coronas_occlusionquery", "Checks whether each lamp can be seen.").If("r_coronas"),
+            S.Toggle("Bloom", "r_bloom", "Bright things spill light around them."),
+            S.Choice("Motion blur", "r_motionblur", "Smears the picture as you turn. Most players leave it off.", ("Off", "0"), ("Light", "0.2"), ("Medium", "0.4"), ("Strong", "0.7"), ("Strongest", "1")),
+
+            S.Group("Weather"),
+            S.Choice("Weather", "r_weather", "Rain, snow, puddles and fog, on maps that have them. A server can insist on the fog.", ("Off", "0"), ("Low", "1"), ("Medium", "2"), ("High", "3")),
+            S.Slide("Lightning", "r_weather_flashes", 0f, 1f, 0.1f, "How bright the flashes are. Off if flashing light bothers you.", Share).If("r_weather"),
+
+            S.Group("Particles"),
+            S.Toggle("Particles", "cl_particles", "Smoke, sparks and trails."),
+            S.Slide("Amount", "cl_particles_quality", 0f, 3f, 0.25f, "How many there are. Lower helps in big fights.", Times).If("cl_particles"),
+            S.Slide("Seen from", "r_drawparticles_drawdistance", 200f, 3000f, 200f, "Particles farther away than this are not drawn.", Units).If("cl_particles"),
+            S.Toggle("Glow on spawn points", "cl_spawn_point_particles", "Marks the places where players appear.").Also("cl_spawn_event_particles").If("cl_particles"),
+        };
+    }
+
+    // ------------------------------------------------------------------------------------------------- audio
+
+    private static List<S> Audio()
+    {
+        // The method is an alias to run, not a number the sound code reads.
+        S fading = S.Toggle("Natural fading with distance", "menu_snd_attenuation_method", "Far sounds die away the way they do in the open. Off is how the oldest shooters did it.");
+        fading.Set = v =>
+        {
+            MenuState.Cvars.Set("menu_snd_attenuation_method", v);
+            MenuState.Cvars.MarkArchived("menu_snd_attenuation_method");
+            MenuCommand.Run($"snd_restart; snd_attenuation_method_{v}");
+            AppliedState.Record(ClientSettings.AudioApplyCvars);
+        };
+        return new List<S>
+        {
+            S.Group("Volume"),
+            S.Volume("Everything", "All of the sound below, together.", "mastervolume"),
+            S.Volume("Music", "In the menu and in matches.", "bgmvolume", "snd_channel8volume"),
+            S.Volume("Surroundings", "Wind, machines and water in the map.", "snd_staticvolume", "snd_channel9volume"),
+            S.Volume("Announcer", "Countdowns, medals and other messages.", "snd_channel0volume"),
+            S.Volume("Weapons", "Firing, yours and everyone else's.", "snd_channel1volume", "snd_channel5volume"),
+            S.Volume("Hits and explosions", "Where shots land.", "snd_channel4volume"),
+            S.Volume("Items", "Pickups, and items coming back.", "snd_channel3volume"),
+            S.Volume("Players", "Footsteps and landings.", "snd_channel7volume"),
+            S.Volume("Pain", "Players being hurt.", "snd_channel6volume"),
+            S.Volume("Voices", "Taunts and team calls.", "snd_channel2volume"),
+            S.Volume("Weather", "Rain, wind and thunder.", "r_weather_sound").If("r_weather"),
+            S.Toggle("Quiet when switched away", "snd_mutewhenidle", "No sound while another window is in front."),
+            fading,
+            S.Choice("Menu sounds", "menu_sounds", "Clicks in the menus.", ("Off", "0"), ("Clicks", "1"), ("Clicks and moving", "2")),
+
+            S.Group("In a match"),
+            S.Choice("Hit sound", "cl_hitsound", "A click when your shot lands. Its pitch can follow how much damage you did.", ("Off", "0"), ("Always the same", "1"), ("Lower for more", "2"), ("Higher for more", "3")),
+            S.Toggle("Chat sound", "con_chatsound", "A beep when somebody writes."),
+            S.Choice("Time warnings", "cl_announcer_maptime", "The announcer says how long is left.", ("Off", "0"), ("One minute", "1"), ("Five minutes", "2"), ("Both", "3")),
+        };
+    }
+
+    // -------------------------------------------------------------------------------------------------- game
+
+    private static List<S> Game()
+    {
+        bool Eyes() => S.Num("chase_active") == 0f;
+        return new List<S>
+        {
+            S.Group("View"),
+            S.Slide("Field of view", "fov", 60f, 130f, 5f, "How much you see to the sides. Wider shows more and makes everything smaller. Most players use 90 to 120.", v => $"{v:0}°"),
+            S.Toggle("From behind", "chase_active", "See your own character instead of looking through their eyes."),
+            S.Slide("Camera distance", "chase_back", 10f, 100f, 5f, "How far behind the camera is.", Units).If("chase_active"),
+            S.Slide("Camera height", "chase_up", 10f, 50f, 5f, "How far above you the camera is.", Units).If("chase_active"),
+            S.Toggle("From behind when dead", "cl_eventchase_death", "The camera steps back when you die.", "2", "0"),
+            S.Toggle("Dip on landing", "cl_bobfall", "The view drops a little when you land.", "0.05", "0").If(Eyes),
+            S.Toggle("Smooth crouching and steps", "cl_smoothviewheight", "The view glides up and down instead of jumping.", "0.05", "0").If(Eyes),
+            S.Toggle("Sway while running", "cl_bob", "The view swings with each step.", "0.01", "0").Also("cl_bob2").If(Eyes),
+            S.Toggle("Sway standing still", "v_idlescale", "The view drifts slightly when you do nothing.").If(Eyes),
+            S.Toggle("Fly through walls when watching", "cl_clippedspectating", "As a spectator nothing stops you.", "0", "1"),
+
+            S.Group("Zoom"),
+            S.Slide("Strength", "cl_zoomfactor", 2f, 30f, 1f, "How much closer the zoom key brings things.", Times),
+            S.Choice("Speed", "cl_zoomspeed", "How fast it gets there.", ("Very slow", "1"), ("Slow", "2"), ("Medium", "4"), ("Fast", "6"), ("Very fast", "8"), ("Instant", "-1")),
+            S.Slide("Mouse speed while zoomed", "cl_zoomsensitivity", 0f, 1f, 0.05f, "At 0% the mouse slows down as much as the view closes in. At 100% it does not slow down.", Share),
+            S.Toggle("Wheel changes the zoom", "cl_zoomscroll", "Turn the mouse wheel while zoomed."),
+            S.Toggle("Let go when changing weapons", "cl_unpress_zoom_on_weapon_switch", "The zoom ends when you take another weapon, even with the key held."),
+            S.Toggle("Let go when you die", "cl_unpress_zoom_on_death", "The zoom ends, and you press the key again after coming back.").Also("cl_unpress_zoom_on_spawn"),
+            S.Toggle("Scope picture", "cl_reticle", "The dark ring of a scope while zoomed."),
+            S.Toggle("Zoom with speed", "cl_velocityzoom_enabled", "The view changes as you go faster."),
+            S.Slide("How much", "cl_velocityzoom_factor", -1f, 1f, 0.1f, "Below zero the view widens with speed. Above zero it closes in.").If("cl_velocityzoom_enabled"),
+
+            S.Group("Players"),
+            S.Toggle("Everyone looks like you", "cl_forceplayermodels", "Other players are drawn with your model, so all are equally easy to see."),
+            S.Choice("Same colors for enemies", "cl_forceplayercolors", "Draws every enemy in one bright color.", ("Never", "0"), ("Except in team games", "1"), ("Only in duels", "3"), ("Only in team games", "4"), ("Team games and duels", "5"), ("Always", "2")),
+            S.Slide("Bodies fade over", "cl_deathglow", 0f, 2f, 0.2f, "Players lose their glow when they die, so you can tell they are dead.", Secs),
+            S.Choice("Body parts", "cl_nogibs", "What is left after a rocket.", ("None", "1"), ("Few", "0.75"), ("Many", "0.5"), ("All of them", "0")).If(() => S.Num("cl_gentle") == 0f),
+            S.Toggle("No blood", "cl_gentle", "No blood or body parts, and calmer messages.").Also("cl_gentle_gibs cl_gentle_damage cl_gentle_messages"),
+
+            S.Group("Items"),
+            S.Toggle("Flat icons", "cl_simple_items", "Pickups are drawn as plain signs that always face you. Some servers do not allow it."),
+            S.Choice("Icon style", "cl_simpleitems_postfix", "How those signs look.", ("Glowing", "_luma"), ("Plain", "_simple")).If("cl_simple_items"),
+            S.Slide("Taken items", "cl_ghost_items", 0f, 1f, 0.1f, "How clearly you still see where an item will come back.", Share),
+            S.Choice("Color of taken items", "cl_ghost_items_color", "What tells them apart from items you can take.", ("Black", "-1 -1 -1"), ("Dark", "0.1 0.1 0.1"), ("Tinted", "0.6 0.6 0.6"), ("Normal", "1 1 1"), ("Blue", "-1 -1 3")).If("cl_ghost_items"),
+
+            S.Group("After a match"),
+            S.Choice("Picture of the scoreboard", "cl_autoscreenshot", "Saves a screenshot when a match ends. It appears under Media.", ("Never", "0"), ("If the server asks", "1"), ("Always", "2")),
+        };
+    }
+
+    // ----------------------------------------------------------------------------------------------- weapons
+
+    private List<S> Weapons() => new()
+    {
+        S.Group("Choosing"),
+        new() { Type = S.Kind.Do, Label = "Order of preference", Help = "Which weapons you would rather hold. It decides what the best weapon key and automatic switching pick.", Open = OpenWeapons },
+        S.Toggle("Switch to better weapons", "cl_autoswitch", "Picking up a weapon higher in your order takes it in hand."),
+        S.Choice("Switch in a race", "cl_autoswitch_cts", "The same, in race modes.", ("Never", "0"), ("As above", "-1"), ("Always", "1")),
+        S.Toggle("Number keys go through a group", "cl_weaponimpulsemode", "Pressing a number again takes the next weapon with that number.", "0", "1"),
+        S.Toggle("Stop firing when changing", "cl_unpress_attack_on_weapon_switch", "You press fire again for the new weapon, so it does not go off by surprise."),
+
+        S.Group("In your hands"),
+        S.Toggle("Show the weapon", "r_drawviewmodel", "Off leaves the view clear."),
+        S.Choice("Held", "cl_gunalign", "Which hand the weapon is in.", ("On the left", "4"), ("In the middle", "1"), ("On the right", "3")).If("r_drawviewmodel").From("Next match"),
+        S.Slide("How solid", "cl_viewmodel_alpha", 0.05f, 1f, 0.05f, "Lower lets you see through it.", Share).If("r_drawviewmodel"),
+        S.Toggle("Moves with you", "cl_followmodel", "It lags behind a little as you turn.").Also("cl_leanmodel").If("r_drawviewmodel"),
+        S.Toggle("Sways while running", "cl_bobmodel", "It swings with each step.").If("r_drawviewmodel"),
+        S.Choice("Trails in team colors", "cl_tracers_teamcolor", "Beams and trails take the color of the team that fired.", ("Never", "0"), ("In team games", "1"), ("Always", "2")),
+    };
+
+    // --------------------------------------------------------------------------------------------- crosshair
+
+    private static readonly (string, string)[] Hues =
+        { ("White", "1 1 1"), ("Light blue", "0.6 0.8 1"), ("Red", "1 0 0"), ("Orange", "1 0.5 0"), ("Yellow", "1 1 0"), ("Green", "0.2 1 0.2"), ("Cyan", "0 0.9 1"), ("Blue", "0.2 0.45 1"), ("Pink", "1 0.3 0.8") };
+
+    private S Color(string label, string cvar, string help)
+    {
+        S s = S.Choice(label, cvar, help, Hues);
+        s.Swatch = true;
+        s.Open = row => Host.Pick(row, Hues.Select(h => Localization.Tr(h.Item1)).Append(Localization.Tr("Another color...")).ToArray(), s.Index, i =>
+        {
+            if (i < Hues.Length) { s.Write(Hues[i].Item2); row.Changed(); return; }
+            var pick = HslColorPicker.ForStringCvar(cvar);
+            pick.CustomMinimumSize = new Vector2(Vx.F(560), Vx.F(300));
+            Dialog(label, pick, row);
+        });
+        return s;
+    }
+
+    private List<S> Crosshair()
+    {
+        bool On() => S.Num("crosshair_enabled") != 0f;
+        bool Dot() => On() && S.Num("crosshair_dot") != 0f;
+        bool Rings() => On() && S.Num("crosshair_ring") != 0f;
+        var l = new List<S>
+        {
+            S.Group("Crosshair"),
+            new() { Type = S.Kind.Choice, Label = "Crosshair", Help = "The game can give every weapon its own.", Options = { ("Off", "0"), ("The one below", "2"), ("One for each weapon", "1") },
+                Get = () => !On() ? "0" : S.Num("crosshair_per_weapon") != 0f ? "1" : "2",
+                Set = v => { VxServers.Save("crosshair_enabled", v); VxServers.Save("crosshair_per_weapon", v == "1" ? "1" : "0"); } },
+            new() { Type = S.Kind.Choice, Label = "Shape", Cvars = new[] { "crosshair" }, Help = "Enter shows all of them.", Options = Enumerable.Range(31, 36).Select(i => ($"{i - 30} {Localization.Tr("of")} 36", i.ToString())).Prepend(("Standard", "16")).ToList(),
+                When = () => On() && S.Num("crosshair_per_weapon") == 0f, Open = row => Dialog("Shape", new CrosshairPicker { CustomMinimumSize = new Vector2(Vx.F(960), Vx.F(240)) }, row) },
+            S.Slide("Size", "crosshair_size", 0.1f, 1f, 0.05f, "How large it is drawn.", Share).If(On),
+            S.Slide("How solid", "crosshair_alpha", 0f, 1f, 0.05f, "Lower lets you see through it.", Share).If(On),
+            S.Choice("Color by", "crosshair_color_special", "Your own color, the weapon's, or how much health you have.", ("My color", "0"), ("Weapon", "1"), ("Health", "2")).If(On),
+            Color("Color", "crosshair_color", "Enter shows more.").If(() => On() && S.Num("crosshair_color_special") == 0f),
+            S.Toggle("Check what you would hit", "crosshair_hittest", "It shrinks over a teammate and blurs when something is in the way.", "1.25", "0").If(On),
+            S.Toggle("Move on a hit", "crosshair_hitindication", "It jumps when your shot lands.", "0.5", "0").If(On),
+            S.Toggle("Move on a pickup", "crosshair_pickup", "It swells for a moment when you take an item.", "0.25", "0").If(On),
+            S.Toggle("Smooth changes", "crosshair_effect_scalefade", "Changes of size glide.").If(On),
+
+            S.Group("Dot"),
+            S.Toggle("Dot in the middle", "crosshair_dot", "For exact aim.").If(On),
+            S.Slide("Size of the dot", "crosshair_dot_size", 0.2f, 2f, 0.1f, "How large it is drawn.", Times).If(Dot),
+            S.Slide("How solid", "crosshair_dot_alpha", 0f, 1f, 0.05f, "Lower lets you see through it.", Share).If(Dot),
+            S.Toggle("Its own color", "crosshair_dot_color_custom", "Otherwise it has the crosshair's.").If(Dot),
+            Color("Color of the dot", "crosshair_dot_color", "Enter shows more.").If(() => Dot() && S.Num("crosshair_dot_color_custom") != 0f),
+
+            S.Group("Rings"),
+            S.Toggle("Rings", "crosshair_ring", "Charge, reload and ammunition, drawn around the crosshair in a match.").Also("crosshair_ring_reload").If(On),
+            S.Slide("Size of the rings", "crosshair_ring_size", 1.5f, 4f, 0.25f, "Against the size of the crosshair.", Times).If(Rings),
+            S.Slide("How solid", "crosshair_ring_alpha", 0f, 1f, 0.05f, "Lower lets you see through them.", Share).If(Rings),
+        };
+        foreach (S s in l) if (s.Type != S.Kind.Group) s.Sample = () => S.Num("crosshair_per_weapon") != 0f || !On() ? null : new CrosshairPreview { CustomMinimumSize = new Vector2(0f, Vx.F(150)) };
+        return l;
+    }
+
+    // --------------------------------------------------------------------------------------------------- hud
+
+    /// <summary>One switch for several of the game's messages.</summary>
+    private static S Note(string label, string kind, string names, string help, string on, string off = "0")
+    {
+        string[] all = names.Split(' ').Select(n => $"notification_{kind}_{n}").ToArray();
+        S s = S.Toggle(label, all[0], help, on, off);
+        return all.Length > 1 ? s.Also(string.Join(' ', all.Skip(1))) : s;
+    }
+
+    private List<S> Hud()
+    {
+        const string Board = "hud_panel_scoreboard_";
+        bool NewBoard() => !string.Equals(MenuState.Cvars.GetString(Board + "style"), "classic", StringComparison.OrdinalIgnoreCase);
+        bool Names() => S.Num("hud_shownames") != 0f;
+        bool Numbers() => S.Num("cl_damagetext") != 0f;
+        bool Marks() => S.Num("cl_hidewaypoints") == 0f;
+        bool Sprees() => S.Num("notification_show_sprees") != 0f;
+        return new List<S>
+        {
+            S.Group("Layout"),
+            S.Button("Move and resize the panels", "Opens the editor over a match, where you drag each panel to where you want it.", () =>
+            {
+                if (VortexMenu.InMatch) MenuCommand.Run("togglemenu 0; _hud_configure 1"); else MenuCommand.OpenDialogOverlay?.Invoke("hudconfirm");
+            }),
+            S.Toggle("Sways as you move", "hud_dynamic_follow", "The panels lag behind the view a little."),
+            S.Toggle("Shakes when you are hit", "hud_dynamic_shake", "Harder hits shake more."),
+            S.Slide("Red edges when hurt", "hud_damage", 0f, 1f, 0.05f, "How strongly the edges of the screen turn red.", Share),
+            S.Choice("Speed shown in", "hud_speed_unit", "For the speed meter.", ("Game units", "1"), ("m/s", "2"), ("km/h", "3"), ("mph", "4"), ("Knots", "5")),
+
+            S.Group("Scoreboard"),
+            S.Choice("Look", Board + "style", "The new one covers less of the match. Classic is the one from Xonotic.", ("New", "vortex"), ("Classic", "classic")),
+            S.Slide("Text size", Board + "textsize", 70f, 140f, 5f, "It still shrinks by itself when there are many players.", v => $"{v:0}%").If(NewBoard),
+            S.Slide("Widest", Board + "maxwidth", 0.4f, 0.95f, 0.05f, "How much of the screen it may take from side to side.", Share).If(NewBoard),
+            S.Choice("Place", Board + "align", "Automatic keeps the middle free where it can.", ("Automatic", "0"), ("Left", "1"), ("Middle", "2"), ("Right", "3")).If(NewBoard),
+            S.Slide("How solid", Board + "opacity", 0.3f, 1f, 0.05f, "Lower lets you see the match through it.", Share).If(NewBoard),
+            S.Toggle("Weapons and items below", Board + "details", "Your accuracy and pickups, under the scores. S hides them while the scoreboard is open.").If(NewBoard),
+            S.Toggle("Mark every other line", "hud_panel_scoreboard_table_highlight", "Makes long lists easier to follow."),
+            S.Toggle("Accuracy below the scores", "hud_panel_scoreboard_accuracy", "How often each of your weapons hit."),
+            S.Choice("Team sizes", "hud_panel_scoreboard_team_size_position", "How many are on each team, beside its score.", ("Off", "0"), ("On the left", "1"), ("On the right", "2")),
+
+            S.Group("Names over players"),
+            S.Toggle("Names", "hud_shownames", "The name of whoever you look at, and of your team."),
+            S.Toggle("Health of your team", "hud_shownames_status", "Bars under their names.").If(Names),
+            S.Slide("Size", "hud_shownames_fontsize", 5f, 16f, 1f, "How large the names are.", Whole).If(Names),
+            S.Slide("How solid", "hud_shownames_alpha", 0.1f, 1f, 0.1f, "Lower lets you see through them.", Share).If(Names),
+            S.Slide("Seen from", "hud_shownames_maxdistance", 2000f, 10000f, 500f, "Players farther away have no name.", Units).If(Names),
+            S.Choice("Plain names", "hud_shownames_decolorize", "Drops the colors players put in their names.", ("Never", "0"), ("In team games", "1"), ("Always", "2")).If(Names),
+            S.Toggle("Only near the crosshair", "hud_shownames_crosshairdistance", "Hides every other name.", "25", "0").If(Names),
+
+            S.Group("Markers in the world"),
+            S.Toggle("Markers", "cl_hidewaypoints", "Flags, control points and what your team points out.", "0", "1"),
+            S.Toggle("With words", "g_waypointsprite_text", "Names instead of symbols.").If(Marks),
+            S.Slide("Size", "g_waypointsprite_fontsize", 5f, 16f, 1f, "How large the words are.", Whole).If(Marks),
+            S.Slide("How solid", "g_waypointsprite_alpha", 0.1f, 1f, 0.1f, "Lower lets you see through them.", Share).If(Marks),
+            S.Slide("Kept from the edge", "g_waypointsprite_edgeoffset_bottom", 0f, 0.3f, 0.01f, "How far in from the edge of the screen they stop.", Share).Also("g_waypointsprite_edgeoffset_top g_waypointsprite_edgeoffset_left g_waypointsprite_edgeoffset_right").If(Marks),
+            S.Toggle("Fade near the crosshair", "g_waypointsprite_crosshairfadealpha", "So they do not cover what you aim at.", "0.25", "1").If(Marks),
+
+            S.Group("Damage numbers"),
+            S.Toggle("Damage numbers", "cl_damagetext", "How much each of your hits did, where it landed."),
+            S.Slide("Smallest", "cl_damagetext_size_min", 0f, 50f, 1f, "The size for a light hit.", Whole).If(Numbers),
+            S.Slide("Largest", "cl_damagetext_size_max", 0f, 50f, 1f, "The size for a heavy hit.", Whole).If(Numbers),
+            S.Toggle("Color by weapon", "cl_damagetext_color_per_weapon", "Otherwise all have the color below.").If(Numbers),
+            Color("Color", "cl_damagetext_color", "Enter shows more.").If(() => Numbers() && S.Num("cl_damagetext_color_per_weapon") == 0f),
+            S.Slide("Shown for", "cl_damagetext_alpha_lifetime", 1f, 5f, 0.5f, "How long until they are gone.", Secs).If(Numbers),
+            S.Toggle("Hits on your own team", "cl_damagetext_friendlyfire", "Shows those too.").If(Numbers),
+
+            S.Group("Messages"),
+            S.Toggle("Kill streaks", "notification_show_sprees", "Says when somebody has several kills in a row."),
+            S.Toggle("Streaks in the middle", "notification_show_sprees_center", "Your own, in large letters.").If(Sprees),
+            S.Toggle("Streaks in the list of kills", "notification_show_sprees_info", "Everyone's, beside the kill.", "3", "0").If(Sprees),
+            Note("More about each kill", "CHOICE", "FRAG FRAGGED TYPEFRAG TYPEFRAGGED FRAG_FIRE FRAGGED_FIRE FRAG_FREEZE FRAGGED_FREEZE", "The health, armor and ping of whoever killed you.", "2", "1"),
+            S.Toggle("Where it happened", "notification_show_location", "Adds the place to kill messages."),
+            Note("Capture times", "CHOICE", "CTF_CAPTURE_TIME CTF_CAPTURE_BROKEN CTF_CAPTURE_UNBROKEN", "How long a flag took, and the record.", "2", "1"),
+            Note("Who took the flag", "CHOICE", "CTF_PICKUP_ENEMY CTF_PICKUP_ENEMY_TEAM CTF_PICKUP_ENEMY_NEUTRAL", "Names the player as well.", "2", "1"),
+            Note("Players joining and leaving", "INFO", "JOIN_CONNECT QUIT_DISCONNECT QUIT_KICK_IDLING", "In the chat as well as the console.", "2", "1"),
+            S.Toggle("Kills in the chat box", "notification_allow_chatboxprint", "What is in the list of kills appears in the chat too.", "2", "1"),
+            Note("Powerups taken", "INFO", "POWERUP_INVISIBILITY POWERUP_SHIELD POWERUP_SPEED POWERUP_STRENGTH", "In the list of kills.", "1"),
+            Note("Announcer counts you back in", "ANNCE", "NUM_RESPAWN_1 NUM_RESPAWN_2 NUM_RESPAWN_3 NUM_RESPAWN_4 NUM_RESPAWN_5 NUM_RESPAWN_6 NUM_RESPAWN_7 NUM_RESPAWN_8 NUM_RESPAWN_9 NUM_RESPAWN_10", "Three, two, one before you come back.", "2"),
+            Note("Announcer calls streaks", "ANNCE", "KILLSTREAK_03 KILLSTREAK_05 KILLSTREAK_10 KILLSTREAK_15 KILLSTREAK_20 KILLSTREAK_25 KILLSTREAK_30", "Your own streaks, out loud.", "1"),
+            Note("Announcer calls medals", "ANNCE", "ACHIEVEMENT_AIRSHOT ACHIEVEMENT_AMAZING ACHIEVEMENT_AWESOME ACHIEVEMENT_BOTLIKE ACHIEVEMENT_ELECTROBITCH ACHIEVEMENT_IMPRESSIVE ACHIEVEMENT_YODA", "Airshot, impressive and the others.", "1"),
+        };
+    }
+
+    // ------------------------------------------------------------------------------------------------- mouse
+
+    private static List<S> Mouse()
+    {
+        bool Faster() => S.Num("m_accelerate") > 1f;
+        bool Pad() => S.Num("joy_enable") != 0f;
+        static string Turn(float v) => $"{v:0}°/s";
+        return new List<S>
+        {
+            S.Group("Mouse"),
+            S.Slide("Speed", "sensitivity", 0.1f, 9.9f, 0.1f, "How far you turn for the same movement of your hand."),
+            S.Toggle("Up is down", "m_pitch", "Moving the mouse forward looks down.", "-0.022", "0.022"),
+            S.Toggle("Smooth movement", "m_filter", "Averages the last two readings. Steadier, and a little late."),
+
+            S.Group("Acceleration"),
+            S.Choice("Acceleration", "m_accelerate", "Fast movements turn you farther than slow ones. Most players leave it off.", ("Off", "1"), ("A little", "1.4"), ("Medium", "2"), ("Strong", "3"), ("Strongest", "4")),
+            S.Slide("Starts at", "m_accelerate_minspeed", 0f, 10000f, 500f, "Slower movements are not changed.", Whole).If(Faster),
+            S.Slide("Full at", "m_accelerate_maxspeed", 5000f, 20000f, 1000f, "Moving faster than this makes no more difference.", Whole).If(Faster),
+
+            S.Group("Movement"),
+            S.Toggle("Hold jump to keep jumping", "cl_movement_track_canjump", "Off means one press for every jump.", "0", "1"),
+            S.Choice("Jump starts the jetpack", "cl_jetpack_jump", "Where there is one.", ("Never", "0"), ("In the air", "1"), ("Always", "2")),
+
+            S.Group("Gamepad"),
+            S.Toggle("Use a gamepad", "joy_enable", "Play and work the menus with one. Its buttons are set under Keys."),
+            S.Slide("Turning speed", "cl_gamepad_look_h", 60f, 720f, 10f, "How fast you turn with the stick pushed all the way.", Turn).If(Pad),
+            S.Slide("Looking up and down", "cl_gamepad_look_v", 60f, 720f, 10f, "The same, up and down. Slower is easier to aim with.", Turn).If(Pad),
+            S.Slide("Fine aim", "cl_gamepad_curve", 1f, 4f, 0.25f, "Higher makes small movements of the stick gentler, and keeps full speed at the edge.").If(Pad),
+            S.Toggle("Up is down", "cl_gamepad_invert", "Pushing the stick forward looks down.").If(Pad),
+            S.Toggle("Swap the sticks", "cl_gamepad_swapsticks", "Move with the right one and look with the left.").If(Pad),
+            S.Slide("Still zone for looking", "cl_gamepad_deadzone_look", 0f, 0.5f, 0.02f, "How far the stick moves before it counts. Raise it if the view drifts by itself.", Share).If(Pad),
+            S.Slide("Still zone for moving", "cl_gamepad_deadzone_move", 0f, 0.5f, 0.02f, "The same for the other stick. Raise it if you walk by yourself.", Share).If(Pad),
+            S.Slide("Vibration", "cl_gamepad_vibration", 0f, 1f, 0.1f, "When you are hit.", Share).If(Pad),
+
+            S.Group("Button hints"),
+            S.Choice("Show keys for", VortexArena.Engine.Console.BindHints.ModeCvar, "The small keys at the bottom of the menus and in messages. Automatic follows what you used last.", ("What I use", "auto"), ("Keyboard", "keyboard"), ("Gamepad", "gamepad"), ("Nothing: no hints", "none")),
+        };
+    }
+
+    // -------------------------------------------------------------------------------------------------- keys
+
+    private List<S> Keys()
+    {
+        var l = new List<S>
+        {
+            S.Button("Put every key back", "All of the keys below return to how they came.", () => Host.Menu?.Push(new DialogBindingsReset())),
+            new() { Type = S.Kind.Do, Label = "Make your own command", Help = "Gives a key any console command, for example a line of team chat. Set its key at the end of this list.",
+                Open = row => Host.Pick(row, Enumerable.Range(1, 32).Select(i => MenuState.Cvars.GetString($"userbind{i}_description") is { Length: > 0 } d ? d : $"{Localization.Tr("Custom command")} {i}").ToArray(), -1,
+                    i => Host.Menu?.Push(new DialogUserbindEdit($"userbind{i + 1}"))) },
+        };
+        string group = "";
+        foreach (QcKeyBinder.Entry e in QcKeyBinder.Functions())
+        {
+            if (e.Func.Length == 0) { if (e.Descr.Length > 0) group = e.Descr; continue; }
+            if (group.Length > 0) { l.Add(S.Group(group)); group = ""; }
+            l.Add(new S { Type = S.Kind.Key, Bind = e, Label = e.Descr.StartsWith('$') ? "" : e.Descr, Help = "Choose it, then press the key, mouse button or gamepad button you want. Esc, or Start on a gamepad, leaves it as it was." });
+        }
+        return l;
+    }
+
+    // ------------------------------------------------------------------------------------------------- other
+
+    private List<S> Other()
+    {
+        List<LanguageEntry> spoken = Localization.LoadLanguages();
+        int Now() => spoken.FindIndex(x => x.Id == MenuState.Cvars.GetString("prvm_language"));
+        return new List<S>
+        {
+            S.Group("You"),
+            S.Button("Name, model and colors", "How other players see you.", () => Host.Go("profile")),
+            new() { Type = S.Kind.Do, Label = "Language", Help = "The menu closes for a moment to change it.", Get = () => Now() is >= 0 and var at ? spoken[at].Localized : "English",
+                Open = row => Host.Pick(row, spoken.Select(x => x.Percentage is "100%" or "" or null ? x.Localized : $"{x.Localized}  {x.Percentage}").ToArray(), Now(), i =>
+                {
+                    MenuState.Cvars.Set("_menu_prvm_language", spoken[i].Id);
+                    MenuCommand.Run("prvm_language \"$_menu_prvm_language\"; menu_restart; menu_cmd languageselect");
+                }) },
+
+            S.Group("Screen"),
+            S.Toggle("Clock", "showtime", "The time of day, in the lower right corner during a match."),
+            S.Toggle("Date", "showdate", "Today's date, in the same place."),
+            S.Toggle("Shadows under text", "r_textshadow", "Keeps the HUD readable over bright maps."),
+            S.Toggle("Console key closes the console", "con_closeontoggleconsole", "Otherwise only Esc does."),
+            S.Toggle("Smooth corrections", "cl_movement_errorcompensation", "When a server puts you somewhere else, the view glides there instead of jumping."),
+
+            S.Group("More"),
+            S.Button("Every classic setting", "The full settings of the old menu, including some that do nothing in this version.", () => Host.Menu?.Push(new DialogSettings())),
+            S.Button("Look up any variable", "Every setting the game has, by its console name.", () => Host.Menu?.Push(new DialogCvarList())),
+            S.Button("Map editor", "What the map editor starts with.", () => Host.Menu?.Push(new DialogEditorSettings())),
+            S.Button("Use the old menu", "Goes back to the classic menu.", () =>
+                Host.Ask("Switch to the old menu?", "To come back here, open Settings there, then Misc, and press Use the Vortex menu.",
+                    ("Switch", () => { VxServers.Save(Vx.StyleCvar, "classic"); MenuState.SaveUserConfig(); MenuCommand.Run("menu_restart"); }), ("Stay here", () => { }))),
+            S.Button("Reset everything", "Puts all settings back to how they came. Yours are saved to a file first.", () => Host.Menu?.Push(new DialogSettingsReset())),
+        };
+    }
+}

@@ -126,6 +126,15 @@ if $do_smoke; then
         [ "${hard_errors:-1}" -eq 0 ] || { echo "--- $log ---"; tail -40 "$log"; fail "headless smoke had $hard_errors hard error(s)"; }
         rm -f "$log"
 
+        # Every shipped .md3 must come out of the Godot-side builder with something to draw. The xUnit suite
+        # only sees the parsers, and one-frame models (most held weapons) were once built with no mesh.
+        step "model build check (--check-models)"
+        log="$(mktemp)"
+        run_with_timeout 180 "$GODOT" --headless --path "$ROOT" --check-models > "$log" 2>&1 || true
+        grep -a "\[ModelCheck\]" "$log" || true
+        grep -aq "\[ModelCheck\] PASS" "$log" || { tail -40 "$log"; fail "model build check: a model built without a mesh (or the check never ran)"; }
+        rm -f "$log"
+
         # Dedicated-server smoke (docs/DEDICATED-SERVER.md): the headless listen server must load the
         # map, fill bots (waypoints load on the first frame with bots), and accept the self-connect — this
         # exact path regressed silently once (a FramePostDraw await that never fires headless). Needs assets.

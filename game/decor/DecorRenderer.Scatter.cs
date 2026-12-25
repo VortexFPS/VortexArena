@@ -67,7 +67,7 @@ public sealed partial class DecorRenderer
             var points = new Vector3[group.Length * 4];
             var owners = new string[group.Length];
             var uvs = new Vector2[points.Length];
-            bool windblown = solution.ThemeId is "sun_temple" or "salt_palace";
+            bool windblown = solution.Joinery is "sun_temple" or "salt_palace";
             var seats = windblown ? new Vector2[points.Length] : null;
             var indices = new int[group.Length * 6];
             for (int i = 0; i < group.Length; i++)

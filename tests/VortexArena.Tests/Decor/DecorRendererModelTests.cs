@@ -801,6 +801,19 @@ public sealed class DecorRendererModelTests
         Assert.Contains(".ContinueBuild(DecorBuildBudgetMs)", owner, StringComparison.Ordinal);
     }
 
+    /// <summary>The metal and water of a style are kept for the whole program, and the renderer that set them is gone by the
+    /// time the next map loads. A map without decoration never makes one, so the reset has to come before that is decided.</summary>
+    [Fact]
+    public void AnUndecoratedMap_DoesNotKeepTheStyleOfTheMapBefore()
+    {
+        string src = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "net", "NetGame.Decor.cs"));
+        int start = src.IndexOf("void AttachVmapRuntimeDecoration(", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        string before = src[start..src.IndexOf("return;", start, StringComparison.Ordinal)];
+        Assert.Contains("VmapMapBuilder.StyleMetal(Vector3.Zero);", before, StringComparison.Ordinal);
+        Assert.Contains("VmapLiquids.Style(null,", before, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void DecorShaders_AreCachedStatically_AndWarmedBehindEditorLoadScreen()
     {

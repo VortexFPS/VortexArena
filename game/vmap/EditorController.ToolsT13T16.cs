@@ -25,6 +25,10 @@ public sealed partial class EditorController
     private bool _hoverJumpPadTarget;
     private int _draggingJumpPadId;
     private NVec3 _draggingJumpPadStartPos;
+    private VmapDocument? _cachedPadArcDoc;
+    private int _cachedPadArcGeomVer = -1;
+    private int _cachedPadArcEntityId;
+    private NVec3 _cachedPadTargetPos;
 
     /// <summary>Grabbable landing-target handle for the currently selected jump pad, if any (backlog T15).</summary>
     public EditorHandle? JumpPadTargetHandle => _jumpPadTargetHandle;
@@ -53,10 +57,19 @@ public sealed partial class EditorController
         if (!TryResolveSelectedJumpPad(out VmapEntity pad))
             return;
 
-        JumpPadArc? arc = VmapEntityLinks.ComputeJumpPadArc(_document, pad);
-        NVec3 targetPos = arc is not null
-            ? arc.TargetPos
-            : VmapEntityLinks.GetEntityPosition(_document, pad) + new NVec3(0f, 0f, 128f);
+        if (!ReferenceEquals(_cachedPadArcDoc, _document)
+            || _cachedPadArcGeomVer != GeometryVersion
+            || _cachedPadArcEntityId != pad.Id)
+        {
+            JumpPadArc? arc = VmapEntityLinks.ComputeJumpPadArc(_document, pad);
+            _cachedPadTargetPos = arc is not null
+                ? arc.TargetPos
+                : VmapEntityLinks.GetEntityPosition(_document, pad) + new NVec3(0f, 0f, 128f);
+            _cachedPadArcDoc = _document;
+            _cachedPadArcGeomVer = GeometryVersion;
+            _cachedPadArcEntityId = pad.Id;
+        }
+        NVec3 targetPos = _cachedPadTargetPos;
 
         NVec3 eye = Coords.ToQuake(_camera.GlobalTransform.Origin);
         float tanHalfFov = MathF.Tan(Mathf.DegToRad(_camera.Fov) * 0.5f);

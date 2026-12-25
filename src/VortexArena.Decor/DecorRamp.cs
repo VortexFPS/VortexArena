@@ -2,15 +2,12 @@ using System.Numerics;
 
 namespace VortexArena.Decor;
 
-/// <summary>Centre and horizontal direction away from the end of a sloped deck.</summary>
-public readonly record struct DecorRampEnd(Vector3 Centre, Vector3 Outward, float Width);
-
 public static class DecorRamp
 {
     /// <summary>Map a planar ramp to transverse distance and uphill progress.
     /// A thin curb, infill triangle, multi-plane patch or split tread cannot
     /// start another lane. The unit square survives an RGBA8 vertex stream.</summary>
-    public static Vector4[]? Coordinates(DecorSurfaceSkinMesh skin, List<DecorRampEnd>? ends = null)
+    public static Vector4[]? Coordinates(DecorSurfaceSkinMesh skin)
     {
         var vertices = skin.VerticesQuake;
         if (vertices.Count < 4 || skin.NormalsQuake.Count != vertices.Count) return null;
@@ -39,16 +36,6 @@ public static class DecorRamp
                 corners |= 1 << ((x<1?0:1)+(y<1?0:2));
         }
         if (corners != 15) return null;
-        if (ends != null)
-        {
-            // Project the centre of each edge onto the ramp's plane. Recover
-            // the authored surface beneath the small anti-fighting offset.
-            float plane = Vector3.Dot(vertices[0], n) - DecorSurfaceSkinBuilder.DefaultNormalOffset;
-            var mid = left*((x0+x1)*.5f) + plane*n;
-            var heading = Vector3.Normalize(new Vector3(up.X, up.Y, 0));
-            ends.Add(new(mid + y0*up, -heading, width));
-            ends.Add(new(mid + y1*up, heading, width));
-        }
         return marks;
     }
 }

@@ -1,0 +1,1143 @@
+// vtheme 1
+theme "longhall" {
+  display_name "Longhall"
+  version 1
+  category Medieval
+  asset_source ShippedOnly
+  description "Carved timber halls with painted shields, turf at the door and firelight on dark beams."
+  tags "viking" "timber" "shields" "hall" "fire" "carved"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1
+      grade {
+        tint 1.319 0.936 0.695
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.779
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.76 0.68 0.56
+          hue_shift 0
+          saturation 0.88
+          contrast 1.1
+          brightness 0.86
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.24
+        contrast 1.4
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.74 0.96 0.64
+          hue_shift 0
+          saturation 1.12
+          contrast 1.06
+          brightness 0.9
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.314 0.937 0.701
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.725
+      }
+    }
+    role WallLower {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.368 0.922 0.686
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.674
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.44
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 52
+        grade {
+          tint 0.74 0.66 0.54
+          hue_shift 0
+          saturation 0.85
+          contrast 1.1
+          brightness 0.84
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.32
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 88
+        grade {
+          tint 0.72 0.94 0.62
+          hue_shift 0
+          saturation 1.15
+          contrast 1.08
+          brightness 0.88
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.333 0.933 0.685
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.879
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.34
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.84 0.82 0.78
+          hue_shift 0
+          saturation 0.8
+          contrast 1.16
+          brightness 0.9
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.28
+        contrast 1.4
+        scale 1.4
+        height_min 0
+        height_max 144
+        grade {
+          tint 0.72 0.95 0.62
+          hue_shift 0
+          saturation 1.15
+          contrast 1.06
+          brightness 0.9
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.333 0.933 0.685
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.879
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone03"
+        channel Vines
+        blend Vertex
+        strength 0.24
+        contrast 1.35
+        scale 1.3
+        height_min 96
+        height_max 288
+        grade {
+          tint 0.68 0.94 0.58
+          hue_shift 0
+          saturation 1.18
+          contrast 1.08
+          brightness 0.88
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak4x/base/wood1d"
+      tex_scale 1
+      grade {
+        tint 1.333 0.933 0.685
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.879
+      }
+    }
+    role Pillar {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.911 0.658
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.731
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.26
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 96
+        grade {
+          tint 0.72 0.94 0.62
+          hue_shift 0
+          saturation 1.12
+          contrast 1.06
+          brightness 0.88
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.911 0.658
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.731
+      }
+    }
+    role StairTread {
+      base_texture "textures/stein1x/base/base_cement01"
+      tex_scale 1.1
+      grade {
+        tint 1.319 0.936 0.695
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.779
+      }
+      layer {
+        texture "textures/terrain01x/ground/gravel01"
+        channel Wear
+        blend Vertex
+        strength 0.3
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.88 0.84 0.78
+          hue_shift 0
+          saturation 0.85
+          contrast 1.08
+          brightness 0.92
+        }
+      }
+    }
+    role StairRiser {
+      base_texture "textures/stein1x/base/base_crete01"
+      tex_scale 1
+      grade {
+        tint 1.314 0.937 0.701
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.725
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 1.319 0.936 0.695
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.779
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.3
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.78 0.7 0.58
+          hue_shift 0
+          saturation 0.86
+          contrast 1.08
+          brightness 0.88
+        }
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1
+      grade {
+        tint 1.4 0.911 0.658
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.731
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.4 0.911 0.658
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.731
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.081 0.99 0.862
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.911 0.658
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.731
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 1.333 0.94 0.609
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.903
+      }
+    }
+    role Detail {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 1.4 0.667 0.537
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.802
+      }
+    }
+  }
+
+  variant "firelit" {
+    display_name "Firelit"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.8
+    wear_bias 0.8
+    greenery_bias 0.7
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "dusk" {
+    display_name "Dusk"
+    grade {
+      tint 1.06 0.95 0.86
+      hue_shift 0
+      saturation 1.04
+      contrast 1.05
+      brightness 1
+    }
+    dirt_bias 1
+    wear_bias 1
+    greenery_bias 1
+    light_warmth 0.7
+    brightness 0.98
+    sun_color 1.04 0.8 0.62
+    sun_direction 0.54 -0.32 0.5
+    ambient_color 0.21 0.19 0.19
+    fog_color 0.15 0.1 0.08
+    fog_density 0.00055
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "overgrown" {
+    display_name "Overgrown"
+    grade {
+      tint 0.95 1.03 0.9
+      hue_shift 0
+      saturation 1.05
+      contrast 1.05
+      brightness 0.97
+    }
+    dirt_bias 1.4
+    wear_bias 1.4
+    greenery_bias 2.4
+    light_warmth 0.1
+    brightness 1
+    sun_color 1 1.03 0.86
+    sun_direction 0.44 0.34 0.83
+    ambient_color 0.21 0.235 0.2
+    fog_color 0.1 0.14 0.1
+    fog_density 0.00055
+    sky "textures/skies/exosystem"
+  }
+
+  variant "ice_slate" {
+    display_name "Ice and Slate"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.8
+    wear_bias 0.8
+    greenery_bias 0.7
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "mead_hall" {
+      wall 0.5 0.55 0.58
+      dado 0.05 0.085 0.13
+      frame 0.2 0.24 0.28
+      metal 0.42 0.46 0.5
+      accent 0.03 0.3 0.5
+      light 0.88 1 1.14
+      floor 0.2 0.23 0.26
+      tile 0.12 0.15 0.185
+    }
+    paint "shield_wall" {
+      wall 0.2 0.32 0.4
+      dado 0.03 0.055 0.085
+      frame 0.52 0.56 0.58
+      metal 0.4 0.45 0.5
+      accent 0.1 0.5 0.58
+      light 0.82 1 1.18
+      floor 0.3 0.34 0.37
+      tile 0.1 0.15 0.19
+    }
+    paint "skalds_loft" {
+      wall 0.34 0.38 0.41
+      dado 0.045 0.055 0.07
+      frame 0.14 0.165 0.19
+      metal 0.46 0.48 0.5
+      accent 0.62 0.2 0.03
+      light 0.93 1 1.08
+      floor 0.14 0.155 0.175
+      tile 0.085 0.1 0.12
+    }
+  }
+
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.8
+    wear_bias 0.8
+    greenery_bias 0.7
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "mead_hall" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+    paint "shield_wall" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+    paint "skalds_loft" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+  }
+
+  variant "malachite" {
+    display_name "Malachite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.8
+    wear_bias 0.8
+    greenery_bias 0.7
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "mead_hall" {
+      wall 0.055 0.2 0.135
+      dado 0.018 0.05 0.038
+      frame 0.55 0.5 0.4
+      metal 0.66 0.4 0.11
+      accent 0.5 0.28 0.06
+      light 1.03 0.95 0.8
+      floor 0.3 0.28 0.22
+      tile 0.03 0.09 0.065
+    }
+    paint "shield_wall" {
+      wall 0.52 0.5 0.4
+      dado 0.03 0.13 0.085
+      frame 0.42 0.4 0.33
+      metal 0.66 0.4 0.11
+      accent 0.03 0.26 0.16
+      light 1.02 1 0.86
+      floor 0.34 0.31 0.24
+      tile 0.05 0.13 0.09
+    }
+    paint "skalds_loft" {
+      wall 0.19 0.28 0.2
+      dado 0.03 0.042 0.038
+      frame 0.5 0.46 0.37
+      metal 0.5 0.3 0.1
+      accent 0.45 0.08 0.03
+      light 0.98 1.02 0.86
+      floor 0.16 0.16 0.14
+      tile 0.08 0.1 0.085
+    }
+  }
+
+  variant "ember_ash" {
+    display_name "Ember and Ash"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.8
+    wear_bias 0.8
+    greenery_bias 0.7
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "mead_hall" {
+      wall 0.19 0.16 0.145
+      dado 0.035 0.029 0.027
+      frame 0.09 0.08 0.076
+      metal 0.42 0.2 0.06
+      accent 0.75 0.2 0.015
+      light 1.04 0.85 0.62
+      floor 0.095 0.084 0.08
+      tile 0.062 0.055 0.053
+    }
+    paint "shield_wall" {
+      wall 0.36 0.135 0.05
+      dado 0.042 0.03 0.027
+      frame 0.12 0.105 0.1
+      metal 0.46 0.22 0.06
+      accent 0.78 0.36 0.03
+      light 1.02 0.86 0.66
+      floor 0.13 0.11 0.1
+      tile 0.07 0.052 0.046
+    }
+    paint "skalds_loft" {
+      wall 0.4 0.345 0.29
+      dado 0.05 0.04 0.037
+      frame 0.1 0.09 0.085
+      metal 0.44 0.23 0.08
+      accent 0.6 0.11 0.015
+      light 1.04 0.9 0.72
+      floor 0.2 0.175 0.155
+      tile 0.09 0.07 0.062
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.8
+    wear_bias 0.8
+    greenery_bias 0.7
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "mead_hall" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "shield_wall" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "skalds_loft" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+  }
+
+  ground {
+    rock 0.2 0.19 0.17
+    soil 0.1 0.13 0.055
+    cover 0.65
+    grain 0.45
+  }
+
+  water {
+    body 0.025 0.07 0.07
+    clarity 0.8
+  }
+
+  craft {
+    like "stone_keep"
+    lamps "stone_keep"
+    crest "war_shield"
+    walls Cedar
+    floors Cedar
+  }
+
+  district "mead_hall" {
+    display_name "Mead Hall"
+    wall 0.32 0.175 0.085
+    dado 0.07 0.036 0.018
+    frame 0.13 0.062 0.028
+    metal 0.36 0.2 0.065
+    accent 0.42 0.05 0.02
+    light 1.04 0.89 0.68
+    bays 1
+    motif 0
+    paving Plank
+    floor 0.17 0.095 0.048
+    tile 0.11 0.062 0.032
+    soffit Board
+  }
+
+  district "shield_wall" {
+    display_name "Shield Wall"
+    wall 0.34 0.33 0.3
+    dado 0.06 0.052 0.045
+    frame 0.16 0.085 0.04
+    metal 0.24 0.225 0.21
+    accent 0.03 0.12 0.26
+    light 1 0.95 0.85
+    bays 1.1
+    motif 1
+    paving Cobble
+    floor 0.16 0.152 0.138
+    tile 0.11 0.105 0.095
+    soffit Board
+  }
+
+  district "skalds_loft" {
+    display_name "Skald's Loft"
+    wall 0.52 0.44 0.31
+    dado 0.1 0.05 0.025
+    frame 0.1 0.048 0.024
+    metal 0.36 0.2 0.065
+    accent 0.06 0.2 0.1
+    light 1.04 0.93 0.75
+    bays 0.9
+    motif 2
+    paving Herringbone
+    floor 0.2 0.115 0.06
+    tile 0.13 0.072 0.038
+    soffit Board
+  }
+
+  kit {
+    rule "longhall_order_timber" {
+      kind Module
+      target WallField
+      profile "order_timber"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 188
+      height 46
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Posts and beams give every wall one order."
+    }
+    rule "longhall_lancet" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role Trim
+      secondary_role FloorTrim
+      relief_depth 7.5
+      width 138
+      height 192
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.63 0.32
+      reason "Pointed blind tracery fills the tall panels."
+    }
+    rule "longhall_reliquary" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved surround with fluted jambs frames the main bays."
+    }
+    rule "longhall_skirting_heavy" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 20
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A heavy plinth grounds the walls."
+    }
+    rule "longhall_cornice_cove" {
+      kind Sweep
+      target WallHead
+      profile "cornice_cove"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 22
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A coved cornice softens the turn into the ceiling."
+    }
+    rule "longhall_flat_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role Trim
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Post-and-lintel frames mark the passages."
+    }
+    rule "longhall_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 5
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "longhall_pillar_plinth_cap" {
+      kind Module
+      target Pillar
+      profile "pillar_plinth_cap"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Plinths and caps finish the free-standing columns."
+    }
+    rule "longhall_wall_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 24
+      height 192
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pilasters divide the walls into even bays."
+    }
+    rule "longhall_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role Trim
+      secondary_role Ceiling
+      relief_depth 16
+      width 192
+      height 22
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Girders carry the ceilings."
+    }
+    rule "longhall_torch_sconce" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 76
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 1.082 0.89 0.639
+      light_intensity 1.35
+      light_radius 290
+      reason "Wall flames light the corridors."
+    }
+    rule "longhall_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.082 0.89 0.639
+      light_intensity 1.6
+      light_radius 340
+      reason "Standing fires light the corners."
+    }
+    rule "longhall_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.082 0.89 0.639
+      light_intensity 1.32
+      light_radius 325
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "longhall_wall_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 6
+      width 32
+      height 72
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Cloth hangings bring the accent colour to the walls."
+    }
+    rule "longhall_barrel_cyl" {
+      kind Prop
+      target FloorMargin
+      profile "barrel_cyl"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 24
+      width 24
+      height 34
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Barrels stand in the corners."
+    }
+    rule "longhall_crate_box" {
+      kind Prop
+      target FloorMargin
+      profile "crate_box"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 28
+      width 32
+      height 32
+      spacing 288
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 0.5
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Crates stand in the corners."
+    }
+    rule "longhall_moss_clump" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 26
+      height 12
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.75
+      dial Greenery
+      dial_sensitivity 1.4
+      soft true
+      emits_light false
+      reason "Moss grows in the damp corners."
+    }
+    rule "longhall_forest_litter" {
+      kind Prop
+      target FloorMargin
+      profile "forest_litter"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 128
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Leaves and twigs gather at the foot of the walls."
+    }
+  }
+}

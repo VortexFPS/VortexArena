@@ -32,8 +32,47 @@ namespace VortexArena.Game.Client;
 public sealed partial class CylindricLine : Node3D
 {
     /// <summary>The unit quad every ribbon instances (centered at the origin, lies in the XY plane). One copy is
-    /// shared across all segments and renderers — the same SharedQuad HookRopeRenderer/PortoTrajectoryPreview use.</summary>
+    /// shared across all segments and renderers — used by <see cref="Segment.UpdateFacing"/>.</summary>
     private static readonly QuadMesh SharedQuad = new() { Size = new Vector2(1f, 1f) };
+
+    /// <summary>Two perpendicular unit quads (XY and XZ planes) baked into ONE shared ArrayMesh so every
+    /// cross-ribbon beam/laser/rope renders in 1 draw call instead of 2 with bit-exact geometry and UVs.</summary>
+    private static ArrayMesh? s_sharedCrossQuad;
+    private static ArrayMesh SharedCrossQuad => s_sharedCrossQuad ??= BuildSharedCrossQuad();
+
+    private static ArrayMesh BuildSharedCrossQuad()
+    {
+        // Quad 1 (XY plane, matching Godot QuadMesh(1,1)) + Quad 2 (XZ plane, matching QuadMesh rotated +90 deg X).
+        var verts = new GVec3[]
+        {
+            new(-0.5f,  0.5f,  0f), new( 0.5f,  0.5f,  0f), new( 0.5f, -0.5f,  0f), new(-0.5f, -0.5f,  0f),
+            new(-0.5f,  0f,  0.5f), new( 0.5f,  0f,  0.5f), new( 0.5f,  0f, -0.5f), new(-0.5f,  0f, -0.5f),
+        };
+        var norms = new GVec3[]
+        {
+            GVec3.Back, GVec3.Back, GVec3.Back, GVec3.Back,
+            GVec3.Down, GVec3.Down, GVec3.Down, GVec3.Down,
+        };
+        var uvs = new Vector2[]
+        {
+            new(0f, 0f), new(1f, 0f), new(1f, 1f), new(0f, 1f),
+            new(0f, 0f), new(1f, 0f), new(1f, 1f), new(0f, 1f),
+        };
+        var indices = new int[]
+        {
+            0, 1, 2, 0, 2, 3,
+            4, 5, 6, 4, 6, 7,
+        };
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = verts;
+        arrays[(int)Mesh.ArrayType.Normal] = norms;
+        arrays[(int)Mesh.ArrayType.TexUV] = uvs;
+        arrays[(int)Mesh.ArrayType.Index] = indices;
+        var mesh = new ArrayMesh();
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
+        return mesh;
+    }
 
     /// <summary>The free-list of parked segments owned by this node (created lazily under <c>AddChild</c>).</summary>
     private readonly List<Segment> _segments = new();
@@ -48,38 +87,88 @@ public sealed partial class CylindricLine : Node3D
     public sealed class Segment
     {
         public Node3D Root = null!;              // positioned at the segment START, +X aimed at the end
-        public MeshInstance3D RibbonA = null!;   // the two crossed quads
-        public MeshInstance3D RibbonB = null!;
+        public MeshInstance3D RibbonA = null!;   // single-draw cross-ribbon (or single quad for UpdateFacing)
+        public MeshInstance3D RibbonB = null!;   // parked/hidden legacy node (kept non-null for API compatibility)
         public StandardMaterial3D Material = null!;
+
+        // Change-gating state so static visible lasers only push Uv1Offset (1 native call instead of 15).
+        private bool _visible = true;
+        private bool _usingCrossMesh = true;
+        private bool _hasUpdateCache;
+        private NVec3 _lastFrom, _lastTo;
+        private float _lastWidth;
+        private Color _lastRgba;
+        private BaseMaterial3D.BlendModeEnum _lastBlend = BaseMaterial3D.BlendModeEnum.Add;
+        private float _lastLen = 1f;
+        private bool _hasTexCache;
+        private Texture2D? _lastTex;
+        private bool _lastScrollTiled;
+        private float _lastTile = float.NaN;
+        private float _lastScrollU = float.NaN;
+        private BaseMaterial3D.TextureFilterEnum _lastFilter = BaseMaterial3D.TextureFilterEnum.LinearWithMipmaps;
+        private bool _lastRepeat = true;
 
         /// <summary>Orient and scale the ribbon from Quake-space endpoints. Hides the root if the segment is
         /// shorter than one render unit (mirrors the <c>len &lt; 1</c> guard in all three originals).</summary>
         public void Update(NVec3 fromQuake, NVec3 toQuake, float widthQuake, Color rgba,
             BaseMaterial3D.BlendModeEnum blend = BaseMaterial3D.BlendModeEnum.Add)
         {
+            if (_visible && _hasUpdateCache && _usingCrossMesh
+                && fromQuake == _lastFrom && toQuake == _lastTo
+                && widthQuake == _lastWidth && rgba == _lastRgba && blend == _lastBlend)
+            {
+                return;
+            }
+
             GVec3 a = Coords.ToGodot(fromQuake);
             GVec3 b = Coords.ToGodot(toQuake);
             GVec3 seg = b - a;
             float len = seg.Length();
             if (len < 1f)
             {
-                Root.Visible = false;
+                Hide();
                 return;
             }
 
-            Root.Visible = true;
-            RibbonB.Visible = true; // UpdateFacing hides the cross quad; a pooled segment may be reused here
-            Root.Position = a;
-            // +X along the line (the stable-basis trick from LaserRenderer/ProjectileRenderer.OrientToVelocity).
-            GVec3 x = seg / len;
-            GVec3 upRef = Mathf.Abs(x.Dot(GVec3.Up)) > 0.99f ? GVec3.Forward : GVec3.Up;
-            GVec3 z = x.Cross(upRef).Normalized();
-            GVec3 y = z.Cross(x).Normalized();
-            Root.Basis = new Basis(x, y, z);
-            RibbonA.Scale = new GVec3(len, widthQuake, 1f);
-            RibbonB.Scale = new GVec3(len, widthQuake, 1f);
-            Material.BlendMode = blend;
-            Material.AlbedoColor = DisplayFramebuffer.ForEngine(rgba);   // stored values on a display-value buffer
+            if (!_visible)
+            {
+                Root.Visible = true;
+                _visible = true;
+            }
+            if (!_usingCrossMesh)
+            {
+                RibbonA.Mesh = SharedCrossQuad;
+                _usingCrossMesh = true;
+            }
+            if (!_hasUpdateCache || fromQuake != _lastFrom || toQuake != _lastTo)
+            {
+                Root.Position = a;
+                // +X along the line (the stable-basis trick from LaserRenderer/ProjectileRenderer.OrientToVelocity).
+                GVec3 x = seg / len;
+                GVec3 upRef = Mathf.Abs(x.Dot(GVec3.Up)) > 0.99f ? GVec3.Forward : GVec3.Up;
+                GVec3 z = x.Cross(upRef).Normalized();
+                GVec3 y = z.Cross(x).Normalized();
+                Root.Basis = new Basis(x, y, z);
+            }
+            if (!_hasUpdateCache || len != _lastLen || widthQuake != _lastWidth)
+            {
+                RibbonA.Scale = new GVec3(len, widthQuake, widthQuake);
+                _lastLen = len;
+            }
+            if (!_hasUpdateCache || blend != _lastBlend)
+            {
+                Material.BlendMode = blend;
+                _lastBlend = blend;
+            }
+            if (!_hasUpdateCache || rgba != _lastRgba)
+            {
+                Material.AlbedoColor = DisplayFramebuffer.ForEngine(rgba);   // stored values on a display-value buffer
+                _lastRgba = rgba;
+            }
+            _lastFrom = fromQuake;
+            _lastTo = toQuake;
+            _lastWidth = widthQuake;
+            _hasUpdateCache = true;
         }
 
         /// <summary>
@@ -99,12 +188,22 @@ public sealed partial class CylindricLine : Node3D
             float len = seg.Length();
             if (len < 1f)
             {
-                Root.Visible = false;
+                Hide();
                 return;
             }
 
-            Root.Visible = true;
-            RibbonB.Visible = false;
+            if (!_visible)
+            {
+                Root.Visible = true;
+                _visible = true;
+            }
+            if (_usingCrossMesh)
+            {
+                RibbonA.Mesh = SharedQuad;
+                _usingCrossMesh = false;
+            }
+            _hasUpdateCache = false;
+            _hasTexCache = false;
             Root.Position = a;
             GVec3 x = seg / len;
             // Coords.ToGodot is a proper rotation, so the cross product carries over unchanged.
@@ -115,6 +214,8 @@ public sealed partial class CylindricLine : Node3D
             GVec3 z = x.Cross(y);
             Root.Basis = new Basis(x, y, z);
             RibbonA.Scale = new GVec3(len, widthQuake, 1f);
+            _lastLen = len;
+            _lastWidth = widthQuake;
 
             Material.BlendMode = blend;
             Material.AlbedoColor = DisplayFramebuffer.ForEngine(rgba);
@@ -131,31 +232,58 @@ public sealed partial class CylindricLine : Node3D
         /// length/width so texels stay ~square, then scrolled by <paramref name="scrollU"/>.</summary>
         public void SetTexture(Texture2D? tex, bool scrollTiled = false, float scrollU = 0f)
         {
-            Material.AlbedoTexture = DisplayFramebuffer.ForEngine(tex);
+            if (!_hasTexCache || !ReferenceEquals(tex, _lastTex))
+            {
+                Material.AlbedoTexture = DisplayFramebuffer.ForEngine(tex);
+                _lastTex = tex;
+            }
             if (tex is null)
+            {
+                _hasTexCache = true;
                 return;
+            }
 
-            Material.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
-            Material.TextureRepeat = true;
+            if (!_hasTexCache || _lastFilter != BaseMaterial3D.TextureFilterEnum.Linear)
+            {
+                Material.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
+                _lastFilter = BaseMaterial3D.TextureFilterEnum.Linear;
+            }
+            if (!_hasTexCache || !_lastRepeat)
+            {
+                Material.TextureRepeat = true;
+                _lastRepeat = true;
+            }
             if (scrollTiled)
             {
-                // Tile proportional to the current ribbon length/width (RibbonA.Scale = (len, width, 1)).
-                float len = RibbonA.Scale.X;
-                float width = RibbonA.Scale.Y;
-                float tile = width > 0f ? MathF.Max(1f, len / width) : 1f;
-                Material.Uv1Scale = new GVec3(tile, 1f, 1f);
-                Material.Uv1Offset = new GVec3(-scrollU, 0f, 0f);
+                float tile = _lastWidth > 0f ? MathF.Max(1f, _lastLen / _lastWidth) : 1f;
+                if (!_hasTexCache || !_lastScrollTiled || tile != _lastTile)
+                {
+                    Material.Uv1Scale = new GVec3(tile, 1f, 1f);
+                    _lastTile = tile;
+                }
+                if (!_hasTexCache || !_lastScrollTiled || scrollU != _lastScrollU)
+                {
+                    Material.Uv1Offset = new GVec3(-scrollU, 0f, 0f);
+                    _lastScrollU = scrollU;
+                }
             }
-            else
+            else if (!_hasTexCache || _lastScrollTiled)
             {
                 Material.Uv1Scale = new GVec3(1f, 1f, 1f);
                 Material.Uv1Offset = GVec3.Zero;
+                _lastTile = 1f;
+                _lastScrollU = 0f;
             }
+            _lastScrollTiled = scrollTiled;
+            _hasTexCache = true;
         }
 
         /// <summary>Park the segment (hide it without freeing) — for the free-list / per-frame "unused this frame".</summary>
         public void Hide()
         {
+            if (!_visible)
+                return;
+            _visible = false;
             if (GodotObject.IsInstanceValid(Root))
                 Root.Visible = false;
         }
@@ -163,6 +291,7 @@ public sealed partial class CylindricLine : Node3D
         /// <summary>Permanently release the segment's scene-tree node.</summary>
         public void Free()
         {
+            _visible = false;
             if (GodotObject.IsInstanceValid(Root))
                 Root.QueueFree();
         }
@@ -206,11 +335,11 @@ public sealed partial class CylindricLine : Node3D
             CullMode = BaseMaterial3D.CullModeEnum.Disabled,
             DisableReceiveShadows = true,
         };
-        // Cross-ribbon: two unit quads parked at +0.5 X so the root sits at the line START, scaled per frame to
-        // (length, width) — the same Draw_CylindricLine stand-in LaserRenderer/HookRopeRenderer/PortoPreview use.
-        var ribbonA = new MeshInstance3D { Mesh = SharedQuad, MaterialOverride = mat, Position = new GVec3(0.5f, 0f, 0f) };
-        var ribbonB = new MeshInstance3D { Mesh = SharedQuad, MaterialOverride = mat, Position = new GVec3(0.5f, 0f, 0f) };
-        ribbonB.RotationDegrees = new GVec3(90f, 0f, 0f); // cross plane
+        // Cross-ribbon baked into ONE shared ArrayMesh (1 draw call instead of 2) parked at +0.5 X so the root
+        // sits at the line START. RibbonB is kept hidden for API compatibility with callers/tests.
+        var ribbonA = new MeshInstance3D { Mesh = SharedCrossQuad, MaterialOverride = mat, Position = new GVec3(0.5f, 0f, 0f) };
+        var ribbonB = new MeshInstance3D { Mesh = SharedQuad, MaterialOverride = mat, Position = new GVec3(0.5f, 0f, 0f), Visible = false };
+        ribbonB.RotationDegrees = new GVec3(90f, 0f, 0f);
         root.AddChild(ribbonA);
         root.AddChild(ribbonB);
         AddChild(root);

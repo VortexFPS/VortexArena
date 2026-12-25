@@ -58,13 +58,25 @@ public sealed class Skeleton
 {
     public ISkeletalModel Model { get; }
     public BoneMatrix[] Relative { get; }
+    internal int[] Parents { get; }
 
     public Skeleton(ISkeletalModel model)
     {
         Model = model;
-        Relative = new BoneMatrix[model.BoneCount];
-        for (int i = 0; i < Relative.Length; i++)
+        int n = model.BoneCount;
+        Relative = new BoneMatrix[n];
+        for (int i = 0; i < n; i++)
             Relative[i] = BoneMatrix.Identity; // DP skel_create initializes to identity
+        if (model is IqmSkeletalModel iqm)
+        {
+            Parents = iqm.Parents;
+        }
+        else
+        {
+            Parents = new int[n];
+            for (int i = 0; i < n; i++)
+                Parents[i] = model.BoneParent(i);
+        }
     }
 }
 
@@ -101,21 +113,23 @@ public sealed class SkeletonManager
         if (i >= 0 && i < _skeletons.Count) _skeletons[i] = null;
     }
 
-    private Skeleton? Get(int skel)
+    internal Skeleton? GetDirect(int skel)
     {
         int i = skel - 1;
-        return (i >= 0 && i < _skeletons.Count) ? _skeletons[i] : null;
+        return (uint)i < (uint)_skeletons.Count ? _skeletons[i] : null;
     }
 
+    private Skeleton? Get(int skel) => GetDirect(skel);
+
     /// <summary>skel_get_numbones(skel).</summary>
-    public int GetNumBones(int skel) => Get(skel)?.Model.BoneCount ?? 0;
+    public int GetNumBones(int skel) => Get(skel)?.Relative.Length ?? 0;
 
     /// <summary>skel_get_bonename(skel, bonenum) — 1-based bonenum.</summary>
     public string GetBoneName(int skel, int bonenum)
     {
         Skeleton? s = Get(skel);
         int b = bonenum - 1;
-        return (s is not null && b >= 0 && b < s.Model.BoneCount) ? s.Model.BoneName(b) : "";
+        return (s is not null && (uint)b < (uint)s.Relative.Length) ? s.Model.BoneName(b) : "";
     }
 
     /// <summary>skel_get_boneparent(skel, bonenum): returns the parent's 1-based number (0 if root / invalid).</summary>
@@ -123,8 +137,8 @@ public sealed class SkeletonManager
     {
         Skeleton? s = Get(skel);
         int b = bonenum - 1;
-        if (s is null || b < 0 || b >= s.Model.BoneCount) return 0;
-        return s.Model.BoneParent(b) + 1; // DP: parent + 1 (root parent -1 -> 0)
+        if (s is null || (uint)b >= (uint)s.Parents.Length) return 0;
+        return s.Parents[b] + 1; // DP: parent + 1 (root parent -1 -> 0)
     }
 
     /// <summary>skel_find_bone(skel, name): 1-based bone number, 0 if not found.</summary>
@@ -153,22 +167,12 @@ public sealed class SkeletonManager
         Skeleton? s = Get(skel);
         if (s is null) return;
         BoneMatrix[] rel = s.Relative;
+        int[] parents = s.Parents;
         int n = System.Math.Min(rel.Length, dst.Length);
-        if (s.Model is IqmSkeletalModel iqm)
-        {
-            int[] parents = iqm.Parents;
-            for (int b = 0; b < n; b++)
-            {
-                int p = parents[b];
-                dst[b] = (uint)p < (uint)b ? BoneMatrix.Concat(dst[p], rel[b]) : rel[b];
-            }
-            return;
-        }
-        ISkeletalModel model = s.Model;
         for (int b = 0; b < n; b++)
         {
-            int p = model.BoneParent(b);
-            dst[b] = (p >= 0 && p < b) ? BoneMatrix.Concat(dst[p], rel[b]) : rel[b];
+            int p = parents[b];
+            dst[b] = (uint)p < (uint)b ? BoneMatrix.Concat(dst[p], rel[b]) : rel[b];
         }
     }
 
@@ -195,11 +199,13 @@ public sealed class SkeletonManager
     {
         Skeleton? s = Get(skel);
         int b = bonenum - 1;
-        if (s is null || b < 0 || b >= s.Relative.Length) return BoneMatrix.Identity;
-        BoneMatrix matrix = s.Relative[b];
+        if (s is null || (uint)b >= (uint)s.Relative.Length) return BoneMatrix.Identity;
+        BoneMatrix[] rel = s.Relative;
+        int[] parents = s.Parents;
+        BoneMatrix matrix = rel[b];
         int parent = b;
-        while ((parent = s.Model.BoneParent(parent)) >= 0)
-            matrix = BoneMatrix.Concat(s.Relative[parent], matrix);
+        while ((parent = parents[parent]) >= 0)
+            matrix = BoneMatrix.Concat(rel[parent], matrix);
         return matrix;
     }
 

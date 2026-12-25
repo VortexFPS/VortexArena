@@ -618,13 +618,24 @@ public class VmapIncrementalRebuildTests
         });
         doc.Brushes.Add(floor);
         doc.Brushes.Add(Box(new Vector3(64, 64, 16), new Vector3(192, 192, 144), id: 2, "textures/test/pillar"));
+        var mesh = new VmapMesh { Id = 1, Material = "textures/test/rock" };
+        foreach (Vector3 corner in new Vector3[] { new(300, 300, 16), new(400, 300, 16), new(300, 400, 80) })
+        {
+            mesh.Positions.Add(corner);
+            mesh.Normals.Add(Vector3.UnitZ);
+            mesh.Uvs.Add(new Vector2(corner.X, corner.Y) / 64);
+        }
+        mesh.Indices.AddRange([0, 1, 2]);
+        doc.Meshes.Add(mesh);
 
         var options = new VmapSurfaceOptions { CullOccludedFaces = true };
         IReadOnlyList<VmapSurface> expected = VmapGeometryBuilder.BuildSurfaces(doc, options);
 
         VmapSurfaceSnapshot snap = VmapSurfaceSnapshot.Capture(doc, options);
+        Assert.Contains(expected, s => s.StackKey.Contains("rock", StringComparison.Ordinal));
         // Mutating live doc after capture must not affect hydrated surfaces.
         doc.Brushes.Clear();
+        doc.Meshes.Clear();
 
         VmapDocument hydrated = snap.Hydrate();
         IReadOnlyList<VmapSurface> actual = VmapGeometryBuilder.BuildSurfaces(hydrated, new VmapSurfaceOptions

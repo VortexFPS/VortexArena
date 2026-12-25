@@ -1,0 +1,950 @@
+// vtheme 1
+theme "sunset_arcade" {
+  display_name "Sunset Arcade"
+  version 1
+  category Cyber
+  asset_source ShippedOnly
+  description "Pink and teal walls with striped suns, palms and grids of light at the end of the day."
+  tags "retro" "eighties" "synthwave" "pink" "teal" "neon" "sunset"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/base/base_marble"
+      tex_scale 1
+      grade {
+        tint 1.131 0.927 1.336
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.741
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/techpanelx/trim/trim_section1b"
+      tex_scale 1
+      grade {
+        tint 1.4 0.79 1.275
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.786
+      }
+    }
+    role WallLower {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.203 0.868 1.4
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.654
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Grime
+        blend Vertex
+        strength 0.44
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 48
+        grade {
+          tint 0.48 0.5 0.62
+          hue_shift 0
+          saturation 0.75
+          contrast 1.18
+          brightness 0.74
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1.2
+      grade {
+        tint 1.4 0.802 1.125
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.868
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Grime
+        blend Vertex
+        strength 0.3
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 72
+        grade {
+          tint 0.5 0.52 0.64
+          hue_shift 0
+          saturation 0.75
+          contrast 1.16
+          brightness 0.76
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1.2
+      grade {
+        tint 1.4 0.802 1.125
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.868
+      }
+    }
+    role Ceiling {
+      base_texture "textures/facility114invx/ceiling/ceiling00inv"
+      tex_scale 1
+      grade {
+        tint 1.4 0.802 1.125
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.868
+      }
+    }
+    role Pillar {
+      base_texture "textures/exx/wall/wall_crete01"
+      tex_scale 1
+      grade {
+        tint 1.071 0.972 1.071
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.066
+      }
+    }
+    role Arch {
+      base_texture "textures/facility114invx/trim/trim01inv"
+      tex_scale 1
+      grade {
+        tint 1.071 0.972 1.071
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.066
+      }
+    }
+    role StairTread {
+      base_texture "textures/exx/floor/floor_grate04"
+      tex_scale 1.1
+      grade {
+        tint 1.131 0.927 1.336
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.741
+      }
+    }
+    role StairRiser {
+      base_texture "textures/ex2x/light/light_beam_blue"
+      tex_scale 1
+      grade {
+        tint 1.4 0.79 1.275
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.786
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 1.131 0.927 1.336
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.741
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/facility114invx/misc/door01inv"
+      tex_scale 1
+      grade {
+        tint 1.071 0.972 1.071
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.066
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/facility114invx/trim/trim00inv"
+      tex_scale 1
+      grade {
+        tint 1.071 0.972 1.071
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.066
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.086 0.969 1.057
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/facility114invx/trim/trim01inv"
+      tex_scale 1
+      grade {
+        tint 1.071 0.972 1.071
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.066
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/techpanelx/panel/panel_tech2b"
+      tex_scale 1
+      grade {
+        tint 1.11 0.953 1.142
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.003
+      }
+    }
+    role Detail {
+      base_texture "textures/screens/screen_airlock0"
+      tex_scale 1
+      grade {
+        tint 0.47 1.145 1.124
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.124
+      }
+    }
+  }
+
+  variant "golden_hour" {
+    display_name "Golden Hour"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.3
+    wear_bias 0.3
+    greenery_bias 0.2
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.08 0.76 0.66
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.24 0.205 0.24
+    fog_color 0.2 0.1 0.12
+    fog_density 0.0004
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "moonlit" {
+    display_name "Moonlit"
+    grade {
+      tint 0.84 0.9 1.06
+      hue_shift 0
+      saturation 0.92
+      contrast 1.05
+      brightness 0.96
+    }
+    dirt_bias 0.9
+    wear_bias 0.9
+    greenery_bias 1
+    light_warmth -0.4
+    brightness 0.92
+    sun_color 0.58 0.68 0.92
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.195 0.24
+    fog_color 0.05 0.07 0.12
+    fog_density 0.0005
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "starlit" {
+    display_name "Starlit"
+    grade {
+      tint 0.86 0.86 1.06
+      hue_shift 0
+      saturation 1.04
+      contrast 1.06
+      brightness 0.98
+    }
+    dirt_bias 0.7
+    wear_bias 0.8
+    greenery_bias 0.6
+    light_warmth -0.3
+    brightness 0.95
+    sun_color 0.72 0.72 0.98
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.18 0.24
+    fog_color 0.05 0.05 0.11
+    fog_density 0.0004
+    sky "textures/skies/extragalactic_nebulae"
+  }
+
+  variant "synthwave" {
+    display_name "Magenta and Teal"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.3
+    wear_bias 0.3
+    greenery_bias 0.2
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.08 0.76 0.66
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.24 0.205 0.24
+    fog_color 0.2 0.1 0.12
+    fog_density 0.0004
+    sky "textures/skies/distant_sunset"
+    paint "boardwalk" {
+      wall 0.1 0.045 0.15
+      dado 0.02 0.018 0.04
+      frame 0.16 0.1 0.2
+      metal 0.3 0.2 0.36
+      accent 0.9 0.05 0.45
+      light 1.15 0.7 1.15
+      floor 0.05 0.04 0.07
+      tile 0.09 0.035 0.09
+    }
+    paint "palm_lounge" {
+      wall 0.035 0.13 0.16
+      dado 0.016 0.024 0.034
+      frame 0.12 0.15 0.19
+      metal 0.2 0.3 0.36
+      accent 0.03 0.72 0.72
+      light 0.72 1.05 1.2
+      floor 0.045 0.055 0.07
+      tile 0.03 0.08 0.095
+    }
+    paint "sunset_strip" {
+      wall 0.22 0.07 0.1
+      dado 0.03 0.02 0.034
+      frame 0.14 0.1 0.16
+      metal 0.36 0.24 0.24
+      accent 0.95 0.42 0.05
+      light 1.12 0.86 0.8
+      floor 0.07 0.05 0.068
+      tile 0.1 0.045 0.055
+    }
+  }
+
+  variant "sherbet" {
+    display_name "Sherbet"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.3
+    wear_bias 0.3
+    greenery_bias 0.2
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.08 0.76 0.66
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.24 0.205 0.24
+    fog_color 0.2 0.1 0.12
+    fog_density 0.0004
+    sky "textures/skies/distant_sunset"
+    paint "boardwalk" {
+      wall 0.66 0.42 0.46
+      dado 0.2 0.42 0.44
+      frame 0.7 0.68 0.62
+      metal 0.7 0.5 0.28
+      accent 0.2 0.5 0.5
+      light 1.04 1 0.98
+      floor 0.5 0.46 0.42
+      tile 0.5 0.26 0.3
+    }
+    paint "palm_lounge" {
+      wall 0.36 0.58 0.54
+      dado 0.6 0.32 0.36
+      frame 0.7 0.68 0.62
+      metal 0.7 0.5 0.28
+      accent 0.72 0.5 0.14
+      light 1 1.03 1
+      floor 0.5 0.47 0.42
+      tile 0.28 0.46 0.44
+    }
+    paint "sunset_strip" {
+      wall 0.68 0.58 0.36
+      dado 0.42 0.3 0.5
+      frame 0.7 0.68 0.62
+      metal 0.7 0.5 0.28
+      accent 0.46 0.22 0.5
+      light 1.05 1 0.92
+      floor 0.5 0.46 0.4
+      tile 0.56 0.42 0.24
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.3
+    wear_bias 0.3
+    greenery_bias 0.2
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.08 0.76 0.66
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.24 0.205 0.24
+    fog_color 0.2 0.1 0.12
+    fog_density 0.0004
+    sky "textures/skies/distant_sunset"
+    paint "boardwalk" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "palm_lounge" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "sunset_strip" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+  }
+
+  variant "graphite" {
+    display_name "Graphite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.3
+    wear_bias 0.3
+    greenery_bias 0.2
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.08 0.76 0.66
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.24 0.205 0.24
+    fog_color 0.2 0.1 0.12
+    fog_density 0.0004
+    sky "textures/skies/distant_sunset"
+    paint "boardwalk" {
+      wall 0.095 0.1 0.108
+      dado 0.028 0.03 0.034
+      frame 0.5 0.51 0.52
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.95 0.98 1.04
+      floor 0.085 0.09 0.098
+      tile 0.13 0.135 0.143
+    }
+    paint "palm_lounge" {
+      wall 0.44 0.45 0.46
+      dado 0.045 0.048 0.054
+      frame 0.07 0.074 0.08
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.97 0.99 1.02
+      floor 0.16 0.165 0.172
+      tile 0.06 0.062 0.067
+    }
+    paint "sunset_strip" {
+      wall 0.2 0.208 0.22
+      dado 0.03 0.032 0.036
+      frame 0.42 0.43 0.44
+      metal 0.5 0.51 0.53
+      accent 0.62 0.62 0.6
+      light 0.9 0.97 1.1
+      floor 0.06 0.063 0.07
+      tile 0.1 0.104 0.112
+    }
+  }
+
+  variant "ember_ash" {
+    display_name "Ember and Ash"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.3
+    wear_bias 0.3
+    greenery_bias 0.2
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.08 0.76 0.66
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.24 0.205 0.24
+    fog_color 0.2 0.1 0.12
+    fog_density 0.0004
+    sky "textures/skies/distant_sunset"
+    paint "boardwalk" {
+      wall 0.19 0.16 0.145
+      dado 0.035 0.029 0.027
+      frame 0.09 0.08 0.076
+      metal 0.42 0.2 0.06
+      accent 0.75 0.2 0.015
+      light 1.04 0.85 0.62
+      floor 0.095 0.084 0.08
+      tile 0.062 0.055 0.053
+    }
+    paint "palm_lounge" {
+      wall 0.36 0.135 0.05
+      dado 0.042 0.03 0.027
+      frame 0.12 0.105 0.1
+      metal 0.46 0.22 0.06
+      accent 0.78 0.36 0.03
+      light 1.02 0.86 0.66
+      floor 0.13 0.11 0.1
+      tile 0.07 0.052 0.046
+    }
+    paint "sunset_strip" {
+      wall 0.4 0.345 0.29
+      dado 0.05 0.04 0.037
+      frame 0.1 0.09 0.085
+      metal 0.44 0.23 0.08
+      accent 0.6 0.11 0.015
+      light 1.04 0.9 0.72
+      floor 0.2 0.175 0.155
+      tile 0.09 0.07 0.062
+    }
+  }
+
+  ground {
+    rock 0.2 0.12 0.17
+    soil 0.36 0.22 0.24
+    cover 0.5
+    grain 0.25
+  }
+
+  water {
+    body 0.03 0.09 0.19
+    clarity 1.4
+  }
+
+  craft {
+    like "neon_district"
+    lamps "neon_district"
+    crest "arcade_screen"
+    walls Porcelain
+    floors Porcelain
+  }
+
+  district "boardwalk" {
+    display_name "Boardwalk"
+    wall 0.4 0.12 0.23
+    dado 0.045 0.025 0.075
+    frame 0.5 0.42 0.5
+    metal 0.42 0.32 0.44
+    accent 0.02 0.68 0.66
+    light 1.08 0.88 1.03
+    bays 1
+    motif 0
+    paving Checker
+    floor 0.1 0.07 0.13
+    tile 0.24 0.07 0.17
+    soffit Panel
+  }
+
+  district "palm_lounge" {
+    display_name "Palm Lounge"
+    wall 0.05 0.24 0.27
+    dado 0.05 0.024 0.072
+    frame 0.56 0.5 0.5
+    metal 0.42 0.36 0.42
+    accent 0.92 0.16 0.4
+    light 0.92 1.02 1.08
+    bays 0.9
+    motif 1
+    paving Lozenge
+    floor 0.08 0.09 0.12
+    tile 0.04 0.14 0.16
+    soffit Panel
+  }
+
+  district "sunset_strip" {
+    display_name "Sunset Strip"
+    wall 0.54 0.25 0.12
+    dado 0.09 0.027 0.07
+    frame 0.17 0.1 0.17
+    metal 0.46 0.3 0.3
+    accent 0.95 0.45 0.05
+    light 1.08 0.92 0.86
+    bays 1.1
+    motif 2
+    paving Hex
+    floor 0.11 0.072 0.092
+    tile 0.2 0.09 0.1
+    soffit Panel
+  }
+
+  kit {
+    rule "sunset_arcade_order_module" {
+      kind Module
+      target WallField
+      profile "order_module"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 196
+      height 42
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pressed ribs hold every wall to one module."
+    }
+    rule "sunset_arcade_heat_sink" {
+      kind Module
+      target Panel
+      profile "heat_sink"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 112
+      height 190
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 0.5
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.13 0.62
+      reason "Ribbed cooling fins fill the machine bays."
+    }
+    rule "sunset_arcade_skirting_bevel" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_bevel"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 5
+      width 14
+      height 14
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A bevelled base closes the joint between wall and floor."
+    }
+    rule "sunset_arcade_trim_strip" {
+      kind Sweep
+      target WallHead
+      profile "trim_strip"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 12
+      width 18
+      height 18
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A crisp flat band marks the module line."
+    }
+    rule "sunset_arcade_cornice_stepped" {
+      kind Sweep
+      target WallHead
+      profile "cornice_stepped"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 16
+      width 22
+      height 22
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 112
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A stepped cornice finishes the wall below the ceiling."
+    }
+    rule "sunset_arcade_rail_bar" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role FloorTrim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "A plain rail guards the open edges."
+    }
+    rule "sunset_arcade_flat_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role Detail
+      relief_depth 6
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light false
+      reason "Post-and-lintel frames mark the passages."
+    }
+    rule "sunset_arcade_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "sunset_arcade_pillar_fluted_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Fluted collars dress the free-standing columns."
+    }
+    rule "sunset_arcade_wall_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Pillar
+      secondary_role Trim
+      relief_depth 5
+      width 24
+      height 192
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Pilasters divide the walls into even bays."
+    }
+    rule "sunset_arcade_neon_strip" {
+      kind LightFixture
+      target WallBay
+      profile "neon_strip"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 5
+      width 52
+      height 8
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.123 0.88 0.968
+      light_intensity 1.5
+      light_radius 320
+      reason "Light strips draw the lines of the room."
+    }
+    rule "sunset_arcade_neon_strip_2" {
+      kind LightFixture
+      target WallHead
+      profile "neon_strip"
+      material_role Detail
+      secondary_role Trim
+      relief_depth 6
+      width 56
+      height 8
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 112
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.95
+      soft false
+      emits_light true
+      light_color 1.123 0.88 0.968
+      light_intensity 1.15
+      light_radius 260
+      reason "Light strips draw the lines of the room."
+    }
+    rule "sunset_arcade_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 100
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.123 0.88 0.968
+      light_intensity 1.5
+      light_radius 370
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "sunset_arcade_console_panel" {
+      kind Prop
+      target Alcove
+      profile "console_panel"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 16
+      width 36
+      height 44
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 1.1
+      soft false
+      emits_light true
+      light_color 1.123 0.88 0.968
+      light_intensity 0.7
+      light_radius 160
+      reason "Working consoles stand along the walls."
+    }
+    rule "sunset_arcade_fern_cluster" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "fern_cluster"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 14
+      width 36
+      height 30
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.25
+      dial Greenery
+      dial_sensitivity 1.35
+      soft true
+      emits_light false
+      reason "Ferns grow along the walls."
+    }
+  }
+}

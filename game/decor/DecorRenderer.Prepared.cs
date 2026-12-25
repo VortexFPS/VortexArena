@@ -66,7 +66,7 @@ public sealed partial class DecorRenderer
             {
                 result.Former = DecorFormerPieces.Build(doc, solution);
                 var pieces = solution.Pieces.Concat(result.Former).ToArray();
-                result.Kits = Kits.Build(DecorMeshBatcher.BatchPieces(pieces), result.Walls, PiecesById(pieces), solution.ThemeId, result.Enhanced);
+                result.Kits = Kits.Build(DecorMeshBatcher.BatchPieces(pieces), result.Walls, PiecesById(pieces), solution.Joinery, result.Enhanced);
             }
             using (Phase("decor.scatter"))
                 result.Scatter.AddRange(ScatterPage.Build(solution));
@@ -146,7 +146,7 @@ public sealed partial class DecorRenderer
         public static readonly Kits Empty = new([], [], []);
 
         public static Kits Build(DecorMeshBatchResult source, WallFinishes walls,
-            IReadOnlyDictionary<string, DecorSolvedPiece> pieces, string? themeId, bool casters)
+            IReadOnlyDictionary<string, DecorSolvedPiece> pieces, string? joinery, bool casters)
         {
             var batches = source.Batches;
             var result = new Kits(batches, new DecorFinish[batches.Count], new KitArrays?[batches.Count]);
@@ -155,7 +155,7 @@ public sealed partial class DecorRenderer
                 var batch = batches[i];
                 var finish = result.Finishes[i] = walls.Of(batch);
                 if (batch.MergedMesh.IsEmpty) continue;
-                var kit = KitArrays.Build(batch, finish.Levels.X, pieces, themeId);
+                var kit = KitArrays.Build(batch, finish.Levels.X, pieces, joinery);
                 if (casters && kit is { Sways: false } && !batch.IsGlass && !batch.IsSoft)
                     CollectCasters(batch, pieces, kit);
                 result.Meshes[i] = kit;
@@ -168,14 +168,10 @@ public sealed partial class DecorRenderer
     internal sealed record KitArrays(Vector3[] Points, Vector3[] Normals, Vector2[] Uv1, Vector2[] Uv2,
         Color[] Colors, int[] Indices, bool Sways)
     {
-        public List<Vector3> CasterPoints { get; } = new();
-        public List<int> CasterIndices { get; } = new();
-
-        /// <summary>Which of <see cref="CasterPoints"/> belong to which piece.</summary>
-        public List<(string Id, int Start, int Count)> CasterRanges { get; } = new();
+        public Dictionary<CasterBlock, CasterPart> Casters { get; } = new();
 
         public static KitArrays? Build(DecorMeshBatch batch, float ground,
-            IReadOnlyDictionary<string, DecorSolvedPiece> pieces, string? themeId)
+            IReadOnlyDictionary<string, DecorSolvedPiece> pieces, string? joinery)
         {
             bool sways = false;
             batch.BuildGodotSpaceBuffers(
@@ -214,7 +210,7 @@ public sealed partial class DecorRenderer
                     // Sub-half values mark rigid parts. Carry the finish through every
                     // miter, ramp and round, including a change of support polygon.
                     bool hearth = piece.AnchorKey.Contains(":hearth:",StringComparison.Ordinal);
-                    bool clutch = themeId == "hive" && piece.AnchorKey.Contains(":sleeve:",StringComparison.Ordinal);
+                    bool clutch = joinery == "hive" && piece.AnchorKey.Contains(":sleeve:",StringComparison.Ordinal);
                     float trim = piece.TargetClass switch
                     {
                         DecorTargetClass.WallHead => -.25f,
@@ -279,7 +275,7 @@ public sealed partial class DecorRenderer
                         }
                         if (MathF.Max(c.X, MathF.Max(c.Y, c.Z)) < 0.76f) continue;
                         var hue = piece.LightColor;
-                        if (piece.ProfileOrModuleId == "ceiling_pendant" && themeId is
+                        if (piece.ProfileOrModuleId == "ceiling_pendant" && joinery is
                             "dojo" or "cathedral" or "stone_keep" or "infernal" or "sun_temple" or "brassworks")
                             hue *= new System.Numerics.Vector3(1,.66f,.36f);
                         // Broad diffusers are painted darker than bare flames and bulbs, and glow less.
@@ -377,25 +373,37 @@ public sealed partial class DecorRenderer
         }
     }
 
+    /// <summary>A block of a room's shadow. <paramref name="Far"/> is false for shallow pieces, whose shadow is lost
+    /// in the distance.</summary>
+    internal readonly record struct CasterBlock(bool Far, Vector3I Cell);
+
+    /// <summary>What one batch adds to a block. <paramref name="Ranges"/> tells which points belong to which piece.</summary>
+    internal sealed record CasterPart(List<Vector3> Points, List<int> Indices, List<(string Id, int Start, int Count)> Ranges);
+
     /// <summary>Add the pieces of a batch that stand far enough off their surface to throw a visible shadow.
     /// The bake and the contact pass already shade the lines beside flatter ones.</summary>
     private static void CollectCasters(DecorMeshBatch batch,
         IReadOnlyDictionary<string, DecorSolvedPiece> pieces, KitArrays kit)
     {
-        var (points, indices) = (kit.CasterPoints, kit.CasterIndices);
-        const float shallow = 2f;
+        const float shallow = 2f, slight = 12f, block = 768f;
         var source = batch.MergedMesh;
         foreach (var range in batch.PieceRanges)
         {
             int last = range.VertexStart + range.VertexCount;
+            bool far = true;
             if (pieces.TryGetValue(range.PieceId, out var piece) && piece.AnchorNormal.LengthSquared() > .5f)
             {
                 float depth = 0;
                 for (int i = range.VertexStart; i < last; i++)
                     depth = Math.Max(depth, Math.Abs(System.Numerics.Vector3.Dot(source.Vertices[i] - piece.AnchorPos, piece.AnchorNormal)));
                 if (depth < shallow) continue;
+                far = depth > slight;
             }
-            kit.CasterRanges.Add((range.PieceId, points.Count, range.VertexCount));
+            var middle = (range.BoundsMinQuake + range.BoundsMaxQuake) * (.5f / block);
+            var key = new CasterBlock(far, new(Mathf.FloorToInt(middle.X), Mathf.FloorToInt(middle.Y), Mathf.FloorToInt(middle.Z)));
+            if (!kit.Casters.TryGetValue(key, out var caster)) kit.Casters[key] = caster = new([], [], []);
+            var (points, indices, ranges) = caster;
+            ranges.Add((range.PieceId, points.Count, range.VertexCount));
             int shift = points.Count - range.VertexStart;
             for (int i = range.VertexStart; i < last; i++) points.Add(Coords.ToGodot(source.Vertices[i]));
             for (int i = range.IndexStart; i < range.IndexStart + range.IndexCount; i++) indices.Add(source.Indices[i] + shift);

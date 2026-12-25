@@ -39,24 +39,21 @@ public static class SkyboxLoader
     private static Shader? s_shaderSrgb;
     private static Shader? s_shaderRaw;
 
-    /// <summary>Pre-decoded, oriented, GPU-uploaded skybox faces + pre-bound material, safe to build off-thread.</summary>
+    /// <summary>Pre-decoded, oriented, GPU-uploaded skybox face textures, safe to build off-thread.</summary>
     public sealed class PreparedFaces
     {
         internal readonly string Name;
         internal readonly ImageTexture[] Textures;
-        internal readonly ShaderMaterial Material;
-        internal readonly bool RawMode;
-        internal PreparedFaces(string name, ImageTexture[] textures, ShaderMaterial material, bool rawMode)
+        internal PreparedFaces(string name, ImageTexture[] textures)
         {
             Name = name;
             Textures = textures;
-            Material = material;
-            RawMode = rawMode;
         }
     }
 
     /// <summary>
-    /// Pre-decode, reorient, GPU-upload all 6 skybox faces, and bind their <see cref="ShaderMaterial"/> off-thread.
+    /// Pre-decode, reorient, and GPU-upload all 6 skybox faces off-thread. Godot <see cref="ShaderMaterial"/> and
+    /// <see cref="Sky"/> construction stays on the main thread in <see cref="BuildFromPrepared"/>.
     /// Returns null when the map has no skybox or faces are missing.
     /// </summary>
     public static PreparedFaces? PreloadFaces(BspData? bsp, AssetSystem? assets, int maxDop = 2)
@@ -64,29 +61,41 @@ public static class SkyboxLoader
         if (bsp is null || assets is null)
             return null;
         string name = ResolveSkyName(bsp, assets);
-        if (string.IsNullOrWhiteSpace(name))
+        return string.IsNullOrWhiteSpace(name) ? null : PreloadFacesFromBoxName(name, assets, maxDop);
+    }
+
+    /// <summary>
+    /// Off-thread counterpart of <see cref="TryBuildByName"/>: resolves the skybox name and uploads the 6 face
+    /// textures off-thread without constructing a <see cref="ShaderMaterial"/> or <see cref="Sky"/>.
+    /// </summary>
+    public static PreparedFaces? PreloadFacesByName(string? skyIdOrShader, AssetSystem? assets, int maxDop = -1)
+    {
+        if (string.IsNullOrWhiteSpace(skyIdOrShader) || assets is null)
             return null;
+        string normalized = skyIdOrShader.Trim().Replace('\\', '/');
+        string boxName = normalized;
+        if (assets.GetShader(normalized) is { IsSky: true, SkyParms.FarBox: { Length: > 0 } farBox }
+            && farBox != "-")
+        {
+            boxName = farBox.Trim();
+        }
+        return PreloadFacesFromBoxName(boxName, assets, maxDop);
+    }
+
+    private static PreparedFaces? PreloadFacesFromBoxName(string name, AssetSystem assets, int maxDop)
+    {
         Image[]? faces = LoadFaces(name, assets, maxDop);
         if (faces is null)
             return null;
         var textures = new ImageTexture[SkyboxPaths.Sides];
         for (int i = 0; i < SkyboxPaths.Sides; i++)
             textures[i] = ImageTexture.CreateFromImage(faces[i]);
-        bool rawMode = VortexArena.Game.Client.DisplayFramebuffer.Active;
-        ShaderMaterial mat = BuildMaterial(textures, rawMode);
-        return new PreparedFaces(name, textures, mat, rawMode);
+        return new PreparedFaces(name, textures);
     }
 
     /// <summary>Bind pre-uploaded skybox face textures into a Godot <see cref="Sky"/> (main thread).</summary>
     public static Sky BuildFromPrepared(PreparedFaces prepared)
-    {
-        bool rawMode = VortexArena.Game.Client.DisplayFramebuffer.Active;
-        ShaderMaterial mat = prepared.RawMode == rawMode
-            ? prepared.Material
-            : BuildMaterial(prepared.Textures, rawMode);
-        GD.Print($"[Skybox] loaded '{prepared.Name}'.");
-        return new Sky { SkyMaterial = mat, RadianceSize = Sky.RadianceSizeEnum.Size256 };
-    }
+        => BuildFromTextures(prepared.Name, prepared.Textures);
 
     /// <summary>
     /// Resolve the map's skybox and build a ready-to-use <see cref="Sky"/>, or null when the map declares no

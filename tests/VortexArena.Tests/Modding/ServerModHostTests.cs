@@ -625,6 +625,37 @@ public sealed class ServerModHostTests : IDisposable
     }
 
     [Fact]
+    public void ReloadingAWeaponDropsItsOldPickupAndUsesTheOriginalSpawnKeyForCleanup()
+    {
+        string path = Compile("ReloadWeapon", FullModSource);
+        GameWorld first = Boot([], assemblies: path);
+        Weapon weapon = Weapons.ByName("aaa_fireflower")!;
+        WeaponPickup pickup = ItemSpawnFuncs.PickupFor(weapon);
+        var stockSpawn = SpawnFuncs.All["weapon_vortex"];
+        weapon.NetName = "vortex";
+        first.Shutdown();
+        Assert.False(SpawnFuncs.All.ContainsKey("weapon_aaa_fireflower"));
+        Assert.Same(stockSpawn, SpawnFuncs.All["weapon_vortex"]);
+
+        Boot([], assemblies: path);
+        Weapon next = Weapons.ByName("aaa_fireflower")!;
+        Assert.NotSame(pickup, ItemSpawnFuncs.PickupFor(next));
+        Assert.Same(next, ItemSpawnFuncs.PickupFor(next).Weapon);
+    }
+
+    [Fact]
+    public void FailedWeaponConfigurationCannotBreakTheNextBalanceRefresh()
+    {
+        string path = Compile("FailedConfigure", FullModSource.Replace("Damage = 42f", "throw new Exception(\"bad balance\")"));
+        var world = Boot([], assemblies: path);
+        Assert.Contains(world.Mods!.Errors, e => e.Contains("bad balance"));
+        Assert.Null(Weapons.ByName("aaa_fireflower"));
+        Assert.False(SpawnFuncs.All.ContainsKey("weapon_aaa_fireflower"));
+        Assert.NotNull(Registry<Monster>.ByName("goomba"));
+        Weapons.ConfigureAll();
+    }
+
+    [Fact]
     public void FailedPluginLoadRollsBackRegisteredContent()
     {
         var world = Boot([new ProbeMod()]);

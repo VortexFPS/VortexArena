@@ -221,17 +221,21 @@ public partial class ModLayer : Control, IModHost
         // UnwireModState can clear MatchAssets before ClientNet disposes this session.
         ModClientSession session = _session;
         AssetLoader? mounted = null;
+        bool shadersChanged = false;
         session.PacksMounted += _ =>
         {
-            mounted = MatchAssets ?? SharedAssets ?? throw new ModPackException("no game asset loader");
-            mounted.Vfs.MountModPackOverlay(session.MountedPackPaths, session.PackLimits);
-            InvalidateAssets(mounted);
+            AssetLoader loader = MatchAssets ?? SharedAssets ?? throw new ModPackException("no game asset loader");
+            ModPackScope packs = session.MountedPacks!;
+            shadersChanged = packs.ListFiles("scripts/", "shader").Count != 0;
+            packs.MountOverlay(loader.Vfs);
+            mounted = loader;
+            InvalidateAssets(loader, shadersChanged);
         };
         session.PacksUnmounted += _ =>
         {
             if (mounted is null) return;
             mounted.Vfs.UnmountModPacks();
-            InvalidateAssets(mounted);
+            InvalidateAssets(mounted, shadersChanged);
             mounted = null;
         };
         _session.Starting += () => Unload("replaced by the server's mod");
@@ -266,13 +270,13 @@ public partial class ModLayer : Control, IModHost
         if (_sandbox is null) ClearPresentation();
     }
 
-    private void InvalidateAssets(AssetLoader loader)
+    private void InvalidateAssets(AssetLoader loader, bool shadersChanged)
     {
         TextureCache.Clear();
         ViewModelRenderFx.InvalidateMaterialCaches();
-        loader.InvalidateModAssets();
+        loader.InvalidateModAssets(shadersChanged);
         if (SharedAssets is { } shared && shared != loader && shared.Vfs == loader.Vfs)
-            shared.InvalidateModAssets();
+            shared.InvalidateModAssets(shadersChanged);
     }
 
     private void OnServerModUnloaded(ModLoadPlan plan)

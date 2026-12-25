@@ -56,8 +56,7 @@ public sealed class ModClientSession : IDisposable
     public ModPackScope? MountedPacks { get; private set; }
 
     /// <summary>
-    /// Where the mounted packs are in the cache, in mount order; empty when none are. This is what to give
-    /// <see cref="VirtualFileSystem.MountModPackOverlay"/> so the game's own loaders find the mod's files.
+    /// Cache paths in mount order, for diagnostics. Mount the verified files via <see cref="ModPackScope.MountOverlay"/>.
     /// </summary>
     public IReadOnlyList<string> MountedPackPaths { get; private set; } = Array.Empty<string>();
 
@@ -255,12 +254,18 @@ public sealed class ModClientSession : IDisposable
     private static Prepared Prepare(ModLoadPlan plan, ModPackLimits packLimits, ModCompileCache? compileCache)
     {
         ModPackScope? packs = null;
+        ModArtifact? damaged = null;
         try
         {
-            foreach (var pack in plan.Packs)
-                if (!IsIntact(pack.Path, pack.Artifact))
-                    return new Prepared(null, null, $"asset pack '{pack.Artifact.Name}' no longer matches its SHA-256", pack.Artifact);
-            if (plan.Packs.Count > 0) packs = ModPackScope.Open(plan.Packs.Select(p => p.Path).ToArray(), packLimits);
+            if (plan.Packs.Count > 0)
+                packs = ModPackScope.Open(plan.Packs.Select(p => p.Path).ToArray(), packLimits, (index, stream) =>
+                {
+                    ModArtifact artifact = plan.Packs[index].Artifact;
+                    if (stream.Length == artifact.SizeBytes && Convert.ToHexStringLower(SHA256.HashData(stream)) == artifact.Sha256)
+                        return true;
+                    damaged = artifact;
+                    return false;
+                });
             if (plan.ModulePath is null) return new Prepared(packs, null);
             if (TryReadVerified(plan.ModulePath, plan.Manifest.ClientModule!, out byte[] module))
                 return new Prepared(packs, WasmModSandbox.Compile(plan.Manifest.ModId, module, plan.Limits, compileCache));
@@ -269,6 +274,9 @@ public sealed class ModClientSession : IDisposable
         }
         catch (ModPackException e)
         {
+            packs?.Dispose();
+            if (damaged is not null)
+                return new Prepared(null, null, $"asset pack '{damaged.Name}' no longer matches its SHA-256", damaged);
             return new Prepared(null, null, PackError(plan, e));
         }
         catch (ModLoadException e)
@@ -388,23 +396,8 @@ public sealed class ModClientSession : IDisposable
         _packsPlan = null;
         MountedPacks = null;
         MountedPackPaths = Array.Empty<string>();
-        packs?.Dispose();
-        PacksUnmounted?.Invoke(plan);
-    }
-
-    /// <summary>True when a cached file still has the content its manifest entry describes.</summary>
-    private static bool IsIntact(string path, ModArtifact artifact)
-    {
-        try
-        {
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
-            using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            return stream.Length == artifact.SizeBytes && Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant() == artifact.Sha256;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        try { PacksUnmounted?.Invoke(plan); }
+        finally { packs?.Dispose(); }
     }
 
     /// <summary>
@@ -468,14 +461,14 @@ public sealed class ModClientSession : IDisposable
 
         public int ReadModData(string path, Span<byte> destination)
         {
-            if (_session.MountedPacks is not { } packs) return Host.ReadModData(path, destination);
+            if (_session.MountedPacks is not { } packs) return -1;
             return packs.TryReadInto(path, destination, out int size) ? size : -1;
         }
 
         public int ListModData(string prefix, Span<byte> destination)
         {
-            if (_session.MountedPacks is not { } packs) return Host.ListModData(prefix, destination);
             if (prefix.Length != 0 && !AssetPaths.IsSafePath(prefix.Replace('\\', '/'))) return -1;
+            if (_session.MountedPacks is not { } packs) return 0;
             return ModPackScope.CopyListing(packs.ListFiles(prefix), destination);
         }
 

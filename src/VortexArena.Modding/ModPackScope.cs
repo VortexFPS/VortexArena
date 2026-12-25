@@ -11,14 +11,14 @@ namespace VortexArena.Modding;
 /// <see cref="ModPackArchive"/>). Paths use forward slashes and ignore case. All members may be called from
 /// any thread. After <see cref="Dispose"/> the scope is empty: nothing exists in it and nothing can be read.
 ///
-/// To let the game's own model, texture, sound and map loaders find a mod's files as well, give the same
-/// pack paths to <see cref="VirtualFileSystem.MountModPackOverlay"/>.
+/// Use <see cref="MountOverlay"/> to make the same files available to the game's asset loaders.
 /// </summary>
 public sealed class ModPackScope : IDisposable
 {
     private readonly IReadOnlyList<ModPackArchive> _packs;
     private readonly ModPackLimits _limits;
     private volatile IReadOnlyDictionary<string, ModPackArchive> _files;
+    private volatile string[] _sortedPaths;
 
     private ModPackScope(IReadOnlyList<ModPackArchive> packs, ModPackLimits limits)
     {
@@ -32,6 +32,8 @@ public sealed class ModPackScope : IDisposable
             TotalUncompressedBytes += pack.UncompressedBytes;
         }
         _files = files;
+        _sortedPaths = files.Keys.ToArray();
+        Array.Sort(_sortedPaths, StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -39,10 +41,17 @@ public sealed class ModPackScope : IDisposable
     /// cache names files by hash) or, for local development, a directory.
     /// </summary>
     /// <exception cref="ModPackException">A pack is missing, malformed, unsafe or over a limit. No file stays open.</exception>
-    public static ModPackScope Open(IReadOnlyList<string> packPaths, ModPackLimits? limits = null)
+    public static ModPackScope Open(IReadOnlyList<string> packPaths, ModPackLimits? limits = null) =>
+        Open(packPaths, limits ?? ModPackLimits.Default, null);
+
+    internal static ModPackScope Open(IReadOnlyList<string> packPaths, ModPackLimits limits, Func<int, Stream, bool>? verifyArchive)
+        => new(ModPackArchive.OpenAll(packPaths, limits, verifyArchive), limits);
+
+    /// <summary>Share the prepared files with the game. The owner must unmount before disposing this scope.</summary>
+    public void MountOverlay(VirtualFileSystem vfs)
     {
-        limits ??= ModPackLimits.Default;
-        return new ModPackScope(ModPackArchive.OpenAll(packPaths, limits), limits);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        vfs.MountModPackView(_packs);
     }
 
     public int MountedPackCount => _packs.Count;
@@ -97,10 +106,14 @@ public sealed class ModPackScope : IDisposable
         if (start.Length > 0 && prefix[^1] is '/' or '\\') start += "/";
         string end = string.IsNullOrEmpty(extension) ? "" : "." + extension.TrimStart('.').ToLowerInvariant();
 
+        // The index is immutable. Seek to the prefix once instead of scanning and sorting a whole pack
+        // on the render thread for both the size query and the subsequent read.
+        string[] paths = _sortedPaths;
+        int first = Array.BinarySearch(paths, start, StringComparer.Ordinal);
+        if (first < 0) first = ~first;
         List<string> found = new();
-        foreach (string key in _files.Keys)
-            if (key.StartsWith(start, StringComparison.Ordinal) && key.EndsWith(end, StringComparison.Ordinal)) found.Add(key);
-        found.Sort(StringComparer.Ordinal);
+        for (int i = first; i < paths.Length && paths[i].StartsWith(start, StringComparison.Ordinal); i++)
+            if (paths[i].EndsWith(end, StringComparison.Ordinal)) found.Add(paths[i]);
         return found;
     }
 
@@ -124,8 +137,12 @@ public sealed class ModPackScope : IDisposable
         return total;
     }
 
+    private volatile bool _disposed;
+
     public void Dispose()
     {
+        _disposed = true;
+        _sortedPaths = [];
         _files = new Dictionary<string, ModPackArchive>();
         foreach (ModPackArchive pack in _packs) pack.Dispose();
     }

@@ -18,8 +18,8 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public static class ItemSpawnFuncs
 {
-    // weapon-pickup defs are synthesized lazily (one per Weapon, keyed by NetName) so they're stable singletons.
-    private static readonly Dictionary<string, WeaponPickup> _weaponPickups = new(StringComparer.Ordinal);
+    // A reloaded plugin can reuse a weapon name. Keep one pickup per instance without rooting the assembly.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Weapon, WeaponPickup> _weaponPickups = new();
 
     // the canonical classname for each item NetName (QC m_canonical_spawnfunc), used by StartItem to set
     // this.classname. Built from the same table Register() installs.
@@ -172,16 +172,7 @@ public static class ItemSpawnFuncs
     {
         string cls = "weapon_" + w.NetName;
         SpawnFuncs.Register(cls, e => WeaponSpawn(e, w));
-        // weapon items have no item_*-style NetName; their canonical classname is weapon_<netname>.
-        _netNameToClassName[w.NetName] = cls;
         return cls;
-    }
-
-    /// <summary>Undo <see cref="RegisterWeapon"/> for a mod's weapon.</summary>
-    internal static void UnregisterWeapon(Weapon w)
-    {
-        SpawnFuncs.Unregister("weapon_" + w.NetName);
-        _netNameToClassName.Remove(w.NetName);
     }
 
     // The 13 QC buffs that carry an item_buff_<type> map spawnfunc (buffs.qh BUFF_SPAWNFUNCS calls, one per
@@ -303,8 +294,8 @@ public static class ItemSpawnFuncs
 
     /// <summary>QC <c>m_canonical_spawnfunc</c> for a def — the classname StartItem assigns to this.classname.</summary>
     public static string CanonicalSpawnFunc(Pickup def)
-        => _netNameToClassName.TryGetValue(def.NetName, out string? cls) ? cls
-            : (def.IsWeaponPickup ? "weapon_" + def.NetName : "item_" + def.NetName);
+        => def.IsWeaponPickup ? "weapon_" + def.NetName
+            : _netNameToClassName.TryGetValue(def.NetName, out string? cls) ? cls : "item_" + def.NetName;
 
     // ---- the resource/powerup item spawnfunc (QC SPAWNFUNC_BODY) ----
     private static void ItemSpawn(Entity e, string netName)
@@ -425,11 +416,7 @@ public static class ItemSpawnFuncs
     /// <summary>The stable per-weapon <see cref="WeaponPickup"/> def (QC <c>wpn.m_pickup</c>). Public so the
     /// thrown-weapon path (<see cref="WeaponThrowing"/>, T57) reuses the same loot def the map spawnfunc uses.</summary>
     public static WeaponPickup PickupFor(Weapon w)
-    {
-        if (!_weaponPickups.TryGetValue(w.NetName, out WeaponPickup? wp))
-            _weaponPickups[w.NetName] = wp = new WeaponPickup(w);
-        return wp;
-    }
+        => _weaponPickups.GetValue(w, static weapon => new WeaponPickup(weapon));
 }
 
 /// <summary>

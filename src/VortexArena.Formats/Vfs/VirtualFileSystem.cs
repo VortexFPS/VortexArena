@@ -178,17 +178,23 @@ public sealed class VirtualFileSystem : IDisposable
     /// <param name="limits">The caps to apply; null for <see cref="ModPackLimits.Default"/>.</param>
     /// <exception cref="ModPackException">A pack is missing, malformed, unsafe or over a limit.</exception>
     public void MountModPackOverlay(IReadOnlyList<string> packPaths, ModPackLimits? limits = null)
+        => MountArchives(ModPackArchive.OpenAll(packPaths, limits), ownsPacks: true);
+
+    /// <summary>Use an already verified mod scope without reopening or reindexing it. The caller owns
+    /// the archives and must unmount this view before closing them.</summary>
+    public void MountModPackView(IReadOnlyList<ModPackArchive> packs) => MountArchives(packs, ownsPacks: false);
+
+    private void MountArchives(IReadOnlyList<ModPackArchive> packs, bool ownsPacks)
     {
-        IReadOnlyList<ModPackArchive> packs = ModPackArchive.OpenAll(packPaths, limits);
         lock (_mountLock)
         {
             if (_disposed)
             {
-                foreach (ModPackArchive pack in packs)
-                    pack.Dispose();
+                if (ownsPacks)
+                    foreach (ModPackArchive pack in packs) pack.Dispose();
                 throw new ObjectDisposedException(nameof(VirtualFileSystem));
             }
-            ReplaceModPacksLocked(packs.Reverse().Select(p => new ModPackMount(p)));
+            ReplaceModPacksLocked(packs.Reverse().Select(p => new ModPackMount(p, ownsPacks)));
         }
     }
 
@@ -1147,7 +1153,7 @@ public sealed class VirtualFileSystem : IDisposable
     /// <see cref="IMount.TryGetFastFingerprint"/>: that trusts the checksum a zip header claims, and a mod
     /// could claim a base map's to be served that map's cached data.
     /// </summary>
-    private sealed class ModPackMount(ModPackArchive pack) : IMount
+    private sealed class ModPackMount(ModPackArchive pack, bool ownsPack) : IMount
     {
         public string SourcePath => pack.SourcePath;
         public IEnumerable<string> Keys => pack.Keys;
@@ -1168,7 +1174,10 @@ public sealed class VirtualFileSystem : IDisposable
             return pack.Read(key, buffer.AsSpan(0, (int)size));
         }
 
-        public void Dispose() => pack.Dispose();
+        public void Dispose()
+        {
+            if (ownsPack) pack.Dispose();
+        }
     }
 
     /// <summary>

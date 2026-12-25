@@ -637,10 +637,10 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
 
 ### 9.8 Asset packs (2026-12-24)
 
-One reader, `ModPackArchive` in `VortexArena.Formats`, opens every pack a mod brings. It serves both users:
-`ModPackScope` (only the mod's files, for answering the mod's own look-ups) and
-`VirtualFileSystem.MountModPackOverlay` (the mod's files added to the game's, for the engine's loaders).
-A set of packs mounts completely or not at all.
+The client worker verifies and indexes each open archive once. The mod reads its own files through
+`ModPackScope`. A server mod with no packs sees an empty listing and cannot read local development files.
+`ModPackScope.MountOverlay` lets the engine's asset loaders use the same open files without another
+directory scan. The session detaches the overlay before closing the files. A set of packs mounts atomically.
 
 | Limit (`ModPackLimits.Default`) | Value |
 |---|---|
@@ -663,7 +663,7 @@ A set of packs mounts completely or not at all.
   add a companion file the base game lacks (a `_norm` or `_glow` map), which changes how a base texture looks
   while the mod is mounted.
 - **A bad pack declines the offer** (`LoadFailed`, naming the pack) and nothing of the mod runs. The worker
-  verifies every cached pack hash before opening it. A mismatch evicts the file for the next offer.
+  checks each cached pack hash before indexing the archive. A mismatch evicts the file for the next offer.
 - **Unmounted** when the mod stops for any reason: disconnect, level change, withdrawal, fault, mods off.
 
 ## 10. Threat table

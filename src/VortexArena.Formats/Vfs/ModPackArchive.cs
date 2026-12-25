@@ -90,7 +90,8 @@ public sealed class ModPackArchive : IDisposable
     /// opens or none stays open.
     /// </summary>
     /// <exception cref="ModPackException">A pack is missing, unreadable, malformed or over a limit.</exception>
-    public static IReadOnlyList<ModPackArchive> OpenAll(IReadOnlyList<string> paths, ModPackLimits? limits = null)
+    public static IReadOnlyList<ModPackArchive> OpenAll(IReadOnlyList<string> paths, ModPackLimits? limits = null,
+        Func<int, Stream, bool>? verifyArchive = null)
     {
         ArgumentNullException.ThrowIfNull(paths);
         limits ??= ModPackLimits.Default;
@@ -100,7 +101,8 @@ public sealed class ModPackArchive : IDisposable
             long records = 0, bytes = 0;
             foreach (string path in paths)
             {
-                ModPackArchive pack = Open(path, limits, limits.MaxTotalEntries - records, limits.MaxTotalUncompressedBytes - bytes);
+                ModPackArchive pack = Open(path, limits, limits.MaxTotalEntries - records, limits.MaxTotalUncompressedBytes - bytes,
+                    opened.Count, verifyArchive);
                 opened.Add(pack);
                 records += pack.RecordCount;
                 bytes += pack.UncompressedBytes;
@@ -114,7 +116,8 @@ public sealed class ModPackArchive : IDisposable
         }
     }
 
-    private static ModPackArchive Open(string path, ModPackLimits limits, long recordsLeft, long bytesLeft)
+    private static ModPackArchive Open(string path, ModPackLimits limits, long recordsLeft, long bytesLeft,
+        int index, Func<int, Stream, bool>? verifyArchive)
     {
         SafeFileHandle? handle = null;
         try
@@ -123,12 +126,20 @@ public sealed class ModPackArchive : IDisposable
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new ModPackException("the pack is a link");
             if (Directory.Exists(path))
             {
+                if (verifyArchive is not null) throw new ModPackException("expected a cached archive");
                 var loose = new ModPackArchive(path, limits, null);
                 loose.IndexDirectory(recordsLeft, bytesLeft);
                 return loose;
             }
             // Delete-sharing, like the VFS: a mounted pack must not make its cache file undeletable on Windows.
             handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, FileOptions.RandomAccess);
+            // Verify the same open file that will supply the index and all later reads. Cache entries can
+            // be replaced by name even while the previous file is still in use.
+            if (verifyArchive is not null)
+            {
+                using var stream = new Slice(handle, 0, RandomAccess.GetLength(handle));
+                if (!verifyArchive(index, stream)) throw new ModPackException("the cached archive failed verification");
+            }
             var pack = new ModPackArchive(path, limits, handle);
             pack.IndexZip(recordsLeft, bytesLeft);
             return pack;

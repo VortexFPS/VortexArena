@@ -22,7 +22,14 @@ public static class Weapons
     public static void ConfigureAll()
     {
         foreach (Weapon w in Registry<Weapon>.All)
-            w.Configure();
+        {
+            try { w.Configure(); }
+            catch (Exception e) when (GameRegistries.IsModAssemblyRegistered(w.GetType().Assembly))
+            {
+                // During a match the weapon id is already in use. Keep the slot and refresh the others.
+                Diagnostics.Log.Warn($"mod weapon {w.NetName} could not refresh its balance: {e.Message}");
+            }
+        }
     }
 
     // ---- central NetName→ammo-type / superweapon registry (QC the weapon ATTRIBs) ----
@@ -179,6 +186,7 @@ public static class GameRegistries
 
         var undo = new List<Action>();
         _modAssemblies[asm] = undo;
+        var weapons = new Dictionary<Weapon, List<Action>>(ReferenceEqualityComparer.Instance);
         int registered = 0;
         foreach (Type t in ModTypes(asm, problems))
         {
@@ -189,7 +197,14 @@ public static class GameRegistries
             {
                 if (t.GetCustomAttribute<GameRegistryAttribute>() is null) continue;
                 content = Activator.CreateInstance(t);
-                if (TryRegisterModContent(content, undo, out string? problem)) registered++;
+                // Keep each weapon's rollback separate until Configure has seen the sorted ids.
+                List<Action> changes = content is Weapon ? new() : undo;
+                if (content is Weapon weapon)
+                {
+                    weapons.Add(weapon, changes);
+                    undo.Add(() => UndoAll(changes));
+                }
+                if (TryRegisterModContent(content, changes, out string? problem)) registered++;
                 else problems.Add($"{t.FullName}: {problem}");
             }
             catch (Exception e)
@@ -202,13 +217,19 @@ public static class GameRegistries
         }
 
         SortAll();
-        foreach (Weapon w in Registry<Weapon>.All)
+        int failed = 0;
+        foreach (Weapon w in Registry<Weapon>.All.Where(weapons.ContainsKey).ToArray())
         {
-            if (w.GetType().Assembly != asm) continue;
             try { w.Configure(); }
-            catch (Exception e) { problems.Add($"{w.GetType().FullName}.Configure: {e.GetType().Name}: {e.Message}"); }
+            catch (Exception e)
+            {
+                problems.Add($"{w.GetType().FullName}.Configure: {e.GetType().Name}: {e.Message}");
+                UndoAll(weapons[w]);
+                failed++;
+            }
         }
-        return new ModAssemblyResult(registered, problems);
+        if (failed != 0) Registry<Weapon>.Sort();
+        return new ModAssemblyResult(registered - failed, problems);
     }
 
     /// <summary>
@@ -256,8 +277,8 @@ public static class GameRegistries
                 if (!Add(w, undo, out problem)) return false;
                 if (!SpawnFuncs.All.ContainsKey("weapon_" + w.NetName))
                 {
-                    ItemSpawnFuncs.RegisterWeapon(w);
-                    undo.Add(() => ItemSpawnFuncs.UnregisterWeapon(w));
+                    string className = ItemSpawnFuncs.RegisterWeapon(w);
+                    undo.Add(() => SpawnFuncs.Unregister(className));
                 }
                 return true;
             case Pickup p:

@@ -409,10 +409,31 @@ public class ModPackScopeTests
     }
 
     [Fact]
+    public void DetachingSharedArchivesLeavesTheGuestScopeUsable()
+    {
+        using ModTempDir dir = new();
+        string a = dir.Pack("a.pk3", ("a", "first")), b = dir.Pack("b.pk3", ("a", "last"));
+        using ModPackScope scope = ModPackScope.Open([a, b]);
+        using VirtualFileSystem vfs = new();
+        scope.MountOverlay(vfs);
+        Assert.Equal("last", vfs.ReadText("a"));
+        Assert.Equal(2, vfs.UnmountModPacks());
+        Assert.False(vfs.Exists("a"));
+        Assert.True(scope.TryReadBytes("a", 10, out byte[] bytes));
+        Assert.Equal("last", Encoding.UTF8.GetString(bytes));
+        scope.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => scope.MountOverlay(vfs));
+        ModPackFixture.AssertClosed(a);
+        ModPackFixture.AssertClosed(b);
+    }
+
+    [Fact]
     public void TheRealQuakePacks_MountWithinTheDefaultLimits()
     {
-        const string root = "/home/tasual/XonData/mods/smbmod/packs";
-        string[] packs = new[] { "assets_05", "champions_01", "items_01", "monsters_01" }.Select(n => $"{root}/zzz-quake1-{n}.pk3").ToArray();
+        string root = Environment.GetEnvironmentVariable("SMBMOD_PACKS_DIR") is { Length: > 0 } folder ? folder
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "XonData", "mods", "smbmod", "packs");
+        string[] packs = new[] { "assets_05", "champions_01", "items_01", "monsters_01" }
+            .Select(n => Path.Combine(root, $"zzz-quake1-{n}.pk3")).ToArray();
         if (!packs.All(File.Exists)) return;   // only on the machine that has them
 
         using ModPackScope scope = ModPackScope.Open(packs);
@@ -635,6 +656,8 @@ public class ModClientSessionPackTests
     private sealed class NullHost : IModHost
     {
         public readonly List<string> Calls = new();
+        public int ReadModData(string path, Span<byte> destination) { Calls.Add("local read"); return 1; }
+        public int ListModData(string prefix, Span<byte> destination) { Calls.Add("local list"); return 1; }
         public int CreateDynamicTexture(int width, int height) { Calls.Add($"create {width} {height}"); return 17; }
         public bool UpdateDynamicTexture(int id, ReadOnlySpan<byte> pixels) { Calls.Add($"update {id} {Convert.ToHexString(pixels)}"); return true; }
         public void DestroyDynamicTexture(int id) => Calls.Add($"destroy {id}");
@@ -677,7 +700,7 @@ public class ModClientSessionPackTests
             ModOffer offer = ModOffer.FromMemory(ModOfferFixture.Description(false, capabilities), module is null ? null : ("client.wasm", Module.ConvertText($"(module {module})")),
                 packs.Select((p, i) => ($"pack{i}.pk3", p)).ToArray());
             Session = new ModClientSession(ModOfferFixture.Options(), new ModCache(Dir.Sub("cache")), new ModConsentStore(), Host, Log.Add) { CompileOffThread = offThread };
-            Session.PacksMounted += _ => { Log.Add("MOUNTED"); Vfs.MountModPackOverlay(Session.MountedPackPaths); };
+            Session.PacksMounted += _ => { Log.Add("MOUNTED"); Session.MountedPacks!.MountOverlay(Vfs); };
             Session.PacksUnmounted += _ => { Log.Add("UNMOUNTED"); Vfs.UnmountModPacks(); };
             Session.Loaded += _ => Log.Add("LOADED");
             Session.Unloaded += _ => Log.Add("UNLOADED");
@@ -714,6 +737,41 @@ public class ModClientSessionPackTests
     }
 
     private static byte[] Pack(string name, string body) => ModPackFixture.Zip((name, ModPackFixture.Text(body)));
+
+    [Fact]
+    public void ServerGuestWithoutPacksCannotReadLocalDeveloperFiles()
+    {
+        if (!WasmModSandbox.IsAvailable) return;
+        using Rig rig = new(ModAbiExtensionsTests.Imports + """
+            (memory (export "memory") 1)
+            (data (i32.const 0) "a")
+            (func (export "mod_frame") (param f32)
+              (if (i32.ne (call $read (i32.const 0) (i32.const 1) (i32.const 8) (i32.const 1)) (i32.const -1)) (then unreachable))
+              (if (call $list (i32.const 0) (i32.const 0) (i32.const 8) (i32.const 1)) (then unreachable)))
+            """, []);
+        rig.Pump();
+        Assert.True(rig.Session.Frame(0.01f, rig.Now), string.Join("\n", rig.Log));
+        Assert.Empty(rig.Host.Calls);
+    }
+
+    [Fact]
+    public void OverlayUsesTheSameVerifiedFileAsTheGuestEvenIfCachePathChanges()
+    {
+        using Rig rig = new(null, [Pack("a.txt", "original")], offThread: true);
+        rig.Session.Starting += () =>
+        {
+            string path = rig.Session.Offer.Plan!.Packs.Single().Path;
+            File.Move(path, path + ".old");
+            File.WriteAllBytes(path, Pack("a.txt", "replaced"));
+        };
+        rig.Pump();
+        Assert.True(rig.Session.MountedPacks!.TryReadBytes("a.txt", 32, out var bytes));
+        Assert.Equal("original", Encoding.UTF8.GetString(bytes));
+        Assert.Equal("original", rig.Vfs.ReadText("a.txt"));
+        rig.Session.Disconnected();
+        rig.AssertNothingMounted();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

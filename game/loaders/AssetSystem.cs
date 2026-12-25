@@ -76,6 +76,7 @@ public sealed class AssetSystem
 
     internal ArrayMesh GetOrBuildStaticMd3Mesh(object md3, object? skin, int frame, bool withAutosprite, Func<ArrayMesh> build)
     {
+        int generation = _assetGeneration;
         var key = new StaticMd3Key(md3, skin, frame, withAutosprite);
         lock (_staticMd3MeshGate)
         {
@@ -88,7 +89,7 @@ public sealed class AssetSystem
         {
             if (_staticMd3MeshCache.TryGetValue(key, out ArrayMesh? raced) && GodotObject.IsInstanceValid(raced))
                 return raced;
-            _staticMd3MeshCache[key] = built;
+            if (generation == _assetGeneration) _staticMd3MeshCache[key] = built;
         }
         return built;
     }
@@ -131,15 +132,15 @@ public sealed class AssetSystem
     // Background workers decode outside cache locks. Ignore results from an earlier overlay.
     private volatile int _assetGeneration;
 
-    internal void InvalidateModAssets()
+    internal void InvalidateModAssets(bool shadersChanged)
     {
+        // Most packs contain no shader scripts. In that case only the derived materials need rebuilding.
+        if (shadersChanged) _shaders = LoadShaders(_vfs);
         _assetGeneration++;
-        lock (_textureCacheGate) _textureCache.Clear();
         lock (_reflectCubes) _reflectCubes.Clear();
-        _textureContentFlags.Clear();
         LoadImageCache?.Clear();
         EndWorldTextureImageCache();
-        ReloadShaders();
+        ClearShaderCaches(dropModTextures: true);
     }
 
     /// <summary>
@@ -156,7 +157,11 @@ public sealed class AssetSystem
     public void ReloadShaders()
     {
         _shaders = LoadShaders(_vfs);
+        ClearShaderCaches(dropModTextures: false);
+    }
 
+    private void ClearShaderCaches(bool dropModTextures)
+    {
         lock (_materialCacheGate)
             _materialCache.Clear();
         lock (_autospriteCacheGate)
@@ -170,10 +175,15 @@ public sealed class AssetSystem
         // gain, since the bytes behind a texture that still resolves the same way have not changed.
         lock (_textureCacheGate)
         {
+            if (dropModTextures)
+            {
+                foreach (string path in _textureContentFlags.Keys)
+                    if (!_vfs.BaseExists(path)) _textureContentFlags.TryRemove(path, out _);
+            }
             var misses = new List<string>();
             foreach (var kv in _textureCache)
             {
-                if (kv.Value is null)
+                if (kv.Value is null || (dropModTextures && !_vfs.BaseExists(kv.Key)))
                     misses.Add(kv.Key);
             }
             foreach (string key in misses)
@@ -797,6 +807,7 @@ public sealed class AssetSystem
     /// </summary>
     public ShaderMaterial? ResolveAutospriteMaterial(string nameOrTexture)
     {
+        int generation = _assetGeneration;
         if (string.IsNullOrEmpty(nameOrTexture))
             return null;
 
@@ -826,7 +837,7 @@ public sealed class AssetSystem
         {
             if (_autospriteCache.TryGetValue(key, out ShaderMaterial? raced))
                 return raced;
-            _autospriteCache[key] = result;
+            if (generation == _assetGeneration) _autospriteCache[key] = result;
         }
         return result;
     }
@@ -1302,7 +1313,7 @@ public sealed class AssetSystem
         return tex;
     }
 
-    private void InspectCompanionContent(string vpath, Image image)
+    private void InspectCompanionContent(string vpath, Image image, int generation)
     {
         if (image.IsCompressed() || image.IsEmpty())
             return;
@@ -1391,7 +1402,8 @@ public sealed class AssetSystem
             if (allFlat)
                 flags |= TexFlagFlatNormal;
         }
-        _textureContentFlags[vpath] = flags;
+        lock (_textureCacheGate)
+            if (generation == _assetGeneration) _textureContentFlags[vpath] = flags;
     }
 
     /// <summary>The Godot alpha-scissor cutoff for a stage's Q3 <c>alphaFunc</c> (GE128→0.5, GT0→~0, else 0.5);
@@ -1470,7 +1482,7 @@ public sealed class AssetSystem
         // while a already-built Material still referenced it, and the driver-ingest burst the gate exists to
         // prevent happening anyway. The decode is still outside the gate, so a slow decode blocks nobody.
         // Decode, mip and compress OUTSIDE the gate — a slow texture must never block another uploader.
-        Image? image = PrepareImage(vpath);
+        Image? image = PrepareImage(vpath, generation);
 
         lock (_uploadGate)
         {
@@ -1529,7 +1541,7 @@ public sealed class AssetSystem
             // below simply drops a local: the parked image can no longer be stranded, which it was when the
             // early-out returned while it was still in the dictionary (nothing drains it after the vpath is
             // cached, so it survived to the next map change — ~21 MB for a 2048² chain, per lost race).
-            Image? image = PrepareImage(vpath);
+            Image? image = PrepareImage(vpath, generation);
             if (image is null)
                 return;
 
@@ -2964,7 +2976,7 @@ public sealed class AssetSystem
     /// and the gate stopped being what its own comment claims — "held around the upload itself, never around
     /// the decode".
     /// </summary>
-    private Image? PrepareImage(string vpath)
+    private Image? PrepareImage(string vpath, int generation)
     {
         // Consume the off-thread predecode when one is parked for this vpath (removed so memory is freed).
         if (_predecodedImages.TryRemove(vpath, out Parked parked))
@@ -2973,13 +2985,13 @@ public sealed class AssetSystem
             // second time (MaybePicmip is not idempotent), so this early-out is load-bearing, not an optimisation.
             if (parked.Prepared)
                 return parked.Image;
-            PrepareOrDefer(vpath, parked.Image);
+            PrepareOrDefer(vpath, parked.Image, generation);
             return parked.Image;
         }
         Image? image = LoadImageFromVpath(vpath, allowPremip: true);
         if (image == null)
             return null;
-        PrepareOrDefer(vpath, image);
+        PrepareOrDefer(vpath, image, generation);
         return image;
     }
 
@@ -2993,9 +3005,9 @@ public sealed class AssetSystem
     /// </summary>
     public Action<string>? DeferCompression { get; set; }
 
-    private void PrepareOrDefer(string vpath, Image image)
+    private void PrepareOrDefer(string vpath, Image image, int generation)
     {
-        InspectCompanionContent(vpath, image);
+        InspectCompanionContent(vpath, image, generation);
         if (DeferCompression is { } defer && TextureCompression > 0 && !image.IsCompressed() && !image.IsEmpty()
             && (VortexArena.Common.Diagnostics.Prof.IsMainThread || UsesBptcEncoder()))
         {
@@ -3269,7 +3281,7 @@ public sealed class AssetSystem
 
     private Texture2D? LoadTextureFromVpath(string vpath)
     {
-        Image? image = PrepareImage(vpath);
+        Image? image = PrepareImage(vpath, _assetGeneration);
         return image is null ? null : UploadImage(vpath, image);
     }
 

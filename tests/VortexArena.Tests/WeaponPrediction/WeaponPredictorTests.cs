@@ -226,7 +226,26 @@ public class WeaponPredictorTests
     [InlineData("shotgun")]
     public void Firing_Bullets_Takes_No_Memory(string weapon) => Assert.Equal(0, BytesTaken(weapon, InputButtons.Attack));
 
-    private static long BytesTaken(string weapon, InputButtons buttons)
+    /// <summary>One bullet in twenty is heard to ricochet, too few for the test above to count on.</summary>
+    [Fact]
+    public void Picking_A_Ricochet_Takes_No_Memory()
+    {
+        _ = new PredictedWeaponsRig(); // registers the sounds
+        Assert.Equal(0, Least(() =>
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 100; i++)
+                Assert.NotNull(SoundVariantGroups.Ric());
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }));
+    }
+
+    /// <summary>What it takes when nothing is made for the first time, such as the note about a setting nobody declared.</summary>
+    private static long Least(Func<long> bytes) => Enumerable.Range(0, 5).Min(_ => bytes());
+
+    private static long BytesTaken(string weapon, InputButtons buttons) => Least(() => BytesTakenOnce(weapon, buttons));
+
+    private static long BytesTakenOnce(string weapon, InputButtons buttons)
     {
         var rig = new PredictedWeaponsRig { Latency = 0.05 };
         rig.Arm(weapon);

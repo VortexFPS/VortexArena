@@ -101,14 +101,16 @@ public static class SoundVariantGroups
         ["FALL_METAL"] = 4,
     };
 
-    /// <summary>The registered-variant group prefixes and their member counts (SND_*_RANDOM groups).</summary>
-    private static readonly (string Prefix, int Count, int Start)[] RegisteredGroups =
+    /// <summary>The registered-variant groups and the names of their members (SND_*_RANDOM groups), spelled out
+    /// once because picking one happens in the middle of a fight.</summary>
+    private static readonly (string Prefix, string[] Names)[] RegisteredGroups =
     {
-        ("RIC", 3, 1),             // ric1..ric3
-        ("NEXWHOOSH", 3, 1),       // nexwhoosh1..3
-        ("GRENADE_BOUNCE", 6, 1),  // grenade_bounce1..6
-        ("FLACEXP", 3, 1),         // hagexp1..3 registered as FLACEXP1..3
-        ("GIB_SPLAT0", 4, 1),      // gib_splat01..04 registered as GIB_SPLAT01..04
+        ("RIC", ["RIC1", "RIC2", "RIC3"]),
+        ("NEXWHOOSH", ["NEXWHOOSH1", "NEXWHOOSH2", "NEXWHOOSH3"]),
+        ("GRENADE_BOUNCE", ["GRENADE_BOUNCE1", "GRENADE_BOUNCE2", "GRENADE_BOUNCE3", "GRENADE_BOUNCE4",
+            "GRENADE_BOUNCE5", "GRENADE_BOUNCE6"]),
+        ("FLACEXP", ["FLACEXP1", "FLACEXP2", "FLACEXP3"]),                              // hagexp1..3
+        ("GIB_SPLAT0", ["GIB_SPLAT01", "GIB_SPLAT02", "GIB_SPLAT03", "GIB_SPLAT04"]),   // gib_splat01..04
     };
 
     /// <summary>
@@ -117,11 +119,10 @@ public static class SoundVariantGroups
     /// </summary>
     public static GameSound? PickRegistered(string groupPrefix)
     {
-        foreach (var (prefix, count, start) in RegisteredGroups)
+        foreach (var (prefix, names) in RegisteredGroups)
         {
             if (!string.Equals(prefix, groupPrefix, StringComparison.Ordinal)) continue;
-            int k = start + Prandom.RangeInt(0, count);            // QC: m_id + floor(prandom()*count)
-            return Sounds.ByName($"{prefix}{k}");
+            return Sounds.ByName(names[Prandom.RangeInt(0, names.Length)]);   // QC: m_id + floor(prandom()*count)
         }
         return null;
     }

@@ -660,11 +660,8 @@ public static class WeaponFiring
 
         // QC tracing.qc:291-313 — the "nexwhoosh" beam fly-by: every REAL client (not the shooter, not a
         // spectator following the shooter) hears a very loud, fast-falling-off whoosh played at the nearest
-        // point on the beam to THEM (VOL_BASEVOICE / ATTEN_IDLE on CH_SHOTS). QC sends it per-recipient via
-        // soundtoat(MSG_ONE, …); the Common layer has only the broadcast positional PlayAt (heard by all with
-        // 3D falloff), so we emit one positional whoosh per real client AT that client's nearest-beam-point —
-        // each client's own 3D attenuation then makes it loud only for the player the rail nearly grazed,
-        // reproducing the per-recipient effect. Bots/the shooter are skipped (QC IS_REAL_CLIENT && it != this).
+        // point on the beam to THEM (VOL_BASEVOICE / ATTEN_IDLE on CH_SHOTS), sent ONLY to that client via
+        // PlayAtFor (QC soundtoat(MSG_ONE, …)) so neither the shooter nor other bystanders hear it.
         // The server's alone: it is the other players who hear it.
         if (Api.Services is not null && !PredictionContext.Active)
         {
@@ -693,7 +690,7 @@ public static class WeaponFiring
                     if (Vector3.DistanceSquared(it.Origin, beampos2) < Vector3.DistanceSquared(it.Origin, beampos))
                         beampos = beampos2;
                 }
-                Api.Sound.PlayAt(beampos, SoundChannel.ShotsAuto, NexWhooshSample(),
+                Api.Sound.PlayAtFor(it, beampos, SoundChannel.ShotsAuto, NexWhooshSample(),
                     SoundLevels.VolBaseVoice, SoundLevels.AttenIdle);
             }
         }

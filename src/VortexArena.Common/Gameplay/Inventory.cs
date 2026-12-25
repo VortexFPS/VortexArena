@@ -529,11 +529,56 @@ public static class Inventory
         return -1;
     }
 
+    /// <summary>PER-CLIENT <c>cl_weapon_switch_reload</c> (re-press active weapon key → reload). Null = not replicated.</summary>
+    public static Func<Entity, bool?>? SwitchReloadProvider;
+
+    /// <summary>PER-CLIENT <c>cl_weaponimpulsemode</c> (0 = skip missing, 1 = cycle all). Null = not replicated.</summary>
+    public static Func<Entity, int?>? ImpulseModeProvider;
+
+    /// <summary>PER-CLIENT <c>cl_weapon_switch_fallback_to_impulse</c> (fall back to group when direct weapon missing). Null = not replicated.</summary>
+    public static Func<Entity, bool?>? SwitchFallbackToImpulseProvider;
+
+    /// <summary>Whether <c>cl_weapon_switch_reload</c> is enabled for <paramref name="e"/>.</summary>
+    public static bool SwitchReloadEnabled(Entity e)
+    {
+        if (PredictionContext.Current is { } prediction)
+            return ReadPlayerCvarFloat(prediction.PlayerCvars ?? Api.Cvars, "cl_weapon_switch_reload", fallback: 1f) != 0f;
+        if (SwitchReloadProvider?.Invoke(e) is { } per)
+            return per;
+        return Api.Services is not null && Api.Cvars.GetFloat("cl_weapon_switch_reload") != 0f;
+    }
+
+    /// <summary>Whether <c>cl_weaponimpulsemode</c> is 0 (skip missing weapons) for <paramref name="e"/>.</summary>
+    public static bool ImpulseModeSkipsMissing(Entity e)
+    {
+        if (PredictionContext.Current is { } prediction)
+            return ReadPlayerCvarFloat(prediction.PlayerCvars ?? Api.Cvars, "cl_weaponimpulsemode", fallback: 0f) == 0f;
+        if (ImpulseModeProvider?.Invoke(e) is { } per)
+            return per == 0;
+        return Api.Services is null || Api.Cvars.GetFloat("cl_weaponimpulsemode") == 0f;
+    }
+
+    /// <summary>Whether <c>cl_weapon_switch_fallback_to_impulse</c> is enabled for <paramref name="e"/>.</summary>
+    public static bool SwitchFallbackToImpulseEnabled(Entity e)
+    {
+        if (PredictionContext.Current is { } prediction)
+            return ReadPlayerCvarFloat(prediction.PlayerCvars ?? Api.Cvars, "cl_weapon_switch_fallback_to_impulse", fallback: 1f) != 0f;
+        if (SwitchFallbackToImpulseProvider?.Invoke(e) is { } per)
+            return per;
+        return Api.Services is not null && Api.Cvars.GetFloat("cl_weapon_switch_fallback_to_impulse") != 0f;
+    }
+
+    private static float ReadPlayerCvarFloat(ICvarService cvars, string name, float fallback)
+    {
+        string s = cvars.GetString(name);
+        return string.IsNullOrWhiteSpace(s) ? fallback : cvars.GetFloat(name);
+    }
+
     /// <summary>
     /// Port of <c>W_SwitchWeapon</c> (server/weapons/selection.qc): request a switch to <paramref name="w"/>. If
     /// the actor owns it (with ammo), force the switch; otherwise update only the select-cursor and complain.
     /// Returns false if the player does not have the weapon. (The QC "already out → reload" branch is honored when
-    /// <c>cl_weapon_switch_reload</c> is set — modeled here via the always-on reload-on-reselect behavior.)
+    /// <c>cl_weapon_switch_reload</c> is set — read per-client via <see cref="SwitchReloadProvider"/>.)
     /// </summary>
     public static bool SwitchWeaponWithComplain(Entity e, Weapon w)
     {
@@ -548,7 +593,7 @@ public static class Inventory
             return false;
         }
         // already switching to this weapon: QC re-presses trigger a reload if cl_weapon_switch_reload is set.
-        if (Api.Services is not null && Api.Cvars.GetFloat("cl_weapon_switch_reload") != 0f)
+        if (SwitchReloadEnabled(e))
             w.WrReload(e, new WeaponSlot(0));
         return true;
     }
@@ -595,7 +640,7 @@ public static class Inventory
     /// <summary>Port of <c>W_NextWeaponOnImpulse</c> (selection.qc): next weapon in the impulse-share group.</summary>
     public static void NextWeaponOnImpulse(Entity e, float imp)
     {
-        bool impulseMode0 = Api.Services is null || Api.Cvars.GetFloat("cl_weaponimpulsemode") == 0f;
+        bool impulseMode0 = ImpulseModeSkipsMissing(e);
         int w = GetCycleWeapon(e, WeaponPriority(e), +1, imp, complain: true, skipMissing: impulseMode0);
         if (w >= 0) SwitchWeaponWithComplain(e, Registry<Weapon>.ById(w));
     }

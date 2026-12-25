@@ -1514,6 +1514,9 @@ public sealed class ClientNet : IDisposable
     private static readonly string[] ReplicatedCvars =
     {
         "cl_autoswitch",
+        "cl_weapon_switch_reload",
+        "cl_weaponimpulsemode",
+        "cl_weapon_switch_fallback_to_impulse",
         "cl_autoscreenshot",
         "cl_casings",
         "r_drawviewmodel",

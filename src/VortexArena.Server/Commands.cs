@@ -268,6 +268,7 @@ public sealed partial class Commands
         "cl_weaponpriority4", "cl_weaponpriority5", "cl_weaponpriority6", "cl_weaponpriority7",
         "cl_weaponpriority8", "cl_weaponpriority9",
         "cl_autoswitch", "cl_autoswitch_cts",
+        "cl_weapon_switch_reload", "cl_weaponimpulsemode", "cl_weapon_switch_fallback_to_impulse",
         "cl_casings", "r_drawviewmodel",
         "cl_noantilag",
         "cl_predict_kills",
@@ -386,6 +387,18 @@ public sealed partial class Commands
     /// <paramref name="fallback"/> when the client never sent it.</summary>
     public string GetClientCvar(Player p, string name, string fallback = "")
         => _clientCvars.TryGetValue(p, out var t) && t.TryGetValue(name, out string? v) ? v : fallback;
+
+    public bool TryGetClientCvar(Player p, string name, out string? value)
+    {
+        if (_clientCvars.TryGetValue(p, out var t) && t.TryGetValue(name, out value))
+            return true;
+        value = null;
+        return false;
+    }
+
+    private static float ParseCvarFloat(string? v)
+        => float.TryParse(v, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float f) ? f : 0f;
 
     /// <summary>Boolean read of a per-client replicated cvar (QC <c>boolean(stoi(...))</c> semantics via
     /// <see cref="InterpretBoolean"/>).</summary>
@@ -570,6 +583,15 @@ public sealed partial class Commands
         // global cvar read, so a player that never replicated behaves exactly as before. Static: the latest
         // world's Commands owns it (a torn-down world's players simply read "" → fallback).
         Inventory.PriorityProvider = e => e is Player p ? GetClientCvar(p, "cl_weaponpriority", "") : null;
+        Inventory.SwitchReloadProvider = e =>
+            e is Player p && TryGetClientCvar(p, "cl_weapon_switch_reload", out string? v)
+                ? ParseCvarFloat(v) != 0f : null;
+        Inventory.ImpulseModeProvider = e =>
+            e is Player p && TryGetClientCvar(p, "cl_weaponimpulsemode", out string? v)
+                ? (int)ParseCvarFloat(v) : null;
+        Inventory.SwitchFallbackToImpulseProvider = e =>
+            e is Player p && TryGetClientCvar(p, "cl_weapon_switch_fallback_to_impulse", out string? v)
+                ? ParseCvarFloat(v) != 0f : null;
 
         // Per-client weapon autoswitch-on-pickup (QC Item_GiveTo head/tail reads CS_CVAR(player).cvar_cl_autoswitch
         // / cvar_cl_autoswitch_cts + g_cts). Point the pickup path's seams at this world's per-client state exactly

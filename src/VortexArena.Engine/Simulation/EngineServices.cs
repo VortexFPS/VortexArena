@@ -909,7 +909,8 @@ public sealed class CvarService : ICvarService
 /// </summary>
 public readonly record struct SoundEvent(
     Entity? Source, SoundChannel Channel, string Sample, float Volume, float Attenuation,
-    System.Numerics.Vector3 Origin, bool Loop = false, bool Stop = false, float Pitch = 1f);
+    System.Numerics.Vector3 Origin, bool Loop = false, bool Stop = false, float Pitch = 1f,
+    Entity? Recipient = null);
 
 /// <summary>
 /// Server-side sound service — the C# successor to QC <c>sound()</c> / DP <c>SV_StartSound</c>. On the
@@ -967,6 +968,12 @@ public sealed class SoundService : ISoundService
         // endpoint). Source is null → the wire encodes net-id 0, so the client plays it at this fixed point
         // with no emitter-follow and no (entity,channel) keying — exactly right for a stationary impact.
         => Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, point));
+
+    public void PlayAtFor(Entity recipient, Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f)
+    {
+        if (recipient is null) return;
+        Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, point, Recipient: recipient));
+    }
 
     public void Stop(Entity e, SoundChannel channel)
     {

@@ -290,6 +290,7 @@ public sealed class ServerNet : IDisposable
         // ProvideInput drains ALL pending commands this tick and OnClientMove runs movement per command (each with
         // its own DeltaTime) — DP's process-queued-client-moves; false = the legacy one-command-per-tick path.
         public bool PerFrameInput;
+        public MovementTimeBudget MoveBudget;
 
         // The input resolved for the current sim tick + the sim time it was resolved at. GameWorld pulls
         // InputProvider TWICE per tick (movement + the W_WeaponFrame driver); we dequeue/ack only on the first
@@ -2718,6 +2719,12 @@ public sealed class ServerNet : IDisposable
             // haven't already queued (keep the queue monotonic in seq).
             if (cmd.Seq > st.LastProcessedSeq && cmd.Seq > st.HighestQueuedSeq)
             {
+                if (st.PerFrameInput && st.Pending.Count >= MovementTimeBudget.MaxPerFrameQueuedCommands)
+                {
+                    InputCommand dropped = st.Pending.Dequeue();
+                    if (dropped.Seq > st.LastProcessedSeq)
+                        st.LastProcessedSeq = dropped.Seq;
+                }
                 st.Pending.Enqueue(cmd);
                 st.HighestQueuedSeq = cmd.Seq;
                 DbgEnqueued++;     // net_input_trace diagnostic
@@ -2905,6 +2912,7 @@ public sealed class ServerNet : IDisposable
     private IMovementInput ProvideInputPerFrame(PeerState st, Player p, float now)
     {
         st.TickBatch.Clear();
+        st.MoveBudget.Refill(now);
         InputButtons mergedButtons = InputButtons.None;
         InputCommand last = default;
         bool any = false;
@@ -2917,7 +2925,6 @@ public sealed class ServerNet : IDisposable
             // honest command is unchanged → prediction stays in lockstep.
             float dt = ClampCommandTime(cmd.DeltaTime);
             cmd.DeltaTime = dt;
-            consumed += dt;
 
             st.Last = cmd;
             st.HasLast = true;
@@ -2935,8 +2942,15 @@ public sealed class ServerNet : IDisposable
                 InputCommand z = st.Last; z.Impulse = 0; st.Last = z;
             }
 
-            st.TickBatch.Add(ToMovementInput(cmd, p));
-            DbgBatch++; // net_input_trace diagnostic
+            // Real-time movement budget: honest clients (including after network jitter/loss bursts) stay inside
+            // their allowance + reserve. A speed-cheating client sending >1× command time per real second gets its
+            // excess commands consumed unsimulated (Seq still acks so prediction reconciles back).
+            if (st.MoveBudget.TryConsume(dt))
+            {
+                consumed += dt;
+                st.TickBatch.Add(ToMovementInput(cmd, p));
+                DbgBatch++; // net_input_trace diagnostic
+            }
             mergedButtons |= cmd.TypedButtons;
             last = cmd;
             any = true;
@@ -4987,43 +5001,51 @@ public sealed class ServerNet : IDisposable
         if (_soundQueue.Count == 0)
             return;
 
-        // The players whose shots made some of these sounds get the same records with their commands named.
-        // BroadcastPacket and SendPacket, NOT _transport directly — on the threaded path this runs on the sim
-        // worker and the Godot ENet peer is main-thread-affine (the outbox funnel; see the cross-thread crash fix).
-        bool named = false;
+        // Players whose shots made sounds (so their commands are named) OR who have a per-recipient unicast sound
+        // (e.g. Vortex/Vaporizer `nexwhoosh` fly-by via soundtoat/MSG_ONE) receive a custom bundle. Everyone else
+        // shares the broadcast-only bundle. BroadcastPacket and SendPacket, NOT _transport directly — on the
+        // threaded path this runs on the sim worker and the Godot ENet peer is main-thread-affine.
+        bool custom = false;
         foreach (PeerState peer in _peers.Values)
-            if (peer.Accepted && peer.Player is { } player && MadeASound(player))
+            if (peer.Accepted && peer.Player is { } player && NeedsCustomSoundBundle(player))
             {
-                named = true;
-                WriteSounds(player);
-                SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
+                custom = true;
+                if (WriteSounds(player) > 0)
+                    SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
             }
 
         if (WriteSounds(null) > 0)
         {
-            if (!named)
+            if (!custom)
                 BroadcastPacket(_eventWriter.WrittenSpan, reliable: false);
             else
                 foreach (PeerState peer in _peers.Values)
-                    if (peer.Accepted && !(peer.Player is { } player && MadeASound(player)))
+                    if (peer.Accepted && !(peer.Player is { } player && NeedsCustomSoundBundle(player)))
                         SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
-            // [T62] Demo tap: DP sound() is a pure broadcast, so the shared bundle IS the omniscient record.
+            // [T62] Demo tap: record the broadcast bundle (unicast per-client fly-bys stay client-private).
             DemoSink?.RecordEventPacket(_eventWriter.WrittenSpan, reliable: false);
         }
 
         _soundQueue.Clear();
     }
 
-    private bool MadeASound(Player player)
+    private static bool MatchesSoundRecipient(Player player, Entity target)
+        => ReferenceEquals(player, target) || (player.IsObserver && ReferenceEquals(player.Spectatee, target));
+
+    private bool NeedsCustomSoundBundle(Player player)
     {
         foreach (CapturedSound sound in _soundQueue)
+        {
             if (sound.Shot != 0 && ReferenceEquals(sound.Shooter, player))
                 return true;
+            if (sound.Event.Recipient is { } target && MatchesSoundRecipient(player, target))
+                return true;
+        }
         return false;
     }
 
-    /// <summary>Write the queued sounds, with <paramref name="shooter"/>'s own commands named on them.</summary>
-    private int WriteSounds(Player? shooter)
+    /// <summary>Write the queued sounds for <paramref name="recipient"/> (null = broadcast-only bundle).</summary>
+    private int WriteSounds(Player? recipient)
     {
         _eventWriter.Reset();
         _eventWriter.WriteByte((byte)NetControl.SoundBundle);
@@ -5031,7 +5053,12 @@ public sealed class ServerNet : IDisposable
         int n = 0;
         foreach (CapturedSound sound in _soundQueue)
         {
-            int shot = shooter is not null && ReferenceEquals(sound.Shooter, shooter) ? sound.Shot : 0;
+            if (sound.Event.Recipient is { } target)
+            {
+                if (recipient is null || !MatchesSoundRecipient(recipient, target))
+                    continue;
+            }
+            int shot = recipient is not null && ReferenceEquals(sound.Shooter, recipient) ? sound.Shot : 0;
             if (WriteSound(_eventWriter, sound.Event, shot)) n++;
         }
         PatchCount(_eventWriter, countPos, n);

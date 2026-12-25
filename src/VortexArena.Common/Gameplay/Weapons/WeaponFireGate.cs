@@ -223,13 +223,13 @@ public abstract partial class Weapon
     /// weapons). Weapons whose refire cvar is irregular (MachineGun: sustained/first; Arc: beam/bolt)
     /// override this.
     /// </summary>
-    public virtual float RefireFor(FireMode fire) => BalanceTiming(fire, "refire", 1f);
+    public virtual float RefireFor(FireMode fire) => BalanceTiming(fire, "refire", _refireCvars, 1f);
 
     /// <summary>
     /// The fire-animation time (seconds) for <paramref name="fire"/> — QC
     /// <c>WEP_CVAR_PRI/SEC(this, animtime)</c>. Default mirrors <see cref="RefireFor"/>'s cvar convention.
     /// </summary>
-    public virtual float AnimtimeFor(FireMode fire) => BalanceTiming(fire, "animtime", 0f);
+    public virtual float AnimtimeFor(FireMode fire) => BalanceTiming(fire, "animtime", _animtimeCvars, 0f);
 
     /// <summary>Weapon frame constants for <see cref="FireFrameFor"/> (QC <c>WFRAME_FIRE1</c> / <c>WFRAME_FIRE2</c>).</summary>
     public const int WFrameFire1 = 1, WFrameFire2 = 2;
@@ -480,32 +480,38 @@ public abstract partial class Weapon
 
     // --- reload / switch-delay balance reads (QC reloading_ammo/reloading_time + switchdelay_raise/drop) ---
 
+    // The names of this weapon's settings. They are read for every command a player sends, so each is built once.
+    private string? _reloadAmmoCvar, _reloadTimeCvar, _switchDelayRaiseCvar, _switchDelayDropCvar;
+    private readonly string?[] _refireCvars = new string?[3], _animtimeCvars = new string?[3];
+
     /// <summary>QC <c>this.reloading_ammo</c> (== g_balance_&lt;netname&gt;_reload_ammo): the magazine capacity.</summary>
-    public virtual float ReloadingAmmo() => Bal($"g_balance_{NetName}_reload_ammo", 0f);
+    public virtual float ReloadingAmmo() => Bal(_reloadAmmoCvar ??= $"g_balance_{NetName}_reload_ammo", 0f);
 
     /// <summary>QC <c>this.reloading_time</c> (== g_balance_&lt;netname&gt;_reload_time): the reload duration.</summary>
-    public virtual float ReloadingTime() => Bal($"g_balance_{NetName}_reload_time", 0f);
+    public virtual float ReloadingTime() => Bal(_reloadTimeCvar ??= $"g_balance_{NetName}_reload_time", 0f);
 
     /// <summary>The per-shot ammo floor used as W_Reload's <c>sent_ammo_min</c> default; 1 unless overridden.</summary>
     protected virtual float ReloadingAmmoMin() => 1f;
 
     /// <summary>QC <c>this.switchdelay_raise</c> (== g_balance_&lt;netname&gt;_switchdelay_raise): raise-in delay.</summary>
-    public float SwitchDelayRaise() => Bal($"g_balance_{NetName}_switchdelay_raise", 0f);
+    public float SwitchDelayRaise() => Bal(_switchDelayRaiseCvar ??= $"g_balance_{NetName}_switchdelay_raise", 0f);
 
     /// <summary>QC <c>this.switchdelay_drop</c> (== g_balance_&lt;netname&gt;_switchdelay_drop): drop-out delay.</summary>
-    public float SwitchDelayDrop() => Bal($"g_balance_{NetName}_switchdelay_drop", 0f);
+    public float SwitchDelayDrop() => Bal(_switchDelayDropCvar ??= $"g_balance_{NetName}_switchdelay_drop", 0f);
 
     /// <summary>
     /// Read a standard balance-timing cvar for <paramref name="fire"/>: tries
     /// <c>g_balance_&lt;netname&gt;_{primary|secondary}_&lt;key&gt;</c>, then the single-mode
     /// <c>g_balance_&lt;netname&gt;_&lt;key&gt;</c>, then <paramref name="fallback"/>.
     /// </summary>
-    private float BalanceTiming(FireMode fire, string key, float fallback)
+    /// <param name="names">Holds the names once they are built: primary, secondary, single-mode.</param>
+    private float BalanceTiming(FireMode fire, string key, string?[] names, float fallback)
     {
-        string mode = fire == FireMode.Secondary ? "secondary" : "primary";
-        float v = Bal($"g_balance_{NetName}_{mode}_{key}", float.NaN);
+        float v = fire == FireMode.Secondary
+            ? Bal(names[1] ??= $"g_balance_{NetName}_secondary_{key}", float.NaN)
+            : Bal(names[0] ??= $"g_balance_{NetName}_primary_{key}", float.NaN);
         if (!float.IsNaN(v)) return v;
-        v = Bal($"g_balance_{NetName}_{key}", float.NaN);
+        v = Bal(names[2] ??= $"g_balance_{NetName}_{key}", float.NaN);
         return float.IsNaN(v) ? fallback : v;
     }
 

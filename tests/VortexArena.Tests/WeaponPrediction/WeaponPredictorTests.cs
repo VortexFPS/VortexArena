@@ -215,6 +215,33 @@ public class WeaponPredictorTests
         }
     }
 
+    /// <summary>The client does this in every rendered frame, so waiting to fire must leave no garbage behind.</summary>
+    [Theory]
+    [MemberData(nameof(CoreWeapons))]
+    public void Holding_A_Weapon_Takes_No_Memory(string weapon) => Assert.Equal(0, BytesTaken(weapon, 0));
+
+    /// <summary>Projectiles are new entities and cost memory, bullets are not.</summary>
+    [Theory]
+    [InlineData("machinegun")]
+    [InlineData("shotgun")]
+    public void Firing_Bullets_Takes_No_Memory(string weapon) => Assert.Equal(0, BytesTaken(weapon, InputButtons.Attack));
+
+    private static long BytesTaken(string weapon, InputButtons buttons)
+    {
+        var rig = new PredictedWeaponsRig { Latency = 0.05 };
+        rig.Arm(weapon);
+        rig.Run(2, buttons);
+        float ammo = Ammo(rig.Client.Player);
+        long bytes = 0;
+        for (double end = rig.Now + 2; rig.Now < end;)
+        {
+            rig.Frame(buttons);
+            bytes += rig.BytesPerCommand + rig.BytesPerAnswer;
+        }
+        Assert.Equal(buttons != 0, Ammo(rig.Client.Player) < ammo);
+        return bytes;
+    }
+
     [Fact]
     public void Weapon_State_Survives_The_Wire()
     {

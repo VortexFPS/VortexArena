@@ -87,6 +87,12 @@ internal sealed class PredictedWeaponsRig
     /// <summary>The player as the client sees them.</summary>
     public PredictedState ShownBody => _body;
 
+    /// <summary>Memory the client took for its newest command.</summary>
+    public long BytesPerCommand { get; private set; }
+
+    /// <summary>Memory the client took to compare weapon notes with the server's newest answer.</summary>
+    public long BytesPerAnswer { get; private set; }
+
     /// <summary>The furthest the server's word has moved the player on the client's screen.</summary>
     public float WorstBodyCorrection { get; set; }
 
@@ -235,7 +241,9 @@ internal sealed class PredictedWeaponsRig
             if (reader.BadRead)
                 throw new InvalidOperationException("the weapon state was cut short");
             state.SetInventory(answer.Inventory);
+            long bytes = GC.GetAllocatedBytesForCurrentThread();
             Client.OnServerState(state, answer.Acked, Inputs);
+            BytesPerAnswer = GC.GetAllocatedBytesForCurrentThread() - bytes;
             PredictedState before = _body;
             Client.Hits.OnServer(answer.Acked, Client.Shots.TimeOf(answer.Acked), answer.Feedback.Hit, answer.Feedback.Total,
                 answer.Feedback.TypeHit, answer.Feedback.Kill);
@@ -265,7 +273,9 @@ internal sealed class PredictedWeaponsRig
         });
         Inputs.TryGet(next, out InputCommand command);
         Move(command);
+        long taken = GC.GetAllocatedBytesForCurrentThread();
         Client.Step(command, _body, _movement.Carrier);
+        BytesPerCommand = GC.GetAllocatedBytesForCurrentThread() - taken;
         if (Client.Pushes.TakeFresh(out Vector3 push))
             PredictedPushes.Apply(ref _body, push);
         ClientDrew?.Invoke();

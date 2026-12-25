@@ -146,6 +146,10 @@ public static class GameHooks
     /// <summary>Fired for each entity of the map before its built-in spawn function runs.</summary>
     public static readonly HookChain<MapEntitySpawnArgs> MapEntitySpawn = new();
 
+    /// <summary>Map metadata after the engine applies worldspawn, including on a map rebuild.</summary>
+    public readonly record struct MapWorldspawnArgs(IReadOnlyDictionary<string, string> Fields);
+    public static readonly HookChain<MapWorldspawnArgs> MapWorldspawn = new();
+
     /// <summary>Start of a server frame.</summary>
     public struct ServerTickArgs
     {

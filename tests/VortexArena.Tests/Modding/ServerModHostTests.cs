@@ -195,6 +195,11 @@ public sealed class ServerModHostTests : IDisposable
         {
             Load = ctx =>
             {
+                ctx.AddHook(GameHooks.MapWorldspawn, (ref GameHooks.MapWorldspawnArgs a) =>
+                {
+                    seen.Add(a.Fields["message"] + a.Fields["worldtype"]);
+                    return false;
+                });
                 ctx.RegisterMapEntitySpawner("smb_goomba", e =>
                 {
                     seen.Add($"{e.ClassName} {e.Origin.X} {e.GetInt("coins")} {e.GetString("skin", "brown")}");
@@ -216,6 +221,7 @@ public sealed class ServerModHostTests : IDisposable
         };
         GameWorld world = Boot(new[] { mod }, entities: new[]
         {
+            Dict("worldspawn", Vector3.Zero, ("message", "map"), ("worldtype", "2")),
             Dict("smb_goomba", new Vector3(100, 0, 40), ("coins", "3.0")),
             Dict("item_health_mega", new Vector3(200, 0, 40)),
             Dict("item_armor_mega", new Vector3(300, 0, 40)),
@@ -223,7 +229,7 @@ public sealed class ServerModHostTests : IDisposable
             Dict("smb_swap", new Vector3(500, 0, 40)),
         });
 
-        Assert.Equal(new[] { "smb_goomba 100 3 brown", "declined" }, seen);
+        Assert.Equal(new[] { "map2", "smb_goomba 100 3 brown", "declined" }, seen);
         Assert.Equal("goomba", Assert.Single(Api.Entities.FindByClass("smb_goomba")).NetName);
         Assert.Empty(Api.Entities.FindByClass("item_health_mega"));       // the mod wants nothing there
         Assert.Single(Api.Entities.FindByClass("item_armor_mega"));       // declined: the game's own item

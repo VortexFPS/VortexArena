@@ -425,6 +425,8 @@ public partial class ModLayer
         Key.P => ModInputButtons.Pause,
         Key.B => ModInputButtons.Shop,
         Key.Q => ModInputButtons.RadialMenu,
+        Key.F => ModInputButtons.Favorite,
+        Key.R or Key.Backspace => ModInputButtons.Back,
         _ => ModInputButtons.None,
     });
 

@@ -2458,6 +2458,9 @@ public sealed class GameWorld
         Scores.UnsubscribeFromDeaths();
         if (GameType is Race or KeyHunt)
             GameType.Deactivate();
+
+        // Pending network updates hold entities and their mod callbacks past the final match tick.
+        StatusEffectsCatalog.ResetNetworkState();
     }
 
     private void UnloadServerMods()
@@ -2978,6 +2981,12 @@ public sealed class GameWorld
             for (int i = 0; i < all.Count; i++)
             {
                 Entity e = all[i];
+                // Monsters have no PlayerPostThink to expire their spawn shield or tick burns.
+                if (!e.IsFreed && (e.Flags & EntFlags.Monster) != 0 && e is not Player && e.HasStatusEffectStore)
+                {
+                    using (Prof.Sample("mp.fx"))
+                        StatusEffectsCatalog.Tick(e, Time);
+                }
                 if (e.IsFreed || !e.DamagedByContents) continue;
                 if (e.MoveType == MoveType.Noclip) continue;
                 PlayerFrameLogic.ProjectileContentsDamage(e);

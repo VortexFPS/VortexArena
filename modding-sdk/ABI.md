@@ -171,6 +171,7 @@ one is empty. A press shorter than a frame still shows up for one frame.
 | 17 | Shop | B |
 | 18 | RadialMenu | Q |
 | 19, 20 | PrimaryFire, SecondaryFire | whatever the player bound to `+fire`, `+fire2` |
+| 21, 22 | Favorite, Back | F, R or Backspace |
 
 `mouseButtons`: bit 0 left, 1 right, 2 middle. `mouseWheelDelta` is in notches, positive away from the player.
 

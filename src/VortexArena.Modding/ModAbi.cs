@@ -99,6 +99,8 @@ public enum ModInputButtons
     RadialMenu = 1 << 18,
     PrimaryFire = 1 << 19,
     SecondaryFire = 1 << 20,
+    Favorite = 1 << 21,
+    Back = 1 << 22,
 }
 
 /// <summary>Bits of <see cref="ModInputState.MouseButtons"/>.</summary>

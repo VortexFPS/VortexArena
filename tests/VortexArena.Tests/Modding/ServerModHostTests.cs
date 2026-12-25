@@ -100,6 +100,25 @@ public sealed class ServerModHostTests : IDisposable
         return world;
     }
 
+    [Fact]
+    public void MonsterStatusEffectsExpireAndShutdownReleasesPendingUpdates()
+    {
+        GameWorld world = Boot([]);
+        world.GameStartTime = 0;
+        Entity monster = Api.Entities.Spawn();
+        monster.Flags |= EntFlags.Monster;
+        StatusEffectsCatalog.Apply(monster, MonsterFramework.SpawnShield, 0.05f);
+        Assert.True(StatusEffectsCatalog.Has(monster, MonsterFramework.SpawnShield));
+        Run(world, 20);
+        Assert.False(StatusEffectsCatalog.Has(monster, MonsterFramework.SpawnShield));
+
+        StatusEffectsCatalog.Update(monster);
+        Assert.True(StatusEffectsCatalog.IsDirty(monster));
+        world.Shutdown();
+        _world = null;
+        Assert.False(StatusEffectsCatalog.IsDirty(monster));
+    }
+
     private static Player Join(GameWorld world, string name = "mario")
     {
         world.Services.Cvars.Set("sv_spectate", "0");

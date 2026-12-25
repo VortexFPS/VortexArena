@@ -20,6 +20,8 @@ public struct CsqcUserCommand
     /// <summary>Seconds this command covers (input_timelength).</summary>
     public float FrameTime;
     public bool Crouch;
+    /// <summary>usercmd_t.canjump: tracks jump button release between jumps during engine prediction.</summary>
+    public bool CanJump;
 }
 
 /// <summary>A scoreboard row (scoreboard_t): what getplayerkeyvalue reads.</summary>
@@ -46,7 +48,7 @@ public sealed class CsqcClientState
     public const int MaxUserCommands = 128;
 
     // qstats.h
-    public const int StatItems = 15, StatViewHeight = 16, StatViewZoom = 21;
+    public const int StatHealth = 0, StatItems = 15, StatViewHeight = 16, StatViewZoom = 21;
 
     /// <summary>cl.stats: raw 32-bit values; getstatf reinterprets the bits as a float.</summary>
     public int[] Stats { get; } = new int[DpProtocol.MaxClStats];
@@ -107,8 +109,22 @@ public sealed class CsqcClientState
     public int Intermission { get; set; }
 
     // svc_clientdata and CL_LerpPlayer endpoints (cl.m*[0] = newest, cl.m*[1] = previous).
-    public bool OnGround { get; private set; }
+    public bool OnGround { get; internal set; }
     public bool InWater { get; private set; }
+    /// <summary>cl.movement_predicted: true when engine-side <see cref="DpClientMovement.Replay"/> predicted <see cref="MovementOrigin"/>.</summary>
+    public bool MovementPredicted { get; set; }
+    /// <summary>cl.movement_replay: dirty flag set on <c>svc_time</c> and new input commands so replay runs once per change.</summary>
+    public bool MovementReplay { get; set; }
+    /// <summary>cl.movement_origin: predicted local player origin produced by <see cref="DpClientMovement.Replay"/>.</summary>
+    public QcVector MovementOrigin { get; set; }
+    /// <summary>cl_movement: whether client-side movement prediction is enabled.</summary>
+    public bool MovementEnabled { get; set; } = true;
+    /// <summary>cl_movement_replay: whether engine-side replay is enabled (Xonotic CSQC sets this to 0 when <c>csqcplayer</c> predicts in QC).</summary>
+    public bool MovementReplayEnabled { get; set; } = true;
+    /// <summary>cl_movement_minping: minimum unacknowledged command time (ms) before engine prediction engages.</summary>
+    public float MovementMinPing { get; set; }
+    /// <summary>cl_movement_track_canjump: require releasing jump between hops in engine prediction.</summary>
+    public bool MovementTrackCanJump { get; set; } = true;
     /// <summary>cl.fixangle[0] and [1]: whether svc_setangle arrived in the newest / previous server message.</summary>
     public bool FixAngle0 { get; private set; }
     public bool FixAngle1 { get; private set; }
@@ -166,6 +182,17 @@ public sealed class CsqcClientState
     /// <summary>cl.entities, as far as getentity (#504) needs it. Null until something supplies one.</summary>
     public DpEntityTable? NetworkEntities { get; set; }
 
+    public CsqcClientState()
+    {
+        ResetMoveCommands();
+    }
+
+    private void ResetMoveCommands()
+    {
+        Array.Clear(MoveCommands);
+        for (int i = 0; i < MoveCommands.Length; i++) MoveCommands[i].CanJump = true;
+    }
+
     /// <summary>
     /// CL_ParseServerInfo: a level starts. Clears what CL_ClearState clears (stats, scoreboard, the
     /// precache lists, the view entity) and records the new lists.
@@ -177,7 +204,7 @@ public sealed class CsqcClientState
         Array.Clear(Scores);
         Array.Clear(ModelNames);
         Array.Clear(SoundNames);
-        Array.Clear(MoveCommands);
+        ResetMoveCommands();
         CsqcModels.Clear();
         // CL_ClearState: "set up the float version of the stats array for easier access to float stats"
         // has no counterpart here; viewzoom starts at 255 (no zoom) and the items at zero.
@@ -186,6 +213,9 @@ public sealed class CsqcClientState
         Intermission = 0;
         WantsMouseMove = false; // The previous level's CSQC cursor request ends with that level.
         OnGround = InWater = false;
+        MovementPredicted = false;
+        MovementReplay = false;
+        MovementOrigin = default;
         FixAngle0 = FixAngle1 = false;
         MViewAngles0 = MViewAngles1 = default;
         MPunchAngle0 = MPunchAngle1 = default;
@@ -272,7 +302,8 @@ public sealed class CsqcClientState
 
     private void OnNetworkTimeShifted()
     {
-        // cl_parse.c CL_NetworkTimeReceived (lines 3395-3420)
+        // cl_parse.c CL_NetworkTimeReceived (lines 3393-3420)
+        MovementReplay = true;
         OnGround = false;
         FixAngle1 = FixAngle0;
         FixAngle0 = false;
@@ -374,11 +405,19 @@ public sealed class CsqcClientState
     }
 
     /// <summary>
-    /// Evaluates the interpolated origin and angles of networked entity <paramref name="number"/> at the
-    /// client's current <see cref="Time"/> (CL_UpdateNetworkEntity, cl_main.c:1171-1208).
+    /// Evaluates the interpolated (or engine-predicted) origin and angles of networked entity
+    /// <paramref name="number"/> at the client's current <see cref="Time"/> (CL_UpdateNetworkEntity,
+    /// cl_main.c:1171-1208). Uses <see cref="MovementOrigin"/> for <see cref="PlayerEntity"/> when
+    /// engine prediction is active and not continuously fixangled (spectating/cutscene).
     /// </summary>
     public void GetNetworkEntityPose(int number, out Vector3 origin, out Vector3 angles)
     {
+        if (number == PlayerEntity && PlayerEntity > 0 && MovementPredicted && (!FixAngle1 || !FixAngle0))
+        {
+            origin = new Vector3(MovementOrigin.X, MovementOrigin.Y, MovementOrigin.Z);
+            angles = new Vector3(0f, ViewAngles.Y, 0f);
+            return;
+        }
         if (NetworkEntities is not { } entities)
         {
             origin = default;

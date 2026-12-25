@@ -75,9 +75,6 @@ public sealed class LegacyClientOptions
 /// </summary>
 public sealed class LegacyClientSession : IDisposable
 {
-    // qstats.h
-    private const int StatMoveVarsTicRate = 240, StatMoveVarsTimeScale = 241;
-
     private readonly LegacyQcHost _services;
     private readonly LegacyClientOptions _options;
     private readonly Sink _sink;
@@ -102,6 +99,7 @@ public sealed class LegacyClientSession : IDisposable
         if (!_options.AlwaysDownloadProgram)
             _options.Client.Signon.HaveFile = (name, size, crc) => LocalProgram(name, size, crc) is not null;
         Client = new DpClient(Handler, _options.Client);
+        State.MovementEnabled = _options.PredictMovement;
         UpdateEngineCvar("net_connecttimeout");
         UpdateEngineCvar("net_messagetimeout");
         UpdateEngineCvar("cl_nettimesyncboundmode");
@@ -109,6 +107,10 @@ public sealed class LegacyClientSession : IDisposable
         UpdateEngineCvar("cl_nettimesyncboundtolerance");
         UpdateEngineCvar("cl_nolerp");
         UpdateEngineCvar("cl_lerpexcess");
+        UpdateEngineCvar("cl_movement");
+        UpdateEngineCvar("cl_movement_replay");
+        UpdateEngineCvar("cl_movement_minping");
+        UpdateEngineCvar("cl_movement_track_canjump");
         services.CvarChanged += UpdateEngineCvar;
         Client.MessageStarting += Handler.BeginMessage;
         Client.MessageFinished += OnMessageFinished;
@@ -143,6 +145,8 @@ public sealed class LegacyClientSession : IDisposable
     public CsqcMessageHandler Handler { get; }
     public ILegacyPresentation Presentation { get; }
     public DpClientClock Clock { get; } = new();
+    /// <summary>Engine-side movement prediction (CL_ClientMovement_Replay) for non-CSQC servers.</summary>
+    public DpClientMovement Movement { get; } = new();
     /// <summary>The loaded client program, or null: before the level's is loaded, or when the server has none.</summary>
     public CsqcHost? Host { get; private set; }
 
@@ -311,6 +315,8 @@ public sealed class LegacyClientSession : IDisposable
         float frac = Clock.LerpPoint();
         State.Time = Clock.Time;
         State.LerpPlayer(frac);
+        UpdateMoveVars();
+        Movement.Replay(State, Presentation.World);
         State.UpdateViewEntityOrigin();
     }
 
@@ -347,10 +353,12 @@ public sealed class LegacyClientSession : IDisposable
         {
             Sequence = sequence, ViewAngles = State.ViewAngles, ForwardMove = input.ForwardMove, SideMove = input.SideMove, UpMove = input.UpMove,
             Buttons = input.Buttons, FrameTime = (float)commandFrameTime, Crouch = (input.Buttons & 16) != 0,
+            CanJump = sequence <= 1 || State.MoveCommands[0].CanJump,
         };
         // always dump the first two moves, because they may contain leftover inputs from the last level
         if (sequence <= 2) command.ForwardMove = command.SideMove = command.UpMove = command.Buttons = 0;
         State.MoveCommands[0] = command;
+        State.MovementReplay = true;
 
         if (signedOn)
             Client.QueueMove(new DpUserCmd
@@ -365,8 +373,11 @@ public sealed class LegacyClientSession : IDisposable
         if (Client.LastUpdateSentMove)
         {
             // "update the cl.movecmd array which holds the most recent moves, because we now need a
-            // new slot for the next input": the head stays as a copy until the next frame rebuilds it.
+            // new slot for the next input" (cl_input.c:2171-2176): zero [0]'s frametime so
+            // CL_ClientMovement_Replay never double-steps the just-sent command while getinputstate
+            // (which scans without breaking) still reads [1]'s full frametime.
             State.PushMoveCommand(command);
+            State.MoveCommands[0].FrameTime = 0;
             _lastSentMoveTime = time;
             _pendingImpulse = 0;   // "clear impulse"
         }
@@ -428,6 +439,14 @@ public sealed class LegacyClientSession : IDisposable
             State.NoLerp = value != 0;
         else if (name.Equals("cl_lerpexcess", StringComparison.OrdinalIgnoreCase))
             Clock.LerpExcess = State.LerpExcess = Math.Max(0f, value);
+        else if (name.Equals("cl_movement", StringComparison.OrdinalIgnoreCase))
+            State.MovementEnabled = _options.PredictMovement = value != 0;
+        else if (name.Equals("cl_movement_replay", StringComparison.OrdinalIgnoreCase))
+            State.MovementReplayEnabled = value != 0;
+        else if (name.Equals("cl_movement_minping", StringComparison.OrdinalIgnoreCase))
+            State.MovementMinPing = Math.Max(0f, value);
+        else if (name.Equals("cl_movement_track_canjump", StringComparison.OrdinalIgnoreCase))
+            State.MovementTrackCanJump = value != 0;
     }
 
     public void Dispose()
@@ -449,23 +468,14 @@ public sealed class LegacyClientSession : IDisposable
         _demo = null;
     }
 
-    // CL_UpdateMoveVars: Xonotic publishes its physics settings as stats; the two that matter to the
-    // connection itself are how long a server tick is and how fast its clock runs.
+    // CL_UpdateMoveVars: populates full movement physics constants (either from STAT_MOVEVARS_* or
+    // cl_movement_* cvars) and updates clock tick rate, timescale, and gravity.
     private void UpdateMoveVars()
     {
-        int rawTicRate = State.Stats[StatMoveVarsTicRate];
-        if (rawTicRate != 0)
-        {
-            float ticRate = BitConverter.Int32BitsToSingle(rawTicRate), timeScale = BitConverter.Int32BitsToSingle(State.Stats[StatMoveVarsTimeScale]);
-            Client.MoveVarsTicRate = Clock.TicRate = float.IsFinite(ticRate) && ticRate > 0 ? ticRate : 0;
-            Clock.TimeScale = float.IsFinite(timeScale) && timeScale > 0 ? timeScale : 1;
-        }
-        else
-        {
-            // "no guessing, unavailable ticrate triggers better fallbacks"
-            Client.MoveVarsTicRate = Clock.TicRate = 0;
-            Clock.TimeScale = 1;
-        }
+        Movement.UpdateMoveVars(State, _services);
+        Client.MoveVarsTicRate = Clock.TicRate = Movement.MoveVars.TicRate;
+        Clock.TimeScale = Movement.MoveVars.TimeScale;
+        if (Movement.MoveVars.Gravity > 0f) State.Gravity = Movement.MoveVars.Gravity;
     }
 
     // After every server message: a new level unloads the old program; the level's own is loaded

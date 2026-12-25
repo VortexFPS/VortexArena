@@ -119,25 +119,33 @@ preset added later cannot go unchecked.
   Verify it with the reproduction in `planning/csharp-handle-error-2026-12-22.md`: three errors without the patch,
   none with it. Drop it when upstream checks the handle in both functions.
 
-- **godot-4.6.3-rd-buffer-sync-and-depth-copy.patch** (2026-12-24, template `vortex6`) — two
-  mistakes in how the renderer talks to Vulkan, both reported by the Vulkan validation layer (the
-  Khronos tool that checks a program's Vulkan calls) in every match. Vulkan leaves the result of
-  either one undefined. They were found while looking into a graphics-card hang; nothing proves that
-  either caused it.
+- **godot-4.6.3-rd-buffer-sync-and-depth-copy.patch** (2026-12-24, template `vortex6`) — three
+  mistakes in how the renderer talks to Vulkan, all reported by the Vulkan validation layer (the
+  Khronos tool that checks a program's Vulkan calls) during a match. Vulkan leaves the result of
+  each undefined. They were found while looking into a graphics-card hang; nothing proves that any
+  of them caused it.
   - *Depth copy* (`servers/rendering/renderer_rd/renderer_scene_render_rd.cpp`). The copy of the depth
     buffer that shaders read used `copy_to_rect`, whose compute shader declares an `rgba16f` image,
     while the target is `r32f`. It now uses `copy_depth_to_rect`, Godot's own variant for this. `master`
-    has the same change, so drop this half at the first engine that contains it.
+    has the same change, so drop this part at the first engine that contains it.
+  - *SSIL image format* (`ssil.glsl`, `ssil_blur.glsl`, `ssil_interleave.glsl` under
+    `servers/rendering/renderer_rd/shaders/effects/`). Screen-space indirect lighting declared four of
+    its images `rgba16` (whole numbers scaled to 0..1) while the textures are `RGBA16F` (floating
+    point). They now say `rgba16f`, the same four lines as `master`.
   - *Buffer ordering* (`servers/rendering/rendering_device_graph.cpp`). The render graph forgets a
     buffer's last writer at the start of each frame, so a buffer written in two consecutive frames with
     no read between them got no barrier, and the two writes could overlap on the card. The first
     write of a frame now gets one when the previous use was also a write. `master` still has the
     mistake. An upstream candidate.
 
-  Cross-platform (`servers/`), no binary marker. To verify: run a match with
-  `VK_LAYER_KHRONOS_validation` and synchronization validation on, and check that neither
-  `SYNC-HAZARD-WRITE-AFTER-WRITE` on `vkCmdCopyBuffer` nor
-  `Undefined-Value-StorageImage-FormatMismatch-ImageView` is reported.
+  Cross-platform (`servers/`), no binary marker. To verify: run a match with SSIL on, with
+  `VK_LAYER_KHRONOS_validation` and synchronization validation enabled, and raise the layer's
+  `duplicate_message_limit` (it otherwise stops after a few copies of a message, and the frequent SSIL
+  one hides the rare depth one). There should be no `SYNC-HAZARD-WRITE-AFTER-WRITE` on
+  `vkCmdCopyBuffer`, and no `Undefined-Value-StorageImage-FormatMismatch-ImageView` naming
+  `VK_FORMAT_R32_SFLOAT` (depth) or `Rgba16` (SSIL). One is left on purpose: with TAA on, the copy of the
+  motion vectors still writes an `R16G16_SFLOAT` image through an `rgba16f` shader. `master` has the
+  same mistake and Godot has no ready-made variant for that format.
 
 - **godot-4.6.3-release-lost-device-report.patch** (2026-12-24, template `vortex6`) — a release
   build that loses the graphics device now prints what the card was doing. Godot marks each render pass

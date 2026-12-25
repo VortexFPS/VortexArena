@@ -11,6 +11,54 @@ index 7beceab..ddd9437 100644
  		} else {
  			RID depth_back_fb = FramebufferCacheRD::get_singleton()->get_cache(depth_back_texture);
  			if (p_use_msaa) {
+diff --git a/servers/rendering/renderer_rd/shaders/effects/ssil.glsl b/servers/rendering/renderer_rd/shaders/effects/ssil.glsl
+index 2265e30..9f1fd59 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/ssil.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/ssil.glsl
+@@ -71,7 +71,7 @@ layout(set = 0, binding = 2) uniform Constants { //get into a lower set
+ constants;
+ 
+ #ifdef ADAPTIVE
+-layout(rgba16, set = 1, binding = 0) uniform restrict readonly image2DArray source_ssil;
++layout(rgba16f, set = 1, binding = 0) uniform restrict readonly image2DArray source_ssil;
+ layout(set = 1, binding = 1) uniform sampler2D source_importance;
+ layout(set = 1, binding = 2, std430) buffer Counter {
+ 	uint sum;
+@@ -79,7 +79,7 @@ layout(set = 1, binding = 2, std430) buffer Counter {
+ counter;
+ #endif
+ 
+-layout(rgba16, set = 2, binding = 0) uniform restrict writeonly image2D dest_image;
++layout(rgba16f, set = 2, binding = 0) uniform restrict writeonly image2D dest_image;
+ layout(r8, set = 2, binding = 1) uniform image2D edges_weights_image;
+ 
+ layout(set = 3, binding = 0) uniform sampler2D last_frame;
+diff --git a/servers/rendering/renderer_rd/shaders/effects/ssil_blur.glsl b/servers/rendering/renderer_rd/shaders/effects/ssil_blur.glsl
+index f48e6c4..f92e719 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/ssil_blur.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/ssil_blur.glsl
+@@ -28,7 +28,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ 
+ layout(set = 0, binding = 0) uniform sampler2D source_ssil;
+ 
+-layout(rgba16, set = 1, binding = 0) uniform restrict writeonly image2D dest_image;
++layout(rgba16f, set = 1, binding = 0) uniform restrict writeonly image2D dest_image;
+ 
+ layout(r8, set = 2, binding = 0) uniform restrict readonly image2D source_edges;
+ 
+diff --git a/servers/rendering/renderer_rd/shaders/effects/ssil_interleave.glsl b/servers/rendering/renderer_rd/shaders/effects/ssil_interleave.glsl
+index ed85b8e..e22f520 100644
+--- a/servers/rendering/renderer_rd/shaders/effects/ssil_interleave.glsl
++++ b/servers/rendering/renderer_rd/shaders/effects/ssil_interleave.glsl
+@@ -26,7 +26,7 @@
+ 
+ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+ 
+-layout(rgba16, set = 0, binding = 0) uniform restrict writeonly image2D dest_image;
++layout(rgba16f, set = 0, binding = 0) uniform restrict writeonly image2D dest_image;
+ layout(set = 1, binding = 0) uniform sampler2DArray source_texture;
+ layout(r8, set = 2, binding = 0) uniform restrict readonly image2DArray source_edges;
+ 
 diff --git a/servers/rendering/rendering_device_graph.cpp b/servers/rendering/rendering_device_graph.cpp
 index 1af1cbb..4e11106 100644
 --- a/servers/rendering/rendering_device_graph.cpp

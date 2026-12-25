@@ -218,6 +218,9 @@ public partial class ModLayer
     private float _wheel;
     private Vector2 _cursor;
     private ModInputState _input;
+    private readonly ModKeyboardFeed _keyboard = new();   // keys and text for the mod, while it has the keyboard
+
+    private bool KeyboardCaptured => ((ModInputCapture)_capture & ModInputCapture.Keyboard) != 0;
 
     /// <summary>
     /// What the running mod is taking from the game at this moment: 0 while a menu, the console, chat or
@@ -231,6 +234,7 @@ public partial class ModLayer
         flags &= (int)ModInputCapture.All;
         int added = flags & ~_capture;
         _capture = flags;
+        if (!KeyboardCaptured) _keyboard.Reset();
         if (flags != 0) Listen();
         // A key held at this moment would otherwise stay down for the game (the console does the same).
         if (added != 0) BindTable.ReleaseAll();
@@ -252,6 +256,7 @@ public partial class ModLayer
         _listening = false;
         SetProcessInput(false);
         ForgetInput();
+        _keyboard.Reset();
         _input = default;
     }
 
@@ -260,17 +265,20 @@ public partial class ModLayer
         _held.Clear();
         _tapped = _mouseTapped = 0;
         _wheel = 0f;
+        _keyboard.Suspend();
     }
 
     /// <summary>
     /// True while the client itself is using the keyboard or pointer. A mod then sees nothing pressed and
     /// captures nothing, so it cannot read what is typed into chat or the console, nor hold the player in the
     /// mod. The game grabs the pointer exactly while it is in play and focused, so a free pointer means that some
-    /// part of the client's own interface has it.
+    /// part of the client's own interface has it. The focus is asked for as well, because the pointer is let go
+    /// up to a frame after the window loses it.
     /// </summary>
     private bool InputBelongsToTheClient() =>
         ConsoleState.IsOpen || ChatPrompt.IsOpen || _promptFor is not null || MouseCapture.MenuWantsCursor
-        || Shell.IsTreePaused || LocalPlayerProvider is null || Input.MouseMode != Input.MouseModeEnum.Captured;
+        || Shell.IsTreePaused || LocalPlayerProvider is null || Input.MouseMode != Input.MouseModeEnum.Captured
+        || !MouseCapture.WindowReallyFocused();
 
     /// <summary>
     /// Notes what the player pressed and, when the mod has captured it, keeps the PRESS from the game. Releases
@@ -314,16 +322,21 @@ public partial class ModLayer
             }
             case InputEventKey { Pressed: false } up:
                 Release(up.Keycode, MouseButton.None);
+                if (KeyboardCaptured) _keyboard.KeyUp(PortableKey(up.Keycode));
                 break;
-            case InputEventKey { Echo: false } down:
+            case InputEventKey down:
             {
                 // Always the player's: the way out, the console, the function keys (votes, screenshots) and
-                // window-manager combinations.
+                // window-manager combinations. The mod is not told about these either.
                 string? command = BindInput.ResolvePress(down);
-                if (down.Keycode is Key.Quoteleft or (>= Key.F1 and <= Key.F35) || down.AltPressed || down.MetaPressed
+                if (down.Keycode is Key.Quoteleft or (>= Key.F1 and <= Key.F35) || down.PhysicalKeycode == Key.Quoteleft
+                    || down.AltPressed || down.MetaPressed
                     || string.Equals(command, "toggleconsole", StringComparison.OrdinalIgnoreCase)) break;
-                Press(down.Keycode, MouseButton.None, KeyBits(down.Keycode) | CommandBits(command));
-                if ((_capture & (int)ModInputCapture.GameplayKeys) != 0) GetViewport().SetInputAsHandled();
+                if (!down.Echo) Press(down.Keycode, MouseButton.None, KeyBits(down.Keycode) | CommandBits(command));
+                if (!KeyboardCaptured) break;
+                // Ctrl with a letter is a shortcut, not text.
+                _keyboard.KeyDown(PortableKey(down.Keycode), down.CtrlPressed ? 0 : (uint)down.Unicode, down.Echo);
+                GetViewport().SetInputAsHandled();
                 break;
             }
         }
@@ -343,6 +356,22 @@ public partial class ModLayer
     {
         for (int i = _held.Count - 1; i >= 0; i--)
             if (_held[i].Key == key && _held[i].Button == button) _held.RemoveAt(i);
+    }
+
+    /// <summary>
+    /// Gives the mod the keys and text of the last frame, just before its <c>mod_frame</c>. Asks again who has
+    /// the keyboard: the console may have opened since the key was pressed.
+    /// </summary>
+    private void DeliverKeyboard(ModKeyboardFeed.Sink sink)
+    {
+        if (!KeyboardCaptured) return;
+        if (InputBelongsToTheClient())
+        {
+            _keyboard.Suspend();
+            return;
+        }
+        _keyboard.Reconcile(s_isKeyDown);
+        _keyboard.Deliver(sink);
     }
 
     /// <summary>Makes this frame's <see cref="ModInputState"/>, once, so that every read in the frame agrees about what was just pressed.</summary>
@@ -429,6 +458,35 @@ public partial class ModLayer
         Key.R or Key.Backspace => ModInputButtons.Back,
         _ => ModInputButtons.None,
     });
+
+    // The keys a mod may be told about, by the code it is told; the table in modding-sdk/ABI.md ("Keys and text")
+    // is this one. A key that is not here - Escape, the function keys, Alt, the system key - has no code.
+    private static readonly Dictionary<Key, ModKeyCode> s_namedKeys = new()
+    {
+        [Key.Backspace] = ModKeyCode.Backspace, [Key.Tab] = ModKeyCode.Tab, [Key.Enter] = ModKeyCode.Enter,
+        [Key.Delete] = ModKeyCode.Delete, [Key.Insert] = ModKeyCode.Insert, [Key.Home] = ModKeyCode.Home, [Key.End] = ModKeyCode.End,
+        [Key.Pageup] = ModKeyCode.PageUp, [Key.Pagedown] = ModKeyCode.PageDown,
+        [Key.Up] = ModKeyCode.Up, [Key.Down] = ModKeyCode.Down, [Key.Left] = ModKeyCode.Left, [Key.Right] = ModKeyCode.Right,
+        [Key.Shift] = ModKeyCode.Shift, [Key.Ctrl] = ModKeyCode.Ctrl, [Key.Capslock] = ModKeyCode.CapsLock,
+        [Key.KpDivide] = ModKeyCode.KpDivide, [Key.KpMultiply] = ModKeyCode.KpMultiply, [Key.KpSubtract] = ModKeyCode.KpMinus,
+        [Key.KpAdd] = ModKeyCode.KpPlus, [Key.KpEnter] = ModKeyCode.KpEnter, [Key.KpPeriod] = ModKeyCode.KpPeriod,
+        [Key.Kp0] = ModKeyCode.Kp0, [Key.Kp1] = ModKeyCode.Kp1, [Key.Kp2] = ModKeyCode.Kp2, [Key.Kp3] = ModKeyCode.Kp3, [Key.Kp4] = ModKeyCode.Kp4,
+        [Key.Kp5] = ModKeyCode.Kp5, [Key.Kp6] = ModKeyCode.Kp6, [Key.Kp7] = ModKeyCode.Kp7, [Key.Kp8] = ModKeyCode.Kp8, [Key.Kp9] = ModKeyCode.Kp9,
+    };
+
+    private static readonly Dictionary<ModKeyCode, Key> s_namedCodes = s_namedKeys.ToDictionary(pair => pair.Value, pair => pair.Key);
+    private static readonly Func<ModKeyCode, bool> s_isKeyDown = code => Input.IsKeyPressed(GodotKey(code));
+
+    // Godot's codes for printable keys are ASCII too, but with letters in upper case.
+    private static ModKeyCode PortableKey(Key key)
+    {
+        if (s_namedKeys.TryGetValue(key, out ModKeyCode named)) return named;
+        ModKeyCode code = key is >= Key.A and <= Key.Z ? (ModKeyCode)((int)key + ('a' - 'A')) : (long)key is >= 32 and < 127 ? (ModKeyCode)(int)key : ModKeyCode.None;
+        return ModKeyboard.IsDeliverable(code) ? code : ModKeyCode.None;
+    }
+
+    private static Key GodotKey(ModKeyCode code) =>
+        s_namedCodes.TryGetValue(code, out Key key) ? key : (int)code is >= 'a' and <= 'z' ? (Key)((int)code - ('a' - 'A')) : (Key)(int)code;
 
     // ---- streamed sound ------------------------------------------------------------------------------
 

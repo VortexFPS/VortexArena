@@ -1,4 +1,4 @@
-// Bindings for what vortex_1 gained after its first release: dynamic textures, input, the HUD record,
+// Bindings for what vortex_1 gained after its first release: dynamic textures, input, keys and text, the HUD record,
 // files from the mod's own packs, streamed sound. Reference: ../../ABI.md.
 //
 // A module only imports the functions it uses (the compiler drops the rest), so a mod that touches nothing
@@ -78,6 +78,94 @@ public enum ModInputCapture
     GameplayKeys = 1 << 0,
     /// <summary>The mouse moves the mod's cursor instead of the view, and its buttons and wheel stay with the mod.</summary>
     MouseCursor = 1 << 1,
+    /// <summary>
+    /// Takes key presses as <see cref="GameplayKeys"/> does, and says that the mod reads typed text. A client from
+    /// before this flag ignores it, so ask for both.
+    /// </summary>
+    TextInput = 1 << 2,
+}
+
+/// <summary>
+/// The <c>mod_event</c> ids of the client's own events. They come only while the mod captures
+/// <see cref="ModInputCapture.GameplayKeys"/> or <see cref="ModInputCapture.TextInput"/>, just before
+/// <c>mod_frame</c>, at most 32 a frame. No server can send them. Ignore ids below zero that you do not know.
+/// The mod must export <c>mod_alloc</c> beside <c>mod_event</c> (see <see cref="Mod.Alloc"/>), or it is sent nothing.
+/// </summary>
+public static class ModClientEvent
+{
+    /// <summary>A key went down or up: <see cref="Mod.TryDecodeKeyEvent(int, int, int, out ModKeyEvent)"/>.</summary>
+    public const int Key = -1;
+    /// <summary>Text was typed: <see cref="Mod.TryDecodeTextEvent(int, int, int, out string)"/>.</summary>
+    public const int Text = -2;
+}
+
+[Flags]
+public enum ModKeyFlags
+{
+    None = 0,
+    /// <summary>The key went down; without it, the key came up.</summary>
+    Pressed = 1 << 0,
+    /// <summary>The key is held and the keyboard is repeating it.</summary>
+    Repeat = 1 << 1,
+}
+
+/// <summary>
+/// SDL key codes: the character the key types without modifiers, in lower case, where that is printable ASCII
+/// (<c>(ModKeyCode)'a'</c>), and the names below for the rest. For those of 0x40000000 and up, the low 9 bits
+/// are the USB HID usage number (SDL scancode). There is no code for Escape, the console key, the function keys, Alt
+/// or the system key: a mod never hears of them.
+/// </summary>
+public enum ModKeyCode
+{
+    None = 0,
+    Backspace = 8,
+    Tab = 9,
+    Enter = 13,
+    Space = 32,
+    Delete = 127,
+
+    CapsLock = 0x40000039,
+    Insert = 0x40000049,
+    Home = 0x4000004A,
+    PageUp = 0x4000004B,
+    End = 0x4000004D,
+    PageDown = 0x4000004E,
+    Right = 0x4000004F,
+    Left = 0x40000050,
+    Down = 0x40000051,
+    Up = 0x40000052,
+    KpDivide = 0x40000054,
+    KpMultiply = 0x40000055,
+    KpMinus = 0x40000056,
+    KpPlus = 0x40000057,
+    KpEnter = 0x40000058,
+    Kp1 = 0x40000059,
+    Kp2 = 0x4000005A,
+    Kp3 = 0x4000005B,
+    Kp4 = 0x4000005C,
+    Kp5 = 0x4000005D,
+    Kp6 = 0x4000005E,
+    Kp7 = 0x4000005F,
+    Kp8 = 0x40000060,
+    Kp9 = 0x40000061,
+    Kp0 = 0x40000062,
+    KpPeriod = 0x40000063,
+    /// <summary>Either Ctrl key.</summary>
+    Ctrl = 0x400000E0,
+    /// <summary>Either Shift key.</summary>
+    Shift = 0x400000E1,
+}
+
+/// <summary>The payload of <see cref="ModClientEvent.Key"/>.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct ModKeyEvent
+{
+    public ModKeyCode KeyCode;
+    public ModKeyFlags Flags;
+
+    /// <summary>True for a press and for each repeat of a held key; false for the release.</summary>
+    public readonly bool IsPressed => (Flags & ModKeyFlags.Pressed) != 0;
+    public readonly bool IsRepeat => (Flags & ModKeyFlags.Repeat) != 0;
 }
 
 /// <summary>The player's input for this frame.</summary>
@@ -164,6 +252,29 @@ public static unsafe partial class Mod
 
     /// <summary>Takes input from the game until called again with <see cref="ModInputCapture.None"/>.</summary>
     public static void SetInputCapture(ModInputCapture flags) => Native.InputCapture((int)flags);
+
+    /// <summary>
+    /// Reads the arguments of <c>mod_event</c> as a key event; false when it is something else. The buffer is
+    /// still yours to <see cref="Free"/> afterwards, whatever this returns.
+    /// </summary>
+    public static bool TryDecodeKeyEvent(int id, int pointer, int length, out ModKeyEvent key) => TryDecodeKeyEvent(id, Payload(pointer, length), out key);
+
+    public static bool TryDecodeKeyEvent(int id, ReadOnlySpan<byte> payload, out ModKeyEvent key)
+    {
+        key = default;
+        // Longer is fine: a later client may add fields at the end.
+        return id == ModClientEvent.Key && MemoryMarshal.TryRead(payload, out key);
+    }
+
+    /// <summary>The same for a text event. <paramref name="text"/> is a new string, usually of one character.</summary>
+    public static bool TryDecodeTextEvent(int id, int pointer, int length, out string text)
+    {
+        bool isText = id == ModClientEvent.Text;
+        text = isText ? Encoding.UTF8.GetString(Payload(pointer, length)) : "";
+        return isText;
+    }
+
+    private static ReadOnlySpan<byte> Payload(int pointer, int length) => new((void*)(nint)pointer, length);
 
     /// <summary>Shows a texture on the active weapon's screen surface.</summary>
     public static void BindViewmodelScreen(in DynamicTexture texture, int surfaceSlot = 0) => Native.ViewmodelScreenBind(texture.Id, surfaceSlot);

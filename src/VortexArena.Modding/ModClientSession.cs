@@ -150,6 +150,14 @@ public sealed class ModClientSession : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Gives the running mod one of the client's own events (<see cref="WasmModSandbox.DeliverClientEvent"/>);
+    /// call it before <see cref="Frame"/>. Returns false when it was dropped. A mod that faults on one is
+    /// unloaded, and the server told, by the next <see cref="Frame"/>.
+    /// </summary>
+    public bool DeliverClientEvent(int eventId, ReadOnlySpan<byte> payload) =>
+        Offer.State == ModClientState.Active && Sandbox is { } sandbox && sandbox.DeliverClientEvent(eventId, payload);
+
     public void ResolveConsent(ModConsentDecision decision)
     {
         Offer.ResolveConsent(decision, _now);

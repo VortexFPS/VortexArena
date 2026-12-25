@@ -26,7 +26,7 @@ The host side lives in `src/VortexArena.Modding/` (`ModAbi.cs`, `WasmModSandbox.
 | `mod_frame` | `(dt: f32)` | **yes** | Once per rendered frame. Draw here. |
 | `_initialize` | `()` | no | First, once. C# modules have it automatically (it starts the .NET runtime). |
 | `mod_init` | `()` | no | Once, after `_initialize`. |
-| `mod_event` | `(id: i32, ptr: i32, len: i32)` | no | A message from the server half of the mod (`id` is the number the server half chose, zero or above; at most 4,096 bytes), or an event from the client itself (`id` below zero; none are defined yet). Needs the `net` capability to receive server messages. |
+| `mod_event` | `(id: i32, ptr: i32, len: i32)` | no | A message from the server half of the mod (`id` is the number the server half chose, zero or above; at most 4,096 bytes), or an event from the client itself (`id` below zero: see "Keys and text"). Ignore a negative `id` you do not know. Needs the `net` capability to receive server messages; the client's own events need none. |
 | `mod_alloc` | `(size: i32) -> i32` | if `mod_event` takes payloads | The host asks you for a buffer, copies a payload in, then calls `mod_event`. You own the buffer afterwards. |
 | `mod_shutdown` | `()` | no | Best effort, on disconnect or map change. |
 
@@ -182,11 +182,51 @@ with the same keys you are reading.
 |---|---|
 | 0 | Key presses. The game's binds do not see them. |
 | 1 | The mouse. Movement drives `mouseX`, `mouseY` (your cursor, in virtual coordinates, starting mid-screen) instead of the view; buttons and wheel do not reach the binds. The client draws no cursor: draw your own. |
+| 2 | Text input. Takes key presses exactly as bit 0 does, and says that you read what is typed. A client from before this bit ignores it, so set bit 0 as well. |
 
 Other bits are ignored. You can never take **Escape**, any keyboard or mouse bind to `toggleconsole`, the console key, the function keys, or combinations with
 Alt or the system key: the player can always get out. While a menu, the console, chat or a question from the
 client is open, or the window is not focused, nothing is captured and everything reads as released;
 `captureFlags` says what is in force right now. Capture ends when your mod stops, however it stops.
+
+### Keys and text
+
+While your mod captures the keyboard (bit 0 or bit 2 of `input_capture`), the client also tells it which keys are
+pressed and what they type, through `mod_event`. Export `mod_event` and `mod_alloc` to receive this. The events of
+a frame come in order, just before its `mod_frame`. No capability is needed: the prompt tells every player that a
+mod can do this. A server cannot send these ids, so an event with one always comes from the player's own keyboard.
+
+| `id` | Event | Payload |
+|---|---|---|
+| -1 | Key | `i32 keyCode; i32 flags` (8 bytes). Flags: bit 0 set = the key went down, clear = it came up; bit 1 = a held key repeating (always with bit 0). |
+| -2 | Text | 1 to 64 bytes of UTF-8, not NUL-terminated: the printable text a press typed, with Shift and the player's keyboard layout applied. Usually one character. Comes right after the Key event of that press. |
+
+`keyCode` is an SDL key code. A key that types a printable ASCII character has that character's code, without
+modifiers and in lower case (`a` = 97, `1` = 49, space = 32). The others:
+
+| Key | Code | Key | Code |
+|---|---|---|---|
+| Backspace | 8 | Tab | 9 |
+| Enter | 13 | Delete | 127 |
+| Caps Lock | 0x40000039 | Insert | 0x40000049 |
+| Home, End | 0x4000004A, 0x4000004D | Page Up, Page Down | 0x4000004B, 0x4000004E |
+| Right, Left | 0x4000004F, 0x40000050 | Down, Up | 0x40000051, 0x40000052 |
+| Keypad `/` `*` `-` `+` | 0x40000054 to 0x40000057 | Keypad Enter, `.` | 0x40000058, 0x40000063 |
+| Keypad 1 to 9, 0 | 0x40000059 to 0x40000061, 0x40000062 | Ctrl, Shift (either side) | 0x400000E0, 0x400000E1 |
+
+- **Never reported:** Escape, the console key (`` ` `` `~`), any key bound to `toggleconsole`, F1 to F35, Alt, the
+  system key, and any press made while Alt or the system key is held. They have no code. On a keyboard where a
+  character needs AltGr, that character may therefore not arrive.
+- **Nothing is reported** without the capture, or while the console, chat, a menu or a question from the client is
+  open, or the window is not focused.
+- Text holds no control characters: Enter, Tab and Backspace are Key events only. Nothing pressed with Ctrl held
+  gives text. A key with no code (`é` on a French keyboard) gives Text without a Key event, once per press.
+- A press you were told about is followed by a release. If the console opened in between, or the release was
+  dropped, it comes when your mod next has the keyboard. If you end the capture yourself, no release follows:
+  forget which keys were down.
+- **Limits:** 32 of these events a frame, both kinds together, and 8 ms of your time for all of them together. The
+  rest of that frame's events are dropped, not delayed. Overrunning the budget in a single call disables the mod,
+  as for any other call.
 
 ## Budgets
 
@@ -194,6 +234,7 @@ client is open, or the window is not focused, nothing is captured and everything
 |---|---|---|
 | Time per `mod_frame` / `mod_event` | 8 ms | The mod is disabled. |
 | Time for `_initialize`, `mod_init`, `mod_shutdown` | 2 s | The mod is disabled (or fails to load). |
+| Key and text events | 32 per frame, 8 ms for all of them | The rest of the frame's events are dropped. |
 | Linear memory | 128 MiB | `memory.grow` fails; your allocator sees out-of-memory. |
 | Call stack | 1 MiB | The mod is disabled. |
 | Module size | 16 MiB | The module is not loaded. |

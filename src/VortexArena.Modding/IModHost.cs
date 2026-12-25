@@ -77,7 +77,10 @@ public interface IModHost : IModCommandSink
 
     /// <summary>
     /// Sets which input the mod takes from the game (<see cref="ModInputCapture"/> bits; 0 gives it all
-    /// back). Whatever is asked for, Escape stays with the player: it is how they get out.
+    /// back). Whatever is asked for, Escape stays with the player: it is how they get out. A host that
+    /// reports keys and text to the mod (<see cref="WasmModSandbox.DeliverClientEvent"/>) does it only between
+    /// a call with a <see cref="ModInputCapture.Keyboard"/> bit and the next one without, and never while the
+    /// client itself is using the keyboard.
     /// </summary>
     void SetInputCapture(int flags) { }
 

@@ -557,9 +557,9 @@ public class ModAbiExtensionsTests
         RunFrame(host, """
             (call $capture (i32.const 1))
             (call $capture (i32.const -1))
-            (call $capture (i32.const 4))
+            (call $capture (i32.const 8))
             """);
-        Assert.Equal(new[] { "capture 1", "capture 3", "capture 0" }, host.Calls); // already 0, so nothing on the way out
+        Assert.Equal(new[] { "capture 1", "capture 7", "capture 0" }, host.Calls); // already 0, so nothing on the way out
     }
 
     // ---- sound -------------------------------------------------------------------------------------

@@ -113,7 +113,11 @@ public sealed class WasmModSandbox : IDisposable
     // for any reason - including a failed start, after which nobody else knows these ids.
     private readonly Dictionary<int, int> _textureBytes = new();   // id -> width * height * 4
     private int _boundTexture;
-    private bool _capturingInput;
+    private ModInputCapture _capture;
+
+    // Client events (keys, text) since the last frame: how many, and the time the guest spent on them.
+    private int _clientEventsThisFrame;
+    private TimeSpan _clientEventTime;
 
     private Memory _memory = null!;
     private Action? _initialize, _init, _shutdown;
@@ -271,15 +275,47 @@ public sealed class WasmModSandbox : IDisposable
     public bool Frame(float deltaSeconds)
     {
         if (State != ModSandboxState.Running) return false;
+        _clientEventsThisFrame = 0;
+        _clientEventTime = TimeSpan.Zero;
         Action<float> frame = _frame;
         return Call(Limits.FrameBudgetMs, ModAbi.ExportFrame, () => frame(deltaSeconds));
     }
 
     /// <summary>
-    /// Delivers a message (a server-mod payload, a console command) to the guest. The payload is copied
-    /// into a buffer the guest allocates through <c>mod_alloc</c> and then owns.
+    /// Delivers a message from the server half of the mod to the guest. The payload is copied into a buffer
+    /// the guest allocates through <c>mod_alloc</c> and then owns. Ids below zero are the client's own and are
+    /// refused here, whoever asks: see <see cref="DeliverClientEvent"/>.
     /// </summary>
-    public bool Event(int eventId, ReadOnlySpan<byte> payload)
+    public bool Event(int eventId, ReadOnlySpan<byte> payload) => eventId >= 0 && Deliver(eventId, payload);
+
+    /// <summary>
+    /// Delivers one of the client's own events, <see cref="ModAbi.ClientEventKey"/> or
+    /// <see cref="ModAbi.ClientEventText"/>. The last check before a mod learns what is typed, so it depends on
+    /// nothing the host got right: the guest must hold the keyboard at this moment
+    /// (<see cref="ModInputCapture.Keyboard"/>), and the payload must be a key a mod may know about or printable
+    /// text. Returns false when the event was dropped, also once a frame's share is used up:
+    /// <see cref="ModAbi.MaxClientEventsPerFrame"/> events, or one frame budget of the guest's time for all of
+    /// them together. <see cref="Frame"/> starts a new share.
+    /// </summary>
+    public bool DeliverClientEvent(int eventId, ReadOnlySpan<byte> payload)
+    {
+        if (State != ModSandboxState.Running || _event is null || _alloc is null || (_capture & ModInputCapture.Keyboard) == 0) return false;
+        bool valid = eventId switch
+        {
+            ModAbi.ClientEventKey => ModKeyboard.IsKeyPayload(payload),
+            ModAbi.ClientEventText => ModKeyboard.IsTextPayload(payload),
+            _ => false,
+        };
+        if (!valid || _clientEventsThisFrame >= ModAbi.MaxClientEventsPerFrame || _clientEventTime.TotalMilliseconds >= Limits.FrameBudgetMs) return false;
+
+        _clientEventsThisFrame++;
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool delivered = Deliver(eventId, payload);
+        _clientEventTime += System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        return delivered;
+    }
+
+    private bool Deliver(int eventId, ReadOnlySpan<byte> payload)
     {
         if (State != ModSandboxState.Running || _event is null) return false;
         if (payload.Length > Limits.MaxCommandBytes) return false;
@@ -592,7 +628,7 @@ public sealed class WasmModSandbox : IDisposable
         _linker.DefineFunction(m, "input_capture", (Caller _, int flags) =>
         {
             flags &= (int)ModInputCapture.All;
-            _capturingInput = flags != 0;
+            _capture = (ModInputCapture)flags;
             _host.SetInputCapture(flags);
         });
 
@@ -641,9 +677,9 @@ public sealed class WasmModSandbox : IDisposable
     /// </summary>
     private void ReleaseHostResources()
     {
-        if (_capturingInput)
+        if (_capture != ModInputCapture.None)
         {
-            _capturingInput = false;
+            _capture = ModInputCapture.None;
             _host.SetInputCapture(0);
         }
         BindViewmodelScreen(0, 0);

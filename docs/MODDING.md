@@ -2,7 +2,7 @@
 
 Vortex Arena includes a deny-by-default WebAssembly sandbox (powered by Wasmtime) so modded servers can deliver custom HUDs, overlays, audio cues, and UI panels to clients without requiring players to install a custom game build.
 
-- **Security boundary:** Client mods can read HUD state, draw, bind a weapon screen and read or capture gameplay input. Escape and console binds remain available. File reads are limited to the mod’s own packs. Client mods cannot access personal files, sockets, the OS environment or authoritative physics.
+- **Security boundary:** Client mods can read HUD state, draw, bind a weapon screen and read or capture gameplay input. While a mod has captured the keyboard it also receives the keys pressed and the text typed, but never anything typed into chat, the console or a menu. Escape and console binds remain available. File reads are limited to the mod’s own packs. Client mods cannot access personal files, sockets, the OS environment or authoritative physics.
 - **Current status:** Opt-in during Alpha (`cl_allow_mods 0` by default). Core hosting, in-band download, SHA-256 caching, off-thread compilation, consent prompts, and the C# guest SDK work on Windows x64; remaining Alpha items (download progress UI, cross-platform packaging verification) are tracked on the [Roadmap](../ROADMAP.md#sandboxed-webassembly-client-mods).
 
 ---

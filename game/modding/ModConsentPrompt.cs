@@ -88,7 +88,9 @@ public partial class ModConsentPrompt : PanelContainer
         body.Append("\nIt runs in a sandbox. It can draw on your screen");
         if (manifest.HasCapability(ModCapabilities.Sound)) body.Append(", play sounds");
         if (manifest.HasCapability(ModCapabilities.Net)) body.Append(", exchange messages with this server");
-        body.Append(" and read the game state your HUD shows. It can read files only from its own packs and can read or capture gameplay input. Escape and the console stay yours. It cannot access personal files, open sockets or run programs.\n");
+        body.Append(" and read the game state your HUD shows. It can read files only from its own packs. It cannot access personal files, open sockets or run programs.\n");
+        body.Append("\nWhile you play it can take over your mouse and keyboard. It then sees every key you press and all text you type. ");
+        body.Append("It never sees what you type in the chat, the console or a menu. Escape, the console key, the function keys and Alt combinations stay yours.\n\n");
 
         body.Append(request.DownloadBytes > 0
             ? $"Download: {request.DownloadBytes / (1024.0 * 1024.0):0.0} MB in {request.DownloadFiles} file(s).\n"

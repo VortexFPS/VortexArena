@@ -223,6 +223,7 @@ with the client offering both for as long as mods built against the old one exis
 The additive imports in `modding-sdk/ABI.md` include dynamic texture creation, updates and destruction,
 weapon screen binding, input capture, pack data reads and listings, and PCM playback gated by `sound`.
 The client exposes the Input and HudExtra records. Escape and console binds stay with the client.
+While a mod captures the keyboard it also receives keys and typed text (§5.1).
 The session clears the developer guest before server startup and releases devices even on failed initialization.
 
 There is no general filesystem, socket, process, environment or wall-clock import, and none can be added without
@@ -274,6 +275,26 @@ team the scoreboard has; one entity record per networked entity the client curre
 player), numbered once per rendered frame, at the interpolated position it is drawn at; the match clock,
 time limit and player count. It is what the client already draws - a mod sees no more of the world than
 the screen does. The three `flags` fields are sent as 0: version 1 names them but defines no bits.
+
+### 5.1 Keys and typed text (added 2026-12-25)
+
+A mod with a keyboard of its own - a code editor, a chat box, PICO-8's `stat(28)` and `stat(31)` - needs the keys
+themselves, not only the buttons of the Input record. They arrive as two of the client's own `mod_event` ids, which
+no server can send (§9.5): `-1` Key (`i32 keyCode, i32 flags`) and `-2` Text (UTF-8, at most 64 bytes). Layouts and
+key codes: `modding-sdk/ABI.md`, "Keys and text". No import was added, so a module that uses them still loads on an
+older client, where the events just never come.
+
+A mod that can read the keyboard could be a key logger, so three independent things have to agree:
+
+| Where | What it enforces |
+|---|---|
+| `ModLayer` (`game/modding/ModLayer.Devices.cs`) | Collects keys only while the mod captures them (`GameplayKeys` or `TextInput`), so a mod cannot listen in while the player plays with the same keys. Nothing is collected or delivered while the console, chat, a menu or the consent prompt is open, the game is not in play, or the window is not focused; asked at the press and again at delivery. Reserved keys are sorted out before the mod's part of the code. |
+| `ModKeyCode` / `ModKeyboard` | An allow-list. Escape, the console key, the function keys, Alt and the system key have no code, so there is no way to write an event about them. Text is checked character by character: no control, format or unassigned ones. |
+| `WasmModSandbox.DeliverClientEvent` | The last check, trusting neither of the above: the guest itself must hold the capture at that moment, and the payload must pass the allow-list. At most 32 events a frame, and one frame budget of guest time for all of them together. `Event`, the path server messages take, refuses every negative id. |
+
+`ModKeyboardFeed` pairs every press the mod heard of with a release, also when the release was dropped or happened
+behind the console. The consent prompt says that a mod can read keys and typed text while playing, for every mod,
+because capture is not a declared capability.
 
 ## 6. Guest-memory rules (the security-critical part)
 
@@ -577,7 +598,7 @@ Each is the conservative choice; each has a test.
    required one turns silence into a disconnect.
 9. **The server paces uploads** (512 KiB/s per client by default) so a download cannot crowd gameplay off
    the reliable channel, and serves each requested file once per offer.
-10. **Negative `mod_event` ids are the client's own** (console commands and the like); a server cannot
+10. **Negative `mod_event` ids are the client's own** (-1 key, -2 typed text: §5.1); a server cannot
     send one.
 11. **The whole module is re-hashed when it is loaded**, not only when it was stored.
 12. **Asset packs are mounted in a scope of their own, below everything else** (§9.8). The session opens
@@ -671,6 +692,10 @@ A set of packs mounts completely or not at all.
 | Non-consensual mods | Nothing parsed with `cl_allow_mods 0`; nothing requested or written before consent bound to the manifest hash | yes |
 | Consent prompt used to nag | Offer rate limit; one refusal covers the connection | yes |
 | Server floods the mod with messages | Client-side rate limit, bounded queue, four deliveries per frame | yes |
+| Mod reads what the player types elsewhere (chat, console, a password in a menu), or listens in during play | Keys and text only while the mod itself has taken the keyboard, never while the client uses it; checked in the host and again in the sandbox (§5.1) | Sandbox half: yes. The host's half is in `game/`, which the tests cannot see: not yet tried in a window |
+| Mod keeps the player from getting out | Escape, the console key, the function keys and Alt combinations are never captured or reported | The missing codes: yes. Host half: as above |
+| Server forges a key press | Negative event ids refused at the server, at the client and in the sandbox | yes |
+| Burst of key events eats the frame | 32 events and one frame budget for all of them per frame | yes |
 | Mod (or a forged client) floods the server | Size and rate limits at the client, again at the server; protocol violations disconnect | yes |
 | Client requests files to exhaust the server | Only the manifest's files, each once per offer, at a capped upload rate | yes |
 | Archive bomb inside an asset pack | Entry-count and expanded-size limits at mount time | Built (§9.8); tested with forged headers, bombs and 3,000 randomly damaged packs |

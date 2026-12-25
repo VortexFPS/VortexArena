@@ -39,6 +39,19 @@ public static class ModAbi
     public const int PcmChannels = 4;
     public const int MinPcmSampleRate = 8000;
     public const int MaxPcmSampleRate = 48000;
+
+    // mod_event ids below zero are the client's own events. A server cannot send one (ModOfferClient and
+    // ModOfferServer refuse it, and WasmModSandbox.Event does too); only DeliverClientEvent does.
+
+    /// <summary>A key went down or up while the mod has the keyboard: <c>i32</c> <see cref="ModKeyCode"/>, <c>i32</c> <see cref="ModKeyFlags"/>.</summary>
+    public const int ClientEventKey = -1;
+    /// <summary>Printable text typed while the mod has the keyboard: UTF-8, 1 to <see cref="MaxClientTextBytes"/> bytes.</summary>
+    public const int ClientEventText = -2;
+
+    public const int ClientKeyEventBytes = 8;
+    public const int MaxClientTextBytes = 64;
+    /// <summary>Client events one mod is given per rendered frame, both kinds together; the rest are dropped.</summary>
+    public const int MaxClientEventsPerFrame = 32;
 }
 
 /// <summary>Opcodes of the per-frame command buffer (see <see cref="ModCommandDecoder"/>).</summary>
@@ -69,8 +82,9 @@ public enum ModStateKind
 }
 
 /// <summary>
-/// Bits of <see cref="ModInputState.Buttons"/>. They name what the player means, never which key did it: a
-/// guest is not told about keys, so it cannot read what is typed. Escape has no bit and never will.
+/// Bits of <see cref="ModInputState.Buttons"/>. They name what the player means, never which key did it. A
+/// guest is told about keys only while it holds the keyboard (<see cref="ModInputCapture.Keyboard"/>). Escape
+/// has no bit and never will.
 /// </summary>
 [Flags]
 public enum ModInputButtons
@@ -122,7 +136,14 @@ public enum ModInputCapture
     GameplayKeys = 1 << 0,
     /// <summary>Mouse movement, buttons and wheel drive the mod's cursor instead of the view and the weapon.</summary>
     MouseCursor = 1 << 1,
-    All = GameplayKeys | MouseCursor,
+    /// <summary>
+    /// The mod reads typed text. It takes key presses exactly as <see cref="GameplayKeys"/> does, so that
+    /// nothing typed for the mod also plays the game, and nothing is reported that the mod did not take.
+    /// </summary>
+    TextInput = 1 << 2,
+    /// <summary>Either of these takes the keyboard, and with it come the key and text events.</summary>
+    Keyboard = GameplayKeys | TextInput,
+    All = GameplayKeys | MouseCursor | TextInput,
 }
 
 public enum ModLogLevel

@@ -733,9 +733,94 @@ public sealed class NavDistanceField
         return bestSpanIdx >= 0;
     }
 
-    private bool TryResolveStartSpan(Vector3 origin, int cx, int cy,
-        out int startIdx, out Vector3 startPos, out float rawDistHere)
+    /// <summary>
+    /// Wave 10 F1a: when an airborne bot is &gt; <see cref="BotNavigation.JumpStepHeight"/> above the floor
+    /// (jump arc or jump-pad flight) and same-layer start + 3x3 pocket recovery both fail, trace straight down
+    /// with the standing player hull (<see cref="SpawnSystem.PlayerMins"/>/<see cref="SpawnSystem.PlayerMaxs"/>)
+    /// to locate the hull-verified unobstructed landing floor directly below <paramref name="origin"/>.
+    /// Rejects intervening solid upper decks (trace stops at upper deck), steep slopes (&lt; 0.7 normal Z),
+    /// void/sky drops, and lava/slime/harmful surfaces. Used ONLY for airborne corridor/ribbon guidance.
+    /// </summary>
+    private bool TryResolveAirborneLandingSpan(Vector3 origin, int cx, int cy,
+        out int startIdx, out Vector3 startPos, out float distHere)
     {
+        startIdx = -1;
+        startPos = origin;
+        distHere = Unreachable;
+
+        if (Api.Services is not null)
+        {
+            Vector3 mins = SpawnSystem.PlayerMins;
+            Vector3 maxs = SpawnSystem.PlayerMaxs;
+            Vector3 downEnd = new(origin.X, origin.Y, origin.Z - 2048f);
+            TraceResult tr = Api.Trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+            if (tr.StartSolid || tr.AllSolid || tr.Fraction >= 1f || tr.PlaneNormal.Z < 0.7f)
+                return false;
+            if ((tr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            Vector3 landingPos = tr.EndPos;
+            int pcFeet = Api.Trace.PointContents(new Vector3(landingPos.X, landingPos.Y, landingPos.Z + mins.Z + 4f));
+            int pcBody = Api.Trace.PointContents(landingPos);
+            if (((pcFeet | pcBody) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            int directIdx = SpanIndexUnder(cx, cy, landingPos.Z, enforceSameLayer: true);
+            if (directIdx >= 0 && _dist[directIdx] < Unreachable)
+            {
+                FloorSpan sp = _field.SpanAt(directIdx);
+                if (sp.Has(NavContent.Standable) && !sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+                {
+                    startIdx = directIdx;
+                    startPos = landingPos;
+                    distHere = _dist[directIdx];
+                    return true;
+                }
+            }
+
+            if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(landingPos, cx, cy, out int nearIdx))
+            {
+                startIdx = nearIdx;
+                startPos = new Vector3(_index.FlatWorldX[nearIdx], _index.FlatWorldY[nearIdx],
+                    _index.FlatFloorZ[nearIdx] + OriginAboveFloor);
+                distHere = _dist[nearIdx];
+                return true;
+            }
+            return false;
+        }
+
+        // Geometry-only fallback when Api.Services is null: inspect ONLY the highest baked span directly
+        // below origin.Z so an unreachable intervening upper deck still blocks lower-floor leakage.
+        int topIdx = SpanIndexUnder(cx, cy, origin.Z, enforceSameLayer: false);
+        if (topIdx < 0)
+            return false;
+        FloorSpan topSpan = _field.SpanAt(topIdx);
+        if (!topSpan.Has(NavContent.Standable) || topSpan.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+            return false;
+
+        Vector3 topPos = new(origin.X, origin.Y, _index.FlatFloorZ[topIdx] + OriginAboveFloor);
+        if (_dist[topIdx] < Unreachable)
+        {
+            startIdx = topIdx;
+            startPos = topPos;
+            distHere = _dist[topIdx];
+            return true;
+        }
+        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(topPos, cx, cy, out int fallbackNearIdx))
+        {
+            startIdx = fallbackNearIdx;
+            startPos = new Vector3(_index.FlatWorldX[fallbackNearIdx], _index.FlatWorldY[fallbackNearIdx],
+                _index.FlatFloorZ[fallbackNearIdx] + OriginAboveFloor);
+            distHere = _dist[fallbackNearIdx];
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryResolveStartSpan(Vector3 origin, int cx, int cy, bool isAirborne,
+        out int startIdx, out Vector3 startPos, out float rawDistHere, out bool airborneResolved)
+    {
+        airborneResolved = false;
         int rawIdx = SpanIndexUnder(cx, cy, origin.Z, enforceSameLayer: true);
         rawDistHere = rawIdx < 0 ? Unreachable : _dist[rawIdx];
         if (rawIdx >= 0 && rawDistHere < Unreachable)
@@ -747,17 +832,35 @@ public sealed class NavDistanceField
 
         startIdx = -1;
         startPos = origin;
-        if (!PocketTolerantReach)
-            return false;
-
-        if (TryFindNearbyReachableSameLayerSpan(origin, cx, cy, out int nearIdx))
+        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(origin, cx, cy, out int nearIdx))
         {
             startIdx = nearIdx;
             startPos = new Vector3(_index.FlatWorldX[nearIdx], _index.FlatWorldY[nearIdx],
                 _index.FlatFloorZ[nearIdx] + OriginAboveFloor);
             return true;
         }
+
+        if (isAirborne && TryResolveAirborneLandingSpan(origin, cx, cy, out int landIdx, out Vector3 landPos, out float landDist))
+        {
+            startIdx = landIdx;
+            startPos = landPos;
+            rawDistHere = landDist;
+            airborneResolved = true;
+            return true;
+        }
         return false;
+    }
+
+    private static float InitialWalkTravel(Vector3 origin, Vector3 startPos, bool airborneResolved)
+    {
+        if (startPos == origin) return 0f;
+        if (airborneResolved)
+        {
+            float dx = startPos.X - origin.X;
+            float dy = startPos.Y - origin.Y;
+            return MathF.Sqrt(dx * dx + dy * dy);
+        }
+        return (startPos - origin).Length();
     }
 
     /// <summary>
@@ -768,7 +871,8 @@ public sealed class NavDistanceField
     public Vector3 PointAlongRoute(Vector3 from, float lookahead)
     {
         if (!_field.TryCell(from, out int cx, out int cy)) return from;
-        if (!TryResolveStartSpan(from, cx, cy, out int curIdx, out Vector3 startPos, out _)) return from;
+        if (!TryResolveStartSpan(from, cx, cy, isAirborne: false, out int curIdx, out Vector3 startPos, out _, out _))
+            return from;
 
         float initTravel = startPos == from ? 0f : (startPos - from).Length();
         if (initTravel >= lookahead) return startPos;
@@ -780,10 +884,13 @@ public sealed class NavDistanceField
     /// <paramref name="origin"/>, shares the initial walk prefix between the first ribbon sample and
     /// <paramref name="corridorNear"/>, and chains subsequent hops directly from cached span indices
     /// with exact multi-span equivalence to repeated <see cref="PointAlongRoute"/> calls.
+    /// When <paramref name="isAirborne"/> is true, falls back to hull-verified unobstructed landing-floor
+    /// guidance if same-layer and 3x3 pocket resolution both fail.
     /// </summary>
     public void SampleCorridorAndRibbon(Vector3 origin, float corridorDist, float ribbonSpacing,
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
-        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere)
+        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
+        bool isAirborne = false)
     {
         if (!_field.TryCell(origin, out int cx, out int cy))
         {
@@ -796,7 +903,8 @@ public sealed class NavDistanceField
             return;
         }
 
-        if (!TryResolveStartSpan(origin, cx, cy, out int startIdx, out Vector3 startPos, out float rawDistHere))
+        if (!TryResolveStartSpan(origin, cx, cy, isAirborne, out int startIdx, out Vector3 startPos,
+                out float rawDistHere, out bool airborneResolved))
         {
             distanceHere = rawDistHere;
             corridorNear = origin;
@@ -816,7 +924,7 @@ public sealed class NavDistanceField
         int[] nextSpan = _nextSpan;
 
         float maxWalk = MathF.Max(corridorDist, ribbonSpacing);
-        float travelled = startPos == origin ? 0f : (startPos - origin).Length();
+        float travelled = InitialWalkTravel(origin, startPos, airborneResolved);
         Vector3 cur = startPos;
         int curIdx = startIdx;
         int steps = 0;
@@ -900,21 +1008,23 @@ public sealed class NavDistanceField
     public void SampleCompositeCorridorAndRibbon(Vector3 origin, NavDistanceField? nextRoute,
         float corridorDist, float ribbonSpacing,
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
-        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere)
+        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
+        bool isAirborne = false)
         => SampleCompositeCorridorAndRibbon(origin, nextRoute, corridorDist, ribbonSpacing,
             CompositeTransitionRadius, ribbonPoints, ribbonHazards,
-            out corridorNear, out corridorFar, out distanceHere);
+            out corridorNear, out corridorFar, out distanceHere, isAirborne);
 
-    /// <inheritdoc cref="SampleCompositeCorridorAndRibbon(Vector3, NavDistanceField?, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float)"/>
+    /// <inheritdoc cref="SampleCompositeCorridorAndRibbon(Vector3, NavDistanceField?, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float, bool)"/>
     public void SampleCompositeCorridorAndRibbon(Vector3 origin, NavDistanceField? nextRoute,
         float corridorDist, float ribbonSpacing, float transitionRadius,
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
-        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere)
+        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
+        bool isAirborne = false)
     {
         if (nextRoute is null)
         {
             SampleCorridorAndRibbon(origin, corridorDist, ribbonSpacing, ribbonPoints, ribbonHazards,
-                out corridorNear, out corridorFar, out distanceHere);
+                out corridorNear, out corridorFar, out distanceHere, isAirborne);
             return;
         }
 
@@ -929,7 +1039,8 @@ public sealed class NavDistanceField
             return;
         }
 
-        if (!TryResolveStartSpan(origin, cx, cy, out int startIdx, out Vector3 startPos, out float rawDistHere))
+        if (!TryResolveStartSpan(origin, cx, cy, isAirborne, out int startIdx, out Vector3 startPos,
+                out float rawDistHere, out bool airborneResolved))
         {
             distanceHere = rawDistHere;
             corridorNear = origin;
@@ -946,7 +1057,7 @@ public sealed class NavDistanceField
         bool switched = false;
         int curIdx = startIdx;
         Vector3 cur = startPos;
-        float travelled = startPos == origin ? 0f : (startPos - origin).Length();
+        float travelled = InitialWalkTravel(origin, startPos, airborneResolved);
 
         bool gotNear = travelled >= corridorDist;
         bool gotFar = travelled >= corridorDist * 2f;
@@ -1150,7 +1261,8 @@ public sealed class NavDistanceField
     /// Fused route-ribbon sampler for callers that did not precompute the ribbon alongside the corridor
     /// (e.g. live match play). Resolves <c>TryCell</c>/<c>SpanIndexUnder</c> once at <paramref name="origin"/>.
     /// </summary>
-    public void SampleRouteRibbon(Vector3 origin, float spacing, Span<Vector3> ribbonPoints, Span<float> ribbonHazards)
+    public void SampleRouteRibbon(Vector3 origin, float spacing, Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
+        bool isAirborne = false)
     {
         if (ribbonPoints.Length == 0) return;
         if (!_field.TryCell(origin, out int cx, out int cy))
@@ -1160,7 +1272,7 @@ public sealed class NavDistanceField
             ribbonHazards.Fill(h0);
             return;
         }
-        if (!TryResolveStartSpan(origin, cx, cy, out int curIdx, out Vector3 startPos, out _))
+        if (!TryResolveStartSpan(origin, cx, cy, isAirborne, out int curIdx, out Vector3 startPos, out _, out bool airborneResolved))
         {
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
             ribbonPoints.Fill(origin);
@@ -1169,7 +1281,7 @@ public sealed class NavDistanceField
         }
 
         Vector3 rp = startPos;
-        float firstRemaining = startPos == origin ? spacing : MathF.Max(0f, spacing - (startPos - origin).Length());
+        float firstRemaining = MathF.Max(0f, spacing - InitialWalkTravel(origin, startPos, airborneResolved));
         for (int i = 0; i < ribbonPoints.Length; i++)
         {
             if (i > 0)

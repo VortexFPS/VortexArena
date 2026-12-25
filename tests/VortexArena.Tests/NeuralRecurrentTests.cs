@@ -3770,4 +3770,575 @@ public sealed class NeuralRecurrentTests
         Assert.InRange(bestTimeoutAfterDwell, 12f, 16.5f);
         Assert.InRange(bestDeathAfterDwell, 4f, 8.5f);
     }
+
+    // =============================================================================================
+    // Wave 10 Astra Extra C# upgrade regression tests (F1a, F1b, F2, F3, F4)
+    // =============================================================================================
+
+    [Fact]
+    public void Wave10F1a_AirborneHullVerifiedLandingGuidance_StrictUpperDeckAndStaticUnchanged()
+    {
+        var col = new CollisionWorld();
+        // Main reachable lower floor: X in [-128, 384], Y in [-128, 128], Z = 0.
+        col.AddBrush(Brush.FromBox(new Vector3(-128f, -128f, -64f), new Vector3(384f, 128f, 0f), SuperContents.Solid));
+        // Isolated unreachable solid upper deck directly above lower floor at X in [-64, 64], Y in [-64, 64],
+        // Z in [484, 500] (> 400 qu above Z=0 so Dijkstra has no drop-down edge to the lower floor).
+        col.AddBrush(Brush.FromBox(new Vector3(-64f, -64f, 484f), new Vector3(64f, 64f, 500f), SuperContents.Solid));
+        // Lava basin on -X side at X in [-320, -128], Y in [-128, 128] (solid bottom Z=0 covered by lava Z in [0, 32]).
+        col.AddBrush(Brush.FromBox(new Vector3(-320f, -128f, -64f), new Vector3(-128f, 128f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(-320f, -128f, 0f), new Vector3(-128f, 128f, 32f), SuperContents.Lava));
+        // Open void beyond X > 384 (no floor brush).
+        col.BuildGrid();
+
+        var world = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(128f, 0f, 24f)),
+        }) { MapName = "w10_f1a_airborne" };
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: cv => { cv.Set("g_warmup", "0"); cv.Set("g_start_delay", "0"); });
+            NavField field = NavFieldBaker.Bake(col, "w10_f1a_airborne", 1UL, Array.Empty<Entity>());
+            Vector3 goal = new(320f, 0f, 24f);
+            NavDistanceField dist = NavDistanceField.Build(field, goal);
+
+            var rib = new Vector3[NeuralObservation.RouteSamples];
+            var haz = new float[NeuralObservation.RouteSamples];
+
+            // 1. Airborne directly above unobstructed reachable floor (160 qu above Z=24 -> Z=184):
+            //    - Grounded (isAirborne=false), IsReachable, DistanceAt, and static PointAlongRoute MUST STILL reject!
+            //    - Airborne (isAirborne=true) MUST resolve the hull-verified lower floor and guide full corridor + ribbon!
+            Vector3 airborneOpen = new(128f, 0f, 184f);
+            Assert.False(dist.IsReachable(airborneOpen));
+            Assert.True(dist.DistanceAt(airborneOpen) >= NavDistanceField.Unreachable);
+            Assert.Equal(airborneOpen, dist.PointAlongRoute(airborneOpen, 320f));
+
+            dist.SampleCorridorAndRibbon(airborneOpen, 320f, NeuralObservation.RouteSpacing,
+                rib, haz, out Vector3 nearGnd, out _, out float dGnd, isAirborne: false);
+            Assert.True(dGnd >= NavDistanceField.Unreachable);
+            Assert.Equal(airborneOpen, nearGnd);
+
+            dist.SampleCorridorAndRibbon(airborneOpen, 320f, NeuralObservation.RouteSpacing,
+                rib, haz, out Vector3 nearAir, out Vector3 farAir, out float dAir, isAirborne: true);
+            Assert.True(dAir < NavDistanceField.Unreachable, "airborne over unobstructed floor should resolve finite distance");
+            Assert.True(nearAir.X > 256f, $"airborne corridor should walk along lower route toward X=320, got {nearAir}");
+            Assert.True(farAir.X >= nearAir.X);
+            Assert.True(rib[0].X > 220f, $"airborne ribbon[0] should advance ~200 qu horizontally (not eaten by vertical drop), got {rib[0]}");
+
+            // Composite overload with nextRoute must also propagate isAirborne=true cleanly.
+            NavDistanceField nextLeg = NavDistanceField.Build(field, new Vector3(320f, 96f, 24f));
+            dist.SampleCompositeCorridorAndRibbon(airborneOpen, nextLeg, 320f, NeuralObservation.RouteSpacing,
+                rib, haz, out Vector3 compNear, out _, out float dComp, isAirborne: true);
+            Assert.True(dComp < NavDistanceField.Unreachable);
+            Assert.True(compNear.X > 256f);
+
+            // 2. Standing ON or jumping ABOVE an isolated unreachable solid upper deck directly above reachable lower floor:
+            //    Downward hull trace stops at the upper deck -> MUST NEVER leak through to lower floor!
+            Vector3 onUpperDeck = new(0f, 0f, 524f);
+            Assert.False(dist.IsReachable(onUpperDeck));
+            Assert.Equal(onUpperDeck, dist.PointAlongRoute(onUpperDeck, 320f));
+            dist.SampleCorridorAndRibbon(onUpperDeck, 320f, NeuralObservation.RouteSpacing,
+                rib, haz, out Vector3 nearUpperGnd, out _, out float dUpperGnd, isAirborne: false);
+            Assert.True(dUpperGnd >= NavDistanceField.Unreachable);
+            Assert.Equal(onUpperDeck, nearUpperGnd);
+
+            Vector3 aboveUpperDeck = new(0f, 0f, 580f);
+            dist.SampleCorridorAndRibbon(aboveUpperDeck, 320f, NeuralObservation.RouteSpacing,
+                rib, haz, out Vector3 nearUpperAir, out _, out float dUpperAir, isAirborne: true);
+            Assert.True(dUpperAir >= NavDistanceField.Unreachable,
+                "airborne trace above solid unreachable upper deck MUST stop at upper deck and reject!");
+            Assert.Equal(aboveUpperDeck, nearUpperAir);
+
+            // 3. Airborne over lava basin -> MUST reject lava landing!
+            Vector3 aboveLava = new(-224f, 0f, 184f);
+            dist.SampleCorridorAndRibbon(aboveLava, 320f, NeuralObservation.RouteSpacing,
+                rib, haz, out Vector3 nearLava, out _, out float dLava, isAirborne: true);
+            Assert.True(dLava >= NavDistanceField.Unreachable, "airborne trace over lava MUST reject!");
+            Assert.Equal(aboveLava, nearLava);
+
+            // 4. Airborne over open void -> MUST reject!
+            Vector3 aboveVoid = new(448f, 0f, 184f);
+            dist.SampleCorridorAndRibbon(aboveVoid, 320f, NeuralObservation.RouteSpacing,
+                rib, haz, out Vector3 nearVoid, out _, out float dVoid, isAirborne: true);
+            Assert.True(dVoid >= NavDistanceField.Unreachable, "airborne trace over open void MUST reject!");
+            Assert.Equal(aboveVoid, nearVoid);
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave10F1b_BrakingDistanceHazardLookahead_And_SafeJumpPadFlightExemption()
+    {
+        var col = new CollisionWorld();
+        // Long runway X in [-256, 384], Y in [-128, 128], Z = 0, then open void X in (384, 512), then landing island X in [512, 704].
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -128f, -64f), new Vector3(384f, 128f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(512f, -128f, -64f), new Vector3(704f, 128f, 0f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var world = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+        }) { MapName = "w10_f1b_hazard" };
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: cv => { cv.Set("g_warmup", "0"); cv.Set("g_start_delay", "0"); });
+
+            // Author a real trigger_push -> target_position jump pad bridging the void gap to X=580!
+            Entity padDest = Api.Entities.Spawn();
+            padDest.ClassName = "target_position";
+            padDest.TargetName = "pad_exit_1";
+            padDest.Origin = new Vector3(580f, 0f, 24f);
+
+            Entity pad = Api.Entities.Spawn();
+            pad.ClassName = "trigger_push";
+            pad.Target = "pad_exit_1";
+            pad.Enemy = padDest;
+            pad.Height = 160f;
+            pad.Origin = new Vector3(240f, 0f, 16f);
+            pad.Mins = new Vector3(-32f, -32f, -16f);
+            pad.Maxs = new Vector3(32f, 32f, 32f);
+            pad.AbsMin = pad.Origin + pad.Mins;
+            pad.AbsMax = pad.Origin + pad.Maxs;
+
+            NavField field = NavFieldBaker.Bake(col, "w10_f1b_hazard", 1UL, world.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+
+            Player bot = world.Clients.ClientConnect(isBot: true, netName: "f1b_bot").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+
+            // 1. Braking-distance lookahead at X=80 (304 qu before void edge at X=384):
+            //    - At vXY=320 qu/s, maxLookahead=176 qu (reaches X=256, still solid) -> urgency=0.
+            //    - At vXY=700 qu/s, brakingDist=377 qu (reaches X=457, over void!) -> urgency >= 0.45!
+            bot.Origin = new Vector3(80f, 0f, 24f);
+            bot.Flags |= EntFlags.OnGround;
+            bot.JumpPadCount = 0;
+            bot.Velocity = new Vector3(320f, 0f, 0f);
+            BotBrain.SampleLiveDanger(bot, field, features, Vector3.UnitX, world.Time,
+                out _, out float slowUrg, out _);
+            Assert.Equal(0f, slowUrg, 4);
+
+            bot.Velocity = new Vector3(700f, 0f, 0f);
+            BotBrain.SampleLiveDanger(bot, field, features, Vector3.UnitX, world.Time,
+                out Vector3 fastDir, out float fastUrg, out float fastTti);
+            Assert.True(fastUrg >= 0.45f, $"expected braking-distance void warning at 700 qu/s, got urg={fastUrg:F3}");
+            Assert.True(fastTti > 0f && fastTti <= 0.65f);
+            Assert.True(fastDir.X < 0f || MathF.Abs(fastDir.Y) > 0.5f);
+
+            // 2. Safe jump-pad flight exemption: airborne mid-arc over the void gap toward pad's safe Exit!
+            float launchTime = world.Time + 2.0f;
+            float flightNow = launchTime + 0.30f;
+            bot.Flags &= ~EntFlags.OnGround;
+            bot.JumpPadCount = 1;
+            bot.JumpPadsUsed = new Entity?[] { pad, null, null, null };
+            bot.LastTeleportTime = launchTime;
+            bot.LastTeleportOrigin = pad.Origin;
+            bot.LastGroundTime = launchTime - 0.05f;
+            bot.Origin = new Vector3(340f, 0f, 120f);
+            bot.Velocity = new Vector3(450f, 0f, 80f); // heading straight toward padDest at (580, 0, 24)
+
+            Assert.True(BotBrain.IsInSafeJumpPadFlight(bot, field, features, flightNow));
+            BotBrain.SampleLiveDanger(bot, field, features, Vector3.UnitX, flightNow,
+                out _, out float padFlightUrg, out _);
+            Assert.Equal(0f, padFlightUrg, 4);
+
+            // 3. After landing (OnGround=true, LastGroundTime updated), EVEN THOUGH JumpPadCount is STILL 1,
+            //    the projected landing hazard probe MUST NOT stay disabled!
+            float afterLandNow = launchTime + 3.0f;
+            bot.Flags |= EntFlags.OnGround;
+            bot.LastGroundTime = afterLandNow;
+            bot.Origin = new Vector3(80f, 0f, 24f);
+            bot.Velocity = new Vector3(700f, 0f, 0f);
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, afterLandNow));
+            BotBrain.SampleLiveDanger(bot, field, features, Vector3.UnitX, afterLandNow,
+                out _, out float postLandUrg, out _);
+            Assert.True(postLandUrg >= 0.45f,
+                $"grounded bot after earlier jump-pad ride (JumpPadCount=1) MUST still get void warning, got {postLandUrg:F3}");
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave10F2_JumpPadCountTransitionFix_And_BlockedEdgeBacktrackRecovery()
+    {
+        // Part A + B: JumpPadCount transition invalidation + wide-loop >=128 no-progress backtrack recovery
+        //             with blocked-heading memory and overhead OverlapsHurtBox safety.
+        {
+            var col = new CollisionWorld();
+            // Open room behind (-384..64, -192..192) + narrow dead-end alcove pointing +X (64..144, -64..64)
+            // sealed by a wall at X in [144, 168], with a reachable room beyond X > 168 so goal sits +X.
+            col.AddBrush(Brush.FromBox(new Vector3(-384f, -192f, -64f), new Vector3(144f, 192f, 0f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(144f, -192f, 0f), new Vector3(168f, 192f, 160f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(168f, -192f, -64f), new Vector3(384f, 192f, 0f), SuperContents.Solid));
+            col.BuildGrid();
+
+            var world = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(64f, 0f, 24f)),
+            }) { MapName = "w10_f2_backtrack" };
+            try
+            {
+                world.Boot("dm", applyStartupOverrides: cv => { cv.Set("g_warmup", "0"); cv.Set("g_start_delay", "0"); });
+
+                // Overhead trigger_hurt on +Y branch (Z in [42, 58] -> missed by point probes at Z=24, caught by OverlapsHurtBox!).
+                Entity overheadHurt = Api.Entities.Spawn();
+                overheadHurt.ClassName = "trigger_hurt";
+                overheadHurt.Origin = new Vector3(64f, 112f, 50f);
+                overheadHurt.Mins = new Vector3(-64f, -64f, -8f);
+                overheadHurt.Maxs = new Vector3(64f, 64f, 8f);
+                overheadHurt.AbsMin = overheadHurt.Origin + overheadHurt.Mins;
+                overheadHurt.AbsMax = overheadHurt.Origin + overheadHurt.Maxs;
+                overheadHurt.Dmg = 100f;
+
+                NavField field = NavFieldBaker.Bake(col, "w10_f2_backtrack", 1UL, world.Services.EntityTable.All);
+                var features = new MapFeatures();
+                features.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+
+                Vector3 realGoal = new(300f, 0f, 24f);
+                NavDistanceField route = NavDistanceField.Build(field, realGoal);
+
+                Player bot = world.Clients.ClientConnect(isBot: true, netName: "f2_w10_bot").Player;
+                bot.Mins = SpawnSystem.PlayerMins;
+                bot.Maxs = SpawnSystem.PlayerMaxs;
+                bot.Flags |= EntFlags.OnGround;
+
+                // --- Part A: JumpPadCount transition fix ---
+                var detour = new NeuralStagnantDetour();
+                bot.Origin = new Vector3(0f, 0f, 24f);
+                bot.JumpPadCount = 0;
+                detour.Reset(bot.Origin, float.MaxValue, bot.LastTeleportTime, bot.JumpPadCount);
+
+                bool armedBeforePad = false;
+                for (int s = 0; s < NeuralStagnantDetour.StagnantThreshold + 5 && !armedBeforePad; s++)
+                    armedBeforePad = detour.Update(bot, field, route, realGoal, true, out _, features);
+                Assert.True(armedBeforePad && detour.IsActive);
+
+                // Transition 0 -> 1 (actual pad launch): MUST immediately clear active detour!
+                bot.JumpPadCount = 1;
+                Assert.False(detour.Update(bot, field, route, realGoal, true, out _, features));
+                Assert.False(detour.IsActive);
+
+                // Steady JumpPadCount == 1 after landing: detour MUST work again!
+                bool armedAfterPad = false;
+                for (int s = 0; s < NeuralStagnantDetour.StagnantThreshold + NeuralStagnantDetour.DetourCooldownSteps + 5 && !armedAfterPad; s++)
+                    armedAfterPad = detour.Update(bot, field, route, realGoal, true, out _, features);
+                Assert.True(armedAfterPad && detour.IsActive,
+                    "detour MUST re-arm normally while JumpPadCount stays steady at 1 after landing!");
+
+                // Second transition 1 -> 2: MUST immediately clear active detour again!
+                bot.JumpPadCount = 2;
+                Assert.False(detour.Update(bot, field, route, realGoal, true, out _, features));
+                Assert.False(detour.IsActive);
+
+                // --- Part B: Wide pacing loop (> StagnantRadius=32 qu) triggers Tier-2 backtrack at >= 128 no-progress decisions ---
+                var loopDetour = new NeuralStagnantDetour();
+                bot.JumpPadCount = 0;
+                bot.Origin = new Vector3(64f, 0f, 24f);
+                loopDetour.Reset(bot.Origin, float.MaxValue, bot.LastTeleportTime, bot.JumpPadCount);
+
+                bool triggeredBacktrack = false;
+                Vector3 backtrackPt = Vector3.Zero;
+                for (int s = 0; s < NeuralStagnantDetour.NoProgressBacktrackThreshold + 10; s++)
+                {
+                    // Pace back and forth 48 qu every 20 steps (> StagnantRadius=32 qu) so Tier-1 StagnantCount
+                    // NEVER reaches 68, proving Tier-2 NoProgressBacktrackThreshold=128 catches corridor loops!
+                    float xPos = ((s / 20) & 1) == 0 ? 64f : 16f;
+                    bot.Origin = new Vector3(xPos, 0f, 24f);
+                    if (loopDetour.Update(bot, field, route, realGoal, true, out Vector3 pt, features))
+                    {
+                        triggeredBacktrack = loopDetour.IsBacktrackActive;
+                        backtrackPt = pt;
+                        break;
+                    }
+                    Assert.True(loopDetour.StagnantDecisions < NeuralStagnantDetour.StagnantThreshold);
+                }
+
+                Assert.True(triggeredBacktrack, "expected Tier-2 blocked-edge backtrack detour at >= 128 no-progress decisions");
+                Assert.True(loopDetour.BlockedEntryCount >= 1, "expected failing corridor edge to be recorded in blocked ring");
+                Assert.True(backtrackPt.X < bot.Origin.X,
+                    $"expected backtrack waypoint to pull out away from blocked +X wall, got {backtrackPt} from {bot.Origin}");
+                Assert.False(features.SweptHullOverlapsHurt(bot.Origin, backtrackPt, bot.Mins, bot.Maxs),
+                    "backtrack waypoint MUST avoid overhead trigger_hurt via OverlapsHurtBox");
+                Assert.True(NeuralStagnantDetour.IsHullAndFloorSafe(bot, bot.Origin, backtrackPt, bot.Mins, bot.Maxs, field, features));
+
+                // Also verify a bot actively covering > LoopConfinementRadius across the open room (e.g. climbing
+                // back after a drop) does NOT falsely trigger Tier-2 backtrack while making broad movement.
+                var movingDetour = new NeuralStagnantDetour();
+                bot.Origin = new Vector3(-300f, 0f, 24f);
+                movingDetour.Reset(bot.Origin, 200f, bot.LastTeleportTime, bot.JumpPadCount);
+                for (int s = 0; s < NeuralStagnantDetour.NoProgressBacktrackThreshold + 20; s++)
+                {
+                    float phase = (s % 40) / 40f;
+                    float x = phase < 0.5f ? (-300f + phase * 2f * 360f) : (60f - (phase - 0.5f) * 2f * 360f);
+                    bot.Origin = new Vector3(x, 0f, 24f);
+                    movingDetour.Update(bot, field, route, realGoal, true, out _, features);
+                    Assert.False(movingDetour.IsBacktrackActive,
+                        "Tier-2 backtrack MUST NOT fire on a bot traversing > LoopConfinementRadius every 20 steps");
+                }
+            }
+            finally
+            {
+                world.Shutdown();
+            }
+        }
+
+        // Part C: S12 inner Dwell NEVER activates stagnant detour; S12 Release DOES allow it without rebasing!
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        TrainingEnv.ExtraCvars["bot_neural_s12_ramp"] = "0";
+        try
+        {
+            var cfg = new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 400,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 10021,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                BenchMode = true,
+                TraceFan = false,
+            };
+            var env = new TrainingEnv(cfg);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var neutral = new float[ActionEncoding.Size];
+            env.Reset(obs);
+
+            Player p = env.AgentPlayer(0);
+            Vector3 stopTarget = env.AgentTarget(0);
+            void Pin(Vector3 pos)
+            {
+                p.Origin = pos;
+                p.OldOrigin = pos;
+                p.Velocity = Vector3.Zero;
+                p.Flags |= EntFlags.OnGround;
+                env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+            }
+
+            // Hold calmly inside S12 StopTarget until Dwell completes -> detour MUST stay false throughout Dwell!
+            bool enteredDwell = false;
+            for (int s = 0; s < 100 && env.AgentHoldPhase(0) != TrainingEnv.HoldPhase.Release; s++)
+            {
+                Pin(stopTarget);
+                env.Step(neutral, obs, rew, dones, trunc);
+                if (env.AgentHoldPhase(0) == TrainingEnv.HoldPhase.Dwell)
+                {
+                    enteredDwell = true;
+                    Assert.False(env.AgentDetourActive(0), "stagnant detour MUST NEVER activate during S12 inner Dwell!");
+                }
+            }
+            Assert.True(enteredDwell);
+            Assert.Equal(TrainingEnv.HoldPhase.Release, env.AgentHoldPhase(0));
+
+            // Now pin stagnant during S12 Release -> detour SHOULD activate without overwriting ReleaseTarget or rebasing BestPotential!
+            Vector3 releaseTarget = env.AgentTarget(0);
+            float bestBefore = env.AgentBestPotential(0);
+            bool sawReleaseDetour = false;
+            for (int s = 0; s < NeuralStagnantDetour.StagnantThreshold + 12; s++)
+            {
+                Pin(stopTarget);
+                env.Step(neutral, obs, rew, dones, trunc);
+                if (env.AgentDetourActive(0))
+                {
+                    sawReleaseDetour = true;
+                    break;
+                }
+            }
+            Assert.True(sawReleaseDetour, "expected stagnant detour to activate during S12 Release when stalled");
+            Assert.Equal(releaseTarget, env.AgentTarget(0));
+            Assert.True(env.AgentBestPotential(0) <= bestBefore + 1e-3f);
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_s12_ramp");
+        }
+    }
+
+    [Fact]
+    public void Wave10F3_GuardedRecenterMultiDistanceFallback_TightGeometryZeroHurt()
+    {
+        var col = new CollisionWorld();
+        // Flat corridor floor X in [-128, 192], Y in [-128, 128], Z = 0.
+        col.AddBrush(Brush.FromBox(new Vector3(-128f, -128f, -64f), new Vector3(192f, 128f, 0f), SuperContents.Solid));
+        // Tight corner pillar at X in [0, 32], Y in [-24, 24] blocking a full 64-qu sweep from X=100 toward -X
+        // (bot hull min X = -16 -> hits pillar at X=32 when center reaches X=48, i.e. 52 qu from X=100!).
+        col.AddBrush(Brush.FromBox(new Vector3(0f, -24f, 0f), new Vector3(32f, 24f, 128f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var world = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(100f, 0f, 24f)),
+        }) { MapName = "w10_f3_recenter" };
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: cv => { cv.Set("g_warmup", "0"); cv.Set("g_start_delay", "0"); });
+
+            // Overhead trigger_hurt on +Y branch starting at Y=46 (Z in [42, 58] -> caught by OverlapsHurtBox 1-qu DP expansion!).
+            Entity hurtY = Api.Entities.Spawn();
+            hurtY.ClassName = "trigger_hurt";
+            hurtY.Origin = new Vector3(100f, 62f, 50f);
+            hurtY.Mins = new Vector3(-32f, -16f, -8f);
+            hurtY.Maxs = new Vector3(32f, 16f, 8f);
+            hurtY.AbsMin = hurtY.Origin + hurtY.Mins;
+            hurtY.AbsMax = hurtY.Origin + hurtY.Maxs;
+            hurtY.Dmg = 100f;
+
+            NavField field = NavFieldBaker.Bake(col, "w10_f3_recenter", 1UL, world.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+
+            Player bot = world.Clients.ClientConnect(isBot: true, netName: "f3_w10_bot").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+
+            // 1. At X=100 probing -X toward pillar at X=32 (52 qu clear):
+            //    64 qu fails, multi-distance fallback MUST succeed at 32 qu!
+            bot.Origin = new Vector3(100f, 0f, 24f);
+            Assert.False(BotBrain.IsSafeRecenterStep(bot, -Vector3.UnitX, 64f, field, features));
+            Assert.True(BotBrain.TryFindSafeRecenterProbeDistance(bot, -Vector3.UnitX, 100f, field, features, out float d32));
+            Assert.Equal(32f, d32, 3);
+
+            // 2. Closer at X=76 probing -X toward pillar at X=32 (28 qu clear):
+            //    64 qu fails, 32 qu fails, multi-distance fallback MUST succeed at 16 qu!
+            bot.Origin = new Vector3(76f, 0f, 24f);
+            Assert.False(BotBrain.IsSafeRecenterStep(bot, -Vector3.UnitX, 64f, field, features));
+            Assert.False(BotBrain.IsSafeRecenterStep(bot, -Vector3.UnitX, 32f, field, features));
+            Assert.True(BotBrain.TryFindSafeRecenterProbeDistance(bot, -Vector3.UnitX, 76f, field, features, out float d16));
+            Assert.Equal(16f, d16, 3);
+
+            // 3. Toward overhead trigger_hurt at Y in [46, 78]:
+            //    Bot at Y=16 has hull maxY=32, 16-qu step reaches Y=32 (hull maxY=48 -> overlaps hurtY [46,78]!).
+            //    ALL probe distances (64, 32, 16) MUST reject with 0 hurt overlaps!
+            bot.Origin = new Vector3(100f, 16f, 24f);
+            Assert.False(BotBrain.TryFindSafeRecenterProbeDistance(bot, Vector3.UnitY, 80f, field, features, out _),
+                "multi-distance recenter fallback MUST reject overhead trigger_hurt at every distance (64/32/16)");
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave10F4_S10ReturnLegHardStarts_TrainingOnlyRealCarry_DisabledInBenchAndDefault()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        TrainingEnv.ExtraCvars["bot_neural_world_reuse"] = "8";
+        try
+        {
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var neutral = new float[ActionEncoding.Size];
+
+            // 1. Default cvar (0.0f) in training mode: MUST NEVER spawn carrying the flag!
+            TrainingEnv.ExtraCvars.Remove("bot_neural_ctf_return_start_chance");
+            var defaultEnv = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 120,
+                Stage = CourseGenerator.Stage.RealCtf,
+                Seed = 10041,
+                DataRoot = dataRoot,
+                MapList = "dance",
+                BenchMode = false,
+                TraceFan = false,
+            });
+            for (int r = 0; r < 6; r++)
+            {
+                defaultEnv.Reset(obs);
+                Assert.False(defaultEnv.AgentCtfIsCarrying(0));
+                var ctf = Assert.IsType<Ctf>(defaultEnv.World!.GameType);
+                Assert.Null(ctf.CarriedBy(defaultEnv.AgentPlayer(0)));
+            }
+
+            // 2. BenchMode=true EVEN WITH cvar=1.0: MUST remain 100% standard full outbound+return CTF!
+            TrainingEnv.ExtraCvars["bot_neural_ctf_return_start_chance"] = "1.0";
+            var benchEnv = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 120,
+                Stage = CourseGenerator.Stage.RealCtf,
+                Seed = 10041,
+                DataRoot = dataRoot,
+                MapList = "dance",
+                BenchMode = true,
+                TraceFan = false,
+            });
+            for (int r = 0; r < 6; r++)
+            {
+                benchEnv.Reset(obs);
+                Assert.False(benchEnv.AgentCtfIsCarrying(0), "BenchMode MUST NEVER spawn with S10 return-leg hard start!");
+                var ctf = Assert.IsType<Ctf>(benchEnv.World!.GameType);
+                Assert.Null(ctf.CarriedBy(benchEnv.AgentPlayer(0)));
+            }
+
+            // 3. Training mode (BenchMode=false) with cvar=1.0:
+            //    Spawns near enemy flag ALREADY carrying enemy flag via real Ctf.Pickup, targeting home flag,
+            //    with ZERO free +8 pickup bonus, and completes a real CTF capture upon touching home flag!
+            var trainEnv = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 120,
+                Stage = CourseGenerator.Stage.RealCtf,
+                Seed = 10041,
+                DataRoot = dataRoot,
+                MapList = "dance",
+                BenchMode = false,
+                TraceFan = false,
+            });
+            trainEnv.Reset(obs);
+            var trainCtf = Assert.IsType<Ctf>(trainEnv.World!.GameType);
+            Player p = trainEnv.AgentPlayer(0);
+            int enemyTeam = (int)p.Team == Teams.Red ? Teams.Blue : Teams.Red;
+            FlagState homeFlag = trainCtf.FlagOf((int)p.Team)!;
+            FlagState enemyFlag = trainCtf.FlagOf(enemyTeam)!;
+
+            Assert.True(trainEnv.AgentCtfIsCarrying(0), "expected S10 return-leg hard start to spawn carrying enemy flag");
+            Assert.Same(enemyFlag, trainCtf.CarriedBy(p));
+            Assert.Equal(FlagStatus.Carried, enemyFlag.Status);
+            Assert.Equal(homeFlag.HomeOrigin, trainEnv.AgentTarget(0));
+
+            // First neutral step must NOT award a free +8 pickup bonus.
+            trainEnv.Step(neutral, obs, rew, dones, trunc);
+            Assert.Equal(0, dones[0]);
+            Assert.True(rew[0] < 1.0f, $"return-leg hard start MUST NOT award a free +8 pickup bonus, got rew={rew[0]:F3}");
+
+            // Touch home flag -> real CTF capture must trigger and end episode with capture reward!
+            p.Origin = homeFlag.HomeOrigin;
+            p.OldOrigin = homeFlag.HomeOrigin;
+            p.Velocity = Vector3.Zero;
+            trainEnv.World.ServerServices.ServerEntities.LinkPlayer(p);
+            trainEnv.Step(neutral, obs, rew, dones, trunc);
+            Assert.Equal(1, dones[0]);
+            Assert.True(rew[0] >= 24f, $"expected real CTF capture bonus >= 24, got {rew[0]:F3}");
+            Assert.True(trainEnv.GetTelemetry().CtfCaptures >= 1);
+        }
+        finally
+        {
+            TrainingEnv.ExtraCvars.Remove("bot_neural_ctf_return_start_chance");
+            TrainingEnv.ExtraCvars.Remove("bot_neural_world_reuse");
+        }
+    }
 }

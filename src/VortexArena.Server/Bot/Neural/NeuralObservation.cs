@@ -295,7 +295,7 @@ public sealed class NeuralObservation
         }
 
         // ---- the route ribbon ----
-        WriteRouteRibbon(bot.Origin, in intent, field, fx, fy, dest.Slice(OffRoute, RouteFloats));
+        WriteRouteRibbon(bot.Origin, !bot.OnGround, in intent, field, fx, fy, dest.Slice(OffRoute, RouteFloats));
 
         // ---- map furniture ----
         features?.WriteObservationNormalized(bot.Origin, fx, fy,
@@ -409,7 +409,7 @@ public sealed class NeuralObservation
     /// map -- including ones that ship without waypoints -- and it can see around corners the straight
     /// goal direction cannot.
     /// </summary>
-    private void WriteRouteRibbon(Vector3 origin, in MoveIntent intent, NavField? field,
+    private void WriteRouteRibbon(Vector3 origin, bool isAirborne, in MoveIntent intent, NavField? field,
         float fx, float fy, Span<float> dest)
     {
         int w = 0;
@@ -434,7 +434,7 @@ public sealed class NeuralObservation
         {
             Span<Vector3> pts = stackalloc Vector3[RouteSamples];
             Span<float> haz = stackalloc float[RouteSamples];
-            route.SampleRouteRibbon(origin, RouteSpacing, pts, haz);
+            route.SampleRouteRibbon(origin, RouteSpacing, pts, haz, isAirborne);
             for (int i = 0; i < RouteSamples; i++)
             {
                 Vector3 p = pts[i];

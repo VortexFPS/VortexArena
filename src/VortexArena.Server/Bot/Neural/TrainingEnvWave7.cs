@@ -117,6 +117,7 @@ public sealed partial class TrainingEnv
         public NavDistanceField? CtfHomeField;
         public bool CtfPickedUp;
         public bool CtfIsCarrying;
+        public bool CtfStartCarrying;
         public bool CtfPickupBonusAwarded;
         public int CtfStartTeamCaps;
         public int CtfStartPlayerCaps;
@@ -385,6 +386,9 @@ public sealed partial class TrainingEnv
     /// <summary>Whether agent <paramref name="index"/> has picked up the enemy flag in S10 (for tests).</summary>
     public bool AgentCtfPickedUp(int index) => _agents[index].CtfPickedUp;
 
+    /// <summary>Whether agent <paramref name="index"/> is currently carrying the enemy flag in S10 (for tests).</summary>
+    public bool AgentCtfIsCarrying(int index) => _agents[index].CtfIsCarrying;
+
     /// <summary>Total combat shots accepted by WeaponFiring across learners (for tests).</summary>
     internal long CombatShotsFired => _combatShotsFired;
 
@@ -508,6 +512,7 @@ public sealed partial class TrainingEnv
         a.PendingCkptPostCount = 0;
         a.CtfPickedUp = false;
         a.CtfIsCarrying = false;
+        a.CtfStartCarrying = false;
         a.CtfPickupBonusAwarded = false;
         a.CtfStartTeamCaps = 0;
         a.CtfStartPlayerCaps = 0;
@@ -967,6 +972,7 @@ public sealed partial class TrainingEnv
         a.CtfHomeField = homeField;
         a.CtfPickedUp = false;
         a.CtfIsCarrying = false;
+        a.CtfStartCarrying = false;
         a.CtfPickupBonusAwarded = false;
         a.CtfStartTeamCaps = ctf.GetTeamCaps(learnerTeam);
         a.CtfStartPlayerCaps = ReadPlayerCtfCaps(a.Player);
@@ -985,22 +991,29 @@ public sealed partial class TrainingEnv
         }
 
         Vector3 spawn = validSpawns[_rng.Next(validSpawns.Count)];
+        a.CtfStartCarrying = false;
 
-        // Optional training-only return-leg / hazard-crossing approach start (disabled by default and in BenchMode
-        // to preserve strict team-side spawn invariants unless explicitly opted in via cvar).
+        // Wave 10 F4 training-only S10 return-leg hard starts (default 0.0f; NEVER active in BenchMode or
+        // policy eval so evaluation stays 100% standard full outbound + return CTF):
+        // spawn at a validated reachable point near the enemy flag and arm real CTF carry state via
+        // ctf.Pickup after placement so the return leg receives dense training coverage.
         float returnStartChance = (!_cfg.BenchMode && _evalPolicy is null)
             ? ReadTrainingCvar("bot_neural_ctf_return_start_chance", 0f)
             : 0f;
         if (returnStartChance > 0f && _rng.NextDouble() < returnStartChance)
         {
-            if (TryFindCtfReturnApproachSpawn(_currentMap!, enemyFlag.HomeOrigin, enemyField, homeField, out Vector3 nearEnemy))
+            if (TryFindCtfReturnApproachSpawn(_currentMap!, enemyFlag.HomeOrigin, enemyNavPos, homeFlag.HomeOrigin,
+                    enemyField, homeField, out Vector3 nearEnemy))
+            {
                 spawn = nearEnemy;
+                a.CtfStartCarrying = true;
+            }
         }
 
         a.Spawn = spawn;
-        a.Target = enemyFlag.HomeOrigin;
-        a.Distance = a.CtfEnemyField;
-        a.NextDistance = a.CtfHomeField; // Composite cross-leg lookahead into the return leg!
+        a.Target = a.CtfStartCarrying ? homeFlag.HomeOrigin : enemyFlag.HomeOrigin;
+        a.Distance = a.CtfStartCarrying ? a.CtfHomeField : a.CtfEnemyField;
+        a.NextDistance = a.CtfStartCarrying ? null : a.CtfHomeField; // Composite cross-leg lookahead on outbound leg
         a.WeaponPermit = _rng.NextDouble() < _cfg.WeaponChance;
         a.PermitFlipStep = -1;
         a.Urgency = _evalPolicy is null ? 0.85f + (float)_rng.NextDouble() * 0.15f : 1f;
@@ -1008,30 +1021,112 @@ public sealed partial class TrainingEnv
         a.StopAtGoal = false;
     }
 
+    private void ArmStage10CtfReturnCarryIfRequested(Agent a)
+    {
+        if (_cfg.Stage != CourseGenerator.Stage.RealCtf || !a.CtfStartCarrying)
+            return;
+
+        if (_world.GameType is Ctf ctf && a.CtfEnemyFlag is not null && a.CtfHomeFlag is not null)
+        {
+            if (a.CtfEnemyFlag.Status != FlagStatus.AtBase)
+            {
+                a.CtfEnemyFlag.ResetToBase();
+                ctf.RespawnFlagEntity(a.CtfEnemyFlag);
+                if (a.CtfEnemyFlag.Entity is not null)
+                    a.CtfEnemyFlag.Entity.Origin = a.CtfEnemyFlag.HomeOrigin;
+            }
+
+            if (ctf.Pickup(a.Player, a.CtfEnemyFlag)
+                && ReferenceEquals(ctf.CarriedBy(a.Player), a.CtfEnemyFlag))
+            {
+                a.CtfIsCarrying = true;
+                a.CtfPickedUp = true;
+                a.CtfPickupBonusAwarded = true; // no free +8 pickup reward on return-leg hard start
+                a.CtfStartTeamCaps = ctf.GetTeamCaps(a.CtfTeam);
+                a.CtfStartPlayerCaps = ReadPlayerCtfCaps(a.Player);
+                a.Target = a.CtfHomeFlag.HomeOrigin;
+                a.Distance = a.CtfHomeField!;
+                a.NextDistance = null;
+                return;
+            }
+        }
+
+        // Defensive fallback if real CTF pickup failed: restore clean outbound leg.
+        a.CtfStartCarrying = false;
+        a.CtfIsCarrying = false;
+        a.CtfPickedUp = false;
+        a.CtfPickupBonusAwarded = false;
+        if (a.CtfEnemyFlag is not null && a.CtfEnemyField is not null)
+        {
+            a.Target = a.CtfEnemyFlag.HomeOrigin;
+            a.Distance = a.CtfEnemyField;
+            a.NextDistance = a.CtfHomeField;
+        }
+    }
+
     private bool TryFindCtfReturnApproachSpawn(MapCourseSource.PreparedMap map, Vector3 enemyFlagOrigin,
+        Vector3 enemyNavPos, Vector3 homeFlagOrigin,
         NavDistanceField enemyField, NavDistanceField homeField, out Vector3 settled)
     {
         settled = Vector3.Zero;
-        int n = map.Anchors.Count;
-        if (n == 0) return false;
-        int off = _rng.Next(n);
-        for (int i = 0; i < n; i++)
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+        bool IsValidReturnSpawn(Vector3 raw, out Vector3 s)
         {
-            Vector3 raw = map.Anchors[(off + i) % n];
-            float d2 = (raw - enemyFlagOrigin).LengthSquared();
-            if (d2 < 240f * 240f || d2 > 640f * 640f) continue;
-            if (!TryValidatePlayerHullAndFloor(raw, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, null, out Vector3 s))
-                continue;
+            s = Vector3.Zero;
+            if (!TryValidatePlayerHullAndFloor(raw, mins, maxs, null, out s))
+                return false;
+            if ((s - homeFlagOrigin).LengthSquared() < 384f * 384f)
+                return false;
+            if (_features is not null
+                && (_features.TryFind(s, MapFeatureKind.Hurt, out _)
+                    || _features.OverlapsHurtBox(s + mins, s + maxs)))
+                return false;
             if (_field.TrySampleBelow(s, out FloorSpan under)
                 && ((NavContent)under.Content & (NavContent.Harmful | NavContent.Lethal | NavContent.Void)) != 0)
-                continue;
-            if (enemyField.DistanceAt(s) >= NavDistanceField.Unreachable
-                || homeField.DistanceAt(s) >= NavDistanceField.Unreachable)
-                continue;
-            settled = s;
-            return true;
+                return false;
+            float homeDist = homeField.DistanceAt(s);
+            if (homeDist >= NavDistanceField.Unreachable || homeDist < 400f)
+                return false;
+            return enemyField.DistanceAt(s) < NavDistanceField.Unreachable;
         }
-        return false;
+
+        // 1. Validated map anchors near the enemy flag ([96..640 qu]).
+        int n = map.Anchors.Count;
+        if (n > 0)
+        {
+            int off = _rng.Next(n);
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 raw = map.Anchors[(off + i) % n];
+                float d2 = (raw - enemyFlagOrigin).LengthSquared();
+                if (d2 < 96f * 96f || d2 > 640f * 640f) continue;
+                if (IsValidReturnSpawn(raw, out settled))
+                    return true;
+            }
+        }
+
+        // 2. Radial ring around enemyNavPos ([96..224 qu]) if no anchor fell near the enemy base.
+        ReadOnlySpan<float> ringRadii = stackalloc float[] { 96f, 160f, 224f };
+        const int bearings = 12;
+        int startB = _rng.Next(bearings);
+        for (int ri = 0; ri < ringRadii.Length; ri++)
+        {
+            float rad = ringRadii[ri];
+            for (int b = 0; b < bearings; b++)
+            {
+                float ang = ((startB + b) % bearings) * (MathF.Tau / bearings);
+                Vector3 probe = enemyNavPos + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 32f);
+                if (!_field.TrySampleBelow(probe, out FloorSpan span)) continue;
+                Vector3 cand = new(probe.X, probe.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+                if (IsValidReturnSpawn(cand, out settled))
+                    return true;
+            }
+        }
+
+        // 3. Final fallback: enemyNavPos itself.
+        return IsValidReturnSpawn(enemyNavPos, out settled);
     }
 
     private NavDistanceField ResolveLiveCtfField(Vector3 goalPos, NavDistanceField? homeFallback)
@@ -3047,7 +3142,7 @@ public sealed partial class TrainingEnv
         a.NextDistance = nextLookahead;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
-        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime);
+        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
         a.Loco.SnapGoal(nextGoal);
         RefreshCorridor(a);
         a.PrevPotential = Potential(a, a.Player.Origin);

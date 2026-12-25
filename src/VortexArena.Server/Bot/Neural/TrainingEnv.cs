@@ -1207,6 +1207,8 @@ public sealed partial class TrainingEnv
             }
         }
 
+        ArmStage10CtfReturnCarryIfRequested(a);
+
         a.Brain.Aim.ViewAngles = a.Player.ViewAngles;
         a.Brain.ResetForNewEpisode(_world.Time);
         a.Loco.Reset(a.Player, _world.Time);
@@ -1216,7 +1218,7 @@ public sealed partial class TrainingEnv
         a.RouteStartTime = _world.Time;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
-        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime);
+        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
         RefreshCorridor(a);
         a.PrevPotential = a.LastDistanceHere >= NavDistanceField.Unreachable
             ? (a.Player.Origin - a.Target).Length() * 1.5f
@@ -1302,31 +1304,30 @@ public sealed partial class TrainingEnv
         a.Distance.SampleCompositeCorridorAndRibbon(
             a.Player.Origin, a.NextDistance, 320f, NeuralObservation.RouteSpacing,
             a.RibbonPoints, a.RibbonHazards,
-            out a.CorridorNear, out a.CorridorFar, out a.LastDistanceHere);
+            out a.CorridorNear, out a.CorridorFar, out a.LastDistanceHere,
+            isAirborne: !a.Player.OnGround);
         a.HasPrecomputedRibbon = true;
 
         // Inside the unobstructed local brake region, aim CorridorA/CorridorB directly at exact GoalPos
         // so quantized navfield span centers do not pull a braking/settling bot off-center.
-        if (a.StopAtGoal)
+        bool inLocalStopZone = a.StopAtGoal && BotBrain.IsInsideLocalStopZone(a.Player.Origin, a.Target, _field);
+        if (inLocalStopZone)
         {
-            Vector3 toGoal = a.Target - a.Player.Origin;
-            float horizDist = MathF.Sqrt(toGoal.X * toGoal.X + toGoal.Y * toGoal.Y);
-            float dz = MathF.Abs(toGoal.Z);
-            if (horizDist <= 256f && dz <= BotBrain.SettleMaxVerticalDelta
-                && HasLocalStopLos(a.Player.Origin, a.Target, _field))
-            {
-                a.CorridorNear = a.Target;
-                a.CorridorFar = a.Target;
-            }
+            a.CorridorNear = a.Target;
+            a.CorridorFar = a.Target;
         }
 
-        // Wave 9 shared hull-safe same-layer stagnant escape detour on S6/S9/S10/S11 (matching live play):
-        // nudges the transient corridor/intent WITHOUT rebasing a.Target, a.Distance, a.PrevPotential, or a.BestPotential.
-        bool allowStagnantDetour = !a.StopAtGoal
-            && _cfg.Stage is CourseGenerator.Stage.RealMaps
-                or CourseGenerator.Stage.CombatTraversal
-                or CourseGenerator.Stage.RealCtf
-                or CourseGenerator.Stage.WaypointCircuits;
+        // Wave 9 + Wave 10 F2 shared hull-safe stagnant escape & blocked-edge backtrack detour on
+        // S6/S9/S10/S11 AND S12 Approach (outside local brake zone) / Release — NEVER during S12 Brake/Dwell!
+        // Nudges the transient corridor/intent WITHOUT rebasing a.Target, a.Distance, a.PrevPotential, or a.BestPotential.
+        bool allowStagnantDetour = (!a.StopAtGoal
+                && _cfg.Stage is CourseGenerator.Stage.RealMaps
+                    or CourseGenerator.Stage.CombatTraversal
+                    or CourseGenerator.Stage.RealCtf
+                    or CourseGenerator.Stage.WaypointCircuits)
+            || (_cfg.Stage == CourseGenerator.Stage.ArrivalHold
+                && (a.Phase == HoldPhase.Release
+                    || (a.Phase == HoldPhase.Approach && !inLocalStopZone)));
         if (allowStagnantDetour
             && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt, _features))
         {

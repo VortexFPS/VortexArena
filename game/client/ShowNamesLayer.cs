@@ -141,6 +141,16 @@ public partial class ShowNamesLayer : Control
         public int TeamId;           // entcs team (s.Colormap & 0xFF) — drives the QC playername() team tint
         public float LosCheckedAt = float.NegativeInfinity;
         public bool LosVisible;
+
+        // Cached parsed & width-clamped name runs (0 allocs steady state in DrawName).
+        public string? CachedRawName;
+        public bool CachedDecolor;
+        public int CachedTeamId;
+        public int CachedFontSize;
+        public int CachedMaxWidthPx;
+        public float CachedTotalWidth;
+        public List<HudText.Run>? CachedRuns;
+        public float[]? CachedRunWidths;
     }
 
     private readonly record struct ProjectedTag(int Id, NetEntityState State, NVec3 Origin,
@@ -206,9 +216,9 @@ public partial class ShowNamesLayer : Control
         _projectedTags.Clear();
         _generation++;
 
-        // Snapshot the remote-id set into a reusable list (zero per-frame array allocation).
+        // Snapshot the remote-id set into a reusable list (zero per-frame array/enumerator allocation).
         _idScratch.Clear();
-        foreach (int rid in Net.RemoteIds)
+        foreach (int rid in Net.RemoteIdKeys)
             _idScratch.Add(rid);
         ITraceService? trace = Api.Services?.Trace;
 
@@ -471,44 +481,59 @@ public partial class ShowNamesLayer : Control
         float statusBarHeightCv = VirtualF("hud_shownames_statusbar_height", 4f);
         bool highlight = CvarBool("hud_shownames_statusbar_highlight");
 
-        foreach (int netId in _drawIds)
+        // Pass-ordered draw (100% same visual layering, eliminates 4x interleaved texture switches per player):
+        //   Pass 1: all teammate statusbar highlight backing rects (1 batched rect draw)
+        //   Pass 2: all teammate health + armor statusbar fills via HudIconAtlas (1 batched atlas draw)
+        //   Pass 3: all player name text runs via DpText (1 batched glyph-atlas draw)
+        if (highlight)
         {
-            TagState tag = _tags[netId];
-            float a = tag.DrawAlpha;
-            if (a <= 0f) continue;
+            for (int i = 0; i < _drawIds.Count; i++)
+            {
+                TagState tag = _tags[_drawIds[i]];
+                if (!tag.DrawStatus || tag.DrawAlpha <= 0f) continue;
+                float resize = tag.Resize;
+                Vector2 o = tag.ScreenAnchor;
+                Vector2 mySize = new(aspectCv * fontsizeCv * resize, fontsizeCv * resize);
+                Vector2 myPos = new(o.X - 0.5f * mySize.X, o.Y - mySize.Y);
+                Vector2 barPos = new(myPos.X, myPos.Y + fontsizeCv * resize);
+                Vector2 barSize = new(0.5f * mySize.X, resize * statusBarHeightCv);
+                HudIconAtlas.DrawSolidRect(this, new Rect2(new Vector2(barPos.X + 0.25f * mySize.X, barPos.Y), barSize),
+                    new Color(0.7f, 0.7f, 0.7f, tag.DrawAlpha / 2f));
+            }
+        }
 
+        Texture2D? statusTex = ResolveStatusBarTex();
+        for (int i = 0; i < _drawIds.Count; i++)
+        {
+            TagState tag = _tags[_drawIds[i]];
+            float a = tag.DrawAlpha;
+            if (!tag.DrawStatus || a <= 0f) continue;
             float resize = tag.Resize;
             Vector2 o = tag.ScreenAnchor;
             Vector2 mySize = new(aspectCv * fontsizeCv * resize, fontsizeCv * resize);
             Vector2 myPos = new(o.X - 0.5f * mySize.X, o.Y - mySize.Y);
+            Vector2 barPos = new(myPos.X, myPos.Y + fontsizeCv * resize);
+            Vector2 barSize = new(0.5f * mySize.X, resize * statusBarHeightCv);
+            if (tag.Health > 0)
+                DrawStatusBar(new Rect2(barPos, barSize), tag.Health / MaxHealth,
+                    new Color(1f, 0f, 0f, a), rightAlign: true, statusTex);
+            if (tag.Armor > 0)
+                DrawStatusBar(new Rect2(new Vector2(barPos.X + 0.5f * mySize.X, barPos.Y), barSize),
+                    tag.Armor / MaxArmor, new Color(0f, 1f, 0f, a), rightAlign: false, statusTex);
+        }
 
-            // ---- teammate health/armor status bar (QC HUD_Panel_DrawProgressBar) ----
-            if (tag.DrawStatus)
-            {
-                Vector2 barPos = new(myPos.X, myPos.Y + fontsizeCv * resize);
-                Vector2 barSize = new(0.5f * mySize.X, resize * statusBarHeightCv);
-
-                // QC statusbar_highlight: a faint grey backing behind the right half.
-                if (highlight)
-                    DrawRect(new Rect2(new Vector2(barPos.X + 0.25f * mySize.X, barPos.Y), barSize),
-                        new Color(0.7f, 0.7f, 0.7f, a / 2f));
-
-                if (tag.Health > 0)
-                    // health bar: left half, baralign 1 (fills from the right), red.
-                    DrawStatusBar(new Rect2(barPos, barSize), tag.Health / MaxHealth,
-                        new Color(1f, 0f, 0f, a), rightAlign: true);
-                if (tag.Armor > 0)
-                    // armor bar: right half, baralign 0 (fills from the left), green.
-                    DrawStatusBar(new Rect2(new Vector2(barPos.X + 0.5f * mySize.X, barPos.Y), barSize),
-                        tag.Armor / MaxArmor, new Color(0f, 1f, 0f, a), rightAlign: false);
-            }
-
-            // ---- the name (QC drawcolorcodedstring with the decolorize rules) ----
+        for (int i = 0; i < _drawIds.Count; i++)
+        {
+            int netId = _drawIds[i];
+            TagState tag = _tags[netId];
+            float a = tag.DrawAlpha;
+            if (a <= 0f) continue;
             string name = NameResolver?.Invoke(netId) ?? "";
-            if (string.IsNullOrEmpty(name))
-                continue;
-            // QC namewidth = mySize.x: the (resized) tag box width; textShortenToWidth clamps the name to it.
-            DrawName(font, o, name, fontsizeCv * resize, a, tag.DrawDecolor, mySize.X, tag.TeamId);
+            if (string.IsNullOrEmpty(name)) continue;
+            float resize = tag.Resize;
+            Vector2 o = tag.ScreenAnchor;
+            float maxW = aspectCv * fontsizeCv * resize;
+            DrawName(tag, font, o, name, fontsizeCv * resize, a, tag.DrawDecolor, maxW, tag.TeamId);
         }
     }
 
@@ -524,38 +549,59 @@ public partial class ShowNamesLayer : Control
     /// (<c>Team_ColorCode(teamid)</c>) is prepended, exactly as QC's <c>playername(s, team, true)</c> does
     /// (<c>strcat(Team_ColorCode(teamid), strdecolorize(name))</c>); the rebuilt string flows through the same
     /// color-coded path, so the tint is the engine palette colour of that code. <paramref name="teamId"/> = team.</summary>
-    private void DrawName(Font font, Vector2 o, string name, float fontPx, float alpha, bool decolor, float maxWidth, int teamId)
+    private void DrawName(TagState tag, Font font, Vector2 o, string name, float fontPx, float alpha, bool decolor, float maxWidth, int teamId)
     {
         int size = Mathf.Max(6, Mathf.RoundToInt(fontPx));
-        if (decolor)
+        int maxWPx = Mathf.RoundToInt(maxWidth);
+        List<HudText.Run> runs;
+        float[] widths;
+        float total;
+        if (tag.CachedRuns is not null
+            && tag.CachedRunWidths is not null
+            && tag.CachedDecolor == decolor
+            && tag.CachedTeamId == teamId
+            && tag.CachedFontSize == size
+            && tag.CachedMaxWidthPx == maxWPx
+            && string.Equals(tag.CachedRawName, name, StringComparison.Ordinal))
         {
-            // QC playername(s, team, true) (util.qc:2178): strcat(Team_ColorCode(teamid), strdecolorize(thename)).
-            // It strips the name's own ^codes then PREPENDS the team's color CODE (^1/^4/^3/^6 per teams.qh:26-29 /
-            // Team_ColorCode), and the result is rendered by drawcolorcodedstring — so the tint is the ENGINE
-            // palette colour of that code, not the Team_ColorRGB minimap table. Reproduce exactly by rebuilding the
-            // string and routing it through the normal color-coded path (which uses the same engine palette).
-            name = TeamColorCode(teamId) + HudText.Strip(name);
-            // decolor falls through to the color-coded layout below (a single team-coloured run).
+            runs = tag.CachedRuns;
+            widths = tag.CachedRunWidths;
+            total = tag.CachedTotalWidth;
+        }
+        else
+        {
+            string formatted = decolor ? TeamColorCode(teamId) + HudText.Strip(name) : name;
+            runs = HudText.Parse(formatted, Colors.White);
+            runs = ShortenRunsToWidth(font, runs, size, maxWidth);
+            widths = new float[runs.Count];
+            total = 0f;
+            for (int i = 0; i < runs.Count; i++)
+            {
+                float w = DpText.Measure(DpText.Hud, runs[i].Text, size);
+                widths[i] = w;
+                total += w;
+            }
+            tag.CachedRawName = name;
+            tag.CachedDecolor = decolor;
+            tag.CachedTeamId = teamId;
+            tag.CachedFontSize = size;
+            tag.CachedMaxWidthPx = maxWPx;
+            tag.CachedTotalWidth = total;
+            tag.CachedRuns = runs;
+            tag.CachedRunWidths = widths;
         }
 
-        // Color-coded: lay out the runs left-to-right, centered on o.X. The color codes carry no width (QC
-        // stringwidth_colors), so the width clamp counts only the printable glyphs — done on the joined text and
-        // re-applied to the runs so the same characters are dropped from the end.
-        var runs = HudText.Parse(name, new Color(1f, 1f, 1f, alpha));
-        runs = ShortenRunsToWidth(font, runs, size, maxWidth);
-        float total = 0f;
-        foreach (HudText.Run run in runs)
-            total += DpText.Measure(DpText.Hud, run.Text, size);
         float x = o.X - total * 0.5f;
         float y = o.Y - size;
-        foreach (HudText.Run run in runs)
+        for (int i = 0; i < runs.Count; i++)
         {
+            HudText.Run run = runs[i];
             var rc = new Color(run.Color.R, run.Color.G, run.Color.B, alpha);
             // QC: drawcolorcodedstring(myPos, ...) with myPos.y = o.y - fontsize * resize - the TOP of the
             // character cell, so the cell ends at the projected point and a teammate's status bar (which
             // starts at o.y) sits directly under the name.
             DpText.Draw(this, DpText.Hud, new Vector2(x, y), run.Text, size, rc);
-            x += DpText.Measure(DpText.Hud, run.Text, size);
+            x += widths[i];
         }
     }
 
@@ -608,7 +654,26 @@ public partial class ShowNamesLayer : Control
     /// Uses the <c>nametag_statusbar</c> texture from the active HUD skin (gfx/hud/&lt;skin&gt;/ with default
     /// fall-through), falling back to a flat colored rect when the art is missing — the same priority QC's
     /// <c>HUD_Panel_DrawProgressBar</c> has (precache_pic fall-through to "gfx/hud/default/progressbar").</summary>
-    private void DrawStatusBar(Rect2 area, float fraction, Color fill, bool rightAlign)
+    private string? _statusBarTexSkin;
+    private Texture2D? _statusBarTex;
+
+    private Texture2D? ResolveStatusBarTex()
+    {
+        string skin = HudSkin.SkinName;
+        if (!string.Equals(_statusBarTexSkin, skin, StringComparison.Ordinal)
+            || (_statusBarTex is not null && !GodotObject.IsInstanceValid(_statusBarTex)))
+        {
+            _statusBarTexSkin = skin;
+            _statusBarTex = TextureCache.GetFirst(
+                $"gfx/hud/{skin}/nametag_statusbar",
+                "gfx/hud/default/nametag_statusbar",
+                $"gfx/hud/{skin}/progressbar",
+                "gfx/hud/default/progressbar");
+        }
+        return _statusBarTex;
+    }
+
+    private void DrawStatusBar(Rect2 area, float fraction, Color fill, bool rightAlign, Texture2D? tex)
     {
         if (fraction <= 0f || fill.A <= 0f) return;
         if (fraction > 1f) fraction = 1f;
@@ -617,17 +682,10 @@ public partial class ShowNamesLayer : Control
             ? new Vector2(area.Position.X + (area.Size.X - w), area.Position.Y)
             : area.Position;
         var fillRect = new Rect2(pos, new Vector2(w, area.Size.Y));
-        // QC HUD_Panel_DrawProgressBar("nametag_statusbar"): try the skin image first, then the generic
-        // progressbar skin, then a flat rect — matching QC's precache_pic fall-through order.
-        Texture2D? tex = TextureCache.GetFirst(
-            $"gfx/hud/{HudSkin.SkinName}/nametag_statusbar",
-            "gfx/hud/default/nametag_statusbar",
-            $"gfx/hud/{HudSkin.SkinName}/progressbar",
-            "gfx/hud/default/progressbar");
         if (tex is not null)
-            DrawTextureRect(tex, fillRect, false, fill);
+            HudIconAtlas.DrawPic(this, tex, fillRect, fill);
         else
-            DrawRect(fillRect, fill);
+            HudIconAtlas.DrawSolidRect(this, fillRect, fill);
     }
 
     // =====================================================================================================

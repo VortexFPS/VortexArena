@@ -73,7 +73,6 @@ public partial class PortalRenderer : Node3D
         public SubViewport Viewport = null!;
         public Camera3D Cam = null!;
         public ShaderMaterial Material = null!;
-        public VisibleOnScreenNotifier3D Notifier = null!;
         public NVec3 InOriginQ, InForwardQ;   // the matched zone's IN plane (Quake) — the facing gate
         public NVec3 EntryCenterQ, InRightQ, InUpQ; // the window mesh center & in-plane axes (Quake)
         public NVec3 ExitCenterQ;             // the window center mapped onto the EXIT plane (Quake)
@@ -85,6 +84,11 @@ public partial class PortalRenderer : Node3D
         public Aabb WorldAabb;                // Godot-space AABB for pure-C# main-camera frustum gate
         public float FadeStart, FadeEnd;      // authored warpzone_fadestart / warpzone_fadeend (0 = never fade)
         public float LastFade = 1f;           // cached wz_fade uniform to avoid redundant shader writes
+        public bool LastMatchView;
+        public float LastDist = float.NaN;
+        public float LastRipple = float.NaN;
+        public Vector2 LastOff = new(float.NaN, float.NaN);
+        public Vector2 LastTan = new(float.NaN, float.NaN);
         public Basis ExitBasisG;              // precomputed Godot camera basis (fixed per portal)
         public float Refraction;
         public float NextGrowOk;              // adaptive-resolution grow cooldown (wall seconds)
@@ -97,6 +101,30 @@ public partial class PortalRenderer : Node3D
     private bool _built;
     private float _lastTrace = -1f;   // 1Hz gate-trace clock (sv_warpzone_trace)
     private bool _warpzoneOffLogged;  // one-shot: r_warpzone 0 froze the views
+
+    // Cached client cvars refreshed only on MenuState.Cvars.ChangeVersion (eliminates ~9 cvar reads/portal/frame).
+    private int _prCvarVer = int.MinValue;
+    private bool _cvRWarpzoneOff;
+    private bool _cvWarpzoneFade = true;
+    private float _cvResScale = 1f;
+    private int _cvUpdateInterval = 1;
+    private float _cvMinPx;
+    private float _cvRefractDistort = DpWaterModel.XonoticRefractDistort;
+
+    private void RefreshPortalCvars()
+    {
+        int ver = Menu.MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _prCvarVer)
+            return;
+        _prCvarVer = ver;
+        string rw = Menu.MenuState.Cvars.GetString("r_warpzone");
+        _cvRWarpzoneOff = !string.IsNullOrWhiteSpace(rw) && Menu.MenuState.Cvars.GetFloat("r_warpzone") == 0f;
+        _cvWarpzoneFade = ReadClientFloat("cl_warpzone_fade", 1f) != 0f;
+        _cvResScale = PortalResolutionScale();
+        _cvUpdateInterval = (int)ReadClientFloat("cl_portal_update_interval", 1f);
+        _cvMinPx = ReadClientFloat("cl_portal_min_px", 0f);
+        _cvRefractDistort = ReadClientFloat("r_water_refractdistort", DpWaterModel.XonoticRefractDistort);
+    }
 
     /// <summary>wz_portal_scan (debug, one-shot): list every MeshInstance3D in the tree whose world AABB
     /// intersects the first portal's window region — identifies WHICH node actually draws there.</summary>
@@ -192,6 +220,7 @@ public partial class PortalRenderer : Node3D
 
     private static Shader? _fixedCameraShader;
     private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader { Code = FixedCameraShaderCode };
+    internal static Shader FixedCameraShaderForWarmup => FixedCameraShader;
 
     // The far view comes out of its own viewport finished, and that viewport shares this environment. When the
     // environment bends brightness (a decorated map asks for the filmic curve), the window would be bent a
@@ -292,8 +321,6 @@ public partial class PortalRenderer : Node3D
                 p.Surface.MaterialOverride = null;
                 p.Surface.Layers = p.OriginalLayers;
             }
-            if (GodotObject.IsInstanceValid(p.Notifier))
-                p.Notifier.QueueFree();
             if (GodotObject.IsInstanceValid(p.Viewport))
                 p.Viewport.QueueFree();
         }
@@ -418,7 +445,8 @@ public partial class PortalRenderer : Node3D
             }
 
             // Allocate both sides at the crossing size before the player can
-            // see the return view in the corner of a frame.
+            // see the return view in the corner of a frame. Fixed-camera monitors cap at min(512, screenHeight)
+            // so small viewports never supersample a monitor texture 14x larger than the display itself.
             var size = new Vector2I(512, 512);
             if (mainVp is not null)
             {
@@ -426,7 +454,10 @@ public partial class PortalRenderer : Node3D
                 if (fixedCamera is null)
                     size = CrossingSize(screen * Mathf.Max(mainVp.Scaling3DScale, 0.25f));
                 else
-                    size.X = Mathf.RoundToInt(size.Y * screen.Aspect());
+                {
+                    int h = Math.Clamp(Mathf.RoundToInt(screen.Y * Mathf.Max(mainVp.Scaling3DScale, 0.25f)), 64, 512);
+                    size = new Vector2I(Math.Max(64, Mathf.RoundToInt(h * screen.Aspect())), h);
+                }
             }
 
             var vp = new SubViewport
@@ -508,12 +539,6 @@ public partial class PortalRenderer : Node3D
             uint originalLayers = surface.Layers;
             surface.Layers = PortalSurfaceLayerBit;
 
-            // On-screen gate: only re-render the exit view while the window itself is visible to the main
-            // camera. The window mesh is a FLAT quad — grow the notifier box so the culling test never sees a
-            // degenerate AABB.
-            var notifier = new VisibleOnScreenNotifier3D { Aabb = local.Grow(0.5f) };
-            surface.AddChild(notifier);
-
             Aabb worldAabb = surface.GlobalTransform * local;
             Vector3 gMin = worldAabb.Position, gMax = worldAabb.End;
             const float PvsPad = 32f;
@@ -531,7 +556,7 @@ public partial class PortalRenderer : Node3D
                 LocalOriginG = surface.GlobalTransform.AffineInverse() * Coords.ToGodot(surfOrigin),
                 FixedCamera = fixedCamera, OriginalLayers = originalLayers,
                 Viewport = vp, Cam = cam,
-                Material = mat, Notifier = notifier,
+                Material = mat,
                 Refraction = surface.HasMeta("wz_refract") ? surface.GetMeta("wz_refract").AsSingle() : 0f,
                 InOriginQ = t.Valid ? t.InOrigin : surfOrigin, InForwardQ = t.Valid ? t.InForward : surfNormal,
                 EntryCenterQ = surfOrigin, InRightQ = t.InRight, InUpQ = t.InUp,
@@ -613,25 +638,25 @@ public partial class PortalRenderer : Node3D
         // Rebuilt every frame: only portals that actually render this frame contribute a PVS-union viewpoint.
         ActiveExitViewsQuake.Clear();
         ActivePortalViewsQuake.Clear();
+        CameraFrustumCache.ClearSecondaryFrustums();
         if (_portals.Count == 0 || _mainCamera is null)
             return;
 
+        RefreshPortalCvars();
+
         // r_warpzone controls the linked portal and fixed camera passes. Unmatched surfaces never
         // reach this loop.
+        if (_cvRWarpzoneOff)
         {
-            string rw = Menu.MenuState.Cvars.GetString("r_warpzone");
-            if (!string.IsNullOrWhiteSpace(rw) && Menu.MenuState.Cvars.GetFloat("r_warpzone") == 0f)
+            foreach (Portal frozen in _portals)
+                if (frozen.Viewport.RenderTargetUpdateMode != SubViewport.UpdateMode.Disabled)
+                    frozen.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+            if (!_warpzoneOffLogged)
             {
-                foreach (Portal frozen in _portals)
-                    if (frozen.Viewport.RenderTargetUpdateMode != SubViewport.UpdateMode.Disabled)
-                        frozen.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
-                if (!_warpzoneOffLogged)
-                {
-                    _warpzoneOffLogged = true;
-                    GD.Print($"[PortalRenderer] r_warpzone 0 - froze {_portals.Count} warpzone view(s).");
-                }
-                return;
+                _warpzoneOffLogged = true;
+                GD.Print($"[PortalRenderer] r_warpzone 0 - froze {_portals.Count} warpzone view(s).");
             }
+            return;
         }
 
         Camera3D main = _mainCamera;
@@ -682,13 +707,24 @@ public partial class PortalRenderer : Node3D
         }
 
         bool hasFrustum = CameraFrustumCache.Ensure(main);
-        bool useFade = !force && ReadClientFloat("cl_warpzone_fade", 1f) != 0f;
+        bool useFade = !force && _cvWarpzoneFade;
         int wantShadowAtlas = ShadowSettings.WorldCasts ? 1024 : 0;
         bool filmic = (main.Environment ?? main.GetWorld3D()?.Environment)?.TonemapMode
             == Godot.Environment.ToneMapper.Filmic;
+        Vector2 screenSize = GetViewport() is { } mvp
+            ? mvp.GetVisibleRect().Size * Mathf.Max(mvp.Scaling3DScale, 0.25f)
+            : new Vector2(1280f, 720f);
+        Basis mainBasis = main.GlobalBasis;
+        float resScale = _cvResScale;
+        int updateInterval = _cvUpdateInterval;
+        float minPx = _cvMinPx;
+        float refractDistort = _cvRefractDistort;
+        ulong processFrame = Godot.Engine.GetProcessFrames();
+        float nowSec = Time.GetTicksMsec() * 0.001f;
 
-        foreach (Portal p in _portals)
+        for (int pi = 0; pi < _portals.Count; pi++)
         {
+            Portal p = _portals[pi];
             if (p.Viewport.PositionalShadowAtlasSize != wantShadowAtlas)
                 p.Viewport.PositionalShadowAtlasSize = wantShadowAtlas;
 
@@ -736,12 +772,11 @@ public partial class PortalRenderer : Node3D
                 p.Material.SetShaderParameter(ParamWzFade, wzFade);
             }
 
-            // Pure-C# main-camera frustum check: VisibleOnScreenNotifier3D.IsOnScreen() fires whenever ANY
-            // camera sees the quad (including another portal's SubViewport!), waking up off-screen portals.
+            // Pure-C# main-camera frustum check.
             bool facing = !fadedOut && NVec3.Dot(camPosQ - p.InOriginQ, p.InForwardQ) > 0f;
             bool nearPortal = p.FixedCamera is null
                 && NVec3.DistanceSquared(camPosQ, p.EntryCenterQ) <= p.HalfR * p.HalfR + p.HalfU * p.HalfU + 128f * 128f;
-            bool onScreen = nearPortal || (hasFrustum ? !CameraFrustumCache.BoxOutsideGodot(p.WorldAabb) : p.Notifier.IsOnScreen());
+            bool onScreen = nearPortal || !hasFrustum || !CameraFrustumCache.BoxOutsideGodot(p.WorldAabb);
             bool pvsVisible = !facing || !onScreen
                 || (WorldPvsCuller.Instance?.BoxVisibleFromMainView(p.QuakeMin, p.QuakeMax) ?? true);
             var fixedView = p.FixedCamera?.Invoke();
@@ -750,21 +785,13 @@ public partial class PortalRenderer : Node3D
             if (p.FixedCamera is not null && (p.Surface.MaterialOverride is not null) != hasView)
                 p.Surface.MaterialOverride = hasView ? p.Material : null;
 
-            // (draws 2026-08-02) `cl_portal_update_interval N` renders each visible portal every Nth frame
-            // (phase-staggered by portal index so two portals never stack on one frame); a held frame keeps
-            // the last texture — the same imperceptible-staleness contract the off-screen gate already relies
-            // on. Default 1 = every frame (parity). The measured full-rate cost was ~1.4 ms p50 + ~2x draws
-            // whenever a portal is visible (perf-campaign 07-06), so 2 halves the steady portal tax.
-            if (visible && !force)
+            if (visible && !force && updateInterval > 1
+                && NVec3.Dot(camPosQ - p.InOriginQ, p.InForwardQ) > 64f
+                && (processFrame + (ulong)pi) % (ulong)updateInterval != 0)
             {
-                int interval = (int)ReadClientFloat("cl_portal_update_interval", 1f);
-                if (interval > 1 && NVec3.Dot(camPosQ - p.InOriginQ, p.InForwardQ) > 64f
-                    && (Godot.Engine.GetProcessFrames() + (ulong)_portals.IndexOf(p)) % (ulong)interval != 0)
-                    visible = false; // hold last texture this frame
+                visible = false; // hold last texture this frame
             }
 
-            // Gate the write: RenderTargetUpdateMode is a RenderingServer call per assignment, and this loop
-            // used to re-assert it for every portal every frame even when nothing changed.
             SubViewport.UpdateMode wantMode = visible ? SubViewport.UpdateMode.Always : SubViewport.UpdateMode.Disabled;
             if (p.Viewport.RenderTargetUpdateMode != wantMode)
                 p.Viewport.RenderTargetUpdateMode = wantMode;
@@ -790,12 +817,12 @@ public partial class PortalRenderer : Node3D
 
             if (fixedView is { } pose)
             {
-                // The target supplies the pose. The BSP face's UVs place the fixed image on the monitor.
                 Common.Math.QMath.AngleVectors(pose.Angles, out var fwd, out var right, out var up);
                 p.Cam.GlobalTransform = new Transform3D(
                     new Basis(Coords.ToGodot(right), Coords.ToGodot(up), -Coords.ToGodot(fwd)),
                     Coords.ToGodot(pose.Origin));
                 p.Cam.SetPerspective(main.Fov, main.Near, main.Far);
+                CameraFrustumCache.AddSecondaryFrustum(p.Cam, p.Viewport.Size);
                 ActiveExitViewsQuake.Add(pose.Origin);
                 float fwdLen = fwd.Length();
                 if (fwdLen > 1e-6f)
@@ -803,13 +830,6 @@ public partial class PortalRenderer : Node3D
                 continue;
             }
 
-            // Clip the entry portal quad against the main camera's frustum, then compute the tightest
-            // plane-aligned perspective cone covering the visible polygon and the exact viewport dimensions
-            // required for 1:1 native screen sharpness (accounting for off-axis frustum expansion and aspect).
-            Vector2 screenSize = GetViewport() is { } mvp
-                ? mvp.GetVisibleRect().Size * Mathf.Max(mvp.Scaling3DScale, 0.25f)
-                : new Vector2(1280f, 720f);
-            Basis mainBasis = main.GlobalBasis;
             WarpzoneProjection.Result proj = WarpzoneProjection.Compute(new WarpzoneProjection.Input(
                 CamPos: camPosQ,
                 CamRight: Coords.ToQuake(mainBasis.X),
@@ -827,7 +847,7 @@ public partial class PortalRenderer : Node3D
                 HalfUp: p.HalfU,
                 Transform: p.Transform,
                 ExitCenter: p.ExitCenterQ,
-                ResolutionScale: PortalResolutionScale(),
+                ResolutionScale: resScale,
                 ForceVisible: force));
 
             if (!proj.Visible)
@@ -836,9 +856,6 @@ public partial class PortalRenderer : Node3D
                 continue;
             }
 
-            // (draws 2026-08-02) `cl_portal_min_px`: below this projected on-screen size the portal is not
-            // worth a scene render at all — freeze it on its last texture (0 = off, parity).
-            float minPx = ReadClientFloat("cl_portal_min_px", 0f);
             if (!force && proj.PlaneDist > 64f && minPx > 0f && proj.ProjectedScreenPx < minPx)
             {
                 if (p.Viewport.RenderTargetUpdateMode == SubViewport.UpdateMode.Always)
@@ -848,24 +865,35 @@ public partial class PortalRenderer : Node3D
 
             ActiveExitViewsQuake.Add(p.ExitViewQuake);
             bool matchView = proj.MatchedNear > 0f;
-            p.Material.SetShaderParameter(ParamMatchView, matchView);
-            p.Material.SetShaderParameter(ParamWzDist, proj.PlaneDist);
+            if (p.LastMatchView != matchView || float.IsNaN(p.LastDist))
+            {
+                p.LastMatchView = matchView;
+                p.Material.SetShaderParameter(ParamMatchView, matchView);
+            }
+            if (p.LastDist != proj.PlaneDist)
+            {
+                p.LastDist = proj.PlaneDist;
+                p.Material.SetShaderParameter(ParamWzDist, proj.PlaneDist);
+            }
             if (p.Refraction != 0f)
-                p.Material.SetShaderParameter(ParamRipple,
-                    p.Refraction * ReadClientFloat("r_water_refractdistort", DpWaterModel.XonoticRefractDistort));
+            {
+                float wantRipple = p.Refraction * refractDistort;
+                if (p.LastRipple != wantRipple)
+                {
+                    p.LastRipple = wantRipple;
+                    p.Material.SetShaderParameter(ParamRipple, wantRipple);
+                }
+            }
 
             if (matchView)
             {
                 Vector2I size = CrossingSize(screenSize);
                 Resize(p, size);
-                // A distant view may have reduced the other side since setup.
-                // Prepare that dormant target on approach, before it is needed.
                 if (proj.PlaneDist > 16f && p.Zone?.Partner is { } partner)
                     foreach (var other in _portals)
                         if (other.Zone == partner && NVec3.Dot(camPosQ - other.InOriginQ, other.InForwardQ) < 0f
                             && other.Viewport.RenderTargetUpdateMode == SubViewport.UpdateMode.Disabled)
                             Resize(other, size);
-                // Rotating the whole basis preserves pitch and roll as well as yaw.
                 var t = p.Transform;
                 Vector3 Through(Vector3 axis) => Coords.ToGodot(t.Rotate(Coords.ToQuake(axis)));
                 p.Cam.GlobalTransform = new Transform3D(
@@ -873,24 +901,21 @@ public partial class PortalRenderer : Node3D
                     Coords.ToGodot(proj.PortalCamPos));
                 p.Cam.KeepAspect = main.KeepAspect;
                 p.Cam.SetPerspective(main.Fov, proj.MatchedNear, main.Far);
+                CameraFrustumCache.AddSecondaryFrustum(p.Cam, size);
                 NVec3 portalFwd = t.Rotate(Coords.ToQuake(-mainBasis.Z));
                 float portalFwdLen = portalFwd.Length();
                 if (portalFwdLen > 1e-6f)
                     ActivePortalViewsQuake.Add(new ParticleView(proj.PortalCamPos, portalFwd / portalFwdLen));
-                p.NextShrinkOk = Time.GetTicksMsec() * 0.001f + 0.75f;
+                p.NextShrinkOk = nowSec + 0.75f;
                 p.SizeInitialized = true;
                 continue;
             }
             p.Cam.KeepAspect = Camera3D.KeepAspectEnum.Height;
 
-            // Adaptive discrete-bucket resize with asymmetric hysteresis: snap immediately on first view,
-            // grow promptly as the viewer approaches or pans obliquely, and shrink lazily so strafing near
-            // a bucket boundary never causes rapid SubViewport reallocations.
             Vector2I curSize = p.Viewport.Size;
-            float nowR = Time.GetTicksMsec() * 0.001f;
             if (WarpzoneProjection.ShouldResize(
                     curSize.X, curSize.Y, proj.TargetWidth, proj.TargetHeight,
-                    proj.WantWidth, proj.WantHeight, nowR,
+                    proj.WantWidth, proj.WantHeight, nowSec,
                     ref p.NextGrowOk, ref p.NextShrinkOk, ref p.SizeInitialized,
                     out int nextW, out int nextH))
             {
@@ -898,21 +923,68 @@ public partial class PortalRenderer : Node3D
                 Resize(p, curSize);
             }
 
-            // Match the camera FOV and shader `wz_tan` to the ACTUAL current viewport aspect so the
-            // projective mapping stays geometrically exact even during shrink hysteresis.
             var (camTanX, camTanY, fovYDeg) = WarpzoneProjection.CameraTangents(
                 proj.ReqTanX, proj.ReqTanY, curSize.X, curSize.Y);
 
-            p.Cam.GlobalBasis = p.ExitBasisG;
-            p.Cam.GlobalPosition = Coords.ToGodot(proj.PortalCamPos);
-            p.Cam.SetPerspective(fovYDeg, proj.PlaneDist + 0.00390625f, main.Far);
+            float portalNear = proj.PlaneDist + 0.00390625f;
+            float portalFar = MathF.Max(main.Far, portalNear + 16f);
+            Vector3 camOriginG = Coords.ToGodot(proj.PortalCamPos);
+            Transform3D camXform = new(p.ExitBasisG, camOriginG);
+            p.Cam.GlobalTransform = camXform;
+
+            bool useOffAxis = proj.FrustumCenterX != 0f || proj.FrustumCenterY != 0f;
+            float effCenterX = proj.FrustumCenterX;
+            float effCenterY = proj.FrustumCenterY;
+            if (useOffAxis)
+            {
+                float scaleNear = portalNear / proj.PlaneDist;
+                Vector2 fOffset = new(effCenterX * scaleNear, effCenterY * scaleNear);
+                float halfW = portalNear * camTanX;
+                float halfH = portalNear * camTanY;
+                float maxSlopeX = (MathF.Abs(fOffset.X) + halfW) / portalNear;
+                float maxSlopeY = (MathF.Abs(fOffset.Y) + halfH) / portalNear;
+                if (float.IsFinite(maxSlopeX) && float.IsFinite(maxSlopeY) && maxSlopeX <= 30f && maxSlopeY <= 30f)
+                {
+                    Projection fProj = Projection.CreateFrustum(
+                        fOffset.X - halfW, fOffset.X + halfW,
+                        fOffset.Y - halfH, fOffset.Y + halfH,
+                        portalNear, portalFar);
+                    p.Cam.SetFrustum(halfH * 2f, fOffset, portalNear, portalFar);
+                    CameraFrustumCache.AddSecondaryFrustumFromProjection(in fProj, in camXform);
+                }
+                else
+                {
+                    // Grazing angle safety fallback: widen symmetric frustum to cover [center ± half].
+                    effCenterX = 0f;
+                    effCenterY = 0f;
+                    float symTanX = (MathF.Abs(proj.FrustumCenterX) / proj.PlaneDist) + proj.ReqTanX;
+                    float symTanY = (MathF.Abs(proj.FrustumCenterY) / proj.PlaneDist) + proj.ReqTanY;
+                    (camTanX, camTanY, fovYDeg) = WarpzoneProjection.CameraTangents(symTanX, symTanY, curSize.X, curSize.Y);
+                    p.Cam.SetPerspective(fovYDeg, portalNear, portalFar);
+                    CameraFrustumCache.AddSecondaryFrustum(p.Cam, curSize);
+                }
+            }
+            else
+            {
+                p.Cam.SetPerspective(fovYDeg, portalNear, portalFar);
+                CameraFrustumCache.AddSecondaryFrustum(p.Cam, curSize);
+            }
             float outFwdLen = p.OutFwdQ.Length();
             if (outFwdLen > 1e-6f)
                 ActivePortalViewsQuake.Add(new ParticleView(proj.PortalCamPos, p.OutFwdQ / outFwdLen));
 
-            // Feed the projective mapping (see PortalShader): the window subrect of the exit image.
-            p.Material.SetShaderParameter(ParamWzOff, new Vector2(proj.OffsetX, proj.OffsetY));
-            p.Material.SetShaderParameter(ParamWzTan, new Vector2(camTanX, camTanY));
+            Vector2 wantOff = new(proj.OffsetX - effCenterX, proj.OffsetY - effCenterY);
+            if (p.LastOff != wantOff)
+            {
+                p.LastOff = wantOff;
+                p.Material.SetShaderParameter(ParamWzOff, wantOff);
+            }
+            Vector2 wantTan = new(camTanX, camTanY);
+            if (p.LastTan != wantTan)
+            {
+                p.LastTan = wantTan;
+                p.Material.SetShaderParameter(ParamWzTan, wantTan);
+            }
         }
         if (dump)
             _tour = (_tour + 1) % _portals.Count;

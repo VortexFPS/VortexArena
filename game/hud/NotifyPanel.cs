@@ -275,7 +275,9 @@ public partial class NotifyPanel : HudPanel
 
         float fgAlpha = LiveFgAlpha * sbScale;
 
-        // QC notify.qc:144-150 — HUD editor configure preview: sample rows with decaying alpha.
+        // Collect active rows first so Pass 1 draws all obituary icons (HudIconAtlas) and Pass 2 draws all
+        // attacker/victim text runs (LegacyGlyphAtlas) without alternating textures on every killfeed row.
+        _drawRows.Clear();
         if (configuring)
         {
             for (int count = 0; count < entryCount; count++)
@@ -285,30 +287,75 @@ public partial class NotifyPanel : HudPanel
 
                 int slot = flip ? count : (entryCount - 1 - count);
                 float rowTop = posY + slot * entryHeight;
-                DrawObituaryLine($"Player {count + 1}", $"Player {count + 2}", ConfigurePreviewIcon(count),
-                    rowTop, entryHeight, fontPx, alpha * fgAlpha,
-                    iconSize, iconLeftX, attackerRightX, victimLeftX, nameMaxWidth);
+                _drawRows.Add(($"Player {count + 1}", $"Player {count + 2}", ConfigurePreviewIcon(count), rowTop, alpha * fgAlpha));
             }
-            return;
         }
-
-        // QC ordering: flip → top-down from the newest (i=0..entry_count); else bottom-up (i=entry_count-1..0).
-        // _entries[0] is the newest. We iterate the newest `entryCount` lines and place each at row `slot`.
-        for (int idx = 0; idx < _entries.Count && idx < entryCount; idx++)
+        else
         {
-            Entry e = _entries[idx];
+            for (int idx = 0; idx < _entries.Count && idx < entryCount; idx++)
+            {
+                Entry e = _entries[idx];
 
-            float age = (float)(_now - e.Time);
-            float alpha = NotifyPanelLayout.ComputeEntryAlpha(age, holdTime, fadeTime, _intermission, intermissionElapsed);
-            if (alpha <= 0f) break; // older lines are even more faded
-            if (alpha <= 0.003f) continue;
+                float age = (float)(_now - e.Time);
+                float alpha = NotifyPanelLayout.ComputeEntryAlpha(age, holdTime, fadeTime, _intermission, intermissionElapsed);
+                if (alpha <= 0f) break; // older lines are even more faded
+                if (alpha <= 0.003f) continue;
 
-            // Row slot: newest at top when flipped, newest at bottom otherwise.
-            int slot = flip ? idx : (entryCount - 1 - idx);
-            float rowTop = posY + slot * entryHeight;
-            DrawObituaryLine(e.Attacker, e.Victim, e.Icon, rowTop, entryHeight, fontPx, alpha * fgAlpha,
-                iconSize, iconLeftX, attackerRightX, victimLeftX, nameMaxWidth);
+                int slot = flip ? idx : (entryCount - 1 - idx);
+                float rowTop = posY + slot * entryHeight;
+                _drawRows.Add((e.Attacker, e.Victim, e.Icon, rowTop, alpha * fgAlpha));
+            }
         }
+
+        // Pass 1: all row icons on HudIconAtlas.
+        for (int i = 0; i < _drawRows.Count; i++)
+        {
+            var r = _drawRows[i];
+            Texture2D? icon = ResolveNotifyIcon(r.Icon);
+            if (icon is not null)
+            {
+                Vector2 imgSize = icon.GetSize();
+                NotifyPanelLayout.RectF fit = NotifyPanelLayout.FitAspect(
+                    iconLeftX, r.RowTop, iconSize.X, iconSize.Y, imgSize.X, imgSize.Y);
+                if (fit.W > 0f && fit.H > 0f)
+                    HudIconAtlas.DrawPic(this, icon, new Rect2(fit.X, fit.Y, fit.W, fit.H), new Color(1f, 1f, 1f, r.Alpha));
+            }
+        }
+
+        // Pass 2: all attacker/victim names (and fallback separator glyph when icon missing) on LegacyGlyphAtlas.
+        for (int i = 0; i < _drawRows.Count; i++)
+        {
+            var r = _drawRows[i];
+            DrawObituaryText(r.Attacker, r.Victim, ResolveNotifyIcon(r.Icon) is not null, r.RowTop,
+                entryHeight, fontPx, r.Alpha, iconSize, iconLeftX, attackerRightX, victimLeftX, nameMaxWidth);
+        }
+    }
+
+    private readonly List<(string Attacker, string Victim, string Icon, float RowTop, float Alpha)> _drawRows = new(MaxEntries);
+    private static string? s_iconCacheLiveSkin, s_iconCachePinnedSkin;
+    private static int s_iconCacheTexGen = -1;
+    private static readonly Dictionary<string, Texture2D?> s_notifyIconCache = new(System.StringComparer.Ordinal);
+
+    private static Texture2D? ResolveNotifyIcon(string iconName)
+    {
+        if (string.IsNullOrEmpty(iconName)) return null;
+        string liveSkin = VortexArena.Game.Hud.HudSkin.SkinName;
+        string pinned = HudSkin;
+        int gen = TextureCache.Generation;
+        if (s_iconCacheTexGen != gen
+            || !string.Equals(s_iconCacheLiveSkin, liveSkin, System.StringComparison.Ordinal)
+            || !string.Equals(s_iconCachePinnedSkin, pinned, System.StringComparison.Ordinal))
+        {
+            s_iconCacheTexGen = gen;
+            s_iconCacheLiveSkin = liveSkin;
+            s_iconCachePinnedSkin = pinned;
+            s_notifyIconCache.Clear();
+        }
+        if (s_notifyIconCache.TryGetValue(iconName, out Texture2D? cached) && (cached is null || GodotObject.IsInstanceValid(cached)))
+            return cached;
+        Texture2D? tex = TextureCache.GetFirst(IconPaths(iconName));
+        s_notifyIconCache[iconName] = tex;
+        return tex;
     }
 
     /// <summary>QC notify.qc:148 — sample weapon icon for HUD configure preview row <paramref name="count"/>.</summary>
@@ -328,30 +375,15 @@ public partial class NotifyPanel : HudPanel
     /// substitute a "»" glyph for two-player lines. Names render with their ^N/^xRGB color codes, shortened to
     /// the half width like the QC.
     /// </summary>
-    private void DrawObituaryLine(string attackerName, string victimName, string iconName, float rowTop,
+    private void DrawObituaryText(string attackerName, string victimName, bool hasIcon, float rowTop,
         float entryHeight, int fontPx, float alpha,
         Vector2 iconSize, float iconLeftX, float attackerRightX, float victimLeftX, float nameMaxWidth)
     {
         var baseColor = new Color(1f, 1f, 1f, alpha);
-
-        // QC: name_top = 0.5 * (entry_height - font_size.y) — vertically center the text in the row.
-        // DrawText draws a baseline `size` px below the supplied top, so feed it the text-box top.
         float textTopY = rowTop + 0.5f * (entryHeight - fontPx);
 
-        Texture2D? icon = TextureCache.GetFirst(IconPaths(iconName));
-
-        // Icon between the two names (QC drawpic_aspect_skin: aspect-fit centered inside iconSize).
-        if (icon is not null)
+        if (!hasIcon && !string.IsNullOrEmpty(attackerName))
         {
-            Vector2 imgSize = icon.GetSize();
-            NotifyPanelLayout.RectF fit = NotifyPanelLayout.FitAspect(
-                iconLeftX, rowTop, iconSize.X, iconSize.Y, imgSize.X, imgSize.Y);
-            if (fit.W > 0f && fit.H > 0f)
-                DrawTextureRect(icon, new Rect2(fit.X, fit.Y, fit.W, fit.H), tile: false, new Color(1f, 1f, 1f, alpha));
-        }
-        else if (!string.IsNullOrEmpty(attackerName))
-        {
-            // Fallback separator glyph centered in the icon box (only meaningful when there are two names).
             float sepW = MeasureText("»", fontPx);
             float sepX = iconLeftX + 0.5f * (iconSize.X - sepW);
             DrawText(new Vector2(sepX, textTopY), "»", baseColor, fontPx);

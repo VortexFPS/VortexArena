@@ -121,11 +121,18 @@ public static partial class VmapLiquids
     /// Passes that need the liquid's volume: light thrown on the walls around a pool, and the view from inside it.
     /// </summary>
     public static Node3D? Volumes(VmapDocument doc, AssetSystem assets, IReadOnlyList<VmapSurface> surfaces)
+        => Volumes(doc, assets, surfaces, out _);
+
+    public static Node3D? Volumes(
+        VmapDocument doc,
+        AssetSystem assets,
+        IReadOnlyList<VmapSurface> surfaces,
+        out List<LiquidPool> pools)
     {
-        List<LiquidPool> pools = LiquidPool.Find(doc);
+        pools = LiquidPool.Find(doc);
+        SetFalls(assets, surfaces);
         if (pools.Count == 0) return null;
         var root = new LiquidRoot { Name = "Liquids" };
-        SetFalls(assets, surfaces);
 
         foreach (LiquidPool pool in pools)
         {
@@ -151,6 +158,7 @@ public static partial class VmapLiquids
             material.SetShaderParameter("height", Height);
             material.SetShaderParameter("strength", pool.Kind == LiquidKind.Slime ? .3f : 1f);
             Live.Add(material);
+            root.TrackMaterial(material);
             Paint(material);
             root.AddChild(new MeshInstance3D
             {
@@ -194,6 +202,7 @@ public static partial class VmapLiquids
                 if (mean.Length > 0) material.SetMeta(MeanMeta, VmapMapBuilder.AverageAlbedo(assets, mean));
                 material.SetMeta(SlimeMeta, kind == LiquidKind.Slime);
                 Live.Add(material);
+                root.TrackMaterial(material);
                 Paint(material);
                 root.AddDive(boxes, new MeshInstance3D
                 {
@@ -211,6 +220,14 @@ public static partial class VmapLiquids
         }
         _volumes = root;
         return root;
+    }
+
+    internal static void UntrackVolumeMaterials(LiquidRoot root, IReadOnlyList<ShaderMaterial> materials)
+    {
+        if (ReferenceEquals(_volumes, root))
+            _volumes = null;
+        for (int i = 0; i < materials.Count; i++)
+            Live.Remove(materials[i]);
     }
 
     public static void ReleaseStaticResources()
@@ -252,7 +269,6 @@ public static partial class VmapLiquids
                 ends.Add(new Vector4(a.X, -a.Y, b.X, -b.Y));
             }
         }
-        if (ends.Count == 0) return;
         var falls = new Vector4[4];
         int count = Math.Min(ends.Count, falls.Length);
         for (int i = 0; i < count; i++) falls[i] = ends[i];

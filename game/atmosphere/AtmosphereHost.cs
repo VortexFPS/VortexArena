@@ -67,6 +67,9 @@ public sealed partial class AtmosphereHost : Node3D
     public bool HasSky => _sky is not null;
     public int WeatherQuality => _weatherQuality;
     public SkyLight? Light { get; private set; }
+    /// <summary>True when weather is active or forced and needs the collision shelter map.</summary>
+    public bool NeedsExposure => !_order.IsEmpty || _forceWeather.Length > 0 || !_clock.Order.IsEmpty;
+    private bool _idleNeutralPushed;
 
     /// <summary>The sky text that is on screen, or empty while the map shows its own sky.</summary>
     public string SkyText => _skyText;
@@ -240,6 +243,25 @@ public sealed partial class AtmosphereHost : Node3D
             return;
         PollCvars();
         LoadSky();
+
+        bool hasWeather = !_clock.Order.IsEmpty || (FogRequired && !_order.IsEmpty);
+        if (!hasWeather && _sky is null && _look is null && _wrapped is null && _loading is null && _retired.Count == 0)
+        {
+            bool preparing = _view?.Preparing ?? false;
+            if (_idleNeutralPushed && !preparing)
+                return;
+            if (!_idleNeutralPushed)
+            {
+                AtmoShaders.PushGlobals(new Vector4(0f, 0f, 0f, 1f), default, default, default, default);
+                WorldTint.SetWeather(Vector3.One, Vector3.One);
+                _fog.Update(_env, 0f, default);
+            }
+            _view?.Show(new WeatherFrame(Weather, false, _weatherQuality, 0.0, 0f, 0f, default, 1f, null, default, _volume, 0f));
+            if (!(_view?.Preparing ?? false))
+                _idleNeutralPushed = true;
+            return;
+        }
+        _idleNeutralPushed = false;
 
         double server = ServerTime?.Invoke() ?? _seconds;
         AtmoValues w = Weather = _clock.At(server);

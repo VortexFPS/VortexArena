@@ -3042,9 +3042,51 @@ public sealed class AssetSystem
     // The census used to read those back with Texture2D.GetImage(), which is a synchronous round trip to the
     // render thread — see EstimateTextureBytes for what that costs under the threaded renderer. Both facts are
     // free here: they are properties of the Image we are holding anyway.
-    private readonly record struct TexMeta(Image.Format Format, bool Mipmaps, sbyte AlphaState = 0);
+    private readonly record struct TexMeta(Image.Format Format, bool Mipmaps, sbyte AlphaState = 0, bool HasAvgColor = false, Color AvgColor = default);
     private static readonly Dictionary<ulong, TexMeta> _texMeta = new();
     private static readonly object _texMetaGate = new();
+
+    /// <summary>Return cached average RGB color computed in CPU RAM before upload (avoids GPU→CPU
+    /// <c>Texture2D.GetImage()</c> round-trips in editor light bakes and surface lights).</summary>
+    internal static bool TryGetAverageColor(Texture2D? t, out Color avgColor)
+    {
+        avgColor = default;
+        if (t is null || !GodotObject.IsInstanceValid(t))
+            return false;
+        lock (_texMetaGate)
+        {
+            if (_texMeta.TryGetValue(t.GetInstanceId(), out TexMeta m) && m.HasAvgColor)
+            {
+                avgColor = m.AvgColor;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TrySampleAverageColorCpu(Image image, out Color avgColor)
+    {
+        avgColor = default;
+        if (image.IsCompressed())
+            return false;
+        int w = image.GetWidth(), h = image.GetHeight();
+        if (w <= 0 || h <= 0)
+            return false;
+        // 4x4 stratified sample directly in CPU RAM — zero decompression, zero resize allocation.
+        float r = 0f, g = 0f, b = 0f;
+        for (int sy = 0; sy < 4; sy++)
+        {
+            int py = Math.Min(h - 1, (sy * h + (h >> 1)) >> 2);
+            for (int sx = 0; sx < 4; sx++)
+            {
+                int px = Math.Min(w - 1, (sx * w + (w >> 1)) >> 2);
+                Color c = image.GetPixel(px, py);
+                r += c.R; g += c.G; b += c.B;
+            }
+        }
+        avgColor = new Color(r * (1f / 16f), g * (1f / 16f), b * (1f / 16f));
+        return true;
+    }
 
     /// <summary>True when <paramref name="t"/> uploaded as two-channel RGTC_RG (BC5) — the consuming
     /// material must set its <c>norm_rg</c> uniform so the shader reconstructs Z.</summary>
@@ -3113,7 +3155,8 @@ public sealed class AssetSystem
                 alphaState = 1;
             else if (_knownAlphaState.TryGetValue(image, out BoxedAlpha? knownAlpha))
                 alphaState = knownAlpha.HasAlpha ? (sbyte)2 : (sbyte)1;
-            var meta = new TexMeta(fmt, image.HasMipmaps(), alphaState);
+            bool hasAvg = TrySampleAverageColorCpu(image, out Color avgColor);
+            var meta = new TexMeta(fmt, image.HasMipmaps(), alphaState, hasAvg, avgColor);
             lock (_texMetaGate)
                 _texMeta[tex.GetInstanceId()] = meta;
             return tex;

@@ -62,6 +62,17 @@ public sealed partial class EditorGizmoOverlay : Control
     private NVec3 _lastSnapPos;
     private string _lastTypedText = string.Empty;
 
+    // Cached selection bounds so steady frames never recompute brush windings on every tick.
+    private VmapDocument? _boundsDoc;
+    private int _boundsGeomVer = -1;
+    private int _boundsSelCount = -1;
+    private int _boundsSelHash;
+    private bool _boundsHasBase;
+    private NVec3 _boundsBaseMins;
+    private NVec3 _boundsBaseMaxs;
+    private bool _boundsHasPivot;
+    private NVec3 _boundsPivot;
+
     public EditorGizmoOverlay()
     {
         Name = "EditorGizmoOverlay";
@@ -108,7 +119,7 @@ public sealed partial class EditorGizmoOverlay : Control
 
         Camera3D camera = controller!.Camera!;
         bool showTripod = workspace != EditorWorkspace.Blocks;
-        bool hasSel = TryGetDisplayedSelectionBounds(controller, out NVec3 selMins, out NVec3 selMaxs);
+        bool hasSel = TryGetDisplayedSelectionBoundsCached(controller, out NVec3 selMins, out NVec3 selMaxs);
         bool showSizes = hasSel
                          && sizeLabelsMode != EditorSizeLabelMode.Never
                          && (sizeLabelsMode == EditorSizeLabelMode.Always || controller.IsDragging);
@@ -585,6 +596,80 @@ public sealed partial class EditorGizmoOverlay : Control
 
         screenPos = cam.UnprojectPosition(gPos);
         return float.IsFinite(screenPos.X) && float.IsFinite(screenPos.Y);
+    }
+
+    private bool TryGetDisplayedSelectionBoundsCached(EditorController c, out NVec3 mins, out NVec3 maxs)
+    {
+        var session = c.Session;
+        var doc = c.Document;
+        if (session is null || doc is null || session.Selection.Count == 0)
+        {
+            _boundsDoc = doc;
+            _boundsGeomVer = c.GeometryVersion;
+            _boundsSelCount = 0;
+            _boundsSelHash = 0;
+            _boundsHasBase = false;
+            _boundsHasPivot = false;
+            mins = default;
+            maxs = default;
+            return false;
+        }
+
+        IReadOnlyList<VmapSelection> selList = session.Selection;
+        int selCount = selList.Count;
+        int selHash = 17;
+        unchecked
+        {
+            for (int i = 0; i < selCount; i++)
+            {
+                VmapSelection s = selList[i];
+                selHash = selHash * 31 + (int)s.Kind;
+                selHash = selHash * 31 + s.BrushId;
+                selHash = selHash * 31 + s.FaceIndex;
+                selHash = selHash * 31 + s.PatchId;
+                selHash = selHash * 31 + s.EntityId;
+            }
+        }
+
+        if (!ReferenceEquals(doc, _boundsDoc) || c.GeometryVersion != _boundsGeomVer
+            || selCount != _boundsSelCount || selHash != _boundsSelHash)
+        {
+            _boundsDoc = doc;
+            _boundsGeomVer = c.GeometryVersion;
+            _boundsSelCount = selCount;
+            _boundsSelHash = selHash;
+            _boundsHasBase = c.TryGetSelectionBounds(out _boundsBaseMins, out _boundsBaseMaxs);
+            _boundsHasPivot = _boundsHasBase && c.TryGetManipulatorOrigin(out _boundsPivot);
+        }
+
+        if (!_boundsHasBase)
+        {
+            mins = default;
+            maxs = default;
+            return false;
+        }
+
+        mins = _boundsBaseMins;
+        maxs = _boundsBaseMaxs;
+
+        if (c.IsDragging)
+        {
+            if (c.Mode == ToolMode.Scale && _boundsHasPivot)
+            {
+                NVec3 s = c.DragScale;
+                NVec3 a = _boundsPivot + (mins - _boundsPivot) * s;
+                NVec3 b = _boundsPivot + (maxs - _boundsPivot) * s;
+                mins = NVec3.Min(a, b);
+                maxs = NVec3.Max(a, b);
+            }
+            else if (c.Mode != ToolMode.Rotate && c.DragDelta != NVec3.Zero)
+            {
+                mins += c.DragDelta;
+                maxs += c.DragDelta;
+            }
+        }
+
+        return true;
     }
 
     private static bool TryGetDisplayedSelectionBounds(EditorController c, out NVec3 mins, out NVec3 maxs)

@@ -45,6 +45,7 @@ public sealed class SkyBaker : IDisposable
     private readonly Rid _noise, _env, _blank, _blankKind;
     private readonly List<Rid> _owned = [];       // freed with the device
     private readonly List<Rid> _scope = [];       // freed after each sky
+    private readonly Dictionary<string, (Rid Shader, Rid Pipeline)> _pipelines = [];
 
     private Rid _params, _air, _height, _kind;
     private AtmoValues? _current;
@@ -179,10 +180,18 @@ public sealed class SkyBaker : IDisposable
 
     private void Run(string pass, RDUniform[] uniforms, int w, int h, int tile, int deep, View view, CancellationToken cancel = default)
     {
-        Rid shader = _rd.ShaderCreateFromSpirV(Compile(pass), pass);
-        if (!shader.IsValid)
-            throw new InvalidOperationException($"The {pass} shader was refused");
-        Rid pipeline = _rd.ComputePipelineCreate(shader);
+        string pipeKey = pass == "NOISE" ? pass : pass + _defines;
+        if (!_pipelines.TryGetValue(pipeKey, out (Rid Shader, Rid Pipeline) cached))
+        {
+            Rid createdShader = _rd.ShaderCreateFromSpirV(Compile(pass), pass);
+            if (!createdShader.IsValid)
+                throw new InvalidOperationException($"The {pass} shader was refused");
+            Rid createdPipeline = _rd.ComputePipelineCreate(createdShader);
+            cached = (createdShader, createdPipeline);
+            _pipelines[pipeKey] = cached;
+        }
+        Rid shader = cached.Shader;
+        Rid pipeline = cached.Pipeline;
         // The last two passes read no light; the driver drops unused bindings, so only offer what the shader declares.
         Rid common = _rd.UniformSetCreateKept(new Godot.Collections.Array<RDUniform>(CommonInputs(pass)), shader, 0);
         Rid own = _rd.UniformSetCreateKept(new Godot.Collections.Array<RDUniform>(uniforms), shader, 1);
@@ -223,8 +232,6 @@ public sealed class SkyBaker : IDisposable
         {
             _rd.FreeRid(own);
             _rd.FreeRid(common);
-            _rd.FreeRid(pipeline);
-            _rd.FreeRid(shader);
         }
     }
 
@@ -392,6 +399,12 @@ public sealed class SkyBaker : IDisposable
     {
         foreach (Rid r in _scope)
             _rd.FreeRid(r);
+        foreach ((Rid shader, Rid pipeline) in _pipelines.Values)
+        {
+            _rd.FreeRid(pipeline);
+            _rd.FreeRid(shader);
+        }
+        _pipelines.Clear();
         if (_params.IsValid)
             _rd.FreeRid(_params);
         foreach (Rid r in _owned)

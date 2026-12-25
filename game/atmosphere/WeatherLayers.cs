@@ -12,11 +12,17 @@ internal readonly record struct ShelterTextures(ImageTexture? Top, ImageTexture?
 {
     public static ShelterTextures From(SkyExposure map)
     {
-        Image top = Image.CreateFromData(map.Width, map.Height, false, Image.Format.Rf, MemoryMarshal.AsBytes(map.Top.AsSpan()).ToArray());
-        Image low = Image.CreateFromData(map.Width, map.Height, false, Image.Format.R8, map.Low);
-        // Half floats, because every graphics card can blend those.
-        Image ground = Image.CreateFromData(map.GroundWidth, map.GroundHeight, false, Image.Format.Rf, MemoryMarshal.AsBytes(map.Ground.AsSpan()).ToArray());
-        ground.Convert(Image.Format.Rh);
+        // Half floats, because every graphics card can blend those; convert directly to IEEE-754 binary16
+        // instead of allocating a full Rf Image and running Godot's slow CPU Convert(Rf -> Rh).
+        float[] srcGround = map.Ground;
+        byte[] groundHalf = new byte[srcGround.Length * 2];
+        Span<Half> dstHalf = MemoryMarshal.Cast<byte, Half>(groundHalf.AsSpan());
+        for (int i = 0; i < srcGround.Length; i++)
+            dstHalf[i] = (Half)srcGround[i];
+
+        using Image top = Image.CreateFromData(map.Width, map.Height, false, Image.Format.Rf, MemoryMarshal.AsBytes(map.Top.AsSpan()).ToArray());
+        using Image low = Image.CreateFromData(map.Width, map.Height, false, Image.Format.R8, map.Low);
+        using Image ground = Image.CreateFromData(map.GroundWidth, map.GroundHeight, false, Image.Format.Rh, groundHalf);
         return new ShelterTextures(ImageTexture.CreateFromImage(top), ImageTexture.CreateFromImage(low), ImageTexture.CreateFromImage(ground),
             new Vector4(map.Origin.X, map.Origin.Y, map.Cell, 1f));
     }

@@ -92,6 +92,8 @@ public static class DpDynamicLightBuffer
     private static long s_lastNonZeroTicks;
     private static Tier s_activeTier = Tier.FastZeroDlight;
     private static Image? s_image;
+    private static Image?[]? s_imageRing;
+    private static int s_imageRingIdx;
     private static ImageTexture? s_texture;
     private static readonly float[] s_floats = new float[MaxLights * 3 * 4];
     private static readonly byte[] s_bytes = new byte[MaxLights * 3 * 4 * sizeof(float)];
@@ -177,6 +179,11 @@ public static class DpDynamicLightBuffer
             return;
         s_registered = true;
         s_image = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+        s_imageRing = new Image[8];
+        s_imageRing[0] = s_image;
+        for (int i = 1; i < s_imageRing.Length; i++)
+            s_imageRing[i] = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+        s_imageRingIdx = 0;
         s_texture = ImageTexture.CreateFromImage(s_image);
         RenderingServer.GlobalShaderParameterAdd(
             TextureUniform, RenderingServer.GlobalShaderParameterType.Sampler2D, s_texture);
@@ -434,6 +441,16 @@ public static class DpDynamicLightBuffer
             s_dlightCloneCache.Clear();
             s_texture = null;
             s_image = null;
+            if (s_imageRing is not null)
+            {
+                for (int i = 0; i < s_imageRing.Length; i++)
+                {
+                    s_imageRing[i]?.Dispose();
+                    s_imageRing[i] = null;
+                }
+                s_imageRing = null;
+            }
+            s_imageRingIdx = 0;
             s_registered = false;
             s_overriddenCellCount = 0;
             s_lastCount = -1;
@@ -520,13 +537,22 @@ public static class DpDynamicLightBuffer
         if (count != s_lastCount || hash != s_lastHash)
         {
             Buffer.BlockCopy(f, 0, s_bytes, 0, s_bytes.Length);
-            // A fresh Image per upload, never SetData() on the one already handed over: under
-            // thread_model=2 Update() only queues the Image for the render thread, and SetData() releases the
-            // image's buffer before taking the new one, so a pending _texture_2d_update can find it empty
-            // ("p_image->is_empty()", texture_storage.cpp:1368) and drop the upload. Same rule as
-            // Q1SurfaceShader.Upload and LegacyGlyphAtlas.Flush. 1.5 KB, and only when the packed lights changed.
-            s_image = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
-            s_texture!.Update(s_image);
+            // Round-robin an 8-slot pre-allocated Image ring so thread_model=2's render thread never sees an
+            // Image mutated while still queued in _texture_2d_update, while eliminating ~400/s Image heap
+            // allocations and finalizer frees on active firefights.
+            Image img;
+            if (s_imageRing is { Length: > 0 } ring)
+            {
+                s_imageRingIdx = (s_imageRingIdx + 1) % ring.Length;
+                img = ring[s_imageRingIdx] ??= Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+                img.SetData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+            }
+            else
+            {
+                img = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+            }
+            s_image = img;
+            s_texture!.Update(img);
             if (count != s_lastCount)
                 RenderingServer.GlobalShaderParameterSet(CountUniform, (float)count);
             s_lastCount = count;

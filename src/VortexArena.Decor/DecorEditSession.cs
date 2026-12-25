@@ -45,7 +45,7 @@ public sealed class DecorEditSession
     // How far beside a piece the pointer may be, as the tangent of the angle.
     private const float NearMiss = .006f;
 
-    private readonly Random _random = new();
+    private readonly Random _random;
     private readonly List<string> _selection = [];
     private readonly List<DecorGhost> _ghosts = [];
     private readonly HashSet<string> _lifted = new(StringComparer.OrdinalIgnoreCase);
@@ -99,12 +99,14 @@ public sealed class DecorEditSession
     }
 
     /// <param name="trace">The first map surface from a point along a direction, within a distance. Decorations are not surfaces.</param>
-    public DecorEditSession(DecorWorkspaceState state, Func<Vector3, Vector3, float, DecorSurfaceHit?> trace)
+    /// <param name="random">What varies the shape, turn, size and spread of new pieces. Give a seeded one to get the same pieces every time.</param>
+    public DecorEditSession(DecorWorkspaceState state, Func<Vector3, Vector3, float, DecorSurfaceHit?> trace, Random? random = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(trace);
         _state = state;
         _trace = trace;
+        _random = random ?? new Random();
     }
 
     /// <summary>Finds map surfaces in <paramref name="index"/>, and never an entity that stands in the way.</summary>
@@ -795,6 +797,8 @@ public sealed class DecorEditSession
             if (grown) scale *= .85f + _random.NextSingle() * .3f;
         }
         _next = DecorHandEdits.NewPlaced(_kit, default, Vector3.UnitZ, turn, Math.Clamp(scale, DecorSolver.MinHandScale, DecorSolver.MaxHandScale));
+        // The shape of a piece decides its size, and so how close the next one may stand.
+        _next.Seed = _random.Next(1, int.MaxValue);
     }
 
     private bool BeginDrag()

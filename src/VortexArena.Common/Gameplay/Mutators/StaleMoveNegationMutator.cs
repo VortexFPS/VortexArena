@@ -46,11 +46,14 @@ public sealed class StaleMoveNegationMutator : MutatorBase
     private static readonly ConditionalWeakTable<Entity, Dictionary<int, float>> _weights = new();
 
     private HookHandler<MutatorHooks.DamageCalculateArgs>? _onDamageCalc;
+    private HookHandler<MutatorHooks.OwnDamageFactorsArgs>? _onOwnFactors;
 
     public override void Hook()
     {
         _onDamageCalc ??= OnDamageCalculate;
+        _onOwnFactors ??= OnOwnDamageFactors;
         MutatorHooks.DamageCalculate.Add(_onDamageCalc);
+        MutatorHooks.OwnDamageFactors.Add(_onOwnFactors);
 
         if (Api.Services is not null)
         {
@@ -66,6 +69,23 @@ public sealed class StaleMoveNegationMutator : MutatorBase
     public override void Unhook()
     {
         if (_onDamageCalc is not null) MutatorHooks.DamageCalculate.Remove(_onDamageCalc);
+        if (_onOwnFactors is not null) MutatorHooks.OwnDamageFactors.Remove(_onOwnFactors);
+    }
+
+    /// <summary>The attacker's half of <see cref="OnDamageCalculate"/> for the weapon currently held.</summary>
+    private bool OnOwnDamageFactors(ref MutatorHooks.OwnDamageFactorsArgs args)
+    {
+        int wid = args.Player.ActiveWeaponId;
+        if (wid < 0)
+            wid = args.Player.SwitchWeaponId;
+        if (wid < 0 || !_weights.TryGetValue(args.Player, out Dictionary<int, float>? weights))
+            return false;
+        if (!weights.TryGetValue(wid, out float weight) || weight == 0f)
+            return false;
+        float f = Multiplier(weight);
+        args.Damage *= f;
+        args.SelfForce *= f;
+        return false;
     }
 
     // MUTATOR_HOOKFUNCTION(mutator_smneg, BuildMutatorsString) — sv_stale_move_negation.qc:9-11:

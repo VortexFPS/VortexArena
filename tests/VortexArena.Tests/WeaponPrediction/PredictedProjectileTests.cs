@@ -418,4 +418,164 @@ public sealed class PredictedProjectileTests : IDisposable
         Assert.Empty(rig.ServerFlights);
         Assert.DoesNotContain(rig.ClientWorld.EntityTable.All, e => !e.IsFreed && e.ShotIndex != 0);
     }
+
+    private sealed class ServerEffectSpy(PredictedWeaponsRig rig, string watchName) : IEffectSink
+    {
+        private readonly Queue<(double Arrives, uint Seq, int Index, long Key, Vector3 Origin)> _wire = new();
+        public int Emitted, Covered;
+        public double FirstServerArrival;
+        public readonly List<Vector3> ServerOrigins = new();
+
+        public void Emit(in EffectRequest request)
+        {
+            string name = request.Effect?.Name ?? request.EffectName;
+            if (!string.Equals(name, watchName, StringComparison.OrdinalIgnoreCase))
+                return;
+            Emitted++;
+            ServerOrigins.Add(request.Origin);
+            long key = PredictedShotLedger.EffectKey(request.Effect, request.EffectName);
+            _wire.Enqueue((rig.Now + rig.Latency, WeaponShot.Seq, WeaponShot.Index, key, request.Origin));
+        }
+
+        public void Deliver()
+        {
+            while (_wire.TryPeek(out var ev) && ev.Arrives <= rig.Now)
+            {
+                _wire.Dequeue();
+                if (FirstServerArrival == 0)
+                    FirstServerArrival = rig.Now;
+                if (ev.Seq != 0 && ev.Index != 0 && rig.Client.Covers(ev.Seq, ev.Index, ev.Key, ev.Origin))
+                    Covered++;
+            }
+        }
+
+        public void Emit(AttachedDamageHit hit) { }
+        public void Emit(FireballBlastEffect effect) { }
+    }
+
+    [Fact]
+    public void Hagar_Rockets_Setting_Each_Other_Off_Are_Predicted()
+    {
+        var rig = new PredictedWeaponsRig(c =>
+        {
+            c.Set("g_projectiles_damage", "-1");
+            c.Set("g_balance_hagar_primary_speed", "600");
+            c.Set("g_balance_hagar_primary_refire", "0.1");
+            c.Set("g_balance_hagar_primary_radius", "200");
+            c.Set("g_balance_hagar_primary_damage", "30");
+            c.Set("g_balance_hagar_primary_edgedamage", "20");
+            c.Set("g_balance_hagar_primary_health", "15");
+        }) { Latency = 0.05, Jitter = 0 };
+        rig.Shooter.TakeDamage = rig.Client.Player.TakeDamage = DamageMode.No;
+        rig.World.Services.Entities.SetOrigin(rig.Shooter, new Vector3(1750f, 0f, 25f));
+        rig.Arm("hagar");
+        var output = new PredictedShotOutput(rig.Client.Shots, rig.Client.Player, rig.Flights.Events);
+        rig.Client.Context.Effects = output;
+        rig.Client.Services.SoundOutput = output;
+        var spy = new ServerEffectSpy(rig, "HAGAR_EXPLODE");
+        EffectEmitter.Sink = spy;
+
+        double firstClientExplode = 0;
+        int clientExplodes = 0;
+        var explodedX = new List<float>();
+        rig.ClientDrew = () =>
+        {
+            spy.Deliver();
+            foreach (EffectRequest fx in output.Effects)
+                if ((fx.Effect?.Name ?? fx.EffectName) == "HAGAR_EXPLODE")
+                {
+                    clientExplodes++;
+                    explodedX.Add(fx.Origin.X);
+                    if (firstClientExplode == 0)
+                        firstClientExplode = rig.Now;
+                }
+            output.Clear();
+        };
+
+        // Fire two rockets in quick succession toward the wall at x=2000; the first rocket's blast sets off the second in midair.
+        rig.Run(0.15, InputButtons.Attack);
+        rig.Run(1.2);
+
+        _out.WriteLine($"hagar chain: fired {rig.Flights.FiredCount}, client explodes {clientExplodes} at X=[{string.Join(", ", explodedX.Select(x => x.ToString("F0")))}], "
+            + $"server {spy.Emitted} at X=[{string.Join(", ", spy.ServerOrigins.Select(o => o.X.ToString("F0")))}] (covered {spy.Covered}), wrong ends {rig.Flights.WrongEndCount}");
+        Assert.True(rig.Flights.FiredCount >= 2);
+        Assert.True(clientExplodes >= 2, $"expected >= 2 predicted HAGAR_EXPLODE, got {clientExplodes}");
+        Assert.Contains(explodedX, x => x < 1970f); // second rocket detonated in midair before reaching the wall at x=2000
+        Assert.True(firstClientExplode < spy.FirstServerArrival);
+        Assert.Equal(spy.Emitted, spy.Covered);
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+    }
+
+    [Fact]
+    public void Crylink_Primary_LinkJoin_Effect_Is_Predicted_And_Covered()
+    {
+        PredictedWeaponsRig rig = Rig("crylink", 0.05, 0);
+        var output = new PredictedShotOutput(rig.Client.Shots, rig.Client.Player, rig.Flights.Events);
+        rig.Client.Context.Effects = output;
+        rig.Client.Services.SoundOutput = output;
+        var spy = new ServerEffectSpy(rig, "CRYLINK_JOINEXPLODE");
+        EffectEmitter.Sink = spy;
+
+        double firstClientJoin = 0;
+        int clientJoins = 0;
+        rig.ClientDrew = () =>
+        {
+            spy.Deliver();
+            foreach (EffectRequest fx in output.Effects)
+                if ((fx.Effect?.Name ?? fx.EffectName) == "CRYLINK_JOINEXPLODE")
+                {
+                    clientJoins++;
+                    if (firstClientJoin == 0)
+                        firstClientJoin = rig.Now;
+                }
+            output.Clear();
+        };
+
+        // Hold primary past joindelay (0.1s), then release so spikes converge and trigger CRYLINK_JOINEXPLODE.
+        rig.Run(0.15, InputButtons.Attack);
+        rig.Run(1.5);
+
+        _out.WriteLine($"crylink join: client {clientJoins} at {firstClientJoin:F3}s, server {spy.Emitted} (covered {spy.Covered}) at {spy.FirstServerArrival:F3}s, wrong ends {rig.Flights.WrongEndCount}");
+        Assert.Equal(1, clientJoins);
+        Assert.Equal(1, spy.Emitted);
+        Assert.Equal(1, spy.Covered);
+        Assert.True(firstClientJoin < spy.FirstServerArrival);
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+        Assert.DoesNotContain(rig.ClientWorld.EntityTable.All, e => !e.IsFreed && e.ClassName == "linkjoineffect");
+    }
+
+    [Fact]
+    public void Crylink_Secondary_LinkExplode_Chain_Is_Predicted()
+    {
+        PredictedWeaponsRig rig = Rig("crylink", 0.08, 0);
+        rig.Hits.Enabled = true;
+        Player other = rig.AddOther("other", rig.Shooter.Origin + new Vector3(180f, 0f, 0f));
+        rig.Run(0.3);
+        rig.ShowToClient(other);
+        var output = new PredictedShotOutput(rig.Client.Shots, rig.Client.Player, rig.Flights.Events) { Others = rig.Others };
+        rig.Client.Context.Effects = output;
+        rig.Client.Services.SoundOutput = output;
+        var spy = new ServerEffectSpy(rig, "crylink_linkexplode");
+        EffectEmitter.Sink = spy;
+
+        int clientLinks = 0;
+        rig.ClientDrew = () =>
+        {
+            spy.Deliver();
+            foreach (EffectRequest fx in output.Effects)
+                if ((fx.Effect?.Name ?? fx.EffectName) == "crylink_linkexplode")
+                    clientLinks++;
+            output.Clear();
+        };
+
+        rig.Run(0.02, InputButtons.Attack2);
+        rig.Run(0.8);
+
+        _out.WriteLine($"crylink linkexplode: client {clientLinks}, server {spy.Emitted} (covered {spy.Covered}), other hp {other.Health:F1}, wrong ends {rig.Flights.WrongEndCount}");
+        Assert.True(clientLinks > 0, "expected predicted crylink_linkexplode bridges");
+        Assert.True(spy.Emitted > 0);
+        Assert.Equal(spy.Emitted, spy.Covered);
+        Assert.Equal(0, rig.Flights.WrongEndCount);
+        Assert.True(other.Health < 100f || other.IsDead);
+    }
 }

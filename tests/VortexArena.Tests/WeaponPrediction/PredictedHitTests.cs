@@ -441,4 +441,61 @@ public sealed class PredictedHitTests(ITestOutputHelper output)
         Assert.Equal((80, 40), (known.Health, known.Armor));
         Assert.False(known.ApplyPlayerVisibility(modelVisible: false, privateData: false, health: true));
     }
+
+    [Fact]
+    public void Stale_Move_Negation_Scales_Predicted_Damage_To_Match_Server()
+    {
+        var rig = new PredictedWeaponsRig(cvars => cvars.Set("g_smneg", "1")) { Latency = 0.05 };
+        rig.Arm("vortex", "vaporizer");
+        Player other = rig.AddOther("other", new Vector3(400f, 6f, 25f));
+        rig.ServerTicked = () => Steady(rig, other);
+        rig.ShowToClient(other);
+        rig.Run(0.4);
+        rig.Hits.Enabled = true;
+
+        var numbers = new List<PredictedHitLedger.Number>();
+        rig.ClientDrew = () =>
+        {
+            numbers.AddRange(rig.Client.Hits.Numbers);
+            rig.Client.Hits.Numbers.Clear();
+        };
+
+        // Fire three spaced Vortex shots so each snapshot delivers the updated stale-move multiplier before the next shot.
+        var vortexAmounts = new List<(float Predicted, float Server)>();
+        for (int i = 0; i < 3; i++)
+        {
+            rig.Confirmed.Clear();
+            numbers.Clear();
+            rig.Run(0.05, InputButtons.Attack);
+            rig.Run(1.8); // wait past refire + RTT so snapshot carries updated DamageFactor
+            var (damage, predicted) = Assert.Single(rig.Confirmed);
+            Assert.NotEqual(0, predicted);
+            float predAmount = numbers.Where(n => n.Id == predicted).Sum(n => n.Amount);
+            float srvAmount = damage.Health + damage.Armor;
+            vortexAmounts.Add((predAmount, srvAmount));
+        }
+
+        // Each repeated Vortex hit should drop in damage, and predicted damage must match server damage.
+        output.WriteLine("smneg vortex: " + string.Join(", ", vortexAmounts.Select(a => $"pred={a.Predicted:F2}/srv={a.Server:F2}")));
+        Assert.Equal(vortexAmounts[0].Server, vortexAmounts[0].Predicted, 0.05f);
+        Assert.Equal(vortexAmounts[1].Server, vortexAmounts[1].Predicted, 0.05f);
+        Assert.Equal(vortexAmounts[2].Server, vortexAmounts[2].Predicted, 0.05f);
+        Assert.True(vortexAmounts[1].Predicted < vortexAmounts[0].Predicted - 5f, "second Vortex shot should be weakened by g_smneg");
+        Assert.True(vortexAmounts[2].Predicted < vortexAmounts[1].Predicted - 5f, "third Vortex shot should be weakened further");
+
+        // Switch to Vaporizer: its weight decayed below 0 while Vortex fired, so with g_smneg_bonus=1 it gets a damage bonus (> 100).
+        Inventory.SwitchWeapon(rig.Shooter, Weapons.ByName("vaporizer")!);
+        rig.Run(1.0);
+        rig.Confirmed.Clear();
+        numbers.Clear();
+        rig.Run(0.05, InputButtons.Attack);
+        rig.Run(1.2);
+        var (vapDmg, vapPred) = Assert.Single(rig.Confirmed);
+        Assert.NotEqual(0, vapPred);
+        float vapPredicted = numbers.Where(n => n.Id == vapPred).Sum(n => n.Amount);
+        float vapServer = vapDmg.Health + vapDmg.Armor;
+        output.WriteLine($"smneg vaporizer: pred={vapPredicted:F2}/srv={vapServer:F2}");
+        Assert.Equal(vapServer, vapPredicted, 0.05f);
+        Assert.True(vapPredicted > 105f, $"expected fresh Vaporizer bonus > 105, got {vapPredicted:F2}");
+    }
 }

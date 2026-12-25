@@ -75,6 +75,7 @@ public sealed class PredictedProjectiles
         internal bool SetOff;
         /// <summary>The server's went past somebody the client had in its way.</summary>
         internal bool IgnoresPeople;
+        internal DamageMode SavedTakeDamage;
         internal Weapon? Weapon;
         internal Vector3 Correction;
 
@@ -98,12 +99,21 @@ public sealed class PredictedProjectiles
         public double Lead { get; internal set; }
     }
 
+    /// <summary>A non-projectile timer spawned by a volley, such as Crylink's linkjoineffect convergence sparkle.</summary>
+    private struct PendingEffect
+    {
+        public Entity Entity;
+        public uint VolleySeq;
+        public float TriggerAt;
+    }
+
     private readonly PredictionServices _services;
     private readonly PredictionContext _context;
     private readonly Player _player;
     private readonly PredictedShotLedger _shots;
     private readonly IProjectileStepper _stepper;
     private readonly List<Flight> _flights = new();
+    private readonly List<PendingEffect> _pendingEffects = new();
     private readonly Stack<Flight> _spare = new();
     private readonly List<(int Id, NetEntityState State)> _unpaired = new();
     private double _clock, _offset;
@@ -160,6 +170,9 @@ public sealed class PredictedProjectiles
             Recycle(flight);
         }
         _flights.Clear();
+        foreach (PendingEffect effect in _pendingEffects)
+            _services.Discard(effect.Entity);
+        _pendingEffects.Clear();
         Events.Clear();
         _offsetKnown = false;
     }
@@ -186,7 +199,26 @@ public sealed class PredictedProjectiles
         for (int i = 0; i < spawned.Count; i++)
         {
             Entity e = spawned[i];
-            if (e.IsFreed || e.ShotIndex == 0 || e.ShotSeq != seq)
+            if (e.IsFreed)
+                continue;
+            if (e.ShotIndex == 0)
+            {
+                if (e.ClassName == "linkjoineffect" && e.ShotSeq != 0 && e.NextThink > 0f
+                    && TryGetVolleyClock(e.ShotSeq, out float volleyTime))
+                {
+                    _services.Keep(e);
+                    i--;
+                    float meetTime = System.MathF.Max(0f, e.NextThink - _services.Time);
+                    _pendingEffects.Add(new PendingEffect
+                    {
+                        Entity = e,
+                        VolleySeq = e.ShotSeq,
+                        TriggerAt = volleyTime + meetTime,
+                    });
+                }
+                continue;
+            }
+            if (e.ShotSeq != seq)
                 continue;
             _services.Keep(e);
             i--;
@@ -226,7 +258,7 @@ public sealed class PredictedProjectiles
     {
         _clock += seconds;
         Events.Now = _clock;
-        if (_flights.Count == 0)
+        if (_flights.Count == 0 && _pendingEffects.Count == 0)
             return;
         float time = _services.Time, frameTime = _services.FrameTime;
         AdoptSchedules(null, time);
@@ -255,8 +287,70 @@ public sealed class PredictedProjectiles
                 flight.Age += seconds * RateOf(flight, state);
             Catch(flight);
         }
+        StepPendingEffects();
         _services.Time = time;
         _services.FrameTime = frameTime;
+    }
+
+    private bool TryGetVolleyClock(uint volleySeq, out float volleyTime)
+    {
+        for (int i = 0; i < _flights.Count; i++)
+        {
+            Flight f = _flights[i];
+            if (f.Seq == volleySeq && f.State is FlightState.Flying or FlightState.Waiting)
+            {
+                volleyTime = f.Born + f.Steps * TickLength;
+                return true;
+            }
+        }
+        volleyTime = 0f;
+        return false;
+    }
+
+    /// <summary>Fire scheduled volley timers (e.g. Crylink linkjoineffect) once the volley's simulation clock reaches them.</summary>
+    private void StepPendingEffects()
+    {
+        for (int i = _pendingEffects.Count - 1; i >= 0; i--)
+        {
+            PendingEffect effect = _pendingEffects[i];
+            if (effect.Entity.IsFreed)
+            {
+                _pendingEffects.RemoveAt(i);
+                continue;
+            }
+            int live = 0;
+            float simTime = float.NegativeInfinity;
+            bool acknowledged = false;
+            for (int j = 0; j < _flights.Count; j++)
+            {
+                Flight f = _flights[j];
+                if (f.Seq != effect.VolleySeq || f.State is not (FlightState.Flying or FlightState.Waiting))
+                    continue;
+                live++;
+                float t = f.Born + f.Steps * TickLength;
+                if (t > simTime)
+                    simTime = t;
+                acknowledged |= f.Acknowledged;
+            }
+            if (live < 2)
+            {
+                _services.Discard(effect.Entity);
+                _pendingEffects.RemoveAt(i);
+                continue;
+            }
+            if (simTime < effect.TriggerAt)
+                continue;
+            _services.Time = effect.TriggerAt;
+            _services.FrameTime = TickLength;
+            if (Hits is not null)
+                Hits.OnlySelf = acknowledged;
+            effect.Entity.Think?.Invoke(effect.Entity);
+            if (Hits is not null)
+                Hits.OnlySelf = false;
+            _services.Discard(effect.Entity);
+            _pendingEffects.RemoveAt(i);
+            AdoptSchedules(null, effect.TriggerAt);
+        }
     }
 
     /// <summary>How fast time passes for the projectile.</summary>
@@ -343,8 +437,8 @@ public sealed class PredictedProjectiles
             }
             if (flight.Entity.NextThink == flight.NextThink)
                 continue;
-            if (flight.Entity.NextThink > 0f && flight.Steps > 0)
-                flight.Entity.NextThink += flight.Born + (flight.Steps - 1) * TickLength - time;
+            if (flight.Entity.NextThink > 0f)
+                flight.Entity.NextThink += flight.Born + System.Math.Max(0, flight.Steps - 1) * TickLength - time;
             flight.NextThink = flight.Entity.NextThink;
             flight.SetOff = true;
         }
@@ -535,6 +629,8 @@ public sealed class PredictedProjectiles
             flight.Acknowledged = true;
             if (++flight.Missing >= 2 && flight.State != FlightState.Refused)
             {
+                flight.SavedTakeDamage = flight.Entity.TakeDamage;
+                flight.Entity.TakeDamage = DamageMode.No;
                 flight.State = FlightState.Refused;
                 RefusedCount++;
             }
@@ -549,7 +645,10 @@ public sealed class PredictedProjectiles
         {
             flight.Acknowledged = true;
             if (flight.State == FlightState.Refused)
+            {
                 flight.State = FlightState.Flying;
+                flight.Entity.TakeDamage = flight.SavedTakeDamage;
+            }
             flight.Alpha = 1f;
         }
         Follow(flight, state);

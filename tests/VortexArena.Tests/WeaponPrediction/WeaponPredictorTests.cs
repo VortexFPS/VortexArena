@@ -341,6 +341,26 @@ public class WeaponPredictorTests
         _out.WriteLine($"{writer.WrittenSpan.Length - 1} bytes");
     }
 
+    [Fact]
+    public void Disabling_And_Reenabling_Prediction_Produces_No_Spurious_Corrections()
+    {
+        var rig = new PredictedWeaponsRig { Latency = 0.05 };
+        rig.Arm("machinegun");
+        rig.Run(0.5, InputButtons.Attack);
+        int before = rig.Client.Corrections;
+
+        rig.Client.Enabled = false;
+        rig.Run(0.6, InputButtons.Attack);
+        Assert.True(rig.Client.ServerNamesShots);
+        Assert.False(rig.Client.Running);
+        Assert.Equal(before, rig.Client.Corrections);
+
+        rig.Client.Enabled = true;
+        rig.Run(0.6, InputButtons.Attack);
+        Assert.True(rig.Client.Running);
+        Assert.Equal(before, rig.Client.Corrections);
+    }
+
     private sealed class CountingEffects : IEffectSink
     {
         public int Count;

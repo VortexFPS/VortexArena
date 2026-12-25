@@ -60,6 +60,25 @@ public sealed class PredictedHits : IDamageSystem
             Push(info);
             return 0f;
         }
+        // Predicted shootable projectiles (e.g. Hagar rockets setting each other off): route through their
+        // MakeShootable shim using the server's replicated g_projectiles_damage gate and weapon damage factor.
+        if (target.ShotIndex != 0 && target.GtEventDamage is not null)
+        {
+            if (!WeaponShot.DrewSecretly && !target.IsFreed && target.TakeDamage != DamageMode.No)
+            {
+                string dt = info.DeathType ?? DeathTypes.Generic;
+                float dmg = info.Amount;
+                System.Numerics.Vector3 force = info.Force;
+                if (!DeathTypes.IsSpecial(dt))
+                {
+                    float factor = PredictionContext.Current?.DamageFactor ?? 1f;
+                    dmg *= Setting("g_weapondamagefactor", 1f) * factor;
+                    force *= Setting("g_weaponforcefactor", 1f) * factor;
+                }
+                target.GtEventDamage(target, info.Inflictor, info.Attacker, dt, dmg, info.HitLocation, force);
+            }
+            return 0f;
+        }
         if (!Enabled || OnlySelf || WeaponShot.DrewSecretly || target.IsFreed || target.TakeDamage == DamageMode.No)
             return 0f;
         int id = _others.IdOf(target);

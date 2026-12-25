@@ -39,7 +39,7 @@ public sealed class WeaponPredictor
     private readonly OwnerWeaponState[] _states = new OwnerWeaponState[PredictionBuffer.Capacity];
     private readonly OwnerWeaponState _rules = new();
     private readonly CommandInput _input = new();
-    private uint _latest;
+    private uint _latest, _enabledFromSeq;
     private bool _known;
 
     /// <param name="stepper">The physics of the player's own projectiles, or null to leave those to the server.</param>
@@ -115,6 +115,7 @@ public sealed class WeaponPredictor
     {
         _known = false;
         _latest = 0;
+        _enabledFromSeq = 0;
         System.Array.Clear(_history);
         Shots.Clear();
         Hits.Clear();
@@ -140,9 +141,16 @@ public sealed class WeaponPredictor
             entry.Shape = _history[(command.Seq - 1) & Mask].Shape;
         _latest = command.Seq;
         if (Running)
+        {
+            if (_enabledFromSeq == 0)
+                _enabledFromSeq = command.Seq;
             Run(command, entry, silent: false);
+        }
         else
+        {
+            entry.Seq = 0; // not predicted while disabled or unknown
             Projectiles?.Clear();
+        }
     }
 
     /// <summary>
@@ -157,6 +165,18 @@ public sealed class WeaponPredictor
             _known = false;
             return;
         }
+        if (!Enabled)
+        {
+            _rules.CopyFrom(server);
+            _known = true;
+            _enabledFromSeq = 0;
+            _states[ackedSeq & Mask].CopyFrom(server);
+            _history[ackedSeq & Mask].Seq = 0;
+            _latest = ackedSeq;
+            using (_context.Enter())
+                server.Apply(Player);
+            return;
+        }
 
         bool sameRules = _known && _rules.Active == server.Active && _rules.FireForbidden == server.FireForbidden
             && _rules.Locked == server.Locked && _rules.RateFactor == server.RateFactor
@@ -165,7 +185,7 @@ public sealed class WeaponPredictor
         bool remembered = _known && _history[ackedSeq & Mask].Seq == ackedSeq;
         string? difference = remembered ? mine.FirstDifference(server) : "nothing remembered";
         _rules.CopyFrom(server);
-        bool first = !_known;
+        bool first = !_known || _enabledFromSeq == 0 || ackedSeq < _enabledFromSeq;
         _known = true;
         if (difference is null && sameRules)
             return;

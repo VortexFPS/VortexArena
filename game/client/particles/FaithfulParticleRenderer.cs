@@ -92,7 +92,7 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     // once and never resized (the 2026-08-03 rule stands), and a frame uploads to the smallest that holds it -
     // 10 KB for a hundred particles. The instances, their order, the material and the node's place and bounds
     // are the same whichever tier draws them, so the picture is the same.
-    private static readonly int[] TierCaps = { 128, 512, 2048, MaxInstances };
+    private static readonly int[] TierCaps = { 32, 128, 384, 1024, 2560, 5120, MaxInstances };
 
     // sRGB byte / 256 -> linear, exactly SrgbToLinear(b * (1f / 256f)) for each of the 256 inputs.
     private static readonly float[] s_srgbByteToLinear = BuildSrgbTable();

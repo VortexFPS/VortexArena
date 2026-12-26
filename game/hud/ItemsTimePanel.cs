@@ -182,20 +182,35 @@ public partial class ItemsTimePanel : HudPanel
 
     /// <summary>
     /// Push one item's absolute respawn time (QC <c>ItemsTime_time[id] = f</c>), keyed by item name. A value
+    private IReadOnlyDictionary<string, float>? _lastImmutableRef;
+
+    /// <summary>Set the absolute respawn time for one timed item (QC it_times[i] = t). Negative values
     /// &lt; -1 marks "available now" (another copy up); -1 hides the item.
     /// </summary>
     public void SetItemTime(string itemName, float absoluteTime)
     {
         if (string.IsNullOrEmpty(itemName)) return;
         if (!float.IsFinite(absoluteTime)) return; // reject corrupt net values so the draw path stays finite
+        _lastImmutableRef = null;
         if (_times.TryGetValue(itemName, out float prev) && prev == absoluteTime) return;
         _times[itemName] = absoluteTime;
         QueueRedraw();
     }
 
+    /// <summary>Fast-path for immutable published snapshots (e.g. <c>ItemstimeMutator.CurrentTimes</c>):
+    /// O(1) reference check with zero enumerator boxing when the published table has not changed.</summary>
+    internal void SetImmutableItemTimes(IReadOnlyDictionary<string, float>? times)
+    {
+        if (ReferenceEquals(times, _lastImmutableRef))
+            return;
+        SetItemTimes(times);
+        _lastImmutableRef = times;
+    }
+
     /// <summary>Replace all item respawn times at once (QC: a fresh ItemsTime sync).</summary>
     public void SetItemTimes(IEnumerable<KeyValuePair<string, float>>? times)
     {
+        _lastImmutableRef = null;
         if (times is null)
         {
             if (_times.Count == 0) return;
@@ -205,6 +220,24 @@ public partial class ItemsTimePanel : HudPanel
         }
         int validCount = 0;
         bool same = true;
+        if (times is Dictionary<string, float> dict)
+        {
+            foreach (KeyValuePair<string, float> kv in dict)
+            {
+                if (string.IsNullOrEmpty(kv.Key) || !float.IsFinite(kv.Value)) continue;
+                validCount++;
+                if (same && (!_times.TryGetValue(kv.Key, out float prev) || prev != kv.Value))
+                    same = false;
+            }
+            if (same && validCount == _times.Count) return;
+
+            _times.Clear();
+            foreach (KeyValuePair<string, float> kv in dict)
+                if (!string.IsNullOrEmpty(kv.Key) && float.IsFinite(kv.Value))
+                    _times[kv.Key] = kv.Value;
+            QueueRedraw();
+            return;
+        }
         foreach (var kv in times)
         {
             if (string.IsNullOrEmpty(kv.Key) || !float.IsFinite(kv.Value)) continue;
@@ -224,6 +257,7 @@ public partial class ItemsTimePanel : HudPanel
     /// <summary>Clear all item times (e.g. on map reset).</summary>
     public void Clear()
     {
+        _lastImmutableRef = null;
         if (_times.Count == 0 && _availableTime.Count == 0) return;
         _times.Clear();
         _availableTime.Clear();

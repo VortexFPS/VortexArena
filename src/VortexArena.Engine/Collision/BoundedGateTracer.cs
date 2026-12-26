@@ -77,7 +77,7 @@ public sealed class BoundedGateTracer : ITraceService
     private bool BudgetBlown
         => _waitTicksThisFrame * 1000.0 / System.Diagnostics.Stopwatch.Frequency >= FrameWaitBudgetMs;
 
-    public BoundedGateTracer(ITraceService live, CollisionWorld staticWorld, object gate)
+    public BoundedGateTracer(ITraceService live, CollisionWorld staticWorld, object gate, bool liquidPointContentsIsStatic = false)
     {
         _live = live;
         // Constructed before the server worker starts. Separate TraceServices alone still race on the
@@ -92,12 +92,16 @@ public sealed class BoundedGateTracer : ITraceService
             _staticOnly.MissileGrowsOnlyAgainstMonsters = liveService.MissileGrowsOnlyAgainstMonsters;
             _worldOnlyIsStatic = true;
         }
+        _liquidPointContentsIsStatic = liquidPointContentsIsStatic && _worldOnlyIsStatic;
         _gate = gate;
     }
 
     // True when the live tracer is known to stop a MOVE_WORLDONLY trace at the static world (TraceService
     // does: "MOVE_WORLDONLY stops at the world"), so the twin's answer is the live answer.
     private readonly bool _worldOnlyIsStatic;
+    // True when the map has no liquid brush submodels (SOLID_BSP water/slime/lava), so liquid-only
+    // PointContents checks (eye underwater tint, particle underwater gate) are bit-identical on _staticOnly.
+    private readonly bool _liquidPointContentsIsStatic;
 
     public TraceResult Trace(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end, MoveFilter filter, Entity? ignore)
     {
@@ -130,6 +134,11 @@ public sealed class BoundedGateTracer : ITraceService
     /// <summary>Lock-free static-world PointContents query (e.g. audio underwater filter) that never stalls
     /// on the server simulation gate when the worker is mid-tick.</summary>
     public int PointContentsWorldOnly(Vector3 point) => _staticOnly.PointContents(point);
+
+    /// <summary>Liquid-only PointContents query: bypasses the sim gate when the map has no liquid brush submodels,
+    /// falling back to the gated live check on maps with moving water/slime/lava bmodels.</summary>
+    public int PointContentsLiquid(Vector3 point)
+        => _liquidPointContentsIsStatic ? _staticOnly.PointContents(point) : PointContents(point);
 
     /// <summary>Try to acquire the sim gate under the per-trace timeout AND the per-frame wait budget.
     /// Charges the actual wall time waited (success or not) against the frame budget; once blown, later
@@ -171,10 +180,10 @@ public sealed class MainThreadPredictionServices : IEngineServices
     private readonly IEngineServices _server;
     private readonly BoundedGateTracer _tracer;
 
-    public MainThreadPredictionServices(IEngineServices server, CollisionWorld staticWorld, object gate)
+    public MainThreadPredictionServices(IEngineServices server, CollisionWorld staticWorld, object gate, bool liquidPointContentsIsStatic = false)
     {
         _server = server;
-        _tracer = new BoundedGateTracer(server.Trace, staticWorld, gate);
+        _tracer = new BoundedGateTracer(server.Trace, staticWorld, gate, liquidPointContentsIsStatic);
     }
 
     public ITraceService Trace => _tracer;

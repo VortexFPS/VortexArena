@@ -27,6 +27,7 @@ public sealed class ViewEntityRenderer
     /// <summary>Builds the world model for a weapon registry id (host-wired to the asset pipeline). Null → placeholder.</summary>
     public Func<int, Node3D?>? WeaponModelFactory { get; set; }
     public Func<string, Node3D?>? FlashModelFactory { get; set; }
+    internal Func<string, ArrayMesh?[]?>? FlashFramesFactory { get; set; }
 
     /// <summary>The hand offset (Godot local space, relative to the player's posed frame) the weapon sits at.</summary>
     public Vector3 HandOffset { get; set; } = new(6f, 36f, -18f);
@@ -38,6 +39,10 @@ public sealed class ViewEntityRenderer
     {
         public Node3D Model = null!;
         public Node3D? Muzzle;
+        public MeshInstance3D[] Meshes = System.Array.Empty<MeshInstance3D>();
+        public GeometryInstance3D[] Geometries = System.Array.Empty<GeometryInstance3D>();
+        public bool HasShader;
+        public bool CanPool = true;
         public float LastAlpha = float.NaN;
         public StandardMaterial3D? GlowMaterial;
         public Color LastGlow = new(float.NaN, float.NaN, float.NaN);
@@ -70,9 +75,15 @@ public sealed class ViewEntityRenderer
         public byte SwitchPhase;       // last seen WepPhase (0 ready, 1 = WS_RAISE, 2 = WS_DROP)
         public float Scale = 1f;       // size the holder has in the hand, see PlayerAnimation.HeldWeaponScale
         public float SwitchOffset;     // [0,1] raise/lower lerp: 0 = fully raised (rest), 1 = fully lowered
+        public Vector3 LastModelPos;
+        public bool HasLastModelPos;
     }
 
     private readonly Dictionary<int, Held> _held = new();
+    // Cross-player exterior weapon model pool: avoids LoadModel/MeshInstance3D/QueueFree churn whenever a
+    // player leaves PVS past CullGraceMs and later re-enters or respawns with the same weapon.
+    private readonly Dictionary<int, Stack<CachedWeapon>> _weaponPool = new();
+    private const int MaxPooledWeaponsPerKey = 16;
 
     private static readonly StringName s_tagWeaponName = "tag_weapon";
 
@@ -94,7 +105,7 @@ public sealed class ViewEntityRenderer
             return;
 
         WeaponFlash flash = WeaponFlash.For(Weapons.ById(source.WeaponId), source.Mode);
-        held.Flash.Play(socket, FlashModelFactory, flash.Model, firstPerson: false);
+        held.Flash.Play(socket, FlashModelFactory, flash.Model, firstPerson: false, FlashFramesFactory);
     }
 
     /// <summary>
@@ -168,8 +179,13 @@ public sealed class ViewEntityRenderer
                     }
                     h.AttachedTo = marker;
                     h.RestOffset = Vector3.Zero;
+                    h.HasLastModelPos = false;
                     if (h.Model is not null && GodotObject.IsInstanceValid(h.Model))
+                    {
                         h.Model.Position = h.RestOffset; // re-seat immediately (AdvanceSwitch keeps it fresh)
+                        h.LastModelPos = h.RestOffset;
+                        h.HasLastModelPos = true;
+                    }
                     _render.InvalidateEntityMeshCache(e.Index);
                 }
                 else
@@ -181,6 +197,7 @@ public sealed class ViewEntityRenderer
                             h.Holder.Reparent(_render, keepGlobalTransform: false);
                         h.AttachedTo = null;
                         h.RestOffset = HandOffset;
+                        h.HasLastModelPos = false;
                         _render.InvalidateEntityMeshCache(e.Index);
                     }
                     // Pose the holder to the player's interpolated frame (same Quake→Godot mapping as EntityNode).
@@ -209,19 +226,42 @@ public sealed class ViewEntityRenderer
 
             if (!h.WeaponCache.TryGetValue(key, out CachedWeapon? cw) || !GodotObject.IsInstanceValid(cw.Model))
             {
-                Node3D? model = WeaponModelFactory?.Invoke(s.Kind == NetEntityKind.ViewModel ? weaponId : displayWeaponId);
-                model ??= Placeholder();
-                Node3D? muzzle = playerHeld ? model.GetNodeOrNull<Node3D>("ExteriorMuzzle") : null;
-                cw = new CachedWeapon { Model = model, Muzzle = muzzle };
-                h.WeaponCache[key] = cw;
-                if (GodotObject.IsInstanceValid(h.Holder))
+                cw = TryRentPooledWeapon(key);
+                if (cw is not null)
                 {
-                    model.Position = h.RestOffset;
-                    h.Holder.AddChild(model);
-                    // Put the third-person weapon on the map's baked GPU lightgrid (matching player bodies,
-                    // pickups, and WarpzoneModels copies) instead of leaving grid_lit at its 0/PBR default.
-                    ModelTint.EnableGridLight(model, true);
-                    _render.InvalidateEntityMeshCache(e.Index);
+                    cw.LastAlpha = float.NaN;
+                    cw.LastGlow = new Color(float.NaN, float.NaN, float.NaN);
+                    cw.LastColormap = int.MinValue;
+                    cw.ShaderGlowActive = false;
+                    cw.Model.Position = h.RestOffset;
+                    h.WeaponCache[key] = cw;
+                    if (GodotObject.IsInstanceValid(h.Holder))
+                    {
+                        h.Holder.AddChild(cw.Model);
+                        RimLight.Reset(cw.Meshes);
+                        ModelLightProbe.Reset(cw.Meshes);
+                        ModelTint.EnableGridLight(cw.Model, true);
+                        cw.Model.Visible = true;
+                        _render.InvalidateEntityMeshCache(e.Index);
+                    }
+                }
+                else
+                {
+                    Node3D? model = WeaponModelFactory?.Invoke(s.Kind == NetEntityKind.ViewModel ? weaponId : displayWeaponId);
+                    model ??= Placeholder();
+                    Node3D? muzzle = playerHeld ? model.GetNodeOrNull<Node3D>("ExteriorMuzzle") : null;
+                    cw = new CachedWeapon { Model = model, Muzzle = muzzle };
+                    CacheWeaponGeometry(cw, model);
+                    h.WeaponCache[key] = cw;
+                    if (GodotObject.IsInstanceValid(h.Holder))
+                    {
+                        model.Position = h.RestOffset;
+                        h.Holder.AddChild(model);
+                        // Put the third-person weapon on the map's baked GPU lightgrid (matching player bodies,
+                        // pickups, and WarpzoneModels copies) instead of leaving grid_lit at its 0/PBR default.
+                        ModelTint.EnableGridLight(model, true);
+                        _render.InvalidateEntityMeshCache(e.Index);
+                    }
                 }
             }
             else
@@ -232,6 +272,10 @@ public sealed class ViewEntityRenderer
             h.ActiveWeapon = cw;
             h.Model = cw.Model;
             h.Muzzle = cw.Muzzle;
+            h.LastModelPos = h.RestOffset;
+            h.HasLastModelPos = true;
+            h.LastModelPos = h.RestOffset;
+            h.HasLastModelPos = true;
         }
 
         CachedWeapon active = h.ActiveWeapon!;
@@ -265,7 +309,7 @@ public sealed class ViewEntityRenderer
         {
             active.LastAlpha = weaponAlpha;
             float clamped = weaponAlpha < 0f ? 0f : (weaponAlpha > 1f ? 1f : weaponAlpha);
-            ApplyTransparency(active.Model, 1f - clamped);
+            ApplyTransparency(active, 1f - clamped);
         }
 
         if (playerHeld)
@@ -313,11 +357,11 @@ public sealed class ViewEntityRenderer
             return;
         }
 
-        if (HasShaderMaterial(h.Model))
+        if (h.HasShader)
         {
             if (glowing)
             {
-                SetShaderGlowmod(h.Model, glow);
+                SetShaderGlowmod(h.Meshes, glow);
                 h.ShaderGlowActive = true;
             }
             else if (h.ShaderGlowActive)
@@ -331,7 +375,7 @@ public sealed class ViewEntityRenderer
 
         // StandardMaterial3D fallback (e.g. placeholder box): lazily duplicate the seed material only when
         // glowing is actually active or an override already exists.
-        StandardMaterial3D? mat = h.GlowMaterial ??= BuildGlowMaterial(h.Model);
+        StandardMaterial3D? mat = h.GlowMaterial ??= BuildGlowMaterial(h.Meshes);
         if (mat is null)
             return;
         if (glowing)
@@ -346,61 +390,91 @@ public sealed class ViewEntityRenderer
         }
     }
 
-    private static bool HasShaderMaterial(Node node)
+    private static void CacheWeaponGeometry(CachedWeapon cw, Node3D root)
     {
-        if (node is MeshInstance3D mi && GodotObject.IsInstanceValid(mi))
-        {
-            if (mi.MaterialOverride is ShaderMaterial)
-                return true;
-            int count = mi.GetSurfaceOverrideMaterialCount();
-            for (int i = 0; i < count; i++)
-                if (mi.GetActiveMaterial(i) is ShaderMaterial)
-                    return true;
-        }
-        foreach (Node child in node.GetChildren())
-            if (HasShaderMaterial(child))
-                return true;
-        return false;
+        var meshes = new List<MeshInstance3D>(4);
+        var geos = new List<GeometryInstance3D>(4);
+        bool hasShader = false;
+        bool canPool = true;
+        CollectWeaponGeometry(root, meshes, geos, ref hasShader, ref canPool);
+        cw.Meshes = meshes.Count > 0 ? meshes.ToArray() : System.Array.Empty<MeshInstance3D>();
+        cw.Geometries = geos.Count > 0 ? geos.ToArray() : System.Array.Empty<GeometryInstance3D>();
+        cw.HasShader = hasShader;
+        cw.CanPool = canPool;
     }
 
-    private static void SetShaderGlowmod(Node node, Color glow)
+    private static void CollectWeaponGeometry(Node node, List<MeshInstance3D> meshes,
+        List<GeometryInstance3D> geos, ref bool hasShader, ref bool canPool)
     {
-        if (node is MeshInstance3D mi && GodotObject.IsInstanceValid(mi))
-            mi.SetInstanceShaderParameter(VortexArena.Game.Loaders.PlayerSkinShader.GlowmodUniform, glow);
-        foreach (Node child in node.GetChildren())
-            SetShaderGlowmod(child, glow);
+        // Animated MD3 nodes dispose their private morph meshes on _ExitTree(); exclude them from pooling.
+        if (node is VortexArena.Game.Loaders.Models.Md3Morph or ModelAnimator)
+            canPool = false;
+        if (node is GeometryInstance3D gi && GodotObject.IsInstanceValid(gi))
+        {
+            geos.Add(gi);
+            if (gi is MeshInstance3D mi)
+            {
+                meshes.Add(mi);
+                if (!hasShader)
+                {
+                    if (mi.MaterialOverride is ShaderMaterial)
+                        hasShader = true;
+                    else
+                    {
+                        int count = mi.GetSurfaceOverrideMaterialCount();
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (mi.GetActiveMaterial(i) is ShaderMaterial)
+                            {
+                                hasShader = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        int childCount = node.GetChildCount();
+        for (int i = 0; i < childCount; i++)
+            CollectWeaponGeometry(node.GetChild(i), meshes, geos, ref hasShader, ref canPool);
+    }
+
+    private static void SetShaderGlowmod(MeshInstance3D[] meshes, Color glow)
+    {
+        for (int i = 0; i < meshes.Length; i++)
+        {
+            MeshInstance3D mi = meshes[i];
+            if (GodotObject.IsInstanceValid(mi))
+                mi.SetInstanceShaderParameter(VortexArena.Game.Loaders.PlayerSkinShader.GlowmodUniform, glow);
+        }
     }
 
     /// <summary>Duplicate the carrier mesh's <see cref="StandardMaterial3D"/> into a per-instance override
     /// (so the charge glow can't leak onto a shared material), apply it to every mesh under the held weapon,
     /// and return it for the <see cref="Held"/> to drive. Returns null when no StandardMaterial3D exists.</summary>
-    private static StandardMaterial3D? BuildGlowMaterial(Node3D model)
+    private static StandardMaterial3D? BuildGlowMaterial(MeshInstance3D[] meshes)
     {
-        StandardMaterial3D? seed = ResolveSeedMaterial(model);
+        StandardMaterial3D? seed = ResolveSeedMaterial(meshes);
         if (seed is null)
             return null;
         if (seed.Duplicate() is not StandardMaterial3D mat)
             return null;
-        ApplyMaterialOverride(model, mat);
+        ApplyMaterialOverride(meshes, mat);
         return mat;
     }
 
     /// <summary>Find a surface material to seed the per-instance glow override from (the active override, then the
-    /// mesh's surface-0 material) on the first mesh under <paramref name="node"/>.</summary>
-    private static StandardMaterial3D? ResolveSeedMaterial(Node node)
+    /// mesh's surface-0 material) on the first mesh under the held weapon.</summary>
+    private static StandardMaterial3D? ResolveSeedMaterial(MeshInstance3D[] meshes)
     {
-        if (node is MeshInstance3D mi && GodotObject.IsInstanceValid(mi))
+        for (int i = 0; i < meshes.Length; i++)
         {
+            MeshInstance3D mi = meshes[i];
+            if (!GodotObject.IsInstanceValid(mi)) continue;
             if (mi.MaterialOverride is StandardMaterial3D ov)
                 return ov;
             if (mi.GetSurfaceOverrideMaterialCount() > 0 && mi.GetActiveMaterial(0) is StandardMaterial3D active)
                 return active;
-        }
-        foreach (Node child in node.GetChildren())
-        {
-            StandardMaterial3D? found = ResolveSeedMaterial(child);
-            if (found is not null)
-                return found;
         }
         return null;
     }
@@ -408,12 +482,14 @@ public sealed class ViewEntityRenderer
     /// <summary>Set <paramref name="mat"/> as the per-instance <see cref="GeometryInstance3D.MaterialOverride"/> on
     /// every mesh under the held weapon, so the charge emission affects only this carrier (never the shared
     /// cached model material).</summary>
-    private static void ApplyMaterialOverride(Node node, Material mat)
+    private static void ApplyMaterialOverride(MeshInstance3D[] meshes, Material mat)
     {
-        if (node is MeshInstance3D mi && GodotObject.IsInstanceValid(mi))
-            mi.MaterialOverride = mat;
-        foreach (Node child in node.GetChildren())
-            ApplyMaterialOverride(child, mat);
+        for (int i = 0; i < meshes.Length; i++)
+        {
+            MeshInstance3D mi = meshes[i];
+            if (GodotObject.IsInstanceValid(mi))
+                mi.MaterialOverride = mat;
+        }
     }
 
     /// <summary>Port of <c>vortex_glowcolor</c> (weapon/vortex.qc:7), duplicating <c>NetGame.VortexGlowColor</c>
@@ -462,18 +538,50 @@ public sealed class ViewEntityRenderer
 
     /// <summary>Render the owner's QC <c>.alpha</c> as a per-instance transparency on every mesh under the held
     /// weapon (0 = opaque .. 1 = invisible), matching <c>exteriorweaponentity.alpha</c>.</summary>
-    private static void ApplyTransparency(Node node, float transparency)
+    private static void ApplyTransparency(CachedWeapon cw, float transparency)
     {
-        if (node is GeometryInstance3D gi && GodotObject.IsInstanceValid(gi))
-            gi.Transparency = transparency;
-        foreach (Node child in node.GetChildren())
-            ApplyTransparency(child, transparency);
+        GeometryInstance3D[] geos = cw.Geometries;
+        for (int i = 0; i < geos.Length; i++)
+        {
+            GeometryInstance3D gi = geos[i];
+            if (GodotObject.IsInstanceValid(gi))
+                gi.Transparency = transparency;
+        }
     }
 
-    private static void DisposeHeldResources(Held h)
+    private CachedWeapon? TryRentPooledWeapon(int key)
     {
-        foreach (CachedWeapon cw in h.WeaponCache.Values)
+        if (key < 0 || !_weaponPool.TryGetValue(key, out Stack<CachedWeapon>? stack))
+            return null;
+        while (stack.Count > 0)
         {
+            CachedWeapon cw = stack.Pop();
+            if (GodotObject.IsInstanceValid(cw.Model) && cw.Model.GetParent() is null)
+                return cw;
+        }
+        return null;
+    }
+
+    private void ReleaseOrPoolHeldResources(Held h, bool allowPool)
+    {
+        h.Flash.Dispose();
+        foreach (KeyValuePair<int, CachedWeapon> kv in h.WeaponCache)
+        {
+            CachedWeapon cw = kv.Value;
+            if (allowPool && kv.Key >= 0 && cw.CanPool && cw.GlowMaterial is null
+                && GodotObject.IsInstanceValid(cw.Model))
+            {
+                if (!_weaponPool.TryGetValue(kv.Key, out Stack<CachedWeapon>? stack))
+                    _weaponPool[kv.Key] = stack = new Stack<CachedWeapon>(MaxPooledWeaponsPerKey);
+                if (stack.Count < MaxPooledWeaponsPerKey)
+                {
+                    if (cw.Model.GetParent() is { } parent && GodotObject.IsInstanceValid(parent))
+                        parent.RemoveChild(cw.Model);
+                    cw.Model.Visible = false;
+                    stack.Push(cw);
+                    continue;
+                }
+            }
             cw.GlowMaterial?.Dispose();
             cw.GlowMaterial = null;
         }
@@ -488,7 +596,7 @@ public sealed class ViewEntityRenderer
     {
         if (_held.Remove(id, out Held? h))
         {
-            DisposeHeldResources(h);
+            ReleaseOrPoolHeldResources(h, allowPool: true);
             if (GodotObject.IsInstanceValid(h.Holder))
             {
                 DisposeOwnedMeshes(h.Holder);
@@ -509,8 +617,11 @@ public sealed class ViewEntityRenderer
     {
         float dt = (float)(GodotObject.IsInstanceValid(_render) ? _render.GetProcessDeltaTime() : 0.0);
         foreach (var (owner, held) in _held)
+        {
+            held.Flash.Tick(dt);
             if (!held.Hidden)
                 AdvanceSwitch(owner, held, dt);
+        }
     }
 
     /// <summary>
@@ -525,17 +636,26 @@ public sealed class ViewEntityRenderer
             return;
         // A rigged player's shoulders lower both hands together. A second
         // offset here would slide the handle out of the firing hand.
+        Vector3 targetPos;
         if (h.SwitchOffset > 0 && h.AttachedTo is not null && _render.DrivesWeaponSwitch(owner))
         {
-            h.Model.Position = h.RestOffset;
-            return;
+            targetPos = h.RestOffset;
         }
-        // The model rests at RestOffset (#34: Zero when parented to the hand marker — the bone pose IS the gun
-        // pose — else the legacy HandOffset fallback); the dip lowers it (Godot −Y) and tucks it slightly back
-        // toward the body (−Z) so it reads as stowed rather than sinking through the hand. A zero dip
-        // (SwitchOffset 0) leaves the gun exactly at rest.
-        float dip = h.SwitchOffset * SwitchLowerDistance;
-        h.Model.Position = h.RestOffset + new Vector3(0f, -dip, -dip * 0.25f);
+        else
+        {
+            // The model rests at RestOffset (#34: Zero when parented to the hand marker — the bone pose IS the gun
+            // pose — else the legacy HandOffset fallback); the dip lowers it (Godot −Y) and tucks it slightly back
+            // toward the body (−Z) so it reads as stowed rather than sinking through the hand. A zero dip
+            // (SwitchOffset 0) leaves the gun exactly at rest.
+            float dip = h.SwitchOffset * SwitchLowerDistance;
+            targetPos = dip == 0f ? h.RestOffset : h.RestOffset + new Vector3(0f, -dip, -dip * 0.25f);
+        }
+        if (!h.HasLastModelPos || h.LastModelPos != targetPos)
+        {
+            h.Model.Position = targetPos;
+            h.LastModelPos = targetPos;
+            h.HasLastModelPos = true;
+        }
     }
 
     /// <summary>Free every weapon view-entity (client teardown).</summary>
@@ -543,7 +663,7 @@ public sealed class ViewEntityRenderer
     {
         foreach (Held h in _held.Values)
         {
-            DisposeHeldResources(h);
+            ReleaseOrPoolHeldResources(h, allowPool: false);
             if (GodotObject.IsInstanceValid(h.Holder))
             {
                 DisposeOwnedMeshes(h.Holder);
@@ -551,6 +671,21 @@ public sealed class ViewEntityRenderer
             }
         }
         _held.Clear();
+        foreach (Stack<CachedWeapon> stack in _weaponPool.Values)
+        {
+            while (stack.Count > 0)
+            {
+                CachedWeapon cw = stack.Pop();
+                cw.GlowMaterial?.Dispose();
+                cw.GlowMaterial = null;
+                if (GodotObject.IsInstanceValid(cw.Model))
+                {
+                    DisposeOwnedMeshes(cw.Model);
+                    cw.Model.QueueFree();
+                }
+            }
+        }
+        _weaponPool.Clear();
     }
 
     // [crash fix 2026-07-26] The held-weapon world models are fresh per-build Md3Builder trees (the

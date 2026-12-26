@@ -47,22 +47,21 @@ public static class ModelLoader
     /// </summary>
     public static MeshInstance3D BuildModel(Md3Data md3, int frame = 0, AssetSystem? assets = null, SkinFile? skin = null)
     {
-        ArrayMesh mesh;
-        if (assets is not null)
-        {
-            mesh = assets.GetOrBuildStaticMd3Mesh(md3, skin, frame, withAutosprite: false, () => BuildModelMesh(md3, frame, assets, skin));
-        }
-        else
-        {
-            var perFrame = s_untexturedMd3Cache.GetOrCreateValue(md3);
-            if (!perFrame.TryGetValue(frame, out ArrayMesh? cached) || !GodotObject.IsInstanceValid(cached))
-            {
-                cached = BuildModelMesh(md3, frame, null, skin);
-                perFrame[frame] = cached;
-            }
-            mesh = cached;
-        }
+        ArrayMesh mesh = GetOrBuildMesh(md3, frame, assets, skin);
         return new MeshInstance3D { Name = string.IsNullOrEmpty(md3.Name) ? "Md3Model" : md3.Name, Mesh = mesh };
+    }
+
+    internal static ArrayMesh GetOrBuildMesh(Md3Data md3, int frame = 0, AssetSystem? assets = null, SkinFile? skin = null)
+    {
+        if (assets is not null)
+            return assets.GetOrBuildStaticMd3Mesh(md3, skin, frame, withAutosprite: false, () => BuildModelMesh(md3, frame, assets, skin));
+        var perFrame = s_untexturedMd3Cache.GetOrCreateValue(md3);
+        if (!perFrame.TryGetValue(frame, out ArrayMesh? cached) || !GodotObject.IsInstanceValid(cached))
+        {
+            cached = BuildModelMesh(md3, frame, null, skin);
+            perFrame[frame] = cached;
+        }
+        return cached;
     }
 
     private static ArrayMesh BuildModelMesh(Md3Data md3, int frame, AssetSystem? assets, SkinFile? skin)

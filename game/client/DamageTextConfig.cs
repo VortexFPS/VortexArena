@@ -79,8 +79,32 @@ public readonly struct DamageTextConfig
         OutOfView2d = B("cl_damagetext_2d_out_of_view", true);
     }
 
-    /// <summary>Read the live cvar values (with shipped defaults). Falls back to all-defaults if no cvar service.</summary>
-    public static DamageTextConfig Read() => new(true);
+    [System.ThreadStatic] private static ICvarService? t_cachedCvars;
+    [System.ThreadStatic] private static int t_cachedVersion;
+    [System.ThreadStatic] private static DamageTextConfig t_cachedConfig;
+
+    /// <summary>Read the live cvar values (with shipped defaults). Falls back to all-defaults if no cvar service.
+    /// Cached per thread on <see cref="ICvarService.ChangeVersion"/> when non-zero so steady-state ticks and draws
+    /// do 0 cvar lookups and 0 <c>string.Split</c> allocations.</summary>
+    public static DamageTextConfig Read()
+    {
+        ICvarService? cv = Api.Services?.Cvars;
+        if (cv is not null)
+        {
+            int ver = cv.ChangeVersion;
+            if (ver != 0 && ReferenceEquals(t_cachedCvars, cv) && t_cachedVersion == ver)
+                return t_cachedConfig;
+            var cfg = new DamageTextConfig(true);
+            if (ver != 0)
+            {
+                t_cachedCvars = cv;
+                t_cachedVersion = ver;
+                t_cachedConfig = cfg;
+            }
+            return cfg;
+        }
+        return new DamageTextConfig(true);
+    }
 
     private static float F(string name, float def)
     {

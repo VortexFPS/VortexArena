@@ -430,7 +430,7 @@ public struct NetEntityState
         if (baseline.Flags != current.Flags) m |= EntityField.Flags;
         if (baseline.Owner != current.Owner) m |= EntityField.Owner;
         if (baseline.Weapon != current.Weapon) m |= EntityField.Weapon;
-        if (baseline.Model != current.Model) m |= EntityField.Model;
+        if (!ReferenceEquals(baseline.Model, current.Model) && baseline.Model != current.Model) m |= EntityField.Model;
         if (baseline.HitDamageDealtTotal != current.HitDamageDealtTotal
             || baseline.NadeTimer != current.NadeTimer
             || baseline.CaptureProgress != current.CaptureProgress
@@ -490,6 +490,7 @@ public struct NetEntityState
     /// <summary>Content equality for the status-effect blob, treating <c>null</c> and an empty array as equal.</summary>
     internal static bool StatusBlobEqual(byte[]? a, byte[]? b)
     {
+        if (ReferenceEquals(a, b)) return true;
         int la = a is null ? 0 : a.Length;
         int lb = b is null ? 0 : b.Length;
         if (la != lb) return false;
@@ -522,7 +523,15 @@ public static class EntityStateCodec
     /// <summary>Write <paramref name="current"/> as the changed-fields delta from <paramref name="baseline"/>. Returns the mask written.</summary>
     public static EntityField WriteDelta(BitWriter w, in NetEntityState baseline, in NetEntityState current)
     {
-        EntityField mask = NetEntityState.Diff(baseline, current);
+        EntityField mask = NetEntityState.Diff(in baseline, in current);
+        WriteDelta(w, in current, mask);
+        return mask;
+    }
+
+    /// <summary>Write <paramref name="current"/> using a precomputed <paramref name="mask"/> from <see cref="NetEntityState.Diff"/>,
+    /// avoiding a redundant second diff pass in <see cref="ServerSnapshotHistory.EncodeSnapshot"/>.</summary>
+    public static void WriteDelta(BitWriter w, in NetEntityState current, EntityField mask)
+    {
         // 32-bit mask (widened from ushort when EntityField.StatusEffects = bit 16 was added).
         w.WriteULong((uint)mask);
 
@@ -632,13 +641,19 @@ public static class EntityStateCodec
             w.WriteByte((byte)body.Length);
             if (body.Length > 0) w.WriteBytes(body);
         }
-        return mask;
     }
 
     /// <summary>Read a delta and apply it onto <paramref name="baseline"/>, returning the reconstructed state.</summary>
     public static NetEntityState ReadDelta(ref BitReader r, in NetEntityState baseline)
     {
-        NetEntityState s = baseline;
+        ReadDeltaInto(ref r, in baseline, out NetEntityState s);
+        return s;
+    }
+
+    /// <summary>Read a delta directly into <paramref name="s"/> (zero 200-byte return copy on hot decode paths).</summary>
+    public static void ReadDeltaInto(ref BitReader r, in NetEntityState baseline, out NetEntityState s)
+    {
+        s = baseline;
         var mask = (EntityField)r.ReadULong();
 
         if ((mask & EntityField.Kind) != 0) s.Kind = (NetEntityKind)r.ReadByte();
@@ -735,6 +750,5 @@ public static class EntityStateCodec
             int n = r.ReadByte();
             s.Ragdoll = n > 0 ? r.ReadBytes(n).ToArray() : null;
         }
-        return s;
     }
 }

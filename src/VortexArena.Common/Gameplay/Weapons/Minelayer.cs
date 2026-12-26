@@ -469,56 +469,82 @@ public sealed class Minelayer : Weapon
     //   self-safety radius and nothing actually detonates.  The per-mine gates run later, in W_MineLayer_Think.
     //   Reproduce by: play the sound if ANY mine belonging to this actor exists (= W_MineLayer_PlacedMines
     //   found at least one mine to flag), then apply the gates to decide which ones actually fire.
+    [ThreadStatic] private static System.Collections.Generic.List<Entity>? t_remoteDetonateMines;
+
     private void RemoteDetonate(Entity actor)
     {
         // Snapshot first: the blast removes mines and RadiusDamage re-enumerates the world.
-        var mines = Api.Entities.FindByClass("mine")
-            .Where(e => ReferenceEquals(e.Owner, actor) && !e.IsFreed).ToList();
-
-        // QC W_MineLayer_PlacedMines: plays mine_det as soon as ANY mine was newly flagged (before the gates).
-        // The sound fires whenever the actor has at least one placed mine — matches Base wr_think:483-487.
-        if (mines.Count > 0)
-            Api.Sound.Play(actor, SoundChannel.Body, "weapons/mine_det.wav");
-
+        var mines = t_remoteDetonateMines ??= new System.Collections.Generic.List<Entity>(8);
+        mines.Clear();
         bool anyDetonated = false;
-        foreach (Entity e in mines)
+        try
         {
-            // spawnshield gate (QC W_MineLayer_RemoteExplode, minelayer.qc:142-145): detonatedelay >= 0 requires
-            // the timer to elapse; < 0 is a proximity safety. Reads the mine's Entity.ProjectileDetonateTime so
-            // the Rocket Flying mutator's clear (= time) opens remote detonation immediately.
-            if (e.ProjectileDetonateTime >= 0f)
+            if (Api.Entities.All is { } allEnts)
             {
-                if (Api.Clock.Time < e.ProjectileDetonateTime) continue; // timer not yet elapsed
+                for (int i = 0, n = allEnts.Count; i < n; i++)
+                {
+                    Entity e = allEnts[i];
+                    if (!e.IsFreed && ReferenceEquals(e.Owner, actor) && e.ClassName == "mine")
+                        mines.Add(e);
+                }
             }
             else
             {
-                // proximity safety: don't remote-detonate while still inside our own blast radius.
-                float d = (e.Origin - (actor.Origin + (actor.Mins + actor.Maxs) * 0.5f)).Length();
-                if (d <= Cvars.RemoteRadius) continue;
+                foreach (Entity e in Api.Entities.FindByClass("mine"))
+                    if (ReferenceEquals(e.Owner, actor) && !e.IsFreed)
+                        mines.Add(e);
             }
 
-            // team-safety: skip if a friend is within the remote blast radius.
-            if (actor.Team != 0f && Api.Services is not null)
+            // QC W_MineLayer_PlacedMines: plays mine_det as soon as ANY mine was newly flagged (before the gates).
+            // The sound fires whenever the actor has at least one placed mine — matches Base wr_think:483-487.
+            if (mines.Count > 0)
+                Api.Sound.Play(actor, SoundChannel.Body, "weapons/mine_det.wav");
+
+            for (int mi = 0; mi < mines.Count; mi++)
             {
-                bool friendNear = false;
-                foreach (Entity head in Api.Entities.FindInRadius(e.Origin, Cvars.RemoteRadius))
-                    if (head.Team == actor.Team && (head.Flags & EntFlags.Client) != 0) { friendNear = true; break; }
-                if (friendNear) continue;
-            }
+                Entity e = mines[mi];
+                if (e.IsFreed) continue;
+                // spawnshield gate (QC W_MineLayer_RemoteExplode, minelayer.qc:142-145): detonatedelay >= 0 requires
+                // the timer to elapse; < 0 is a proximity safety. Reads the mine's Entity.ProjectileDetonateTime so
+                // the Rocket Flying mutator's clear (= time) opens remote detonation immediately.
+                if (e.ProjectileDetonateTime >= 0f)
+                {
+                    if (Api.Clock.Time < e.ProjectileDetonateTime) continue; // timer not yet elapsed
+                }
+                else
+                {
+                    // proximity safety: don't remote-detonate while still inside our own blast radius.
+                    float d = (e.Origin - (actor.Origin + (actor.Mins + actor.Maxs) * 0.5f)).Length();
+                    if (d <= Cvars.RemoteRadius) continue;
+                }
 
-            e.Touch = null;
-            e.Think = null;
-            e.TakeDamage = DamageMode.No;
-            e.ProjectileDamage = null;
-            // QC W_MineLayer_DoRemoteExplode:106-108 — a stuck mine has zero velocity, so .velocity = movedir
-            // (stored on stick) to give the blast fx/decal a direction.
-            if (e.MoveType == MoveType.None && e.PunchVector.LengthSquared() > 0f)
-                e.Velocity = e.PunchVector;
-            // remote_damage | HITTYPE_BOUNCE (inert tag in the port — see Explode).
-            WeaponSplash.RadiusDamage(e, e.Origin, Cvars.RemoteDamage, Cvars.RemoteEdgeDamage,
-                Cvars.RemoteRadius, actor, RegistryId, Cvars.RemoteForce);
-            Api.Entities.Remove(e);
-            anyDetonated = true;
+                // team-safety: skip if a friend is within the remote blast radius.
+                if (actor.Team != 0f && Api.Services is not null)
+                {
+                    bool friendNear = false;
+                    foreach (Entity head in Api.Entities.FindInRadius(e.Origin, Cvars.RemoteRadius))
+                        if (head.Team == actor.Team && (head.Flags & EntFlags.Client) != 0) { friendNear = true; break; }
+                    if (friendNear) continue;
+                }
+
+                e.Touch = null;
+                e.Think = null;
+                e.TakeDamage = DamageMode.No;
+                e.ProjectileDamage = null;
+                // QC W_MineLayer_DoRemoteExplode:106-108 — a stuck mine has zero velocity, so .velocity = movedir
+                // (stored on stick) to give the blast fx/decal a direction.
+                if (e.MoveType == MoveType.None && e.PunchVector.LengthSquared() > 0f)
+                    e.Velocity = e.PunchVector;
+                // remote_damage | HITTYPE_BOUNCE (inert tag in the port — see Explode).
+                WeaponSplash.RadiusDamage(e, e.Origin, Cvars.RemoteDamage, Cvars.RemoteEdgeDamage,
+                    Cvars.RemoteRadius, actor, RegistryId, Cvars.RemoteForce);
+                Api.Entities.Remove(e);
+                anyDetonated = true;
+            }
+        }
+        finally
+        {
+            mines.Clear();
         }
 
         // QC W_MineLayer_DoRemoteExplode tail (minelayer.qc:122-134): same out-of-ammo forced weapon switch as the
@@ -539,6 +565,8 @@ public sealed class Minelayer : Weapon
     // deliberately WIDE fire-deviation cone (f = 1.6), independent of whether it is hitscan.
     public override bool? BotAimAccurate() => false;
 
+    public override bool SupportsBotDetonate => true;
+
     [ThreadStatic] private static System.Collections.Generic.List<Entity>? t_detonateMines;
 
     public override bool BotWantsDetonate(
@@ -552,136 +580,183 @@ public sealed class Minelayer : Weapon
         // Collect this actor's placed mines (QC IL_EACH(g_mines, it.realowner == actor)) without per-tick allocs.
         var mines = t_detonateMines ??= new System.Collections.Generic.List<Entity>(4);
         mines.Clear();
-        if (Api.Entities.All is { } allEnts)
+        try
         {
-            for (int i = 0, n = allEnts.Count; i < n; i++)
+            if (Api.Entities.All is { } allEnts)
             {
-                Entity m = allEnts[i];
-                if (!m.IsFreed && ReferenceEquals(m.Owner, actor) && m.ClassName == "mine")
-                    mines.Add(m);
-            }
-        }
-        else
-        {
-            foreach (Entity m in Api.Entities.FindByClass("mine"))
-            {
-                if (!m.IsFreed && ReferenceEquals(m.Owner, actor)) mines.Add(m);
-            }
-        }
-        if (mines.Count == 0) return false;
-
-        // QC wr_aim: suppress primary fire when at the mine limit so the bot doesn't waste ammo.
-        // (The primary-suppress path is handled by WrThink's over-limit gate; here we only decide ATCK2.)
-
-        // Compute damage scores: same approach as the QC wr_aim but with stationary mines.
-        // QC uses a simpler linear damage model: d = bound(0, edgedamage + (coredamage - edgedamage) *
-        //   sqrt(1 - d * reciprocalEdgeRadius), 10000) — note sqrt(1-dist/radius) approximation.
-        float edgedamage = Cvars.EdgeDamage;
-        float coredamage = Cvars.Damage;
-        float edgeradius = Cvars.Radius;
-        float reciprocalEdgeRadius = edgeradius > 0f ? 1f / edgeradius : 0f;
-
-        float selfdamage = 0f, teamdamage = 0f, enemydamage = 0f;
-
-        foreach (Entity mine in mines)
-        {
-            foreach (Entity it in targets)
-            {
-                if (it.IsFreed) continue;
-                bool isSelf = ReferenceEquals(it, actor);
-                bool isTeam = !isSelf && Teams.SameTeam(it, actor);
-                bool isEnemy = !isSelf && !isTeam && shouldAttack(actor, it);
-                if (!isSelf && !isTeam && !isEnemy) continue;
-
-                // QC: target_pos = origin + (mins + maxs) * 0.5 (the entity's world-space box center).
-                Vector3 targetPos = it.Origin + (it.Mins + it.Maxs) * 0.5f;
-                float dist = (targetPos - mine.Origin).Length();
-                // QC damage formula: bound(0, edgedamage + (coredamage - edgedamage) * sqrt(1 - dist/radius), 10000)
-                // Only applies inside the blast radius.
-                float dmg = 0f;
-                if (dist < edgeradius)
+                for (int i = 0, n = allEnts.Count; i < n; i++)
                 {
-                    float ratio = MathF.Max(0f, 1f - dist * reciprocalEdgeRadius);
-                    dmg = QMath.Bound(0f, edgedamage + (coredamage - edgedamage) * MathF.Sqrt(ratio), 10000f);
-                }
-
-                if (isSelf) selfdamage += dmg;
-                else if (isTeam) teamdamage += dmg;
-                else enemydamage += dmg;
-            }
-        }
-
-        // QC desirabledamage = enemydamage - selfdamage*selfdamagepercent (shield) - teamdamage (teamplay).
-        float desirabledamage = enemydamage;
-        // QC: if actor has shield (not spawnshield), subtract selfdamage * g_balance_selfdamagepercent.
-        var shieldEffect = StatusEffectsCatalog.ByName("shield");
-        var spawnShield = StatusEffectsCatalog.ByName("spawnshield");
-        bool hasShield = shieldEffect is not null && StatusEffectsCatalog.Has(actor, shieldEffect);
-        bool hasSpawnShield = spawnShield is not null && StatusEffectsCatalog.Has(actor, spawnShield);
-        if (hasShield && !hasSpawnShield)
-        {
-            float pct = Api.Cvars.GetFloat("g_balance_selfdamagepercent");
-            desirabledamage -= selfdamage * pct;
-        }
-        if (GameScores.Teamplay && actor.Team != 0f)
-            desirabledamage -= teamdamage;
-
-        // QC wr_aim:423-460 — the per-mine tracking check (skill <= 9) vs the fast skill>9 path.
-        // Port uses makevectors(actor.v_angle) -> v_forward to find the forward direction.
-        QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
-
-        bool wantDetonate = false;
-
-        foreach (Entity mine in mines)
-        {
-            // QC skill > 9: only detonate if mine is roughly between the bot and the tracked target AND
-            // desirabledamage >= 0.1 * coredamage (minelayer.qc:427-434).
-            if (skill > 9f)
-            {
-                foreach (Entity it in targets)
-                {
-                    if (it.IsFreed) continue;
-                    if (!shouldAttack(actor, it)) continue;
-                    Vector3 toMineFromTarget = QMath.Normalize(mine.Origin - it.Origin);
-                    if (Vector3.Dot(forward, toMineFromTarget) < 0.1f && desirabledamage >= 0.1f * coredamage)
-                        wantDetonate = true;
+                    Entity m = allEnts[i];
+                    if (!m.IsFreed && ReferenceEquals(m.Owner, actor) && m.ClassName == "mine")
+                        mines.Add(m);
                 }
             }
             else
             {
-                // QC skill <= 9: "bots are assumed to use the mine light to see if the mine gets near a player"
-                // (minelayer.qc:439-448): detonate if the bot is looking roughly toward the mine's direction
-                // from the enemy position, enemy is a real player, desirabledamage threshold met, and a random
-                // distance/skill gate passes (lower skill = lower chance at distance, QC random()/distance*300
-                // vs frametime*bound(0,(10-skill)*0.2,1)).
-                Entity? enemy = actor.Enemy;
-                if (enemy is not null && !enemy.IsFreed)
+                foreach (Entity m in Api.Entities.FindByClass("mine"))
                 {
-                    Vector3 toMineFromEnemy = QMath.Normalize(mine.Origin - enemy.Origin);
-                    if ((enemy.Flags & EntFlags.Client) != 0 // IS_PLAYER
-                        && Vector3.Dot(forward, toMineFromEnemy) < 0.1f
-                        && desirabledamage >= 0.1f * coredamage)
+                    if (!m.IsFreed && ReferenceEquals(m.Owner, actor)) mines.Add(m);
+                }
+            }
+            if (mines.Count == 0) return false;
+
+            // QC wr_aim: suppress primary fire when at the mine limit so the bot doesn't waste ammo.
+            // (The primary-suppress path is handled by WrThink's over-limit gate; here we only decide ATCK2.)
+
+            // Compute damage scores: same approach as the QC wr_aim but with stationary mines.
+            // QC uses a simpler linear damage model: d = bound(0, edgedamage + (coredamage - edgedamage) *
+            //   sqrt(1 - d * reciprocalEdgeRadius), 10000) — note sqrt(1-dist/radius) approximation.
+            float edgedamage = Cvars.EdgeDamage;
+            float coredamage = Cvars.Damage;
+            float edgeradius = Cvars.Radius;
+            float reciprocalEdgeRadius = edgeradius > 0f ? 1f / edgeradius : 0f;
+
+            float selfdamage = 0f, teamdamage = 0f, enemydamage = 0f;
+            var targetList = targets as System.Collections.Generic.IReadOnlyList<Entity>;
+
+            for (int mi = 0; mi < mines.Count; mi++)
+            {
+                Entity mine = mines[mi];
+                if (targetList is not null)
+                {
+                    for (int ti = 0, tn = targetList.Count; ti < tn; ti++)
                     {
-                        float distance = QMath.Bound(300f, (actor.Origin - enemy.Origin).Length(), 30000f);
-                        float frameTime = 0.05f; // approximate; the QC frametime per bot think interval
-                        float threshold = frameTime * QMath.Bound(0f, (10f - skill) * 0.2f, 1f);
-                        if ((float)Random.Shared.NextDouble() / distance * 300f > threshold)
-                            wantDetonate = true;
+                        EvaluateMineDetonateTarget(targetList[ti], mine, actor, shouldAttack,
+                            edgedamage, coredamage, edgeradius, reciprocalEdgeRadius,
+                            ref selfdamage, ref teamdamage, ref enemydamage);
+                    }
+                }
+                else
+                {
+                    foreach (Entity it in targets)
+                    {
+                        EvaluateMineDetonateTarget(it, mine, actor, shouldAttack,
+                            edgedamage, coredamage, edgeradius, reciprocalEdgeRadius,
+                            ref selfdamage, ref teamdamage, ref enemydamage);
                     }
                 }
             }
+
+            // QC desirabledamage = enemydamage - selfdamage*selfdamagepercent (shield) - teamdamage (teamplay).
+            float desirabledamage = enemydamage;
+            // QC: if actor has shield (not spawnshield), subtract selfdamage * g_balance_selfdamagepercent.
+            var shieldEffect = StatusEffectsCatalog.ByName("shield");
+            var spawnShield = StatusEffectsCatalog.ByName("spawnshield");
+            bool hasShield = shieldEffect is not null && StatusEffectsCatalog.Has(actor, shieldEffect);
+            bool hasSpawnShield = spawnShield is not null && StatusEffectsCatalog.Has(actor, spawnShield);
+            if (hasShield && !hasSpawnShield)
+            {
+                float pct = Api.Cvars.GetFloat("g_balance_selfdamagepercent");
+                desirabledamage -= selfdamage * pct;
+            }
+            if (GameScores.Teamplay && actor.Team != 0f)
+                desirabledamage -= teamdamage;
+
+            // QC wr_aim:423-460 — the per-mine tracking check (skill <= 9) vs the fast skill>9 path.
+            // Port uses makevectors(actor.v_angle) -> v_forward to find the forward direction.
+            QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
+
+            bool wantDetonate = false;
+
+            for (int mi = 0; mi < mines.Count; mi++)
+            {
+                Entity mine = mines[mi];
+                // QC skill > 9: only detonate if mine is roughly between the bot and the tracked target AND
+                // desirabledamage >= 0.1 * coredamage (minelayer.qc:427-434).
+                if (skill > 9f)
+                {
+                    if (targetList is not null)
+                    {
+                        for (int ti = 0, tn = targetList.Count; ti < tn; ti++)
+                        {
+                            Entity it = targetList[ti];
+                            if (it.IsFreed) continue;
+                            if (!shouldAttack(actor, it)) continue;
+                            Vector3 toMineFromTarget = QMath.Normalize(mine.Origin - it.Origin);
+                            if (Vector3.Dot(forward, toMineFromTarget) < 0.1f && desirabledamage >= 0.1f * coredamage)
+                                wantDetonate = true;
+                        }
+                    }
+                    else
+                    {
+                        foreach (Entity it in targets)
+                        {
+                            if (it.IsFreed) continue;
+                            if (!shouldAttack(actor, it)) continue;
+                            Vector3 toMineFromTarget = QMath.Normalize(mine.Origin - it.Origin);
+                            if (Vector3.Dot(forward, toMineFromTarget) < 0.1f && desirabledamage >= 0.1f * coredamage)
+                                wantDetonate = true;
+                        }
+                    }
+                }
+                else
+                {
+                    // QC skill <= 9: "bots are assumed to use the mine light to see if the mine gets near a player"
+                    // (minelayer.qc:439-448): detonate if the bot is looking roughly toward the mine's direction
+                    // from the enemy position, enemy is a real player, desirabledamage threshold met, and a random
+                    // distance/skill gate passes (lower skill = lower chance at distance, QC random()/distance*300
+                    // vs frametime*bound(0,(10-skill)*0.2,1)).
+                    Entity? enemy = actor.Enemy;
+                    if (enemy is not null && !enemy.IsFreed)
+                    {
+                        Vector3 toMineFromEnemy = QMath.Normalize(mine.Origin - enemy.Origin);
+                        if ((enemy.Flags & EntFlags.Client) != 0 // IS_PLAYER
+                            && Vector3.Dot(forward, toMineFromEnemy) < 0.1f
+                            && desirabledamage >= 0.1f * coredamage)
+                        {
+                            float distance = QMath.Bound(300f, (actor.Origin - enemy.Origin).Length(), 30000f);
+                            float frameTime = 0.05f; // approximate; the QC frametime per bot think interval
+                            float threshold = frameTime * QMath.Bound(0f, (10f - skill) * 0.2f, 1f);
+                            if ((float)Random.Shared.NextDouble() / distance * 300f > threshold)
+                                wantDetonate = true;
+                        }
+                    }
+                }
+            }
+
+            // QC wr_aim:453-454: if desirabledamage >= 0.75*coredamage, detonate regardless of tracking.
+            // "this should do group damage in rare fortunate events"
+            if (desirabledamage >= 0.75f * coredamage)
+                wantDetonate = true;
+
+            // QC wr_aim:455-456: skill>6.5 self-preservation veto — don't detonate if it would kill us.
+            if (skill > 6.5f && selfdamage > actor.GetResource(ResourceType.Health))
+                wantDetonate = false;
+
+            return wantDetonate;
+        }
+        finally
+        {
+            mines.Clear();
+        }
+    }
+
+    private static void EvaluateMineDetonateTarget(
+        Entity it, Entity mine, Entity actor, System.Func<Entity, Entity, bool> shouldAttack,
+        float edgedamage, float coredamage, float edgeradius, float reciprocalEdgeRadius,
+        ref float selfdamage, ref float teamdamage, ref float enemydamage)
+    {
+        if (it.IsFreed) return;
+        bool isSelf = ReferenceEquals(it, actor);
+        bool isTeam = !isSelf && Teams.SameTeam(it, actor);
+        bool isEnemy = !isSelf && !isTeam && shouldAttack(actor, it);
+        if (!isSelf && !isTeam && !isEnemy) return;
+
+        // QC: target_pos = origin + (mins + maxs) * 0.5 (the entity's world-space box center).
+        Vector3 targetPos = it.Origin + (it.Mins + it.Maxs) * 0.5f;
+        float dist = (targetPos - mine.Origin).Length();
+        // QC damage formula: bound(0, edgedamage + (coredamage - edgedamage) * sqrt(1 - dist/radius), 10000)
+        // Only applies inside the blast radius.
+        float dmg = 0f;
+        if (dist < edgeradius)
+        {
+            float ratio = MathF.Max(0f, 1f - dist * reciprocalEdgeRadius);
+            dmg = QMath.Bound(0f, edgedamage + (coredamage - edgedamage) * MathF.Sqrt(ratio), 10000f);
         }
 
-        // QC wr_aim:453-454: if desirabledamage >= 0.75*coredamage, detonate regardless of tracking.
-        // "this should do group damage in rare fortunate events"
-        if (desirabledamage >= 0.75f * coredamage)
-            wantDetonate = true;
-
-        // QC wr_aim:455-456: skill>6.5 self-preservation veto — don't detonate if it would kill us.
-        if (skill > 6.5f && selfdamage > actor.GetResource(ResourceType.Health))
-            wantDetonate = false;
-
-        return wantDetonate;
+        if (isSelf) selfdamage += dmg;
+        else if (isTeam) teamdamage += dmg;
+        else enemydamage += dmg;
     }
 
     /// <summary>Count this actor's live mines (QC W_MineLayer_Count over the g_mines list).</summary>
@@ -689,6 +764,16 @@ public sealed class Minelayer : Weapon
     {
         if (Api.Services is null) return 0;
         int count = 0;
+        if (Api.Entities.All is { } allEnts)
+        {
+            for (int i = 0, n = allEnts.Count; i < n; i++)
+            {
+                Entity e = allEnts[i];
+                if (!e.IsFreed && ReferenceEquals(e.Owner, actor) && e.ClassName == "mine")
+                    ++count;
+            }
+            return count;
+        }
         foreach (Entity e in Api.Entities.FindByClass("mine"))
             if (ReferenceEquals(e.Owner, actor) && !e.IsFreed)
                 ++count;

@@ -183,25 +183,231 @@ public static class VmapEntityLinks
     /// Compute ballistic trajectories for every jump pad in <paramref name="doc"/> that has a resolvable target,
     /// filtering <see cref="VmapDocument.Brushes"/> in a single AABB-bounded pass without copying face planes.
     /// </summary>
-    public static List<JumpPadArc> ComputeAllJumpPadArcs(
+    private static readonly object s_cacheGate = new();
+    private static WeakReference<VmapDocument>? s_linksDoc;
+    private static int s_linksGeomVer = -1;
+    private static List<VmapEntityLink>? s_linksCache;
+    private static WeakReference<VmapDocument>? s_arcsDoc;
+    private static int s_arcsGeomVer = -1;
+    private static uint s_arcsBlockVer;
+    private static List<JumpPadArc>? s_arcsCache;
+
+    // Incremental main-thread builder for huge maps (>= 4096 brushes) so refreshing jump-pad arcs on
+    // 75k-brush maps like Catharsis stays under ~1.5 ms/frame instead of causing a 161 ms hitch.
+    private const int IncrementalArcBrushThreshold = 4096;
+    private sealed class IncrementalArcJob
+    {
+        public readonly VmapDocument Doc;
+        public readonly int GeomVer;
+        public readonly uint BlockVer;
+        public readonly int InitialBrushCount;
+        public readonly float Gravity;
+        public readonly int Segments;
+        public readonly List<(VmapEntity Pad, VmapEntity Target, Vector3 Start, Vector3 TargetPos, float Height,
+            Vector3 LaunchVel, float FlightTime, Vector3 ArcMin, Vector3 ArcMax)> Plans;
+        public readonly HashSet<int>? TriggerBrushes;
+        public readonly Vector3 UnionMin, UnionMax, UnionCenter, UnionExtent;
+        public readonly (Vector3 Min, Vector3 Max, Vector3 Center, Vector3 Extent)[] PadBoxes;
+        public readonly List<BrushObstacle> Obstacles = new(64);
+        public int Cursor;
+
+        public IncrementalArcJob(
+            VmapDocument doc, int geomVer, uint blockVer, float grav, int segments,
+            List<(VmapEntity Pad, VmapEntity Target, Vector3 Start, Vector3 TargetPos, float Height,
+                Vector3 LaunchVel, float FlightTime, Vector3 ArcMin, Vector3 ArcMax)> plans,
+            Vector3 unionMin, Vector3 unionMax)
+        {
+            Doc = doc;
+            GeomVer = geomVer;
+            BlockVer = blockVer;
+            InitialBrushCount = doc.Brushes.Count;
+            Gravity = grav;
+            Segments = segments;
+            Plans = plans;
+            TriggerBrushes = CollectTriggerBrushIds(doc);
+            UnionMin = unionMin;
+            UnionMax = unionMax;
+            UnionCenter = (unionMin + unionMax) * 0.5f;
+            UnionExtent = (unionMax - unionMin) * 0.5f;
+            PadBoxes = new (Vector3, Vector3, Vector3, Vector3)[plans.Count];
+            for (int i = 0; i < plans.Count; i++)
+            {
+                var p = plans[i];
+                PadBoxes[i] = (p.ArcMin, p.ArcMax, (p.ArcMin + p.ArcMax) * 0.5f, (p.ArcMax - p.ArcMin) * 0.5f);
+            }
+        }
+    }
+    private static IncrementalArcJob? s_pendingArcJob;
+
+    /// <summary>Release any in-flight incremental arc job and static document references on editor teardown.</summary>
+    public static void ClearCache()
+    {
+        s_pendingArcJob = null;
+    }
+
+    /// <summary>Time-sliced cached <see cref="ComputeAllJumpPadArcs"/> shared across 3D gizmos and Radiant 2D
+    /// panes. On maps with fewer than 4096 brushes computes synchronously; on huge maps steps obstacle collection
+    /// within <paramref name="maxMillis"/> ms/frame and returns the most recent cached arcs for the same document
+    /// until ready (zero 161 ms main-thread hitches).</summary>
+    public static bool TryStepCachedJumpPadArcs(
         VmapDocument doc,
-        float gravity = DefaultGravity,
-        int sampleCount = DefaultSampleCount)
+        int geometryVersion,
+        double maxMillis,
+        out List<JumpPadArc> arcs)
     {
         ArgumentNullException.ThrowIfNull(doc);
-        var results = new List<JumpPadArc>();
-        if (doc.Entities.Count == 0)
-            return results;
+        if (doc.Brushes.Count < IncrementalArcBrushThreshold)
+        {
+            arcs = GetCachedJumpPadArcs(doc, geometryVersion);
+            return true;
+        }
 
-        // Index targetname -> first two matching entities once so resolving all pads is O(E) while
-        // preserving single-pad parity when the first entity matching a targetname is the jump pad itself.
+        uint blockVer = doc.Blocks.BlockVersion;
+        List<JumpPadArc>? fallback = null;
+        lock (s_cacheGate)
+        {
+            if (s_arcsCache is not null && s_arcsDoc is not null
+                && s_arcsDoc.TryGetTarget(out VmapDocument? cached) && ReferenceEquals(cached, doc))
+            {
+                if (s_arcsGeomVer == geometryVersion && s_arcsBlockVer == blockVer)
+                {
+                    s_pendingArcJob = null;
+                    arcs = s_arcsCache;
+                    return true;
+                }
+                fallback = s_arcsCache;
+            }
+        }
+
+        IncrementalArcJob? job = s_pendingArcJob;
+        if (job is null || !ReferenceEquals(job.Doc, doc) || job.GeomVer != geometryVersion
+            || job.BlockVer != blockVer || job.InitialBrushCount != doc.Brushes.Count)
+        {
+            var plans = CollectJumpPadPlans(doc, DefaultGravity, out Vector3 unionMin, out Vector3 unionMax);
+            if (plans is null || plans.Count == 0)
+            {
+                var empty = new List<JumpPadArc>(0);
+                lock (s_cacheGate)
+                {
+                    s_arcsDoc = new WeakReference<VmapDocument>(doc);
+                    s_arcsGeomVer = geometryVersion;
+                    s_arcsBlockVer = blockVer;
+                    s_arcsCache = empty;
+                    s_pendingArcJob = null;
+                }
+                arcs = empty;
+                return true;
+            }
+            job = new IncrementalArcJob(doc, geometryVersion, blockVer, DefaultGravity, DefaultSampleCount, plans, unionMin, unionMax);
+            s_pendingArcJob = job;
+        }
+
+        long startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long budgetTicks = (long)(Math.Max(0.25, maxMillis) * System.Diagnostics.Stopwatch.Frequency / 1000.0);
+        int brushCount = doc.Brushes.Count;
+        var boxes = job.PadBoxes;
+        var triggerBrushes = job.TriggerBrushes;
+        Vector3 unionMinV = job.UnionMin, unionMaxV = job.UnionMax;
+        Vector3 unionCenterV = job.UnionCenter, unionExtentV = job.UnionExtent;
+        int processed = 0;
+
+        while (job.Cursor < brushCount)
+        {
+            VmapBrush b = doc.Brushes[job.Cursor++];
+            processed++;
+            if (!b.IsToolBrush && (triggerBrushes is null || !triggerBrushes.Contains(b.Id)))
+            {
+                VmapBrush.BoundsCacheEntry? cb = System.Threading.Volatile.Read(ref b.CachedBounds);
+                if (cb is not null && cb.PlaneHash == b.ComputePlaneHash())
+                {
+                    if (cb.Ok
+                        && cb.Maxs.X >= unionMinV.X && cb.Mins.X <= unionMaxV.X
+                        && cb.Maxs.Y >= unionMinV.Y && cb.Mins.Y <= unionMaxV.Y
+                        && cb.Maxs.Z >= unionMinV.Z && cb.Mins.Z <= unionMaxV.Z)
+                    {
+                        for (int k = 0; k < boxes.Length; k++)
+                        {
+                            ref var bx = ref boxes[k];
+                            if (cb.Maxs.X >= bx.Min.X && cb.Mins.X <= bx.Max.X
+                                && cb.Maxs.Y >= bx.Min.Y && cb.Mins.Y <= bx.Max.Y
+                                && cb.Maxs.Z >= bx.Min.Z && cb.Mins.Z <= bx.Max.Z)
+                            {
+                                job.Obstacles.Add(new BrushObstacle(b, cb.Mins, cb.Maxs));
+                                break;
+                            }
+                        }
+                    }
+                }
+                else if (!VmapIncrementalTracker.BoxIsOutsideBrush(b, unionCenterV, unionExtentV, tolerance: 0.5f))
+                {
+                    bool nearAny = false;
+                    for (int k = 0; k < boxes.Length; k++)
+                    {
+                        ref var bx = ref boxes[k];
+                        if (!VmapIncrementalTracker.BoxIsOutsideBrush(b, bx.Center, bx.Extent, tolerance: 0.5f))
+                        {
+                            nearAny = true;
+                            break;
+                        }
+                    }
+                    if (nearAny && VmapWinding.TryGetBounds(b, out Vector3 lo, out Vector3 hi))
+                    {
+                        for (int k = 0; k < boxes.Length; k++)
+                        {
+                            ref var bx = ref boxes[k];
+                            if (hi.X >= bx.Min.X && lo.X <= bx.Max.X
+                                && hi.Y >= bx.Min.Y && lo.Y <= bx.Max.Y
+                                && hi.Z >= bx.Min.Z && lo.Z <= bx.Max.Z)
+                            {
+                                job.Obstacles.Add(new BrushObstacle(b, lo, hi));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ((processed & 127) == 0 && processed >= 128
+                && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+            {
+                arcs = fallback ?? new List<JumpPadArc>(0);
+                return false;
+            }
+        }
+
+        var results = new List<JumpPadArc>(job.Plans.Count);
+        for (int i = 0; i < job.Plans.Count; i++)
+        {
+            var p = job.Plans[i];
+            results.Add(ComputeJumpPadArcCore(
+                doc, p.Pad, p.Pad.Id, p.Target.Id, p.Start, p.TargetPos, p.LaunchVel, p.FlightTime,
+                job.Gravity, job.Segments, p.ArcMin, p.ArcMax, job.Obstacles));
+        }
+
+        lock (s_cacheGate)
+        {
+            s_arcsDoc = new WeakReference<VmapDocument>(doc);
+            s_arcsGeomVer = geometryVersion;
+            s_arcsBlockVer = blockVer;
+            s_arcsCache = results;
+            s_pendingArcJob = null;
+        }
+        arcs = results;
+        return true;
+    }
+
+    private static List<(VmapEntity Pad, VmapEntity Target, Vector3 Start, Vector3 TargetPos, float Height,
+        Vector3 LaunchVel, float FlightTime, Vector3 ArcMin, Vector3 ArcMax)>? CollectJumpPadPlans(
+        VmapDocument doc, float grav, out Vector3 unionMin, out Vector3 unionMax)
+    {
+        unionMin = new Vector3(float.MaxValue);
+        unionMax = new Vector3(float.MinValue);
+        if (doc.Entities.Count == 0)
+            return null;
+
         Dictionary<string, (VmapEntity First, VmapEntity? Second)>? byTargetName = null;
         List<(VmapEntity Pad, VmapEntity Target, Vector3 Start, Vector3 TargetPos, float Height,
             Vector3 LaunchVel, float FlightTime, Vector3 ArcMin, Vector3 ArcMax)>? plans = null;
-        var unionMin = new Vector3(float.MaxValue);
-        var unionMax = new Vector3(float.MinValue);
-        float grav = gravity > 0f && float.IsFinite(gravity) ? gravity : DefaultGravity;
-        int segments = Math.Clamp(sampleCount, 8, 128);
 
         for (int i = 0; i < doc.Entities.Count; i++)
         {
@@ -258,11 +464,84 @@ public static class VmapEntityLinks
             plans.Add((e, target, startPos, targetPos, height, launchVel, flightTime, arcMin, arcMax));
         }
 
+        return plans;
+    }
+
+    /// <summary>Cached <see cref="ResolveLinks"/> shared across 3D gizmos and Radiant 2D panes for a given
+    /// <c>(Document, GeometryVersion)</c>.</summary>
+    public static List<VmapEntityLink> GetCachedLinks(VmapDocument doc, int geometryVersion)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        lock (s_cacheGate)
+        {
+            if (s_linksCache is not null && s_linksGeomVer == geometryVersion
+                && s_linksDoc is not null && s_linksDoc.TryGetTarget(out VmapDocument? cached)
+                && ReferenceEquals(cached, doc))
+            {
+                return s_linksCache;
+            }
+        }
+        List<VmapEntityLink> fresh = ResolveLinks(doc);
+        lock (s_cacheGate)
+        {
+            s_linksDoc = new WeakReference<VmapDocument>(doc);
+            s_linksGeomVer = geometryVersion;
+            s_linksCache = fresh;
+        }
+        return fresh;
+    }
+
+    /// <summary>Cached <see cref="ComputeAllJumpPadArcs"/> shared across 3D gizmos and Radiant 2D panes for a
+    /// given <c>(Document, GeometryVersion, BlockVersion)</c>.</summary>
+    public static List<JumpPadArc> GetCachedJumpPadArcs(VmapDocument doc, int geometryVersion)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        uint blockVer = doc.Blocks.BlockVersion;
+        lock (s_cacheGate)
+        {
+            if (s_arcsCache is not null && s_arcsGeomVer == geometryVersion && s_arcsBlockVer == blockVer
+                && s_arcsDoc is not null && s_arcsDoc.TryGetTarget(out VmapDocument? cached)
+                && ReferenceEquals(cached, doc))
+            {
+                return s_arcsCache;
+            }
+        }
+        List<JumpPadArc> fresh = ComputeAllJumpPadArcs(doc);
+        lock (s_cacheGate)
+        {
+            s_arcsDoc = new WeakReference<VmapDocument>(doc);
+            s_arcsGeomVer = geometryVersion;
+            s_arcsBlockVer = blockVer;
+            s_arcsCache = fresh;
+        }
+        return fresh;
+    }
+
+    public static List<JumpPadArc> ComputeAllJumpPadArcs(
+        VmapDocument doc,
+        float gravity = DefaultGravity,
+        int sampleCount = DefaultSampleCount)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        var results = new List<JumpPadArc>();
+        if (doc.Entities.Count == 0)
+            return results;
+
+        float grav = gravity > 0f && float.IsFinite(gravity) ? gravity : DefaultGravity;
+        int segments = Math.Clamp(sampleCount, 8, 128);
+        var plans = CollectJumpPadPlans(doc, grav, out Vector3 unionMin, out Vector3 unionMax);
+
         if (plans is null || plans.Count == 0)
             return results;
 
         HashSet<int>? triggerBrushes = CollectTriggerBrushIds(doc);
-        List<BrushObstacle> sharedObstacles = CollectObstaclesInBox(doc, triggerBrushes, unionMin, unionMax);
+        var padBoxes = new (Vector3 Min, Vector3 Max, Vector3 Center, Vector3 Extent)[plans.Count];
+        for (int i = 0; i < plans.Count; i++)
+        {
+            var p = plans[i];
+            padBoxes[i] = (p.ArcMin, p.ArcMax, (p.ArcMin + p.ArcMax) * 0.5f, (p.ArcMax - p.ArcMin) * 0.5f);
+        }
+        List<BrushObstacle> sharedObstacles = CollectObstaclesInBoxes(doc, triggerBrushes, unionMin, unionMax, padBoxes);
 
         for (int i = 0; i < plans.Count; i++)
         {
@@ -638,6 +917,91 @@ public static class VmapEntityLinks
                 triggerBrushes.Add(e.BrushIds[j]);
         }
         return triggerBrushes;
+    }
+
+    private static List<BrushObstacle> CollectObstaclesInBoxes(
+        VmapDocument doc,
+        HashSet<int>? triggerBrushes,
+        Vector3 unionMin,
+        Vector3 unionMax,
+        (Vector3 Min, Vector3 Max, Vector3 Center, Vector3 Extent)[] boxes)
+    {
+        if (boxes.Length == 1)
+            return CollectObstaclesInBox(doc, triggerBrushes, boxes[0].Min, boxes[0].Max);
+
+        Vector3 unionCenter = (unionMin + unionMax) * 0.5f;
+        Vector3 unionExtent = (unionMax - unionMin) * 0.5f;
+        var list = new List<BrushObstacle>(64);
+
+        for (int i = 0; i < doc.Brushes.Count; i++)
+        {
+            VmapBrush b = doc.Brushes[i];
+            if (b.IsToolBrush)
+                continue;
+            if (triggerBrushes is not null && triggerBrushes.Contains(b.Id))
+                continue;
+
+            VmapBrush.BoundsCacheEntry? cb = System.Threading.Volatile.Read(ref b.CachedBounds);
+            if (cb is not null && cb.PlaneHash == b.ComputePlaneHash())
+            {
+                if (!cb.Ok)
+                    continue;
+                if (cb.Maxs.X < unionMin.X || cb.Mins.X > unionMax.X
+                    || cb.Maxs.Y < unionMin.Y || cb.Mins.Y > unionMax.Y
+                    || cb.Maxs.Z < unionMin.Z || cb.Mins.Z > unionMax.Z)
+                    continue;
+                bool hitsAny = false;
+                for (int k = 0; k < boxes.Length; k++)
+                {
+                    ref var bx = ref boxes[k];
+                    if (cb.Maxs.X >= bx.Min.X && cb.Mins.X <= bx.Max.X
+                        && cb.Maxs.Y >= bx.Min.Y && cb.Mins.Y <= bx.Max.Y
+                        && cb.Maxs.Z >= bx.Min.Z && cb.Mins.Z <= bx.Max.Z)
+                    {
+                        hitsAny = true;
+                        break;
+                    }
+                }
+                if (hitsAny)
+                    list.Add(new BrushObstacle(b, cb.Mins, cb.Maxs));
+                continue;
+            }
+
+            if (VmapIncrementalTracker.BoxIsOutsideBrush(b, unionCenter, unionExtent, tolerance: 0.5f))
+                continue;
+
+            bool nearAnyBox = false;
+            for (int k = 0; k < boxes.Length; k++)
+            {
+                ref var bx = ref boxes[k];
+                if (!VmapIncrementalTracker.BoxIsOutsideBrush(b, bx.Center, bx.Extent, tolerance: 0.5f))
+                {
+                    nearAnyBox = true;
+                    break;
+                }
+            }
+            if (!nearAnyBox)
+                continue;
+
+            if (!VmapWinding.TryGetBounds(b, out Vector3 lo, out Vector3 hi))
+                continue;
+            bool overlapsAny = false;
+            for (int k = 0; k < boxes.Length; k++)
+            {
+                ref var bx = ref boxes[k];
+                if (hi.X >= bx.Min.X && lo.X <= bx.Max.X
+                    && hi.Y >= bx.Min.Y && lo.Y <= bx.Max.Y
+                    && hi.Z >= bx.Min.Z && lo.Z <= bx.Max.Z)
+                {
+                    overlapsAny = true;
+                    break;
+                }
+            }
+            if (overlapsAny)
+                list.Add(new BrushObstacle(b, lo, hi));
+        }
+
+        return list;
     }
 
     private static List<BrushObstacle> CollectObstaclesInBox(

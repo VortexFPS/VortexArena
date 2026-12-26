@@ -101,16 +101,27 @@ public sealed partial class EditorGizmos : Node3D
             try { _cts.Cancel(); } catch (ObjectDisposedException) { }
         }
 
-        /// <summary>Capture up to <paramref name="brushBudget"/> brushes per frame (~1-2 ms), then launch worker.</summary>
-        public void StepCapture(int brushBudget = 4096)
+        /// <summary>Capture up to <paramref name="brushBudget"/> brushes within <paramref name="maxMillis"/> ms, then launch worker.</summary>
+        public void StepCapture(int brushBudget = 4096, double maxMillis = 1.5)
         {
             if (_canceled || _worker is not null)
                 return;
 
+            long startTicks = maxMillis > 0.0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            long budgetTicks = maxMillis > 0.0
+                ? (long)(maxMillis * System.Diagnostics.Stopwatch.Frequency / 1000.0)
+                : long.MaxValue;
             List<VmapBrush> brushes = _doc.Brushes;
             int end = Math.Min(brushes.Count, _cursor + brushBudget);
+            int processed = 0;
+            int actualEnd = _cursor;
             for (int i = _cursor; i < end; i++)
             {
+                if (processed > 0 && (processed & 255) == 0
+                    && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    break;
+                actualEnd = i + 1;
+                processed++;
                 VmapBrush b = brushes[i];
                 if (b.IsToolBrush && !_includeTools)
                     continue;
@@ -150,7 +161,7 @@ public sealed partial class EditorGizmos : Node3D
                     _items.Add(new BrushItem(null, pStart, fc, drawMask, drawOverflow));
                 }
             }
-            _cursor = end;
+            _cursor = actualEnd;
             if (_cursor < brushes.Count)
                 return;
 
@@ -216,11 +227,7 @@ public sealed partial class EditorGizmos : Node3D
                 }
                 else
                 {
-                    var tmp = new VmapBrush();
-                    int endP = item.PlaneStart + item.PlaneCount;
-                    for (int p = item.PlaneStart; p < endP; p++)
-                        tmp.Faces.Add(new VmapFace { Plane = planes[p] });
-                    windings = VmapWinding.BuildBrushWindings(tmp);
+                    windings = VmapWinding.BuildWindingsFromPlanes(planes.AsSpan(item.PlaneStart, item.PlaneCount));
                 }
                 perBrushWindings[i] = windings;
                 int edges = 0;
@@ -445,15 +452,17 @@ public sealed partial class EditorGizmos : Node3D
     //  Per-frame overlay
     // =============================================================================================
 
-    private static bool TryComputeStaticOverlaySig(EditorController c, VmapDocument doc, out ulong sig)
+    private bool TryComputeStaticOverlaySig(EditorController c, VmapDocument doc, out ulong sig)
     {
         sig = 0;
-        // Dynamic interactive modes always rebuild on demand.
+        // Dynamic interactive modes and in-flight incremental jump-pad arc jobs always rebuild until ready.
         if (c.IsDragging || c.ShapeBuilder.IsActive
             || c.ShowPlayerGhost || c.ShowReachOverlay || c.ShowVertices || c.ShowCollision
             || c.Tool == EditorTool.Clip || c.Mode == ToolMode.Paste
             || (c.Tool == EditorTool.Patch && c.Mode == ToolMode.ControlPoints)
-            || c.HandleList.Count > 0)
+            || c.HandleList.Count > 0
+            || (c.ShowJumpPadArcs && (!_cachedArcsBuilt || !ReferenceEquals(doc, _cachedLinksDoc)
+                || c.GeometryVersion != _cachedLinksGeomVersion || doc.Blocks.BlockVersion != _cachedLinksBlockVersion)))
         {
             return false;
         }
@@ -462,6 +471,7 @@ public sealed partial class EditorGizmos : Node3D
         static ulong Mix(ulong acc, ulong v) => (acc ^ v) * 1099511628211UL;
         h = Mix(h, (ulong)(uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(doc));
         h = Mix(h, (ulong)(uint)c.GeometryVersion);
+        h = Mix(h, (ulong)doc.Blocks.BlockVersion);
         h = Mix(h, (c.BlocksWorkspaceActive ? 1UL : 0UL) | (c.DecorateWorkspaceActive ? 2UL : 0UL));
         h = Mix(h, (c.ShowEntityLinks ? 1UL : 0UL) | (c.ShowJumpPadArcs ? 2UL : 0UL) | (c.IncludeToolBrushes ? 4UL : 0UL));
 

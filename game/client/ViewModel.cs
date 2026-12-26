@@ -175,6 +175,7 @@ public partial class ViewModel : Node3D
     /// the file is missing (gracefully degrades to no model flash). Null factory = no flash model.
     /// </summary>
     public Func<string, Node3D?>? FlashModelFactory { get; set; }
+    internal Func<string, ArrayMesh?[]?>? FlashFramesFactory { get; set; }
 
     private ModelAnimator? _animator;           // optional MD3 vertex-morph animated weapon model
     private AnimationPlayer? _iqmAnimPlayer;    // optional IQM/DPM skeletal AnimationPlayer (h_* rigs); mutually exclusive with _animator — only one is set at a time
@@ -511,6 +512,7 @@ public partial class ViewModel : Node3D
         // empty list ([dbg9]-probe confirmed). Prefer the player that actually HAS clips.
         _iqmAnimPlayer = FindAnimationPlayerWithClips(model);
         _iqmSkeleton = VortexArena.Game.Loaders.Models.IqmBuilder.FindSkeleton(model);
+        _fireClipMayLoop = _iqmAnimPlayer is not null;
         SyncRigInternalProcess(Visible);
 
         // Capture the resolved shot tag's authored side offset (Base `vecs.y`) so cl_gunalign moves THIS gun by
@@ -701,7 +703,7 @@ public partial class ViewModel : Node3D
         if (effect.Length != 0)
             EmitMuzzleParticles(effect);
         if (_muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
-            _flash.Play(_muzzleMarker, FlashModelFactory, modelOverride ?? MuzzleModelPath, firstPerson: true);
+            _flash.Play(_muzzleMarker, FlashModelFactory, modelOverride ?? MuzzleModelPath, firstPerson: true, FlashFramesFactory);
         _recoil = Mathf.Min(_recoil + RecoilKick, RecoilKick * 2f);
         FindFireClip();
     }
@@ -782,16 +784,30 @@ public partial class ViewModel : Node3D
     /// recovery in <see cref="_Process"/> never triggers on those, so the gun pumped forever after the last
     /// shot (playtest r12). No-op unless the CURRENT clip is a looping fire/fire2.
     /// </summary>
+    private bool _fireClipMayLoop;
+
     public void StopLoopingFire()
     {
-        if (_iqmAnimPlayer is null || !GodotObject.IsInstanceValid(_iqmAnimPlayer))
+        if (!_fireClipMayLoop)
             return;
+        if (_iqmAnimPlayer is null || !GodotObject.IsInstanceValid(_iqmAnimPlayer))
+        {
+            _fireClipMayLoop = false;
+            return;
+        }
         string cur = _iqmAnimPlayer.CurrentAnimation;
         if (cur is not ("fire" or "fire2" or "shoot" or "attack" or "fire1"))
+        {
+            _fireClipMayLoop = false;
             return;
+        }
         Animation? clip = _iqmAnimPlayer.HasAnimation(cur) ? _iqmAnimPlayer.GetAnimation(cur) : null;
         if (clip is null || clip.LoopMode == Animation.LoopModeEnum.None)
+        {
+            _fireClipMayLoop = false;
             return; // non-looping fire ends on its own (the _Process idle recovery handles it)
+        }
+        _fireClipMayLoop = false;
         PlayIdle();
     }
 
@@ -800,6 +816,8 @@ public partial class ViewModel : Node3D
     // without one falls back to the fire clip.
     private static readonly string[] Fire1Clips = { "fire", "shoot", "attack", "fire1" };
     private static readonly string[] Fire2Clips = { "fire2", "fire", "shoot", "attack", "fire1" };
+    private static readonly string[] ReloadClips = { "reload", "reload1", "load" };
+    private static readonly string[] IdleClips = { "idle", "still", "stand" };
 
     private string FindFireClip(bool fire2 = false)
     {
@@ -812,6 +830,7 @@ public partial class ViewModel : Node3D
                 if (_iqmAnimPlayer.HasAnimation(n))
                 {
                     _iqmAnimPlayer.Play(n);
+                    _fireClipMayLoop = true;
                     return n;
                 }
             }
@@ -842,11 +861,12 @@ public partial class ViewModel : Node3D
         // IQM/DPM path (h_* rigs — the live equip path).
         if (_iqmAnimPlayer is not null && GodotObject.IsInstanceValid(_iqmAnimPlayer))
         {
-            foreach (string n in new[] { "reload", "reload1", "load" })
+            foreach (string n in ReloadClips)
             {
                 if (_iqmAnimPlayer.HasAnimation(n))
                 {
                     _iqmAnimPlayer.Play(n);
+                    _fireClipMayLoop = false;
                     return;
                 }
             }
@@ -857,7 +877,7 @@ public partial class ViewModel : Node3D
         // degenerate case — we do NOT borrow the fire clip, which would read as the gun firing mid-reload).
         if (_animator is null)
             return;
-        foreach (string n in new[] { "reload", "reload1", "load" })
+        foreach (string n in ReloadClips)
             if (_animator.PlayIfChanged(n))
                 return;
     }
@@ -869,12 +889,13 @@ public partial class ViewModel : Node3D
         // IQM/DPM path (h_* rigs — the live equip path).
         if (_iqmAnimPlayer is not null && GodotObject.IsInstanceValid(_iqmAnimPlayer))
         {
-            foreach (string n in new[] { "idle", "still", "stand" })
+            foreach (string n in IdleClips)
             {
                 if (_iqmAnimPlayer.HasAnimation(n))
                 {
                     if (_iqmAnimPlayer.CurrentAnimation != n)
                         _iqmAnimPlayer.Play(n); // switch to idle only when not already playing it
+                    _fireClipMayLoop = false;
                     return;
                 }
             }
@@ -883,7 +904,7 @@ public partial class ViewModel : Node3D
         // MD3 vertex-morph path.
         if (_animator is null)
             return;
-        foreach (string n in new[] { "idle", "still", "stand" })
+        foreach (string n in IdleClips)
             if (_animator.PlayIfChanged(n))
                 return;
     }
@@ -1037,11 +1058,13 @@ public partial class ViewModel : Node3D
         {
             if (_internalProcessActive)
                 SyncRigInternalProcess(false);
+            _flash.Tick((float)delta);
             return;
         }
         if (!_internalProcessActive)
             SyncRigInternalProcess(true);
         using var _vmScope = VortexArena.Game.Client.FrameProfiler.Scope("viewmodel"); // [profiling] viewmodel sway/anim
+        _flash.Tick((float)delta);
         // #30 slowmo/pause: the whole viewmodel animation set (recoil recovery, switch slide, sway,
         // fire/reload clips) advances on the slowmo-scaled delta — Base's viewmodel_draw runs on CSQC frametime,
         // which freezes/slows with the sim. The two self-advancing clip drivers are speed-scaled the same way.
@@ -1176,7 +1199,7 @@ public partial class ViewModel : Node3D
         // (ReapplyInstanceTint), which is DP's actual model: no _shirt/_pants/_glow map → no team color.
         RestoreScreen();
         ApplyMaterialFx(_modelRoot, a, _hasTeam ? _pantsColor : (Color?)null, _hasTeam ? _teamGlow : (Color?)null,
-            _flash.Current);
+            _flash.OwnedNode);
         RefreshScreen();
     }
 
@@ -1189,7 +1212,7 @@ public partial class ViewModel : Node3D
         _surfaceFxApplied = false;
         _modelAlpha = 1f;
         _glowDirty = true; // the freshly-built model's materials need the team colormod/glow re-applied
-        _flash.Clear();
+        _flash.Dispose();
     }
 
     /// <summary>

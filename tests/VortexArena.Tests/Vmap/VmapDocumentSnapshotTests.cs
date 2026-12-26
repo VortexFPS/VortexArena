@@ -833,4 +833,90 @@ public sealed class VmapDocumentSnapshotTests
         Assert.Single(recaptured.Meshes);
         Assert.Same(mesh, recaptured.Meshes[0]);
     }
+
+    [Fact]
+    public void IncrementalFullCapture_MatchesDirectCaptureAcrossPhasesAndMutation()
+    {
+        var doc = new VmapDocument();
+        for (int i = 0; i < 120; i++)
+        {
+            float ox = (i % 12) * 96f;
+            float oy = (i / 12) * 96f;
+            VmapBrush b = MakeBox(new Vector3(ox, oy, 0f), new Vector3(ox + 64f, oy + 64f, 64f), "textures/base/wall", id: i + 1);
+            if (i % 7 == 0)
+                b.IsToolBrush = true;
+            if (i % 5 == 0)
+                b.Faces[0].Layers.Add(new VmapFaceLayer { Material = "textures/base/grime", Blend = VmapBlend.Alpha });
+            doc.Brushes.Add(b);
+        }
+        var patch = new VmapPatch { Id = 500, Width = 3, Height = 3, Material = "textures/base/arch" };
+        for (int y = 0; y < 3; y++)
+            for (int x = 0; x < 3; x++)
+                patch.Controls.Add(new Vector3(x * 32f, y * 32f, 128f));
+        doc.Patches.Add(patch);
+        var mesh = new VmapMesh { Id = 600, Material = "textures/base/rock" };
+        mesh.Positions.Add(new Vector3(0, 0, 256));
+        mesh.Positions.Add(new Vector3(32, 0, 256));
+        mesh.Positions.Add(new Vector3(0, 32, 256));
+        mesh.Indices.Add(0);
+        mesh.Indices.Add(1);
+        mesh.Indices.Add(2);
+        doc.Meshes.Add(mesh);
+        doc.BlendMaps.Add(new VmapBlendMap { Id = 1, Width = 4, Height = 4, UnitsPerTexel = 8f, Texels = new byte[4 * 4 * 4] });
+
+        var options = new VmapSurfaceOptions { IncludeToolBrushes = false, CullOccludedFaces = true };
+        VmapSurfaceSnapshot direct = VmapSurfaceSnapshot.Capture(doc, options);
+        var inc = new VmapSurfaceSnapshot.IncrementalFullCapture(doc, options);
+        int steps = 0;
+        while (!inc.Step(brushBudget: 16, maxMillis: 100.0))
+            steps++;
+        Assert.True(steps >= 4);
+        Assert.NotNull(inc.Result);
+
+        VmapDocument directDoc = direct.Hydrate();
+        VmapDocument incDoc = inc.Result!.Hydrate();
+        Assert.Equal(directDoc.Brushes.Count, incDoc.Brushes.Count);
+        Assert.Equal(directDoc.Patches.Count, incDoc.Patches.Count);
+        Assert.Equal(directDoc.Meshes.Count, incDoc.Meshes.Count);
+        Assert.Equal(directDoc.BlendMaps.Count, incDoc.BlendMaps.Count);
+
+        IReadOnlyList<VmapSurface> expectedSurfs = VmapGeometryBuilder.BuildSurfaces(directDoc, options with { IncludeToolBrushes = true });
+        IReadOnlyList<VmapSurface> actualSurfs = VmapGeometryBuilder.BuildSurfaces(incDoc, options with { IncludeToolBrushes = true });
+        Assert.Equal(expectedSurfs.Count, actualSurfs.Count);
+        for (int i = 0; i < expectedSurfs.Count; i++)
+        {
+            Assert.Equal(expectedSurfs[i].Material, actualSurfs[i].Material);
+            Assert.Equal(expectedSurfs[i].Positions.Count, actualSurfs[i].Positions.Count);
+            Assert.Equal(expectedSurfs[i].Indices.Count, actualSurfs[i].Indices.Count);
+        }
+
+        // Mid-capture append restarts cleanly and captures the added brush incrementally.
+        int rev = 1;
+        var mutCap = new VmapSurfaceSnapshot.IncrementalFullCapture(doc, options, () => rev);
+        Assert.False(mutCap.Step(brushBudget: 16, maxMillis: 100.0));
+        doc.Brushes.Add(MakeBox(new Vector3(2000f, 0f, 0f), new Vector3(2064f, 64f, 64f), "textures/base/wall", id: 999));
+        while (!mutCap.Step(brushBudget: 16, maxMillis: 100.0)) { }
+        Assert.Equal(directDoc.Brushes.Count + 1, mutCap.Result!.BrushCount);
+
+        // Same-count replacement detected via revision bump restarts cleanly and picks up the replaced material.
+        var revCap = new VmapSurfaceSnapshot.IncrementalFullCapture(doc, options, () => rev);
+        Assert.False(revCap.Step(brushBudget: 16, maxMillis: 100.0));
+        doc.Brushes[1] = MakeBox(new Vector3(500f, 500f, 0f), new Vector3(564f, 564f, 64f), "textures/base/replaced", id: 2);
+        rev++;
+        while (!revCap.Step(brushBudget: 16, maxMillis: 100.0)) { }
+        VmapDocument revHydrated = revCap.Result!.Hydrate();
+        Assert.Contains(revHydrated.Brushes, b => b.Id == 2 && b.Faces[0].Material == "textures/base/replaced");
+
+        // Blend-map shrink during phase 2 restarts cleanly without publishing null entries.
+        doc.BlendMaps.Add(new VmapBlendMap { Id = 2, Width = 4, Height = 4, UnitsPerTexel = 8f, Texels = new byte[4 * 4 * 4] });
+        doc.BlendMaps.Add(new VmapBlendMap { Id = 3, Width = 4, Height = 4, UnitsPerTexel = 8f, Texels = new byte[4 * 4 * 4] });
+        var shrinkCap = new VmapSurfaceSnapshot.IncrementalFullCapture(doc, options, () => rev);
+        for (int s = 0; s < 16 && !shrinkCap.IsCompleted; s++)
+            shrinkCap.Step(brushBudget: 16, maxMillis: 100.0);
+        doc.BlendMaps.RemoveAt(doc.BlendMaps.Count - 1);
+        while (!shrinkCap.Step(brushBudget: 16, maxMillis: 100.0)) { }
+        VmapDocument shrinkHydrated = shrinkCap.Result!.Hydrate();
+        Assert.Equal(doc.BlendMaps.Count, shrinkHydrated.BlendMaps.Count);
+        Assert.All(shrinkHydrated.BlendMaps, bm => Assert.NotNull(bm));
+    }
 }

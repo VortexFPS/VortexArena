@@ -207,17 +207,27 @@ public static class VxPaint
         return w;
     }
 
+    private static readonly Dictionary<(bool OnLight, int Border, int Radius, Vx.Finish Look), StyleBoxFlat> s_keyCapBoxes = new();
+
+    internal static void ResetCaches() => s_keyCapBoxes.Clear();
+
     /// <summary>A key cap, as the hint bar and the settings show one. Returns its width.</summary>
     public static float KeyCap(CanvasItem on, float x, float cy, string key, float size = 19f, bool onLight = false)
     {
         float w = Mathf.Max(Vx.F(size + 8f), Vx.Width(key, Vx.Face.Semi, size) + Vx.F(14)), h = Vx.F(size + 8f);
-        Color c = onLight ? Vx.MutedInk : Vx.Light(0.55f);
-        on.DrawStyleBox(new StyleBoxFlat
+        int bw = (int)Vx.L(1.5f), rad = Vx.P(3);
+        var boxKey = (onLight, bw, rad, Vx.Look);
+        if (!s_keyCapBoxes.TryGetValue(boxKey, out StyleBoxFlat? box))
         {
-            DrawCenter = false, BorderColor = c, AntiAliasing = true,
-            BorderWidthLeft = (int)Vx.L(1.5f), BorderWidthRight = (int)Vx.L(1.5f), BorderWidthTop = (int)Vx.L(1.5f), BorderWidthBottom = (int)Vx.L(1.5f),
-            CornerRadiusTopLeft = Vx.P(3), CornerRadiusTopRight = Vx.P(3), CornerRadiusBottomLeft = Vx.P(3), CornerRadiusBottomRight = Vx.P(3),
-        }, new Rect2(x, Mathf.Round(cy - h * 0.5f), w, h));
+            Color c = onLight ? Vx.MutedInk : Vx.Light(0.55f);
+            s_keyCapBoxes[boxKey] = box = new StyleBoxFlat
+            {
+                DrawCenter = false, BorderColor = c, AntiAliasing = true,
+                BorderWidthLeft = bw, BorderWidthRight = bw, BorderWidthTop = bw, BorderWidthBottom = bw,
+                CornerRadiusTopLeft = rad, CornerRadiusTopRight = rad, CornerRadiusBottomLeft = rad, CornerRadiusBottomRight = rad,
+            };
+        }
+        on.DrawStyleBox(box, new Rect2(x, Mathf.Round(cy - h * 0.5f), w, h));
         Vx.Text(on, x, cy, key, Vx.Face.Semi, size, onLight ? Vx.Ink : Vx.Frost, w, 0);
         return w;
     }

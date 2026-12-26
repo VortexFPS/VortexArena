@@ -111,13 +111,18 @@ public partial class GpuWarmPass : Node
     private static void AddExtraMultiMeshWarmups(IReadOnlyList<Node3D> extra, List<Node3D> dst)
     {
         var seen = new HashSet<(Mesh Mesh, Material? Override)>();
+        var seenGhostFmt = new HashSet<(ulong Format, GeometryInstance3D.ShadowCastingSetting CastShadow)>();
+        var seenFadeKey = new HashSet<(ulong Format, ulong MatKey, GeometryInstance3D.ShadowCastingSetting CastShadow)>();
+        var seenDuotoneKey = new HashSet<(ulong Format, ulong MatId, GeometryInstance3D.ShadowCastingSetting CastShadow)>();
+        StandardMaterial3D? ghostFlatMat = null;
         int idx = 0;
         void Walk(Node n)
         {
-            if (n is MeshInstance3D mi && mi.Mesh is { } mesh)
+            if (n is MeshInstance3D mi && mi.Mesh is { } mesh && mi.Transparency <= 0.001f)
             {
                 Material? ov = mi.MaterialOverride;
-                if (ov is null && mesh.GetSurfaceCount() == 1)
+                int surfCount = mesh.GetSurfaceCount();
+                if (ov is null && surfCount == 1)
                     ov = mi.GetSurfaceOverrideMaterial(0);
                 if (seen.Add((mesh, ov)))
                 {
@@ -145,6 +150,108 @@ public partial class GpuWarmPass : Node
                             MaterialOverride = ov,
                             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                         });
+                    }
+                }
+
+                // Warm per-instance ghost-flat silhouettes (ClientWorld.DriveItemGhostFx: unshaded
+                // MaterialOverride + Transparency=0.55) AND translucent fade states on the ACTUAL pickup mesh
+                // vertex formats (exact ArrayFormat + CastShadow + surface shader/material), eliminating the
+                // mid-match cw.csqc SYNC[surface+2] compile when the first pickup becomes a respawn ghost.
+                if (mesh is ArrayMesh am && surfCount > 0)
+                {
+                    bool needGhost = false;
+                    bool needFade = false;
+                    bool needDuotone = false;
+                    for (int s = 0; s < surfCount; s++)
+                    {
+                        ulong fmt = (ulong)am.SurfaceGetFormat(s);
+                        if (seenGhostFmt.Add((fmt, mi.CastShadow)))
+                            needGhost = true;
+                        Material? smat = ov ?? mi.GetSurfaceOverrideMaterial(s) ?? mesh.SurfaceGetMaterial(s);
+                        if (smat is not null)
+                        {
+                            ulong matKey = smat is ShaderMaterial sm && sm.Shader is not null
+                                ? sm.Shader.GetInstanceId()
+                                : smat.GetInstanceId();
+                            if (seenFadeKey.Add((fmt, matKey, mi.CastShadow)))
+                                needFade = true;
+                            if (smat is BaseMaterial3D srcStd && !srcStd.EmissionEnabled
+                                && seenDuotoneKey.Add((fmt, srcStd.GetInstanceId(), mi.CastShadow)))
+                                needDuotone = true;
+                        }
+                    }
+                    if (needGhost)
+                    {
+                        ghostFlatMat ??= new StandardMaterial3D
+                        {
+                            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                            BlendMode = BaseMaterial3D.BlendModeEnum.Mix,
+                            AlbedoColor = new Color(0f, 0f, 0f, 1f),
+                        };
+                        dst.Add(new MeshInstance3D
+                        {
+                            Name = $"WarmItemGhostFlat_{idx++}",
+                            Mesh = mesh,
+                            MaterialOverride = ghostFlatMat,
+                            Transparency = 0.55f,
+                            CastShadow = mi.CastShadow,
+                        });
+                    }
+                    if (needFade)
+                    {
+                        var fadeMi = new MeshInstance3D
+                        {
+                            Name = $"WarmItemFade_{idx++}",
+                            Mesh = mesh,
+                            MaterialOverride = mi.MaterialOverride,
+                            Transparency = 0.55f,
+                            CastShadow = mi.CastShadow,
+                        };
+                        if (mi.MaterialOverride is null)
+                        {
+                            for (int s = 0; s < surfCount; s++)
+                                if (mi.GetSurfaceOverrideMaterial(s) is { } sov)
+                                    fadeMi.SetSurfaceOverrideMaterial(s, sov);
+                        }
+                        dst.Add(fadeMi);
+                    }
+                    if (needDuotone)
+                    {
+                        // Match ClientWorld.DuotoneVariant: enabling EmissionEnabled on a non-emissive
+                        // BaseMaterial3D pickup surface creates a distinct StandardMaterial3D shader key.
+                        var duoMi = new MeshInstance3D
+                        {
+                            Name = $"WarmItemDuotone_{idx++}",
+                            Mesh = mesh,
+                            CastShadow = mi.CastShadow,
+                        };
+                        var duoFadeMi = new MeshInstance3D
+                        {
+                            Name = $"WarmItemDuotoneFade_{idx++}",
+                            Mesh = mesh,
+                            Transparency = 0.55f,
+                            CastShadow = mi.CastShadow,
+                        };
+                        for (int s = 0; s < surfCount; s++)
+                        {
+                            Material? smat = ov ?? mi.GetSurfaceOverrideMaterial(s) ?? mesh.SurfaceGetMaterial(s);
+                            if (smat is BaseMaterial3D srcStd && !srcStd.EmissionEnabled)
+                            {
+                                var dup = (BaseMaterial3D)srcStd.Duplicate();
+                                dup.EmissionEnabled = true;
+                                dup.Emission = Colors.White;
+                                dup.EmissionEnergyMultiplier = 0.35f;
+                                duoMi.SetSurfaceOverrideMaterial(s, dup);
+                                duoFadeMi.SetSurfaceOverrideMaterial(s, dup);
+                            }
+                            else if (smat is not null)
+                            {
+                                duoMi.SetSurfaceOverrideMaterial(s, smat);
+                                duoFadeMi.SetSurfaceOverrideMaterial(s, smat);
+                            }
+                        }
+                        dst.Add(duoMi);
+                        dst.Add(duoFadeMi);
                     }
                 }
             }
@@ -210,13 +317,44 @@ public partial class GpuWarmPass : Node
             list.AddRange(BuildPortalGunWarmupInstances());
 
         // 1b. CsqcModelEffects + ghost-item flat material variants (including CastShadow=On and GPU Md3Morph
-        //     layout used by 30-frame Strength/Invincible respawn ghosts) + ClientWorld.DuotoneVariant emission
-        //     variants (opaque + expiring fade) + untextured MD3 default material (ViewEntityRenderer.BuildInto).
+        //     layout used by 30-frame Strength/Invincible respawn ghosts) + ClientWorld.DuotoneVariant /
+        //     AssetSystem.BuildPlainMaterial / WireCompanions variants (matching LinearWithMipmapsAnisotropic,
+        //     RoughnessTexture Grayscale _gloss, EmissionTexture Add _glow, MetallicTexture Grayscale _reflect,
+        //     and ShaderCompiler AlphaScissor/Alpha/CullDisabled) + MuzzleFlash additive textures.
+        // Do not synchronously Dispose() warm1x1 after CreateFromImage under thread_model=2.
+        Image warm1x1 = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 255, 255, 255, 255 });
+        ImageTexture warmTex = ImageTexture.CreateFromImage(warm1x1);
+        const BaseMaterial3D.TextureFilterEnum aniso = BaseMaterial3D.TextureFilterEnum.LinearWithMipmapsAnisotropic;
         var flatGhost = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, BlendMode = BaseMaterial3D.BlendModeEnum.Mix };
         var stdAdd = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Transparency = BaseMaterial3D.TransparencyEnum.Alpha, BlendMode = BaseMaterial3D.BlendModeEnum.Add, CullMode = BaseMaterial3D.CullModeEnum.Disabled, DisableReceiveShadows = true };
+        var stdAddTex = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Transparency = BaseMaterial3D.TransparencyEnum.Alpha, BlendMode = BaseMaterial3D.BlendModeEnum.Add, AlbedoTexture = warmTex, TextureFilter = aniso };
+        var stdAddTexNoDepth = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Transparency = BaseMaterial3D.TransparencyEnum.Alpha, BlendMode = BaseMaterial3D.BlendModeEnum.Add, NoDepthTest = true, AlbedoTexture = warmTex, TextureFilter = aniso };
         var stdNoDepth = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, NoDepthTest = true };
         var stdEmission = new StandardMaterial3D { EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 1f };
         var stdNormEmiss = new StandardMaterial3D { NormalEnabled = true, EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 1f };
+        var stdPlain = new StandardMaterial3D();
+        var stdPlainNorm = new StandardMaterial3D { NormalEnabled = true };
+        var stdTexPlain = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso };
+        var stdTexNorm = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex };
+        var stdTexGloss = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, RoughnessTexture = warmTex, RoughnessTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Roughness = 1.0f };
+        var stdTexNormGloss = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, RoughnessTexture = warmTex, RoughnessTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Roughness = 1.0f };
+        var stdTexEmiss = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 0.35f };
+        var stdTexEmissMap = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, EmissionEnabled = true, Emission = Colors.Black, EmissionTexture = warmTex, EmissionEnergyMultiplier = 1f };
+        var stdTexGlossEmiss = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, RoughnessTexture = warmTex, RoughnessTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Roughness = 1.0f, EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 0.35f };
+        var stdTexGlossEmissMap = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, RoughnessTexture = warmTex, RoughnessTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Roughness = 1.0f, EmissionEnabled = true, Emission = Colors.Black, EmissionTexture = warmTex, EmissionEnergyMultiplier = 1f };
+        var stdTexNormEmiss = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 0.35f };
+        var stdTexNormEmissMap = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, EmissionEnabled = true, Emission = Colors.Black, EmissionTexture = warmTex, EmissionEnergyMultiplier = 1f };
+        var stdTexNormGlossEmiss = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, RoughnessTexture = warmTex, RoughnessTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Roughness = 1.0f, EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 0.35f };
+        var stdTexNormGlossEmissMap = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, RoughnessTexture = warmTex, RoughnessTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Roughness = 1.0f, EmissionEnabled = true, Emission = Colors.Black, EmissionTexture = warmTex, EmissionEnergyMultiplier = 1f };
+        var stdTexReflect = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, MetallicTexture = warmTex, MetallicTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Metallic = 1.0f, MetallicSpecular = 0.8f, Roughness = 0.25f };
+        var stdTexNormReflect = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, MetallicTexture = warmTex, MetallicTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Metallic = 1.0f, MetallicSpecular = 0.8f, Roughness = 0.25f };
+        var stdTexNormReflectEmissMap = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, EmissionEnabled = true, Emission = Colors.Black, EmissionTexture = warmTex, EmissionEnergyMultiplier = 1f, MetallicTexture = warmTex, MetallicTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Metallic = 1.0f, MetallicSpecular = 0.8f, Roughness = 0.25f };
+        var stdTexFullReflect = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, RoughnessTexture = warmTex, RoughnessTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Roughness = 1.0f, EmissionEnabled = true, Emission = Colors.Black, EmissionTexture = warmTex, MetallicTexture = warmTex, MetallicTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Metallic = 1.0f, MetallicSpecular = 0.8f };
+        var stdTexFullReflectEmiss = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, NormalEnabled = true, NormalTexture = warmTex, RoughnessTexture = warmTex, RoughnessTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Roughness = 1.0f, EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 0.35f, MetallicTexture = warmTex, MetallicTextureChannel = BaseMaterial3D.TextureChannel.Grayscale, Metallic = 1.0f, MetallicSpecular = 0.8f };
+        var stdTexAlphaScissor = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor, AlphaScissorThreshold = 0.5f, CullMode = BaseMaterial3D.CullModeEnum.Disabled };
+        var stdTexAlpha = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, Transparency = BaseMaterial3D.TransparencyEnum.Alpha, CullMode = BaseMaterial3D.CullModeEnum.Disabled };
+        var stdTexUnshaded = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded };
+        var stdTexUnshadedNoCull = new StandardMaterial3D { AlbedoTexture = warmTex, TextureFilter = aniso, ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, CullMode = BaseMaterial3D.CullModeEnum.Disabled };
         list.Add(new MeshInstance3D { Name = "WarmDefaultUntextured", Mesh = noTangentTri, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmDefaultUntexturedNoShad", Mesh = noTangentTri, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostOpaque", Mesh = noTangentTri, MaterialOverride = flatGhost, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
@@ -229,12 +367,75 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostMorphAlpha", Mesh = md3MorphTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostMorphAlphaNoShad", Mesh = md3MorphTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdAdd", Mesh = noTangentTri, MaterialOverride = stdAdd, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdAddTex", Mesh = noTangentTri, MaterialOverride = stdAddTex, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdAddTexNoDepth", Mesh = noTangentTri, MaterialOverride = stdAddTexNoDepth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmCylindricLine", Mesh = quad, MaterialOverride = stdAdd, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdNoDepth", Mesh = noTangentTri, MaterialOverride = stdNoDepth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdEmission", Mesh = noTangentTri, MaterialOverride = stdEmission, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmStdEmissionAlpha", Mesh = noTangentTri, MaterialOverride = stdEmission, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdEmissionAlphaNoShad", Mesh = noTangentTri, MaterialOverride = stdEmission, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdNormEmission", Mesh = tangentTri, MaterialOverride = stdNormEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmStdNormEmissionAlpha", Mesh = tangentTri, MaterialOverride = stdNormEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdNormEmissionAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdNormEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        // Plain & textured StandardMaterial3D pickup/prop/duotone/despawn transparency variants
+        // (ClientWorld.DriveCsqcModelHooks SetTreeTransparency + DuotoneVariant + deferred ModelAnimator):
+        list.Add(new MeshInstance3D { Name = "WarmStdPlainAlpha", Mesh = noTangentTri, MaterialOverride = stdPlain, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdPlainAlphaNoShad", Mesh = noTangentTri, MaterialOverride = stdPlain, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdPlainNormAlpha", Mesh = tangentTri, MaterialOverride = stdPlainNorm, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdPlainNormAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdPlainNorm, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexPlain", Mesh = noTangentTri, MaterialOverride = stdTexPlain, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexPlainAlpha", Mesh = noTangentTri, MaterialOverride = stdTexPlain, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexPlainAlphaNoShad", Mesh = noTangentTri, MaterialOverride = stdTexPlain, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexPlainMorph", Mesh = md3MorphTri, MaterialOverride = stdTexPlain, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexPlainMorphAlpha", Mesh = md3MorphTri, MaterialOverride = stdTexPlain, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNorm", Mesh = tangentTri, MaterialOverride = stdTexNorm, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormAlpha", Mesh = tangentTri, MaterialOverride = stdTexNorm, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdTexNorm, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexEmiss", Mesh = noTangentTri, MaterialOverride = stdTexEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexEmissAlpha", Mesh = noTangentTri, MaterialOverride = stdTexEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexEmissAlphaNoShad", Mesh = noTangentTri, MaterialOverride = stdTexEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexEmissMap", Mesh = noTangentTri, MaterialOverride = stdTexEmissMap, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexEmissMapAlpha", Mesh = noTangentTri, MaterialOverride = stdTexEmissMap, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexEmissMapAlphaNoShad", Mesh = noTangentTri, MaterialOverride = stdTexEmissMap, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexGlossEmiss", Mesh = noTangentTri, MaterialOverride = stdTexGlossEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexGlossEmissAlpha", Mesh = noTangentTri, MaterialOverride = stdTexGlossEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexGlossEmissMap", Mesh = noTangentTri, MaterialOverride = stdTexGlossEmissMap, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexGlossEmissMapAlpha", Mesh = noTangentTri, MaterialOverride = stdTexGlossEmissMap, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormEmiss", Mesh = tangentTri, MaterialOverride = stdTexNormEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormEmissAlpha", Mesh = tangentTri, MaterialOverride = stdTexNormEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormEmissAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdTexNormEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormEmissMap", Mesh = tangentTri, MaterialOverride = stdTexNormEmissMap, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormEmissMapAlpha", Mesh = tangentTri, MaterialOverride = stdTexNormEmissMap, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormEmissMapAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdTexNormEmissMap, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexGloss", Mesh = noTangentTri, MaterialOverride = stdTexGloss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexGlossAlpha", Mesh = noTangentTri, MaterialOverride = stdTexGloss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGloss", Mesh = tangentTri, MaterialOverride = stdTexNormGloss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGlossAlpha", Mesh = tangentTri, MaterialOverride = stdTexNormGloss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGlossAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdTexNormGloss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGlossEmiss", Mesh = tangentTri, MaterialOverride = stdTexNormGlossEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGlossEmissAlpha", Mesh = tangentTri, MaterialOverride = stdTexNormGlossEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGlossEmissAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdTexNormGlossEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGlossEmissMap", Mesh = tangentTri, MaterialOverride = stdTexNormGlossEmissMap, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGlossEmissMapAlpha", Mesh = tangentTri, MaterialOverride = stdTexNormGlossEmissMap, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormGlossEmissMapAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdTexNormGlossEmissMap, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexReflect", Mesh = noTangentTri, MaterialOverride = stdTexReflect, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexReflectAlpha", Mesh = noTangentTri, MaterialOverride = stdTexReflect, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormReflect", Mesh = tangentTri, MaterialOverride = stdTexNormReflect, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormReflectAlpha", Mesh = tangentTri, MaterialOverride = stdTexNormReflect, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormReflectEmissMap", Mesh = tangentTri, MaterialOverride = stdTexNormReflectEmissMap, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexNormReflectEmissMapAlpha", Mesh = tangentTri, MaterialOverride = stdTexNormReflectEmissMap, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexFullReflect", Mesh = tangentTri, MaterialOverride = stdTexFullReflect, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexFullReflectAlpha", Mesh = tangentTri, MaterialOverride = stdTexFullReflect, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexFullReflectAlphaNoShad", Mesh = tangentTri, MaterialOverride = stdTexFullReflect, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexFullReflectEmiss", Mesh = tangentTri, MaterialOverride = stdTexFullReflectEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexFullReflectEmissAlpha", Mesh = tangentTri, MaterialOverride = stdTexFullReflectEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexAlphaScissor", Mesh = noTangentTri, MaterialOverride = stdTexAlphaScissor, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexAlphaScissorFade", Mesh = noTangentTri, MaterialOverride = stdTexAlphaScissor, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexAlpha", Mesh = noTangentTri, MaterialOverride = stdTexAlpha, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexUnshaded", Mesh = noTangentTri, MaterialOverride = stdTexUnshaded, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexUnshadedFade", Mesh = noTangentTri, MaterialOverride = stdTexUnshaded, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexUnshadedNoCull", Mesh = noTangentTri, MaterialOverride = stdTexUnshadedNoCull, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdTexUnshadedNoCullFade", Mesh = noTangentTri, MaterialOverride = stdTexUnshadedNoCull, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
 
         // 2. Skinned PlayerSkinShader PSO variants (tangent + no-tangent, opaque + transparent fade,
         //    shadow on & off, unshaded + shaded, plus double-sided alpha-scissor hair like pyriahair) —
@@ -286,6 +487,10 @@ public partial class GpuWarmPass : Node
         AddSkinnedWarm("WarmSkinnedHairAlphaNoShad", skelMeshNoTan, skelHairMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
         AddSkinnedWarm("WarmSkinnedHairBlend", skelMeshNoTan, skelHairBlendMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedHairBlendAlpha", skelMeshNoTan, skelHairBlendMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedHairBlendTan", skelMeshTan, skelHairBlendMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedHairBlendTanAlpha", skelMeshTan, skelHairBlendMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedFlatGhostTan", skelMeshTan, flatGhost, 0.55f, GeometryInstance3D.ShadowCastingSetting.Off);
+        AddSkinnedWarm("WarmSkinnedFlatGhostNoTan", skelMeshNoTan, flatGhost, 0.55f, GeometryInstance3D.ShadowCastingSetting.Off);
         if (warmPortals)
         {
             var warpSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.GetWarpClipShader(unshaded: true) };
@@ -296,10 +501,16 @@ public partial class GpuWarmPass : Node
         }
         list.Add(skel);
 
-        // 3. MultiMesh instanced PSO variants (ClientWorld.Batch + Legacy StaticModelBatch) — instanced draws
-        //    compile distinct Vulkan pipelines for each vertex layout and shadow-casting setting.
+        // 3. MultiMesh instanced PSO variants (ClientWorld.Batch + Legacy StaticModelBatch + ShellCasings/Gibs
+        //    fading MultiMesh with UseColors=true) — instanced draws compile distinct Vulkan pipelines for each
+        //    vertex layout, instance-color flag, and shadow-casting setting.
         var stdOpaque = new StandardMaterial3D();
         var stdAlpha = new StandardMaterial3D { Transparency = BaseMaterial3D.TransparencyEnum.Alpha };
+        var stdAlphaVertexColor = new StandardMaterial3D
+        {
+            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            VertexColorUseAsAlbedo = true,
+        };
         list.Add(BuildTinyMultiMesh("WarmMM_Skin", quad, skinMat, GeometryInstance3D.ShadowCastingSetting.Off));
         list.Add(BuildTinyMultiMesh("WarmMM_SkinTanShadow", tangentTri, skinMat, GeometryInstance3D.ShadowCastingSetting.On));
         list.Add(BuildTinyMultiMesh("WarmMM_SkinNoTanShadow", noTangentTri, skinMat, GeometryInstance3D.ShadowCastingSetting.On));
@@ -310,7 +521,48 @@ public partial class GpuWarmPass : Node
         list.Add(BuildTinyMultiMesh("WarmMM_StdNormEmissShadow", tangentTri, stdNormEmiss, GeometryInstance3D.ShadowCastingSetting.On));
         list.Add(BuildTinyMultiMesh("WarmMM_StdEmissOff", noTangentTri, stdEmission, GeometryInstance3D.ShadowCastingSetting.Off));
         list.Add(BuildTinyMultiMesh("WarmMM_StdNormEmissOff", tangentTri, stdNormEmiss, GeometryInstance3D.ShadowCastingSetting.Off));
+        // Textured StandardMaterial3D MultiMesh variants (ClientWorld.Batch + DuotoneVariant weapon pickups/props).
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexPlain", noTangentTri, stdTexPlain, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexNorm", tangentTri, stdTexNorm, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexEmiss", noTangentTri, stdTexEmiss, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexNormEmiss", tangentTri, stdTexNormEmiss, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexNormGloss", tangentTri, stdTexNormGloss, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexNormGlossEmiss", tangentTri, stdTexNormGlossEmiss, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexNormGlossEmissMap", tangentTri, stdTexNormGlossEmissMap, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexFullReflect", tangentTri, stdTexFullReflect, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexAlphaScissor", noTangentTri, stdTexAlphaScissor, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdTexUnshaded", noTangentTri, stdTexUnshaded, GeometryInstance3D.ShadowCastingSetting.Off));
         list.Add(BuildTinyMultiMesh("WarmMM_StdAlpha", quad, stdAlpha, GeometryInstance3D.ShadowCastingSetting.Off));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdAlphaColorTan", tangentTri, stdAlphaVertexColor, GeometryInstance3D.ShadowCastingSetting.Off, useColors: true));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdAlphaColorNoTan", noTangentTri, stdAlphaVertexColor, GeometryInstance3D.ShadowCastingSetting.Off, useColors: true));
+        if (ShellCasings.GetWarmupFadeShader(Loaders.PlayerSkinShader.Shader) is { } casingFadeSh)
+        {
+            var casingFadeMat = new ShaderMaterial { Shader = casingFadeSh };
+            list.Add(BuildTinyMultiMesh("WarmMM_CasingFadeTan", tangentTri, casingFadeMat, GeometryInstance3D.ShadowCastingSetting.Off, useColors: true));
+            list.Add(BuildTinyMultiMesh("WarmMM_CasingFadeNoTan", noTangentTri, casingFadeMat, GeometryInstance3D.ShadowCastingSetting.Off, useColors: true));
+        }
+
+        // 3c. Per-instance CSQC item ghost silhouette (unshaded StandardMaterial3D + MeshInstance3D.Transparency),
+        //     duotone weapon-pickup emission variants, and fading skin-shader MeshInstance3Ds so the first
+        //     picked-up ghost item or weapon pickup in live combat never triggers cw.csqc SYNC[surface+2].
+        var ghostFlatMat = new StandardMaterial3D
+        {
+            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            BlendMode = BaseMaterial3D.BlendModeEnum.Mix,
+            AlbedoColor = new Color(0f, 0f, 0f, 1f),
+        };
+        list.Add(new MeshInstance3D { Name = "WarmCsqcGhostFlatTan", Mesh = tangentTri, MaterialOverride = ghostFlatMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmCsqcGhostFlatNoTan", Mesh = noTangentTri, MaterialOverride = ghostFlatMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmCsqcGhostFlatTanOff", Mesh = tangentTri, MaterialOverride = ghostFlatMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmCsqcGhostFlatNoTanOff", Mesh = noTangentTri, MaterialOverride = ghostFlatMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmMd3MorphGhostFlat", Mesh = md3MorphTri, MaterialOverride = ghostFlatMat, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmCsqcDuotoneEmitTan", Mesh = tangentTri, MaterialOverride = stdTexNormEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmCsqcDuotoneEmitNoTan", Mesh = noTangentTri, MaterialOverride = stdTexEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmCsqcDuotoneFadeTan", Mesh = tangentTri, MaterialOverride = stdTexNormEmiss, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmCsqcDuotoneFadeNoTan", Mesh = noTangentTri, MaterialOverride = stdTexEmiss, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        var fadeSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.Shader };
+        list.Add(new MeshInstance3D { Name = "WarmCsqcSkinFadeTan", Mesh = tangentTri, MaterialOverride = fadeSkinMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmCsqcSkinFadeNoTan", Mesh = noTangentTri, MaterialOverride = fadeSkinMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
 
         // 4. Every map-registered Tier-1 shader (WorldMegaBatch Texture2DArray buckets + LightmapShader variants)
         //    on a 1-triangle mesh carrying the matching world vertex layout (pos + norm + tangent + uv + uv2 + color,
@@ -448,16 +700,20 @@ public partial class GpuWarmPass : Node
     }
 
     private static MultiMeshInstance3D BuildTinyMultiMesh(string name, Mesh mesh, Material mat,
-        GeometryInstance3D.ShadowCastingSetting castShadow = GeometryInstance3D.ShadowCastingSetting.Off)
+        GeometryInstance3D.ShadowCastingSetting castShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        bool useColors = false)
     {
         var mm = new MultiMesh
         {
             TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = useColors,
             Mesh = mesh,
             InstanceCount = 1,
             VisibleInstanceCount = 1,
         };
         mm.SetInstanceTransform(0, Transform3D.Identity);
+        if (useColors)
+            mm.SetInstanceColor(0, new Color(1f, 1f, 1f, 0.5f));
         return new MultiMeshInstance3D
         {
             Name = name,
@@ -465,6 +721,60 @@ public partial class GpuWarmPass : Node
             MaterialOverride = mat,
             CastShadow = castShadow,
         };
+    }
+
+    private static readonly Vector2[] s_warmPolyPts = { new(0, 0), new(2, 0), new(1, 2) };
+    private static readonly Vector2[] s_warmPolyUvs = { new(0, 0), new(1, 0), new(0.5f, 1) };
+    private static readonly int[] s_warmTriIdx = { 0, 1, 2 };
+    private static readonly Vector2[] s_warmLinePts = { new(0, 0), new(2, 2) };
+
+    private sealed partial class CanvasWarmPrimitives : Control
+    {
+        private readonly Texture2D _tex;
+        private readonly Color _col;
+        private readonly Color[] _triCols;
+
+        public CanvasWarmPrimitives(Texture2D tex, Color col)
+        {
+            _tex = tex;
+            _col = col;
+            _triCols = new[] { col, col, col };
+        }
+
+        public override void _Draw()
+        {
+            DrawColoredPolygon(s_warmPolyPts, _col);
+            DrawColoredPolygon(s_warmPolyPts, _col, s_warmPolyUvs, _tex);
+            // Indexed per-vertex-colored triangle array (matches WaypointSpriteLayer._Draw's arrow batch)
+            // plus stroked DrawRect/DrawPolyline/DrawMultiline/antialiased variants and rounded StyleBoxFlat
+            // so HUD panels, Scoreboard, WelcomeOverlay, and waypoints never hit canvas+1 mid-match.
+            RenderingServer.CanvasItemAddTriangleArray(GetCanvasItem(), s_warmTriIdx, s_warmPolyPts, _triCols);
+            DrawLine(Vector2.Zero, new Vector2(2, 2), _col, 1f);
+            DrawLine(Vector2.Zero, new Vector2(2, 2), _col, 1f, antialiased: true);
+            DrawMultiline(s_warmLinePts, _col, -1f);
+            DrawPolyline(s_warmPolyPts, _col, 2f);
+            DrawPolyline(s_warmPolyPts, _col, 2f, antialiased: true);
+            DrawRect(new Rect2(0, 0, 2, 2), _col);
+            DrawRect(new Rect2(0, 0, 4, 4), _col, filled: false, width: 2f);
+            DrawStyleBox(s_warmAaBox ??= MakeWarmAaStyleBox(_col), new Rect2(0, 0, 4, 4));
+        }
+
+        private static StyleBoxFlat? s_warmAaBox;
+        private static StyleBoxFlat MakeWarmAaStyleBox(Color col)
+        {
+            var sb = new StyleBoxFlat
+            {
+                BgColor = col,
+                BorderColor = col,
+                AntiAliasing = true,
+                BorderWidthLeft = 1,
+                BorderWidthRight = 1,
+                BorderWidthTop = 1,
+                BorderWidthBottom = 1,
+            };
+            sb.SetCornerRadiusAll(2);
+            return sb;
+        }
     }
 
     private static ArrayMesh BuildTinyModelTriangle(bool withTangent)
@@ -573,7 +883,14 @@ public partial class GpuWarmPass : Node
     /// never rendered, so its material variants' pipelines never compiled — and the FIRST player wearing
     /// that model on screen paid the compile (`pipe +N` mid-fight). Headless: onDone runs immediately.
     /// </summary>
-    public static GpuWarmPass WarmNodes(Node parent, List<Node3D> nodes, Action onDone, bool warmEditorPostProcess = false)
+    public static GpuWarmPass WarmNodes(
+        Node parent,
+        List<Node3D> nodes,
+        Action onDone,
+        bool warmEditorPostProcess = false,
+        bool warmCanvas2D = false,
+        bool warmWelcomeUi = false,
+        bool allowLiveSceneMutation = true)
     {
         var pass = new GpuWarmPass
         {
@@ -581,6 +898,9 @@ public partial class GpuWarmPass : Node
             _onDone = onDone,
             _returnInstances = true,
             _warmEditorPostProcess = warmEditorPostProcess,
+            _warmCanvas2D = warmCanvas2D,
+            _warmWelcomeUi = warmWelcomeUi,
+            _allowLiveSceneMutation = allowLiveSceneMutation,
         };
         if (DisplayServer.GetName() != "headless")
             pass._instances.AddRange(nodes);
@@ -588,10 +908,37 @@ public partial class GpuWarmPass : Node
         return pass;
     }
 
+    /// <summary>Dedicated unused render layer bit (layer 18 = bit 17) isolating editor world/decor warmup nodes
+    /// inside <c>WarmViewportEditorPostFx</c> and <c>WarmViewportEditorPortal</c> so match weapons/players/effects
+    /// do not multiply across 3 Enhanced shadow light states × 4 viewports at editor boot (avoids colliding with
+    /// <see cref="ViewModelRenderFx.RenderLayerBit"/> on bit 18 and <c>PortalSurfaceLayerBit</c> on bit 19).</summary>
+    internal const uint EditorPostFxWarmLayerBit = 1u << 17;
+
+    /// <summary>Recursively tag editor world/decor warmup nodes so Enhanced PostFx/Portal warm viewports
+    /// compile ONLY those shaders instead of the full playtest weapon/player/effect set.</summary>
+    internal static void TagEditorPostFxWarmNodes(IEnumerable<Node3D> nodes)
+    {
+        static void Tag(Node n)
+        {
+            if (n is VisualInstance3D vi)
+                vi.Layers |= EditorPostFxWarmLayerBit;
+            int cc = n.GetChildCount();
+            for (int i = 0; i < cc; i++)
+                Tag(n.GetChild(i));
+        }
+        foreach (Node3D n in nodes)
+            if (GodotObject.IsInstanceValid(n))
+                Tag(n);
+    }
+
     private Action? _onDone;
     private bool _returnInstances;
     private bool _warmEditorPostProcess;
+    private bool _warmCanvas2D;
+    private bool _warmWelcomeUi;
+    private bool _allowLiveSceneMutation = true;
     private bool _doneFired;
+    private SubViewport? _warmMainVp;
     private SubViewport? _warmedLiveWaterVp;
 
     private void CompleteOnce(bool detachInstances)
@@ -661,6 +1008,7 @@ public partial class GpuWarmPass : Node
                 : 0,
             RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
         };
+        _warmMainVp = vp;
         // (engine-perf 2026-06-15) The Vulkan graphics-pipeline key includes the MULTISAMPLE state AND the enabled
         // render-feature set (glow, Sky ambient) AND the directional shadow/PSSM mode. Warming in an isolated empty
         // OwnWorld3D therefore compiled the WRONG variant — the live first-draw recompiled the glow+PSSM SURFACE
@@ -712,7 +1060,8 @@ public partial class GpuWarmPass : Node
         // reflections (eliminating mid-match pipe=34/uber=17 hitches when water first enters view).
         if (mainVp is not null && WaterRenderer.ActiveMapHasPlanes)
         {
-            if (WaterRenderer.ActiveWarmRenderer is { } wr
+            if (_allowLiveSceneMutation
+                && WaterRenderer.ActiveWarmRenderer is { } wr
                 && wr.TryGetPrimaryWarmViewport(out SubViewport waterVp, out Camera3D waterCam))
             {
                 waterCam.CullMask = cam.CullMask & ~(VortexArena.Formats.Materials.DpSurfaceShaderGen.WaterRenderSkipBit | ViewModelRenderFx.RenderLayerBit);
@@ -750,6 +1099,59 @@ public partial class GpuWarmPass : Node
             }
         }
 
+        // Warm stock 2D canvas shaders and blend modes DIRECTLY on the main viewport's swapchain render pass
+        // (B8G8R8A8_UNORM on Vulkan Linux, which does NOT share pipeline keys with an R8G8B8A8 SubViewport).
+        // ONLY runs when explicitly requested by the initial load-time warm pass while the loading screen covers
+        // the viewport (_warmCanvas2D). Zero RGB (0, 0, 0, 1/255) ensures RadarPanel's MinimapMul (1 - rgb = 1)
+        // and MinimapAdd (+ rgb = +0) are exact framebuffer no-ops even if uncovered, and the layer is freed
+        // automatically when GpuWarmPass finishes before gameplay starts.
+        if (mainVp is not null && _warmCanvas2D && DisplayServer.GetName() != "headless")
+        {
+            var layer2d = new CanvasLayer { Name = "WarmCanvas2DMainVp", Layer = -128 };
+            AddChild(layer2d);
+
+            var tinyImg = Image.CreateEmpty(2, 2, false, Image.Format.Rgba8);
+            tinyImg.Fill(Colors.White);
+            var tinyTex = ImageTexture.CreateFromImage(tinyImg);
+            var zeroRgbGhost = new Color(0f, 0f, 0f, 0.004f);
+
+            // MenuTextSnap: warm untextured rect, textured quad, 9-patch, and Label (bitmap + MSDF font) variants.
+            layer2d.AddChild(new ColorRect { Size = new Vector2(2, 2), Color = zeroRgbGhost, Material = Menu.MenuTextSnap.Material, MouseFilter = Control.MouseFilterEnum.Ignore });
+            layer2d.AddChild(new TextureRect { Size = new Vector2(2, 2), Texture = tinyTex, Modulate = zeroRgbGhost, Material = Menu.MenuTextSnap.Material, MouseFilter = Control.MouseFilterEnum.Ignore });
+            layer2d.AddChild(new NinePatchRect { Size = new Vector2(4, 4), Texture = tinyTex, Modulate = zeroRgbGhost, Material = Menu.MenuTextSnap.Material, MouseFilter = Control.MouseFilterEnum.Ignore });
+            var snapLabel = new Label { Text = "A", Size = new Vector2(8, 8), Modulate = zeroRgbGhost, Material = Menu.MenuTextSnap.Material, MouseFilter = Control.MouseFilterEnum.Ignore };
+            if (_warmWelcomeUi && Menu.MenuSkin.TitleFont is { } tf)
+                snapLabel.AddThemeFontOverride("font", tf);
+            else if (Hud.HudPanel.HudFont is { } hf)
+                snapLabel.AddThemeFontOverride("font", hf);
+            layer2d.AddChild(snapLabel);
+
+            // Also warm default-material Label (without MenuTextSnap custom shader) using HudFont/TitleFont
+            // so stock text/MSDF/outline canvas pipelines never compile on first HUD/scoreboard/welcome draw.
+            var plainLabel = new Label { Text = "A", Size = new Vector2(8, 8), Modulate = zeroRgbGhost, MouseFilter = Control.MouseFilterEnum.Ignore };
+            if (Hud.HudPanel.HudFont is { } hfPlain)
+                plainLabel.AddThemeFontOverride("font", hfPlain);
+            layer2d.AddChild(plainLabel);
+            if (_warmWelcomeUi && Menu.MenuSkin.TitleFont is { } tfPlain)
+            {
+                var titlePlainLabel = new Label { Text = "A", Size = new Vector2(8, 8), Modulate = zeroRgbGhost, MouseFilter = Control.MouseFilterEnum.Ignore };
+                titlePlainLabel.AddThemeFontOverride("font", tfPlain);
+                layer2d.AddChild(titlePlainLabel);
+            }
+
+            // HUD PremultAlpha & Additive CanvasItemMaterials + RadarPanel minimap Mul/Add shaders.
+            var premultMat = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.PremultAlpha };
+            var addMat = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add };
+            layer2d.AddChild(new TextureRect { Size = new Vector2(2, 2), Texture = tinyTex, Modulate = zeroRgbGhost, Material = premultMat, MouseFilter = Control.MouseFilterEnum.Ignore });
+            layer2d.AddChild(new TextureRect { Size = new Vector2(2, 2), Texture = tinyTex, Modulate = zeroRgbGhost, Material = addMat, MouseFilter = Control.MouseFilterEnum.Ignore });
+            layer2d.AddChild(new TextureRect { Size = new Vector2(2, 2), Texture = tinyTex, Modulate = zeroRgbGhost, Material = Hud.RadarPanel.SharedMinimapMulMaterialForWarmup, MouseFilter = Control.MouseFilterEnum.Ignore });
+            layer2d.AddChild(new TextureRect { Size = new Vector2(2, 2), Texture = tinyTex, Modulate = zeroRgbGhost, Material = Hud.RadarPanel.SharedMinimapAddMaterialForWarmup, MouseFilter = Control.MouseFilterEnum.Ignore });
+            // Also warm 2D polygon + line canvas pipelines (CrosshairPanel additive stat rings + radar/HUD lines)
+            // directly on the swapchain render pass so the first weapon stat ring never triggers canvas+1 mid-match.
+            layer2d.AddChild(new CanvasWarmPrimitives(tinyTex, zeroRgbGhost) { Size = new Vector2(4, 4), MouseFilter = Control.MouseFilterEnum.Ignore });
+            layer2d.AddChild(new CanvasWarmPrimitives(tinyTex, zeroRgbGhost) { Size = new Vector2(4, 4), Material = addMat, MouseFilter = Control.MouseFilterEnum.Ignore });
+        }
+
         // In editor sessions, switching to Enhanced lighting / Decorate themes toggles TonemapMode=Filmic,
         // SsrEnabled=true, FogEnabled=true, GlowEnabled=true, Parallel4Splits+BlendSplits directional shadows,
         // and soft-filtered shadowed OmniLight3Ds (EnhancedShadows.Local with LightSize > 0), which otherwise
@@ -758,8 +1160,13 @@ public partial class GpuWarmPass : Node
         // lights live under WarmRoot and are freed automatically when GpuWarmPass finishes on frame 3.
         if (mainVp is not null && _warmEditorPostProcess)
         {
-            _framesLeft = 5;
-            _silencedSceneSun = GetParent()?.GetParent()?.GetNodeOrNull<DirectionalLight3D>("Sun");
+            // Forward+ Clustered keeps omni lights in a cluster SSBO (0 extra pipelines when toggling omni alone);
+            // only directional shadow state changes the shader specialization, so 4 frames suffice:
+            // frames 1-2 = dir+omni across all warm viewports; frame 3 = no-dir-sun on PostFx/Portal; frame 4 = done.
+            _framesLeft = 4;
+            _silencedSceneSun = _allowLiveSceneMutation
+                ? GetParent()?.GetParent()?.GetNodeOrNull<DirectionalLight3D>("Sun")
+                : null;
             if (_silencedSceneSun is not null && GodotObject.IsInstanceValid(_silencedSceneSun))
             {
                 _savedSceneSunEnergy = _silencedSceneSun.LightEnergy;
@@ -779,6 +1186,7 @@ public partial class GpuWarmPass : Node
                 Position = new Vector3(0f, 30f, 60f),
                 OmniRange = 512f,
                 LightEnergy = 0.5f,
+                LightCullMask = EditorPostFxWarmLayerBit,
                 ShadowEnabled = true,
                 ShadowBias = 0.07f,
                 ShadowNormalBias = 1.6f,
@@ -794,6 +1202,7 @@ public partial class GpuWarmPass : Node
             {
                 Name = "WarmEditorEnhancedSun",
                 LightEnergy = 0.01f,
+                LightCullMask = EditorPostFxWarmLayerBit,
                 ShadowEnabled = true,
                 DirectionalShadowMode = DirectionalLight3D.ShadowMode.Parallel4Splits,
                 DirectionalShadowBlendSplits = true,
@@ -833,6 +1242,7 @@ public partial class GpuWarmPass : Node
                 Name = "WarmCamEditorPostFx",
                 Position = root.Position + new Vector3(0f, 20f, 140f),
                 Environment = postEnv,
+                CullMask = EditorPostFxWarmLayerBit,
                 Current = true,
             };
             vpPost.AddChild(postCam);
@@ -861,6 +1271,7 @@ public partial class GpuWarmPass : Node
                 {
                     Name = "WarmCamEditorPortal",
                     Position = root.Position + new Vector3(0f, 20f, 140f),
+                    CullMask = EditorPostFxWarmLayerBit,
                     Current = true,
                 };
                 vpPortal.AddChild(portalCam);
@@ -879,8 +1290,14 @@ public partial class GpuWarmPass : Node
     {
         if (--_framesLeft > 0)
         {
-            if (_framesLeft == 3 && _warmEditorPostProcess)
+            if (_framesLeft == 2 && _warmEditorPostProcess)
             {
+                // Main and water viewports have completed 2 full warm frames; stop re-rendering them while
+                // PostFx/Portal warm the no-directional-sun specialization on the tagged editor world/decor layer.
+                if (_warmMainVp is not null && GodotObject.IsInstanceValid(_warmMainVp))
+                    _warmMainVp.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+                if (_warmedLiveWaterVp is not null && GodotObject.IsInstanceValid(_warmedLiveWaterVp))
+                    _warmedLiveWaterVp.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
                 if (_warmEditorSun is not null && GodotObject.IsInstanceValid(_warmEditorSun))
                 {
                     _warmEditorSun.ShadowEnabled = false;
@@ -890,15 +1307,6 @@ public partial class GpuWarmPass : Node
                 {
                     _silencedSceneSun.ShadowEnabled = false;
                     _silencedSceneSun.LightEnergy = 0f;
-                }
-            }
-            else if (_framesLeft == 2 && _warmEditorPostProcess)
-            {
-                if (_warmEditorOmni is not null && GodotObject.IsInstanceValid(_warmEditorOmni))
-                {
-                    _warmEditorOmni.ShadowEnabled = false;
-                    _warmEditorOmni.LightEnergy = 0f;
-                    _warmEditorOmni.Visible = false;
                 }
             }
             return;

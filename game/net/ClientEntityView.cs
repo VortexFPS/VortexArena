@@ -45,6 +45,10 @@ public sealed partial class ClientEntityView : Node
 
     // One reusable proxy entity per net id (mutated in place each frame, like a CSQCModel slot).
     private readonly Dictionary<int, Entity> _proxies = new();
+    private readonly Dictionary<int, NetEntityKind> _proxyKinds = new();
+    private readonly HashSet<int> _projectileOnlyProxies = new();
+    private readonly Stack<Entity> _projectileProxyPool = new(64);
+    private const int MaxPooledProjectileProxies = 128;
     private readonly Dictionary<int, StaticItemCache> _staticItemCache = new();
     private readonly HashSet<int> _seen = new();
 
@@ -105,6 +109,11 @@ public sealed partial class ClientEntityView : Node
     internal Func<string, Node3D?>? FlashModelFactory
     {
         set => _viewEntities.FlashModelFactory = value;
+    }
+
+    internal Func<string, ArrayMesh?[]?>? FlashFramesFactory
+    {
+        set => _viewEntities.FlashFramesFactory = value;
     }
 
     internal void Flash(in MuzzleFlashSource source)
@@ -313,7 +322,7 @@ public sealed partial class ClientEntityView : Node
             _staticItemCache.Remove(id);
         }
 
-        Entity e = GetOrCreateProxy(id);
+        Entity e = GetOrCreateProxy(id, s.Kind);
 
         // Fill the proxy from the decoded state + interpolated pose (the CSQCModel property copy).
         e.Origin = origin;
@@ -636,14 +645,77 @@ public sealed partial class ClientEntityView : Node
         StatusEffectsCatalog.ReadInto(blob, list);
     }
 
-    private Entity GetOrCreateProxy(int id)
+    private Entity GetOrCreateProxy(int id, NetEntityKind kind)
     {
-        if (!_proxies.TryGetValue(id, out Entity? e))
+        if (_proxies.TryGetValue(id, out Entity? e))
+        {
+            if (_proxyKinds.TryGetValue(id, out NetEntityKind prevKind) && prevKind == kind)
+                return e;
+            // Same net ID transitioned to a different NetEntityKind without an intervening CullDeparted:
+            // tear down the previous entity's visual/cache state cleanly so stale identity cannot leak.
+            _unseenSince.Remove(id);
+            _controlPointIcons.Remove(id);
+            _viewEntities.Remove(id);
+            _render.NadeOrbs?.OnRemove(id);
+            _render.OnEntityRemove(id, e.Origin);
+            _proxies.Remove(id);
+            _proxyKinds.Remove(id);
+            _staticItemCache.Remove(id);
+            if (_projectileOnlyProxies.Remove(id) && _projectileProxyPool.Count < MaxPooledProjectileProxies)
+            {
+                ResetProjectileProxy(e, 0);
+                _projectileProxyPool.Push(e);
+            }
+        }
+
+        if (kind == NetEntityKind.Projectile && _projectileProxyPool.Count > 0)
+        {
+            e = _projectileProxyPool.Pop();
+            ResetProjectileProxy(e, id);
+            _projectileOnlyProxies.Add(id);
+        }
+        else
         {
             e = new Entity { Index = id };
-            _proxies[id] = e;
+            if (kind == NetEntityKind.Projectile)
+                _projectileOnlyProxies.Add(id);
         }
+        _proxies[id] = e;
+        _proxyKinds[id] = kind;
         return e;
+    }
+
+    private static void ResetProjectileProxy(Entity e, int id)
+    {
+        e.Index = id;
+        e.IsFreed = false;
+        e.Presence = null;
+        e.ClassName = "";
+        e.Model = "";
+        e.NetName = "";
+        e.Origin = default;
+        e.OldOrigin = default;
+        e.Angles = default;
+        e.Velocity = default;
+        e.LeanAngles = default;
+        e.ViewPitch = 0f;
+        e.Frame = 0f;
+        e.Skin = 0f;
+        e.ModelIndex = 0;
+        e.Effects = 0;
+        e.Alpha = 1f;
+        e.Health = 0f;
+        e.Team = 0f;
+        e.Colors = 0;
+        e.ColorMapOverride = 0;
+        e.ScaleFactor = 0f;
+        e.ItemWeaponId = -1;
+        e.ActiveWeaponId = -1;
+        e.CsqcProjectileBouncing = false;
+        e.Flags = default;
+        e.DeadState = DeadFlag.No;
+        e.LastStatusBlob = null;
+        e.StatusEffects.Clear();
     }
 
     // [crash fix 2026-07-26] PVS-flicker grace: sv_cullentities_pvs removes an entity from the snapshot
@@ -703,9 +775,21 @@ public sealed partial class ClientEntityView : Node
             _render.NadeOrbs?.OnRemove(id);
             _render.OnEntityRemove(id, e.Origin);
             _proxies.Remove(id);
+            _proxyKinds.Remove(id);
             _staticItemCache.Remove(id);
+            if (_projectileOnlyProxies.Remove(id) && _projectileProxyPool.Count < MaxPooledProjectileProxies)
+            {
+                ResetProjectileProxy(e, 0);
+                _projectileProxyPool.Push(e);
+            }
         }
     }
 
-    public override void _ExitTree() => _viewEntities.Clear();
+    public override void _ExitTree()
+    {
+        _viewEntities.Clear();
+        _projectileProxyPool.Clear();
+        _projectileOnlyProxies.Clear();
+        _proxyKinds.Clear();
+    }
 }

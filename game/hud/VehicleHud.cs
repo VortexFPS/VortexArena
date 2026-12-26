@@ -257,7 +257,7 @@ public partial class VehicleHud : HudPanel
     //  Draw
     // =====================================================================================
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _time += Client.ClientRenderTime.ScaleDelta((float)delta);
 
@@ -573,7 +573,7 @@ public partial class VehicleHud : HudPanel
         => TextureCache.GetFirst($"gfx/hud/{HudSkin}/{baseName}", $"gfx/hud/default/{baseName}",
             $"res://art/hud/vehicles/{baseName}.png");
 
-    private void DrawSkinPic(string baseName, Rect2 dst, Color tint)
+    private new void DrawSkinPic(string baseName, Rect2 dst, Color tint)
     {
         Texture2D? tex = Skin(baseName);
         if (tex is not null)

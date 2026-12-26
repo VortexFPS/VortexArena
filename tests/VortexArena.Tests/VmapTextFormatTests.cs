@@ -125,6 +125,15 @@ public class VmapTextFormatTests
         Assert.Equal(a.Manifest.SourcePath, b.Manifest.SourcePath);
         Assert.Equal(a.Manifest.SourceHash, b.Manifest.SourceHash);
 
+        Assert.Equal(a.Meshes.Count, b.Meshes.Count);
+        for (int i = 0; i < a.Meshes.Count; i++)
+        {
+            Assert.Equal(a.Meshes[i].Material, b.Meshes[i].Material);
+            Assert.Equal(a.Meshes[i].Positions, b.Meshes[i].Positions);
+            Assert.Equal(a.Meshes[i].Uvs, b.Meshes[i].Uvs);
+            Assert.Equal(a.Meshes[i].Indices, b.Meshes[i].Indices);
+        }
+
         Assert.Equal(a.Brushes.Count, b.Brushes.Count);
         for (int i = 0; i < a.Brushes.Count; i++)
         {
@@ -422,10 +431,14 @@ public class VmapTextFormatTests
             int faces = 0;
             foreach (VmapBrush b in doc.Brushes)
                 faces += b.Faces.Count;
+            // A map's models are stored as plain triangles, each about as long as a brush face.
+            int triangles = 0;
+            foreach (VmapMesh m in doc.Meshes)
+                triangles += m.Indices.Count / 3;
 
             double mb = System.Text.Encoding.UTF8.GetByteCount(text) / 1024.0 / 1024.0;
-            double perFace = System.Text.Encoding.UTF8.GetByteCount(text) / (double)Math.Max(1, faces);
-            _out.WriteLine($"{map,-11} {doc.Brushes.Count,6} brushes  {faces,7} faces  "
+            double perFace = System.Text.Encoding.UTF8.GetByteCount(text) / (double)Math.Max(1, faces + triangles);
+            _out.WriteLine($"{map,-11} {doc.Brushes.Count,6} brushes  {faces,7} faces  {triangles,7} model triangles  "
                 + $"{mb,6:0.00} MB  {perFace,5:0} B/face");
 
             // The JSON form was 454 bytes a face. Anything near that means the compaction regressed.

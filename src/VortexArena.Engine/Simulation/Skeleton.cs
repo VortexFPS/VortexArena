@@ -1,4 +1,5 @@
 using VortexArena.Common.Math;
+using VortexArena.Formats.Iqm;
 
 namespace VortexArena.Engine.Simulation;
 
@@ -34,6 +35,12 @@ public struct SkeletonAnim
     public int Frame, Frame2, Frame3, Frame4;
     public float Lerp, Lerp3, Lerp4;
 
+    // Only for an interrupted player crossfade. The outgoing side is already
+    // a mixture of clips. Borrowed from the track until its next sample.
+    internal IqmBonePose[]? Outgoing;
+    // Low-speed locomotion blends its incoming stride toward the model's stance.
+    internal (int Frame, float Weight) Stance;
+
     public SkeletonAnim(int frame = 0, int frame2 = 0, int frame3 = 0, int frame4 = 0,
         float lerp = 0f, float lerp3 = 0f, float lerp4 = 0f)
     {
@@ -51,13 +58,25 @@ public sealed class Skeleton
 {
     public ISkeletalModel Model { get; }
     public BoneMatrix[] Relative { get; }
+    internal int[] Parents { get; }
 
     public Skeleton(ISkeletalModel model)
     {
         Model = model;
-        Relative = new BoneMatrix[model.BoneCount];
-        for (int i = 0; i < Relative.Length; i++)
+        int n = model.BoneCount;
+        Relative = new BoneMatrix[n];
+        for (int i = 0; i < n; i++)
             Relative[i] = BoneMatrix.Identity; // DP skel_create initializes to identity
+        if (model is IqmSkeletalModel iqm)
+        {
+            Parents = iqm.Parents;
+        }
+        else
+        {
+            Parents = new int[n];
+            for (int i = 0; i < n; i++)
+                Parents[i] = model.BoneParent(i);
+        }
     }
 }
 
@@ -94,21 +113,23 @@ public sealed class SkeletonManager
         if (i >= 0 && i < _skeletons.Count) _skeletons[i] = null;
     }
 
-    private Skeleton? Get(int skel)
+    internal Skeleton? GetDirect(int skel)
     {
         int i = skel - 1;
-        return (i >= 0 && i < _skeletons.Count) ? _skeletons[i] : null;
+        return (uint)i < (uint)_skeletons.Count ? _skeletons[i] : null;
     }
 
+    private Skeleton? Get(int skel) => GetDirect(skel);
+
     /// <summary>skel_get_numbones(skel).</summary>
-    public int GetNumBones(int skel) => Get(skel)?.Model.BoneCount ?? 0;
+    public int GetNumBones(int skel) => Get(skel)?.Relative.Length ?? 0;
 
     /// <summary>skel_get_bonename(skel, bonenum) — 1-based bonenum.</summary>
     public string GetBoneName(int skel, int bonenum)
     {
         Skeleton? s = Get(skel);
         int b = bonenum - 1;
-        return (s is not null && b >= 0 && b < s.Model.BoneCount) ? s.Model.BoneName(b) : "";
+        return (s is not null && (uint)b < (uint)s.Relative.Length) ? s.Model.BoneName(b) : "";
     }
 
     /// <summary>skel_get_boneparent(skel, bonenum): returns the parent's 1-based number (0 if root / invalid).</summary>
@@ -116,8 +137,8 @@ public sealed class SkeletonManager
     {
         Skeleton? s = Get(skel);
         int b = bonenum - 1;
-        if (s is null || b < 0 || b >= s.Model.BoneCount) return 0;
-        return s.Model.BoneParent(b) + 1; // DP: parent + 1 (root parent -1 -> 0)
+        if (s is null || (uint)b >= (uint)s.Parents.Length) return 0;
+        return s.Parents[b] + 1; // DP: parent + 1 (root parent -1 -> 0)
     }
 
     /// <summary>skel_find_bone(skel, name): 1-based bone number, 0 if not found.</summary>
@@ -139,16 +160,52 @@ public sealed class SkeletonManager
         return (s is not null && b >= 0 && b < s.Relative.Length) ? s.Relative[b] : BoneMatrix.Identity;
     }
 
+    /// <summary>Compute all bones' model-space transforms in a single topological forward pass (parent &lt; child),
+    /// avoiding O(N*depth) repeated ancestor chain walks when reading an entire posed skeleton.</summary>
+    public void ComputeAllBoneAbs(int skel, System.Span<BoneMatrix> dst)
+    {
+        Skeleton? s = Get(skel);
+        if (s is null) return;
+        BoneMatrix[] rel = s.Relative;
+        int[] parents = s.Parents;
+        int n = System.Math.Min(rel.Length, dst.Length);
+        for (int b = 0; b < n; b++)
+        {
+            int p = parents[b];
+            dst[b] = (uint)p < (uint)b ? BoneMatrix.Concat(dst[p], rel[b]) : rel[b];
+        }
+    }
+
+    /// <summary>Blend a single bone using <paramref name="anim"/> (used for ancestor-only fixbone queries).</summary>
+    internal BoneMatrix BlendSingleBone(in SkeletonAnim anim, ISkeletalModel model, int boneIndex)
+    {
+        float w0 = 1f - anim.Lerp - anim.Lerp3 - anim.Lerp4;
+        float w1 = anim.Lerp, w2 = anim.Lerp3, w3 = anim.Lerp4;
+        BoneMatrix acc = BoneMatrix.Zero;
+        float total = 0f;
+        if (model is IqmSkeletalModel iqm)
+            return new IqmSkeletalModel.Blend(iqm, anim).At(boneIndex);
+        if (w0 > 0f) { acc = acc.Accumulate(model.FrameRelative(anim.Frame, boneIndex), w0); total += w0; }
+        if (w1 > 0f) { acc = acc.Accumulate(model.FrameRelative(anim.Frame2, boneIndex), w1); total += w1; }
+        if (w2 > 0f) { acc = acc.Accumulate(model.FrameRelative(anim.Frame3, boneIndex), w2); total += w2; }
+        if (w3 > 0f) { acc = acc.Accumulate(model.FrameRelative(anim.Frame4, boneIndex), w3); total += w3; }
+        if (total <= 0f)
+            acc = model.FrameRelative(anim.Frame, boneIndex);
+        return acc.Normalize3();
+    }
+
     /// <summary>skel_get_boneabs(skel, bonenum): the bone's transform in model space (parent chain composed).</summary>
     public BoneMatrix GetBoneAbs(int skel, int bonenum)
     {
         Skeleton? s = Get(skel);
         int b = bonenum - 1;
-        if (s is null || b < 0 || b >= s.Relative.Length) return BoneMatrix.Identity;
-        BoneMatrix matrix = s.Relative[b];
+        if (s is null || (uint)b >= (uint)s.Relative.Length) return BoneMatrix.Identity;
+        BoneMatrix[] rel = s.Relative;
+        int[] parents = s.Parents;
+        BoneMatrix matrix = rel[b];
         int parent = b;
-        while ((parent = s.Model.BoneParent(parent)) >= 0)
-            matrix = BoneMatrix.Concat(s.Relative[parent], matrix);
+        while ((parent = parents[parent]) >= 0)
+            matrix = BoneMatrix.Concat(rel[parent], matrix);
         return matrix;
     }
 
@@ -208,6 +265,19 @@ public sealed class SkeletonManager
 
         float w0 = 1f - anim.Lerp - anim.Lerp3 - anim.Lerp4;
         float w1 = anim.Lerp, w2 = anim.Lerp3, w3 = anim.Lerp4;
+        bool replace = retainfrac == 0f;
+        BoneMatrix[] rel = s.Relative;
+
+        if (model is IqmSkeletalModel iqm)
+        {
+            var blend = new IqmSkeletalModel.Blend(iqm, anim);
+            for (int b = first; b <= last; b++)
+            {
+                BoneMatrix pose = blend.At(b);
+                rel[b] = replace ? pose : BoneMatrix.Interpolate(pose, rel[b], retainfrac);
+            }
+            return skel;
+        }
 
         for (int b = first; b <= last; b++)
         {
@@ -220,7 +290,7 @@ public sealed class SkeletonManager
             if (total <= 0f)
                 acc = model.FrameRelative(anim.Frame, b); // degenerate weights → just the base frame
             acc = acc.Normalize3();
-            s.Relative[b] = BoneMatrix.Interpolate(acc, s.Relative[b], retainfrac);
+            rel[b] = replace ? acc : BoneMatrix.Interpolate(acc, rel[b], retainfrac);
         }
         return skel;
     }

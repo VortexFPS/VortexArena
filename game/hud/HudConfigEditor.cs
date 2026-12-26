@@ -194,8 +194,12 @@ public partial class HudConfigEditor : Control
     /// overlay redraw (the grid + highlight borders drawn in <see cref="_Draw"/>, QC <c>HUD_Configure_PostDraw</c>).
     /// </summary>
     public void Update(Vector2 viewport, float fade)
+        => Update(viewport, fade, Configuring);
+
+    public void Update(Vector2 viewport, float fade, bool configuring)
     {
-        bool configuring = Configuring;
+        if (!configuring && !_wasConfiguring)
+            return;
 
         // QC HUD_Configure_Frame guard (1091): force-exit if a demo is playing, the match is at final
         // intermission, or the scoreboard is up — the editor can't run over those. We can observe the scoreboard

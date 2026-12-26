@@ -4,6 +4,7 @@ using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
+using VortexArena.Common.Gameplay.Damage;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Server;
@@ -63,6 +64,68 @@ public class BotLiveLoopTests
             world.Frame(SimulationLoop.TicRate);
             perFrame?.Invoke();
         }
+    }
+
+    // Keep the real world and bot loop. Observe the parameters at the engine
+    // boundary, where accidentally moving the endpoint to mins is expensive
+    // but often invisible in gameplay (NoMonsters skips player bodies).
+    private sealed class CombatTrace(GameWorld world) : IEngineServices, ITraceService
+    {
+        private IEngineServices Inner => world.ServerServices;
+        public ITraceService Trace => this;
+        public IEntityService Entities => Inner.Entities;
+        public ICvarService Cvars => Inner.Cvars;
+        public IGameClock Clock => Inner.Clock;
+        public IModelService Models => Inner.Models;
+        public ISoundService Sound => Inner.Sound;
+        public ISurfaceService Surfaces => Inner.Surfaces;
+        public bool CheckPvs(Vector3 from, Vector3 to) => Inner.Trace.CheckPvs(from, to);
+        public int PointContents(Vector3 point) => Inner.Trace.PointContents(point);
+        public bool BoxTouchesBrushModel(Entity model, Entity toucher, Vector3 mins, Vector3 maxs, bool compat)
+            => Inner.Trace.BoxTouchesBrushModel(model, toucher, mins, maxs, compat);
+        public int EnemyRays { get; private set; }
+
+        TraceResult ITraceService.Trace(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end,
+            MoveFilter filter, Entity? ignore)
+        {
+            if (filter == MoveFilter.NoMonsters && ignore is null)
+                foreach (var brain in world.Bots.Brains)
+                    if (start == brain.Bot.Origin && brain.Enemy is { } enemy)
+                    {
+                        var center = (enemy.AbsMin + enemy.AbsMax) * .5f;
+                        if (end != center && mins != center) continue;
+                        Assert.Equal(Vector3.Zero, mins);
+                        Assert.Equal(Vector3.Zero, maxs);
+                        Assert.Equal(center, end);
+                        EnemyRays++;
+                    }
+            return Inner.Trace.Trace(start, mins, maxs, end, filter, ignore);
+        }
+    }
+
+    [Fact]
+    public void CombatDodgeUsesAPointTraceToTheEnemyCenterFarFromWorldZero()
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(
+            new(-1940, -1120, 32), new(-1350, -1120, 32), new(-1680, -900, 32)));
+        SpawnSystem.Reseed(0x5EED);
+        world.Boot("dm", applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("bot_neural_bake", "0");
+        });
+        Cvars.Set("bot_join_empty", "1");
+        Cvars.Set("bot_number", "2");
+        Cvars.Set("bot_nofire", "0");
+        Cvars.Set("_independent_players", "0");
+        var observer = new CombatTrace(world);
+        Api.Services = observer;
+        try
+        {
+            RunTo(world, 6f);
+            Assert.True(observer.EnemyRays > 0);
+        }
+        finally { Api.Services = world.ServerServices; }
     }
 
     [Fact]
@@ -413,7 +476,16 @@ public class BotLiveLoopTests
     {
         var world = new GameWorld(FlatFloor(), SpawnDicts(
             new Vector3(-256f, 0f, 32f), new Vector3(256f, 0f, 32f), new Vector3(0f, 320f, 32f)));
-        world.Boot("dm");
+        // Pin classic HavocBot steering and deterministic RNG here (same as CombatMoveMagnitudes): this test
+        // covers the T39 HavocBot live-loop wiring, not the neural locomotor (which defaults on via
+        // bot_neural=1), so neither earlier tests' SpawnSystem RNG draws nor an async navfield bake can race it.
+        SpawnSystem.Reseed(0x5EED);
+        world.Boot("dm", applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("bot_neural_bake", "0");
+        });
+        world.Bots.SetBotSeed(1);
         // QC: with zero real clients bots only stay when bot_join_empty is set (bot.qc:644).
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "2");
@@ -422,9 +494,13 @@ public class BotLiveLoopTests
         // DisableTestParallelization, so an earlier test's leftovers are this test's starting state — and
         // xunit does not promise an order. A leaked `bot_wander_enable 0` (BotUnstuckTests, since fixed to
         // restore it) disabled the unstuck mechanism here and wedged a bot that found no goal, which read as
-        // a flaky "bot N did not move". Pinning what this scenario DEPENDS on is what makes it order-proof;
-        // the other test's restore is the fix, this is the belt.
+        // a flaky "bot N did not move". Pinning every combat/navigation cvar this scenario DEPENDS on is what
+        // makes it order-proof; the other test's restore is the fix, this is the belt.
         Cvars.Set("bot_wander_enable", "1");
+        Cvars.Set("bot_nofire", "0");
+        Cvars.Set("_independent_players", "0");
+        Cvars.Set("bot_ai_aimskill_firetolerance", "1");
+        Cvars.Set("g_spawnshieldtime", "1");
 
         // (c) the time<2.5 sentinel: nothing fills early (QC bot.qc:712-716).
         RunTo(world, 2.0f);
@@ -461,7 +537,7 @@ public class BotLiveLoopTests
         {
             foreach (BotBrain b in world.Bots.Brains)
             {
-                anyAttack |= b.LastInput.ButtonAttack1;
+                anyAttack |= b.LastInput.ButtonAttack1 || b.LastInput.ButtonAttack2;
                 anyEnemy |= b.Enemy is not null;
             }
             for (int i = 0; i < world.Bots.Brains.Count && i < 2; i++)
@@ -486,6 +562,132 @@ public class BotLiveLoopTests
         RunTo(world, world.Time + 1f);
         Assert.Equal(0, world.Clients.BotCount);
         Assert.Empty(world.Bots.Brains);
+    }
+
+    [Fact]
+    public void PriorityWeaponCache_RefreshesAfterRegistryReset()
+    {
+        static Weapon? RunOnceAndCaptureChosenWeapon()
+        {
+            var world = new GameWorld(FlatFloor(), SpawnDicts(
+                new Vector3(-192f, 0f, 32f), new Vector3(192f, 0f, 32f)));
+            SpawnSystem.Reseed(0x5EED);
+            world.Boot("dm", applyStartupOverrides: cv =>
+            {
+                cv.Set("bot_neural", "0");
+                cv.Set("bot_neural_bake", "0");
+            });
+            Cvars.Set("bot_join_empty", "1");
+            Cvars.Set("bot_number", "2");
+            Cvars.Set("skill", "8");
+            Cvars.Set("bot_nofire", "0");
+            Cvars.Set("_independent_players", "0");
+            RunTo(world, 6.0f);
+            return world.Bots.Brains.Count > 0 ? world.Bots.Brains[0].ChosenWeapon : null;
+        }
+
+        Weapon? beforeReset = RunOnceAndCaptureChosenWeapon();
+        Assert.NotNull(beforeReset);
+        Assert.Same(Weapons.ByName(beforeReset!.NetName), beforeReset);
+
+        GameRegistries.Reset();
+
+        Weapon? afterReset = RunOnceAndCaptureChosenWeapon();
+        Assert.NotNull(afterReset);
+        // Must resolve against the post-reset weapon registry, never a stale cached Weapon instance.
+        Assert.Same(Weapons.ByName(afterReset!.NetName), afterReset);
+        Assert.NotSame(beforeReset, afterReset);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LiveLoop_AirborneDeath_PreservesMomentumAndLandsUnlessNoclip(bool noclip)
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(new Vector3(0, 0, 32)));
+        world.Boot("dm");
+        Cvars.Set("bot_join_empty", 1);
+        Player bot = Assert.IsType<BotBrain>(world.Bots.AddBot("Falling")).Bot;
+        bot.SpawnShieldExpire = 0f;
+        Api.Entities.SetOrigin(bot, new Vector3(0, 0, 160));
+        bot.Velocity = new Vector3(100, 0, -50);
+        if (noclip) bot.MoveType = MoveType.Noclip;
+        Combat.Damage(bot, null, null, bot.Health + bot.ArmorValue + 1f, DeathTypes.Generic, bot.Origin, Vector3.Zero);
+        Assert.True(bot.IsCorpse);
+        Assert.Equal(noclip ? MoveType.Noclip : MoveType.Toss, bot.MoveType);
+
+        RunTo(world, world.Time + 0.1f);
+        if (noclip)
+        {
+            Assert.Equal(new Vector3(0, 0, 160), bot.Origin);
+            Assert.Equal(Vector3.Zero, bot.Velocity);
+            return;
+        }
+        Assert.InRange(bot.Origin.X, 9f, 12f);
+        Assert.True(bot.Origin.Z < 155f);
+        Assert.True(bot.Velocity.Z < -50f);
+        RunTo(world, world.Time + 0.65f);
+        Assert.True(bot.IsDead);
+        Assert.True(bot.OnGround);
+        Assert.InRange(bot.Origin.Z + bot.Mins.Z, -0.1f, 0.1f);
+        Assert.Equal(Vector3.Zero, bot.Velocity);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LiveLoop_Respawn_PreservesDeathClipUntilBodyFades(bool ghosts)
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(new Vector3(0, 0, 32)));
+        world.Boot("dm");
+        Cvars.Set("bot_join_empty", 1);
+        Cvars.Set("g_respawn_ghosts", ghosts ? 1 : 0);
+        Cvars.Set("g_respawn_ghosts_time", "0.25");
+        Cvars.Set("g_respawn_ghosts_fadetime", "0.25");
+        Player bot = Assert.IsType<BotBrain>(world.Bots.AddBot("Respawning")).Bot;
+        RunTo(world, 0.1f);
+        bot.SpawnShieldExpire = 0f;
+        Api.Entities.SetOrigin(bot, new Vector3(300, 0, 160));
+        Combat.Damage(bot, null, null, bot.Health + bot.ArmorValue + 1f, DeathTypes.Generic, bot.Origin, Vector3.Zero);
+        var action = bot.AnimUpperAction;
+        float start = bot.AnimActionStart;
+        Assert.True(bot.IsCorpse);
+        Assert.True(world.Clients.Spawn(bot));
+        Assert.False(bot.IsDead);
+        Entity body = Assert.Single(world.Services.Entities.FindByClass(PlayerBody.ClassName));
+        Assert.Equal(DeadFlag.Dead, body.DeadState);
+        Assert.Equal(action, body.AnimUpperAction);
+        Assert.Equal(start, body.AnimActionStart);
+        Assert.Equal(ghosts ? MoveType.Fly : MoveType.Toss, body.MoveType);
+        RunTo(world, 0.25f);
+        Assert.True(ghosts ? body.Origin.Z > 160f : body.Origin.Z < 160f);
+        RunTo(world, 1.3f);
+        Assert.True(body.IsFreed);
+    }
+
+    [Fact]
+    public void LiveLoop_DelayedRespawn_FadesCorpseWithoutRecreatingIt()
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(new Vector3(0, 0, 32)));
+        world.Boot("dm");
+        Cvars.Set("sv_spectate", 0);
+        Cvars.Set("g_forced_respawn", 0);
+        var player = world.Clients.ClientConnect(netName: "Falling").Player;
+        world.Clients.Join(player);
+        RunTo(world, 0.1f);
+        player.SpawnShieldExpire = 0f;
+        Api.Entities.SetOrigin(player, new Vector3(0, 0, 160));
+        Combat.Damage(player, null, null, player.Health + player.ArmorValue + 1f, DeathTypes.Generic, player.Origin, Vector3.Zero);
+        Assert.True(player.IsCorpse);
+        Assert.InRange(player.CorpseFadeStart - world.Time, 5.9f, 7f);
+        RunTo(world, player.CorpseFadeStart + 0.5f);
+        Assert.True(player.OnGround);
+        Assert.InRange(player.Alpha, 0.45f, 0.55f);
+        RunTo(world, player.CorpseFadeStart + 1.1f);
+        Assert.True(player.Alpha < 0f);
+        Assert.True(world.Clients.Spawn(player));
+        Assert.Empty(world.Services.Entities.FindByClass(PlayerBody.ClassName));
+        Assert.Equal(1f, player.Alpha);
     }
 
     [Fact]
@@ -592,8 +794,10 @@ public class BotLiveLoopTests
     // waypoint load-once via the ConfigReader (QC waypoint_loadall + waypoint_load_links)
     // =============================================================================================
 
-    [Fact]
-    public void Waypoints_LoadOnce_FromConfigReader_WithCache()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Waypoints_LoadOnce_FromConfigReader_WithCache(bool preload)
     {
         // two waypoints + a precompiled 2-link cache (the vtos single-quote vector form the real files use).
         const string wpText = "'-64 0 32'\n'-64 0 32'\n0\n'192 0 32'\n'192 0 32'\n0\n";
@@ -613,13 +817,36 @@ public class BotLiveLoopTests
         world.Boot("dm");
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "1");
+        var early = preload ? world.Bots.EnsureWaypointNetwork() : null;
+        RunTo(world, 2.4f);
+        Assert.Equal(0, world.Clients.BotCount);
+        Assert.Equal(preload, reads.Contains("maps/testmap.waypoints"));
         RunTo(world, 3.5f);
+        var brain = Assert.Single(world.Bots.Brains);
+        Assert.Same(world.Bots.Network, brain.Network);
+        if (preload) Assert.Same(early, brain.Network);
 
         Assert.NotNull(world.Bots.Network);
         Assert.Equal(2, world.Bots.Network!.Count);                       // the file's nodes, not an auto-graph
         Assert.Contains("maps/testmap.waypoints", reads);
         Assert.Contains("maps/testmap.waypoints.cache", reads);
         Assert.Equal(1, reads.FindAll(r => r == "maps/testmap.waypoints").Count); // loaded ONCE
+    }
+
+    [Fact]
+    public void DangerScanSkipsInactiveEntitiesAndClearsOnlyTheRequestedNodes()
+    {
+        var net = new WaypointNetwork();
+        var a = net.Add(Vector3.Zero);
+        var b = net.Add(Vector3.UnitX);
+        var rocket = new Entity { BotDodge = true, BotDodgeRating = 100 };
+        var entities = new[] { new Entity(), rocket };
+        net.UpdateDangerousObjects(entities, 2);
+        Assert.True(a.Danger > 0 && b.Danger > 0);
+        rocket.BotDodge = false;
+        net.UpdateDangerousObjects(entities, 1);
+        Assert.Equal(0, a.Danger);
+        Assert.True(b.Danger > 0);
     }
 
     [Fact]
@@ -766,7 +993,8 @@ public class BotLiveLoopTests
     {
         var world = new GameWorld(FlatFloor(), SpawnDicts(
             new Vector3(-192f, 0f, 32f), new Vector3(192f, 0f, 32f), new Vector3(0f, 256f, 32f)));
-        world.Boot("dm");
+        // This measures the classic havocbot_movetogoal jitter, which neural steering bypasses.
+        world.Boot("dm", applyStartupOverrides: cv => cv.Set("bot_neural", "0"));
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "2");
         Cvars.Set("skill", skill.ToString(System.Globalization.CultureInfo.InvariantCulture));

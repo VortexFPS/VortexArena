@@ -54,7 +54,11 @@ public sealed class ServerEntityService : IEntityService
     }
 
     /// <summary>Unregister a player (QC ClientDisconnect removes the edict from the list).</summary>
-    public void UnregisterPlayer(Player p) => _players.Remove(p);
+    public void UnregisterPlayer(Player p)
+    {
+        _players.Remove(p);
+        _inner.UnlinkEdict(p);
+    }
 
     /// <summary>Recompute a player's AbsMin/AbsMax and relink it into the engine broadphase (QC SV_LinkEdict).
     /// Routing through the engine's LinkEdict keeps the area-grid footprint in step with the player on a

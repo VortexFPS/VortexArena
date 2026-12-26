@@ -169,7 +169,7 @@ public sealed class Vaporizer : Weapon
                 // but ported faithfully so a server that sets g_balance_blaster_primary_ammo != 0 gets the right cost.
                 float blasterAmmoCost = Cvar("g_balance_blaster_primary_ammo", 0f);
                 if (blasterAmmoCost > 0f)
-                    actor.TakeResource(AmmoType, blasterAmmoCost);
+                    TakeReserveAmmo(actor, blasterAmmoCost);
 
                 BlasterSecondary(actor, slot);
             }
@@ -277,7 +277,7 @@ public sealed class Vaporizer : Weapon
 
         // W_DecreaseAmmo (vaporizer.qc:173): (autocvar_g_instagib) ? 1 : primary_ammo. Base keys this on the
         // LIVE cvar only — a non-instagib Vaporizer pickup spends the full primary_ammo per shot.
-        actor.TakeResource(AmmoType, InstagibActive ? 1f : Primary.Ammo);
+        TakeReserveAmmo(actor, InstagibActive ? 1f : Primary.Ammo);
 
         // Yoda (mid-air rail kill) + Impressive (every-other cross-team rail hit) announcements — QC
         // vaporizer.qc:141-167. QC sets the `yoda`/`impressive_hits` globals inside the Damage path

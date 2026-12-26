@@ -34,6 +34,7 @@ internal static class Program
                 "doctor" => Doctor.Run(commandArgs, json),
                 "maps" => Maps.Run(commandArgs, json),
                 "bake" => Bake.Run(commandArgs, json),
+                "light" => Light.Run(commandArgs),
                 "decorate" => Decorate.Run(commandArgs, json),
                 "setup" => Setup.Run(commandArgs, json),
                 "update" => Update.Run(commandArgs, json),
@@ -111,6 +112,7 @@ internal static class Program
                             <map.vmap> [--out-cache <dir>] [--no-derived]
                                        [--no-occluders] [--no-patches] [--no-blocks]
                                        [--no-detail] [--min-area <u2>]
+              light       Bake editable map lighting. See vx light --help.
               decorate    Run headless procedural map decoration (policy O5-B: map
                           recipe decides, no player override).
                             --list-styles   list all available .vtheme styles

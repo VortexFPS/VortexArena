@@ -254,6 +254,46 @@ public class DarkPlacesRenderTests
         Assert.Contains("ALBEDO = clamp(bg + rgb * (c.a * over)", water);          // blendfunc add, over the water
         Assert.Contains("CAMERA_VISIBLE_LAYERS & uint(" + DpSurfaceShaderGen.WaterRenderSkipBit + ")", water);
         Assert.Contains("float va = COLOR.a;", water);
+        Assert.Contains(DpWaterModel.SafeDistortion, water);
+        Assert.Contains("dp_distort(SCREEN_UV", water);
+        Assert.Contains("dp_distort(rbase, rshift", water);
+        Assert.Contains("scene_depth > FRAGCOORD.z ? bg", water);
+        Assert.DoesNotContain("hint_depth_texture", plain);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Water_plane_copy_keeps_normal_parameters_even_without_a_cube(bool reflect)
+    {
+        // Both variants must accept the same normal texture when switching reflection quality.
+        string plain = Gen(Water4, reflect: reflect);
+        string live = Gen(Water4, reflect: reflect, water: true);
+        foreach (string shader in new[] { plain, live })
+        {
+            Assert.Contains("uniform sampler2D water_normal_tex", shader);
+            Assert.Contains("uniform bool water_norm_rg", shader);
+            if (reflect) Assert.Contains("TANGENT * water_normal.x - BINORMAL * water_normal.y", shader);
+        }
+        Assert.DoesNotContain("hint_screen_texture", plain);
+        Assert.Equal(1, live.Split("texture(water_normal_tex, uv)").Length - 1);
+        Assert.Contains("vec2 wn = water_normal.xy", live);
+    }
+
+    [Fact]
+    public void Runtime_water_bindings_extend_the_plain_material_with_live_parameters()
+    {
+        ShaderDef def = Parse(Water4);
+        var plan = DpMaterialRules.Plan(def);
+        ShaderStage stage = def.Stages[plan.MaterialStage];
+        var plain = DpSurfaceShaderGen.GenerateParameterized(def, plan, stage, null, false, false, 1, reflect: true);
+        var live = DpSurfaceShaderGen.GenerateParameterized(def, plan, stage, null, false, false, 1, reflect: true, water: def.Dp.Water);
+
+        // DpSurfaceShader records the plain list followed by the live-only values for each pool.
+        Assert.Equal(plain.Uniforms, live.Uniforms.Take(plain.Uniforms.Count));
+        Assert.Contains(ShaderUniformParam.Vec4("dp_water_fresnel", 1.1f, 0.1f, 0.1f, 0f), live.Uniforms);
+        Assert.Contains("texture(water_normal_tex, uv)", plain.Code);
+        Assert.Contains("vec2 wn = water_normal.xy", live.Code);
     }
 
     [Fact]

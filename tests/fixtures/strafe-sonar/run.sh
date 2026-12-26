@@ -15,7 +15,7 @@ cp "$fixture/Probe.cs" "$work/"
 cat > "$work/Probe.csproj" <<'PROJECT'
 <Project Sdk="Godot.NET.Sdk/4.6.3">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
   </PropertyGroup>
   <ItemGroup>

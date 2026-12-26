@@ -16,6 +16,7 @@ public sealed partial class CsqcBuiltins
     {
         Here(330, "getstatf", GetStatF);
         Here(331, "getstati", GetStatI);
+        _vm.FastStats = _state.Stats;
         Here(332, "getstats", GetStatS);
         Here(348, "getplayerkeyvalue", GetPlayerKey);
         Here(349, "isdemo", IsDemo);
@@ -214,20 +215,18 @@ public sealed partial class CsqcBuiltins
         if (i < 0 || i >= _state.MaxClients) return;
 
         ref CsqcPlayerInfo player = ref _state.Scores[i];
-        string? text = key.ToLowerInvariant() switch
-        {
-            "name" => Truncate(player.Name ?? "", 127),
-            "frags" => player.Frags.ToString(CultureInfo.InvariantCulture),
-            "ping" => player.Ping.ToString(CultureInfo.InvariantCulture),
-            "pl" => player.PacketLoss.ToString(CultureInfo.InvariantCulture),
-            "movementloss" => player.MovementLoss.ToString(CultureInfo.InvariantCulture),
-            "entertime" => player.EnterTime.ToString("F6", CultureInfo.InvariantCulture),
-            "colors" => player.Colors.ToString(CultureInfo.InvariantCulture),
-            "topcolor" => (player.Colors & 0xf0).ToString(CultureInfo.InvariantCulture),
-            "bottomcolor" => ((player.Colors & 15) << 4).ToString(CultureInfo.InvariantCulture),
-            "viewentity" => (i + 1).ToString(CultureInfo.InvariantCulture),
-            _ => null,
-        };
+        string? text;
+        if (key.Equals("name", StringComparison.OrdinalIgnoreCase)) text = Truncate(player.Name ?? "", 127);
+        else if (key.Equals("frags", StringComparison.OrdinalIgnoreCase)) text = player.Frags.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("ping", StringComparison.OrdinalIgnoreCase)) text = player.Ping.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("pl", StringComparison.OrdinalIgnoreCase)) text = player.PacketLoss.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("movementloss", StringComparison.OrdinalIgnoreCase)) text = player.MovementLoss.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("entertime", StringComparison.OrdinalIgnoreCase)) text = player.EnterTime.ToString("F6", CultureInfo.InvariantCulture);
+        else if (key.Equals("colors", StringComparison.OrdinalIgnoreCase)) text = player.Colors.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("topcolor", StringComparison.OrdinalIgnoreCase)) text = (player.Colors & 0xf0).ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("bottomcolor", StringComparison.OrdinalIgnoreCase)) text = ((player.Colors & 15) << 4).ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("viewentity", StringComparison.OrdinalIgnoreCase)) text = (i + 1).ToString(CultureInfo.InvariantCulture);
+        else text = null;
         // "if(!t[0]) return": an empty value is the null string, like an unknown key.
         if (!string.IsNullOrEmpty(text)) vm.ReturnString(text);
     }
@@ -334,18 +333,19 @@ public sealed partial class CsqcBuiltins
         if (table is null || number < 0 || number >= table.Count) return;
 
         ref readonly EntityState state = ref table.Current(number);
-        QcVector origin = Q(state.Origin);
+        _state.GetNetworkEntityPose(number, out Vector3 interpOrigin, out Vector3 interpAngles);
+        QcVector origin = Q(interpOrigin);
         switch (ArgInt(1))
         {
             case 0: vm.ReturnFloat(state.IsActive ? 1 : 0); break;                 // active state
             case 1: vm.ReturnVector(origin); break;                                 // origin
-            case 2: Axes(state, out QcVector f, out _, out _); vm.ReturnVector(f); break;
-            case 3: Axes(state, out _, out QcVector r, out _); vm.ReturnVector(r); break;
-            case 4: Axes(state, out _, out _, out QcVector u); vm.ReturnVector(u); break;
+            case 2: Axes(interpAngles, out QcVector f, out _, out _); vm.ReturnVector(f); break;
+            case 3: Axes(interpAngles, out _, out QcVector r, out _); vm.ReturnVector(r); break;
+            case 4: Axes(interpAngles, out _, out _, out QcVector u); vm.ReturnVector(u); break;
             case 5: vm.ReturnFloat(state.Scale == 0 ? 1 : state.Scale * (1f / 16f)); break; // scale
             case 6: // origin + v_forward, v_right, v_up
             {
-                Axes(state, out QcVector forward, out QcVector right, out QcVector up);
+                Axes(interpAngles, out QcVector forward, out QcVector right, out QcVector up);
                 _host.SetVector(_g.VForward, forward);
                 _host.SetVector(_g.VRight, right);
                 _host.SetVector(_g.VUp, up);
@@ -375,7 +375,7 @@ public sealed partial class CsqcBuiltins
 
         // The entity's render matrix is built from its angles with the pitch negated for models
         // (CL_UpdateNetworkEntity); the model type is not known here, so it is not negated.
-        static void Axes(in EntityState s, out QcVector forward, out QcVector right, out QcVector up) =>
-            QcCoreBuiltins.AngleVectors(Q(s.Angles), out forward, out right, out up);
+        static void Axes(Vector3 angles, out QcVector forward, out QcVector right, out QcVector up) =>
+            QcCoreBuiltins.AngleVectors(Q(angles), out forward, out right, out up);
     }
 }

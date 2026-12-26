@@ -12,4 +12,8 @@
          a project that references Common would emit a second, empty GeneratedRegistrations (CS0436). -->
     <ProjectReference Include="..\VortexArena.SourceGen\VortexArena.SourceGen.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The sky and weather preset tables. Read by AtmoCatalog. -->
+    <EmbeddedResource Include="Atmosphere/Presets/*.txt" LogicalName="Atmosphere/%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

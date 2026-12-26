@@ -169,7 +169,7 @@ public static class EditorKeyPresets
         new("editor_block_fly", "Toggle block fly", "Blocks", "Switch between walking and flying in Blocks.", EditorIconId.WorkspaceFly),
         new("editor_decor_compare", "Compare original vs decorated", "Decorate", "Hold to preview the undecorated geometry.", EditorIconId.WorkspaceDecorate),
         new("editor_decor_reroll", "Re-roll style seed", "Decorate", "Try a new deterministic seed roll for the active style.", EditorIconId.WorkspaceDecorate),
-        new("editor_decor_pin", "Pin decorated piece", "Decorate", "Lock the hovered decoration piece across re-rolls.", EditorIconId.ActionSnap),
+        new("editor_decor_pin", "Pin selected decorations", "Decorate", "Keep the selected decorations across re-rolls.", EditorIconId.ActionSnap),
 
         // ---- Navigation & shell ----
         new("editor_cursor", "Free / capture cursor", "Navigation", "Toggle or hold cursor mode to click HUD panels.", EditorIconId.CursorFree),

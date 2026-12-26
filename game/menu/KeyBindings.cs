@@ -56,7 +56,7 @@ public static class KeyBindings
         ("togglezoom","Toggle zoom"),
         ("scoreboard","Show scores"),
         ("screenshot","Screenshot"),
-        ("botpolicies","Bot movement lab"),
+        ("botpolicies","Bot brain and models"),
         ("here_waypoint","Place HERE waypoint"),
         // Communication
         ("chat",      "Public chat"),

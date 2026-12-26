@@ -1,7 +1,7 @@
-VortexArena Licensing
+Vortex Arena Licensing
 ======================
 
-VortexArena is a port of the Xonotic game code — originally QuakeC running on the
+Vortex Arena is a fork and port of the Xonotic game code — originally QuakeC running on the
 DarkPlaces engine — to C# on the Godot Engine.
 
 
@@ -93,9 +93,9 @@ Third-party works with their own terms
 --------------------------------------
 
 The blanket grant above does not cover works Team Xonotic redistributes without owning.
-Known cases, and their current state, are recorded in data/licenses/FONTS — the four bundled
-font families are third-party (Bitstream Vera / Arev, URW++, GNU Unifont, Xolonium), and two
-of them currently ship with no licence notice. That is an open item, not a settled position.
+Known cases, and their resolved license notices, are recorded in data/licenses/FONTS — the four
+bundled font families are third-party (Bitstream Vera / Arev, URW++, GNU Unifont, Xolonium), and
+each ships its corresponding license notice under data/licenses/.
 
 
 Contributions

@@ -534,8 +534,20 @@ public sealed class FirstPersonView
         float velocityZoom = ComputeVelocityZoom(st, dtFor: _lastDt);
         camera.Fov = ComputeVerticalFov(baseFov, _currentViewZoom * velocityZoom);
 
-        if (zones is { Zones.Count: > 0 })
+        if (zones is not null)
         {
+            // Shrink the near plane only in the last few units. Pushing the camera
+            // back by an entire near-plane diagonal otherwise stalls it at the seam.
+            float near = 1f;
+            foreach (var zone in zones.Zones)
+            {
+                if (!zone.Linked || zone.Trigger is not { IsFreed: false } trigger) continue;
+                VortexArena.Common.Gameplay.WarpzoneView.TriggerWorldBounds(trigger, out var min, out var max);
+                if (NVec3.DistanceSquared(camQuake, NVec3.Clamp(camQuake, min, max)) > 16f) continue;
+                float distance = MathF.Abs(NVec3.Dot(camQuake - zone.Transform.InOrigin, zone.Transform.InForward));
+                near = MathF.Min(near, MathF.Max(0.05f, distance * 0.25f));
+            }
+            if (camera.Near != near) camera.Near = near;
             NVec3 shift = WarpzoneFixView.FixNearClip(zones, camera, camQuake);
             if (shift != NVec3.Zero)
             {

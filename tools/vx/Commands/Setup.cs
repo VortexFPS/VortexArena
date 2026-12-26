@@ -109,7 +109,7 @@ internal static class Setup
         var manual = new List<string>();
 
         if (Env.Which("dotnet") is null)
-            manual.Add("install the .NET SDK 8.0+ — https://dotnet.microsoft.com/download");
+            manual.Add("install the .NET SDK 10.0.100 or newer — https://dotnet.microsoft.com/download");
 
         string[] missingDeps = SystemDeps.Where(d => d.Missing()).Select(d => d.Dep).ToArray();
         if (missingDeps.Length > 0)
@@ -265,7 +265,12 @@ internal static class Setup
         if (!File.Exists(lockPath)) return false;
         try
         {
-            int pinned = JsonNode.Parse(File.ReadAllText(lockPath))!["packs"]!.AsObject().Count;
+            var manifest = JsonNode.Parse(File.ReadAllText(lockPath))!;
+            if (manifest["runtime_models"] is JsonObject models)
+                foreach (var map in models)
+                    foreach (var file in map.Value!.AsObject())
+                        if (!File.Exists(Path.Combine(dir, file.Key))) return true;
+            int pinned = manifest["packs"]!.AsObject().Count;
             int have = Directory.Exists(dir) ? Directory.GetFiles(dir, "*.pk3").Length : 0;
             return have < pinned;
         }

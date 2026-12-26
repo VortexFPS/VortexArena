@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace VortexArena.Formats.Bsp;
 
@@ -43,7 +45,7 @@ public static class BspReader
     public static BspData Read(byte[] data)
     {
         ArgumentNullException.ThrowIfNull(data);
-        return Read(new ReadOnlySpan<byte>(data));
+        return Read(data, null);
     }
 
     /// <summary>Reads only the entity lump, without decoding geometry or lighting.</summary>
@@ -55,7 +57,73 @@ public static class BspReader
 
     public static BspData Read(ReadOnlySpan<byte> data) => Read(data, null);
 
+    public static BspData Read(byte[] data, string? entityTextOverride)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        if (data.Length < 512 * 1024)
+            return Read(new ReadOnlySpan<byte>(data), entityTextOverride);
+
+        ReadLumpDirectory(data, out int version, out RawLump[] lumps);
+
+        BspTexture[] textures = null!;
+        BspPlane[] planes = null!;
+        BspBrushSide[] brushSides = null!;
+        BspBrush[] brushes = null!;
+        BspModel[] models = null!;
+        BspNode[] nodes = null!;
+        BspLeaf[] leafs = null!;
+        int[] leafFaces = null!;
+        BspVis vis = default;
+        BspVertex[] vertices = null!;
+        int[] triangles = null!;
+        BspFace[] faces = null!;
+        byte[][] rawLightmapPages = null!;
+        string entText = string.Empty;
+        IReadOnlyList<IReadOnlyDictionary<string, string>> entities = null!;
+
+        bool ig = version == VersionIg;
+        System.Threading.Tasks.Parallel.Invoke(
+            () =>
+            {
+                planes = ReadPlanes(data, lumps[(int)BspLump.Planes]);
+                brushSides = ReadBrushSides(data, lumps[(int)BspLump.BrushSides], ig);
+                brushes = ReadBrushes(data, lumps[(int)BspLump.Brushes]);
+            },
+            () =>
+            {
+                vertices = ReadVertices(data, lumps[(int)BspLump.Vertices]);
+                triangles = ReadTriangles(data, lumps[(int)BspLump.Triangles], vertices.Length);
+            },
+            () =>
+            {
+                faces = ReadFaces(data, lumps[(int)BspLump.Faces]);
+                nodes = ReadNodes(data, lumps[(int)BspLump.Nodes]);
+                leafs = ReadLeafs(data, lumps[(int)BspLump.Leafs]);
+                leafFaces = ReadLeafFaces(data, lumps[(int)BspLump.LeafFaces]);
+            },
+            () =>
+            {
+                textures = ReadTextures(data, lumps[(int)BspLump.Textures]);
+                models = ReadModels(data, lumps[(int)BspLump.Models]);
+                vis = ReadVis(data, lumps[(int)BspLump.Pvs]);
+                rawLightmapPages = ReadLightmaps(data, lumps[(int)BspLump.Lightmaps]);
+            },
+            () =>
+            {
+                (entText, entities) = ReadEntities(data, lumps[(int)BspLump.Entities]);
+            });
+
+        return FinishRead(data, version, lumps, textures, planes, brushSides, brushes, models,
+            nodes, leafs, leafFaces, vis, vertices, triangles, faces, rawLightmapPages,
+            entText, entities, entityTextOverride);
+    }
+
     public static BspData Read(ReadOnlySpan<byte> data, string? entityTextOverride)
+        => Read(data, entityTextOverride, null);
+
+    // Offline compatibility packs can carry Xonotic's external lm_NNNN colour/direction
+    // pairs as packed RGB8. Keep the original face indices and exact texture dimensions.
+    internal static BspData Read(ReadOnlySpan<byte> data, string? entityTextOverride, byte[]? externalPairs)
     {
         ReadLumpDirectory(data, out int version, out RawLump[] lumps);
         BspTexture[] textures = ReadTextures(data, lumps[(int)BspLump.Textures]);
@@ -73,10 +141,57 @@ public static class BspReader
         byte[][] rawLightmapPages = ReadLightmaps(data, lumps[(int)BspLump.Lightmaps]);
         (string entText, var entities) = ReadEntities(data, lumps[(int)BspLump.Entities]);
 
+        return FinishRead(data, version, lumps, textures, planes, brushSides, brushes, models,
+            nodes, leafs, leafFaces, vis, vertices, triangles, faces, rawLightmapPages,
+            entText, entities, entityTextOverride, externalPairs);
+    }
+
+    private static BspData FinishRead(
+        ReadOnlySpan<byte> data,
+        int version,
+        RawLump[] lumps,
+        BspTexture[] textures,
+        BspPlane[] planes,
+        BspBrushSide[] brushSides,
+        BspBrush[] brushes,
+        BspModel[] models,
+        BspNode[] nodes,
+        BspLeaf[] leafs,
+        int[] leafFaces,
+        BspVis vis,
+        BspVertex[] vertices,
+        int[] triangles,
+        BspFace[] faces,
+        byte[][] rawLightmapPages,
+        string entText,
+        IReadOnlyList<IReadOnlyDictionary<string, string>> entities,
+        string? entityTextOverride,
+        byte[]? externalPairs = null)
+    {
         // Detect interleaved deluxemaps and split the lightmap lump into true-lightmap / deluxe halves.
         // (Mirror of DP Mod_Q3BSP_LoadLightmaps: worldspawn "deluxeMaps" key, else the even-count + face
         // probe heuristic; even page = lightmap, odd page = light direction.)
         DeluxemapSplit split = DetectAndSplitDeluxemaps(rawLightmapPages, faces, entities, BspData.LightmapSize);
+
+        int side = BspData.LightmapSize;
+        if (externalPairs != null)
+        {
+            int last = faces.Select(f => f.LightmapIndex).DefaultIfEmpty(-1).Max();
+            if (rawLightmapPages.Length != 0 || last is < 0 or > 4094 ||
+                faces.Any(f => f.LightmapIndex >= 0 && (f.LightmapIndex & 1) != 0))
+                throw new InvalidDataException("Expected external paired -deluxe pages.");
+            int count = last / 2 + 1;
+            side = (int)Math.Sqrt(externalPairs.Length / (6 * count));
+            if (side is < 2 or > 4096 || !int.IsPow2(side) || 6L * count * side * side != externalPairs.Length)
+                throw new InvalidDataException($"Expected {count} square RGB8 lightmap and direction pairs.");
+            split = new(new byte[count][], new byte[count][], true);
+            int stride = 3 * side * side;
+            for (int i = 0; i < count; i++)
+            {
+                split.Lightmaps[i] = externalPairs.AsSpan(2 * i * stride, stride).ToArray();
+                split.Deluxemaps[i] = externalPairs.AsSpan((2 * i + 1) * stride, stride).ToArray();
+            }
+        }
 
         var embeddedEntities = entityTextOverride is null ? null : entities;
 
@@ -93,8 +208,15 @@ public static class BspReader
         {
             RawLump gl = lumps[(int)BspLump.LightGrid];
             if (gl.Length >= 8 && models.Length > 0)
+            {
+                // The grid belongs to the compiled geometry, even when gameplay
+                // overrides the entity lump. Catharsis stores a scaled grid.
+                var world = (embeddedEntities ?? entities).FirstOrDefault();
+                string? spacing = world?.GetValueOrDefault("gridsize") ?? world?.GetValueOrDefault("_gridsize");
                 lightGrid = LightGridData.Build(models[0].Mins, models[0].Maxs,
-                    data.Slice(gl.Offset, gl.Length).ToArray());
+                    data.Slice(gl.Offset, gl.Length).ToArray(),
+                    Vmap.VmapEntity.TryParseVector(spacing, out var cell) ? cell : null);
+            }
         }
 
         return new BspData
@@ -116,6 +238,8 @@ public static class BspReader
             Vertices = vertices,
             Triangles = triangles,
             Faces = faces,
+            LightmapWidth = side,
+            LightmapHeight = side,
             Lightmaps = split.Lightmaps,
             Deluxemaps = split.Deluxemaps,
             IsDeluxemapped = split.IsDeluxemapped,
@@ -177,6 +301,11 @@ public static class BspReader
     {
         int count = Count(l, PlaneSize, "planes");
         var outArr = new BspPlane[count];
+        if (count > 0 && BitConverter.IsLittleEndian && Unsafe.SizeOf<BspPlane>() == PlaneSize)
+        {
+            data.Slice(l.Offset, l.Length).CopyTo(MemoryMarshal.AsBytes<BspPlane>(outArr));
+            return outArr;
+        }
         for (int i = 0; i < count; i++)
         {
             int o = l.Offset + i * PlaneSize;
@@ -192,6 +321,21 @@ public static class BspReader
         int recSize = ig ? BrushSideIgSize : BrushSideSize;
         int count = Count(l, recSize, "brushsides");
         var outArr = new BspBrushSide[count];
+        if (count > 0 && BitConverter.IsLittleEndian)
+        {
+            if (ig && Unsafe.SizeOf<BspBrushSide>() == BrushSideIgSize)
+            {
+                data.Slice(l.Offset, l.Length).CopyTo(MemoryMarshal.AsBytes<BspBrushSide>(outArr));
+                return outArr;
+            }
+            if (!ig)
+            {
+                ReadOnlySpan<int> ints = MemoryMarshal.Cast<byte, int>(data.Slice(l.Offset, count * BrushSideSize));
+                for (int i = 0; i < count; i++)
+                    outArr[i] = new BspBrushSide(ints[i * 2], ints[i * 2 + 1], -1);
+                return outArr;
+            }
+        }
         for (int i = 0; i < count; i++)
         {
             int o = l.Offset + i * recSize;
@@ -207,6 +351,11 @@ public static class BspReader
     {
         int count = Count(l, BrushSize, "brushes");
         var outArr = new BspBrush[count];
+        if (count > 0 && BitConverter.IsLittleEndian && Unsafe.SizeOf<BspBrush>() == BrushSize)
+        {
+            data.Slice(l.Offset, l.Length).CopyTo(MemoryMarshal.AsBytes<BspBrush>(outArr));
+            return outArr;
+        }
         for (int i = 0; i < count; i++)
         {
             int o = l.Offset + i * BrushSize;
@@ -246,8 +395,15 @@ public static class BspReader
             int plane = BinaryUtil.ReadInt32(data, o);
             int child0 = BinaryUtil.ReadInt32(data, o + 4);
             int child1 = BinaryUtil.ReadInt32(data, o + 8);
-            // mins[3]/maxs[3] ints follow (o+12 .. o+35) — not needed for PVS descent.
-            outArr[i] = new BspNode(plane, child0, child1);
+            var mins = new Vector3(
+                BinaryUtil.ReadInt32(data, o + 12),
+                BinaryUtil.ReadInt32(data, o + 16),
+                BinaryUtil.ReadInt32(data, o + 20));
+            var maxs = new Vector3(
+                BinaryUtil.ReadInt32(data, o + 24),
+                BinaryUtil.ReadInt32(data, o + 28),
+                BinaryUtil.ReadInt32(data, o + 32));
+            outArr[i] = new BspNode(plane, child0, child1) { Mins = mins, Maxs = maxs, HasBounds = true };
         }
         return outArr;
     }
@@ -261,12 +417,24 @@ public static class BspReader
             int o = l.Offset + i * LeafSize;
             int cluster = BinaryUtil.ReadInt32(data, o);
             int area = BinaryUtil.ReadInt32(data, o + 4);
-            // mins[3]/maxs[3] ints at o+8 .. o+31 (skipped).
+            var mins = new Vector3(
+                BinaryUtil.ReadInt32(data, o + 8),
+                BinaryUtil.ReadInt32(data, o + 12),
+                BinaryUtil.ReadInt32(data, o + 16));
+            var maxs = new Vector3(
+                BinaryUtil.ReadInt32(data, o + 20),
+                BinaryUtil.ReadInt32(data, o + 24),
+                BinaryUtil.ReadInt32(data, o + 28));
             int firstLeafFace = BinaryUtil.ReadInt32(data, o + 32);
             int leafFaceCount = BinaryUtil.ReadInt32(data, o + 36);
             int firstLeafBrush = BinaryUtil.ReadInt32(data, o + 40);
             int leafBrushCount = BinaryUtil.ReadInt32(data, o + 44);
-            outArr[i] = new BspLeaf(cluster, area, firstLeafFace, leafFaceCount, firstLeafBrush, leafBrushCount);
+            outArr[i] = new BspLeaf(cluster, area, firstLeafFace, leafFaceCount, firstLeafBrush, leafBrushCount)
+            {
+                Mins = mins,
+                Maxs = maxs,
+                HasBounds = true,
+            };
         }
         return outArr;
     }
@@ -284,6 +452,11 @@ public static class BspReader
             return Array.Empty<int>();
         int n = l.Length / 4;
         var outArr = new int[n];
+        if (BitConverter.IsLittleEndian)
+        {
+            data.Slice(l.Offset, n * 4).CopyTo(MemoryMarshal.AsBytes<int>(outArr));
+            return outArr;
+        }
         for (int i = 0; i < n; i++)
             outArr[i] = BinaryUtil.ReadInt32(data, l.Offset + i * 4);
         return outArr;
@@ -314,6 +487,11 @@ public static class BspReader
     {
         int count = Count(l, VertexSize, "vertices");
         var outArr = new BspVertex[count];
+        if (count > 0 && BitConverter.IsLittleEndian && Unsafe.SizeOf<BspVertex>() == VertexSize)
+        {
+            data.Slice(l.Offset, l.Length).CopyTo(MemoryMarshal.AsBytes<BspVertex>(outArr));
+            return outArr;
+        }
         for (int i = 0; i < count; i++)
         {
             int o = l.Offset + i * VertexSize;
@@ -337,6 +515,14 @@ public static class BspReader
         if (vertexCount == 0)
             return Array.Empty<int>();
         var outArr = new int[n];
+        if (BitConverter.IsLittleEndian)
+        {
+            data.Slice(l.Offset, n * 4).CopyTo(MemoryMarshal.AsBytes<int>(outArr));
+            uint vCount = (uint)vertexCount;
+            for (int i = 0; i < n; i++)
+                if ((uint)outArr[i] >= vCount) outArr[i] = 0;
+            return outArr;
+        }
         for (int i = 0; i < n; i++)
         {
             int idx = BinaryUtil.ReadInt32(data, l.Offset + i * 4);

@@ -77,9 +77,6 @@ public sealed class Shotgun : Weapon
       + "The Shotgun damage drops off quickly as the range increases, so it is only useful for close combat "
       + "or sometimes medium range combat.";
 
-    /// <summary>QC IT_UNLIMITED_AMMO item bit (mirrors the local const used by WeaponFireGate/Vortex).</summary>
-    private const int ItUnlimitedAmmo = 1 << 0;
-
 
     public Shotgun()
     {
@@ -183,7 +180,7 @@ public sealed class Shotgun : Weapon
         // QC also auto-melees on an EMPTY primary press (shotgun.qc:343): a non-bot whose shells AND clip are
         // exhausted (and has no IT_UNLIMITED_AMMO) slaps instead of dry-firing. So the gate triggers on EITHER
         // a secondary press OR an out-of-ammo primary press.
-        bool unlimited = actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0;
+        bool unlimited = HasUnlimitedAmmo(actor);
         bool emptyPrimaryAutoMelee = fire == FireMode.Primary
             && actor is not Player { IsBot: true }
             && actor.GetResource(AmmoType) <= 0f
@@ -229,7 +226,7 @@ public sealed class Shotgun : Weapon
     private void Attack(Entity actor, WeaponSlot slot)
     {
         // W_DecreaseAmmo(thiswep, actor, ammo)
-        actor.TakeResource(AmmoType, Primary.Ammo);
+        TakeReserveAmmo(actor, Primary.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out Vector3 right, out Vector3 up);
         // fired credit: damage * bullets — the whole volley's potential (QC shotgun.qc:19-20).
@@ -257,7 +254,7 @@ public sealed class Shotgun : Weapon
         }
 
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/shotgun_fire.wav");
-        EffectEmitter.Emit("SHOTGUN_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
 
         // Casing eject — QC W_Shotgun_Attack (shotgun.qc:78-83): SpawnCasing when g_casings>=1 (the shotgun
         // shell gate; default 2). The shared seam applies the per-casingtype gate (Shell => >=1) and the QC
@@ -271,7 +268,7 @@ public sealed class Shotgun : Weapon
     // force-switches to the best weapon if dry, fires a second blast, then schedules Frame2.
     private void Attack3Frame1(Entity actor, WeaponSlot slot)
     {
-        bool unlimited = actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0;
+        bool unlimited = HasUnlimitedAmmo(actor);
         // QC wr_checkammo2 on secondary==2: pool OR clip >= primary_ammo.
         if (!CheckAmmoSecondary(actor) && !unlimited)
         {
@@ -297,7 +294,7 @@ public sealed class Shotgun : Weapon
     // QC passes is_primary=true to trick the last shot into playing the full reload sound.
     private void Attack3Frame2(Entity actor, WeaponSlot slot)
     {
-        bool unlimited = actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0;
+        bool unlimited = HasUnlimitedAmmo(actor);
         if (!CheckAmmoSecondary(actor) && !unlimited)
         {
             SwitchToOtherWeapon(actor, slot);
@@ -404,9 +401,11 @@ public sealed class Shotgun : Weapon
                 float swingFactor = (1f - (i / Secondary.MeleeTraces)) * 2f - 1f;
                 Vector3 targPos = eye + meleePath * swingFactor + forward * Secondary.MeleeRange;
 
-                TraceResult tr = Api.Trace.Trace(eye, Vector3.Zero, Vector3.Zero, targPos, MoveFilter.Normal, actor);
+                WarpzoneTraceResult wzr = Api.Trace.TraceLineWarpzone(eye, targPos, MoveFilter.Normal, actor);
+                TraceResult tr = wzr.Trace;
+                Vector3 wooshDir = wzr.ZonesCrossed > 0 ? wzr.Transform.TransformDirection(meleePath) : meleePath;
                 // QC Send_Effect(EFFECT_SHOTGUN_WOOSH, trace_endpos, -melee_path, 1) per swing trace.
-                WeaponFiring.MeleeWoosh(actor, tr.EndPos, -meleePath, "SHOTGUN_WOOSH", swingSound: null);
+                WeaponFiring.MeleeWoosh(actor, tr.EndPos, -wooshDir, "SHOTGUN_WOOSH", swingSound: null);
 
                 Entity? victim = tr.Ent;
                 if (tr.Fraction < 1f && victim is not null && victim.TakeDamage != DamageMode.No
@@ -420,8 +419,10 @@ public sealed class Shotgun : Weapon
                     if (!isPlayer && Secondary.MeleeNonplayerDamage == 0f) continue; // QC nonplayer gate
                     float swingDamage = baseDmg * MathF.Min(1f, swingFactor + 1f);
 
-                    Vector3 force = forward * Secondary.Force;
-                    Combat.Damage(victim, actor, actor, swingDamage, slapDeathType, eye, force);
+                    Vector3 hitEye = wzr.ZonesCrossed > 0 ? wzr.Transform.TransformPoint(eye) : eye;
+                    Vector3 force = (wzr.ZonesCrossed > 0 ? wzr.Transform.TransformDirection(forward) : forward)
+                        * Secondary.Force;
+                    Combat.Damage(victim, actor, actor, swingDamage, slapDeathType, hitEye, force);
 
                     if (Secondary.MeleeMultihit != 0f)
                     {

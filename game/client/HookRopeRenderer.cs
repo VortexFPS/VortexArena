@@ -74,7 +74,9 @@ public sealed partial class HookRopeRenderer : Node3D
     private readonly Dictionary<string, Texture2D?> _textures = new(StringComparer.Ordinal);
     private float _rescanIn;
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         if (Api.Services is null || Lines is null)
             return;

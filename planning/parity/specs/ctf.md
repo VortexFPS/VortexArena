@@ -20,7 +20,7 @@ one-flag CTF (`g_ctf_oneflag`) uses a single neutral carriable flag and team bas
 - Model `g_ctf_flag_<team>_model` (default `models/ctf/flags.md3`), skin `g_ctf_flag_<team>_skin` (red0/blue1/yellow2/pink3/neutral4).
 - Scale `FLAG_SCALE = 0.5625`; bbox `vrint(CTF_FLAG.m_mins*scale)` → `-30 -30 -32 / 30 30 38` (from m_mins `-53 -53 -57`, m_maxs `53 53 68`).
 - `EF_LOWPRECISION`; optional `EF_FULLBRIGHT` (`g_ctf_fullbrightflags` 0), glow trail (`g_ctf_flag_glowtrails` 1, glow_size 25, per-team glow_color), dynamic team light (`g_ctf_dynamiclights` 0).
-- Placement: `spawnflags&1`/noalign → fixed; else `DropToFloor`. `dropped_origin`(=spawnorigin) recorded.
+- Placement starts 32 units above the map origin. Flags with `spawnflags & 1` or `noalign` stay there. Other flags settle via `DropToFloor` before the game saves their return position.
 - `ctf_DelayedFlagSetup`: bot waypoint, flag-base waypointsprite (`g_ctf_flag_waypoint` 1), and a `ctf_CaptureShield` entity at the flag.
 - Think every `FLAG_THINKRATE = 0.2`s; touch via `ctf_FlagTouch` → `Flag.giveTo`.
 
@@ -90,7 +90,7 @@ Columns: caps / captime(lower,time) / pickups / fckills / returns / drops(lower)
 ## Port mapping
 | Base feature | Port symbol | Notes |
 |---|---|---|
-| `ctf_FlagSetup` / spawnfuncs | `Ctf.SpawnFlag` / `SpawnNeutralFlag` (via `GameWorld` objective sink) | model+skin+EF_FULLBRIGHT set; no glow-trail/dynamiclight, no DropToFloor |
+| `ctf_FlagSetup` / spawnfuncs | `Ctf.SpawnFlag` / `DropFlagToFloor` after the map spawns | Mapper scale controls model and pickup bounds. The flag, return point and shield share the settled position. |
 | `Flag.giveTo` touch dispatch | `Ctf.FlagTouch` / `FlagTouchEntity` (entity `Solid.Trigger`, fired by `TriggerTouch`) | live (pickup/capture/return on touch) |
 | `ctf_Handle_Pickup` | `Ctf.Pickup` | base pickup live; dropped-pickup interpolated score NOT ported (uses pickup_base only) |
 | `ctf_Handle_Capture` | `Ctf.Capture` | caps + score + captime live; capture-assist, capeffect, record DB/leaderboard NOT ported |
@@ -134,7 +134,7 @@ and would bite only if the cfg is not exec'd — flagged as a values risk, not a
 - **No dropped-pickup interpolated score** (early/late), **no dropped-capture-radius auto-cap**, **no float-in-water**,
   **no return-dropped-radius**, **no flag-damage/needkill return**, **no speedrun**, **no physical capture-shield push**.
 - **Flag presentation static:** the in-world flag model does not wave/bob/rotate (no md3 frame animation), no glow trail,
-  no dynamic light, no DropToFloor settle.
+  no dynamic light.
 
 **Liveness summary:** core capture loop = live; throw/pass + disconnect-drop + stalemate + mod-icon HUD = dead/missing.
 

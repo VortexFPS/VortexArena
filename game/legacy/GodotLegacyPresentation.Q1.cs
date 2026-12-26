@@ -134,6 +134,7 @@ public sealed partial class GodotLegacyPresentation
         MapLoader.ApplyFog(env, shared);
         ApplyDisplayBuffer(env, levelHasLightGrid: true);
         if (_sun is not null) _sun.Visible = false;
+        Client.Particles.ParticleFog.Apply(env);
         _environment.Environment = env;
     }
 

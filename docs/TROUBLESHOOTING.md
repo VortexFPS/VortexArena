@@ -1,81 +1,51 @@
-# Movement / networking troubleshooting
+# Movement & Networking Troubleshooting
 
-Practical guide to the client-side movement-prediction + netcode knobs, the defensive behaviours behind them, and
-how to diagnose a regression. For the live pipeline tracer (`net_input_trace`) and its failure signatures, see
-**NET-DEBUGGING.md**. For frame hitches / FPS problems (the frame profiler, hitch classes, capture + report
-tooling), see **PERF-DEBUGGING.md**. Deep design notes live in the `camera-drift-render-smoothing` project memory.
+Practical reference for Vortex Arena's client prediction, reconciliation, send-rate cvars, and known movement/networking failure modes.
 
-## The model in one paragraph
+- For live packet-pipeline tracing (`net_input_trace`), see **[NET-DEBUGGING.md](NET-DEBUGGING.md)**.
+- For frame hitches and FPS drops, see **[PERF-DEBUGGING.md](PERF-DEBUGGING.md)**.
 
-The server runs a fixed **1/72 s** authoritative tick. The local player is **predicted** client-side and
-**reconciled** against the server's snapshots; remote players are **interpolated**. By default
-(`cl_movement_perframe 1`, "Path A") the local player is predicted **once per render frame at the real frame dt**
-(Xonotic Base's `Movetype_Physics_NoMatchTicrate`), so the camera is smooth at any fps. The physics is
-frametime-independent (half-step gravity → dt-invariant jump apex; fps-independent strafe speed), so variable dt is
-safe.
+---
 
-**Send rate (DP model).** Prediction + local feedback run every render frame, but datagrams to the server are
-*rate-capped* to `cl_netfps` (72/s) so a high-fps client doesn't flood the link — **except** that
-`cl_netimmediatebuttons` sends fire/jump/weapon-switch the instant they happen (bypassing the cap), so input that
-matters for feel is low-latency while steady movement stays bounded. This mirrors Darkplaces. (On the listen server
-the redundant tail + the immediate path mean the server effectively sees every command regardless.)
+## How Movement & Prediction Work
 
-## Movement / net cvars
+The authoritative server steps at a fixed **72 Hz** (`1/72 s`). The local player is **predicted** on the client and **reconciled** against authoritative server snapshots, while remote players are **interpolated**.
 
-| cvar | default | what it does |
+- **Per-render-frame prediction (`cl_movement_perframe 1`):** By default, local movement predicts once per render frame using the real frame `dt` (matching Xonotic's `Movetype_Physics_NoMatchTicrate`) so camera motion stays smooth at any frame rate. Because movement math is frametime-invariant (half-step gravity and fps-independent strafe acceleration), variable `dt` remains consistent with the server.
+- **Send-rate pacing (`cl_netfps` + `cl_netimmediatebuttons`):** Input datagrams to the server are capped at `cl_netfps` (default `72/s`) so high-FPS clients do not flood the network. Pressing or releasing action buttons (fire, jump, crouch, weapon impulse) bypasses that cap when `cl_netimmediatebuttons 1` is active so combat inputs arrive with minimal delay.
+
+When investigating rubberbanding, jitter, or unresponsive controls, **measure first**: turn on `set net_input_trace 1`, reproduce the issue, and inspect the `[nettrace]` line ([NET-DEBUGGING.md](NET-DEBUGGING.md)).
+
+---
+
+## Movement & Netcode Cvars
+
+| Cvar | Default | Effect |
 |---|---|---|
-| `cl_movement_perframe` | `1` | `1` = Path A (per-render-frame variable-dt prediction, smooth). `0` = legacy fixed-tick (drain in 1/72 quanta + snap-to-latest) — an A/B fallback. |
-| `cl_movement_hitch_hold` | `1` | Post-hitch stall-aware reconcile (Fix B — see below). `0` = always snap. |
-| `cl_netclock_smooth` | `1` | `1` = free-run the render clock and gently creep it toward server time (Base `cl_nettimesyncboundmode`). `0` = hard-rebase each snapshot (jolts the camera/decay timeline). |
-| `cl_movement_send_all` | `0` | `0` = Base-faithful gated send (datagrams at `cl_netfps` with bounded redundancy). `1` = send every predicted frame (server replays the identical sequence → reconcile ~0; more bandwidth). |
-| `cl_netfps` | `72` | Input datagram send **rate** cap (DP-faithful). The client still *predicts* every render frame; this only limits how often it *transmits*. |
-| `cl_netimmediatebuttons` | `1` | Send a command **immediately** (bypassing the `cl_netfps` cap) when it has an impulse or a button change (fire/jump/crouch press/release), so those reach the server with minimal latency at high fps. `0` = rate-limit everything. |
-| `cl_movement_smoothing_faithful` | `1` | `1` = Base `CSQCPlayer_ApplySmoothing` (stair glide + view-height blend, error-comp OFF → corrections snap). `0` = the port's adaptive smoothing. |
-| `cl_movement_errorcompensation` | `0` | Prediction-error view smoothing strength (Base default 0 = snap). Only on the port smoothing path. |
-| `cl_smoothviewheight` | `0.05` | Eye-height blend time on crouch/stand (s). |
-| `cl_movement_subtic_extrapolate` | `1` | Sub-tic eye extrapolation (mostly legacy-path relevant; inert under Path A, where the predicted origin already lands at exact render time). |
-| `net_input_trace` | `0` | **Diagnostic** — logs the input→movement pipeline (see NET-DEBUGGING.md). |
+| `cl_movement_perframe` | `1` | `1` = per-render-frame variable-`dt` prediction (smooth). `0` = legacy fixed 1/72 s drain + snap fallback for A/B testing. |
+| `cl_movement_hitch_hold` | `1` | Temporarily holds prediction across moderate post-hitch corrections (see below). `0` = always snap immediately. |
+| `cl_netclock_smooth` | `1` | `1` = smoothly drifts render clock toward server time. `0` = hard-rebases on every snapshot (can jolt camera decay). |
+| `cl_movement_send_all` | `0` | `0` = rate-limited sends at `cl_netfps` with redundant tail. `1` = send every predicted frame (higher bandwidth, near-zero reconcile drift). |
+| `cl_netfps` | `72` | Maximum input datagrams sent per second (prediction still runs every render frame). |
+| `cl_netimmediatebuttons` | `1` | Immediately transmit commands carrying button or impulse changes, bypassing `cl_netfps`. |
+| `cl_movement_smoothing_faithful` | `1` | `1` = DarkPlaces-faithful stair glide and eye-height blend with snapping error correction. `0` = adaptive smoothing. |
+| `cl_movement_errorcompensation` | `0` | Error-compensation smoothing strength (only active when `cl_movement_smoothing_faithful 0`). |
+| `cl_smoothviewheight` | `0.05` | Crouch/stand eye-height blend duration in seconds. |
+| `cl_movement_subtic_extrapolate` | `1` | Sub-tick eye extrapolation (used on the fixed-tick fallback path; inert under `cl_movement_perframe 1`). |
+| `net_input_trace` | `0` | Enables live pipeline diagnostics (`[nettrace]` every ~0.25 s; see [NET-DEBUGGING.md](NET-DEBUGGING.md)). |
 
-When chasing a movement feel issue, the first move is almost always `set net_input_trace 1`, reproduce, and read
-the `[nettrace]` line — *measure*, don't theorise (that's what finally cracked the spawn-stutter below).
+---
 
-## Fix B — post-hitch stall-aware reconcile (`cl_movement_hitch_hold`)
+## Post-Hitch Stall-Aware Reconcile (`cl_movement_hitch_hold`)
 
-**Why it exists.** While diagnosing the catharsis "first ~5 s rubberbands me to spawn" bug we hypothesised that a
-shared-thread *frame hitch* (GC, heavy asset streaming) could leave the listen server transiently behind — it
-hasn't simulated the queued input yet — so a snapshot's authoritative origin sits behind the client's prediction,
-and snapping to it teleports the camera backward even though the prediction is the correct future the server is
-about to reproduce.
+If a client or listen server experiences a frame hitch (`dt > 50 ms`) from GC or asset streaming, an incoming snapshot can briefly lag behind the client's already-queued input. Rather than snapping the camera backward and immediately jumping forward again, `ClientNet.HandleSnapshot` holds a moderate origin correction (between the 32 u snap threshold and a 250 u real teleport) for at most **8 snapshots**, releasing as soon as the server catches up or a genuine teleport occurs.
 
-**What it does.** When the previous render frame was a hitch (`dt > 0.05 s`), the reconciler treats a *moderate*
-origin correction (between the 32 u teleport-snap threshold and a genuine 250 u teleport) as a transient stall: it
-**holds** the prediction — keeps the old authoritative baseline and keeps predicting forward — instead of snapping.
-It's bounded to 8 held snapshots, releasing the moment the server catches up (error drops back under the snap
-threshold) or the player teleports for real. Implementation: `ClientNet.HandleSnapshot` (`RecentHitch` /
-`_hitchHoldActive`), armed from `NetGame._Process`.
+**Trade-off:** If a genuine prediction desync occurs right after a frame hitch, this guard can delay the corrective snap by ~0.1 s. Set `cl_movement_hitch_hold 0` when debugging post-hitch corrections to confirm whether it is masking a real desync.
 
-**Honest caveat — it was NOT the cause of the observed bug.** The actual spawn-stutter was ENet's unreliable
-packet throttle (see below); Fix B guards a stall we never directly observed. It's kept as defense-in-depth (real
-GC/asset hitches do happen mid-match), but it is **toggleable** for exactly this reason: `set cl_movement_hitch_hold 0`.
+---
 
-**Risks of keeping it on.** It can *mask* a genuine prediction desync for up to 8 snapshots if that desync happens
-to land right after a frame hitch (the hold delays the corrective snap by ~0.1 s). It is bounded so it cannot strand
-the client predicting forever, and it only engages after a >50 ms frame — but if you ever see a delayed/soft
-correction specifically after a hitch, try `cl_movement_hitch_hold 0` to rule it out.
+## Resolved Historical Issues
 
-**Related — Fix A (pre-match freeze prediction).** The client mirrors the server's pre-match `canMove=false` freeze
-so it predicts no movement during the start countdown (Base's `PM_Main game_starttime` gate), instead of predicting
-forward and snapping back. It's correct/Base-faithful but currently **dormant**: the port leaves `GameStartTime`/the
-countdown at 0, so the freeze never actually fires — it'll matter only if/when the pre-match countdown is wired up.
-Regression test: `MovementTimingTests.PreMatchFreeze_*`.
-
-## Known-issue history
-
-- **Spawn-stutter / rubberband-to-spawn (catharsis, first ~5 s) — FIXED.** Root cause: ENet's per-peer **unreliable
-  packet throttle** starts pinned near 0 and only recovers at its 5 s recalc interval
-  (`ENET_PEER_PACKET_THROTTLE_INTERVAL`), silently dropping ~94 % of input datagrams on a fresh connection. Fixed by
-  reconfiguring each peer's throttle on connect (`NetTransport.HookSignals` → `ThrottleConfigure(100 ms, 32, 4)`).
-  Confirmed via `net_input_trace` (`throttle 0→32` exactly when input started flowing). If input feels dropped/laggy
-  for the first few seconds of *any* connection, check the `enet throttle` column first.
-- **Bunnyhop "lurch" / inconsistent hop timing — FIXED** by Path A (`cl_movement_perframe 1`): the local player was
-  fixed-tick + snap-to-latest, which aliased against non-72-multiple fps. Path A predicts at the real frame dt.
+- **First-5-seconds rubberbanding to spawn (fixed):** ENet's per-peer unreliable packet throttle starts near zero and only recovers on a 5-second interval, silently dropping ~94% of early input packets. Fixed in `NetTransport.HookSignals` via `ThrottleConfigure(100 ms, 32, 4)`. If input feels dropped right after connecting, check the `enet throttle` column in `net_input_trace`.
+- **Inconsistent bunnyhop / lurch timing (fixed):** Fixed-tick prediction aliased against non-72-multiple monitor refresh rates. Resolved by per-render-frame prediction (`cl_movement_perframe 1`).
+- **Pre-match countdown freeze prediction (implemented):** Client prediction mirrors the server's pre-match `canMove=false` gate (`MovementTimingTests.PreMatchFreeze_*`), preventing forward-and-snap jitter whenever a pre-match countdown is active.

@@ -128,8 +128,7 @@ public sealed class OkShotgun : Weapon
         }
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/shotgun_fire.wav");
 
-        // W_MuzzleFlash inside W_Shotgun_Attack — EFFECT_SHOTGUN_MUZZLEFLASH (matching the base Shotgun port).
-        EffectEmitter.Emit("SHOTGUN_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        // okshotgun.qh leaves both muzzle attributes unset even though it shares W_Shotgun_Attack.
         // Casing eject — W_Shotgun_Attack SpawnCasing (shotgun shell, type 1) when g_casings >= 1 (gate inside).
         WeaponFiring.EjectCasing(actor, shot.Origin, WeaponFiring.CasingType.Shell);
     }

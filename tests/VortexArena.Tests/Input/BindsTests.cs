@@ -396,6 +396,34 @@ public class BindsTests
     }
 
     [Fact]
+    public void Shift_Flies_Down_Alone_But_Not_As_Part_Of_An_Editor_Shortcut()
+    {
+        var guard = new BindTable.ShiftFlyGuard();
+        double now = 100;
+        bool Shortcut(bool shift, bool ctrl = false, bool click = false, bool cursor = false)
+            => guard.Sample(shift, ctrl, click, cursor, now += .01);
+
+        BindTable.Bind("SHIFT", "+crouch");
+        Assert.False(Shortcut(shift: true));
+        Assert.True(Shortcut(shift: true, click: true));
+        Assert.True(Shortcut(shift: true));     // between two Shift+clicks
+        Assert.False(Shortcut(shift: false));
+        Assert.False(Shortcut(shift: true));    // pressed anew: flies again
+        Assert.True(Shortcut(shift: true, ctrl: true));
+        Assert.False(Shortcut(shift: false));
+
+        // With the cursor free a click may be about to follow, so Shift flies only once it has been held a moment.
+        Assert.True(Shortcut(shift: true, cursor: true));
+        now += BindTable.ShiftFlyGuard.Wait;
+        Assert.False(Shortcut(shift: true, cursor: true));
+        Assert.True(Shortcut(shift: true, click: true, cursor: true));
+
+        // With crouch on another key, Shift has nothing to do with flying.
+        BindTable.Bind("SHIFT", "+zoom");
+        Assert.False(Shortcut(shift: true, ctrl: true, click: true, cursor: true));
+    }
+
+    [Fact]
     public void TapLatch_Reports_A_Held_Button_Every_Move()
     {
         var latch = new BindTable.TapLatch();

@@ -15,7 +15,7 @@ namespace VortexArena.Game.Menu;
 /// closes and the match resumes. The gameplay commands reach the live match through
 /// <see cref="MenuCommand.SendGameCommand"/> (wired in <see cref="Shell"/>).
 /// </summary>
-public partial class PauseMenu : MenuScreen, IQcDialog
+public partial class PauseMenu : MenuScreen, IQcDialog, IPauseMenu
 {
     public string QcTitle => Localization.Tr("Game menu");
     public float QcIntendedWidth => 0.3f;
@@ -63,7 +63,13 @@ public partial class PauseMenu : MenuScreen, IQcDialog
         me.TR();
             me.TD(1, 1, Qc.Button("Quit", () => MenuCommand.Run("menu_showquitdialog"), tint: new Color(1, 0, 0)));
 
-        SetProcess(true);
+        SetProcess(IsVisibleInTree());
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationVisibilityChanged)
+            SetProcess(IsVisibleInTree());
     }
 
     public override void _Process(double delta)
@@ -92,6 +98,9 @@ public partial class PauseMenu : MenuScreen, IQcDialog
     }
 }
 
+/// <summary>The menu Escape opens over a match, in either style: backing out of it resumes the match.</summary>
+public interface IPauseMenu { }
+
 /// <summary>
 /// The Leave-match button — a faithful C# port of <c>XonoticLeaveMatchButton</c> (leavematchbutton.qc). Its
 /// disabled state and label track the match status every frame (QC <c>draw</c>): disabled when not in a match
@@ -110,6 +119,13 @@ public partial class LeaveMatchButton : Button
         CustomMinimumSize = new Vector2(0, 34);
         SizeFlagsHorizontal = SizeFlags.ExpandFill;
         Pressed += () => _onLeave();
+        SetProcess(false);
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationVisibilityChanged)
+            SetProcess(IsVisibleInTree());
     }
 
     public override void _Process(double delta)

@@ -207,7 +207,7 @@ public sealed class Hlac : Weapon
     // W_HLAC_Attack — one rapid bolt; spread grows with the held-fire counter. hlac.qc
     private void Attack(Entity actor, WeaponSlot slot, WeaponSlotState st)
     {
-        actor.TakeResource(AmmoType, Primary.Ammo);
+        TakeReserveAmmo(actor, Primary.Ammo);
 
         // spread = spread_min + spread_add*misc_bulletcounter, capped at spread_max.
         float spread = MathF.Min(Primary.SpreadMin + Primary.SpreadAdd * st.MiscBulletCounter, Primary.SpreadMax);
@@ -229,7 +229,7 @@ public sealed class Hlac : Weapon
     // W_HLAC_Attack2 — fire a burst of `shots` randomly-scattered bolts at once. hlac.qc
     private void Attack2(Entity actor, WeaponSlot slot)
     {
-        actor.TakeResource(AmmoType, Secondary.Ammo);
+        TakeReserveAmmo(actor, Secondary.Ammo);
 
         // spread = WEP_CVAR_SEC(spread); QC hlac.qc:79-80 — if (IS_DUCKED && IS_ONGROUND) spread *=
         // spread_crouchmod, before the per-bolt projectile loop (the gate is actor-state, not per-bolt).

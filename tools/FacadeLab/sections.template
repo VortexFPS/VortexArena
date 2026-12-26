@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vortex Arena · The stair study</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#102025;color:#ebedeb;font:16px/1.5 system-ui}
+main{width:min(1490px,95vw);margin:2vh auto}
+small{font:600 13px/1.5 monospace;letter-spacing:.11em;color:#75d3ca}
+h1{font:normal clamp(28px,4vw,40px) Georgia;color:#ffe8c9;margin:4px 0 0}
+p,summary{margin:5px 0 15px;color:#c2d0d1}
+header,footer,nav{display:flex;gap:6px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+header{border-top:1px solid #405055;padding:9px 0}
+button,select{font:inherit;border-radius:5px;padding:7px 11px;color:#e6eeee;border:1px solid #46575f;background:#23343a;cursor:pointer}
+button[aria-pressed=true]{background:#8ae0ca;color:#102025;border-color:transparent}
+button:hover,select:hover{border-color:#8ae0ca}
+#stage{margin:9px 0;position:relative}
+img{width:100%;aspect-ratio:16/9;display:block;min-width:0}
+.pair{display:grid;gap:6px;grid-template-columns:1fr 1fr}
+.wipe{max-width:1180px;margin:auto!important}
+.wipe img+img{position:absolute;inset:0;clip-path:inset(0 0 0 var(--cut))}
+.wipe:after{content:"";position:absolute;top:0;bottom:0;left:var(--cut);width:2px;background:white}
+input{width:min(96%,740px);accent-color:#8ae0ca;cursor:ew-resize}
+footer{justify-content:center;gap:18px;margin:6px 0 15px}
+#camera{font:14px/1.5 monospace;color:#8ae0ca}
+summary{cursor:pointer}
+@media(max-width:740px){.pair{grid-template-columns:100%}select{max-width:49%;font-size:14px}button{font-size:14px}}
+</style>
+<main>
+<small>VORTEX ARENA &nbsp; / &nbsp; FACADE LAB &nbsp; / &nbsp; SEED 47</small>
+<h1>Following the climb</h1>
+<p>Godot 4.6 · 1280 × 720 · Static geometry study with shared lighting and study materials. No gameplay or production shading.</p>
+<header><nav id="maps"></nav><nav id="views"></nav></header>
+<nav><select id="a" aria-label="First view"></select><select id="b" aria-label="Second view"></select></nav>
+<div id="stage" class="pair"><img id="first" alt=""><img id="second" alt=""></div>
+<footer><button id="mode">Compare with a slider</button><input type="range" id="slide" aria-label="Divider" value="50" hidden></footer>
+<p id="camera"></p><p id="caption"></p>
+<details><summary>How to read these images</summary>
+<p>The control uses the solved kit from f73636d4. The earlier prototype keeps most pieces and changes wall ornament. The new studies rebuild the render surface and paving in isolation. They omit the rest of the decoration kit. Use the comparisons to judge geometry and scale.</p>
+<p>In Final Rage the hand study places the supports around the staircase by eye. Other walls use the same rules as the stone study. The industrial treatment uses larger plates on the same wall structure. All cameras use 76° vertical field of view. Images are compressed for this gallery.</p></details>
+</main>
+<script>
+const study=__DATA__;
+const maps={finalrage:'Final Rage',fuse:'Fuse',runningman:'Runningman',catharsis:'Catharsis'};
+const arms={baseline:'Baseline · f73636d4',previous:'Earlier grammar',hand:'Hand study',stone:'Recess + stone',metal:'Recess + industrial'};
+const notes={finalrage:'Trace the lower brass line across the two changes of slope. The crown follows the ceiling. Compare the hand study for a deeper recess and wider spacing between supports.',fuse:'The flight borders open space on one side. Follow the wall on the other side, where the original surface extends behind the stairs.',runningman:'Open risers remain open. The wall trim climbs on both sides. Watch where the height of the wall changes at the far end.',catharsis:'The survey flight already has openings and modelled edges. The rule leaves the treads alone. The room camera is obstructed in the source geometry.'};
+const context={
+  landing:'Look along the near wall. The toe turns up the incline while the head stays level. Switch between the hand study and the automatic version to compare the spacing of the two nearest supports.',
+  descent:'From above, compare the staggered stone joints with the wider industrial plates at the turn. The wall trim follows the landing.',
+  room:'Check how often identical wall fields repeat. The study omits the ceiling kit and production floor borders.',
+  door:'Follow the floor joints into the passage. Look for bare returns where the supported wall height changes.',
+  corner:'The short-range view exposes stops at seams and corners. The rule only carries profiles across continuous elevations.'
+};
+const $=id=>document.getElementById(id);
+let map='finalrage',kind='stairs';
+function buttons(id,labels,current,action){
+  $(id).replaceChildren();
+  for(const [key,label] of Object.entries(labels)){
+    const x=document.createElement('button');x.textContent=label;x.setAttribute('aria-pressed',key===current);
+    x.onclick=()=>{action(key);draw()};$(id).append(x)
+  }
+}
+for(const id of ['a','b']){
+  for(const [value,title] of Object.entries(arms))$(id).add(new Option(title,value));
+  $(id).onchange=draw;
+}
+$('a').value='previous';$('b').value='stone';
+function draw(){
+  const m=study[map];
+  if(!m.views[kind])kind='stairs';
+  buttons('maps',maps,map,k=>map=k);
+  buttons('views',Object.fromEntries(Object.keys(m.views).map(k=>[k,k[0].toUpperCase()+k.slice(1)])),kind,k=>kind=k);
+  for(const [id,index,fallback] of [['a','first','baseline'],['b','second','stone']]){
+    const select=$(id);
+    for(const o of select.options)o.disabled=!m.views[kind][o.value];
+    if(!m.views[kind][select.value])select.value=fallback;
+    $(index).src=m.views[kind][select.value];
+    $(index).alt=maps[map]+' · '+kind+' · '+arms[select.value];
+  }
+  const xyz=p=>p.map(v=>v.toFixed(1)).join(', ');
+  const [eye,target]=m.keys[kind];
+  $('camera').textContent=maps[map]+'  /  '+kind+'     ('+xyz(eye)+')  →  ('+xyz(target)+')';
+  $('caption').textContent=(kind==='stairs'||(map==='catharsis'&&kind==='room'))?notes[map]:context[kind];
+}
+$('slide').oninput=()=>$('stage').style.setProperty('--cut',$('slide').value+'%');
+$('mode').onclick=()=>{
+  const wipe=$('stage').className==='pair';
+  $('stage').className=wipe?'wipe':'pair';$('slide').hidden=!wipe;$('slide').oninput();
+  $('mode').textContent=wipe?'Show side by side':'Compare with a slider';
+};
+draw();
+</script>
+</html>

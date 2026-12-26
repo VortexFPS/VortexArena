@@ -12,7 +12,7 @@ namespace VortexArena.Formats.Bsp;
 /// look dull": everything was lit by one global sun + a flat ambient).
 ///
 /// Grid layout (ioquake3 <c>R_SetupEntityLightingGrid</c> / DP <c>Mod_Q3BSP_LoadLightGrid</c>):
-/// cell size 64×64×128 (the q3map default; worldspawn "gridsize" can override, unused by stock Xonotic maps),
+/// cell size 64×64×128 by default, overridden by the embedded worldspawn gridsize,
 /// origin/counts derived from the world model's bounds:
 /// <c>origin[i] = size[i]*ceil(mins[i]/size[i])</c>, <c>count[i] = (size[i]*floor(maxs[i]/size[i]) −
 /// origin[i])/size[i] + 1</c>, cells ordered x-fastest then y then z.
@@ -78,24 +78,31 @@ public sealed class LightGridData
     /// and disables the grid on a mismatch — a mismatched grid samples garbage). Returns null when the lump
     /// is empty or inconsistent.
     /// </summary>
-    public static LightGridData? Build(Vector3 worldMins, Vector3 worldMaxs, byte[] lump)
+    public static LightGridData? Build(Vector3 worldMins, Vector3 worldMaxs, byte[] lump,
+        Vector3? cellSize = null)
     {
-        if (lump.Length < 8)
-            return null;
-        var size = new Vector3(64f, 64f, 128f);
-        var origin = new Vector3(
-            size.X * MathF.Ceiling(worldMins.X / size.X),
-            size.Y * MathF.Ceiling(worldMins.Y / size.Y),
-            size.Z * MathF.Ceiling(worldMins.Z / size.Z));
-        int nx = (int)((size.X * MathF.Floor(worldMaxs.X / size.X) - origin.X) / size.X) + 1;
-        int ny = (int)((size.Y * MathF.Floor(worldMaxs.Y / size.Y) - origin.Y) / size.Y) + 1;
-        int nz = (int)((size.Z * MathF.Floor(worldMaxs.Z / size.Z) - origin.Z) / size.Z) + 1;
-        if (nx <= 0 || ny <= 0 || nz <= 0)
-            return null;
-        long expected = (long)nx * ny * nz * 8;
-        if (expected != lump.Length)
-            return null; // dims don't match the data (unusual gridsize?) — disable rather than sample garbage
-        return new LightGridData(origin, size, nx, ny, nz, lump);
+        var size = cellSize ?? new Vector3(64, 64, 128);
+        if (lump.Length < 8 || lump.Length % 8 != 0 || !float.IsFinite(size.X + size.Y + size.Z) ||
+            size.X <= 0 || size.Y <= 0 || size.Z <= 0) return null;
+
+        // q3map2 -scale rounds bounds and spacing separately. Only relax by
+        // one representable float if the exact calculation disagrees with the lump.
+        Vector3 lo = worldMins / size, hi = worldMaxs / size;
+        return Layout(false) ?? Layout(true);
+
+        LightGridData? Layout(bool relax)
+        {
+            static float Low(float v, bool expand) => MathF.Ceiling(expand ? MathF.BitDecrement(v) : v);
+            static float High(float v, bool expand) => MathF.Floor(expand ? MathF.BitIncrement(v) : v);
+            Vector3 first = new(Low(lo.X, relax), Low(lo.Y, relax), Low(lo.Z, relax));
+            int nx = (int)(High(hi.X, relax) - first.X + 1);
+            int ny = (int)(High(hi.Y, relax) - first.Y + 1);
+            int nz = (int)(High(hi.Z, relax) - first.Z + 1);
+            int cells = lump.Length / 8;
+            if (nx <= 0 || ny <= 0 || nz <= 0 || (long)nx * ny > cells ||
+                (long)nx * ny * nz != cells) return null;
+            return new LightGridData(first * size, size, nx, ny, nz, lump);
+        }
     }
 
     /// <summary>
@@ -110,9 +117,11 @@ public sealed class LightGridData
         float gx = (pos.X - Origin.X) / CellSize.X;
         float gy = (pos.Y - Origin.Y) / CellSize.Y;
         float gz = (pos.Z - Origin.Z) / CellSize.Z;
-        gx = Math.Clamp(gx, 0f, Nx - 1.0001f);
-        gy = Math.Clamp(gy, 0f, Ny - 1.0001f);
-        gz = Math.Clamp(gz, 0f, Nz - 1.0001f);
+        // The corner loop checks bounds. Sample the final probe exactly and
+        // allow sealed scenes whose grid has only a single layer on an axis.
+        gx = Math.Clamp(gx, 0f, Nx - 1f);
+        gy = Math.Clamp(gy, 0f, Ny - 1f);
+        gz = Math.Clamp(gz, 0f, Nz - 1f);
         int x0 = (int)gx, y0 = (int)gy, z0 = (int)gz;
         float fx = gx - x0, fy = gy - y0, fz = gz - z0;
 

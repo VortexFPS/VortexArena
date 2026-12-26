@@ -134,12 +134,12 @@ public sealed class Minelayer : Weapon
             return;
         }
 
-        actor.TakeResource(AmmoType, Cvars.Ammo);
+        TakeReserveAmmo(actor, Cvars.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-4, -4, -4), new Vector3(4, 4, 4), recoil: 5f);
         // W_MuzzleFlash(thiswep, ...) — Base emits EFFECT_ROCKET_MUZZLEFLASH (minelayer.qc:310).
-        EffectEmitter.Emit("ROCKET_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
 
         Entity mine = Api.Entities.Spawn();
         mine.ClassName = "mine";
@@ -160,7 +160,7 @@ public sealed class Minelayer : Weapon
             Api.Entities.SetModel(mine, mine.Model);
         }
         // setorigin(mine, w_shotorg - v_forward * 4) so it hits the wall at the right point.
-        Api.Entities.SetOrigin(mine, shot.Origin - shot.Dir * 4f);
+        Api.Entities.SetOrigin(mine, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin - shot.Dir * 4f));
 
         mine.TakeDamage = DamageMode.Yes; // shootable
         mine.Health = Cvars.Health;
@@ -539,6 +539,8 @@ public sealed class Minelayer : Weapon
     // deliberately WIDE fire-deviation cone (f = 1.6), independent of whether it is hitscan.
     public override bool? BotAimAccurate() => false;
 
+    [ThreadStatic] private static System.Collections.Generic.List<Entity>? t_detonateMines;
+
     public override bool BotWantsDetonate(
         Entity actor, WeaponSlot slot, float skill,
         System.Collections.Generic.IEnumerable<Entity> targets,
@@ -547,11 +549,24 @@ public sealed class Minelayer : Weapon
         if (Api.Services is null) return false;
         if (skill < 2f) return false; // skill 0/1 bots won't detonate mines (QC wr_aim:387)
 
-        // Collect this actor's placed mines (QC IL_EACH(g_mines, it.realowner == actor)).
-        var mines = new System.Collections.Generic.List<Entity>();
-        foreach (Entity m in Api.Entities.FindByClass("mine"))
+        // Collect this actor's placed mines (QC IL_EACH(g_mines, it.realowner == actor)) without per-tick allocs.
+        var mines = t_detonateMines ??= new System.Collections.Generic.List<Entity>(4);
+        mines.Clear();
+        if (Api.Entities.All is { } allEnts)
         {
-            if (!m.IsFreed && ReferenceEquals(m.Owner, actor)) mines.Add(m);
+            for (int i = 0, n = allEnts.Count; i < n; i++)
+            {
+                Entity m = allEnts[i];
+                if (!m.IsFreed && ReferenceEquals(m.Owner, actor) && m.ClassName == "mine")
+                    mines.Add(m);
+            }
+        }
+        else
+        {
+            foreach (Entity m in Api.Entities.FindByClass("mine"))
+            {
+                if (!m.IsFreed && ReferenceEquals(m.Owner, actor)) mines.Add(m);
+            }
         }
         if (mines.Count == 0) return false;
 

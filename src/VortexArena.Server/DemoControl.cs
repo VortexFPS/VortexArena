@@ -21,11 +21,23 @@ public sealed class DemoControl
     /// <summary>Stop the whole-server demo (host wires to the engine recorder).</summary>
     public Action? StopRecording { get; set; }
 
+    /// <summary>A client connected while the whole-server demo is recording (host wires to the recorder's
+    /// roster catch-up — the demo header roster only lists the players present at record start).</summary>
+    public Action<Player>? ClientJoined { get; set; }
+
     /// <summary>Begin a per-client demo (clientId, name). Host wires to the engine per-client recorder.</summary>
     public Action<int, string>? StartClientRecording { get; set; }
 
     /// <summary>Stop a per-client demo (clientId).</summary>
     public Action<int>? StopClientRecording { get; set; }
+
+    /// <summary>Record this match even with <c>sv_autodemo</c> off: the host's player asked for it
+    /// (<c>cl_autodemo</c>). Set before <see cref="GameWorld.Boot"/>.</summary>
+    public bool AlsoRecord { get; set; }
+
+    /// <summary>Names the recording of a match from its map; without it <see cref="NameFor"/> is used, whose counter
+    /// only moves when event logs are written to files, so later matches would overwrite earlier ones.</summary>
+    public Func<string, string>? NameMatch { get; set; }
 
     /// <summary>True while a whole-server demo is recording.</summary>
     public bool Recording { get; private set; }
@@ -47,14 +59,14 @@ public sealed class DemoControl
     /// </summary>
     public void OnMatchStart(string mapName, string gametype, IEnumerable<Player> clients)
     {
-        if (!Cvars.Bool("sv_autodemo"))
+        if (!Cvars.Bool("sv_autodemo") && !AlsoRecord)
         {
             if (Recording) OnMatchEnd();
             return;
         }
 
         int counter = Cvars.Int("sv_eventlog_files_counter"); // share the match counter for a stable name
-        CurrentDemoName = NameFor(mapName, gametype, counter);
+        CurrentDemoName = NameMatch?.Invoke(mapName) ?? NameFor(mapName, gametype, counter);
         Recording = true;
         StartRecording?.Invoke(CurrentDemoName);
 
@@ -94,6 +106,11 @@ public sealed class DemoControl
     public void OnClientConnect(Player p, string mapName, string gametype)
     {
         if (!Recording) return;
+        // Roster catch-up for the whole-server demo: the header roster snapshot at record start misses
+        // everyone who connects after it (an sv_autodemo recording starts at match start, BEFORE the bots
+        // join). Fires for every connect — including bots and not-yet-joined observers — because the eventual
+        // join isn't knowable here; an unused roster entry is harmless, a missing one loses the spectate label.
+        ClientJoined?.Invoke(p);
         int perClient = Cvars.Int("sv_autodemo_perclient");
         if (perClient > 0 && ShouldRecordClient(p, perClient))
             BeginClientDemo(p, mapName, gametype, Cvars.Int("sv_eventlog_files_counter"));

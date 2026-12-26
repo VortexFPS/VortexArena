@@ -4,18 +4,12 @@ namespace VortexArena.Decor;
 
 public static partial class DecorKitGeometry
 {
-    /// <summary>True when a procedural prop/foliage id is classified as a non-blocking soft piece.</summary>
-    public static bool IsSoftProp(string? propId)
-    {
-        if (string.IsNullOrEmpty(propId))
-            return false;
-        return propId.ToLowerInvariant() switch
-        {
-            "hanging_vines" or "moss_clump" or "ivy_patch" or "fern_cluster"
-                or "wall_banner" or "ceiling_pendant" => true,
-            _ => false,
-        };
-    }
+    public static bool IsOrganicProp(string? id) => id?.ToLowerInvariant() is
+        "hanging_vines" or "ivy_patch" or "moss_clump" or "fern_cluster"
+        or "alien_tendrils" or "spider_web" or "grass_tuft" or "spore_cluster";
+
+    public static bool IsSoftProp(string? propId) => IsOrganicProp(propId)
+        || propId?.ToLowerInvariant() is "wall_banner" or "ceiling_pendant";
 
     /// <summary>
     /// Generate a stylized low-poly procedural prop, lighting fixture, or soft foliage cluster mesh
@@ -29,6 +23,10 @@ public static partial class DecorKitGeometry
     /// <param name="seed">Deterministic PRNG seed for subtle organic variation in foliage and stacks.</param>
     /// <param name="materialName">Material assigned to the returned mesh.</param>
     /// <param name="colorGrade">Optional colour grading attached to the mesh.</param>
+    /// <param name="hangingSize">Optional measured width and available drop in world units for hanging growth.</param>
+    /// <param name="splitLeaves">Grow a tropical split-leaf vine instead of a heart-leaf vine.</param>
+    /// <param name="crestClearance">Measured free height above an exposed planted ledge.</param>
+    /// <param name="fixtureTheme">Fitted lantern family for a themed ceiling fixture.</param>
     public static DecorMeshData GenerateProp(
         string propId,
         Vector3 origin,
@@ -37,7 +35,11 @@ public static partial class DecorKitGeometry
         float scale = 1f,
         int seed = 0,
         string materialName = "",
-        DecorColorGrade? colorGrade = null)
+        DecorColorGrade? colorGrade = null,
+        Vector2? hangingSize = null,
+        bool splitLeaves = false,
+        float crestClearance = 0,
+        string fixtureTheme = "")
     {
         if (!IsKnownProp(propId))
             throw new ArgumentException($"Unknown prop id '{propId}'.", nameof(propId));
@@ -64,29 +66,17 @@ public static partial class DecorKitGeometry
         switch (propId.ToLowerInvariant())
         {
             // Lighting fixtures (8)
-            case "torch_sconce":
-                BuildTorchSconce(mesh, origin, r, f, u, s, uv);
-                break;
-            case "wall_lamp_tech":
-                BuildWallLampTech(mesh, origin, r, f, u, s, uv);
+            case "torch_sconce" or "wall_lamp_tech" or "glow_rune" or "steampunk_lantern" or "bio_pod_lamp":
+                BuildWallLamp(mesh, propId.ToLowerInvariant(), fixtureTheme, origin, r, f, u, s, false, seed);
                 break;
             case "ceiling_pendant":
-                BuildCeilingPendant(mesh, origin, r, f, u, s, uv);
+                BuildLamp(mesh, origin, r, u, fixtureTheme, LampForm.Pendant, 0, s);
                 break;
             case "neon_strip":
                 BuildNeonStrip(mesh, origin, r, f, u, s, uv);
                 break;
             case "brazier":
                 BuildBrazier(mesh, origin, r, f, u, s, uv);
-                break;
-            case "glow_rune":
-                BuildGlowRune(mesh, origin, r, f, u, s, uv);
-                break;
-            case "steampunk_lantern":
-                BuildSteampunkLantern(mesh, origin, r, f, u, s, uv);
-                break;
-            case "bio_pod_lamp":
-                BuildBioPodLamp(mesh, origin, r, f, u, s, uv);
                 break;
 
             // Architecture & clutter props (9)
@@ -118,9 +108,29 @@ public static partial class DecorKitGeometry
                 BuildRuneTablet(mesh, origin, r, f, u, s, uv);
                 break;
 
-            // Greenery / plant growth (4 — all IsSoft = true)
+            case string id when IsScatterProp(id):
+                BuildScatter(mesh, id, origin, r, f, u, s, 112 * s, null, ref rng, fixtureTheme);
+                break;
+
             case "hanging_vines":
-                BuildHangingVines(mesh, origin, r, f, u, s, uv, ref rng);
+            case "alien_tendrils":
+            case "spider_web":
+                Vector2 extent = hangingSize ?? new Vector2(96, 112) * s;
+                if (!float.IsFinite(extent.X) || !float.IsFinite(extent.Y) || extent.X < 18 * s || extent.Y < 14 * s)
+                    return mesh;
+                if (propId.Equals("spider_web", StringComparison.OrdinalIgnoreCase))
+                    BuildWeb(mesh, origin, r, f, u, s, extent, ref rng);
+                else if (propId.Equals("alien_tendrils", StringComparison.OrdinalIgnoreCase))
+                    BuildBroodNest(mesh, origin, r, f, u, s, extent, ref rng);
+                else
+                    BuildCurtain(mesh, origin, r, f, u, s, extent, splitLeaves,
+                        float.IsFinite(crestClearance) ? Math.Clamp(crestClearance, 0, 96) : 0, ref rng);
+                break;
+            case "spore_cluster":
+                BuildSporeCluster(mesh, origin, r, f, u, s, uv, ref rng);
+                break;
+            case "grass_tuft":
+                BuildGrass(mesh, origin, r, f, u, s, ref rng);
                 break;
             case "moss_clump":
                 BuildMossClump(mesh, origin, r, f, u, s, uv, ref rng);
@@ -140,71 +150,6 @@ public static partial class DecorKitGeometry
     // =============================================================================================
     //  Lighting Fixtures
     // =============================================================================================
-
-    private static void BuildTorchSconce(
-        DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv)
-    {
-        Vector4 iron = new(0.32f, 0.30f, 0.30f, 1f);
-        Vector4 wood = new(0.48f, 0.32f, 0.20f, 1f);
-        Vector4 flame = new(1.00f, 0.72f, 0.24f, 1f);
-
-        // Shield wall backplate
-        AddBox(mesh, o, r, f, u, -4f * s, 4f * s, 0f, 2f * s, -12f * s, 6f * s, uv, iron);
-        // Horizontal bracket arm + collar ring
-        AddBox(mesh, o, r, f, u, -1.6f * s, 1.6f * s, 2f * s, 9f * s, -4f * s, -1f * s, uv, iron);
-        AddBox(mesh, o, r, f, u, -3.2f * s, 3.2f * s, 6.5f * s, 11.5f * s, -4.5f * s, -0.5f * s, uv, iron);
-
-        // Tapered wooden torch shaft tilted slightly outward from wall
-        Vector3 shaftAxis = Vector3.Normalize(u * 0.94f + f * 0.34f);
-        Vector3 shaftFwd = Vector3.Normalize(Vector3.Cross(u, r));
-        Vector3 shaftRadY = Vector3.Normalize(Vector3.Cross(shaftAxis, r));
-        Vector3 shaftBase = o + f * (7.5f * s) - u * (11f * s);
-        AddPrism(mesh, shaftBase, r, shaftRadY, shaftAxis, 1.4f * s, 2.8f * s, 19f * s, 6, uv, wood, smoothNormals: false);
-
-        // Flared iron ember cup at top of torch
-        Vector3 cupBase = shaftBase + shaftAxis * (18f * s);
-        AddPrism(mesh, cupBase, r, shaftRadY, shaftAxis, 2.8f * s, 4.4f * s, 4f * s, 6, uv, iron, smoothNormals: false);
-
-        // Multi-faceted flame tip (cone rising from ember cup)
-        Vector3 flameBase = cupBase + shaftAxis * (3.8f * s);
-        AddPrism(mesh, flameBase, r, shaftFwd, u, 3.4f * s, 0f, 11f * s, 6, uv, flame, smoothNormals: true, capBottom: true, capTop: false);
-    }
-
-    private static void BuildWallLampTech(
-        DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv)
-    {
-        Vector4 housing = new(0.38f, 0.42f, 0.48f, 1f);
-        Vector4 glow = new(0.82f, 0.96f, 1.00f, 1f);
-
-        // Armored bulkhead mounting frame
-        AddBox(mesh, o, r, f, u, -10f * s, 10f * s, 0f, 2.5f * s, -5f * s, 5f * s, uv, housing);
-        AddBox(mesh, o, r, f, u, -10f * s, -7.5f * s, 2.5f * s, 6f * s, -5f * s, 5f * s, uv, housing);
-        AddBox(mesh, o, r, f, u, 7.5f * s, 10f * s, 2.5f * s, 6f * s, -5f * s, 5f * s, uv, housing);
-
-        // Glowing central diffuser lens
-        AddBox(mesh, o, r, f, u, -7.5f * s, 7.5f * s, 2.2f * s, 5.2f * s, -3.2f * s, 3.2f * s, uv, glow);
-
-        // Top & bottom protective guard bars
-        AddBox(mesh, o, r, f, u, -8f * s, 8f * s, 5.2f * s, 6.4f * s, 2.8f * s, 4.2f * s, uv, housing);
-        AddBox(mesh, o, r, f, u, -8f * s, 8f * s, 5.2f * s, 6.4f * s, -4.2f * s, -2.8f * s, uv, housing);
-    }
-
-    private static void BuildCeilingPendant(
-        DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv)
-    {
-        Vector4 metal = new(0.35f, 0.35f, 0.38f, 1f);
-        Vector4 glow = new(1.00f, 0.92f, 0.72f, 1f);
-        Vector3 down = -u;
-
-        // Ceiling canopy cone hanging downward from origin (ceiling anchor)
-        AddPrism(mesh, o, r, f, down, 6f * s, 2.4f * s, 4f * s, 8, uv, metal, smoothNormals: false);
-        // Suspension rod
-        AddPrism(mesh, o + down * (4f * s), r, f, down, 1.1f * s, 1.1f * s, 22f * s, 6, uv, metal, smoothNormals: true);
-        // Flared octagonal lamp shade
-        AddPrism(mesh, o + down * (24f * s), r, f, down, 4f * s, 13f * s, 9f * s, 8, uv, metal, smoothNormals: false);
-        // Glowing inner lantern bulb
-        AddPrism(mesh, o + down * (30f * s), r, f, down, 5.5f * s, 2.5f * s, 5.5f * s, 8, uv, glow, smoothNormals: true);
-    }
 
     private static void BuildNeonStrip(
         DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv)
@@ -247,69 +192,6 @@ public static partial class DecorKitGeometry
         // Glowing ember mound + peaked flame cone
         AddPrism(mesh, o + u * (25.5f * s), r, f, u, 12.5f * s, 6f * s, 4f * s, 8, uv, ember, smoothNormals: true);
         AddPrism(mesh, o + u * (29f * s), r, f, u, 7f * s, 0f, 11f * s, 6, uv, new Vector4(1f, 0.78f, 0.26f, 1f), smoothNormals: true, capTop: false);
-    }
-
-    private static void BuildGlowRune(
-        DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv)
-    {
-        Vector4 stone = new(0.36f, 0.36f, 0.40f, 1f);
-        Vector4 runeGlow = new(0.55f, 0.90f, 1.00f, 1f);
-
-        // Octagonal wall-mounted stone sigil plate
-        AddPrism(mesh, o, r, u, f, 12f * s, 11f * s, 2.2f * s, 8, uv, stone, smoothNormals: false);
-
-        // Raised geometric rune diamond + vertical axis bar
-        Span<Vector2> diamond = stackalloc Vector2[4]
-        {
-            new(0f, -8f * s),
-            new(6f * s, 0f),
-            new(0f, 8f * s),
-            new(-6f * s, 0f),
-        };
-        AddExtruded2DPolygon(mesh, o, r, u, f, diamond, 2.0f * s, 3.2f * s, uv, runeGlow);
-        AddBox(mesh, o, r, f, u, -1.2f * s, 1.2f * s, 2.2f * s, 3.6f * s, -9.5f * s, 9.5f * s, uv, runeGlow);
-        AddBox(mesh, o, r, f, u, -5.5f * s, 5.5f * s, 2.2f * s, 3.5f * s, 2.5f * s, 4.2f * s, uv, runeGlow);
-    }
-
-    private static void BuildSteampunkLantern(
-        DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv)
-    {
-        Vector4 brass = new(0.76f, 0.58f, 0.26f, 1f);
-        Vector4 warmGlass = new(1.00f, 0.84f, 0.48f, 1f);
-
-        // Wall mounting plate & brass cantilever arm
-        AddBox(mesh, o, r, f, u, -3.5f * s, 3.5f * s, 0f, 2f * s, -6f * s, 12f * s, uv, brass);
-        AddBox(mesh, o, r, f, u, -1.5f * s, 1.5f * s, 2f * s, 13f * s, 8f * s, 10.5f * s, uv, brass);
-        // Diagonal brace strut
-        Span<Vector2> brace = stackalloc Vector2[4]
-        {
-            new(2f * s, -4f * s),
-            new(2f * s, -1.5f * s),
-            new(10f * s, 8f * s),
-            new(7.5f * s, 8f * s),
-        };
-        AddExtruded2DPolygon(mesh, o, f, u, r, brace, -1.2f * s, 1.2f * s, uv, brass);
-
-        // Hanging hexagonal brass lantern body
-        Vector3 lanternCenter = o + f * (11f * s);
-        AddPrism(mesh, lanternCenter - u * (10f * s), r, f, u, 4.2f * s, 6f * s, 2.5f * s, 6, uv, brass); // bottom cup
-        AddPrism(mesh, lanternCenter - u * (7.5f * s), r, f, u, 5.2f * s, 5.8f * s, 10.5f * s, 6, uv, warmGlass, smoothNormals: true); // glass core
-        AddPrism(mesh, lanternCenter + u * (3f * s), r, f, u, 7.2f * s, 1.5f * s, 5.2f * s, 6, uv, brass); // pointed cap
-    }
-
-    private static void BuildBioPodLamp(
-        DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv)
-    {
-        Vector4 chitin = new(0.32f, 0.28f, 0.36f, 1f);
-        Vector4 bioGlow = new(0.55f, 1.00f, 0.62f, 1f);
-
-        // Organic 6-sided chitin wall cradle
-        AddPrism(mesh, o, r, u, f, 8f * s, 6.5f * s, 3.2f * s, 6, uv, chitin, smoothNormals: true);
-
-        // Multi-ring lathed bulbous bioluminescent sac protruding along +f
-        AddPrism(mesh, o + f * (2.5f * s), r, u, f, 5.2f * s, 6.8f * s, 4.5f * s, 8, uv, bioGlow, smoothNormals: true, capBottom: false, capTop: false);
-        AddPrism(mesh, o + f * (7.0f * s), r, u, f, 6.8f * s, 4.4f * s, 4.0f * s, 8, uv, bioGlow, smoothNormals: true, capBottom: false, capTop: false);
-        AddPrism(mesh, o + f * (11.0f * s), r, u, f, 4.4f * s, 0f, 2.5f * s, 8, uv, bioGlow, smoothNormals: true, capBottom: false, capTop: false);
     }
 
     // =============================================================================================
@@ -587,78 +469,112 @@ public static partial class DecorKitGeometry
     //  Greenery / Plant Growth (ALL tagged IsSoft = true, scaled cleanly by Greenery dial)
     // =============================================================================================
 
-    private static void BuildHangingVines(
-        DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv, ref DecorRng rng)
+    // Leaf blades occupy their own UV tile so the batcher can distinguish them
+    // from stems without allocating a second material or draw call.
+    public const float LeafUvOffset = 2f;
+
+    private static void AddLeaf(DecorMeshData mesh, Vector3 root, Vector3 length, Vector3 width,
+        Vector3 normal, Vector4 color, bool split = false, float twist = 0, bool juvenile = false)
     {
-        int strands = 4 + (int)(rng.NextUInt() % 3); // 4..6 deterministic draping strands
-        Vector4 stemColor = new(0.24f, 0.42f, 0.18f, 1f);
+        float half = width.Length();
+        var along = SafeNormalize(length, Vector3.UnitX);
+        var across = SafeNormalize(width - along * Vector3.Dot(width, along), Vector3.UnitY);
+        var face = Vector3.Cross(across, along);
+        if (Vector3.Dot(face, normal) < 0) face = -face;
+        var arch = face * (half * (.31f + .1f * twist));
+        var rib = Vector4.Lerp(color, new(.88f, .94f, .46f, 1), split ? .19f : .33f);
+        var border = color * new Vector4(.55f, .69f, .67f, 1);
+        var baseTint = color * new Vector4(.42f, .56f, .46f, 1);
 
-        for (int i = 0; i < strands; i++)
+        // Share the raised midrib and rim vertices across a fan. The slightly
+        // uneven lobes fold along different axes on either side of the petiole.
+        int start = Point(root, face - along * .25f, 0, 0, baseTint);
+        int heart = Point(root + length * .4f + arch, face, .4f, 0, rib);
+        int tip = Point(root + length - arch * .42f, face + along * .48f, 1, 0,
+            Vector4.Lerp(color, new(.85f, .75f, .19f, 1), .28f));
+        for (int side = -1; side <= 1; side += 2)
         {
-            float frac = strands == 1 ? 0f : ((float)i / (strands - 1)) * 2f - 1f;
-            float xBase = (frac * 18f + rng.Range(-3f, 3f)) * s;
-            float totalLen = rng.Range(32f, 68f) * s;
-            float phase = rng.Range(0f, MathF.PI * 2f);
-            float fBase = rng.Range(1.5f, 4.5f) * s;
-
-            const int segs = 6;
-            Vector3 prev = o + r * xBase + f * fBase;
-            for (int k = 1; k <= segs; k++)
+            int last = start;
+            float bend = side * twist;
+            if (split)
             {
-                float t = (float)k / segs;
-                float swayX = xBase + MathF.Sin(t * MathF.PI * 2f + phase) * (4.5f * s * t);
-                float swayF = fBase + MathF.Cos(t * MathF.PI * 1.5f + phase) * (2.2f * s * t);
-                Vector3 next = o + r * swayX + f * MathF.Max(0.8f * s, swayF) - u * (totalLen * t);
-
-                Vector3 segDir = next - prev;
-                float segLen = segDir.Length();
-                if (segLen > 1e-4f)
-                {
-                    Vector3 axis = segDir / segLen;
-                    Vector3 rx = SafeNormalize(Vector3.Cross(axis, f), r);
-                    Vector3 ry = SafeNormalize(Vector3.Cross(axis, rx), f);
-                    AddPrism(mesh, prev, rx, ry, axis, 0.7f * s, 0.55f * s, segLen, 4, uv, stemColor, capBottom: false, capTop: false);
-
-                    // Alternating double-sided diamond leaf cards along the vine
-                    float leafSide = (k % 2 == 0) ? 1f : -1f;
-                    float leafLen = rng.Range(5.5f, 9.5f) * s;
-                    float leafW = leafLen * 0.46f;
-                    Vector3 leafDir = SafeNormalize(r * (0.75f * leafSide) - u * 0.55f + f * 0.35f, r * leafSide);
-                    Vector3 leafPerp = SafeNormalize(Vector3.Cross(leafDir, f), u);
-                    Vector3 leafNormal = SafeNormalize(Vector3.Cross(leafPerp, leafDir), f);
-
-                    Vector3 mid = (prev + next) * 0.5f;
-                    Vector3 lBase = mid;
-                    Vector3 lMidL = mid + leafDir * (leafLen * 0.45f) + leafPerp * leafW;
-                    Vector3 lMidR = mid + leafDir * (leafLen * 0.45f) - leafPerp * leafW;
-                    Vector3 lTip = mid + leafDir * leafLen;
-                    Vector4 leafCol = new(rng.Range(0.22f, 0.34f), rng.Range(0.48f, 0.68f), rng.Range(0.16f, 0.26f), 1f);
-                    AddDoubleSidedQuad(mesh, lBase, lMidL, lTip, lMidR, leafNormal,
-                        new(0f, 0.5f), new(0.5f, 1f), new(1f, 0.5f), new(0.5f, 0f), leafCol);
-                }
-
-                prev = next;
+                Rim(.12f, .64f);
+                Rim(.29f, 1);
+                Rim(.395f, .29f);
+                Rim(juvenile ? .55f : .49f, .94f);
+                if (!juvenile) Rim(.73f, .55f);
             }
+            else
+            {
+                Rim(.015f, .57f);
+                Rim(.22f, 1);
+                Rim(.52f, juvenile ? .79f : .86f);
+                if (!juvenile) Rim(.76f, .43f);
+            }
+            Triangle(heart, last, tip);
+
+            void Rim(float t, float w)
+            {
+                t += bend * t * .06f;
+                w *= .92f + bend * .08f;
+                var p = root + length * t + across * (half * w * side) + arch * (bend * w * .42f - t * .22f);
+                var n = face + across * (side * (.54f - .22f * bend)) + along * (t - .4f);
+                var tint = !split && bend > .34f && t < .45f
+                    ? Vector4.Lerp(color, new(.85f, .87f, .42f, 1), .5f) : border;
+                int next = Point(p, n, t, side * w, tint);
+                Triangle(heart, last, next);
+                last = next;
+            }
+        }
+
+        int Point(Vector3 p, Vector3 n, float t, float side, Vector4 c)
+        {
+            int i = mesh.Vertices.Count;
+            mesh.Vertices.Add(p);
+            mesh.Uvs.Add(new Vector2(LeafUvOffset + t, .5f + side * .5f));
+            mesh.Normals.Add(SafeNormalize(n, normal));
+            mesh.Colors.Add(c);
+            return i;
+        }
+
+        void Triangle(int a, int b, int c)
+        {
+            var geo = Vector3.Cross(mesh.Vertices[c] - mesh.Vertices[a], mesh.Vertices[b] - mesh.Vertices[a]);
+            if (geo.LengthSquared() < 1e-10f) return;
+            if (Vector3.Dot(geo, mesh.Normals[a] + mesh.Normals[b] + mesh.Normals[c]) < 0)
+                (b, c) = (c, b);
+            mesh.Indices.Add(a);
+            mesh.Indices.Add(b);
+            mesh.Indices.Add(c);
         }
     }
 
     private static void BuildMossClump(
         DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv, ref DecorRng rng)
     {
-        // Overlapping low-poly domed organic moss cushions hugging the surface along +u
-        int mounds = 4 + (int)(rng.NextUInt() % 3); // 4..6 mounds
+        // Low scalloped cushions spread along the seam. Vary the footprint and the
+        // density of upright fruiting stalks instead of placing a ring of identical domes.
+        int mounds = (int)rng.Range(3, 9);
+        float length = rng.Range(7, 17) * s;
+        float tuft = rng.Range(.4f, 1);
         for (int i = 0; i < mounds; i++)
         {
-            float angle = (2f * MathF.PI * i) / mounds + rng.Range(-0.35f, 0.35f);
-            float dist = (i == 0 ? 0f : rng.Range(5f, 12f)) * s;
-            float rad = rng.Range(6.5f, 11.5f) * s;
-            float h = rng.Range(3.2f, 6.2f) * s;
-            Vector3 center = o + (r * MathF.Cos(angle) + f * MathF.Sin(angle)) * dist;
-            Vector4 mossCol = new(rng.Range(0.24f, 0.36f), rng.Range(0.46f, 0.62f), rng.Range(0.16f, 0.24f), 1f);
-
-            // Two-tier rounded pillowy dome
-            AddPrism(mesh, center, r, f, u, rad, rad * 0.72f, h * 0.55f, 7, uv, mossCol, smoothNormals: true, capBottom: false, capTop: false);
-            AddPrism(mesh, center + u * (h * 0.55f), r, f, u, rad * 0.72f, 0f, h * 0.45f, 7, uv, mossCol, smoothNormals: true, capBottom: false, capTop: false);
+            float x = 2f * (i + rng.Range(.24f, .76f)) / mounds - 1;
+            float rad = rng.Range(5, 9) * s * (1 - .35f * MathF.Abs(x));
+            float h = rad * tuft * rng.Range(.46f, .76f);
+            Vector3 center = o + r * (x * length) + f * (rng.Range(-2, 2) * s);
+            Vector4 mossCol = Vector4.Lerp(new(.13f, .27f, .08f, 1), new(.38f, .56f, .13f, 1), rng.NextFloat());
+            AddPrism(mesh, center, r, f, u, rad, rad * .7f, h * .6f, 7, uv, mossCol,
+                smoothNormals: true, capBottom: false, capTop: false);
+            AddPrism(mesh, center + u * (h * .6f), r, f, u, rad * .7f, 0, h * .4f, 7, uv, mossCol,
+                smoothNormals: true, capBottom: false, capTop: false);
+            int sprouts = (int)rng.Range(2, 7);
+            for (int j = 0; j < sprouts; j++)
+            {
+                var basePt = center + r * (rng.Range(-.4f, .4f) * rad) + u * (.68f * h);
+                AddGrowthStrip(mesh, basePt, basePt + (r * rng.Range(-1, 1) + u * rng.Range(1, 4)) * s,
+                    f, .35f * s, .16f * s, new(.52f, .66f, .18f, 1));
+            }
         }
     }
 
@@ -695,12 +611,7 @@ public static partial class DecorKitGeometry
                 Vector3 lNorm = SafeNormalize(Vector3.Cross(lPerp, lDir), f);
                 Vector4 leafCol = new(rng.Range(0.20f, 0.32f), rng.Range(0.46f, 0.66f), rng.Range(0.16f, 0.28f), 1f);
 
-                Vector3 c0 = anchor;
-                Vector3 c1 = anchor + lDir * (leafLen * 0.45f) + lPerp * leafW;
-                Vector3 c2 = anchor + lDir * leafLen;
-                Vector3 c3 = anchor + lDir * (leafLen * 0.45f) - lPerp * leafW;
-                AddDoubleSidedQuad(mesh, c0, c1, c2, c3, lNorm,
-                    new(0f, 0.5f), new(0.5f, 1f), new(1f, 0.5f), new(0.5f, 0f), leafCol);
+                AddLeaf(mesh, anchor, lDir * leafLen, lPerp * leafW, -lNorm, leafCol);
             }
         }
     }
@@ -736,6 +647,15 @@ public static partial class DecorKitGeometry
                 Vector3 fwdDir = SafeNormalize(c1 - c0, radial);
                 Vector3 upNorm = SafeNormalize(Vector3.Cross(tangent, fwdDir), u);
 
+                for (int side = -1; side <= 1; side += 2)
+                {
+                    Vector3 mid = Vector3.Lerp(c0, c1, side < 0 ? 0.42f : 0.58f);
+                    float size = (w0 + w1) * 0.82f;
+                    AddLeaf(mesh, mid, (tangent * side + fwdDir * 0.62f) * size,
+                        (fwdDir - tangent * (side * 0.62f)) * (size * 0.22f), -upNorm, frondCol);
+                }
+                w0 *= 0.26f;
+                w1 *= 0.26f;
                 if (k == segs - 1)
                 {
                     // Pointed frond tip triangle (double-sided)

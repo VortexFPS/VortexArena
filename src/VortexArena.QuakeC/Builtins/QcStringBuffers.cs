@@ -315,6 +315,17 @@ public sealed partial class QcStringBuiltins
     }
 
     // string bufstr_get(float bufhandle, float string_index) = #466
+    internal bool TryFastBufStrGet(int bufHandle, int index, out string? result)
+    {
+        if ((uint)bufHandle >= (uint)_buffers.Count || _buffers[bufHandle] is not { } buffer)
+        {
+            result = null;
+            return false;
+        }
+        result = (uint)index < (uint)buffer.Count ? buffer.Strings[index] : null;
+        return true;
+    }
+
     private void BufStrGet(QcVm vm)
     {
         Parms(2, 2, "VM_bufstr_get");

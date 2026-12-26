@@ -23,7 +23,7 @@ guidelines; this doc covers the Xonotic-specific translation rules and the perfo
 
 ## Where logic lives (enforced)
 
-- **`XonoticGodot.Common` must not reference Godot.** Gameplay logic is engine-agnostic and depends on the
+- **`VortexArena.Common` must not reference Godot.** Gameplay logic is engine-agnostic and depends on the
   facade **interfaces**. This is what makes the headless server and unit tests possible. CI enforces the
   no-Godot-reference rule on `Common`.
 - Presentation (nodes, materials, audio playback, input reading) lives in `Client`/`Engine`, behind the facade.
@@ -45,7 +45,7 @@ The simulation/render hot paths must be **allocation-free**:
 
 ## Determinism discipline (sim code only)
 
-In `XonoticGodot.Common.Physics` and the sim core:
+In `VortexArena.Common.Physics` and the sim core:
 - Fixed timestep; same code path client+server.
 - `double` where the QC accumulated in double; audit.
 - No FMA-contracted/fast-math, no SIMD reductions that reorder, in the movement/collision hot path.

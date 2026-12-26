@@ -90,6 +90,28 @@ public sealed class VmapOccluderBakerTests : IDisposable
         return patch;
     }
 
+    private static VmapPatch MakeCurvedPatch(int id, Vector3 origin, float size, float bulgeZ, string material = "textures/stone/arch01")
+    {
+        var patch = new VmapPatch
+        {
+            Id = id,
+            Width = 3,
+            Height = 3,
+            Material = material,
+            ContentFlags = ContentsSolid,
+            SurfaceFlags = 0,
+        };
+        for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+        {
+            // Raise the interior control column/row so both u and v axes bend genuinely.
+            float z = (r == 1 ? bulgeZ : 0f) + (c == 1 ? bulgeZ : 0f);
+            patch.Controls.Add(origin + new Vector3(c * (size * 0.5f), r * (size * 0.5f), z));
+            patch.ControlUvs.Add(new Vector2(c * 0.5f, r * 0.5f));
+        }
+        return patch;
+    }
+
     [Fact]
     public void Bake_SingleOpaqueBox_Welds8Vertices12TrianglesWithClockwiseFrontFaces()
     {
@@ -222,24 +244,40 @@ public sealed class VmapOccluderBakerTests : IDisposable
     [Fact]
     public void Bake_IncludesWorldspawnOpaquePatchAndSkipsEntityOwnedPatch()
     {
-        var doc = new VmapDocument();
-        doc.Patches.Add(MakeFlatPatch(1, Vector3.Zero, 128f, "textures/stone/vault"));
-        doc.Patches.Add(MakeFlatPatch(2, new Vector3(256, 0, 0), 128f, "textures/stone/door_curve"));
-        doc.Entities.Add(new VmapEntity { Id = 20, ClassName = "func_door", PatchIds = { 2 } });
+        var flatDoc = new VmapDocument();
+        flatDoc.Patches.Add(MakeFlatPatch(1, Vector3.Zero, 128f, "textures/stone/vault"));
+        flatDoc.Patches.Add(MakeFlatPatch(2, new Vector3(256, 0, 0), 128f, "textures/stone/door_curve"));
+        flatDoc.Entities.Add(new VmapEntity { Id = 20, ClassName = "func_door", PatchIds = { 2 } });
 
-        VmapOccluderBakeResult withPatches = VmapOccluderBaker.Bake(doc, new VmapOccluderBakeOptions
+        VmapOccluderBakeResult flatWithPatches = VmapOccluderBaker.Bake(flatDoc, new VmapOccluderBakeOptions
         {
             IncludePatches = true,
             PatchSubdivisions = 2,
         });
-        VmapOccluderBakeResult withoutPatches = VmapOccluderBaker.Bake(doc, new VmapOccluderBakeOptions
+        VmapOccluderBakeResult withoutPatches = VmapOccluderBaker.Bake(flatDoc, new VmapOccluderBakeOptions
         {
             IncludePatches = false,
         });
 
-        Assert.Equal(1, withPatches.SourcePatchCount);
-        Assert.Equal(8, withPatches.TriangleCount); // 2x2 quads = 8 triangles
+        Assert.Equal(1, flatWithPatches.SourcePatchCount);
+        // Flat patches adaptively collapse straight axes to a single quad (2 triangles).
+        Assert.Equal(2, flatWithPatches.TriangleCount);
         Assert.True(withoutPatches.IsEmpty);
+
+        // Curved patches still honour PatchSubdivisions on both curved axes (2x2 quads = 8 triangles).
+        var curvedDoc = new VmapDocument();
+        curvedDoc.Patches.Add(MakeCurvedPatch(1, Vector3.Zero, 128f, bulgeZ: 48f, "textures/stone/vault"));
+        curvedDoc.Patches.Add(MakeCurvedPatch(2, new Vector3(256, 0, 0), 128f, bulgeZ: 48f, "textures/stone/door_curve"));
+        curvedDoc.Entities.Add(new VmapEntity { Id = 20, ClassName = "func_door", PatchIds = { 2 } });
+
+        VmapOccluderBakeResult curvedWithPatches = VmapOccluderBaker.Bake(curvedDoc, new VmapOccluderBakeOptions
+        {
+            IncludePatches = true,
+            PatchSubdivisions = 2,
+        });
+
+        Assert.Equal(1, curvedWithPatches.SourcePatchCount);
+        Assert.Equal(8, curvedWithPatches.TriangleCount); // 2x2 quads = 8 triangles
     }
 
     [Fact]

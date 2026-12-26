@@ -61,7 +61,10 @@ public sealed class SpriteShared
                     {
                         texture = external;
                         // skinframe->hasalpha of an external image: any texel below full alpha.
-                        alpha = external.GetImage() is { } image && image.DetectAlpha() != Image.AlphaMode.None;
+                        // Prefer upload-time metadata over Texture2D.GetImage() to avoid synchronous GPU readbacks.
+                        alpha = AssetSystem.TryGetHasAlpha(external, out bool knownAlpha)
+                            ? knownAlpha
+                            : external.GetImage() is { } image && image.DetectAlpha() != Image.AlphaMode.None;
                     }
                 }
                 if (texture is null && frame.ToRgba(palette) is { } rgba)

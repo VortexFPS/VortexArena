@@ -72,13 +72,14 @@ public static class DpText
     private static readonly Dictionary<string, FontFile> FontFiles = new(StringComparer.Ordinal);
     private static readonly Dictionary<string, LegacyFontMetrics?> FontMetrics = new(StringComparer.Ordinal);
     private static readonly Dictionary<long, LegacyGlyphAtlas.Glyph> Glyphs = new();
+    private static readonly Dictionary<long, float> Advances = new();
     private static readonly Dictionary<long, CachedLayout> Layouts = new();
     private static readonly LegacyGlyphAtlas GlyphAtlas = new();
     private static readonly List<string> Argv = new();
 
     private static VirtualFileSystem? _vfs;
     private static CvarService? _cvars;
-    private static bool _dirty = true, _hooked;
+    private static bool _dirty = true, _hooked, _flushHooked, _flushPending;
     private static int _hinting = -1, _atlasGlyphs;
     // r_font_kerning: "Use kerning if available" (DarkPlaces' default, and Xonotic leaves it on).
     private static bool _kerning = true;
@@ -131,7 +132,7 @@ public static class DpText
     {
         // The cvars that decide how text looks, and the ones font-xolonium.cfg takes its sizes from.
         if (name.StartsWith("r_font", StringComparison.Ordinal) || name.StartsWith("r_text", StringComparison.Ordinal)
-            || name is "con_textsize" or "con_notifysize" or "con_chatsize" or "hud_fontsize" or "menu_font_cfg" or "menu_vid_scale"
+            || name is "con_textsize" or "con_notifysize" or "con_chatsize" or "hud_fontsize" or "menu_font_cfg" or "menu_style" or "menu_vid_scale"
                 or "scr_loadingscreen_barheight" or "scr_infobar_height")
             _dirty = true;
     }
@@ -178,6 +179,7 @@ public static class DpText
         GlyphAtlas.SetPostprocess(Cvar("r_font_postprocess_outline", 0), Cvar("r_font_postprocess_blur", 0),
             Cvar("r_font_postprocess_shadow_x", 0), Cvar("r_font_postprocess_shadow_y", 0), Cvar("r_font_postprocess_shadow_z", 0));
         Glyphs.Clear();
+        Advances.Clear();
         Layouts.Clear();
         _atlasGlyphs = GlyphAtlas.GlyphCount;
 
@@ -239,6 +241,13 @@ public static class DpText
                 else Argv.Add(token);
             }
             Slots.LoadCommand(Argv);
+        }
+
+        // The Vortex menu's own faces for the older dialogs that open over it. The HUD's slots keep Xolonium.
+        if (_vfs is { } files && files.Exists("fonts/Inter.ttf") && VortexArena.Game.Menu.Vortex.Vx.Enabled)
+        {
+            Slots.LoadCommand(new List<string> { "loadfont", "user0", "fonts/Inter.ttf,fonts/xolonium-regular.otf,fonts/unifont,gfx/vera-sans", "12" });
+            Slots.LoadCommand(new List<string> { "loadfont", "user3", "fonts/Rajdhani-Bold.ttf,fonts/xolonium-bold.otf,fonts/unifont,gfx/vera-sans", "12", "16" });
         }
     }
 
@@ -403,6 +412,66 @@ public static class DpText
         return layout;
     }
 
+    private static void ScheduleFlush()
+    {
+        if (!_flushHooked && DisplayServer.GetName() != "headless")
+        {
+            _flushHooked = true;
+            RenderingServer.FramePreDraw += OnFramePreDraw;
+        }
+        _flushPending = true;
+    }
+
+    private static void OnFramePreDraw()
+    {
+        if (!_flushPending) return;
+        _flushPending = false;
+        GlyphAtlas.Flush();
+    }
+
+    /// <summary>Pre-rasterize common ASCII HUD glyphs for the active window resolution behind the loading screen
+    /// and upload the glyph atlas page once, eliminating first-HUD-frame FreeType/postprocess stalls and 4 MB
+    /// page-duplicate hitches during gameplay.</summary>
+    public static void PrewarmHudGlyphs()
+    {
+        if (DisplayServer.GetName() == "headless")
+            return;
+        Ensure();
+        ReadOnlySpan<int> slots = [Hud, HudBold];
+        ReadOnlySpan<float> virtualSizes = [10f, 12f, 14f, 16f, 20f, 24f];
+        float ppu = MathF.Max(0.25f, PixelsPerUnit);
+        var warmedPairs = new HashSet<(int Slot, int PixelSize)>();
+        for (int si = 0; si < slots.Length; si++)
+        {
+            int slot = slots[si];
+            if (State(slot).Faces.Length == 0)
+                continue;
+            for (int vi = 0; vi < virtualSizes.Length; vi++)
+            {
+                LegacyTextLayout layout = Layout(slot, virtualSizes[vi] * ppu, out _);
+                int px = layout.PixelSize;
+                if (px < 4 || px > 48 || !warmedPairs.Add((slot, px)))
+                    continue;
+                for (int rune = 33; rune <= 126; rune++)
+                    _ = GlyphFor(slot, px, rune);
+            }
+        }
+        _flushPending = false;
+        GlyphAtlas.Flush();
+    }
+
+    private static float AdvanceFor(int slot, int pixelSize, int rune)
+    {
+        long key = ((long)(slot & 0xFF) << 40) | ((long)(pixelSize & 0x3FF) << 24) | (uint)(rune & 0x1FFFFF);
+        if (Glyphs.TryGetValue(key, out LegacyGlyphAtlas.Glyph g)) return g.Advance;
+        if (Advances.TryGetValue(key, out float adv)) return adv;
+        FontFile[] faces = State(slot).Faces;
+        float value = LegacyGlyphAtlas.FaceFor(faces, rune) is { } face ? GlyphAtlas.Advance(face, pixelSize, rune) : 0f;
+        if (Advances.Count > 32768) Advances.Clear();
+        Advances[key] = value;
+        return value;
+    }
+
     private static LegacyGlyphAtlas.Glyph GlyphFor(int slot, int pixelSize, int rune)
     {
         long key = ((long)(slot & 0xFF) << 40) | ((long)(pixelSize & 0x3FF) << 24) | (uint)(rune & 0x1FFFFF);
@@ -411,7 +480,11 @@ public static class DpText
         LegacyGlyphAtlas.Glyph glyph = default;
         if (LegacyGlyphAtlas.FaceFor(faces, rune) is { } face) glyph = GlyphAtlas.Get(face, pixelSize, rune);
         // The atlas starts over when it is full; every picture handed out before that is stale.
-        if (GlyphAtlas.GlyphCount < _atlasGlyphs || Glyphs.Count > 32768) Glyphs.Clear();
+        if (GlyphAtlas.GlyphCount < _atlasGlyphs || Glyphs.Count > 32768)
+        {
+            Glyphs.Clear();
+            Advances.Clear();
+        }
         _atlasGlyphs = GlyphAtlas.GlyphCount;
         Glyphs[key] = glyph;
         return glyph;
@@ -440,7 +513,7 @@ public static class DpText
                 previous = 0;
                 continue;
             }
-            raster += KerningFor(slot, layout.PixelSize, previous, rune.Value) + GlyphFor(slot, layout.PixelSize, rune.Value).Advance;
+            raster += KerningFor(slot, layout.PixelSize, previous, rune.Value) + AdvanceFor(slot, layout.PixelSize, rune.Value);
             previous = rune.Value;
         }
         return layout.Width(raster);
@@ -491,6 +564,7 @@ public static class DpText
             float drop = pass == 1 ? _look.Shadow : 0;
             float pen = 0;
             int previous = 0;
+
             foreach (Rune rune in text.EnumerateRunes())
             {
                 if (rune.Value < ' ') continue;
@@ -518,6 +592,10 @@ public static class DpText
                 LegacyGlyphAtlas.Glyph glyph = GlyphFor(slot, pixelSize, rune.Value);
                 if (glyph.Texture is not null)
                 {
+                    // Emit ITEM_COMMAND_TYPE_RECT (zero managed allocations): Godot 4's Forward+ canvas
+                    // renderer batches consecutive rects sharing the same glyph-atlas page across ALL strings
+                    // AND sibling CanvasItems into a single instanced draw call (whereas CanvasItemAddTriangleArray
+                    // emitted unbatchable POLYGON commands and allocated 4 arrays per string).
                     Rect2 rect = exact
                         ? new Rect2(x + pen + glyph.Offset.X + drop, baseline + glyph.Offset.Y + drop, glyph.Region.Size)
                         : new Rect2(x + (pen + glyph.Offset.X) * sx + drop, baseline + glyph.Offset.Y * sy + drop, glyph.Region.Size.X * sx, glyph.Region.Size.Y * sy);
@@ -527,7 +605,7 @@ public static class DpText
             }
             if (pass == 0)
             {
-                GlyphAtlas.Flush();
+                ScheduleFlush();
                 return pen * MathF.Abs(sx);
             }
         }

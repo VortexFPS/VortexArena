@@ -133,6 +133,8 @@ uniform sampler2D glow_tex : hint_default_black;
 // top of the lit diffuse (USEREFLECTCUBE in its GLSL) - the diffuse color always survives. Faces are loaded
 // in DP box order (+X -X +Y -Y +Z -Z, QUAKE axes), so the sample direction below converts Godot->Quake.
 uniform samplerCube reflect_cube : source_color, hint_default_black;
+uniform bool has_shirt = false;
+uniform bool has_pants = false;
 uniform bool has_normal = false;
 uniform bool has_gloss = false;
 uniform bool has_glow = false;
@@ -246,6 +248,9 @@ vec3 skin_to_display(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
 }
 
+// Default shader has NO warp_plane discard so hardware Early-Z rejection stays active on every normal draw.
+// Models actively straddling a warpzone portal temporarily swap to WarpClipShader via WarpzoneModels.
+
 void vertex() {
     // GPU MD3 vertex-morph (see morph_amount above): frameA is the mesh's own streams, frameB rides
     // CUSTOM0/1 — identical math to Md3MorphShader.vertex(). Branch-gated on the uniform (dynamically
@@ -275,8 +280,8 @@ void fragment() {
     v_shadowable = vec3(0.0);
     vec4 base = texture(albedo_tex, UV);
     // DP _shirt/_pants: greyscale mask, additively (Screen-ish) blended with the team color tint.
-    float shirt = texture(shirt_mask, UV).r;
-    float pants = texture(pants_mask, UV).r;
+    float shirt = has_shirt ? texture(shirt_mask, UV).r : 0.0;
+    float pants = has_pants ? texture(pants_mask, UV).r : 0.0;
     vec3 col = base.rgb + shirt * shirt_color + pants * pants_color;
     // colormod: the per-entity tint DP folds into the lighting term (default white = identity).
     // entity_tint: the global, dynamic scene grade (default white = identity), applied on top.
@@ -316,92 +321,67 @@ void fragment() {
         }
         vec4 gloss_px = has_gloss ? texture(gloss_tex, UV) : vec4(0.0);
         float spec_pow = 1.0 + 32.0 * gloss_px.a;
-        vec3 glow = has_glow ? texture(glow_tex, UV).rgb * glowmod : vec3(0.0);
+        bool dp_mode = model_light_gamma > 1.5;
 
         // ---- lobe 1: the per-pixel lightgrid texture sample (F1-B) ----
         // Zero when no grid is bound (lightgrid_params.w == 0), so the whole lobe folds away and this is
         // exactly the lobe-2-only shading the pre-F1-B build did.
         vec3 amb1 = vec3(0.0), dif1 = vec3(0.0);
         float ndl1 = 0.0, spc1 = 0.0;
+        vec3 l1 = vec3(0.0, 1.0, 0.0);
+        bool has_l1 = false;
         if (lightgrid_params.w > 0.5) {
-            // Clamp z into block 0's DATA range before the +1/3 and +2/3 offsets, so all three samples stay
-            // inside their own block. DP only clamps the TOP (min(z, 1/3), shader_glsl.h:1573) and leans on
-            // clamp-to-edge for the rest — which is correct for the base sample but lets a position BELOW the
-            // grid shift the offset samples into the wrong block. Clamping both ends costs nothing and cannot
-            // be wrong: outside the grid we land on the neutral padding slices (black light, no direction),
-            // which is DP's intended ""the grid does not cover this"" degradation.
             vec3 LGTC = vec3(lightgrid_tc.xy, clamp(lightgrid_tc.z, lightgrid_params.x, lightgrid_params.y));
             amb1 = texture(lightgrid_tex, LGTC).rgb * lightgrid_params.z;
             dif1 = texture(lightgrid_tex, LGTC + vec3(0.0, 0.0, 0.3333333)).rgb * lightgrid_params.z;
-            // The direction is stored in QUAKE axes as x*127+127; decode, then swap to Godot
-            // (godot = (qx, qz, -qy), the Coords.ToGodot mapping).
             vec3 dq = texture(lightgrid_tex, LGTC + vec3(0.0, 0.0, 0.6666667)).rgb * 2.0 - 1.0;
             vec3 dw = vec3(dq.x, dq.z, -dq.y);
-            // A padding/unlit cell decodes to ~0; normalize() of that is a NaN that would blacken the pixel.
             if (dot(dw, dw) > 1e-6) {
-                vec3 l1 = normalize((VIEW_MATRIX * vec4(dw, 0.0)).xyz);
+                l1 = normalize((VIEW_MATRIX * vec4(dw, 0.0)).xyz);
+                has_l1 = true;
                 ndl1 = max(dot(nrm, l1), 0.0);
-                spc1 = pow(max(dot(nrm, normalize(l1 + VIEW)), 0.0), spec_pow);
+                if (!dp_mode && has_gloss) {
+                    spc1 = pow(max(dot(nrm, normalize(l1 + VIEW)), 0.0), spec_pow);
+                }
             }
         }
 
         // ---- lobe 2: the per-entity instance uniforms ----
-        // On a grid-texture map this is the dynamic-light probe (N2); otherwise it is the CPU grid sample.
-        // DP specular: Blinn half-vector against the light direction, exponent
-        // 1 + r_shadow_glossexponent(32) * gloss.a, colored by gloss.rgb x the directed term
-        // (default.glsl MODE_LIGHTDIRECTION; no N.L gate — DP has none, the high exponent handles it).
         vec3 ldir = normalize((VIEW_MATRIX * vec4(grid_dir, 0.0)).xyz);
         float ndl = max(dot(nrm, ldir), 0.0);
-        float spec = pow(max(dot(nrm, normalize(ldir + VIEW)), 0.0), spec_pow);
+        float spec = (!dp_mode && has_gloss) ? pow(max(dot(nrm, normalize(ldir + VIEW)), 0.0), spec_pow) : 0.0;
 
         vec3 lit;
         vec3 light_albedo = vec3(0.0);   // what the engine's lights multiply; nothing unless set below
-        if (model_light_gamma > 1.5) {
-            // DarkPlaces, vid_sRGB 0 (shader_glsl.h, MODE_LIGHTGRID; gl_rmain.c R_UpdateCurrentTexture):
-            //   diffusetex = texel + pants * Color_Pants + shirt * Color_Shirt  [+ reflectmask * reflectcube]
-            //   color = diffusetex * Color_Diffuse * (ambientcolor + diffuse * lightcolor)
-            //         + glosstex.rgb * Color_Specular * specular * lightcolor + glowtex * Color_Glow
-            // with Color_Diffuse = colormod * 2, Color_Specular = 2 (both twos are in lightgrid_params.z),
-            // Color_Glow = glowmod, diffuse = sat(dot(N, L)), and - r_shadow_glossexact 1 -
-            //   specular = pow(sat(dot(reflect(L, N), -eye)), 1 + (32 * dpglossexponentmod * 0.25 - 1) * glosstex.a),
-            // Color_Specular also times dpglossintensitymod.
-            vec3 d_tex = skin_to_display(base.rgb) + shirt * skin_to_display(shirt_color) + pants * skin_to_display(pants_color);
+        if (dp_mode) {
+            vec3 d_tex = skin_to_display(base.rgb);
+            if (has_shirt && shirt > 0.0) { d_tex += shirt * skin_to_display(shirt_color); }
+            if (has_pants && pants > 0.0) { d_tex += pants * skin_to_display(pants_color); }
             if (has_reflect && has_reflect_cube) {
                 vec3 rdir = reflect(-VIEW, nrm);
                 vec3 rworld = normalize((INV_VIEW_MATRIX * vec4(rdir, 0.0)).xyz);
                 d_tex += texture(reflect_mask, UV).rgb * skin_to_display(texture(reflect_cube, vec3(rworld.x, -rworld.z, rworld.y)).rgb);
             }
-            vec3 d_mod = skin_to_display(colormod) * entity_tint;
-            vec3 d_glow = has_glow ? texture(glow_tex, UV).rgb * skin_to_display(glowmod) : vec3(0.0);
+            vec3 d_mod = (colormod == vec3(1.0) ? vec3(1.0) : skin_to_display(colormod)) * entity_tint;
+            vec3 d_glow = has_glow ? texture(glow_tex, UV).rgb * (glowmod == vec3(1.0) ? vec3(1.0) : skin_to_display(glowmod)) : vec3(0.0);
             vec3 res;
-            // A level without a light grid is drawn at full light (r_shadow.c R_CompleteLightPoint, the unlit-map case).
             bool no_grid = lightgrid_params.w < 0.5 && grid_lit < 1.5;
             if (model_light_gamma > 2.5 || grid_lit > 2.5 || no_grid) {
-                // EF_FULLBRIGHT / RF_FULLBRIGHT / r_fullbright: MODE_FLATCOLOR, Color_Ambient = colormod.
                 res = d_tex * d_mod + d_glow;
             } else {
-                float e_pow = 1.0 + (32.0 * dp_gloss_exponent_mod * 0.25 - 1.0) * gloss_px.a;
-                float s1 = 0.0;
-                if (lightgrid_params.w > 0.5) {
-                    vec3 dq2 = texture(lightgrid_tex, vec3(lightgrid_tc.xy, clamp(lightgrid_tc.z, lightgrid_params.x, lightgrid_params.y)) + vec3(0.0, 0.0, 0.6666667)).rgb * 2.0 - 1.0;
-                    vec3 dw2 = vec3(dq2.x, dq2.z, -dq2.y);
-                    if (dot(dw2, dw2) > 1e-6) {
-                        vec3 l2 = normalize((VIEW_MATRIX * vec4(dw2, 0.0)).xyz);
-                        s1 = pow(clamp(dot(reflect(l2, nrm), -VIEW), 0.0, 1.0), e_pow);
-                    }
+                vec3 spec_term = vec3(0.0);
+                if (has_gloss) {
+                    float e_pow = 1.0 + (32.0 * dp_gloss_exponent_mod * 0.25 - 1.0) * gloss_px.a;
+                    float s1 = has_l1 ? pow(clamp(dot(reflect(l1, nrm), -VIEW), 0.0, 1.0), e_pow) : 0.0;
+                    float s2 = dot(grid_diffuse, grid_diffuse) > 0.0
+                        ? pow(clamp(dot(reflect(ldir, nrm), -VIEW), 0.0, 1.0), e_pow) : 0.0;
+                    spec_term = gloss_px.rgb * dp_gloss_intensity_mod * (dif1 * s1 + grid_diffuse * s2);
                 }
-                float s2 = pow(clamp(dot(reflect(ldir, nrm), -VIEW), 0.0, 1.0), e_pow);
-                // world_lightmap_scale: r_refdef.scene.lightmapintensity, which DarkPlaces multiplies by the
-                // value of light style 0 (1.03125 for the usual m) - it scales the grid light of a model
-                // exactly as it scales a wall's lightmap (render_lightmap_diffuse / _specular).
                 res = (d_tex * d_mod * (amb1 + grid_ambient + dif1 * ndl1 + grid_diffuse * ndl)
-                    + gloss_px.rgb * dp_gloss_intensity_mod * (dif1 * s1 + grid_diffuse * s2)) * world_lightmap_scale + d_glow;
+                    + spec_term) * world_lightmap_scale + d_glow;
             }
             res = clamp(res, vec3(0.0), vec3(1.0));
             if (dp_framebuffer > 0.5) {
-                // The buffer holds display values: the result is written as it is, and a dynamic light adds
-                // diffusetex * colormod * light to it there, as DarkPlaces' light pass does. A full-bright
-                // entity takes no light (render_rtlight_disabled).
                 lit = res;
                 if (!(model_light_gamma > 2.5 || grid_lit > 2.5 || no_grid)) { light_albedo = d_tex * d_mod; }
                 v_shadowable = clamp(res - d_glow, vec3(0.0), vec3(1.0));
@@ -409,10 +389,7 @@ void fragment() {
                 lit = skin_to_linear(res);
             }
         } else if (model_light_gamma > 0.5) {
-            // Gamma-faithful (A): rebuild the authored gamma texels ((a*b)^(1/g) == a^(1/g)*b^(1/g), so the
-            // tint factors survive re-encoding), run DP's multiply there, clamp to displayable range (DP's
-            // framebuffer saturates — overbright clips to white, no bloom), then pre-decode so the Linear
-            // tonemap + output sRGB encode round-trips back to exactly this value on screen.
+            vec3 glow = has_glow ? texture(glow_tex, UV).rgb * glowmod : vec3(0.0);
             vec3 g_tex = pow(max(tinted, vec3(0.0)), vec3(1.0 / 2.2));
             vec3 g_gloss = pow(max(gloss_px.rgb, vec3(0.0)), vec3(1.0 / 2.2));
             vec3 g_glow = pow(max(glow, vec3(0.0)), vec3(1.0 / 2.2));
@@ -421,14 +398,14 @@ void fragment() {
                        + g_gloss * (dif1 * spc1 + grid_diffuse * spec) + g_glow;
             lit = pow(clamp(res_g, vec3(0.0), vec3(1.0)), vec3(2.2));
         } else {
-            // Linear variant (r_model_light_gamma 0): same structure, straight multiply in linear space.
+            vec3 glow = has_glow ? texture(glow_tex, UV).rgb * glowmod : vec3(0.0);
             lit = tinted * (amb1 + grid_ambient)
                 + tinted * (dif1 * ndl1 + grid_diffuse * ndl)
                 + gloss_px.rgb * (dif1 * spc1 + grid_diffuse * spec) + glow;
         }
-        // (N8) Rim: brightest where the surface turns away from the eye. Added AFTER the light terms so it
-        // survives a dark room - the entire point is that it is readable when the model is not.
-        lit += rim_color * pow(1.0 - max(dot(nrm, VIEW), 0.0), rim_power);
+        if (dot(rim_color, rim_color) > 0.0) {
+            lit += rim_color * pow(1.0 - max(dot(nrm, VIEW), 0.0), rim_power);
+        }
 
         // EMISSION-only output: scene lights must not double-light the grid-lit surface. (In a legacy
         // session on display values the dynamic lights are DarkPlaces' own additive pass: light_albedo.)
@@ -481,8 +458,11 @@ void fragment() {
         METALLIC = metal;
 
         // (N8) Rim light on the PBR fallback path too, so a map with no light grid still gets it.
-        vec3 rim_n = has_normal ? NORMAL : normalize(NORMAL);
-        vec3 rim = rim_color * pow(1.0 - max(dot(rim_n, VIEW), 0.0), rim_power);
+        vec3 rim = vec3(0.0);
+        if (dot(rim_color, rim_color) > 0.0) {
+            vec3 rim_n = has_normal ? NORMAL : normalize(NORMAL);
+            rim = rim_color * pow(1.0 - max(dot(rim_n, VIEW), 0.0), rim_power);
+        }
 
         // Emission composes the additive cubemap reflection with the _glow map (DP adds both over the lit surface).
         vec3 emis = reflect_add + rim;
@@ -495,22 +475,404 @@ void fragment() {
 }
 ";
 
+    /// <summary>
+    /// Fast unshaded GDShader for models when <c>DisplayFramebuffer.Active</c> is true and no shadow-casting lights
+    /// or model shadows are active. Samples <c>albedo_tex</c> and <c>reflect_cube</c> raw (matching DarkPlaces
+    /// <c>vid_sRGB 0</c>, eliminating per-pixel <c>pow()</c> round-trips), skips unused masks/gloss/rim terms,
+    /// eliminates the duplicate 4th lightgrid sample, and evaluates up to 32 packed dynamic lights via
+    /// <see cref="VortexArena.Game.Client.DpDynamicLightBuffer"/>. Declares the exact same uniforms and instance
+    /// indices as <see cref="Code"/> for live hot-swapping.
+    /// </summary>
+    public const string UnshadedCode = @"// VortexArena player-skin shader (unshaded + raw DP display sampling + packed dlights). Generated in C#.
+shader_type spatial;
+render_mode unshaded, cull_back;
+
+uniform sampler2D albedo_tex : hint_default_white, filter_linear_mipmap_anisotropic;
+uniform sampler2D shirt_mask : hint_default_black;
+uniform sampler2D pants_mask : hint_default_black;
+uniform sampler2D reflect_mask : hint_default_black;
+uniform sampler2D normal_tex : hint_normal;
+uniform bool norm_rg = false;
+uniform sampler2D gloss_tex : hint_default_white;
+uniform sampler2D glow_tex : hint_default_black;
+uniform samplerCube reflect_cube : hint_default_black;
+uniform bool has_shirt = false;
+uniform bool has_pants = false;
+uniform bool has_normal = false;
+uniform bool has_gloss = false;
+uniform bool has_glow = false;
+uniform bool has_reflect = false;
+uniform bool has_reflect_cube = false;
+uniform float dp_gloss_exponent_mod = 1.0;
+uniform float dp_gloss_intensity_mod = 1.0;
+
+instance uniform vec3 shirt_color : source_color, instance_index(0) = vec3(0.0);
+instance uniform vec3 pants_color : source_color, instance_index(1) = vec3(0.0);
+instance uniform vec3 colormod : source_color, instance_index(2) = vec3(1.0);
+instance uniform vec3 glowmod : source_color, instance_index(3) = vec3(1.0);
+instance uniform float grid_lit : instance_index(4) = 0.0;
+instance uniform vec3 grid_ambient : instance_index(5) = vec3(0.0);
+instance uniform vec3 grid_diffuse : instance_index(6) = vec3(0.0);
+instance uniform vec3 grid_dir : instance_index(7) = vec3(0.0, 1.0, 0.0);
+instance uniform vec3 rim_color : instance_index(8) = vec3(0.0);
+instance uniform float rim_power : instance_index(9) = 2.5;
+
+global uniform sampler3D lightgrid_tex : filter_linear, repeat_disable;
+global uniform mat4 lightgrid_matrix;
+global uniform vec4 lightgrid_params;
+varying vec3 lightgrid_tc;
+
+uniform float viewmodel_depth_range = 1.0;
+uniform float reflect_strength = 1.0;
+uniform float morph_amount = 0.0;
+
+global uniform vec3 entity_tint;
+global uniform float model_light_gamma;
+global uniform float dp_framebuffer;
+global uniform float world_lightmap_scale;
+global uniform float dp_usenormalmap;
+" + VortexArena.Formats.Materials.DpColour.DebugLightingShader + VortexArena.Game.Client.DpDynamicLightBuffer.ShaderDecl + @"
+
+vec3 skin_to_display(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+void vertex() {
+    if (morph_amount > 0.0) {
+        VERTEX = mix(VERTEX, CUSTOM0.xyz, morph_amount);
+        NORMAL = normalize(mix(NORMAL, CUSTOM1.xyz, morph_amount));
+    }
+    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
+    POSITION.z = mix(POSITION.z, POSITION.w, 1.0 - viewmodel_depth_range);
+    lightgrid_tc = (lightgrid_matrix * vec4((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz, 1.0)).xyz;
+}
+
+void fragment() {
+    vec3 d_tex = texture(albedo_tex, UV).rgb;
+    if (has_shirt) {
+        float shirt = texture(shirt_mask, UV).r;
+        if (shirt > 0.0) { d_tex += shirt * skin_to_display(shirt_color); }
+    }
+    if (has_pants) {
+        float pants = texture(pants_mask, UV).r;
+        if (pants > 0.0) { d_tex += pants * skin_to_display(pants_color); }
+    }
+    vec3 d_mod = (colormod == vec3(1.0) ? vec3(1.0) : skin_to_display(colormod)) * entity_tint;
+    vec3 d_glow = has_glow ? texture(glow_tex, UV).rgb * (glowmod == vec3(1.0) ? vec3(1.0) : skin_to_display(glowmod)) : vec3(0.0);
+
+    if (native_debug_lighting.x > 0.5) {
+        float lighting = grid_lit > 2.5 ? 1.0 : native_debug_light(NORMAL);
+        ALBEDO = clamp(d_tex * d_mod * lighting + d_glow, vec3(0.0), vec3(1.0));
+    } else {
+        vec3 nrm = normalize(NORMAL);
+        if (has_normal) {
+            vec3 nm = texture(normal_tex, UV).rgb * 2.0 - 1.0;
+            if (norm_rg) { nm.z = sqrt(max(0.0, 1.0 - dot(nm.xy, nm.xy))); }
+            nrm = normalize(TANGENT * nm.x + BINORMAL * nm.y + NORMAL * nm.z);
+        }
+        if (has_reflect && has_reflect_cube) {
+            vec3 rdir = reflect(-VIEW, nrm);
+            vec3 rworld = normalize((INV_VIEW_MATRIX * vec4(rdir, 0.0)).xyz);
+            d_tex += texture(reflect_mask, UV).rgb * texture(reflect_cube, vec3(rworld.x, -rworld.z, rworld.y)).rgb;
+        }
+        vec3 base_albedo = d_tex * d_mod;
+        bool no_grid = lightgrid_params.w < 0.5 && grid_lit < 1.5;
+        bool fullbright = model_light_gamma > 2.5 || grid_lit > 2.5 || no_grid;
+        vec3 res;
+        if (fullbright) {
+            res = base_albedo + d_glow;
+        } else {
+            vec3 amb1 = vec3(0.0), dif1 = vec3(0.0);
+            float ndl1 = 0.0;
+            vec3 l1 = vec3(0.0, 1.0, 0.0);
+            bool has_l1 = false;
+            if (lightgrid_params.w > 0.5) {
+                vec3 LGTC = vec3(lightgrid_tc.xy, clamp(lightgrid_tc.z, lightgrid_params.x, lightgrid_params.y));
+                amb1 = texture(lightgrid_tex, LGTC).rgb * lightgrid_params.z;
+                dif1 = texture(lightgrid_tex, LGTC + vec3(0.0, 0.0, 0.3333333)).rgb * lightgrid_params.z;
+                vec3 dq = texture(lightgrid_tex, LGTC + vec3(0.0, 0.0, 0.6666667)).rgb * 2.0 - 1.0;
+                vec3 dw = vec3(dq.x, dq.z, -dq.y);
+                if (dot(dw, dw) > 1e-6) {
+                    l1 = normalize((VIEW_MATRIX * vec4(dw, 0.0)).xyz);
+                    has_l1 = true;
+                    ndl1 = max(dot(nrm, l1), 0.0);
+                }
+            }
+            bool has_lobe2_dif = dot(grid_diffuse, grid_diffuse) > 0.0;
+            vec3 ldir = vec3(0.0, 1.0, 0.0);
+            float ndl = 0.0;
+            if (has_lobe2_dif) {
+                ldir = normalize((VIEW_MATRIX * vec4(grid_dir, 0.0)).xyz);
+                ndl = max(dot(nrm, ldir), 0.0);
+            }
+            vec3 spec_term = vec3(0.0);
+            if (has_gloss) {
+                vec4 gloss_px = texture(gloss_tex, UV);
+                if (dot(gloss_px.rgb, gloss_px.rgb) > 0.0) {
+                    float e_pow = 1.0 + (32.0 * dp_gloss_exponent_mod * 0.25 - 1.0) * gloss_px.a;
+                    float rv1 = has_l1 ? dot(reflect(l1, nrm), -VIEW) : 0.0;
+                    float s1 = rv1 > 0.0 ? pow(min(rv1, 1.0), e_pow) : 0.0;
+                    float rv2 = has_lobe2_dif ? dot(reflect(ldir, nrm), -VIEW) : 0.0;
+                    float s2 = rv2 > 0.0 ? pow(min(rv2, 1.0), e_pow) : 0.0;
+                    spec_term = gloss_px.rgb * dp_gloss_intensity_mod * (dif1 * s1 + grid_diffuse * s2);
+                }
+            }
+            res = (base_albedo * (amb1 + grid_ambient + dif1 * ndl1 + grid_diffuse * ndl)
+                + spec_term) * world_lightmap_scale + d_glow;
+        }
+        vec3 lit = clamp(res, vec3(0.0), vec3(1.0));
+        if (dot(rim_color, rim_color) > 0.0) {
+            lit += rim_color * pow(1.0 - max(dot(nrm, VIEW), 0.0), rim_power);
+        }
+        if (!fullbright && dp_dlight_count > 0.5) {
+            vec3 wpos = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
+            vec3 wnrm = normalize(mat3(INV_VIEW_MATRIX) * normalize(NORMAL));
+            vec3 wview = normalize(mat3(INV_VIEW_MATRIX) * VIEW);
+            lit += dp_eval_dlights(wpos, wnrm, wview, base_albedo, vec4(0.0, 0.0, 0.0, 1.0), dp_usenormalmap, 1.0);
+        }
+        ALBEDO = lit;
+    }
+}
+";
+
     private static Shader? _shared;
+    private static Shader? _sharedUnshaded;
+    private static Shader? _warpClipLit;
+    private static Shader? _warpClipUnshaded;
 
     /// <summary>The shared <see cref="Shader"/> instance compiled from <see cref="Code"/>.</summary>
     private static readonly object _sharedGate = new();
+    private static readonly System.Collections.Generic.Dictionary<uint, Shader> _specFast = new();
+    private static readonly System.Collections.Generic.HashSet<Shader> _allShaders = new();
 
-    /// <summary>
-    /// The shared <see cref="Shader"/> instance compiled from <see cref="Code"/>.
-    ///
-    /// <para>Locked, not <c>??=</c>. The menu warm resolves materials on a streamer worker, and a stock
-    /// player model reaches TryBuildSkinMaterial there — so this can be FIRST TOUCHED off the main thread
-    /// while a match touches it on the main thread over the same AssetSystem. Unguarded, two Shader objects
-    /// get compiled, half the skin materials bind each, Godot compiles a duplicate pipeline set that
-    /// GpuWarmPass's pre-warm misses, and one Shader leaks. The non-volatile field could also publish the
-    /// reference before the Code setter's effects were visible, yielding a material bound to an empty
-    /// shader and then cached permanently.</para>
-    /// </summary>
+    private const uint SkinHasShirt       = 1u << 0;
+    private const uint SkinHasPants       = 1u << 1;
+    private const uint SkinHasNormal      = 1u << 2;
+    private const uint SkinNormRg         = 1u << 3;
+    private const uint SkinHasGloss       = 1u << 4;
+    private const uint SkinHasGlow        = 1u << 5;
+    private const uint SkinHasReflectCube = 1u << 6;
+    private const uint SkinViewmodelDepth = 1u << 7;
+
+    private static Shader TrackLocked(Shader shader)
+    {
+        _allShaders.Add(shader);
+        return shader;
+    }
+
+    private static string BuildSpecializedSkinCode(uint mask, bool withDlightsAndDebug)
+    {
+        bool hasShirt   = (mask & SkinHasShirt) != 0;
+        bool hasPants   = (mask & SkinHasPants) != 0;
+        bool hasNormal  = (mask & SkinHasNormal) != 0;
+        bool normRg     = hasNormal && (mask & SkinNormRg) != 0;
+        bool hasGloss   = (mask & SkinHasGloss) != 0;
+        bool hasGlow    = (mask & SkinHasGlow) != 0;
+        bool hasReflect = (mask & SkinHasReflectCube) != 0;
+        bool vmDepth    = (mask & SkinViewmodelDepth) != 0;
+
+        var sb = new System.Text.StringBuilder(2600);
+        sb.Append(withDlightsAndDebug
+            ? "// VortexArena specialized player-skin shader (Tier 1 dlight/debug unshaded). Generated in C#.\n"
+            : "// VortexArena specialized player-skin shader (Tier 0 zero-dlight). Generated in C#.\n");
+        sb.Append("shader_type spatial;\nrender_mode unshaded, cull_back;\n\n");
+
+        sb.Append("uniform sampler2D albedo_tex : hint_default_white, filter_linear_mipmap_anisotropic;\n");
+        if (hasShirt) sb.Append("uniform sampler2D shirt_mask : hint_default_black;\n");
+        if (hasPants) sb.Append("uniform sampler2D pants_mask : hint_default_black;\n");
+        if (hasNormal) sb.Append("uniform sampler2D normal_tex : hint_normal;\n");
+        if (hasGloss)
+        {
+            sb.Append("uniform sampler2D gloss_tex : hint_default_white;\n");
+            sb.Append("uniform float dp_gloss_exponent_mod = 1.0;\n");
+            sb.Append("uniform float dp_gloss_intensity_mod = 1.0;\n");
+        }
+        if (hasGlow) sb.Append("uniform sampler2D glow_tex : hint_default_black;\n");
+        if (hasReflect)
+        {
+            sb.Append("uniform sampler2D reflect_mask : hint_default_black;\n");
+            sb.Append("uniform samplerCube reflect_cube : hint_default_black;\n");
+        }
+        if (vmDepth) sb.Append("uniform float viewmodel_depth_range = 1.0;\n");
+        sb.Append("uniform float morph_amount = 0.0;\n\n");
+
+        // Keep all 10 instance uniform slots at fixed indices so tier swaps & multi-surface meshes stay aligned.
+        sb.Append("instance uniform vec3 shirt_color : source_color, instance_index(0) = vec3(0.0);\n");
+        sb.Append("instance uniform vec3 pants_color : source_color, instance_index(1) = vec3(0.0);\n");
+        sb.Append("instance uniform vec3 colormod : source_color, instance_index(2) = vec3(1.0);\n");
+        sb.Append("instance uniform vec3 glowmod : source_color, instance_index(3) = vec3(1.0);\n");
+        sb.Append("instance uniform float grid_lit : instance_index(4) = 0.0;\n");
+        sb.Append("instance uniform vec3 grid_ambient : instance_index(5) = vec3(0.0);\n");
+        sb.Append("instance uniform vec3 grid_diffuse : instance_index(6) = vec3(0.0);\n");
+        sb.Append("instance uniform vec3 grid_dir : instance_index(7) = vec3(0.0, 1.0, 0.0);\n");
+        sb.Append("instance uniform vec3 rim_color : instance_index(8) = vec3(0.0);\n");
+        sb.Append("instance uniform float rim_power : instance_index(9) = 2.5;\n\n");
+
+        sb.Append("global uniform sampler3D lightgrid_tex : filter_linear, repeat_disable;\n");
+        sb.Append("global uniform mat4 lightgrid_matrix;\n");
+        sb.Append("global uniform vec4 lightgrid_params;\n");
+        sb.Append("varying vec3 lightgrid_tc;\n");
+        sb.Append("global uniform vec3 entity_tint;\n");
+        sb.Append("global uniform float world_lightmap_scale;\n");
+        if (withDlightsAndDebug)
+        {
+            sb.Append("global uniform float model_light_gamma;\n");
+            sb.Append("global uniform float dp_usenormalmap;\n");
+            sb.Append(VortexArena.Formats.Materials.DpColour.DebugLightingShader);
+            sb.Append(VortexArena.Game.Client.DpDynamicLightBuffer.ShaderDecl);
+        }
+
+        sb.Append("\nvec3 skin_to_display(vec3 c) {\n");
+        sb.Append("    return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));\n");
+        sb.Append("}\n\n");
+
+        sb.Append("void vertex() {\n");
+        sb.Append("    if (morph_amount > 0.0) {\n");
+        sb.Append("        VERTEX = mix(VERTEX, CUSTOM0.xyz, morph_amount);\n");
+        sb.Append("        NORMAL = normalize(mix(NORMAL, CUSTOM1.xyz, morph_amount));\n");
+        sb.Append("    }\n");
+        if (vmDepth)
+        {
+            sb.Append("    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);\n");
+            sb.Append("    POSITION.z = mix(POSITION.z, POSITION.w, 1.0 - viewmodel_depth_range);\n");
+        }
+        sb.Append("    lightgrid_tc = (lightgrid_matrix * vec4((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz, 1.0)).xyz;\n");
+        sb.Append("}\n\n");
+
+        sb.Append("void fragment() {\n");
+        sb.Append("    vec3 d_tex = texture(albedo_tex, UV).rgb;\n");
+        if (hasShirt)
+            sb.Append("    float shirt = texture(shirt_mask, UV).r; if (shirt > 0.0) { d_tex += shirt * skin_to_display(shirt_color); }\n");
+        if (hasPants)
+            sb.Append("    float pants = texture(pants_mask, UV).r; if (pants > 0.0) { d_tex += pants * skin_to_display(pants_color); }\n");
+        sb.Append("    vec3 d_mod = (colormod == vec3(1.0) ? vec3(1.0) : skin_to_display(colormod)) * entity_tint;\n");
+        sb.Append(hasGlow
+            ? "    vec3 d_glow = texture(glow_tex, UV).rgb * (glowmod == vec3(1.0) ? vec3(1.0) : skin_to_display(glowmod));\n"
+            : "    vec3 d_glow = vec3(0.0);\n");
+
+        if (withDlightsAndDebug)
+        {
+            sb.Append("    if (native_debug_lighting.x > 0.5) {\n");
+            sb.Append("        float lighting = grid_lit > 2.5 ? 1.0 : native_debug_light(NORMAL);\n");
+            sb.Append("        ALBEDO = clamp(d_tex * d_mod * lighting + d_glow, vec3(0.0), vec3(1.0));\n");
+            sb.Append("    } else {\n");
+        }
+
+        if (hasNormal)
+        {
+            if (normRg)
+            {
+                sb.Append("    vec2 nxy = texture(normal_tex, UV).xy * 2.0 - 1.0;\n");
+                sb.Append("    vec3 nm = vec3(nxy, sqrt(max(0.0, 1.0 - dot(nxy, nxy))));\n");
+            }
+            else
+            {
+                sb.Append("    vec3 nm = texture(normal_tex, UV).rgb * 2.0 - 1.0;\n");
+            }
+            sb.Append("    vec3 nrm = normalize(TANGENT * nm.x + BINORMAL * nm.y + NORMAL * nm.z);\n");
+        }
+        else
+        {
+            sb.Append("    vec3 nrm = normalize(NORMAL);\n");
+        }
+
+        if (hasReflect)
+        {
+            sb.Append("    vec3 rworld = normalize((INV_VIEW_MATRIX * vec4(reflect(-VIEW, nrm), 0.0)).xyz);\n");
+            sb.Append("    d_tex += texture(reflect_mask, UV).rgb * texture(reflect_cube, vec3(rworld.x, -rworld.z, rworld.y)).rgb;\n");
+        }
+
+        sb.Append("    vec3 base_albedo = d_tex * d_mod;\n");
+        sb.Append("    bool no_grid = lightgrid_params.w < 0.5 && grid_lit < 1.5;\n");
+        sb.Append(withDlightsAndDebug
+            ? "    bool fullbright = model_light_gamma > 2.5 || grid_lit > 2.5 || no_grid;\n"
+            : "    bool fullbright = grid_lit > 2.5 || no_grid;\n");
+        sb.Append("    vec3 res;\n");
+        sb.Append("    if (fullbright) {\n");
+        sb.Append("        res = base_albedo + d_glow;\n");
+        sb.Append("    } else {\n");
+        sb.Append("        vec3 amb1 = vec3(0.0), dif1 = vec3(0.0);\n");
+        sb.Append("        float ndl1 = 0.0;\n");
+        if (hasGloss) sb.Append("        vec3 l1 = vec3(0.0, 1.0, 0.0); bool has_l1 = false; float raw_ndl1 = 0.0;\n");
+        sb.Append("        if (lightgrid_params.w > 0.5) {\n");
+        sb.Append("            vec3 lgtc = vec3(lightgrid_tc.xy, clamp(lightgrid_tc.z, lightgrid_params.x, lightgrid_params.y));\n");
+        sb.Append("            amb1 = texture(lightgrid_tex, lgtc).rgb * lightgrid_params.z;\n");
+        sb.Append("            dif1 = texture(lightgrid_tex, lgtc + vec3(0.0, 0.0, 0.3333333)).rgb * lightgrid_params.z;\n");
+        sb.Append("            vec3 dq = texture(lightgrid_tex, lgtc + vec3(0.0, 0.0, 0.6666667)).rgb * 2.0 - 1.0;\n");
+        sb.Append("            vec3 dw = vec3(dq.x, dq.z, -dq.y);\n");
+        sb.Append("            if (dot(dw, dw) > 1e-6) {\n");
+        sb.Append(hasGloss
+            ? "                l1 = normalize((VIEW_MATRIX * vec4(dw, 0.0)).xyz); has_l1 = true; raw_ndl1 = dot(nrm, l1); ndl1 = max(raw_ndl1, 0.0);\n"
+            : "                vec3 l1 = normalize((VIEW_MATRIX * vec4(dw, 0.0)).xyz); ndl1 = max(dot(nrm, l1), 0.0);\n");
+        sb.Append("            }\n");
+        sb.Append("        }\n");
+        sb.Append("        bool has_lobe2_dif = dot(grid_diffuse, grid_diffuse) > 0.0;\n");
+        sb.Append("        float ndl = 0.0;\n");
+        if (hasGloss) sb.Append("        vec3 ldir = vec3(0.0, 1.0, 0.0); float raw_ndl2 = 0.0;\n");
+        sb.Append("        if (has_lobe2_dif) {\n");
+        sb.Append(hasGloss
+            ? "            ldir = normalize((VIEW_MATRIX * vec4(grid_dir, 0.0)).xyz); raw_ndl2 = dot(nrm, ldir); ndl = max(raw_ndl2, 0.0);\n"
+            : "            vec3 ldir = normalize((VIEW_MATRIX * vec4(grid_dir, 0.0)).xyz); ndl = max(dot(nrm, ldir), 0.0);\n");
+        sb.Append("        }\n");
+        if (hasGloss)
+        {
+            sb.Append("        vec3 spec_term = vec3(0.0);\n");
+            sb.Append("        vec4 gloss_px = texture(gloss_tex, UV);\n");
+            sb.Append("        if (gloss_px.r + gloss_px.g + gloss_px.b > 0.0) {\n");
+            sb.Append("            float e_pow = 1.0 + (8.0 * dp_gloss_exponent_mod - 1.0) * gloss_px.a;\n");
+            sb.Append("            float ndv = dot(nrm, VIEW);\n");
+            sb.Append("            float rv1 = has_l1 ? (2.0 * raw_ndl1 * ndv - dot(l1, VIEW)) : 0.0;\n");
+            sb.Append("            float s1 = rv1 > 0.0 ? pow(min(rv1, 1.0), e_pow) : 0.0;\n");
+            sb.Append("            float rv2 = has_lobe2_dif ? (2.0 * raw_ndl2 * ndv - dot(ldir, VIEW)) : 0.0;\n");
+            sb.Append("            float s2 = rv2 > 0.0 ? pow(min(rv2, 1.0), e_pow) : 0.0;\n");
+            sb.Append("            spec_term = gloss_px.rgb * dp_gloss_intensity_mod * (dif1 * s1 + grid_diffuse * s2);\n");
+            sb.Append("        }\n");
+            sb.Append("        res = (base_albedo * (amb1 + grid_ambient + dif1 * ndl1 + grid_diffuse * ndl) + spec_term) * world_lightmap_scale + d_glow;\n");
+        }
+        else
+        {
+            sb.Append("        res = base_albedo * ((amb1 + grid_ambient + dif1 * ndl1 + grid_diffuse * ndl) * world_lightmap_scale) + d_glow;\n");
+        }
+        sb.Append("    }\n");
+        sb.Append("    vec3 lit = clamp(res, vec3(0.0), vec3(1.0));\n");
+        sb.Append("    if (rim_color.r + rim_color.g + rim_color.b > 0.0) {\n");
+        sb.Append("        lit += rim_color * pow(1.0 - max(dot(nrm, VIEW), 0.0), rim_power);\n");
+        sb.Append("    }\n");
+        if (withDlightsAndDebug)
+        {
+            sb.Append("    if (!fullbright && dp_dlight_count > 0.5) {\n");
+            sb.Append("        vec3 wpos = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;\n");
+            sb.Append("        vec3 wnrm = normalize(mat3(INV_VIEW_MATRIX) * normalize(NORMAL));\n");
+            sb.Append("        vec3 wview = normalize(mat3(INV_VIEW_MATRIX) * VIEW);\n");
+            sb.Append("        lit += dp_eval_dlights(wpos, wnrm, wview, base_albedo, vec4(0.0, 0.0, 0.0, 1.0), dp_usenormalmap, 1.0);\n");
+            sb.Append("    }\n");
+            sb.Append("    ALBEDO = lit;\n    }\n");
+        }
+        else
+        {
+            sb.Append("    ALBEDO = lit;\n");
+        }
+        sb.Append("}\n");
+        return sb.ToString();
+    }
+
+    private static (Shader Fast, Shader Dlight, Shader Lit) GetSpecTrio(uint mask)
+    {
+        Shader lit = Shader;
+        // Tier 1 uses the single shared UnshadedShader (pre-warmed in GpuWarmPass) so dynamic lights never
+        // compile a storm of distinct specialized Tier 1 pipelines mid-match.
+        Shader dlight = UnshadedShader;
+        lock (_sharedGate)
+        {
+            if (!_specFast.TryGetValue(mask, out Shader? fast))
+            {
+                fast = TrackLocked(new Shader { Code = BuildSpecializedSkinCode(mask, withDlightsAndDebug: false) });
+                _specFast[mask] = fast;
+            }
+            return (fast, dlight, lit);
+        }
+    }
+
     /// <summary>
     /// The light() of a skin while the 3D buffer holds display values (appended when the shader is first made in
     /// that state): DarkPlaces' light pass, shader_glsl.h MODE_LIGHTSOURCE - the light's colour times its
@@ -534,12 +896,96 @@ void light() {
 }
 ";
 
+    internal static string ActiveCode => VortexArena.Game.Client.DisplayFramebuffer.Active ? Code + DarkPlacesLightCode : Code;
+
     public static Shader Shader
     {
         get
         {
             lock (_sharedGate)
-                return _shared ??= new Shader { Code = VortexArena.Game.Client.DisplayFramebuffer.Active ? Code + DarkPlacesLightCode : Code };
+                return _shared ??= TrackLocked(new Shader { Code = ActiveCode });
         }
     }
+
+    public static Shader UnshadedShader
+    {
+        get
+        {
+            lock (_sharedGate)
+                return _sharedUnshaded ??= TrackLocked(new Shader { Code = UnshadedCode });
+        }
+    }
+
+    /// <summary>Warpzone-clipping variant matching the active unshaded/lit tier, used ONLY on meshes straddling a warpzone.</summary>
+    public static Shader GetWarpClipShader(bool unshaded)
+    {
+        lock (_sharedGate)
+        {
+            if (unshaded)
+                return _warpClipUnshaded ??= TrackLocked(new Shader { Code = InjectWarpClip(UnshadedCode) });
+            return _warpClipLit ??= TrackLocked(new Shader
+            {
+                Code = InjectWarpClip(VortexArena.Game.Client.DisplayFramebuffer.Active ? Code + DarkPlacesLightCode : Code),
+            });
+        }
+    }
+
+    private static string InjectWarpClip(string code) => code
+        .Replace("void vertex() {",
+            "instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);\nvarying float warp_distance;\nvoid vertex() {")
+        .Replace("    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);",
+            "    warp_distance = dot(warp_plane, MODEL_MATRIX * vec4(VERTEX, 1.0));\n    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);")
+        .Replace("void fragment() {",
+            "void fragment() {\n    if (warp_distance < 0.0) { discard; }");
+
+    /// <summary>True if <paramref name="shader"/> is any lit, unshaded, or specialized <see cref="PlayerSkinShader"/>.</summary>
+    public static bool IsPlayerSkinShader(Shader? shader)
+    {
+        if (shader is null) return false;
+        lock (_sharedGate)
+            return _allShaders.Contains(shader);
+    }
+
+    /// <summary>Build a skin <see cref="ShaderMaterial"/> on the active unshaded/lit path and register it for live mode swaps.</summary>
+    public static ShaderMaterial CreateMaterial(string? resourceName = null)
+    {
+        Shader lit = Shader;
+        Shader unshaded = UnshadedShader;
+        var mat = new ShaderMaterial
+        {
+            Shader = VortexArena.Game.Client.DpDynamicLightBuffer.SelectShader(unshaded, unshaded, lit),
+        };
+        if (!string.IsNullOrEmpty(resourceName))
+            mat.ResourceName = resourceName;
+        VortexArena.Game.Client.DpDynamicLightBuffer.Register(mat, unshaded, unshaded, lit);
+        return mat;
+    }
+
+    /// <summary>Upgrade a configured skin material to compile-time specialized Tier 0/1 shaders matching its
+    /// static feature flags (<c>has_shirt</c>, <c>has_pants</c>, <c>has_normal</c>, <c>norm_rg</c>,
+    /// <c>has_gloss</c>, <c>has_glow</c>, <c>has_reflect_cube</c>, <c>viewmodel_depth_range</c>).</summary>
+    public static void FinalizeMaterial(ShaderMaterial material)
+    {
+        if (material is null) return;
+        uint mask = 0;
+        if (material.GetShaderParameter("has_shirt").AsBool()) mask |= SkinHasShirt;
+        if (material.GetShaderParameter("has_pants").AsBool()) mask |= SkinHasPants;
+        if (material.GetShaderParameter("has_normal").AsBool()) mask |= SkinHasNormal;
+        if (material.GetShaderParameter("norm_rg").AsBool()) mask |= SkinNormRg;
+        if (material.GetShaderParameter("has_gloss").AsBool()) mask |= SkinHasGloss;
+        if (material.GetShaderParameter("has_glow").AsBool()) mask |= SkinHasGlow;
+        if (material.GetShaderParameter("has_reflect").AsBool() && material.GetShaderParameter("has_reflect_cube").AsBool())
+            mask |= SkinHasReflectCube;
+        Variant depthVar = material.GetShaderParameter(ViewmodelDepthRangeUniform);
+        if (depthVar.VariantType != Variant.Type.Nil && depthVar.AsSingle() < 0.999f)
+            mask |= SkinViewmodelDepth;
+
+        var (fast, dlight, lit) = GetSpecTrio(mask);
+        material.Shader = VortexArena.Game.Client.DpDynamicLightBuffer.SelectShader(fast, dlight, lit);
+        VortexArena.Game.Client.DpDynamicLightBuffer.Replace(material, fast, dlight, lit);
+    }
+
+    /// <summary>Register a duplicated skin material (e.g. viewmodel depth duplicate) for live unshaded/lit swaps.</summary>
+    public static void RegisterDynamicLightSwap(ShaderMaterial material)
+        => FinalizeMaterial(material);
 }

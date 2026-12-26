@@ -101,7 +101,7 @@ public partial class VotePanel : HudPanel
         c.Register("hud_panel_vote_dynamichud", "1", save);
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _localClock += delta;
         if (NeedsRedraw())

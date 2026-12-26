@@ -25,7 +25,7 @@ public static class TurretSpawnFuncs
     /// every frame (QC <c>turret_think</c> keeps <c>nextthink = time</c>). An unknown type / disabled turrets
     /// deletes the edict. <paramref name="netName"/> is the QC <c>tur.netname</c> (after <c>turret_</c>).
     /// </summary>
-    private static void Spawn(Entity e, string netName)
+    internal static void Spawn(Entity e, string netName)
     {
         Turret? def = Turrets.ByName(netName);
         // QC turret_initialize returns false for a null/invalid turret (or !autocvar_g_turrets) → delete.

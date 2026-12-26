@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Diagnostics;
@@ -7,6 +8,7 @@ using VortexArena.Formats.Dpm;
 using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Md3;
 using VortexArena.Formats.Mdl;
+using VortexArena.Formats.Wavefront;
 using VortexArena.Formats.Sidecars;
 using VortexArena.Formats.Sprites;
 using VortexArena.Formats.Vfs;
@@ -63,15 +65,10 @@ public sealed class AssetLoader
     // _skeletalParseCache below.
     private readonly object _modelCacheGate = new();
     private readonly Dictionary<string, Func<Node3D?>?> _spriteCache = new(StringComparer.Ordinal);
-    // Parsed MD3 data cache for the client's per-entity ModelResolver (world items/gibs/monsters render via the
-    // MD3 morph/snapshot path). Keyed by normalized vpath; null caches a miss / non-MD3 model.
-    private readonly Dictionary<string, Md3Data?> _md3Cache = new(StringComparer.Ordinal);
-    // Per-weapon shot-origin (QC movedir, Quake model-local coords), keyed by the "v|h" vpath pair (or just v
-    // when no hand rig); null caches "neither model has a shot tag".
-    private readonly Dictionary<string, System.Numerics.Vector3?> _muzzleOffsetCache = new(StringComparer.Ordinal);
-    // Per-h_-rig first-person render bucket: true = invisible-hand (render v_ attached to "weapon" bone),
-    // false = full-model (render the h_ rig itself), null = missing/unparsable. Keyed by normalized vpath.
-    private readonly Dictionary<string, bool?> _rigBucketCache = new(StringComparer.Ordinal);
+    // Model keys already reported as having DPM bone names renamed for Godot (BoneNames), so the notice
+    // prints once per model. Concurrent because model parsing runs off the main thread in PrepareModel.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _renamedBoneNotices =
+        new(StringComparer.Ordinal);
     // Resolved sample -> decoded AudioStream (or null when the sample resolves to nothing). The stream is
     // immutable and safe to share across many AudioStreamPlayer3D, so unlike models we cache the built resource.
     private readonly Dictionary<(string Path, bool Exact), AudioStream?> _soundCache = new();
@@ -104,7 +101,7 @@ public sealed class AssetLoader
     // the AnimationLibrary is attached verbatim (IqmBuilder.Build -> AddAnimationLibrary, no per-instance
     // mutation; bone tracks are "Skeleton3D:bone" paths identical across instances), so both are safe to share.
     // Touched from BackgroundAssetStreamer worker threads -> guarded by _skeletalCacheGate.
-    private readonly Dictionary<string, (IqmData Iqm, IReadOnlyList<FrameGroup>? Groups, AnimationLibrary Anims, string? DefaultClip)>
+    private readonly Dictionary<string, (IqmData Iqm, IReadOnlyList<FrameGroup>? Groups, AnimationLibrary? Anims, string? DefaultClip)>
         _skeletalParseCache = new(StringComparer.Ordinal);
     private readonly object _skeletalCacheGate = new();
 
@@ -137,9 +134,70 @@ public sealed class AssetLoader
     /// <summary>The material/texture resolver shared with the model/map builders.</summary>
     public AssetSystem Assets => _assets;
 
-    private VortexArena.Formats.Images.QuakePalette? _quakePalette;
-    // Main thread only (an MDL is never prepared off it).
-    private readonly Dictionary<string, MdlShared> _mdlShared = new(StringComparer.Ordinal);
+    // A worker can finish after an overlay has gone away. Give each set of files its own caches
+    // so even a late write goes into the set the worker started with.
+    private sealed class ModelCaches
+    {
+        // Parsed MD3 data cache for the client's per-entity ModelResolver (world items/gibs/monsters render via the
+        // MD3 morph/snapshot path). Keyed by normalized vpath; null caches a miss / non-MD3 model.
+        public readonly ConcurrentDictionary<string, Md3Data?> Md3 = new(StringComparer.Ordinal);
+        // Shared parsed MuzzleTag.Model cache populated by BuildModelFactory and LoadMuzzleModel so weapon precache
+        // never re-reads or re-parses the same v_/h_ file three times across LoadMuzzleOffset, WeaponRigIsInvisibleHand,
+        // and LoadModel.
+        public readonly ConcurrentDictionary<string, VortexArena.Formats.MuzzleTag.Model> MuzzleModels =
+            new(StringComparer.Ordinal);
+        // Per-weapon shot-origin (QC movedir, Quake model-local coords), keyed by the "v|h" vpath pair (or just v
+        // when no hand rig); null caches "neither model has a shot tag".
+        public readonly ConcurrentDictionary<string, System.Numerics.Vector3?> MuzzleOffsets = new(StringComparer.Ordinal);
+        // Per-h_-rig first-person render bucket: true = invisible-hand (render v_ attached to "weapon" bone),
+        // false = full-model (render the h_ rig itself), null = missing/unparsable. Keyed by normalized vpath.
+        public readonly ConcurrentDictionary<string, bool?> RigBuckets = new(StringComparer.Ordinal);
+        // Per-(model, skinIndex) prepared surface + sidecar cache so main-thread LoadSkeletalModel never re-reads
+        // .skin/.txt files or re-runs IqmBuilder.PrepareMesh after LoadPrewarmer already parsed them off-thread.
+        public readonly ConcurrentDictionary<string, (SkinFile? Skin, ModelInfo? Info, IqmBuilder.PreparedSurface[]? Prepared)>
+            Skins = new(StringComparer.Ordinal);
+        public VortexArena.Formats.Images.QuakePalette? Palette;
+        public readonly Dictionary<string, MdlShared> MdlSharedModels = new(StringComparer.Ordinal);
+    }
+
+    private volatile ModelCaches _assetGeneration = new();
+
+    internal void InvalidateModAssets(bool shadersChanged)
+    {
+        _assetGeneration = new();
+        PlayerSoundResolver.Invalidate(_vfs);
+        lock (_soundCacheGate) _soundCache.Clear();
+        lock (_modelCacheGate) _modelCache.Clear();
+        lock (_skeletalCacheGate) _skeletalParseCache.Clear();
+        _skeletalGeometryCache.Clear();
+        _spriteCache.Clear();
+        _assets.InvalidateModAssets(shadersChanged);
+    }
+
+    /// <summary>
+    /// Empties the caches that hold engine resources and adds them to <paramref name="into"/>, for the owner of a
+    /// private loader that is about to free it all (see <see cref="AssetSystem.ReleaseResources"/>).
+    /// </summary>
+    internal void ReleaseResources(ICollection<Resource> into)
+    {
+        foreach (IqmBuilder.SharedSkinnedGeometry g in _skeletalGeometryCache.Values)
+            foreach (Resource? r in new Resource?[] { g.Mesh, g.Skin })
+            {
+                if (r is null || !GodotObject.IsInstanceValid(r)) continue;
+                IqmBuilder.UnmarkShared(r);
+                into.Add(r);
+            }
+        _skeletalGeometryCache.Clear();
+        lock (_skeletalCacheGate)
+        {
+            foreach (var parse in _skeletalParseCache.Values)
+                if (parse.Anims is not null) into.Add(parse.Anims);
+            _skeletalParseCache.Clear();
+        }
+        _assetGeneration.Skins.Clear();
+        lock (_modelCacheGate) _modelCache.Clear();
+        _assets.ReleaseResources(into);
+    }
 
     /// <summary>
     /// The Quake palette of this loader's game data, by DarkPlaces' rule (palette.c Palette_Load): the colours
@@ -147,7 +205,9 @@ public sealed class AssetLoader
     /// <c>gfx/colormap.lmp</c> says how long it is. Xonotic's data has neither file, so there the palette is
     /// the built-in one with no full-brights; a server's packages may add them. Read once, on first use.
     /// </summary>
-    public VortexArena.Formats.Images.QuakePalette QuakePalette => _quakePalette ??=
+    public VortexArena.Formats.Images.QuakePalette QuakePalette => PaletteFor(_assetGeneration);
+
+    private VortexArena.Formats.Images.QuakePalette PaletteFor(ModelCaches generation) => generation.Palette ??=
         VortexArena.Formats.Images.QuakePalette.Load(ReadOptional("gfx/palette.lmp"), ReadOptional("gfx/colormap.lmp"));
 
     private byte[]? ReadOptional(string vpath)
@@ -220,6 +280,7 @@ public sealed class AssetLoader
 
         // Cache key includes the skin variant (different skins build different nodes).
         string cacheKey = skinIndex == 0 ? key : $"{key}#skin{skinIndex}";
+        ModelCaches generation = _assetGeneration;
         ModelParse? entry;
         lock (_modelCacheGate)
             _modelCache.TryGetValue(cacheKey, out entry);
@@ -229,7 +290,7 @@ public sealed class AssetLoader
             // _skeletalParseCache rule). A race just re-parses; both entries are equivalent.
             entry = BuildModelFactory(key, skinIndex) ?? ModelParse.Failed;
             lock (_modelCacheGate)
-                _modelCache[cacheKey] = entry;
+                if (generation == _assetGeneration) _modelCache[cacheKey] = entry;
         }
         return entry.Factory?.Invoke();
     }
@@ -272,11 +333,12 @@ public sealed class AssetLoader
             if (_modelCache.TryGetValue(cacheKey, out ModelParse? hit))
                 return hit.Materials;
 
+        ModelCaches generation = _assetGeneration;
         ModelParse? entry = BuildModelFactory(key, skinIndex, offThread: true);
         if (entry is null)
             return Array.Empty<string>();   // MDL — main-thread only; leave the cache empty so LoadModel parses it
         lock (_modelCacheGate)
-            _modelCache[cacheKey] = entry;
+            if (generation == _assetGeneration) _modelCache[cacheKey] = entry;
         return entry.Materials;
     }
 
@@ -300,14 +362,15 @@ public sealed class AssetLoader
     /// <summary>
     /// Parse a model as raw <see cref="Md3Data"/> for the client's per-entity <c>ClientWorld.ModelResolver</c>
     /// (world items/gibs/monsters that render via the MD3 morph/snapshot path). Returns null for a missing file
-    /// or a non-MD3 model (IQM/DPM go through <see cref="LoadModel"/>); cached per normalized vpath.
+    /// or a model outside MD3 and static OBJ (IQM/DPM go through <see cref="LoadModel"/>); cached per normalized vpath.
     /// </summary>
     public Md3Data? LoadMd3(string vpath)
     {
+        ModelCaches generation = _assetGeneration;
         string key = AssetPaths.Normalize(vpath);
         if (key.Length == 0)
             return null;
-        if (_md3Cache.TryGetValue(key, out Md3Data? cached))
+        if (generation.Md3.TryGetValue(key, out Md3Data? cached))
             return cached;
 
         Md3Data? data = null;
@@ -316,12 +379,14 @@ public sealed class AssetLoader
             ReadOnlySpan<byte> bytes = ReadModelBytes(key);
             if (ReadMagic(bytes).StartsWith(MagicMd3, StringComparison.Ordinal))
                 data = Md3Reader.Read(bytes);
+            else if (key.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
+                data = ObjReader.Read(bytes);
         }
         catch (Exception ex)
         {
             GD.PrintErr($"[AssetLoader] md3 '{key}' read/parse failed: {ex.Message}");
         }
-        _md3Cache[key] = data;
+        generation.Md3[key] = data;
         return data;
     }
 
@@ -341,12 +406,13 @@ public sealed class AssetLoader
     /// <param name="hRigPath">The sibling <c>h_*</c> hand-rig vpath, or null/missing to use only the v_ model.</param>
     public System.Numerics.Vector3? LoadMuzzleOffset(string vModelPath, string? hRigPath)
     {
+        ModelCaches generation = _assetGeneration;
         string vKey = AssetPaths.Normalize(vModelPath);
         if (vKey.Length == 0)
             return null;
         string hKey = string.IsNullOrEmpty(hRigPath) ? "" : AssetPaths.Normalize(hRigPath!);
         string cacheKey = hKey.Length == 0 ? vKey : $"{vKey}|{hKey}";
-        if (_muzzleOffsetCache.TryGetValue(cacheKey, out System.Numerics.Vector3? cached))
+        if (generation.MuzzleOffsets.TryGetValue(cacheKey, out System.Numerics.Vector3? cached))
             return cached;
 
         // Load each model INDEPENDENTLY (try-read, NO _vfs.Exists pre-gate). A stock weapon's v_ model is
@@ -358,9 +424,13 @@ public sealed class AssetLoader
         VortexArena.Formats.MuzzleTag.Model vModel = TryLoadMuzzleModel(vKey);
         VortexArena.Formats.MuzzleTag.Model hRig = TryLoadMuzzleModel(hKey);
         System.Numerics.Vector3? offset = VortexArena.Formats.MuzzleTag.ComputeShotOrigin(vModel, hRig);
-        _muzzleOffsetCache[cacheKey] = offset;
+        generation.MuzzleOffsets[cacheKey] = offset;
         return offset;
     }
+
+    public System.Numerics.Vector3? LoadExteriorMuzzle(string visual, string rig)
+        => VortexArena.Formats.MuzzleTag.ExteriorShotOrigin(
+            TryLoadMuzzleModel(AssetPaths.Normalize(visual)), TryLoadMuzzleModel(AssetPaths.Normalize(rig)));
 
     /// <summary>Parse a model into a <see cref="VortexArena.Formats.MuzzleTag.Model"/>, or <c>None</c> on any
     /// failure (empty key, missing file, unparsable) — so one model's absence never nulls the muzzle result.</summary>
@@ -389,10 +459,11 @@ public sealed class AssetLoader
     /// <param name="hRigPath">The <c>h_*</c> hand-rig vpath (e.g. <c>models/weapons/h_rl.iqm</c>).</param>
     public bool? WeaponRigIsInvisibleHand(string hRigPath)
     {
+        ModelCaches generation = _assetGeneration;
         string key = AssetPaths.Normalize(hRigPath);
         if (key.Length == 0 || !_vfs.Exists(key))
             return null;
-        if (_rigBucketCache.TryGetValue(key, out bool? cached))
+        if (generation.RigBuckets.TryGetValue(key, out bool? cached))
             return cached;
 
         bool? result = null;
@@ -405,7 +476,7 @@ public sealed class AssetLoader
         {
             GD.PrintErr($"[AssetLoader] rig classify '{key}' read/parse failed: {ex.Message}");
         }
-        _rigBucketCache[key] = result;
+        generation.RigBuckets[key] = result;
         return result;
     }
 
@@ -424,9 +495,10 @@ public sealed class AssetLoader
 
             var mins = new System.Numerics.Vector3(float.PositiveInfinity);
             var maxs = new System.Numerics.Vector3(float.NegativeInfinity);
-            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
+            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal) || path.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (Md3Frame frame in Md3Reader.Read(bytes).Frames)
+                var model = magic.StartsWith(MagicMd3, StringComparison.Ordinal) ? Md3Reader.Read(bytes) : ObjReader.Read(bytes);
+                foreach (Md3Frame frame in model.Frames)
                     Include(frame.Mins, frame.Maxs);
             }
             else if (magic.StartsWith(MagicIqm, StringComparison.Ordinal))
@@ -459,18 +531,29 @@ public sealed class AssetLoader
     }
 
     /// <summary>Read+magic-dispatch a single model file into a Godot-free <see cref="VortexArena.Formats.MuzzleTag.Model"/>
-    /// (or the empty model on a missing/unknown file). Extensions lie, so dispatch is by on-disk magic.</summary>
+    /// (or the empty model on a missing/unknown file). Reuses the cached parse populated by <see cref="PrepareModel"/>
+    /// / <see cref="LoadModel"/> whenever available so weapon models are never read or parsed twice.</summary>
     private VortexArena.Formats.MuzzleTag.Model LoadMuzzleModel(string key)
     {
+        ModelCaches generation = _assetGeneration;
+        if (generation.MuzzleModels.TryGetValue(key, out VortexArena.Formats.MuzzleTag.Model cached))
+            return cached;
+
         ReadOnlySpan<byte> bytes = ReadModelBytes(key);
         string magic = ReadMagic(bytes);
+        VortexArena.Formats.MuzzleTag.Model model = VortexArena.Formats.MuzzleTag.Model.None;
         if (magic.StartsWith(MagicIqm, StringComparison.Ordinal))
-            return VortexArena.Formats.MuzzleTag.Model.Of(IqmReader.Read(bytes));
-        if (magic.StartsWith(MagicDpm, StringComparison.Ordinal))
-            return VortexArena.Formats.MuzzleTag.Model.Of(DpmReader.Read(bytes));
-        if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
-            return VortexArena.Formats.MuzzleTag.Model.Of(Md3Reader.Read(bytes));
-        return VortexArena.Formats.MuzzleTag.Model.None;
+            model = VortexArena.Formats.MuzzleTag.Model.Of(IqmReader.Read(bytes));
+        else if (magic.StartsWith(MagicDpm, StringComparison.Ordinal))
+            model = VortexArena.Formats.MuzzleTag.Model.Of(DpmReader.Read(bytes));
+        else if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
+        {
+            Md3Data md3 = Md3Reader.Read(bytes);
+            generation.Md3.TryAdd(key, md3);
+            model = VortexArena.Formats.MuzzleTag.Model.Of(md3);
+        }
+        generation.MuzzleModels.TryAdd(key, model);
+        return model;
     }
 
     /// <summary>
@@ -485,6 +568,7 @@ public sealed class AssetLoader
     /// </summary>
     private ModelParse? BuildModelFactory(string key, int skinIndex, bool offThread = false)
     {
+        ModelCaches generation = _assetGeneration;
         ReadOnlySpan<byte> bytes;
         try
         {
@@ -502,59 +586,85 @@ public sealed class AssetLoader
             if (magic.StartsWith(MagicIqm, StringComparison.Ordinal))
             {
                 IqmData iqm = IqmReader.Read(bytes);
+                generation.MuzzleModels.TryAdd(key, VortexArena.Formats.MuzzleTag.Model.Of(iqm));
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
                 SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);
-                // The factory returns a fresh NODE per call (nodes can't share tree positions) but captures one
-                // SharedSkinnedGeometry, so the vertex work + GPU upload happen on the first build only and
-                // every later instance of this (model, skin) binds the same ArrayMesh — 69 of the shipped
-                // weapon models are IQM. Perf-neutral at 1 instance; pays at N (see the geometry-cache note).
-                var shared = new IqmBuilder.SharedSkinnedGeometry();
+                // Pre-build & cache the AnimationLibrary right here (runs off-thread in PrepareModel!) so
+                // LoadModel never builds animation tracks on the main thread or rebuilds them per instance.
+                AnimationLibrary? prebuiltAnims = null;
+                string? prebuiltDefaultClip = null;
+                if (!SkipModelAnimations)
+                    prebuiltAnims = IqmBuilder.BuildAnimationLibrary(iqm, groups, out prebuiltDefaultClip);
+                var shared = new IqmBuilder.SharedSkinnedGeometry
+                {
+                    PreparedSurfaces = IqmBuilder.PrepareMesh(iqm, skin),
+                };
                 return new ModelParse(
                     () => IqmBuilder.Build(iqm, _assets, groups, skin,
-                        SkipModelAnimations ? _noAnimations ??= new AnimationLibrary() : null, null, shared),
+                        SkipModelAnimations ? _noAnimations ??= new AnimationLibrary() : prebuiltAnims,
+                        SkipModelAnimations ? null : prebuiltDefaultClip, shared),
                     IqmEffectiveMaterials(iqm, skin));
             }
             if (magic.StartsWith(MagicDpm, StringComparison.Ordinal))
             {
                 DpmData dpm = DpmReader.Read(bytes);
+                generation.MuzzleModels.TryAdd(key, VortexArena.Formats.MuzzleTag.Model.Of(dpm));
+                // Once per model, not per skin or re-parse: says which file had names Godot would refuse.
+                if (DpmBuilder.HasRenamedBones(dpm, out string renamed) && _renamedBoneNotices.TryAdd(key, 0))
+                    GD.Print($"[AssetLoader] model '{key}': DPM bone names renamed for Godot, e.g. " +
+                             $"'{renamed}' -> '{VortexArena.Formats.BoneNames.Sanitize(renamed)}'");
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
-                return new ModelParse(() => DpmBuilder.Build(dpm, _assets, groups, buildAnimations: !SkipModelAnimations),
-                                      DpmBuilder.EffectiveMaterials(dpm));
+                AnimationLibrary? prebuiltAnims = null;
+                List<string>? prebuiltClips = null;
+                if (!SkipModelAnimations)
+                    prebuiltAnims = DpmBuilder.BuildAnimationLibrary(dpm, groups, out prebuiltClips);
+                var shared = new DpmBuilder.SharedSkinnedGeometry
+                {
+                    PreparedMeshes = DpmBuilder.PrepareMesh(dpm),
+                };
+                return new ModelParse(
+                    () => DpmBuilder.Build(dpm, _assets, groups, buildAnimations: !SkipModelAnimations,
+                        prebuiltAnims: prebuiltAnims, prebuiltClipNames: prebuiltClips, shared: shared),
+                    DpmBuilder.EffectiveMaterials(dpm));
             }
-            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
+            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal) || key.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
             {
-                Md3Data md3 = Md3Reader.Read(bytes);
+                Md3Data md3 = magic.StartsWith(MagicMd3, StringComparison.Ordinal) ? Md3Reader.Read(bytes) : ObjReader.Read(bytes);
+                generation.Md3.TryAdd(key, md3);
+                generation.MuzzleModels.TryAdd(key, VortexArena.Formats.MuzzleTag.Model.Of(md3));
                 SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
-                return new ModelParse(() => Md3Builder.Build(md3, _assets, skin, groups),
+                var sharedFrame0 = new Md3Builder.SharedFrame0Geometry
+                {
+                    Surfaces = Md3Builder.PrepareFrame0(md3, _assets, skin),
+                };
+                return new ModelParse(() => Md3Builder.Build(md3, _assets, skin, groups, sharedFrame0),
                                       Md3Builder.EffectiveMaterials(md3, skin));
             }
             if (magic.StartsWith(MagicMdl, StringComparison.Ordinal))
             {
-                if (offThread)
-                    return null;   // MdlBuilder.Prepare creates an ArrayMesh — main thread only (see remarks)
                 // Quake1 MDL ("IDPO"). The files that actually reach here are static single-frame props
                 // (models/casing_shell.mdl + casing_steel.mdl for the shotgun casing, models/gibs/chunk.mdl for
-                // the fast gib chunk). Build the shared geometry + palette-decoded skin material ONCE, then hand
-                // out cheap MeshInstance3D instances — the same "cache the parse, rebuild the node" contract the
-                // IQM/DPM/MD3 factories use, so a per-casing/per-gib spawn is a node alloc, not a re-decode.
+                // the fast gib chunk). Parse + decode vertices & palette skin off-thread in PrepareModel, and
+                // build the shared ArrayMesh lazily on first main-thread Instantiate call.
                 MdlData mdl = MdlReader.Read(bytes);
-                // A Quake model proper - several poses or skins, or any MDL of a legacy session (which may be
-                // posed, re-skinned, colormapped and given an external skin): the posable node. Its pose is
-                // the caller's to set; nothing plays by itself.
                 if (_assets.DarkPlacesRules || mdl.Frames.Length > 1 || mdl.Skins.Length > 1)
                 {
-                    // One set of geometry and skin materials per file, whichever skins its entities show.
-                    if (!_mdlShared.TryGetValue(key, out MdlShared? shared))
+                    MdlShared? shared;
+                    lock (_modelCacheGate)
+                        generation.MdlSharedModels.TryGetValue(key, out shared);
+                    if (shared is null)
                     {
-                        shared = MdlBuilder.Share(mdl, _assets, key, QuakePalette);
-                        _mdlShared[key] = shared;
+                        shared = MdlBuilder.Share(mdl, _assets, key, PaletteFor(generation));
+                        lock (_modelCacheGate)
+                            generation.MdlSharedModels.TryAdd(key, shared);
                     }
-                    return new ModelParse(() => MdlBuilder.Instantiate(shared, skinIndex), Array.Empty<string>());
+                    return new ModelParse(() => MdlBuilder.Instantiate(shared, skinIndex), shared.ExternalMaterialNames);
                 }
-                MdlBuilder.Prepared prep = MdlBuilder.Prepare(mdl, 0);
-                // MDL carries its palette-decoded skin material inside Prepared — no named materials to warm.
-                return new ModelParse(() => MdlBuilder.Instantiate(prep), Array.Empty<string>());
+                MdlBuilder.PreparedCpu cpu = MdlBuilder.PrepareCpu(mdl, 0);
+                MdlBuilder.Prepared? prep = offThread ? null : MdlBuilder.PrepareFromCpu(cpu);
+                return new ModelParse(() => MdlBuilder.Instantiate(prep ??= MdlBuilder.PrepareFromCpu(cpu)),
+                                      Array.Empty<string>());
             }
         }
         catch (Exception ex)
@@ -564,11 +674,12 @@ public sealed class AssetLoader
         }
 
         // A sprite under a name that does not end in ".spr" (Xonotic's own are ".spr32", and DarkPlaces picks
-        // the loader by the file's first bytes, not its name).
+        // the loader by the file's first bytes, not its name). Under DarkPlacesRules BuildSpriteFactory parses
+        // SpriteData off-thread and defers SpriteBuilder.Share (GPU texture upload) until first instantiate.
         if (magic.StartsWith("IDSP", StringComparison.Ordinal) || magic.StartsWith("IDS2", StringComparison.Ordinal))
         {
-            if (offThread)
-                return null;    // textures are made on the main thread
+            if (offThread && !_assets.DarkPlacesRules)
+                return null;    // non-DP path creates textures inline
             Func<Node3D?>? sprite = BuildSpriteFactory(key);
             return sprite is null ? ModelParse.Failed : new ModelParse(sprite, Array.Empty<string>());
         }
@@ -615,6 +726,9 @@ public sealed class AssetLoader
         string key = AssetPaths.Normalize(vpath);
         if (key.Length == 0) return null;
         string sidecar = $"{key}_{skinIndex}.txt";
+        // Alternate skins share the same rig unless they provide their own overrides.
+        if (skinIndex != 0 && !_vfs.Exists(sidecar))
+            sidecar = $"{key}_0.txt";
         if (!_vfs.Exists(sidecar)) return null;
         try { return ModelInfoParser.Parse(_vfs.ReadText(sidecar)); }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] modelinfo '{sidecar}' failed: {ex.Message}"); return null; }
@@ -653,7 +767,8 @@ public sealed class AssetLoader
     /// share one pair across every wearer (see <see cref="IqmBuilder.SharedSkinnedGeometry"/>).</param>
     public sealed record SkeletalModelParse(
         IqmData Iqm, IReadOnlyList<FrameGroup>? Groups, ModelInfo? Info, SkinFile? Skin,
-        AnimationLibrary? Anims = null, string? DefaultClip = null, string GeometryKey = "");
+        AnimationLibrary? Anims = null, string? DefaultClip = null, string GeometryKey = "",
+        IqmBuilder.PreparedSurface[]? PreparedSurfaces = null);
 
     /// <summary>
     /// OFF-THREAD phase of a skeletal-model load (S1): read + parse the IQM and its <c>_N.txt</c>/skin/frame-group
@@ -669,13 +784,20 @@ public sealed class AssetLoader
         // (hitch-fix) Cache hit: reuse the shared parsed IqmData + AnimationLibrary (the expensive ~360 ms /
         // ~96 MB build); only the per-skin sidecars (Info, Skin) are loaded fresh. This is what collapses the
         // bot-spawn storm — N bots on one model now pay the build ONCE, not N times.
+        ModelCaches generation = _assetGeneration;
+        string geomKey = $"{key}#{skinIndex}";
         lock (_skeletalCacheGate)
         {
             if (_skeletalParseCache.TryGetValue(key, out var hit))
             {
                 Prof.Event($"anim cache HIT {key}");
-                return new SkeletalModelParse(hit.Iqm, hit.Groups, LoadModelInfo(vpath, skinIndex),
-                    _assets.LoadModelSkin(key, skinIndex), hit.Anims, hit.DefaultClip, $"{key}#{skinIndex}");
+                var skinData = generation.Skins.GetOrAdd(geomKey, _ =>
+                {
+                    SkinFile? s = _assets.LoadModelSkin(key, skinIndex);
+                    return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(hit.Iqm, s));
+                });
+                return new SkeletalModelParse(hit.Iqm, hit.Groups, skinData.Info,
+                    skinData.Skin, hit.Anims, hit.DefaultClip, geomKey, skinData.Prepared);
             }
         }
 
@@ -689,15 +811,18 @@ public sealed class AssetLoader
         {
             IqmData iqm = IqmReader.Read(bytes);
             IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
-            AnimationLibrary anims;
-            string? defaultClip;
-            using (Prof.Sample("iqm.anims"))   // attribution: this now costs the WORKER, not the frame
-                anims = IqmBuilder.BuildAnimationLibrary(iqm, groups, out defaultClip);
+            // Every consumer of ParseSkeletalModel/BuildSkeletalModel wraps the root in PlayerModel, which
+            // immediately stops AnimationPlayer and drives every bone per-frame on CPU via PlayerSkeleton
+            // from IqmData.Frames. Skipping the unused Godot AnimationLibrary saves ~100-360 ms and ~50-100 MB
+            // per player model with zero visual or gameplay difference.
+            AnimationLibrary? anims = null;
+            string? defaultClip = null;
 
             // Publish to the cache (double-build race is harmless — last writer wins, all readers get a valid
-            // shared library). Build happened OUTSIDE the lock so a slow build never blocks other models' parses.
+            // shared entry). Parse happened OUTSIDE the lock so it never blocks other models' parses.
             lock (_skeletalCacheGate)
             {
+                if (generation != _assetGeneration) return null;
                 if (_skeletalParseCache.TryGetValue(key, out var raced))
                     (iqm, groups, anims, defaultClip) = (raced.Iqm, raced.Groups, raced.Anims, raced.DefaultClip);
                 else
@@ -708,8 +833,13 @@ public sealed class AssetLoader
             // the mid-match model-build stall class (perf 2026-08-02: the deterministic ~600-860 ms t≈23 hitch).
             // Print who missed on which loader so a cold-cache anomaly names itself in the session stdout.
             GD.Print($"[AssetLoader] skeletal parse MISS '{key}' ({DescribeSkeletalParseCache()})");
-            return new SkeletalModelParse(iqm, groups, LoadModelInfo(vpath, skinIndex), _assets.LoadModelSkin(key, skinIndex),
-                anims, defaultClip, $"{key}#{skinIndex}");
+            var loadedSkinData = generation.Skins.GetOrAdd(geomKey, _ =>
+            {
+                SkinFile? s = _assets.LoadModelSkin(key, skinIndex);
+                return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(iqm, s));
+            });
+            return new SkeletalModelParse(iqm, groups, loadedSkinData.Info, loadedSkinData.Skin,
+                anims, defaultClip, geomKey, loadedSkinData.Prepared);
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model '{key}' parse failed: {ex.Message}"); return null; }
     }
@@ -739,6 +869,12 @@ public sealed class AssetLoader
         return mats;
     }
 
+    // Main thread only. A live mesh already owns its surface materials. Match IqmBuilder's
+    // validity check so disposed entries and different skins still go through staging.
+    internal bool HasSkeletalMesh(SkeletalModelParse parse) =>
+        parse.GeometryKey.Length != 0 && _skeletalGeometryCache.TryGetValue(parse.GeometryKey, out var shared)
+        && shared.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh);
+
     /// <summary>
     /// MAIN-THREAD phase of a skeletal-model load (S1): turn an off-thread <see cref="ParseSkeletalModel"/> bundle
     /// into the Godot scene parts (<see cref="IqmBuilder.Build"/> creates the Skeleton3D + skinned mesh +
@@ -754,12 +890,21 @@ public sealed class AssetLoader
             // fills the entry, the rest bind it. An empty key (a caller that predates GeometryKey) opts out
             // and gets the old per-instance build.
             IqmBuilder.SharedSkinnedGeometry? shared = null;
-            if (parse.GeometryKey.Length != 0
-                && !_skeletalGeometryCache.TryGetValue(parse.GeometryKey, out shared))
-                _skeletalGeometryCache[parse.GeometryKey] = shared = new IqmBuilder.SharedSkinnedGeometry();
+            if (parse.GeometryKey.Length != 0)
+            {
+                if (!_skeletalGeometryCache.TryGetValue(parse.GeometryKey, out shared))
+                {
+                    shared = new IqmBuilder.SharedSkinnedGeometry { PreparedSurfaces = parse.PreparedSurfaces };
+                    _skeletalGeometryCache[parse.GeometryKey] = shared;
+                }
+                else if (shared.Mesh is null && shared.PreparedSurfaces is null)
+                {
+                    shared.PreparedSurfaces = parse.PreparedSurfaces;
+                }
+            }
 
             Node3D root = IqmBuilder.Build(parse.Iqm, _assets, parse.Groups, parse.Skin,
-                parse.Anims, parse.DefaultClip, shared);
+                parse.Anims, parse.DefaultClip, shared, skipAnimations: parse.Anims is null);
             return new SkeletalModelParts(parse.Iqm, root, parse.Groups, parse.Info);
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model build failed: {ex.Message}"); return null; }
@@ -916,6 +1061,7 @@ public sealed class AssetLoader
         if (path.Length == 0)
             return null;
 
+        ModelCaches generation = _assetGeneration;
         var cacheKey = (path, exactPath);
         lock (_soundCacheGate)
             if (_soundCache.TryGetValue(cacheKey, out AudioStream? cached))
@@ -945,7 +1091,7 @@ public sealed class AssetLoader
             // had. Publishing the first winner keeps one instance per sample.
             if (_soundCache.TryGetValue(cacheKey, out AudioStream? raced))
                 return raced;
-            _soundCache[cacheKey] = stream; // cache misses too, to avoid re-probing a known-absent sample
+            if (generation == _assetGeneration) _soundCache[cacheKey] = stream; // cache misses too, to avoid re-probing a known-absent sample
         }
         return stream;
     }
@@ -986,11 +1132,12 @@ public sealed class AssetLoader
         // Root under sound/ unless the caller already did (some QC samples are pre-rooted).
         string underSound = stem.StartsWith("sound/", StringComparison.Ordinal) ? stem : "sound/" + stem;
 
-        foreach (string root in underSound == stem ? new[] { stem } : new[] { underSound, stem })
-        {
-            if (_vfs.Exists(root + ".ogg")) return root + ".ogg";
-            if (_vfs.Exists(root + ".wav")) return root + ".wav";
-        }
+        string bare = underSound["sound/".Length..];
+        string[] candidates = [underSound + ".ogg", underSound + ".wav", bare + ".ogg", bare + ".wav"];
+        foreach (string candidate in candidates)
+            if (_vfs.BaseExists(candidate)) return candidate;
+        foreach (string candidate in candidates)
+            if (_vfs.IsModPackFile(candidate)) return candidate;
         return null;
     }
 
@@ -999,15 +1146,21 @@ public sealed class AssetLoader
     /// <see cref="AudioStreamOggVorbis.LoadFromBuffer"/>, <c>.wav</c> via a minimal RIFF/PCM parse into an
     /// <see cref="AudioStreamWav"/> (8/16-bit, mono/stereo — the formats Xonotic ships). Null on unsupported.
     /// </summary>
+    private static readonly object _oggGate = new();
+
     private static AudioStream? BuildAudioStream(byte[] bytes, string vpath)
     {
         string ext = AssetPaths.GetExtension(vpath);
-        return ext switch
+        switch (ext)
         {
-            "ogg" => AudioStreamOggVorbis.LoadFromBuffer(bytes),
-            "wav" => DecodeWav(bytes),
-            _ => null,
-        };
+            case "ogg":
+                lock (_oggGate)
+                    return AudioStreamOggVorbis.LoadFromBuffer(bytes);
+            case "wav":
+                return DecodeWav(bytes);
+            default:
+                return null;
+        }
     }
 
     /// <summary>Minimal canonical-WAV (RIFF/PCM) → <see cref="AudioStreamWav"/>: reads the <c>fmt </c> and

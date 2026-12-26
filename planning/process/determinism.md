@@ -2,8 +2,8 @@
 
 This is the operational companion to [ADR-0010](../decisions/ADR-0010-determinism-and-numerics.md). It defines
 what the deterministic simulation guarantees, how that is validated, and what to do when a determinism test
-fails. The guards live in `tests/XonoticGodot.Tests/DeterminismTests.cs` and the reusable checksum in
-`src/XonoticGodot.Common/Framework/DeterminismHash.cs`.
+fails. The guards live in `tests/VortexArena.Tests/DeterminismTests.cs` and the reusable checksum in
+`src/VortexArena.Common/Framework/DeterminismHash.cs`.
 
 ## What "deterministic" means here
 
@@ -26,7 +26,7 @@ lockstep bit-determinism — it is:
 | `sin cos tan atan2 pow log exp` | **may differ in the last ULP** between platform libms / runtimes | `QMath.AngleVectors` / `VecToAngles`, the air-accel `pow`, the friction `log` |
 
 Discipline (enforced by `Simulation_Source_Has_No_NonDeterministic_Apis`): the simulation source
-(`XonoticGodot.Common/Physics`, `XonoticGodot.Common/Math`, `XonoticGodot.Engine/Simulation`) must not read wall-clock time
+(`VortexArena.Common/Physics`, `VortexArena.Common/Math`, `VortexArena.Engine/Simulation`) must not read wall-clock time
 (`DateTime.Now`, `Stopwatch`, `Environment.TickCount`), use `System.Random`, allocate `Guid.NewGuid`, or call
 `*.FusedMultiplyAdd` (FMA contraction changes rounding). Iterate ordered collections only. Single precision
 throughout (the port matches a single-precision transcription of the QC).

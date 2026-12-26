@@ -377,10 +377,26 @@ public static class ItemPickupRules
     public static void ItemTouch(Entity item, Entity toucher)
     {
         // (1) loot in a NODROP brush / on a sky surface is removed on touch (QC ITEM_TOUCH_NEEDKILL).
-        if (item.ItemIsLoot && LootInNoDrop(item))
+        // Only test on an actual movement/world impact (TouchTrace active) or against a non-trigger toucher
+        // (players/world); trigger-vs-trigger overlap between stacked dropped items cannot hit world NODROP/sky
+        // and would otherwise trigger O(N^2) traces per tick when many dropped weapons overlap.
+        if (item.ItemIsLoot)
         {
-            RemoveItem(item);
-            return;
+            if (TouchTrace.TryGet(out TraceResult impact))
+            {
+                if ((impact.DpHitContents & NoDropContents) != 0
+                    || (impact.DpHitQ3SurfaceFlags & Q3SurfaceFlagSky) != 0
+                    || LootInNoDrop(item))
+                {
+                    RemoveItem(item);
+                    return;
+                }
+            }
+            else if (toucher.Solid != Solid.Trigger && LootInNoDrop(item))
+            {
+                RemoveItem(item);
+                return;
+            }
         }
 
         // (2) the QC gate: only a live, alive, non-owner picker, on a SOLID_TRIGGER item, past its spawnshield.
@@ -592,10 +608,7 @@ public static class ItemPickupRules
         if (CvarOr("g_fullbrightitems", 0f) != 0f)
             e.Effects |= EffectFlags.FullBright;
 
-        // ITS_ALLOWSI (autocvar_sv_simple_items, Base default 1): permits the client to swap to the flat _simple
-        // sprite (client/items/items.qc:78). The port has no _simple model-swap pipeline (no client model
-        // resolver for the *_simple variants, no bob suppression), so this bit has no render effect yet; left
-        // unset rather than faked. See the items-pickups simple-items gap.
+        // ITS_ALLOWSI (autocvar_sv_simple_items) is added where the item is sent: ServerNet, NoSimpleItem.
 
         // QC: relink (solid may have changed) — setorigin(e, e.origin) updates the area grid link.
         if (Api.Services is not null)
@@ -851,6 +864,7 @@ public static class ItemPickupRules
             // (waypointsprites.qc spritelookuptext/color). Stamp it for weapon respawns (parity with Weapon_whereis).
             if (isWeapon && item.OwnedWeaponSet is { IsEmpty: false } ws)
                 foreach (int wid in ws.Ids()) { wp.WpExtra = wid; break; }
+            if (!isWeapon && item.Pickup is { } pickup) wp.WpExtra = pickup.RegistryId;
             // WaypointSprite_UpdateBuildFinished drives the build-progress bar to full at the scheduled respawn.
             Waypoints.WaypointSprites.UpdateBuildFinished(wp, item.ScheduledRespawnTime);
             item.WaypointAttached = wp;

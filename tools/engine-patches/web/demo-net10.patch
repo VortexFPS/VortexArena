@@ -1,0 +1,72 @@
+diff --git a/project/MinimalNetLibGodotExample.csproj b/project/MinimalNetLibGodotExample.csproj
+index be467be..4845951 100644
+--- a/project/MinimalNetLibGodotExample.csproj
++++ b/project/MinimalNetLibGodotExample.csproj
+@@ -1,15 +1,16 @@
+-<Project Sdk="Godot.NET.Sdk/4.8.0-dev">
++<Project Sdk="Godot.NET.Sdk/4.7.2">
+   <Import Project="addons/DotNetLibGodot/LibGodot.props" />
+ 
+   <PropertyGroup>
+-    <TargetFramework>net11.0</TargetFramework>
++    <TargetFramework>net10.0</TargetFramework>
+     <EnableDynamicLoading>true</EnableDynamicLoading>
+     <Nullable>enable</Nullable>
+     <AllowUnsafeBlocks>true</AllowUnsafeBlocks> <!-- Needs unsafe. -->
+     <DefaultItemExcludes>$(DefaultItemExcludes);LibGodotXUnit\**;export\**</DefaultItemExcludes>
+ 
+-    <WasmEnableThreads>true</WasmEnableThreads>
+-    <!-- <RunAOTCompilation>true</RunAOTCompilation> -->
++    <WasmEnableThreads>false</WasmEnableThreads>
++    <RunAOTCompilation Condition="'$(RuntimeIdentifier)' == 'browser-wasm'">true</RunAOTCompilation>
++    <DebugType Condition="'$(RuntimeIdentifier)' == 'browser-wasm'">portable</DebugType>
+   </PropertyGroup>
+ 
+   <PropertyGroup Condition=" $(BuildLibGodot) != '' And $(PublishAot) == 'true' ">
+diff --git a/project/addons/DotNetLibGodot/platform/web/LibGodotPlatform.props b/project/addons/DotNetLibGodot/platform/web/LibGodotPlatform.props
+index a0b5273..9023b90 100644
+--- a/project/addons/DotNetLibGodot/platform/web/LibGodotPlatform.props
++++ b/project/addons/DotNetLibGodot/platform/web/LibGodotPlatform.props
+@@ -17,8 +17,8 @@
+   </PropertyGroup>
+ 
+   <ItemGroup>
+-    <LibGodotEmccExtraLDFlag Include="-sGROWABLE_ARRAYBUFFERS=0" /> <!-- Emscripten 6.0.2 specific -->
+     <LibGodotEmccExtraLDFlag Include="-sMAX_WEBGL_VERSION=2" />
++    <LibGodotEmccExtraLDFlag Include="-sSUPPORT_LONGJMP=wasm" />
+     <LibGodotEmccExtraLDFlag Include="-sOFFSCREEN_FRAMEBUFFER=1" />
+     <LibGodotEmccExtraLDFlag Include="-sGL_ENABLE_GET_PROC_ADDRESS=0" />
+     <LibGodotEmccExtraLDFlag Include="-sALLOW_MEMORY_GROWTH=1" />
+diff --git a/project/global.json b/project/global.json
+index 1b352df..5559f97 100644
+--- a/project/global.json
++++ b/project/global.json
+@@ -1,7 +1,7 @@
+ {
+     "sdk": {
+-        "version": "11.0.100-preview.7",
+-        "rollForward": "latestMajor",
+-        "allowPrerelease": true
++        "version": "10.0.402",
++        "rollForward": "latestPatch",
++        "allowPrerelease": false
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/project/nuget.config b/project/nuget.config
+index 5ae4359..765346e 100644
+--- a/project/nuget.config
++++ b/project/nuget.config
+@@ -1,9 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <configuration>
+-  <config>
+-    <add key="globalPackagesFolder" value="../.packages_nuget" />
+-  </config>
+   <packageSources>
+-    <add key="Godot.NET.Sdk" value="../.local_nuget" />
++    <clear />
++    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+   </packageSources>
+ </configuration>

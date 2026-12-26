@@ -49,6 +49,17 @@ public sealed partial class DevHarness : Node
         _fxTimer -= dt;
         if (_fxTimer > 0f)
             return;
+        // Reserved for the separate Shockwave weapon. A single filled pulse travels to
+        // the first wall, with an unobstructed shot capped at the test range distance.
+        if (FxDemoEffect.Equals("shockwave_attack", System.StringComparison.OrdinalIgnoreCase))
+        {
+            _fxTimer = .85f;
+            var shot = Api.Trace.Trace(eyeQuake, NVec3.Zero, NVec3.Zero,
+                eyeQuake + forwardQuake * 970f, MoveFilter.WorldOnly, null);
+            if (shot.Fraction * 970f > 24f)
+                Render.Effects.Spawn("shockwave_attack", eyeQuake + forwardQuake * 24f, shot.EndPos);
+            return;
+        }
         _fxTimer = 0.12f; // re-burst cadence — frequent enough that a fresh burst is always on screen
 
         // Aim a point ~120u ahead, then drop to the floor under it so the burst rises into view and any scorch

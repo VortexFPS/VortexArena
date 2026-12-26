@@ -446,7 +446,7 @@ public sealed class DecorThemeKitTests
     [Fact]
     public void KitGeometry_AllSweepProfiles_ProduceValidDeterministicGeometryAndRespectBounds()
     {
-        Assert.Equal(12, DecorKitGeometry.SweepProfileIds.Count);
+        Assert.Equal(13, DecorKitGeometry.SweepProfileIds.Count);
 
         // Straight wall run along +X with wall normal +Y
         Vector3[] straightRun = { new(0f, 0f, 0f), new(128f, 0f, 0f) };
@@ -499,7 +499,7 @@ public sealed class DecorThemeKitTests
     [Fact]
     public void KitGeometry_AllModules_ProduceValidDeterministicMeshes()
     {
-        Assert.Equal(16, DecorKitGeometry.ModuleIds.Count);
+        Assert.Equal(32, DecorKitGeometry.ModuleIds.Count);
 
         var spec = new DecorModuleSpec(
             Origin: new Vector3(100f, 200f, 0f),
@@ -639,9 +639,10 @@ public sealed class DecorThemeKitTests
     [Fact]
     public void KitGeometry_AllPropsAndFoliage_ProduceValidDeterministicMeshes()
     {
-        Assert.Equal(21, DecorKitGeometry.PropIds.Count);
+        Assert.Equal(30, DecorKitGeometry.PropIds.Count);
 
-        string[] greeneryIds = { "hanging_vines", "moss_clump", "ivy_patch", "fern_cluster" };
+        string[] greeneryIds = { "hanging_vines", "moss_clump", "ivy_patch", "fern_cluster",
+            "grass_tuft", "spider_web", "alien_tendrils", "spore_cluster" };
 
         foreach (string propId in DecorKitGeometry.PropIds)
         {

@@ -1,0 +1,6 @@
+<Project>
+  <!-- Dev-only build. Imported explicitly by the preview command. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'VortexArena' and '$(Configuration)' == 'Debug'">
+    <Compile Include="$(MSBuildThisFileDirectory)NetGame.Tour.cs" />
+  </ItemGroup>
+</Project>

@@ -29,6 +29,34 @@ public static class DisplayFramebuffer
     /// generated or a colour is handed to the engine; never true in the native game.</summary>
     public static bool Active { get; private set; }
 
+    private static int s_needsInverse = -1;
+
+    /// <summary>True when the active rendering backend renders 3D in linear space and applies a linear→sRGB
+    /// output encode (Vulkan Forward+ / Mobile), requiring <see cref="InverseOutputTable"/> to cancel it.
+    /// OpenGL Compatibility renders directly in sRGB display space, so applying the inverse table there would
+    /// double-darken the image. Uses <see cref="RenderingServer.GetCurrentRenderingMethod"/> instead of
+    /// <see cref="RenderingServer.GetRenderingDevice"/> so no transient C# RenderingDevice wrapper is created.</summary>
+    public static bool NeedsInverseOutputTable
+    {
+        get
+        {
+            int v = s_needsInverse;
+            if (v < 0)
+            {
+                string method = RenderingServer.GetCurrentRenderingMethod() ?? "";
+                v = (method.Equals("forward_plus", StringComparison.OrdinalIgnoreCase)
+                     || method.Equals("mobile", StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
+                s_needsInverse = v;
+            }
+            return v != 0;
+        }
+    }
+
+    public static void ReleaseStaticResources()
+    {
+        s_table = null;
+    }
+
     public static void Set(bool on)
     {
         Active = on;
@@ -37,6 +65,7 @@ public static class DisplayFramebuffer
     }
 
     private static ImageTexture? s_table;
+    private static readonly object s_tableGate = new();
 
     /// <summary>
     /// The colour-correction table that cancels the output transform's sRGB encoding: sampled at an encoded
@@ -45,18 +74,23 @@ public static class DisplayFramebuffer
     /// </summary>
     public static ImageTexture InverseOutputTable()
     {
-        if (s_table is not null && GodotObject.IsInstanceValid(s_table)) return s_table;
-        const int Width = 4096;
-        float[] row = new float[Width * 3];
-        for (int i = 0; i < Width; i++)
+        ImageTexture? existing = s_table;
+        if (existing is not null && GodotObject.IsInstanceValid(existing)) return existing;
+        lock (s_tableGate)
         {
-            float value = VortexArena.Formats.Materials.DpColour.ToLinear((i + 0.5f) / Width);
-            row[i * 3] = row[i * 3 + 1] = row[i * 3 + 2] = value;
+            if (s_table is not null && GodotObject.IsInstanceValid(s_table)) return s_table;
+            const int Width = 4096;
+            float[] row = new float[Width * 3];
+            for (int i = 0; i < Width; i++)
+            {
+                float value = VortexArena.Formats.Materials.DpColour.ToLinear((i + 0.5f) / Width);
+                row[i * 3] = row[i * 3 + 1] = row[i * 3 + 2] = value;
+            }
+            byte[] bytes = new byte[row.Length * sizeof(float)];
+            Buffer.BlockCopy(row, 0, bytes, 0, bytes.Length);
+            using Image img = Image.CreateFromData(Width, 1, false, Image.Format.Rgbf, bytes);
+            return s_table = ImageTexture.CreateFromImage(img);
         }
-        byte[] bytes = new byte[row.Length * sizeof(float)];
-        Buffer.BlockCopy(row, 0, bytes, 0, bytes.Length);
-        s_table = ImageTexture.CreateFromImage(Image.CreateFromData(Width, 1, false, Image.Format.Rgbf, bytes));
-        return s_table;
     }
 
     /// <summary>
@@ -71,7 +105,38 @@ public static class DisplayFramebuffer
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Texture2D, ImageTexture> s_encoded = new();
-    private static byte[]? s_encodeLut;
+    private static readonly byte[] s_encodeLut = BuildEncodeLut();
+
+    /// <summary>
+    /// OFF-THREAD-SAFE: precompute the display-encoded copy of <paramref name="texture"/> directly from its
+    /// CPU <paramref name="sourceImage"/> so later main-thread <see cref="ForEngine(Texture2D?)"/> calls hit
+    /// <see cref="s_encoded"/> instead of stalling on a synchronous <c>Texture2D.GetImage()</c> GPU readback.
+    /// Does not mutate <paramref name="sourceImage"/>.
+    /// </summary>
+    internal static void PreEncode(Texture2D? texture, Image? sourceImage)
+    {
+        if (!Active || texture is null || sourceImage is null || sourceImage.IsEmpty()) return;
+        if (s_encoded.TryGetValue(texture, out _)) return;
+        Image work = sourceImage;
+        bool cloned = false;
+        if (work.IsCompressed() || work.HasMipmaps() || work.GetFormat() != Image.Format.Rgba8)
+        {
+            work = (Image)sourceImage.Duplicate();
+            cloned = true;
+            if (work.IsCompressed() && work.Decompress() != Error.Ok) { work.Dispose(); return; }
+            if (work.HasMipmaps()) work.ClearMipmaps();
+            if (work.GetFormat() != Image.Format.Rgba8) work.Convert(Image.Format.Rgba8);
+        }
+        try
+        {
+            ImageTexture result = EncodeRgba8Image(work);
+            s_encoded.AddOrUpdate(texture, result);
+        }
+        finally
+        {
+            if (cloned) work.Dispose();
+        }
+    }
 
     /// <summary>
     /// A texture for an engine material that decodes its albedo (a StandardMaterial3D: beams, sprites, effect
@@ -88,7 +153,14 @@ public static class DisplayFramebuffer
         if (image.IsCompressed() && image.Decompress() != Error.Ok) return texture;
         image.ClearMipmaps();
         if (image.GetFormat() != Image.Format.Rgba8) image.Convert(Image.Format.Rgba8);
-        byte[] lut = s_encodeLut ??= BuildEncodeLut();
+        ImageTexture result = EncodeRgba8Image(image);
+        s_encoded.AddOrUpdate(texture, result);
+        return result;
+    }
+
+    private static ImageTexture EncodeRgba8Image(Image image)
+    {
+        byte[] lut = s_encodeLut;
         byte[] data = image.GetData();
         for (int i = 0; i + 3 < data.Length; i += 4)
         {
@@ -96,11 +168,9 @@ public static class DisplayFramebuffer
             data[i + 1] = lut[data[i + 1]];
             data[i + 2] = lut[data[i + 2]];
         }
-        Image encoded = Image.CreateFromData(image.GetWidth(), image.GetHeight(), false, Image.Format.Rgba8, data);
+        using Image encoded = Image.CreateFromData(image.GetWidth(), image.GetHeight(), false, Image.Format.Rgba8, data);
         encoded.GenerateMipmaps();
-        ImageTexture result = ImageTexture.CreateFromImage(encoded);
-        s_encoded.Add(texture, result);
-        return result;
+        return ImageTexture.CreateFromImage(encoded);
     }
 
     private static byte[] BuildEncodeLut()

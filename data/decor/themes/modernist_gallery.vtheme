@@ -1,0 +1,830 @@
+// vtheme 1
+theme "modernist_gallery" {
+  display_name "Modernist Gallery"
+  version 1
+  category Minimal
+  asset_source ShippedOnly
+  description "White walls, black lines and large fields of primary colour, lit like an exhibition."
+  tags "modern" "gallery" "white" "primary" "abstract" "clean"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/trak4x/base/base_concrete3"
+      tex_scale 1.2
+      grade {
+        tint 1.015 0.998 0.973
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.989
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/facility114x/trim/trim01b"
+      tex_scale 1
+      grade {
+        tint 1.015 0.998 0.973
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.936
+      }
+    }
+    role WallLower {
+      base_texture "textures/trak4x/wall/wall_plaster1"
+      tex_scale 1.4
+      grade {
+        tint 1.001 1.001 0.992
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.981
+      }
+    }
+    role WallMain {
+      base_texture "textures/trak4x/wall/wall_plaster1"
+      tex_scale 1.4
+      grade {
+        tint 1.001 1.001 0.992
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.195
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_plaster1"
+      tex_scale 1.4
+      grade {
+        tint 1.001 1.001 0.992
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.195
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1.4
+      grade {
+        tint 1.001 1.001 0.992
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.195
+      }
+    }
+    role Pillar {
+      base_texture "textures/proceduralx/wall/fruitconcrete"
+      tex_scale 1
+      grade {
+        tint 0.997 0.997 1.034
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.709
+      }
+    }
+    role Arch {
+      base_texture "textures/facility114x/trim/trim02"
+      tex_scale 1
+      grade {
+        tint 0.997 0.997 1.034
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.709
+      }
+    }
+    role StairTread {
+      base_texture "textures/proceduralx/pattern/tiles03"
+      tex_scale 1.25
+      grade {
+        tint 1.015 0.998 0.973
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.989
+      }
+    }
+    role StairRiser {
+      base_texture "textures/facility114x/trim/trim01b"
+      tex_scale 1
+      grade {
+        tint 1.015 0.998 0.973
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.936
+      }
+    }
+    role Ramp {
+      base_texture "textures/facility114x/floor/floor02"
+      tex_scale 1
+      grade {
+        tint 1.015 0.998 0.973
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.989
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/facility114x/trim/trim00"
+      tex_scale 1
+      grade {
+        tint 0.997 0.997 1.034
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.709
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/facility114x/trim/trim00"
+      tex_scale 1
+      grade {
+        tint 0.997 0.997 1.034
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.709
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1 1 1
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/facility114x/trim/trim01"
+      tex_scale 1
+      grade {
+        tint 0.997 0.997 1.034
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.709
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/metaltechx/wall/alu02"
+      tex_scale 1
+      grade {
+        tint 0.999 0.999 1.013
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.038
+      }
+    }
+    role Detail {
+      base_texture "textures/ex2x/light/light_beam_blue"
+      tex_scale 1
+      grade {
+        tint 1.4 0.56 0.523
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.83
+      }
+    }
+  }
+
+  variant "opening" {
+    display_name "Opening"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.05
+    wear_bias 0.1
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+  }
+
+  variant "dusk" {
+    display_name "Dusk"
+    grade {
+      tint 1.06 0.95 0.86
+      hue_shift 0
+      saturation 1.04
+      contrast 1.05
+      brightness 1
+    }
+    dirt_bias 1
+    wear_bias 1
+    greenery_bias 1
+    light_warmth 0.7
+    brightness 0.98
+    sun_color 1.04 0.8 0.62
+    sun_direction 0.54 -0.32 0.5
+    ambient_color 0.21 0.19 0.19
+    fog_color 0.15 0.1 0.08
+    fog_density 0.00055
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "starlit" {
+    display_name "Starlit"
+    grade {
+      tint 0.86 0.86 1.06
+      hue_shift 0
+      saturation 1.04
+      contrast 1.06
+      brightness 0.98
+    }
+    dirt_bias 0.7
+    wear_bias 0.8
+    greenery_bias 0.6
+    light_warmth -0.3
+    brightness 0.95
+    sun_color 0.72 0.72 0.98
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.18 0.24
+    fog_color 0.05 0.05 0.11
+    fog_density 0.0004
+    sky "textures/skies/extragalactic_nebulae"
+  }
+
+  variant "ink" {
+    display_name "Alabaster and Ink"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.05
+    wear_bias 0.1
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "blue_room" {
+      wall 0.05 0.051 0.055
+      dado 0.018 0.018 0.02
+      frame 0.6 0.59 0.57
+      metal 0.5 0.5 0.51
+      accent 0.6 0.59 0.56
+      light 1 1 1.02
+      floor 0.34 0.335 0.325
+      tile 0.04 0.04 0.043
+    }
+    paint "white_cube" {
+      wall 0.66 0.65 0.63
+      dado 0.03 0.03 0.032
+      frame 0.56 0.55 0.53
+      metal 0.4 0.4 0.41
+      accent 0.5 0.02 0.015
+      light 1 1 1
+      floor 0.44 0.43 0.415
+      tile 0.03 0.03 0.033
+    }
+    paint "yellow_wing" {
+      wall 0.36 0.355 0.345
+      dado 0.05 0.05 0.052
+      frame 0.62 0.61 0.59
+      metal 0.4 0.4 0.41
+      accent 0.46 0.03 0.02
+      light 1 1 1
+      floor 0.2 0.198 0.195
+      tile 0.09 0.09 0.092
+    }
+  }
+
+  variant "signal" {
+    display_name "Signal Orange"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.05
+    wear_bias 0.1
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "blue_room" {
+      wall 0.55 0.56 0.54
+      dado 0.06 0.066 0.075
+      frame 0.14 0.145 0.155
+      metal 0.42 0.44 0.46
+      accent 0.78 0.5 0.02
+      light 0.98 1 1.02
+      floor 0.14 0.145 0.15
+      tile 0.2 0.2 0.195
+    }
+    paint "white_cube" {
+      wall 0.6 0.61 0.61
+      dado 0.42 0.12 0.015
+      frame 0.11 0.12 0.135
+      metal 0.42 0.44 0.46
+      accent 0.8 0.24 0.015
+      light 0.97 1 1.05
+      floor 0.16 0.17 0.185
+      tile 0.09 0.097 0.11
+    }
+    paint "yellow_wing" {
+      wall 0.2 0.225 0.25
+      dado 0.03 0.07 0.16
+      frame 0.5 0.51 0.52
+      metal 0.42 0.44 0.46
+      accent 0.03 0.26 0.62
+      light 0.88 0.98 1.16
+      floor 0.1 0.108 0.12
+      tile 0.06 0.07 0.095
+    }
+  }
+
+  variant "sage_linen" {
+    display_name "Sage and Linen"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.05
+    wear_bias 0.1
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "blue_room" {
+      wall 0.31 0.38 0.27
+      dado 0.07 0.09 0.062
+      frame 0.55 0.53 0.45
+      metal 0.42 0.34 0.2
+      accent 0.6 0.32 0.08
+      light 0.98 1.03 0.86
+      floor 0.3 0.27 0.2
+      tile 0.13 0.15 0.105
+    }
+    paint "white_cube" {
+      wall 0.6 0.57 0.48
+      dado 0.13 0.17 0.11
+      frame 0.33 0.33 0.27
+      metal 0.42 0.34 0.2
+      accent 0.2 0.32 0.13
+      light 1.02 1 0.88
+      floor 0.36 0.32 0.25
+      tile 0.17 0.19 0.14
+    }
+    paint "yellow_wing" {
+      wall 0.45 0.36 0.25
+      dado 0.1 0.06 0.035
+      frame 0.5 0.47 0.39
+      metal 0.46 0.36 0.2
+      accent 0.11 0.24 0.12
+      light 1.04 0.97 0.82
+      floor 0.24 0.16 0.095
+      tile 0.14 0.09 0.055
+    }
+  }
+
+  variant "blossom" {
+    display_name "Blossom"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.05
+    wear_bias 0.1
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "blue_room" {
+      wall 0.64 0.58 0.53
+      dado 0.2 0.07 0.08
+      frame 0.3 0.16 0.13
+      metal 0.6 0.38 0.2
+      accent 0.55 0.18 0.2
+      light 1.05 0.98 0.92
+      floor 0.36 0.3 0.27
+      tile 0.2 0.11 0.1
+    }
+    paint "white_cube" {
+      wall 0.62 0.42 0.4
+      dado 0.06 0.028 0.032
+      frame 0.64 0.6 0.56
+      metal 0.6 0.38 0.2
+      accent 0.5 0.06 0.12
+      light 1.04 0.96 0.92
+      floor 0.38 0.33 0.3
+      tile 0.13 0.06 0.062
+    }
+    paint "yellow_wing" {
+      wall 0.36 0.15 0.16
+      dado 0.045 0.03 0.034
+      frame 0.58 0.52 0.48
+      metal 0.58 0.36 0.18
+      accent 0.62 0.42 0.3
+      light 1.02 0.92 0.86
+      floor 0.27 0.22 0.2
+      tile 0.1 0.05 0.052
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.05
+    wear_bias 0.1
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "blue_room" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "white_cube" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "yellow_wing" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+  }
+
+  ground {
+    rock 0.3 0.3 0.295
+    soil 0.34 0.34 0.33
+    cover 0.4
+    grain 0.2
+  }
+
+  water {
+    body 0.012 0.1 0.17
+    clarity 1.8
+  }
+
+  craft {
+    like "void_platforms"
+    lamps "orbital_station"
+    crest "composition"
+    walls Porcelain
+    floors Travertine
+  }
+
+  district "white_cube" {
+    display_name "White Cube"
+    wall 0.67 0.67 0.66
+    dado 0.32 0.32 0.315
+    frame 0.06 0.06 0.064
+    metal 0.4 0.4 0.41
+    accent 0.6 0.03 0.02
+    light 1 1 1
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.34 0.33 0.315
+    tile 0.27 0.262 0.25
+    soffit Panel
+  }
+
+  district "blue_room" {
+    display_name "Blue Room"
+    wall 0.05 0.12 0.42
+    dado 0.03 0.05 0.14
+    frame 0.62 0.62 0.61
+    metal 0.4 0.4 0.41
+    accent 0.75 0.5 0.03
+    light 0.98 1 1.04
+    bays 1.1
+    motif 1
+    paving Checker
+    floor 0.3 0.3 0.3
+    tile 0.22 0.22 0.225
+    soffit Panel
+  }
+
+  district "yellow_wing" {
+    display_name "Yellow Wing"
+    wall 0.66 0.45 0.06
+    dado 0.08 0.08 0.084
+    frame 0.6 0.6 0.59
+    metal 0.4 0.4 0.41
+    accent 0.03 0.1 0.42
+    light 1.02 1 0.96
+    bays 0.9
+    motif 2
+    paving Lozenge
+    floor 0.13 0.13 0.134
+    tile 0.18 0.18 0.184
+    soffit Panel
+  }
+
+  kit {
+    rule "modernist_gallery_order_module" {
+      kind Module
+      target WallField
+      profile "order_module"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 196
+      height 42
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pressed ribs hold every wall to one module."
+    }
+    rule "modernist_gallery_lattice" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 174
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.68 0.47 1
+      reason "A cross-lapped screen of narrow bevelled rails."
+    }
+    rule "modernist_gallery_trim_strip" {
+      kind Sweep
+      target WallFoot
+      profile "trim_strip"
+      material_role FloorTrim
+      secondary_role Detail
+      relief_depth 4
+      width 10
+      height 10
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "A crisp flat band marks the module line."
+    }
+    rule "modernist_gallery_trim_strip_2" {
+      kind Sweep
+      target WallHead
+      profile "trim_strip"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 8
+      width 16
+      height 14
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A crisp flat band marks the module line."
+    }
+    rule "modernist_gallery_rail_bar" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 4
+      width 6
+      height 26
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "A plain rail guards the open edges."
+    }
+    rule "modernist_gallery_flat_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role Detail
+      relief_depth 6
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light false
+      reason "Post-and-lintel frames mark the passages."
+    }
+    rule "modernist_gallery_pillar_tech_brace" {
+      kind Module
+      target Pillar
+      profile "pillar_tech_brace"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 6
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Clamped braces dress the free-standing columns."
+    }
+    rule "modernist_gallery_wall_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Pillar
+      secondary_role Trim
+      relief_depth 5
+      width 24
+      height 192
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Pilasters divide the walls into even bays."
+    }
+    rule "modernist_gallery_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "modernist_gallery_neon_strip" {
+      kind LightFixture
+      target WallBay
+      profile "neon_strip"
+      material_role Detail
+      secondary_role FloorTrim
+      relief_depth 4
+      width 48
+      height 8
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 1.04 1 0.94
+      light_intensity 1.35
+      light_radius 300
+      reason "Light strips draw the lines of the room."
+    }
+    rule "modernist_gallery_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 12
+      width 20
+      height 28
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.75
+      soft true
+      emits_light true
+      light_color 1.04 1 0.94
+      light_intensity 1.5
+      light_radius 380
+      reason "Hanging lamps light the middle of the rooms."
+    }
+  }
+}

@@ -46,10 +46,18 @@ public sealed partial class QcVm
     private readonly int[] _globals;
     private readonly int _numGlobals;
 
-    private int[] _fields;
+    internal const int HotShift = 7;
+    internal const int HotStride = 1 << HotShift; // 128 cells = 512 bytes/entity -> ~76 KB active working set (L2-resident)
+
+    private int[] _fields = Array.Empty<int>();
+    private int[] _hotFields = Array.Empty<int>();
+    private int[] _fieldPhys = Array.Empty<int>(); // >= 0: hot offset in _hotFields; < 0: ~cold offset in _fields
+    private int _coldStride;
+    private bool _useHotSlab;
     private bool[] _edictFree;
     private double[] _edictFreeTime;
     private int _entityFields;
+    private ulong _entityFieldsRecip;
     private int _numEdicts;
     private int _maxEdicts;
 
@@ -92,6 +100,9 @@ public sealed partial class QcVm
     private int _tempStringCount;
 
     private QcBuiltin?[] _builtins = new QcBuiltin?[700];
+    private long[]? _builtinCallCounts;
+    private int _cleanAsciiHandle = -1;
+    private string? _cleanAsciiString;
 
     // Offsets OP_STATE needs; resolved on first use.
     private int _ofsSelf = -1, _ofsTime = -1, _fldNextThink = -1, _fldFrame = -1, _fldThink = -1;
@@ -117,19 +128,156 @@ public sealed partial class QcVm
         _globals = (int[])progs.Globals.Clone();
         _numGlobals = progs.NumGlobals;
         _entityFields = progs.EntityFields;
+        UpdateEntityFieldsRecip();
 
         foreach (QcDef def in progs.GlobalDefs) if (def.Name.Length > 0) _globalsByName.TryAdd(def.Name, def);
         foreach (QcDef def in progs.FieldDefs) if (def.Name.Length > 0) _fieldsByName.TryAdd(def.Name, def);
         for (int i = 1; i < _functions.Length; i++) if (_functions[i].Name.Length > 0) _functionsByName.TryAdd(_functions[i].Name, i);
 
         _maxEdicts = Math.Clamp(initialEdicts, 1, EdictLimit);
-        _fields = new int[_maxEdicts * _entityFields];
+        BuildInitialFieldLayout();
         _edictFree = new bool[_maxEdicts];
         _edictFreeTime = new double[_maxEdicts];
         _numEdicts = 1; // edict 0 is the world and always exists
 
         BuildFunctionInfo();
         BuildExecStream();
+    }
+
+    private void BuildInitialFieldLayout()
+    {
+        // Only split into hot/cold slabs when the program has more fields than fit in one hot slab
+        // and never uses indexed pointer arithmetic (OP_STOREP_* with st.C != 0).
+        bool canSplit = _entityFields > HotStride;
+        if (canSplit)
+        {
+            for (int i = 0; i < _statements.Length; i++)
+            {
+                QcStatement st = _statements[i];
+                if ((QcOp)st.Op is >= QcOp.StorepF and <= QcOp.StorepFnc && st.C != 0)
+                {
+                    canSplit = false;
+                    break;
+                }
+            }
+        }
+
+        if (!canSplit)
+        {
+            _useHotSlab = false;
+            _coldStride = _entityFields;
+            _hotFields = Array.Empty<int>();
+            _fieldPhys = Array.Empty<int>();
+            _fields = new int[_maxEdicts * _entityFields];
+            return;
+        }
+
+        int n = _entityFields;
+        // Identify 3-cell vector units so vectors stay contiguous in either slab.
+        byte[] unitSize = new byte[n];
+        for (int i = 0; i < n; i++) unitSize[i] = 1;
+
+        foreach (QcDef def in Progs.FieldDefs)
+        {
+            if (def.Type == QcType.Vector && (uint)def.Offset <= (uint)(n - 3))
+            {
+                unitSize[def.Offset] = 3;
+                unitSize[def.Offset + 1] = 0;
+                unitSize[def.Offset + 2] = 0;
+            }
+        }
+
+        // Count static field offset references (Load* / Address) to pick the hottest fields.
+        int[] freq = new int[n];
+        int[] globals = Progs.Globals;
+        int numGlobals = _numGlobals;
+        // Identify field globals that are never written by code so we can count static uses accurately.
+        bool[] written = new bool[numGlobals + 4];
+        for (int i = 0; i < _statements.Length; i++)
+        {
+            QcStatement st = _statements[i];
+            switch ((QcOp)st.Op)
+            {
+                case QcOp.StoreF: case QcOp.StoreEnt: case QcOp.StoreFld: case QcOp.StoreFnc: case QcOp.StoreS:
+                    written[st.B] = true; break;
+                case QcOp.StoreV:
+                    written[st.B] = written[st.B + 1] = written[st.B + 2] = true; break;
+                case QcOp.AddV: case QcOp.SubV: case QcOp.MulFV: case QcOp.MulVF: case QcOp.LoadV:
+                    written[st.C] = written[st.C + 1] = written[st.C + 2] = true; break;
+                case >= QcOp.MulF and <= QcOp.LoadFnc when (QcOp)st.Op is not (QcOp.StoreF or QcOp.StoreV or QcOp.StoreS or QcOp.StoreEnt or QcOp.StoreFld or QcOp.StoreFnc or QcOp.StorepF or QcOp.StorepV or QcOp.StorepS or QcOp.StorepEnt or QcOp.StorepFld or QcOp.StorepFnc):
+                    written[st.C] = true; break;
+            }
+        }
+        for (int i = 0; i < _statements.Length; i++)
+        {
+            QcStatement st = _statements[i];
+            QcOp op = (QcOp)st.Op;
+            if (op is >= QcOp.LoadF and <= QcOp.Address && (uint)st.B < (uint)numGlobals && !written[st.B])
+            {
+                int foff = globals[st.B];
+                if ((uint)foff < (uint)n)
+                {
+                    if (op == QcOp.LoadV && foff <= n - 3 && unitSize[foff] == 1 && unitSize[foff + 1] == 1 && unitSize[foff + 2] == 1)
+                    {
+                        unitSize[foff] = 3;
+                        unitSize[foff + 1] = 0;
+                        unitSize[foff + 2] = 0;
+                    }
+                    freq[foff]++;
+                }
+            }
+        }
+
+        // Prioritize core engine/render/physics fields so builtins (addentities, setorigin, traces,
+        // gettaginfo, skel_build) hit the L2-resident hot slab too.
+        ReadOnlySpan<string> coreHotNames = new[]
+        {
+            "origin", "mins", "maxs", "absmin", "absmax", "angles", "velocity", "modelindex", "model",
+            "frame", "frame1time", "frame2", "frame2time", "lerpfrac", "colormap", "alpha", "scale",
+            "effects", "renderflags", "drawmask", "predraw", "think", "nextthink", "solid", "movetype",
+            "owner", "chain", "tag_entity", "tag_index", "skeletonindex", "entnum", "skin", "colormod",
+            "glowmod", "classname", "flags", "health", "team", "enttype", "draw", "draw2d", "ltime",
+            "dphitcontentsmask", "clipgroup", "groundentity", "size", "avelocity", "cnt",
+        };
+        foreach (string hotName in coreHotNames)
+        {
+            if (_fieldsByName.TryGetValue(hotName, out QcDef? def) && (uint)def.Offset < (uint)n)
+                freq[def.Offset] += 10000;
+        }
+
+        // Gather unit heads and aggregate vector component frequencies onto their vector head.
+        List<(int Off, int Size, int Score)> units = new(n);
+        for (int i = 0; i < n; i++)
+        {
+            byte sz = unitSize[i];
+            if (sz == 0) continue;
+            int score = freq[i];
+            if (sz == 3) score += freq[i + 1] + freq[i + 2];
+            units.Add((i, sz, score));
+        }
+        units.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+
+        int[] phys = new int[n];
+        int hotNext = 0, coldNext = 0;
+        foreach ((int off, int sz, int _) in units)
+        {
+            if (hotNext + sz <= HotStride)
+            {
+                for (int k = 0; k < sz; k++) phys[off + k] = hotNext + k;
+                hotNext += sz;
+            }
+            else
+            {
+                for (int k = 0; k < sz; k++) phys[off + k] = ~(coldNext + k);
+                coldNext += sz;
+            }
+        }
+
+        _useHotSlab = true;
+        _fieldPhys = phys;
+        _coldStride = Math.Max(coldNext, 1);
+        _hotFields = new int[_maxEdicts * HotStride];
+        _fields = new int[_maxEdicts * _coldStride];
     }
 
     // ---- names -------------------------------------------------------------------------------------
@@ -153,11 +301,59 @@ public sealed partial class QcVm
         if (_numEdicts > 1) throw new InvalidOperationException("fields cannot be added once entities exist");
         if (_watchedCells is not null || _mirrorOf is not null) throw new InvalidOperationException("fields cannot be added once fields are watched or mirrored");
         QcDef def = new(type, false, _entityFields, name);
-        _entityFields += type == QcType.Vector ? 3 : 1;
+        int cells = type == QcType.Vector ? 3 : 1;
+        _entityFields += cells;
+        UpdateEntityFieldsRecip();
         _fieldsByName[name] = def;
         _extraFields.Add(def);
-        _fields = new int[_maxEdicts * _entityFields];
+        if (_useHotSlab)
+        {
+            int oldLen = _fieldPhys.Length;
+            Array.Resize(ref _fieldPhys, _entityFields);
+            int baseCold = _coldStride;
+            for (int k = 0; k < cells; k++) _fieldPhys[oldLen + k] = ~(baseCold + k);
+            _coldStride += cells;
+            _fields = new int[_maxEdicts * _coldStride];
+            Array.Clear(_hotFields);
+        }
+        else
+        {
+            _coldStride = _entityFields;
+            _fields = new int[_maxEdicts * _entityFields];
+        }
+        InvalidateCompiled();
         return def.Offset;
+    }
+
+    private void UpdateEntityFieldsRecip()
+    {
+        uint d = (uint)_entityFields;
+        _entityFieldsRecip = d >= 2 ? (ulong.MaxValue / d) + 1UL : 0UL;
+    }
+
+    /// <summary>Optional external per-builtin call counter array incremented directly by <see cref="CallBuiltin"/>
+    /// so hosts do not need to wrap every builtin in a second closure delegate.</summary>
+    public long[]? BuiltinCallCounts
+    {
+        get => _builtinCallCounts;
+        set => _builtinCallCounts = value;
+    }
+
+    /// <summary>O(1) cached check for whether <paramref name="text"/> (from <paramref name="handle"/>) is
+    /// pure ASCII with no embedded NUL byte. Avoids O(N²) full-string re-scans in character loops like
+    /// <c>substring(s, i, 1)</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsCleanAscii(int handle, string text)
+    {
+        if (handle == _cleanAsciiHandle && ReferenceEquals(text, _cleanAsciiString))
+            return true;
+        if (System.Text.Ascii.IsValid(text) && !text.Contains('\0'))
+        {
+            _cleanAsciiHandle = handle;
+            _cleanAsciiString = text;
+            return true;
+        }
+        return false;
     }
 
     public void RegisterBuiltin(int number, QcBuiltin builtin)
@@ -165,6 +361,7 @@ public sealed partial class QcVm
         if (number <= 0) throw new ArgumentOutOfRangeException(nameof(number));
         if (number >= _builtins.Length) Array.Resize(ref _builtins, number + 64);
         _builtins[number] = builtin;
+        InvalidateCompiled();
     }
 
     public bool HasBuiltin(int number) => number > 0 && number < _builtins.Length && _builtins[number] is not null;
@@ -224,22 +421,86 @@ public sealed partial class QcVm
 
     public bool IsFree(int edict) => (uint)edict < (uint)_maxEdicts && _edictFree[edict];
 
-    public ref int FieldInt(int edict, int offset) => ref _fields[RefIndex(edict, offset, 1)];
-    public ref float FieldFloat(int edict, int offset) => ref Unsafe.As<int, float>(ref _fields[RefIndex(edict, offset, 1)]);
-    public ref QcVector FieldVector(int edict, int offset) => ref Unsafe.As<int, QcVector>(ref _fields[RefIndex(edict, offset, 3)]);
-
-    // The three accessors above hand out a reference, and the VM cannot see whether the caller reads
-    // through it or writes. So for a cell that is watched or mirrored it assumes a write: the entity is
-    // marked in the watch index (which only ever errs towards "may be non-zero"), and a mirrored cell
-    // is queued to be read back before the mirror is next consulted. Engine code therefore needs no
-    // discipline to keep either true - the first version of this relied on callers reporting their
-    // writes, and a caller that did not (a test setting .think directly) had its entity skipped.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int RefIndex(int edict, int offset, int cells)
+    private ref int FieldCellRefUnchecked(int edict, int offset)
     {
-        int index = FieldIndex(edict, offset, cells);
+        if (!_useHotSlab)
+            return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_fields), edict * _entityFields + offset);
+        int phys = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_fieldPhys), offset);
+        if (phys >= 0)
+            return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_hotFields), (edict << HotShift) + phys);
+        return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_fields), edict * _coldStride + (~phys));
+    }
+
+    public ref int FieldInt(int edict, int offset)
+    {
+        CheckRefAccess(edict, offset, 1);
+        return ref FieldCellRefUnchecked(edict, offset);
+    }
+
+    public ref float FieldFloat(int edict, int offset)
+    {
+        CheckRefAccess(edict, offset, 1);
+        return ref Unsafe.As<int, float>(ref FieldCellRefUnchecked(edict, offset));
+    }
+
+    public ref QcVector FieldVector(int edict, int offset)
+    {
+        CheckRefAccess(edict, offset, 3);
+        return ref Unsafe.As<int, QcVector>(ref FieldCellRefUnchecked(edict, offset));
+    }
+
+    /// <summary>Read-only typed field accessors that never mark watched edicts or enqueue mirror syncs.
+    /// Use these whenever engine code only reads an entity field.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int PeekFieldInt(int edict, int offset)
+    {
+        if ((uint)edict >= (uint)_maxEdicts || (uint)offset >= (uint)_entityFields)
+            throw new QcRuntimeException($"entity {edict} field {offset} is out of range");
+        return FieldCellRefUnchecked(edict, offset);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public float PeekFieldFloat(int edict, int offset)
+    {
+        if ((uint)edict >= (uint)_maxEdicts || (uint)offset >= (uint)_entityFields)
+            throw new QcRuntimeException($"entity {edict} field {offset} is out of range");
+        return Unsafe.As<int, float>(ref FieldCellRefUnchecked(edict, offset));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool IsContiguous3(int offset)
+    {
+        if (!_useHotSlab) return true;
+        int p0 = _fieldPhys[offset], p1 = _fieldPhys[offset + 1], p2 = _fieldPhys[offset + 2];
+        if (p0 >= 0) return p1 == p0 + 1 && p2 == p0 + 2;
+        int c0 = ~p0;
+        return p1 < 0 && p2 < 0 && (~p1) == c0 + 1 && (~p2) == c0 + 2;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public QcVector PeekFieldVector(int edict, int offset)
+    {
+        if ((uint)edict >= (uint)_maxEdicts || (uint)offset > (uint)(_entityFields - 3))
+            throw new QcRuntimeException($"entity {edict} field {offset} is out of range");
+        if (IsContiguous3(offset))
+            return Unsafe.As<int, QcVector>(ref FieldCellRefUnchecked(edict, offset));
+        return new QcVector(
+            Unsafe.As<int, float>(ref FieldCellRefUnchecked(edict, offset)),
+            Unsafe.As<int, float>(ref FieldCellRefUnchecked(edict, offset + 1)),
+            Unsafe.As<int, float>(ref FieldCellRefUnchecked(edict, offset + 2)));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void CheckRefAccess(int edict, int offset, int cells)
+    {
+        if ((uint)edict >= (uint)_maxEdicts) throw new QcRuntimeException($"entity {edict} is out of range");
+        if ((uint)offset > (uint)(_entityFields - cells)) throw new QcRuntimeException($"field offset {offset} is out of range");
+#if QC_OPSTATS
+        TouchField(edict * _entityFields + offset);
+#endif
+        if (!_useHotSlab) TouchFieldLine(edict * _entityFields + offset);
         if (_refRoles is { } roles) NoteRefAccess(roles, edict, offset, cells);
-        return index;
     }
 
     private void NoteRefAccess(byte[] roles, int edict, int offset, int cells)
@@ -277,7 +538,7 @@ public sealed partial class QcVm
         for (int i = 0; i < _staleCount; i++)
         {
             (int edict, int cell) = _stale[i];
-            if ((uint)edict < (uint)_maxEdicts) _mirrors[mirrorOf[cell] - 1][edict] = _fields[edict * _entityFields + cell];
+            if ((uint)edict < (uint)_maxEdicts) _mirrors[mirrorOf[cell] - 1][edict] = FieldCellRefUnchecked(edict, cell);
         }
         _staleCount = 0;
     }
@@ -330,21 +591,37 @@ public sealed partial class QcVm
     public int PeekField(int edict, int offset)
     {
         if ((uint)edict >= (uint)_maxEdicts || (uint)offset >= (uint)_entityFields) throw new QcRuntimeException($"entity {edict} field {offset} is out of range");
-        return _fields[edict * _entityFields + offset];
+        return FieldCellRefUnchecked(edict, offset);
     }
 
     /// <summary>Copies every field of <paramref name="from"/> to <paramref name="to"/> (the copyentity builtin).</summary>
     public void CopyEdict(int from, int to)
     {
         if ((uint)from >= (uint)_maxEdicts || (uint)to >= (uint)_maxEdicts) throw new QcRuntimeException($"entity {((uint)from >= (uint)_maxEdicts ? from : to)} is out of range");
-        Array.Copy(_fields, from * _entityFields, _fields, to * _entityFields, _entityFields);
+        if (_useHotSlab)
+        {
+            Array.Copy(_hotFields, from << HotShift, _hotFields, to << HotShift, HotStride);
+            Array.Copy(_fields, from * _coldStride, _fields, to * _coldStride, _coldStride);
+        }
+        else
+        {
+            Array.Copy(_fields, from * _entityFields, _fields, to * _entityFields, _entityFields);
+        }
         foreach (int[] column in _mirrors) column[to] = column[from];
         if (_watchedCells is not null && (_watchedEdicts[from >> 6] & (1UL << from)) != 0) _watchedEdicts[to >> 6] |= 1UL << to;
     }
 
     public void ClearEdict(int edict)
     {
-        Array.Clear(_fields, edict * _entityFields, _entityFields);
+        if (_useHotSlab)
+        {
+            Array.Clear(_hotFields, edict << HotShift, HotStride);
+            Array.Clear(_fields, edict * _coldStride, _coldStride);
+        }
+        else
+        {
+            Array.Clear(_fields, edict * _entityFields, _entityFields);
+        }
         if (_watchedCells is not null) _watchedEdicts[edict >> 6] &= ~(1UL << edict);
         foreach (int[] column in _mirrors) column[edict] = 0;
     }
@@ -371,7 +648,7 @@ public sealed partial class QcVm
         if (of[cellOffset] != 0) return of[cellOffset] - 1;
         if (_mirrors.Length >= 250) throw new InvalidOperationException("too many mirrored fields");
         int[] column = new int[_maxEdicts];
-        for (int e = 0; e < _numEdicts; e++) column[e] = _fields[e * _entityFields + cellOffset];
+        for (int e = 0; e < _numEdicts; e++) column[e] = FieldCellRefUnchecked(e, cellOffset);
         int id = _mirrors.Length;
         Array.Resize(ref _mirrors, id + 1);
         Array.Resize(ref _mirrorOffsets, id + 1);
@@ -379,6 +656,7 @@ public sealed partial class QcVm
         _mirrorOffsets[id] = cellOffset;
         of[cellOffset] = (byte)(id + 1);
         BuildRefRoles();
+        InvalidateCompiled();
         return id;
     }
 
@@ -396,9 +674,56 @@ public sealed partial class QcVm
         if (_staleCount != 0) SyncMirrors();
         for (int m = 0; m < _mirrors.Length; m++)
             for (int e = 0; e < _numEdicts; e++)
-                if (_mirrors[m][e] != _fields[e * _entityFields + _mirrorOffsets[m]])
-                    return $"mirror of field cell {_mirrorOffsets[m]}: entity {e} has {_fields[e * _entityFields + _mirrorOffsets[m]]:X8}, the copy {_mirrors[m][e]:X8}";
+            {
+                int val = FieldCellRefUnchecked(e, _mirrorOffsets[m]);
+                if (_mirrors[m][e] != val)
+                    return $"mirror of field cell {_mirrorOffsets[m]}: entity {e} has {val:X8}, the copy {_mirrors[m][e]:X8}";
+            }
         return null;
+    }
+
+    // Combined watched + mirrored write notification for a single cell written through OP_STOREP_*.
+    // Uses a single precomputed 64-bit reciprocal multiply (exact for all uint32 indices) instead of
+    // two separate hardware integer divisions per scalar store (or six per vector store).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NotePointerRoleWrite(byte[] roles, int field, int value)
+    {
+        if (field < 0) return;
+        int stride = _entityFields;
+        int edict = stride >= 2 ? (int)Math.BigMul((ulong)(uint)field, _entityFieldsRecip, out _) : field;
+        int cell = field - edict * stride;
+        int role = roles[cell];
+        if (role == 0) return;
+        if (value != 0 && (role & 1) != 0) _watchedEdicts[edict >> 6] |= 1UL << edict;
+        if ((role & 2) != 0) _mirrors[_mirrorOf![cell] - 1][edict] = value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NotePointerRoleWriteVector(byte[] roles, int field, int x, int y, int z)
+    {
+        if (field < 0) return;
+        int stride = _entityFields;
+        int edict = stride >= 2 ? (int)Math.BigMul((ulong)(uint)field, _entityFieldsRecip, out _) : field;
+        int cell = field - edict * stride;
+        if (cell + 2 < stride)
+        {
+            int r0 = roles[cell], r1 = roles[cell + 1], r2 = roles[cell + 2];
+            if ((r0 | r1 | r2) == 0) return;
+            if (r0 != 0) ApplyRole(edict, cell, r0, x);
+            if (r1 != 0) ApplyRole(edict, cell + 1, r1, y);
+            if (r2 != 0) ApplyRole(edict, cell + 2, r2, z);
+            return;
+        }
+        NotePointerRoleWrite(roles, field, x);
+        NotePointerRoleWrite(roles, field + 1, y);
+        NotePointerRoleWrite(roles, field + 2, z);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ApplyRole(int edict, int cell, int role, int value)
+    {
+        if (value != 0 && (role & 1) != 0) _watchedEdicts[edict >> 6] |= 1UL << edict;
+        if ((role & 2) != 0) _mirrors[_mirrorOf![cell] - 1][edict] = value;
     }
 
     // A write through a pointer to field cell `field` (validated), for the mirrors.
@@ -441,13 +766,13 @@ public sealed partial class QcVm
         _watchedEdicts = new ulong[(_maxEdicts + 63) >> 6];
         _watchedCells = watched;
         BuildRefRoles();
+        InvalidateCompiled();
         // Whatever exists already is examined once.
         for (int e = 0; e < _numEdicts; e++)
         {
             if (_edictFree[e]) continue;
-            int row = e * _entityFields;
             for (int c = 0; c < watched.Length; c++)
-                if (watched[c] && _fields[row + c] != 0) { _watchedEdicts[e >> 6] |= 1UL << e; break; }
+                if (watched[c] && FieldCellRefUnchecked(e, c) != 0) { _watchedEdicts[e >> 6] |= 1UL << e; break; }
         }
     }
 
@@ -486,9 +811,8 @@ public sealed partial class QcVm
     {
         bool[]? watched = _watchedCells;
         if (watched is null || (uint)edict >= (uint)_maxEdicts) return false;
-        int row = edict * _entityFields;
         foreach (int offset in _watchedOffsets)
-            if (_fields[row + offset] != 0) return false;
+            if (FieldCellRefUnchecked(edict, offset) != 0) return false;
         _watchedEdicts[edict >> 6] &= ~(1UL << edict);
         return true;
     }
@@ -500,7 +824,7 @@ public sealed partial class QcVm
         if (_mirrorOf is { } mirrorOf)
         {
             for (int c = Math.Max(offset, 0); c < offset + cells && c < mirrorOf.Length; c++)
-                if (mirrorOf[c] != 0) _mirrors[mirrorOf[c] - 1][edict] = _fields[edict * _entityFields + c];
+                if (mirrorOf[c] != 0) _mirrors[mirrorOf[c] - 1][edict] = FieldCellRefUnchecked(edict, c);
         }
         bool[]? watched = _watchedCells;
         if (watched is null) return;
@@ -550,7 +874,15 @@ public sealed partial class QcVm
 
     private void GrowEdicts(int newMax)
     {
-        Array.Resize(ref _fields, newMax * _entityFields);
+        if (_useHotSlab)
+        {
+            Array.Resize(ref _hotFields, newMax * HotStride);
+            Array.Resize(ref _fields, newMax * _coldStride);
+        }
+        else
+        {
+            Array.Resize(ref _fields, newMax * _entityFields);
+        }
         Array.Resize(ref _edictFree, newMax);
         Array.Resize(ref _edictFreeTime, newMax);
         if (_watchedCells is not null) Array.Resize(ref _watchedEdicts, (newMax + 63) >> 6);
@@ -713,6 +1045,11 @@ public sealed partial class QcVm
             }
             // The frame pushed here returns to a statement index of -1; Run stops when it pops it.
             _currentStatement = -1;
+            if (EnsureCompiled() is { } compiled && compiled.TryGetOrCompile(this, function, out Action<QcVm>? entry))
+            {
+                entry(this);
+                return;
+            }
             Run(EnterFunction(function), savedDepth);
         }
         catch (Exception e) when (e is not QcRuntimeException)
@@ -794,6 +1131,7 @@ public sealed partial class QcVm
 #if QC_OPSTATS
         BuiltinCallsCounted++;
 #endif
+        if (_builtinCallCounts is { } counts && (uint)number < (uint)counts.Length) counts[number]++;
         if (builtin is not null)
         {
             if (Profile is null) builtin(this);
@@ -887,10 +1225,53 @@ public sealed partial class QcVm
         int field = address - _numGlobals;
         if (field >= 0 && (long)field + cells <= (long)_maxEdicts * _entityFields)
         {
-            TouchFieldLine(field);
-            return ref _fields[field];
+            if (!_useHotSlab)
+            {
+                TouchFieldLine(field);
+                return ref _fields[field];
+            }
+            int edict = (int)Math.BigMul((ulong)(uint)field, _entityFieldsRecip, out _);
+            int offset = field - edict * _entityFields;
+            return ref FieldCellRefUnchecked(edict, offset);
         }
         if (address >= 0 && (long)address + cells <= _numGlobals) return ref _globals[address];
+        throw new QcRuntimeException($"{Name}: attempted to write to an out of bounds address {address}");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WritePointerVector(int address, int x, int y, int z)
+    {
+        int field = address - _numGlobals;
+        if (field >= 0 && (long)field + 3 <= (long)_maxEdicts * _entityFields)
+        {
+            if (!_useHotSlab)
+            {
+                TouchFieldLine(field);
+                ref int dst = ref _fields[field];
+                dst = x; Unsafe.Add(ref dst, 1) = y; Unsafe.Add(ref dst, 2) = z;
+                return;
+            }
+            int edict = (int)Math.BigMul((ulong)(uint)field, _entityFieldsRecip, out _);
+            int offset = field - edict * _entityFields;
+            if ((uint)offset <= (uint)(_entityFields - 3) && IsContiguous3(offset))
+            {
+                ref int dst = ref FieldCellRefUnchecked(edict, offset);
+                dst = x; Unsafe.Add(ref dst, 1) = y; Unsafe.Add(ref dst, 2) = z;
+                return;
+            }
+            // Rare cross-boundary or non-contiguous 3-cell write: resolve each cell independently.
+            Pointer(address, 1) = x;
+            Pointer(address + 1, 1) = y;
+            Pointer(address + 2, 1) = z;
+            return;
+        }
+        if (address >= 0 && (long)address + 3 <= _numGlobals)
+        {
+            _globals[address] = x;
+            _globals[address + 1] = y;
+            _globals[address + 2] = z;
+            return;
+        }
         throw new QcRuntimeException($"{Name}: attempted to write to an out of bounds address {address}");
     }
 

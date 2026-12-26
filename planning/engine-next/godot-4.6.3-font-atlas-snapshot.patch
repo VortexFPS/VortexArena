@@ -1,0 +1,175 @@
+Keep queued glyph atlas uploads stable for Godot 4.6.3 (MIT).
+See https://github.com/godotengine/godot/issues/126109 for the race.
+A separate Image owns the copy-on-write buffer until the render thread
+consumes it. Leave immediate uploads alone and use one copy for mipmaps.
+
+diff --git a/modules/text_server_adv/text_server_adv.cpp b/modules/text_server_adv/text_server_adv.cpp
+--- a/modules/text_server_adv/text_server_adv.cpp
++++ b/modules/text_server_adv/text_server_adv.cpp
+@@ -3104,6 +3104,21 @@
+ 	ffsd->textures.remove_at(p_texture_index);
+ }
+ 
++// The next glyph can write to the atlas before a queued upload reads it.
++// Keep the pixels shared until the next write, but give the queue its own Image.
++static Ref<Image> _glyph_upload_image(const Ref<Image> &p_page, bool p_mipmaps) {
++	const bool generate = p_mipmaps && !p_page->has_mipmaps();
++	RenderingServer *rs = RenderingServer::get_singleton();
++	if (!generate && (!rs || rs->is_on_render_thread())) {
++		return p_page;
++	}
++	Ref<Image> snapshot = p_page->duplicate();
++	if (generate) {
++		snapshot->generate_mipmaps();
++	}
++	return snapshot;
++}
++
+ void TextServerAdvanced::_font_set_texture_image(const RID &p_font_rid, const Vector2i &p_size, int64_t p_texture_index, const Ref<Image> &p_image) {
+ 	FontAdvanced *fd = _get_font_data(p_font_rid);
+ 	ERR_FAIL_NULL(fd);
+@@ -3125,10 +3140,7 @@
+ 	tex.texture_h = p_image->get_height();
+ 
+ 	Ref<Image> img = p_image;
+-	if (fd->mipmaps && !img->has_mipmaps()) {
+-		img = p_image->duplicate();
+-		img->generate_mipmaps();
+-	}
++	img = _glyph_upload_image(img, fd->mipmaps);
+ 	tex.texture = ImageTexture::create_from_image(img);
+ 	tex.dirty = false;
+ }
+@@ -3531,10 +3543,7 @@
+ 					// Same as the "fix alpha border" process option when importing SVGs
+ 					img->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
+-					img = tex.image->duplicate();
+-					img->generate_mipmaps();
+-				}
++				img = _glyph_upload_image(img, fd->mipmaps);
+ 				if (tex.texture.is_null()) {
+ 					tex.texture = ImageTexture::create_from_image(img);
+ 				} else {
+@@ -3583,10 +3592,7 @@
+ 					// Same as the "fix alpha border" process option when importing SVGs
+ 					img->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
+-					img = tex.image->duplicate();
+-					img->generate_mipmaps();
+-				}
++				img = _glyph_upload_image(img, fd->mipmaps);
+ 				if (tex.texture.is_null()) {
+ 					tex.texture = ImageTexture::create_from_image(img);
+ 				} else {
+@@ -4061,10 +4067,7 @@
+ 						// Same as the "fix alpha border" process option when importing SVGs
+ 						img->fix_alpha_edges();
+ 					}
+-					if (fd->mipmaps && !img->has_mipmaps()) {
+-						img = tex.image->duplicate();
+-						img->generate_mipmaps();
+-					}
++					img = _glyph_upload_image(img, fd->mipmaps);
+ 					if (tex.texture.is_null()) {
+ 						tex.texture = ImageTexture::create_from_image(img);
+ 					} else {
+@@ -4203,10 +4206,7 @@
+ 				if (ffsd->textures[fgl.texture_idx].dirty) {
+ 					ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+ 					Ref<Image> img = tex.image;
+-					if (fd->mipmaps && !img->has_mipmaps()) {
+-						img = tex.image->duplicate();
+-						img->generate_mipmaps();
+-					}
++					img = _glyph_upload_image(img, fd->mipmaps);
+ 					if (tex.texture.is_null()) {
+ 						tex.texture = ImageTexture::create_from_image(img);
+ 					} else {
+diff --git a/modules/text_server_fb/text_server_fb.cpp b/modules/text_server_fb/text_server_fb.cpp
+--- a/modules/text_server_fb/text_server_fb.cpp
++++ b/modules/text_server_fb/text_server_fb.cpp
+@@ -2051,6 +2051,21 @@
+ 	ffsd->textures.remove_at(p_texture_index);
+ }
+ 
++// The next glyph can write to the atlas before a queued upload reads it.
++// Keep the pixels shared until the next write, but give the queue its own Image.
++static Ref<Image> _glyph_upload_image(const Ref<Image> &p_page, bool p_mipmaps) {
++	const bool generate = p_mipmaps && !p_page->has_mipmaps();
++	RenderingServer *rs = RenderingServer::get_singleton();
++	if (!generate && (!rs || rs->is_on_render_thread())) {
++		return p_page;
++	}
++	Ref<Image> snapshot = p_page->duplicate();
++	if (generate) {
++		snapshot->generate_mipmaps();
++	}
++	return snapshot;
++}
++
+ void TextServerFallback::_font_set_texture_image(const RID &p_font_rid, const Vector2i &p_size, int64_t p_texture_index, const Ref<Image> &p_image) {
+ 	FontFallback *fd = _get_font_data(p_font_rid);
+ 	ERR_FAIL_NULL(fd);
+@@ -2072,10 +2087,7 @@
+ 	tex.texture_h = p_image->get_height();
+ 
+ 	Ref<Image> img = p_image;
+-	if (fd->mipmaps && !img->has_mipmaps()) {
+-		img = p_image->duplicate();
+-		img->generate_mipmaps();
+-	}
++	img = _glyph_upload_image(img, fd->mipmaps);
+ 	tex.texture = ImageTexture::create_from_image(img);
+ 	tex.dirty = false;
+ }
+@@ -2464,10 +2476,7 @@
+ 					// Same as the "fix alpha border" process option when importing SVGs
+ 					img->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
+-					img = tex.image->duplicate();
+-					img->generate_mipmaps();
+-				}
++				img = _glyph_upload_image(img, fd->mipmaps);
+ 				if (tex.texture.is_null()) {
+ 					tex.texture = ImageTexture::create_from_image(img);
+ 				} else {
+@@ -2516,10 +2525,7 @@
+ 					// Same as the "fix alpha border" process option when importing SVGs
+ 					img->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
+-					img = tex.image->duplicate();
+-					img->generate_mipmaps();
+-				}
++				img = _glyph_upload_image(img, fd->mipmaps);
+ 				if (tex.texture.is_null()) {
+ 					tex.texture = ImageTexture::create_from_image(img);
+ 				} else {
+@@ -2947,10 +2953,7 @@
+ 						// Same as the "fix alpha border" process option when importing SVGs
+ 						img->fix_alpha_edges();
+ 					}
+-					if (fd->mipmaps && !img->has_mipmaps()) {
+-						img = tex.image->duplicate();
+-						img->generate_mipmaps();
+-					}
++					img = _glyph_upload_image(img, fd->mipmaps);
+ 					if (tex.texture.is_null()) {
+ 						tex.texture = ImageTexture::create_from_image(img);
+ 					} else {
+@@ -3089,10 +3092,7 @@
+ 				if (ffsd->textures[fgl.texture_idx].dirty) {
+ 					ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+ 					Ref<Image> img = tex.image;
+-					if (fd->mipmaps && !img->has_mipmaps()) {
+-						img = tex.image->duplicate();
+-						img->generate_mipmaps();
+-					}
++					img = _glyph_upload_image(img, fd->mipmaps);
+ 					if (tex.texture.is_null()) {
+ 						tex.texture = ImageTexture::create_from_image(img);
+ 					} else {

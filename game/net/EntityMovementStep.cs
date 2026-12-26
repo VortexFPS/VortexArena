@@ -23,10 +23,9 @@ namespace VortexArena.Game.Net;
 public sealed class EntityMovementStep : IMovementStep
 {
     private readonly Entity _carrier;
+    public WarpzoneManager? MapWarpzones { get; set; }
 
     public EntityMovementStep(Entity carrier) => _carrier = carrier;
-
-    public WarpzoneManager? Warpzones { get; set; }
 
     public void SetViewLocation(ViewLocationState? region) => _carrier.PredictedViewLocation = region;
 
@@ -49,9 +48,7 @@ public sealed class EntityMovementStep : IMovementStep
         // local player crosses a teleporter — which is when NetGame snaps the view (one-shot, replay-safe).
         _carrier.FixAngle = false;
 
-        // Key the predictors' one-shot pulses by this command's sequence (see TriggerTouch.PredictionSeq): a
-        // reconcile REPLAY re-runs the same seq, so a seq-keyed pulse fires exactly once per real crossing.
-        VortexArena.Engine.Simulation.TriggerTouch.PredictionSeq = cmd.Seq;
+        _carrier.WarpFrame = state.WarpFrame;
 
         // build the per-tick movement input from the command (the same conversion the server applies).
         InputButtons b = cmd.TypedButtons;
@@ -62,7 +59,7 @@ public sealed class EntityMovementStep : IMovementStep
         // keep this identical to ServerNet.ToMovementInput so predictor and converter stay in lockstep.
         var input = new MovementInput
         {
-            ViewAngles = cmd.ViewAngles,
+            ViewAngles = state.WarpFrame.ToRoom(cmd.ViewAngles),
             MoveValues = WishMoveScaling.Scale(cmd.Forward, cmd.Side, cmd.Up),
             FrameTime = cmd.DeltaTime > 0f ? cmd.DeltaTime : VortexArena.Engine.Simulation.SimulationLoop.TicRate,
             ButtonJump = (b & InputButtons.Jump) != 0,
@@ -91,7 +88,8 @@ public sealed class EntityMovementStep : IMovementStep
 
         // Seed the angles before movement so view-location yaw and trigger rotations apply in order.
         _carrier.Angles = input.ViewAngles;
-        Movement.Move(_carrier, input);
+        Movement.Move(_carrier, input, MapWarpzones ?? WarpzoneTrace.AmbientManager);
+        state.WarpFrame = _carrier.WarpFrame;
 
         // Client-side jump-pad prediction (CSQC trigger_push): after the move, apply the launch of any jump-pad
         // the carrier now overlaps — exactly as the server does in its post-move TouchAreaGrid pass
@@ -106,9 +104,6 @@ public sealed class EntityMovementStep : IMovementStep
         // origin error and hard-snap). It also stamps the carrier's .fixangle so the host can snap the local view
         // to the exit facing this tick. Predicted mode = no sound/telefrag/targets (server-authoritative).
         VortexArena.Engine.Simulation.TriggerTouch.PredictTeleportsAmbient(_carrier);
-
-        // Predict position and momentum through verified pairs. The server still owns the exit-facing stamp.
-        VortexArena.Engine.Simulation.TriggerTouch.PredictWarpzones(_carrier, Warpzones);
 
         // read the result back into the predicted state.
         state.Origin = _carrier.Origin;
@@ -141,16 +136,28 @@ internal static class WishMoveScaling
     /// <summary>Stock <c>max(sv_maxspeed, sv_maxairspeed)</c> = 360 (physicsX.cfg sets both to 360).</summary>
     public const float StockSpeed = 360f;
 
+    private static VortexArena.Common.Services.ICvarService? s_speedCvars;
+    private static int s_speedCvarVer = int.MinValue;
+    private static float s_speedCached = StockSpeed;
+
     /// <summary>The live fixspeed value: <c>max(sv_maxspeed, sv_maxairspeed)</c>, unset → 360.</summary>
     public static float Speed()
     {
-        if (VortexArena.Common.Services.Api.Services is null)
+        var cv = VortexArena.Common.Services.Api.Services?.Cvars;
+        if (cv is null)
             return StockSpeed;
-        float maxspeed = VortexArena.Common.Services.Api.Cvars.GetFloat("sv_maxspeed");
-        float maxairspeed = VortexArena.Common.Services.Api.Cvars.GetFloat("sv_maxairspeed");
+        int ver = cv.ChangeVersion;
+        if (ReferenceEquals(cv, s_speedCvars) && ver != 0 && ver == s_speedCvarVer)
+            return s_speedCached;
+        float maxspeed = cv.GetFloat("sv_maxspeed");
+        float maxairspeed = cv.GetFloat("sv_maxairspeed");
         if (maxspeed <= 0f) maxspeed = StockSpeed;       // unset → stock (the FromCvars fallback idiom)
         if (maxairspeed <= 0f) maxairspeed = StockSpeed;
-        return System.MathF.Max(maxspeed, maxairspeed);
+        float spd = System.MathF.Max(maxspeed, maxairspeed);
+        s_speedCvars = cv;
+        s_speedCvarVer = ver;
+        s_speedCached = spd;
+        return spd;
     }
 
     /// <summary>Scale a normalized (±1) wish-move into wish-velocity units (forward/side/up → cmd move).</summary>

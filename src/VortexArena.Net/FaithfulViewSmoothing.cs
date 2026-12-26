@@ -30,6 +30,9 @@ public sealed class FaithfulViewSmoothing
     /// <summary>Reset the smoother (a teleport / respawn — QC <c>csqcmodel_teleported</c> snaps, never smooths).</summary>
     public void Reset() { _stairsmoothz = 0f; _viewheightavg = 0f; _seeded = false; }
 
+    /// <summary>Change rooms without restarting the crouch/standing eye-height blend.</summary>
+    public void CrossWarp() => _seeded = false;
+
     /// <summary>The result of one smoothing step: the smoothed origin Z (the stair glide) and the blended eye height.</summary>
     public readonly record struct Result(float StairZ, float ViewHeightZ);
 

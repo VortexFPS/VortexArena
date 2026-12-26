@@ -44,7 +44,9 @@ public sealed partial class JoinNoticeOverlay : Control
         _notice = default;
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         if (!Visible)
             return;

@@ -121,6 +121,7 @@ public sealed partial class QcVm
         if (_localStackUsed + locals > LocalStackSize) throw new QcRuntimeException($"{Name}: locals stack overflow");
         _stackStatement[_depth] = _currentStatement;
         _stackFunction[_depth] = _currentFunction;
+        _stackPushedLocals[_depth] = true;
         _depth++;
 #if QC_OPSTATS
         EnterCalls++;
@@ -168,18 +169,21 @@ public sealed partial class QcVm
     /// <summary>Pops a frame and returns the statement index of the call that created it.</summary>
     private int LeaveFunction()
     {
-        ref FunctionInfo f = ref _functionInfo[_currentFunction];
-        int locals = f.Locals;
-        _localStackUsed -= locals;
-        if (locals <= SmallLocals)
-        {
-            ref int stack = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_localStack), _localStackUsed);
-            ref int own = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_globals), f.ParmStart);
-            for (int i = 0; i < locals; i++) Unsafe.Add(ref own, i) = Unsafe.Add(ref stack, i);
-        }
-        else
-            new ReadOnlySpan<int>(_localStack, _localStackUsed, locals).CopyTo(new Span<int>(_globals, f.ParmStart, locals));
         _depth--;
+        if (_stackPushedLocals[_depth])
+        {
+            ref FunctionInfo f = ref _functionInfo[_currentFunction];
+            int locals = f.Locals;
+            _localStackUsed -= locals;
+            if (locals <= SmallLocals)
+            {
+                ref int stack = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_localStack), _localStackUsed);
+                ref int own = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_globals), f.ParmStart);
+                for (int i = 0; i < locals; i++) Unsafe.Add(ref own, i) = Unsafe.Add(ref stack, i);
+            }
+            else
+                new ReadOnlySpan<int>(_localStack, _localStackUsed, locals).CopyTo(new Span<int>(_globals, f.ParmStart, locals));
+        }
         _currentFunction = _stackFunction[_depth];
         return _stackStatement[_depth];
     }
@@ -307,33 +311,16 @@ public sealed partial class QcVm
                     _currentStatement = pc;
                     int address = I(ref g, st.B) + I(ref g, st.C), value = I(ref g, st.A);
                     Pointer(address, 1) = value;
-                    // Storing zero cannot make a watched cell non-zero, and programs clear fields constantly.
-                    if (value != 0 && _watchedCells is { } watched) NotePointerWrite(watched, address - _numGlobals);
-                    if (_mirrorOf is { } mirrorOf) NoteMirrorWrite(mirrorOf, address - _numGlobals, value);
+                    if (_refRoles is { } roles) NotePointerRoleWrite(roles, address - _numGlobals, value);
                     break;
                 }
                 case (int)QcOp.StorepV:
                 {
                     _currentStatement = pc;
                     int address = I(ref g, st.B) + I(ref g, st.C);
-                    ref int target = ref Pointer(address, 3);
                     int x = I(ref g, st.A), y = I(ref g, st.A + 1), z = I(ref g, st.A + 2);
-                    target = x; Unsafe.Add(ref target, 1) = y; Unsafe.Add(ref target, 2) = z;
-                    if ((x | y | z) != 0 && _watchedCells is { } watched)
-                    {
-                        // Cell by cell: a vector stored at an entity's last cells runs on into the next entity.
-                        int field = address - _numGlobals;
-                        if (x != 0) NotePointerWrite(watched, field);
-                        if (y != 0) NotePointerWrite(watched, field + 1);
-                        if (z != 0) NotePointerWrite(watched, field + 2);
-                    }
-                    if (_mirrorOf is { } mirrorOf)
-                    {
-                        int field = address - _numGlobals;
-                        NoteMirrorWrite(mirrorOf, field, x);
-                        NoteMirrorWrite(mirrorOf, field + 1, y);
-                        NoteMirrorWrite(mirrorOf, field + 2, z);
-                    }
+                    WritePointerVector(address, x, y, z);
+                    if (_refRoles is { } roles) NotePointerRoleWriteVector(roles, address - _numGlobals, x, y, z);
                     break;
                 }
 
@@ -347,15 +334,32 @@ public sealed partial class QcVm
                 case (int)QcOp.LoadEnt:
                 case (int)QcOp.LoadFnc:
                 case (int)QcOp.LoadS:
+                {
                     _currentStatement = pc;
-                    I(ref g, st.C) = _fields[FieldIndex(I(ref g, st.A), I(ref g, st.B), 1)];
+                    int e = I(ref g, st.A), off = I(ref g, st.B);
+                    if ((uint)e >= (uint)_maxEdicts) throw new QcRuntimeException($"entity {e} is out of range");
+                    if ((uint)off >= (uint)_entityFields) throw new QcRuntimeException($"field offset {off} is out of range");
+                    I(ref g, st.C) = FieldCellRefUnchecked(e, off);
                     break;
+                }
                 case (int)QcOp.LoadV:
                 {
                     _currentStatement = pc;
-                    int at = FieldIndex(I(ref g, st.A), I(ref g, st.B), 3);
-                    int[] fields = _fields;
-                    int x = fields[at], y = fields[at + 1], z = fields[at + 2];
+                    int e = I(ref g, st.A), off = I(ref g, st.B);
+                    if ((uint)e >= (uint)_maxEdicts) throw new QcRuntimeException($"entity {e} is out of range");
+                    if ((uint)off > (uint)(_entityFields - 3)) throw new QcRuntimeException($"field offset {off} is out of range");
+                    int x, y, z;
+                    if (IsContiguous3(off))
+                    {
+                        ref int src = ref FieldCellRefUnchecked(e, off);
+                        x = src; y = Unsafe.Add(ref src, 1); z = Unsafe.Add(ref src, 2);
+                    }
+                    else
+                    {
+                        x = FieldCellRefUnchecked(e, off);
+                        y = FieldCellRefUnchecked(e, off + 1);
+                        z = FieldCellRefUnchecked(e, off + 2);
+                    }
                     I(ref g, st.C) = x; I(ref g, st.C + 1) = y; I(ref g, st.C + 2) = z;
                     break;
                 }

@@ -1,0 +1,987 @@
+// vtheme 1
+theme "cloud_monastery" {
+  display_name "Cloud Monastery"
+  version 1
+  category Ancient
+  asset_source ShippedOnly
+  description "Whitewashed walls with maroon bands, saffron cloth and gilded wheels, high above the clouds."
+  tags "monastery" "mountain" "white" "maroon" "saffron" "gilded"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1
+      grade {
+        tint 1.041 0.993 0.946
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.91
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand02"
+        channel Wear
+        blend Vertex
+        strength 0.24
+        contrast 1.2
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.12 0.98 0.76
+          hue_shift 2
+          saturation 0.92
+          contrast 1.06
+          brightness 0.98
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.045 0.993 0.94
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.837
+      }
+    }
+    role WallLower {
+      base_texture "textures/stein1x/wall/wall_cement03"
+      tex_scale 1
+      grade {
+        tint 1.4 0.673 0.599
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.731
+      }
+    }
+    role WallMain {
+      base_texture "textures/trak4x/wall/wall_plaster1"
+      tex_scale 1
+      grade {
+        tint 1.017 0.999 0.955
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.17
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.22
+        contrast 1.2
+        scale 1.6
+        height_min 0
+        height_max 48
+        grade {
+          tint 1.04 0.94 0.78
+          hue_shift 2
+          saturation 0.85
+          contrast 1.05
+          brightness 0.98
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.017 0.999 0.955
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.17
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak4x/base/wood1d"
+      tex_scale 1.1
+      grade {
+        tint 1.017 0.999 0.955
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.17
+      }
+    }
+    role Pillar {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.4 0.761 0.62
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.732
+      }
+    }
+    role Arch {
+      base_texture "textures/trak4x/base/wood1c"
+      tex_scale 1
+      grade {
+        tint 1.4 0.761 0.62
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.732
+      }
+    }
+    role StairTread {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1.15
+      grade {
+        tint 1.041 0.993 0.946
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.91
+      }
+    }
+    role StairRiser {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.045 0.993 0.94
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.837
+      }
+    }
+    role Ramp {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.1
+      grade {
+        tint 1.041 0.993 0.946
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.91
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.761 0.62
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.732
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/trak4x/base/wood1c"
+      tex_scale 1
+      grade {
+        tint 1.4 0.761 0.62
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.732
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.017 1 0.95
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.761 0.62
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.732
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 1.284 0.959 0.566
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.086
+      }
+    }
+    role Detail {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 1.4 0.902 0.48
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.013
+      }
+    }
+  }
+
+  variant "above_the_clouds" {
+    display_name "Above the Clouds"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.3
+    light_warmth 0.2
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "dusk" {
+    display_name "Dusk"
+    grade {
+      tint 1.06 0.95 0.86
+      hue_shift 0
+      saturation 1.04
+      contrast 1.05
+      brightness 1
+    }
+    dirt_bias 1
+    wear_bias 1
+    greenery_bias 1
+    light_warmth 0.7
+    brightness 0.98
+    sun_color 1.04 0.8 0.62
+    sun_direction 0.54 -0.32 0.5
+    ambient_color 0.21 0.19 0.19
+    fog_color 0.15 0.1 0.08
+    fog_density 0.00055
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "mist" {
+    display_name "Mist"
+    grade {
+      tint 0.96 1 1.02
+      hue_shift 0
+      saturation 0.85
+      contrast 0.98
+      brightness 1.02
+    }
+    dirt_bias 1.1
+    wear_bias 1
+    greenery_bias 1.3
+    light_warmth -0.25
+    brightness 1
+    sun_color 0.9 0.96 1
+    sun_direction 0.44 0.34 0.83
+    ambient_color 0.27 0.29 0.3
+    fog_color 0.2 0.22 0.24
+    fog_density 0.0008
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.3
+    light_warmth 0.2
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "lamp_chapel" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "prayer_hall" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "terrace" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+  }
+
+  variant "desert" {
+    display_name "Desert Indigo"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.3
+    light_warmth 0.2
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "lamp_chapel" {
+      wall 0.42 0.24 0.12
+      dado 0.06 0.045 0.036
+      frame 0.56 0.44 0.29
+      metal 0.5 0.3 0.1
+      accent 0.02 0.16 0.3
+      light 1.03 0.93 0.77
+      floor 0.32 0.25 0.165
+      tile 0.13 0.08 0.05
+    }
+    paint "prayer_hall" {
+      wall 0.6 0.47 0.3
+      dado 0.23 0.13 0.07
+      frame 0.5 0.39 0.25
+      metal 0.5 0.3 0.1
+      accent 0.03 0.08 0.26
+      light 1.06 0.96 0.8
+      floor 0.38 0.3 0.2
+      tile 0.2 0.145 0.095
+    }
+    paint "terrace" {
+      wall 0.11 0.14 0.26
+      dado 0.03 0.034 0.055
+      frame 0.54 0.43 0.29
+      metal 0.56 0.33 0.1
+      accent 0.62 0.36 0.08
+      light 1 0.95 0.88
+      floor 0.27 0.22 0.15
+      tile 0.07 0.08 0.12
+    }
+  }
+
+  variant "ice_slate" {
+    display_name "Ice and Slate"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.3
+    light_warmth 0.2
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "lamp_chapel" {
+      wall 0.2 0.32 0.4
+      dado 0.03 0.055 0.085
+      frame 0.52 0.56 0.58
+      metal 0.4 0.45 0.5
+      accent 0.1 0.5 0.58
+      light 0.82 1 1.18
+      floor 0.3 0.34 0.37
+      tile 0.1 0.15 0.19
+    }
+    paint "prayer_hall" {
+      wall 0.5 0.55 0.58
+      dado 0.05 0.085 0.13
+      frame 0.2 0.24 0.28
+      metal 0.42 0.46 0.5
+      accent 0.03 0.3 0.5
+      light 0.88 1 1.14
+      floor 0.2 0.23 0.26
+      tile 0.12 0.15 0.185
+    }
+    paint "terrace" {
+      wall 0.34 0.38 0.41
+      dado 0.045 0.055 0.07
+      frame 0.14 0.165 0.19
+      metal 0.46 0.48 0.5
+      accent 0.62 0.2 0.03
+      light 0.93 1 1.08
+      floor 0.14 0.155 0.175
+      tile 0.085 0.1 0.12
+    }
+  }
+
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.3
+    light_warmth 0.2
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "lamp_chapel" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+    paint "prayer_hall" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+    paint "terrace" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+  }
+
+  variant "sage_linen" {
+    display_name "Sage and Linen"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.5
+    greenery_bias 0.3
+    light_warmth 0.2
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "lamp_chapel" {
+      wall 0.31 0.38 0.27
+      dado 0.07 0.09 0.062
+      frame 0.55 0.53 0.45
+      metal 0.42 0.34 0.2
+      accent 0.6 0.32 0.08
+      light 0.98 1.03 0.86
+      floor 0.3 0.27 0.2
+      tile 0.13 0.15 0.105
+    }
+    paint "prayer_hall" {
+      wall 0.6 0.57 0.48
+      dado 0.13 0.17 0.11
+      frame 0.33 0.33 0.27
+      metal 0.42 0.34 0.2
+      accent 0.2 0.32 0.13
+      light 1.02 1 0.88
+      floor 0.36 0.32 0.25
+      tile 0.17 0.19 0.14
+    }
+    paint "terrace" {
+      wall 0.45 0.36 0.25
+      dado 0.1 0.06 0.035
+      frame 0.5 0.47 0.39
+      metal 0.46 0.36 0.2
+      accent 0.11 0.24 0.12
+      light 1.04 0.97 0.82
+      floor 0.24 0.16 0.095
+      tile 0.14 0.09 0.055
+    }
+  }
+
+  ground {
+    rock 0.24 0.23 0.22
+    soil 0.36 0.34 0.3
+    cover 0.5
+    grain 0.3
+  }
+
+  water {
+    body 0.025 0.13 0.15
+    clarity 1.4
+  }
+
+  craft {
+    like "dojo"
+    lamps "jungle_ruin"
+    crest "dharma_wheel"
+    walls Travertine
+    floors Slate
+  }
+
+  district "prayer_hall" {
+    display_name "Prayer Hall"
+    wall 0.64 0.62 0.57
+    dado 0.24 0.03 0.02
+    frame 0.2 0.042 0.023
+    metal 0.72 0.44 0.1
+    accent 0.7 0.3 0.02
+    light 1.02 0.99 0.9
+    bays 1
+    motif 0
+    paving Flag
+    floor 0.25 0.23 0.21
+    tile 0.17 0.155 0.14
+    soffit Board
+  }
+
+  district "lamp_chapel" {
+    display_name "Lamp Chapel"
+    wall 0.31 0.045 0.028
+    dado 0.035 0.03 0.032
+    frame 0.17 0.055 0.028
+    metal 0.72 0.44 0.1
+    accent 0.03 0.17 0.36
+    light 1.04 0.93 0.74
+    bays 0.9
+    motif 1
+    paving Plank
+    floor 0.19 0.1 0.05
+    tile 0.13 0.066 0.034
+    soffit Board
+  }
+
+  district "terrace" {
+    display_name "Terrace"
+    wall 0.6 0.37 0.11
+    dado 0.2 0.036 0.023
+    frame 0.58 0.55 0.49
+    metal 0.66 0.4 0.1
+    accent 0.03 0.25 0.2
+    light 1.05 0.98 0.84
+    bays 1.1
+    motif 2
+    paving Cobble
+    floor 0.28 0.26 0.23
+    tile 0.19 0.18 0.16
+    soffit Board
+  }
+
+  kit {
+    rule "cloud_monastery_order_masonry" {
+      kind Module
+      target WallField
+      profile "order_masonry"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 200
+      height 50
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Piers and a coursed plinth give every wall one order."
+    }
+    rule "cloud_monastery_lattice" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role Trim
+      secondary_role FloorTrim
+      relief_depth 7.5
+      width 124
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.6 0.27
+      reason "A cross-lapped screen of narrow bevelled rails."
+    }
+    rule "cloud_monastery_reliquary" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved surround with fluted jambs frames the main bays."
+    }
+    rule "cloud_monastery_skirting_heavy" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 20
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A heavy plinth grounds the walls."
+    }
+    rule "cloud_monastery_cornice_stepped" {
+      kind Sweep
+      target WallHead
+      profile "cornice_stepped"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 22
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A stepped cornice finishes the wall below the ceiling."
+    }
+    rule "cloud_monastery_trim_deco" {
+      kind Sweep
+      target WallHead
+      profile "trim_deco"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 18
+      height 16
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 108
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "An inlaid band runs level around the room."
+    }
+    rule "cloud_monastery_flat_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role Trim
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Post-and-lintel frames mark the passages."
+    }
+    rule "cloud_monastery_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 5
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "cloud_monastery_pillar_plinth_cap" {
+      kind Module
+      target Pillar
+      profile "pillar_plinth_cap"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 7
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Plinths and caps finish the free-standing columns."
+    }
+    rule "cloud_monastery_wall_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Pillar
+      secondary_role MetalAccent
+      relief_depth 7
+      width 32
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pilasters divide the walls into even bays."
+    }
+    rule "cloud_monastery_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role Trim
+      secondary_role Ceiling
+      relief_depth 16
+      width 192
+      height 22
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Girders carry the ceilings."
+    }
+    rule "cloud_monastery_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.95
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.061 0.99 0.846
+      light_intensity 1.55
+      light_radius 340
+      reason "Standing fires light the corners."
+    }
+    rule "cloud_monastery_torch_sconce" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 224
+      min_span 64
+      max_span 0
+      min_height 76
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.061 0.99 0.846
+      light_intensity 1.3
+      light_radius 290
+      reason "Wall flames light the corridors."
+    }
+    rule "cloud_monastery_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.061 0.99 0.846
+      light_intensity 1.55
+      light_radius 360
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "cloud_monastery_wall_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role Trim
+      relief_depth 5
+      width 28
+      height 72
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Cloth hangings bring the accent colour to the walls."
+    }
+    rule "cloud_monastery_rune_tablet" {
+      kind Prop
+      target WallBay
+      profile "rune_tablet"
+      material_role Arch
+      secondary_role Detail
+      relief_depth 6
+      width 32
+      height 46
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 36
+      density_weight 0.6
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved tablets fill the niches."
+    }
+    rule "cloud_monastery_rubble_fan" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone gathers at the foot of the walls."
+    }
+  }
+}

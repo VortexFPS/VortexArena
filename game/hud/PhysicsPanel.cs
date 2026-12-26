@@ -161,10 +161,9 @@ public partial class PhysicsPanel : HudPanel
     public override bool ResolveVisible(in HudShowContext ctx)
         => ctx.Configuring || ResolveShowMode(ShowModeCvar(), ctx);
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _localClock += delta;
-        QueueRedraw();
     }
 
     private double CurrentTime()

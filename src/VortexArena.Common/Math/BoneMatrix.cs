@@ -1,3 +1,4 @@
+using System;
 using System.Numerics;
 
 namespace VortexArena.Common.Math;
@@ -93,6 +94,30 @@ public readonly struct BoneMatrix
         Vector3 col1 = new(2f * (x * y - z * w), 1f - 2f * (x * x + z * z), 2f * (y * z + x * w));
         Vector3 col2 = new(2f * (x * z + y * w), 2f * (y * z - x * w), 1f - 2f * (x * x + y * y));
         return new BoneMatrix(col0 * scale.X, col1 * scale.Y, col2 * scale.Z, translate);
+    }
+
+    /// <summary>
+    /// The nearest thing to this bone that is a pure rotation (plus its origin): forward keeps its direction, up is
+    /// turned square to it, and left follows from the two. It is what the QuakeC gets by reading a bone as angles and
+    /// building vectors from them again (<c>fixedvectoangles2</c>, then <c>fixedmakevectors</c>). A bone blended from
+    /// poses that are far apart is skewed, because each axis is blended on its own, and has no such guarantee.
+    /// </summary>
+    public BoneMatrix ToRigid()
+    {
+        Vector3 fwd = SafeNormalize(Fwd);
+        Vector3 up = Up - fwd * Vector3.Dot(Up, fwd);
+        if (up.LengthSquared() < 1e-8f)
+        {
+            // Up lies along forward and says nothing about roll. Left still may; failing that, any roll will do.
+            up = Vector3.Cross(fwd, Left);
+            if (up.LengthSquared() < 1e-8f)
+                up = Vector3.Cross(fwd, MathF.Abs(fwd.Z) < 0.9f ? Vector3.UnitZ : Vector3.UnitX);
+        }
+        up = Vector3.Normalize(up);
+        // Rounding left a little of forward in a short up vector. Taking it out again now that up has unit length
+        // makes the axes square to float precision.
+        up = Vector3.Normalize(up - fwd * Vector3.Dot(up, fwd));
+        return new BoneMatrix(fwd, Vector3.Cross(up, fwd), up, Origin);
     }
 
     /// <summary>

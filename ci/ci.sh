@@ -33,6 +33,7 @@ PYTHON="$(find_python)" || { python_not_found; exit 1; }
 # GNU `timeout` is not in BSD userland, so it does not exist on macOS. run_with_timeout uses the real
 # tool wherever there is one and supervises the child itself otherwise.
 . "$ROOT/tools/lib/run-timeout.sh"
+. "$ROOT/tools/lib/game-processes.sh"
 
 do_smoke=true
 do_export=false
@@ -62,6 +63,11 @@ fail()  { printf '\033[1;31mFAIL:\033[0m %s\n' "$*" >&2; exit 1; }
 # Not --binary: that needs an export, which this gate does not do (the --export path runs it below).
 step "engine patch provenance + preset accounting (engine.lock.json)"
 "$PYTHON" "$ROOT/tools/verify-engine-template.py" --patches --audit-presets
+# The browser engine candidate keeps its own lock and patch set (tools/engine-patches/web/).
+"$PYTHON" "$ROOT/tools/verify-engine-template.py" --patches \
+    --lockfile "$ROOT/tools/engine-patches/web/web-engine.lock.json"
+"$PYTHON" -B -m unittest discover -s "$ROOT/tools/tests" -p test_boot_package.py
+"$PYTHON" -B -m unittest discover -s "$ROOT/tools/tests" -p test_perf_report.py
 
 # The parity registry's port_refs are pointers the differ and the parity workflows follow. A dangling one
 # does not look broken - it looks like coverage - so it needs a gate rather than a periodic audit. The
@@ -69,12 +75,22 @@ step "engine patch provenance + preset accounting (engine.lock.json)"
 step "parity registry pointers resolve"
 "$PYTHON" "$ROOT/tools/check-parity-refs.py"
 
+# Publishing runs only on a release tag, where a mistake is public. Its tests use a pretend GitHub.
+"$PYTHON" "$ROOT/tools/tests/test_publish_release.py"
+
+step "roadmap sync (docs/roadmap.yaml -> ROADMAP.md + docs/roadmap.json)"
+if "$PYTHON" -c "import yaml" 2>/dev/null; then
+    "$PYTHON" "$ROOT/tools/render-roadmap.py" --check
+else
+    echo "NOTE: PyYAML not installed — skipping roadmap sync check (install with: pip install pyyaml)."
+fi
+
 # ── 1. libraries + tests build (plain .NET SDK, no Godot) ─────────────────────
 step "build libraries + tests"
 dotnet build "$ROOT/tests/VortexArena.Tests/VortexArena.Tests.csproj" -c Debug --nologo
 
 # ── 2. the full test suite (assets present → real-data tests run too) ─────────
-step "dotnet test (baseline: 4233 passed / 0 failed; only MAP-dependent cases can skip)"
+step "dotnet test (0 failed; only MAP-dependent cases can skip)"
 dotnet test "$ROOT/tests/VortexArena.Tests/VortexArena.Tests.csproj" -c Debug --no-build --nologo
 # Core content is COMMITTED (item 21), so it cannot legitimately be absent — only compiled maps can,
 # and those are a fetch away. Fail loudly on a broken checkout instead of printing a note and carrying on
@@ -99,6 +115,7 @@ dotnet build "$ROOT/VortexArena.csproj" -c Debug --nologo
 
 # ── 4. headless boot smoke (docs/RUNNING.md 'Run headless') ────────────────────────
 if $do_smoke; then
+    smoke_mark="vortex-ci-$$-$RANDOM"   # names this run's games; see stop_marked_game
     if [ -x "$GODOT" ] || [ -f "$GODOT" ]; then
         step "headless smoke (--quit-after 200)"
         log="$(mktemp)"
@@ -109,7 +126,16 @@ if $do_smoke; then
         [ "${hard_errors:-1}" -eq 0 ] || { echo "--- $log ---"; tail -40 "$log"; fail "headless smoke had $hard_errors hard error(s)"; }
         rm -f "$log"
 
-        # Dedicated-server smoke (docs/RUNNING.md 'Dedicated server'): the headless listen server must load the
+        # Every shipped .md3 must come out of the Godot-side builder with something to draw. The xUnit suite
+        # only sees the parsers, and one-frame models (most held weapons) were once built with no mesh.
+        step "model build check (--check-models)"
+        log="$(mktemp)"
+        run_with_timeout 180 "$GODOT" --headless --path "$ROOT" --check-models > "$log" 2>&1 || true
+        grep -a "\[ModelCheck\]" "$log" || true
+        grep -aq "\[ModelCheck\] PASS" "$log" || { tail -40 "$log"; fail "model build check: a model built without a mesh (or the check never ran)"; }
+        rm -f "$log"
+
+        # Dedicated-server smoke (docs/DEDICATED-SERVER.md): the headless listen server must load the
         # map, fill bots (waypoints load on the first frame with bots), and accept the self-connect — this
         # exact path regressed silently once (a FramePostDraw await that never fires headless). Needs assets.
         # Needs the stormkeep MAP, which is fetched build output rather than committed content. Fetch it
@@ -125,10 +151,10 @@ if $do_smoke; then
             step "headless host smoke (--host stormkeep --bots 2, 20s)"
             log="$(mktemp)"
             run_with_timeout 240 "$GODOT" --headless --path "$ROOT" --host stormkeep --gametype dm --bots 2 \
-                --quit-after-seconds 20 > "$log" 2>&1 || true
-            # Belt-and-braces: Windows `timeout` can't kill the Godot child; a hung host would hold UDP 26000.
-            command -v powershell >/dev/null 2>&1 && \
-                powershell -Command "Get-Process Godot* -ErrorAction SilentlyContinue | Stop-Process -Force" >/dev/null 2>&1 || true
+                --cvar _ci_run "$smoke_mark" --quit-after-seconds 20 > "$log" 2>&1 || true
+            # Windows `timeout` can't kill the Godot child, and a hung host would hold UDP 26000. The marker
+            # limits this to the game started here: other sessions and the developer may have one open.
+            stop_marked_game "$smoke_mark"
             hard_errors=$(grep -cE '^ERROR:|SCRIPT ERROR|Unhandled exception' "$log" || true)
             echo "hard errors: $hard_errors | warnings: $(grep -c 'WARNING:' "$log" || true)"
             grep -aE "MapLoader|waypoints for|handshake accepted|dedicated slim|listen server on" "$log" || true
@@ -136,7 +162,7 @@ if $do_smoke; then
             grep -aq "waypoints for"      "$log" || { tail -40 "$log"; fail "host smoke: bots never filled ([bots] waypoints missing)"; }
             grep -aFq "[NetGame] listen server on 127.0.0.1:" "$log" || fail "host smoke: listen banner missing"
             grep -aq "handshake accepted" "$log" || { tail -40 "$log"; fail "host smoke: client never connected (handshake missing)"; }
-            # Dedicated-slim (docs/RUNNING.md "Dedicated server"): a headless host must NOT pay the client asset
+            # Dedicated-slim (docs/DEDICATED-SERVER.md): a headless host must NOT pay the client asset
             # pipeline (measured 4.9 GB -> 0.58 GB peak WS). If this line vanishes, the slim gate regressed silently.
             grep -aq "dedicated slim"     "$log" || { tail -40 "$log"; fail "host smoke: dedicated-slim gate did not engage"; }
             [ "${hard_errors:-1}" -eq 0 ] || { echo "--- $log ---"; tail -40 "$log"; fail "host smoke had $hard_errors hard error(s)"; }
@@ -152,9 +178,8 @@ if $do_smoke; then
             dlog="$(mktemp)"
             { sleep 12; echo status; echo quit; } | run_with_timeout 240 "$GODOT" --headless --path "$ROOT" \
                 --dedicated stormkeep --gametype dm --bots 2 --port 26099 \
-                --cvar bot_join_empty 1 --quit-after-seconds 30 > "$dlog" 2>&1 || true
-            command -v powershell >/dev/null 2>&1 && \
-                powershell -Command "Get-Process Godot* -ErrorAction SilentlyContinue | Stop-Process -Force" >/dev/null 2>&1 || true
+                --cvar bot_join_empty 1 --cvar _ci_run "$smoke_mark" --quit-after-seconds 30 > "$dlog" 2>&1 || true
+            stop_marked_game "$smoke_mark"
             d_errors=$(grep -cE '^ERROR:|SCRIPT ERROR|Unhandled exception' "$dlog" || true)
             echo "hard errors: $d_errors | warnings: $(grep -c 'WARNING:' "$dlog" || true)"
             grep -aE "DEDICATED:|dedicated server listening on UDP|players:|waypoints for" "$dlog" || true
@@ -214,18 +239,13 @@ if $do_export; then
     # local path was the hole the release workflow already spent effort closing: an export here used
     # whatever happened to be sitting in the gitignored tools/engine-templates/, or silently fell back
     # to the STOCK template on an empty custom_template/release and produced a launchable binary with
-    # none of the backports (G10). macos is skipped — this script cannot export it, and the macOS
-    # template is a 149 MB download nobody here would use.
+    # none of the backports (G10). macos is skipped: this script does not export it.
     step "fetch the pinned engine templates (windows + linux)"
     "$PYTHON" "$ROOT/tools/data/fetch-engine-template.py" --only windows --only linux
 
     # Cheap and BEFORE the slow part: catches an emptied or re-pointed custom_template/release in a
-    # second rather than after three full exports, and asserts each template is in a form that
-    # platform's exporter can actually open (a sha256 cannot see that). This is the only G10 gate the
-    # Linux presets have, because no binary marker can discriminate a patched Linux template from a
-    # stock one — the patch set touches platform/windows/ exclusively. macos-client is absent because
-    # it is not exported here AND is not pinned at all yet; see engine.lock.json's unpinned_presets,
-    # and note that step 0's --audit-presets is what keeps that omission from being silent.
+    # second rather than after four full exports, and asserts each template is in a form that
+    # platform's exporter can actually open (a sha256 cannot see that).
     step "engine template configured + hashes + form match (pre-export gate)"
     "$PYTHON" "$ROOT/tools/verify-engine-template.py" \
         --preset-config windows-client --preset-config windows-dedicated \
@@ -240,11 +260,9 @@ if $do_export; then
     "$GODOT" --headless --path "$ROOT" --export-release "linux-dedicated"   "$ROOT/dist/linux-dedicated/vortexarena-dedicated.x86_64"
 
     # Assert on the SHIPPED BYTES, which is the only thing that speaks to what a player would run.
-    # Windows is the real content check (the backport's marker is present or the build is stock). The
-    # two Linux invocations assert only the contamination canary and SAY SO — they print
-    # "NOT CONTENT-VERIFIED" and the summary line refuses to claim otherwise. Running them is still
-    # worth it: exclude_filter is per-preset and can regress on any one of them.
-    step "windows: verify the engine template that was used; linux: contamination canary only"
+    # Every pinned preset now checks both required patch markers (lost-device report on all platforms,
+    # plus GetRawInputBuffer on Windows) and the contamination canary (no dev material in the pck).
+    step "verify the engine template that was used (windows + linux)"
     "$PYTHON" "$ROOT/tools/verify-engine-template.py" \
         --binary "$ROOT/dist/windows-client/VortexArena.exe" --preset windows-client
     "$PYTHON" "$ROOT/tools/verify-engine-template.py" \

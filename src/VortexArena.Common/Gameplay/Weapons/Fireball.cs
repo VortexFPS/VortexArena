@@ -509,7 +509,7 @@ public sealed class Fireball : Weapon
             2 => (-1.25f, 3.75f),
             _ => (1.25f, 3.75f),
         };
-        Vector3 corner = shot.Origin + fUp * up + fRight * vright;
+        Vector3 corner = WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin + fUp * up + fRight * vright);
         Vector3 spawnOrg = shot.Origin;
         if (Api.Services is not null)
         {

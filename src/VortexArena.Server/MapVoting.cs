@@ -407,10 +407,22 @@ public sealed class MapVoting
     /// abstained, or the timeout elapses; otherwise applies the mid-vote ballot reduce. No-op once
     /// finished/not running.
     /// </summary>
-    public void Tick()
+    public void Tick() => TickCore(expectedVoters: null);
+
+    /// <summary>
+    /// Drive the vote with a live real-client voter count (QC <c>MapVote_CheckRules_count</c> recounts
+    /// <c>FOREACH_CLIENT(IS_REAL_CLIENT(it))</c> each tick so mid-vote joins and disconnects immediately update
+    /// <see cref="ExpectedVoters"/>).
+    /// </summary>
+    public void Tick(int expectedVoters) => TickCore(expectedVoters);
+
+    private void TickCore(int? expectedVoters)
     {
         if (!Running || Finished)
             return;
+
+        if (expectedVoters.HasValue)
+            ExpectedVoters = System.Math.Max(expectedVoters.Value, 0);
 
         // QC mapvote_nextthink: only re-evaluate every 0.5 s, but never skip past the timeout.
         float now = Now;
@@ -616,9 +628,15 @@ public sealed class MapVoting
     /// <summary>Mark a candidate unavailable (QC clearing GTV_AVAILABLE), e.g. the map that just played.</summary>
     public void Disqualify(string mapName)
     {
+        bool changed = false;
         for (int i = 0; i < _candidates.Count; i++)
-            if (string.Equals(_candidates[i].MapName, mapName, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(_candidates[i].MapName, mapName, StringComparison.OrdinalIgnoreCase) && _candidates[i].Available)
+            {
                 _candidates[i].Available = false;
+                changed = true;
+            }
+        if (changed)
+            RecountFromBallots();
     }
 
     /// <summary>Count of real (non-abstain) ballot options (QC <c>mapvote_count_real</c>).</summary>
@@ -638,9 +656,18 @@ public sealed class MapVoting
     {
         for (int i = 0; i < _candidates.Count; i++)
             _candidates[i].Votes = 0;
-        foreach (int idx in _votes.Values)
+        List<object>? staleVoters = null;
+        foreach (KeyValuePair<object, int> entry in _votes)
+        {
+            int idx = entry.Value;
             if (idx >= 0 && idx < _candidates.Count && _candidates[idx].Available)
                 _candidates[idx].Votes++;
+            else
+                (staleVoters ??= new List<object>()).Add(entry.Key);
+        }
+        if (staleVoters is not null)
+            for (int i = 0; i < staleVoters.Count; i++)
+                _votes.Remove(staleVoters[i]);
     }
 
     private static float Now => Api.Services is not null ? Api.Clock.Time : 0f;

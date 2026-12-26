@@ -182,8 +182,36 @@ public sealed partial class QcDependent : Node
     public string? Cvar1, StringCvar, StringValue;
     public float Min1, Max1;
     public bool Not, Or;
-    public Func<bool>? Func;
+    private Func<bool>? _func;
+    public Func<bool>? Func
+    {
+        get => _func;
+        set
+        {
+            _func = value;
+            SyncProcessState();
+        }
+    }
     private readonly List<(string Cvar, float Min, float Max)> _more = new();
+    private readonly List<CanvasLayer> _watchedLayers = new();
+
+    private bool _dirty;
+
+    private static bool IsEffectivelyVisible(Control target)
+    {
+        if (!GodotObject.IsInstanceValid(target) || !target.IsVisibleInTree())
+            return false;
+        for (Node? p = target.GetParent(); p is not null; p = p.GetParent())
+            if (p is CanvasLayer cl && !cl.Visible)
+                return false;
+        return true;
+    }
+
+    private void SyncProcessState()
+    {
+        if (IsInsideTree())
+            SetProcess(_func is not null && IsEffectivelyVisible(_target));
+    }
 
     public static QcDependent Of(Control target)
     {
@@ -214,18 +242,67 @@ public sealed partial class QcDependent : Node
 
     public override void _EnterTree()
     {
+        if (IsInstanceValid(_target))
+        {
+            _target.VisibilityChanged += OnTargetVisibilityChanged;
+            // Hiding an ancestor CanvasLayer (such as MenuRoot's CanvasLayer when the menu closes) does NOT
+            // fire Control.VisibilityChanged on its descendants — subscribe to ancestor CanvasLayers too so
+            // Func-driven QcDependents immediately stop running _Process during live matches.
+            for (Node? p = _target.GetParent(); p is not null; p = p.GetParent())
+            {
+                if (p is CanvasLayer cl)
+                {
+                    cl.VisibilityChanged += OnTargetVisibilityChanged;
+                    _watchedLayers.Add(cl);
+                }
+            }
+        }
+        SyncProcessState();
         CvarUi.Cvars.Changed += OnChanged;
         Evaluate();
     }
 
-    public override void _ExitTree() => CvarUi.Cvars.Changed -= OnChanged;
+    public override void _ExitTree()
+    {
+        if (IsInstanceValid(_target))
+            _target.VisibilityChanged -= OnTargetVisibilityChanged;
+        for (int i = 0; i < _watchedLayers.Count; i++)
+            if (IsInstanceValid(_watchedLayers[i]))
+                _watchedLayers[i].VisibilityChanged -= OnTargetVisibilityChanged;
+        _watchedLayers.Clear();
+        CvarUi.Cvars.Changed -= OnChanged;
+    }
+
+    private void OnTargetVisibilityChanged()
+    {
+        SyncProcessState();
+        if ((_dirty || _func is not null) && IsEffectivelyVisible(_target))
+        {
+            _dirty = false;
+            Evaluate();
+        }
+    }
 
     public override void _Process(double delta)
     {
-        if (Func is not null) Evaluate();
+        if (_func is null || !IsEffectivelyVisible(_target))
+        {
+            SetProcess(false);
+            return;
+        }
+        Evaluate();
     }
 
-    private void OnChanged(string name) => Evaluate();
+    private void OnChanged(string name)
+    {
+        if (!IsEffectivelyVisible(_target))
+        {
+            _dirty = true;
+            return;
+        }
+        _dirty = false;
+        Evaluate();
+    }
 
     private static bool Outside(float f, float min, float max)
         => min <= max ? f < min || f > max : f >= max && f <= min;

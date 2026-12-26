@@ -455,11 +455,12 @@ public static class ModernParticleShaders
         // depth_prepass_alpha is avoided (transparent particles must not write depth).
         sb.Append("render_mode ");
         sb.Append(blendMode);
-        sb.Append(", cull_disabled, shadows_disabled, depth_draw_opaque");
+        sb.Append(", cull_disabled, shadows_disabled, fog_disabled, depth_draw_opaque");
         if (!f.Lit)
             sb.Append(", unshaded");
         sb.Append(";\n");
 
+        sb.Append(ParticleFog.Shader);
         sb.Append("uniform sampler2D albedo_tex : source_color, filter_linear;\n");
         if (f.Flipbook)
         {
@@ -482,6 +483,7 @@ public static class ModernParticleShaders
         // For SPARKS the process shader already wrote a velocity-aligned, length-stretched basis into the model
         // matrix, so we use it directly (no camera billboard) — exactly the DP spark streak.
         sb.Append("void vertex() {\n");
+        sb.Append(f.Blend == ModernBlend.Alpha ? ParticleFog.Alpha : ParticleFog.Fade);
         if (f.Flipbook)
             // The process shader stores AGE in INSTANCE_CUSTOM.y and per-particle LIFE in .w (vertex-only).
             sb.Append("    v_phase = clamp(INSTANCE_CUSTOM.y / max(1e-4, INSTANCE_CUSTOM.w), 0.0, 1.0);\n");

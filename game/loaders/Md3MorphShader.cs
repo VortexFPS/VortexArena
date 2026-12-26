@@ -96,6 +96,9 @@ uniform float viewmodel_depth_range = 1.0;
 // Strength is folded in on the C# side; default (1,1,1) is identity.
 global uniform vec3 entity_tint;
 
+// Default shader has NO warp_plane discard so hardware Early-Z rejection stays active on every normal draw.
+// Models straddling a warpzone temporarily use WarpClipShader via WarpzoneModels.
+
 void vertex() {
     // ARRAY_VERTEX / ARRAY_NORMAL hold frameA; CUSTOM0.xyz / CUSTOM1.xyz hold frameB — both already converted
     // Quake->Godot at bake time. Mixing two Godot-space values by morph_amount is exactly equivalent to lerping
@@ -135,6 +138,7 @@ void fragment() {
 ";
 
     private static Shader? _shared;
+    private static Shader? _warpClip;
 
     /// <summary>The shared <see cref="Shader"/> instance compiled from <see cref="Code"/>.</summary>
     private static readonly object _sharedGate = new();
@@ -148,4 +152,22 @@ void fragment() {
                 return _shared ??= new Shader { Code = Code };
         }
     }
+
+    /// <summary>Warpzone-clipping variant used ONLY on meshes actively straddling a warpzone portal.</summary>
+    public static Shader WarpClipShader
+    {
+        get
+        {
+            lock (_sharedGate)
+                return _warpClip ??= new Shader { Code = InjectWarpClip(Code) };
+        }
+    }
+
+    private static string InjectWarpClip(string code) => code
+        .Replace("void vertex() {",
+            "instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);\nvarying float warp_distance;\nvoid vertex() {")
+        .Replace("    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);",
+            "    warp_distance = dot(warp_plane, MODEL_MATRIX * vec4(VERTEX, 1.0));\n    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);")
+        .Replace("void fragment() {",
+            "void fragment() {\n    if (warp_distance < 0.0) { discard; }");
 }

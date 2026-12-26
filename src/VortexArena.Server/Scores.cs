@@ -348,7 +348,14 @@ public sealed class Scores
     {
         NotificationSystem.ChoiceValues.Clear();
         ChoiceStateProvider?.Invoke(recipient)?.ApplyTo(NotificationSystem.ChoiceValues);
-        NotificationSystem.Send(NotifBroadcast.One, recipient, MsgType.Choice, name, args);
+        try
+        {
+            NotificationSystem.Send(NotifBroadcast.One, recipient, MsgType.Choice, name, args);
+        }
+        finally
+        {
+            NotificationSystem.ChoiceValues.Clear();
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -705,11 +712,14 @@ public sealed class Scores
             {
                 string deathmessage = inflictor?.Message ?? "";
                 string s2 = deathmessage.IndexOf('%') < 0 ? "%s " + deathmessage : deathmessage;
-                // DEATH_SELF_CUSTOM row: (s1=victim, s2=formatted message, s3loc=location, spree_lost=killcount).
+                // QC Obituary_SpecialDeath (server/damage.qc:147-162, 455-463) + all.inc:901:
+                // MULTI_DEATH_SELF_CUSTOM has nent_msginfo = INFO_DEATH_SELF_GENERIC (2s, 1f) and
+                // nent_msgcenter = CENTER_DEATH_SELF_CUSTOM (2s, 0f). Send 2s+1f to the victim's MULTI and
+                // INFO_DEATH_SELF_GENERIC to bystanders, matching death_message.nent_msginfo.
                 NotificationSystem.Send(NotifBroadcast.One, victim, MsgType.Multi, "DEATH_SELF_CUSTOM",
-                    victimName, s2, deathloc, victimStreakBefore);
-                NotificationSystem.Send(NotifBroadcast.AllExcept, victim, MsgType.Info, "DEATH_SELF_CUSTOM",
-                    victimName, s2, deathloc, victimStreakBefore);
+                    victimName, s2, victimStreakBefore);
+                NotificationSystem.Send(NotifBroadcast.AllExcept, victim, MsgType.Info, "DEATH_SELF_GENERIC",
+                    victimName, deathloc, victimStreakBefore);
                 EmitBotlikeAchievement(attacker, victim);
                 return;
             }

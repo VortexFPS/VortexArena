@@ -44,6 +44,7 @@ public sealed partial class EditorTopBar : EditorHudPanel
     private readonly EditorHudChip _problemsChip;
     private readonly EditorHudChip _coEditorsChip;
     private readonly EditorHudButton _findButton;
+    private readonly EditorHudButton _atmosphereButton;
     private readonly EditorHudButton _settingsButton;
 
     private EditorWorkspace _activeWorkspace = EditorWorkspaceInfo.DefaultWorkspace;
@@ -255,6 +256,15 @@ public sealed partial class EditorTopBar : EditorHudPanel
         _findButton.Pressed += OnCommandFinderPressed;
         _row.AddChild(_findButton);
 
+        _atmosphereButton = new EditorHudButton("Sky", EditorIconId.SkyWeather, compact: true, scale: HudScale)
+        {
+            Name = "AtmosphereButton",
+            TooltipText = "Sky and weather of this map (editor_atmosphere)",
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+        };
+        _atmosphereButton.Pressed += () => CommandSink?.Invoke("editor_atmosphere");
+        _row.AddChild(_atmosphereButton);
+
         _settingsButton = new EditorHudButton(
             label: "Editor settings",
             icon: EditorIconId.ActionSettings,
@@ -276,6 +286,9 @@ public sealed partial class EditorTopBar : EditorHudPanel
 
     /// <summary>Console command sink for clickable warning chips (region/hidden/BSP).</summary>
     public Action<string>? CommandSink { get; set; }
+
+    /// <summary>Light the Sky button while its panel is open.</summary>
+    public void SetAtmosphereOpen(bool open) => _atmosphereButton.IsActive = open;
 
     /// <summary>Currently highlighted workspace tab.</summary>
     public EditorWorkspace ActiveWorkspace => _activeWorkspace;
@@ -463,6 +476,7 @@ public sealed partial class EditorTopBar : EditorHudPanel
         _problemsChip.HudScale = s;
         _coEditorsChip.HudScale = s;
         _findButton.HudScale = s;
+        _atmosphereButton.HudScale = s;
         _settingsButton.HudScale = s;
     }
 

@@ -11,14 +11,14 @@ namespace VortexArena.Game.Menu;
 /// an empty line — centred, in the title / function / person colour and alpha of the skin. It rolls by one row a
 /// second from a second after the dialog gets focus (<c>focusEnter</c>), until a key is pressed in it.
 /// </summary>
-public partial class CreditsScreen : MenuScreen, IQcFocusEnter
+public partial class CreditsScreen : MenuScreen, IQcFocusEnter, INexposeeDialog
 {
     private readonly QcCreditsList _list = new(Lines());
 
-    private enum EntryKind { Title, Function }
+    internal enum EntryKind { Title, Function }
 
     // Ported verbatim from credits.qc CREDITS() macro (keep in sync with xonotic.org/team).
-    private static readonly (EntryKind Kind, string Section, string[] Names)[] Credits =
+    internal static readonly (EntryKind Kind, string Section, string[] Names)[] Credits =
     {
         (EntryKind.Title, "Core Team", new[]
         {

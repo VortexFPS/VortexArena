@@ -1,0 +1,998 @@
+// vtheme 1
+theme "grand_library" {
+  display_name "Grand Library"
+  version 1
+  category Steampunk
+  asset_source ShippedOnly
+  description "Walnut panelling, green leather and brass, with walls of books and warm reading lamps."
+  tags "library" "walnut" "books" "brass" "study" "panelling"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1
+      grade {
+        tint 1.361 0.924 0.685
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.824
+      }
+      layer {
+        texture "textures/proceduralx/pattern/tiles04"
+        channel Wear
+        blend Vertex
+        strength 0.24
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.24 1.04 0.64
+          hue_shift 4
+          saturation 1.22
+          contrast 1.12
+          brightness 1.02
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.14
+        contrast 1.2
+        scale 1.7
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.92 0.86 0.74
+          hue_shift 0
+          saturation 0.75
+          contrast 1.06
+          brightness 0.92
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/metaltechx/wall/alu"
+      tex_scale 1
+      grade {
+        tint 1.384 0.917 0.69
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.744
+      }
+    }
+    role WallLower {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.909 0.687
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.664
+      }
+    }
+    role WallMain {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.91 0.669
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.801
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.18
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.98 0.9 0.74
+          hue_shift 2
+          saturation 0.88
+          contrast 1.14
+          brightness 0.96
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.14
+        contrast 1.2
+        scale 1.6
+        height_min 0
+        height_max 44
+        grade {
+          tint 0.94 0.86 0.72
+          hue_shift 0
+          saturation 0.78
+          contrast 1.06
+          brightness 0.92
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_plaster1"
+      tex_scale 1
+      grade {
+        tint 1.4 0.91 0.669
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.801
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak4x/base/wood1d"
+      tex_scale 1
+      grade {
+        tint 1.4 0.91 0.669
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.801
+      }
+    }
+    role Pillar {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.903 0.662
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.737
+      }
+    }
+    role Arch {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.903 0.662
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.737
+      }
+    }
+    role StairTread {
+      base_texture "textures/stein1x/base/base_marble"
+      tex_scale 1.15
+      grade {
+        tint 1.361 0.924 0.685
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.824
+      }
+    }
+    role StairRiser {
+      base_texture "textures/metaltechx/wall/aluyellow"
+      tex_scale 1
+      grade {
+        tint 1.384 0.917 0.69
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.744
+      }
+    }
+    role Ramp {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.1
+      grade {
+        tint 1.361 0.924 0.685
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.824
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.903 0.662
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.737
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/metaltechx/wall/alu02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.903 0.662
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.737
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.058 0.994 0.89
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.4 0.903 0.662
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.737
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal01"
+      tex_scale 1
+      grade {
+        tint 1.312 0.95 0.575
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.035
+      }
+    }
+    role Detail {
+      base_texture "textures/trak5x/light/light_light2b"
+      tex_scale 1
+      grade {
+        tint 0.58 1.143 0.818
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.803
+      }
+    }
+  }
+
+  variant "reading_hours" {
+    display_name "Reading Hours"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.1
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+  }
+
+  variant "dusk" {
+    display_name "Dusk"
+    grade {
+      tint 1.06 0.95 0.86
+      hue_shift 0
+      saturation 1.04
+      contrast 1.05
+      brightness 1
+    }
+    dirt_bias 1
+    wear_bias 1
+    greenery_bias 1
+    light_warmth 0.7
+    brightness 0.98
+    sun_color 1.04 0.8 0.62
+    sun_direction 0.54 -0.32 0.5
+    ambient_color 0.21 0.19 0.19
+    fog_color 0.15 0.1 0.08
+    fog_density 0.00055
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "moonlit" {
+    display_name "Moonlit"
+    grade {
+      tint 0.84 0.9 1.06
+      hue_shift 0
+      saturation 0.92
+      contrast 1.05
+      brightness 0.96
+    }
+    dirt_bias 0.9
+    wear_bias 0.9
+    greenery_bias 1
+    light_warmth -0.4
+    brightness 0.92
+    sun_color 0.58 0.68 0.92
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.195 0.24
+    fog_color 0.05 0.07 0.12
+    fog_density 0.0005
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "malachite" {
+    display_name "Malachite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.1
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "map_room" {
+      wall 0.52 0.5 0.4
+      dado 0.03 0.13 0.085
+      frame 0.42 0.4 0.33
+      metal 0.66 0.4 0.11
+      accent 0.03 0.26 0.16
+      light 1.02 1 0.86
+      floor 0.34 0.31 0.24
+      tile 0.05 0.13 0.09
+    }
+    paint "reading_room" {
+      wall 0.055 0.2 0.135
+      dado 0.018 0.05 0.038
+      frame 0.55 0.5 0.4
+      metal 0.66 0.4 0.11
+      accent 0.5 0.28 0.06
+      light 1.03 0.95 0.8
+      floor 0.3 0.28 0.22
+      tile 0.03 0.09 0.065
+    }
+    paint "rotunda" {
+      wall 0.19 0.28 0.2
+      dado 0.03 0.042 0.038
+      frame 0.5 0.46 0.37
+      metal 0.5 0.3 0.1
+      accent 0.45 0.08 0.03
+      light 0.98 1.02 0.86
+      floor 0.16 0.16 0.14
+      tile 0.08 0.1 0.085
+    }
+  }
+
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.1
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "map_room" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+    paint "reading_room" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+    paint "rotunda" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.1
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "map_room" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "reading_room" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "rotunda" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+  }
+
+  variant "sage_linen" {
+    display_name "Sage and Linen"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.1
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "map_room" {
+      wall 0.31 0.38 0.27
+      dado 0.07 0.09 0.062
+      frame 0.55 0.53 0.45
+      metal 0.42 0.34 0.2
+      accent 0.6 0.32 0.08
+      light 0.98 1.03 0.86
+      floor 0.3 0.27 0.2
+      tile 0.13 0.15 0.105
+    }
+    paint "reading_room" {
+      wall 0.6 0.57 0.48
+      dado 0.13 0.17 0.11
+      frame 0.33 0.33 0.27
+      metal 0.42 0.34 0.2
+      accent 0.2 0.32 0.13
+      light 1.02 1 0.88
+      floor 0.36 0.32 0.25
+      tile 0.17 0.19 0.14
+    }
+    paint "rotunda" {
+      wall 0.45 0.36 0.25
+      dado 0.1 0.06 0.035
+      frame 0.5 0.47 0.39
+      metal 0.46 0.36 0.2
+      accent 0.11 0.24 0.12
+      light 1.04 0.97 0.82
+      floor 0.24 0.16 0.095
+      tile 0.14 0.09 0.055
+    }
+  }
+
+  variant "ivory_gilt" {
+    display_name "Ivory and Gilt"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.1
+    light_warmth 0.6
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "map_room" {
+      wall 0.5 0.41 0.27
+      dado 0.022 0.026 0.034
+      frame 0.62 0.55 0.43
+      metal 0.72 0.42 0.1
+      accent 0.02 0.16 0.3
+      light 1.04 0.94 0.8
+      floor 0.34 0.28 0.2
+      tile 0.03 0.034 0.042
+    }
+    paint "reading_room" {
+      wall 0.62 0.55 0.42
+      dado 0.17 0.08 0.038
+      frame 0.68 0.62 0.52
+      metal 0.72 0.42 0.1
+      accent 0.36 0.02 0.045
+      light 1.05 0.95 0.8
+      floor 0.42 0.36 0.27
+      tile 0.15 0.07 0.04
+    }
+    paint "rotunda" {
+      wall 0.34 0.05 0.045
+      dado 0.045 0.03 0.028
+      frame 0.6 0.52 0.4
+      metal 0.72 0.42 0.1
+      accent 0.62 0.42 0.14
+      light 1 0.9 0.76
+      floor 0.32 0.26 0.19
+      tile 0.12 0.03 0.026
+    }
+  }
+
+  ground {
+    rock 0.24 0.2 0.16
+    soil 0.2 0.16 0.1
+    cover 0.45
+    grain 0.4
+  }
+
+  water {
+    body 0.022 0.085 0.07
+    clarity 1
+  }
+
+  craft {
+    like "deco_tower"
+    lamps "brassworks"
+    crest "bookcase"
+    walls Cedar
+    floors Cedar
+  }
+
+  district "reading_room" {
+    display_name "Reading Room"
+    wall 0.22 0.105 0.05
+    dado 0.065 0.031 0.016
+    frame 0.14 0.064 0.03
+    metal 0.62 0.36 0.09
+    accent 0.03 0.16 0.085
+    light 1.05 0.94 0.76
+    bays 1
+    motif 0
+    paving Herringbone
+    floor 0.24 0.125 0.062
+    tile 0.14 0.07 0.036
+    soffit Coffer
+  }
+
+  district "map_room" {
+    display_name "Map Room"
+    wall 0.075 0.18 0.12
+    dado 0.1 0.046 0.022
+    frame 0.17 0.08 0.038
+    metal 0.62 0.36 0.09
+    accent 0.5 0.3 0.08
+    light 1.02 0.96 0.8
+    bays 0.9
+    motif 1
+    paving Parquet
+    floor 0.2 0.1 0.05
+    tile 0.12 0.06 0.031
+    soffit Coffer
+  }
+
+  district "rotunda" {
+    display_name "Rotunda"
+    wall 0.58 0.52 0.41
+    dado 0.12 0.056 0.027
+    frame 0.5 0.45 0.36
+    metal 0.6 0.35 0.09
+    accent 0.36 0.05 0.03
+    light 1.05 0.97 0.82
+    bays 1.1
+    motif 2
+    paving Octagon
+    floor 0.42 0.38 0.3
+    tile 0.06 0.1 0.078
+    soffit Coffer
+  }
+
+  kit {
+    rule "grand_library_order_deco" {
+      kind Module
+      target WallField
+      profile "order_deco"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 184
+      height 50
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Stepped pilasters and inlaid fields give every wall one order."
+    }
+    rule "grand_library_reliquary" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved surround with fluted jambs frames the main bays."
+    }
+    rule "grand_library_lattice" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role Trim
+      secondary_role FloorTrim
+      relief_depth 7.5
+      width 124
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.6 0.27
+      reason "A cross-lapped screen of narrow bevelled rails."
+    }
+    rule "grand_library_skirting_bevel" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_bevel"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 5
+      width 16
+      height 16
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A bevelled base closes the joint between wall and floor."
+    }
+    rule "grand_library_cornice_stepped" {
+      kind Sweep
+      target WallHead
+      profile "cornice_stepped"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 16
+      width 22
+      height 22
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 112
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A stepped cornice finishes the wall below the ceiling."
+    }
+    rule "grand_library_trim_deco" {
+      kind Sweep
+      target WallHead
+      profile "trim_deco"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 12
+      width 20
+      height 20
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "An inlaid band runs level around the room."
+    }
+    rule "grand_library_rail_bar" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "A plain rail guards the open edges."
+    }
+    rule "grand_library_round_arch" {
+      kind Module
+      target Doorway
+      profile "round_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Round arches frame the passages."
+    }
+    rule "grand_library_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 112
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "grand_library_stained_glass_pane" {
+      kind Module
+      target Window
+      profile "stained_glass_pane"
+      material_role WindowGlass
+      secondary_role WindowFrame
+      relief_depth 2
+      width 96
+      height 112
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Coloured glass fills the windows."
+    }
+    rule "grand_library_pillar_fluted_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Fluted collars dress the free-standing columns."
+    }
+    rule "grand_library_wall_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Pillar
+      secondary_role MetalAccent
+      relief_depth 7
+      width 28
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pilasters divide the walls into even bays."
+    }
+    rule "grand_library_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role Trim
+      secondary_role Ceiling
+      relief_depth 16
+      width 192
+      height 22
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Girders carry the ceilings."
+    }
+    rule "grand_library_steampunk_lantern" {
+      kind LightFixture
+      target WallBay
+      profile "steampunk_lantern"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 14
+      height 24
+      spacing 192
+      min_span 80
+      max_span 0
+      min_height 80
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.092 0.94 0.714
+      light_intensity 1.45
+      light_radius 310
+      reason "Caged lanterns light the corridors."
+    }
+    rule "grand_library_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 14
+      width 24
+      height 34
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.092 0.94 0.714
+      light_intensity 1.65
+      light_radius 380
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "grand_library_wall_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 5
+      width 32
+      height 76
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.5
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Cloth hangings bring the accent colour to the walls."
+    }
+  }
+}

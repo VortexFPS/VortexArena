@@ -116,45 +116,32 @@ public sealed class WarpzoneRemoteViewsTests
     }
 
     [Fact]
-    public void ReplayingACrossingSequenceDoesNotPublishAnotherCameraPulse()
+    public void ReplayingACrossingSequenceProducesDeterministicPositionAndWarpFrame()
     {
-        var services = Api.Services;
-        int budget = TriggerTouch.PredictedWarpBudget;
-        uint sequence = TriggerTouch.PredictionSeq;
-        uint lastSequence = TriggerTouch.LastPredictedWarpSeq;
-        var lastTransform = TriggerTouch.LastPredictedWarpTransform;
-        try
-        {
-            Api.Services = new EngineServices(new CollisionWorld());
-            var manager = new WarpzoneManager();
-            Vector3 exit = new(100, 0, 0);
-            var entrance = manager.Spawn(Vector3.Zero, Vector3.Zero, "left", "right", new(-8), new(8));
-            manager.Spawn(exit, new(0, 180, 0), "right", "left", new(-8), new(8));
-            manager.Link();
-            var mover = new Entity { Origin = new(-1, 0, 0) };
-            TriggerTouch.LastPredictedWarpSeq = 0;
-            TriggerTouch.PredictionSeq = 1;
-            TriggerTouch.PredictedWarpBudget = 1;
-            TriggerTouch.PredictWarpzones(mover, manager);
-            Assert.True(Vector3.Distance(entrance.Transform.TransformOrigin(new(-1, 0, 0)), mover.Origin) < 0.001f);
+        var manager = new WarpzoneManager();
+        Vector3 exit = new(100, 0, 0);
+        var entrance = manager.Spawn(Vector3.Zero, Vector3.Zero, "left", "right", new(-8), new(8));
+        manager.Spawn(exit, new(0, 180, 0), "right", "left", new(-8), new(8));
+        manager.Link();
 
-            // Replay the same command from the other side. It can update the replayed position,
-            // but the already-consumed sequence must not replace the camera's crossing pulse.
-            mover.Origin = exit + Vector3.UnitX;
-            TriggerTouch.PredictedWarpBudget = 1;
-            TriggerTouch.PredictWarpzones(mover, manager);
-            Assert.True(Vector3.Distance(Vector3.UnitX, mover.Origin) < 0.001f);
-            Assert.Equal(1u, TriggerTouch.LastPredictedWarpSeq);
-            Assert.Equal(Vector3.Zero, TriggerTouch.LastPredictedWarpTransform.InOrigin);
-        }
-        finally
-        {
-            Api.Services = services;
-            TriggerTouch.PredictedWarpBudget = budget;
-            TriggerTouch.PredictionSeq = sequence;
-            TriggerTouch.LastPredictedWarpSeq = lastSequence;
-            TriggerTouch.LastPredictedWarpTransform = lastTransform;
-        }
+        var mover = new Entity { Origin = new(-1, 0, 0) };
+        Assert.True(manager.MovePlayer(mover, new(1, 0, 0), predicted: true));
+        Assert.True(Vector3.Distance(entrance.Transform.TransformOrigin(new(-1, 0, 0)), mover.Origin) < 0.001f);
+        WarpFrame afterCross = mover.WarpFrame;
+        Assert.Equal((byte)1, afterCross.Serial);
+
+        // Replaying the same crossing from the same seed reproduces the exact same WarpFrame and origin,
+        // so NetGame.ApplyWarpFrame sees no duplicate camera pulse when the frame matches.
+        var replayed = new Entity { Origin = new(-1, 0, 0) };
+        Assert.True(manager.MovePlayer(replayed, new(1, 0, 0), predicted: true));
+        Assert.Equal(afterCross, replayed.WarpFrame);
+        Assert.True(Vector3.Distance(mover.Origin, replayed.Origin) < 0.001f);
+
+        // Moving back across the partner plane advances the WarpFrame cleanly and returns to entry space.
+        mover.Origin = exit + Vector3.UnitX;
+        Assert.True(manager.MovePlayer(mover, exit - Vector3.UnitX, predicted: true));
+        Assert.True(Vector3.Distance(Vector3.UnitX, mover.Origin) < 0.001f);
+        Assert.Equal((byte)2, mover.WarpFrame.Serial);
     }
 
     [Fact]

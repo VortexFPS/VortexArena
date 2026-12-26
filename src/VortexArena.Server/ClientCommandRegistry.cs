@@ -97,7 +97,7 @@ public static class ClientCommandRegistry
         "spawnmob", "killmob",
 
         // ---- QC CheatCommand verbs (server/cheats.qc) — client-callable, gated internally by sv_cheats ----
-        "god", "notarget", "noclip", "fly", "give", "usetarget", "killtarget", "teleporttotarget",
+        "god", "notarget", "noclip", "fly", "give", "usetarget", "killtarget", "teleporttotarget", "setpos",
         "pointparticles", "trailparticles", "make", "penalty",
 
         // ---- Onslaught (QC the SV_ParseClientCommand mutator hook in onslaught/sv_onslaught.qc). The click-radar
@@ -128,6 +128,8 @@ public static class ClientCommandRegistry
         //      server validates every op against the real geometry before applying it, and per-brush locks stop
         //      one client interfering with another's drag. ----
         "editor_op",
+        "editor_undo",
+        "editor_redo",
         "editor_playtest",
     };
 

@@ -102,18 +102,27 @@ public static class VmapMapChecker
         VmapDocument doc,
         EntityDefs? defs = null,
         int maxIssuesPerCategory = DefaultMaxIssuesPerCategory)
+        => Check(doc, defs, maxIssuesPerCategory, CancellationToken.None);
+
+    /// <summary>
+    /// Run all eight T10 map checks against <paramref name="doc"/> with cooperative cancellation for background
+    /// editor runs.
+    /// </summary>
+    public static IReadOnlyList<MapCheckIssue> Check(
+        VmapDocument doc,
+        EntityDefs? defs,
+        int maxIssuesPerCategory,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(doc);
         int cap = Math.Max(1, maxIssuesPerCategory);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // Identify brush entities that are non-solid volumes (triggers, etc.) so they don't count as solid architecture.
-        var nonSolidBrushIds = CollectNonSolidEntityBrushIds(doc);
+        var nonSolidBrushIds = CollectNonSolidEntityBrushIds(doc.Entities);
 
-        var solids = new List<SolidBrushInfo>(doc.Brushes.Count);
-        Vector3 worldMin = new(float.MaxValue);
-        Vector3 worldMax = new(float.MinValue);
-        bool hasWorldBounds = false;
-
+        var candidates = new List<VmapBrush>(doc.Brushes.Count);
+        int totalCandidateFaces = 0;
         for (int i = 0; i < doc.Brushes.Count; i++)
         {
             VmapBrush b = doc.Brushes[i];
@@ -121,55 +130,221 @@ public static class VmapMapChecker
                 continue;
             if (!IsSolidBrush(b))
                 continue;
+            candidates.Add(b);
+            totalCandidateFaces += b.Faces.Count;
+        }
 
-            Vector3[][] windings = VmapWinding.BuildBrushWindings(b);
-            if (!TryComputeBoundsFromWindings(windings, out Vector3 lo, out Vector3 hi))
-                continue;
-
-            var planes = new VmapPlane[b.Faces.Count];
+        var flatFaces = new VmapMapCheckJob.FaceSnap[totalCandidateFaces];
+        var faceStarts = new int[candidates.Count];
+        int fi = 0;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            VmapBrush b = candidates[i];
+            faceStarts[i] = fi;
             for (int f = 0; f < b.Faces.Count; f++)
-                planes[f] = b.Faces[f].Plane;
+            {
+                VmapFace face = b.Faces[f];
+                flatFaces[fi++] = new VmapMapCheckJob.FaceSnap(face.Plane, face.Material, face.SurfaceFlags);
+            }
+        }
+
+        // Building windings for every solid brush is independent per brush and dominates the check on large maps.
+        var built = new (bool Ok, SolidBrushInfo Info, ulong DrawMask, bool[]? DrawOverflow)[candidates.Count];
+        var parallelOpts = new ParallelOptions
+        {
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount - 1, 4)),
+        };
+        Parallel.For(0, candidates.Count, parallelOpts, i =>
+        {
+            VmapBrush b = candidates[i];
+            Vector3[][] windings = VmapWinding.GetOrBuildBrushWindings(b, out bool hasBounds, out Vector3 lo, out Vector3 hi);
+            if (!hasBounds)
+                return;
+
+            int fc = b.Faces.Count;
+            int fStart = faceStarts[i];
+            var planes = new VmapPlane[fc];
+            ulong drawMask = 0UL;
+            bool[]? drawOverflow = fc > 64 ? new bool[fc - 64] : null;
+            for (int f = 0; f < fc; f++)
+            {
+                VmapMapCheckJob.FaceSnap fs = flatFaces[fStart + f];
+                planes[f] = fs.Plane;
+                bool draws = !VmapBrush.IsToolMaterial(fs.Material)
+                    && (fs.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) == 0;
+                if (draws)
+                {
+                    if (f < 64) drawMask |= 1UL << f;
+                    else drawOverflow![f - 64] = true;
+                }
+            }
 
             bool isOpaque = !b.IsToolBrush && (b.ContentFlags & ContentsTranslucent) == 0;
-            solids.Add(new SolidBrushInfo(b, planes, windings, lo, hi, isOpaque));
+            built[i] = (true, new SolidBrushInfo(b.Id, b.IsDetail, b.IsToolBrush, isOpaque, fStart, fc, planes, windings, lo, hi), drawMask, drawOverflow);
+        });
 
-            worldMin = Vector3.Min(worldMin, lo);
-            worldMax = Vector3.Max(worldMax, hi);
+        return RunAllChecks(doc, doc.Entities, flatFaces, built, brushEntityCenters: null, defs, cap, cancellationToken);
+    }
+
+    /// <summary>
+    /// Zero-hydration worker path used by <see cref="VmapMapCheckJob"/>: validates flat <see cref="VmapMapCheckJob.BrushSnap"/>
+    /// and <see cref="VmapMapCheckJob.FaceSnap"/> arrays directly while reusing plane-hash-validated brush windings.
+    /// Produces identical <see cref="MapCheckIssue"/> results to <see cref="Check(VmapDocument, EntityDefs?, int, CancellationToken)"/>.
+    /// </summary>
+    internal static IReadOnlyList<MapCheckIssue> CheckFlat(
+        VmapMapCheckJob.BrushSnap[] brushes,
+        VmapMapCheckJob.FaceSnap[] faces,
+        VmapEntity[] entities,
+        Dictionary<int, Vector3>? brushEntityCenters,
+        EntityDefs? defs,
+        int maxIssuesPerCategory,
+        CancellationToken cancellationToken)
+    {
+        int cap = Math.Max(1, maxIssuesPerCategory);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var nonSolidBrushIds = CollectNonSolidEntityBrushIds(entities);
+
+        var candidateIndices = new List<int>(brushes.Length);
+        for (int i = 0; i < brushes.Length; i++)
+        {
+            VmapMapCheckJob.BrushSnap b = brushes[i];
+            if ((b.ContentFlags & ContentsSolid) == 0 || b.FaceCount < 4)
+                continue;
+            if (nonSolidBrushIds.Contains(b.Id))
+                continue;
+            candidateIndices.Add(i);
+        }
+
+        var built = new (bool Ok, SolidBrushInfo Info, ulong DrawMask, bool[]? DrawOverflow)[candidateIndices.Count];
+        var parallelOpts = new ParallelOptions
+        {
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount - 1, 4)),
+        };
+        Parallel.For(0, candidateIndices.Count, parallelOpts, ci =>
+        {
+            VmapMapCheckJob.BrushSnap b = brushes[candidateIndices[ci]];
+            Vector3[][] windings;
+            Vector3 lo, hi;
+            if (b.CachedWindings is { } cw && cw.PlaneHash == b.PlaneHash)
+            {
+                if (!cw.HasBounds)
+                    return;
+                windings = cw.Windings;
+                lo = cw.Mins;
+                hi = cw.Maxs;
+            }
+            else
+            {
+                var tmp = new VmapBrush { Id = b.Id, ContentFlags = b.ContentFlags, IsDetail = b.IsDetail, IsToolBrush = b.IsToolBrush };
+                tmp.Faces.Capacity = b.FaceCount;
+                for (int f = 0; f < b.FaceCount; f++)
+                {
+                    VmapMapCheckJob.FaceSnap fs = faces[b.FaceStart + f];
+                    tmp.Faces.Add(new VmapFace { Plane = fs.Plane, Material = fs.Material, SurfaceFlags = fs.SurfaceFlags });
+                }
+                windings = VmapWinding.BuildBrushWindings(tmp);
+                if (!TryComputeBoundsFromWindings(windings, out lo, out hi))
+                    return;
+            }
+
+            int fc = b.FaceCount;
+            int fStart = b.FaceStart;
+            var planes = new VmapPlane[fc];
+            ulong drawMask = 0UL;
+            bool[]? drawOverflow = fc > 64 ? new bool[fc - 64] : null;
+            for (int f = 0; f < fc; f++)
+            {
+                VmapMapCheckJob.FaceSnap fs = faces[fStart + f];
+                planes[f] = fs.Plane;
+                bool draws = !VmapBrush.IsToolMaterial(fs.Material)
+                    && (fs.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) == 0;
+                if (draws)
+                {
+                    if (f < 64) drawMask |= 1UL << f;
+                    else drawOverflow![f - 64] = true;
+                }
+            }
+
+            bool isOpaque = !b.IsToolBrush && (b.ContentFlags & ContentsTranslucent) == 0;
+            built[ci] = (true, new SolidBrushInfo(b.Id, b.IsDetail, b.IsToolBrush, isOpaque, fStart, fc, planes, windings, lo, hi), drawMask, drawOverflow);
+        });
+
+        return RunAllChecks(doc: null, entities, faces, built, brushEntityCenters, defs, cap, cancellationToken);
+    }
+
+    private static IReadOnlyList<MapCheckIssue> RunAllChecks(
+        VmapDocument? doc,
+        IReadOnlyList<VmapEntity> entities,
+        VmapMapCheckJob.FaceSnap[] faces,
+        (bool Ok, SolidBrushInfo Info, ulong DrawMask, bool[]? DrawOverflow)[] built,
+        Dictionary<int, Vector3>? brushEntityCenters,
+        EntityDefs? defs,
+        int cap,
+        CancellationToken cancellationToken)
+    {
+        var solids = new List<SolidBrushInfo>(built.Length);
+        var opaqueOccluders = new List<(int BrushId, VmapPlane[] Planes, ulong DrawableMask, bool[]? DrawableOverflow, Vector3 Min, Vector3 Max)>(built.Length);
+        Vector3 worldMin = new(float.MaxValue);
+        Vector3 worldMax = new(float.MinValue);
+        bool hasWorldBounds = false;
+
+        for (int i = 0; i < built.Length; i++)
+        {
+            if (!built[i].Ok)
+                continue;
+            SolidBrushInfo info = built[i].Info;
+            solids.Add(info);
+            if (info.IsOpaque)
+                opaqueOccluders.Add((info.BrushId, info.Planes, built[i].DrawMask, built[i].DrawOverflow, info.Mins, info.Maxs));
+            worldMin = Vector3.Min(worldMin, info.Mins);
+            worldMax = Vector3.Max(worldMax, info.Maxs);
             hasWorldBounds = true;
         }
 
-        // Build spatial grid over solid brushes for fast ray, point, and overlap queries.
-        var solidGrid = new SpatialGrid3D(solids);
+        cancellationToken.ThrowIfCancellationRequested();
 
-        // Build face culler once for Check 8 (and reuse to skip buried faces in Checks 3 & 4).
-        var culler = new VmapFaceCulling(doc, b => !nonSolidBrushIds.Contains(b.Id));
+        // Build spatial grid over solid brushes for fast ray, point, and overlap queries.
+        var solidGrid = new SpatialGrid3D(solids, cancellationToken);
+
+        // Reuse the already-computed opaque brush bounds, planes, and drawable masks instead of re-winding.
+        var culler = new VmapFaceCulling(opaqueOccluders);
 
         var issues = new List<MapCheckIssue>();
 
         // 1. No player spawns
-        var spawns = CollectSpawns(doc);
+        var spawns = CollectSpawns(entities);
         CheckMissingSpawns(spawns, hasWorldBounds, worldMin, worldMax, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 2. Open void leaks
-        CheckVoidLeaks(doc, spawns, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        CheckVoidLeaks(entities, spawns, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 3. Steps over 31 units
-        CheckTallSteps(solids, solidGrid, culler, cap, issues);
+        CheckTallSteps(faces, solids, solidGrid, culler, cap, issues, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 4. Doorways / gaps narrower than a player
-        CheckNarrowDoorways(solids, solidGrid, culler, cap, issues);
+        CheckNarrowDoorways(faces, solids, solidGrid, culler, cap, issues, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 5. Floating or buried items / spawns
-        CheckFloatingOrBuriedEntities(doc, defs, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        CheckFloatingOrBuriedEntities(entities, defs, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 6. Lights inside solids
-        CheckLightsInSolids(doc, solids, solidGrid, cap, issues);
+        CheckLightsInSolids(entities, solids, solidGrid, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 7. Jump pads that miss
-        CheckJumpPads(doc, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        CheckJumpPads(doc, entities, brushEntityCenters, solids, solidGrid, hasWorldBounds, worldMin, worldMax, cap, issues);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 8. Buried / unseen textured faces
-        CheckBuriedTexturedFaces(doc, solids, culler, cap, issues);
+        CheckBuriedTexturedFaces(faces, solids, culler, cap, issues, cancellationToken);
 
         issues.Sort(static (a, b) =>
         {
@@ -225,12 +400,12 @@ public static class VmapMapChecker
     //  Check 1 — No player spawns
     // =========================================================================
 
-    private static List<VmapEntity> CollectSpawns(VmapDocument doc)
+    private static List<VmapEntity> CollectSpawns(IReadOnlyList<VmapEntity> entities)
     {
         var list = new List<VmapEntity>();
-        for (int i = 0; i < doc.Entities.Count; i++)
+        for (int i = 0; i < entities.Count; i++)
         {
-            VmapEntity e = doc.Entities[i];
+            VmapEntity e = entities[i];
             if (!e.IsBrushEntity && IsPlayerSpawn(e.ClassName))
                 list.Add(e);
         }
@@ -263,7 +438,7 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckVoidLeaks(
-        VmapDocument doc,
+        IReadOnlyList<VmapEntity> entities,
         List<VmapEntity> spawns,
         List<SolidBrushInfo> solids,
         SpatialGrid3D solidGrid,
@@ -277,9 +452,9 @@ public static class VmapMapChecker
         var leakedEntities = new HashSet<int>();
 
         // Part A: Any point entity sitting outside the world's solid brush bounding envelope.
-        for (int i = 0; i < doc.Entities.Count && emitted < cap; i++)
+        for (int i = 0; i < entities.Count && emitted < cap; i++)
         {
-            VmapEntity e = doc.Entities[i];
+            VmapEntity e = entities[i];
             if (e.IsBrushEntity || IsWorldspawn(e.ClassName))
                 continue;
 
@@ -377,24 +552,28 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckTallSteps(
+        VmapMapCheckJob.FaceSnap[] faces,
         List<SolidBrushInfo> solids,
         SpatialGrid3D solidGrid,
         VmapFaceCulling culler,
         int cap,
-        List<MapCheckIssue> issues)
+        List<MapCheckIssue> issues,
+        CancellationToken cancellationToken)
     {
         var flatFloors = new List<FloorSurface>();
         var ramps = new List<FloorSurface>();
 
         for (int si = 0; si < solids.Count; si++)
         {
+            if ((si & 1023) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
             SolidBrushInfo s = solids[si];
-            if (s.Brush.IsToolBrush)
+            if (s.IsToolBrush)
                 continue;
 
-            for (int fi = 0; fi < s.Brush.Faces.Count; fi++)
+            for (int fi = 0; fi < s.FaceCount; fi++)
             {
-                VmapFace face = s.Brush.Faces[fi];
+                VmapMapCheckJob.FaceSnap face = faces[s.FaceStart + fi];
                 if (face.Plane.Normal.Z < 0.7f)
                     continue;
                 if ((face.SurfaceFlags & (VmapGeometryBuilder.SurfaceNoDraw | VmapGeometryBuilder.SurfaceSky)) != 0)
@@ -404,9 +583,6 @@ public static class VmapMapChecker
 
                 Vector3[] w = s.Windings[fi];
                 if (w.Length < 3)
-                    continue;
-
-                if (culler.Subtract(s.Brush, face.Plane, w).Count == 0)
                     continue;
 
                 Vector3 fMin = w[0], fMax = w[0];
@@ -421,9 +597,12 @@ public static class VmapMapChecker
                 if (spanX < 16f || spanY < 16f)
                     continue;
 
+                if (culler.IsFullyBuried(s.BrushId, face.Plane, w))
+                    continue;
+
                 bool isFlat = face.Plane.Normal.Z >= 0.98f;
                 var surf = new FloorSurface(
-                    BrushId: s.Brush.Id,
+                    BrushId: s.BrushId,
                     FaceIndex: fi,
                     MinX: fMin.X,
                     MaxX: fMax.X,
@@ -463,11 +642,15 @@ public static class VmapMapChecker
         }
 
         var reportedPairs = new HashSet<(int, int)>();
-        var visited = new HashSet<(int, int)>();
+        // O(N) per-outer-loop epoch stamp instead of an O(N^2) HashSet<(int, int)> that allocated 3.5GB on large maps.
+        var seenEpoch = new int[flatFloors.Count];
         int emitted = 0;
 
         for (int i = 0; i < flatFloors.Count && emitted < cap; i++)
         {
+            if ((i & 255) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+            int epoch = i + 1;
             FloorSurface a = flatFloors[i];
             int x0 = CellCoord(a.MinX - 10f), x1 = CellCoord(a.MaxX + 10f);
             int y0 = CellCoord(a.MinY - 10f), y1 = CellCoord(a.MaxY + 10f);
@@ -483,8 +666,9 @@ public static class VmapMapChecker
                     int j = bucket[bi];
                     if (j <= i)
                         continue;
-                    if (!visited.Add((i, j)))
+                    if (seenEpoch[j] == epoch)
                         continue;
+                    seenEpoch[j] = epoch;
 
                     FloorSurface b = flatFloors[j];
                     if (a.BrushId == b.BrushId)
@@ -656,23 +840,27 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckNarrowDoorways(
+        VmapMapCheckJob.FaceSnap[] faces,
         List<SolidBrushInfo> solids,
         SpatialGrid3D solidGrid,
         VmapFaceCulling culler,
         int cap,
-        List<MapCheckIssue> issues)
+        List<MapCheckIssue> issues,
+        CancellationToken cancellationToken)
     {
         var walls = new List<WallFace>();
 
         for (int si = 0; si < solids.Count; si++)
         {
+            if ((si & 1023) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
             SolidBrushInfo s = solids[si];
-            if (s.Brush.IsToolBrush)
+            if (s.IsToolBrush)
                 continue;
 
-            for (int fi = 0; fi < s.Brush.Faces.Count; fi++)
+            for (int fi = 0; fi < s.FaceCount; fi++)
             {
-                VmapFace face = s.Brush.Faces[fi];
+                VmapMapCheckJob.FaceSnap face = faces[s.FaceStart + fi];
                 Vector3 n = face.Plane.Normal;
                 if (MathF.Abs(n.Z) >= 0.15f)
                     continue;
@@ -683,9 +871,6 @@ public static class VmapMapChecker
 
                 Vector3[] w = s.Windings[fi];
                 if (w.Length < 3)
-                    continue;
-
-                if (culler.Subtract(s.Brush, face.Plane, w).Count == 0)
                     continue;
 
                 Vector3 horizN = new(n.X, n.Y, 0f);
@@ -716,8 +901,11 @@ public static class VmapMapChecker
                 if (maxZ - minZ < 32f || maxT - minT < 8f)
                     continue;
 
+                if (culler.IsFullyBuried(s.BrushId, face.Plane, w))
+                    continue;
+
                 walls.Add(new WallFace(
-                    BrushId: s.Brush.Id,
+                    BrushId: s.BrushId,
                     FaceIndex: fi,
                     Normal: horizN,
                     Tangent: tangent,
@@ -755,11 +943,15 @@ public static class VmapMapChecker
         }
 
         var reportedPairs = new HashSet<(int, int)>();
-        var visited = new HashSet<(int, int)>();
+        // O(N) per-outer-loop epoch stamp instead of an O(N^2) HashSet<(int, int)> that exploded to 3.5GB on catharsis.
+        var seenEpoch = new int[walls.Count];
         int emitted = 0;
 
         for (int i = 0; i < walls.Count && emitted < cap; i++)
         {
+            if ((i & 255) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+            int epoch = i + 1;
             WallFace a = walls[i];
             int x0 = CellCoord(a.Mins.X - NarrowGapMaxWidth), x1 = CellCoord(a.Maxs.X + NarrowGapMaxWidth);
             int y0 = CellCoord(a.Mins.Y - NarrowGapMaxWidth), y1 = CellCoord(a.Maxs.Y + NarrowGapMaxWidth);
@@ -775,8 +967,9 @@ public static class VmapMapChecker
                     int j = bucket[bi];
                     if (j <= i)
                         continue;
-                    if (!visited.Add((i, j)))
+                    if (seenEpoch[j] == epoch)
                         continue;
+                    seenEpoch[j] = epoch;
 
                     WallFace b = walls[j];
                     if (a.BrushId == b.BrushId)
@@ -853,7 +1046,7 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckFloatingOrBuriedEntities(
-        VmapDocument doc,
+        IReadOnlyList<VmapEntity> entities,
         EntityDefs? defs,
         List<SolidBrushInfo> solids,
         SpatialGrid3D solidGrid,
@@ -869,9 +1062,9 @@ public static class VmapMapChecker
         float maxDropDist = hasWorldBounds ? (worldMax.Z - worldMin.Z) + 256f : 4096f;
         int emitted = 0;
 
-        for (int i = 0; i < doc.Entities.Count && emitted < cap; i++)
+        for (int i = 0; i < entities.Count && emitted < cap; i++)
         {
-            VmapEntity e = doc.Entities[i];
+            VmapEntity e = entities[i];
             if (e.IsBrushEntity)
                 continue;
 
@@ -899,10 +1092,10 @@ public static class VmapMapChecker
                     Title: $"Buried {e.ClassName}",
                     Detail: string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Entity #{e.Id} ({e.ClassName}) at ({origin.X:0}, {origin.Y:0}, {origin.Z:0}) overlaps solid brush #{buriedIn.Brush.Id}."),
+                        $"Entity #{e.Id} ({e.ClassName}) at ({origin.X:0}, {origin.Y:0}, {origin.Z:0}) overlaps solid brush #{buriedIn.BrushId}."),
                     WorldPos: origin,
                     FocusTargetPos: origin + DefaultFocusOffset,
-                    RelatedBrushId: buriedIn.Brush.Id,
+                    RelatedBrushId: buriedIn.BrushId,
                     RelatedEntityId: e.Id));
                 continue;
             }
@@ -955,7 +1148,7 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckLightsInSolids(
-        VmapDocument doc,
+        IReadOnlyList<VmapEntity> entities,
         List<SolidBrushInfo> solids,
         SpatialGrid3D solidGrid,
         int cap,
@@ -965,9 +1158,9 @@ public static class VmapMapChecker
             return;
 
         int emitted = 0;
-        for (int i = 0; i < doc.Entities.Count && emitted < cap; i++)
+        for (int i = 0; i < entities.Count && emitted < cap; i++)
         {
-            VmapEntity e = doc.Entities[i];
+            VmapEntity e = entities[i];
             if (e.IsBrushEntity)
                 continue;
             if (!string.Equals(EntityDefs.CategoryFor(e.ClassName), "light", StringComparison.Ordinal))
@@ -982,13 +1175,13 @@ public static class VmapMapChecker
                 Id: string.Create(CultureInfo.InvariantCulture, $"light.solid.{e.Id}"),
                 Severity: MapCheckSeverity.Warning,
                 Category: MapCheckCategory.LightInSolid,
-                Title: string.Create(CultureInfo.InvariantCulture, $"Light inside solid brush #{container.Brush.Id}"),
+                Title: string.Create(CultureInfo.InvariantCulture, $"Light inside solid brush #{container.BrushId}"),
                 Detail: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"Point light #{e.Id} ({e.ClassName}) at ({origin.X:0}, {origin.Y:0}, {origin.Z:0}) is buried inside structural brush #{container.Brush.Id}."),
+                    $"Point light #{e.Id} ({e.ClassName}) at ({origin.X:0}, {origin.Y:0}, {origin.Z:0}) is buried inside structural brush #{container.BrushId}."),
                 WorldPos: origin,
                 FocusTargetPos: origin + new Vector3(-128f, -128f, 64f),
-                RelatedBrushId: container.Brush.Id,
+                RelatedBrushId: container.BrushId,
                 RelatedEntityId: e.Id));
         }
     }
@@ -998,7 +1191,9 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckJumpPads(
-        VmapDocument doc,
+        VmapDocument? doc,
+        IReadOnlyList<VmapEntity> entities,
+        Dictionary<int, Vector3>? brushEntityCenters,
         List<SolidBrushInfo> solids,
         SpatialGrid3D solidGrid,
         bool hasWorldBounds,
@@ -1009,21 +1204,21 @@ public static class VmapMapChecker
     {
         // Build targetname lookup once.
         var byTargetName = new Dictionary<string, VmapEntity>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < doc.Entities.Count; i++)
+        for (int i = 0; i < entities.Count; i++)
         {
-            VmapEntity e = doc.Entities[i];
+            VmapEntity e = entities[i];
             if (e.Fields.TryGetValue("targetname", out string? tn) && !string.IsNullOrWhiteSpace(tn))
                 byTargetName.TryAdd(tn.Trim(), e);
         }
 
         int emitted = 0;
-        for (int i = 0; i < doc.Entities.Count && emitted < cap; i++)
+        for (int i = 0; i < entities.Count && emitted < cap; i++)
         {
-            VmapEntity pad = doc.Entities[i];
+            VmapEntity pad = entities[i];
             if (!IsJumpPad(pad.ClassName))
                 continue;
 
-            Vector3 padPos = ResolveEntityCenter(doc, pad);
+            Vector3 padPos = ResolveEntityCenter(doc, brushEntityCenters, pad);
             if (!pad.Fields.TryGetValue("target", out string? rawTarget) || string.IsNullOrWhiteSpace(rawTarget))
             {
                 emitted++;
@@ -1059,7 +1254,7 @@ public static class VmapMapChecker
                 continue;
             }
 
-            Vector3 targetPos = ResolveEntityCenter(doc, targetEnt);
+            Vector3 targetPos = ResolveEntityCenter(doc, brushEntityCenters, targetEnt);
 
             // Target inside solid brush?
             if (TryFindContainingSolid(solids, solidGrid, targetPos, ignoreBrushId: 0, out SolidBrushInfo targetSolid))
@@ -1072,10 +1267,10 @@ public static class VmapMapChecker
                     Title: $"Jump pad target '{targetName}' inside solid",
                     Detail: string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Jump pad #{pad.Id} target '{targetName}' (#{targetEnt.Id}) sits inside solid brush #{targetSolid.Brush.Id}."),
+                        $"Jump pad #{pad.Id} target '{targetName}' (#{targetEnt.Id}) sits inside solid brush #{targetSolid.BrushId}."),
                     WorldPos: targetPos,
                     FocusTargetPos: targetPos + DefaultFocusOffset,
-                    RelatedBrushId: targetSolid.Brush.Id,
+                    RelatedBrushId: targetSolid.BrushId,
                     RelatedEntityId: pad.Id));
                 continue;
             }
@@ -1110,13 +1305,13 @@ public static class VmapMapChecker
                     Id: string.Create(CultureInfo.InvariantCulture, $"jumppad.blocked.{pad.Id}"),
                     Severity: MapCheckSeverity.Warning,
                     Category: MapCheckCategory.JumpPadMiss,
-                    Title: string.Create(CultureInfo.InvariantCulture, $"Jump pad arc blocked by brush #{blocker.Brush.Id}"),
+                    Title: string.Create(CultureInfo.InvariantCulture, $"Jump pad arc blocked by brush #{blocker.BrushId}"),
                     Detail: string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Trajectory from jump pad #{pad.Id} to '{targetName}' collides with solid brush #{blocker.Brush.Id}."),
+                        $"Trajectory from jump pad #{pad.Id} to '{targetName}' collides with solid brush #{blocker.BrushId}."),
                     WorldPos: blockPos,
                     FocusTargetPos: blockPos + DefaultFocusOffset,
-                    RelatedBrushId: blocker.Brush.Id,
+                    RelatedBrushId: blocker.BrushId,
                     RelatedEntityId: pad.Id));
             }
         }
@@ -1173,23 +1368,26 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckBuriedTexturedFaces(
-        VmapDocument doc,
+        VmapMapCheckJob.FaceSnap[] faces,
         List<SolidBrushInfo> solids,
         VmapFaceCulling culler,
         int cap,
-        List<MapCheckIssue> issues)
+        List<MapCheckIssue> issues,
+        CancellationToken cancellationToken)
     {
         int emitted = 0;
 
         for (int si = 0; si < solids.Count && emitted < cap; si++)
         {
+            if ((si & 1023) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
             SolidBrushInfo s = solids[si];
-            if (s.Brush.IsToolBrush)
+            if (s.IsToolBrush)
                 continue;
 
-            for (int fi = 0; fi < s.Brush.Faces.Count && emitted < cap; fi++)
+            for (int fi = 0; fi < s.FaceCount && emitted < cap; fi++)
             {
-                VmapFace face = s.Brush.Faces[fi];
+                VmapMapCheckJob.FaceSnap face = faces[s.FaceStart + fi];
                 if ((face.SurfaceFlags & (VmapGeometryBuilder.SurfaceNoDraw | VmapGeometryBuilder.SurfaceSky)) != 0)
                     continue;
                 if (VmapBrush.IsToolMaterial(face.Material))
@@ -1199,8 +1397,7 @@ public static class VmapMapChecker
                 if (w.Length < 3)
                     continue;
 
-                List<List<Vector3>> surviving = culler.Subtract(s.Brush, face.Plane, w);
-                if (surviving.Count > 0)
+                if (!culler.IsFullyBuried(s.BrushId, face.Plane, w))
                     continue;
 
                 emitted++;
@@ -1213,16 +1410,16 @@ public static class VmapMapChecker
                 string shortMat = EditorStatusFormatter.FormatShortMaterial(face.Material);
 
                 issues.Add(new MapCheckIssue(
-                    Id: string.Create(CultureInfo.InvariantCulture, $"buried.{s.Brush.Id}.{fi}"),
+                    Id: string.Create(CultureInfo.InvariantCulture, $"buried.{s.BrushId}.{fi}"),
                     Severity: MapCheckSeverity.Info,
                     Category: MapCheckCategory.BuriedTexturedFace,
-                    Title: string.Create(CultureInfo.InvariantCulture, $"Buried textured face on brush #{s.Brush.Id}"),
+                    Title: string.Create(CultureInfo.InvariantCulture, $"Buried textured face on brush #{s.BrushId}"),
                     Detail: string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Face {fi} ('{shortMat}') on brush #{s.Brush.Id} is completely covered by adjacent solids; mark it common/caulk to save draw cost."),
+                        $"Face {fi} ('{shortMat}') on brush #{s.BrushId} is completely covered by adjacent solids; mark it common/caulk to save draw cost."),
                     WorldPos: center,
                     FocusTargetPos: focus,
-                    RelatedBrushId: s.Brush.Id,
+                    RelatedBrushId: s.BrushId,
                     RelatedFaceIndex: fi));
             }
         }
@@ -1266,16 +1463,18 @@ public static class VmapMapChecker
             || className.StartsWith("ctf_", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static bool IsJumpPadClass(string? className) => IsJumpPad(className);
+
     private static bool IsJumpPad(string? className)
         => !string.IsNullOrWhiteSpace(className)
            && className.StartsWith("trigger_push", StringComparison.OrdinalIgnoreCase);
 
-    private static HashSet<int> CollectNonSolidEntityBrushIds(VmapDocument doc)
+    private static HashSet<int> CollectNonSolidEntityBrushIds(IReadOnlyList<VmapEntity> entities)
     {
         var ids = new HashSet<int>();
-        for (int i = 0; i < doc.Entities.Count; i++)
+        for (int i = 0; i < entities.Count; i++)
         {
-            VmapEntity e = doc.Entities[i];
+            VmapEntity e = entities[i];
             if (!e.IsBrushEntity)
                 continue;
             if (e.ClassName.StartsWith("trigger_", StringComparison.OrdinalIgnoreCase)
@@ -1314,12 +1513,20 @@ public static class VmapMapChecker
         }
     }
 
-    private static Vector3 ResolveEntityCenter(VmapDocument doc, VmapEntity ent)
+    private static Vector3 ResolveEntityCenter(
+        VmapDocument? doc,
+        Dictionary<int, Vector3>? brushEntityCenters,
+        VmapEntity ent)
     {
-        if (ent.IsBrushEntity
-            && VmapEdit.TryGetSelectionBounds(doc, ent.BrushIds, ent.PatchIds, null, null, out Vector3 lo, out Vector3 hi))
+        if (ent.IsBrushEntity)
         {
-            return (lo + hi) * 0.5f;
+            if (brushEntityCenters is not null && brushEntityCenters.TryGetValue(ent.Id, out Vector3 cached))
+                return cached;
+            if (doc is not null
+                && VmapEdit.TryGetSelectionBounds(doc, ent.BrushIds, ent.PatchIds, null, null, out Vector3 lo, out Vector3 hi))
+            {
+                return (lo + hi) * 0.5f;
+            }
         }
         return ent.Origin();
     }
@@ -1381,9 +1588,9 @@ public static class VmapMapChecker
         for (int i = 0; i < bucket!.Count; i++)
         {
             SolidBrushInfo s = solids[bucket[i]];
-            if (s.Brush.Id == ignoreBrushId)
+            if (s.BrushId == ignoreBrushId)
                 continue;
-            if (ignoreSet is not null && ignoreSet.Contains(s.Brush.Id))
+            if (ignoreSet is not null && ignoreSet.Contains(s.BrushId))
                 continue;
             if (point.X < s.Mins.X || point.X > s.Maxs.X
                 || point.Y < s.Mins.Y || point.Y > s.Maxs.Y
@@ -1413,7 +1620,7 @@ public static class VmapMapChecker
         for (int i = 0; i < bucket!.Count; i++)
         {
             SolidBrushInfo s = solids[bucket[i]];
-            if (s.Brush.IsDetail || s.Brush.IsToolBrush)
+            if (s.IsDetail || s.IsToolBrush)
                 continue;
             if (point.X < s.Mins.X || point.X > s.Maxs.X
                 || point.Y < s.Mins.Y || point.Y > s.Maxs.Y
@@ -1531,14 +1738,14 @@ public static class VmapMapChecker
                         continue;
 
                     SolidBrushInfo s = solids[idx];
-                    if (s.Brush.Id == ignoreBrushId)
+                    if (s.BrushId == ignoreBrushId)
                         continue;
                     if (!RayHitsAabb(origin, dir, s.Mins, s.Maxs, bestDist))
                         continue;
                     if (TryRayHitConvexBrush(origin, dir, s.Planes, bestDist, out float t))
                     {
                         bestDist = t;
-                        hitBrushId = s.Brush.Id;
+                        hitBrushId = s.BrushId;
                         hitAny = true;
                     }
                 }
@@ -1549,14 +1756,14 @@ public static class VmapMapChecker
         for (int i = 0; i < solids.Count; i++)
         {
             SolidBrushInfo s = solids[i];
-            if (s.Brush.Id == ignoreBrushId)
+            if (s.BrushId == ignoreBrushId)
                 continue;
             if (!RayHitsAabb(origin, dir, s.Mins, s.Maxs, bestDist))
                 continue;
             if (TryRayHitConvexBrush(origin, dir, s.Planes, bestDist, out float t))
             {
                 bestDist = t;
-                hitBrushId = s.Brush.Id;
+                hitBrushId = s.BrushId;
                 hitAny = true;
             }
         }
@@ -1659,12 +1866,16 @@ public static class VmapMapChecker
     private static int CellCoord(float v) => (int)MathF.Floor(v / GridCellSize);
 
     private readonly record struct SolidBrushInfo(
-        VmapBrush Brush,
+        int BrushId,
+        bool IsDetail,
+        bool IsToolBrush,
+        bool IsOpaque,
+        int FaceStart,
+        int FaceCount,
         VmapPlane[] Planes,
         Vector3[][] Windings,
         Vector3 Mins,
-        Vector3 Maxs,
-        bool IsOpaque);
+        Vector3 Maxs);
 
     private readonly record struct FloorSurface(
         int BrushId,
@@ -1697,11 +1908,13 @@ public static class VmapMapChecker
         private readonly int[] _visited;
         private int _epoch;
 
-        public SpatialGrid3D(List<SolidBrushInfo> solids)
+        public SpatialGrid3D(List<SolidBrushInfo> solids, CancellationToken cancellationToken = default)
         {
             _visited = new int[solids.Count];
             for (int i = 0; i < solids.Count; i++)
             {
+                if ((i & 2047) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
                 SolidBrushInfo s = solids[i];
                 int x0 = CellCoord(s.Mins.X), x1 = CellCoord(s.Maxs.X);
                 int y0 = CellCoord(s.Mins.Y), y1 = CellCoord(s.Maxs.Y);

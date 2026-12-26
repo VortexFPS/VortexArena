@@ -348,6 +348,7 @@ design did not have: reading a map as architecture, and dressing it from a theme
 | **D19** | **Six more themes** (12 total shipped, 18 catalogued styles complete), starting with Cathedral, Infernal and Brassworks, combining colour-graded/blended shipped textures with CC0 override slots (plan §15, O3-A). | **done** (`feat/map-editor-overhaul`) |
 | **D20** | **Headless decorate command and theme cvars** (`./vx decorate <map> --style …`; map recipe decides with no player override — plan §15, O5-B). | **done** (`feat/map-editor-overhaul`) |
 | **D21** | **Make-your-own theme editor.** | **done** (`feat/map-editor-overhaul`) |
+| **D22** | **Generate, then edit.** The Decorate workspace no longer starts with a stage where the user confirms what the map contains. Detection is automatic, with **Fix detection** as an optional door from the room panel. The pages are Style, Edit and Finish. On Edit every free-standing decoration can be clicked, dragged, turned, resized, copied, swapped, removed or added, alone or many at once (Add with **Spread**), and paint is left for wear and places to keep clear. Edits are stored on top of the generated result, so they never shift anything else, show at once, and survive another seed, dial or style. Replaces D10 as the first step and D16 as the way to edit. | **done** (`feat/simplify-decoration-editing`) |
 
 ---
 

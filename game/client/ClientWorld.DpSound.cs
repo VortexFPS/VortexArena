@@ -36,7 +36,8 @@ public partial class ClientWorld
         public DpEntityOrigin EntityOrigin(int entnum, ref NVec3 origin)
         {
             if (W._dpSceneOrigins is { } scripted) return scripted.TryGetValue(entnum, out NVec3 at) ? Set(ref origin, at) : DpEntityOrigin.Keep;
-            if (W.EntityOriginResolver?.Invoke(entnum) is { } pos) return Set(ref origin, pos);
+            if (W.EntityOriginResolver?.Invoke(entnum) is { } pos)
+                return Set(ref origin, W.WarpzoneSoundOrigin(pos, W._dpLastListener.Origin));
             return DpEntityOrigin.Keep;   // gone from the snapshot: the sound stays where it last was
         }
 
@@ -101,7 +102,10 @@ public partial class ClientWorld
         int entnum = sourceNetId > 0 ? sourceNetId : 0;
         if (entnum == 0 && channel > 0) channel = 0;
         if (!float.IsFinite(pitch) || pitch <= 0) pitch = 1f;
-        sound.StartSound(entnum, channel, sfx, origin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, 0, pitch);
+        NVec3 soundOrigin = attenuation > 0f && _dpSceneOrigins is null
+            ? WarpzoneSoundOrigin(origin, DpListenerNow().Origin)
+            : origin;
+        sound.StartSound(entnum, channel, sfx, soundOrigin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, 0, pitch);
         return true;
     }
 
@@ -113,14 +117,17 @@ public partial class ClientWorld
         DpSoundSystem sound = DpSound();
         var key = (netId, channel);
         int engineChannel = channel > 0 ? channel : 1;   // a loop is stopped by its key, so it is always a single channel
+        NVec3 soundOrigin = attenuation > 0f && _dpSceneOrigins is null
+            ? WarpzoneSoundOrigin(origin, DpListenerNow().Origin)
+            : origin;
         if (_dpLoops.TryGetValue(key, out DpLoop? loop) && loop.Sample == bare && sound.IsChannelPlaying(loop.Channel, loop.Sfx, netId, engineChannel))
         {
             loop.SilentTime = 0f;
-            sound.StartSound(netId, engineChannel, DpSoundSystem.ChangeVolume, origin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, DpSoundSystem.ChannelFlagForceLoop, 1f);
+            sound.StartSound(netId, engineChannel, DpSoundSystem.ChangeVolume, soundOrigin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, DpSoundSystem.ChannelFlagForceLoop, 1f);
             return true;
         }
         if (bank.Get(bare, forPlay: true) is not { Failed: false } sfx) return false;
-        int index = sound.StartSound(netId, engineChannel, sfx, origin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, DpSoundSystem.ChannelFlagForceLoop, 1f);
+        int index = sound.StartSound(netId, engineChannel, sfx, soundOrigin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, DpSoundSystem.ChannelFlagForceLoop, 1f);
         if (index >= 0) _dpLoops[key] = new DpLoop { Sfx = sfx, Sample = bare, Channel = index };
         return true;
     }
@@ -156,6 +163,31 @@ public partial class ClientWorld
 
     private DpListener _dpLastListener = DpListener.Identity;
 
+    private int _dpMuteCvarVer = int.MinValue;
+    private int _dpMuteIdle = 1;
+    private bool _dpWindowFocused = true;
+    private bool _dpWindowMinimized;
+
+    /// <summary>Event-driven window focus/minimize tracking so <see cref="DpFrame"/> never calls synchronous
+    /// X11 roundtrips (<c>Window.HasFocus</c>/<c>Window.Mode</c>) during gameplay (which stalled 14-31 ms).</summary>
+    public override void _Notification(int what)
+    {
+        if (what == NotificationWMWindowFocusOut || what == NotificationApplicationFocusOut)
+        {
+            _dpWindowFocused = false;
+        }
+        else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
+        {
+            _dpWindowFocused = true;
+            _dpWindowMinimized = false;
+        }
+        else if (what == NotificationWMSizeChanged)
+        {
+            if (GetWindow() is { } w)
+                _dpWindowMinimized = w.Mode == Window.ModeEnum.Minimized;
+        }
+    }
+
     // S_Update, once a frame.
     private void DpFrame(float delta)
     {
@@ -166,10 +198,17 @@ public partial class ClientWorld
         DpNative.ReadSettings();
         _dpWorld!.Local = DpLocalNetId();
         // snd_mutewhenidle: 1 = silent while the window is not the active one, 2 = only while minimised.
-        int idle = (int)CvarF("snd_mutewhenidle", 1f);
-        Window? window = GetWindow();
-        audio.Blocked = !s_dpNoIdleMute && window is not null
-            && ((idle == 1 && !window.HasFocus()) || (idle == 2 && window.Mode == Window.ModeEnum.Minimized));
+        int mver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (mver == 0 || mver != _dpMuteCvarVer)
+        {
+            _dpMuteCvarVer = mver;
+            _dpMuteIdle = (int)CvarF("snd_mutewhenidle", 1f);
+        }
+        int idle = _dpMuteIdle;
+        if (!s_dpNoIdleMute && (idle == 1 || idle == 2))
+            audio.Blocked = (idle == 1 && !_dpWindowFocused) || (idle == 2 && _dpWindowMinimized);
+        else
+            audio.Blocked = false;
         audio.GameFrame = Godot.Engine.GetProcessFrames();
         sound.Settings = DpNative.Settings;
         sound.World = _dpWorld;
@@ -177,8 +216,13 @@ public partial class ClientWorld
         DpListener listener = DpListenerNow();
         // cl.view_underwater (view.c V_CalcViewBlend): "CL_PointSuperContents(vieworigin) & SUPERCONTENTS_LIQUIDSMASK",
         // the contents of the point the view is drawn from - water, slime or lava. It drives snd_waterfx.
-        bool underwater = Api.Services is not null
-            && (Api.Trace.PointContents(listener.Origin) & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
+        // Use the lock-free static-world twin on threaded listen servers so audio never waits 2 ms on the sim gate.
+        int listenerContents = Api.Services is null
+            ? 0
+            : Api.Trace is VortexArena.Engine.Collision.BoundedGateTracer bgt
+                ? bgt.PointContentsWorldOnly(listener.Origin)
+                : Api.Trace.PointContents(listener.Origin);
+        bool underwater = (listenerContents & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
         sound.Update(listener, Math.Clamp(delta, 0f, 0.25f), underwater);
 
         // A loop its emitter stopped refreshing ends (the keep-alive of the native netcode, as before).

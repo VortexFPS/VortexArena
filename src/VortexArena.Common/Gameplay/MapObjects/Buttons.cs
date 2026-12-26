@@ -72,6 +72,7 @@ public static class Buttons
     /// <summary>QC <c>button_reset</c>: place at pos1 (unpressed), STATE_BOTTOM, active, re-arm if shootable.</summary>
     public static void ButtonReset(Entity this_)
     {
+        MapMover.CancelController(this_);
         if (this_.MaxHealthMover != 0f)
             this_.Health = this_.MaxHealthMover;
         MapMover.SetOrigin(this_, this_.Pos1);

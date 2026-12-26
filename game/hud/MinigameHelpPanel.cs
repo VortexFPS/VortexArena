@@ -146,6 +146,9 @@ public partial class MinigameHelpPanel : HudPanel
     //  Draw (QC HUD_MinigameHelp body)
     // -------------------------------------------------------------------------------------------------
 
+    public override bool IsDynamic => false;
+    public override bool HasVisibleContent => !string.IsNullOrEmpty(ResolveHelp());
+
     protected override void DrawPanel()
     {
         // QC: if ( !help_message ) return;  — self-blank when there's nothing to show.

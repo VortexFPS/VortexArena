@@ -36,9 +36,8 @@ public sealed class VmapService
 
     /// <param name="vfs">Search path used to locate the source map.</param>
     /// <param name="assets">
-    /// Optional material facade. When present, a <c>.map</c> import resolves each shader's real pixel size so
-    /// Radiant's texel-based texdefs convert at the correct scale; without it the importer falls back to
-    /// 64x64 and textures on non-64px materials come out at the wrong scale.
+    /// Reuse the loaded shader catalog when available. Otherwise parse the mounted
+    /// scripts once per import to resolve Radiant's texel-based texture definitions.
     /// </param>
     public VmapService(VirtualFileSystem vfs, AssetSystem? assets = null)
     {
@@ -113,7 +112,7 @@ public sealed class VmapService
             string text = _vfs.ReadText(candidate);
             var warnings = new List<string>();
             VmapDocument doc = MapSourceReader.Read(
-                text, name, candidate, VmapPackage.HashBytes(bytes), TextureSizeResolver(), warnings);
+                text, name, candidate, VmapPackage.HashBytes(bytes), TextureSizeResolver(warnings), warnings, preserveCompilerSource: true);
             ReportWarnings(warnings);
             return doc;
         }
@@ -144,37 +143,8 @@ public sealed class VmapService
         yield return $"{bare}{extension}";
     }
 
-    /// <summary>
-    /// Resolve a shader name to its texture's pixel size for texdef conversion, or null when no asset system
-    /// is available (the importer then assumes 64x64, matching q3map2's own missing-image fallback).
-    /// </summary>
-    private Func<string, (int Width, int Height)>? TextureSizeResolver()
-    {
-        if (_assets is null)
-            return null;
-
-        var cache = new Dictionary<string, (int, int)>(StringComparer.OrdinalIgnoreCase);
-        return shader =>
-        {
-            if (cache.TryGetValue(shader, out (int, int) size))
-                return size;
-
-            (int, int) resolved = (MapSourceReader.DefaultTextureSize, MapSourceReader.DefaultTextureSize);
-            try
-            {
-                Image? image = _assets.LoadImage(shader);
-                if (image is not null && image.GetWidth() > 0 && image.GetHeight() > 0)
-                    resolved = (image.GetWidth(), image.GetHeight());
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"vmap_import: texture size lookup failed for '{shader}': {ex.Message}");
-            }
-
-            cache[shader] = resolved;
-            return resolved;
-        };
-    }
+    private Func<string, (int Width, int Height)> TextureSizeResolver(List<string> warnings)
+        => new MapTextureSizes(_vfs, _assets is null ? null : _assets.GetShader, warnings).Resolve;
 
     private static void ReportWarnings(List<string> warnings)
     {

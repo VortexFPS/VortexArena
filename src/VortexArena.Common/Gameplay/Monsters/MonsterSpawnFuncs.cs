@@ -20,7 +20,7 @@ namespace VortexArena.Common.Gameplay
         /// <c>check_appear=true</c>. A bad/missing type or a disabled-monsters server just leaves the edict for
         /// the driver to remove. <paramref name="netName"/> is the QC <c>mon.netname</c> (after <c>monster_</c>).
         /// </summary>
-        private static void Spawn(Entity e, string netName)
+        internal static void Spawn(Entity e, string netName)
             => MonsterAI.SpawnFromMap(Monsters.ByName(netName), e, checkAppear: true);
 
         // Per-type spawnfuncs (each per-monster .qc: spawnfunc(monster_X){ Monster_Spawn(this, true, MON_X); }).

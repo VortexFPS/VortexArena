@@ -54,6 +54,7 @@ public sealed partial class MotionBlurOverlay : CanvasLayer
         // Above the 3-D scene but BELOW the HUD: a blurred crosshair or scoreboard would be a bug, not an
         // effect. ViewEffects sits at -1 (under everything); the net HUD is at 5.
         Layer = 1;
+        CanvasLayerDetach.SetActive(this, false);
         // The ColorRect is built LAZILY, on the first frame r_motionblur is non-zero - see EnsureRect.
     }
 
@@ -82,7 +83,9 @@ public sealed partial class MotionBlurOverlay : CanvasLayer
         AddChild(_rect);
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _prof = FrameProfiler.Scope("motionblur");
 
@@ -90,8 +93,9 @@ public sealed partial class MotionBlurOverlay : CanvasLayer
         Camera3D? cam = _camera;
         if (strength <= 0f || cam is null || !GodotObject.IsInstanceValid(cam))
         {
-            if (_rect is not null)
-                _rect!.Visible = false;
+            if (_rect is not null && _rect.Visible)
+                _rect.Visible = false;
+            CanvasLayerDetach.SetActive(this, false);
             _hasLast = false;
             return;
         }
@@ -119,11 +123,13 @@ public sealed partial class MotionBlurOverlay : CanvasLayer
 
         if (offset.Length() < VortexArena.Engine.Rendering.MotionBlurMath.MinOffset)
         {
-            _rect!.Visible = false;   // standing still: skip the pass entirely rather than blur by ~zero
+            if (_rect!.Visible) _rect.Visible = false;   // standing still: skip the pass entirely rather than blur by ~zero
+            CanvasLayerDetach.SetActive(this, false);
             return;
         }
 
         _mat!.SetShaderParameter(OffsetUniform, offset);
+        CanvasLayerDetach.SetActive(this, true);
         if (!_rect!.Visible)
         {
             _rect.Visible = true;

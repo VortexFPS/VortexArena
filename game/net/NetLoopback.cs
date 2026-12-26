@@ -95,6 +95,7 @@ public sealed partial class NetLoopback : Node3D
 
         _server?.Tick(dt);
         _client?.Poll();
+        _radar?.DriveFrame(delta);
         if (_client is { Accepted: true })
         {
             if (!_loggedAccept)

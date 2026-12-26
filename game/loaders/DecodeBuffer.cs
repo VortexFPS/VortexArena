@@ -32,9 +32,9 @@ internal static class RgbaDecodeBuffer
     // size change. Bounded by the distinct texture byte-sizes seen, times at most MaxRetainedPerSize.
     private static readonly ConcurrentDictionary<int, ConcurrentBag<byte[]>> Pool = new();
 
-    // Soft cap on RETAINED buffers per size. Decode concurrency is the streamer's worker lane (≤4) plus the
-    // main thread, so more same-size buffers than that can only come from a one-off burst — let extras GC.
-    private const int MaxRetainedPerSize = 6;
+    // Soft cap on RETAINED buffers per size. Sized to cover load-burst parallel workers (ProcessorCount)
+    // plus the main thread so concurrent texture decodes never thrash LOH allocations.
+    private static readonly int MaxRetainedPerSize = Math.Max(8, Environment.ProcessorCount + 2);
 
     /// <summary>
     /// A buffer of EXACTLY <paramref name="byteLength"/> bytes — zeroed by default so the result matches

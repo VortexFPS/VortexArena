@@ -206,6 +206,9 @@ public static class MenuSkin
     public static Color SkinColor(string key, float r, float g, float b) => TableRgb(key, r, g, b);
     /// <summary>Any skin number by its skinvalues.txt key (e.g. <c>ALPHA_MAPLIST_NOTINCLUDEDFG</c>).</summary>
     public static float SkinNumber(string key, float fallback) => TableNum(key, fallback);
+    /// <summary>Any skin string by its skinvalues.txt key (e.g. <c>ALIGN_BACKGROUND_INGAME</c>): the loaded skin's
+    /// value, else the schema default, else <paramref name="fallback"/>.</summary>
+    public static string SkinString(string key, string fallback) => Skin.Str(key, fallback);
 
     /// <summary>MARGIN_INPUTBOX_CHARS: how far, in characters, an input box's text sits in from each end.</summary>
     public static float InputBoxMarginChars => TableNum("MARGIN_INPUTBOX_CHARS", 1f);
@@ -694,8 +697,19 @@ public static class MenuSkin
     /// failing that the hardcoded default skin name. (Base uses <c>wickedx</c> as the final hardcoded fallback, but
     /// only <c>luma</c> ships in the content repo, so luma is the de-facto floor here — see EnsureValues.) Cached
     /// in <see cref="_skinFolder"/> by <see cref="EnsureValues"/>.
+    /// <para>With the Vortex menu on, the default skin is <c>vortex</c> (tools/make-menu-skin.py), so the older dialogs
+    /// that open over it match. A skin the player picked themselves is left alone.</para>
     /// </summary>
     private static string SkinName
+    {
+        get
+        {
+            string picked = PickedSkin;
+            return picked == "luma" && Vortex.Vx.Enabled ? "vortex" : picked;
+        }
+    }
+
+    private static string PickedSkin
     {
         get
         {
@@ -799,7 +813,11 @@ public static class MenuSkin
                 return null;
             byte[] bytes = vfs.ReadBytes(vpath);
             string ext = System.IO.Path.GetExtension(vpath).TrimStart('.').ToLowerInvariant();
-            Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : null;
+            // A map that has been played has its picture in the texture cache too (dds/ and dds1/), and that copy is found
+            // first; without this its preview went blank from then on.
+            Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : ext == "dds" ? DdsDecoder.Decode(bytes) : null;
+            if (img == null && ext == "dds")
+                return null;
             if (img == null)
             {
                 img = new Image();

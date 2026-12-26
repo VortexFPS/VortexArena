@@ -172,8 +172,8 @@ public sealed class OkHmg : Weapon
 
         ++st.MiscBulletCounter;
 
-        // W_MuzzleFlash(thiswep, ...) — okhmg.qh m_muzzleeffect = EFFECT_MACHINEGUN_MUZZLEFLASH (okhmg.qc:53).
-        EffectEmitter.Emit("MACHINEGUN_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        // W_MuzzleFlash(thiswep, ...) — okhmg.qh m_muzzleeffect = EFFECT_HMG_MUZZLEFLASH (okhmg.qc:53).
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
         // casing (okhmg.qc:55-59): SpawnCasing type 3 (bullet) at g_casings >= 2 (gate inside the seam).
         WeaponFiring.EjectCasing(actor, shot.Origin, WeaponFiring.CasingType.Bullet);
 

@@ -1,7 +1,7 @@
-Font licensing — ALL FOUR RESOLVED (updated 2026-07-30)
+Font licensing — ALL FIVE RESOLVED (updated 2026-12-23)
 =======================================================
 
-The four font packs in this content tree are third-party works. They are NOT covered
+The font packs in this content tree are third-party works. They are NOT covered
 by COPYING.xonotic's blanket "GPL version 3 or any later version" grant: Team Xonotic
 redistributes them, it does not own them, and it cannot relicense them.
 
@@ -31,6 +31,15 @@ redistributes them, it does not own them, and it cannot relicense them.
                             is ruled out. The GPL-2 already in this directory IS the licence
                             text; it was diffed against the package's COPYING and differs only
                             in the FSF's post-2005 address and the 1999 Library->Lesser rename.
+
+  font-vortex.pk3dir        ADDED 2026-12-23 for the Vortex menu. Every face is under the SIL
+                            Open Font License 1.1, and each licence text sits beside its font:
+                            Inter (fonts/Inter-OFL.txt), Rajdhani (fonts/Rajdhani-OFL.txt) and
+                            Vortexal (fonts/Vortexal-OFL.txt). Vortexal is Vortex's own display
+                            face, drawn from Aldrich (Copyright 2011 Matthew Desmond); as a
+                            modified version it stays under the OFL, and it does not use the
+                            original's name. The OFL lets the fonts ship inside the game but not
+                            be sold on their own. They are NOT "GPLv3 or later".
 
 
 CORRECTION (2026-07-30): what this file said about unifont was wrong

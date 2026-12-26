@@ -269,9 +269,9 @@ theme "void_platforms" {
     greenery_bias 0.05
     light_warmth 0.05
     brightness 1.12
-    sun_color 1.04 1 0.94
+    sun_color 1.037 1 0.946
     sun_direction 0.52 -0.3 0.8
-    ambient_color 0.18 0.2 0.24
+    ambient_color 0.204 0.216 0.238
     fog_color 0.18 0.22 0.28
     fog_density 0.00018
     sky "textures/skies/heaven"
@@ -291,9 +291,9 @@ theme "void_platforms" {
     greenery_bias 0
     light_warmth -0.6
     brightness 0.92
-    sun_color 0.58 0.82 1.18
+    sun_color 0.672 0.809 1.014
     sun_direction -0.45 0.35 0.82
-    ambient_color 0.07 0.1 0.16
+    ambient_color 0.121 0.133 0.157
     fog_color 0.02 0.04 0.08
     fog_density 0.00028
     sky "textures/skies/extragalactic_asteroids"
@@ -354,9 +354,9 @@ theme "void_platforms" {
     greenery_bias 0
     light_warmth -0.15
     brightness 0.98
-    sun_color 0.98 0.68 1.16
+    sun_color 0.903 0.718 1.014
     sun_direction 0.48 0.38 0.79
-    ambient_color 0.12 0.08 0.18
+    ambient_color 0.137 0.123 0.159
     fog_color 0.09 0.05 0.14
     fog_density 0.00032
     sky "textures/skies/extragalactic_nebulae"
@@ -375,7 +375,348 @@ theme "void_platforms" {
     }
   }
 
+  variant "ink" {
+    display_name "Alabaster and Ink"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.103
+    }
+    dirt_bias 0.1
+    wear_bias 0.2
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.12
+    sun_color 1.037 1 0.946
+    sun_direction 0.52 -0.3 0.8
+    ambient_color 0.204 0.216 0.238
+    fog_color 0.18 0.22 0.28
+    fog_density 0.00018
+    sky "textures/skies/heaven"
+    paint "sunward" {
+      wall 0.05 0.051 0.055
+      dado 0.018 0.018 0.02
+      frame 0.6 0.59 0.57
+      metal 0.5 0.5 0.51
+      accent 0.6 0.59 0.56
+      light 1 1 1.02
+      floor 0.34 0.335 0.325
+      tile 0.04 0.04 0.043
+    }
+    paint "tidal" {
+      wall 0.36 0.355 0.345
+      dado 0.05 0.05 0.052
+      frame 0.62 0.61 0.59
+      metal 0.4 0.4 0.41
+      accent 0.46 0.03 0.02
+      light 1 1 1
+      floor 0.2 0.198 0.195
+      tile 0.09 0.09 0.092
+    }
+    paint "violet" {
+      wall 0.66 0.65 0.63
+      dado 0.03 0.03 0.032
+      frame 0.56 0.55 0.53
+      metal 0.4 0.4 0.41
+      accent 0.5 0.02 0.015
+      light 1 1 1
+      floor 0.44 0.43 0.415
+      tile 0.03 0.03 0.033
+    }
+  }
+
+  variant "synthwave" {
+    display_name "Magenta and Teal"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.103
+    }
+    dirt_bias 0.1
+    wear_bias 0.2
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.12
+    sun_color 1.037 1 0.946
+    sun_direction 0.52 -0.3 0.8
+    ambient_color 0.204 0.216 0.238
+    fog_color 0.18 0.22 0.28
+    fog_density 0.00018
+    sky "textures/skies/heaven"
+    paint "sunward" {
+      wall 0.035 0.13 0.16
+      dado 0.016 0.024 0.034
+      frame 0.12 0.15 0.19
+      metal 0.2 0.3 0.36
+      accent 0.03 0.72 0.72
+      light 0.72 1.05 1.2
+      floor 0.045 0.055 0.07
+      tile 0.03 0.08 0.095
+    }
+    paint "tidal" {
+      wall 0.22 0.07 0.1
+      dado 0.03 0.02 0.034
+      frame 0.14 0.1 0.16
+      metal 0.36 0.24 0.24
+      accent 0.95 0.42 0.05
+      light 1.12 0.86 0.8
+      floor 0.07 0.05 0.068
+      tile 0.1 0.045 0.055
+    }
+    paint "violet" {
+      wall 0.1 0.045 0.15
+      dado 0.02 0.018 0.04
+      frame 0.16 0.1 0.2
+      metal 0.3 0.2 0.36
+      accent 0.9 0.05 0.45
+      light 1.15 0.7 1.15
+      floor 0.05 0.04 0.07
+      tile 0.09 0.035 0.09
+    }
+  }
+
+  variant "signal" {
+    display_name "Signal Orange"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.103
+    }
+    dirt_bias 0.1
+    wear_bias 0.2
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.12
+    sun_color 1.037 1 0.946
+    sun_direction 0.52 -0.3 0.8
+    ambient_color 0.204 0.216 0.238
+    fog_color 0.18 0.22 0.28
+    fog_density 0.00018
+    sky "textures/skies/heaven"
+    paint "sunward" {
+      wall 0.55 0.56 0.54
+      dado 0.06 0.066 0.075
+      frame 0.14 0.145 0.155
+      metal 0.42 0.44 0.46
+      accent 0.78 0.5 0.02
+      light 0.98 1 1.02
+      floor 0.14 0.145 0.15
+      tile 0.2 0.2 0.195
+    }
+    paint "tidal" {
+      wall 0.2 0.225 0.25
+      dado 0.03 0.07 0.16
+      frame 0.5 0.51 0.52
+      metal 0.42 0.44 0.46
+      accent 0.03 0.26 0.62
+      light 0.88 0.98 1.16
+      floor 0.1 0.108 0.12
+      tile 0.06 0.07 0.095
+    }
+    paint "violet" {
+      wall 0.6 0.61 0.61
+      dado 0.42 0.12 0.015
+      frame 0.11 0.12 0.135
+      metal 0.42 0.44 0.46
+      accent 0.8 0.24 0.015
+      light 0.97 1 1.05
+      floor 0.16 0.17 0.185
+      tile 0.09 0.097 0.11
+    }
+  }
+
+  variant "lagoon_sand" {
+    display_name "Lagoon and Sand"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.103
+    }
+    dirt_bias 0.1
+    wear_bias 0.2
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.12
+    sun_color 1.037 1 0.946
+    sun_direction 0.52 -0.3 0.8
+    ambient_color 0.204 0.216 0.238
+    fog_color 0.18 0.22 0.28
+    fog_density 0.00018
+    sky "textures/skies/heaven"
+    paint "sunward" {
+      wall 0.6 0.55 0.43
+      dado 0.03 0.15 0.18
+      frame 0.5 0.5 0.45
+      metal 0.5 0.3 0.1
+      accent 0.04 0.32 0.36
+      light 1 1.02 0.98
+      floor 0.36 0.34 0.28
+      tile 0.13 0.22 0.23
+    }
+    paint "tidal" {
+      wall 0.06 0.16 0.24
+      dado 0.02 0.036 0.056
+      frame 0.5 0.52 0.5
+      metal 0.42 0.3 0.16
+      accent 0.2 0.6 0.52
+      light 0.8 0.98 1.16
+      floor 0.14 0.16 0.18
+      tile 0.05 0.075 0.1
+    }
+    paint "violet" {
+      wall 0.16 0.42 0.42
+      dado 0.02 0.1 0.125
+      frame 0.6 0.58 0.5
+      metal 0.5 0.3 0.1
+      accent 0.66 0.3 0.1
+      light 0.94 1.03 1.04
+      floor 0.4 0.37 0.3
+      tile 0.1 0.2 0.21
+    }
+  }
+
+  variant "amethyst" {
+    display_name "Amethyst"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.103
+    }
+    dirt_bias 0.1
+    wear_bias 0.2
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.12
+    sun_color 1.037 1 0.946
+    sun_direction 0.52 -0.3 0.8
+    ambient_color 0.204 0.216 0.238
+    fog_color 0.18 0.22 0.28
+    fog_density 0.00018
+    sky "textures/skies/heaven"
+    paint "sunward" {
+      wall 0.5 0.46 0.51
+      dado 0.11 0.05 0.18
+      frame 0.36 0.33 0.38
+      metal 0.56 0.4 0.24
+      accent 0.3 0.07 0.46
+      light 1 0.96 1.06
+      floor 0.3 0.28 0.31
+      tile 0.11 0.07 0.15
+    }
+    paint "tidal" {
+      wall 0.09 0.09 0.17
+      dado 0.022 0.022 0.042
+      frame 0.42 0.4 0.46
+      metal 0.5 0.44 0.5
+      accent 0.08 0.5 0.52
+      light 0.86 0.92 1.2
+      floor 0.09 0.088 0.115
+      tile 0.055 0.05 0.08
+    }
+    paint "violet" {
+      wall 0.2 0.1 0.32
+      dado 0.04 0.024 0.068
+      frame 0.54 0.51 0.54
+      metal 0.62 0.4 0.18
+      accent 0.62 0.42 0.12
+      light 0.98 0.92 1.1
+      floor 0.28 0.26 0.29
+      tile 0.075 0.045 0.11
+    }
+  }
+
+  ground {
+    rock 0.095 0.088 0.145
+    soil 0.19 0.17 0.26
+    cover 0.45
+    grain 0.2
+  }
+
+  water {
+    body 0.03 0.04 0.15
+    clarity 1.2
+  }
+
+  district "violet" {
+    display_name "Violet Reach"
+    wall 0.118 0.118 0.136
+    dado 0.078 0.036 0.18
+    frame 0.34 0.34 0.385
+    metal 0.3 0.3 0.4
+    accent 0.36 0.14 0.85
+    light 0.8 0.85 1.3
+    bays 1
+    motif 0
+    paving Hex
+    floor 0.062 0.063 0.074
+    tile 0.092 0.092 0.108
+    soffit Panel
+  }
+
+  district "sunward" {
+    display_name "Sunward"
+    wall 0.46 0.4 0.36
+    dado 0.085 0.035 0.06
+    frame 0.1 0.086 0.104
+    metal 0.4 0.33 0.34
+    accent 0.9 0.36 0.1
+    light 1.011 0.909 0.769
+    bays 1.1
+    motif 1
+    paving Lozenge
+    floor 0.155 0.13 0.135
+    tile 0.1 0.082 0.092
+    soffit Panel
+  }
+
+  district "tidal" {
+    display_name "Tidal Reach"
+    wall 0.1 0.26 0.28
+    dado 0.018 0.045 0.06
+    frame 0.36 0.39 0.4
+    metal 0.28 0.34 0.38
+    accent 0.1 0.75 0.62
+    light 0.7 1.1 1.15
+    bays 0.9
+    motif 2
+    paving Octagon
+    floor 0.075 0.09 0.1
+    tile 0.045 0.058 0.066
+    soffit Panel
+  }
+
   kit {
+    rule "void_platforms_panels" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 174
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.68 0.47 1
+      reason "A cross-lapped screen of narrow beveled rails."
+    }
     rule "void_base_strip" {
       kind Sweep
       target WallFoot
@@ -564,6 +905,26 @@ theme "void_platforms" {
       light_intensity 0.9
       light_radius 200
       reason "Geometric glowing sigil accents platform alcoves and jump-pad flanks."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_module"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 196
+      height 42
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pressed ribs with inset light channels hold the platforms to one module."
     }
   }
 }

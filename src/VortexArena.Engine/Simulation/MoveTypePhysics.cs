@@ -98,12 +98,15 @@ public static class MoveTypePhysics
 
     // sv_gameplayfix_noairborncorpse: a corpse resting on a mover keeps resting (and falls when the
     // mover leaves) instead of immediately free-falling. Xonotic runs with this ON. Tracked per-entity
-    // (engine-side, off Entity) so a corpse "suspended in air" by a now-freed mover is handled like DP.
+    // so the physics world does not retain removed bodies or disconnected players.
     private const bool NoAirborneCorpse = true;
-    private static readonly HashSet<Entity> _suspendedInAir = new();
+
+    private const float CorpseFriction = 0.62f; // as that of a ragdoll's trunk
 
     public static void PhysicsToss(PhysicsContext ctx, Entity ent)
     {
+        if (ent.MoveType == MoveType.Toss && (ent.RagdollBody != null || ent.LiveKnown) && ctx.MoveCorpse?.Invoke(ent) == true)
+            return;
         // if onground, do nothing (unless moving upward off the ground, or the mover slid out from under)
         if ((ent.Flags & EntFlags.OnGround) != 0)
         {
@@ -118,7 +121,7 @@ public static class MoveTypePhysics
                 // groundentity is world (never moves) → trust FL_ONGROUND and stay put.
                 return;
             }
-            else if (_suspendedInAir.Contains(ent) && ground.IsFreed)
+            else if (ent.TossSuspended && ground.IsFreed)
             {
                 // the mover we rested on was freed: drop to world ground (suspended), keep resting.
                 ent.GroundEntity = null;
@@ -131,7 +134,7 @@ public static class MoveTypePhysics
             }
             // otherwise: the mover moved away — fall through and re-simulate (we'll free-fall).
         }
-        _suspendedInAir.Remove(ent);
+        ent.TossSuspended = false;
 
         CheckVelocity(ent);
 
@@ -150,6 +153,8 @@ public static class MoveTypePhysics
         // angular
         ent.Angles += ent.AVelocity * ctx.FrameTime;
 
+        // Dead players keep the speed they had and slide to a stop. Everything else stops dead where it lands.
+        bool slides = ent.IsCorpse && ent.MoveType == MoveType.Toss, slowed = false;
         float moveTime = ctx.FrameTime;
         for (int bump = 0; bump < FlyMove.MaxClipPlanes && moveTime > 0f; bump++)
         {
@@ -223,6 +228,17 @@ public static class MoveTypePhysics
                 default: // Toss / Fly / FlyMissile / FlyWorldOnly
                 {
                     ent.Velocity = Clip.ClipVelocity(ent.Velocity, trace.PlaneNormal, 1f);
+                    if (slides && trace.PlaneNormal.Z > FloorNormalZ)
+                    {
+                        float speed = ent.Velocity.Length();
+                        if (!slowed) ent.Velocity *= MathF.Max(0f, 1f - CorpseFriction * ctx.EntGravity(ent) / MathF.Max(speed, 1f));
+                        slowed = true;
+                        if (ent.Velocity.LengthSquared() > 20f * 20f)
+                        {
+                            ent.Flags &= ~EntFlags.OnGround;
+                            break;
+                        }
+                    }
                     if (trace.PlaneNormal.Z > FloorNormalZ)
                     {
                         ent.Flags |= EntFlags.OnGround;
@@ -230,8 +246,7 @@ public static class MoveTypePhysics
                         // toss.qc:130-131: only a brush-model (SOLID_BSP) resting ground counts as
                         // "suspended in air" — so that freeing the mover later drops the corpse. A null
                         // trace.Ent is the world brush (also SOLID_BSP in DP).
-                        if (trace.Ent == null || trace.Ent.Solid == Solid.Bsp)
-                            _suspendedInAir.Add(ent);
+                        ent.TossSuspended = trace.Ent == null || trace.Ent.Solid == Solid.Bsp;
                         ent.Velocity = Vector3.Zero;
                         ent.AVelocity = Vector3.Zero;
                         moveTime = 0f;

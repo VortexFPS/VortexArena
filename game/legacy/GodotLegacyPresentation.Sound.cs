@@ -239,7 +239,7 @@ public sealed partial class GodotLegacyPresentation
     // The whole sample through a playback of its own, at the mixer's rate: what the mixer would have been given.
     private static AudioStreamWav? DecodeToPcm(AudioStreamOggVorbis source, float mixRate, double length)
     {
-        AudioStreamPlayback? playback = source.InstantiatePlayback();
+        using AudioStreamPlayback? playback = source.InstantiatePlayback();
         if (playback is null) return null;
         int expected = (int)Math.Ceiling(length * mixRate) + 64, limit = (int)(MaxDecodedSeconds * mixRate) + 4096;
         List<Vector2[]> blocks = new();
@@ -413,10 +413,14 @@ public sealed partial class GodotLegacyPresentation
             QcVector origin = host.Vm.FieldVector(edict, host.Fields.Origin);
             return Finite(origin) ? G(origin) : null;
         }
-        if (_state?.NetworkEntities is { } table && owner > 0 && owner < table.Count)
+        if (_state is { NetworkEntities: { } table } state && owner > 0 && owner < table.Count)
         {
             ref readonly EntityState entity = ref table.Current(owner);
-            if (entity.IsActive && Finite(entity.Origin)) return G(entity.Origin);
+            if (entity.IsActive)
+            {
+                state.GetNetworkEntityPose(owner, out System.Numerics.Vector3 interpOrigin, out _);
+                if (Finite(interpOrigin)) return G(interpOrigin);
+            }
         }
         // "else if (cl.csqc_server2csqcentitynumber[ch->entnum])": a server entity the program draws itself
         // (every player in Xonotic) is followed through the program's entity for it.

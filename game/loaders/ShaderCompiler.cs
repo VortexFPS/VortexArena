@@ -40,17 +40,65 @@ public static class ShaderCompiler
     // per-use (they carry the per-material textures/params). This is the same program/parameter split DP's
     // shader system and Godot's Shader-vs-ShaderMaterial design both intend. Lock-guarded: material resolution
     // also runs on the menu-warm/streamer worker lanes.
-    private static readonly System.Collections.Generic.Dictionary<string, Shader> _sharedShadersByCode = new();
-    private static readonly object _sharedShaderGate = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Shader>> _sharedShadersByCode = new();
+    // Cached "does this Shader declare morph_amount?" flags so ModelAnimator.AllSurfacesGpuEligible()
+    // never calls Shader.Code (a synchronous RenderingServer render-thread readback) per MD3 model.
+    private sealed class BoxedMorphFlag { public readonly bool Value; public BoxedMorphFlag(bool v) => Value = v; }
+    private static readonly BoxedMorphFlag MorphYes = new(true);
+    private static readonly BoxedMorphFlag MorphNo = new(false);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Shader, BoxedMorphFlag> _morphFlagCache = new();
 
-    /// <summary>One <see cref="Shader"/> per distinct generated source — see the field note above.</summary>
+    /// <summary>True when <paramref name="shader"/> declares the GPU MD3 <c>morph_amount</c> uniform,
+    /// without invoking <c>Shader.Code</c> on the render thread for any known shared shader.</summary>
+    internal static bool HasMorphAmount(Shader shader)
+    {
+        if (ReferenceEquals(shader, PlayerSkinShader.Shader) || ReferenceEquals(shader, Md3MorphShader.Shader))
+            return true;
+        if (_morphFlagCache.TryGetValue(shader, out BoxedMorphFlag? flag))
+            return flag.Value;
+        bool has = shader.Code is string code && code.Contains("morph_amount", StringComparison.Ordinal);
+        _morphFlagCache.AddOrUpdate(shader, has ? MorphYes : MorphNo);
+        return has;
+    }
+
+    internal static int SharedShaderCount => _sharedShadersByCode.Count;
+
+    internal static void ApplyUniformParams(IReadOnlyList<ShaderUniformParam> uniforms, Action<StringName, Variant> setParam)
+    {
+        for (int i = 0; i < uniforms.Count; i++)
+            ApplyUniformParam(uniforms[i], setParam);
+    }
+
+    internal static void ApplyUniformParam(in ShaderUniformParam p, Action<StringName, Variant> setParam)
+    {
+        Variant v = p.Components switch
+        {
+            1 => p.X,
+            2 => new Vector2(p.X, p.Y),
+            3 => new Vector3(p.X, p.Y, p.Z),
+            _ => new Vector4(p.X, p.Y, p.Z, p.W),
+        };
+        setParam(p.Name, v);
+    }
+
+    /// <summary>One <see cref="Shader"/> per distinct generated source — see the field note above.
+    /// Uses per-code <see cref="Lazy{T}"/> single-flight so parallel workers never compile identical shader
+    /// source concurrently while distinct shaders still build without global lock serialization.</summary>
     internal static Shader SharedShader(string code)
     {
-        lock (_sharedShaderGate)
+        while (true)
         {
-            if (!_sharedShadersByCode.TryGetValue(code, out Shader? s) || !GodotObject.IsInstanceValid(s))
-                _sharedShadersByCode[code] = s = new Shader { Code = code };
-            return s;
+            Lazy<Shader> entry = _sharedShadersByCode.GetOrAdd(code, static src => new Lazy<Shader>(() =>
+            {
+                var created = new Shader { Code = src };
+                _morphFlagCache.AddOrUpdate(created, src.Contains("morph_amount", StringComparison.Ordinal) ? MorphYes : MorphNo);
+                return created;
+            }, System.Threading.LazyThreadSafetyMode.ExecutionAndPublication));
+
+            Shader shader = entry.Value;
+            if (GodotObject.IsInstanceValid(shader))
+                return shader;
+            _sharedShadersByCode.TryRemove(new KeyValuePair<string, Lazy<Shader>>(code, entry));
         }
     }
 
@@ -194,18 +242,26 @@ public static class ShaderCompiler
         if (albedo == null)
             return null;
 
-        string code = AutospriteShaderGen.Generate(def, stage, axial.Value);
+        (string code, List<ShaderUniformParam> uniforms) = AutospriteShaderGen.GenerateParameterized(def, stage, axial.Value);
         var mat = new ShaderMaterial
         {
             Shader = SharedShader(code),
             ResourceName = def.Name + "/autosprite",
         };
-        mat.SetShaderParameter("albedo_tex", albedo);
+        var paramLog = new List<(StringName Name, Variant Value)>(2 + uniforms.Count);
+        void SetParam(StringName name, Variant val)
+        {
+            mat.SetShaderParameter(name, val);
+            paramLog.Add((name, val));
+        }
+        SetParam("albedo_tex", albedo);
+        ApplyUniformParams(uniforms, SetParam);
 
         // The fullbright companion (laser.tga -> laser_glow.tga, shipped next to every bolt texture).
         // Missing companion -> 1×1 black: the EMISSION term contributes nothing.
         Texture2D? glow = ctx.LoadTexture(AssetPaths.StripImageExtension(albedoName) + "_glow");
-        mat.SetShaderParameter("glow_tex", glow ?? ctx.BlackTexture());
+        SetParam("glow_tex", glow ?? ctx.BlackTexture());
+        AssetSystem.RecordShaderParams(mat, paramLog.ToArray());
         return mat;
     }
 
@@ -547,7 +603,8 @@ public static class ShaderCompiler
     private static string GenerateStageShader(ShaderDef def, ShaderStage stage, bool isBasePass)
     {
         var sb = new StringBuilder(1024);
-        sb.Append("// VortexArena animated Q3 stage shader for '").Append(Sanitize(def.Name)).Append("'. Generated in C#.\n");
+        // Omit def.Name so SharedShader(code) deduplicates identical animated Q3 stage shaders across materials.
+        sb.Append("// VortexArena animated Q3 stage shader. Generated in C#.\n");
         sb.Append("shader_type spatial;\n");
 
         // render_mode: cull + blend + (unshaded for additive/colored passes so blending reads true).

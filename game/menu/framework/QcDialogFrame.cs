@@ -100,6 +100,7 @@ public partial class QcDialogFrame : Control
     // A dialog's title can change while it is open (the screenshot viewer names the picture it shows).
     public override void _Process(double delta)
     {
+        if (!IsVisibleInTree()) return;
         string title = _dialog.QcTitle;
         if (_title.Text != title) _title.Text = title;
     }

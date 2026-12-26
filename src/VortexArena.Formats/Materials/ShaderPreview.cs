@@ -39,6 +39,12 @@ public static class ShaderPreview
         if (def.Raw.TryGetValue(EditorImageKey, out string? qer) && !string.IsNullOrWhiteSpace(qer))
             return AssetPaths.StripImageExtension(qer.Trim());
 
+        return DiffuseName(materialName, def);
+    }
+
+    internal static string DiffuseName(string materialName, ShaderDef? def)
+    {
+        if (def is null) return AssetPaths.StripImageExtension(materialName);
         // No editor image: fall back to the diffuse, chosen exactly as the world's own resolver chooses it
         // (AssetSystem.ResolveLightmapDiffuse). Any divergence here would mean the browser showed one picture
         // and the wall showed another, which is worse than showing nothing.

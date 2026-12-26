@@ -19,7 +19,7 @@ public enum NetEntityKind : byte
     Nameplate = 7,   // ent_cs lightweight: position+team+health only (radar/nameplate, no model)
     NadeOrb = 8,     // a nade_orb effect entity (heal/ammo/entrap/veil orb — model + color-flash containment field)
     Body = 9,        // CopyBody clone (frozen player pose, no nameplate or carried weapon)
-    BrushCollider = 10, // a solid inline BSP pose consumed by client presentation traces
+    BrushCollider = 10, // inline BSP pose for presentation and, unless NonSolidBrush, client traces
 }
 
 /// <summary>
@@ -46,6 +46,9 @@ public enum NetEntityFlags : ushort
     // here so the client can re-derive MF_ROCKET per player (ComposeForcedAppearance) instead of networking MF_*.
     UsingJetpack = 1 << 8,
     SpawnParity = 1 << 9, // persistent across the life, including when the first spawn snapshot is lost
+    NonSolidBrush = 1 << 10, // visual-only inline model, e.g. a rotating healpod ring
+    RadarHidden = 1 << 11, // model visible, but the recipient lacks private ent_cs data
+    NoSimpleItem = 1 << 12, // QC !ITS_ALLOWSI: the server forbids drawing this item as a flat icon (sv_simple_items 0)
 }
 
 /// <summary>
@@ -168,6 +171,16 @@ public enum EntityField : uint
     // ignored their 0.5 / 0.6, and misc_gamemodel "scale"/"modelscale" props drew unscaled (playtest-bugs #80,
     // #4). Wire 0 = the default scale 1 (DP's 16), so an unscaled entity leaves the bit clear.
     Scale = 1 << 28,
+
+    // [lean] The playermodel lean offset (the recovered mirceakitsune/lean_players branch — PlayerLean.cs):
+    // a makevectors-space angle triple the client composes onto the body render basis (PlayerSkeleton). Kept
+    // SEPARATE from Angles because the port's player Angles drive the weapon fire direction (W_SetupShot) —
+    // contaminating them with lean would tilt aim. Zero (no lean) keeps the bit clear, so a stationary/
+    // disabled player costs nothing on the wire. Bit 29, verified free.
+    Lean = 1 << 29,
+
+    // The body of a dead player as the server simulates it: a blob that only the client's ragdoll code looks into.
+    Ragdoll = 1 << 30,
 }
 
 /// <summary>
@@ -183,6 +196,29 @@ public struct NetEntityState
     /// <summary>Network entity id (QC <c>entnum</c>) — the dictionary key; written at the snapshot level, not in the delta.</summary>
     public int EntNum;
 
+    public readonly bool IsRadarContact => Kind is NetEntityKind.Player or NetEntityKind.Nameplate
+        && (Flags & NetEntityFlags.RadarHidden) == 0;
+
+    // ent_cs is independent of world-model culling. Outside the potentially visible set
+    // send just the permitted pose, never a full player or an enemy location.
+    public bool ApplyPlayerVisibility(bool modelVisible, bool privateData)
+    {
+        if (!privateData)
+        {
+            Flags |= NetEntityFlags.RadarHidden;
+            Health = Armor = 0;
+            return modelVisible;
+        }
+        if (!modelVisible)
+            this = new NetEntityState
+            {
+                EntNum = EntNum, Kind = NetEntityKind.Nameplate, Origin = Origin, Angles = Angles,
+                Colormap = Colormap, Health = Health, Armor = Armor,
+                Flags = Flags & (NetEntityFlags.Dead | NetEntityFlags.Teleported),
+            };
+        return true;
+    }
+
     public NetEntityKind Kind;
     public int ModelIndex;
     public int Frame;
@@ -190,6 +226,10 @@ public struct NetEntityState
     public Vector3 Origin;
     public Vector3 Angles;
     public Vector3 Velocity;
+
+    /// <summary>[lean] The playermodel lean offset (PlayerLean.Step output; Zero = no lean) — a render-only
+    /// angle transform the client composes onto the body basis. See <see cref="EntityField.Lean"/>.</summary>
+    public Vector3 Lean;
     public int Effects;          // EF_* render flags bitfield
     public int Colormap;         // player colors (top/bottom) or team tint
     public int Colors;           // [r15 #43] packed 16*shirt+pants clientcolors (0 = colorless, bit stays clear)
@@ -271,10 +311,10 @@ public struct NetEntityState
     /// </summary>
     public byte[]? StatusEffects;
 
-    // [W14a-anim] QC csqcmodel upper-body action overlay (the animdecide getupperanim result). RESERVED this wave —
-    // the server producer (LI1) lands later; defaults (UpperAction 0 = idle) keep the EntityField.AnimAction bit clear.
-    /// <summary>QC animdecide upper-body action id (0 = idle/no-overlay; SHOOT/MELEE/PAIN1/PAIN2/DRAW/TAUNT/DEAD).
-    /// The client plays this as a torso overlay on top of the velocity-derived legs (LI3).</summary>
+    /// <summary>A dead player's body (<see cref="EntityField.Ragdoll"/>), or null. Never written into once it is here.</summary>
+    public byte[]? Ragdoll;
+
+    /// <summary>Latched player action. Clients expire it using their displayed model's clip length.</summary>
     public byte UpperAction;
     /// <summary>QC the action's start time (server time the upper-body action began) — a raw float, the same
     /// client-observed-time intended divergence as the csqcmodel death_time channel; the client derives the action's
@@ -436,6 +476,14 @@ public struct NetEntityState
         // [W-vehicleview] per-player vehicle HUD view-state — re-send when ANY field differs. None (VehKind 0 =
         // on-foot/observing) keeps the bit clear so a non-pilot costs nothing.
         if (!baseline.VehicleView.Equals(current.VehicleView)) m |= EntityField.VehicleView;
+        // The server's exponential decay keeps changing after the wire value has
+        // settled. Compare at the actual wire precision so the tail costs no bytes.
+        if (baseline.Lean != current.Lean
+            && (Quantize.EncodeAngle8(baseline.Lean.X) != Quantize.EncodeAngle8(current.Lean.X)
+                || Quantize.EncodeAngle8(baseline.Lean.Y) != Quantize.EncodeAngle8(current.Lean.Y)
+                || Quantize.EncodeAngle8(baseline.Lean.Z) != Quantize.EncodeAngle8(current.Lean.Z)))
+            m |= EntityField.Lean;
+        if (!ReferenceEquals(baseline.Ragdoll, current.Ragdoll) && !StatusBlobEqual(baseline.Ragdoll, current.Ragdoll)) m |= EntityField.Ragdoll;
         return m;
     }
 
@@ -458,7 +506,7 @@ public struct NetEntityState
 /// the changed fields; <see cref="ReadDelta"/> applies them on top of the baseline. A spawn is just a delta
 /// against <see cref="NetEntityState.Empty"/>; an idle entity is a single zero mask. The append-only tail beyond
 /// the original 16-bit set is, in wire order: StatusEffects(16), Alpha(17), AnimAction(18), Wepent(19),
-/// WepentView(20), TurretHead(21), ObjState(22), NadeOrbState(23), VehicleView(24) — every new field MUST be
+/// WepentView(20), TurretHead(21), ObjState(22), NadeOrbState(23), VehicleView(24), Lean(29), Ragdoll(30) — every new field MUST be
 /// appended AFTER the existing blocks in both WriteDelta and ReadDelta or every later field desyncs. (The
 /// NadeDarknessTime/NadeBonus/NadeBonusType/NadeBonusScore nade owner-stats are appended INSIDE the Feedback(14)
 /// block after ReviveProgress, in lockstep on both sides.)
@@ -573,8 +621,17 @@ public static class EntityStateCodec
             w.WriteFloat(current.OrbExpire);
             w.WriteUShort(current.OrbRadius);
         }
-        // [W-vehicleview] per-player vehicle HUD view-state — the FINAL block (fixed 11-byte VehicleViewCodec layout).
+        // [W-vehicleview] per-player vehicle HUD view-state (fixed 11-byte VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) VehicleViewCodec.Write(w, current.VehicleView);
+        // [lean] playermodel lean offset, appended after VehicleView (8i angles, 3 bytes).
+        if ((mask & EntityField.Lean) != 0) w.WriteAngles(current.Lean, NetPrecision.Low);
+        // A dead player's body: the FINAL block. No length means there is none (any more).
+        if ((mask & EntityField.Ragdoll) != 0)
+        {
+            byte[] body = current.Ragdoll ?? System.Array.Empty<byte>();
+            w.WriteByte((byte)body.Length);
+            if (body.Length > 0) w.WriteBytes(body);
+        }
         return mask;
     }
 
@@ -668,8 +725,16 @@ public static class EntityStateCodec
             s.OrbExpire = r.ReadFloat();
             s.OrbRadius = r.ReadUShort();
         }
-        // [W-vehicleview] per-player vehicle HUD view-state — the FINAL block (SAME fixed VehicleViewCodec layout).
+        // [W-vehicleview] per-player vehicle HUD view-state (SAME fixed VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) s.VehicleView = VehicleViewCodec.Read(ref r);
+        // [lean] playermodel lean offset, SAME order as WriteDelta (8i angles).
+        if ((mask & EntityField.Lean) != 0) s.Lean = r.ReadAngles(NetPrecision.Low);
+        // A dead player's body: the FINAL block, SAME order as WriteDelta.
+        if ((mask & EntityField.Ragdoll) != 0)
+        {
+            int n = r.ReadByte();
+            s.Ragdoll = n > 0 ? r.ReadBytes(n).ToArray() : null;
+        }
         return s;
     }
 }

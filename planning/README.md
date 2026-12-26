@@ -1,16 +1,16 @@
 # Vortex Arena — planning
 
 **Vortex Arena** is a fork of **Xonotic**, ported from QuakeC-on-DarkPlaces to **C#-on-Godot 4**.
-(`XonoticGodot` remains the internal solution/namespace codename from the port's origins.)
 
 This folder is the **architecture & decision archive** — the durable design context behind the project:
-the target architecture, the ADRs, the subsystem specs, and the working process. Start with
-[`ARCHITECTURE.md`](ARCHITECTURE.md) for the system overview.
+the target architecture, the ADRs, the subsystem specs, postmortems, and parity audits. Start with
+[`ARCHITECTURE.md`](ARCHITECTURE.md) for the system overview, or [`../docs/README.md`](../docs/README.md)
+for day-to-day player, developer, and server operator guides.
 
-> **Task tracking lives alongside these docs.** Active work is managed in
-> [`TODO.md`](TODO.md) (the single source of truth), with [`FIXME.md`](FIXME.md) for bugs and
-> [`WISHLIST.md`](WISHLIST.md) for shelved ideas; the high-level state is summarized in
-> [`../README.md`](../README.md). The rest of this folder is for *why* and *how it's designed*.
+> **Product roadmap vs. internal trackers.** Public release milestones (**Alpha**, **Beta**, **1.0**)
+> live in [`../ROADMAP.md`](../ROADMAP.md) (generated from [`../docs/roadmap.yaml`](../docs/roadmap.yaml)).
+> Granular internal port tasks remain in [`TODO.md`](TODO.md), [`FIXME.md`](FIXME.md), and
+> [`WISHLIST.md`](WISHLIST.md). The rest of this folder is for *why* and *how it's designed*.
 
 ## How to navigate
 
@@ -25,7 +25,7 @@ the target architecture, the ADRs, the subsystem specs, and the working process.
 | [`decisions/`](decisions/) | **Architecture Decision Records (ADRs)** — the important, hard-to-reverse decisions, one per file. |
 | [`specs/`](specs/) | Deep technical specs for each major subsystem (engine facade, assets, networking, determinism, entity model, modding). |
 | [`process/`](process/) | How we work: coding standards for the port, testing strategy, track ownership. |
-| [`legacy/`](legacy/) | **Superseded task-management docs** — the original phased `todo/`, the `REMAINING-WORK.md` gap list, and per-wave recon/review notes. Kept for historical reference; **not** used to manage active work. |
+| [`legacy/`](legacy/) | **Archived docs & superseded trackers** — original phased `todo/`, `REMAINING-WORK.md`, per-wave notes, and completed July 2026 migration guides (`REBRANDING.md`, `BRANCH-MIGRATION.md`). Kept for historical reference. |
 
 ## The one-paragraph plan
 

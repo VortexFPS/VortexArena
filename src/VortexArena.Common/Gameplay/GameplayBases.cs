@@ -411,6 +411,14 @@ public abstract partial class GameType : IRegistered
     public virtual void OnInit() { }
 
     /// <summary>
+    /// Called when a match in this gametype starts, after the previous gametype was torn down and before the
+    /// map's entities spawn: the place for a gametype from a server mod to subscribe its hooks (undo that in
+    /// <see cref="Deactivate"/>). The built-in modes do not use this; the server activates each of them itself.
+    /// Do not subscribe in <see cref="OnInit"/>, which runs before the teardown of all gametypes.
+    /// </summary>
+    public virtual void OnActivate() { }
+
+    /// <summary>
     /// Tear down every hook this gametype subscribed to the global chains (<see cref="MutatorHooks"/>,
     /// <c>Combat.Death</c>, etc.) when it activated — the symmetric counterpart to each gametype's
     /// <c>Activate()</c>, mirroring <see cref="MutatorActivation.DeactivateAll"/> for mutators. The base is a

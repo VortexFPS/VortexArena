@@ -272,7 +272,7 @@ public sealed class Machinegun : Weapon
         // Crouch reduces spread (QC: IS_DUCKED && IS_ONGROUND -> spread_accuracy *= spread_crouchmod).
         spread *= CrouchSpreadMod(actor);
 
-        FireOne(actor, shot, Cvars.SustainedDamage * heat, spread, Cvars.SustainedForce);
+        FireOne(actor, slot, shot, Cvars.SustainedDamage * heat, spread, Cvars.SustainedForce);
 
         st.MachinegunSpreadAccumulation = spreadAccum + Cvars.SpreadAdd;
         ++st.MiscBulletCounter;
@@ -298,7 +298,7 @@ public sealed class Machinegun : Weapon
 
         // burst_spread, reduced when crouched+grounded (QC spread_crouchmod).
         float spread = Cvars.BurstSpread * CrouchSpreadMod(actor);
-        FireOne(actor, shot, Cvars.SustainedDamage * heat, spread, Cvars.SustainedForce);
+        FireOne(actor, slot, shot, Cvars.SustainedDamage * heat, spread, Cvars.SustainedForce, burst: true);
 
         st.MachinegunSpreadAccumulation += Cvars.SpreadAdd;
 
@@ -348,7 +348,7 @@ public sealed class Machinegun : Weapon
         // QC W_MachineGun_Attack applies spread_crouchmod to the first/sustained spread when ducked+grounded.
         // The mode-0 secondary "snipe" ORs HITTYPE_SECONDARY into the bullet deathtype (QC wr_think:
         // thiswep.m_id | HITTYPE_SECONDARY) so the kill reads MURDER_SNIPE; primary stays the plain tag.
-        FireOne(actor, shot, damage, spread * CrouchSpreadMod(actor), force, secondary: secondary);
+        FireOne(actor, slot, shot, damage, spread * CrouchSpreadMod(actor), force, secondary: secondary);
         DecreaseAmmo(actor, slot, ammo); // QC W_DecreaseAmmo (clip-aware; resource pool at stock reload_ammo=0)
 
         // QC W_MachineGun_Attack (machinegun.qc:68): every mode-0 round re-parks ATTACK_FINISHED at
@@ -387,7 +387,8 @@ public sealed class Machinegun : Weapon
     }
 
     // fireBullet_falloff with the machinegun's solid penetration + force.
-    private void FireOne(Entity actor, ShotInfo shot, float damage, float spread, float force, bool secondary = false)
+    private void FireOne(Entity actor, WeaponSlot slot, ShotInfo shot, float damage, float spread, float force,
+        bool secondary = false, bool burst = false)
     {
         // mode-0 secondary snipe carries HITTYPE_SECONDARY (QC m_id | HITTYPE_SECONDARY) so the obituary reads
         // MURDER_SNIPE; the int deathType path can't pack the bit, so override the deathtag for that one path.
@@ -408,7 +409,7 @@ public sealed class Machinegun : Weapon
         bool silent = (impTr.DpHitQ3SurfaceFlags & WeaponFiring.Q3SurfaceFlagSky) != 0 || impTr.Fraction >= 1f;
         WeaponFiring.BulletImpactFx(actor, impTr.EndPos, backoff, "MACHINEGUN_IMPACT", silent);
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/uzi_fire.wav");
-        EffectEmitter.Emit("MACHINEGUN_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot, secondary || burst ? FireMode.Secondary : FireMode.Primary);
 
         // QC casing code (machinegun.qc:108-112/205-209/250-254): eject a brass bullet casing per shot when
         // g_casings >= 2 (the seam gates that internally and computes the QC view-frame eject velocity).

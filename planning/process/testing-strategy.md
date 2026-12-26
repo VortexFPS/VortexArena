@@ -3,9 +3,9 @@
 Testing is how we make the fidelity contract real and how we keep a 200k-LOC port honest. Layered from fast/cheap
 to slow/holistic.
 
-## 1. Unit tests (`XonoticGodot.Tests`) — fast, run on every commit
+## 1. Unit tests (`VortexArena.Tests`) — fast, run on every commit
 
-- **Gameplay logic** is unit-testable because `XonoticGodot.Common` has no Godot dependency
+- **Gameplay logic** is unit-testable because `VortexArena.Common` has no Godot dependency
   ([ADR-0008](../decisions/ADR-0008-solution-structure.md)): construct entities, run think/touch, assert state.
 - **Framework**: registry enrollment/order/hash, hook dispatch order (First/Last/Any), net serializer
   round-trips (`Serialize`→`Deserialize` identity) with quantization tolerance.
@@ -60,5 +60,5 @@ to slow/holistic.
 ## CI gating
 
 - PRs run layers 1–6 (the fast/deterministic ones). Layers 7–8 run on nightly / pre-milestone.
-- Coverage targets matter most on `XonoticGodot.Common.Physics`, the facade trace/collision, and the net serializers.
+- Coverage targets matter most on `VortexArena.Common.Physics`, the facade trace/collision, and the net serializers.
 - The **no-Godot-reference rule on `Common`** is a build-time check.

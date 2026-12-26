@@ -3,7 +3,7 @@
 **Status:** PLANNED 2026-07-12 · **Repo:** `VortexArena/Conductor` (new, GitHub) ·
 **Related:** `planning/dedicated-server-v2-plan.md` DS-7 (game-side announce),
 `planning/launcher-host-agent-plan.md` A6 (agent link), ADR-0012 (server topology),
-`docs/REBRANDING.md` (own master servers are a rebrand deliverable; the legacy "DarkPlaces" protocol naming
+`planning/legacy/REBRANDING.md` (own master servers are a rebrand deliverable; the legacy "DarkPlaces" protocol naming
 stays frozen in code comments where it describes the wire format we inherit).
 
 Conductor is ONE deployable service with two distinct roles, sharing an account/auth layer:

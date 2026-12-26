@@ -1,7 +1,29 @@
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 
 namespace VortexArena.Formats.Materials;
+
+/// <summary>
+/// A float/vector uniform value emitted by the parameterized shader generators so shaders that differ only
+/// in numeric <c>tcMod</c>/<c>animMap</c>/<c>deformVertexes</c>/<c>rgbGen</c> constants share one compiled
+/// <c>Shader</c> program and one Vulkan PSO instead of compiling a separate pipeline per material.
+/// </summary>
+public readonly record struct ShaderUniformParam(
+    string Name,
+    int Components,
+    float X,
+    float Y = 0f,
+    float Z = 0f,
+    float W = 0f)
+{
+    public static ShaderUniformParam Float(string name, float x) => new(name, 1, Sanitize(x));
+    public static ShaderUniformParam Vec2(string name, float x, float y) => new(name, 2, Sanitize(x), Sanitize(y));
+    public static ShaderUniformParam Vec3(string name, float x, float y, float z) => new(name, 3, Sanitize(x), Sanitize(y), Sanitize(z));
+    public static ShaderUniformParam Vec4(string name, float x, float y, float z, float w) => new(name, 4, Sanitize(x), Sanitize(y), Sanitize(z), Sanitize(w));
+
+    private static float Sanitize(float v) => (float.IsNaN(v) || float.IsInfinity(v)) ? 0f : v;
+}
 
 /// <summary>
 /// Shared GDShader (GLSL) source emitters for Quake 3 stage directives — the <c>tcMod</c> stack,
@@ -174,5 +196,163 @@ public static class Q3StageGlsl
         if (float.IsNaN(v) || float.IsInfinity(v))
             v = 0f;
         return v.ToString("0.0######", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Parameterized variant of <see cref="EmitTcMod"/>: emits identical UV math driven by shader uniforms
+    /// appended to <paramref name="decls"/> and <paramref name="uniforms"/> so materials with different
+    /// scroll/scale/rotate/turb/page/stretch speeds share a single compiled <c>Shader</c> and Vulkan PSO.
+    /// </summary>
+    public static void EmitTcModParameterized(
+        StringBuilder decls,
+        StringBuilder body,
+        TcMod m,
+        string prefix,
+        ref int idx,
+        List<ShaderUniformParam> uniforms,
+        string timeVar = "TIME")
+    {
+        switch (m.Type)
+        {
+            case TcModType.Scroll:
+            {
+                string u = $"{prefix}_{idx++}";
+                decls.Append("uniform vec2 ").Append(u).Append(";\n");
+                uniforms.Add(ShaderUniformParam.Vec2(u, m.P(0), m.P(1)));
+                body.Append("    uv += ").Append(u).Append(" * ").Append(timeVar).Append(";\n");
+                break;
+            }
+            case TcModType.Scale:
+            {
+                string u = $"{prefix}_{idx++}";
+                decls.Append("uniform vec2 ").Append(u).Append(";\n");
+                uniforms.Add(ShaderUniformParam.Vec2(u, m.P(0), m.P(1)));
+                body.Append("    uv *= ").Append(u).Append(";\n");
+                break;
+            }
+            case TcModType.Rotate:
+            {
+                string u = $"{prefix}_{idx++}";
+                decls.Append("uniform float ").Append(u).Append(";\n");
+                uniforms.Add(ShaderUniformParam.Float(u, m.P(0) * (System.MathF.PI / 180f)));
+                body.Append("    {\n");
+                body.Append("        float a = ").Append(u).Append(" * ").Append(timeVar).Append(";\n");
+                body.Append("        float s = sin(a), co = cos(a);\n");
+                body.Append("        uv -= vec2(0.5);\n");
+                body.Append("        uv = vec2(co*uv.x - s*uv.y, s*uv.x + co*uv.y);\n");
+                body.Append("        uv += vec2(0.5);\n");
+                body.Append("    }\n");
+                break;
+            }
+            case TcModType.Stretch:
+            {
+                WaveForm w = m.Wave ?? new WaveForm();
+                string u = $"{prefix}_{idx++}";
+                decls.Append("uniform vec4 ").Append(u).Append(";\n");
+                uniforms.Add(ShaderUniformParam.Vec4(u, w.Base, w.Amplitude, w.Phase, w.Frequency));
+                body.Append("    {\n");
+                body.Append("        float w = ").Append(WaveExprParameterized(w.Func, u, "0.0", timeVar)).Append(";\n");
+                body.Append("        float inv = (abs(w) < 0.0001) ? 1.0 : 1.0 / w;\n");
+                body.Append("        uv = (uv - vec2(0.5)) * inv + vec2(0.5);\n");
+                body.Append("    }\n");
+                break;
+            }
+            case TcModType.Turb:
+            {
+                string u = $"{prefix}_{idx++}";
+                decls.Append("uniform vec4 ").Append(u).Append(";\n");
+                uniforms.Add(ShaderUniformParam.Vec4(u, m.P(0), m.P(1), m.P(2), m.P(3)));
+                body.Append("    {\n");
+                body.Append("        uv.x += ").Append(u).Append(".y * sin((uv.y + ").Append(u).Append(".x + ").Append(timeVar).Append('*').Append(u).Append(".w + ").Append(u).Append(".z) * 6.2831853);\n");
+                body.Append("        uv.y += ").Append(u).Append(".y * sin((uv.x + ").Append(u).Append(".x + ").Append(timeVar).Append('*').Append(u).Append(".w + ").Append(u).Append(".z) * 6.2831853);\n");
+                body.Append("    }\n");
+                break;
+            }
+            case TcModType.Transform:
+            {
+                int n = idx++;
+                string ua = $"{prefix}_{n}a";
+                string ub = $"{prefix}_{n}b";
+                decls.Append("uniform vec4 ").Append(ua).Append(";\n");
+                decls.Append("uniform vec2 ").Append(ub).Append(";\n");
+                uniforms.Add(ShaderUniformParam.Vec4(ua, m.P(0), m.P(1), m.P(2), m.P(3)));
+                uniforms.Add(ShaderUniformParam.Vec2(ub, m.P(4), m.P(5)));
+                body.Append("    uv = vec2(").Append(ua).Append(".x*uv.x + ").Append(ua).Append(".z*uv.y + ").Append(ub).Append(".x, ")
+                    .Append(ua).Append(".y*uv.x + ").Append(ua).Append(".w*uv.y + ").Append(ub).Append(".y);\n");
+                break;
+            }
+            case TcModType.Page:
+            {
+                float w = m.P(0), h = m.P(1), delay = m.P(2);
+                if (w >= 1f && h >= 1f && delay > 0f)
+                {
+                    string u = $"{prefix}_{idx++}";
+                    decls.Append("uniform vec4 ").Append(u).Append(";\n");
+                    uniforms.Add(ShaderUniformParam.Vec4(u, w, h, delay * w * h, w * h));
+                    body.Append("    {\n");
+                    body.Append("        float pf = fract(").Append(timeVar).Append(" / ").Append(u).Append(".z);\n");
+                    body.Append("        float idx = floor(pf * ").Append(u).Append(".w);\n");
+                    body.Append("        uv += vec2(mod(idx, ").Append(u).Append(".x) / ").Append(u).Append(".x, floor(idx / ")
+                        .Append(u).Append(".x) / ").Append(u).Append(".y);\n");
+                    body.Append("    }\n");
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /// <summary>Parameterized variant of <see cref="EmitRgbGen"/>.</summary>
+    public static void EmitRgbGenParameterized(
+        StringBuilder decls,
+        StringBuilder body,
+        ColorGen? cg,
+        string uniformName,
+        List<ShaderUniformParam> uniforms,
+        string timeVar = "TIME")
+    {
+        if (cg is { Type: ColorGenType.Wave, Wave: not null })
+        {
+            WaveForm w = cg.Wave;
+            decls.Append("uniform vec4 ").Append(uniformName).Append(";\n");
+            uniforms.Add(ShaderUniformParam.Vec4(uniformName, w.Base, w.Amplitude, w.Phase, w.Frequency));
+            body.Append("    float wx = fract(").Append(uniformName).Append(".z + ").Append(timeVar)
+                .Append(" * ").Append(uniformName).Append(".w);\n");
+            string func = w.Func switch
+            {
+                WaveFunc.Sin => "sin(wx * 6.2831853)",
+                WaveFunc.Square => "(wx < 0.5 ? 1.0 : -1.0)",
+                WaveFunc.Triangle => "(1.0 - 4.0 * abs(fract(wx + 0.25) - 0.5))",
+                WaveFunc.Sawtooth => "wx",
+                WaveFunc.InverseSawtooth => "(1.0 - wx)",
+                _ => "sin(wx * 6.2831853)",
+            };
+            body.Append("    c.rgb *= clamp(").Append(uniformName).Append(".x + ").Append(uniformName)
+                .Append(".y * ").Append(func).Append(", 0.0, 1.0);\n");
+        }
+        else if (cg is { Type: ColorGenType.Const } cc && cc.Parms.Length >= 3)
+        {
+            decls.Append("uniform vec3 ").Append(uniformName).Append(";\n");
+            uniforms.Add(ShaderUniformParam.Vec3(uniformName, cc.Parms[0], cc.Parms[1], cc.Parms[2]));
+            body.Append("    c.rgb *= ").Append(uniformName).Append(";\n");
+        }
+    }
+
+    /// <summary>Parameterized waveform expression reading (base, amp, phase, freq) from <paramref name="waveUniform"/>.</summary>
+    public static string WaveExprParameterized(WaveFunc func, string waveUniform, string extraPhase, string timeVar = "TIME")
+    {
+        string t = $"({waveUniform}.z + {extraPhase} + {waveUniform}.w * {timeVar})";
+        string wave = func switch
+        {
+            WaveFunc.Sin => $"sin({t} * 6.2831853)",
+            WaveFunc.Triangle => $"(abs(fract({t}) * 2.0 - 1.0) * 2.0 - 1.0)",
+            WaveFunc.Square => $"(fract({t}) < 0.5 ? 1.0 : -1.0)",
+            WaveFunc.Sawtooth => $"(fract({t}) * 2.0 - 1.0)",
+            WaveFunc.InverseSawtooth => $"(1.0 - fract({t}) * 2.0)",
+            WaveFunc.Noise => $"(sin({t} * 12.9898) * 0.5)",
+            _ => "0.0",
+        };
+        return $"({waveUniform}.x + {waveUniform}.y * {wave})";
     }
 }

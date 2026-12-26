@@ -5,6 +5,8 @@
 #
 #   tools\ab-run.ps1 -ARoot ..\VortexArena-abtest                    # 3 cells/arm on catharsis
 #   tools\ab-run.ps1 -ARoot ..\VortexArena-abtest -Cells 5 -Map stormkeep -Secs 90
+#   tools\ab-run.ps1 -ARoot ..\VortexArena-abtest -Preset space-elevator -Secs 45
+#   tools\ab-run.ps1 -ARoot ..\VortexArena-abtest -Preset solarium -Secs 45
 #
 # Arms:
 #   B = THIS checkout (the candidate - whatever you just built).
@@ -31,6 +33,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ARoot,                 # baseline checkout (e.g. ..\VortexArena-abtest)
     [int]$Cells = 3,                # capture cells PER ARM
+    [ValidateSet("", "catharsis", "stormkeep", "space-elevator", "solarium")]
+    [string]$Preset = "",
     [string]$Map = "catharsis",
     [int]$Secs = 90,
     [int]$Bots = 6,
@@ -40,6 +44,34 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Apply named preset defaults when the caller did not explicitly override Map/Gametype/Bots.
+$presetCvars = @()
+switch ($Preset) {
+    "catharsis" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "catharsis" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 6 }
+    }
+    "stormkeep" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "stormkeep" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 6 }
+    }
+    "space-elevator" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "space-elevator" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "ctf" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 10 }
+        $presetCvars = @("cl_portal_render 1", "cl_warpzone_fade 1")
+    }
+    "solarium" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "solarium" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 10 }
+        $presetCvars = @("r_water 1")
+    }
+}
+$effectiveCvars = @($presetCvars + $Cvar)
 $bRoot = Split-Path -Parent $PSScriptRoot          # this repo (the candidate arm)
 $aRoot = (Resolve-Path $ARoot).Path
 
@@ -80,7 +112,7 @@ function Invoke-Cell([string]$armName, [string]$armRoot, [string]$label) {
     # Hashtable splat: -Cvar is [string[]], and pushing an array through a flat args list would
     # flatten it into separate (mis-bound) positional tokens.
     $splat = @{ Label = $label; Map = $Map; Secs = $Secs; Bots = $Bots; Gametype = $Gametype }
-    if ($Cvar.Count -gt 0) { $splat.Cvar = $Cvar }
+    if ($effectiveCvars.Count -gt 0) { $splat.Cvar = $effectiveCvars }
     & $script @splat
     if ($LASTEXITCODE -ne 0) {
         throw "cell $label FAILED (perf-run exit $LASTEXITCODE) - aborting the batch; earlier cells' json remain valid"

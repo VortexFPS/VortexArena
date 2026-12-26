@@ -329,6 +329,68 @@ public class MutatorBatchT51Tests : IDisposable
     }
 
     [Fact]
+    public void Damagetext_MidTickDrainAndConcurrentDrains_NeverThrowOrLoseDamage()
+    {
+        var f = Boot(("sv_damagetext", "2"));
+        var dt = (DamagetextMutator)Mutators.ByName("damagetext")!;
+        f.GameClock.Time = 5f;
+
+        var attacker = NewPlayer(new Vector3(100, 0, 0));
+        var target = NewPlayer();
+        string deathType = DeathTypes.FromWeapon("shotgun");
+
+        // Same-timestamp drain between pellets (simulates main thread draining mid-tick).
+        var pellet1 = new MutatorHooks.PlayerDamagedArgs(attacker, target, 10f, 0f, target.Origin, deathType, 10f);
+        MutatorHooks.PlayerDamaged.Call(ref pellet1);
+        var drained1 = dt.DrainPending();
+        Assert.Single(drained1);
+        Assert.Equal(10f, drained1[0].Health);
+
+        var pellet2 = new MutatorHooks.PlayerDamagedArgs(attacker, target, 12f, 0f, target.Origin, deathType, 12f);
+        MutatorHooks.PlayerDamaged.Call(ref pellet2);
+        var drained2 = dt.DrainPending();
+        Assert.Single(drained2);
+        Assert.Equal(12f, drained2[0].Health);
+
+        // Concurrent ServerThread hits + main-thread drains must never throw ArgumentOutOfRangeException
+        // and must preserve the total health damage reported.
+        const int hits = 4000;
+        float totalDrained = 0f;
+        bool done = false;
+        Exception? drainError = null;
+        var drainer = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                while (!System.Threading.Volatile.Read(ref done))
+                {
+                    foreach (var ev in dt.DrainPending())
+                        totalDrained += ev.Health;
+                }
+            }
+            catch (Exception ex)
+            {
+                drainError = ex;
+            }
+        });
+        drainer.Start();
+
+        for (int i = 0; i < hits; i++)
+        {
+            var a = new MutatorHooks.PlayerDamagedArgs(attacker, target, 1f, 0f, target.Origin, deathType, 1f);
+            MutatorHooks.PlayerDamaged.Call(ref a);
+        }
+        System.Threading.Volatile.Write(ref done, true);
+        drainer.Join();
+
+        foreach (var ev in dt.DrainPending())
+            totalDrained += ev.Health;
+
+        Assert.Null(drainError);
+        Assert.Equal(hits, totalDrained);
+    }
+
+    [Fact]
     public void Damagetext_Disabled_QueuesNothing()
     {
         Boot(("sv_damagetext", "0"));

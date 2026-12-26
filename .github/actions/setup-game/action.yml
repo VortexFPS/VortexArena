@@ -1,0 +1,47 @@
+name: Set up the game for an export
+description: Install .NET and Godot, stamp the version, fetch the pinned engine template and the maps, import resources.
+
+inputs:
+  version:
+    description: Version to stamp, such as v0.2.0-alpha
+    required: true
+  platform:
+    description: Engine template to fetch (windows, linux or macos)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: "10.0.x" }
+
+    # No stock templates: every preset names a template pinned in tools/engine-patches/engine.lock.json, and an
+    # export must fail rather than fall back to a stock one.
+    - uses: chickensoft-games/setup-godot@v2
+      with: { version: "4.6.3", use-dotnet: true, include-templates: false }
+
+    - name: Stamp the version
+      shell: bash
+      env: { VERSION: "${{ inputs.version }}" }
+      run: python tools/stamp-version.py "$VERSION"
+
+    - name: Fetch the pinned engine template
+      shell: bash
+      env: { PLATFORM: "${{ inputs.platform }}" }
+      run: python tools/data/fetch-engine-template.py --only "$PLATFORM"
+
+    # Keyed on the lockfile, so the cache is replaced when the map set changes.
+    - uses: actions/cache@v6
+      with:
+        path: data/maps
+        key: vortex-maps-${{ hashFiles('data/maps.lock.json') }}
+
+    - name: Fetch compiled maps
+      shell: bash
+      run: python tools/data/fetch-maps.py
+
+    # The first import of a fresh checkout can exit non-zero before the C# assembly exists. The export that
+    # follows is strict, so a real import failure still stops the job there.
+    - name: Import resources
+      shell: bash
+      run: godot --headless --path . --import || echo "import exited with $?"

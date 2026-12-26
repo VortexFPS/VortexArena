@@ -43,9 +43,12 @@ internal sealed class VmapCellGrid
     private int _nx, _ny, _nz;
 
     // CSR: _start has CellCount + 1 entries; cell c owns _items[_start[c].._start[c + 1]).
+    // Buffers are pooled across Build() calls so edits on large maps do not churn multi-MB arrays.
     private int[] _start = Array.Empty<int>();
+    private int[] _cursor = Array.Empty<int>();
     private int[] _items = Array.Empty<int>();
-    private int[] _oversized = Array.Empty<int>();
+    private readonly List<int> _oversized = new();
+    private int _itemCount;
 
     // Per-item visit stamp, so a box bucketed into six cells along the segment is only reported once.
     private int[] _stamp = Array.Empty<int>();
@@ -58,10 +61,56 @@ internal sealed class VmapCellGrid
     public float CellSize => _cell;
 
     /// <summary>How many boxes were too large to bucket (for diagnostics).</summary>
-    public int OversizedCount => _oversized.Length;
+    public int OversizedCount => _oversized.Count;
 
     /// <summary>Discard the structure; the next query rebuilds it.</summary>
     public void Reset() => Built = false;
+
+    /// <summary>
+    /// Incrementally patch an already-built grid when only a few brushes were added, removed from the tail,
+    /// or modified in place (e.g. create/undo/redo/drag of 1–16 brushes on a 75K-brush map).
+    /// Returns <c>true</c> if the grid stayed valid without a full rebuild; <c>false</c> to fall back to <see cref="Reset"/>.
+    /// </summary>
+    public bool TryPatchIncremental(int newCount, IReadOnlyList<int> changedIndices)
+    {
+        if (!Built || _nx <= 0 || newCount < 0 || changedIndices.Count > 16)
+            return false;
+
+        int existingValid = 0;
+        for (int i = 0; i < _oversized.Count; i++)
+            if (_oversized[i] < newCount)
+                existingValid++;
+        if (existingValid + changedIndices.Count > 64)
+            return false;
+
+        if (_stamp.Length < newCount)
+        {
+            _stamp = new int[Math.Max(newCount, _stamp.Length * 2)];
+            _tick = 0;
+        }
+
+        _itemCount = newCount;
+
+        // Compact out any indices >= newCount (e.g. undone newly-created brushes).
+        for (int i = _oversized.Count - 1; i >= 0; i--)
+        {
+            if (_oversized[i] >= newCount)
+                _oversized.RemoveAt(i);
+        }
+
+        // Route added/modified indices through _oversized so every segment query tests them regardless of
+        // where their updated bounds landed (deduplicated via _stamp, exact tie-breaking in VmapPicking.Pick).
+        for (int i = 0; i < changedIndices.Count; i++)
+        {
+            int idx = changedIndices[i];
+            if ((uint)idx >= (uint)newCount)
+                continue;
+            if (!_oversized.Contains(idx))
+                _oversized.Add(idx);
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// (Re)build over <paramref name="count"/> boxes held as six floats each: min x/y/z then max x/y/z.
@@ -71,9 +120,8 @@ internal sealed class VmapCellGrid
         ArgumentNullException.ThrowIfNull(bounds);
         Built = true;
         _nx = _ny = _nz = 0;
-        _start = Array.Empty<int>();
-        _items = Array.Empty<int>();
-        _oversized = Array.Empty<int>();
+        _itemCount = count;
+        _oversized.Clear();
         if (count <= 0)
             return;
 
@@ -95,7 +143,7 @@ internal sealed class VmapCellGrid
         {
             // Degenerate bounds (a NaN plane somewhere upstream). Fall back to "everything is a candidate":
             // slower, never wrong, and it keeps a broken brush from taking the editor's picking with it.
-            _oversized = AllIndices(count);
+            FillAllOversized(count);
             return;
         }
 
@@ -142,20 +190,23 @@ internal sealed class VmapCellGrid
         if (!settled)
         {
             _nx = _ny = _nz = 0;
-            _oversized = AllIndices(count);
+            FillAllOversized(count);
             return;
         }
 
         int cellCount = _nx * _ny * _nz;
-        _start = new int[cellCount + 1];
-        var oversized = new List<int>();
+        int startLen = cellCount + 1;
+        if (_start.Length < startLen)
+            _start = new int[startLen];
+        else
+            Array.Clear(_start, 0, startLen);
 
         // Pass one: count per cell (offset by one, so the prefix sum lands directly in _start).
         for (int i = 0; i < count; i++)
         {
             if (CellSpan(bounds, i) > MaxCellsPerItem)
             {
-                oversized.Add(i);
+                _oversized.Add(i);
                 continue;
             }
             Range(bounds, i, out int x0, out int y0, out int z0, out int x1, out int y1, out int z1);
@@ -168,9 +219,13 @@ internal sealed class VmapCellGrid
         for (int c = 0; c < cellCount; c++)
             _start[c + 1] += _start[c];
 
-        // Pass two: fill, walking a cursor copy so _start stays the offset table.
-        _items = new int[_start[cellCount]];
-        int[] cursor = (int[])_start.Clone();
+        // Pass two: fill, walking a pooled cursor copy so _start stays the offset table.
+        int totalItems = _start[cellCount];
+        if (_items.Length < totalItems)
+            _items = new int[totalItems];
+        if (_cursor.Length < startLen)
+            _cursor = new int[startLen];
+        Array.Copy(_start, _cursor, startLen);
         for (int i = 0; i < count; i++)
         {
             if (CellSpan(bounds, i) > MaxCellsPerItem)
@@ -179,10 +234,8 @@ internal sealed class VmapCellGrid
             for (int z = z0; z <= z1; z++)
                 for (int y = y0; y <= y1; y++)
                     for (int x = x0; x <= x1; x++)
-                        _items[cursor[CellOf(x, y, z)]++] = i;
+                        _items[_cursor[CellOf(x, y, z)]++] = i;
         }
-
-        _oversized = oversized.ToArray();
     }
 
     /// <summary>
@@ -201,8 +254,11 @@ internal sealed class VmapCellGrid
             _tick = 1;
         }
 
-        foreach (int i in _oversized)
+        for (int o = 0; o < _oversized.Count; o++)
         {
+            int i = _oversized[o];
+            if ((uint)i >= (uint)_itemCount)
+                continue;
             _stamp[i] = _tick;
             into.Add(i);
         }
@@ -293,7 +349,7 @@ internal sealed class VmapCellGrid
         for (int k = _start[c]; k < end; k++)
         {
             int item = _items[k];
-            if (_stamp[item] == _tick)
+            if ((uint)item >= (uint)_itemCount || _stamp[item] == _tick)
                 continue;
             _stamp[item] = _tick;
             into.Add(item);
@@ -341,11 +397,11 @@ internal sealed class VmapCellGrid
     private static bool IsFinite(Vector3 v)
         => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
-    private static int[] AllIndices(int count)
+    private void FillAllOversized(int count)
     {
-        var all = new int[count];
+        if (_oversized.Capacity < count)
+            _oversized.Capacity = count;
         for (int i = 0; i < count; i++)
-            all[i] = i;
-        return all;
+            _oversized.Add(i);
     }
 }

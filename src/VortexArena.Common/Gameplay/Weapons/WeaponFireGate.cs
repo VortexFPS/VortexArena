@@ -184,7 +184,7 @@ public abstract partial class Weapon
     /// </summary>
     private bool CheckAmmoWithAutoSwitch(Entity actor, WeaponSlot slot, bool secondary)
     {
-        if (actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0)
+        if (HasUnlimitedAmmo(actor))
             return true;
 
         if (WrCheckAmmo(actor, slot, secondary))
@@ -298,7 +298,7 @@ public abstract partial class Weapon
         if (st.ClipLoad >= st.ReloadAmmoAmount)
             return;
 
-        bool unlimited = actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0;
+        bool unlimited = HasUnlimitedAmmo(actor);
 
         // no ammo, so nothing to load (QC: ammo_type != RES_NONE && !GetResource && reload_ammo_min && !unlimited).
         if (AmmoType != ResourceType.None
@@ -364,7 +364,7 @@ public abstract partial class Weapon
 
         st.ClipLoad = st.OldClipLoad; // restore the counter (we may still have had ammo before reloading)
 
-        bool unlimited = actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0;
+        bool unlimited = HasUnlimitedAmmo(actor);
 
         if (st.ReloadAmmoMin == 0f || unlimited || AmmoType == ResourceType.None)
         {
@@ -394,7 +394,7 @@ public abstract partial class Weapon
     /// </summary>
     public void DecreaseAmmo(Entity actor, WeaponSlot slot, float ammoUse)
     {
-        bool unlimited = actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0;
+        bool unlimited = HasUnlimitedAmmo(actor);
         bool reloadable = (SpawnFlags & WeaponFlags.Reloadable) != 0 && ReloadingAmmo() != 0f;
 
         if (unlimited && !reloadable)
@@ -411,6 +411,14 @@ public abstract partial class Weapon
             float ammo = actor.GetResource(AmmoType);
             actor.SetResource(AmmoType, MathF.Max(0f, ammo - ammoUse));
         }
+    }
+
+    // Reserve-only firing paths (including delayed volleys) must respect the same unlimited
+    // flags as PrepareAttack. Keep TakeResource hooks and leave non-weapon drains alone.
+    protected void TakeReserveAmmo(Entity actor, float amount)
+    {
+        if (HasUnlimitedAmmo(actor)) return;
+        actor.TakeResource(AmmoType, MathF.Min(amount, actor.GetResource(AmmoType)));
     }
 
     // --- per-weapon persistent magazine store (QC .weapon_load[REGISTRY_MAX(Weapons)] on the weapon entity) ---
@@ -449,20 +457,25 @@ public abstract partial class Weapon
 
     // --- reload / switch-delay balance reads (QC reloading_ammo/reloading_time + switchdelay_raise/drop) ---
 
+    private string? _reloadAmmoCvar;
+    private string? _reloadTimeCvar;
+    private string? _switchDelayRaiseCvar;
+    private string? _switchDelayDropCvar;
+
     /// <summary>QC <c>this.reloading_ammo</c> (== g_balance_&lt;netname&gt;_reload_ammo): the magazine capacity.</summary>
-    public virtual float ReloadingAmmo() => Bal($"g_balance_{NetName}_reload_ammo", 0f);
+    public virtual float ReloadingAmmo() => Bal(_reloadAmmoCvar ??= $"g_balance_{NetName}_reload_ammo", 0f);
 
     /// <summary>QC <c>this.reloading_time</c> (== g_balance_&lt;netname&gt;_reload_time): the reload duration.</summary>
-    public virtual float ReloadingTime() => Bal($"g_balance_{NetName}_reload_time", 0f);
+    public virtual float ReloadingTime() => Bal(_reloadTimeCvar ??= $"g_balance_{NetName}_reload_time", 0f);
 
     /// <summary>The per-shot ammo floor used as W_Reload's <c>sent_ammo_min</c> default; 1 unless overridden.</summary>
     protected virtual float ReloadingAmmoMin() => 1f;
 
     /// <summary>QC <c>this.switchdelay_raise</c> (== g_balance_&lt;netname&gt;_switchdelay_raise): raise-in delay.</summary>
-    public float SwitchDelayRaise() => Bal($"g_balance_{NetName}_switchdelay_raise", 0f);
+    public float SwitchDelayRaise() => Bal(_switchDelayRaiseCvar ??= $"g_balance_{NetName}_switchdelay_raise", 0f);
 
     /// <summary>QC <c>this.switchdelay_drop</c> (== g_balance_&lt;netname&gt;_switchdelay_drop): drop-out delay.</summary>
-    public float SwitchDelayDrop() => Bal($"g_balance_{NetName}_switchdelay_drop", 0f);
+    public float SwitchDelayDrop() => Bal(_switchDelayDropCvar ??= $"g_balance_{NetName}_switchdelay_drop", 0f);
 
     /// <summary>
     /// Read a standard balance-timing cvar for <paramref name="fire"/>: tries
@@ -515,7 +528,7 @@ public abstract partial class Weapon
     {
         Weapon? bestWithAmmo = null;
         Weapon? bestAny = null;
-        bool unlimited = actor.UnlimitedAmmo || (actor.Items & ItUnlimitedAmmo) != 0;
+        bool unlimited = HasUnlimitedAmmo(actor);
         foreach (Weapon w in actor.OwnedWeaponSet.Weapons())
         {
             if (w.RegistryId == RegistryId) continue;
@@ -534,7 +547,8 @@ public abstract partial class Weapon
     }
 
     /// <summary>QC <c>IT_UNLIMITED_AMMO</c> = BIT(0) (common/items/item.qh).</summary>
-    private const int ItUnlimitedAmmo = 1 << 0;
+    protected static bool HasUnlimitedAmmo(Entity actor)
+        => actor.UnlimitedAmmo || (actor.Items & (int)ItemFlag.UnlimitedAmmo) != 0;
 }
 
 /// <summary>

@@ -8,7 +8,7 @@ namespace VortexArena.Game.Menu;
 /// It is the main menu's Quit panel and, pushed on its own (<c>menu_showquitdialog</c>), the same dialog in Xonotic's
 /// frame.
 /// </summary>
-public partial class QuitDialog : MenuScreen, IQcDialog
+public partial class QuitDialog : MenuScreen, IQcDialog, INexposeeDialog
 {
     public string QcTitle => Localization.Tr("Quit");
     public float QcIntendedWidth => 0.5f;

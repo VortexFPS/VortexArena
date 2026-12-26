@@ -211,30 +211,46 @@ public sealed class VmapIncrementalTracker
             if (skipBrushIds is not null && skipBrushIds.Contains(neighbor.Id))
                 continue;
 
-            // Zero-allocation separating-plane reject skips ~95%+ of untouched brushes in nanoseconds.
-            if (BoxIsOutsideBrush(neighbor, unionCenter, unionExtent, tolerance: 0.5f))
-                continue;
-
-            if (paddedIndividual is not null)
+            Vector3 nMin, nMax;
+            VmapBrush.BoundsCacheEntry? cb = System.Threading.Volatile.Read(ref neighbor.CachedBounds);
+            if (cb is not null && cb.PlaneHash == neighbor.ComputePlaneHash())
             {
-                bool hitAny = false;
-                for (int r = 0; r < paddedIndividual.Length; r++)
+                if (!cb.Ok)
+                    continue;
+                if (cb.Maxs.X < paddedUnion.Min.X || cb.Mins.X > paddedUnion.Max.X
+                    || cb.Maxs.Y < paddedUnion.Min.Y || cb.Mins.Y > paddedUnion.Max.Y
+                    || cb.Maxs.Z < paddedUnion.Min.Z || cb.Mins.Z > paddedUnion.Max.Z)
+                    continue;
+                nMin = cb.Mins;
+                nMax = cb.Maxs;
+            }
+            else
+            {
+                // Zero-allocation separating-plane reject skips ~95%+ of untouched brushes in nanoseconds.
+                if (BoxIsOutsideBrush(neighbor, unionCenter, unionExtent, tolerance: 0.5f))
+                    continue;
+
+                if (paddedIndividual is not null)
                 {
-                    VmapDirtyRegion pr = paddedIndividual[r];
-                    Vector3 rc = (pr.Min + pr.Max) * 0.5f;
-                    Vector3 re = (pr.Max - pr.Min) * 0.5f;
-                    if (!BoxIsOutsideBrush(neighbor, rc, re, tolerance: 0.5f))
+                    bool hitAny = false;
+                    for (int r = 0; r < paddedIndividual.Length; r++)
                     {
-                        hitAny = true;
-                        break;
+                        VmapDirtyRegion pr = paddedIndividual[r];
+                        Vector3 rc = (pr.Min + pr.Max) * 0.5f;
+                        Vector3 re = (pr.Max - pr.Min) * 0.5f;
+                        if (!BoxIsOutsideBrush(neighbor, rc, re, tolerance: 0.5f))
+                        {
+                            hitAny = true;
+                            break;
+                        }
                     }
+                    if (!hitAny)
+                        continue;
                 }
-                if (!hitAny)
+
+                if (!TryGetFastBrushBounds(neighbor, out nMin, out nMax))
                     continue;
             }
-
-            if (!TryGetFastBrushBounds(neighbor, out Vector3 nMin, out Vector3 nMax))
-                continue;
 
             bool overlaps = false;
             if (paddedIndividual is not null)

@@ -16,6 +16,12 @@ Regenerate on a known-good **release export**:
 ```powershell
 tools\perf-run.ps1 -Label baseline -Map catharsis -Secs 90
 Copy-Item _scratch\perf_baseline.json tools\perf-baselines\catharsis-release.json
+
+# Heavy rendering stress maps (10 bots; portals enabled on space-elevator, water reflections on solarium):
+tools\perf-run.ps1 -Label se  -Preset space-elevator -Secs 45
+Copy-Item _scratch\perf_se.json  tools\perf-baselines\space-elevator-release.json
+tools\perf-run.ps1 -Label sol -Preset solarium       -Secs 45
+Copy-Item _scratch\perf_sol.json tools\perf-baselines\solarium-release.json
 ```
 
 Naming: `<map>-release.json`. Commit updates deliberately (a baseline change is a claim that the

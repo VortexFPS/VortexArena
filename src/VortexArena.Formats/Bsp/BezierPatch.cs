@@ -66,6 +66,76 @@ public static class BezierPatch
     }
 
     /// <summary>
+    /// Separable U/V subdivision levels for a BSP patch: evaluates geometric sag AND normal/lightmap-UV linearity
+    /// independently along U (columns) and V (rows). Cylindrical pipes, arches, and curved walls that are straight
+    /// along one axis drop from N×N to N×1 triangles with mathematically identical geometry, normals, and UVs.
+    /// </summary>
+    public static (int SubdivU, int SubdivV) SubdivisionsForUV(
+        in BspFace face, BspVertex[] vertices, float tolerance, int max = Subdivisions)
+    {
+        ArgumentNullException.ThrowIfNull(vertices);
+
+        int w = face.PatchWidth, h = face.PatchHeight;
+        if (w < 3 || h < 3 || (w & 1) == 0 || (h & 1) == 0)
+            return (1, 1);
+        int first = face.FirstVertex;
+        if (first < 0 || first + w * h > vertices.Length)
+            return (1, 1);
+        if (tolerance <= 0f)
+            return (max, max);
+
+        float sagPosU = 0f, sagPosV = 0f;
+        float sagNrmU = 0f, sagNrmV = 0f;
+        float sagUvU = 0f, sagUvV = 0f;
+
+        for (int row = 0; row < h; row++)
+        {
+            int rowBase = first + row * w;
+            for (int col = 0; col + 2 < w; col += 2)
+            {
+                ref readonly BspVertex v0 = ref vertices[rowBase + col];
+                ref readonly BspVertex v1 = ref vertices[rowBase + col + 1];
+                ref readonly BspVertex v2 = ref vertices[rowBase + col + 2];
+                sagPosU = MathF.Max(sagPosU, Sag(v0.Position, v1.Position, v2.Position));
+                sagNrmU = MathF.Max(sagNrmU, Sag(v0.Normal, v1.Normal, v2.Normal));
+                sagUvU = MathF.Max(sagUvU, Sag2(v0.LightmapCoord, v1.LightmapCoord, v2.LightmapCoord));
+            }
+        }
+        for (int col = 0; col < w; col++)
+        {
+            for (int row = 0; row + 2 < h; row += 2)
+            {
+                ref readonly BspVertex v0 = ref vertices[first + row * w + col];
+                ref readonly BspVertex v1 = ref vertices[first + (row + 1) * w + col];
+                ref readonly BspVertex v2 = ref vertices[first + (row + 2) * w + col];
+                sagPosV = MathF.Max(sagPosV, Sag(v0.Position, v1.Position, v2.Position));
+                sagNrmV = MathF.Max(sagNrmV, Sag(v0.Normal, v1.Normal, v2.Normal));
+                sagUvV = MathF.Max(sagUvV, Sag2(v0.LightmapCoord, v1.LightmapCoord, v2.LightmapCoord));
+            }
+        }
+
+        int lu = LevelForSag(sagPosU, tolerance, max);
+        int lv = LevelForSag(sagPosV, tolerance, max);
+        if (lu == 1 && (sagNrmU > 0.01f || sagUvU > 0.002f)) lu = Math.Min(2, max);
+        if (lv == 1 && (sagNrmV > 0.01f || sagUvV > 0.002f)) lv = Math.Min(2, max);
+        return (lu, lv);
+    }
+
+    private static int LevelForSag(float sag, float tolerance, int max)
+    {
+        if (sag <= tolerance)
+            return 1;
+        int needed = (int)MathF.Ceiling(MathF.Sqrt(sag / tolerance));
+        int level = 1;
+        while (level < needed && level < max)
+            level *= 2;
+        return Math.Clamp(level, 1, max);
+    }
+
+    private static float Sag2(SVec2 c0, SVec2 c1, SVec2 c2)
+        => (c1 - (c0 + c2) * 0.5f).Length() * 0.5f;
+
+    /// <summary>
     /// <see cref="SubdivisionsFor(in BspFace, BspVertex[], float, int)"/> over a raw control grid, for callers
     /// holding a <c>.vmap</c> patch rather than a BSP face. Same metric, same reasoning.
     /// </summary>
@@ -190,6 +260,12 @@ public static class BezierPatch
     /// <c>null</c> when the control grid is malformed (non-odd dimensions, &lt; 3, or out of range).
     /// </summary>
     public static Tessellation? Tessellate(in BspFace face, BspVertex[] vertices, int subdivisions = Subdivisions)
+        => Tessellate(face, vertices, subdivisions, subdivisions);
+
+    /// <summary>
+    /// Tessellate one patch face with independent U (column) and V (row) subdivision counts per 3×3 control group.
+    /// </summary>
+    public static Tessellation? Tessellate(in BspFace face, BspVertex[] vertices, int subdivU, int subdivV)
     {
         int w = face.PatchWidth;
         int h = face.PatchHeight;
@@ -203,49 +279,50 @@ public static class BezierPatch
         if (first < 0 || (long)first + w * h > vertices.Length)
             return null;
 
-        int steps = subdivisions < 1 ? 1 : subdivisions;
+        int stepsU = subdivU < 1 ? 1 : subdivU;
+        int stepsV = subdivV < 1 ? 1 : subdivV;
 
         var result = new Tessellation();
 
         // Walk the overlapping 3x3 control groups. Each group starts every 2 control points, so the last
         // column/row of one group is the first of the next (shared edge => watertight seams).
+        var c = new BspVertex[9];
         for (int py = 0; py + 2 < h; py += 2)
         for (int px = 0; px + 2 < w; px += 2)
         {
             // Gather the 9 control vertices of this group (row-major: [row][col]).
-            var c = new BspVertex[9];
             for (int r = 0; r < 3; r++)
             for (int col = 0; col < 3; col++)
                 c[r * 3 + col] = vertices[first + (py + r) * w + (px + col)];
 
-            TessellateGroup(c, steps, result);
+            TessellateGroup(c, stepsU, stepsV, result);
         }
 
         return result.IsEmpty ? null : result;
     }
 
     /// <summary>
-    /// Tessellate a single biquadratic 3x3 control group into a (steps+1)x(steps+1) vertex grid and emit
+    /// Tessellate a single biquadratic 3x3 control group into a (stepsV+1)x(stepsU+1) vertex grid and emit
     /// two triangles per cell. Appends into <paramref name="result"/> (so all groups of a face accumulate
     /// into one buffer).
     /// </summary>
-    private static void TessellateGroup(BspVertex[] c, int steps, Tessellation result)
+    private static void TessellateGroup(BspVertex[] c, int stepsU, int stepsV, Tessellation result)
     {
-        int rowVerts = steps + 1;
+        int rowVerts = stepsU + 1;
         int baseIndex = result.Vertices.Count;
 
-        for (int i = 0; i <= steps; i++)
+        for (int i = 0; i <= stepsV; i++)
         {
-            float t = (float)i / steps;
+            float t = (float)i / stepsV;
             // Bernstein basis for the V (row) direction.
             float bv0 = (1f - t) * (1f - t);
             float bv1 = 2f * t * (1f - t);
             float bv2 = t * t;
 
             // Per-column curves at this V: blend the three rows into one quadratic curve, then sample U.
-            for (int j = 0; j <= steps; j++)
+            for (int j = 0; j <= stepsU; j++)
             {
-                float s = (float)j / steps;
+                float s = (float)j / stepsU;
                 float bu0 = (1f - s) * (1f - s);
                 float bu1 = 2f * s * (1f - s);
                 float bu2 = s * s;
@@ -274,8 +351,8 @@ public static class BezierPatch
         }
 
         // Two triangles per grid cell, winding kept consistent with the source quad.
-        for (int i = 0; i < steps; i++)
-        for (int j = 0; j < steps; j++)
+        for (int i = 0; i < stepsV; i++)
+        for (int j = 0; j < stepsU; j++)
         {
             int row0 = baseIndex + i * rowVerts + j;
             int row1 = baseIndex + (i + 1) * rowVerts + j;

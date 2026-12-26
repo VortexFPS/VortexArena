@@ -159,7 +159,14 @@ public static class NetProtocol
     /// v31: snapshot solid inline brush poses for client presentation collision.
     /// v32: radar-link snapshots have a sequence shared by reliable clears and best-effort updates.
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
-    public const uint ProtocolVersion = 33;
+    /// v34: owner warp rotation with each position ack, input aim in the original room frame.
+    /// v35: reliable map warpzone geometry and link changes.
+    /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
+    /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
+    /// v38: player snapshots append the render-only lean offset under delta bit 29.
+    /// v39: the weather order.
+    /// v40: snapshots append the ragdolls of dead players under delta bit 30.
+    public const uint ProtocolVersion = 40;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -276,7 +283,7 @@ public enum NetControl : byte
     /// keys…) + player pings (HERE/DANGER/HELPME) + deployed markers. Drives BOTH the 3D in-world sprite layer
     /// (icon/text + edge-arrow + health bar) and the radar icons. Sent per-peer (team/rule filtered) each network
     /// tick on the unreliable channel (positions move with carriers). Each entry = id + origin + team + sprite
-    /// name + radar icon + color + health + fade + helpme + maxdist + hideable. Unknown to old clients.</summary>
+    /// name + radar icon + color + health + fade + lookup id + maxdist + display flags. Unknown to old clients.</summary>
     Waypoints = 19,
 
     // ---- items-time (the C# port of QC's CSQC itemstime net-temp message) ----
@@ -363,4 +370,22 @@ public enum NetControl : byte
 
     /// <summary>Server → client (reliable): the server is about to reload on the same address and port.</summary>
     MapTransition = 38,
+
+    /// <summary>Server to client, reliable replacement of dynamic map portals.</summary>
+    WarpzoneState = 39,
+
+    /// <summary>Server → client (reliable): the weather, as a <c>WeatherOrder</c> on the server's clock. Sent on join
+    /// and when the weather is changed. Clients work out every moment of a change or a cycle themselves.</summary>
+    Weather = 40,
+
+    /// <summary>Server → joining co-editor (reliable, chunked): the host's current
+    /// <see cref="VortexArena.Formats.Vmap.VmapDocument"/> encoded via
+    /// <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/>. Sent once when a remote peer joins an editor
+    /// session so mid-session joiners and saved <c>.vmap</c> hosts start with matching document state and IDs
+    /// before subsequent <see cref="EditorOp"/> broadcasts apply.</summary>
+    EditorSnapshot = 41,
+
+    /// <summary>Server → one co-editor guest (reliable): that guest's personal server-side undo/redo stack state
+    /// (canUndo, canRedo, undoLabel, redoLabel) so the guest HUD mirrors its own undo history.</summary>
+    EditorUndoState = 42,
 }

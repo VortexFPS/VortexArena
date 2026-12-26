@@ -103,6 +103,9 @@ namespace VortexArena.Common.Framework
         /// </summary>
         public byte ItemAnimate;
 
+        /// <summary>Client side of QC <c>!ITS_ALLOWSI</c>: the server does not let this item be drawn as an icon.</summary>
+        public bool ItemNoSimple;
+
         // --- respawn scheduling (server/items/items.qc) ---
         /// <summary>QC .respawntime — seconds before this item respawns (0 = use default, -1 = never).</summary>
         public float ItemRespawnTime;

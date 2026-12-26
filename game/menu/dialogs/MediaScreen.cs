@@ -5,7 +5,7 @@ namespace VortexArena.Game.Menu;
 /// Guide, Demos, Screenshots and Music Player tab buttons a quarter of the row each, the tab body under them. Each
 /// tab is a <see cref="QcTab"/> laid out as its <c>dialog_media_*.qc</c> fill function lays it out.
 /// </summary>
-public partial class MediaScreen : MenuScreen
+public partial class MediaScreen : MenuScreen, INexposeeDialog
 {
     private QcTabController _tabs = null!;
 

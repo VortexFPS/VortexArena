@@ -78,7 +78,7 @@ public sealed partial class Commands
             }
 
             if (weapons)
-                Write(WeaponDumpHeader + "\n\n");
+                Write(WeaponDumpHeader.ReplaceLineEndings("\n") + "\n\n");
 
             var sections = weapons ? BalanceDumpCatalog.Weapons : BalanceDumpCatalog.Turrets;
             var cvars = _world.Services.CvarsImpl;

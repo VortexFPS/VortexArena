@@ -740,7 +740,7 @@ public sealed class Race : GameType
                                     : "RaceCheckpoint";
             into.Add(new Waypoints.WaypointSprite
             {
-                SpriteName = sprite,
+                Hideable = true, SpriteName = sprite,
                 FixedOrigin = cp.Origin + (cp.Mins + cp.Maxs) * 0.5f,
                 Team = 0,                          // QC SpawnFixed showto=NULL → shown to everyone
                 Color = new Vector3(1f, 0.5f, 0f), // WP_Race* default tint (orange)

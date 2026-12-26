@@ -219,8 +219,9 @@ public sealed class Devastator : Weapon
 
         // setsize '-3 -3 -3'..'3 3 3' so the rocket can be shot down.
         Api.Entities.SetSize(missile, new Vector3(-3, -3, -3), new Vector3(3, 3, 3));
-        // setorigin(missile, w_shotorg - v_forward * 3) — back it off so it hits the wall at the right point.
-        Api.Entities.SetOrigin(missile, shot.Origin - shot.Dir * 3f);
+        // setorigin(missile, w_shotorg - v_forward * 3) — back it off so it hits the wall at the right point,
+        // without backing it across a warpzone plane behind the shooter.
+        Api.Entities.SetOrigin(missile, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin - shot.Dir * 3f));
 
         // Shootable rocket (event_damage -> W_Devastator_Damage): give it health + DAMAGE_YES.
         missile.TakeDamage = DamageMode.Yes;
@@ -271,7 +272,7 @@ public sealed class Devastator : Weapon
         Projectiles.MakeShootable(missile, exception: -1f);
 
         Api.Sound.Play(actor, SoundChannel.Weapon, "weapons/rocket_fire.wav");
-        EffectEmitter.Emit("ROCKET_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
 
         if (Api.Clock.Time >= missile.NextThink)
             missile.Think(missile);
@@ -386,6 +387,16 @@ public sealed class Devastator : Weapon
         return QMath.Normalize(thisdir + goaldir * x);
     }
 
+    private static Vector3 OwnerCenterInRocketFrame(Entity self, Entity owner)
+    {
+        Vector3 center = owner.Origin + (owner.Mins + owner.Maxs) * 0.5f;
+        if (owner.WarpzoneReferenceFrame is { HasTransform: true } ownerFrame)
+            center = ownerFrame.InverseTransformPoint(center);
+        if (self.WarpzoneReferenceFrame is { HasTransform: true } rocketFrame)
+            center = rocketFrame.TransformPoint(center);
+        return center;
+    }
+
     // W_Devastator_RemoteExplode — only detonate once the spawnshield timer / proximity safety allows. The gate
     // is the rocket's own Entity.ProjectileDetonateTime (QC this.spawnshieldtime), so the Rocket Flying mutator's
     // EditProjectile write (= time) reaches it: time >= the just-set timer => detonation opens immediately.
@@ -396,7 +407,7 @@ public sealed class Devastator : Weapon
         if (self.ProjectileDetonateTime >= 0f)
             allowed = Api.Clock.Time >= self.ProjectileDetonateTime; // timer gate (QC time >= spawnshieldtime)
         else
-            allowed = (self.Origin - (owner.Origin + (owner.Mins + owner.Maxs) * 0.5f)).Length() > Cvars.RemoteRadius; // safety
+            allowed = (self.Origin - OwnerCenterInRocketFrame(self, owner)).Length() > Cvars.RemoteRadius; // safety
         if (allowed)
             DoRemoteExplode(self, owner);
     }
@@ -429,7 +440,7 @@ public sealed class Devastator : Weapon
         bool handledAsRocketjump = false;
         if (allowRocketjump && Cvars.RemoteJumpRadius != 0f
             && owner.TakeDamage != DamageMode.No
-            && (self.Origin - (owner.Origin + (owner.Mins + owner.Maxs) * 0.5f)).Length() <= Cvars.RemoteJumpRadius)
+            && (self.Origin - OwnerCenterInRocketFrame(self, owner)).Length() <= Cvars.RemoteJumpRadius)
         {
             handledAsRocketjump = true;
 
@@ -610,6 +621,8 @@ public sealed class Devastator : Weapon
     // QC devastator.qc:356-357: bots needn't fire with high accuracy at long range when the rocket can be guided.
     public override bool? BotAimAccurate() => Cvars.GuideRate < 50f;
 
+    [ThreadStatic] private static System.Collections.Generic.List<Entity>? t_detonateRockets;
+
     // QC devastator.qc:341-348 + 360-450: decide whether to remote-detonate the bot's in-flight rockets.
     public override bool BotWantsDetonate(
         Entity actor, WeaponSlot slot, float skill,
@@ -620,13 +633,26 @@ public sealed class Devastator : Weapon
         // QC skill 0/1 bots won't detonate rockets at all.
         if (skill < 2f) return false;
 
-        // Gather this actor's live rockets once (QC IL_EACH(g_projectiles, realowner == actor && "rocket")).
-        // We must materialize because both the fire-again gate and the damage loop iterate them.
-        var rockets = new System.Collections.Generic.List<Entity>();
-        foreach (Entity r in Api.Entities.FindByClass("rocket"))
+        // Gather this actor's live rockets once (QC IL_EACH(g_projectiles, realowner == actor && "rocket"))
+        // without allocating a List or FindByClass iterator per bot per tick.
+        var rockets = t_detonateRockets ??= new System.Collections.Generic.List<Entity>(4);
+        rockets.Clear();
+        if (Api.Entities.All is { } allEnts)
         {
-            if (r.IsFreed || !ReferenceEquals(r.Owner, actor) || r.NetName != NetName) continue;
-            rockets.Add(r);
+            for (int i = 0, n = allEnts.Count; i < n; i++)
+            {
+                Entity r = allEnts[i];
+                if (!r.IsFreed && ReferenceEquals(r.Owner, actor) && r.ClassName == "rocket" && r.NetName == NetName)
+                    rockets.Add(r);
+            }
+        }
+        else
+        {
+            foreach (Entity r in Api.Entities.FindByClass("rocket"))
+            {
+                if (r.IsFreed || !ReferenceEquals(r.Owner, actor) || r.NetName != NetName) continue;
+                rockets.Add(r);
+            }
         }
         if (rockets.Count == 0) return false;
 
@@ -645,17 +671,18 @@ public sealed class Devastator : Weapon
         float strengthMul = Api.Cvars.GetFloat("g_balance_powerup_strength_damage");
         float invincibleMul = Api.Cvars.GetFloat("g_balance_powerup_invincible_takedamage");
 
+        System.Collections.Generic.IReadOnlyList<Entity>? targetList = targets as System.Collections.Generic.IReadOnlyList<Entity>;
         foreach (Entity rocket in rockets)
         {
-            foreach (Entity it in targets)
+            void EvaluateTarget(Entity it)
             {
-                if (it.IsFreed) continue;
+                if (it.IsFreed) return;
                 // QC g_bot_targets membership ~= a damageable bot target; the same-self / same-team / enemy
                 // classification below mirrors the QC branch order (self -> team -> bot_shouldattack enemy).
                 bool isSelf = ReferenceEquals(it, actor);
                 bool isTeam = !isSelf && Teams.SameTeam(it, actor);
                 bool isEnemy = !isSelf && !isTeam && shouldAttack(actor, it);
-                if (!isSelf && !isTeam && !isEnemy) continue;
+                if (!isSelf && !isTeam && !isEnemy) return;
 
                 // QC: target_pos = origin + (maxs - mins) * 0.5 (the box centre offset, NOT the true centre —
                 // faithful to the QC which adds the size, matching its bot damage estimate).
@@ -698,6 +725,17 @@ public sealed class Devastator : Weapon
                     enemydamage += dmg;
                     predEnemydamage += predDmg;
                 }
+            }
+
+            if (targetList is not null)
+            {
+                for (int ti = 0; ti < targetList.Count; ti++)
+                    EvaluateTarget(targetList[ti]);
+            }
+            else
+            {
+                foreach (Entity it in targets)
+                    EvaluateTarget(it);
             }
         }
 

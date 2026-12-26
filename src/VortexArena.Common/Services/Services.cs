@@ -54,6 +54,39 @@ public interface ITraceService
     /// line-of-sight test, or to cull networking/sound. Returns true on an unvised map (no PVS data).
     /// </summary>
     bool CheckPvs(Vector3 viewpoint, Vector3 target);
+
+    /// <summary>True if the static world or any brush submodel may carry <c>Q3SURFACEFLAG_SLICK</c>.
+    /// Callers may skip slick probes when false. Defaults to true for minimal fakes.</summary>
+    bool HasSlickSurfaces => true;
+
+    /// <summary>True if the static world or any brush submodel may carry water/slime/lava contents.
+    /// Callers may skip liquid probes when false. Defaults to true for minimal fakes.</summary>
+    bool HasLiquidBrushes => true;
+
+    /// <summary>Fast-path liquid-only point contents query equivalent to
+    /// <c>PointContents(point) &amp; (Water | Slime | Lava)</c>.</summary>
+    int PointLiquidContents(Vector3 point) => PointContents(point) & 0x00000070;
+
+    /// <summary>Fast-path stationary start-solid probe equivalent to
+    /// <c>Trace(pos, mins, maxs, pos, filter, ignore).StartSolid</c> without computing swept impact state.</summary>
+    bool TestBoxStartSolid(Vector3 pos, Vector3 mins, Vector3 maxs, MoveFilter filter, Entity? ignore)
+        => Trace(pos, mins, maxs, pos, filter, ignore).StartSolid;
+
+    /// <summary>
+    /// Batched box sweeps sharing <paramref name="start"/>, hull [<paramref name="mins"/>, <paramref name="maxs"/>],
+    /// <paramref name="filter"/>, and <paramref name="ignore"/> (used by the neural trace fan). Writes exact
+    /// <c>Fraction</c> and <c>(Fraction &gt;= 1 ? 0 : PlaneNormal.Z)</c> per ray.
+    /// </summary>
+    void TraceBatchFromOrigin(Vector3 start, Vector3 mins, Vector3 maxs, ReadOnlySpan<Vector3> ends,
+        MoveFilter filter, Entity? ignore, Span<float> outFractions, Span<float> outNormalZs)
+    {
+        for (int i = 0; i < ends.Length; i++)
+        {
+            TraceResult tr = Trace(start, mins, maxs, ends[i], filter, ignore);
+            outFractions[i] = tr.Fraction;
+            outNormalZs[i] = tr.Fraction >= 1f ? 0f : tr.PlaneNormal.Z;
+        }
+    }
 }
 
 /// <summary>spawn/remove/find/setorigin/setmodel/setsize (QC entity-management builtins).</summary>
@@ -140,6 +173,11 @@ public interface ICvarService
     /// actually applies. The live <see cref="CvarService"/> overrides this with a real registry-membership test;
     /// this default (a non-empty effective value) suffices for the lightweight in-memory stores used by tests.</summary>
     bool Has(string name) => !string.IsNullOrEmpty(GetString(name));
+
+    /// <summary>Monotonic counter incremented whenever any cvar value changes or a new cvar is registered.
+    /// Hot per-frame render loops check <c>ChangeVersion == _lastVersion</c> to skip string dictionary lookups
+    /// on the 99.99% of frames where no cvar changed. Implementations that don't track versions return 0.</summary>
+    int ChangeVersion => 0;
 }
 
 // Mirrors QuakeC's CH_* constants (common/sounds/sound.qh) + Darkplaces' channel model (sound.h): a NEGATIVE

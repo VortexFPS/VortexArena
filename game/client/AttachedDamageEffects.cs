@@ -16,6 +16,7 @@ internal sealed class AttachedDamageEffects
     {
         public required Entity Owner;
         public required Node3D Anchor;
+        public PlayerModel? PlayerModel;
         public required int Bone;
         public required string Effect;
         public required string Model;
@@ -31,6 +32,9 @@ internal sealed class AttachedDamageEffects
 
     public void Queue(AttachedDamageWire hit)
     {
+        // A weapon of a server mod this client does not have.
+        if (hit.WeaponId >= Weapons.Count)
+            return;
         if (Mode() == 0 || ClientWorld.CvarF("cl_gentle", 0f) != 0f
             || ClientWorld.CvarF("cl_gentle_damage", 0f) != 0f)
             return;
@@ -132,7 +136,13 @@ internal sealed class AttachedDamageEffects
 
                 Vector3 position = a.Anchor.GlobalPosition;
                 if (a.Anchor is Skeleton3D skeleton)
-                    position = skeleton.ToGlobal(skeleton.GetBoneGlobalPose(a.Bone).Origin);
+                {
+                    Vector3 boneOrigin = a.PlayerModel is { } pm && GodotObject.IsInstanceValid(pm)
+                        && pm.TryGetBoneGlobalPose(a.Bone, out Transform3D pose)
+                        ? pose.Origin
+                        : skeleton.GetBoneGlobalPose(a.Bone).Origin;
+                    position = skeleton.ToGlobal(boneOrigin);
+                }
                 world.Effects.SpawnCatalogPoint(a.Effect, Coords.ToQuake(position));
             }
         }
@@ -145,8 +155,9 @@ internal sealed class AttachedDamageEffects
         if (mode == 0 || owner.Alpha <= 0f || string.IsNullOrEmpty(owner.Model))
             return;
 
+        PlayerModel? pm = FindPlayerModel(root);
         Skeleton3D? skeleton = FindSkeleton(root);
-        int bone = skeleton is null ? -1 : NearestBone(skeleton, Coords.ToGodot(owner.Origin + hit.HitOffset));
+        int bone = skeleton is null ? -1 : NearestBone(skeleton, pm, Coords.ToGodot(owner.Origin + hit.HitOffset));
         float limit = bone >= 0 ? ClientWorld.CvarF("cl_damageeffect_bones", 5f) : mode >= 2 ? 1f : 0f;
         _active.TryGetValue(hit.TargetId, out var list);
         if ((list?.Count ?? 0) >= limit)
@@ -175,12 +186,23 @@ internal sealed class AttachedDamageEffects
         {
             Owner = owner,
             Anchor = bone >= 0 ? skeleton! : root,
+            PlayerModel = pm,
             Bone = bone,
             Effect = effect,
             Model = owner.Model,
             SpawnParity = hit.SpawnParity,
             Schedule = new AttachedDamageSchedule(_time, life, owner.DeadState != DeadFlag.No),
         });
+    }
+
+    private static PlayerModel? FindPlayerModel(Node node)
+    {
+        if (node is PlayerModel pm)
+            return pm;
+        foreach (Node child in node.GetChildren())
+            if (FindPlayerModel(child) is { } childPm)
+                return childPm;
+        return null;
     }
 
     private static Skeleton3D? FindSkeleton(Node node)
@@ -193,7 +215,7 @@ internal sealed class AttachedDamageEffects
         return null;
     }
 
-    private static int NearestBone(Skeleton3D skeleton, Vector3 hit)
+    private static int NearestBone(Skeleton3D skeleton, PlayerModel? pm, Vector3 hit)
     {
         int nearest = -1;
         float distance = float.PositiveInfinity;
@@ -203,7 +225,10 @@ internal sealed class AttachedDamageEffects
             if (name is "" or "master" or "knee_L" or "knee_R" or "leg_L" or "leg_R")
                 continue;
 
-            float squared = hit.DistanceSquaredTo(skeleton.ToGlobal(skeleton.GetBoneGlobalPose(i).Origin));
+            Vector3 boneOrigin = pm is not null && pm.TryGetBoneGlobalPose(i, out Transform3D pose)
+                ? pose.Origin
+                : skeleton.GetBoneGlobalPose(i).Origin;
+            float squared = hit.DistanceSquaredTo(skeleton.ToGlobal(boneOrigin));
             if (squared <= distance)
             {
                 distance = squared;

@@ -1,0 +1,59 @@
+{
+  "aux_evals": {
+    "10": {
+      "mean_time": 54.21900000000001,
+      "rate": 0.7812
+    },
+    "11": {
+      "mean_time": 25.838,
+      "rate": 0.7344
+    },
+    "12": {
+      "mean_time": 13.236,
+      "rate": 0.6406
+    },
+    "5": {
+      "mean_time": 2.114,
+      "rate": 1.0
+    },
+    "7": {
+      "mean_time": 2.532,
+      "rate": 1.0
+    },
+    "8": {
+      "mean_time": 2.901,
+      "rate": 1.0
+    },
+    "9": {
+      "mean_time": 6.748,
+      "rate": 0.8906
+    }
+  },
+  "best_generalist_score": 0.8002499999999999,
+  "best_rate": 0.88,
+  "best_time": 11.582,
+  "budget": 40000000,
+  "eval_every": 400,
+  "eval_failures": 0,
+  "eval_in_flight": false,
+  "gate": 0.0,
+  "keeper_rate": 0.87625,
+  "last_rate": 0.85625,
+  "last_time": 11.686,
+  "minimum_steps": 0,
+  "next_eval_update": 400,
+  "passing_evals": 0,
+  "phase": "completed",
+  "profile": "compatible",
+  "regression_evals": 0,
+  "regression_rollback": false,
+  "rollback_count": 0,
+  "run": "wave9-mastery-v1",
+  "schema": 2,
+  "selection_objective": "generalist",
+  "stage": 6,
+  "stage_steps": 40003584,
+  "stop_neutral_start_steps": null,
+  "update": 6511,
+  "updated_at": "2026-12-25T20:53:20+0000"
+}

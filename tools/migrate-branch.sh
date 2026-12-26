@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Migrate a pre-restructure branch onto the VortexArena structure (restructure item 28e, G8).
 #
-# Applies T1-T5 from docs/BRANCH-MIGRATION.md mechanically, so that a subsequent `git merge main` has
+# Applies T1-T5 from planning/legacy/BRANCH-MIGRATION.md mechanically, so that a subsequent `git merge main` has
 # only the branch's SEMANTIC changes left to resolve. Read that document first; this script is the
 # executable half of it, not a substitute.
 #
@@ -81,11 +81,8 @@ fi
 # Also excluded regardless:
 #   data/                     content arrives from main in the merge; rewriting it would conflict
 #                             thousands of binaries.
-#   docs/BRANCH-MIGRATION.md  its whole job is recording OLD -> NEW mappings. A rename sweep turns
-#                             `XonoticGodot.* -> VortexArena.*` into `VortexArena.* -> VortexArena.*`,
-#                             mapping a name to itself. Not hypothetical: the stage 5 sweep on main did
-#                             exactly this and it had to be recovered from git history.
-#   planning/                 dated records of what was true when written; rewriting them falsifies them.
+#   planning/                 dated records of what was true when written (incl. legacy/BRANCH-MIGRATION.md);
+#                             rewriting them falsifies them or turns OLD -> NEW mappings into identity mappings.
 TARGET_BRANCH="${MIGRATE_ONTO:-main}"
 
 branch_touched_files() {
@@ -100,13 +97,13 @@ branch_touched_files() {
     # status, `set -e` sees it through the `$( )` in the caller, and the script exits SILENTLY after the
     # directory moves — having renamed everything and rewritten nothing. It did exactly that once, and
     # the resulting low conflict count looked like success.
-    git diff --name-only "$base" HEAD       | sed 's|^src/XonoticGodot\.|src/VortexArena.|; s|^tests/XonoticGodot\.Tests|tests/VortexArena.Tests|'       | grep -vE '^(data/|docs/BRANCH-MIGRATION\.md$|planning/)'       | { while IFS= read -r f; do [ -f "$f" ] && printf '%s\0' "$f"; done; true; }
+    git diff --name-only "$base" HEAD       | sed 's|^src/XonoticGodot\.|src/VortexArena.|; s|^tests/XonoticGodot\.Tests|tests/VortexArena.Tests|'       | grep -vE '^(data/|planning/)'       | { while IFS= read -r f; do [ -f "$f" ] && printf '%s\0' "$f"; done; true; }
 }
 
 # Every migratable file, for the leftovers report — which should look at the whole tree, not just what
 # the branch touched, so an unclassified spelling anywhere is still surfaced.
 migratable_files() {
-    git ls-files -z       ':!data/**'       ':!docs/BRANCH-MIGRATION.md'       ':!planning/**'
+    git ls-files -z       ':!data/**'       ':!planning/**'
 }
 
 # ── T2: move the project directories and solution files ───────────────────────
@@ -196,6 +193,6 @@ Next:
   git commit -am "chore: mechanical migration to the VortexArena structure"
   git merge main
 
-Then read the "After the merge" section of docs/BRANCH-MIGRATION.md — the merge is where the branch's
+Then read the "After the merge" section of planning/legacy/BRANCH-MIGRATION.md — the merge is where the branch's
 real changes surface, and a few of them need judgement rather than a script.
 NEXT

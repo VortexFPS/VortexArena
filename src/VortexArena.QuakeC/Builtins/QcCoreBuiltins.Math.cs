@@ -40,15 +40,12 @@ public sealed partial class QcCoreBuiltins
     public static void AngleVectors(QcVector angles, out QcVector forward, out QcVector right, out QcVector up)
     {
         const double ToRadians = Math.PI * 2 / 360;
-        double angle = angles.Y * ToRadians;
-        double sy = Math.Sin(angle), cy = Math.Cos(angle);
-        angle = angles.X * ToRadians;
-        double sp = Math.Sin(angle), cp = Math.Cos(angle);
+        (double sy, double cy) = Math.SinCos(angles.Y * ToRadians);
+        (double sp, double cp) = Math.SinCos(angles.X * ToRadians);
         forward = new QcVector((float)(cp * cy), (float)(cp * sy), (float)-sp);
         if (angles.Z != 0)
         {
-            angle = angles.Z * ToRadians;
-            double sr = Math.Sin(angle), cr = Math.Cos(angle);
+            (double sr, double cr) = Math.SinCos(angles.Z * ToRadians);
             right = new QcVector((float)(-1 * (sr * sp * cy + cr * -sy)), (float)(-1 * (sr * sp * sy + cr * cy)), (float)(-1 * (sr * cp)));
             up = new QcVector((float)(cr * sp * cy + -sr * -sy), (float)(cr * sp * sy + -sr * cy), (float)(cr * cp));
         }
@@ -154,8 +151,10 @@ public sealed partial class QcCoreBuiltins
             pitch = (float)-Math.Atan2(forward.Z, Math.Sqrt(forward.X * forward.X + forward.Y * forward.Y));
             if (upOrNull is QcVector up)
             {
-                float cp = (float)Math.Cos(pitch), sp = (float)Math.Sin(pitch);
-                float cy = (float)Math.Cos(yaw), sy = (float)Math.Sin(yaw);
+                (double dsp, double dcp) = Math.SinCos(pitch);
+                (double dsy, double dcy) = Math.SinCos(yaw);
+                float cp = (float)dcp, sp = (float)dsp;
+                float cy = (float)dcy, sy = (float)dsy;
                 float leftDot = up.X * -sy + up.Y * cy + up.Z * 0;
                 float upDot = up.X * (sp * cy) + up.Y * (sp * sy) + up.Z * cp;
                 roll = (float)-Math.Atan2(leftDot, upDot);

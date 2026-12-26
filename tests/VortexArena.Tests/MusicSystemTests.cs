@@ -7,6 +7,7 @@ using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Server;
+using RoundHandler = VortexArena.Common.Gameplay.RoundHandler;
 using Xunit;
 
 namespace VortexArena.Tests;
@@ -243,6 +244,24 @@ public class MusicSystemTests
             Dict("func_sparks", default, ("targetname", "off")),
             Dict("func_pointparticles", new Vector3(0, 32, 0), ("mdl", "sparks"), ("atten", "-1")),
         });
+        // This test ends between rounds. Don't leave the pre-round fire block installed
+        // for later weapon simulations that have no GameWorld of their own.
+        var previousFireGate = WeaponFireDriver.RoundFireForbidden;
+        var previousRoundGate = RoundHandler.RoundNotStartedProvider;
+        try
+        {
+            CheckParticleReset(world);
+        }
+        finally
+        {
+            WeaponFireDriver.RoundFireForbidden = previousFireGate;
+            RoundHandler.RoundNotStartedProvider = previousRoundGate;
+            world.Shutdown();
+        }
+    }
+
+    private static void CheckParticleReset(GameWorld world)
+    {
         world.Boot("ca");
         world.GameStartTime = 0f;
         bool endRound = false;

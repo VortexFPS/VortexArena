@@ -32,7 +32,7 @@ public readonly record struct DecorFieldSample(
 ///     and sky-exposed recesses (drives dark damp stains and moss).</item>
 /// </list>
 /// </summary>
-public sealed class DecorFieldSampler
+public sealed partial class DecorFieldSampler
 {
     public const float MaxEnclosureRange = 96f;
     public const float MaxSkyTraceRange = 8192f;
@@ -46,21 +46,19 @@ public sealed class DecorFieldSampler
     private const int ContentsTranslucent = 0x20000000;
     private const int SurfaceSky = VmapGeometryBuilder.SurfaceSky;
 
-    private sealed class TraceSolid
-    {
-        public VmapPlane[] Planes = Array.Empty<VmapPlane>();
-        public Vector3 BoundsMin;
-        public Vector3 BoundsMax;
-        public bool IsSky;
-        public bool IsGlass;
-    }
-
     private readonly record struct TrafficAnchor(Vector3 Pos, float Radius, float Weight);
     private readonly record struct CorridorSegment(Vector3 A, Vector3 B, float HalfWidth);
 
     private readonly InterpretedMap _map;
-    private readonly List<TraceSolid> _solids = new();
-    private readonly Dictionary<(int X, int Y, int Z), List<int>> _grid = new();
+    private readonly VmapDocument _document;
+    internal readonly Dictionary<int, VmapBrush> Brushes;
+    internal readonly Dictionary<int, VmapPatch> Patches;
+    // Geometry probes do not depend on variant, seed or dials. Reuse them during slider edits.
+    // Samples already taken, one slot per hash. A sample depends on nothing but its place, so a slot another
+    // thread or another place overwrites costs a repeat of the work and never a different answer.
+    private sealed record Taken(Vector3 Position, Vector3 Normal, DecorFieldSample Sample);
+    private readonly Taken?[] _samples = new Taken?[1 << 17];
+    private readonly SolidGrid _solids = new();
     private readonly List<(Vector3 Min, Vector3 Max)> _liquidBoxes = new();
     private readonly List<(Vector3 Min, Vector3 Max)> _windowBoxes = new();
     private readonly List<TrafficAnchor> _trafficAnchors = new();
@@ -79,9 +77,14 @@ public sealed class DecorFieldSampler
     public DecorFieldSampler(VmapDocument doc, InterpretedMap? interpreted = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
+        _document = doc;
         _map = interpreted ?? MapInterpreter.Interpret(doc);
+        _routeWorld = new(() => new(VortexArena.Engine.Collision.VmapCollisionBuilder.BuildStaticWorld(doc)));
+        Brushes = DecorSurfaceSkinBuilder.IndexBrushes(doc);
+        Patches = doc.Patches.ToDictionary(p => p.Id);
 
         BuildSolidAccelerator(doc, out _worldMin, out _worldMax);
+        _solids.Pack();
         BuildTrafficAndWindowContext();
     }
 
@@ -95,6 +98,8 @@ public sealed class DecorFieldSampler
     public DecorFieldSample Sample(Vector3 worldPos, Vector3 surfaceNormal)
     {
         Vector3 n = surfaceNormal.LengthSquared() > 1e-6f ? Vector3.Normalize(surfaceNormal) : Vector3.UnitZ;
+        ref var slot = ref _samples[HashCode.Combine(worldPos.X, worldPos.Y, worldPos.Z, n.X, n.Y, n.Z) & (_samples.Length - 1)];
+        if (Volatile.Read(ref slot) is { } taken && taken.Position == worldPos && taken.Normal == n) return taken.Sample;
         Vector3 origin = worldPos + n * 1.75f;
 
         float enclosure = SampleEnclosure(origin, n);
@@ -103,12 +108,14 @@ public sealed class DecorFieldSampler
         float trafficWear = SampleTrafficWear(worldPos, n, floorHeight);
         float dampness = SampleDampness(worldPos, n, enclosure, skyExposure, floorHeight);
 
-        return new DecorFieldSample(
+        var sample = new DecorFieldSample(
             Enclosure: Math.Clamp(enclosure, 0f, 1f),
             SkyExposure: Math.Clamp(skyExposure, 0f, 1f),
             FloorHeight: MathF.Max(0f, floorHeight),
             TrafficWear: Math.Clamp(trafficWear, 0f, 1f),
             Dampness: Math.Clamp(dampness, 0f, 1f));
+        Volatile.Write(ref slot, new Taken(worldPos, n, sample));
+        return sample;
     }
 
     // =============================================================================================
@@ -117,7 +124,7 @@ public sealed class DecorFieldSampler
 
     private float SampleEnclosure(Vector3 origin, Vector3 normal)
     {
-        if (_solids.Count == 0)
+        if (_solids.Solids.Count == 0)
             return 0f;
 
         BuildTangentFrame(normal, out Vector3 tangent, out Vector3 bitangent);
@@ -193,6 +200,73 @@ public sealed class DecorFieldSampler
 
         return Math.Clamp(MathF.Max(directSky, directSky * 0.85f + windowBleed), 0f, 1f);
     }
+
+    internal bool BlocksLight(Vector3 origin, Vector3 direction, float distance)
+        => TraceRay(origin, direction, distance - 0.5f, out _, out _, out _, skipGlass: true);
+
+    /// <summary>
+    /// One can see the face here from a room. The hollow under a stair and the gap behind a panel hold air too, but no room
+    /// opens on them. A lift at rest shuts nothing off: its pit is in full view as soon as it rises.
+    /// </summary>
+    internal bool FacesRoom(Vector3 p, Vector3 normal)
+    {
+        if (_map.Voxels.PlayableCellCount == 0) return true;
+        var start = p + normal * 1.5f;
+        if (SolidAt(start) is { IsMoving: false }) return false;
+        var side = Vector3.Normalize(MathF.Abs(normal.Z) > .7f ? Vector3.Cross(normal, Vector3.UnitX) : Vector3.Cross(normal, Vector3.UnitZ));
+        var up = Vector3.Cross(side, normal);
+        if (up.Z < 0) up = -up;
+        return Reaches(normal, 96) || Reaches(normal + up, 512) || Reaches(normal - up, 512) || Reaches(normal, 512)
+            || Reaches(normal + side, 512) || Reaches(normal - side, 512) || Reaches(normal + up * 2, 512);
+
+        bool Reaches(Vector3 way, float far)
+        {
+            way = Vector3.Normalize(way);
+            if (TraceRay(start, way, far, out float free, out _, out _, skipMoving: true)) far = free;
+            for (float d = 8; d < far; d += 16)
+                if (_map.Voxels.TryGetCell(start + way * d, out var cell) && cell.RoomId > 0) return true;
+            return false;
+        }
+    }
+
+    internal bool TryRoomSightline(Vector3 eye, Vector3 direction, out Vector3 target)
+    {
+        target = default;
+        if (!TraceRay(eye, direction, 1100, out float distance, out bool sky, out _)
+            || sky || distance < 90) return false;
+        target = eye + direction * (distance - 4);
+        return true;
+    }
+
+    internal bool TryCameraEye(Vector3 probe, out Vector3 eye)
+    {
+        eye = default;
+        if (!TraceRay(probe, -Vector3.UnitZ, 196, out float distance, out bool sky, out bool glass)
+            || sky || glass || distance < 1) return false;
+        eye = probe + Vector3.UnitZ * (46 - distance);
+        return !TraceRay(eye, -Vector3.UnitZ, 45, out _, out _, out _);
+    }
+
+    internal bool ClearCamera(Vector3 eye, Vector3 direction, float length)
+    {
+        if (TraceRay(eye, direction, length, out _, out _, out _)) return false;
+        foreach (var axis in new[] { Vector3.UnitX, -Vector3.UnitX, Vector3.UnitY, -Vector3.UnitY, Vector3.UnitZ })
+            if (TraceRay(eye, axis, 18, out _, out _, out _)) return false;
+        return true;
+    }
+
+    internal bool ClearDrop(Vector3 p, float distance)
+        => !TraceRay(p, -Vector3.UnitZ, distance, out _, out _, out _);
+
+    internal bool HasTread(Vector3 p, float tolerance)
+        => TraceRay(p + Vector3.UnitZ * tolerance, -Vector3.UnitZ, 2 * tolerance,
+            out float distance, out bool sky, out bool glass) && distance > 0 && !sky && !glass;
+
+    // Trace back from the open side. A point inside another solid hits at distance zero. The surface may stand up to
+    // `sink` units in front of the point.
+    internal bool HasBacking(Vector3 p, Vector3 n, float offset = 3f, float sink = 1f)
+        => TraceRay(p + n * offset, -n, offset + 1, out float distance, out bool sky, out bool glass)
+            && distance >= offset - sink && !sky && !glass;
 
     private float SampleFloorHeight(Vector3 origin, Vector3 rawPos, Vector3 normal)
     {
@@ -319,7 +393,8 @@ public sealed class DecorFieldSampler
         float wearDial,
         float greeneryDial,
         int resolution = 16,
-        int seed = 1)
+        int seed = 1,
+        DecorMaskFrame? frame = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(fields);
@@ -335,6 +410,22 @@ public sealed class DecorFieldSampler
         if (!TryComputeFacePlanarFrame(brush, faceIndex, out Vector3 normal, out Vector3 axisU, out Vector3 axisV,
                 out float uMin, out float uMax, out float vMin, out float vMax, out float planeDist))
             return texels;
+
+        if (frame != null)
+        {
+            // A merged run uses ONE world-aligned frame including all constituent brush faces.
+            foreach (Vector3[] poly in frame.Run.Polygons)
+            foreach (Vector3 v in poly)
+            {
+                float u = Vector3.Dot(v, axisU), t = Vector3.Dot(v, axisV);
+                uMin = MathF.Min(uMin, u);
+                uMax = MathF.Max(uMax, u);
+                vMin = MathF.Min(vMin, t);
+                vMax = MathF.Max(vMax, t);
+            }
+            float w = MathF.Max(0.001f, uMax - uMin), h = MathF.Max(0.001f, vMax - vMin);
+            frame.Projection = new VmapTexProjection(axisU / w, axisV / h, -uMin / w, -vMin / h);
+        }
 
         DecorVariantSpec? effVariant = variant ?? theme.DefaultVariant;
         SurfaceRole role = InferSurfaceRole(normal);
@@ -355,22 +446,26 @@ public sealed class DecorFieldSampler
             out float bStr, out float bMinH, out float bMaxH,
             out float aStr, out float aMinH, out float aMaxH);
 
+        bool rusts = Rusts(resolved);
+
         float uSpan = MathF.Max(1e-3f, uMax - uMin);
         float vSpan = MathF.Max(1e-3f, vMax - vMin);
         Vector3 planeOrigin = normal * planeDist;
+        Vector3 At(float fu, float fv)
+        {
+            Vector3 p = planeOrigin + axisU * (uMin + fu * uSpan) + axisV * (vMin + fv * vSpan);
+            // Re-project onto exact face plane to eliminate numerical drift.
+            return p - normal * (Vector3.Dot(normal, p) - planeDist);
+        }
 
         for (int ty = 0; ty < res; ty++)
         {
             float fv = (ty + 0.5f) / res;
-            float vCoord = vMin + fv * vSpan;
             for (int tx = 0; tx < res; tx++)
             {
                 float fu = (tx + 0.5f) / res;
-                float uCoord = uMin + fu * uSpan;
-
-                Vector3 worldPos = planeOrigin + axisU * uCoord + axisV * vCoord;
-                // Re-project onto exact face plane to eliminate numerical drift.
-                worldPos -= normal * (Vector3.Dot(normal, worldPos) - planeDist);
+                Vector3 worldPos = frame?.Seat(ty * res + tx, fu, fv, (u, v) => (At(u, v), normal), .4f * MathF.Max(uSpan, vSpan) / res, fields).Point
+                    ?? At(fu, fv);
 
                 DecorFieldSample s = fields.Sample(worldPos, normal);
 
@@ -384,6 +479,7 @@ public sealed class DecorFieldSampler
                 float upperWall = Math.Clamp((s.FloorHeight - 96f) / 96f, 0f, 1f);
                 bool isWall = MathF.Abs(normal.Z) < MapInterpreter.MinWalkableNormalZ;
                 bool isFloor = normal.Z >= MapInterpreter.MinWalkableNormalZ;
+                float under = Underside(normal);
 
                 // R — Dirt / Grime / Soot
                 float dirtBase = s.Enclosure * 0.72f
@@ -394,7 +490,10 @@ public sealed class DecorFieldSampler
 
                 // G — Wear / Rust
                 float convexFactor = Math.Clamp(1f - s.Enclosure * 0.45f, 0.2f, 1f);
-                float wearBase = s.TrafficWear * 0.80f + convexFactor * nFine * 0.28f;
+                // Feet polish metal. It rusts where water stands and nobody walks.
+                float wearBase = rusts
+                    ? (s.Enclosure * .58f + s.Dampness * .34f + (isWall ? lowerWall * .26f : 0f)) * (1f - .7f * s.TrafficWear) * (1f - .7f * under)
+                    : s.TrafficWear * 0.80f + convexFactor * nFine * 0.28f;
                 float gWeight = wearBase * (0.75f + 0.45f * nFine) * wearBias * wearD * gStr
                     * HeightBandFactor(s.FloorHeight, gMinH, gMaxH);
 
@@ -414,11 +513,12 @@ public sealed class DecorFieldSampler
                         ? upperWall * (0.30f + 0.45f * s.SkyExposure)
                         : (isWall ? lowerWall * 0.28f : 0f);
                     float organicMask = Math.Clamp((nCoarse * 0.7f + nFine * 0.3f - 0.18f) * 1.35f, 0f, 1f);
-                    aWeight = (mossBase + vineBonus) * organicMask * greeneryBias * greenD * aStr
+                    aWeight = (mossBase + vineBonus) * organicMask * greeneryBias * greenD * aStr * (1f - .85f * under)
                         * HeightBandFactor(s.FloorHeight, aMinH, aMaxH);
                 }
 
                 int off = (ty * res + tx) * 4;
+                frame?.Store(ty * res + tx, s, worldPos, normal);
                 texels[off] = ToByte(rWeight);
                 texels[off + 1] = ToByte(gWeight);
                 texels[off + 2] = ToByte(bWeight);
@@ -426,8 +526,20 @@ public sealed class DecorFieldSampler
             }
         }
 
+        frame?.Fill(texels);
         return texels;
     }
+
+    /// <summary>
+    /// 0 on a wall or a floor, 1 on a level ceiling. Neither rain nor light reaches a ceiling, so rust and moss only
+    /// start there and never take the whole of it.
+    /// </summary>
+    internal static float Underside(Vector3 normal) => Math.Clamp((-normal.Z - .15f) / .55f, 0f, 1f);
+
+    /// <summary>Whether the wear channel of this material means rust. Then it follows damp and corners, not traffic.</summary>
+    internal static bool Rusts(DecorResolvedMaterial? material) => material != null
+        && material.EffectiveLayers.Any(l => l.Channel == WeatheringChannel.Rust)
+        && !material.EffectiveLayers.Any(l => l.Channel == WeatheringChannel.Wear);
 
     /// <summary>
     /// Generate a ready-to-pack <see cref="VmapBlendMap"/> (compatible with <see cref="VmapBlendAtlas"/>) for one
@@ -529,27 +641,36 @@ public sealed class DecorFieldSampler
     //  Acceleration Grid & Ray-Convex Intersection
     // =============================================================================================
 
+    // Solid blocks that are never drawn. They fill the space behind curved meshes. Light and trims pass them by, since
+    // nobody sees them, but a member that ends in one has left its room.
+    private readonly List<(Vector3 Min, Vector3 Max, VmapPlane[] Planes)> _fillers = new();
+
+    /// <summary>A brush, a curved mesh or an undrawn block fills the point.</summary>
+    internal bool Filled(Vector3 p)
+    {
+        if (Occupied(p)) return true;
+        foreach (var (min, max, planes) in _fillers)
+            if (p.X > min.X && p.Y > min.Y && p.Z > min.Z && p.X < max.X && p.Y < max.Y && p.Z < max.Z
+                && Array.TrueForAll(planes, f => Vector3.Dot(f.Normal, p) < f.Dist)) return true;
+        return false;
+    }
+
+    /// <summary>The map's own material on a wall at a point of it.</summary>
+    internal string? MaterialAt(InterpretedSurfaceRun run, Vector3 p)
+    {
+        foreach (var (id, face) in run.SourceFaces)
+            if (Brushes.TryGetValue(id, out var brush) && MathF.Abs(brush.Faces[face].Plane.Distance(p)) < .1f
+                && brush.Faces.All(f => f.Plane.Distance(p) < .1f)) return brush.Faces[face].Material;
+        return null;
+    }
+
     private void BuildSolidAccelerator(VmapDocument doc, out Vector3 worldMin, out Vector3 worldMax)
     {
         Vector3 wMin = new(float.MaxValue);
         Vector3 wMax = new(float.MinValue);
 
-        var nonSolidIds = new HashSet<int>();
-        for (int i = 0; i < doc.Entities.Count; i++)
-        {
-            VmapEntity e = doc.Entities[i];
-            if (e.BrushIds.Count == 0)
-                continue;
-            string cn = e.ClassName ?? string.Empty;
-            if (cn.StartsWith("trigger_", StringComparison.OrdinalIgnoreCase)
-                || cn.Equals("func_illusionary", StringComparison.OrdinalIgnoreCase)
-                || cn.StartsWith("info_", StringComparison.OrdinalIgnoreCase)
-                || cn.StartsWith("target_", StringComparison.OrdinalIgnoreCase))
-            {
-                for (int k = 0; k < e.BrushIds.Count; k++)
-                    nonSolidIds.Add(e.BrushIds[k]);
-            }
-        }
+        var entities = new DecorEntityBrushes(doc);
+        var natural = Map.Surfaces.Where(r => r.IsNatural && !r.IsPatch).SelectMany(r => r.SourceFaces).Select(f => f.BrushId).ToHashSet();
 
         void AddBrush(VmapBrush b)
         {
@@ -579,7 +700,11 @@ public sealed class DecorFieldSampler
             }
 
             if (!isLiquid && b.IsToolBrush && !isSky)
+            {
+                if ((b.ContentFlags & ContentsSolid) != 0 && VmapWinding.TryGetBounds(b, out var from, out var to))
+                    _fillers.Add((from, to, b.Faces.Select(f => f.Plane).ToArray()));
                 return;
+            }
             if (!isLiquid && !isSky && b.ContentFlags != 0 && (b.ContentFlags & ContentsSolid) == 0)
                 return;
 
@@ -599,40 +724,20 @@ public sealed class DecorFieldSampler
             for (int f = 0; f < b.Faces.Count; f++)
                 planes[f] = b.Faces[f].Plane;
 
-            int solidIdx = _solids.Count;
-            _solids.Add(new TraceSolid
+            _solids.Add(new TraceSolid(planes)
             {
-                Planes = planes,
                 BoundsMin = lo,
                 BoundsMax = hi,
                 IsSky = isSky,
                 IsGlass = !isSky && visFaces > 0 && glassFaces == visFaces,
+                IsNatural = natural.Contains(b.Id),
+                IsMoving = entities.Moving(b),
             });
-
-            int x0 = (int)MathF.Floor(lo.X / SpatialCellSize);
-            int y0 = (int)MathF.Floor(lo.Y / SpatialCellSize);
-            int z0 = (int)MathF.Floor(lo.Z / SpatialCellSize);
-            int x1 = (int)MathF.Floor(hi.X / SpatialCellSize);
-            int y1 = (int)MathF.Floor(hi.Y / SpatialCellSize);
-            int z1 = (int)MathF.Floor(hi.Z / SpatialCellSize);
-
-            for (int gz = z0; gz <= z1; gz++)
-            for (int gy = y0; gy <= y1; gy++)
-            for (int gx = x0; gx <= x1; gx++)
-            {
-                var key = (gx, gy, gz);
-                if (!_grid.TryGetValue(key, out List<int>? bucket))
-                {
-                    bucket = new List<int>(4);
-                    _grid[key] = bucket;
-                }
-                bucket.Add(solidIdx);
-            }
         }
 
         for (int i = 0; i < doc.Brushes.Count; i++)
         {
-            if (!nonSolidIds.Contains(doc.Brushes[i].Id))
+            if (!entities.Absent(doc.Brushes[i]))
                 AddBrush(doc.Brushes[i]);
         }
 
@@ -644,7 +749,7 @@ public sealed class DecorFieldSampler
                 AddBrush(blockBrushes[i]);
         }
 
-        if (_solids.Count == 0 && _liquidBoxes.Count == 0)
+        if (_solids.Solids.Count == 0 && _liquidBoxes.Count == 0)
         {
             wMin = Vector3.Zero;
             wMax = Vector3.Zero;
@@ -664,6 +769,7 @@ public sealed class DecorFieldSampler
             switch (f.Kind)
             {
                 case InterpretedFeatureKind.Doorway:
+                case InterpretedFeatureKind.Passage:
                     _trafficAnchors.Add(new TrafficAnchor(f.Center, 160f, 0.95f));
                     break;
                 case InterpretedFeatureKind.Stairs:
@@ -711,19 +817,19 @@ public sealed class DecorFieldSampler
     }
 
     /// <summary>3D DDA ray trace through the uniform spatial grid against exact convex solid halfspaces.</summary>
-    private bool TraceRay(
+    internal bool TraceRay(
         Vector3 origin,
         Vector3 dir,
         float maxDist,
         out float bestDist,
         out bool hitSky,
-        out bool hitGlass)
+        out bool hitGlass, bool skipGlass = false, bool skipMoving = false)
     {
         bestDist = maxDist;
         hitSky = false;
         hitGlass = false;
 
-        if (_solids.Count == 0 || maxDist <= 0f)
+        if (_solids.Solids.Count == 0 || maxDist <= 0f)
             return false;
 
         // Clip ray to expanded world AABB so DDA never marches endlessly into empty space.
@@ -752,27 +858,18 @@ public sealed class DecorFieldSampler
         float tMaxY = stepY != 0 ? tStart + (nextBoundY - p.Y) / dir.Y : float.MaxValue;
         float tMaxZ = stepZ != 0 ? tStart + (nextBoundZ - p.Z) / dir.Z : float.MaxValue;
 
+        var ray = new SolidGrid.Ray(_solids, origin, dir);
         bool hit = false;
         float tCur = tStart;
         int maxSteps = 256;
 
         while (tCur <= tEnd && tCur <= bestDist && maxSteps-- > 0)
         {
-            if (_grid.TryGetValue((gx, gy, gz), out List<int>? bucket))
+            if (ray.Cell(gx, gy, gz, skipGlass, skipMoving, ref bestDist) is { } solid)
             {
-                for (int i = 0; i < bucket.Count; i++)
-                {
-                    TraceSolid solid = _solids[bucket[i]];
-                    if (!RayIntersectsAabb(origin, dir, solid.BoundsMin, solid.BoundsMax, 0f, bestDist, out _, out _))
-                        continue;
-                    if (RayIntersectsConvex(origin, dir, solid.Planes, bestDist, out float tHit))
-                    {
-                        bestDist = tHit;
-                        hitSky = solid.IsSky;
-                        hitGlass = solid.IsGlass;
-                        hit = true;
-                    }
-                }
+                hitSky = solid.IsSky;
+                hitGlass = solid.IsGlass;
+                hit = true;
             }
 
             if (tMaxX <= tMaxY && tMaxX <= tMaxZ)
@@ -836,59 +933,6 @@ public sealed class DecorFieldSampler
             }
         }
 
-        return true;
-    }
-
-    private static bool RayIntersectsConvex(
-        Vector3 origin,
-        Vector3 dir,
-        VmapPlane[] planes,
-        float maxDist,
-        out float tHit)
-    {
-        float tEnter = 0f;
-        float tExit = maxDist;
-
-        for (int i = 0; i < planes.Length; i++)
-        {
-            VmapPlane pl = planes[i];
-            float num = pl.Dist - Vector3.Dot(pl.Normal, origin);
-            float den = Vector3.Dot(pl.Normal, dir);
-
-            if (MathF.Abs(den) < 1e-7f)
-            {
-                if (num < -1e-4f)
-                {
-                    tHit = 0f;
-                    return false;
-                }
-                continue;
-            }
-
-            float t = num / den;
-            if (den < 0f)
-            {
-                if (t > tEnter) tEnter = t;
-            }
-            else
-            {
-                if (t < tExit) tExit = t;
-            }
-
-            if (tEnter > tExit)
-            {
-                tHit = 0f;
-                return false;
-            }
-        }
-
-        if (tExit < 1e-4f || tEnter > maxDist)
-        {
-            tHit = 0f;
-            return false;
-        }
-
-        tHit = tEnter;
         return true;
     }
 
@@ -1020,7 +1064,7 @@ public sealed class DecorFieldSampler
         bitangent = Vector3.Normalize(Vector3.Cross(normal, tangent));
     }
 
-    private static SurfaceRole InferSurfaceRole(Vector3 normal)
+    internal static SurfaceRole InferSurfaceRole(Vector3 normal)
     {
         if (normal.Z >= MapInterpreter.FlatFloorNormalZ) return SurfaceRole.Floor;
         if (normal.Z >= MapInterpreter.MinWalkableNormalZ) return SurfaceRole.Ramp;

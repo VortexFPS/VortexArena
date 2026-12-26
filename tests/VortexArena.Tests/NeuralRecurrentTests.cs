@@ -946,7 +946,7 @@ public sealed class NeuralRecurrentTests
     [Fact]
     public void Wave7_RealMapStages_S9S10S11S12_AndHeldOutCatharsisIsolation()
     {
-        string? dataRoot = ResolveRealMapDataRoot();
+        string? dataRoot = ResolveRealMapDataRoot("runningmanctf");
         if (dataRoot is null)
             return;
 
@@ -1099,12 +1099,23 @@ public sealed class NeuralRecurrentTests
         }
     }
 
-    private static string? ResolveRealMapDataRoot()
+    private static string? ResolveRealMapDataRoot(params string[] requiredMaps)
     {
-        if (TestPaths.Data is { } td && File.Exists(Path.Combine(td, "maps", "stormkeep.pk3")))
+        static bool HasRequiredMaps(string root, string[] maps)
+        {
+            string mapsDir = Path.Combine(root, "maps");
+            if (!File.Exists(Path.Combine(mapsDir, "stormkeep.pk3")))
+                return false;
+            foreach (string map in maps)
+                if (!File.Exists(Path.Combine(mapsDir, map + ".pk3")))
+                    return false;
+            return true;
+        }
+
+        if (TestPaths.Data is { } td && HasRequiredMaps(td, requiredMaps))
             return td;
         const string evalScratch = "/home/tasual/.tasual/scratch/01a2a404fbcc72fd926a/eval_data";
-        if (File.Exists(Path.Combine(evalScratch, "maps", "stormkeep.pk3")))
+        if (HasRequiredMaps(evalScratch, requiredMaps))
             return evalScratch;
         return null;
     }
@@ -1208,8 +1219,8 @@ public sealed class NeuralRecurrentTests
     [Fact]
     public void AuditF4_Stage10RealCtf_AllTrainableMapsFiniteTeamSide_SpaceElevatorQuarantined_AndTrueCarrierScorer()
     {
-        string? dataRoot = ResolveRealMapDataRoot();
-        if (dataRoot is null) return;
+        string? dataRoot = ResolveRealMapDataRoot("runningmanctf", "space-elevator");
+        if (dataRoot is null || new MapCourseSource(dataRoot).DiscoverCtfMaps().Count < 8) return;
 
         // Part A: Automatic rotation across ALL installed trainable CTF maps quarantines space-elevator cleanly
         // and verifies every surviving CTF map passes both-directions finite reachability & team-side spawn!
@@ -2336,7 +2347,7 @@ public sealed class NeuralRecurrentTests
     public void S10_WeaponPermitPropagation_And_S12_Displacement160EndpointAndMissingSpanRejection()
     {
         // Part A: S10 WeaponPermit ANDed into intent.WeaponMovementAllowed so WeaponChance=0 disables it cleanly.
-        string? dataRoot = ResolveRealMapDataRoot();
+        string? dataRoot = ResolveRealMapDataRoot("runningmanctf");
         if (dataRoot is not null)
         {
             var cfgOff = new TrainingEnv.Config
@@ -2520,7 +2531,7 @@ public sealed class NeuralRecurrentTests
     [Fact]
     public void Wave9_MemoryLeakCleanup_And_MapCacheCvarOrdering()
     {
-        string? dataRoot = ResolveRealMapDataRoot();
+        string? dataRoot = ResolveRealMapDataRoot("finalrage", "dance", "runningman", "vorix", "courtfun");
         if (dataRoot is null) return;
 
         INotificationSink savedNotifSink = NotificationSystem.Sink;
@@ -4237,7 +4248,7 @@ public sealed class NeuralRecurrentTests
     [Fact]
     public void Wave10F4_S10ReturnLegHardStarts_TrainingOnlyRealCarry_DisabledInBenchAndDefault()
     {
-        string? dataRoot = ResolveRealMapDataRoot();
+        string? dataRoot = ResolveRealMapDataRoot("dance");
         if (dataRoot is null) return;
 
         TrainingEnv.ExtraCvars["bot_neural_world_reuse"] = "8";

@@ -95,7 +95,11 @@ ci/ci.sh                # add --no-smoke without Godot, or --export to also test
 
 ### Disabling the separate render thread (`--no-render-thread`)
 
-`project.godot` uses `rendering/driver/threads/thread_model=2` (separate render thread) for higher frame rates. If a machine hits an upstream Godot threaded-renderer issue (window resize, particles, or background-loading contention), switch back to single-threaded rendering:
+`project.godot` uses `rendering/driver/threads/thread_model=2` (separate render thread) for higher frame rates.
+On Linux the editor binary, including `./vx run debug`, defaults to safe rendering through
+`thread_model.linux.editor=1`. This avoids the stock engine's font atlas upload race during loading and
+render device ownership failure on exit. The patched export templates retain the separate render thread.
+Use a release export for performance comparisons. To disable the separate thread on other targets:
 
 ```bash
 ./vx build --no-render-thread    # writes gitignored override.cfg (thread_model=1)
@@ -343,7 +347,7 @@ that need the simulation to keep advancing after loading, add `--cvar sv_autopau
 These are single-run counts. The upload results agree with the
 [font atlas race](../tools/engine-patches/README.md) and the shutdown messages match the
 separate-thread teardown documented in `project.godot`. All four runs wrote PNGs and exited
-successfully. Use safe mode for diagnosis only, since it changes rendering performance.
+successfully. For this Windows comparison safe mode was diagnostic. On Linux it is the development default.
 
 ---
 

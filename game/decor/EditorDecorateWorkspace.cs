@@ -39,7 +39,7 @@ namespace VortexArena.Game.Decor;
 public sealed partial class EditorDecorateWorkspace : Control
 {
     private const float PipelineBarTopPx = EditorTopBar.BaseHeight + 6f;
-    private const float StepPanelTopOffsetPx = 86f;
+    internal const float StepPanelTopOffsetPx = 86f;
 
     private readonly CenterContainer _pipelineAnchor;
     private readonly EditorHudPanel _pipelineBar;
@@ -108,6 +108,9 @@ public sealed partial class EditorDecorateWorkspace : Control
     private int? _pendingRoomSolveId;
     private bool _forceResolve;
     internal bool MaintainLighting { get; set; }
+    internal string? GenerationStage => _interpretCapture != null ? "Copying map" :
+        _interpreting != null ? "Finding rooms" : _preview?.Stage;
+
     internal bool LightingPending => _interpreting != null || _interpretCapture != null || _preview?.Pending == true || _hiddenRefreshAt != 0 || _relightAt != 0;
     private ulong _hiddenRefreshAt;
     private uint _submittedDecorVer;

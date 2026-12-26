@@ -316,6 +316,10 @@ public sealed class Hagar : Weapon
                 {
                     TakeReserveAmmo(actor, Secondary.Ammo); // W_DecreaseAmmo
                     st.State = WeaponFireState.InUse;
+                    // Cancel any pending primary W_Ready callback so it cannot flip the slot back to Ready
+                    // mid-charge and let an outstanding switch prematurely release the salvo via WrGoneThink.
+                    st.WeaponThink = null;
+                    st.WeaponNextThink = 0f;
                     ++st.HagarLoad;
                     // SND_HAGAR_LOAD per-rocket tick (VOL_BASE*0.8 — "too loud according to most"), CH_WEAPON_B.
                     Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/hagar_load.wav", SoundLevels.VolBase * 0.8f, SoundLevels.AttenNorm);

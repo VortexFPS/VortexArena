@@ -1813,23 +1813,20 @@ public sealed partial class Commands
         _world.PlayerStates.Of(p).IdleSince = _world.Time;
         if (_world.GameStopped || !p.IsObserver)
             return true;
-        if (!_world.Clients.JoinAllowed(p, _world.Time))
-        {
-            // Preserve a Join pressed inside MIN_SPEC_TIME, just like the observer jump-to-join path.
-            if (_world.Clients.InfoOf(p) is { } info && _world.Time < info.JoinTime + ClientManager.MinSpecTime)
-                p.AutoJoinChecked = -1;
-            return true;
-        }
-        // QC Join_Try (client.qc:2274): a non-INGAME client in g_playban_list cannot (re)join — the play-ban's
-        // load-bearing enforcement. A player who isn't currently in play is one sitting as observer/spectator;
-        // already participating players were handled by the no-op above.
-        // Base: Send_Notification(NOTIF_ONE_ONLY, this, MSG_CENTER, CENTER_JOIN_PLAYBAN) then return false.
-        // The port sends the same center notification (no sprint — Base does not sprint here).
+        // QC Join_Try (client.qc:2274): check playban before grace-window deferral so a banned observer
+        // receives CENTER_JOIN_PLAYBAN immediately instead of silently deferring via AutoJoinChecked.
         if ((p.IsObserver || p.FragsStatus == Player.FragsSpectator)
             && Bans.PlayerInList(p, "g_playban_list"))
         {
             if (!p.IsBot)
                 NotificationSystem.Send(NotifBroadcast.OneOnly, p, MsgType.Center, "JOIN_PLAYBAN");
+            return true;
+        }
+        if (!_world.Clients.JoinAllowed(p, _world.Time))
+        {
+            // Preserve a Join pressed inside MIN_SPEC_TIME, just like the observer jump-to-join path.
+            if (_world.Clients.InfoOf(p) is { } info && _world.Time < info.JoinTime + ClientManager.MinSpecTime)
+                p.AutoJoinChecked = -1;
             return true;
         }
         // QC Join_Try -> QueueNeeded (server/teamplay.qc): during a live match (g_balance_teams_queue) a joiner who

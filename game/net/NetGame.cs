@@ -4719,7 +4719,7 @@ public sealed partial class NetGame : Node3D
                 _viewModel.PlayFireClip(fire2: fire2);
                 if (fire2 && Weapons.ById(st.CurrentWeaponId) is Hagar { SecondaryLoad: true })
                 {
-                    _viewModel.Fire();
+                    _viewModel.TriggerFireEffects();
                     _hud?.PulseFire();
                 }
             }

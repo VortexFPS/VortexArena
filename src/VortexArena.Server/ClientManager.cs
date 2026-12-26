@@ -575,6 +575,14 @@ public sealed class ClientManager
             p.AutoJoinChecked = 1; // QC CS(this).autojoin_checked = 1
             if (JoinAllowed(p, now))
             {
+                if (_teamplay.IsTeamGame && (int)p.Team == Teams.None
+                    && !_teamplay.HasRealForcedTeam(p)
+                    && _teamplay.QueueNeeded(p, p.WantsJoin, _players,
+                        IsWarmup?.Invoke() ?? false, Api.Cvars.GetFloat("g_campaign") != 0f))
+                {
+                    _teamplay.EnqueueJoin(p, p.WantsJoin);
+                    return;
+                }
                 Join(p);
                 // Join can still fail (e.g. no usable spawn point yet) and re-set IsObserver — keep retrying
                 // rather than latching off permanently with AutoJoinChecked == 1.

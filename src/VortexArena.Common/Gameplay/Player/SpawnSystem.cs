@@ -1300,6 +1300,9 @@ public static class SpawnSystem
         p.Think = null;
         p.NextThink = 0f;
 
+        Hook.RemoveGrapplingHooks(p);
+        p.ResetWeaponSlots();
+
         StartLoadout start = cfg.Loadout;
         p.MaxHealth = start.Health;
         p.SetResource(ResourceType.Health, start.Health);

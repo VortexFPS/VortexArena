@@ -695,7 +695,17 @@ public partial class ViewModel : Node3D
     /// Play a shot. Null uses the equipped primary. An empty override explicitly suppresses that
     /// part of the flash, e.g. an Overkill blaster jump has particles but no model.
     /// </summary>
-    public void Fire(string? effectOverride = null, string? modelOverride = null)
+    public void Fire(string? effectOverride = null, string? modelOverride = null, bool fire2 = false)
+    {
+        TriggerFireEffects(effectOverride, modelOverride);
+        FindFireClip(fire2);
+    }
+
+    /// <summary>
+    /// Emit muzzle particles, flash model, and recoil kick without overriding the active animation clip.
+    /// Used when the caller has already selected a primary or secondary fire clip.
+    /// </summary>
+    public void TriggerFireEffects(string? effectOverride = null, string? modelOverride = null)
     {
         string effect = effectOverride ?? MuzzleEffect;
         if (effect.Length != 0)
@@ -703,7 +713,6 @@ public partial class ViewModel : Node3D
         if (_muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
             _flash.Play(_muzzleMarker, FlashModelFactory, modelOverride ?? MuzzleModelPath, firstPerson: true);
         _recoil = Mathf.Min(_recoil + RecoilKick, RecoilKick * 2f);
-        FindFireClip();
     }
 
     private void EmitMuzzleParticles(string effect)
@@ -926,7 +935,7 @@ public partial class ViewModel : Node3D
                 break;
             case 5: // WFRAME_FIRE2 — the fire2 clip once (the Shotgun's melee swing; most secondaries)
                 FindFireClip(fire2: true);
-                if (flashSecondary) Fire();
+                if (flashSecondary) TriggerFireEffects();
                 break;
             // case 3 (raise) / case 4 (drop): the PlayRaise/PlayHolster slide already covers the local viewmodel,
             // so the networked raise/drop selector is a no-op here (no clip to start).

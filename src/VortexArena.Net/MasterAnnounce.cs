@@ -68,7 +68,10 @@ public sealed class MasterAnnounce : IDisposable
         string? ControlKeyFingerprint,
         bool ReportCatalog,
         IReadOnlyList<string> PackagePaths,
-        string? CatalogDownloadUrl);
+        string? CatalogDownloadUrl,
+        // The UDP port answering getinfo, when it is not Port (announce-v1 §3). Last and defaulted so
+        // callers that predate it keep compiling.
+        int? QueryPort = null);
 
     public MasterAnnounce(Func<AnnounceSnapshot> snapshot, Action<string> log)
     {
@@ -160,6 +163,7 @@ public sealed class MasterAnnounce : IDisposable
         var request = new AnnounceRequest
         {
             Port = snapshot.Port,
+            QueryPort = snapshot.QueryPort,
             Hostname = snapshot.Hostname,
             Map = snapshot.Map,
             Gametype = snapshot.Gametype,
@@ -196,11 +200,22 @@ public sealed class MasterAnnounce : IDisposable
             using var response = await _http.PostAsJsonAsync(
                 url, request, AnnounceProtocol.Json, ct);
 
-            if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            // §3: 429 and 503 both carry Retry-After, and both are honoured.
+            if (response.StatusCode is System.Net.HttpStatusCode.TooManyRequests
+                or System.Net.HttpStatusCode.ServiceUnavailable)
             {
                 var retry = response.Headers.RetryAfter?.Delta
                             ?? TimeSpan.FromSeconds(AnnounceProtocol.AnnounceIntervalSeconds);
                 _nextAnnounce = DateTime.UtcNow.Add(retry);
+                _log($"master busy: {await DescribeAsync(response, ct)}, retrying in {(int)retry.TotalSeconds} s");
+                return;
+            }
+
+            // A 400 names the field it refused, and that is the line an operator needs. Read as an
+            // AnnounceResponse it would only be a deserialization error about missing `state`.
+            if (!response.IsSuccessStatusCode)
+            {
+                _log($"master refused the announce: {await DescribeAsync(response, ct)}");
                 return;
             }
 
@@ -234,7 +249,11 @@ public sealed class MasterAnnounce : IDisposable
             if (body.CatalogRequest is { } ask && catalog is not null)
                 await UploadCatalogAsync(snapshot.MasterUrl, ask, catalog, ct);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        // JsonException and NotSupportedException for a 200 that is not an AnnounceResponse (a proxy's
+        // HTML page, an older master). On this Task.Run worker an escaped exception is never observed,
+        // so without these it is silence rather than an error, the same reason UploadCatalogAsync lists them.
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException
+                                      or JsonException or NotSupportedException)
         {
             // A master that is down must never affect a running game. Log and carry on: players
             // already connected do not care, and the dpmaster lane is unaffected.

@@ -364,7 +364,7 @@ Optional skill level: `--bot-player 5` (0–10, default 5). It prints a 5-second
 
 ### Neural bots
 
-Neural movement is enabled by default for playtesting. In **Multiplayer > Create**, set **Bot brain** to **Neural** or **Classic**. Open **Models** or press **F11** to choose a policy, see its verification and map status, or adjust expert combat aiming, calm arrival and navigation baking. Double-click a row to apply it. **Refresh Models** checks the files again and reloads the selection on a local host.
+Neural movement is enabled by default for playtesting. In **Multiplayer > Host a match**, **Singleplayer > Instant action**, or **Settings > Game > Bots**, set **Bot brain** to **Neural (Best)** or **Classic**. Open **Singleplayer > Bot brain**, select **Neural model**, or press **F11** to browse discovered models, verify weights, inspect live navigation field status, or adjust expert combat aiming, calm arrival, auto-bake, and obstacle vision. Double-click a row to apply it. **Refresh models** rescans model directories and reloads the selection on a local host.
 
 The console switch `bot_neural 0` restores classic waypoint steering immediately. `bot_neural 1` uses the selected model. The default `bot_neural_weights auto` (also `best`) checks `data/neural/`, `runs/` and an optional `VORTEX_POLICY_ROOT`. It prefers compatible recurrent v2 models over feed-forward v1, then higher arrival rates, faster mean arrivals and newer files. Set `bot_neural_weights data/neural/policy.vxpw` to pin the bundled Wave 9 GRU-128.
 

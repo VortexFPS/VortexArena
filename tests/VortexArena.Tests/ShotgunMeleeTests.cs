@@ -165,7 +165,7 @@ public class ShotgunMeleeTests : IDisposable
         Assert.Contains("weapons/shotgun_melee.wav", sounds);
         Assert.Equal(Weapon.WFrameFire2, st.FireAnimFrame);
 
-        var wepent = WepentResolver.Resolve(attacker, _ => shotgun.RegistryId, f.Clock.Time);
+        var wepent = WepentResolver.Resolve(attacker, _ => 0, f.Clock.Time);
         Assert.Equal(5, wepent.ViewmodelFrame); // 5 = WFRAME_FIRE2 (melee swing), never 1 (WFRAME_FIRE1)
 
         for (int i = 0; i < 64 && victim.Health >= 100f; i++)
@@ -174,20 +174,65 @@ public class ShotgunMeleeTests : IDisposable
     }
 
     [Fact]
-    public void NetGame_HasAmmoNow_GatesRemoteClientPredictionOnOwnerInventoryAndShotgunCost()
+    public void RemoteSnapshot_TransitionFromOneShellToZero_ImmediatelyStopsPrimaryPrediction()
     {
-        // Regression pin for issue #20 (remote client empty-shotgun shoot-then-melee glitch):
-        // HasAmmoNow() must fail closed for pure clients when _hudMirror has not arrived yet, and must check
-        // Shotgun.Primary.Ammo and clip load just like Electro and Crylink.
+        var (f, _, _) = Boot();
+        var shotgun = (Shotgun)Weapons.ByName("shotgun")!;
+
+        // Snapshot 1: last shell available -> primary prediction allowed.
+        var snap1 = new VortexArena.Net.OwnerInventory { Shells = shotgun.Primary.Ammo };
+        Assert.True(WeaponAmmoCheck.CanPredictFire(
+            shotgun, secondary: false, unlimited: snap1.UnlimitedAmmo,
+            clipSize: 0f, clipLoad: 0f, reserve: snap1.GetReserve(shotgun.AmmoType)));
+
+        // Snapshot 2: 0 shells -> primary prediction immediately blocked on the same frame.
+        var snap2 = new VortexArena.Net.OwnerInventory { Shells = 0f };
+        Assert.False(WeaponAmmoCheck.CanPredictFire(
+            shotgun, secondary: false, unlimited: snap2.UnlimitedAmmo,
+            clipSize: 0f, clipLoad: 0f, reserve: snap2.GetReserve(shotgun.AmmoType)));
+
+        // Before first snapshot (OwnerInventory.None) -> fails closed.
+        var empty = VortexArena.Net.OwnerInventory.None;
+        Assert.False(WeaponAmmoCheck.CanPredictFire(
+            shotgun, secondary: false, unlimited: empty.UnlimitedAmmo,
+            clipSize: 0f, clipLoad: 0f, reserve: empty.GetReserve(shotgun.AmmoType)));
+    }
+
+    [Fact]
+    public void ShotgunAmmoCheck_RespectsFreePrimaryAndSecondaryModes()
+    {
+        var (f, _, _) = Boot();
+
+        // Free primary shells (g_balance_shotgun_primary_ammo 0) with 0 shells must still predict primary.
+        var shotgun = (Shotgun)Weapons.ByName("shotgun")!;
+        shotgun.Primary.Ammo = 0f;
+        Assert.True(WeaponAmmoCheck.CanPredictFire(shotgun, secondary: false, unlimited: false, 0f, 0f, 0f));
+
+        // Restore non-zero shell cost and test secondary modes 0 (disabled), 1 (melee), 2 (triple-shot).
+        shotgun.Primary.Ammo = 1f;
+        shotgun.Secondary.Secondary = 0;
+        Assert.False(WeaponAmmoCheck.CanPredictFire(shotgun, secondary: true, unlimited: true, 0f, 0f, 50f));
+
+        shotgun.Secondary.Secondary = 1;
+        Assert.True(WeaponAmmoCheck.CanPredictFire(shotgun, secondary: true, unlimited: false, 0f, 0f, 0f));
+
+        shotgun.Secondary.Secondary = 2;
+        Assert.False(WeaponAmmoCheck.CanPredictFire(shotgun, secondary: true, unlimited: false, 0f, 0f, 0f));
+        Assert.True(WeaponAmmoCheck.CanPredictFire(shotgun, secondary: true, unlimited: false, 0f, 0f, 1f));
+        Assert.False(WeaponAmmoCheck.CanPredictFire(shotgun, secondary: true, unlimited: true, clipSize: 6f, clipLoad: 0f, reserve: 50f));
+    }
+
+    [Fact]
+    public void NetGame_HasAmmoNow_ReadsClientLocalInventoryDirectly()
+    {
         string repoRoot = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
         string src = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "net", "NetGame.cs"));
 
         int idx = src.IndexOf("private bool HasAmmoNow(", StringComparison.Ordinal);
         Assert.True(idx > 0);
-        string body = src.Substring(idx, 2000);
-        Assert.Contains("return _isListenServer;", body);
-        Assert.Contains("LocalServerPlayer ?? _hudMirror", body);
-        Assert.Contains("_client.LocalWeaponRings.ClipLoad", body);
-        Assert.Contains("sg.Primary.Ammo", body);
+        string body = src.Substring(idx, 1600);
+        Assert.Contains("_client.LocalInventory", body);
+        Assert.Contains("WeaponAmmoCheck.CanPredictFire", body);
+        Assert.DoesNotContain("_hudMirror", body);
     }
 }

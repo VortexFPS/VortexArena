@@ -33,6 +33,7 @@ public sealed partial class NetGame
     private bool _predictProjectileHitsCv;
     private bool _predictKillsCv;
     private int _predictProjectilesCv = 1;
+    private float _projectileBlendMs = PredictedProjectiles.DefaultBlendMs;
     private bool _predictPushCv = true;
     private bool _weaponTraceCv; // net_weapon_trace
     private double _weaponTraceNext;
@@ -68,6 +69,7 @@ public sealed partial class NetGame
         weapons.Context.Warpzones = _movementStep?.MapWarpzones; // adopted some time after the map is loaded
         PredictedProjectiles projectiles = weapons.Projectiles!;
         projectiles.Mode = _predictProjectilesCv;
+        projectiles.BlendMs = _projectileBlendMs;
         projectiles.TickLength = client.ServerTickRate > 0f ? 1f / client.ServerTickRate : SimulationLoop.TicRate;
         _weaponsStepper!.Warpzones = weapons.Context.Warpzones;
         _weaponsStepper.Gravity = server.Has("sv_gravity") ? server.GetFloat("sv_gravity") : 800f;

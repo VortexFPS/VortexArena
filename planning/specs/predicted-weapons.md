@@ -171,6 +171,7 @@ already tracks the projectile (section 6).
 |---|---|---|
 | `cl_predict_weapons` | 1 | Predict firing, ammo, refire and switching. Replaces `cl_predictfire`. |
 | `cl_predict_projectiles` | 1 | Show your own projectiles at once. 1 = ease back to the server's position, 2 = stay ahead for the whole flight, 0 = off (section 6). |
+| `cl_projectile_blend_ms` | 100 | Blend small corrections to the local projectile's drawn position and direction over 0–200 ms. Zero snaps to the corrected path. |
 | `cl_predict_push` | 1 | Predict the push from your own explosions. |
 | `cl_predict_hits` | 1 | Predict hit sound, crosshair flash, blood and damage number. |
 | `cl_predict_projectile_hits` | 0 | Include close projectile hits when hit prediction is enabled. Follows the same server rule as `cl_predict_hits`. |
@@ -201,13 +202,16 @@ kill prediction **and** the player has turned it on, and only for enemies in vie
 1. **On click** the client creates its own projectile from the shared weapon code: model, trail, light and
    flight sound start at the drawn muzzle.
 2. **When the server's projectile arrives** with the same shot identity, the client adopts it. One
-   projectile is drawn throughout.
+   projectile is drawn throughout. Physics adopts the corrected path immediately. The displayed position and
+   velocity keep their previous values at the correction and converge together using a cubic Hermite curve.
+   A second correction starts at the current displayed pose. A stop, reversal or displacement over 160 units
+   skips the blend. Impacts still happen at the simulated point.
 3. **Timeline.** The client's copy is ahead of the server's by about one round trip. Projectiles you no
    longer control ease back to the server's timeline over about 0.25 s, never slower than half speed.
    Projectiles you still control (Devastator rockets, mines, Mortar grenades with remote detonation) stay
    on your timeline, because steering and detonation are then exact.
 4. **Hitting the world.** The explosion plays at once, and the server's copy of it is dropped for you.
-5. **Hitting a player.** The server confirms, except for short flights (section 5.3).
+5. **Hitting a player.** The server confirms by default. Prediction for short flights is optional (section 5.3).
 6. **Refused by the server.** The projectile fades out without exploding.
 
 **Two alternatives are options:**

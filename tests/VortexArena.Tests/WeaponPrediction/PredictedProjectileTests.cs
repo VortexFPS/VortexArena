@@ -140,6 +140,54 @@ public sealed class PredictedProjectileTests : IDisposable
     }
 
     [Theory]
+    [InlineData(0, 18)]
+    [InlineData(100, 18)]
+    [InlineData(200, 18)]
+    [InlineData(100, 300)] // a discontinuity must snap even with blending enabled
+    public void Electro_Corrections_Blend_Only_The_Drawn_Path(float ms, float shift)
+    {
+        var rig = Rig("electro", 0.05, 0);
+        rig.Flights.BlendMs = ms;
+        rig.Flights.Mode = 2; // same speed on both clocks
+        rig.Frame(InputButtons.Attack);
+        var bolt = Assert.Single(rig.Flights.Flights);
+        Vector3 start = bolt.Origin, original = bolt.Velocity;
+        Vector3 delta = new(0, 60, 0);
+        bool changed = false;
+        rig.ServerTicked = () =>
+        {
+            if (changed) return;
+            foreach (Entity e in rig.World.Services.EntityTable.All)
+            {
+                if (e.IsFreed || e.ClassName != "electro_bolt") continue;
+                rig.World.Services.Entities.SetOrigin(e, e.Origin + Vector3.UnitY * shift);
+                e.Velocity += delta;
+                changed = true;
+                break;
+            }
+        };
+
+        for (int i = 0; i < 40 && rig.Flights.CorrectedCount == 0; i++) rig.Frame();
+        Assert.True(changed);
+        Assert.Equal(1, rig.Flights.CorrectedCount);
+        Assert.InRange(Vector3.Distance(original + delta, bolt.Entity.Velocity), 0f, 0.1f);
+        float lateral = Vector3.Cross(bolt.Origin - start, Vector3.Normalize(original)).Length();
+        if (ms > 0 && shift < 160)
+        {
+            Assert.InRange(lateral, 0f, 1f);
+            Assert.True(Vector3.Distance(bolt.Velocity, bolt.Entity.Velocity) > 1f);
+            rig.Run(ms * 0.00045);
+            lateral = Vector3.Cross(bolt.Origin - start, Vector3.Normalize(original)).Length();
+            Assert.InRange(lateral, 3f, shift);
+            rig.Run(ms * 0.0006);
+        }
+
+        Assert.Equal(bolt.Entity.Velocity, bolt.Velocity);
+        Assert.InRange(Vector3.Cross(bolt.Origin - bolt.Entity.Origin, Vector3.Normalize(bolt.Velocity)).Length(), 0f, 0.1f);
+        Assert.Equal(1, rig.Flights.CorrectedCount);
+    }
+
+    [Theory]
     [InlineData(1, "blaster", true)]
     [InlineData(2, "blaster", false)]
     [InlineData(1, "devastator", false)] // it is still guided while the button is held

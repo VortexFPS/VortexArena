@@ -26,8 +26,15 @@ public sealed class PredictedProjectiles
     /// <summary>The lead in seconds that brings the rate down by all of 1. A lead of 0.1 s is gone after about 0.25 s.</summary>
     private const double EaseLead = 0.12;
 
-    /// <summary>How long a drawn correction takes to fade to about a third.</summary>
-    private const double CorrectionFade = 0.04;
+    /// <summary>Time to blend small visual corrections (cl_projectile_blend_ms). Zero shows them immediately.</summary>
+    public const float DefaultBlendMs = 100f;
+    public const float MaxBlendMs = 200f;
+    private float _blendMs = DefaultBlendMs;
+    public float BlendMs
+    {
+        get => _blendMs;
+        set => _blendMs = float.IsFinite(value) ? System.Math.Clamp(value, 0f, MaxBlendMs) : DefaultBlendMs;
+    }
 
     /// <summary>A correction further than this is shown at once: something moved the projectile elsewhere.</summary>
     private const float MaxDrawnCorrection = 160f;
@@ -77,7 +84,9 @@ public sealed class PredictedProjectiles
         internal bool IgnoresPeople;
         internal DamageMode SavedTakeDamage;
         internal Weapon? Weapon;
-        internal Vector3 Correction;
+        // Cubic Hermite offsets from the corrected path. Never fed back into simulation or collision.
+        internal Vector3 Offset, VelocityOffset;
+        internal float BlendAge, BlendDuration;
 
         /// <summary>A number no other flight of this session has.</summary>
         public int Id { get; internal set; }
@@ -242,7 +251,7 @@ public sealed class PredictedProjectiles
             flight.Acknowledged = false;
             flight.IgnoresPeople = false;
             flight.SetOff = false;
-            flight.Correction = Vector3.Zero;
+            flight.BlendDuration = 0f;
             flight.Lead = 0;
             flight.Weapon = Inventory.CurrentWeapon(_player);
             flight.Origins[0] = flight.Origin = e.Origin;
@@ -268,7 +277,12 @@ public sealed class PredictedProjectiles
             Flight flight = _flights[i];
             if (flight.State == FlightState.Ended)
                 continue;
-            flight.Correction *= (float)System.Math.Exp(-seconds / CorrectionFade);
+            if (flight.BlendDuration > 0f)
+            {
+                flight.BlendAge += seconds;
+                if (flight.BlendAge >= flight.BlendDuration || BlendMs == 0f)
+                    flight.BlendDuration = 0f;
+            }
             if (flight.State == FlightState.Refused)
             {
                 flight.Alpha -= (float)(seconds / RefusedFade);
@@ -410,9 +424,16 @@ public sealed class PredictedProjectiles
             End(flight);
     }
 
-    private static void Remember(Flight flight, Vector3 push)
+    private void Remember(Flight flight, Vector3 push)
     {
         int slot = flight.Steps % HistoryLength;
+        if (flight.BlendDuration > 0f)
+        {
+            int prev = (flight.Steps - 1) % HistoryLength;
+            if (Vector3.Dot(flight.Velocities[prev], flight.Entity.Velocity) <= 0f
+                || ProjectilePredictor.TrailDiscontinuity(flight.Entity.Origin - flight.Origins[prev], flight.Entity.Velocity, TickLength))
+                flight.BlendDuration = 0f;
+        }
         flight.Origins[slot] = flight.Entity.Origin;
         flight.Velocities[slot] = flight.Entity.Velocity;
         flight.Pushes[slot] = push;
@@ -447,7 +468,15 @@ public sealed class PredictedProjectiles
     private void Place(Flight flight)
     {
         (flight.Origin, flight.Velocity) = Drawn(flight);
-        flight.Origin += flight.Correction;
+        if (flight.BlendDuration > 0f)
+        {
+            // Start with the previous on-screen position and tangent. Both errors reach zero together
+            // at the deadline, independent of frame rate. Orient the model and trail along this same curve.
+            float duration = flight.BlendDuration;
+            float t = flight.BlendAge / duration, left = 1f - t;
+            flight.Origin += left * left * ((1f + 2f * t) * flight.Offset + t * duration * flight.VelocityOffset);
+            flight.Velocity += left * ((-6f * t / duration) * flight.Offset + (1f - 3f * t) * flight.VelocityOffset);
+        }
         flight.Time = flight.Born + (float)flight.Age;
     }
 
@@ -705,7 +734,6 @@ public sealed class PredictedProjectiles
             flight.BehindAt = _clock;
             BehindCount++;
         }
-        Vector3 before = Drawn(flight).Origin;
         float nextThink = e.NextThink;
         int last = flight.Steps;
         using (_context.Enter())
@@ -737,10 +765,15 @@ public sealed class PredictedProjectiles
         }
         e.NextThink = nextThink;
 
-        // Drawn where it was, and from there quickly to where it belongs.
-        flight.Correction += before - Drawn(flight).Origin;
-        if (flight.Correction.LengthSquared() > MaxDrawnCorrection * MaxDrawnCorrection)
-            flight.Correction = Vector3.Zero;
+        // Rebase even a second correction on what the player actually sees. A teleport, stop or
+        // reversal needs the new pose immediately, without a curve across the discontinuity.
+        var corrected = Drawn(flight);
+        flight.Offset = flight.Origin - corrected.Origin;
+        flight.VelocityOffset = flight.Velocity - corrected.Velocity;
+        flight.BlendAge = 0f;
+        flight.BlendDuration = flight.Offset.LengthSquared() <= MaxDrawnCorrection * MaxDrawnCorrection
+            && Vector3.Dot(flight.Velocity, corrected.Velocity) > 0f
+            ? BlendMs * 0.001f : 0f;
         Place(flight);
     }
 }

@@ -12,13 +12,14 @@ The design and the reasons behind it are in [the spec](../planning/specs/predict
 
 ## Settings for players
 
-All of them are on the **Weapons** page of the settings, under **Ahead of the server** and **In your hands** (in the
-classic menu: **Misc**, **Weapon prediction**). A setting that the server decides says so there.
+Open **Settings → Weapons** and look under **Ahead of the server** and **In your hands**. The classic
+menu has basic prediction controls under **Misc → Weapon prediction**. You can also use the console.
 
 | Setting | Default | What it does |
 |---|---|---|
 | `cl_predict_weapons` | `1` | Shots, ammo, reloading and weapon changes show the moment you press. Everything below needs it. |
 | `cl_predict_projectiles` | `1` | Your own projectiles leave at once. `1` eases them back to where the server has them, `2` keeps them ahead for the whole flight, `0` waits for the server. |
+| `cl_projectile_blend_ms` | `100` | **Projectile correction** blends small changes in the position and direction of your predicted shots over 0–200 milliseconds. Set it to `0` to snap immediately. |
 | `cl_predict_push` | `1` | Your own explosions push you at once, as in a blaster or rocket jump. |
 | `cl_predict_hits` | `1` | Predict hit sounds, crosshair flashes, blood and damage numbers. |
 | `cl_predict_projectile_hits` | `0` | With Hits enabled, set this to `1` to predict close projectile hits before the server acknowledges the shot. Flight, explosions and your own jump still work with this off. |
@@ -26,6 +27,11 @@ classic menu: **Misc**, **Weapon prediction**). A setting that the server decide
 | `cl_weaponfx_attach` | `1` | Flash, smoke, beams and trails stay with the gun while it moves. `0` leaves them where the shot was fired. |
 | `cl_weaponfx_inherit_velocity` | `1` | How much of the shooter's speed smoke and shells take along, from `0` to `2`. |
 | `cl_weaponfx_trail_attach` | `0.1` | Seconds a projectile trail follows the gun. Electro plasma starts at the muzzle and immediately detaches so turning cannot bend the trail. |
+
+If a correction looks like a sudden turn, try `cl_projectile_blend_ms 150`. If the trail ends too far
+from the explosion, try `50`. This changes only what you see after a correction. Your shot still leaves
+immediately, and collisions and damage use the corrected path from the moment the update arrives.
+Large jumps, stops and reversals take effect immediately.
 
 What you may notice:
 

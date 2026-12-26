@@ -462,6 +462,8 @@ public static class ClientSettings
         // 2 = keep them ahead for the whole flight, 0 = show the server's only. And let the player's own explosions
         // push them at once, for blaster and rocket jumps.
         c.Register("cl_predict_projectiles", "1");
+        c.Register("cl_projectile_blend_ms", "100", save,
+            "milliseconds to blend small server corrections to your predicted projectile position and direction (0 = instant, maximum 200)");
         c.Register("cl_predict_push", "1");
         c.Register("cl_weaponfx_attach", "1");           // flashes, smoke, beams and trails follow the drawn gun
         c.Register("cl_weaponfx_inherit_velocity", "1"); // share of the shooter's speed that smoke and shells keep

@@ -5871,6 +5871,7 @@ public sealed partial class NetGame : Node3D
         _predictProjectileHitsCv = CvOr("cl_predict_projectile_hits", 0f) != 0f;
         _predictKillsCv = CvOr("cl_predict_kills", 0f) != 0f;
         _predictProjectilesCv = (int)CvOr("cl_predict_projectiles", 1f);
+        _projectileBlendMs = CvOr("cl_projectile_blend_ms", VortexArena.Net.PredictedProjectiles.DefaultBlendMs);
         _predictPushCv = CvOr("cl_predict_push", 1f) != 0f;
         _perFrameInputCv = _sharedCvars?.GetFloat("cl_movement_perframe") is float pf && pf != 0f;
         _netFpsCv = _sharedCvars?.GetFloat("cl_netfps") is float nf && nf > 0f ? nf : 64f; // paired with the 64 Hz tick

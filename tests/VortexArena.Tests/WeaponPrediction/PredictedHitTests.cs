@@ -232,6 +232,9 @@ public sealed class PredictedHitTests(ITestOutputHelper output)
     {
         var rig = new PredictedWeaponsRig { Latency = latency, Jitter = latency > 0 ? 0.004 : 0 };
         rig.World.Services.Cvars.Set("g_balance_armor_blockpercent", "0.7");
+        // The timing assertion needs the first shot to hit. A random shotgun fan can miss entirely.
+        // Keep real spread and replicate a repeatable key to the client during setup.
+        rig.Shooter.WeaponSpreadKey = 12345;
         rig.Arm(weapon);
         Player other = rig.AddOther("other", new Vector3(400f, 6f, 25f));
         rig.ServerTicked = () => Steady(rig, other);

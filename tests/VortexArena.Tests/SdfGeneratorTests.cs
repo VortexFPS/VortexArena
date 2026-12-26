@@ -286,6 +286,18 @@ public class SdfGeneratorTests
     }
 
     [Fact]
+    public void Generate_Skips_Chunks_Containing_Only_Degenerate_Solid_Brushes()
+    {
+        var world = new CollisionWorld();
+        // A solid brush with zero planes and zero vertices prepares to null and must not emit an empty chunk.
+        world.AddBrush(new Brush(Array.Empty<BrushPlane>(), Array.Empty<Vector3>(), Array.Empty<Vector3>(), SuperContents.Solid));
+        world.BuildGrid();
+
+        SdfField field = new SdfGenerator(SmallParams()).Generate(world, maxDegreeOfParallelism: 1);
+        Assert.Empty(field.Chunks);
+    }
+
+    [Fact]
     public void SdfCollisionService_AddsNodesToTree_BeforeSettingGlobalPosition()
     {
         // Regression pin for issue #46: setting GlobalPosition in the object initializer before AddChild

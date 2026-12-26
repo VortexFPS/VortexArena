@@ -127,13 +127,11 @@ public sealed class SdfGenerator
 
             // Keep only SOLID-bearing brushes (water/lava/hint don't block particles).
             chunkSolids.Clear();
-            int solidCount = 0;
             for (int k = 0; k < gathered.Count; k++)
             {
                 Brush b = gathered[k];
                 if ((b.Contents & SuperContents.Solid) == 0)
                     continue;
-                solidCount++;
                 if (!preparedCache.TryGetValue(b, out PreparedBrush? pb))
                 {
                     pb = PrepareBrush(b);
@@ -142,7 +140,7 @@ public sealed class SdfGenerator
                 if (pb is not null)
                     chunkSolids.Add(pb);
             }
-            if (solidCount == 0)
+            if (chunkSolids.Count == 0)
                 continue; // unoccupied chunk — no record (§A.3 step 1)
 
             jobs.Add((cx, cy, cz, cellMins, chunkSolids.ToArray()));

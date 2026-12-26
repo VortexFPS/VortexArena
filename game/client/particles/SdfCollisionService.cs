@@ -114,6 +114,11 @@ public sealed partial class SdfCollisionService : Node3D
         Name = "SdfCollisionService";
     }
 
+    public override void _ExitTree()
+    {
+        Clear();
+    }
+
     /// <summary>The CLIENT cvar store (MenuState.Cvars) for the cl_particles_sdf_* cvars; null falls back to
     /// Api.Cvars. MUST be the client store on a listen server (Api.Cvars there is the server store).</summary>
     public ICvarService? Cvars { get; set; }
@@ -252,8 +257,9 @@ public sealed partial class SdfCollisionService : Node3D
     /// <summary>Remove every collider node and cancel any in-flight generation (map change).</summary>
     public void Clear()
     {
+        // Cancel only; the worker thread owns cts.Dispose() in its finally block so Parallel.For
+        // cannot race with Dispose() and throw ObjectDisposedException while registering the token.
         _genCts?.Cancel();
-        _genCts?.Dispose();
         _genCts = null;
 
         lock (_chunksLock)
@@ -338,8 +344,9 @@ public sealed partial class SdfCollisionService : Node3D
     private void StartAsyncGeneration(CollisionWorld collision, SdfGenParams prms, byte[] bspHash,
         uint paramsHash, string cacheVpath)
     {
-        _genCts = new CancellationTokenSource();
-        CancellationToken token = _genCts.Token;
+        var cts = new CancellationTokenSource();
+        _genCts = cts;
+        CancellationToken token = cts.Token;
 
         // Run on a dedicated low-priority background thread with bounded worker concurrency so gameplay
         // and rendering frames are never starved (issue #46).
@@ -384,6 +391,10 @@ public sealed partial class SdfCollisionService : Node3D
                 GD.PushWarning($"[ParticleSDF] generation failed for '{mapLabel}': {ex.Message}");
                 Callable.From(() => { if (!token.IsCancellationRequested) FinishBuild(); }).CallDeferred();
             }
+            finally
+            {
+                cts.Dispose();
+            }
         })
         {
             Name = "ParticleSDF",
@@ -409,14 +420,20 @@ public sealed partial class SdfCollisionService : Node3D
             string? dir = Path.GetDirectoryName(abs);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
-            // Write to a temp file then move, so a crash mid-write never leaves a truncated cache that would
-            // fail validation on the next load and trigger an avoidable regenerate.
-            string tmp = abs + ".tmp";
-            using (FileStream fs = File.Create(tmp))
-                PsdfFile.Write(fs, field);
-            if (File.Exists(abs))
-                File.Delete(abs);
-            File.Move(tmp, abs);
+            // Write to a unique temp file then replace atomically, so a crash mid-write or concurrent
+            // map reload never leaves a truncated cache or races on a shared .tmp path.
+            string tmp = $"{abs}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                using (FileStream fs = File.Create(tmp))
+                    PsdfFile.Write(fs, field);
+                File.Move(tmp, abs, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
         }
         catch (Exception ex)
         {

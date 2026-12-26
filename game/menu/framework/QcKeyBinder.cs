@@ -106,6 +106,8 @@ public partial class QcKeyBinder : MenuListBox
         Def("+fire2", "secondary fire");
         Empty();
         Header("Weapons");
+        Def("+weapon_wheel", "weapon wheel");
+        Def("+weapon_last_or_hook", "last weapon / offhand hook");
         Def("weapprev", "previous");
         Def("weapnext", "next");
         Def("weapon_last", "previously used");

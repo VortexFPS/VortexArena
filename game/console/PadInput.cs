@@ -111,6 +111,15 @@ public sealed partial class PadInput : Node
         return GamepadMath.Look(s.X, s.Y, pad._settings, seconds);
     }
 
+    /// <summary>Raw look-stick deflection in [-1, 1] (zeroed inside the look deadzone) for radial wheel selection.</summary>
+    public static Vector2 RawLookStick()
+    {
+        if (_instance is not { } pad || !pad.Live) return Vector2.Zero;
+        Vector2 s = pad.Stick(!pad._settings.SwapSticks);
+        float dz = Mathf.Max(0.18f, pad._settings.LookDeadZone);
+        return s.Length() < dz ? Vector2.Zero : s;
+    }
+
     /// <summary>The player was hurt: shake the pad, if that is what they play with.</summary>
     public static void Hurt(float damage)
     {

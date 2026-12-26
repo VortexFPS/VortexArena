@@ -26,7 +26,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     {
         new("Home", ("Home", () => new HomePage())),
         new("Multiplayer", ("Quick play", () => new QuickPlayPage()), ("Servers", () => new ServersPage()), ("Host a match", () => new HostPage())),
-        new("Singleplayer", ("Campaign", () => new CampaignPage()), ("Instant action", () => new InstantActionPage())),
+        new("Singleplayer", ("Campaign", () => new CampaignPage()), ("Instant action", () => new InstantActionPage()), ("Bot brain", () => new BotBrainPage())),
         new("Media", ("Demos", () => new DemosPage()), ("Screenshots", () => new ScreenshotsPage()), ("Music", () => new MusicPage()),
             ("Guide", () => new GuidePage()), ("Credits", () => new CreditsPage())),
         new("Settings", SettingsPage.Tabs()),
@@ -44,8 +44,10 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     private Control _root = null!, _pageHost = null!, _chrome = null!;
     private VxHints _hints = null!;
     private readonly List<VxItem> _tabItems = new(), _subItems = new();
-    private Control? _overlay;
-    private Control? _focusBefore;
+    private Control? _overlay, _popup;
+    private Control? _focusBefore, _popupFocusBefore;
+    private Func<bool>? _overlayEscape;
+    private Action? _overlayOnClose;
     private MenuStage? _stage;
     private Vector2 _window;
     private float _sizeSetting, _finishSetting;
@@ -64,10 +66,20 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public static string? PageFor(string dialog) => !Vx.Enabled ? null : dialog.ToLowerInvariant() switch
     {
         "servers" => "multiplayer/servers",
+        "create" or "host" => "multiplayer/hostamatch",
+        "campaign" => "singleplayer/campaign",
+        "instantaction" => "singleplayer/instantaction",
+        "botpolicies" or "botbrain" or "bots" => "singleplayer/botbrain",
+        "mutators" => "mutators",
+        "serverinfo" => "serverinfo",
+        "userbind" => "userbind",
+        "cvarlist" => "cvarlist",
+        "editorsettings" => "editorsettings",
         "profile" => "profile",
         "settings" => "settings",
         "inputsettings" => "settings/keys",
-        "videosettings" => "settings/video",
+        "videosettings" or "skinselector" => "settings/video",
+        "languageselector" => "settings/other",
         "guide" => "media/guide",
         _ => null,
     };
@@ -115,6 +127,9 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     {
         if (Menu is not null && IsInstanceValid(Menu)) Menu.VisibilityChanged -= SyncStage;
         DropStage();
+        foreach (VxPage p in _pages.Values)
+            if (IsInstanceValid(p) && !p.IsInsideTree()) p.Free();
+        _pages.Clear();
     }
 
     // ------------------------------------------------------------------------------------------------ layout
@@ -355,6 +370,39 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             Show(account, instant);
             return;
         }
+        if (part[0].Equals("mutators", StringComparison.OrdinalIgnoreCase))
+        {
+            Go("multiplayer/hostamatch", instant);
+            VxMutatorsOverlay.Open(this);
+            return;
+        }
+        if (part[0].Equals("serverinfo", StringComparison.OrdinalIgnoreCase))
+        {
+            Go("multiplayer/servers", instant);
+            VxServerInfoOverlay.Open(this, part.Length > 1 ? part[1] : "");
+            return;
+        }
+        if (part[0].Equals("userbind", StringComparison.OrdinalIgnoreCase))
+        {
+            Go("settings/keys", instant);
+            VxUserbindOverlay.Open(this, part.Length > 1 ? part[1] : "userbind1");
+            return;
+        }
+        if (part[0].Equals("cvarlist", StringComparison.OrdinalIgnoreCase))
+        {
+            Go("settings/other", instant);
+            VxCvarListOverlay.Open(this);
+            return;
+        }
+        if (part[0].Equals("editorsettings", StringComparison.OrdinalIgnoreCase))
+        {
+            Go("settings/other", instant);
+            Formats.Vmap.EditorSettingsPage? ep = part.Length > 1 && Formats.Vmap.EditorSettingsPageInfo.TryParse(part[1], out Formats.Vmap.EditorSettingsPage parsed)
+                ? parsed
+                : null;
+            VxEditorSettingsOverlay.Open(this, ep);
+            return;
+        }
         int tab = Array.FindIndex(Tabs, t => t.Title.StartsWith(part[0], StringComparison.OrdinalIgnoreCase));
         if (tab < 0) tab = 0;
         int sub = part.Length < 2 ? _lastSub[tab]
@@ -420,7 +468,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
 
     private void FocusPage()
     {
-        if (!IsInstanceValid(this) || _page is null || _overlay is not null || GetViewport() is null) return;
+        if (!IsInstanceValid(this) || _page is null || _overlay is not null || _popup is not null || GetViewport() is null) return;
         (_page.First is { } f && IsInstanceValid(f) && f.IsVisibleInTree() ? f : FirstFocusable(_page))?.GrabFocus();
     }
 
@@ -448,7 +496,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     }
 
     /// <summary>True while key presses are meant for this page: nothing is open over it and the menu is in front.</summary>
-    public bool Listening(VxPage page) => ReferenceEquals(page, _page) && _overlay is null && OnTop && IsVisibleInTree() && !VortexArena.Game.Console.ConsoleState.IsOpen;
+    public bool Listening(VxPage page) => ReferenceEquals(page, _page) && _overlay is null && _popup is null && OnTop && IsVisibleInTree() && !VortexArena.Game.Console.ConsoleState.IsOpen;
 
     private bool OnTop => Menu is null || ReferenceEquals(Menu.Current, this);
 
@@ -471,10 +519,16 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         // An open list or prompt owns Escape, both halves of it: in a match the shell acts on the release.
         if (e is InputEventKey { Keycode: Key.Escape, Echo: false } esc)
         {
-            if (esc.Pressed && _overlay is not null) { CloseOverlay(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
+            if (esc.Pressed && _popup is not null) { ClosePopup(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
+            else if (esc.Pressed && _overlay is not null)
+            {
+                if (_overlayEscape?.Invoke() != true) CloseOverlay();
+                _swallowEscape = true;
+                GetViewport().SetInputAsHandled();
+            }
             else if (!esc.Pressed && _swallowEscape) { _swallowEscape = false; GetViewport().SetInputAsHandled(); }
         }
-        if (OnTitle && _overlay is null && e is (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true }))
+        if (OnTitle && _overlay is null && _popup is null && e is (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true }))
         {
             if (VortexArena.Game.Console.ConsoleState.IsOpen) return;
             if (e is InputEventKey { Keycode: Key.Escape or Key.Quoteleft or Key.Print or Key.Alt or Key.Meta or Key.F12 }) return;
@@ -494,7 +548,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             Menu.Pop();
             return;
         }
-        if (!OnTop || !IsVisibleInTree() || _overlay is not null)
+        if (!OnTop || !IsVisibleInTree() || _overlay is not null || _popup is not null)
             return;
         int tab = 0, page = 0;
         if (e is InputEventKey { Pressed: true, Echo: false } k)
@@ -531,7 +585,12 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     /// <summary>Escape: out of whatever the page has open, then to Home, then the question whether to quit.</summary>
     public void Back()
     {
-        if (_overlay is not null) { CloseOverlay(); return; }
+        if (_popup is not null) { ClosePopup(); return; }
+        if (_overlay is not null)
+        {
+            if (_overlayEscape?.Invoke() != true) CloseOverlay();
+            return;
+        }
         if (_page?.Back() == true) return;
         if (InMatch) { Menu?.RequestResume(); return; }
         if (Menu?.CanPop == true && OnTop) { Menu.Pop(); return; }
@@ -546,13 +605,13 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
 
     // ------------------------------------------------------------------------------------- lists and prompts
 
-    /// <summary>Open a list of choices under a control.</summary>
+    /// <summary>Open a list of choices under a control (works over both pages and modal overlays).</summary>
     public void Pick(Control from, IReadOnlyList<string> labels, int selected, Action<int> pick)
     {
-        CloseOverlay();
-        _focusBefore = from;
+        ClosePopup();
+        _popupFocusBefore = from;
         var box = new Rect2(_root.GetGlobalTransform().AffineInverse() * from.GetGlobalRect().Position, from.Size);
-        _root.AddChild(_overlay = new VxPopup(box, _window, labels, selected, pick, OverlayClosed));
+        _root.AddChild(_popup = new VxPopup(box, _window, labels, selected, pick, PopupClosed));
     }
 
     /// <summary>A question over the page. The first answer is the one the player asked for.</summary>
@@ -584,10 +643,12 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     }
 
     /// <summary>Put a panel in the middle of the window, over everything, until <see cref="CloseOverlay"/>.</summary>
-    public void Overlay(VxPanel panel, Control? focus)
+    public void Overlay(VxPanel panel, Control? focus, Func<bool>? onEscape = null, Action? onClose = null)
     {
         CloseOverlay();
         _focusBefore = GetViewport().GuiGetFocusOwner();
+        _overlayEscape = onEscape;
+        _overlayOnClose = onClose;
         _root.AddChild(_overlay = Veil(panel));
         // Also with the mouse, where it does not show: a key pressed next belongs to this, not to the page behind it.
         if (focus is not null) Callable.From(() => { if (IsInstanceValid(focus)) focus.GrabFocus(); }).CallDeferred();
@@ -632,18 +693,38 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         Overlay(panel, ok);
     }
 
+    private void PopupClosed()
+    {
+        _popup = null;
+        if (Vx.KeyNav && _popupFocusBefore is not null && IsInstanceValid(_popupFocusBefore) && _popupFocusBefore.IsVisibleInTree())
+            _popupFocusBefore.GrabFocus();
+        _popupFocusBefore = null;
+    }
+
+    public void ClosePopup()
+    {
+        if (_popup is null) return;
+        _popup.QueueFree();
+        PopupClosed();
+    }
+
     private void OverlayClosed()
     {
         _overlay = null;
+        _overlayEscape = null;
         if (Vx.KeyNav && _focusBefore is not null && IsInstanceValid(_focusBefore) && _focusBefore.IsVisibleInTree()) _focusBefore.GrabFocus();
         _focusBefore = null;
     }
 
     public void CloseOverlay()
     {
+        ClosePopup();
         if (_overlay is null) return;
+        Action? onClose = _overlayOnClose;
+        _overlayOnClose = null;
         _overlay.QueueFree();
         OverlayClosed();
+        onClose?.Invoke();
     }
 
     // ------------------------------------------------------------------------------------------- every frame
@@ -749,7 +830,7 @@ public sealed partial class VxHints : Control
     {
         if (_version != BindHints.Version) Refresh();
         string s = _menu.CurrentPage?.Status() ?? "";
-        bool fps = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_showfps") > 0f;
+        bool fps = VortexArena.Game.Hud.FpsPanel.IsVisibleBySettings;
         if (s == _status && fps == _fps) return;
         (_status, _fps) = (s, fps);
         QueueRedraw();

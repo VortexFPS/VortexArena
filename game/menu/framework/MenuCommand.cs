@@ -115,6 +115,10 @@ public static class MenuCommand
     /// </summary>
     public static Func<bool>? InMatch;
 
+    // Only local hosts have a policy service. Never send local model paths to a remote server.
+    public static Func<string?>? BotStatus;
+    public static Action? RefreshBotPolicy;
+
     /// <summary>Set during a match on a stock Xonotic server: whether one of the player's settings does anything there.</summary>
     public static Func<string, bool>? SettingReaches => _reaches?.Invoke();
     internal static Func<Func<string, bool>?>? _reaches;

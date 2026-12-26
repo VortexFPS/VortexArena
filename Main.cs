@@ -127,6 +127,13 @@ public partial class Main : Node
             int mdl = Array.IndexOf(args, "--model");
             if (mdl >= 0 && mdl + 1 < args.Length)
                 shell.BootModel = args[mdl + 1];
+            // `--anim-lab <routine>` [+ `--anim-lab-csv <file>`]: run that model through a scripted movement routine
+            // (PlayerMotionScript.Names) and quit. Add Godot's own `--write-movie out.avi --fixed-fps 60` to film it.
+            int lab = Array.IndexOf(args, "--anim-lab"), labCsv = Array.IndexOf(args, "--anim-lab-csv");
+            if (lab >= 0)
+                shell.BootAnimLab = lab + 1 < args.Length && !args[lab + 1].StartsWith("--") ? args[lab + 1] : "run";
+            if (labCsv >= 0 && labCsv + 1 < args.Length)
+                shell.AnimLabCsv = args[labCsv + 1];
             shell.CheckModels = Array.IndexOf(args, "--check-models") >= 0;
             // `--menu-stage [shot]`: the frozen battle scene planned for behind the main menu (prototype). Extra
             // flags: `--menu-stage-capture <dir>` saves every shot and quits, `--menu-stage-def <file>` reads the
@@ -395,7 +402,8 @@ public partial class Main : Node
         _sigInt = null;
         TraceLifetime("shutdown handlers released");
 
-        // Stop asset producers before shutting down the decoder and flushing pending DDS writes.
+        // Stop background menu-scene preparation and asset producers before shutting down decoders and flushing DDS writes.
+        VortexArena.Game.Menu.Stage.MenuStage.BeginShutdown();
         VortexArena.Game.Client.BackgroundAssetStreamer.BeginShutdown();
         // Native and legacy playback share a separate Vorbis worker across matches.
         if (VortexArena.Game.Audio.DpSampleBank.EngineDecodes.StopAndJoin())

@@ -15,4 +15,10 @@
          the managed assembly loads and WasmModSandbox.IsAvailable reports false - see the spec, section 6. -->
     <PackageReference Include="Wasmtime" Version="48.0.2" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- For the asset-pack reader (Vfs/ModPackArchive.cs), which the game's own file system uses as well:
+         one set of archive-bomb checks, not two. Neither it nor Common references a networking assembly,
+         and ModPackScopeTests pins that. -->
+    <ProjectReference Include="..\VortexArena.Formats\VortexArena.Formats.csproj" />
+  </ItemGroup>
 </Project>

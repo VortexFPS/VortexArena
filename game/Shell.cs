@@ -45,6 +45,9 @@ public partial class Shell : Node
     /// <summary>If set at boot (CLI <c>--model &lt;name&gt;</c>), skip the menu and open the no-net player-model
     /// viewer on that hero model (windowed visual-QA capture; <c>tools/visual-qa.sh</c> drives the sweep).</summary>
     public string? BootModel { get; set; }
+    /// <summary><c>--anim-lab &lt;routine&gt;</c>: run <see cref="BootModel"/> through a scripted movement routine.</summary>
+    public string? BootAnimLab { get; set; }
+    public string? AnimLabCsv { get; set; }
 
     /// <summary>CLI <c>--check-models</c>: build every shipped .md3, report any that draw nothing, and exit.</summary>
     public bool CheckModels { get; set; }
@@ -382,6 +385,7 @@ public partial class Shell : Node
         AddChild(modCanvas);
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(modCanvas, false);
         var modLayer = new Game.Modding.ModLayer { Name = "Mods" };
+        modLayer.SharedAssets = MenuState.SharedAssets;
         modCanvas.AddChild(modLayer);
         modLayer.Initialize(MenuState.Interp!, MenuState.Cvars, _console.Print);
         // The server's half: the sv_mod_* cvars a host sets to offer a mod. Registered here, on the shared
@@ -404,6 +408,8 @@ public partial class Shell : Node
         AddChild(chatLayer);
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, false);
         _chatPrompt = new Game.Hud.ChatPrompt { Name = "ChatPrompt" };
+        _chatPrompt.AnchorProvider = vp => _netGame?.GetChatPromptAnchor(vp) ?? Game.Hud.ChatPanel.ComputeFallbackPromptRect(vp);
+        _chatPrompt.PlayerNamesProvider = () => _netGame?.GetChatPlayerNames() ?? Array.Empty<string>();
         _chatPrompt.Submit = line =>
         {
             if (LocalRouteCommand(line) is null)
@@ -553,6 +559,8 @@ public partial class Shell : Node
             // Game / --host use, just unattended + bot-free). The old no-net GameDemo path is gone; one entry
             // path now, so a test/capture run exercises exactly what real play does.
             StartListenServer(new MatchConfig { Map = BootMap!, Gametype = BootGametype, BotCount = 0 });
+        else if (!string.IsNullOrWhiteSpace(BootAnimLab))
+            StartAnimLab(BootAnimLab!);                     // --anim-lab: scripted movement on a grid (animation QA)
         else if (!string.IsNullOrWhiteSpace(BootModel))
             StartModelViewer(BootModel!);                   // --model: no-net player-model viewer (visual QA)
         else if (CheckModels)
@@ -561,16 +569,17 @@ public partial class Shell : Node
             StartMenuStage(BootMenuStage!);                 // --menu-stage: the menu's frozen battle scene (prototype)
         else if (!string.IsNullOrWhiteSpace(DebugScreen))
             OpenDebugScreen(DebugScreen!);
-        else
+        else if (!BootQuietMenu)
         {
             // Plain menu boot (the real launch path): warm the map-independent eager asset set into the shared
             // cache in the background NOW, so the first match's precache is a cache hit and the map loads fast.
-            // Skipped above for a direct --map/--host/--connect boot — that match runs its own precache.
+            // Skipped above for a direct --map/--host/--connect/--menu-screen boot (including `--menu-screen
+            // vortex:...`, which clears DebugScreen and sets BootQuietMenu).
             StartMenuAssetWarm();
             // …and, on this path only, the development-release disclaimer over the main menu. Deliberately NOT
             // on the boot-into-match / --menu-screen branches: automation and CI must never have a modal to
             // dismiss (see MaybeShowStartupDisclaimer).
-            if (!BootQuietMenu) MaybeShowStartupDisclaimer();
+            MaybeShowStartupDisclaimer();
         }
 
         // DP's `+command` command line, last: after every config, pin and registration above, so a launch-time
@@ -666,9 +675,18 @@ public partial class Shell : Node
             "bindingsreset" => new DialogBindingsReset(),
             "disclaimer" => new DialogDisclaimer(),
             "sandbox" => new DialogSandboxTools(),
-            // Anything else by its QC dialog name (HUDammo, GameMenu, Uid2Name, ...), as `menu_cmd directmenu` finds it.
-            _ => MenuDialogRegistry.Create(baseId),
+            // Anything else by its QC dialog name (HUDammo, GameMenu, Uid2Name, BotPolicies, ...).
+            _ => null,
         };
+        if (screen is null)
+        {
+            if (_menu.Current is Menu.Vortex.VortexMenu open && Menu.Vortex.VortexMenu.PageFor(baseId) is { } pageAt)
+            {
+                open.Go(pageAt, instant: true);
+                return;
+            }
+            screen = MenuDialogRegistry.Create(baseId);
+        }
         if (screen is not null)
         {
             _menu.Push(screen);
@@ -741,6 +759,8 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
+        MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
 
         // QC m_goto(name, false): open OVER the menu, keep the menu open on close (nexposee/servers/profile/…).
@@ -872,6 +892,8 @@ public partial class Shell : Node
         CreateGameScreen.StartGameRequested -= OnStartGame;
         MultiplayerScreen.Browser.ConnectRequested -= OnConnect;
         MultiplayerScreen.LegacyConnectRequested = null;
+        MenuCommand.BotStatus = null;
+        MenuCommand.RefreshBotPolicy = null;
 
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
@@ -1058,6 +1080,24 @@ public partial class Shell : Node
         MouseCapture.SetWantCapture(false);
     }
 
+    /// <summary>Open the no-net <see cref="AnimLab"/> (CLI <c>--model &lt;name&gt; --anim-lab &lt;routine&gt;</c>).</summary>
+    private void StartAnimLab(string routine)
+    {
+        TeardownGame();
+        AddChild(new AnimLab
+        {
+            Name = "AnimLab",
+            ModelName = string.IsNullOrWhiteSpace(BootModel) ? "erebus" : BootModel!,
+            Routine = routine,
+            CsvPath = AnimLabCsv,
+            SharedVfs = MenuState.Vfs,
+        });
+        _menu.Visible = false;
+        _paused = false;
+        SetTreePaused(false);
+        MouseCapture.SetWantCapture(false);
+    }
+
     /// <summary>Open the prototype menu battle scene on its own, with no menu over it (CLI <c>--menu-stage</c>).</summary>
     public void StartMenuStage(string shot)
     {
@@ -1232,6 +1272,21 @@ public partial class Shell : Node
 
         Log.Warn($"[Shell] connection to '{target}' failed: {reason}");
         ReturnToMainMenu();
+        ShowConnectionFailed(target, reason);
+    }
+
+    private void ShowConnectionFailed(string target, string reason)
+    {
+        if (_menu.Current is Menu.Vortex.VortexMenu vortex)
+        {
+            string who = Menu.MenuColorCodes.Strip(target ?? "").Trim();
+            string why = Menu.MenuColorCodes.Strip(reason ?? "").Trim();
+            string body = who.Length > 0
+                ? $"{who}\n{(why.Length > 0 ? why : "The connection could not be completed.")}"
+                : (why.Length > 0 ? why : "The connection could not be completed.");
+            vortex.Ask("Connection failed", body, ("OK", () => { }));
+            return;
+        }
         _menu.Push(new DialogConnectionFailed(target, reason));
     }
 
@@ -1549,7 +1604,7 @@ public partial class Shell : Node
         if (_legacyMenu is not null)
             _legacyMenu.ShowNotice($"The connection to {target} failed: {reason}");
         else
-            _menu.Push(new DialogConnectionFailed(target, reason));
+            ShowConnectionFailed(target, reason);
     }
 
     /// <summary>
@@ -1614,7 +1669,7 @@ public partial class Shell : Node
         }
         ReturnToMainMenu();
         if (reason is not null)
-            _menu.Push(new DialogConnectionFailed("Xonotic menu", reason));
+            ShowConnectionFailed("Xonotic menu", reason);
     }
 
     /// <summary>
@@ -1694,10 +1749,10 @@ public partial class Shell : Node
             // Interactive: surface it the same way a failed connect does — back to the menu with a visible
             // reason, not a silent no-op.
             ReturnToMainMenu();
-            _menu.Push(new DialogConnectionFailed(config.Map ?? "",
+            ShowConnectionFailed(config.Map ?? "",
                 BootPortExplicit
                     ? $"UDP port {BootPort} is already in use. Close the other program, or host on a different --port."
-                    : $"No free network port ({BootPort}–{HostPortScanLimit}) was available to host on."));
+                    : $"No free network port ({BootPort}–{HostPortScanLimit}) was available to host on.");
             return;
         }
         ShowLoadingScreen(config.Map ?? "", string.IsNullOrWhiteSpace(config.Gametype) ? "dm" : config.Gametype);
@@ -1745,7 +1800,8 @@ public partial class Shell : Node
             campaignName: config.CampaignId ?? "",   // non-empty → the server boots this as a campaign level
             campaignIndex: config.CampaignIndex,
             sharedAssets: MenuState.SharedAssets,   // persist the model/sound/material caches across maps & servers
-            matchLimitOverrides: matchOverrides);
+            matchLimitOverrides: matchOverrides,
+            portMayMove: !BootPortExplicit);
         net.LoadingScreen = _loadingScreen;
         net.DismissLoadingScreen = DismissLoadingScreen;
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, config.Map ?? "");

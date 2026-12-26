@@ -64,6 +64,8 @@ public sealed partial class AtmosphereHost : Node3D
     public bool FogRequired { get; set; }
 
     public AtmoValues Weather { get; private set; } = new(WeatherSchema.Schema);
+    internal (string? Stage, long Started) SkyProgress => _worker?.Progress ?? default;
+    internal string? TakeSkyWarning() => _worker?.TakeWarning();
     public bool HasSky => _sky is not null;
     public int WeatherQuality => _weatherQuality;
     public SkyLight? Light { get; private set; }
@@ -168,14 +170,22 @@ public sealed partial class AtmosphereHost : Node3D
         if (AtmoChoice.TryParse(text, AtmoCatalog.Skies, out AtmoChoice choice))
         {
             _sky = choice.Resolve(AtmoCatalog.Skies);
-            _worker?.Ask(_sky, SizeFor(_skyQuality), editing);
+            RequestSky(_sky, _skyQuality, editing);
             return;
         }
         _sky = null;
+        _worker?.Clear();
         Show(null);
         Light = null;
         _cursor = 1f;
         Restore();
+    }
+
+    private void RequestSky(AtmoValues values, int quality, bool editing)
+    {
+        _loading?.Drop();
+        _loading = null;
+        _worker?.Ask(values, SizeFor(quality), editing);
     }
 
     private static SkyBakeSize SizeFor(int quality) => quality switch
@@ -346,6 +356,7 @@ public sealed partial class AtmosphereHost : Node3D
             return;
         }
         Show(SkyLook.From(picture));
+        if (picture.Final) _worker?.Uploaded();
         Light = picture.Light;
         _cursor = 1f;
     }
@@ -403,7 +414,7 @@ public sealed partial class AtmosphereHost : Node3D
         {
             _skyQuality = quality;
             if (_sky is not null)
-                _worker?.Ask(_sky, SizeFor(quality), false);
+                RequestSky(_sky, quality, false);
         }
         ShowSky(false);
     }

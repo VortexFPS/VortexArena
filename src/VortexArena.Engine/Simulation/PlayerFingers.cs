@@ -150,9 +150,9 @@ internal sealed class PlayerFingers
         if (grip.Grasp is { } grasp && _leftFrame.Known && _rightFrame.Known)
         {
             // The firing hand stays where the clip has it and the gun moves until its handle is in the fist.
-            var wrist = Seat(grasp.Right, _rightFrame, false, out _triggerPalmTarget);
+            var wrist = Seat(grasp.Right, _rightFrame, grip.Scale, false, out _triggerPalmTarget);
             _socketTarget = _ready[_right].Origin - wrist;
-            _wristTarget = Seat(grasp.Left, _leftFrame, true, out _palmTarget);
+            _wristTarget = Seat(grasp.Left, _leftFrame, grip.Scale, true, out _palmTarget);
             int left = 0, right = 0;
             foreach (var digit in _digits)
             {
@@ -186,7 +186,7 @@ internal sealed class PlayerFingers
     }
 
     // Where the wrist is in weapon space, and the hand bone's rotation, when this hand holds it.
-    private static Vector3 Seat(HandGrasp grasp, in HandFrame frame, bool left, out Quaternion palm)
+    private static Vector3 Seat(HandGrasp grasp, in HandFrame frame, float scale, bool left, out Quaternion palm)
     {
         var ahead = Vector3.Normalize(grasp.Ahead);
         var across = Vector3.Normalize(grasp.Across - ahead * Vector3.Dot(grasp.Across, ahead));
@@ -194,7 +194,7 @@ internal sealed class PlayerFingers
         var own = frame.Own.InverseOrthonormal();
         var hand = new BoneMatrix(held.Rotate(own.Fwd), held.Rotate(own.Left), held.Rotate(own.Up), default);
         palm = Rotation(hand);
-        return grasp.Knuckles - ahead * frame.Knuckles.Length();
+        return grasp.Knuckles * scale - ahead * frame.Knuckles.Length();
     }
 
     private void BendFinger(Digit digit, BoneMatrix hand, in HandFrame frame, ReadOnlySpan<float> angles, Quaternion[] rotations)

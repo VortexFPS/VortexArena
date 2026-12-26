@@ -22,6 +22,9 @@ public sealed partial class DecorRenderer
 
         /// <summary>Where each piece is in the vertex buffers.</summary>
         public List<(string Id, ArrayMesh Mesh, int Start, int Count)> Drawn { get; } = [];
+
+        /// <summary>Solid shadow-caster parts owned by this room, merged across rooms per coarse block.</summary>
+        public List<(CasterBlock Block, KitArrays Owner, CasterPart Part)> CasterParts { get; } = [];
     }
 
     private readonly HashSet<string> _lifted = new(StringComparer.OrdinalIgnoreCase);
@@ -130,11 +133,12 @@ public sealed partial class DecorRenderer
     private void RebuildRooms(HashSet<int> rooms)
     {
         if (rooms.Count == 0 || _solution == null) return;
-        var gone = new HashSet<ShaderMaterial>();
+        var touchedBlocks = new HashSet<CasterBlock>();
         foreach (int id in rooms)
         {
             if (!_rooms.Remove(id, out var kit)) continue;
-            gone.UnionWith(kit.Materials);
+            foreach (var (block, _, _) in kit.CasterParts)
+                touchedBlocks.Add(block);
             foreach (var (piece, mesh, _, _) in kit.Drawn)
             {
                 _lifted.Remove(piece);
@@ -144,11 +148,19 @@ public sealed partial class DecorRenderer
             _piecesRoot!.RemoveChild(kit.Node);
             kit.Node.QueueFree();
         }
-        _activeMaterials.RemoveAll(gone.Contains);
-        _surfaceMaterials.RemoveAll(gone.Contains);
+        if (touchedBlocks.Count > 0)
+        {
+            var replacedMeshes = new HashSet<Mesh>(ReferenceEqualityComparer.Instance);
+            foreach (var block in touchedBlocks)
+                if (_shadowBlocks.TryGetValue(block, out var oldShadow) && GodotObject.IsInstanceValid(oldShadow) && oldShadow.Mesh is not null)
+                    replacedMeshes.Add(oldShadow.Mesh);
+            if (replacedMeshes.Count > 0)
+                foreach (var other in _rooms.Values)
+                    other.Drawn.RemoveAll(d => replacedMeshes.Contains(d.Mesh));
+        }
         var batches = DecorMeshBatcher.BatchPieces(_solution.Pieces.Concat(_former).Where(p => rooms.Contains(p.RoomId)));
         var kits = Kits.Build(batches, _finishes, _piecesById, _solution.Joinery, Enhanced);
-        foreach (bool _ in BuildKitGeometryNodes(kits, _assets, ContentKeys.Later(kits.Meshes))) { }
+        foreach (bool _ in BuildKitGeometryNodes(kits, _assets, ContentKeys.Later(kits.Meshes), touchedBlocks)) { }
         foreach (int id in rooms)
             if (_rooms.TryGetValue(id, out var kit))
                 foreach (var mat in kit.Materials)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Godot;
 using VortexArena.Common.Framework;
@@ -20,10 +21,83 @@ namespace VortexArena.Game.Menu.Stage;
 /// </remarks>
 public sealed partial class MenuStage
 {
+    private static readonly object s_prepareGate = new();
+    private static readonly List<(Task Work, CancellationTokenSource Cts)> s_activePrepares = new();
+    private static bool s_shuttingDown;
+
     /// <summary>Resources made here rather than by the loader.</summary>
     private readonly List<Resource> _owned = new();
     /// <summary>The preparation, which may still be running on another thread when the scene goes away.</summary>
     private Task<Prepared>? _work;
+    private CancellationTokenSource? _prepareCts;
+
+    private Task<Prepared>? StartPrepare()
+    {
+        CancellationTokenSource cts;
+        Task<Prepared> work;
+        lock (s_prepareGate)
+        {
+            if (s_shuttingDown || _released)
+                return null;
+            cts = new CancellationTokenSource();
+            _prepareCts = cts;
+            CancellationToken ct = cts.Token;
+            work = Task.Run(() =>
+            {
+                try { return Prepare(ct); }
+                finally
+                {
+                    lock (s_prepareGate)
+                    {
+                        for (int i = s_activePrepares.Count - 1; i >= 0; i--)
+                        {
+                            if (ReferenceEquals(s_activePrepares[i].Cts, cts))
+                                s_activePrepares.RemoveAt(i);
+                        }
+                    }
+                }
+            });
+            _work = work;
+            s_activePrepares.Add((work, cts));
+        }
+        return work;
+    }
+
+    /// <summary>
+    /// Cancel and join every in-flight background <see cref="Prepare"/> task before Godot tears down
+    /// <c>CSharpLanguage</c> and <c>ObjectDB</c> during process exit. Without this, an early exit (e.g.
+    /// <c>--screenshot</c> or quitting while the menu scene is still warming textures) leaves a ThreadPool
+    /// worker calling <c>Image.CreateFromData</c>/<c>ImageTexture.CreateFromImage</c> into torn-down native
+    /// state, causing an access violation (<c>0xC0000005</c>).
+    /// </summary>
+    public static void BeginShutdown()
+    {
+        (Task Work, CancellationTokenSource Cts)[] active;
+        lock (s_prepareGate)
+        {
+            s_shuttingDown = true;
+            active = s_activePrepares.ToArray();
+        }
+        foreach ((_, CancellationTokenSource cts) in active)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        int joined = 0;
+        foreach ((Task work, _) in active)
+        {
+            // Keep Godot's RenderingServer queue moving under thread_model=1 (--render-thread safe),
+            // matching BackgroundAssetStreamer.BeginShutdown().
+            try
+            {
+                while (!work.Wait(1))
+                    RenderingServer.ForceSync();
+                joined++;
+            }
+            catch (AggregateException) { joined++; }
+        }
+        if (joined > 0)
+            GD.Print($"[MenuStage] joined {joined} background prepare task(s) at shutdown");
+    }
 
     private T Own<T>(T resource) where T : Resource
     {
@@ -34,6 +108,10 @@ public sealed partial class MenuStage
     /// <summary>Collect what the scene uses while its nodes still exist, and free it once they are gone.</summary>
     private void FreeResources()
     {
+        if (_prepareCts is { } cts)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
         if (_assets is null) return;
         var all = new HashSet<Resource>(_owned);
         foreach ((_, Mesh mesh) in _held) AddMesh(all, mesh);

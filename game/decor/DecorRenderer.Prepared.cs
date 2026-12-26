@@ -23,6 +23,7 @@ public sealed partial class DecorRenderer
         public required MapLighting Lighting { get; init; }
         public DecorSkinBatch[] Skins { get; private set; } = [];
         public SkinArrays?[] SkinMeshes { get; private set; } = [];
+        public HashSet<int> SunlitRooms { get; } = new();
         public DecorContactVolume? Contact { get; private set; }
         public required WallFinishes Walls { get; init; }
         public Kits Kits { get; private set; } = Kits.Empty;
@@ -56,7 +57,20 @@ public sealed partial class DecorRenderer
             // Reuse the skin atlas for mounted objects before building their materials.
             using (Phase("decor.skin.atlas"))
             {
-                result.Skins = doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
+                System.Numerics.Vector3? towardSun = null;
+                if (result.Enhanced && doc is not null && lighting.Shadows > 0)
+                {
+                    var v = solution.EffectiveVariant;
+                    float rawSunMax = MathF.Max(v.SunColor.X, MathF.Max(v.SunColor.Y, v.SunColor.Z));
+                    if (rawSunMax > 1e-4f)
+                    {
+                        var dir = v.SunDirection;
+                        towardSun = dir.LengthSquared() > 1e-4f
+                            ? System.Numerics.Vector3.Normalize(dir)
+                            : System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(0.5f, -0.3f, 0.81f));
+                    }
+                }
+                result.Skins = doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces, towardSun, result.SunlitRooms).ToArray();
                 result.SkinMeshes = result.Skins.Select(b => SkinArrays.Build(b.Skin)).ToArray();
             }
             using (Phase("decor.contact"))
@@ -385,7 +399,12 @@ public sealed partial class DecorRenderer
     private static void CollectCasters(DecorMeshBatch batch,
         IReadOnlyDictionary<string, DecorSolvedPiece> pieces, KitArrays kit)
     {
-        const float shallow = 2f, slight = 12f, block = 768f;
+        const float shallow = 2f, slight = 12f;
+        // Bold casters (depth > 12u) merge into coarse cross-room blocks; shallow trim casters (2..12u,
+        // 75-90% of caster triangles) keep 768u cross-room blocks so VisibilityRangeEnd stays tight and
+        // distant trim still culls out of outer sun cascades.
+        const float farBlockXY = 1536f, farBlockZ = 2048f;
+        const float nearBlockXY = 768f, nearBlockZ = 768f;
         var source = batch.MergedMesh;
         foreach (var range in batch.PieceRanges)
         {
@@ -399,8 +418,13 @@ public sealed partial class DecorRenderer
                 if (depth < shallow) continue;
                 far = depth > slight;
             }
-            var middle = (range.BoundsMinQuake + range.BoundsMaxQuake) * (.5f / block);
-            var key = new CasterBlock(far, new(Mathf.FloorToInt(middle.X), Mathf.FloorToInt(middle.Y), Mathf.FloorToInt(middle.Z)));
+            float bxy = far ? farBlockXY : nearBlockXY;
+            float bz = far ? farBlockZ : nearBlockZ;
+            var middle = (range.BoundsMinQuake + range.BoundsMaxQuake) * .5f;
+            var key = new CasterBlock(far, new(
+                Mathf.FloorToInt(middle.X / bxy),
+                Mathf.FloorToInt(middle.Y / bxy),
+                Mathf.FloorToInt(middle.Z / bz)));
             if (!kit.Casters.TryGetValue(key, out var caster)) kit.Casters[key] = caster = new([], [], []);
             var (points, indices, ranges) = caster;
             ranges.Add((range.PieceId, points.Count, range.VertexCount));

@@ -31,21 +31,33 @@ public sealed partial class BotBrain
         _directedGoal = goal;
         _directedGoalKnown = true;
         float remaining2 = Vector3.DistanceSquared(bot.Origin, goal);
-        if (changed || (!Nav.HasGoal && remaining2 > 48f * 48f))
+
+        // Wave 7 F9: keep the neural locomotor engaged through the 48/64 qu boundary so it sees StopAtGoal=true
+        // with ArrivalSemantic.Hold and settles cleanly into the 32 qu inner radius under the settle guard
+        // instead of dropping its route at 48-64 qu and jittering.
+        if (Locomotor is not null && Neural is { Ready: true })
+        {
+            if (changed || !Nav.HasGoal)
+            {
+                Nav.SetGoal(bot.Origin, goal, Network, goalEntity: null, bot.OnGround);
+                if (changed)
+                    NeuralHardRetarget(goal);
+            }
+            return NeuralThinkProduce(bot, dt, now, jumpHeld);
+        }
+
+        if (changed || (!Nav.HasGoal && remaining2 > SettleInnerRadius * SettleInnerRadius))
         {
             Nav.SetGoal(bot.Origin, goal, Network, goalEntity: null, bot.OnGround);
             if (changed)
                 NeuralHardRetarget(goal);
         }
 
-        if (remaining2 <= 48f * 48f)
+        if (remaining2 <= SettleInnerRadius * SettleInnerRadius)
         {
             Nav.ClearRoute();
             return Emit(bot, Vector3.Zero, false, false, false, false, dt);
         }
-
-        if (Locomotor is not null && Neural is { Ready: true })
-            return NeuralThinkProduce(bot, dt, now, jumpHeld);
 
         Vector3 move = Nav.Steer(bot, Aim.ViewAngles.Y, bot.OnGround);
         if (Nav.Current is Vector3 current)

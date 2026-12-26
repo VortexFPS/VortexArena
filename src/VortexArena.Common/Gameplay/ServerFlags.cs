@@ -39,6 +39,11 @@ public static class ServerFlags
     /// High up, clear of bits that Base may add.</summary>
     public const int RequireFog = 1 << 16;
 
+    /// <summary>Not in QC: offhand grappling hook (<c>g_grappling_hook</c>) is active on this match.
+    /// Replicated via ClientInit so clients running <c>+weapon_last_or_hook</c> switch smoothly between
+    /// <c>+hook</c> and <c>weapon_last</c> on both listen and remote servers.</summary>
+    public const int OffhandHook = 1 << 17;
+
     /// <summary>
     /// The live server-flags bitfield (QC <c>serverflags</c>). Published by the world-rules layer at map init
     /// (and re-published on a level-cvar change). ServerNet sends it to native clients in ClientInit.

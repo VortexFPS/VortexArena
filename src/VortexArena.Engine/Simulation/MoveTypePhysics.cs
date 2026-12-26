@@ -101,8 +101,12 @@ public static class MoveTypePhysics
     // so the physics world does not retain removed bodies or disconnected players.
     private const bool NoAirborneCorpse = true;
 
+    private const float CorpseFriction = 0.62f; // as that of a ragdoll's trunk
+
     public static void PhysicsToss(PhysicsContext ctx, Entity ent)
     {
+        if (ent.MoveType == MoveType.Toss && (ent.RagdollBody != null || ent.LiveKnown) && ctx.MoveCorpse?.Invoke(ent) == true)
+            return;
         // if onground, do nothing (unless moving upward off the ground, or the mover slid out from under)
         if ((ent.Flags & EntFlags.OnGround) != 0)
         {
@@ -149,6 +153,8 @@ public static class MoveTypePhysics
         // angular
         ent.Angles += ent.AVelocity * ctx.FrameTime;
 
+        // Dead players keep the speed they had and slide to a stop. Everything else stops dead where it lands.
+        bool slides = ent.IsCorpse && ent.MoveType == MoveType.Toss, slowed = false;
         float moveTime = ctx.FrameTime;
         for (int bump = 0; bump < FlyMove.MaxClipPlanes && moveTime > 0f; bump++)
         {
@@ -222,6 +228,17 @@ public static class MoveTypePhysics
                 default: // Toss / Fly / FlyMissile / FlyWorldOnly
                 {
                     ent.Velocity = Clip.ClipVelocity(ent.Velocity, trace.PlaneNormal, 1f);
+                    if (slides && trace.PlaneNormal.Z > FloorNormalZ)
+                    {
+                        float speed = ent.Velocity.Length();
+                        if (!slowed) ent.Velocity *= MathF.Max(0f, 1f - CorpseFriction * ctx.EntGravity(ent) / MathF.Max(speed, 1f));
+                        slowed = true;
+                        if (ent.Velocity.LengthSquared() > 20f * 20f)
+                        {
+                            ent.Flags &= ~EntFlags.OnGround;
+                            break;
+                        }
+                    }
                     if (trace.PlaneNormal.Z > FloorNormalZ)
                     {
                         ent.Flags |= EntFlags.OnGround;

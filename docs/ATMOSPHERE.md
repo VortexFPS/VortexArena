@@ -116,12 +116,33 @@ Both settings are also in the menu under Settings, Effects, and the quality pres
 
 ## How it works
 
-**Sky.** `SkyBaker` runs the generator (`game/atmosphere/shaders/sky_*.glsl.inc`) once as a compute shader and stores
-the result as a cube of pictures. While you play, the sky costs a few texture reads. The parts that move are drawn
-live: drifting clouds, twinkling stars, the sun's disc, and lightning. A finished sky is kept in the user folder
-`skycache/`, so it is made once per computer. Until then, a small version that ships with the game is shown. At
-`r_sky_quality 1` the small version is all there is, and the computer does no work for a preset. `SkyCube` hands a
-finished sky to the graphics card one side per frame, because all of it at once would hold up the game.
+**Sky.** `SkyBaker` runs the generator (`game/atmosphere/shaders/sky_*.glsl.inc`) on a background thread.
+It takes nine samples per terrain pixel on shipped, Medium and High skies. Other bakes, including the
+quick custom preview, take four samples. The game filters the landscape across each screen pixel when
+the picture is larger than the view. Drifting clouds, twinkling stars, the sun's disc and lightning stay live.
+
+| Sky quality | Landscape face | Cloud face | Terrain grid |
+| --- | ---: | ---: | ---: |
+| Shipped terrain, also used on Low | 1536² | 640² | 6144 × 3072 |
+| Other shipped presets, also used on Low | 1024² | 640² | — |
+| Custom preview, also used on Low | 768² | 384² | 4096 × 2048 |
+| Medium | 2048² | 1280² | 6144 × 3072 |
+| High | 3072² | 1792² | 8192 × 4096 |
+
+**Forests.** On terrain, **Forest** controls the extent and density of groves. **Plant cover** must be
+above zero. Elevation, slope, shorelines and the snow line affect where trees can take root.
+The **Growing forest** stage builds a temporary 16 MiB lookup table of tree positions, heights and species.
+The landscape stage traces trunks, individual layers of branches and shadows out to about 2.9 km.
+Beyond that, it shades stands of trees together. Trees are part of the finished sky and cost no
+additional geometry during play.
+
+The editor shows the **Sky** stage and elapsed time below the toolbar. Percentages measure tiles completed
+in the named stage. A change replaces pending work. After a brief pause, Medium and High refine the preview.
+Low loads an unchanged preset straight from disk without generating a new sky. Higher settings take longer
+to generate and use more graphics memory. `SkyCube` assembles one side per frame during upload.
+
+Finished detailed skies are stored losslessly in the user's `skycache/` folder. The cache retains up to
+24 recent `.sky` files within a 1 GiB budget. Changing the generator version invalidates previous pictures.
 
 **Shelter.** `SkyExposure` looks down on the map's collision brushes and stores the height of the topmost surface for
 each place. Everything asks that picture whether it is outdoors. This is why rain stops at a roof.
@@ -147,11 +168,12 @@ sliders from the same list.
 ### Making the shipped pictures
 
 After a change to a sky preset or to the generator, make its pictures again. For a change to the generator, first raise
-`SkyKey.Version`. This needs a Debug build and a graphics card:
+`SkyKey.Version`. For changes confined to terrain, raise `SkyKey.TerrainVersion` and pass `terrain=1` to
+update just those presets. This needs a Debug build and a graphics card.
 
 ```bash
 godot --path . res://game/atmosphere/AtmosphereReview.tscn -- out=$PWD/data/core.pk3dir/gfx/atmosphere ship=1 alpine_ring fjord
 ```
 
-Name presets or categories, or nothing for all of them. A preset takes up to 25 seconds. The test
+Name presets or categories, or nothing for all of them. The first sky using a shader can take longer to compile. The test
 `Shipped_pictures_match_the_presets` lists the ones that are out of date.

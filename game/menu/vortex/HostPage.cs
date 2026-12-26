@@ -46,6 +46,7 @@ public sealed partial class HostPage : VxPage
     private readonly List<VxSettingRow> _rows = new();
     private readonly List<VxItem> _chips = new();
     private string _state = "";
+    private int _policyRev = -1;
     private double _since;
 
     protected override void Build()
@@ -123,6 +124,10 @@ public sealed partial class HostPage : VxPage
         Step("Player slots", "menu_maxplayers", Range(1, CreateGameScreen.MenuMaxSlots, 1), "The most players the match will take, you and the bots included.");
         Step("Number of bots", "bot_number", Range(0, CreateGameScreen.MenuMaxSlots - 1, 1), "Bots leave to make room as players join.");
         Step("Bot skill", "skill", CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString())), "How good the bots are.");
+        Row(BotBrainPage.BrainChoiceSetting());
+        Row(BotBrainPage.ModelPickerSetting(Host));
+        BotBrainPage.EnsureCatalogLoaded();
+        _policyRev = BotBrainPage.CatalogRevision;
         Step("Time limit", "timelimit_override", new[] { ("Set by the map", "-1") }.Concat(Range(1, 10, 1, "min")).Concat(Range(15, 30, 5, "min")).Concat(Range(40, 60, 10, "min")).Append(("None", "0")));
         CreateGameScreen.ModeMenu cfg = CreateGameScreen.ModeMenus.TryGetValue(_mode, out CreateGameScreen.ModeMenu? m) ? m! : new("Frag limit:", "fraglimit_override", 5, 100, 5, null);
         if (cfg.FragCvar.Length > 0)
@@ -155,13 +160,13 @@ public sealed partial class HostPage : VxPage
             flow.AddChild(chip);
         }
         _match.AddChild(flow);
-        _match.AddChild(Vx.Pad(Vx.Row(0f, new VxButton("Every rule and weapon arena", VxButton.Kind.Plain, 3, () => Host.Menu?.Push(new DialogMutators()))), 0f, 14f, 0f, 20f));
+        _match.AddChild(Vx.Pad(Vx.Row(0f, new VxButton("Every rule and weapon arena", VxButton.Kind.Plain, 3, () => VxMutatorsOverlay.Open(Host, () => { ShowRules(); Fill(); }))), 0f, 14f, 0f, 20f));
         ShowRules();
     }
 
     private void Row(VxSetting it)
     {
-        var row = new VxSettingRow(Host, it, _ => { }, Told, 0f, 0f, 270f) { TooltipText = Localization.Tr(it.Help) };
+        var row = new VxSettingRow(Host, it, _ => { }, Told, 0f, 0f, 308f) { TooltipText = Localization.Tr(it.Help) };
         _rows.Add(row);
         _match.AddChild(row);
     }
@@ -204,7 +209,8 @@ public sealed partial class HostPage : VxPage
     private static string RuleState()
     {
         var c = MenuState.Cvars;
-        return string.Join('|', Rules.Select(r => c.GetString(r.Cvar))) + "|" + c.GetString("g_weaponarena") + "|" + c.GetString("g_balance_blaster_weaponstartoverride");
+        return string.Join('|', Rules.Select(r => c.GetString(r.Cvar))) + "|" + c.GetString("g_weaponarena") + "|" + c.GetString("g_balance_blaster_weaponstartoverride")
+            + "|" + c.GetString("bot_neural") + "|" + c.GetString("bot_neural_weights");
     }
 
     private void ShowRules()
@@ -336,11 +342,23 @@ public sealed partial class HostPage : VxPage
 
     public override void PictureLoaded() { foreach (Node n in _grid.GetChildren()) (n as Control)?.QueueRedraw(); }
 
+    public override void Enter()
+    {
+        BotBrainPage.EnsureCatalogLoaded();
+        _policyRev = BotBrainPage.CatalogRevision;
+        foreach (VxSettingRow r in _rows) r.Refresh();
+    }
+
     public override void Tick(double delta)
     {
-        // The full rules dialog, or the console, may have changed what the chips show.
+        // The full rules dialog, Bot brain page, or the console may have changed what the chips and rows show.
         if ((_since += delta) < 0.3) return;
         _since = 0.0;
+        if (_policyRev != BotBrainPage.CatalogRevision)
+        {
+            _policyRev = BotBrainPage.CatalogRevision;
+            foreach (VxSettingRow r in _rows) r.Refresh();
+        }
         if (RuleState() == _state) return;
         ShowRules();
         Fill();

@@ -146,7 +146,7 @@ public static partial class DecorSolver
         DecorFieldSampler? fields = null,
         DecorThemeCatalog? themeCatalog = null,
         DecorFairnessSettings? fairnessSettings = null,
-        bool keepEditable = false)
+        bool keepEditable = false, Action<string>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(map);
@@ -173,8 +173,12 @@ public static partial class DecorSolver
         var contexts = BuildRoomContexts(sampler, recipe, theme, themeCatalog, authoredLightRooms, SkyBake.Of(doc));
         var trim = new TrimPlan(sampler, contexts, recipe.PaintedMasks, overrides, doorways);
         var (floorPlan, frames) = DrawPlan(map, sampler, contexts);
-        foreach (var ctx in contexts)
-            SolveSingleRoomInternal(doc, map, sampler, ctx, trim, recipe.PaintedMasks, overrides, doorways, surfaces, pieces, lights);
+        for (int i = 0; i < contexts.Count; i++)
+        {
+            progress?.Invoke($"Placing details · room {i + 1}/{contexts.Count}");
+            SolveSingleRoomInternal(doc, map, sampler, contexts[i], trim, recipe.PaintedMasks, overrides, doorways, surfaces, pieces, lights);
+        }
+        progress?.Invoke("Placing fixtures");
         DecorSolvedPiece[] built = [.. pieces];
         DecorSolvedLight[] builtLights = [.. lights];
         ApplyOrders(sampler, contexts, trim, recipe.PaintedMasks, overrides, doorways, pieces, pieces, lights);
@@ -188,12 +192,14 @@ public static partial class DecorSolver
         LightWater(doc, map, sampler, contexts, sheets, lights);
 
         // Enforce D14 competitive fairness invariants across the whole map.
+        progress?.Invoke("Checking clearance");
         var generated = new HandEditBase(doc, map, sampler, contexts, mapEffectiveVariant, theme, themeCatalog, fairnessSettings, overrides, recipe);
         DecorFairnessReport fairness = generated.Settle(pieces, lights, onlyRoom: null, mapEffectiveVariant);
         ApplyHandEdits(generated, recipe, pieces, lights, onlyRoom: null);
 
         DecorGround.Soften(map, surfaces);
-        var samples = DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler);
+        progress?.Invoke("Baking light");
+        var samples = DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler, progress: progress);
         foreach (var s in surfaces)
             if (s.Finish.Paving != DecorPaving.None && frames.TryGetValue(s.SurfaceRunId, out var frame)) s.Plan = frame;
 
@@ -242,7 +248,7 @@ public static partial class DecorSolver
         DecorRecipeState? recipeOverride = null,
         DecorThemeCatalog? themeCatalog = null,
         DecorFairnessSettings? fairnessSettings = null,
-        bool keepEditable = false)
+        bool keepEditable = false, Action<string>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(map);
@@ -255,9 +261,10 @@ public static partial class DecorSolver
             existing.ThemeId != theme.Id || existing.Seed != recipe.Seed ||
             existing.VariantId != ResolveVariant(theme, recipe.VariantId).Id ||
             existing.ThemeContentHash != theme.ComputeContentHash())
-            return Solve(doc, map, theme, recipe, fields, themeCatalog, fairnessSettings, keepEditable);
+            return Solve(doc, map, theme, recipe, fields, themeCatalog, fairnessSettings, keepEditable, progress);
 
         DecorFieldSampler sampler = fields ?? new DecorFieldSampler(doc, map);
+        progress?.Invoke("Updating room");
         InterpretedRoom? targetRoom = map.FindRoom(roomId);
 
         // Preserve all untouched rooms identically from existing solution.
@@ -329,7 +336,7 @@ public static partial class DecorSolver
             // Light passes through doors, so measure the rooms next door again.
             var near = map.Features.Where(f => !f.Ignored && f.SecondaryRoomId > 0 && (f.RoomId == roomId || f.SecondaryRoomId == roomId))
                 .SelectMany(f => new[] { f.RoomId, f.SecondaryRoomId }).Append(roomId).ToHashSet();
-            samples = DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler, existing.Samples, near);
+            samples = DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler, existing.Samples, near, progress);
         }
 
         var mergedFindings = new List<DecorFairnessFinding>(preservedFindings.Count + roomFairness.Findings.Count);

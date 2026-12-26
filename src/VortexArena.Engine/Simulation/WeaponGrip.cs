@@ -11,13 +11,20 @@ namespace VortexArena.Engine.Simulation;
 internal readonly record struct WeaponGrip(Vector3 Rear, Vector3 Front, float Width, bool Trigger = true)
 {
     public WeaponGrasp? Grasp { get; private init; }
+    /// <summary>Size of the weapon in the hands. The contact points above include it, the grasp does not.</summary>
+    public float Scale { get; private init; } = 1f;
 
-    public static WeaponGrip For(Entity e)
+    public static WeaponGrip For(Entity e, float scale = 1f)
     {
         int id = e.DisplayWeaponId;
         if ((uint)id >= Weapons.Count) return default;
         string? model = Weapons.ById(id).WorldModel;
-        return ForModel(model) with { Grasp = WeaponGrasp.For(model) };
+        WeaponGrip grip = ForModel(model);
+        return grip with
+        {
+            Rear = grip.Rear * scale, Front = grip.Front * scale, Width = grip.Width * scale, Scale = scale,
+            Grasp = WeaponGrasp.For(model)
+        };
     }
 
     // Match the exterior mesh independently of registry order. The Tuba

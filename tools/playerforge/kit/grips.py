@@ -33,6 +33,7 @@ from rig import ROOT, Rig, unit
 WEAPONS = ROOT / "data/core.pk3dir/models/weapons"
 TABLE = ROOT / "src/VortexArena.Engine/Simulation/WeaponGrasp.g.cs"
 CELL = 0.1
+SIZE = 0.75  # of the guns players hold, cl_player_weapon_scale; HOLDS and GIVES below are for the whole mesh
 
 # Right hand: middle line of the handle from the index finger's end to the little finger's, and the trigger's face:
 # None if the mesh has none to put a finger on (the finger squeezes the handle), False if nothing is pulled at all.
@@ -77,7 +78,13 @@ GIVES = {
 
 
 def mesh(name):
-    """Vertices and triangles of the first frame. Half of the .md3 files are IQM inside."""
+    """Vertices and triangles of the first frame, as large as in the hand."""
+    v, f = read(name)
+    return v * SIZE, f
+
+
+def read(name):
+    """Half of the .md3 files are IQM inside."""
     d = (WEAPONS / f"v_{name}.md3").read_bytes()
     if d[:4] == b"INTE":
         h = struct.unpack_from("<27I", d, 16)
@@ -620,12 +627,13 @@ class Search:
 def grasp(name, right, left, cache=None):
     """Both hands on one weapon."""
     solid = Solid(name, cache)
-    a = Search(right, solid.without(GIVES[name]) if name in GIVES else solid, HOLDS[name][0]).run()
+    holds = [[p and tuple(SIZE * np.array(p)) for p in hold] for hold in HOLDS[name]]
+    a = Search(right, solid.without(SIZE * np.array(GIVES[name])) if name in GIVES else solid, holds[0]).run()
     ra = a.result()
     ra["press"] = a.pull()
     # the gun moves in the fist until the handle fits, and the left arm's shoulder moves the other way
     shift = ra["wrist"] - right.wrist
-    b = Search(left, solid, HOLDS[name][1], shift, ra["points"]).run()
+    b = Search(left, solid, holds[1], shift, ra["points"]).run()
     return ra, b.result()
 
 
@@ -661,7 +669,7 @@ def entry(name, right, left):
     """One weapon of the C# table."""
     def hand(r):
         angles = ", ".join(str(int(round(a))) for a in r["q"] / DEG)
-        return f"new({vec(r['knuckles'], 2)}, {vec(r['M'][:, 0], 3)}, {vec(r['M'][:, 1], 3)},\n                [{angles}])"
+        return f"new({vec(r['knuckles'] / SIZE, 2)}, {vec(r['M'][:, 0], 3)}, {vec(r['M'][:, 1], 3)},\n                [{angles}])"
 
     press = right["press"]
     press = "null" if press is None else "[" + ", ".join(str(int(round(a))) for a in press / DEG) + "]"
@@ -682,7 +690,7 @@ def main():
     names = sys.argv[1:] or list(HOLDS)
     table = head(hands)
     for name in names:
-        pair = grasp(name, *hands, f"{folder}/grips")
+        pair = grasp(name, *hands, f"{folder}/grips{SIZE:g}")
         report(name, *pair)
         table += entry(name, *pair)
     if names == list(HOLDS):  # some weapons only: a trial

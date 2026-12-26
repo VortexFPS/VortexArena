@@ -37,7 +37,7 @@ from=cloud_sea sun_el=3 sun_az=35 haze=1.2 cirrus=0.7 exposure=1.8 cloud_depth=1
 
 # ---- Worlds ------------------------------------------------------------------------------------------------
 [alpine_ring] Alpine Ring | Worlds | Snowy mountains surround a forested valley.
-land=terrain relief=3800 range_near=4.5 eye=220 snowline=1500 ridges=0.95 erosion=0.85 gap=0.15 trees=0.7 green=0.75 plants=3f5a2a rock=77746f rock2=8a8782 sun_el=34 sun_az=105 cloud_cover=0.28 cloud_base=3.4 cloud_depth=1.2 cirrus=0.3 haze=0.8 mist=0.2
+land=terrain relief=3800 range_near=5.6 eye=360 snowline=1180 ridges=0.95 erosion=0.85 gap=0.15 trees=0.7 green=0.75 plants=3f5a2a rock=77746f rock2=8a8782 sun_el=30 sun_az=87 cloud_cover=0.32 cloud_base=3.4 cloud_depth=1.2 cirrus=0.3 haze=1.15 mist=0.38
 
 [alpine_dawn] Alpenglow | Worlds | First light turns the peaks pink above a dark valley.
 from=alpine_ring seed=7 sun_el=2.5 sun_az=140 exposure=2.1 haze=0.9 cirrus=0.5 cloud_cover=0.12 mist=0.6 saturation=1.15

@@ -10,7 +10,8 @@ namespace VortexArena.Game.Atmosphere;
 
 /// <summary>
 /// Renders skies to files without starting a game. Arguments after "--": "out=folder", "size=960x540", "yaw=", "pitch=",
-/// "fov=", "samples=", "land=" and preset ids or categories. "ship=1" writes the pictures that ship with the game instead:
+/// "fov=", "samples=", "land=" and preset ids or categories. "terrain=1" filters the list to terrain.
+/// "ship=1" writes the pictures that ship with the game instead:
 /// a baked sheet, the light and a gallery picture for each preset, for data/core.pk3dir/gfx/atmosphere. An id may carry changes: "alps:sun_el=5,haze=2".
 /// </summary>
 public partial class AtmosphereReview : Node
@@ -43,19 +44,32 @@ public partial class AtmosphereReview : Node
                 AtmoValues sky = AtmoCatalog.Skies.Find(parts[0])!.Values.Clone();
                 if (parts.Length > 1 && sky.Apply(parts[1].Replace(',', ' ')) > 0)
                     GD.Print($"[Review] {item}: some changes were not understood");
+                if (Arg("terrain", "") == "1" && !SkyKey.HasTerrain(sky)) continue;
                 clock.Restart();
                 try
                 {
                     if (Arg("ship", "") != "")
                     {
-                        SkyStore.Ship(folder, parts[0], sky, baker, float.Parse(Arg("quality", "0.88")));
+                        SkyStore.Ship(folder, parts[0], sky, baker, float.Parse(Arg("quality", "0.96")));
                         GD.Print($"[Review] {parts[0]} shipped in {clock.ElapsedMilliseconds} ms");
                         continue;
                     }
                     if (Arg("bake", "") is { Length: > 0 } tier)
                     {
-                        SkyBake bake = baker.Bake(sky, tier == "high" ? SkyBakeSize.High : tier == "low" ? SkyBakeSize.Low : SkyBakeSize.Medium);
+                        var dimensions = tier == "high" ? SkyBakeSize.High : tier == "low" ? SkyBakeSize.Low : SkyBakeSize.Medium;
+                        SkyBake bake = baker.Bake(sky, dimensions);
                         GD.Print($"[Review] {parts[0]} baked {tier} in {clock.ElapsedMilliseconds} ms");
+                        if (Arg("checkcache", "") == "1")
+                        {
+                            SkyStore.Keep(sky, dimensions, bake, default);
+                            var cached = SkyStore.Cached(sky, dimensions, default);
+                            static bool Matches(Image[] a, Image[] b) => a.Length == b.Length
+                                && a.Zip(b).All(pair => pair.First.GetData().AsSpan().SequenceEqual(pair.Second.GetData()));
+                            if (cached == null || SkyStore.Write(cached.Light) != SkyStore.Write(bake.Light)
+                                || !Matches(bake.Scene, cached.Scene) || !Matches(bake.Clouds ?? [], cached.Clouds ?? []))
+                                throw new InvalidDataException("Cached sky differs from the bake");
+                            GD.Print($"[Review] {parts[0]} cache round trip matched");
+                        }
                         for (int i = 0; i < 6 && Arg("faces", "") != ""; i++)
                             bake.Scene[i].SavePng(Path.Combine(folder, $"{parts[0]}_{i}.png"));
                         continue;

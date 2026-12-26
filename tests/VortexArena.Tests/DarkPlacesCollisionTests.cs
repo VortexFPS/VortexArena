@@ -381,14 +381,15 @@ public class DarkPlacesCollisionTests
         Assert.Equal(-31 - Collision.ImpactNudge, atMonster.Trace(from, Vector3.Zero, Vector3.Zero, to, MoveFilter.Missile, rocket).EndPos.X, 2);
 
         // A line that passes 10 units beside the box. DarkPlaces gathers its candidates over the fattened
-        // box, so the monster is met; the player is not. (By default the candidates are gathered over the
-        // move as given, so whether such a near miss counts depends on the direction of the line: an
-        // axis-aligned one like this misses, a diagonal one, whose bounds are wide, hits.)
+        // box, so the monster is met; the player is not. The default hits both regardless of direction.
         from = new Vector3(-200, 26, 0);
         to = new Vector3(200, 26, 0);
         Assert.True(atMonster.Trace(from, Vector3.Zero, Vector3.Zero, to, MoveFilter.Missile, rocket).Fraction < 1);
         Assert.Equal(1, atPlayer.Trace(from, Vector3.Zero, Vector3.Zero, to, MoveFilter.Missile, rocket).Fraction);
-        Assert.Equal(1, Default(player).Trace(from, Vector3.Zero, Vector3.Zero, to, MoveFilter.Missile, rocket).Fraction);
+        Assert.True(Default(player).Trace(from, Vector3.Zero, Vector3.Zero, to, MoveFilter.Missile, rocket).Fraction < 1);
+        // A fast missile ends ten units short of the player, five units inside the enlarged box.
+        Assert.Equal(-31 - Collision.ImpactNudge, Default(player).Trace(new Vector3(-500, 0, 0), Vector3.Zero,
+            Vector3.Zero, new Vector3(-26, 0, 0), MoveFilter.Missile, rocket).EndPos.X, 2);
         Assert.True(Default(player).Trace(new Vector3(-200, -174, 0), Vector3.Zero, Vector3.Zero, new Vector3(200, 226, 0), MoveFilter.Missile, rocket).Fraction < 1);
     }
 

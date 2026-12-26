@@ -255,6 +255,7 @@ public sealed class ServerNet : IDisposable
         public int NetId;               // the small stable entity id sent on the wire (not the raw ENet peer id)
         public Player? Player;          // null until the handshake completes
         public bool Accepted;
+        public bool AwaitingEditorSnapshot;
         public bool SentVisibleWaypoints;
         public uint WaypointSequence;
         // Session-owned and naturally ordered by effect index. Reused after each send.
@@ -388,6 +389,7 @@ public sealed class ServerNet : IDisposable
         _transport.PacketSpanReceived += OnPacket;
 
         // The world asks us for each client's movement input every tick; serve it from that client's queue.
+        _world.PeerIdProvider = PeerIdOf;
         _world.InputProvider = ProvideInput;
         _world.TickMovementBatch = TickMovementBatch;
 
@@ -517,7 +519,15 @@ public sealed class ServerNet : IDisposable
         _modSend = SendModFrame;
         _modDrop = DropForMod;
         _mods = bridge;
+        _world.Mods?.AttachTransport(bridge);
     }
+
+    // A connecting player is not in _byPlayer yet, and a leaving one no longer; this is the peer it belongs to.
+    private int _peerInTransition = -1;
+
+    /// <summary>The peer id of a player for the server mods, -1 for one without a connection.</summary>
+    private int PeerIdOf(Player player) =>
+        _byPlayer.TryGetValue(player, out PeerState? st) ? st.PeerId : _peerInTransition;
 
     /// <summary>True when this server offers a mod.</summary>
     public bool OffersMod => _mods is not null;
@@ -546,11 +556,16 @@ public sealed class ServerNet : IDisposable
         System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
 
     /// <summary>Once per host step: send the offer frames and file pieces that are due, apply the offer
-    /// timeouts, and drop the peers the offer flow says must go. A no-op without a mod.</summary>
+    /// timeouts, and drop the peers the offer flow says must go. Then hand the messages of the clients' mods to
+    /// the server's own mods. A no-op without a mod.</summary>
     private void PumpMods()
     {
         if (_mods is null) return;
-        using (Prof.Sample("net.mods")) _mods.Tick(WallSeconds, _modSend!, _modDrop!);
+        using (Prof.Sample("net.mods"))
+        {
+            _mods.Tick(WallSeconds, _modSend!, _modDrop!);
+            _world.Mods?.PumpMessages();
+        }
     }
 
     private void SendModFrame(int peerId, byte[] frame)
@@ -1465,11 +1480,14 @@ public sealed class ServerNet : IDisposable
         if (_peers.Remove(peerId, out PeerState? st) && st.Player is not null)
         {
             _byPlayer.Remove(st.Player);
+            _world.Commands.EditorOps?.EnqueueRemoveClient(st.Player.GetHashCode());
             _antilag.Remove(st.Player);
             _lastSnapOrigin.Remove(st.Player);
             _statusBlob.Remove(st.Player);
             _playerNetIds.TryRemove(st.Player, out _);
-            _world.Clients.ClientDisconnect(st.Player);
+            _peerInTransition = peerId;
+            try { _world.Clients.ClientDisconnect(st.Player); }
+            finally { _peerInTransition = -1; }
             GD.Print($"[ServerNet] peer {peerId} disconnected ({st.Player.NetName}).");
         }
     }
@@ -1672,8 +1690,15 @@ public sealed class ServerNet : IDisposable
         _transport.Flush();
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentQueue<int> _pendingEditorSnapshotPeers = new();
+
+    /// <summary>Dequeue the next remote co-editor peer waiting for its initial <see cref="NetControl.EditorSnapshot"/>.</summary>
+    public bool TryDequeueEditorSnapshotPeer(out int peerId)
+        => _pendingEditorSnapshotPeers.TryDequeue(out peerId);
+
     /// <summary>
-    /// Broadcast one applied map-editor op to every accepted client (design doc §11.7, phase E6).
+    /// Broadcast one applied map-editor op to every accepted client that has already received its initial
+    /// document snapshot (design doc §11.7, phase E6).
     ///
     /// The line is the op as it was APPLIED, so a create carries the id the server assigned rather than a
     /// request for one — that is what keeps every peer's document numbered identically. Sent to the sender too:
@@ -1698,9 +1723,94 @@ public sealed class ServerNet : IDisposable
             _scratchWriter.WriteByte(at + len < wireLine.Length ? (byte)1 : (byte)0);   // more to come
             _scratchWriter.WriteString(wireLine.Substring(at, len));
             foreach (PeerState st in _peers.Values)
-                if (st.Accepted)
+                if (st.Accepted && !st.AwaitingEditorSnapshot)
                     SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
+    }
+
+    private void SendEditorOpToPeer(int peerId, string wireLine)
+    {
+        if (string.IsNullOrEmpty(wireLine))
+            return;
+
+        for (int at = 0; at < wireLine.Length; at += EditorOpChunkChars)
+        {
+            int len = Math.Min(EditorOpChunkChars, wireLine.Length - at);
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.EditorOp);
+            _scratchWriter.WriteByte(at + len < wireLine.Length ? (byte)1 : (byte)0);
+            _scratchWriter.WriteString(wireLine.Substring(at, len));
+            SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+    }
+
+    /// <summary>
+    /// Send a compressed <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/> document snapshot to one
+    /// joining co-editor peer, followed atomically by any <paramref name="trailingOps"/> applied while the
+    /// snapshot was encoding, then clear its <see cref="PeerState.AwaitingEditorSnapshot"/> gate so future
+    /// <see cref="BroadcastEditorOp"/> calls reach it normally.
+    /// </summary>
+    public bool SendEditorSnapshot(int peerId, byte[] compressedSnapshot, IReadOnlyList<string>? trailingOps = null)
+    {
+        if (compressedSnapshot is null || compressedSnapshot.Length == 0)
+            return false;
+        if (!_peers.TryGetValue(peerId, out PeerState? st) || !st.Accepted)
+            return false;
+
+        foreach ((byte flags, int totalBytes, ReadOnlyMemory<byte> chunk) in
+                 VortexArena.Formats.Vmap.VmapSnapshotWire.SplitChunks(compressedSnapshot))
+        {
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.EditorSnapshot);
+            _scratchWriter.WriteByte(flags);
+            if ((flags & VortexArena.Formats.Vmap.VmapSnapshotWire.FlagFirst) != 0)
+                _scratchWriter.WriteLong(totalBytes);
+            _scratchWriter.WriteUShort(chunk.Length);
+            _scratchWriter.WriteBytes(chunk.Span);
+            SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+
+        if (trailingOps is not null)
+        {
+            for (int i = 0; i < trailingOps.Count; i++)
+                SendEditorOpToPeer(peerId, trailingOps[i]);
+        }
+
+        st.AwaitingEditorSnapshot = false;
+        _transport.Flush();
+        return true;
+    }
+
+    /// <summary>Release a peer from <see cref="PeerState.AwaitingEditorSnapshot"/> if snapshot encoding failed.</summary>
+    public void ClearAwaitingEditorSnapshot(int peerId)
+    {
+        if (_peers.TryGetValue(peerId, out PeerState? st))
+            st.AwaitingEditorSnapshot = false;
+    }
+
+    /// <summary>
+    /// Send one remote co-editor its personal server-tracked undo/redo availability and labels so its HUD and
+    /// Undo/Redo buttons mirror its own stack rather than other mappers' edits.
+    /// </summary>
+    public void SendEditorUndoState(Player player, bool canUndo, bool canRedo, string? undoLabel, string? redoLabel)
+    {
+        if (player is null)
+            return;
+        if (!_byPlayer.TryGetValue(player, out PeerState? st) || !st.Accepted)
+            return;
+        if (st.PeerId == NetTransport.LocalLoopbackPeerId)
+            return;
+
+        byte flags = 0;
+        if (canUndo) flags |= 1;
+        if (canRedo) flags |= 2;
+
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.EditorUndoState);
+        _scratchWriter.WriteByte(flags);
+        _scratchWriter.WriteString(undoLabel ?? string.Empty);
+        _scratchWriter.WriteString(redoLabel ?? string.Empty);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
     }
 
     /// <summary>
@@ -2655,10 +2765,16 @@ public sealed class ServerNet : IDisposable
         }
 
         // admit: create the player on the world's client roster (spawns it via PutClientInServer).
-        ClientManager.ClientInfo info = _world.Clients.ClientConnect(isBot: false,
-            netName: string.IsNullOrEmpty(st.PendingName) ? null : st.PendingName,
-            netAddress: st.IsLocalHost ? "local" : st.Address,
-            persistentId: st.IdentityFingerprint);
+        ClientManager.ClientInfo info;
+        _peerInTransition = peerId;
+        try
+        {
+            info = _world.Clients.ClientConnect(isBot: false,
+                netName: string.IsNullOrEmpty(st.PendingName) ? null : st.PendingName,
+                netAddress: st.IsLocalHost ? "local" : st.Address,
+                persistentId: st.IdentityFingerprint);
+        }
+        finally { _peerInTransition = -1; }
         if (!info.IsConnected)
         {
             string reason = _world.Services.Cvars.GetFloat("g_ban_telluser") != 0f
@@ -2670,6 +2786,11 @@ public sealed class ServerNet : IDisposable
         st.Player = info.Player;
         st.NetId = NetIdFor(info.Player);
         st.Accepted = true;
+        if (_world.GameType is EditorMode && peerId != NetTransport.LocalLoopbackPeerId)
+        {
+            st.AwaitingEditorSnapshot = true;
+            _pendingEditorSnapshotPeers.Enqueue(peerId);
+        }
         if (_world.Services.Cvars.GetString("sv_join_notices").Length > 0)
             st.JoinNoticeAt = _world.Time + 1f;
         _byPlayer[info.Player] = st;
@@ -3034,16 +3155,13 @@ public sealed class ServerNet : IDisposable
 
     /// <summary>
     /// The +use rising-edge dispatcher (QC PlayerUseKey, client.qc): the engine fires PlayerUseKey once per press
-    /// and every interested mutator/gametype hooks it. We run the vehicle board/exit hook first (matching the
-    /// shipped order), then — if no vehicle consumed the key — the active gametype's +use hook. CTF's hook
-    /// (Ctf.HandleUseKey) throws the carried flag (g_ctf_throw) or requests a pass from the nearest carrier
-    /// (g_ctf_pass_request); the roster is the live player list it scans to find a carrier to request from.
+    /// and every interested mutator/gametype hooks it. VehicleBoarding handles seated exit / vehicle boarding first;
+    /// if no vehicle consumed the key it fires <see cref="MutatorHooks.FirePlayerUseKey"/> which reaches CTF flag
+    /// passing/requesting/throwing, Keepaway/Nexball drops, and KeyHunt key drops without double-firing on exit.
     /// </summary>
     private void UseKeyEdge(Player p)
     {
         VehicleBoarding.UseKey(p);
-        if (_world.GameType is Ctf ctf)
-            ctf.HandleUseKey(p, _world.Clients.Players);
     }
 
     /// <summary>
@@ -3459,6 +3577,7 @@ public sealed class ServerNet : IDisposable
                 // render-only angle transform the client composes onto the body basis. Zero for a player at
                 // constant velocity / with lean disabled, so the EntityField.Lean bit stays clear then.
                 Lean = p.LeanAngles,
+                Ragdoll = p.RagdollPose,
                 // The remote player's velocity drives the client-side locomotion pick (LocomotionBlend.SelectLegs
                 // → run/walk/idle) for the skeletal PlayerModel — exactly as CSQC's animdecide derives walk/run
                 // from the networked velocity. Without it every remote velocity reads 0 and (combined with the
@@ -3688,6 +3807,7 @@ public sealed class ServerNet : IDisposable
                 Colors = kind == NetEntityKind.Body ? e.Colors : 0,
                 UpperAction = kind == NetEntityKind.Body ? (byte)e.AnimUpperAction : (byte)0,
                 AnimActionTime = kind == NetEntityKind.Body ? e.AnimActionStart : 0f,
+                Ragdoll = e.RagdollPose,
                 Origin = modelOrigin,
                 Angles = modelAngles,
                 Velocity = e.Velocity,             // static entities keep 0 → the delta never sends it
@@ -5146,6 +5266,8 @@ public sealed class ServerNet : IDisposable
         _announce?.Dispose();
         _master?.Dispose();
         _master = null; // a _Process still queued this frame must not poll the closed socket
+        _world.Mods?.AttachTransport(null);
+        _world.PeerIdProvider = null;
         _mods?.Dispose();
         _mods = null;
         _transport.Dispose();

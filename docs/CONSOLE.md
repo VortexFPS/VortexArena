@@ -31,7 +31,9 @@ For the full cvar inventory and authority prefix conventions (`g_`, `sv_`, `cl_`
 | `Ctrl+U` / `Ctrl+Q` | Clear input line / park line in history without running |
 | `Ctrl+L` | Clear console scrollback |
 | `Ctrl+-` / `Ctrl+=` / `Ctrl+0` | Decrease / increase / reset `con_textsize` |
-| `Ctrl+V` | Paste multi-line snippets (newlines fold into `; `) |
+| `Ctrl+C` / `Ctrl+Insert` | Copy selected output or input text. Drag across the scrollback to select output. |
+| `Ctrl+X` | Cut selected input text |
+| `Ctrl+V` / `Shift+Insert` | Replace selected input or paste at the caret. Newlines fold into `; ` and the command waits for Enter. |
 
 History persists to `~/XonData/console_history.txt` (`history [-c|<n>]` views or clears it). Run `condump [filename]` to save scrollback to `~/XonData/` (`condump_stripcolors 1` removes `^` color codes).
 

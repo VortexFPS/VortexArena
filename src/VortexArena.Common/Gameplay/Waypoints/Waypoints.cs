@@ -20,19 +20,35 @@ public readonly record struct WaypointDef(
 /// <summary>
 /// A waypoint as decoded on the CLIENT (the per-peer-filtered slice the server sent) — the data the 3D
 /// in-world sprite renderer + the radar icon layer draw from. <see cref="Fade"/> is the server lifetime fade
-/// (0..1); <see cref="Health"/> &lt; 0 means "no health bar"; <see cref="Helpme"/> &gt; 0 flags the "needing
+/// (0..1); <see cref="Health"/> &lt; 0 means "no health bar"; <see cref="Helpme"/> flags the "needing
 /// help" flash. The client resolves the icon/text/blink from <see cref="WaypointRegistry"/> by
 /// <see cref="SpriteName"/>.
 /// </summary>
 public readonly record struct WaypointNet(
     int Id, Vector3 Origin, int Team, string SpriteName, int RadarIcon, Vector3 Color,
-    float Health, float Fade, float Helpme, float MaxDistance, bool Hideable);
+    float Health, float Fade, float MaxDistance, WaypointDisplay Display, int Extra)
+{
+    public bool Helpme => (Display & WaypointDisplay.Helpme) != 0;
+    public bool Building => (Display & WaypointDisplay.Building) != 0;
+    public bool Fading => (Display & WaypointDisplay.Fading) != 0;
+
+    public bool ShowInWorld(int hide, int itemTimes, bool spectator)
+        => hide < 2 && (Display & WaypointDisplay.RadarOnly) == 0
+        && (hide == 0 || (Display & WaypointDisplay.Hideable) == 0)
+        && ((Display & WaypointDisplay.ItemTimer) == 0 || itemTimes == 2 || (itemTimes == 1 && spectator));
+}
+
+[System.Flags]
+public enum WaypointDisplay : byte
+{
+    None = 0, Hideable = 1, RadarOnly = 2, ItemTimer = 4, Building = 8, Helpme = 16, Fading = 32,
+}
 
 /// <summary>QC <c>SPRITERULE_*</c> — which audience a waypoint is visible to (the server filters per peer).</summary>
 public static class SpriteRule
 {
     public const int Default = 0;     // teammates always; enemies per gametype rules
-    public const int Teamplay = 1;    // only the owning team
+    public const int Teamplay = 1;    // separate own, enemy and spectator images
     public const int Spectator = 2;   // only spectators (item respawn timers etc.)
 }
 
@@ -167,7 +183,24 @@ public static class WaypointRegistry
 
     private static readonly Dictionary<string, WaypointDef> Defs = Build();
 
-    /// <summary>Look up a def by name (the WP_* netname). Returns a magenta "?" text fallback for unknown names.</summary>
+    /// <summary>Use the item or weapon registry entry when a marker carries a pickup id.</summary>
+    public static WaypointDef Resolve(string name, int extra)
+    {
+        if (name == "Weapon" && (uint)extra < Weapons.Count)
+        {
+            Weapon w = Weapons.ById(extra);
+            return new(name, w.DisplayName, "", w.Color, (w.SpawnFlags & WeaponFlags.SuperWeapon) != 0 ? 2 : 1, 1);
+        }
+        if (name == "Item" && (uint)extra < Items.Count)
+        {
+            Pickup item = Items.All[extra];
+            var def = item.ItemDef;
+            return new(name, string.IsNullOrEmpty(def.Waypoint) ? item.DisplayName : def.Waypoint,
+                item.Icon, def.Color, def.WaypointBlink, 1);
+        }
+        return Get(name);
+    }
+
     public static WaypointDef Get(string name)
         => Defs.TryGetValue(name, out WaypointDef def)
             ? def
@@ -218,6 +251,9 @@ public sealed class WaypointSprite
     public Vector3 Color = new(1f, 1f, 1f); // teamradar_color (radar tint; may be custom)
     public int RadarIcon = 1;             // m_radaricon (0 = not on radar)
     public int Rule = SpriteRule.Default;
+    // Onslaught's SendWaypoint hook can hide just the world sprite for particular teams.
+    public int WorldTeamMask = -1;        // bit per palette index, including neutral
+    public bool Building;                 // objective progress driven by its game mode
     public bool Hideable;                 // honors the client's cl_hidewaypoints toggle
 
     public float Health = -1f;            // -1 = no health bar; 0..1 normalized otherwise
@@ -225,7 +261,7 @@ public sealed class WaypointSprite
     public float BuildStarted, BuildFinished, BuildStartHealth; // build-progress timer (QC build_*)
 
     public float SpawnTime;               // when created (sim time)
-    public float Lifetime;                // 0 = forever; else seconds before fade-out
+    public float Lifetime;                // 0 = forever, otherwise total duration including fade
     public float FadeTime;                // fade-out duration (QC fadetime)
     public float MaxDistance;             // 0 = unlimited; else fade/cull beyond this
     public float HelpmeUntil;             // helpme flash active while sim-time < this (0 = off)
@@ -247,8 +283,7 @@ public sealed class WaypointSprite
 
     /// <summary>QC <c>.wp_extra</c> (waypointsprites.qh): a per-instance lookup id the client uses to resolve a
     /// dynamic icon/color/blink — the weapon id for <c>WP_Weapon</c> (Weapon_whereis / itemstime weapon respawn),
-    /// the item id for <c>WP_Item</c>, the buff id for <c>WP_Buff</c>. -1 = unset. Currently consumed only by the
-    /// whereis weapon-spawn markers (the spec's wp_extra-driven blink override remains unmodeled — see notes).</summary>
+    /// the item id for <c>WP_Item</c>, -1 = unset.</summary>
     public int WpExtra = -1;
 
     /// <summary>The player who deployed this waypoint (QC <c>.owner</c>), for clear-by-owner; null for objectives.</summary>
@@ -259,7 +294,21 @@ public sealed class WaypointSprite
     /// <summary>Optional per-waypoint visibility predicate (owner, viewer-player) → visible. Null = rule-based.</summary>
     public System.Func<Player?, bool>? VisibleForPlayer;
 
-    /// <summary>The live world position (owner-relative, or fixed).</summary>
+    /// <summary>Compute the display flags for the specific player receiving this snapshot.</summary>
+    public WaypointDisplay DisplayFor(Player viewer, float now)
+    {
+        WaypointDisplay flags = Hideable ? WaypointDisplay.Hideable : WaypointDisplay.None;
+        if (ReferenceEquals(Owner, viewer) || (WorldTeamMask & (1 << (int)viewer.Team)) == 0)
+            flags |= WaypointDisplay.RadarOnly;
+        if (Rule == SpriteRule.Spectator) flags |= WaypointDisplay.ItemTimer;
+        if (Building || BuildFinished > 0f) flags |= WaypointDisplay.Building;
+        if (Dead || (Lifetime > 0f && !NoFade)) flags |= WaypointDisplay.Fading;
+        if (HelpmeUntil > now && Owner is Player player
+            && (Scoring.GameScores.Teamplay ? player.Team == viewer.Team : ReferenceEquals(player, viewer)))
+            flags |= WaypointDisplay.Helpme;
+        return flags;
+    }
+
     public Vector3 Origin => Owner is { } o ? o.Origin + Offset : FixedOrigin;
 }
 
@@ -300,7 +349,7 @@ public static class WaypointSprites
     /// (e.g. a flag base, control point, race checkpoint). <paramref name="ownfield"/> is unused in the port
     /// (kept for call-site parity); ownership cleanup is via <see cref="Kill"/>.</summary>
     public static WaypointSprite SpawnFixed(string spriteName, Vector3 origin, int team, Vector3 color,
-        int radarIcon = 1, int rule = SpriteRule.Default, bool hideable = false)
+        int radarIcon = 1, int rule = SpriteRule.Default, bool hideable = true)
     {
         var wp = new WaypointSprite
         {
@@ -350,12 +399,15 @@ public static class WaypointSprites
     /// (<see cref="DetachCarrier"/> / <see cref="Kill"/>).</summary>
     public static WaypointSprite AttachCarrier(string spriteName, Entity carrier, int team, Vector3 color,
         int radarIcon = 1, int rule = SpriteRule.Default)
-        => Spawn(spriteName, 0f, 0f, carrier, new Vector3(0f, 0f, 64f), default, team, color, radarIcon, rule);
+    {
+        if (carrier is Player player)
+            ClearKind(player, DeployKind.Attached);
+        return Spawn(spriteName, 0f, 0f, carrier, new Vector3(0f, 0f, 64f), default, team, color, radarIcon, rule);
+    }
 
     // ---- player-deployed pings (QC server/impulse.qc → waypointsprites.qc Deploy*) ---------------------
 
     private static float DeployedLifetime => GametypeEntities.Cvar("sv_waypointsprite_deployed_lifetime", 10f);
-    private static float DeployedDeadLifetime => GametypeEntities.Cvar("sv_waypointsprite_deadlifetime", 1f);
     private static float LimitedRange => GametypeEntities.Cvar("sv_waypointsprite_limitedrange", 5120f);
 
     /// <summary>QC <c>WaypointSprite_DeployFixed</c> (waypointsprites.qc:1105): a stationary HERE/DANGER ping at
@@ -368,9 +420,9 @@ public static class WaypointSprites
         ClearKind(player, DeployKind.Fixed);
         float maxdist = limitedRange ? LimitedRange : 0f;
         WaypointSprite wp = Spawn(spriteName, DeployedLifetime, maxdist, null, default, origin, team, color, radarIcon);
-        wp.FadeTime = DeployedDeadLifetime;
         wp.DeployedBy = player;
         wp.Kind = DeployKind.Fixed;
+        Ping(wp);
         return wp;
     }
 
@@ -381,9 +433,10 @@ public static class WaypointSprites
         int radarIcon = 1)
     {
         ClearKind(player, DeployKind.Personal);
-        WaypointSprite wp = Spawn(spriteName, 0f, 0f, null, default, origin, 0, new Vector3(1f, 1f, 1f), radarIcon);
+        WaypointSprite wp = Spawn(spriteName, 0f, 0f, null, default, origin, 0, WaypointRegistry.Get(spriteName).Color, radarIcon);
         wp.DeployedBy = player;
         wp.Kind = DeployKind.Personal;
+        Ping(wp);
         // QC showto = own → visible only to the owner.
         wp.VisibleForPlayer = viewer => ReferenceEquals(viewer, player);
         return wp;
@@ -407,10 +460,9 @@ public static class WaypointSprites
         float maxdist = limitedRange ? LimitedRange : 0f;
         WaypointSprite wp = Spawn(spriteName, DeployedLifetime, maxdist, player, new Vector3(0f, 0f, 64f),
             default, team, color, radarIcon);
-        wp.FadeTime = DeployedDeadLifetime;
         wp.DeployedBy = player;
         wp.Kind = DeployKind.Attached;
-        HelpMePing(wp, DeployedLifetime);
+        Ping(wp);
         return wp;
     }
 
@@ -497,6 +549,9 @@ public static class WaypointSprites
     {
         if (wp is null) return;
         float now = Now;
+        // Mode-owned markers can be created outside the persistent registry.
+        // Give them an identity before broadcasting the first pulse.
+        if (wp.Id == 0) wp.Id = _nextId++;
         if (now < wp.PingedUntil) return;
         wp.PingedUntil = now + 0.3f;
         wp.PingSequence++;
@@ -507,7 +562,9 @@ public static class WaypointSprites
     /// <summary>QC <c>WaypointSprite_HelpMePing</c>: flash the "needing help" state for the deployed lifetime.</summary>
     public static void HelpMePing(WaypointSprite? wp, float lifetime)
     {
-        if (wp is not null) wp.HelpmeUntil = Now + lifetime;
+        if (wp is null) return;
+        Ping(wp);
+        wp.HelpmeUntil = Now + lifetime;
     }
 
     // ---- remove ---------------------------------------------------------------------------------------
@@ -522,8 +579,16 @@ public static class WaypointSprites
     public static void Disown(WaypointSprite? wp, float fadeTime)
     {
         if (wp is null) return;
+        // Freeze the marker where its owner released it. Shortening an existing fade
+        // must preserve the current opacity and must never extend its lifetime.
+        wp.FixedOrigin = wp.Origin;
+        wp.Owner = null;
+        float now = Now;
+        float end = wp.Dead ? wp.DeadAt : wp.Lifetime > 0f ? wp.SpawnTime + wp.Lifetime : float.PositiveInfinity;
+        if (now + fadeTime >= end) return;
+        wp.FadeTime = fadeTime / System.MathF.Max(0.0001f, FadeAlpha(wp));
         wp.Dead = true;
-        wp.DeadAt = Now + fadeTime;
+        wp.DeadAt = now + fadeTime;
     }
 
     /// <summary>Remove every waypoint owned by (following) <paramref name="owner"/> (e.g. a carrier that left).</summary>
@@ -567,29 +632,17 @@ public static class WaypointSprites
                     wp.Health = -1f;
             }
 
-            // lifetime expiry. QC: if (fade_time && time >= teleport_time) Kill. A NoFade waypoint (fade_time
-            // stored negative — the Weapon_whereis -2 marker) is killed outright with no fade-out ramp; otherwise
-            // it begins the deployed fade-out (deadlifetime / 1s default).
-            if (!wp.Dead && wp.Lifetime > 0f && now >= wp.SpawnTime + wp.Lifetime)
-            {
-                if (wp.NoFade)
-                {
-                    _active.RemoveAt(i);
-                    continue;
-                }
-                Disown(wp, wp.FadeTime > 0f ? wp.FadeTime : 1f);
-            }
-
-            if (wp.Dead && now >= wp.DeadAt)
+            // A positive lifetime fades over that interval, not for another second after it.
+            if (wp.Dead ? now >= wp.DeadAt : wp.Lifetime > 0f && now >= wp.SpawnTime + wp.Lifetime)
                 _active.RemoveAt(i);
         }
     }
 
-    /// <summary>The 0..1 lifetime fade alpha for a waypoint this frame (1 normally; ramps to 0 during fade-out).</summary>
     public static float FadeAlpha(WaypointSprite wp)
     {
-        if (!wp.Dead) return 1f;
-        float dur = System.MathF.Max(0.0001f, wp.FadeTime > 0f ? wp.FadeTime : 1f);
-        return System.Math.Clamp((wp.DeadAt - Now) / dur, 0f, 1f);
+        if (!wp.Dead && (wp.NoFade || wp.Lifetime <= 0f)) return 1f;
+        float duration = wp.Dead ? wp.FadeTime : wp.Lifetime;
+        float end = wp.Dead ? wp.DeadAt : wp.SpawnTime + wp.Lifetime;
+        return System.Math.Clamp((end - Now) / System.MathF.Max(0.0001f, duration), 0f, 1f);
     }
 }

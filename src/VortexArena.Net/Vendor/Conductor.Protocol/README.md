@@ -1,6 +1,6 @@
 # Vendored: Conductor.Protocol
 
-Verbatim copies of the announce v1 protocol types from the Conductor repo
+Verbatim copies of the protocol types (announce, map catalog, player accounts) from the Conductor repo
 (`Conductor/src/Conductor.Protocol/`). Upstream is the source of truth; nothing here is edited.
 
 ## Why a copy instead of a package reference
@@ -13,7 +13,7 @@ Conductor checkout and no access to a feed that could serve the fallback, so the
 restore error rather than a fallback. A `git clone && dotnet build` has to work with nothing else on
 the box.
 
-These are five BCL-only files with no dependencies, which is the case vendoring is for.
+These are BCL-only files with no dependencies, which is the case vendoring is for.
 
 ## Keeping it in sync
 

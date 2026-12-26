@@ -65,7 +65,7 @@ public partial class ScreenshotHook : Node
         // photographed a world 31% recoloured — half old lighting, half new, and plausible enough to publish.
         for (int guard = 0; guard < 4; guard++)
         {
-            while (VortexArena.Game.Vmap.EditorLightBake.BakeRunning
+            while (CaptureGate.LightingPending || VortexArena.Game.Vmap.EditorLightBake.BakeRunning
                    || VortexArena.Game.Vmap.EditorLightBake.BakeFinished
                    || VortexArena.Game.Vmap.VmapMapBuilder.RecolorRemaining > 0)
                 await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
@@ -74,7 +74,7 @@ public partial class ScreenshotHook : Node
             for (int i = 0; i < 8; i++)
                 await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
 
-            if (!VortexArena.Game.Vmap.EditorLightBake.BakeRunning
+            if (!CaptureGate.LightingPending && !VortexArena.Game.Vmap.EditorLightBake.BakeRunning
                 && !VortexArena.Game.Vmap.EditorLightBake.BakeFinished
                 && VortexArena.Game.Vmap.VmapMapBuilder.RecolorRemaining == 0)
                 break;
@@ -84,6 +84,15 @@ public partial class ScreenshotHook : Node
         while (Hold)
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
 
+        // A fixed observer needs a decoded world. A loading frame at the budget limit would look
+        // like a successful regression capture to automation. Menu captures still use the fallback.
+        if (Net.ObserverCamera.Active && !CaptureGate.Ready)
+        {
+            GD.PrintErr("[Screenshot] observer world not ready. Increase --screenshot-frames or check the connection.");
+            VortexArena.Main.Quit(GetTree(), 1);
+            return;
+        }
+
         // Capture only AFTER the GPU has drawn the frame, or the viewport image is stale/blank.
         await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
 
@@ -91,7 +100,7 @@ public partial class ScreenshotHook : Node
         if (img is null)
         {
             GD.PrintErr("[Screenshot] viewport image unavailable (running headless?).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
@@ -109,6 +118,7 @@ public partial class ScreenshotHook : Node
         else
             GD.PrintErr($"[Screenshot] SavePng('{path}') failed: {err}");
 
-        GetTree().Quit(err == Error.Ok ? 0 : 1);
+        Main.TraceLifetime(err == Error.Ok ? "capture saved, quitting" : "capture failed, quitting");
+        VortexArena.Main.Quit(GetTree(), err == Error.Ok ? 0 : 1);
     }
 }

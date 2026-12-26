@@ -533,21 +533,21 @@ public sealed class Domination : GameType
     /// </summary>
     public override void CollectWaypoints(List<Waypoints.WaypointSprite> into)
     {
-        foreach (ControlPoint cp in Points)
+        for (int i = 0; i < Points.Count; ++i)
         {
-            Vector3 pos = (cp.Entity is { } e ? e.Origin : cp.Origin) + new Vector3(0f, 0f, 32f); // QC origin + '0 0 32'
-            into.Add(new Waypoints.WaypointSprite
+            ControlPoint cp = Points[i];
+            var marker = cp.Marker;
+            marker.Id = -1 - i; // gametype ids cannot collide with player pings
+            marker.FixedOrigin = (cp.Entity?.Origin ?? cp.Origin) + new Vector3(0f, 0f, 32f);
+            string name = DomSpriteName(cp.OwnerTeam);
+            if (marker.SpriteName != name)
             {
-                SpriteName = DomSpriteName(cp.OwnerTeam),
-                FixedOrigin = pos,
-                // Visibility Team = 0: QC dom_controlpoint_setup spawns control-point waypoints via
-                // WaypointSprite_SpawnFixed (showto=NULL, t=0) → shown to EVERYONE (no SPRITERULE_DEFAULT team
-                // restriction). The owning-team color is carried in Color, not the visibility team.
-                Team = 0,
-                Color = cp.OwnerTeam == Teams.None ? new Vector3(0f, 1f, 1f) : TeamRadarColor(cp.OwnerTeam),
-                RadarIcon = 1, // RADARICON_DOMPOINT
-                Health = -1f,
-            });
+                marker.SpriteName = name;
+                marker.Color = cp.OwnerTeam == Teams.None ? new Vector3(0, 1, 1)
+                    : Teams.ColormapPaletteColor(cp.OwnerTeam, 0f);
+                Waypoints.WaypointSprites.Ping(marker);
+            }
+            into.Add(marker);
         }
     }
 
@@ -559,16 +559,6 @@ public sealed class Domination : GameType
         Teams.Yellow => "DomYellow",
         Teams.Pink => "DomPink",
         _ => "DomNeut",
-    };
-
-    /// <summary>Team → radar tint (QC colormapPaletteColor(team-1); neutral handled by the caller as cyan).</summary>
-    private static Vector3 TeamRadarColor(int team) => team switch
-    {
-        Teams.Red => new Vector3(1f, 0.0625f, 0.0625f),
-        Teams.Blue => new Vector3(0.0625f, 0.0625f, 1f),
-        Teams.Yellow => new Vector3(1f, 1f, 0.0625f),
-        Teams.Pink => new Vector3(1f, 0.0625f, 1f),
-        _ => new Vector3(1f, 1f, 1f),
     };
 
     /// <summary>QC <c>GameRules_scoring_add(player, SP_X, n)</c> for a DOM player column (no-op if unregistered).</summary>
@@ -747,6 +737,9 @@ public sealed class Domination : GameType
 /// </summary>
 public sealed class ControlPoint
 {
+    // Keep the pulse sequence until the next capture, including through lost snapshots.
+    internal readonly Waypoints.WaypointSprite Marker = new() { Hideable = true };
+
     /// <summary>World position of the point (QC entity origin) — updated once after the spawn DropToFloor.</summary>
     public Vector3 Origin;
 

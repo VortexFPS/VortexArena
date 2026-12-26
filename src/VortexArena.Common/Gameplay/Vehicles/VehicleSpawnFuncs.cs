@@ -24,7 +24,7 @@ public static class VehicleSpawnFuncs
     /// <see cref="VehicleCommon.SpawnVehicle"/>) reads those back and arms the per-frame think.
     /// <paramref name="netName"/> is the QC <c>info.netname</c> (after <c>vehicle_</c>).
     /// </summary>
-    private static void Spawn(Entity e, string netName)
+    internal static void Spawn(Entity e, string netName)
     {
         Vehicle? def = Vehicles.ByName(netName);
         // QC: if (!autocvar_g_vehicle_X || !vehicle_initialize(...)) { delete(this); return; }

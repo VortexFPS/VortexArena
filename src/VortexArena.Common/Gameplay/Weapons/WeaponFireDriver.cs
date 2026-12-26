@@ -191,7 +191,9 @@ public static class WeaponFireDriver
             // so re-arming this per match would just add a line with nothing behind it.
             if (buttonAtck && _firstFireLogged.Add(weapon.RegistryId))
                 VortexArena.Common.Diagnostics.Log.Info($"[wf] first attack this session: {weapon.NetName}");
-            using (VortexArena.Common.Diagnostics.Prof.Sample(WfScopeName(weapon)))
+            using (VortexArena.Common.Diagnostics.Prof.Enabled
+                ? VortexArena.Common.Diagnostics.Prof.Sample(WfScopeName(weapon))
+                : default)
             {
                 weapon.WrThink(player, slot, FireMode.Primary);
                 if (buttonAtck2)
@@ -396,6 +398,8 @@ public static class WeaponFireDriver
     {
         if (player.FrozenStat != 0)
             return true;
+        if (!player.HasStatusEffectStore)
+            return false;
         StatusEffectDef? frozen = StatusEffectsCatalog.Frozen;
         return frozen is not null && StatusEffectsCatalog.Has(player, frozen);
     }

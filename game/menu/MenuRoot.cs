@@ -25,7 +25,44 @@ namespace VortexArena.Game.Menu;
 public partial class MenuRoot : Control
 {
     private Control _background = null!;
+    // The in-match backdrop (SKINGFX_BACKGROUND_INGAME): for luma a 1x1 black pixel at 80% alpha, so the match stays
+    // visible through it. Null when the skin has none or ALPHA_BACKGROUND_INGAME is 0.
+    private Control? _ingameBackground;
+    private readonly List<IngameLayer> _ingameLayers = new();
+    private float _ingameAlpha = 1f; // the skin's ALPHA_BACKGROUND_INGAME, before menuAlpha
     private Control _screenHost = null!;
+
+    // menu.qc menuAlpha: the whole menu fades in at 5 per second when it opens and out at the same rate when it
+    // closes. The opaque main background is not faded with it: menu.qc draws that at menuLogoAlpha instead, which
+    // only ever moves in the boot intro (PlayIntro), and it never shows during a fade-out, since the menu can only
+    // be closed in a match.
+    private const float FadeRate = 5f;
+    private float _menuAlpha;
+    private bool _closing;
+    private Tween? _fade;
+
+    // menu.qc menuLogoAlpha: once per launch it starts at -0.8 and climbs at 2 per second while menuAlpha waits at
+    // 0; the background is drawn at bound(0, menuLogoAlpha, 1) and the menu starts its own fade-in when it reaches
+    // 2. That is 0.4 s of nothing, the background fading in over 0.5 s, a 0.5 s hold, then the 0.2 s menu fade-in.
+    private const float LogoRate = 2f;
+    private const float LogoStart = -0.8f;
+    private const float LogoEnd = 2f;
+    private float _logoAlpha = 1f;
+    private Tween? _intro;
+
+    /// <summary>
+    /// True while the menu is open for input: shown, and not fading out after <see cref="CloseAnimated"/>.
+    /// menu.qc's m_hide gives input back to the game at once and keeps drawing only while menuAlpha falls to 0,
+    /// so callers that decide who gets input (and whether the cursor is free) ask this rather than
+    /// <see cref="CanvasItem.Visible"/>.
+    /// </summary>
+    public bool IsOpen => Enabled && Visible && !_closing;
+
+    /// <summary>
+    /// False on a dedicated server, which has nobody to show a menu to: the menu then loads no skin, builds no
+    /// screen and discards the ones it is given. Set before the menu enters the tree.
+    /// </summary>
+    public bool Enabled { get; init; } = true;
 
     // The live screen stack. Each entry pairs the actual screen with its display Host: a root screen
     // (ShowScreen) is its own host and fills the viewport; a pushed sub-dialog (Push) is wrapped in a
@@ -67,7 +104,7 @@ public partial class MenuRoot : Control
 
     private void SyncSnapping()
     {
-        if (IsInsideTree()) GetViewport().GuiSnapControlsToPixels = !IsVisibleInTree();
+        if (IsInsideTree()) GetViewport().GuiSnapControlsToPixels = !IsVisibleInTree() || Current is Vortex.VortexMenu or Vortex.VxPauseMenu;
     }
 
     // Whether keyboard focus lights a widget depends on whether the keyboard is what is moving it (QcLook).
@@ -76,12 +113,20 @@ public partial class MenuRoot : Control
     public override void _Ready()
     {
         Name = "MenuRoot";
+        if (!Enabled)
+        {
+            Visible = false;
+            return;
+        }
         // Xonotic's menu draws its pictures at fractional positions (a dialog row is 21.4 menu px apart) and only
         // snaps text. Godot's per-control snapping rounds every nested control's position in the scaled design
         // space instead, which piles up into whole-pixel offsets against Xonotic's layout, so it is off while the
         // menu is showing (text is snapped by QcDraw as DrawQ_String snaps it).
         VisibilityChanged += SyncSnapping;
         SyncSnapping();
+        // Whether a match is live can only have changed while the menu was hidden (starting or leaving a match
+        // hides it or rebuilds the stack), so re-pick the backdrop whenever the menu is shown again.
+        VisibilityChanged += () => { if (Visible) SyncBackdrop(); };
         // Text, and every colour the r_text* lift is folded into, is drawn once and kept; when DarkPlaces' text
         // look changes (the cvars arriving after the first frame, a window resize), the whole menu redraws.
         VortexArena.Game.Text.DpText.Changed += OnTextLookChanged;
@@ -126,8 +171,164 @@ public partial class MenuRoot : Control
         AddChild(_screenHost);
         LayoutScreenHost();
 
-        // Boot straight into the main menu.
-        ShowScreen(new MainMenu());
+        // Boot straight into the main menu, behind menu.qc's one-time intro.
+        ShowScreen(Vortex.VortexMenu.CreateMain());
+        if (!Visible)
+            return;
+        // A scripted capture (--screenshot) shoots after a fixed ~90 frames, about the length of the intro, so it
+        // would catch the menu half faded in; those runs start with the menu already up.
+        // The Vortex menu has a title screen with an entrance of its own.
+        if (Current is Vortex.VortexMenu || Array.IndexOf(OS.GetCmdlineArgs(), "--screenshot") >= 0)
+            SetMenuAlpha(1f);
+        else
+            PlayIntro();
+    }
+
+    /// <summary>
+    /// menu.qc's first-frame intro (<c>menuNotTheFirstFrame == 0</c>): the background fades in on menuLogoAlpha,
+    /// then the menu fades in on menuAlpha. It runs once per launch: coming back from a match leaves menuLogoAlpha
+    /// at 2, so later openings only do the menuAlpha fade. Input waits for the menu to appear, so nothing invisible
+    /// can be clicked.
+    /// </summary>
+    private void PlayIntro()
+    {
+        SetMenuAlpha(0f);
+        SetLogoAlpha(0f);
+        SetInputEnabled(false);
+        _intro = CreateTween();
+        _intro.TweenInterval(-LogoStart / LogoRate);
+        _intro.TweenMethod(Callable.From<float>(SetLogoAlpha), 0f, 1f, 1f / LogoRate);
+        _intro.TweenInterval((LogoEnd - 1f) / LogoRate);
+        _intro.TweenCallback(Callable.From(() =>
+        {
+            _intro = null;
+            FadeIn();
+        }));
+    }
+
+    /// <summary>Cut the intro short (the menu was hidden for a match): the background is at full strength from now on.</summary>
+    private void EndIntro()
+    {
+        if (_intro is null)
+            return;
+        _intro.Kill();
+        _intro = null;
+        SetLogoAlpha(1f);
+    }
+
+    /// <summary>Request initial dialog focus once the intro allows keyboard input.</summary>
+    internal void FocusOnOpen(Control target)
+    {
+        void TryFocus()
+        {
+            // The dialog may have been replaced or the console opened during the intro.
+            if (IsInstanceValid(target) && target.IsVisibleInTree() && Current?.IsAncestorOf(target) == true
+                && target.GetFocusModeWithOverride() != FocusModeEnum.None && GetViewport().GuiGetFocusOwner() is null)
+                target.GrabFocus();
+        }
+
+        if (_intro is { } intro)
+            intro.Finished += TryFocus;
+        else
+            Callable.From(TryFocus).CallDeferred();
+    }
+
+    private void SetLogoAlpha(float a)
+    {
+        _logoAlpha = a;
+        if (_background is not null)
+            _background.Modulate = new Color(1f, 1f, 1f, a);
+    }
+
+    public override void _Notification(int what)
+    {
+        // A notification, not the VisibilityChanged signal: Godot sends it before the signal, so the Shell's
+        // handler for the signal already sees IsOpen settled.
+        if (what != NotificationVisibilityChanged || _screenHost is null)
+            return;
+        if (Visible)
+        {
+            // Shown again, possibly in the middle of a fade-out: the topmost screen is always the one on show.
+            if (_stack.Count > 0)
+                _stack[^1].Host.Visible = true;
+            if (_intro is null) // the intro brings the menu in itself
+                FadeIn();
+        }
+        else
+        {
+            // Hidden outright (or at the end of a fade-out): the next opening fades in from nothing.
+            EndIntro();
+            _fade?.Kill();
+            _fade = null;
+            _closing = false;
+            SetInputEnabled(true);
+            SetMenuAlpha(0f);
+        }
+    }
+
+    /// <summary>
+    /// Close the menu the way menu.qc m_hide does: input goes back to the game now, and the menu keeps drawing
+    /// while it fades out at 5 per second, then hides. Opening a screen, or showing the menu, during the fade
+    /// cancels it.
+    /// </summary>
+    public void CloseAnimated()
+    {
+        if (!Visible || _closing)
+            return;
+        _closing = true;
+        if (GetViewport()?.GuiGetFocusOwner() is { } focused && IsAncestorOf(focused))
+            focused.ReleaseFocus();
+        SetInputEnabled(false);
+        StartFade(0f, () =>
+        {
+            _closing = false;
+            Visible = false;
+        });
+    }
+
+    private void FadeIn()
+    {
+        _closing = false;
+        SetInputEnabled(true);
+        StartFade(1f, null);
+    }
+
+    private void StartFade(float target, Action? done)
+    {
+        _fade?.Kill();
+        _fade = null;
+        float seconds = Mathf.Abs(target - _menuAlpha) / FadeRate;
+        if (seconds <= 0f || !IsInsideTree())
+        {
+            SetMenuAlpha(target);
+            done?.Invoke();
+            return;
+        }
+        _fade = CreateTween();
+        _fade.TweenMethod(Callable.From<float>(SetMenuAlpha), _menuAlpha, target, seconds);
+        if (done is not null)
+            _fade.TweenCallback(Callable.From(done));
+    }
+
+    private void SetMenuAlpha(float a)
+    {
+        _menuAlpha = a;
+        if (_screenHost is not null)
+            _screenHost.Modulate = new Color(1f, 1f, 1f, a);
+        if (_ingameBackground is not null)
+            _ingameBackground.Modulate = new Color(1f, 1f, 1f, _ingameAlpha * a);
+    }
+
+    /// <summary>While the menu fades out the game has the input: no clicks, focus or key handling reach it.</summary>
+    private void SetInputEnabled(bool enabled)
+    {
+        MouseFilter = enabled ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore;
+        if (_screenHost is null)
+            return;
+        _screenHost.MouseBehaviorRecursive = enabled ? MouseBehaviorRecursiveEnum.Inherited : MouseBehaviorRecursiveEnum.Disabled;
+        _screenHost.FocusBehaviorRecursive = enabled ? FocusBehaviorRecursiveEnum.Inherited : FocusBehaviorRecursiveEnum.Disabled;
+        // The screens' own _Input/_UnhandledInput handlers (Esc, Tab, ...) stop with processing; drawing does not.
+        _screenHost.ProcessMode = enabled ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
     }
 
     /// <summary>
@@ -137,11 +338,14 @@ public partial class MenuRoot : Control
     /// </summary>
     private void OnNodeAdded(Node node)
     {
+        if (!Visible)
+            return;
         // Text-drawing controls anywhere under the menu draw DarkPlaces font-map glyphs, which have to land on
         // whole window pixels (MenuTextSnap). Cheap type test first; the ancestor walk only for those.
         if (node is Label or BaseButton or LineEdit or RichTextLabel or ItemList or Tree or TabBar or TextEdit or MenuListBox or PickerGrid)
         {
-            for (Node? p = node.GetParent(); p is not null; p = p.GetParent())
+            // (The Vortex menu draws real vector fonts in window pixels and has nothing to snap.)
+            for (Node? p = node.GetParent(); p is not null and not Vortex.VortexMenu and not Vortex.VxPauseMenu; p = p.GetParent())
                 if (ReferenceEquals(p, this)) { MenuTextSnap.Apply(node); break; }
         }
         if (node is not (ItemList or Tree or ScrollContainer))
@@ -160,6 +364,8 @@ public partial class MenuRoot : Control
 
     public override void _ExitTree()
     {
+        if (!Enabled)
+            return;
         if (GetTree() is { } tree)
             tree.NodeAdded -= OnNodeAdded;
 
@@ -196,7 +402,10 @@ public partial class MenuRoot : Control
 
     public void Restart()
     {
+        if (!Enabled)
+            return;
         MenuSkin.Reload();
+        Vortex.Vx.Reset();
         Theme = MenuSkin.Theme; // re-built lazily from the (possibly new) skin; cascades to all descendants
 
         ApplySkinCursor();
@@ -204,12 +413,16 @@ public partial class MenuRoot : Control
         // Rebuild the backdrop (the skin's background.tga may have changed) and re-show the main menu, which
         // reconstructs every screen label through the (possibly new) active language catalog.
         _background?.QueueFree();
+        _ingameBackground?.QueueFree();
+        _ingameBackground = null;
         BuildBackground();
-        // Keep the background behind the screen host (BuildBackground appends as the last child).
+        // Keep the backdrops behind the screen host (BuildBackground appends them as the last children).
+        if (_ingameBackground is not null)
+            MoveChild(_ingameBackground, 0);
         if (_background is not null)
             MoveChild(_background, 0);
 
-        ShowScreen(new MainMenu());
+        ShowScreen(Vortex.VortexMenu.CreateMain());
     }
 
     /// <summary>Match the menu's rect to the current viewport size (called on ready + every window resize).</summary>
@@ -225,6 +438,7 @@ public partial class MenuRoot : Control
         Position = Vector2.Zero;
         Size = vp.GetVisibleRect().Size;
         LayoutScreenHost();
+        LayoutIngameLayers();
     }
 
     /// <summary>
@@ -264,6 +478,152 @@ public partial class MenuRoot : Control
     }
 
     private void BuildBackground()
+    {
+        BuildMainBackground();
+        SetLogoAlpha(_logoAlpha); // a skin change mid-intro keeps the intro's current strength
+        BuildIngameBackground();
+        SyncBackdrop();
+    }
+
+    /// <summary>
+    /// menu.qc m_draw, in a match: <c>drawBackground(SKINGFX_BACKGROUND_INGAME, menuAlpha * SKINALPHA_BACKGROUND_INGAME,
+    /// SKINALIGN_BACKGROUND_INGAME, false)</c>, with no fill under it, so the match shows through. Skipped entirely
+    /// when the skin's ALPHA_BACKGROUND_INGAME is 0 (m_draw's <c>else if (SKINALPHA_BACKGROUND_INGAME)</c>).
+    /// </summary>
+    private void BuildIngameBackground()
+    {
+        _ingameLayers.Clear();
+        _ingameAlpha = Mathf.Clamp(MenuSkin.SkinNumber("ALPHA_BACKGROUND_INGAME", 0.7f), 0f, 1f);
+        if (_ingameAlpha <= 0f)
+            return;
+        var container = new Control
+        {
+            Name = "IngameBackground",
+            MouseFilter = MouseFilterEnum.Ignore,
+            Modulate = new Color(1f, 1f, 1f, _ingameAlpha * _menuAlpha),
+            Visible = false,
+        };
+        container.SetAnchorsPreset(LayoutPreset.FullRect);
+
+        // drawBackground walks SKINALIGN_BACKGROUND_INGAME (luma: "c5h5"): a letter sets the scale mode for the
+        // pictures after it, and every digit draws the next layer (background_ingame, then _l2, _l3, ...) at that
+        // numpad position. With force1 false (the in-game call) every layer is drawn at the same alpha, which the
+        // container's Modulate gives each child separately, as DarkPlaces blends each picture separately.
+        string align = MenuSkin.SkinString("ALIGN_BACKGROUND_INGAME", "5");
+        char scale = 'c';
+        int layer = 0;
+        foreach (char c in align)
+        {
+            if (c is 'c' or 'l' or 'h' or 'w' or 's')
+            {
+                scale = c;
+                continue;
+            }
+            // Upstream picks random() for any other character (per frame); nothing ships one, so centre it.
+            float ax = c switch { '1' or '4' or '7' => 0f, '3' or '6' or '9' => 1f, _ => 0.5f };
+            float ay = c switch { '7' or '8' or '9' => 0f, '1' or '2' or '3' => 1f, _ => 0.5f };
+            Texture2D? tex = layer == 0 ? MenuSkin.IngameBackground : MenuSkin.SkinImage($"background_ingame_l{layer + 1}");
+            if (tex is not null && tex.GetWidth() > 0 && tex.GetHeight() > 0)
+            {
+                var rect = new TextureRect
+                {
+                    Name = layer == 0 ? "Layer1" : $"Layer{layer + 1}",
+                    Texture = tex,
+                    StretchMode = TextureRect.StretchModeEnum.Scale,
+                    ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                    // Luma's first layer is a single pixel: filtering it would fade its edges into transparency.
+                    TextureFilter = tex.GetWidth() <= 2 && tex.GetHeight() <= 2 ? TextureFilterEnum.Nearest : TextureFilterEnum.ParentNode,
+                    MouseFilter = MouseFilterEnum.Ignore,
+                };
+                container.AddChild(rect);
+                _ingameLayers.Add(new IngameLayer(rect, scale, new Vector2(ax, ay), layer));
+            }
+            layer++;
+        }
+
+        _ingameBackground = container;
+        AddChild(container);
+        LayoutIngameLayers();
+    }
+
+    /// <summary>
+    /// menu.qc draw_Picture_Aligned for each in-game backdrop layer: size the picture to the window by its scale
+    /// mode (c crop/cover, l letterbox/fit, w fit width, h fit height, s stretch), then place it at
+    /// align * (window - picture), so 5 centres it and 7 pins it to the top-left corner.
+    /// </summary>
+    private void LayoutIngameLayers()
+    {
+        Vector2 screen = Size;
+        if (screen.X <= 0f || screen.Y <= 0f)
+            return;
+        foreach (var l in _ingameLayers)
+        {
+            Vector2 pic = l.Rect.Texture.GetSize();
+            bool widthIsLarger = pic.X * screen.Y >= pic.Y * screen.X;
+            var fitWidth = new Vector2(screen.X, screen.X * pic.Y / pic.X);
+            var fitHeight = new Vector2(screen.Y * pic.X / pic.Y, screen.Y);
+            Vector2 size = l.Scale switch
+            {
+                'l' => widthIsLarger ? fitWidth : fitHeight,
+                'w' => fitWidth,
+                'h' => fitHeight,
+                's' => screen,
+                _ => widthIsLarger ? fitHeight : fitWidth,
+            };
+            l.Rect.Position = l.Align * (screen - size);
+            l.Rect.Size = size;
+        }
+    }
+
+    /// <summary>One picture of the in-game backdrop: its scale mode letter, numpad alignment and layer index.</summary>
+    private readonly record struct IngameLayer(TextureRect Rect, char Scale, Vector2 Align, int Layer);
+
+    /// <summary>
+    /// Pick the backdrop the way menu.qc m_draw and drawBackground do:
+    /// <list type="bullet">
+    /// <item>No match running: the opaque skin background (background.tga over SKINCOLOR_BACKGROUND).</item>
+    /// <item>In a match, with the main-menu nexposee or one of its dialogs on screen: only the translucent in-game
+    /// backdrop, over the live match.</item>
+    /// <item>In a match, with a standalone dialog (Game menu, Team select, Welcome, the HUD and sandbox dialogs, ...)
+    /// as the root: nothing at all. drawBackground returns early when <c>mainNexposee.ModalController_state == 0</c>
+    /// while connected, which is the case once m_goto has made such a dialog the root.</item>
+    /// </list>
+    /// </summary>
+    private void SyncBackdrop()
+    {
+        if (_background is null)
+            return;
+        bool inMatch = MenuCommand.InMatch?.Invoke() == true;
+        // The Vortex menu brings its own background, the battle scene, which this picture would cover.
+        bool vortex = _stack.Exists(e => e.Screen is Vortex.VortexMenu);
+        _background.Visible = !inMatch && !vortex;
+        if (_ingameBackground is not null)
+            _ingameBackground.Visible = inMatch && !vortex && NexposeeShown();
+        // The skin's later layers (luma's background_ingame_l2 is the logo) are what the main menu draws as its own
+        // brand logo while the fan is on screen; drawing both would stack two logos. With the fan hidden (a dialog
+        // opened over it, or a nexposee dialog opened on its own from the Game menu) the backdrop draws them.
+        bool fanDrawsLogo = MainMenuShown();
+        foreach (var l in _ingameLayers)
+            l.Rect.Visible = l.Layer == 0 || !fanDrawsLogo;
+    }
+
+    private bool MainMenuShown()
+    {
+        foreach (var entry in _stack)
+            if (entry.Screen is MainMenu && entry.Host.Visible)
+                return true;
+        return false;
+    }
+
+    private bool NexposeeShown()
+    {
+        foreach (var entry in _stack)
+            if (entry.Screen is INexposeeDialog)
+                return true;
+        return false;
+    }
+
+    private void BuildMainBackground()
     {
         // The Xonotic menu backdrop: the luma skin's space/earth photo (gfx/menu/luma/background.tga), scaled to
         // cover the viewport and centred (the skin's ALIGN_BACKGROUND "c5h5": crop, centred). The full QC menu
@@ -364,6 +724,11 @@ public partial class MenuRoot : Control
     /// </summary>
     private void AddScreen(Control screen, bool framed, bool resumeOnClose = false, string? routeName = null)
     {
+        if (!Enabled)
+        {
+            screen.QueueFree();
+            return;
+        }
         if (_stack.Count > 0)
         {
             if (GetViewport().GuiGetFocusOwner() is { } focused && _stack[^1].Host.IsAncestorOf(focused))
@@ -411,6 +776,11 @@ public partial class MenuRoot : Control
         _stack.Add((host, screen, resumeOnClose, routeName));
         _screenHost.AddChild(host);
         host.Visible = true;
+        SyncBackdrop();
+        SyncSnapping();
+        // A screen opened while the menu fades out (Esc pressed again at once) takes the menu back.
+        if (_closing)
+            FadeIn();
     }
 
     /// <summary>
@@ -425,7 +795,7 @@ public partial class MenuRoot : Control
             // top-level dialogs live inside the nexposee, not on the stack, so there's nothing to pop).
             if (Current is MainMenu nexposee)
                 nexposee.CloseActivePanel();
-            else if (Current is PauseMenu || (_stack.Count == 1 && _stack[0].ResumeOnClose))
+            else if (Current is IPauseMenu || (_stack.Count == 1 && _stack[0].ResumeOnClose))
                 RequestResume(); // the Game menu's close button closes the menu, back to the match
             return; // never pop the root screen away
         }
@@ -435,11 +805,17 @@ public partial class MenuRoot : Control
         _stack.RemoveAt(_stack.Count - 1);
         top.QueueFree();
 
+        // A directmenu dialog closing in a match hides the whole menu, and m_goto(name, true) had already hidden
+        // what it was opened from (the Game menu), so that stays hidden while the menu fades out rather than
+        // flashing back for the fade. Showing the menu again re-shows the top screen (_Notification).
+        bool closesMenu = resumeOnClose && MenuCommand.InMatch?.Invoke() == true;
         if (_stack.Count > 0)
         {
-            _stack[^1].Host.Visible = true;
+            _stack[^1].Host.Visible = !closesMenu;
             _stack[^1].Host.Modulate = Colors.White;
         }
+        SyncBackdrop();
+        SyncSnapping();
 
         // QC m_goto(name, true): a directmenu-opened dialog hides the whole menu on close, dropping the player
         // back into the live match. The Shell's ResumeRequested handler no-ops when no match is running, so this
@@ -465,3 +841,12 @@ public interface IMenuScreen
 /// standard large bordered dialog frame, so a small prompt isn't stranded inside a big empty panel.
 /// </summary>
 public interface ISelfFramedDialog { }
+
+/// <summary>
+/// Marker for a screen that lives inside the main-menu nexposee in Xonotic: the nexposee itself, its six tiles
+/// (Singleplayer, Multiplayer, Media, Settings, Credits, Quit) and the tabs of those that <c>menu_cmd</c> opens on
+/// their own (Servers, Profile, the Settings tabs, Guide). Opening one of them in a match activates the nexposee, so
+/// menu.qc draws the in-game backdrop over the match; a standalone dialog without one of these under it draws none
+/// (<see cref="MenuRoot"/>.SyncBackdrop).
+/// </summary>
+public interface INexposeeDialog { }

@@ -83,6 +83,17 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// list: every entity is linked on spawn + relinked on every <see cref="LinkEdict"/> + unlinked on free, so a
     /// box query returns the same set the old flat scan did, with far fewer candidates.</summary>
     private readonly Collision.EntityAreaGrid _grid = new();
+    private readonly Collision.EntityAreaGrid _solidGrid = new();    // Solid >= Solid.BBox (traces)
+    private readonly Collision.EntityAreaGrid _triggerGrid = new();  // Solid == Solid.Trigger (TouchAreaGrid)
+    private readonly List<Entity> _bspEntities = new();              // Solid == Solid.Bsp (NoMonsters / PointContents)
+    private readonly List<Entity> _tracked = new();                  // all currently-linked entities (incl. players)
+    private readonly List<Solid> _trackedBucket = new();             // parallel to _tracked: bucket each entity is in
+    private readonly Dictionary<Entity, int> _trackedIndex = new();
+    private int _syncedSolidEpoch = -1;
+    private int _bspChangeVersion = 1;
+    private int _bspFlagsVersion;
+    private bool _hasAnyBspSlick;
+    private bool _hasAnyBspLiquid;
 
     public IReadOnlyList<Entity> All => _all;
 
@@ -91,6 +102,9 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// inline <c>*N</c> brush models) its bounds. Wired by <see cref="EngineServices"/> at construction.
     /// </summary>
     public ModelService? Models { get; set; }
+
+    /// <summary>Level assets for solid external models. Read at setmodel, never during a trace.</summary>
+    public ModelCollisionCache? MeshModels { get; set; }
 
     /// <summary>
     /// DP's PRVM_EDICT_MARK_SETORIGIN_CAUGHT counter: bumped on every <see cref="SetOrigin"/>. SV_Impact /
@@ -114,6 +128,7 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
         }
         _solidDirty = true;
         _grid.Link(e); // link from spawn (at its default bounds) so the grid set == the flat _all set for FindInRadius
+        TrackAndUpdateBucket(e, relinkActiveBucket: true);
         return e;
     }
 
@@ -129,6 +144,7 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
             _freeSlots.Enqueue(e.Index);
         _solidDirty = true;
         _grid.Unlink(e);
+        UntrackEntity(e);
     }
 
     // --- spatial builtins (relink bounds; DP SV_LinkEdict recomputes absmin/absmax) ---
@@ -154,13 +170,36 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// SV_SetModel (sv_main.c) + SV_GetModelByIndex: record the model name, resolve its precache index, and
     /// — for an inline brush model (a name beginning with <c>*</c>, e.g. <c>"*3"</c>) — copy the model's
     /// mins/maxs onto the entity (DP <c>SetMinMaxSize(ent, mod->normalmins, mod->normalmaxs)</c>) and stash
-    /// the brush set so a brush-aware trace can clip against it. Non-brush (alias/sprite) models just set
-    /// the name + index; their hull stays whatever <see cref="SetSize"/> gave them.
+    /// the brush set so a brush-aware trace can clip against it. Solid external models use their mesh. Ordinary actors keep
+    /// the hull supplied by <see cref="SetSize"/>.
     /// </summary>
     public void SetModel(Entity e, string model)
     {
         e.Model = model;
         e.ModelIndex = Models?.IndexOf(model) ?? 0;
+
+        if (e.Solid == Solid.Bsp && Models is not null && MeshModels?.Get(model) is { } mesh)
+        {
+            e.ModelIndex = Models.Register(model, mesh.Mins, mesh.Maxs);
+            if (Models.TryGetModel(model, out var external))
+                external.Mesh = mesh;
+
+            // DarkPlaces uses a conservative box for grid queries, then tests the actual triangles.
+            Vector3 extent = Vector3.Max(Vector3.Abs(mesh.Mins), Vector3.Abs(mesh.Maxs));
+            if (e.Angles.X != 0 || e.Angles.Z != 0)
+            {
+                Vector3 radius = new(extent.Length());
+                SetSize(e, -radius, radius);
+            }
+            else if (e.Angles.Y != 0)
+            {
+                float r = MathF.Sqrt(extent.X * extent.X + extent.Y * extent.Y);
+                SetSize(e, new(-r, -r, mesh.Mins.Z), new(r, r, mesh.Maxs.Z));
+            }
+            else
+                SetSize(e, mesh.Mins, mesh.Maxs);
+            return;
+        }
 
         if (Models is not null && Models.TryGetModel(model, out ModelService.ModelDef def))
         {
@@ -184,11 +223,145 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public void LinkEdict(Entity e)
     {
-        if (e.IsFreed) return;
+        if (e.IsFreed)
+        {
+            _grid.Unlink(e);
+            UntrackEntity(e);
+            return;
+        }
         e.AbsMin = e.Origin + e.Mins;
         e.AbsMax = e.Origin + e.Maxs;
         _grid.Link(e);
+        TrackAndUpdateBucket(e, relinkActiveBucket: true);
         _solidDirty = true;
+    }
+
+    /// <summary>Remove a non-table entity (such as a disconnecting player) from all broadphase grids.</summary>
+    public void UnlinkEdict(Entity e)
+    {
+        _grid.Unlink(e);
+        UntrackEntity(e);
+        _solidDirty = true;
+    }
+
+    private void TrackAndUpdateBucket(Entity e, bool relinkActiveBucket)
+    {
+        Solid solid = e.Solid;
+        if (_trackedIndex.TryGetValue(e, out int idx))
+        {
+            Solid old = _trackedBucket[idx];
+            if (old != solid)
+                MoveBucket(idx, e, old, solid);
+            else if (relinkActiveBucket)
+            {
+                if (solid >= Solid.BBox) _solidGrid.Link(e);
+                else if (solid == Solid.Trigger) _triggerGrid.Link(e);
+            }
+            return;
+        }
+
+        int newIdx = _tracked.Count;
+        _tracked.Add(e);
+        _trackedBucket.Add(solid);
+        _trackedIndex[e] = newIdx;
+        if (solid >= Solid.BBox)
+        {
+            _solidGrid.Link(e);
+            if (solid == Solid.Bsp)
+            {
+                _bspEntities.Add(e);
+                _bspChangeVersion++;
+            }
+        }
+        else if (solid == Solid.Trigger)
+        {
+            _triggerGrid.Link(e);
+        }
+    }
+
+    private void MoveBucket(int idx, Entity e, Solid oldSolid, Solid newSolid)
+    {
+        if (oldSolid >= Solid.BBox)
+        {
+            if (newSolid < Solid.BBox) _solidGrid.Unlink(e);
+            if (oldSolid == Solid.Bsp && newSolid != Solid.Bsp)
+            {
+                _bspEntities.Remove(e);
+                _bspChangeVersion++;
+            }
+        }
+        else if (oldSolid == Solid.Trigger && newSolid != Solid.Trigger)
+        {
+            _triggerGrid.Unlink(e);
+        }
+
+        _trackedBucket[idx] = newSolid;
+
+        if (newSolid >= Solid.BBox)
+        {
+            _solidGrid.Link(e);
+            if (newSolid == Solid.Bsp && oldSolid != Solid.Bsp)
+            {
+                _bspEntities.Add(e);
+                _bspChangeVersion++;
+            }
+        }
+        else if (newSolid == Solid.Trigger)
+        {
+            _triggerGrid.Link(e);
+        }
+    }
+
+    private void UntrackEntity(Entity e)
+    {
+        if (!_trackedIndex.TryGetValue(e, out int idx))
+            return;
+        Solid old = _trackedBucket[idx];
+        if (old >= Solid.BBox)
+        {
+            _solidGrid.Unlink(e);
+            if (old == Solid.Bsp)
+            {
+                _bspEntities.Remove(e);
+                _bspChangeVersion++;
+            }
+        }
+        else if (old == Solid.Trigger)
+        {
+            _triggerGrid.Unlink(e);
+        }
+
+        int last = _tracked.Count - 1;
+        if (idx != last)
+        {
+            Entity moved = _tracked[last];
+            _tracked[idx] = moved;
+            _trackedBucket[idx] = _trackedBucket[last];
+            _trackedIndex[moved] = idx;
+        }
+        _tracked.RemoveAt(last);
+        _trackedBucket.RemoveAt(last);
+        _trackedIndex.Remove(e);
+    }
+
+    private void SyncSolidBuckets()
+    {
+        int epoch = Entity.SolidMutationEpoch;
+        if (_syncedSolidEpoch == epoch)
+            return;
+        _syncedSolidEpoch = epoch;
+        for (int i = _tracked.Count - 1; i >= 0; i--)
+        {
+            Entity e = _tracked[i];
+            if (e.IsFreed)
+            {
+                UntrackEntity(e);
+                continue;
+            }
+            Solid cur = e.Solid;
+            if (_trackedBucket[i] != cur)
+                MoveBucket(i, e, _trackedBucket[i], cur);
+        }
     }
 
     /// <summary>
@@ -199,6 +372,82 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public void EntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
         => _grid.EntitiesInBox(mins, maxs, results);
+
+    /// <summary>Gather only <see cref="Solid"/> &gt;= <see cref="Solid.BBox"/> entities overlapping the XY box
+    /// (skips decorative <see cref="Solid.Not"/> and <see cref="Solid.Trigger"/> edicts during sweeps).</summary>
+    public void SolidEntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
+    {
+        SyncSolidBuckets();
+        _solidGrid.EntitiesInBox(mins, maxs, results);
+    }
+
+    public bool TryGetSingleSolidCell(Vector3 mins, Vector3 maxs, out List<Entity>? cell)
+    {
+        SyncSolidBuckets();
+        return _solidGrid.TryGetSingleCell(mins, maxs, out cell);
+    }
+
+    /// <summary>Gather only <see cref="Solid.Trigger"/> entities overlapping the XY box (for <c>TouchAreaGrid</c>).</summary>
+    public void TriggerEntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
+    {
+        SyncSolidBuckets();
+        _triggerGrid.EntitiesInBox(mins, maxs, results);
+    }
+
+    public IReadOnlyList<Entity>? BspEntities
+    {
+        get
+        {
+            SyncSolidBuckets();
+            return _bspEntities;
+        }
+    }
+
+    public bool HasAnyBspSlick
+    {
+        get
+        {
+            SyncSolidBuckets();
+            if (_bspEntities.Count == 0) return false;
+            EnsureBspFlags();
+            return _hasAnyBspSlick;
+        }
+    }
+
+    public bool HasAnyBspLiquid
+    {
+        get
+        {
+            SyncSolidBuckets();
+            if (_bspEntities.Count == 0) return false;
+            EnsureBspFlags();
+            return _hasAnyBspLiquid;
+        }
+    }
+
+    private void EnsureBspFlags()
+    {
+        if (_bspFlagsVersion == _bspChangeVersion)
+            return;
+        bool slick = false;
+        bool liquid = false;
+        ModelService? models = Models;
+        if (models is not null)
+        {
+            for (int i = 0; i < _bspEntities.Count && !(slick && liquid); i++)
+            {
+                Entity e = _bspEntities[i];
+                if (e.IsFreed || string.IsNullOrEmpty(e.Model)) continue;
+                if (!models.TryGetModel(e.Model, out ModelService.ModelDef def)) continue;
+                def.GetBrushFlags(out bool ms, out bool ml);
+                if (ms) slick = true;
+                if (ml) liquid = true;
+            }
+        }
+        _hasAnyBspSlick = slick;
+        _hasAnyBspLiquid = liquid;
+        _bspFlagsVersion = _bspChangeVersion;
+    }
 
     public IEnumerable<Entity> FindByClass(string className)
     {
@@ -357,11 +606,27 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// <summary>Force the solid cache to rebuild (call when an entity's Solid changes outside the builtins).</summary>
     public void InvalidateSolidCache() => _solidDirty = true;
 
+    public bool TryGetEntityMeshModel(Entity e, MoveFilter filter, out CollisionMesh? mesh, out EntityMatrix toWorld)
+    {
+        mesh = null;
+        toWorld = EntityMatrix.Identity;
+        if (e.Solid != Solid.Bsp || Models is null || !Models.TryGetModel(e.Model, out var model)
+            || model.Mesh is null)
+            return false;
+
+        mesh = model.Mesh;
+        // DarkPlaces SV_GetPitchSign reverses alias-model pitch, as does the renderer.
+        toWorld = EntityMatrix.FromQuakeEntity(e.Origin, new Vector3(-e.Angles.X, e.Angles.Y, e.Angles.Z));
+        return true;
+    }
+
     /// <summary>
     /// <see cref="TraceService.IEntityProvider.TryGetEntityBrushModel"/>: resolve a SOLID_BSP entity's
-    /// model-local clip brushes and its local→world transform. The brushes come from the model catalog
-    /// (<see cref="ModelService.ModelDef.LocalClipBrushes"/> — loaded BSP brushes, or the AABB box fallback);
-    /// the transform is <c>Matrix4x4_CreateFromQuakeEntity(origin, angles, scale 1)</c>.
+    /// model-local clip brushes and its local→world transform. Loaded BSP submodels carry a non-null
+    /// <see cref="ModelService.ModelDef.CollisionBrushes"/> array (possibly empty for a non-solid inline
+    /// model such as a decorative <c>func_rotating</c> patch, which must return true with zero brushes so
+    /// the trace does not synthesize a solid AABB); synthetic brush models without loaded brushes fall back
+    /// to <see cref="ModelService.ModelDef.LocalClipBrushes"/>.
     /// </summary>
     public bool TryGetEntityBrushModel(Entity e, out IReadOnlyList<Collision.Brush> localBrushes, out Collision.EntityMatrix toWorld)
     {
@@ -372,6 +637,13 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
             return false;
         if (!Models.TryGetModel(e.Model, out ModelService.ModelDef def) || !def.IsBrushModel)
             return false;
+
+        if (def.CollisionBrushes is not null)
+        {
+            localBrushes = def.CollisionBrushes;
+            toWorld = Collision.EntityMatrix.FromQuakeEntity(e.Origin, e.Angles);
+            return true;
+        }
 
         IReadOnlyList<Collision.Brush> brushes = def.LocalClipBrushes();
         if (brushes.Count == 0)
@@ -491,6 +763,9 @@ public sealed class CvarService : ICvarService
     /// which would recurse back into <see cref="NoteMissing"/> while that name is still absent.</summary>
     private bool _noting;
 
+    private int _changeVersion = 1;
+    public int ChangeVersion => System.Threading.Volatile.Read(ref _changeVersion);
+
     /// <summary>
     /// Raised after a cvar's value actually changes (the name is the argument). Lets menu widgets re-read a
     /// cvar another widget/command just wrote, and drives <c>setDependent</c> enable/disable reactivity. Fired
@@ -558,7 +833,10 @@ public sealed class CvarService : ICvarService
         v.Value = value;
         v.FloatValue = ParseFloat(value);
         if (changed)
+        {
+            System.Threading.Interlocked.Increment(ref _changeVersion);
             Changed?.Invoke(name);
+        }
     }
 
     public bool SetMapTemporary(string name, string value)
@@ -616,6 +894,7 @@ public sealed class CvarService : ICvarService
             // Allocated stays false: a Register-declared cvar has an authoritative default (its registered value),
             // so it is persisted only when changed — never force-saved by the allocated escape.
         });
+        System.Threading.Interlocked.Increment(ref _changeVersion);
     }
 
     // ---- menu-facing extras (the DP cvar-store features the front-end binds to) ---------------------------
@@ -713,6 +992,22 @@ public sealed class CvarService : ICvarService
                 to.Set(name, from.GetString(name));
             }
         }
+    }
+
+    private static readonly string[] ClientPrefixes =
+        { "cl_", "r_", "hud_", "crosshair", "con_", "snd_", "v_", "m_", "chase_", "gl_", "vid_", "scr_" };
+
+    /// <summary>
+    /// Give <paramref name="to"/>, a hosted match's own store, the player's settings it does not have. It loads only
+    /// the server's cfg files, while the drawing code reads the player's settings through it: a missing one reads as
+    /// the caller's fallback, whatever the player chose.
+    /// </summary>
+    public static void CopyMissingClientSettings(CvarService from, CvarService to)
+    {
+        foreach (string name in from.VarNames())
+            if (!to.HasVar(name) && !from.IsPrivate(name)
+                && Array.Exists(ClientPrefixes, p => name.StartsWith(p, StringComparison.Ordinal)))
+                to.Set(name, from.GetString(name));
     }
 
     /// <summary>Mark a cvar as archived (DP <c>seta</c>) so the menu persists it to the user config.</summary>
@@ -918,6 +1213,7 @@ public sealed class ModelService : IModelService
         /// degradation DP applies when a SOLID_BSP model has no <c>TraceBrush</c> function).
         /// </summary>
         public Collision.Brush[]? CollisionBrushes;
+        public CollisionMesh? Mesh;
 
         /// <summary>
         /// The model's render surfaces in MODEL-LOCAL space, supplied by the BSP/model loader for the
@@ -931,15 +1227,70 @@ public sealed class ModelService : IModelService
         private Collision.Brush[]? _boxBrush;
         private Vector3 _boxMins, _boxMaxs;
 
+        private Collision.Brush[]? _flagsBrushes;
+        private bool _flagsChecked;
+        private bool _hasSlick;
+        private bool _hasLiquid;
+
+        internal void GetBrushFlags(out bool hasSlick, out bool hasLiquid)
+        {
+            if (Mesh is not null)
+            {
+                hasSlick = true;
+                hasLiquid = false;
+                return;
+            }
+            Collision.Brush[]? brushes = CollisionBrushes;
+            if (brushes is null)
+            {
+                hasSlick = false;
+                hasLiquid = false;
+                return;
+            }
+            if (!_flagsChecked || !ReferenceEquals(_flagsBrushes, brushes))
+            {
+                bool s = false, l = false;
+                for (int i = 0; i < brushes.Length && !(s && l); i++)
+                {
+                    Collision.Brush b = brushes[i];
+                    if (!l && (b.Contents & Collision.SuperContents.LiquidsMask) != 0)
+                        l = true;
+                    if (!s)
+                    {
+                        if ((b.SurfaceFlags & Collision.Q3SurfaceFlags.Slick) != 0)
+                            s = true;
+                        else
+                        {
+                            Collision.BrushPlane[] sides = b.Sides;
+                            for (int p = 0; p < sides.Length; p++)
+                            {
+                                if ((sides[p].SurfaceFlags & Collision.Q3SurfaceFlags.Slick) != 0)
+                                {
+                                    s = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                _hasSlick = s;
+                _hasLiquid = l;
+                _flagsBrushes = brushes;
+                _flagsChecked = true;
+            }
+            hasSlick = _hasSlick;
+            hasLiquid = _hasLiquid;
+        }
+
         /// <summary>
         /// The local-space clip geometry for a brush-model trace: the loaded <see cref="CollisionBrushes"/>
-        /// when present, otherwise a single AABB box brush spanning [Mins,Maxs] (the SOLID_BSP fallback). The
-        /// box carries SUPERCONTENTS_SOLID so it blocks like a real brush. Returns an empty array for a
-        /// non-brush / zero-size model.
+        /// when non-null (including an empty array for a loaded non-solid BSP submodel, matching DP's empty
+        /// collision BIH), otherwise a single AABB box brush spanning [Mins,Maxs] (the fallback for synthetic
+        /// brush models whose brushes were not loaded). Returns an empty array for a non-brush / zero-size model.
         /// </summary>
         public IReadOnlyList<Collision.Brush> LocalClipBrushes()
         {
-            if (CollisionBrushes is { Length: > 0 })
+            if (CollisionBrushes is not null)
                 return CollisionBrushes;
             if (Maxs.X <= Mins.X && Maxs.Y <= Mins.Y && Maxs.Z <= Mins.Z)
                 return System.Array.Empty<Collision.Brush>();

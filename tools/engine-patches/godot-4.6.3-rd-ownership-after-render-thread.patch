@@ -1,0 +1,22 @@
+diff --git a/servers/rendering/rendering_server_default.cpp b/servers/rendering/rendering_server_default.cpp
+index d2abea7..28f2bf5 100644
+--- a/servers/rendering/rendering_server_default.cpp
++++ b/servers/rendering/rendering_server_default.cpp
+@@ -290,6 +290,17 @@ void RenderingServerDefault::finish() {
+ 			server_task_id = WorkerThreadPool::INVALID_TASK_ID;
+ 		}
+ 		server_thread = Thread::MAIN_ID;
++
++		// vortex: rd-ownership-after-render-thread (backport of godotengine/godot#126350, fixes #119000).
++		// The render thread has exited (see the wait above), so the main thread takes the RenderingDevice
++		// back; see _assign_mt_ids for the init side. Without this, the display server's memdelete of the
++		// RD runs ~RenderingDevice -> finalize() on the main thread, its ERR_RENDER_THREAD_GUARD fails
++		// ("This function (finalize) can only be called from the render thread."), finalize returns before
++		// freeing anything, and exit then reports "ObjectDB instances leaked at exit".
++		RenderingDevice *rd = RenderingDevice::get_singleton();
++		if (rd) {
++			rd->make_current();
++		}
+ 	} else {
+ 		_finish();
+ 	}

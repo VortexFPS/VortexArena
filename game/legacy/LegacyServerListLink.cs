@@ -67,6 +67,7 @@ public sealed class LegacyServerListLink : IMenuServerQueries, IDisposable
         _log = log ?? (_ => { });
         _udp = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
         _udp.Client.ReceiveBufferSize = 1 << 20;
+        _udp.Client.ReceiveTimeout = 200;
         _receiver = new System.Threading.Thread(ReceiveLoop) { IsBackground = true, Name = "LegacyServerList" };
         _receiver.Start();
     }
@@ -79,6 +80,11 @@ public sealed class LegacyServerListLink : IMenuServerQueries, IDisposable
         {
             try
             {
+                // Poll with a short timeout rather than blocking indefinitely in recvfrom: on macOS,
+                // disposing a socket while another thread is blocked in UdpClient.Receive can deadlock.
+                if (!_udp.Client.Poll(25_000, SelectMode.SelectRead)) continue;
+                if (_disposed) return;
+
                 IPEndPoint from = new(IPAddress.Any, 0);
                 byte[] data = _udp.Receive(ref from);
                 double at = _cache.Clock();
@@ -86,7 +92,7 @@ public sealed class LegacyServerListLink : IMenuServerQueries, IDisposable
                 System.Threading.Interlocked.Increment(ref _queued);
                 _arrived.Enqueue((data, from, at));
             }
-            catch (SocketException) { }   // an ICMP "port unreachable" from a dead server, or the socket closing
+            catch (SocketException) { }   // ICMP "port unreachable", receive timeout, EINTR, or socket closing
             catch (ObjectDisposedException) { return; }
         }
     }
@@ -260,7 +266,8 @@ public sealed class LegacyServerListLink : IMenuServerQueries, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _udp.Dispose();   // ends the receive in progress
+        // Let the receiver exit Poll/Receive before closing the socket so macOS teardown cannot deadlock.
         _receiver.Join(500);
+        _udp.Dispose();
     }
 }

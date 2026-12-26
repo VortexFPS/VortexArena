@@ -298,15 +298,16 @@ public sealed partial class Commands
         "g_xonoticversion",
     };
 
-    /// <summary>QC <c>notification_CHOICE_*</c> REPLICATE prefix (notifications/all.qh:884 ReplicateVars). The full
-    /// set is data-driven (one cvar per registered MSG_CHOICE notification), so the gate matches the prefix and
-    /// then confirms the trailing name resolves to a registered choice cvar before accepting — never an arbitrary
-    /// <c>notification_*</c> string (privilege-separation: an attacker-controlled wire name must reach only the
-    /// per-client choice store, never the world cvar table).</summary>
-    private const string ChoiceCvarPrefix = "notification_";
+    /// <summary>QC <c>notification_CHOICE_*</c> REPLICATE prefix (notifications/all.qh:889 ReplicateVars). The
+    /// full set is data-driven (one cvar per distinct MSG_CHOICE family, collapsing MULTITEAM_CHOICE colors via
+    /// <see cref="Notification.CvarName"/>), so the gate matches the prefix and then confirms the trailing name
+    /// resolves to a registered choice cvar before accepting — never an arbitrary <c>notification_*</c> string
+    /// (privilege-separation: an attacker-controlled wire name must reach only the per-client choice store, never
+    /// the world cvar table).</summary>
+    private const string ChoiceCvarPrefix = "notification_CHOICE_";
 
     /// <summary>True if <paramref name="name"/> is a registered MSG_CHOICE replication cvar (QC the per-choice
-    /// <c>notification_&lt;CHOICE_NAME&gt;</c> the client pushes via ReplicateVars). Built lazily from the
+    /// <c>notification_CHOICE_&lt;NAME&gt;</c> the client pushes via ReplicateVars). Built lazily from the
     /// notification registry so it tracks exactly the choices that exist.</summary>
     private static bool IsRegisteredChoiceCvar(string name)
     {
@@ -315,23 +316,23 @@ public sealed partial class Commands
         return RegisteredChoiceCvarNames.Contains(name);
     }
 
-    // The set of notification_<CHOICE> cvar names, one per registered MSG_CHOICE notification (team variants
-    // collapse to one shared cvar via ChoiceCvarName). Built LAZILY on first use — the notification registry is
-    // populated by Notifications.RegisterAll() at GameInit, which is guaranteed to run before any client can send
-    // a sentcvar, but AFTER this type may be statically touched; a static-init build would capture an empty set.
+    // The set of notification_CHOICE_<NAME> cvar names, one per distinct MSG_CHOICE family (MULTITEAM_CHOICE
+    // team variants collapse to one shared cvar via Notification.CvarName). Built LAZILY on first use and
+    // refreshed if Notifications.Count changes (covers tests that register/reset late).
     private static HashSet<string>? _registeredChoiceCvarNames;
+    private static int _registeredChoiceNotifCount;
     private static HashSet<string> RegisteredChoiceCvarNames
     {
         get
         {
-            // Rebuild if the registry has grown since we last cached (covers tests that register late).
-            if (_registeredChoiceCvarNames is null)
+            if (_registeredChoiceCvarNames is null || _registeredChoiceNotifCount != Notifications.Count)
             {
                 var s = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var n in Notifications.All)
                     if (n.Type == MsgType.Choice)
-                        s.Add(ChoiceCvarPrefix + NotificationChoiceState.ChoiceCvarName(n));
+                        s.Add(n.CvarName);
                 _registeredChoiceCvarNames = s;
+                _registeredChoiceNotifCount = Notifications.Count;
             }
             return _registeredChoiceCvarNames;
         }
@@ -348,28 +349,27 @@ public sealed partial class Commands
     public NotificationChoiceState? GetChoiceState(Player p)
         => _choiceState.TryGetValue(p, out var st) ? st : null;
 
-    /// <summary>Store a received <c>notification_&lt;CHOICE&gt;</c> value into the caller's per-client choice array
-    /// (QC <c>CS(this).msg_choice_choices[it.nent_choice_idx] = …</c>). Resolves the choice index by matching the
-    /// cvar name to the registered choice's collapsed cvar name.</summary>
+    /// <summary>Store a received <c>notification_CHOICE_&lt;NAME&gt;</c> value into the caller's per-client choice
+    /// array (QC <c>CS(this).msg_choice_choices[it.nent_choice_idx] = …</c>). Resolves the choice index by
+    /// matching the cvar name to <see cref="Notification.CvarName"/>.</summary>
     private void StoreChoiceCvar(Player p, string cvarName, string value)
     {
         if (!_choiceState.TryGetValue(p, out var st))
         {
             _choiceState[p] = st = new NotificationChoiceState();
-            // QC's client replicates EVERY notification_CHOICE_* cvar (cfg-seeded default 1); this port's client
-            // skips pushing unset/unchanged ones, so seed the QC default (option A / terse) here. Choices the
-            // client never pushes then resolve to A instead of the zero-init suppress — without this a client who
-            // customized only some choices would have the rest silently suppressed during warmup.
-            st.FillDefault(NotificationChoiceState.OptionA);
+            // QC's client replicates EVERY notification_CHOICE_* cvar from its catalog default (1 = option A
+            // for most choices, 2 = option B for CTF_CAPTURE_{BROKEN,TIME,UNBROKEN}_*); this port's client
+            // skips pushing unset/unchanged ones, so seed each choice's ChoiceDefault here. Choices the
+            // client never pushes then resolve to their QC default instead of zero-init suppress or a flat 1.
+            st.FillDefaultsFromCatalog();
         }
-        int v = int.TryParse(value, System.Globalization.NumberStyles.Integer,
-            System.Globalization.CultureInfo.InvariantCulture, out int parsed)
-            ? parsed : NotificationChoiceState.OptionA;
+        bool parsedOk = int.TryParse(value, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out int parsed);
         foreach (var n in Notifications.All)
         {
             if (n.Type != MsgType.Choice) continue;
-            if (cvarName == ChoiceCvarPrefix + NotificationChoiceState.ChoiceCvarName(n))
-                st.Set(n.ChoiceIdx, v);
+            if (cvarName == n.CvarName)
+                st.Set(n.ChoiceIdx, parsedOk ? parsed : n.ChoiceDefault);
         }
     }
 
@@ -685,6 +685,17 @@ public sealed partial class Commands
     // dispatch (QC SV_ParseServerCommand: tokenize, look up, invoke)
     // =============================================================================================
 
+    /// <summary>Offers a player's command to the server mods; true when one of them carried it out.</summary>
+    private bool HandledByMod(CommandContext ctx, Player caller)
+    {
+        if (GameHooks.ClientCommand.Count == 0) return false;
+        string[] args = new string[ctx.ArgCount - 1];
+        for (int i = 0; i < args.Length; i++) args[i] = ctx.Arg(i + 1);
+        var a = new GameHooks.ClientCommandArgs(_world.PeerIdOf(caller), caller, ctx.Arg(0).ToLowerInvariant(), args,
+            ctx.RawTail(1), ctx.Print);
+        return GameHooks.ClientCommand.Call(ref a, ref a.Handled);
+    }
+
     /// <summary>
     /// Tokenize and dispatch one command line (QC <c>tokenize_console</c> → command lookup → handler). The
     /// first token is the command name (case-insensitive). Returns a context carrying the handler output;
@@ -732,7 +743,10 @@ public sealed partial class Commands
         // isServerConsole:true to keep admin power (see the integrationContract host wire-up note). The server's
         // own caller-bearing internal invocations (impulse on the input path, sentcvar) are allowlisted, so they
         // pass either way.
-        if (!isServerConsole && caller is not null && !ClientCommandRegistry.IsClientCallable(argv[0]))
+        bool fromClient = !isServerConsole && caller is not null;
+        bool clientCallable = ClientCommandRegistry.IsClientCallable(argv[0]);
+        // A verb nobody here knows may still be one of a server mod. An administrator's verb never gets that far.
+        if (fromClient && !clientCallable && (GameHooks.ClientCommand.Count == 0 || _commands.ContainsKey(argv[0])))
         {
             ctx.Print($"Unknown command \"{argv[0]}\"");
             return ctx;
@@ -743,8 +757,17 @@ public sealed partial class Commands
         // a ban INSERTED after the client connected (e.g. an admin `ban`s them mid-session, or the list changed on a
         // map carry-over) still drops them the moment they next act. A no-op for an unbanned client; for a banned one
         // it notifies + drops and we must stop parsing (the client entity is gone). Server-console/rcon is exempt.
-        if (!isServerConsole && caller is not null && _world.Bans.MaybeEnforceBan(caller))
+        if (fromClient && _world.Bans.MaybeEnforceBan(caller!))
             return ctx;
+
+        // Impulses have a hook of their own (see DispatchImpulse).
+        if (fromClient && !argv[0].Equals("impulse", StringComparison.OrdinalIgnoreCase) && HandledByMod(ctx, caller!))
+            return ctx;
+        if (fromClient && !clientCallable)
+        {
+            ctx.Print($"Unknown command \"{argv[0]}\"");
+            return ctx;
+        }
 
         if (_commands.TryGetValue(argv[0], out ConsoleCommand? cmd))
         {
@@ -764,7 +787,8 @@ public sealed partial class Commands
             else
                 ctx.Print($"\"{argv[0]}\" is \"{Cvars.String(argv[0])}\"");
         }
-        else
+        // The player at the server's own keyboard issues commands as the console, and may use a mod's as well.
+        else if (!isServerConsole || caller is null || !HandledByMod(ctx, caller))
         {
             ctx.Print($"Unknown command \"{argv[0]}\"");
         }
@@ -820,6 +844,8 @@ public sealed partial class Commands
         // ---- match flow (QC GameCommand restart/endmatch/reducematchtime/extendmatchtime) ----
         Register("restart", "restart — restart the match (warmup → countdown → live)", CmdRestart);
         Register("endmatch", "endmatch — end the current match immediately (go to intermission)", CmdEndMatch);
+        Register("weather", "weather [<preset> [key=value ...] | <preset:seconds ...> | map | list] [over <seconds>] — change the weather for everyone",
+            CmdWeather);
         // QC GameCommand_reduce/extendmatchtime: delta = ±timelimit_increment/decrement*60s (sv_cmd.qc:752/1297).
         Register("reducematchtime", "reducematchtime — reduce the match time limit",
             ctx => ChangeMatchTime(ctx, -Cvars.FloatOr("timelimit_decrement", 5f) * 60f));
@@ -844,7 +870,7 @@ public sealed partial class Commands
         Register("bot_add", "bot_add [name] [skill] — add an AI player", CmdBotAdd);
         Register("bot_remove", "bot_remove [name] — remove a bot", CmdBotRemove);
         Register("bot_neural_status", "bot_neural_status — what the learned locomotion policy is doing (or why it is not)", CmdBotNeuralStatus);
-        Register("bot_policy_apply", "bot_policy_apply <classic|weights.vxpw> — switch bot locomotion live", CmdBotPolicyApply);
+        Register("bot_policy_apply", "bot_policy_apply <classic|auto|weights.vxpw> — switch bot locomotion live", CmdBotPolicyApply);
         Register("bot_directed_add", "bot_directed_add [name] — spawn a bot that only follows your HERE markers", CmdBotDirectedAdd);
         Register("setbots", "setbots <n> — keep this many bots on the server", CmdSetBots);
         Register("removebots", "removebots — remove all bots", CmdRemoveBots);
@@ -930,6 +956,8 @@ public sealed partial class Commands
         Register("spec", "spec — become a spectator (alias of spectate, F3)", CmdSpectate);
         Register("team_auto", "team_auto — join the team the balancer picks (F6)", CmdTeamAuto);
         Register("editor_op", "editor_op <wire> — apply a map-editor geometry op (server-authoritative)", CmdEditorOp);
+        Register("editor_undo", "editor_undo — undo your own last map-editor edit (server-authoritative)", CmdEditorUndo);
+        Register("editor_redo", "editor_redo — redo your own last undone map-editor edit (server-authoritative)", CmdEditorRedo);
         Register("selectteam", "selectteam <red|blue|yellow|pink|auto> — choose a team", CmdSelectTeam);
         // QC the engine `color` command → SV_ChangeTeam (server/teamplay.qc:1340): in DP `color`/`topcolor`/
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
@@ -1129,6 +1157,37 @@ public sealed partial class Commands
         return true;
     }
 
+    private bool CmdWeather(CommandContext ctx)
+    {
+        int count = ctx.ArgCount;
+        float fade = VortexArena.Common.Gameplay.TargetWeather.DefaultFade;
+        if (count >= 4 && ctx.Arg(count - 2).Equals("over", StringComparison.OrdinalIgnoreCase))
+        {
+            fade = ctx.ArgFloat(count - 1);
+            count -= 2;
+        }
+        string text = string.Join(' ', ctx.Argv.Skip(1).Take(count - 1));
+        if (text.Equals("list", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var preset in VortexArena.Common.Atmosphere.AtmoCatalog.Weathers.Presets)
+                ctx.Print($"  {preset.Id} - {preset.Title}. {preset.Help}");
+            return true;
+        }
+        if (text.Length == 0)
+        {
+            var now = VortexArena.Common.Gameplay.MapWeather.Order;
+            ctx.Print("weather: " + (now.IsEmpty ? "none" : now.Cycle.Length > 0 ? now.Cycle : now.To));
+            return true;
+        }
+        if (!VortexArena.Common.Gameplay.MapWeather.Change(text, fade, _world.Time))
+        {
+            ctx.Print($"unknown weather '{text}'. 'weather list' shows the presets.");
+            return true;
+        }
+        ctx.Print($"weather: {text}");
+        return true;
+    }
+
     private bool CmdEndMatch(CommandContext ctx)
     {
         _world.EndMatch();
@@ -1283,9 +1342,18 @@ public sealed partial class Commands
             ctx.Print("Usage:^3 cmd tell <client> <message>");
             return true;
         }
-        Player? target = FindPlayerByNameOrId(ctx.Arg(1));
+        // #0 is the world, even when a host has a zero-based PlayerId. Maps such as Xoylent
+        // listen for invalid tells (teamsay = -1). Never route their contents through chat.
+        Player? target = ctx.Arg(1) == "#0" ? null : FindPlayerByNameOrId(ctx.Arg(1));
         if (target is null)
         {
+            string message = ctx.ArgTail(2);
+            if (message.Length > 0 && !ctx.Caller.IsObserver)
+            {
+                LogicGates.MagicEarProcessAllEars(ctx.Caller, -1, null, message, out bool matched);
+                if (matched)
+                    return true;
+            }
             ctx.Print($"tell: could not find a player matching \"{ctx.Arg(1)}\".");
             return true;
         }
@@ -1406,7 +1474,7 @@ public sealed partial class Commands
     {
         if (ctx.ArgCount < 2)
         {
-            ctx.Print("usage: bot_policy_apply <classic|weights.vxpw>");
+            ctx.Print("usage: bot_policy_apply <classic|auto|weights.vxpw>");
             return true;
         }
         ctx.Print(_world.ApplyBotPolicy(ctx.ArgTail(1)));
@@ -1862,6 +1930,42 @@ public sealed partial class Commands
         return true;
     }
 
+    private bool CmdEditorUndo(CommandContext ctx)
+    {
+        if (_world.GameType is not VortexArena.Common.Gameplay.EditorMode)
+        {
+            ctx.Print("editor_undo: not in the editor gametype");
+            return true;
+        }
+        if (EditorOps is null)
+        {
+            ctx.Print("editor_undo: no editing session is open on the server");
+            return true;
+        }
+
+        int clientId = ctx.Caller?.GetHashCode() ?? 0;
+        EditorOps.EnqueueUndo(clientId);
+        return true;
+    }
+
+    private bool CmdEditorRedo(CommandContext ctx)
+    {
+        if (_world.GameType is not VortexArena.Common.Gameplay.EditorMode)
+        {
+            ctx.Print("editor_redo: not in the editor gametype");
+            return true;
+        }
+        if (EditorOps is null)
+        {
+            ctx.Print("editor_redo: no editing session is open on the server");
+            return true;
+        }
+
+        int clientId = ctx.Caller?.GetHashCode() ?? 0;
+        EditorOps.EnqueueRedo(clientId);
+        return true;
+    }
+
     private bool CmdSpectate(CommandContext ctx)
     {
         if (ctx.Caller is null) { ctx.Print("spectate is a client command"); return true; }
@@ -1958,11 +2062,22 @@ public sealed partial class Commands
             int best = _world.Teamplay.AssignBestTeam(caller, _world.Clients.Players);
             caller.Team = oldTeam;
             if (best == Teams.None) { ctx.Print($"invalid team \"{sel}\""); return true; }
-            // QC clientkill.qc:127-131: already on a best team → CENTER_TEAMCHANGE_ALREADYBEST, no countdown.
+            // QC clientkill.qc:121-122: already on a best team → INFO/CENTER_TEAMCHANGE_ALREADYBEST_<TEAM>, no countdown.
             if (best == oldTeam)
             {
                 if (!caller.IsBot)
-                    NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, "TEAMCHANGE_ALREADYBEST");
+                {
+                    string suffix = TeamSuffix(oldTeam);
+                    if (suffix.Length > 0)
+                    {
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Info, $"TEAMCHANGE_ALREADYBEST_{suffix}");
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, $"TEAMCHANGE_ALREADYBEST_{suffix}");
+                    }
+                    else
+                    {
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, "TEAMCHANGE_ALREADYBEST");
+                    }
+                }
                 ctx.Print("already on the best team");
                 return true;
             }
@@ -2095,7 +2210,7 @@ public sealed partial class Commands
 
         // Resolve the deploy position from the location specifier. QC WarpZone_crosshair_trace traces from the
         // player's eyes along the view angles (like a hitscan); the death variant guards on this.death_origin!=0.
-        Vector3? pos = WaypointResolveLocation(p, loc);
+        Vector3? pos = WaypointResolveLocation(p, loc, which == WpDeploy.Here);
         if (pos is null) return true; // QC: death variant "if (!this.death_origin) return;" — silently skip
 
         switch (which)
@@ -2148,7 +2263,7 @@ public sealed partial class Commands
     ///         Returns <c>null</c> when zero (not yet set — QC guards <c>if (!this.death_origin) return;</c>).</item>
     /// </list>
     /// </summary>
-    private static Vector3? WaypointResolveLocation(Player p, WpLocation loc)
+    private static Vector3? WaypointResolveLocation(Player p, WpLocation loc, bool includeVisibleTriggers)
     {
         switch (loc)
         {
@@ -2156,18 +2271,15 @@ public sealed partial class Commands
                 return p.Origin;
 
             case WpLocation.Crosshair:
-                // QC WarpZone_crosshair_trace(this): traceline from the player's eyes along their view direction.
-                // The QC version also walks through WarpZones; the port does a plain server trace (no WarpZone
-                // redirect logic — acceptable simplification, as WarpZone awareness would need the warpzone spatial
-                // index the port doesn't expose from the impulse path).
+                // HERE includes visible triggers (e.g. pickups). All three traces follow linked portals.
                 if (Api.Services is not null)
                 {
                     Vector3 eyes = p.Origin + p.ViewOfs;
                     Vector3 aim  = p.ViewAngles != Vector3.Zero ? p.ViewAngles : p.Angles;
                     VortexArena.Common.Math.QMath.AngleVectors(aim, out Vector3 fwd, out _, out _);
                     Vector3 end = eyes + fwd * WeaponFiring.CurrentMaxShotDistance;
-                    var tr = Api.Trace.Trace(eyes, Vector3.Zero, Vector3.Zero, end, MoveFilter.Normal, p);
-                    return tr.EndPos;
+                    var filter = includeVisibleTriggers ? MoveFilter.NormalWithVisibleTriggers : MoveFilter.Normal;
+                    return Api.Trace.TraceLineWarpzone(eyes, end, filter, p).Trace.EndPos;
                 }
                 return p.Origin; // fallback for test/offline context
 
@@ -2196,7 +2308,7 @@ public sealed partial class Commands
     private static void WaypointDeployHelpme(Player p, int team)
     {
         Waypoints.WaypointDef def = Waypoints.WaypointRegistry.Get("Helpme");
-        Waypoints.WaypointSprites.Attach("Helpme", p, false, team, def.Color, def.RadarIcon);
+        Waypoints.WaypointSprites.Attach("Helpme", p, true, team, def.Color, def.RadarIcon);
     }
 
     /// <summary>QC <c>IMPULSE(waypoint_clear[_personal])</c> (server/impulse.qc:496-521): remove the caller's
@@ -2419,7 +2531,8 @@ public sealed partial class Commands
         // re-routes the abstain slot), so just translate the 1-based impulse to the 0-based candidate index.
         if (_world.MapVote.Running)
         {
-            _world.MapVote.CastVote(caller, imp - 1);
+            if (!caller.IsBot)
+                _world.MapVote.CastVote(caller, imp - 1);
             return true;
         }
         // QC ImpulseCommands: no impulses while the match is stopped (game_stopped) or while the game is FROZEN
@@ -2442,6 +2555,9 @@ public sealed partial class Commands
         // yet live when IsRoundStarted is false (WaitingToStart / Countdown phases).
         if (_world.Rounds is { IsRoundStarted: false }
             && (imp == 17 || imp == 20 || imp == 21))
+            return true;
+        // A server mod may give an impulse a meaning of its own.
+        if (GameHooks.FirePlayerImpulse(caller, imp))
             return true;
         // [T37] SEAM C: a seated pilot's impulse routes to the per-vehicle mode switch/cycle BEFORE weapon
         // impulses (QC vehicle_impulse runs first). The existing C2S impulse path then makes the weapon-group
@@ -3961,6 +4077,15 @@ public sealed partial class Commands
         "yellow" or "3" => Teams.Yellow,
         "pink" or "4" => Teams.Pink,
         _ => Teams.None,
+    };
+
+    private static string TeamSuffix(int team) => team switch
+    {
+        Teams.Red => "RED",
+        Teams.Blue => "BLUE",
+        Teams.Yellow => "YELLOW",
+        Teams.Pink => "PINK",
+        _ => "",
     };
 
     private Player? FindPlayerByName(string name)

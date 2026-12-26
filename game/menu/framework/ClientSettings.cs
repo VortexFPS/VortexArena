@@ -1,4 +1,6 @@
 using Godot;
+using VortexArena.Common.Input;
+using VortexArena.Engine.Console;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Particles;
 using VortexArena.Engine.Simulation;
@@ -31,6 +33,7 @@ public static class ClientSettings
         Client.VignetteOverlay.RegisterDefaults(MenuState.Cvars);
         Client.ReticleOverlay.RegisterDefaults(MenuState.Cvars); // zoom scope reticle (cl_reticle*)
         Client.FrameProfiler.RegisterDefaults(MenuState.Cvars);
+        Net.DemoFiles.RegisterDefaults(MenuState.Cvars);            // cl_autodemo, cl_autodemo_keep
         Client.ScreenshotService.RegisterDefaults(MenuState.Cvars); // scr_screenshot_* (the F12 screenshot command)
 
         // HUD skin + per-panel layout/behaviour cvar defaults (luma), so the menu HUD dialogs and the console
@@ -43,8 +46,27 @@ public static class ClientSettings
         MenuState.Cvars.Register("cl_spawn_near_teammate", "1", CvarFlags.Save,
             "Toggle relocation near teammates when the server uses per-client spawn preferences.");
         RegisterParticleDefaults(MenuState.Cvars);
+        RegisterGamepadDefaults(MenuState.Cvars);
+        KeybindPresets.RegisterDefaults(MenuState.Cvars);
+        WeaponWheelCvars.RegisterDefaults(MenuState.Cvars);
         Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);
         ApplyTextureCompression();
+    }
+
+    /// <summary>The gamepad (read by <see cref="GamepadSettings"/>) and which key hints to show.</summary>
+    private static void RegisterGamepadDefaults(CvarService c)
+    {
+        void Add(string name, string value, string help) => c.Register(name, value, CvarFlags.Save, help);
+        Add(GamepadSettings.EnableCvar, "1", "use a gamepad, in the menu and in matches");
+        Add(GamepadSettings.LookHCvar, "250", "how fast the look stick turns left and right when fully pushed, in degrees per second (0 to 1080)");
+        Add(GamepadSettings.LookVCvar, "150", "how fast the look stick looks up and down when fully pushed, in degrees per second (0 to 1080)");
+        Add(GamepadSettings.MoveZoneCvar, "0.15", "how far the movement stick can be from its middle before it counts, as a part of its whole way (0 to 0.9)");
+        Add(GamepadSettings.LookZoneCvar, "0.12", "how far the look stick can be from its middle before it counts, as a part of its whole way (0 to 0.9)");
+        Add(GamepadSettings.CurveCvar, "2", "response of the look stick: 1 turns in step with the stick, more is slower near the middle for finer aim (1 to 4)");
+        Add(GamepadSettings.InvertCvar, "0", "push the look stick up to look down");
+        Add(GamepadSettings.SwapCvar, "0", "move with the right stick and look with the left one");
+        Add(GamepadSettings.VibrationCvar, "0.5", "how strongly the gamepad shakes when you are hurt (0 is off, 1 is full)");
+        Add(BindHints.ModeCvar, "auto", "which key hints to show: auto (for the device used last), keyboard, gamepad or none");
     }
 
     /// <summary>
@@ -198,9 +220,15 @@ public static class ClientSettings
         c.Register("showfps", "0", save);
         c.Register("showping", "0", save);
         c.Register("showposition", "0", save);
+        // An engine cvar in DarkPlaces, so the shipped config only assigns it, which does not create one here.
+        c.Register("_cl_playermodel", "models/player/erebus.iqm", save);
         c.Register("cl_showfps", "0", save);
         c.Register("cl_showping", "0", save);
         c.Register("cl_showposition", "0", save);
+        c.Register("showtime", "0", save, "shows the time of day during a match (useful on screenshots)");
+        c.Register("showdate", "0", save, "shows the date during a match (useful on screenshots)");
+        c.Register("cl_showtime", "0", save, "shows the time of day during a match; the menus set showtime");
+        c.Register("cl_showdate", "0", save, "shows the date during a match; the menus set showdate");
 
         // ---- the drop-down console's look (DP cl_screen.c + console.c) ------------------------------------
         // Xonotic's xonotic-client.cfg assigns most of these, but bare (`scr_conalpha 1`), so with no content
@@ -242,6 +270,10 @@ public static class ClientSettings
         // perf-session pin (`--cvar`/console `set`) must never persist into config.cfg. A user who wants one
         // sticky can still `seta` it in the console (DP's allocated-cvar escape keeps it).
         c.Register("r_pvs_cull", "1");
+        c.Register("r_bsp_pvs_index", "1", CvarFlags.None,
+            "consolidate opaque world surfaces per material/megabatch and stream per-leaf PVS + frustum-culled front-to-back index buffers (0 = legacy 1024-unit cell grid; takes effect at next map load)");
+        c.Register("r_hud_cache", "-1", CvarFlags.None,
+            "cache unchanged 2D HUD panels/layers in a dirty-driven transparent SubViewport (-1 = auto: software GPUs only, 0 = off, 1 = force on)");
         // (§12.8 A/B) Godot-native occlusion culling — orthogonal to r_pvs_cull, OFF by default (PVS is the
         // shipping path). Eager idempotent register (matches WorldOcclusion's own) so it's a declared cvar.
         c.Register("r_occlusion_cull", "0");
@@ -272,12 +304,14 @@ public static class ClientSettings
         c.Register("cl_portal_update_interval", "1");
         c.Register("cl_portal_msaa", "1");
         c.Register("cl_portal_min_px", "0");
+        c.Register("cl_warpzone_fade", "1", CvarFlags.None,
+            "honor authored warpzone_fadestart/warpzone_fadeend distances on warpzone portals, fading distant windows out and skipping their SubViewport render pass once beyond fadeend (0 = always render at full opacity)");
         // (§12.5) Adaptive world-mesh cell size — scales the spatial split to map size to bound draw calls.
         // adaptive 0 = fixed r_world_cell_size (1024 = today). div ~= cells along the longest axis; min/max clamp.
         c.Register("r_world_cell_adaptive", "0");
         c.Register("r_world_cell_size", "1024");
         // (perf 2026-11-19) MapLoader.CoalesceSmallSurfaces. Applied at the next map load.
-        c.Register("r_world_cell_merge", "96", CvarFlags.None,
+        c.Register("r_world_cell_merge", "256", CvarFlags.None,
             "a world surface with fewer triangles than this inside one world cell is drawn as part of a larger cell instead, saving its draw call; 0 gives every material a surface in every cell it touches (takes effect at the next map load)");
         c.Register("r_world_cell_div", "8");
         c.Register("r_world_cell_min", "256");
@@ -487,6 +521,10 @@ public static class ClientSettings
         // the dialog's "Don't show this again" checkbox writes 0 and OK persists it — not a debug knob. Read
         // once by Shell on the plain-menu boot path; a --map/--host/--connect/--menu-screen boot never shows it.
         c.Register("cl_startup_disclaimer", "1", save);
+        Vortex.Vx.RegisterDefaults(c);
+        PlayerAccount.RegisterDefaults(c); // menu_account_server
+        c.Register("cl_menu_stage_quality", "2", save,
+            "the battle scene behind the menu: 0 still pictures (loads no map), 1 low, 2 medium, 3 high");
         // Paint weapon PICKUPS with their weapon's registry color (a two-tone base/icon duotone) and dropped
         // loot with the DROPPER's player colors (default ON). Port-only cosmetic: `set cl_weapon_item_colors 0`
         // restores the stock untinted item look. Read per frame by the ClientWorld item pass.
@@ -500,6 +538,16 @@ public static class ClientSettings
         // calls/frame and distant on-screen ones refresh at half rate; the local player is never culled and
         // the locomotion clock always runs (fresh pose on re-entry). `cl_pose_cull 0` restores full-rate.
         c.Register("cl_pose_cull", "1");
+        c.Register("cl_player_locomotion_blend", "0.11", CvarFlags.None,
+            "Seconds to blend player movement changes (0 to 0.3). Weapon actions keep their shorter transition.");
+        c.Register("cl_player_procedural_motion", "1", CvarFlags.None,
+            "Work out the steps and the body movement of players from how they move, with each boot planted on the ground under it. 0 plays the model's own walk, run and jump animations.");
+        c.Register("cl_ragdoll", "1", CvarFlags.Save,
+            "Dead players fall as jointed bodies that collide with the map (1), or play their death animation (0).");
+        c.Register("cl_ragdoll_max", "8", CvarFlags.Save,
+            "How many dead players may be falling at once. Whoever dies beyond that plays the death animation; bodies that lie still do not count.");
+        c.Register("cl_player_weapon_scale", "0.75", CvarFlags.None,
+            "Size of the weapons other players are seen holding (0.4 to 1.5). 1 is the size of the original models. Your own first-person weapon stays as it is.");
         // (perf 2026-11-19) The HUD's redraw cap - see HudManager.RedrawIntervalTicks.
         c.Register("hud_redraw_maxfps", "0", CvarFlags.None,
             "how often a HUD panel may be redrawn per second when the game renders faster than that: 0 follows the display's refresh rate, a negative value redraws every frame; the crosshair is never capped");
@@ -653,6 +701,12 @@ public static class ClientSettings
         // player has to see THROUGH to navigate, not an ornament. (r_water itself gates the reflective and
         // refractive water of dp_water shaders: game/client/WaterRenderer.cs.)
         c.Register("r_warpzone", "1");
+        // r_debug_frustum_probe: a diagnostic for Godot's "Condition \"!res\" is true" error from
+        // RenderingLightCuller::prepare_camera, which names no camera. While on, game/client/FrustumProbe.cs
+        // runs the same corner test against every current camera each frame and logs the ones that fail. Not
+        // saved, so it cannot be left on by accident.
+        c.Register("r_debug_frustum_probe", "0", CvarFlags.None,
+            "1 = log every camera whose view frustum Godot's light culler cannot use (the prepare_camera \"!res\" error), with its projection and viewport; 0 = off");
         // vid_restart_resetrenderer: does vid_restart also reset the renderer (reload the map)? DP recreates
         // the GL context on vid_restart, which re-uploads every texture, so gl_picmip and
         // gl_texturecompression really are applied by it there. Default 1 keeps that expectation; 0 leaves
@@ -722,6 +776,26 @@ public static class ClientSettings
             $"[video] vid_vsync {mode} → requested {vsync}, actual {DisplayServer.WindowGetVsyncMode()} ({meaning})");
     }
 
+    private static bool s_idle;
+
+    /// <summary>The game's window lost or got back the player's attention: <c>cl_maxidlefps</c> applies meanwhile.</summary>
+    public static void SetIdle(CvarService c, bool idle)
+    {
+        if (s_idle == idle) return;
+        s_idle = idle;
+        ApplyMaxFps(c);
+    }
+
+    private static bool s_menuScene;
+
+    /// <summary>The live scene behind the menu came up or went away: <c>cl_menu_maxfps</c> applies meanwhile.</summary>
+    public static void SetMenuScene(CvarService c, bool shown)
+    {
+        if (s_menuScene == shown) return;
+        s_menuScene = shown;
+        ApplyMaxFps(c);
+    }
+
     /// <summary>Apply <c>cl_maxfps</c> onto <see cref="Godot.Engine.MaxFps"/> (DP applies this live too).</summary>
     public static void ApplyMaxFps(CvarService c)
     {
@@ -746,10 +820,19 @@ public static class ClientSettings
         int appliedFps = chosen
             ? maxFps
             : System.Math.Max(144, (int)DisplayServer.ScreenGetRefreshRate());
+        // host.c: a lower cap while another window has the player's attention.
+        int idle = (int)c.GetFloat("cl_maxidlefps");
+        if (s_idle && idle > 0) appliedFps = appliedFps > 0 ? System.Math.Min(appliedFps, idle) : idle;
+        // Behind the menu "unlimited" only burns power: the scene has every effect on and nobody is
+        // aiming, so without a limit it keeps the graphics card at full load for as long as the menu is open.
+        int menu = (int)c.GetFloat("cl_menu_maxfps");
+        bool menuLimits = s_menuScene && menu > 0 && (appliedFps <= 0 || menu < appliedFps);
+        if (menuLimits) appliedFps = menu;
         Godot.Engine.MaxFps = appliedFps;
         VortexArena.Common.Diagnostics.Log.Info(
             $"[video] cl_maxfps {maxFps} -> Engine.MaxFps {appliedFps} "
             + $"({(chosen ? "your setting" : $"auto: nothing set a cap, using max(144, refresh)")}; "
+            + (menuLimits ? "limited by cl_menu_maxfps while the menu's scene is up; " : "")
             + $"refresh {DisplayServer.ScreenGetRefreshRate():0}Hz)");
     }
 
@@ -805,7 +888,7 @@ public static class ClientSettings
         c.Changed += name =>
         {
             if (string.Equals(name, "vid_vsync", StringComparison.Ordinal)) ApplyVsync(c);
-            else if (string.Equals(name, "cl_maxfps", StringComparison.Ordinal)) ApplyMaxFps(c);
+            else if (name is "cl_maxfps" or "cl_maxidlefps" or "cl_menu_maxfps") ApplyMaxFps(c);
             // The wobble A/B has to be togglable mid-match to be feel-testable at all (see ApplyEngineTiming).
             else if (string.Equals(name, "cl_engine_jitterfix", StringComparison.Ordinal)) ApplyEngineTiming(c);
         };
@@ -958,6 +1041,11 @@ public static class ClientSettings
             "Below native: 0 bilinear, 1 FSR 1 spatial, 2 FSR 2.2 temporal. FSR requires Forward+, otherwise bilinear.");
         // (§12.7) AboveNormal process priority by default — see ApplyVideo's priority block. 0 = stock priority.
         c.Register("sys_priority_boost", "1", save);
+        // Applied live by PictureSettings. DarkPlaces' own default is 1; 4 is what this game has always drawn with.
+        c.Register("cl_maxidlefps", "32", save, "frame rate limit while another window is in front, 0 for none");
+        c.Register("cl_menu_maxfps", "120", save, "frame rate limit while the menu's scene is up, 0 for none. cl_maxfps still applies");
+        c.Register("vid_samples", "4", save,
+            "anti-aliasing: how many samples each pixel of the world gets, 1 (off), 2, 4 or 8. Applies at once");
     }
 
     /// <summary>
@@ -1066,6 +1154,13 @@ public static class ClientSettings
         c.Register("snd_swapstereo", "0", save);
         c.Register("snd_spatialization_control", "0", save);
         c.Register("snd_mutewhenidle", "1", save);
+        // The menu's music (VxMusic). The index must exist: a missing one would read as 0, which means "playing".
+        c.Register("music_playlist_index", "-1", 0);
+        c.Register("music_playlist_list0", "", save);
+        c.Register("music_playlist_current0", "0", save);
+        c.Register("music_playlist_random0", "0", save);
+        c.Register("music_playlist_sampleposition0", "0", 0);
+        c.Register("menu_cdtrack", "rising-of-the-phoenix", save);
         // The rest of what DarkPlaces' mixer reads (snd_main.c defaults; Xonotic's own values where its
         // configuration sets an engine cvar by bare name, which a store that has not registered it yet drops).
         c.Register("snd_darkplaces", "1", save);   // 0 = the previous engine-node audio path (kept for one release)

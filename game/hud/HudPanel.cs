@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using System.Globalization;
 using Godot;
 using VortexArena.Game.Text;   // DpText — DarkPlaces-accurate text (font slots, baked outline, colour lift)
@@ -94,8 +96,16 @@ public abstract partial class HudPanel : Control
     // call — and ResolveVisible calls it every frame for every CanBeOff panel (~25 panels x fps ≈ 4.5k string
     // allocations/s at 180 fps, all immediately garbage). Built once, lazily (PanelId is set after ctor).
     private string? _showCvarName;
+    private int _showCvarVer = int.MinValue;
+    private int _showCvarCached;
     protected int ShowModeCvar()
-        => Mathf.RoundToInt(GlobalF(_showCvarName ??= "hud_panel_" + PanelId, 0f));
+    {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _showCvarVer)
+            return _showCvarCached;
+        _showCvarVer = ver;
+        return _showCvarCached = Mathf.RoundToInt(GlobalF(_showCvarName ??= "hud_panel_" + PanelId, 0f));
+    }
 
     /// <summary>
     /// QC per-panel show gate — does <c>hud_panel_&lt;id&gt;</c> (plus any multi-value show-mode) permit this panel
@@ -142,8 +152,35 @@ public abstract partial class HudPanel : Control
     public virtual string DefaultBgBorder => HudLayoutDefaults.For(PanelId).Border;
     public virtual string DefaultEnable => HudLayoutDefaults.For(PanelId).Enable;
 
+    /// <summary>Monotonic dirty counter bumped whenever any <see cref="HudPanel"/> or <see cref="HudDock"/>
+    /// schedules a redraw, so <see cref="Hud"/>'s cached HUD SubViewport re-renders only on frames whose HUD
+    /// contents actually changed.</summary>
+    internal static ulong HudDirtyVersion { get; private set; }
+
+    internal static void NotifyHudDirty() => HudDirtyVersion++;
+
+    internal SubViewport? CacheViewport;
+
+    internal static string? LastDirtyPanelName { get; private set; }
+
+    /// <summary>Schedule a canvas redraw and mark the shared HUD cache dirty (only when visible and hosted inside the cache).</summary>
+    public new void QueueRedraw()
+    {
+        base.QueueRedraw();
+        if (Visible && CacheViewport is { } vp && GodotObject.IsInstanceValid(vp))
+        {
+            HudDirtyVersion++;
+            LastDirtyPanelName = PanelId;
+            vp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+        }
+    }
+
     /// <summary>Whether contents change every frame (health/ammo/timer/crosshair/killfeed). Unchanged.</summary>
     public virtual bool IsDynamic => true;
+
+    /// <summary>True when this panel currently has pixels to draw (used by <see cref="Hud"/>'s cached HUD blit
+    /// to skip blitting transparent rectangles for self-blanking panels when they are empty).</summary>
+    public virtual bool HasVisibleContent => true;
 
     /// <summary>(R8) This panel renders with its OWN alpha (e.g. the crosshair's <c>crosshair_alpha</c>) rather
     /// than the scoreboard panel-fade, so the manager must NOT stop re-recording it when the scoreboard is up.
@@ -213,6 +250,9 @@ public abstract partial class HudPanel : Control
     /// <summary>Post-fade foreground alpha for this frame (<c>Cfg.FgAlpha × hud_fade × panel_fade</c>).</summary>
     protected float LiveFgAlpha { get; private set; } = 0.9f;
 
+    internal float LastBgAlpha => LiveBgAlpha;
+    internal float LastFgAlpha => LiveFgAlpha;
+
     /// <summary>The panel's screen rectangle in absolute pixels. Mirrors QC <c>panel_pos</c>/<c>panel_size</c>.</summary>
     public Rect2 PanelRect { get; private set; }
 
@@ -220,11 +260,19 @@ public abstract partial class HudPanel : Control
     protected Vector2 Size2 => Cfg.SizePx;
 
     private bool _configDirty = true;
+
+    /// <summary>Goes up with every change of a <c>hud_*</c> cvar, for panels that keep what they worked out from them.</summary>
+    protected int ConfigVersion { get; private set; }
+
     private Vector2 _lastViewport = new(-1, -1);
     private bool _subscribed;
 
     public override void _EnterTree()
     {
+        // All HudPanel per-frame updates run via DriveFrame(delta) from HudManager / EngineOverlay — remove
+        // every panel from Godot's C++ SceneTree process group (~25 fewer native->managed callbacks/frame).
+        SetProcess(false);
+
         // A HUD panel NEVER eats mouse input (QC hud_cursormode is off outside configure mode). This has to live
         // on the base, not on whoever adds the panel: a panel is laid out in viewport coordinates and the
         // screen-global ones (FpsPanel) are sized to the WHOLE viewport, so a panel left at Godot's default
@@ -256,7 +304,10 @@ public abstract partial class HudPanel : Control
         // `_hud_configure` doesn't share the hud_ prefix but flips the configure-mode resolve overrides
         // (forced bg / min-alpha / disabled grey-out), so it must dirty the snapshot too.
         if (name.StartsWith("hud_", System.StringComparison.Ordinal) || name == "_hud_configure")
+        {
             _configDirty = true;
+            ConfigVersion++;
+        }
     }
 
     /// <summary>QC <c>autocvar__hud_configure</c> — the HUD configure-mode editor is active. Only editor-mode
@@ -378,8 +429,38 @@ public abstract partial class HudPanel : Control
     //  Live cvar accessors (MenuState.Cvars — same store the console + menu dialogs write)
     // -------------------------------------------------------------------------------------------------
 
+    // Per-panel cached cvar names & ChangeVersion-keyed float/string caches: avoids allocating
+    // $"hud_panel_{PanelId}_{suffix}" twice per CvarF call across every panel's NeedsRedraw/DrawPanel.
+    private System.Collections.Generic.Dictionary<string, string>? _cvarNames;
+    private System.Collections.Generic.Dictionary<string, (int Ver, float Val, float Fallback)>? _cvarFloats;
+    private System.Collections.Generic.Dictionary<string, (int Ver, string Val)>? _cvarStrs;
+
+    private string PanelCvarName(string suffix)
+    {
+        _cvarNames ??= new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.Ordinal);
+        if (!_cvarNames.TryGetValue(suffix, out string? full))
+        {
+            full = $"hud_panel_{PanelId}_{suffix}";
+            _cvarNames[suffix] = full;
+        }
+        return full;
+    }
+
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a raw string ("" when unset).</summary>
-    protected string CvarStr(string suffix) => MenuState.Cvars.GetString($"hud_panel_{PanelId}_{suffix}");
+    protected string CvarStr(string suffix)
+    {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0)
+        {
+            _cvarStrs ??= new System.Collections.Generic.Dictionary<string, (int, string)>(System.StringComparer.Ordinal);
+            if (_cvarStrs.TryGetValue(suffix, out var entry) && entry.Ver == ver)
+                return entry.Val;
+            string v = MenuState.Cvars.GetString(PanelCvarName(suffix));
+            _cvarStrs[suffix] = (ver, v);
+            return v;
+        }
+        return MenuState.Cvars.GetString(PanelCvarName(suffix));
+    }
 
     /// <summary>
     /// The mode of a DP-style <c>show*</c> visibility toggle: the menu-bound alias (<c>showfps</c>) when set,
@@ -412,8 +493,21 @@ public abstract partial class HudPanel : Control
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a float (unset → <paramref name="fallback"/>).</summary>
     protected float CvarF(string suffix, float fallback)
     {
-        string s = MenuState.Cvars.GetString($"hud_panel_{PanelId}_{suffix}");
-        return string.IsNullOrWhiteSpace(s) ? fallback : MenuState.Cvars.GetFloat($"hud_panel_{PanelId}_{suffix}");
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0)
+        {
+            _cvarFloats ??= new System.Collections.Generic.Dictionary<string, (int, float, float)>(System.StringComparer.Ordinal);
+            if (_cvarFloats.TryGetValue(suffix, out var entry) && entry.Ver == ver && entry.Fallback == fallback)
+                return entry.Val;
+            string name = PanelCvarName(suffix);
+            string s = MenuState.Cvars.GetString(name);
+            float val = string.IsNullOrWhiteSpace(s) ? fallback : MenuState.Cvars.GetFloat(name);
+            _cvarFloats[suffix] = (ver, val, fallback);
+            return val;
+        }
+        string rawName = PanelCvarName(suffix);
+        string raw = MenuState.Cvars.GetString(rawName);
+        return string.IsNullOrWhiteSpace(raw) ? fallback : MenuState.Cvars.GetFloat(rawName);
     }
 
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a bool (non-zero).</summary>
@@ -484,6 +578,54 @@ public abstract partial class HudPanel : Control
     /// <summary>Guards the configure-mode pre-pass against a double frame paint (see <see cref="_Draw"/>).</summary>
     private bool _configureBgDrawn;
 
+    private readonly record struct DeferredTextCmd(int Font, Vector2 Pos, string Text, Color Color, int Size, Vector2 PanelPos);
+    private List<DeferredTextCmd>? _deferredTexts;
+    private DeferredTextCanvas? _textOverlay;
+    private bool _deferTextEnabled;
+    private bool _deferringText;
+    private bool _hadDeferredText;
+
+    private sealed partial class DeferredTextCanvas : Control
+    {
+        private readonly HudPanel _owner;
+
+        public DeferredTextCanvas(HudPanel owner)
+        {
+            _owner = owner;
+            Name = "TextOverlay";
+            MouseFilter = MouseFilterEnum.Ignore;
+            ZIndex = 1;
+            ZAsRelative = true;
+            SetProcess(false);
+        }
+
+        public override void _Draw() => _owner.FlushDeferredTexts(this);
+    }
+
+    /// <summary>Attach a lightweight sibling-Z text child (<c>ZIndex = 1</c> within the parent <c>Hud</c>
+    /// <see cref="CanvasLayer"/>) so all non-overlay panels batch their <see cref="HudIconAtlas"/> backgrounds,
+    /// bars, and icons at <c>ZIndex = 0</c> into one 2D draw call and all <see cref="DpText"/> glyphs at
+    /// <c>ZIndex = 1</c> into a second 2D draw call instead of ping-ponging textures per panel.</summary>
+    internal void EnableDeferredTextLayer()
+    {
+        if (_deferTextEnabled) return;
+        _deferTextEnabled = true;
+        _deferredTexts ??= new List<DeferredTextCmd>(16);
+        _textOverlay = new DeferredTextCanvas(this);
+        AddChild(_textOverlay);
+    }
+
+    private void FlushDeferredTexts(CanvasItem target)
+    {
+        if (_deferredTexts is not { Count: > 0 } list)
+            return;
+        for (int i = 0; i < list.Count; i++)
+        {
+            DeferredTextCmd cmd = list[i];
+            DpText.Draw(target, cmd.Font, cmd.Pos, cmd.Text, cmd.Size, cmd.Color, cmd.PanelPos);
+        }
+    }
+
     public override void _Draw()
     {
         // HUD configure-mode pre-pass: in the editor EVERY MAIN panel must show its frame (Base forces a
@@ -501,9 +643,27 @@ public abstract partial class HudPanel : Control
         // draw_beginBoldFont() and draw_endBoldFont() (BoldPanel). Reset afterwards so a panel that
         // returned early from a bold scope cannot leave the next one bold.
         DrawFont = BoldPanel ? DpText.HudBold : DefaultFont;
-        DrawPanel();
-        DrawFont = DpText.Hud;
-        _configureBgDrawn = false;
+        _deferringText = _deferTextEnabled && !IsConfiguring && CacheViewport is null && _textOverlay is not null;
+        _deferredTexts?.Clear();
+        try
+        {
+            DrawPanel();
+        }
+        finally
+        {
+            _deferringText = false;
+            DrawFont = DpText.Hud;
+            _configureBgDrawn = false;
+            if (_textOverlay is not null && GodotObject.IsInstanceValid(_textOverlay))
+            {
+                bool hasNow = _deferredTexts is { Count: > 0 };
+                if (hasNow || _hadDeferredText)
+                {
+                    _hadDeferredText = hasNow;
+                    _textOverlay.QueueRedraw();
+                }
+            }
+        }
     }
 
     /// <summary>Draw the panel contents in panel-local space (origin = top-left). Successor to each QC
@@ -524,6 +684,16 @@ public abstract partial class HudPanel : Control
         DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), LiveBgAlpha, null, target);
     }
 
+    /// <summary>Paint the panel chrome scaled by an extra per-panel alpha factor (e.g. NotifyPanel's
+    /// scoreboard-overlap dimming in <c>notify.qc:79</c>). Respects the configure-mode pre-pass guard.</summary>
+    protected void DrawBackgroundScaled(float alphaScale, CanvasItem? target = null)
+    {
+        if (_configureBgDrawn) return;
+        float a = LiveBgAlpha * Mathf.Clamp(alphaScale, 0f, 1f);
+        if (a <= 0f) return;
+        DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), a, null, target);
+    }
+
     /// <summary>Paint the skin 9-slice border frame (QC <c>HUD_Panel_DrawBg</c>) around an explicit panel-local
     /// <paramref name="panelRect"/> at <paramref name="bgAlpha"/>. The full-panel <see cref="DrawBackground()"/>
     /// passes <c>(0,0,Size2)</c>; the weapons panel passes the shrunk owned-weapon grid rect so the frame
@@ -533,9 +703,9 @@ public abstract partial class HudPanel : Control
     /// <summary>As <see cref="DrawBackgroundRect(Rect2,float)"/>, but with an explicit frame colour — QC's
     /// <c>panel_bg_color</c> override (the scoreboard reassigns it to the TEAM colour around each team's table,
     /// scoreboard.qc:2688-2693, and restores it afterwards). Null keeps the resolved <c>Cfg.BgColor</c>.</summary>
-    protected void DrawBackgroundRect(Rect2 panelRect, float bgAlpha, Color? colorOverride, CanvasItem? target = null)
+    protected void DrawBackgroundRect(Rect2 panelRect, float bgAlpha, Color? colorOverride, CanvasItem? target = null, string? background = null)
     {
-        string bg = Cfg.Bg;
+        string bg = background ?? Cfg.Bg;
         if (string.IsNullOrEmpty(bg) || bg == "0") return; // luma: no frame for this panel
         Color src = colorOverride ?? Cfg.BgColor;
         var col = new Color(src.R, src.G, src.B);
@@ -548,25 +718,29 @@ public abstract partial class HudPanel : Control
                               panelRect.Size.X + 2f * t, panelRect.Size.Y + 2f * t);
         CanvasItem canvas = target ?? this;
         if (!HudSkin.DrawBorderPicture(canvas, outer, bg, col, bgAlpha, t * borderMultiplier))
-            canvas.DrawRect(panelRect, new Color(col.R, col.G, col.B, bgAlpha * 0.7f));
+            HudIconAtlas.DrawSolidRect(canvas, panelRect, new Color(col.R, col.G, col.B, bgAlpha * 0.7f));
     }
 
     /// <summary>Paint a flat translucent fill over an arbitrary local rect (inner sub-region backing — the
     /// legacy behavior, NOT the skin frame). Tracks the live bg alpha.</summary>
     protected void DrawBackground(Rect2 local)
-        => DrawRect(local, new Color(0.10f, 0.10f, 0.12f, 0.45f * Mathf.Clamp(LiveBgAlpha / 0.45f, 0f, 1f)));
+        => HudIconAtlas.DrawSolidRect(this, local, new Color(0.10f, 0.10f, 0.12f, 0.45f * Mathf.Clamp(LiveBgAlpha / 0.45f, 0f, 1f)));
 
     /// <summary>Draw a skin/art pic by bare VFS name (skin → default fall-through). Returns false on miss.</summary>
     protected bool DrawSkinPic(string bareName, Rect2 local, Color modulate)
-        => DrawSkinPicFirst(local, modulate,
-            $"gfx/hud/{HudSkin.SkinName}/{bareName}", $"gfx/hud/default/{bareName}");
+    {
+        Texture2D? tex = HudSkin.ResolveSkinPicTex(bareName);
+        if (tex is null) return false;
+        HudIconAtlas.DrawPic(this, tex, local, modulate);
+        return true;
+    }
 
     /// <summary>Draw the first art pic in <paramref name="candidates"/> that resolves. Returns false on miss.</summary>
     protected bool DrawSkinPicFirst(Rect2 local, Color modulate, params string?[] candidates)
     {
         Texture2D? tex = TextureCache.GetFirst(candidates);
         if (tex is null) return false;
-        DrawTextureRect(tex, local, false, modulate);
+        HudIconAtlas.DrawPic(this, tex, local, modulate);
         return true;
     }
 
@@ -599,15 +773,10 @@ public abstract partial class HudPanel : Control
         if (baralign == 3) { if (lengthRatio < -1f) lengthRatio = -1f; }
         else if (lengthRatio < 0f) return;
 
-        // The skin art name (vertical gets the _vertical suffix, matching QC's strcat).
-        string skinArt = vertical ? art + "_vertical" : art;
         var tint = new Color(color.R, color.G, color.B, Mathf.Clamp(alpha, 0f, 1f));
 
-        // Resolve the skin art once (skin → default → bare default), so the 3-slice cap split can blit
-        // sub-regions of the *same* texture (QC's drawsubpic). Null → flat-rect fallback.
-        Texture2D? tex = TextureCache.GetFirst(
-            $"gfx/hud/{HudSkin.SkinName}/{skinArt}", $"gfx/hud/default/{skinArt}",
-            vertical ? "gfx/hud/default/progressbar_vertical" : "gfx/hud/default/progressbar");
+        // Resolve the skin art via the skin-keyed cache (zero per-frame string interpolation).
+        Texture2D? tex = HudSkin.ResolveProgressBarTex(art, vertical);
 
         if (vertical)
         {
@@ -626,7 +795,7 @@ public abstract partial class HudPanel : Control
             h *= lengthRatio;
             if (h <= 0f) return;
 
-            if (tex is null) { DrawRect(new Rect2(origin.X, oy, size.X, h), tint); return; }
+            if (tex is null) { HudIconAtlas.DrawSolidRect(this, new Rect2(origin.X, oy, size.X, h), tint); return; }
             // QC vertical 3-slice (hud.qc:315-329): cap UVs are y[0,.25]/[.25,.75]/[.75,1].
             if (h <= size.X * 2f)
             {
@@ -661,7 +830,7 @@ public abstract partial class HudPanel : Control
             w *= lengthRatio;
             if (w <= 0f) return;
 
-            if (tex is null) { DrawRect(new Rect2(ox, origin.Y, w, size.Y), tint); return; }
+            if (tex is null) { HudIconAtlas.DrawSolidRect(this, new Rect2(ox, origin.Y, w, size.Y), tint); return; }
             // QC horizontal 3-slice (hud.qc:351-365): cap UVs are x[0,.25]/[.25,.75]/[.75,1].
             if (w <= size.Y * 2f)
             {
@@ -686,11 +855,7 @@ public abstract partial class HudPanel : Control
     /// the texture's pixel rect. Used by the 3-slice progress-bar cap render.</summary>
     private void Blit3(Texture2D tex, Color tint, Rect2 dst, Rect2 srcUv)
     {
-        if (dst.Size.X <= 0f || dst.Size.Y <= 0f) return;
-        Vector2 ts = tex.GetSize();
-        var srcPx = new Rect2(srcUv.Position.X * ts.X, srcUv.Position.Y * ts.Y,
-                              srcUv.Size.X * ts.X, srcUv.Size.Y * ts.Y);
-        DrawTextureRectRegion(tex, dst, srcPx, tint);
+        HudIconAtlas.DrawSubPic(this, tex, dst, srcUv, tint);
     }
 
     /// <summary>Draw a horizontal, left-aligned progress bar (QC <c>HUD_Panel_DrawProgressBar</c>, baralign 0).
@@ -700,9 +865,14 @@ public abstract partial class HudPanel : Control
     protected void DrawBar(Rect2 area, float fraction, Color fill)
     {
         fraction = Mathf.Clamp(fraction, 0f, 1f);
-        DrawRect(area, new Color(0f, 0f, 0f, 0.35f));
+        HudIconAtlas.DrawSolidRect(this, area, new Color(0f, 0f, 0f, 0.35f));
         DrawProgressBar(area, "progressbar", fraction, vertical: false, baralign: 0, fill, fill.A);
-        DrawRect(area, new Color(1f, 1f, 1f, 0.15f), filled: false, width: 1f);
+        var edge = new Color(1f, 1f, 1f, 0.15f);
+        float x = area.Position.X, y = area.Position.Y, w = area.Size.X, h = area.Size.Y;
+        HudIconAtlas.DrawSolidRect(this, new Rect2(x, y, w, 1f), edge);
+        HudIconAtlas.DrawSolidRect(this, new Rect2(x, y + h - 1f, w, 1f), edge);
+        HudIconAtlas.DrawSolidRect(this, new Rect2(x, y + 1f, 1f, MathF.Max(0f, h - 2f)), edge);
+        HudIconAtlas.DrawSolidRect(this, new Rect2(x + w - 1f, y + 1f, 1f, MathF.Max(0f, h - 2f)), edge);
     }
 
     // ---- text (QC drawstring / stringwidth with drawfont = hud_font, or hud_bigfont between
@@ -737,10 +907,34 @@ public abstract partial class HudPanel : Control
     /// pixels (QC's drawstring size times the pixels per virtual unit), the glyphs carry Xonotic's baked
     /// outline, the colour gets r_textcontrast / r_textbrightness, and there is no drop shadow unless the
     /// player sets r_textshadow.</summary>
+    /// <summary>Draw left-aligned text in an explicit <see cref="DpText"/> font slot, routing through this
+    /// panel's deferred <c>ZIndex = 1</c> text layer when active so all HUD panels batch icons/bars and text
+    /// separately. Returns the measured advance width.</summary>
+    private void EnqueueOrDrawText(int font, Vector2 pos, string text, Color color, int size)
+    {
+        if (_deferringText && _deferredTexts is not null)
+        {
+            _deferredTexts.Add(new DeferredTextCmd(font, pos, text, color, size, PanelRect.Position));
+            return;
+        }
+        DpText.Draw(this, font, pos, text, size, color, PanelRect.Position);
+    }
+
+    protected float DrawTextSlot(int font, Vector2 pos, string text, Color color, int size = FontSize)
+    {
+        if (string.IsNullOrEmpty(text)) return 0f;
+        if (_deferringText && _deferredTexts is not null)
+        {
+            _deferredTexts.Add(new DeferredTextCmd(font, pos, text, color, size, PanelRect.Position));
+            return DpText.Measure(font, text, size);
+        }
+        return DpText.Draw(this, font, pos, text, size, color, PanelRect.Position);
+    }
+
     protected void DrawText(Vector2 pos, string text, Color color, int size = FontSize)
     {
         if (string.IsNullOrEmpty(text)) return;
-        DpText.Draw(this, DrawFont, pos, text, size, color, PanelRect.Position);
+        EnqueueOrDrawText(DrawFont, pos, text, color, size);
     }
 
     /// <summary>Draw text horizontally centered within <paramref name="width"/> (QC align 0.5).</summary>
@@ -748,7 +942,7 @@ public abstract partial class HudPanel : Control
     {
         if (string.IsNullOrEmpty(text)) return;
         float w = DpText.Measure(DrawFont, text, size);
-        DpText.Draw(this, DrawFont, new Vector2(pos.X + (width - w) * 0.5f, pos.Y), text, size, color, PanelRect.Position);
+        EnqueueOrDrawText(DrawFont, new Vector2(pos.X + (width - w) * 0.5f, pos.Y), text, color, size);
     }
 
     /// <summary>Draw text right-aligned to end at <paramref name="rightX"/> (panel-local).</summary>
@@ -756,7 +950,7 @@ public abstract partial class HudPanel : Control
     {
         if (string.IsNullOrEmpty(text)) return;
         float w = DpText.Measure(DrawFont, text, size);
-        DpText.Draw(this, DrawFont, new Vector2(rightX - w, topY), text, size, color, PanelRect.Position);
+        EnqueueOrDrawText(DrawFont, new Vector2(rightX - w, topY), text, color, size);
     }
 
     /// <summary>Measure a string's pixel width at the given cell size (QC <c>stringwidth</c>) in the current

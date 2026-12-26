@@ -298,16 +298,9 @@ public sealed partial class GodotLegacyPresentation
                     LegacyPerfLog.Event("warm texture " + name, began);
                     return true;
                 }), (Run: run, Assets: loader.Assets)).Value;
-            _ = run.Materials.GetOrAdd(material, static (name, assets) => new Lazy<bool>(() =>
-            {
-                long began = LegacyPerfLog.Stamp();
-                long before = GC.GetAllocatedBytesForCurrentThread();
-                try { assets.ResolveModelMaterial(name); }
-                catch (Exception e) when (e is not OutOfMemoryException) { return false; }
-                finally { Interlocked.Add(ref s_allocated[2], GC.GetAllocatedBytesForCurrentThread() - before); }
-                LegacyPerfLog.Event("warm material " + name, began);
-                return true;
-            }), loader.Assets).Value;
+            // Godot Material/Shader construction stays on the main thread (CreateModelNode in PrebuildReady /
+            // CollectDeferredModels): concurrent BaseMaterial3D / ShaderMaterial instantiation across precache
+            // workers races on Godot 4.6's MaterialStorage / dirty_materials state under thread_model=2.
         }
     }
 

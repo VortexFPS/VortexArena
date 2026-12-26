@@ -65,20 +65,38 @@ public static class RimLight
         cache = new RimCache { Color = rim, Power = power, Valid = true };
     }
 
+    private static int s_rimCvarVer = int.MinValue;
+    private static bool s_cvEnabled, s_cvPowerup, s_cvTeams;
+    private static float s_cvPower = 2.5f, s_cvStrength = 0.6f;
+
+    private static void RefreshCvars()
+    {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == s_rimCvarVer)
+            return;
+        s_rimCvarVer = ver;
+        s_cvPower = MathF.Max(0.5f, Cvar("cl_rimlight_power", 2.5f));
+        s_cvEnabled = Cvar("cl_rimlight", 0f) != 0f;
+        s_cvStrength = MathF.Max(0f, Cvar("cl_rimlight_strength", 0.6f));
+        s_cvPowerup = Cvar("cl_rimlight_powerup", 1f) != 0f;
+        s_cvTeams = Cvar("cl_rimlight_teams", 1f) != 0f;
+    }
+
     /// <summary>The rim colour for this entity's state; black when the feature is off or nothing applies.</summary>
     private static Color Resolve(int colormap, bool hasPowerup, float now, out float power)
     {
-        power = MathF.Max(0.5f, Cvar("cl_rimlight_power", 2.5f));
-        if (Cvar("cl_rimlight", 0f) == 0f)
+        RefreshCvars();
+        power = s_cvPower;
+        if (!s_cvEnabled)
             return ModelTint.Black;
 
-        float strength = MathF.Max(0f, Cvar("cl_rimlight_strength", 0.6f));
+        float strength = s_cvStrength;
         if (strength <= 0f)
             return ModelTint.Black;
 
         // A powerup carrier outranks the team rim: it is the more urgent fact, and stacking the two would
         // just produce a muddy colour that says neither.
-        if (hasPowerup && Cvar("cl_rimlight_powerup", 1f) != 0f)
+        if (hasPowerup && s_cvPowerup)
         {
             // Pulse so it reads as "carrying something" rather than "is a different team".
             float pulse = 0.65f + 0.35f * MathF.Sin(now * 6f);
@@ -86,7 +104,7 @@ public static class RimLight
             return new Color(s, s * 0.85f, s * 0.25f);   // warm gold
         }
 
-        if (Cvar("cl_rimlight_teams", 1f) != 0f)
+        if (s_cvTeams)
         {
             Color team = ModelTint.TeamColor(colormap, out bool hasTeam);
             if (hasTeam)

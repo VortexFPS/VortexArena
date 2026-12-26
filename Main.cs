@@ -31,16 +31,21 @@ public partial class Main : Node
         // console — the verbosity gate is the `developer` cvar (set developer 1 → trace, 2 → debug). Wired
         // first so even boot-time logging lands. Faults (Fatal/Severe) go through GD.PushError so they also
         // register in the editor's Debugger → Errors dock; the rest render with GD.PrintRich, colour-tinted by
-        // level (and any Quake `^` colour codes translated to BBCode) via Log.ToBBCode. Single Godot process =
+        // level (and any Quake `^` colour codes translated to BBCode) via Log.ToBBCode. An exported game has no
+        // Output panel, and its terminal or log file shows the escaped `[lb]` as it is, so it prints plain text.
+        // Single Godot process =
         // single tag; "client" (a listen server shares this process — a future dedicated server would set
         // "server").
         Log.Program = "client";
-        Log.Sink = static (level, line) =>
+        bool outputPanel = OS.HasFeature("editor");
+        Log.Sink = (level, line) =>
         {
             if (level is LogLevel.Fatal or LogLevel.Severe)
                 GD.PushError(Log.StripColors(line));       // real fault → Errors dock + stderr/Output
-            else
+            else if (outputPanel)
                 GD.PrintRich(Log.ToBBCode(level, line));   // colour-tinted, leveled output in the Output panel
+            else
+                GD.Print(Log.StripColors(line));
         };
 
         // Build the weapon/item/mutator/gametype catalogs by scanning the loaded assemblies
@@ -56,6 +61,12 @@ public partial class Main : Node
         // graph + hitch logging are gated by cl_frameprofiler (debug-default-on). Added early so it spans boot.
         AddChild(new VortexArena.Game.Client.FrameProfiler { Name = "FrameProfiler" });
 
+        // Always-on: when Godot logs its light-culler "prepare_camera" error (a camera frustum it cannot
+        // compute corners for), list every camera on the next frame. Session-wide so native matches, legacy
+        // sessions and the menu are all covered. Nothing renders headless, so it is not added there.
+        if (DisplayServer.GetName() != "headless")
+            AddChild(new VortexArena.Game.Client.LightCullerErrorWatch { Name = "LightCullerErrorWatch" });
+
         // Boot banner through the new facade (a live end-to-end exercise of it): the summary at LOG_INFO
         // (always shown), the per-registry dump at LOG_TRACE — uncluttered at `developer 0`, and visible the
         // moment you `set developer 1`. Run with `developer 2` to also get DEBUG + source locations.
@@ -69,6 +80,8 @@ public partial class Main : Node
             Log.Trace($"  weapon[{w.RegistryId}] {w.RegistryName} — {w.DisplayName}");
 
         string[] args = OS.GetCmdlineArgs();
+        _traceLifecycle = Array.IndexOf(args, "--trace-lifecycle") >= 0;
+        if (_traceLifecycle) TraceLifetime($"boot pid={System.Environment.ProcessId} display={DisplayServer.GetName()}");
 
         // `--bake-sdf <map.bsp> [-o out.psdf]` (planning/particles-dual-system.md §A.7): the headless SDF
         // compiler-side baker — reuses the §A.3 generator verbatim (zero drift vs the load-time output), writes
@@ -76,7 +89,7 @@ public partial class Main : Node
         if (Array.IndexOf(args, VortexArena.Engine.Particles.SdfBakeCli.Flag) >= 0)
         {
             int code = VortexArena.Engine.Particles.SdfBakeCli.Run(args);
-            GetTree().Quit(code);
+            Quit(GetTree(), code);
             return;
         }
 
@@ -114,6 +127,30 @@ public partial class Main : Node
             int mdl = Array.IndexOf(args, "--model");
             if (mdl >= 0 && mdl + 1 < args.Length)
                 shell.BootModel = args[mdl + 1];
+            // `--anim-lab <routine>` [+ `--anim-lab-csv <file>`]: run that model through a scripted movement routine
+            // (PlayerMotionScript.Names) and quit. Add Godot's own `--write-movie out.avi --fixed-fps 60` to film it.
+            int lab = Array.IndexOf(args, "--anim-lab"), labCsv = Array.IndexOf(args, "--anim-lab-csv");
+            if (lab >= 0)
+                shell.BootAnimLab = lab + 1 < args.Length && !args[lab + 1].StartsWith("--") ? args[lab + 1] : "run";
+            if (labCsv >= 0 && labCsv + 1 < args.Length)
+                shell.AnimLabCsv = args[labCsv + 1];
+            shell.CheckModels = Array.IndexOf(args, "--check-models") >= 0;
+            // `--menu-stage [shot]`: the frozen battle scene planned for behind the main menu (prototype). Extra
+            // flags: `--menu-stage-capture <dir>` saves every shot and quits, `--menu-stage-def <file>` reads the
+            // scene description from disk instead of the gamedir.
+            int mst = Array.IndexOf(args, "--menu-stage");
+            if (mst >= 0)
+            {
+                shell.BootMenuStage = mst + 1 < args.Length && !args[mst + 1].StartsWith("--") ? args[mst + 1] : "home";
+                int msc = Array.IndexOf(args, "--menu-stage-capture"), msd = Array.IndexOf(args, "--menu-stage-def");
+                if (msc >= 0 && msc + 1 < args.Length) shell.MenuStageCaptureDir = args[msc + 1];
+                if (msd >= 0 && msd + 1 < args.Length) shell.MenuStageDefFile = args[msd + 1];
+            }
+            // `--playdemo <path>` boots straight into a demo replay (a ReplayMode listen server + free-fly
+            // observer), bypassing the menu — the .xgd path is an OS path or a user://[demos/] relative name.
+            int pd = Array.IndexOf(args, "--playdemo");
+            if (pd >= 0 && pd + 1 < args.Length)
+                shell.PlayDemoPath = args[pd + 1];
             int gt = Array.IndexOf(args, "--gametype");
             if (gt >= 0 && gt + 1 < args.Length)
                 shell.BootGametype = args[gt + 1];
@@ -141,7 +178,11 @@ public partial class Main : Node
             if (ob >= 0 && ob + 1 < args.Length)
             {
                 int la = Array.IndexOf(args, "--look-at");
-                ObserverCamera.Configure(args[ob + 1], la >= 0 && la + 1 < args.Length ? args[la + 1] : null);
+                if (ObserverCamera.Configure(args[ob + 1], la >= 0 && la + 1 < args.Length ? args[la + 1] : null))
+                {
+                    int loop = Array.IndexOf(args, "--observe-loop");
+                    if (loop >= 0) ObserverCamera.SetLoop(loop + 1 < args.Length ? args[loop + 1] : "");
+                }
             }
 
             // Networked boot paths (CI/dev): join a server, or host a listen server + self-connect.
@@ -273,6 +314,7 @@ public partial class Main : Node
             AddChild(bench);
             GetTree().CreateTimer(quitSecs).Timeout += () =>
             {
+                TraceLifetime("timed quit requested");
                 bench.Report();
                 GetTree().Quit();
             };
@@ -289,14 +331,38 @@ public partial class Main : Node
         RegisterShutdownSignals();
     }
 
-    // Kept alive for the process lifetime — a collected PosixSignalRegistration removes its handler.
+    // Write opt-in diagnostics through the process stream. A signal handler must
+    // be able to record the last event even when the engine has stopped logging.
+    private static bool _traceLifecycle;
+    internal static void TraceLifetime(string message)
+    {
+        if (_traceLifecycle)
+            Console.Error.WriteLine($"[lifetime] {DateTime.UtcNow:O} {message}");
+    }
+
+    public override void _Notification(int what)
+    {
+        if (!_traceLifecycle) return;
+        switch ((long)what)
+        {
+            case NotificationWMCloseRequest: TraceLifetime("window close request"); break;
+            case NotificationApplicationFocusIn: TraceLifetime("application focus gained"); break;
+            case NotificationApplicationFocusOut: TraceLifetime("application focus lost"); break;
+            case NotificationWMGoBackRequest: TraceLifetime("back request"); break;
+        }
+    }
+
+    // Keep registrations with the scene. A process can still receive SIGTERM
+    // while the renderer drains, after the native Main node has been freed.
     private PosixSignalRegistration? _sigTerm, _sigInt;
     private int _shuttingDown; // 0/1 latch so a repeated signal (impatient Ctrl+C) doesn't re-enter the quit
 
     private void RegisterShutdownSignals()
     {
+        System.Threading.Interlocked.Exchange(ref _shuttingDown, 0);
         void Handle(PosixSignalContext ctx)
         {
+            if (_traceLifecycle) TraceLifetime($"received {ctx.Signal}");
             // ESCALATION PATH: only the FIRST signal is cancelled+handled gracefully. A second one is left
             // uncancelled so the runtime terminates the process itself. Cancelling unconditionally meant that
             // once the latch was set — including when the graceful quit could not run, e.g. the main loop
@@ -305,27 +371,121 @@ public partial class Main : Node
             // until TimeoutStopSec expired, and Ctrl+C forever, leaving only kill -9.
             if (System.Threading.Interlocked.Exchange(ref _shuttingDown, 1) != 0)
             {
-                GD.Print($"[Main] received {ctx.Signal} again; letting the runtime terminate.");
+                // The engine may already be tearing down its logging singleton.
                 return; // ctx.Cancel stays false → the OS default action runs
             }
+            if (!GodotObject.IsInstanceValid(this))
+                return; // Main is already disposed during teardown; let the OS terminate cleanly.
             ctx.Cancel = true; // first signal: quit gracefully below
             GD.Print($"[Main] received {ctx.Signal}; shutting down gracefully (signal again to force).");
-            Callable.From(GracefulQuit).CallDeferred();
+            try
+            {
+                Callable.From(GracefulQuit).CallDeferred();
+            }
+            catch (ObjectDisposedException)
+            {
+                ctx.Cancel = false;
+            }
         }
 
         try { _sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Handle); } catch { /* unsupported on this OS */ }
         try { _sigInt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Handle); } catch { /* unsupported on this OS */ }
     }
 
+    public override void _ExitTree()
+    {
+        TraceLifetime("main exiting tree");
+        System.Threading.Interlocked.Exchange(ref _shuttingDown, 1);
+        _sigTerm?.Dispose();
+        _sigTerm = null;
+        _sigInt?.Dispose();
+        _sigInt = null;
+        TraceLifetime("shutdown handlers released");
+
+        // Stop background menu-scene preparation and asset producers before shutting down decoders and flushing DDS writes.
+        VortexArena.Game.Menu.Stage.MenuStage.BeginShutdown();
+        VortexArena.Game.Client.BackgroundAssetStreamer.BeginShutdown();
+        // Native and legacy playback share a separate Vorbis worker across matches.
+        if (VortexArena.Game.Audio.DpSampleBank.EngineDecodes.StopAndJoin())
+            GD.Print("[Audio] joined Vorbis decoder");
+        VortexArena.Game.Loaders.AssetSystem.FlushPendingDdsSaves();
+
+        // Upstream Godot 4.6.3 bug (godotengine/godot#119000, #124799; fixed in PR #126350):
+        // Under rendering/driver/threads/thread_model=2 (separate render thread) on Linux Vulkan,
+        // Main::cleanup() joins the render thread in RenderingServerDefault::finish() and then calls
+        // RenderingDevice::finalize() from the MAIN thread inside DisplayServerX11::~DisplayServerX11(),
+        // tripping ERR_RENDER_THREAD_GUARD() (rendering_device.cpp:7470), skipping vkDestroyDevice, and
+        // causing libGLX_nvidia / libnvidia-glcore to SIGSEGV (exit 139) during vkDestroyInstance/XCloseDisplay
+        // while also dropping buffered stdout.
+        // Because Main is the sole root node (no autoloads), every child subsystem (Shell/MenuState config save,
+        // NetGame ENet/UDP close & DDS flush, FrameProfiler session log/CSV flush, BenchCounter, ScreenshotHook)
+        // has already completed _ExitTree() before Main._ExitTree() runs. Flush all managed + libc stdio streams
+        // and terminate cleanly with Environment.ExitCode on standalone Linux separate-render-thread Vulkan builds.
+        if (ShouldUseLinuxSeparateRenderThreadExitWorkaround())
+        {
+            int exitCode = System.Environment.ExitCode;
+            try { Console.Out.Flush(); } catch { }
+            try { Console.Error.Flush(); } catch { }
+            try { NativeLinuxExit.FlushAllStdio(); } catch { }
+            NativeLinuxExit.ExitImmediate(exitCode);
+        }
+    }
+
+    /// <summary>Record the exit code before asking Godot's SceneTree to quit so the Linux
+    /// separate-render-thread clean-exit workaround preserves non-zero exit codes.</summary>
+    public static void Quit(SceneTree? tree, int exitCode = 0)
+    {
+        System.Environment.ExitCode = exitCode;
+        tree?.Quit(exitCode);
+    }
+
+    private static bool ShouldUseLinuxSeparateRenderThreadExitWorkaround()
+    {
+        if (!OperatingSystem.IsLinux())
+            return false;
+        if (OS.HasFeature("editor") || DisplayServer.GetName() == "headless")
+            return false;
+        if (System.Environment.GetEnvironmentVariable("VORTEX_DISABLE_LINUX_EXIT_WORKAROUND") == "1")
+            return false;
+
+        // Upstream fix (godotengine/godot#126350) targets Godot 4.9; self-disable automatically once upgraded.
+        var ver = Godot.Engine.GetVersionInfo();
+        int major = ver.TryGetValue("major", out Variant majorV) ? majorV.AsInt32() : 4;
+        int minor = ver.TryGetValue("minor", out Variant minorV) ? minorV.AsInt32() : 6;
+        if (major > 4 || (major == 4 && minor >= 9))
+            return false;
+
+        string[] args = OS.GetCmdlineArgs();
+        for (int i = 0; i + 1 < args.Length; i++)
+        {
+            if (args[i] == "--render-thread")
+                return args[i + 1].Equals("separate", StringComparison.OrdinalIgnoreCase);
+        }
+        return ProjectSettings.GetSetting("rendering/driver/threads/thread_model").AsInt32() == 2;
+    }
+
+    private static class NativeLinuxExit
+    {
+        [DllImport("libc", EntryPoint = "fflush")]
+        private static extern int LibcFflush(IntPtr stream);
+
+        [DllImport("libc", EntryPoint = "_exit")]
+        private static extern void LibcExit(int status);
+
+        public static void FlushAllStdio() => _ = LibcFflush(IntPtr.Zero);
+        public static void ExitImmediate(int status) => LibcExit(status);
+    }
+
     /// <summary>Runs on the MAIN thread (posted via CallDeferred): tell any live server its clients are about to
     /// lose the link, then quit cleanly with success. The normal tree teardown does the ENet close + port release.</summary>
     private void GracefulQuit()
     {
+        TraceLifetime("graceful quit");
         try { NetGame.GracefulShutdownHook?.Invoke(); } catch { /* best-effort client notice */ }
         // Null-guarded like the sibling DS-4 quit sites: this runs deferred, so the node may have left the
         // tree in between. Throwing here would leave the shutdown latch set with the process still alive and
         // (before the escalation path above) deaf to every further signal.
-        GetTree()?.Quit(0);
+        Quit(GetTree(), 0);
     }
 
     /// <summary>
@@ -335,6 +495,8 @@ public partial class Main : Node
     /// </summary>
     private void MaybeCaptureScreenshot(string[] args)
     {
+        if (Array.IndexOf(args, "--menu-script") is >= 0 and var m && m + 1 < args.Length)
+            AddChild(new MenuScript { Name = "MenuScript", Steps = args[m + 1].Split(';') });
         int i = Array.IndexOf(args, "--screenshot");
         if (i < 0 || i + 1 >= args.Length)
             return;

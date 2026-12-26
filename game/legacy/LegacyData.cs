@@ -16,10 +16,11 @@ namespace VortexArena.Game.Legacy;
 /// may write.
 ///
 /// A stock Xonotic server expects the client to have Xonotic's data: its default configuration, its
-/// models, sounds and maps. Whether Vortex ships a copy or borrows the player's Xonotic install is an
-/// open decision (spec section 11); what is here is the mechanism, with the policy left in one cvar:
-/// <c>legacy_xonotic_data</c> names a Xonotic <c>data</c> directory, and nothing joins a Xonotic server
-/// until it is set.
+/// models, sounds and maps. By default (<c>legacy_xonotic_data</c> empty), Vortex Arena auto-detects an
+/// installed Xonotic <c>data</c> directory if present and otherwise links its own bundled <c>data</c>
+/// directory so stock Xonotic servers can be joined out of the box (downloading <c>csprogs.dat</c> and
+/// any missing maps from the server on demand). Setting <c>legacy_xonotic_data</c> or <c>--legacy-data</c>
+/// overrides that resolution explicitly.
 ///
 /// Everything a session writes goes under <c>&lt;user directory&gt;/legacy/</c>, never beside the
 /// player's own configuration.
@@ -97,6 +98,9 @@ public static class LegacyData
     /// <summary><c>--legacy-data &lt;dir&gt;</c>: overrides the cvar for this run without being saved into the player's configuration.</summary>
     public static string? CommandLineDataDir { get; set; }
 
+    /// <summary>Vortex Arena's active bundled game data directory (populated by <see cref="Shell"/> at boot).</summary>
+    public static string? DefaultDataDir { get; set; }
+
     /// <summary>
     /// <c>--legacy-extra-data &lt;dir&gt;</c> (or the environment variable <c>VORTEX_LEGACY_EXTRA_DATA</c>): a
     /// directory of further packages mounted on a session's file system over the Xonotic data, as if they had
@@ -133,7 +137,7 @@ public static class LegacyData
     public static void RegisterCvars(CvarService cvars)
     {
         cvars.Register(DataCvar, "", CvarFlags.Save,
-            "directory holding Xonotic's game data (the \"data\" folder of a Xonotic install); required to join stock Xonotic servers");
+            "optional directory holding Xonotic's game data (the \"data\" folder of a Xonotic install); leave empty to auto-detect Xonotic or use Vortex Arena's bundled data");
         cvars.Register(StatusCvar, "0", CvarFlags.None,
             "print a once-a-second status line while connected to a Xonotic server (always on in a headless run)");
         cvars.Register(ForceDownloadCvar, "0", CvarFlags.None,
@@ -160,52 +164,36 @@ public static class LegacyData
     public static string ConfiguredDir(CvarService cvars) =>
         !string.IsNullOrWhiteSpace(CommandLineDataDir) ? CommandLineDataDir!.Trim() : cvars.GetString(DataCvar).Trim();
 
-    /// <summary>Whether a data directory is configured and exists: what decides if the browser offers the legacy path.</summary>
+    /// <summary>Whether legacy data is available (explicitly configured, auto-detected Xonotic install, or
+    /// Vortex Arena's bundled data): what decides if the server browser routes stock Xonotic servers to legacy mode.</summary>
     public static bool IsConfigured(CvarService cvars) => TryResolve(cvars, out _, out _);
 
-    /// <summary>What to tell a player who has not set the directory up. One sentence, naming the setting.</summary>
+    /// <summary>What to tell a player when no usable legacy data directory could be resolved.</summary>
     public const string SetupHint =
         "Set the cvar legacy_xonotic_data to the \"data\" folder of a Xonotic install (or start with --legacy-data <folder>).";
 
     /// <summary>
-    /// The configured data directory as an absolute path, or the reason there is none.
+    /// The resolved legacy data directory as an absolute path, or the reason none could be found.
+    /// Explicit <c>--legacy-data</c> / <c>legacy_xonotic_data</c> always wins; otherwise an installed
+    /// Xonotic <c>data</c> directory is preferred if present and Vortex Arena's bundled <c>data</c>
+    /// directory is used as the default fallback when <paramref name="requiredFile"/> is satisfied.
     /// </summary>
-    public static bool TryResolve(CvarService cvars, out string directory, out string problem)
+    public static bool TryResolve(CvarService cvars, out string directory, out string problem, string? requiredFile = null) =>
+        VortexArena.Legacy.LegacyDataResolver.TryResolve(
+            ConfiguredDir(cvars),
+            InstalledDataCandidates(),
+            ResolveBundledDataDir(),
+            requiredFile,
+            SetupHint,
+            out directory,
+            out problem);
+
+    private static string? ResolveBundledDataDir()
     {
-        directory = "";
-        problem = "";
-        string configured = ConfiguredDir(cvars);
-        if (configured.Length == 0)
-        {
-            foreach (string candidate in InstalledDataCandidates())
-            {
-                if (!Directory.Exists(candidate))
-                    continue;
-                using var files = new VortexArena.Formats.Vfs.VirtualFileSystem();
-                if (files.MountGameDir(candidate) && files.Exists("default.cfg") && files.Exists("menu.dat")
-                    && files.Exists("xonotic-client.cfg"))
-                {
-                    directory = candidate;
-                    return true;
-                }
-            }
-            problem = "No Xonotic game data was found. " + SetupHint;
-            return false;
-        }
-        string full;
-        try { full = Path.GetFullPath(configured); }
-        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            problem = $"legacy_xonotic_data \"{configured}\" is not a usable path. " + SetupHint;
-            return false;
-        }
-        if (!Directory.Exists(full))
-        {
-            problem = $"The Xonotic data folder \"{full}\" does not exist. " + SetupHint;
-            return false;
-        }
-        directory = full;
-        return true;
+        if (!string.IsNullOrWhiteSpace(DefaultDataDir))
+            return DefaultDataDir;
+        try { return DataPaths.Resolve("res://data"); }
+        catch (Exception) { return null; }
     }
 
     private static System.Collections.Generic.IEnumerable<string> InstalledDataCandidates()
@@ -215,6 +203,7 @@ public static class LegacyData
         {
             yield return Path.GetFullPath(Path.Combine(directory, "..", "Xonotic", "data"));
             yield return Path.GetFullPath(Path.Combine(directory, "Xonotic", "data"));
+            yield return Path.GetFullPath(Path.Combine(directory, "..", "Base", "data"));
         }
 
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -225,6 +214,7 @@ public static class LegacyData
         }
         if (OperatingSystem.IsWindows())
         {
+            yield return @"C:\Games\Xonotic\data";
             foreach (var folder in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
             {
                 string programs = Environment.GetFolderPath(folder);

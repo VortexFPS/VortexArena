@@ -84,6 +84,7 @@ public partial class SmoothScroll : Node
         _bar = FindScrollBar(_target);
         if (_bar is not null)
             _wanted = _written = _bar.Value;
+        SetProcess(false);
     }
 
     public override void _ExitTree() => Live.Remove(this);
@@ -106,7 +107,12 @@ public partial class SmoothScroll : Node
             return; // nothing to scroll — let the event through to whatever is behind us
 
         // ListBox_keyDown K_MWHEELUP/DOWN: ±0.5, in units of one visible page.
+        // Sync _wanted from any outside drag/keyboard move that occurred while _Process was asleep.
+        if (double.IsNaN(_written) || Math.Abs(bar.Value - _written) > 0.5)
+            _wanted = _written = bar.Value;
         Aim(bar, _wanted + dir * 0.5 * bar.Page);
+        if (bar.Value != _wanted)
+            SetProcess(true);
         GetViewport().SetInputAsHandled();
     }
 
@@ -114,7 +120,10 @@ public partial class SmoothScroll : Node
     {
         VScrollBar? bar = Bar();
         if (bar is null || !_target.IsVisibleInTree())
+        {
+            SetProcess(false);
             return;
+        }
 
         // Anything that moved the bar behind our back — a grabber drag, a keyboard selection change, a
         // scroll-to-item — becomes the new truth. (This is also what makes dragging feel immediate, which is
@@ -122,13 +131,19 @@ public partial class SmoothScroll : Node
         if (double.IsNaN(_written) || Math.Abs(bar.Value - _written) > 0.5)
         {
             _wanted = _written = bar.Value;
+            SetProcess(false);
             return;
         }
         if (bar.Value == _wanted)
+        {
+            SetProcess(false);
             return;
+        }
 
         bar.Value = Advance(bar.Value, _wanted, delta, AveragingTime(dragging: false), epsilon: 0.5);
         _written = bar.Value; // re-read: the bar clamps, and we must not read that back as an outside change
+        if (bar.Value == _wanted)
+            SetProcess(false);
     }
 
     /// <summary>Clamp and store a new scroll destination.</summary>

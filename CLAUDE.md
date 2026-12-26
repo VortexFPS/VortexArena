@@ -62,6 +62,8 @@ smoke: **docs/RUNNING.md**.
   `CsqcRealDataProbeTests`, which prints every engine builtin the real client program calls that nothing
   implements; it needs the `../Base` checkout. To run it: `--legacy-data <Xonotic data dir> --legacy-connect
   <host>` (spec §12, which also holds the checklist of what nobody has yet looked at in a window).
+- **Procedural skies and weather** → **docs/ATMOSPHERE.md**. Data: `src/VortexArena.Common/Atmosphere/`; drawing and the
+  editor panel: `game/atmosphere/`. Changing a sky preset or the generator means making its shipped pictures again.
 - **Client mods in the WebAssembly sandbox** → **docs/MODDING.md**, **planning/specs/modding.md**, and `modding-sdk/ABI.md`.
   Code: `src/VortexArena.Modding` (host; Wasmtime), `game/modding/` (Godot side), `modding-sdk/` (what a
   mod author uses — guest code, excluded from the host build). `IModHost` is the complete list of what a

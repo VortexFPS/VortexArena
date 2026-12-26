@@ -51,6 +51,25 @@ public static class SceneLightingSettings
     private static float _fogDensity, _fogShafts, _giEnergy;
     private static int _giCascades, _giBounces;
     private static bool _seeded;
+    private static volatile bool _cvarsDirty = true;
+    private static VortexArena.Engine.Simulation.CvarService? _hookedCvars;
+
+    private static void EnsureCvarHook()
+    {
+        var cvars = MenuState.Cvars;
+        if (ReferenceEquals(cvars, _hookedCvars))
+            return;
+        if (_hookedCvars is not null) _hookedCvars.Changed -= OnCvarChanged;
+        _hookedCvars = cvars;
+        cvars.Changed += OnCvarChanged;
+        _cvarsDirty = true;
+    }
+
+    private static void OnCvarChanged(string name)
+    {
+        if (name.StartsWith("r_", StringComparison.Ordinal) || name.StartsWith("cl_map_visual", StringComparison.Ordinal))
+            _cvarsDirty = true;
+    }
 
     /// <summary>Bind the live scene environment and push the current cvar values. Call once per map.</summary>
     public static void Attach(Godot.Environment? env, MapClientVisualSettings mapSettings)
@@ -79,6 +98,7 @@ public static class SceneLightingSettings
     public static void NoteMapSettingsChanged(MapClientVisualSettings settings)
     {
         _mapSettings = settings;
+        _cvarsDirty = true;
         Poll();
     }
 
@@ -86,6 +106,7 @@ public static class SceneLightingSettings
     {
         _serverMapSuggestions = suggestions;
         _serverMapSuggestionsAcl = null;
+        _cvarsDirty = true;
         Poll();
     }
 
@@ -121,6 +142,7 @@ public static class SceneLightingSettings
             _env.FogLightColor = DisplayFramebuffer.ForEngine(_env.FogLightColor);
         // The renderer has just written FogEnabled, so re-assert the preference even when it did not change.
         _env.FogEnabled = _depthFogOn = _hasMapFog && MapSwitch("r_drawfog", ResolveVisualDefaults().Fog);
+        Particles.ParticleFog.Apply(_env);
     }
 
     /// <summary>Drop the binding (map teardown).</summary>
@@ -129,6 +151,7 @@ public static class SceneLightingSettings
         if (_env != env)
             return;
         _env = null;
+        Particles.ParticleFog.Apply(_env);
         _sky = null;
         _hasMapFog = false;
         _mapSettings = default;
@@ -144,6 +167,10 @@ public static class SceneLightingSettings
     {
         if (_env is null || !GodotObject.IsInstanceValid(_env))
             return;
+        EnsureCvarHook();
+        if (_seeded && !_cvarsDirty)
+            return;
+        _cvarsDirty = false;
 
         bool fogOn = Cvar("r_volumetricfog", 0f) != 0f;
         float fogDensity = MathF.Max(0f, Cvar("r_volumetricfog_density", 0.015f));
@@ -180,24 +207,14 @@ public static class SceneLightingSettings
 
         // ---- r_bloom / r_sky (the two Environment toggles the Effects tab always bound) --------------
         _env.GlowEnabled = bloomOn;
+        // Take the weather's fog out first: it reads the map's own fog back from here on the next frame.
+        Atmosphere.AtmosphereHost.Current?.ReleaseFog();
         _env.FogEnabled = depthFogOn;
+        Particles.ParticleFog.Apply(_env);
         ApplySky(skyOn);
 
         // ---- N3: volumetric fog + light shafts ----------------------------------------------------
-        _env.VolumetricFogEnabled = fogOn;
-        if (fogOn)
-        {
-            _env.VolumetricFogDensity = fogDensity;
-            // The scatter term is what turns "there is fog" into "there are shafts of light through the
-            // windows": it is how much each light injects into the froxel volume.
-            _env.VolumetricFogGIInject = fogShafts;
-            _env.VolumetricFogAlbedo = new Color(1f, 1f, 1f);
-            _env.VolumetricFogEmission = new Color(0f, 0f, 0f);
-            _env.VolumetricFogAnisotropy = 0.2f;
-            // Bounded so a distant froxel does not cost the same as a near one on a huge open map.
-            _env.VolumetricFogLength = 2048f;
-            _env.VolumetricFogDetailSpread = 2f;
-        }
+        ConfigureVolume(_env, fogOn, fogDensity, fogShafts);
 
         // ---- N9: SDFGI -----------------------------------------------------------------------------
         _env.SdfgiEnabled = giOn;
@@ -243,4 +260,22 @@ public static class SceneLightingSettings
 
     private static bool MapSwitch(string name, bool? mapDefault) => MapClientVisualSettings.EffectiveValue(
         mapDefault, Cvar(name, 1f) != 0f, mapDefault.HasValue && MenuState.Cvars.WasSetByUser(name));
+
+    internal static void ConfigureVolume(Godot.Environment environment, bool fogOn, float fogDensity, float fogShafts)
+    {
+        environment.VolumetricFogEnabled = fogOn;
+        if (fogOn)
+        {
+            environment.VolumetricFogDensity = fogDensity;
+            // The scatter term is what turns "there is fog" into "there are shafts of light through the
+            // windows": it is how much each light injects into the froxel volume.
+            environment.VolumetricFogGIInject = fogShafts;
+            environment.VolumetricFogAlbedo = new Color(1f, 1f, 1f);
+            environment.VolumetricFogEmission = new Color(0f, 0f, 0f);
+            environment.VolumetricFogAnisotropy = 0.2f;
+            // Bounded so a distant froxel does not cost the same as a near one on a huge open map.
+            environment.VolumetricFogLength = 2048f;
+            environment.VolumetricFogDetailSpread = 2f;
+        }
+    }
 }

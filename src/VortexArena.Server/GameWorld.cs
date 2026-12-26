@@ -13,6 +13,7 @@ using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
+using VortexArena.Server.Modding;
 using VmapDocument = VortexArena.Formats.Vmap.VmapDocument;
 using VmapEntity = VortexArena.Formats.Vmap.VmapEntity;
 using GameScores = VortexArena.Common.Gameplay.Scoring.GameScores;
@@ -40,6 +41,46 @@ public sealed class EntityDict
         Origin = origin;
         Angles = angles;
     }
+
+    /// <summary>
+    /// Convert the BSP entity lump (a list of key/value dicts) into the <see cref="EntityDict"/> list the
+    /// <see cref="GameWorld"/> constructor takes, so the server's spawn loop (QC the entity-lump →
+    /// spawnfunc_CLASSNAME) mints the map's spawn points, jump-pads, items, doors, etc. Origin/angles are
+    /// parsed into the struct's first-class fields (the world reads them there); every key (incl. origin/angles)
+    /// is also kept in <see cref="EntityDict.Fields"/> for the generic spawnfunc field reads.
+    /// </summary>
+    public static List<EntityDict> FromBsp(VortexArena.Formats.Bsp.BspData bsp)
+    {
+        var list = new List<EntityDict>(bsp.Entities.Count);
+        foreach (IReadOnlyDictionary<string, string> dict in bsp.Entities)
+        {
+            if (!dict.TryGetValue("classname", out string? cls) || string.IsNullOrEmpty(cls))
+                continue;
+            var ed = new EntityDict
+            {
+                ClassName = cls,
+                Origin = ParseVec(dict, "origin"),
+                Angles = ParseVec(dict, "angles"),
+            };
+            foreach (KeyValuePair<string, string> kv in dict)
+                ed.Fields[kv.Key] = kv.Value;
+            list.Add(ed);
+        }
+        return list;
+    }
+
+    private static Vector3 ParseVec(IReadOnlyDictionary<string, string> f, string key)
+    {
+        if (!f.TryGetValue(key, out string? s) || string.IsNullOrWhiteSpace(s))
+            return Vector3.Zero;
+        string[] p = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (p.Length < 3) return Vector3.Zero;
+        return new Vector3(ParseF(p[0]), ParseF(p[1]), ParseF(p[2]));
+    }
+
+    private static float ParseF(string s)
+        => float.TryParse(s, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
 
     /// <summary>
     /// Convert a <see cref="VmapDocument"/>'s entities into the spawn dictionaries <see cref="GameWorld"/>
@@ -146,7 +187,7 @@ public sealed class GameWorld
 
     /// <summary>
     /// The learned-locomotion resources for this map (policy weights, baked navigation field, map feature
-    /// list), or null when <c>bot_neural</c> is off. See <c>planning/neural-bots-2026-08-07.md</c>.
+    /// list), retained while disabled so switching back reuses the map field. See <c>planning/neural-bots-2026-08-07.md</c>.
     /// </summary>
     public Bot.Neural.NeuralBotService? NeuralBots { get; private set; }
 
@@ -156,6 +197,14 @@ public sealed class GameWorld
     /// what the test suite wants.
     /// </summary>
     public System.Action<string>? NeuralLog { get; set; }
+    public Func<string, byte[]?>? NavFieldReader { get; set; }
+    private volatile bool _policyDirty;
+
+    public string NeuralStatus => Services.Cvars.GetFloat("bot_neural") == 0
+        ? "Classic waypoint steering" : NeuralBots?.StatusLine ?? "Loading neural policy";
+
+    // Menu changes may come from a different thread. Only the simulation may replace live bot resources.
+    public void RequestPolicyRefresh() => _policyDirty = true;
 
     /// <summary>The round flow state machine (round-based modes); spawned lazily via <see cref="EnableRounds"/>.</summary>
     public RoundHandler? Rounds { get; private set; }
@@ -290,6 +339,12 @@ public sealed class GameWorld
     /// <summary>The current map name (set by the host before <see cref="Boot"/>); drives the rotation cursor.</summary>
     public string MapName { get; set; } = "";
 
+    /// <summary>[T63] Replay mode: the world hosts a demo playback rather than a live match. Match logic is inert
+    /// (no warmup, bots, rounds, damage, vote, end-of-match/intermission/map-rotation — see <see cref="OnStartFrame"/>
+    /// / <see cref="OnEndFrame"/>); the per-client observer movement step still runs so a viewer free-flies, and the
+    /// recorded entities are injected via <c>ServerNet.ReplaySource</c> instead of a live world scan.</summary>
+    public bool ReplayMode { get; set; }
+
     /// <summary>
     /// The map's background music track (QC cdtrack / worldspawn .music / worldspawn .noise). Populated by
     /// <see cref="ApplyWorldspawn"/> from the BSP entity lump, or set by the host from the mapinfo file before
@@ -300,6 +355,27 @@ public sealed class GameWorld
     /// <summary>QC <c>lockteams</c>: when set (team game), players can't join or switch teams (admin lock).</summary>
     public bool TeamsLocked { get => _teamsLocked; set { _teamsLocked = value; if (Clients != null) Clients.TeamsLocked = value; } }
     bool _teamsLocked;
+
+    /// <summary>
+    /// The server mods of this match (planning/specs/modding.md); null when none is loaded, which is the default.
+    /// <see cref="Boot"/> loads the assemblies named by <c>sv_mod_server_assembly</c> and <see cref="InProcessMods"/>.
+    /// </summary>
+    public ServerModManager? Mods { get; private set; }
+
+    /// <summary>Server mods that are part of the host program itself. Fill this before <see cref="Boot"/>.</summary>
+    public List<VortexArena.Common.Modding.IVortexServerMod> InProcessMods { get; } = new();
+
+    /// <summary>
+    /// The cvars of the operator's console, when the world does not run on that store itself (a threaded listen
+    /// server keeps its own). Set before <see cref="Boot"/>; names the server mods to load.
+    /// </summary>
+    public CvarService? OperatorCvars { get; set; }
+
+    /// <summary>The network's id for a player's connection, -1 for none. Set by the network layer.</summary>
+    public Func<Player, int>? PeerIdProvider { get; set; }
+
+    /// <summary>The id of a player's connection; -1 for a bot, or where no network is running.</summary>
+    public int PeerIdOf(Player player) => player.IsBot ? -1 : PeerIdProvider?.Invoke(player) ?? -1;
 
     /// <summary>The console-command registry (QC server/command/). Created at <see cref="Boot"/>.</summary>
     public Commands Commands { get; private set; } = null!;
@@ -328,6 +404,15 @@ public sealed class GameWorld
     /// assets (a bare unit test), in which case only <see cref="Cvars.RegisterDefaults"/> seeds the store.
     /// </summary>
     public Func<string, string?>? ConfigReader { get; set; }
+
+    /// <summary>
+    /// Optional reader for any game file, called from background threads. With it the server simulates the ragdolls of dead
+    /// players (<see cref="PlayerRagdolls"/>), for which it needs their models.
+    /// </summary>
+    public Func<string, byte[]?>? ContentReader { get; set; }
+
+    private PlayerRagdolls? _ragdolls;
+    internal PlayerRagdolls? Ragdolls => _ragdolls;
 
     public MapInfo? AuthoredMapInfo { get; private set; }
 
@@ -525,6 +610,15 @@ public sealed class GameWorld
         catch (VortexArena.Formats.AssetParseException) { return null; }
     }
 
+    /// <summary>Optional pre-parsed server config snapshot (built off-thread during map load or cached across
+    /// matches for the same VFS mounts) so <see cref="Boot"/> replays cvars/aliases in ~1 ms instead of
+    /// re-reading and re-parsing 32 <c>.cfg</c> files.</summary>
+    public VortexArena.Common.Config.ConfigLoader.ServerConfigSnapshot? PreloadedServerConfig { get; set; }
+
+    /// <summary>Optional prebuilt per-model <see cref="ModelSurface"/> lists from
+    /// <see cref="BspSurfaceBuilder.BuildAll"/> (computed off-thread during map load).</summary>
+    public List<VortexArena.Engine.Simulation.ModelSurface>[]? PreloadedBspSurfaces { get; set; }
+
     /// <summary>Diagnostics from the last config load (null until <see cref="Boot"/> runs with a <see cref="ConfigReader"/>).</summary>
     public VortexArena.Common.Config.ConfigInterpreter? LoadedConfig { get; private set; }
 
@@ -551,8 +645,25 @@ public sealed class GameWorld
     /// </summary>
     public VortexArena.Formats.Bsp.BspData? MapBsp { get; set; }
 
+    /// <summary>True when the map has inline <c>"*N"</c> models, whether it is a compiled map or an editable one.</summary>
+    public bool HasInlineModels => MapBsp is not null || BrushModels.Count > 0;
+
+    /// <summary>The key/values of the map's entities as the server spawns them.</summary>
+    public IEnumerable<IReadOnlyDictionary<string, string>> MapEntityFields => _mapEntities.Select(entity => entity.Fields);
+
     /// <summary>Whether <see cref="Boot"/> has run.</summary>
     public bool Booted { get; private set; }
+
+    /// <summary>
+    /// Headless RL training mode: bypasses server-only/presentation-only per-tick bookkeeping (chat/matrix,
+    /// anticheat, warmup/voting/announcer/idle-kick, HUD hit-sound stats, render-only player lean, pressed-keys
+    /// HUD stat, voice scripts, minigames, waypoint sprites) while preserving 100% identical player physics,
+    /// collision, movers, triggers, warpzones, hazards, and weapons.
+    /// </summary>
+    public bool TrainingMode { get; set; }
+
+    private SandboxMutator? _sandboxMutator;
+    private Vortex? _vortexWeapon;
 
     /// <summary>
     /// True once the active gametype's win condition has tripped (QC the gametype's checkrules latch). Wired
@@ -713,6 +824,8 @@ public sealed class GameWorld
 
         // 1b) seed the server cvar defaults so the many GetFloat(...) reads return sane values (QC autocvars).
         Cvars.RegisterDefaults();
+        // Private: a map's own settings must not be able to name code to load.
+        Services.CvarsImpl.Register(ServerModManager.AssemblyCvar, "", CvarFlags.Private, ServerModManager.AssemblyCvarHelp);
 
         // 1c) if a config reader is wired (assets are mounted), load the REAL Xonotic cfg tree over the defaults
         //     (QC the engine exec'ing default.cfg → xonotic-server.cfg → balance/physics/gametypes/...). This
@@ -725,7 +838,9 @@ public sealed class GameWorld
         bool loadedTree = false;
         if (ConfigReader is not null && !_usingSharedStore)
         {
-            LoadedConfig = ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
+            LoadedConfig = PreloadedServerConfig is not null
+                ? PreloadedServerConfig.ApplyTo(Api.Cvars, ConfigReader)
+                : ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
             loadedTree = true;
         }
 
@@ -755,6 +870,11 @@ public sealed class GameWorld
         // costs one reconfigure, and so ConfigureAll runs with Api.Services pointing at THIS world's store.
         Services.CvarsImpl.Changed += OnServerCvarChanged;
 
+        // 1c') server mods: loaded before the gametype is chosen and the map's entities spawn, so that both can
+        //      come from a mod. After the stock balance is in place, since a mod may read or change it.
+        // A replay inherits the operator's settings, but live mod hooks could alter the spectator's movement.
+        if (!ReplayMode) LoadServerMods();
+
         // 1d) register the map's inline "*N" brush models BEFORE spawning entities, so a func_door/plat's
         //     setmodel("*N") resolves real bounds and the SOLID_BSP trace clips against its real moving brushes
         //     (instead of an AABB). The builder hands these alongside the static CollisionWorld; the host wires
@@ -763,7 +883,12 @@ public sealed class GameWorld
             BspCollisionBuilder.RegisterSubmodels(BrushModels, Services.ModelsImpl);
         // Attach inline-model render surfaces for the getsurface* builtins (warpzone brush auto-plane, decals).
         if (MapBsp is not null)
-            BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        {
+            if (PreloadedBspSurfaces is not null)
+                BspSurfaceBuilder.AttachPrebuilt(MapBsp, Services.ModelsImpl, PreloadedBspSurfaces);
+            else
+                BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        }
         if (Pvs is not null)
             Services.Pvs = Pvs;
 
@@ -877,8 +1002,9 @@ public sealed class GameWorld
         Clients.OnBotConnected = Bots.RegisterBot;
 
         // Drop any previous map's field/bake before this one's boot reaches step 6c.
-        NeuralBots?.CancelBake();
+        NeuralBots?.Shutdown();
         NeuralBots = null;
+        Bots.Neural = null;
 
         // 4) subscribe the unified score table to the obituary bus. The bundled gametypes are the
         //    authoritative frag-scorers (they write Player.ScoreFrags + their own team totals), so the table
@@ -1064,6 +1190,8 @@ public sealed class GameWorld
             Entity e = Api.Entities.Spawn();
             e.ClassName = dict.ClassName;
             ApplyDictFields(e, dict);
+            if (SpawnedByMod(dict, e, out _))
+                return;
 
             if (!SpawnFuncs.TrySpawn(dict.ClassName, e))
             {
@@ -1181,24 +1309,8 @@ public sealed class GameWorld
         if (Cvars.Bool("g_campaign") && !Campaign.Aborted)
             Campaign.PostInit();
 
-        // 6c) neural bots: load the policy weights and get the map's navigation field either off disk or from
-        //     an off-thread bake (planning/neural-bots-2026-08-07.md). Nothing here can fail the boot — a
-        //     missing weight file or an unfinished bake simply leaves the bots on the classic waypoint steer.
-        //     Placed after the entity lump so the feature scan sees every jumppad, teleporter and hurt volume,
-        //     and after InitMapZones so warpzone brushes carry their linked planes.
-        if (Cvars.Bool("bot_neural"))
-        {
-            NeuralBots = new Bot.Neural.NeuralBotService
-            {
-                // The host owns the console; a headless world leaves this null and stays silent.
-                Log = NeuralLog,
-                VfsReader = ConfigReader is null ? null : p => ConfigReader(p) is { } t ? System.Text.Encoding.UTF8.GetBytes(t) : null,
-            };
-            NeuralBots.BeginMap(MapName ?? "", Collision, Services.EntityTable.All,
-                Cvars.String("bot_neural_weights"), allowBake: Cvars.Bool("bot_neural_bake"),
-                warpzones: Warpzones.Zones);
-            Bots.Neural = NeuralBots;
-        }
+        // The feature scan needs the full entity lump and linked warpzones. Training supplies its own service.
+        if (!TrainingMode) SyncBotPolicy();
 
         // 7) wire the fixed-tick frame callbacks (QC StartFrame / per-client PreThink-move-PostThink / world end).
         Simulation.StartFrame = OnStartFrame;
@@ -1208,9 +1320,15 @@ public sealed class GameWorld
         // 8) console commands + warmup + voting (QC server/command/ + warmup_stage + the vote bus).
         WireCommandsWarmupVoting();
         // After step 8, because Commands does not exist until WireCommandsWarmupVoting constructs it.
-        Commands.NeuralStatusHandler = () => NeuralBots?.StatusLine;
+        Commands.NeuralStatusHandler = () => NeuralStatus;
 
         Commands.Replies.BuildCvarChanges();
+
+        _sandboxMutator = Mutators.ByName("sandbox") as SandboxMutator;
+        _vortexWeapon = Weapons.ByName("vortex") as Vortex;
+
+        // 9) the map is complete and commands exist: tell the server mods.
+        Mods?.MapStart(MapName ?? "");
 
         // S5: the two-world prediction split wants the MAIN thread's ambient left untouched — restore the value
         // we captured before GameInit.Boot clobbered it. No-op for every current caller (installAmbient defaults
@@ -1222,35 +1340,65 @@ public sealed class GameWorld
         Booted = true;
     }
 
+    private void LoadServerMods()
+    {
+        string paths = (OperatorCvars ?? Services.CvarsImpl).GetString(ServerModManager.AssemblyCvar);
+        if (ServerModManager.SplitPaths(paths).Length == 0 && InProcessMods.Count == 0) return;
+        Mods = new ServerModManager(this, OperatorCvars);
+        foreach (VortexArena.Common.Modding.IVortexServerMod mod in InProcessMods) Mods.LoadInProcess(mod);
+        Mods.LoadAssemblies(paths);
+    }
+
     /// <summary>
-    /// Switch locomotion implementations in a running match. <paramref name="weightsPath"/> null/blank means
-    /// classic HavocBot; a path creates (or replaces) the map service and begins loading its policy/geometry.
-    /// Loading is fail-soft: an invalid policy leaves the bots on classic movement and reports through
-    /// <c>bot_neural_status</c>.
+    /// Offers a map entity to the server mods before its spawnfunc runs. True when a mod took it over;
+    /// <paramref name="result"/> is then the entity in its place, or null when the mod wants nothing there.
+    /// </summary>
+    private static bool SpawnedByMod(EntityDict dict, Entity e, out Entity? result)
+    {
+        result = e;
+        if (!GameHooks.FireMapEntitySpawn(dict.ClassName, e.Origin, e.Angles, dict.Fields, ref result)) return false;
+        if (!ReferenceEquals(result, e) && !e.IsFreed) Api.Entities.Remove(e);
+        if (result is { IsFreed: true }) result = null;
+        if (result is not null && !string.IsNullOrEmpty(result.TargetName)) MapMover.IndexRegister(result);
+        return true;
+    }
+
+    /// <summary>
+    /// Switch the same cvars as the menu and report the result to the console immediately.
     /// </summary>
     public string ApplyBotPolicy(string? weightsPath)
     {
-        if (string.IsNullOrWhiteSpace(weightsPath)
-            || string.Equals(weightsPath, "classic", StringComparison.OrdinalIgnoreCase))
-        {
-            Cvars.Set("bot_neural", "0");
-            Bots.Neural = NeuralBots;
-            return "bot movement: classic HavocBot";
-        }
+        bool classic = string.IsNullOrWhiteSpace(weightsPath)
+            || string.Equals(weightsPath, "classic", StringComparison.OrdinalIgnoreCase);
+        if (!classic) Cvars.Set("bot_neural_weights", weightsPath!);
+        Cvars.Set("bot_neural", classic ? "0" : "1");
+        RequestPolicyRefresh();
+        SyncBotPolicy();
+        return NeuralStatus;
+    }
 
-        Cvars.Set("bot_neural_weights", weightsPath);
-        Cvars.Set("bot_neural", "1");
-        NeuralBots?.CancelBake();
-        NeuralBots = new Bot.Neural.NeuralBotService
+    internal void SyncBotPolicyIfChanged()
+    {
+        if (_policyDirty) SyncBotPolicy();
+    }
+
+    private void SyncBotPolicy()
+    {
+        _policyDirty = false;
+        if (!Cvars.Bool("bot_neural")) return;
+        // Eval harnesses can inject an already prepared map and policy into the population.
+        if (Bots.Neural is not null && Bots.Neural != NeuralBots) return;
+
+        string weights = Cvars.String("bot_neural_weights");
+        bool bake = Cvars.Bool("bot_neural_bake");
+        if (NeuralBots is null || (bake && NeuralBots.Field is null && !NeuralBots.Baking))
         {
-            Log = NeuralLog,
-            VfsReader = ConfigReader is null ? null : p => ConfigReader(p) is { } t
-                ? System.Text.Encoding.UTF8.GetBytes(t) : null,
-        };
-        NeuralBots.BeginMap(MapName ?? "", Collision, Services.EntityTable.All, weightsPath,
-            allowBake: Cvars.Bool("bot_neural_bake"), warpzones: Warpzones.Zones);
-        Bots.Neural = NeuralBots;
-        return $"bot movement: requested policy {weightsPath}; {NeuralBots.StatusLine}";
+            var service = new Bot.Neural.NeuralBotService { Log = NeuralLog, VfsReader = NavFieldReader };
+            service.BeginMap(MapName, Collision, Services.EntityTable.All, weights, bake, Warpzones.Zones);
+            Bots.Neural = NeuralBots = service;
+        }
+        else
+            NeuralBots.LoadWeights(weights);
     }
 
     /// <summary>
@@ -1263,10 +1411,12 @@ public sealed class GameWorld
     {
         Commands = new Commands(this);
 
-        // [A5 #8] Resolve each frag/typefrag centerprint's MSG_CHOICE option (terse A / verbose B) from the
+        // [A5 #8] Resolve each frag/typefrag/CTF MSG_CHOICE option (terse A / verbose B / suppress) from the
         // RECIPIENT's own replicated notification_CHOICE_* preference (QC CS(recipient).msg_choice_choices). The
-        // per-client selections land in Commands via the sentcvar receive leg; point the obituary dispatch at them.
+        // per-client selections land in Commands via the sentcvar receive leg; point Scores and CTF at them.
         Scores.ChoiceStateProvider = Commands.GetChoiceState;
+        if (GameType is Ctf ctfChoice)
+            ctfChoice.ChoiceStateProvider = Commands.GetChoiceState;
 
         // QC LogDeath (server/damage.qc:100) → GameLogEcho: wire the kill event-log sink so Scores.Obituary emits
         // the :kill:...:items= line (with the powerups S/I item codes). Gated on sv_eventlog at the call site (QC's
@@ -1365,15 +1515,13 @@ public sealed class GameWorld
         };
 
         // [T41] wire the time-remaining announcer's context to the live match state (QC Announcer_Time reads
-        // STAT(GAMESTARTTIME)/warmup_stage/STAT(WARMUP_TIMELIMIT)/STAT(TIMELIMIT)/intermission + the per-client
-        // cl_announcer_maptime; the port broadcasts globally off the server config value, default 3 = both).
+        // STAT(GAMESTARTTIME)/warmup_stage/STAT(WARMUP_TIMELIMIT)/STAT(TIMELIMIT)/intermission).
         Announcer.Now = () => Time;
         Announcer.GameStartTime = () => GameStartTime;
         Announcer.WarmupStage = () => Warmup.WarmupStage;
         Announcer.WarmupTimeLimitSeconds = () => Warmup.WarmupLimit > 0f ? Warmup.WarmupLimit : 0f;
         Announcer.TimeLimitMinutes = () => Cvars.TimeLimitMinutes;
         Announcer.Intermission = () => Intermission.Running;
-        Announcer.AnnouncerMapTime = () => (int)Cvars.FloatOr("cl_announcer_maptime", 3f);
 
         // QC server/clientkill.qc ClientKill_TeamChange/KillIndicator_Think — the deferred `kill` countdown that
         // drives the spoken kill announcer + the CENTER_TEAMCHANGE countdown print. The death itself is the same
@@ -1479,7 +1627,7 @@ public sealed class GameWorld
         }
 
         // Voting: a passed vote runs its command back through the command bus; voter count = connected humans.
-        Voting.SetVoterCountSource(() => Clients.PlayerCount);
+        Voting.SetVoterCountSource(() => Clients.HumanCount);
         Voting.VotePassed = cmd => Commands.Execute(cmd, isServerConsole: true);
         Voting.Roster = () => Clients.Players;
         Voting.FindPlayer = FindPlayerByNameOrIndex;
@@ -1545,7 +1693,7 @@ public sealed class GameWorld
         // QC Join_Try play-ban gate (server/client.qc): a client on g_playban_list (forced-spectate, e.g. set by
         // the kick_teamkiller default branch or the `playban` command) may not join — so it can't press fire /
         // autojoin back into the match. Bans lives in the Server layer; ClientManager consults it via this seam.
-        Clients.ForcedSpectate = Bans.IsPlayBanned;
+        Clients.ForcedSpectate = p => ReplayMode || Bans.IsPlayBanned(p);   // whoever watches a recording stays a watcher
 
         // kick_teamkiller: the mutator detects on the Common PlayerDies path but its three punitive actions
         // (force-spectate, kick, IP-ban) live in the Server layer. Inject them like Minigames.ObserverForcer so
@@ -1685,7 +1833,7 @@ public sealed class GameWorld
         (GameType as Race)?.BindSpawnSelection();
 
         // Demo: drive the engine recorder via the host hooks (left null until a host wires them).
-        if (Cvars.Bool("sv_autodemo"))
+        if (!ReplayMode && (Cvars.Bool("sv_autodemo") || Demo.AlsoRecord))
             Demo.OnMatchStart(MapName, GameType?.NetName ?? DefaultGameType, Clients.Players);
 
         // Client lifecycle: feed the connect/spawn/disconnect hooks into the §5 systems.
@@ -1846,9 +1994,8 @@ public sealed class GameWorld
         }
 
         // QC ClientConnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_JOIN_CONNECT, this.netname) — the
-        // "<name> connected" kill-feed line (server/client.qc:1153). The port's registered analogue is CHAT_CONNECT
-        // (s1 = name); the NotificationSystem NET sink broadcasts it (it was registered but never emitted).
-        NotificationSystem.Info("CHAT_CONNECT", p.NetName);
+        // "<name> connected" notification line (server/client.qc:1153; N_CHATCON).
+        NotificationSystem.Info("JOIN_CONNECT", p.NetName);
 
         // Native sign-on delivers the per-player Welcome. Non-network GameWorld hosts retain their text sink.
         if (!JoinWelcomeInSignon && !p.IsBot && Cvars.Bool("g_campaign"))
@@ -1865,7 +2012,7 @@ public sealed class GameWorld
         if (!p.IsBot && Mutators.ByName("grappling_hook") is HookMutator hookMut && hookMut.Added)
         {
             // QC: string key = getcommandkey(_("offhand hook"), "+hook") — resolve the bound key name.
-            string hookKey = VortexArena.Engine.Console.BindTable.CommandKey("offhand hook", "+hook");
+            string hookKey = VortexArena.Engine.Console.BindHints.CommandKey("offhand hook", "+hook");
             // QC: "^3grappling hook^8 is enabled, press ^3<key>^8 to use it" (cl_hook.qc:11), appended raw (no
             // "Special gameplay tips:" header — that header belongs to the separate cache_mutatormsg line in QC
             // client/main.qc:1441, not to the BuildGameplayTipsString hook output, which is appended verbatim).
@@ -1880,7 +2027,7 @@ public sealed class GameWorld
         if (!p.IsBot && Mutators.ByName("offhand_blaster") is OffhandBlasterMutator offhandMut && offhandMut.Added)
         {
             // QC: string key = getcommandkey(_("offhand hook"), "+hook").
-            string offhandKey = VortexArena.Engine.Console.BindTable.CommandKey("offhand hook", "+hook");
+            string offhandKey = VortexArena.Engine.Console.BindHints.CommandKey("offhand hook", "+hook");
             // QC: "^3offhand blaster^8 is enabled, press ^3%s^8 to use it" (cl_offhand_blaster.qc:9).
             Commands.ChatToPlayer?.Invoke(p,
                 $"^3offhand blaster^8 is enabled, press ^3{offhandKey}^8 to use it");
@@ -1915,6 +2062,13 @@ public sealed class GameWorld
             if (!string.IsNullOrEmpty(masterIds) && masterIds.Contains(p.PersistentId, StringComparison.Ordinal))
                 Voting.GrantMaster(p);
         }
+
+        PlayerStates.Of(p).AnnouncedToMods = true;
+        if (GameHooks.ClientConnected.Count > 0)
+        {
+            var connected = new GameHooks.ClientArgs(PeerIdOf(p), p);
+            GameHooks.ClientConnected.Call(ref connected);
+        }
     }
 
     /// <summary>
@@ -1946,7 +2100,7 @@ public sealed class GameWorld
         //   3. per-client delivery (QC SendWelcomeMessage is sent per-client, not bprinted) — so it does not
         //      re-spam every already-connected player on each new join.
         string desc = CampaignLevelDescription(Campaign.Name, Campaign.Level);
-        string jumpKey = VortexArena.Engine.Console.BindTable.CommandKey("jump", "+jump");
+        string jumpKey = VortexArena.Engine.Console.BindHints.CommandKey("jump", "+jump");
         // QC: " ^BG%s\n\n" + "^BGPress ^F2%s^BG to enter the game". The dialog's \n\n becomes " — " on the one
         // chat line; the description is shown only when the level actually carries one (QC's _LEVEL_DESC is the
         // shortdesc, which can be empty).
@@ -2069,17 +2223,16 @@ public sealed class GameWorld
             Campaign.BotsMayStart = true;
 
         UpdatePlayerSpecies(p);
+        GameHooks.FirePlayerSpawn(p);
     }
 
     internal void UpdatePlayerSpecies(Player p)
     {
         // FixPlayermodel reads the final model and skin, including a bot's selected appearance.
-        string model = p.Model;
-        int extension = model.LastIndexOf('.');
-        if (extension >= 5 && (model.AsSpan(extension - 5, 5).SequenceEqual("_lod1")
-            || model.AsSpan(extension - 5, 5).SequenceEqual("_lod2")))
-            model = model.Remove(extension - 5, 5);
+        string model = PlayerRagdolls.BaseModel(p.Model);
         int skin = (int)p.Skin;
+        if (ContentReader is { } read)
+            (_ragdolls ??= new PlayerRagdolls(Simulation.Physics, read)).Prepare(model, skin);
         string? modelInfo = model.Length == 0 ? null : ConfigReader?.Invoke($"{model}_{skin}.txt");
         if (modelInfo is null && model.Length != 0 && skin != 0)
             modelInfo = ConfigReader?.Invoke($"{model}_0.txt");
@@ -2089,6 +2242,13 @@ public sealed class GameWorld
     /// <summary>QC the ClientDisconnect head: finalize stats, log :part:, and drop the client from the subsystems.</summary>
     private void InfraClientDisconnect(Player p)
     {
+        // A client turned away by a ban was never announced, so its leaving is not either.
+        if (GameHooks.ClientDisconnected.Count > 0 && PlayerStates.Of(p).AnnouncedToMods)
+        {
+            var disconnected = new GameHooks.ClientArgs(PeerIdOf(p), p);
+            GameHooks.ClientDisconnected.Call(ref disconnected);
+        }
+
         (GameType as Race)?.RemovePlayer(p);
         // QC ClientDisconnect: if (IS_PLAYER(this)) Send_Effect(EFFECT_SPAWN, this.origin, '0 0 0', 1) — the
         // teleport-out puff at the live player's position (server/client.qc:1292). Only a JOINED player (not an
@@ -2100,9 +2260,8 @@ public sealed class GameWorld
             GameLog.Part(p);
 
         // QC ClientDisconnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_QUIT_DISCONNECT, this.netname) —
-        // the "<name> disconnected" kill-feed line (server/client.qc:1297); CHAT_DISCONNECT (s1 = name) is the
-        // registered port analogue, broadcast by the NotificationSystem NET sink (registered but never emitted).
-        NotificationSystem.Info("CHAT_DISCONNECT", p.NetName);
+        // the "<name> disconnected" notification line (server/client.qc:1297; N_CHATCON).
+        NotificationSystem.Info("QUIT_DISCONNECT", p.NetName);
 
         // QC MUTATOR_HOOKFUNCTION(lms, ClientDisconnect) → lms_RemovePlayer: rank the leaver + reshuffle the other
         // ranks (and record last-forfeiter health/armor + broadcast INFO_LMS_NOLIVES). A disconnect sets
@@ -2237,11 +2396,14 @@ public sealed class GameWorld
     /// the ambient facade.</summary>
     private void OnServerCvarChanged(string name)
     {
+        if (name is "bot_neural" or "bot_neural_weights"
+            || (name == "bot_neural_bake" && Services.Cvars.GetFloat(name) != 0 && NeuralBots?.Field is null))
+            RequestPolicyRefresh();
         if (name.StartsWith("g_balance", System.StringComparison.Ordinal))
             _weaponBalanceDirty = true;
         // QC: the engine doesn't clear serverflags on map change, but readlevelcvars re-derives the two
         // world-rules bits every level; re-publish them when an admin toggles either source cvar mid-session.
-        else if (name == "sv_allow_fullbright" || name == "sv_forbid_pickuptimer")
+        else if (name is "sv_allow_fullbright" or "sv_forbid_pickuptimer" or "sv_weather_fog_required" or "g_grappling_hook")
             ReadLevelCvars();
     }
 
@@ -2265,6 +2427,12 @@ public sealed class GameWorld
         flags &= ~ServerFlags.ForbidPickupTimer;
         if (Cvars.Bool("sv_forbid_pickuptimer"))
             flags |= ServerFlags.ForbidPickupTimer;
+        flags &= ~ServerFlags.RequireFog;
+        if (Cvars.Bool("sv_weather_fog_required"))
+            flags |= ServerFlags.RequireFog;
+        flags &= ~ServerFlags.OffhandHook;
+        if (HookMutator.IsHookEnabled(Services.Cvars))
+            flags |= ServerFlags.OffhandHook;
 
         ServerFlags.Value = flags;
         // Mirror onto the cvar so the (shared-store) client reads the engine-networked QC `serverflags` global.
@@ -2280,6 +2448,13 @@ public sealed class GameWorld
     /// </summary>
     public void Shutdown()
     {
+        if (TrainingMode)
+            PlayerPhysics.SuppressMovementSounds = false;
+
+        NeuralBots?.Shutdown();
+        NeuralBots = null;
+        Bots.Neural = null;
+        UnloadServerMods();
         Commands?.ShutdownMatrix();
         _hitPlots?.Dispose();
         _hitPlots = null;
@@ -2328,8 +2503,22 @@ public sealed class GameWorld
         // builds a world per EPISODE: about 1.6 MB retained each time, a managed heap climbing through
         // gen2, and an out-of-memory kill on every training run at every host count tried.
         Scores.UnsubscribeFromDeaths();
-        if (GameType is Race or KeyHunt)
+        if (GameType is Race or KeyHunt or Ctf)
             GameType.Deactivate();
+
+        // Pending network updates hold entities and their mod callbacks past the final match tick.
+        StatusEffectsCatalog.ResetNetworkState();
+    }
+
+    private void UnloadServerMods()
+    {
+        if (Mods is not { } mods) return;
+        Mods = null;
+        // The host may be back on the menu's services by now, but a mod's OnUnload expects those of its match.
+        bool borrow = !ReferenceEquals(Api.Services, ServerServices);
+        if (borrow) Api.SetThreadServices(ServerServices);
+        try { mods.Dispose(); }
+        finally { if (borrow) Api.ClearThreadServices(); }
     }
 
     private HitPlots? _hitPlots;
@@ -2380,6 +2569,37 @@ public sealed class GameWorld
 
     private void OnStartFrame()
     {
+        // [T63] Replay: the recorded match is injected (ServerNet.ReplaySource), not simulated — no match logic
+        // runs here (warmup, bots, anticheat, contents/fall damage, vote, deferred cmds, mutator hooks, announcer).
+        // The per-client observer movement (the free-fly viewer) lives in the sim's per-client move step, not this
+        // start-of-frame hook, so it keeps running; snapshots are built in ServerNet. The world is a kinematic stage.
+        if (ReplayMode)
+            return;
+
+        if (TrainingMode)
+        {
+            if (_weaponBalanceDirty)
+            {
+                _weaponBalanceDirty = false;
+                Weapons.ConfigureAll();
+            }
+            using (Prof.Sample("start.bots"))
+                Bots.ServerFrame();
+            if (Warpzones.Zones.Count > 0)
+            {
+                Warpzones.ThinkMovingZones();
+                Warpzones.ExpirePortals();
+            }
+            if (!GameStopped && Time >= GameStartTime)
+                CreatureFrameAll();
+            using (Prof.Sample("start.hooks"))
+            {
+                ServerHooks.FireStartFrame(Time);
+                VortexArena.Common.Gameplay.MutatorHooks.FireStartFrame(Time);
+            }
+            return;
+        }
+
         Commands.PumpMatrix();
 
         // Apply any runtime balance change (g_balance_* set via console/script/vote) before the tick reads weapon
@@ -2469,6 +2689,7 @@ public sealed class GameWorld
             // The gameplay-layer (VortexArena.Common) mutators can't reach ServerHooks, so they subscribe to the
             // mirrored MutatorHooks.SvStartFrame chain (T19 random_gravity et al.) — pump it from the same loop.
             VortexArena.Common.Gameplay.MutatorHooks.FireStartFrame(Time);
+            GameHooks.FireServerTick(Simulation.FrameTime, Time);
         }
 
         // [T41] QC client/announcer.qc Announcer_Time: the "5/1 minutes remain" map-time announcements with the
@@ -2830,17 +3051,27 @@ public sealed class GameWorld
 
         // QC CreatureFrame_All also sweeps the g_damagedbycontents PROJECTILES (an electro orb when
         // g_balance_electro_secondary_damagedbycontents is on, default 1): a projectile resting in lava/slime
-        // takes content damage and detonates. The port has no intrusive list, so scan the non-client entity
-        // table for the flag (set in W_Electro_Attack_Orb). MOVETYPE_NOCLIP projectiles are skipped (main.qc:190).
-        var all = Services.Entities.All;
-        if (all is not null)
+        // takes content damage and detonates. On maps without liquid brushes no projectile can enter a liquid,
+        // though live matches still tick monster status effects here.
+        bool hasLiquids = Services.TraceImpl.HasLiquidBrushes;
+        if (hasLiquids || !TrainingMode)
         {
-            for (int i = 0; i < all.Count; i++)
+            var all = Services.Entities.All;
+            if (all is not null)
             {
-                Entity e = all[i];
-                if (e.IsFreed || !e.DamagedByContents) continue;
-                if (e.MoveType == MoveType.Noclip) continue;
-                PlayerFrameLogic.ProjectileContentsDamage(e);
+                for (int i = 0; i < all.Count; i++)
+                {
+                    Entity e = all[i];
+                    // Monsters have no PlayerPostThink to expire their spawn shield or tick burns.
+                    if (!e.IsFreed && (e.Flags & EntFlags.Monster) != 0 && e is not Player && e.HasStatusEffectStore)
+                    {
+                        using (Prof.Sample("mp.fx"))
+                            StatusEffectsCatalog.Tick(e, Time);
+                    }
+                    if (!hasLiquids || e.IsFreed || !e.DamagedByContents) continue;
+                    if (e.MoveType == MoveType.Noclip) continue;
+                    PlayerFrameLogic.ProjectileContentsDamage(e);
+                }
             }
         }
     }
@@ -2892,6 +3123,13 @@ public sealed class GameWorld
         if (e is not Player p)
             return; // only players are driven here (the Clients list holds Players)
 
+        ClientFrame(p);
+        // Here, so that a dead or seated player and an observer get it too.
+        GameHooks.FirePlayerPostThink(p, Simulation.FrameTime);
+    }
+
+    private void ClientFrame(Player p)
+    {
         // QC W_WeaponFrame dispatches the offhand_think (the grapple hook / offhand blaster / nade throw) from
         // the SAME frame it samples the +hook button, so the offhand reacts to this tick's press with no latency.
         // Publish OffhandFirePressed from THIS tick's input BEFORE the PlayerPreThink hook (where the offhand-
@@ -2927,7 +3165,8 @@ public sealed class GameWorld
         // QC UpdateChatBubble (client.qc:1377, called from PlayerPreThink): the floating "typing" sprite over a
         // chatting player's head, visible to every client. Runs for bots too (they never set ButtonChat — a
         // cheap no-op) so the state machine lives in one place. (playtest #35c)
-        UpdateChatBubble(p);
+        if (!TrainingMode)
+            UpdateChatBubble(p);
 
         // ---- PlayerPreThink (QC client.qc PlayerPreThink) ----
         // QC PlayerPreThink (client.qc:2880) calls anticheat_prethink EVERY frame to zero the div0_evade offset,
@@ -2942,7 +3181,7 @@ public sealed class GameWorld
         // the client's g_xonoticversion against the server's and send a mismatch notification. Real clients only.
         if (!p.IsBot)
         {
-            var clientInfo = Clients.Clients.FirstOrDefault(c => c.Player == p);
+            var clientInfo = Clients.InfoOf(p);
             if (clientInfo != null)
                 Commands.CheckClientVersion(clientInfo, Time);
         }
@@ -2951,8 +3190,9 @@ public sealed class GameWorld
         var pre = new MutatorHooks.PlayerPreThinkArgs(p);
         using (Prof.Sample("move.pre"))
             MutatorHooks.PlayerPreThink.Call(ref pre);
+        GameHooks.FirePlayerPreThink(p, Simulation.FrameTime);
 
-        // Dead players don't move (QC: PlayerThink bails for IS_DEAD); they await the respawn driver. The
+        // Dead players skip command-driven movement. Their toss physics runs below. The
         // pre-match countdown freezes players (QC: time < game_starttime) — but WARMUP is freely playable, so
         // movement is allowed during warmup even though scoring/creature-damage are off.
         bool qualifyingUntilDeferredReset = GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
@@ -3036,15 +3276,30 @@ public sealed class GameWorld
             Intermission.RequestExit();
 
         // ---- dead-player respawn state machine (QC PlayerThink dead branch) ----
-        // A dead (non-observer) player doesn't move; it runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
+        // A dead (non-observer) player runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
         // each tick off this tick's fire/jump buttons, so the player respawns by pressing fire after the delay
         // (or is force-respawned with g_forced_respawn). The input was already dequeued/acked above.
         if (p.IsDead && !p.IsObserver)
         {
-            if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandbox)
+            // Playermodel lean: a corpse carries no lean (QC lean_players: "Don't lean dead players, which
+            // causes them to spin all over the place"). Dead players never reach OnPlayerPostThink's lean
+            // step, so clear the networked offset + working state here.
+            p.LeanAngles = Vector3.Zero;
+            p.LeanDmgForce = Vector3.Zero;
+            if (_sandboxMutator is { Added: true } sandbox)
                 sandbox.DriveDrag(p, held: false, Simulation.FrameTime);
+            // SimulationLoop excludes clients from its MOVETYPE pass. Advance the corpse here
+            // even when round rules deny respawn, without applying movement commands or tossing
+            // a newly respawned player. Noclip deaths deliberately stay where they died.
+            if (p.MoveType == MoveType.Toss && !GameStopped && !preMatchFreeze)
+                MoveTypePhysics.PhysicsToss(Simulation.Physics, p);
+            if (p.CorpseFadeStart > 0f && Time >= p.CorpseFadeStart && p.Alpha >= 0f)
+            {
+                p.Alpha -= Simulation.FrameTime; // SUB_SetFade over one second
+                if (p.Alpha < 0.01f) p.Alpha = -1f;
+            }
             DeadPlayerThink(p, input);
-            return; // dead players don't run movement/PostThink (PostThink is a no-op while dead anyway)
+            return;
         }
 
         // QC: apply the usercmd view angles to the player entity every frame. Without this the entity keeps its
@@ -3060,7 +3315,7 @@ public sealed class GameWorld
             p.ViewAngles = input.ViewAngles;
         }
 
-        if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandboxDrag)
+        if (_sandboxMutator is { Added: true } sandboxDrag)
             sandboxDrag.DriveDrag(p, !p.IsBot && !p.IsObserver && canMove && p.Vehicle is null && input.ButtonDrag,
                 Simulation.FrameTime);
 
@@ -3117,9 +3372,7 @@ public sealed class GameWorld
                         }
                         p.ViewAngles = p.Angles = command.ViewAngles;
                     }
-                    var start = p.Origin;
-                    Movement.Move(p, command);
-                    Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
+                    Movement.Move(p, command, Warpzones);
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
                     AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
@@ -3130,9 +3383,7 @@ public sealed class GameWorld
                 // Legacy fixed-tick (or bot, or no net layer): one merged command at the sim FrameTime. sysFrametime
                 // mirrors frametime; slowmo arg carries the live time scale (1 = real time) so the speed detectors
                 // stay correct under slowmo.
-                var start = p.Origin;
-                Movement.Move(p, input);
-                Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
+                Movement.Move(p, input, Warpzones);
                 if (!p.IsBot)
                     AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
             }
@@ -3142,6 +3393,11 @@ public sealed class GameWorld
         using (Prof.Sample("move.post"))
             OnPlayerPostThink(p, input);
     }
+
+    /// <summary>The g_leanplayer_* cvar pack, re-read once per tick (guarded by <see cref="_leanCfgTime"/>)
+    /// instead of six facade lookups per player per tick.</summary>
+    private PlayerLean.Config _leanCfg;
+    private float _leanCfgTime = -1f;
 
     /// <summary>
     /// QC <c>PlayerPostThink</c> + <c>player_regen</c> (the Godot-free slice): per-player post-move
@@ -3167,10 +3423,35 @@ public sealed class GameWorld
         ServerPlayerState st = PlayerStates.Of(p);
         bool gameStopped = GameStopped || Time < GameStartTime;
 
-        // QC GetPressedKeys (server/client.qc:1767), called from PlayerPostThink: compute the player's held-button
-        // bitset from this tick's move command and store it in the networked PRESSED_KEYS stat (Player.PressedKeys)
-        // so the pressed-keys / strafe HUD can show a SPECTATED player's held keys.
-        PlayerFrameLogic.GetPressedKeys(p, input, gameStopped);
+        // Playermodel lean + PRESSED_KEYS HUD stat are render/spectator-only (never read by physics or neural obs).
+        if (!TrainingMode)
+        {
+            using (Prof.Sample("mp.lean"))
+            {
+                if (_leanCfgTime != Time)
+                {
+                    _leanCfgTime = Time;
+                    _leanCfg = new PlayerLean.Config(
+                        Api.Cvars.GetFloat("g_leanplayer_acceleration"),
+                        Api.Cvars.GetFloat("g_leanplayer_acceleration_fade"),
+                        Api.Cvars.GetFloat("g_leanplayer_acceleration_max"),
+                        Api.Cvars.GetFloat("g_leanplayer_damage"),
+                        Api.Cvars.GetFloat("g_leanplayer_damage_fade"),
+                        Api.Cvars.GetFloat("g_leanplayer_damage_max"));
+                }
+                var lean = PlayerLean.Step(
+                    p.Velocity, p.Angles.Y, p.LeanAvgVel, p.LeanDmgLoc, p.LeanDmgForce, p.IsDead, _leanCfg,
+                    Simulation.FrameTime);
+                p.LeanAngles = lean.Offset;
+                p.LeanAvgVel = lean.AvgVel;
+                p.LeanDmgForce = lean.DmgForce;
+            }
+
+            // QC GetPressedKeys (server/client.qc:1767), called from PlayerPostThink: compute the player's held-button
+            // bitset from this tick's move command and store it in the networked PRESSED_KEYS stat (Player.PressedKeys)
+            // so the pressed-keys / strafe HUD can show a SPECTATED player's held keys.
+            PlayerFrameLogic.GetPressedKeys(p, input, gameStopped);
+        }
 
         // QC DrownPlayer: maintain the air timer and deal drown damage when submerged too long.
         PlayerFrameLogic.DrownPlayer(p, st, gameStopped);
@@ -3189,7 +3470,7 @@ public sealed class GameWorld
             // the effect is dropped the instant the shield lapses or is consumed — firing / first-damage zero
             // SpawnShieldExpire (remove branch). CLEAR removal so no spurious sound (the OnRemove still clears
             // the EF bits). This closes the player-shimmer gap without diverging from the single timer source.
-            if (StatusEffectsCatalog.SpawnShield is { } shieldDef)
+            if (StatusEffectsCatalog.SpawnShield is { } shieldDef && (p.SpawnShieldExpire > Time || p.HasStatusEffectStore))
             {
                 bool shielded = p.SpawnShieldExpire > Time;
                 bool hasEffect = StatusEffectsCatalog.Has(p, shieldDef);
@@ -3200,15 +3481,12 @@ public sealed class GameWorld
             }
 
             // QC StatusEffects tick: expire timed effects and apply periodic burn damage.
-            using (Prof.Sample("mp.fx"))
-                StatusEffectsCatalog.Tick(p, Time);
+            if (p.HasStatusEffectStore)
+                using (Prof.Sample("mp.fx"))
+                    StatusEffectsCatalog.Tick(p, Time);
 
             // QC PlayerThink `if (frametime) { for(slot) { if (charge_always) W_Vortex_Charge(...); W_WeaponFrame(...); } ... }`
-            // (server/client.qc). The Vortex's always-on charge regen runs BEFORE the weapon frame: with
-            // g_balance_vortex_charge_always set, wr_think's per-tick regen is gated off and THIS path charges the
-            // held Vortex every frame instead. Stock charge_always 0 → no-op. The single active weapon lives on
-            // slot 0 (WeaponFireDriver populatedSlots == 1), so we drive the held Vortex's slot-0 charge here.
-            if (Weapons.ByName("vortex") is Vortex vortexWep)
+            if (_vortexWeapon is { } vortexWep)
             {
                 var vortexSlot = new WeaponSlot(0);
                 bool vortexEquipped = p.ActiveWeaponId == vortexWep.RegistryId;
@@ -3217,36 +3495,26 @@ public sealed class GameWorld
 
                 // QC the per-frame weapon driver (W_WeaponFrame): run the full fire state machine for the player.
                 using (Prof.Sample("mp.weapon"))
-                    WeaponThink(p);
+                    WeaponThink(p, input);
 
-                // QC PlayerThink's second slot loop ("rot vortex charge to the charge limit"): decay vortex_charge
-                // back DOWN toward charge_limit (held) or charge_rot_unequipped_limit (stowed) after its rot pause.
-                // Runs regardless of the held weapon — that is how a stowed, overcharged Vortex bleeds back down.
-                // Stock all rot cvars 0 → inert. Matches QC order (rot AFTER W_WeaponFrame).
+                // QC PlayerThink's second slot loop ("rot vortex charge to the charge limit").
                 vortexWep.RotCharge(p, vortexSlot, vortexEquipped, Simulation.FrameTime);
             }
             else
             {
                 // QC the per-frame weapon driver (W_WeaponFrame): run the full fire state machine for the player.
                 using (Prof.Sample("mp.weapon"))
-                    WeaponThink(p);
+                    WeaponThink(p, input);
             }
         }
 
-        // QC player_powerups() (client.qc:2356): called in PlayerThink AFTER the game_stopped early-out but
-        // OUTSIDE the dead branch — it runs for a dead player too (it strips powerups + plays the power-off sound
-        // on death, and clears the EF_NODEPTHTEST debug flag every frame). Its own dead/gibbed early-outs gate the
-        // powerup-flag application, so driving it for any non-observer live-or-dead player here matches QC.
+        // QC player_powerups() (client.qc:2356).
         if (!gameStopped)
             PlayerFrameLogic.PlayerPowerups(p);
 
-        // QC PlayerPreThink tail (client.qc:2762): target_voicescript_next(this) — advance the player's active
-        // scripted voice-line sequence one step per tick (play the next line, schedule the following). QC calls
-        // this unconditionally at the end of the per-client frame; VoiceScript.Next carries its own IS_PLAYER /
-        // game_stopped / voiceend gates, so it is safe to drive here regardless of the dead/gameStopped state
-        // above (a latched script on a now-dead player simply no-ops until it re-arms). Without this pump a
-        // target_voicescript latches on .use (first line plays) but never advances — the feature was dead.
-        VoiceScript.Next(p);
+        // QC PlayerPreThink tail (client.qc:2762): target_voicescript_next(this) — cosmetic scripted voice lines.
+        if (!TrainingMode)
+            VoiceScript.Next(p);
     }
 
     /// <summary>
@@ -3256,7 +3524,7 @@ public sealed class GameWorld
     /// dry-fires + auto-switches. The current attack buttons are sourced from this tick's input (the same
     /// <see cref="InputProvider"/> the movement step used), matching QC's <c>PHYS_INPUT_BUTTON_ATCK/ATCK2</c>.
     /// </summary>
-    private void WeaponThink(Player p)
+    private void WeaponThink(Player p, IMovementInput input)
     {
         // [A2-review F1/F3] A seated player must NOT fire their personal hand weapon. In QC each vehicle
         // *_frame zeroes the player's attack buttons in place (racer.qc:181/385 etc.) BEFORE W_WeaponFrame
@@ -3266,12 +3534,7 @@ public sealed class GameWorld
         if (p.Vehicle is not null)
             return;
 
-        // Source the held attack buttons from the player's current input (QC reads them straight off the
-        // applied move command). InputProvider is the per-tick command feed; a host with no net layer returns
-        // ZeroInput (no buttons), so the driver simply advances timers and fires nothing. [T39] A bot's buttons
-        // come from its brain via the SAME per-tick cache the movement step used (one command, two readers) —
-        // ButtonAttack1/2 reach WeaponFireDriver through exactly the human path.
-        IMovementInput input = p.IsBot ? Bots.InputFor(p, Simulation.FrameTime) : InputProvider(p);
+        // Reuse the current tick's input already resolved in OnClientMove (same cached command for bots and humans).
         WeaponFireDriver.Frame(p, input);
     }
 
@@ -3287,32 +3550,60 @@ public sealed class GameWorld
         VortexArena.Common.Gameplay.VehicleCommon.GameStopped = GameStopped;
         VortexArena.Common.Gameplay.Scoring.GameScores.GameStopped = GameStopped;
 
-        // 1) gametype per-frame step (QC the gametype's StartFrame/CheckRules slice). MatchController.Tick
-        //    respawns due players (off Player.RespawnTime, set by the gametype's obituary handler) and keeps
-        //    the leader/limit authoritative. We respawn through ClientManager so PlayerSpawn fires.
-        DriveGametypeFrame();
-
-        // 2) round flow (QC round_handler think) — only for round-based modes that called EnableRounds.
-        if (Rounds is not null)
+        if (TrainingMode)
         {
-            Rounds.GameStartTime = GameStartTime;
-            Rounds.IntermissionRunning = Intermission.Running;
-            // QC: the round's canRoundStart/canRoundEnd callbacks (the gametype's CheckTeams/CheckWinner) read the
-            // live roster each frame — feed it to the active round-based gametype BEFORE the handler polls them.
-            _roundPrep?.Invoke();
-            Rounds.Think();
-            // QC Announcer_Countdown:62-69 — when the round can't start (round_starttime == -1) show "Round cannot
-            // start" once, then kill the countdown line + title. Detect the rising edge of the -1 state here (the
-            // announcer is server-side) and re-arm once the handler leaves it (a fresh countdown re-arms).
-            BroadcastRoundStop(Rounds.RoundStartTime == -1f);
-            // Mirror the live handler's round timing into the gametype's own RoundHandler so the gametype's
-            // CheckWinner / overtime reads (e.g. CA's round-timelimit stalemate, Onslaught's overtime decay) see
-            // the same round_endtime / rounds_played the live handler advanced (QC round_handler_GetEndTime()).
-            _roundSync?.Invoke();
+            RespawnDuePlayers();
+            if (GameType is Ctf trainingCtf)
+            {
+                // Wave 7 F8: drive genuine CTF flag attachment/follow, dropped-flag physics,
+                // auto-return timers, and capture-shield updates during objective training worlds.
+                trainingCtf.Tick(Clients.Players);
+                trainingCtf.UpdateLeaderAndCheckLimit();
+                trainingCtf.UpdateCaptureShields(Clients.Players);
+            }
+            var trainingPlayers = Clients.Players;
+            for (int i = 0; i < trainingPlayers.Count; i++)
+            {
+                Player p = trainingPlayers[i];
+                if (p.IsDead)
+                    PlayerBody.FinishDeathFrame(p);
+            }
+            ServerHooks.FireEndFrame(Time);
+            return;
         }
 
-        // 3) end-of-match check + intermission (QC CheckRules_World → NextLevel, then IntermissionThink).
-        CheckRulesAndIntermission();
+        // [T63] Replay: skip ALL match progression (respawns, round flow, end-of-match/intermission/map-rotation)
+        // so the recorded playback never tears itself down or rotates the map. Recorded entities are injected by
+        // ServerNet.ReplaySource; the observer's own movement + snapshots are unaffected (they run elsewhere).
+        if (!ReplayMode)
+        {
+            // 1) gametype per-frame step (QC the gametype's StartFrame/CheckRules slice). MatchController.Tick
+            //    respawns due players (off Player.RespawnTime, set by the gametype's obituary handler) and keeps
+            //    the leader/limit authoritative. We respawn through ClientManager so PlayerSpawn fires.
+            DriveGametypeFrame();
+
+            // 2) round flow (QC round_handler think) — only for round-based modes that called EnableRounds.
+            if (Rounds is not null)
+            {
+                Rounds.GameStartTime = GameStartTime;
+                Rounds.IntermissionRunning = Intermission.Running;
+                // QC: the round's canRoundStart/canRoundEnd callbacks (the gametype's CheckTeams/CheckWinner) read the
+                // live roster each frame — feed it to the active round-based gametype BEFORE the handler polls them.
+                _roundPrep?.Invoke();
+                Rounds.Think();
+                // QC Announcer_Countdown:62-69 — when the round can't start (round_starttime == -1) show "Round cannot
+                // start" once, then kill the countdown line + title. Detect the rising edge of the -1 state here (the
+                // announcer is server-side) and re-arm once the handler leaves it (a fresh countdown re-arms).
+                BroadcastRoundStop(Rounds.RoundStartTime == -1f);
+                // Mirror the live handler's round timing into the gametype's own RoundHandler so the gametype's
+                // CheckWinner / overtime reads (e.g. CA's round-timelimit stalemate, Onslaught's overtime decay) see
+                // the same round_endtime / rounds_played the live handler advanced (QC round_handler_GetEndTime()).
+                _roundSync?.Invoke();
+            }
+
+            // 3) end-of-match check + intermission (QC CheckRules_World → NextLevel, then IntermissionThink).
+            CheckRulesAndIntermission();
+        }
 
         // 4) QC anticheat_endframe: advance the global evade phase walk (server/anticheat.qc). Base's endframe
         // also runs FOREACH_CLIENT(it.fixangle, anticheat_fixangle(it)) as a catch-all for forced view changes,
@@ -3339,10 +3630,12 @@ public sealed class GameWorld
             Player source = p.Spectatee ?? p;
             VortexArena.Common.Gameplay.Damage.DamageSystem.StampHitSoundStats(p, source, Time);
         }
+        if (_ragdolls is not null) _ragdolls.Most = (int)Cvars.Float("g_ragdolls");
         foreach (Player p in Clients.Players)
         {
             VortexArena.Common.Gameplay.Damage.DamageSystem.ClearHitSoundAccumulators(p);
             PlayerBody.FinishDeathFrame(p);
+            _ragdolls?.EndTick(p);
         }
 
         // 5) the post-resolution server hook (QC the tail of the server frame).
@@ -3397,7 +3690,7 @@ public sealed class GameWorld
                 _gametypeTitleShown = false;
                 _duelTitleLeft = _duelTitleRight = "";
             }
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN");
+            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN");
             return;
         }
 
@@ -3425,7 +3718,7 @@ public sealed class GameWorld
 
     private void BroadcastRoundStartCountdown(int round, int secondsLeft)
     {
-        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN"); return; }
+        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN"); return; }
         AnnceIfEnabled("NUM_ROUNDSTART_" + secondsLeft);
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Center, "COUNTDOWN_ROUNDSTART", round + 1, secondsLeft);
     }
@@ -3633,6 +3926,8 @@ public sealed class GameWorld
             // ---- the remaining team / objective modes ----
             case Ctf ctf:
                 ctf.Activate();
+                ctf.RosterProvider = () => Clients.Players;
+                ctf.ChoiceStateProvider = Commands is not null ? Commands.GetChoiceState : null;
                 Scores.TeamScoreSource = ctf.GetTeamCaps;     // capture count is the team score
                 break;
             case Domination dom:
@@ -3955,8 +4250,9 @@ public sealed class GameWorld
                 break;
 
             default:
-                // An unrecognized custom gametype: nothing to wire beyond the shared score table (already
-                // subscribed in Boot). Movement + frags still work via the obituary bus.
+                // A gametype of a server mod wires itself up. Beyond that there is only the shared score table
+                // (already subscribed in Boot); movement and frags work via the obituary bus.
+                GameType?.OnActivate();
                 break;
         }
     }
@@ -3988,18 +4284,13 @@ public sealed class GameWorld
                 if (e.ClassName != "tdm_team" || e.Cnt == 0)
                     RetirePlaceholder(e);
             }),
-            Ctf ctf => (Action<Entity>?)(e =>
+            Ctf => (Action<Entity>?)(e =>
             {
-                switch (e.ClassName)
-                {
-                    case "item_flag_neutral":
-                        ctf.SpawnNeutralFlag(e.Origin, e.Angles);
-                        break;
-                    case "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4":
-                        ctf.SpawnFlag((int)e.Team, e.Origin, e.Angles);
-                        break;
-                }
-                RetirePlaceholder(e);
+                // QC INITPRIO_DROPTOFLOOR runs after all potential platforms have spawned.
+                if (e.ClassName is "item_flag_neutral" or "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4")
+                    _pendingFlags.Add(e);
+                else
+                    RetirePlaceholder(e);
             }),
             Domination dom => e =>
             {
@@ -4981,10 +5272,11 @@ public sealed class GameWorld
 
             // QC MapVote_Think → GameTypeVote_Start: when sv_vote_gametype is set, run a pre-map gametype
             // ballot before starting the map vote. (sv_vote_gametype defaults to 0, so this is opt-in.)
-            if (Cvars.Bool("sv_vote_gametype") && Clients.PlayerCount > 0 && !_gametypeVoteApplied)
+            // Only real (non-bot) clients can vote (QC FOREACH_CLIENT(IS_REAL_CLIENT(it))).
+            if (Cvars.Bool("sv_vote_gametype") && Clients.HumanCount > 0 && !_gametypeVoteApplied)
             {
                 string currentGt = GameType?.NetName ?? DefaultGameType;
-                MapVote.StartGametype(Clients.PlayerCount, currentGt);
+                MapVote.StartGametype(Clients.HumanCount, currentGt);
                 if (MapVote.Finished)
                 {
                     // Degenerate: 0 or 1 available gametypes — apply immediately and fall through to map vote.
@@ -5003,7 +5295,7 @@ public sealed class GameWorld
         // ---- a vote is running: tick it and apply when it finishes ----
         if (MapVote.Running)
         {
-            MapVote.Tick();
+            MapVote.Tick(Clients.HumanCount);
             return;
         }
         if (MapVote.Finished && !_mapChangeApplied)
@@ -5093,7 +5385,7 @@ public sealed class GameWorld
     private void StartMapVoteOrRotation()
     {
         int requestedMaps = Cvars.Int("g_maplist_votable");
-        if (requestedMaps > 0 && Clients.PlayerCount > 0)
+        if (requestedMaps > 0 && Clients.HumanCount > 0)
         {
             Rotation.Init(MapName);
             var ballot = Rotation.BuildBallot(MapVoting.MapSlotLimit(requestedMaps, Cvars.Bool("g_maplist_votable_abstain")));
@@ -5105,7 +5397,7 @@ public sealed class GameWorld
                 var suggestions = Commands.MapSuggestions
                     .Select(s => (s.Map, s.Suggester))
                     .ToList();
-                MapVote.Start(ballot, Clients.PlayerCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
+                MapVote.Start(ballot, Clients.HumanCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
                 return; // the vote runs; Tick resolves it on the next frame
             }
             // a degenerate ballot (0/1 candidate) — fall through to the rotation pick.
@@ -5226,9 +5518,15 @@ public sealed class GameWorld
     /// <summary>Map weapon pickups after gametype filtering and spawn-function processing.</summary>
     public ulong MapWeaponBits { get; private set; }
 
+    private readonly List<Entity> _pendingFlags = new();
+
     private void SpawnMapEntities()
     {
+        // The linked list belongs to this map, including after an editor respawn.
+        LogicGates.MagicEars = null;
+        _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
+        MapWeather.Load(null);
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
         (GameType as Race)?.ClearMapSpawns();
@@ -5249,6 +5547,8 @@ public sealed class GameWorld
             if (cls == "worldspawn")
             {
                 ApplyWorldspawn(dict);  // QC SVC worldspawn: gravity / fog / map cvar overrides
+                var args = new GameHooks.MapWorldspawnArgs(dict.Fields);
+                GameHooks.MapWorldspawn.Call(ref args);
                 continue;
             }
 
@@ -5272,10 +5572,26 @@ public sealed class GameWorld
                 continue;
             }
 
+            if (SpawnedByMod(dict, e, out Entity? replacement))
+            {
+                if (replacement is not null)
+                    _spawnedMapEntities.Add(replacement);
+                SpawnedEntityCount++;
+                continue;
+            }
+
             _spawnedMapEntities.Add(e);
 
             if (SpawnFuncs.TrySpawn(cls, e))
             {
+                // A decorative rotator can have render patches but no clip geometry. The generic
+                // BSP box fallback would block the pickup inside it and push nearby players.
+                if (cls == "func_rotating" && e.Solid == Solid.Bsp
+                    && BrushModels.Any(model => model.Name == e.Model && model.Brushes.Length == 0))
+                {
+                    e.Solid = Solid.Not;
+                    Api.Entities.SetOrigin(e, e.Origin);
+                }
                 SpawnedEntityCount++;
             }
             else
@@ -5291,6 +5607,20 @@ public sealed class GameWorld
                 if (!_unhandledClasses.Contains(cls))
                     _unhandledClasses.Add(cls);
             }
+        }
+        if (GameType is Ctf ctf)
+        {
+            foreach (Entity flag in _pendingFlags)
+            {
+                ctf.SpawnFlag((int)flag.Team, flag.Origin, flag.Angles, flag.ScaleFactor,
+                    flag.NoAlign || (flag.SpawnFlags & 1) != 0);
+                RetirePlaceholder(flag);
+            }
+            _pendingFlags.Clear();
+            ctf.DelayedInit();
+            // Editor playtest rebuilds must retire the actual triggers along with the map placeholders.
+            _spawnedMapEntities.AddRange(ctf.FlagEntities);
+            _spawnedMapEntities.AddRange(Api.Entities.FindByClass("ctf_captureshield"));
         }
         MapWeaponBits = 0;
         foreach (Entity entity in _spawnedMapEntities)
@@ -5363,6 +5693,7 @@ public sealed class GameWorld
                     before.Add(e);
 
         _mapEntities = entities;
+        (GameType as Ctf)?.ClearMapFlags();
         SpawnMapEntities();
         if (GameType is Race raceMap)
             raceMap.ValidateMapSpawns(MapName);
@@ -5436,7 +5767,9 @@ public sealed class GameWorld
         if (f.TryGetValue("target", out var tg)) e.Target = tg;
         if (f.TryGetValue("target2", out var tg2)) e.Target2 = tg2; // QC .target2 (onslaught_link's second node ref)
         if (f.TryGetValue("killtarget", out var kt)) e.KillTarget = kt;
-        if (f.TryGetValue("message", out var msg)) e.Message = msg;
+        // The BSP tokenizer preserves backslashes. Decode mapper-authored breaks here, before
+        // triggers, doors and target_print send their text through the raw centerprint channel.
+        if (f.TryGetValue("message", out var msg)) e.Message = msg.Replace("\\n", "\n");
         if (f.TryGetValue("model", out var mdl)) e.Model = mdl;
         if (f.TryGetValue("spawnflags", out var sf) && int.TryParse(sf, out int sfi)) e.SpawnFlags = sfi;
         // QC .new_toys (new_toys/sv_new_toys.qc:109): a weapon_* entity's map-authored New-Toys replacement list
@@ -5557,6 +5890,7 @@ public sealed class GameWorld
         // QC world.qc: a mapinfo fog value overrides worldspawn, including an explicit "none".
         if (AuthoredMapInfo?.Fog is null && f.TryGetValue("fog", out var fog) && MapFogSettings.TryParse(fog, out _))
             MapFog = fog;
+        MapWeather.Load(f);
         if (f.TryGetValue("message", out var title)) Cvars.Set("sv_worldmessage", title);
         if (f.TryGetValue("author", out var author)) Cvars.Set("sv_worldauthor", author);
 
@@ -5757,6 +6091,16 @@ public sealed class GameWorld
     /// entity's Use→reset via its think, returning movers to their spawn state. In this port the map objects
     /// expose their reset through the engine <see cref="Entity.Think"/>; we invoke any registered reset hook.
     /// </summary>
+    public static bool IsProjectileClass(string className) => className switch
+    {
+        "projectile" or "rocket" or "spike" or "blasterbolt" or "grenade"
+            or "electro_bolt" or "electro_orb" or "electro_orb_chain" or "plasma_prim"
+            or "missile" or "seeker_missile" or "seeker_tag" or "hlacbolt" or "mine"
+            or "grapplinghook" or "hookbomb" or "porto" or "okrpc_missile"
+            or "ballstealer" or "tuba_note" => true,
+        _ => className.StartsWith("weapon_proj", System.StringComparison.Ordinal),
+    };
+
     private void ResetMapObjects()
     {
         // QC reset_map_global (server/world.qc): on a round/match restart, clear projectiles (FL_PROJECTILE
@@ -5773,7 +6117,7 @@ public sealed class GameWorld
         foreach (Entity e in snapshot)
         {
             if (e.IsFreed || e is Player) continue;
-            if (e.ClassName == "projectile" || e.ClassName.StartsWith("weapon_proj", System.StringComparison.Ordinal))
+            if (IsProjectileClass(e.ClassName))
             {
                 Api.Entities.Remove(e);
                 continue;
@@ -5870,7 +6214,7 @@ public sealed class GameWorld
     /// GET_GAMETYPE_EXTENSION, waypoints.qc:1314), falling back to the base name; same fallback for the
     /// <c>.cache</c> (skips the O(N²) AutoLink) and <c>.hardwired</c> companions. With no file (or no
     /// ConfigReader at all) <see cref="Bot.WaypointNetwork.ForMap"/> auto-generates a graph from the spawned
-    /// map entities so bots still roam. Called ONCE by the population on the first frame with bots present.
+    /// map entities so bots still roam. Called once per map at host startup or on first demand.
     /// </summary>
     internal Bot.WaypointNetwork LoadWaypointNetwork()
     {

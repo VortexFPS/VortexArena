@@ -1,0 +1,958 @@
+// vtheme 1
+theme "coral_grotto" {
+  display_name "Coral Grotto"
+  version 1
+  category Organic
+  asset_source ShippedOnly
+  description "Branching coral, shell-white ribs and kelp green rooms washed smooth by the tide."
+  tags "coral" "reef" "sea" "shell" "kelp" "organic"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/trak4x/base/base_concrete3"
+      tex_scale 1
+      grade {
+        tint 1.096 0.988 0.834
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.008
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/exomorphx/trim/trim_metal05"
+      tex_scale 1
+      grade {
+        tint 1.116 0.983 0.827
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.923
+      }
+    }
+    role WallLower {
+      base_texture "textures/stein1x/wall/wall_cement01"
+      tex_scale 1
+      grade {
+        tint 1.4 0.857 0.839
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.71
+      }
+      layer {
+        texture "textures/terrain01x/ground/goopit"
+        channel Damp
+        blend Vertex
+        strength 0.5
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 56
+        grade {
+          tint 0.64 0.9 0.6
+          hue_shift 0
+          saturation 1.2
+          contrast 1.15
+          brightness 0.8
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.34
+        contrast 1.4
+        scale 1.4
+        height_min 0
+        height_max 80
+        grade {
+          tint 0.56 0.94 0.72
+          hue_shift 0
+          saturation 1.25
+          contrast 1.1
+          brightness 0.84
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.4 0.898 0.762
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.952
+      }
+      layer {
+        texture "textures/exomorphx/wall/metal_panel02rust"
+        channel Wear
+        blend Vertex
+        strength 0.36
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 144
+        grade {
+          tint 0.72 0.84 0.66
+          hue_shift -18
+          saturation 1.1
+          contrast 1.15
+          brightness 0.84
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.4 0.898 0.762
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.952
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.4 0.898 0.762
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.952
+      }
+    }
+    role Pillar {
+      base_texture "textures/exomorphx/wall/metal_wall05"
+      tex_scale 1
+      grade {
+        tint 1.094 0.986 0.858
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.109
+      }
+    }
+    role Arch {
+      base_texture "textures/exomorphx/trim/trim_metal07"
+      tex_scale 1
+      grade {
+        tint 1.094 0.986 0.858
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.109
+      }
+    }
+    role StairTread {
+      base_texture "textures/exomorphx/grate/metal_grate03"
+      tex_scale 1.1
+      grade {
+        tint 1.096 0.988 0.834
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.008
+      }
+    }
+    role StairRiser {
+      base_texture "textures/exomorphx/trim/trim_metal04_dark"
+      tex_scale 1
+      grade {
+        tint 1.116 0.983 0.827
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.923
+      }
+    }
+    role Ramp {
+      base_texture "textures/exomorphx/floor/metal_floor04b"
+      tex_scale 1
+      grade {
+        tint 1.096 0.988 0.834
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.008
+      }
+      layer {
+        texture "textures/terrain01x/ground/goopit"
+        channel Damp
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.62 0.9 0.64
+          hue_shift 0
+          saturation 1.18
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/exomorphx/trim/trim_metal_panel02"
+      tex_scale 1
+      grade {
+        tint 1.094 0.986 0.858
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.109
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/exomorphx/trim/trim_metal06"
+      tex_scale 1
+      grade {
+        tint 1.094 0.986 0.858
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.109
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.011 1 0.967
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/exomorphx/trim/htrim_metal"
+      tex_scale 1
+      grade {
+        tint 1.094 0.986 0.858
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.109
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exomorphx/base/metal02"
+      tex_scale 1
+      grade {
+        tint 1.206 0.964 0.752
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.013
+      }
+    }
+    role Detail {
+      base_texture "textures/exomorphx/light/metal_light04_blue"
+      tex_scale 1
+      grade {
+        tint 0.491 1.137 1.137
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.038
+      }
+    }
+  }
+
+  variant "low_tide" {
+    display_name "Low Tide"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.5
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+  }
+
+  variant "moonlit" {
+    display_name "Moonlit"
+    grade {
+      tint 0.84 0.9 1.06
+      hue_shift 0
+      saturation 0.92
+      contrast 1.05
+      brightness 0.96
+    }
+    dirt_bias 0.9
+    wear_bias 0.9
+    greenery_bias 1
+    light_warmth -0.4
+    brightness 0.92
+    sun_color 0.58 0.68 0.92
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.195 0.24
+    fog_color 0.05 0.07 0.12
+    fog_density 0.0005
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "mist" {
+    display_name "Mist"
+    grade {
+      tint 0.96 1 1.02
+      hue_shift 0
+      saturation 0.85
+      contrast 0.98
+      brightness 1.02
+    }
+    dirt_bias 1.1
+    wear_bias 1
+    greenery_bias 1.3
+    light_warmth -0.25
+    brightness 1
+    sun_color 0.9 0.96 1
+    sun_direction 0.44 0.34 0.83
+    ambient_color 0.27 0.29 0.3
+    fog_color 0.2 0.22 0.24
+    fog_density 0.0008
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "lagoon_sand" {
+    display_name "Lagoon and Sand"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.5
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "kelp_bed" {
+      wall 0.6 0.55 0.43
+      dado 0.03 0.15 0.18
+      frame 0.5 0.5 0.45
+      metal 0.5 0.3 0.1
+      accent 0.04 0.32 0.36
+      light 1 1.02 0.98
+      floor 0.36 0.34 0.28
+      tile 0.13 0.22 0.23
+    }
+    paint "reef" {
+      wall 0.16 0.42 0.42
+      dado 0.02 0.1 0.125
+      frame 0.6 0.58 0.5
+      metal 0.5 0.3 0.1
+      accent 0.66 0.3 0.1
+      light 0.94 1.03 1.04
+      floor 0.4 0.37 0.3
+      tile 0.1 0.2 0.21
+    }
+    paint "twilight" {
+      wall 0.06 0.16 0.24
+      dado 0.02 0.036 0.056
+      frame 0.5 0.52 0.5
+      metal 0.42 0.3 0.16
+      accent 0.2 0.6 0.52
+      light 0.8 0.98 1.16
+      floor 0.14 0.16 0.18
+      tile 0.05 0.075 0.1
+    }
+  }
+
+  variant "terracotta" {
+    display_name "Turquoise and Terracotta"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.5
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "kelp_bed" {
+      wall 0.14 0.4 0.39
+      dado 0.03 0.09 0.095
+      frame 0.6 0.54 0.43
+      metal 0.5 0.28 0.09
+      accent 0.6 0.2 0.04
+      light 0.96 1.02 0.98
+      floor 0.34 0.28 0.2
+      tile 0.24 0.1 0.055
+    }
+    paint "reef" {
+      wall 0.5 0.215 0.11
+      dado 0.09 0.04 0.026
+      frame 0.58 0.5 0.38
+      metal 0.48 0.26 0.08
+      accent 0.03 0.34 0.35
+      light 1.04 0.95 0.8
+      floor 0.36 0.26 0.175
+      tile 0.06 0.16 0.16
+    }
+    paint "twilight" {
+      wall 0.6 0.5 0.35
+      dado 0.24 0.085 0.04
+      frame 0.4 0.3 0.2
+      metal 0.5 0.28 0.09
+      accent 0.03 0.3 0.34
+      light 1.06 0.97 0.82
+      floor 0.33 0.25 0.17
+      tile 0.17 0.085 0.05
+    }
+  }
+
+  variant "blossom" {
+    display_name "Blossom"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.5
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "kelp_bed" {
+      wall 0.64 0.58 0.53
+      dado 0.2 0.07 0.08
+      frame 0.3 0.16 0.13
+      metal 0.6 0.38 0.2
+      accent 0.55 0.18 0.2
+      light 1.05 0.98 0.92
+      floor 0.36 0.3 0.27
+      tile 0.2 0.11 0.1
+    }
+    paint "reef" {
+      wall 0.62 0.42 0.4
+      dado 0.06 0.028 0.032
+      frame 0.64 0.6 0.56
+      metal 0.6 0.38 0.2
+      accent 0.5 0.06 0.12
+      light 1.04 0.96 0.92
+      floor 0.38 0.33 0.3
+      tile 0.13 0.06 0.062
+    }
+    paint "twilight" {
+      wall 0.36 0.15 0.16
+      dado 0.045 0.03 0.034
+      frame 0.58 0.52 0.48
+      metal 0.58 0.36 0.18
+      accent 0.62 0.42 0.3
+      light 1.02 0.92 0.86
+      floor 0.27 0.22 0.2
+      tile 0.1 0.05 0.052
+    }
+  }
+
+  variant "amethyst" {
+    display_name "Amethyst"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.5
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "kelp_bed" {
+      wall 0.5 0.46 0.51
+      dado 0.11 0.05 0.18
+      frame 0.36 0.33 0.38
+      metal 0.56 0.4 0.24
+      accent 0.3 0.07 0.46
+      light 1 0.96 1.06
+      floor 0.3 0.28 0.31
+      tile 0.11 0.07 0.15
+    }
+    paint "reef" {
+      wall 0.2 0.1 0.32
+      dado 0.04 0.024 0.068
+      frame 0.54 0.51 0.54
+      metal 0.62 0.4 0.18
+      accent 0.62 0.42 0.12
+      light 0.98 0.92 1.1
+      floor 0.28 0.26 0.29
+      tile 0.075 0.045 0.11
+    }
+    paint "twilight" {
+      wall 0.09 0.09 0.17
+      dado 0.022 0.022 0.042
+      frame 0.42 0.4 0.46
+      metal 0.5 0.44 0.5
+      accent 0.08 0.5 0.52
+      light 0.86 0.92 1.2
+      floor 0.09 0.088 0.115
+      tile 0.055 0.05 0.08
+    }
+  }
+
+  variant "malachite" {
+    display_name "Malachite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.4
+    greenery_bias 0.5
+    light_warmth 0
+    brightness 1.06
+    sun_color 1.04 1 0.9
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.23 0.23 0.24
+    fog_color 0.18 0.2 0.22
+    fog_density 0.0003
+    sky "textures/skies/exosystem"
+    paint "kelp_bed" {
+      wall 0.52 0.5 0.4
+      dado 0.03 0.13 0.085
+      frame 0.42 0.4 0.33
+      metal 0.66 0.4 0.11
+      accent 0.03 0.26 0.16
+      light 1.02 1 0.86
+      floor 0.34 0.31 0.24
+      tile 0.05 0.13 0.09
+    }
+    paint "reef" {
+      wall 0.055 0.2 0.135
+      dado 0.018 0.05 0.038
+      frame 0.55 0.5 0.4
+      metal 0.66 0.4 0.11
+      accent 0.5 0.28 0.06
+      light 1.03 0.95 0.8
+      floor 0.3 0.28 0.22
+      tile 0.03 0.09 0.065
+    }
+    paint "twilight" {
+      wall 0.19 0.28 0.2
+      dado 0.03 0.042 0.038
+      frame 0.5 0.46 0.37
+      metal 0.5 0.3 0.1
+      accent 0.45 0.08 0.03
+      light 0.98 1.02 0.86
+      floor 0.16 0.16 0.14
+      tile 0.08 0.1 0.085
+    }
+  }
+
+  ground {
+    rock 0.4 0.3 0.22
+    soil 0.58 0.48 0.34
+    cover 0.7
+    grain 0.12
+  }
+
+  water {
+    body 0.014 0.17 0.17
+    clarity 1.9
+  }
+
+  craft {
+    like "hive"
+    lamps "tideglass"
+    crest "coral_fan"
+    walls Travertine
+    floors Travertine
+  }
+
+  district "reef" {
+    display_name "Reef"
+    wall 0.5 0.23 0.16
+    dado 0.12 0.045 0.043
+    frame 0.6 0.5 0.38
+    metal 0.5 0.34 0.2
+    accent 0.03 0.5 0.5
+    light 1.02 1 0.94
+    bays 1
+    motif 0
+    paving Cobble
+    floor 0.42 0.35 0.25
+    tile 0.3 0.24 0.17
+    soffit None
+  }
+
+  district "kelp_bed" {
+    display_name "Kelp Bed"
+    wall 0.11 0.26 0.205
+    dado 0.026 0.057 0.046
+    frame 0.5 0.47 0.36
+    metal 0.42 0.36 0.2
+    accent 0.66 0.3 0.1
+    light 0.93 1.04 0.96
+    bays 0.9
+    motif 1
+    paving Cobble
+    floor 0.22 0.23 0.175
+    tile 0.14 0.16 0.12
+    soffit None
+  }
+
+  district "twilight" {
+    display_name "Twilight Zone"
+    wall 0.11 0.11 0.25
+    dado 0.026 0.024 0.052
+    frame 0.44 0.34 0.43
+    metal 0.36 0.3 0.44
+    accent 0.75 0.16 0.4
+    light 0.88 0.95 1.14
+    bays 1.1
+    motif 2
+    paving Hex
+    floor 0.14 0.135 0.18
+    tile 0.09 0.085 0.125
+    soffit None
+  }
+
+  kit {
+    rule "coral_grotto_order_organic" {
+      kind Module
+      target WallField
+      profile "order_organic"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 176
+      height 40
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Grown ribs give every wall one order."
+    }
+    rule "coral_grotto_carapace" {
+      kind Module
+      target Panel
+      profile "carapace"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 108
+      height 136
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.54 0.1
+      reason "Overlapping curved plates break up the larger panels."
+    }
+    rule "coral_grotto_bio_tendril" {
+      kind Sweep
+      target WallFoot
+      profile "bio_tendril"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 7
+      width 16
+      height 16
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Grown ribs follow the walls."
+    }
+    rule "coral_grotto_bio_tendril_2" {
+      kind Sweep
+      target WallHead
+      profile "bio_tendril"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 20
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Grown ribs follow the walls."
+    }
+    rule "coral_grotto_bio_rib" {
+      kind Module
+      target WallBay
+      profile "bio_rib"
+      material_role Pillar
+      secondary_role MetalAccent
+      relief_depth 8
+      width 40
+      height 192
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Grown ribs divide the walls into even bays."
+    }
+    rule "coral_grotto_round_arch" {
+      kind Module
+      target Doorway
+      profile "round_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Round arches frame the passages."
+    }
+    rule "coral_grotto_pillar_fluted_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Fluted collars dress the free-standing columns."
+    }
+    rule "coral_grotto_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 26
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Ribs carry the ceilings."
+    }
+    rule "coral_grotto_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "coral_grotto_bio_pod_lamp" {
+      kind LightFixture
+      target WallBay
+      profile "bio_pod_lamp"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 10
+      width 16
+      height 26
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 80
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.061 1 0.884
+      light_intensity 1.4
+      light_radius 310
+      reason "Glowing pods light the corridors."
+    }
+    rule "coral_grotto_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 100
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.061 1 0.884
+      light_intensity 1.55
+      light_radius 380
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "coral_grotto_spore_cluster" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "spore_cluster"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 26
+      height 14
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.55
+      dial Greenery
+      dial_sensitivity 1.35
+      soft true
+      emits_light false
+      reason "Glowing growths gather in the corners."
+    }
+    rule "coral_grotto_grass_tuft" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "grass_tuft"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 14
+      width 36
+      height 30
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.3
+      dial Greenery
+      dial_sensitivity 1.35
+      soft true
+      emits_light false
+      reason "Grass grows along the walls."
+    }
+    rule "coral_grotto_spore_litter" {
+      kind Prop
+      target FloorMargin
+      profile "spore_litter"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 104
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Husks gather at the foot of the walls."
+    }
+  }
+}

@@ -191,13 +191,13 @@ public static class CameraTrace
 
     private static void CaptureFrame(Window viewport, int index)
     {
-        if (string.IsNullOrEmpty(FrameDirectory)) return;
+        if (FrameDirectory is not { Length: > 0 } dir) return;
         void Save()
         {
             RenderingServer.FramePostDraw -= Save;
             if (!GodotObject.IsInstanceValid(viewport)) return;
             using var image = viewport.GetTexture().GetImage();
-            string path = System.IO.Path.Combine(FrameDirectory, $"{index:D4}.png");
+            string path = System.IO.Path.Combine(dir, $"{index:D4}.png");
             if (image.SavePng(path) != Error.Ok)
                 Log.Severe($"[camera-trace] could not save {path}");
         }

@@ -90,7 +90,11 @@ public static class Triggers
         else if (this_.Sounds == 2) this_.Noise = "misc/talk.wav";
         else if (this_.Sounds == 3) this_.Noise = "misc/trigger1.wav";
 
+        // EXACTTRIGGER_INIT computes a facing gate only for an authored direction. A plain
+        // trigger_multiple (e.g. Space Elevator's door sensors) works from both approaches.
+        bool directional = this_.Angles != Vector3.Zero || this_.MoveDir != Vector3.Zero;
         MapMover.InitTrigger(this_);
+        if (!directional) this_.MoveDir = Vector3.Zero;
         this_.ClassName = "trigger_multiple";
 
         // QC spawnfunc(trigger_multiple): q3compat default .wait is 0.5 (vs Xonotic's 0.2). In q3compat
@@ -187,6 +191,9 @@ public static class Triggers
                 return;
         }
 
+        // multi_trigger(..., true) checks the brush on touch only. A remote use or shot
+        // may legitimately come from outside the volume.
+        if (!MapMover.ExactTriggerTouch(self, toucher)) return;
         self.Enemy = toucher;
         self.GoalEntity = toucher;
         MultiTrigger(self);

@@ -1,6 +1,8 @@
-// Port of Base/darkplaces/cl_ents5.c EntityState5_ReadUpdate and EntityFrame5_CL_ReadFrame, the
+// Port of Base/darkplaces/cl_ents5.c EntityState5_ReadUpdate and EntityFrame5_CL_ReadFrame,
+// cl_parse.c CL_MoveLerpEntityStates, cl_main.c CL_UpdateNetworkEntity (movement lerp), the
 // entity_state_t of protocol.h, the defaultstate of protocol.c, and cl_input.c CL_NewFrameReceived.
 using System.Numerics;
+using VortexArena.QuakeC;
 
 namespace VortexArena.Legacy.Protocol;
 
@@ -21,6 +23,8 @@ public struct DpFrameGroupBlend
 /// </summary>
 public struct EntityState
 {
+    /// <summary>entity_state_t.time: server timestamp (cl.mtime[0]) when this state arrived.</summary>
+    public double Time;
     public Vector3 Origin;
     public Vector3 Angles;
     public int Effects;
@@ -98,9 +102,22 @@ public readonly struct DpEntityFrame
 /// </summary>
 public sealed class DpEntityTable
 {
+    private struct EntityLerpState
+    {
+        public Vector3 OldOrigin;
+        public Vector3 NewOrigin;
+        public Vector3 OldAngles;
+        public Vector3 NewAngles;
+        public double LerpStartTime;
+        public double LerpDeltaTime;
+        public bool Initialized;
+        public int SnapGeneration;
+    }
+
     private EntityState[] _current = new EntityState[256];
     private EntityState[] _previous = new EntityState[256];
     private EntityState[] _baseline = new EntityState[256];
+    private EntityLerpState[] _lerp = new EntityLerpState[256];
     private readonly List<int> _changed = new();
 
     // cl.latestframenums / cl.latestsendnums: the last 32 frame numbers received, each with the input
@@ -139,6 +156,7 @@ public sealed class DpEntityTable
         Array.Fill(_current, EntityState.Default);
         Array.Fill(_previous, EntityState.Default);
         Array.Fill(_baseline, EntityState.Default);
+        Array.Clear(_lerp);
         Array.Clear(_latestFrameNums);
         Array.Clear(_latestSendNums);
         _latestPosition = 0;
@@ -155,6 +173,7 @@ public sealed class DpEntityTable
         Array.Resize(ref _current, size);
         Array.Resize(ref _previous, size);
         Array.Resize(ref _baseline, size);
+        Array.Resize(ref _lerp, size);
         Array.Fill(_current, EntityState.Default, old, size - old);
         Array.Fill(_previous, EntityState.Default, old, size - old);
         Array.Fill(_baseline, EntityState.Default, old, size - old);
@@ -169,6 +188,149 @@ public sealed class DpEntityTable
         _baseline[number] = baseline;
         _current[number] = baseline;
         _previous[number] = baseline;
+        _lerp[number] = default;
+    }
+
+    /// <summary>
+    /// CL_NetworkTimeReceived (cl_parse.c:3410-3420): when <c>cl_lerpexcess &gt; 0</c>, clear
+    /// <c>lerpdeltatime</c> on active entities before decoding the new frame so entities that receive no
+    /// update in the new frame stop extrapolating.
+    /// </summary>
+    public void ClearLerpDeltaTimes()
+    {
+        int count = Math.Min(Count, _lerp.Length);
+        for (int i = 1; i < count; i++)
+            if (_current[i].IsActive) _lerp[i].LerpDeltaTime = 0;
+    }
+
+    /// <summary>
+    /// EntityFrame5_CL_ReadFrame + CL_MoveLerpEntityStates (cl_ents5.c:331-337, cl_parse.c:1991-2075):
+    /// stamp every entity touched by <paramref name="frame"/> with <paramref name="serverTime"/> and
+    /// advance its interpolation endpoints (snapping on spawn, model change, teleport bit, &gt;1000-unit
+    /// jump, one-frame <c>fixangle</c>, or attachment change; monster-step smoothing on RENDER_STEP).
+    /// </summary>
+    public void MoveLerpStates(in DpEntityFrame frame, double serverTime, double serverPrevTime, bool teleportFixAngle)
+    {
+        IReadOnlyList<int> changed = frame.Changed;
+        for (int i = 0; i < changed.Count; i++)
+        {
+            int number = changed[i];
+            if ((uint)number >= (uint)_current.Length) continue;
+            ref EntityState cur = ref _current[number];
+            ref readonly EntityState prev = ref _previous[number];
+            ref EntityLerpState lerp = ref _lerp[number];
+
+            cur.Time = serverTime;
+            if (!cur.IsActive)
+            {
+                lerp.LerpDeltaTime = 0;
+                lerp.Initialized = false;
+                continue;
+            }
+
+            Vector3 odelta = cur.Origin - lerp.NewOrigin;
+            Vector3 adelta = cur.Angles - lerp.NewAngles;
+            if (!lerp.Initialized || !prev.IsActive || prev.ModelIndex != cur.ModelIndex
+                || ((prev.Effects ^ cur.Effects) & DpProtocol.EfTeleportBit) != 0
+                || Vector3.Dot(odelta, odelta) > 1000f * 1000f
+                || teleportFixAngle
+                || prev.TagIndex != cur.TagIndex
+                || prev.TagEntity != cur.TagEntity)
+            {
+                // Snap without interpolating (new entity, model swap, teleport, or attachment change).
+                lerp.LerpDeltaTime = 0;
+                lerp.LerpStartTime = serverPrevTime;
+                lerp.OldOrigin = lerp.NewOrigin = cur.Origin;
+                lerp.OldAngles = lerp.NewAngles = cur.Angles;
+                lerp.Initialized = true;
+                lerp.SnapGeneration++;
+            }
+            else if ((cur.Flags & DpProtocol.RenderStep) != 0)
+            {
+                // Monster interpolation: advance only when origin or angles actually moved.
+                if (Vector3.Dot(odelta, odelta) + Vector3.Dot(adelta, adelta) > 0.01f)
+                {
+                    lerp.LerpDeltaTime = Math.Clamp(serverPrevTime - lerp.LerpStartTime, 0.0, 0.1);
+                    lerp.LerpStartTime = serverPrevTime;
+                    lerp.OldOrigin = lerp.NewOrigin;
+                    lerp.OldAngles = lerp.NewAngles;
+                    lerp.NewOrigin = cur.Origin;
+                    lerp.NewAngles = cur.Angles;
+                }
+            }
+            else
+            {
+                // Standard entity interpolation between previous and current server timestamps.
+                lerp.LerpStartTime = prev.Time;
+                lerp.LerpDeltaTime = Math.Clamp(cur.Time - prev.Time, 0.0, 0.1);
+                lerp.OldOrigin = lerp.NewOrigin;
+                lerp.OldAngles = lerp.NewAngles;
+                lerp.NewOrigin = cur.Origin;
+                lerp.NewAngles = cur.Angles;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Incremented whenever <see cref="MoveLerpStates"/> snaps an entity without interpolating (spawn,
+    /// model swap, teleport bit, &gt;1000-unit jump, one-frame fixangle, or attachment change), so the
+    /// renderer can reset trails at the same boundary (<c>ent-&gt;persistent.trail_allowed = false</c>).
+    /// </summary>
+    public int SnapGeneration(int number) =>
+        (uint)number < (uint)_lerp.Length ? _lerp[number].SnapGeneration : 0;
+
+    /// <summary>
+    /// CL_UpdateNetworkEntity movement lerp (cl_main.c:1171-1208): evaluates the interpolated origin
+    /// and angles of entity <paramref name="number"/> at <paramref name="clientTime"/>. Falls back to
+    /// the raw current state when interpolation has not been initialized, when <paramref name="noLerp"/>
+    /// is set, or once <paramref name="clientTime"/> passes <c>1 + lerpExcess</c>.
+    /// </summary>
+    public void EvaluatePose(int number, double clientTime, bool noLerp, float lerpExcess, out Vector3 origin, out Vector3 angles)
+    {
+        if ((uint)number >= (uint)_current.Length)
+        {
+            origin = default;
+            angles = default;
+            return;
+        }
+        ref readonly EntityLerpState state = ref _lerp[number];
+        if (!state.Initialized)
+        {
+            origin = _current[number].Origin;
+            angles = _current[number].Angles;
+            return;
+        }
+        double excess = float.IsFinite(lerpExcess) ? Math.Max(0.0, lerpExcess) : 0.0;
+        if (!noLerp && state.LerpDeltaTime > 0)
+        {
+            double frac = (clientTime - state.LerpStartTime) / state.LerpDeltaTime;
+            if (frac < 1.0 + excess)
+            {
+                float t = (float)Math.Max(0.0, frac);
+                origin = state.OldOrigin + (state.NewOrigin - state.OldOrigin) * t;
+                angles = state.OldAngles == state.NewAngles
+                    ? state.NewAngles
+                    : InterpolateAngles(state.OldAngles, state.NewAngles, t);
+                return;
+            }
+        }
+        origin = state.NewOrigin;
+        angles = state.NewAngles;
+    }
+
+    // CL_UpdateNetworkEntity angle lerp (cl_main.c:1192-1198): blend forward and up basis vectors and
+    // recover angles with flippitch = false (avoiding Euler singularities).
+    private static Vector3 InterpolateAngles(Vector3 oldAngles, Vector3 newAngles, float lerp)
+    {
+        QcCoreBuiltins.AngleVectors(new QcVector(oldAngles.X, oldAngles.Y, oldAngles.Z), out QcVector f0, out _, out QcVector u0);
+        QcCoreBuiltins.AngleVectors(new QcVector(newAngles.X, newAngles.Y, newAngles.Z), out QcVector f1, out _, out QcVector u1);
+        float inv = 1f - lerp;
+        QcVector f = new(inv * f0.X + lerp * f1.X, inv * f0.Y + lerp * f1.Y, inv * f0.Z + lerp * f1.Z);
+        QcVector u = new(inv * u0.X + lerp * u1.X, inv * u0.Y + lerp * u1.Y, inv * u0.Z + lerp * u1.Z);
+        // QcCoreBuiltins.AnglesFromVectors applies flippitch = true; undo the flip to match DP's false.
+        QcVector a = QcCoreBuiltins.AnglesFromVectors(f, u);
+        if (a.X != 0) a.X = 360f - a.X;
+        return new Vector3(a.X, a.Y, a.Z);
     }
 
     /// <summary>

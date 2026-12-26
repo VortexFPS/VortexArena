@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Md3;
+using VortexArena.Game.Loaders;
 using VKind = VortexArena.Game.Client.VehicleCatalog.VehicleKind;
 using NVec3 = System.Numerics.Vector3;
 
@@ -139,7 +140,7 @@ public partial class VehicleVisuals : Node3D
         using var _scope = FrameProfiler.Scope("vehicle.vis"); // [profiling] §18: out of proc:other
         // If the host doesn't push state, at least keep the rotors turning + idle sound while alive.
         if (!_dead && _rotors.Count > 0)
-            SpinRotors((float)delta);
+            SpinRotors(ClientRenderTime.ScaleDelta((float)delta));
     }
 
     // =====================================================================================
@@ -406,7 +407,7 @@ public partial class VehicleVisuals : Node3D
 
         public override void _Process(double delta)
         {
-            float dt = (float)delta;
+            float dt = ClientRenderTime.ScaleDelta((float)delta);
             _age += dt;
             if (!GodotObject.IsInstanceValid(Gib)) { QueueFree(); return; }
             Velocity += new Vector3(0f, -680f * dt, 0f); // gravity (Godot up = +Y)
@@ -480,7 +481,7 @@ public partial class VehicleVisuals : Node3D
         arrays[(int)Mesh.ArrayType.TexUV] = uvs;
         arrays[(int)Mesh.ArrayType.Index] = idx;
         var mesh = new ArrayMesh();
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
 

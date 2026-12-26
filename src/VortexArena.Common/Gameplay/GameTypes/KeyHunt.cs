@@ -1413,6 +1413,8 @@ public sealed class KeyHunt : GameType
     //  Waypoint sprites (QC kh_Key_Spawn / kh_Key_AssignTo state machine)
     // ============================================================================================
 
+    private readonly HashSet<Player> _markedCarriers = new();
+
     /// <summary>
     /// QC kh_Key_Spawn (WP_KeyDropped) + kh_Key_AssignTo (WP_KeyCarrier{Red,Blue,Yellow,Pink} / WP_KeyCarrierFinish):
     /// rebuild every key's waypoint sprite from live state each tick (the same transient-pull pattern CTF/Keepaway/
@@ -1426,6 +1428,7 @@ public sealed class KeyHunt : GameType
     {
         if (Phase != RoundPhase.InProgress)
             return;
+        _markedCarriers.Clear();
         int allOwnedTeam = AllOwnedByWhichTeam();
         foreach (var key in Keys.Values)
         {
@@ -1440,7 +1443,8 @@ public sealed class KeyHunt : GameType
                 string ownSprite = allOwnedTeam == (int)carrier.Team
                     ? "KeyCarrierFinish"                         // QC model2 when all keys owned → "Run here"
                     : "KeyCarrierFriend";                        // QC model2 normally → green "Key carrier"
-                Waypoints.WaypointDef cdef = Waypoints.WaypointRegistry.Get(teamSprite);
+                // A player can carry several keys. QC owns one sprite per carrier.
+                if (!_markedCarriers.Add(carrier)) continue;
                 Player held = carrier;
                 into.Add(new Waypoints.WaypointSprite
                 {
@@ -1452,9 +1456,9 @@ public sealed class KeyHunt : GameType
                     // offset ('0 0 64'), like every other carrier sprite (CTF/Keepaway); the KH_KEY_WP_ZSHIFT (20)
                     // offset is the DROPPED-key marker's, not the carrier's.
                     Offset = new Vector3(0f, 0f, 64f),
-                    Team = key.HomeTeam,                       // radar tint keyed on the key's home team
-                    Color = cdef.Color,
-                    RadarIcon = cdef.RadarIcon,
+                    Team = (int)carrier.Team,
+                    Color = Teams.ColormapPaletteColor((int)carrier.Team, 0f),
+                    RadarIcon = 1,
                     Rule = Waypoints.SpriteRule.Teamplay,      // QC WaypointSprite_UpdateRule(..., SPRITERULE_TEAMPLAY)
                     VisibleForPlayer = viewer => CarrierWaypointVisibleFor(held, viewer),
                     Health = -1f,

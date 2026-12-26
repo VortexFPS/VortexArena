@@ -18,10 +18,10 @@ namespace VortexArena.Game.Menu;
 /// The topics' sources are the registries of guide/guide.qh. Introduction, Movement and Mods are the free-text pages
 /// (<see cref="GuidePages"/>). The other topics read the native gameplay catalogs.
 /// </summary>
-public partial class DialogMediaGuide : QcTab
+public partial class DialogMediaGuide : QcTab, INexposeeDialog
 {
     /// <summary>TOPICS(X) in guide/guide.qh: name and icon.</summary>
-    private static readonly (string Name, string Icon)[] Topics =
+    internal static readonly (string Name, string Icon)[] Topics =
     {
         ("Introduction", "gametype_tdm"), ("Movement", "gametype_inv"), ("Gametypes", "gametype_dm"),
         ("Weapons", "gametype_duel"), ("Items", "gametype_kh"), ("Powerups", "gametype_dom"), ("Buffs", "gametype_ka"),
@@ -149,7 +149,7 @@ public partial class DialogMediaGuide : QcTab
     private void UpdateDescription() => _description.SetDescription(_entryList.SelectedEntry?.Describe() ?? "");
 
     /// <summary>The topic's DataSource reload(filter): entries whose name holds the filter, case-insensitively.</summary>
-    private static IReadOnlyList<GuideEntry> Source(string topic, string? filter)
+    internal static IReadOnlyList<GuideEntry> Source(string topic, string? filter)
     {
         IEnumerable<GuideEntry> entries = topic switch
         {

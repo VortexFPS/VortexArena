@@ -1,6 +1,6 @@
 // One thread for the sample decodes that drive the engine's Vorbis decoder outside its audio server.
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 
 namespace VortexArena.Engine.Audio;
@@ -17,12 +17,13 @@ namespace VortexArena.Engine.Audio;
 /// </summary>
 public sealed class SerialDecodeQueue
 {
-    private readonly BlockingCollection<Action> _urgent = new();
-    private readonly BlockingCollection<Action> _background = new();
-    private readonly BlockingCollection<Action>[] _queues;
+    private readonly object _gate = new();
+    private readonly Queue<Action> _urgent = new();
+    private readonly Queue<Action> _background = new();
     private readonly string _name;
     private readonly Action<Exception>? _failed;
-    private int _started;
+    private Thread? _worker;
+    private bool _stopping;
 
     /// <param name="name">The thread's name.</param>
     /// <param name="failed">Told of an exception a job threw; the thread carries on with the next job.</param>
@@ -30,7 +31,6 @@ public sealed class SerialDecodeQueue
     {
         _name = name;
         _failed = failed;
-        _queues = new[] { _urgent, _background };   // TakeFromAny tries them in this order
     }
 
     /// <summary>
@@ -38,17 +38,43 @@ public sealed class SerialDecodeQueue
     /// that is to play the sample now); it runs at normal priority, ahead of every background job queued.
     /// Otherwise it runs below normal priority when nothing urgent is waiting.
     /// </summary>
-    public void Post(Action job, bool urgent)
+    /// <returns>False if application shutdown has closed the queue.</returns>
+    public bool Post(Action job, bool urgent)
     {
         ArgumentNullException.ThrowIfNull(job);
-        EnsureStarted();
-        (urgent ? _urgent : _background).Add(job);
+        lock (_gate)
+        {
+            if (_stopping) return false;
+            if (_worker is null)
+            {
+                _worker = new Thread(Run) { IsBackground = true, Name = _name, Priority = ThreadPriority.BelowNormal };
+                _worker.Start();
+            }
+            (urgent ? _urgent : _background).Enqueue(job);
+            Monitor.Pulse(_gate);
+            return true;
+        }
     }
 
-    private void EnsureStarted()
+    /// <summary>
+    /// Called by the application root before Godot tears down its audio objects. Discard queued
+    /// samples and wait for the current decode to finish. Returns whether a worker was started.
+    /// </summary>
+    public bool StopAndJoin()
     {
-        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0) return;
-        new Thread(Run) { IsBackground = true, Name = _name, Priority = ThreadPriority.BelowNormal }.Start();
+        Thread? worker;
+        lock (_gate)
+        {
+            worker = _worker;
+            if (worker == Thread.CurrentThread)
+                throw new InvalidOperationException("The decode worker cannot join itself.");
+            _stopping = true;
+            _urgent.Clear();
+            _background.Clear();
+            Monitor.Pulse(_gate);
+        }
+        worker?.Join();
+        return worker is not null;
     }
 
     private void Run()
@@ -56,10 +82,19 @@ public sealed class SerialDecodeQueue
         Thread self = Thread.CurrentThread;
         while (true)
         {
-            int from = BlockingCollection<Action>.TakeFromAny(_queues, out Action? job);
-            ThreadPriority priority = from == 0 ? ThreadPriority.Normal : ThreadPriority.BelowNormal;
+            Action job;
+            bool urgent;
+            lock (_gate)
+            {
+                while (!_stopping && _urgent.Count == 0 && _background.Count == 0)
+                    Monitor.Wait(_gate);
+                if (_stopping) return;
+                urgent = _urgent.Count != 0;
+                job = (urgent ? _urgent : _background).Dequeue();
+            }
+            ThreadPriority priority = urgent ? ThreadPriority.Normal : ThreadPriority.BelowNormal;
             if (self.Priority != priority) self.Priority = priority;
-            try { job!(); }
+            try { job(); }
             catch (Exception e) when (e is not OutOfMemoryException) { _failed?.Invoke(e); }
         }
     }

@@ -182,7 +182,7 @@ public sealed class OkRpc : Weapon
         Api.Sound.Play(actor, SoundChannel.Weapon, "weapons/rocket_fire.wav");
 
         // W_MuzzleFlash(thiswep, ...) — okrpc.qh m_muzzleeffect = EFFECT_ROCKET_MUZZLEFLASH (okrpc.qc:106).
-        EffectEmitter.Emit("ROCKET_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
 
         if (Api.Clock.Time >= missile.NextThink)
             missile.Think(missile);

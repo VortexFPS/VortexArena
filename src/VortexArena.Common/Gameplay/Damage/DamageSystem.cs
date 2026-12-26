@@ -387,6 +387,17 @@ public sealed class DamageSystem : IDamageSystem
         if (AttachedDamageHit.Create(targ, deathType, info.HitLocation, damage) is { } attachedDamage)
             EffectEmitter.Sink.Emit(attachedDamage);
 
+        // Playermodel lean (the recovered mirceakitsune/lean_players branch, QC Damage() lean block — the
+        // original sat exactly here, just before "apply push"): register the hit's lever arm + scaled force
+        // on the victim's damage lean so PlayerLean.Step tips the model away from the shot. Ships DISABLED
+        // (g_leanplayer_damage defaults 0 → AccumulateDamage no-ops). Reads the cvar raw (not through
+        // Cvar(), whose 0-means-fallback contract would un-disable the default-off gate).
+        if (IsPlayer(targ) && Api.Services is not null)
+            PlayerLean.AccumulateDamage(targ, info.HitLocation, force,
+                Api.Cvars.GetFloat("g_leanplayer_damage"), Api.Cvars.GetFloat("g_leanplayer_damage_max"));
+
+        if (IsPlayer(targ) || targ.IsCorpse) targ.RagdollHit = info.HitLocation;
+
         // ----- apply knockback (QC damage.qc "apply push" ~671) -----
         ApplyKnockback(targ, attacker, info.HitLocation, force);
 
@@ -840,6 +851,10 @@ public sealed class DamageSystem : IDamageSystem
         if (victim.GetResource(ResourceType.Health) >= 1f)
             return;
 
+        // Server mods: the death is final from here on.
+        if (victim is Player deadPlayer)
+            GameHooks.FirePlayerDeath(deadPlayer, attacker, inflictor, deathType);
+
         // --- death / drown voice (QC player.qc ~463): played on the live player before it becomes a corpse,
         //     gated on sv_gentle<1 + sound_allowed(MSG_BROADCAST, attacker). DROWN gets the drown gurgle. T40. ---
         if (SvGentle() < 1f && SoundAllowedBroadcast(attacker))
@@ -879,18 +894,16 @@ public sealed class DamageSystem : IDamageSystem
         if (victim is Player player)
             player.CorpseHullPending = true;
 
-        // [W14b Stage 4] animdecide DIE set-site (QC player.qc:571-575): on death, select DIE1 vs DIE2 by
-        // random()<0.5 — the SAME roll QC uses (animdecide_setstate ANIMSTATE_DEAD1/DEAD2). These are NEVER windowed:
-        // GetUpperAnim returns DIE with ANIMPRIO_DEAD unconditionally, so the death overlay holds (and outranks any
-        // late pain/shoot) until the player respawns and re-latches a live action. The start time is the death time
-        // (QC death_time = time), networked as AnimActionTime so the client plays the death torso from its start.
+        // QC player.qc:571-575. Both body layers play the same clip from this timestamp.
         var dieAct = Prandom.Float() < 0.5f
             ? AnimDecide.AnimUpperAction.Die1
             : AnimDecide.AnimUpperAction.Die2;
         victim.AnimUpperAction = dieAct;
         victim.AnimActionStart = Now();
 
-        // players have no think; corpse fade-out is host-side (SUB_SetFade) — left to the host.
+        // Clients bypass the entity think pass, so GameWorld drives SUB_SetFade while dead.
+        if (victim is Player corpse)
+            corpse.CorpseFadeStart = Now() + 6f + Prandom.Float();
         victim.Think = null;
         victim.NextThink = 0f;
 

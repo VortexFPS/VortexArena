@@ -207,6 +207,8 @@ public static class DecorUnderstandModel
         InterpretedFeatureKind.CeilingVault,
         InterpretedFeatureKind.Cover,
         InterpretedFeatureKind.LightFixture,
+        InterpretedFeatureKind.Passage,
+        InterpretedFeatureKind.BlockedOpening,
     };
 
     // Standard high-contrast architectural palette (aligned with Mockup 8 & 3D overlay cues).
@@ -293,6 +295,16 @@ public static class DecorUnderstandModel
                 "Architectural lamp or emissive block fixture.",
                 new UnderstandRgba(1.000f, 0.941f, 0.478f), IsSurfaceClass: false, FeatureKind: InterpretedFeatureKind.LightFixture,
                 PatternHint: "Yellow light beacon"),
+            [InterpretedFeatureKind.Passage] = new(
+                "feature:passage", "Open passage", "Open passages",
+                "Clear walking route without a supported door frame.",
+                new UnderstandRgba(.55f, 1f, .72f), IsSurfaceClass: false, FeatureKind: InterpretedFeatureKind.Passage,
+                PatternHint: "Mint crossing"),
+            [InterpretedFeatureKind.BlockedOpening] = new(
+                "feature:blockedopening", "Blocked opening", "Blocked openings",
+                "The standing player cannot cross the inferred threshold on foot.",
+                new UnderstandRgba(.91f, .16f, .25f), IsSurfaceClass: false, FeatureKind: InterpretedFeatureKind.BlockedOpening,
+                PatternHint: "Red stop"),
         };
 
     // Okabe-Ito / high-contrast colour-blind-safe alternative palette separating luminance & blue/yellow/vermilion/purple.
@@ -373,6 +385,16 @@ public static class DecorUnderstandModel
             {
                 Color = new UnderstandRgba(0.620f, 0.340f, 0.140f), // Deep Ochre-Brown (#9E5724)
                 PatternHint = "Ochre cover outline",
+            },
+            [InterpretedFeatureKind.Passage] = StandardFeatureColors[InterpretedFeatureKind.Passage] with
+            {
+                Color = new UnderstandRgba(.15f, .89f, .66f),
+                PatternHint = "Turquoise crossing",
+            },
+            [InterpretedFeatureKind.BlockedOpening] = StandardFeatureColors[InterpretedFeatureKind.BlockedOpening] with
+            {
+                Color = new UnderstandRgba(.58f, .58f, .58f),
+                PatternHint = "Grey stop",
             },
             [InterpretedFeatureKind.LightFixture] = StandardFeatureColors[InterpretedFeatureKind.LightFixture] with
             {

@@ -23,7 +23,8 @@ public sealed partial class WorldOcclusion : Node
 {
     private readonly Occluder3D _occluder;
     private OccluderInstance3D? _instance;
-    private bool? _lastEnabled;   // null → first _Process always applies
+    private bool? _lastEnabled;
+    private bool _subscribed;
 
     public WorldOcclusion(Occluder3D occluder)
     {
@@ -36,16 +37,35 @@ public sealed partial class WorldOcclusion : Node
         // Escape hatch / A-B toggle. Deliberately NOT archived (no CvarFlags.Save): an experiment pin must not
         // silently persist into the player's config.cfg. Default OFF: the PVS culler stays the shipping path
         // until this is measured. Mirrors WorldPvsCuller's defensive self-registration.
-        VortexArena.Game.Menu.MenuState.Cvars.Register("r_occlusion_cull", "0");
+        var cvars = VortexArena.Game.Menu.MenuState.Cvars;
+        cvars.Register("r_occlusion_cull", "0");
 
         _instance = new OccluderInstance3D { Name = "WorldOccluder", Occluder = _occluder };
         AddChild(_instance);
-        Apply(false);   // start inert; _Process flips it on if the cvar is set (no first-frame flash)
+        bool enabled = cvars.GetFloat("r_occlusion_cull") != 0f;
+        _lastEnabled = enabled;
+        Apply(enabled);
+        if (!_subscribed)
+        {
+            cvars.Changed += OnCvarChanged;
+            _subscribed = true;
+        }
+        SetProcess(false);
     }
 
-    public override void _Process(double delta)
+    public override void _ExitTree()
     {
-        using var _prof = VortexArena.Game.Client.FrameProfiler.Scope("clientmisc");
+        if (_subscribed)
+        {
+            VortexArena.Game.Menu.MenuState.Cvars.Changed -= OnCvarChanged;
+            _subscribed = false;
+        }
+    }
+
+    private void OnCvarChanged(string name)
+    {
+        if (!string.Equals(name, "r_occlusion_cull", System.StringComparison.Ordinal))
+            return;
         bool enabled = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_occlusion_cull") != 0f;
         if (enabled == _lastEnabled)
             return;

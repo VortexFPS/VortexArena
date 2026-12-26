@@ -520,4 +520,172 @@ public class VmapEditTests
         Assert.True(VmapEdit.TryGetSelectionCenter(doc, new[] { 1, 2 }, out Vector3 center));
         Assert.Equal(new Vector3(48, 16, 16), center);
     }
+
+    [Fact]
+    public void Session_Apply_LargeMapDecorOnlyOpsStayLinearAndFast()
+    {
+        // Regression test for O(N^2) Document.FindBrush/FindPatch/FindEntity scans inside VmapEditSession.Apply:
+        // on a 7,300-brush map (bromine) every theme click stalled the main thread for ~80-100 ms.
+        var doc = new VmapDocument();
+        for (int i = 1; i <= 7500; i++)
+            doc.Brushes.Add(Box(new Vector3(i * 64, 0, 0), new Vector3(i * 64 + 32, 32, 32), id: i));
+
+        var session = new VmapEditSession(doc);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < 10; i++)
+        {
+            VmapDecorState next = doc.Decor.Clone();
+            next.Recipe.ThemeId = $"theme_{i}";
+            Assert.True(session.Apply(new SetDecorStateOp(next, $"Select theme_{i}")));
+            Assert.True(session.LastTransitionWasDecorOnly);
+        }
+        sw.Stop();
+
+        Assert.Equal("theme_9", doc.Decor.Recipe.ThemeId);
+        // 10 applies on 7,500 brushes used to take ~800-1000 ms (O(N^2)); O(N) takes a few milliseconds.
+        Assert.True(sw.ElapsedMilliseconds < 500, $"Expected 10 decor applies on 7,500 brushes to stay fast, took {sw.ElapsedMilliseconds} ms.");
+
+        Assert.True(session.Undo());
+        Assert.Equal("theme_8", doc.Decor.Recipe.ThemeId);
+    }
+
+    private sealed class UnsnapshottedRemoveBrushOp : IVmapOp
+    {
+        private readonly int _removeId;
+        private readonly int _createId;
+        public UnsnapshottedRemoveBrushOp(int removeId, int createId)
+        {
+            _removeId = removeId;
+            _createId = createId;
+        }
+        public string Describe() => "Remove and create brush";
+        public IReadOnlyList<int> TouchedBrushIds => Array.Empty<int>();
+        public bool Apply(VmapDocument doc)
+        {
+            int idx = doc.Brushes.FindIndex(b => b.Id == _removeId);
+            if (idx < 0) return false;
+            doc.Brushes.RemoveAt(idx);
+            doc.Brushes.Add(Box(new Vector3(128, 0, 0), new Vector3(160, 32, 32), id: _createId));
+            return true;
+        }
+    }
+
+    [Fact]
+    public void Session_Apply_DetectsUndeclaredBrushAdditionAndRemoval()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(new Vector3(0, 0, 0), new Vector3(32, 32, 32), id: 1));
+        doc.Brushes.Add(Box(new Vector3(64, 0, 0), new Vector3(96, 32, 32), id: 2));
+        var session = new VmapEditSession(doc);
+
+        Assert.True(session.Apply(new UnsnapshottedRemoveBrushOp(removeId: 1, createId: 3)));
+        Assert.True(session.LastTransitionTouchedBrushes);
+        Assert.True(session.FullRebuildRequired);
+        Assert.Null(doc.FindBrush(1));
+        Assert.NotNull(doc.FindBrush(3));
+
+        // Undo removes the created brush (id 3).
+        Assert.True(session.Undo());
+        Assert.Null(doc.FindBrush(3));
+        Assert.NotNull(doc.FindBrush(2));
+    }
+
+    [Fact]
+    public void DocumentClone_RoundTripsEverySectionByteIdenticallyAndIsolatesMutations()
+    {
+        var doc = new VmapDocument();
+        doc.Manifest.Name = "clone_test";
+        doc.Manifest.Title = "Clone Test";
+        doc.Manifest.SourceKind = "bsp";
+        doc.Manifest.SourcePath = "maps/clone_test.bsp";
+        doc.Manifest.SourceHash = "deadbeef";
+        doc.Groups.Add(new VmapGroup { Id = 1, Name = "Walls", Hidden = true });
+        VmapBrush brush = Box(new Vector3(0, 0, 0), new Vector3(64, 64, 64), id: 1);
+        brush.GroupId = 1;
+        doc.Brushes.Add(brush);
+        doc.Entities.Add(new VmapEntity
+        {
+            Id = 0,
+            ClassName = "worldspawn",
+            Fields = { ["classname"] = "worldspawn", ["message"] = "Hello" },
+        });
+        doc.BlendMaps.Add(new VmapBlendMap
+        {
+            Id = 1,
+            Width = 2,
+            Height = 2,
+            UnitsPerTexel = 4f,
+            Projection = VmapTexProjection.AxialFor(Vector3.UnitZ),
+            Texels = new byte[16] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 },
+        });
+        doc.Decor.Recipe.ThemeId = "cathedral";
+        doc.Decor.Recipe.VariantId = "sanctified";
+        doc.Decor.Recipe.Seed = 42;
+
+        string expected = VmapText.Write(doc);
+        VmapDocument clone = doc.Clone();
+
+        // Mutate the original heavily after cloning.
+        doc.Manifest.Name = "mutated";
+        doc.Groups[0].Name = "Mutated";
+        doc.Brushes.Clear();
+        doc.Entities[0].Fields["message"] = "Changed";
+        doc.BlendMaps[0].Texels[0] = 255;
+        doc.Decor.Recipe.ThemeId = "hive";
+
+        Assert.Equal(expected, VmapText.Write(clone));
+    }
+
+    [Fact]
+    public void AutosaveWorker_WritesSnapshotOffThreadAndSurvivesConcurrentLiveMutation()
+    {
+        var doc = new VmapDocument();
+        doc.Manifest.Name = "autosave_worker_test";
+        for (int i = 1; i <= 7500; i++)
+            doc.Brushes.Add(Box(new Vector3(i * 64, 0, 0), new Vector3(i * 64 + 32, 32, 32), id: i));
+        doc.Decor.Recipe.ThemeId = "sun_temple";
+
+        string expectedText = VmapText.Write(doc);
+        string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "vx-autosave-test-" + System.Guid.NewGuid().ToString("N"));
+        string path = System.IO.Path.Combine(dir, "autosave_worker_test.autosave.vmap");
+        try
+        {
+            var worker = new VmapAutosaveWorker();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Assert.True(worker.TryStart(doc, path));
+            sw.Stop();
+
+            // Mutate live document immediately while worker serializes the snapshot off-thread.
+            doc.Decor.Recipe.ThemeId = "hive";
+            doc.Brushes.RemoveAt(0);
+
+            // Second start while in flight / uncollected must be rejected so no concurrent temp-file race occurs.
+            Assert.False(worker.TryStart(doc, path));
+
+            Assert.True(worker.WaitPending(10_000));
+            Assert.True(worker.TryTakeCompleted(out var done));
+            Assert.Null(done.Error);
+            Assert.Equal(path, done.Path);
+            Assert.False(worker.IsRunning);
+            Assert.Equal(expectedText, System.IO.File.ReadAllText(path));
+            Assert.False(System.IO.File.Exists(path + ".tmp"));
+
+            // Caller-thread snapshot on 7,500 brushes should stay far faster than synchronous text serialization + disk I/O.
+            Assert.True(sw.ElapsedMilliseconds < 250, $"Expected fast caller-thread snapshot, took {sw.ElapsedMilliseconds} ms.");
+        }
+        finally
+        {
+            if (System.IO.Directory.Exists(dir))
+                System.IO.Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void EditorAutosave_UsesBackgroundWorkerInNetGame()
+    {
+        string netGame = System.IO.File.ReadAllText(System.IO.Path.Combine(TestPaths.RepoRoot, "game", "net", "NetGame.cs"));
+        Assert.Contains("VmapAutosaveWorker _editorAutosave", netGame, StringComparison.Ordinal);
+        Assert.Contains("_editorAutosave.TryStart(doc, path)", netGame, StringComparison.Ordinal);
+        Assert.Contains("_editorAutosave.WaitPending(", netGame, StringComparison.Ordinal);
+    }
 }

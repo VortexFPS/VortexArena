@@ -163,6 +163,16 @@ public static class DpMaterialRules
         BlendFactor dst = stage.BlendDst == BlendFactor.None ? BlendFactor.Zero : stage.BlendDst;
         return (src, dst);
     }
+
+    /// <summary>
+    /// True when drawing triangles of <paramref name="plan"/> in arbitrary order yields mathematically
+    /// identical pixels. Only opaque and alpha-tested (non-blended) surfaces are strictly order-independent
+    /// against arbitrary transparent neighbours: additive and multiplicative blends do not commute with each
+    /// other or with alpha-blended glass/water (<c>(C + G) × M != C × M + G</c>), so blended surfaces keep
+    /// their per-cell draw ordering intact.
+    /// </summary>
+    public static bool IsOrderIndependent(in DpMaterialPlan plan, bool isWater)
+        => !plan.Blended && !isWater;
 }
 
 /// <summary>

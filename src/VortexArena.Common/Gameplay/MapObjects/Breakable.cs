@@ -61,6 +61,8 @@ public static class Breakable
         if (string.IsNullOrEmpty(this_.ClassName))
             this_.ClassName = "func_breakable";
 
+        // Resolve the solid model before reset, including bounds for initially disabled barrels.
+        this_.Solid = Solid.Bsp;
         if (Api.Services is not null && !string.IsNullOrEmpty(this_.Model))
             Api.Entities.SetModel(this_, this_.Model);
 
@@ -102,6 +104,8 @@ public static class Breakable
     /// <summary>QC <c>func_breakable_behave_restore</c>: re-arm as a live, damageable solid.</summary>
     private static void BehaveRestore(Entity this_)
     {
+        this_.Think = null;
+        this_.NextThink = 0f;
         this_.Health = this_.MaxHealthMover;
         this_.MoverState = StateAlive;
         this_.DeadState = DeadFlag.No;
@@ -207,7 +211,13 @@ public static class Breakable
     {
         if (Api.Services is not null)
         {
-            TraceResult tr = Api.Trace.Trace(this_.Origin, this_.Mins, this_.Maxs, this_.Origin, MoveFilter.Normal, this_);
+            // A turned barrel's bounds can overlap the floor even when nobody is inside.
+            const int body = 0x02000000; // DPCONTENTS_BODY
+            int savedMask = this_.DpHitContentsMask;
+            this_.DpHitContentsMask = body;
+            TraceResult tr;
+            try { tr = Api.Trace.Trace(this_.Origin, this_.Mins, this_.Maxs, this_.Origin, MoveFilter.Normal, this_); }
+            finally { this_.DpHitContentsMask = savedMask; }
             if (tr.StartSolid || tr.Fraction < 1f)
             {
                 this_.NextThink = MapMover.Now() + 5f; // area still occupied — retry
@@ -215,8 +225,6 @@ public static class Breakable
             }
         }
         BehaveRestore(this_);
-        this_.Think = null;
-        this_.NextThink = 0f;
     }
 
     /// <summary>QC <c>func_breakable_destroy</c> as a .use (BREAKABLE_NODAMAGE trigger-to-break, toggles).</summary>

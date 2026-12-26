@@ -43,6 +43,7 @@ namespace VortexArena.Formats;
 public static class MuzzleTag
 {
     /// <summary>The tag/bone names a weapon muzzle can live under, in Base's resolution order (all.qc:369,416).</summary>
+    private static readonly string[] HandleNames = { "handle", "tag_handle" };
     private static readonly string[] ShotTagNames = { "shot", "tag_shot" };
 
     /// <summary>The attach socket the v_ model rides on, in Base's resolution order (setattachment …, all.qc:381).</summary>
@@ -100,6 +101,12 @@ public static class MuzzleTag
             => _md3 is not null ? MuzzleTag.ShotTagFrame(_md3)
              : _iqm is not null ? MuzzleTag.ShotTagFrame(_iqm)
              : _dpm is not null ? MuzzleTag.ShotTagFrame(_dpm)
+             : null;
+
+        internal Matrix4x4? HandleFrame()
+            => _md3 is not null ? Md3TagFrame(_md3, HandleNames)
+             : _iqm is not null ? IqmBoneFrame(_iqm, HandleNames)
+             : _dpm is not null ? DpmBoneFrame(_dpm, HandleNames)
              : null;
 
         /// <summary>The model's <c>weapon</c>/<c>tag_weapon</c> attach-bone full model-local rest frame, or null.</summary>
@@ -164,6 +171,18 @@ public static class MuzzleTag
         // Branch (4): the v_ model has no shot tag → read the h_ rig's OWN shot tag (all.qc:413-417). This is
         // the live path for ALL stock weapons (every v_*.md3 has num_tags == 0).
         return hRig.ShotTagFrame()?.Translation;
+    }
+
+    /// <summary>QC CL_WeaponEntity_SetModel oldorigin. The exterior gun is already in the
+    /// player's hand, so subtract the rig's grip from its shot point, not the player's eye.</summary>
+    public static Vector3? ExteriorShotOrigin(Model visual, Model rig)
+    {
+        if (visual.ShotTagFrame() is { } tag)
+            return tag.Translation;
+        if (rig.ShotTagFrame() is not { } shot || (rig.AttachBoneFrame() ?? rig.HandleFrame()) is not { } grip)
+            return null;
+        Vector3 offset = shot.Translation - grip.Translation;
+        return offset.X > 0 ? offset : null;
     }
 
     // =============================================================================================

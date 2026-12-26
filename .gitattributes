@@ -35,3 +35,6 @@
 # Record-migration fixtures are byte-pinned by SHA-256 in RecordMigrationTests.
 # Preserve LF bytes across platforms regardless of core.autocrlf.
 tests/fixtures/record-migration/*.db text eol=lf
+
+# A minisign public key, read by minisign on Linux.
+*.pub   text eol=lf

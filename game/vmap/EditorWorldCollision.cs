@@ -64,7 +64,7 @@ public static class EditorWorldCollision
     public static int SyncBlockChunks(
         CollisionWorld world,
         VmapBlockLayer blocks,
-        Dictionary<ChunkCoord, uint> syncedChunkVersions,
+        Dictionary<ChunkCoord, ulong> syncedChunkVersions,
         ref int syncedBlockSize)
     {
         ArgumentNullException.ThrowIfNull(world);
@@ -77,6 +77,7 @@ public static class EditorWorldCollision
         if (syncedBlockSize != blocks.BlockSize)
         {
             world.ClearChunkBrushes();
+            updated += Math.Max(1, syncedChunkVersions.Count);
             syncedChunkVersions.Clear();
             syncedBlockSize = blocks.BlockSize;
         }
@@ -100,12 +101,13 @@ public static class EditorWorldCollision
             }
         }
 
-        // Rebuild only chunks whose own ChunkVersion advanced (or that are newly occupied).
+        // Rebuild only chunks whose own (Incarnation, ChunkVersion) stamp advanced (or that are newly occupied).
         foreach (KeyValuePair<ChunkCoord, VmapBlockChunk> kv in blocks.Chunks)
         {
             ChunkCoord coord = kv.Key;
             VmapBlockChunk chunk = kv.Value;
-            if (syncedChunkVersions.TryGetValue(coord, out uint prevVer) && prevVer == chunk.ChunkVersion)
+            ulong stamp = chunk.ChunkStamp;
+            if (syncedChunkVersions.TryGetValue(coord, out ulong prevStamp) && prevStamp == stamp)
                 continue;
 
             List<Brush> brushes = VmapBlockCollision.BuildChunkBrushes(blocks, coord);
@@ -113,17 +115,17 @@ public static class EditorWorldCollision
                 coord.Cx, coord.Cy, coord.Cz,
                 chunkWorldSize,
                 brushes.Count > 0 ? brushes.ToArray() : null);
-            syncedChunkVersions[coord] = chunk.ChunkVersion;
+            syncedChunkVersions[coord] = stamp;
             updated++;
         }
 
         return updated;
     }
 
-    /// <summary>Record the current per-chunk versions after a full <see cref="Build"/> so later incremental syncs skip unchanged chunks.</summary>
+    /// <summary>Record the current per-chunk stamps after a full <see cref="Build"/> so later incremental syncs skip unchanged chunks.</summary>
     public static void SeedBlockChunkVersions(
         VmapBlockLayer blocks,
-        Dictionary<ChunkCoord, uint> syncedChunkVersions,
+        Dictionary<ChunkCoord, ulong> syncedChunkVersions,
         out int syncedBlockSize)
     {
         ArgumentNullException.ThrowIfNull(blocks);
@@ -132,6 +134,6 @@ public static class EditorWorldCollision
         syncedChunkVersions.Clear();
         syncedBlockSize = blocks.BlockSize;
         foreach (KeyValuePair<ChunkCoord, VmapBlockChunk> kv in blocks.Chunks)
-            syncedChunkVersions[kv.Key] = kv.Value.ChunkVersion;
+            syncedChunkVersions[kv.Key] = kv.Value.ChunkStamp;
     }
 }

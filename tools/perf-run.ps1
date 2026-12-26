@@ -1,6 +1,8 @@
 # perf-run - one-command perf capture + report (the committed successor of _scratch/perf-run.sh).
 #
 #   tools\perf-run.ps1 -Label baseline                        # 35s catharsis + 6 bots on the RELEASE export
+#   tools\perf-run.ps1 -Label se -Preset space-elevator -Secs 40   # 40s space-elevator CTF + 10 bots (portals on)
+#   tools\perf-run.ps1 -Label sol -Preset solarium -Secs 40        # 40s solarium DM + 10 bots (water reflections on)
 #   tools\perf-run.ps1 -Label pvs_off -Cvar "r_pvs_cull 0"    # A/B variant
 #   tools\perf-run.ps1 -Label after -Baseline _scratch\perf_baseline.json   # capture + diff
 #   tools\perf-run.ps1 -Label dbg -DebugBuild                 # run the project via the Godot console binary
@@ -18,6 +20,13 @@
 param(
     [string]$Label = "run",
     [int]$Secs = 35,
+    # Optional named preset that fills Map, Gametype, Bots, and map-specific feature cvars (explicit flags win):
+    #   catharsis       - catharsis/dm, 6 bots
+    #   stormkeep       - stormkeep/dm, 6 bots
+    #   space-elevator  - space-elevator/ctf, 10 bots, cl_portal_render 1, cl_warpzone_fade 1
+    #   solarium        - solarium/dm, 10 bots, r_water 1
+    [ValidateSet("", "catharsis", "stormkeep", "space-elevator", "solarium")]
+    [string]$Preset = "",
     [string]$Map = "catharsis",
     [string]$Gametype = "dm",
     [int]$Bots = 6,
@@ -31,10 +40,39 @@ param(
     # real map traversal + gunplay. idle = the old stand-at-spawn camera (floor measurements / old-baseline
     # comparisons only; it never leaves the spawn room and exercises almost no gunplay).
     [ValidateSet("demo", "idle")]
-    [string]$Scenario = "demo"
+    [string]$Scenario = "demo",
+    [ValidateSet("Bsp", "Original", "Themed")]
+    [string]$MapArm = "Bsp"
 )
 
 $ErrorActionPreference = "Stop"
+
+# Apply named preset defaults for parameters the caller did not explicitly bind.
+$presetCvars = @()
+switch ($Preset) {
+    "catharsis" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "catharsis" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 6 }
+    }
+    "stormkeep" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "stormkeep" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 6 }
+    }
+    "space-elevator" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "space-elevator" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "ctf" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 10 }
+        $presetCvars = @("cl_portal_render 1", "cl_warpzone_fade 1")
+    }
+    "solarium" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "solarium" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 10 }
+        $presetCvars = @("r_water 1")
+    }
+}
 $root = Split-Path -Parent $PSScriptRoot   # repo root (this script lives in tools/)
 $outDir = Join-Path $root "_scratch"
 if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
@@ -57,7 +95,7 @@ if ($DebugBuild) {
     . (Join-Path $root "tools\lib\Find-Godot.ps1")
     $exe = Find-Godot -Root $root
     if (-not $exe) { Write-GodotNotFound -Root $root; throw "Godot not found (debug capture needs the editor binary)" }
-    $exeArgs = @("--path", $root)
+    $exeArgs = @("--path", ('"' + $root + '"'))
     $workDir = $root          # --path already roots res://, so content resolution is CWD-independent here
 } else {
     $exe = Join-Path $root "dist\windows-client\VortexArena.exe"
@@ -74,7 +112,7 @@ if ($DebugBuild) {
     # nothing left on disk - and the junction was not free: tools/package.sh writes to that exact path, so an
     # rsync --delete or rm -rf aimed there resolved straight into the committed content tree. It does not
     # perturb the capture either: --data changes path resolution at startup, not frame times. (2026-08-03)
-    $exeArgs += @("--data", (Join-Path $root "data"))
+    $exeArgs += @("--data", ('"' + (Join-Path $root "data") + '"'))
 
     # A junction left by an older perf-run / run-release.ps1 is now obsolete AND is the hazard above, so
     # clear it - but ONLY when it really is a reparse point. A real directory here is a packaged install
@@ -96,14 +134,31 @@ if ($DebugBuild) {
 # numbers for a scene that is not the benchmark. That burned the 2026-08-02 interleaved A/B - the
 # A-arm worktree launched minutes after creation, before its maps were synced, and its first cell
 # silently measured a flat floor. Fail HERE, before spending capture minutes.
-$mapPk3 = Join-Path $root "data\maps\$Map.pk3"
-if (-not (Test-Path $mapPk3) -and -not (Test-Path (Join-Path $root "data\*.pk3dir\maps\$Map.bsp"))) {
-    throw ("map '$Map' not found in this checkout (no $mapPk3, no data\*.pk3dir\maps\$Map.bsp). " +
-           "A fresh clone/worktree has no map content - run ./vx setup, or sync data\maps from the main checkout.")
+if ($MapArm -eq "Bsp") {
+    $mapPk3 = Join-Path $root "data\maps\$Map.pk3"
+    if (-not (Test-Path $mapPk3) -and -not (Test-Path (Join-Path $root "data\*.pk3dir\maps\$Map.bsp"))) {
+        throw ("map '$Map' not found in this checkout (no $mapPk3, no data\*.pk3dir\maps\$Map.bsp). " +
+               "A fresh clone/worktree has no map content - run ./vx setup, or sync data\maps from the main checkout.")
+    }
+} else {
+    if (-not $Map.EndsWith(".vmap", [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $Map)) {
+        throw "A decoration profile requires an existing explicit .vmap path"
+    }
+    $Map = (Resolve-Path -LiteralPath $Map).Path
+    if ($MapArm -eq "Themed" -and -not (Test-Path -LiteralPath (Join-Path "$Map.cache" "baked.vcache"))) {
+        throw "Missing baked decoration cache for $Map"
+    }
 }
 
-# --- clean strays (an orphaned host keeps UDP 26000 bound) -----------------------------------
-Get-Process Godot*, VortexArena* -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# --- refuse to measure beside another game ----------------------------------------------------
+# A second game takes CPU and GPU time and makes the numbers worthless (and may hold UDP 26000). Never
+# stop it: it may be the developer's own match or another session's run. tools/lib/game-processes.sh is
+# the shell twin of this list.
+$others = @(Get-Process | Where-Object { $_.ProcessName -match "^(Godot|VortexArena|vortexarena-dedicated|darkplaces|xonotic)" })
+if ($others.Count -gt 0) {
+    $list = ($others | ForEach-Object { "$($_.ProcessName) (pid $($_.Id))" }) -join ", "
+    throw "another game is running, which would distort this measurement: $list. Close it, or wait for it to finish, then run this again. Nothing was stopped."
+}
 
 $before = Get-ChildItem $logDir -Filter "session-*.log" -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -129,7 +184,7 @@ $before = Get-ChildItem $logDir -Filter "session-*.log" -ErrorAction SilentlyCon
 #                       EXTERNAL cannot be told apart and every draw-side hitch lands in UNKNOWN. The
 #                       sync it costs is paid by BOTH arms of an A/B, so a diff stays honest - do not
 #                       compare a rendertime=1 capture against a rendertime=0 one (the banner records it).
-$exeArgs += @("--host", $Map, "--gametype", $Gametype, "--bots", "$Bots",
+$exeArgs += @("--host", ('"' + $Map + '"'), "--gametype", $Gametype, "--bots", "$Bots",
               "--cvar", "cl_frameprofiler", "2",
               "--cvar", "cl_frameprofiler_hitchms", "8",
               "--cvar", "cl_frameprofiler_rendertime", "1",
@@ -137,6 +192,7 @@ $exeArgs += @("--host", $Map, "--gametype", $Gametype, "--bots", "$Bots",
               "--cvar", "cl_portal_render", "0",
               "--cvar", "vid_vsync", "0",
               "--cvar", "cl_maxfps", "0",
+              "--cvar", "cl_maxidlefps", "0",
               "--quit-after-seconds", "$Secs")
 if ($Scenario -eq "demo") {
     # The spectated-bot gameplay scenario (see param help). The arena list is ONE argv token - embedded
@@ -146,7 +202,7 @@ if ($Scenario -eq "demo") {
                   "--cvar", "g_forced_respawn", "1",
                   "--cvar", "bot_ai_weapon_rotate", "8")
 }
-foreach ($c in $Cvar) {
+foreach ($c in ($presetCvars + $Cvar)) {
     $parts = $c -split "\s+", 2
     if ($parts.Count -eq 2) { $exeArgs += @("--cvar", $parts[0], $parts[1]) }
 }
@@ -181,6 +237,18 @@ if ($flatFloor) {
     Write-Warning "capture INVALID: the engine could not mount the requested map - it ran on a flat floor. No json written."
     Select-String -Path $stdout -Pattern "not found" -SimpleMatch | Select-Object -First 4 | ForEach-Object { Write-Host "    $($_.Line)" }
     exit 1
+}
+
+if ($MapArm -ne "Bsp") {
+    # The log may be mirrored to stdout or captured in the file sink. Check the actual
+    # runtime attachment, so neither a BSP nor a missing theme can masquerade as a pass.
+    $logs = @($stdout, $new.FullName)
+    $loaded = Select-String -LiteralPath $logs -Pattern "loaded .vmap '$Map'" -SimpleMatch -Quiet
+    $decorated = Select-String -LiteralPath $logs -Pattern "\[DecorRuntime\].+decorated with" -Quiet
+    $hit = Select-String -LiteralPath $logs -Pattern "\[DecorRuntime\].+decorated with.+baked cache HIT" -Quiet
+    if (-not $loaded -or ($MapArm -eq "Themed" -and -not $hit) -or ($MapArm -eq "Original" -and $decorated)) {
+        throw "Invalid $MapArm capture. Check the loaded .vmap, theme and cache status in $stdout and $($new.FullName)"
+    }
 }
 
 # --- report (+ json for later -Baseline use, + optional diff) --------------------------------

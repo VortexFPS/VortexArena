@@ -4,13 +4,14 @@ using System.Globalization;
 using Godot;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 using VortexArena.Game.Editor.Hud;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Decor;
 
 /// <summary>
-/// Step 2 ("Choose a style") panel host for the Decorate workspace (backlog D15, overhaul plan §11.2, Mockup 7).
+/// The first page ("Style"): panel host for the Decorate workspace (backlog D15, overhaul plan §11.2, Mockup 7).
 ///
 /// <para>Hosts two cleanly docked <see cref="EditorHudPanel"/> cards over the live 3D preview:</para>
 /// <list type="bullet">
@@ -44,6 +45,12 @@ public sealed partial class EditorDecorStylePanel : Control
     private readonly ScrollContainer _galleryScroll;
     private readonly VBoxContainer _galleryList;
     private readonly List<StyleCardView> _cardViews = new();
+    private readonly List<DecorThemePack> _pendingCardPacks = new();
+    private int _pendingCardIndex;
+    private string _pendingActiveId = string.Empty;
+    private string _pendingActiveVarId = string.Empty;
+    private const int ImmediateGalleryCards = 6;
+    private const int GalleryCardsPerFrame = 3;
     private readonly Label _galleryEmptyLabel;
 
     private readonly EditorHudPanel _inspectorPanel;
@@ -63,6 +70,8 @@ public sealed partial class EditorDecorStylePanel : Control
     private readonly EditorHudButton[] _rollPresetButtons = new EditorHudButton[3];
     private readonly EditorHudButton _shuffleBtn;
     private readonly Label _seedReadoutLabel;
+    private readonly LineEdit _seedInput;
+    private readonly EditorHudButton[] _generators = new EditorHudButton[2];
 
     private readonly Label _dialsHeader;
     private readonly DialSliderRow _detailSlider;
@@ -72,6 +81,16 @@ public sealed partial class EditorDecorStylePanel : Control
     private readonly DialSliderRow _warmthSlider;
     private readonly DialSliderRow _brightnessSlider;
 
+    private readonly Label _districtsHeader;
+    private readonly EditorHudButton[] _districtButtons = new EditorHudButton[8];
+    private readonly DialSliderRow _teamSlider;
+    private VmapDocument? _teamsOf;
+
+    private readonly Label _lightingHeader;
+    private readonly EditorHudButton[] _pathButtons = new EditorHudButton[3];
+    private readonly EditorHudButton[] _qualityButtons = new EditorHudButton[3];
+    private HFlowContainer _qualityRow = null!;
+    private MapLighting? _builtLighting;
     private readonly Label _keepHeader;
     private readonly CheckBox _keepCollisionCheck;
     private readonly CheckBox _keepItemsCheck;
@@ -230,14 +249,14 @@ public sealed partial class EditorDecorStylePanel : Control
         _variantHeaderRow = new HBoxContainer { Name = "VariantHeaderRow", MouseFilter = MouseFilterEnum.Ignore };
         variantCol.AddChild(_variantHeaderRow);
 
-        _variantTitleLabel = MakeSectionHeader("VARIANT (WHEEL TO FLIP)", EditorHudPalette.DimText);
+        _variantTitleLabel = MakeSectionHeader("COLOR SCHEME (WHEEL TO FLIP)", EditorHudPalette.DimText);
         _variantTitleLabel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         _variantHeaderRow.AddChild(_variantTitleLabel);
 
         _prevVariantBtn = new EditorHudButton("‹", icon: null, compact: true, scale: _hudScale)
         {
             Name = "PrevVariantButton",
-            TooltipText = "Previous variant",
+            TooltipText = "Previous color scheme",
         };
         _prevVariantBtn.Pressed += () => StepActiveVariant(-1);
         _variantHeaderRow.AddChild(_prevVariantBtn);
@@ -245,7 +264,7 @@ public sealed partial class EditorDecorStylePanel : Control
         _nextVariantBtn = new EditorHudButton("›", icon: null, compact: true, scale: _hudScale)
         {
             Name = "NextVariantButton",
-            TooltipText = "Next variant",
+            TooltipText = "Next color scheme",
         };
         _nextVariantBtn.Pressed += () => StepActiveVariant(1);
         _variantHeaderRow.AddChild(_nextVariantBtn);
@@ -299,6 +318,43 @@ public sealed partial class EditorDecorStylePanel : Control
         _shuffleBtn.Pressed += ShuffleSeed;
         _rollsRow.AddChild(_shuffleBtn);
 
+        var generatorRow = new HBoxContainer { Name = "StyleGenerators" };
+        _inspectorContent.AddChild(generatorRow);
+        _seedInput = new LineEdit
+        {
+            PlaceholderText = "Seed",
+            TooltipText = "Type a seed. Enter sets placement only. Pristine and Reclaimed generate all six dials and a color scheme from this seed. Leave blank for a fresh roll.",
+            MaxLength = 11, SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        _seedInput.TextSubmitted += value =>
+        {
+            if (int.TryParse(value, out int seed)) ApplyRollSeed(seed);
+            _seedInput.ReleaseFocus();
+        };
+        generatorRow.AddChild(_seedInput);
+        for (int i = 0; i < _generators.Length; i++)
+        {
+            bool aged = i == 1;
+            var button = new EditorHudButton(aged ? "Reclaimed" : "Pristine", icon: null, compact: true, scale: _hudScale)
+            {
+                TooltipText = "Generate a color scheme and six new dial values. Keeps room edits, pins and preservation settings. Undo as one change.",
+            };
+            button.Pressed += () =>
+            {
+                if (_document is null || _activeTheme is null) return;
+                int seed = Random.Shared.Next();
+                if (_seedInput.Text.Length > 0 && !int.TryParse(_seedInput.Text, out seed))
+                {
+                    _seedInput.GrabFocus();
+                    _seedInput.SelectAll();
+                    return;
+                }
+                OpSubmitted?.Invoke(DecorWorkspaceModel.GenerateStyle(_document, _activeTheme, seed, aged));
+            };
+            _generators[i] = button;
+            generatorRow.AddChild(button);
+        }
+
         _inspectorContent.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
 
         // ---- 6 Live Dials ----
@@ -330,6 +386,86 @@ public sealed partial class EditorDecorStylePanel : Control
         _inspectorContent.AddChild(_brightnessSlider.Root);
 
         _inspectorContent.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
+
+        // ---- Which rooms share a district ----
+        _districtsHeader = MakeSectionHeader("DISTRICTS", EditorHudPalette.DimText);
+        _inspectorContent.AddChild(_districtsHeader);
+        var districts = new HFlowContainer { Name = "DistrictModes", MouseFilter = MouseFilterEnum.Ignore };
+        _inspectorContent.AddChild(districts);
+        AddDistricts(DecorDistrictMode.Auto, "Auto", "By side on a map with team bases, by area on any other.");
+        AddDistricts(DecorDistrictMode.Area, "Area", "Rooms that open into each other share a district. Doors and narrow ways part them.");
+        AddDistricts(DecorDistrictMode.Room, "Room", "Every room gets a district unlike the one next door.");
+        AddDistricts(DecorDistrictMode.Floor, "Floor level", "By the height of the floor: cellars, main floor, upper decks.");
+        AddDistricts(DecorDistrictMode.Ceiling, "Ceiling height", "By the height of the room: low passages, rooms, halls.");
+        AddDistricts(DecorDistrictMode.Quadrant, "Quadrant", "By the corner of the map a room lies in.");
+        AddDistricts(DecorDistrictMode.Side, "Sides", "Both bases alike, and the middle of the map apart from them.");
+        AddDistricts(DecorDistrictMode.Single, "One style", "The first district of the style everywhere.");
+
+        void AddDistricts(DecorDistrictMode mode, string label, string hint)
+        {
+            var button = new EditorHudButton(label, icon: null, compact: true, scale: _hudScale) { TooltipText = hint };
+            button.Pressed += () =>
+            {
+                if (_document is null || _document.Decor.Recipe.Districts == mode) return;
+                OpSubmitted?.Invoke(DecorWorkspaceModel.BuildSetDistrictsOp(_document, districts: mode));
+            };
+            districts.AddChild(button);
+            _districtButtons[(int)mode] = button;
+        }
+
+        _teamSlider = new DialSliderRow("Team colors", 0f, 1f, 0.05f, FormatPercent, v =>
+        {
+            if (!_syncingUi && _document is not null)
+                OpSubmitted?.Invoke(DecorWorkspaceModel.BuildSetDistrictsOp(_document, teamColours: v));
+        });
+        _teamSlider.Root.TooltipText = "How strongly each team's side is painted and lit in its color.";
+        _inspectorContent.AddChild(_teamSlider.Root);
+
+        _inspectorContent.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
+
+        _lightingHeader = MakeSectionHeader("MAP LIGHTING", EditorHudPalette.DimText);
+        _inspectorContent.AddChild(_lightingHeader);
+        var paths = new HFlowContainer();
+        _inspectorContent.AddChild(paths);
+        AddPath(LightingPath.Legacy, "Original", "Use the existing editor and map lighting settings.");
+        AddPath(LightingPath.Q3Map2, "q3map2", "Show the exact offline compiler result. Save and bake with vx light after edits. Generated decoration requires Enhanced or Original.");
+        AddPath(LightingPath.Enhanced, "Enhanced", "Trace contact shadows and bounced light. Use editor_lighting to set budgets.");
+
+        _qualityRow = new HFlowContainer { Visible = false };
+        _inspectorContent.AddChild(_qualityRow);
+        AddQuality(0, "Fast", "Every light is baked into the map: no moving shadows from the sun or the lamps, no mirrored room. The highest frame rate.");
+        AddQuality(1, "Balanced", "The sun and the two strongest lamps cast live shadows. Polished surfaces mirror the room.");
+        AddQuality(2, "High", "Balanced, with wider soft shadows, traced trim, contact shading and screen-space reflections.");
+
+        void AddQuality(int quality, string label, string hint)
+        {
+            var button = new EditorHudButton(label, icon: null, compact: true, scale: _hudScale) { TooltipText = hint };
+            button.Pressed += () =>
+            {
+                if (_document?.Worldspawn() is not { } world) return;
+                var current = MapLighting.Read(_document);
+                if (current.Path != LightingPath.Enhanced || current.Quality == quality) return;
+                // Fast owes its speed to having no live light at all. Leaving it brings the usual two back.
+                int shadows = quality == 0 ? 0 : current.Quality == 0 && current.Shadows == 0 ? Math.Min(2, current.Lights) : current.Shadows;
+                var value = FormattableString.Invariant(
+                    $"enhanced {current.Luxel} {current.Rays} {current.Lights} {shadows} {quality}");
+                OpSubmitted?.Invoke(new SetEntityKeyOp(world.Id, MapLighting.Key, value));
+            };
+            _qualityRow.AddChild(button);
+            _qualityButtons[quality] = button;
+        }
+
+        void AddPath(LightingPath mode, string label, string hint)
+        {
+            var button = new EditorHudButton(label, icon: null, compact: true, scale: _hudScale) { TooltipText = hint };
+            button.Pressed += () =>
+            {
+                if (_document?.Worldspawn() is not { } world || MapLighting.Read(_document).Path == mode) return;
+                OpSubmitted?.Invoke(new SetEntityKeyOp(world.Id, MapLighting.Key, mode.ToString().ToLowerInvariant()));
+            };
+            paths.AddChild(button);
+            _pathButtons[(int)mode] = button;
+        }
 
         // ---- Keep from Original Map Switches ----
         _keepHeader = MakeSectionHeader("KEEP FROM ORIGINAL MAP", EditorHudPalette.DimText);
@@ -396,12 +532,12 @@ public sealed partial class EditorDecorStylePanel : Control
         _makeOwnStyleBtn.Pressed += () => OpenStyleEditorRequested?.Invoke(_activeTheme);
         _inspectorPanel.Body.AddChild(_makeOwnStyleBtn);
 
-        _proceedBtn = new EditorHudButton("Refine rooms & pieces ›", icon: null, compact: false, scale: _hudScale)
+        _proceedBtn = new EditorHudButton("Edit the result ›", icon: null, compact: false, scale: _hudScale)
         {
             Name = "ProceedToRefineButton",
             IsActive = true,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            TooltipText = "Advance to Step 3 — Refine individual pieces, rooms, and painted masks",
+            TooltipText = "Move, add or remove single pieces with the mouse. Clicking a decoration in the view does the same.",
         };
         _proceedBtn.Pressed += () => ProceedToRefineRequested?.Invoke();
         _inspectorPanel.Body.AddChild(_proceedBtn);
@@ -417,7 +553,8 @@ public sealed partial class EditorDecorStylePanel : Control
     public event Action<DecorThemePack?>? OpenStyleEditorRequested;
     public event Action? ProceedToRefineRequested;
 
-    public bool HasTextInputFocus => GodotObject.IsInstanceValid(_searchEdit) && _searchEdit.HasFocus();
+    public bool HasTextInputFocus => (GodotObject.IsInstanceValid(_searchEdit) && _searchEdit.HasFocus())
+        || (GodotObject.IsInstanceValid(_seedInput) && _seedInput.HasFocus());
 
     public bool ContainsPoint(Vector2 screenPos)
         => Visible && (_galleryPanel.ContainsPoint(screenPos) || _inspectorPanel.ContainsPoint(screenPos));
@@ -450,7 +587,7 @@ public sealed partial class EditorDecorStylePanel : Control
         DecorThemeCatalog catalog,
         DecorThemePack? activeTheme,
         DecorSolution? solution,
-        bool visible)
+        bool visible, bool generating = false, bool failed = false)
     {
         if (Visible != visible)
             Visible = visible;
@@ -466,29 +603,52 @@ public sealed partial class EditorDecorStylePanel : Control
         uint decorVer = doc?.Decor.DecorVersion ?? 0u;
         string activeThemeId = doc?.Decor.Recipe.ThemeId ?? string.Empty;
         string activeVariantId = doc?.Decor.Recipe.VariantId ?? string.Empty;
-        string solFp = solution?.SolutionFingerprint ?? string.Empty;
+        string solFp = generating ? "generating" : failed ? "failed" : solution?.SolutionFingerprint ?? string.Empty;
 
         bool catalogChanged = _catalog.Packs.Count != _builtCatalogCount;
-        bool galleryChanged = catalogChanged
+        bool galleryListChanged = catalogChanged
             || !string.Equals(_searchQuery, _builtSearch, StringComparison.Ordinal)
-            || _categoryFilter != _builtCategory
-            || !string.Equals(activeThemeId, _builtActiveThemeId, StringComparison.OrdinalIgnoreCase)
+            || _categoryFilter != _builtCategory;
+        bool selectionChanged = !string.Equals(activeThemeId, _builtActiveThemeId, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(activeVariantId, _builtActiveVariantId, StringComparison.OrdinalIgnoreCase);
+
+        // A theme that brings its own lights also changes the path nobody chose.
+        var settings = MapLighting.Read(doc);
+        if (settings != _builtLighting || catalogChanged)
+        {
+            _builtLighting = settings;
+            int mode = (int)settings.Path;
+            _qualityRow.Visible = settings.Path == LightingPath.Enhanced;
+            for (int i = 0; i < _qualityButtons.Length; i++) _qualityButtons[i].IsActive = i == settings.Quality;
+            for (int i = 0; i < _pathButtons.Length; i++) _pathButtons[i].IsActive = i == mode;
+        }
 
         bool inspectorChanged = catalogChanged
             || decorVer != _builtDecorVersion
-            || !string.Equals(activeThemeId, _builtActiveThemeId, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(activeVariantId, _builtActiveVariantId, StringComparison.OrdinalIgnoreCase)
+            || selectionChanged
             || !string.Equals(solFp, _builtSolutionFp, StringComparison.Ordinal);
 
         if (catalogChanged)
             RebuildCategoryChips();
 
-        if (galleryChanged)
+        if (galleryListChanged)
             RebuildGalleryCards();
+        else if (selectionChanged)
+            UpdateGalleryCardSelection(activeThemeId, activeVariantId);
+
+        if (_pendingCardIndex < _pendingCardPacks.Count)
+            PumpPendingGalleryCards(GalleryCardsPerFrame);
 
         if (inspectorChanged)
+        {
             RefreshInspector();
+            if (generating || failed)
+            {
+                _fairnessChip.SetText(failed ? "Preview failed" : "Generating preview…");
+                _fairnessChip.SetTone(failed ? EditorTone.Bad : EditorTone.Info, filled: true);
+                _fairnessChip.SetIcon(failed ? EditorIconId.StatusWarning : EditorIconId.WorkspaceDecorate);
+            }
+        }
 
         _builtCatalogCount = _catalog.Packs.Count;
         _builtSearch = _searchQuery;
@@ -498,7 +658,7 @@ public sealed partial class EditorDecorStylePanel : Control
         _builtDecorVersion = decorVer;
         _builtSolutionFp = solFp;
 
-        if (galleryChanged || inspectorChanged)
+        if (galleryListChanged || inspectorChanged)
             SetInteractive(_interactive);
     }
 
@@ -575,8 +735,8 @@ public sealed partial class EditorDecorStylePanel : Control
         }
         else
         {
-            RebuildGalleryCards();
-            SetInteractive(_interactive);
+            UpdateGalleryCardSelection(_document?.Decor.Recipe.ThemeId ?? string.Empty,
+                _document?.Decor.Recipe.VariantId ?? string.Empty);
         }
     }
 
@@ -682,21 +842,37 @@ public sealed partial class EditorDecorStylePanel : Control
             }
         }
         _cardViews.Clear();
+        _pendingCardPacks.Clear();
+        _pendingCardIndex = 0;
 
         IReadOnlyList<DecorThemePack> filtered = DecorWorkspaceModel.FilterThemes(_catalog, _searchQuery, _categoryFilter);
         _galleryPanel.SetHeaderTitle(string.Create(CultureInfo.InvariantCulture, $"Styles ({filtered.Count})"));
         _galleryEmptyLabel.Visible = filtered.Count == 0;
 
-        string activeId = _document?.Decor.Recipe.ThemeId ?? string.Empty;
-        string activeVarId = _document?.Decor.Recipe.VariantId ?? string.Empty;
+        _pendingActiveId = _document?.Decor.Recipe.ThemeId ?? string.Empty;
+        _pendingActiveVarId = _document?.Decor.Recipe.VariantId ?? string.Empty;
 
         for (int i = 0; i < filtered.Count; i++)
-        {
-            DecorThemePack pack = filtered[i];
-            bool isSelected = string.Equals(pack.Id, activeId, StringComparison.OrdinalIgnoreCase);
+            _pendingCardPacks.Add(filtered[i]);
 
-            string previewVarId = isSelected && !string.IsNullOrWhiteSpace(activeVarId)
-                ? activeVarId
+        // Populate the first screenful immediately so the scroll viewport looks complete on frame 0, then
+        // stream remaining below-the-fold cards 3/frame to eliminate the 60-170 ms TextServer shaping spike.
+        PumpPendingGalleryCards(ImmediateGalleryCards);
+    }
+
+    private void PumpPendingGalleryCards(int maxCount)
+    {
+        if (_pendingCardIndex >= _pendingCardPacks.Count)
+            return;
+
+        int end = Math.Min(_pendingCardPacks.Count, _pendingCardIndex + maxCount);
+        for (int i = _pendingCardIndex; i < end; i++)
+        {
+            DecorThemePack pack = _pendingCardPacks[i];
+            bool isSelected = string.Equals(pack.Id, _pendingActiveId, StringComparison.OrdinalIgnoreCase);
+
+            string previewVarId = isSelected && !string.IsNullOrWhiteSpace(_pendingActiveVarId)
+                ? _pendingActiveVarId
                 : (_cardPreviewVariants.TryGetValue(pack.Id, out string? saved)
                     ? saved
                     : pack.DefaultVariant?.Id ?? string.Empty);
@@ -707,10 +883,34 @@ public sealed partial class EditorDecorStylePanel : Control
                 previewVar,
                 isSelected,
                 _hudScale,
-                onClick: () => SelectTheme(pack, previewVar?.Id),
+                onClick: selectedVarId => SelectTheme(pack, selectedVarId),
                 onWheel: delta => OnCardWheelFlip(pack, delta));
             _galleryList.AddChild(card);
             _cardViews.Add(card);
+        }
+        _pendingCardIndex = end;
+        if (_pendingCardIndex >= _pendingCardPacks.Count)
+            SetInteractive(_interactive);
+    }
+
+    private void UpdateGalleryCardSelection(string activeId, string activeVarId)
+    {
+        _pendingActiveId = activeId;
+        _pendingActiveVarId = activeVarId;
+        for (int i = 0; i < _cardViews.Count; i++)
+        {
+            StyleCardView card = _cardViews[i];
+            if (!GodotObject.IsInstanceValid(card))
+                continue;
+            DecorThemePack pack = card.Pack;
+            bool isSelected = string.Equals(pack.Id, activeId, StringComparison.OrdinalIgnoreCase);
+            string previewVarId = isSelected && !string.IsNullOrWhiteSpace(activeVarId)
+                ? activeVarId
+                : (_cardPreviewVariants.TryGetValue(pack.Id, out string? saved)
+                    ? saved
+                    : pack.DefaultVariant?.Id ?? string.Empty);
+            DecorVariantSpec? previewVar = pack.FindVariant(previewVarId) ?? pack.DefaultVariant;
+            card.UpdateState(isSelected, previewVar);
         }
     }
 
@@ -742,6 +942,15 @@ public sealed partial class EditorDecorStylePanel : Control
             _greenerySlider.SetValue(recipe?.Greenery ?? DecorRecipeState.DefaultGreenery);
             _warmthSlider.SetValue(recipe?.LightWarmth ?? DecorRecipeState.DefaultLightWarmth);
             _brightnessSlider.SetValue(recipe?.Brightness ?? DecorRecipeState.DefaultBrightness);
+
+            var mode = recipe?.Districts ?? DecorDistrictMode.Auto;
+            for (int i = 0; i < _districtButtons.Length; i++) _districtButtons[i].IsActive = i == (int)mode;
+            _teamSlider.SetValue(recipe?.TeamColours ?? DecorRecipeState.DefaultTeamColours);
+            if (!ReferenceEquals(_teamsOf, _document))
+            {
+                _teamsOf = _document;
+                _teamSlider.Root.Visible = _document is not null && DecorTeams.Find(_document).Count > 0;
+            }
 
             DecorGameplayKeepDefaults keep = DecorWorkspaceModel.GetEffectiveKeepSwitches(_document);
             _keepCollisionCheck.SetPressedNoSignal(keep.EffectiveKeepCollision);
@@ -791,12 +1000,46 @@ public sealed partial class EditorDecorStylePanel : Control
             var btn = new EditorHudButton(v.DisplayName, icon: null, compact: true, scale: _hudScale)
             {
                 IsActive = active,
-                TooltipText = $"Switch to '{v.DisplayName}' variant",
+                TooltipText = $"Paint the map in the '{v.DisplayName}' colors.",
             };
+            btn.SetLeading(MakeSwatches(DecorWorkspaceModel.GetPaletteSwatches(_activeTheme, v), _hudScale));
             btn.Pressed += () => SelectVariant(v.Id);
             _variantFlow.AddChild(btn);
             _variantChips.Add(btn);
         }
+    }
+
+    /// <summary>The wall, frame, accent and light of a color scheme side by side, small enough for a chip.</summary>
+    private static HBoxContainer MakeSwatches(DecorThemePaletteSwatches colors, float scale)
+    {
+        var strip = new HBoxContainer
+        {
+            CustomMinimumSize = new Vector2(EditorHudStyle.Px(28, scale), EditorHudStyle.Px(10, scale)),
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        strip.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
+        AddSwatch(strip, colors.Wall);
+        AddSwatch(strip, colors.Trim);
+        AddSwatch(strip, colors.Accent);
+        AddSwatch(strip, colors.Light);
+        return strip;
+    }
+
+    private static Color ToSwatchColor(NVec3 rgb)
+        => new(Math.Clamp(rgb.X, 0f, 1f), Math.Clamp(rgb.Y, 0f, 1f), Math.Clamp(rgb.Z, 0f, 1f), 1f);
+
+    private static ColorRect AddSwatch(HBoxContainer strip, NVec3 rgb)
+    {
+        var rect = new ColorRect
+        {
+            Color = ToSwatchColor(rgb),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        strip.AddChild(rect);
+        return rect;
     }
 
     private void ApplyChrome()
@@ -843,6 +1086,11 @@ public sealed partial class EditorDecorStylePanel : Control
         ApplySectionFont(_variantTitleLabel, s);
         ApplySectionFont(_rollsHeader, s);
         ApplySectionFont(_dialsHeader, s);
+        ApplySectionFont(_lightingHeader, s);
+        ApplySectionFont(_districtsHeader, s);
+        foreach (var button in _districtButtons) button.HudScale = s;
+        foreach (var button in _pathButtons) button.HudScale = s;
+        foreach (var button in _qualityButtons) button.HudScale = s;
         ApplySectionFont(_keepHeader, s);
 
         _prevVariantBtn.HudScale = s;
@@ -850,6 +1098,7 @@ public sealed partial class EditorDecorStylePanel : Control
         for (int i = 0; i < _rollPresetButtons.Length; i++)
             _rollPresetButtons[i].HudScale = s;
         _shuffleBtn.HudScale = s;
+        foreach (var button in _generators) button.HudScale = s;
         _fairnessChip.HudScale = s;
         _makeOwnStyleBtn.HudScale = s;
         _proceedBtn.HudScale = s;
@@ -860,6 +1109,9 @@ public sealed partial class EditorDecorStylePanel : Control
         _greenerySlider.ApplyScale(s);
         _warmthSlider.ApplyScale(s);
         _brightnessSlider.ApplyScale(s);
+        _teamSlider.ApplyScale(s);
+        foreach (var check in new[] { _keepCollisionCheck, _keepItemsCheck, _keepTexturesCheck, _keepLightsCheck })
+            check.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
 
         for (int i = 0; i < _cardViews.Count; i++)
             _cardViews[i].ApplyScale(s);
@@ -928,25 +1180,31 @@ public sealed partial class EditorDecorStylePanel : Control
 
     private sealed partial class StyleCardView : PanelContainer
     {
-        private readonly Action _onClick;
+        private readonly Action<string?> _onClick;
         private readonly Action<int> _onWheel;
-        private readonly bool _selected;
         private readonly VBoxContainer _col;
         private readonly HBoxContainer _swatchStrip;
+        private readonly ColorRect[] _swatches = new ColorRect[5];
         private readonly Label _titleLabel;
         private readonly Label _badgeLabel;
         private readonly Label _descLabel;
+        private DecorVariantSpec? _previewVariant;
+        private bool _selected;
         private bool _hovered;
         private float _scale;
+
+        public DecorThemePack Pack { get; }
 
         public StyleCardView(
             DecorThemePack pack,
             DecorVariantSpec? previewVariant,
             bool selected,
             float scale,
-            Action onClick,
+            Action<string?> onClick,
             Action<int> onWheel)
         {
+            Pack = pack;
+            _previewVariant = previewVariant;
             _selected = selected;
             _scale = scale;
             _onClick = onClick;
@@ -957,7 +1215,7 @@ public sealed partial class EditorDecorStylePanel : Control
             MouseDefaultCursorShape = CursorShape.PointingHand;
 
             string varLabel = previewVariant?.DisplayName ?? "Default";
-            TooltipText = $"{pack.DisplayName} ({pack.Category}) — Variant: {varLabel}\nScroll wheel over card to preview variants; click to apply.";
+            TooltipText = $"{pack.DisplayName} ({pack.Category}) — Color scheme: {varLabel}\nScroll wheel over card to preview color schemes; click to apply.";
 
             _col = new VBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
             AddChild(_col);
@@ -968,11 +1226,11 @@ public sealed partial class EditorDecorStylePanel : Control
             _col.AddChild(_swatchStrip);
 
             DecorThemePaletteSwatches sw = DecorWorkspaceModel.GetPaletteSwatches(pack, previewVariant);
-            AddSwatch(_swatchStrip, sw.Floor);
-            AddSwatch(_swatchStrip, sw.Wall);
-            AddSwatch(_swatchStrip, sw.Trim);
-            AddSwatch(_swatchStrip, sw.Accent);
-            AddSwatch(_swatchStrip, sw.Light);
+            _swatches[0] = AddSwatch(_swatchStrip, sw.Floor);
+            _swatches[1] = AddSwatch(_swatchStrip, sw.Wall);
+            _swatches[2] = AddSwatch(_swatchStrip, sw.Trim);
+            _swatches[3] = AddSwatch(_swatchStrip, sw.Accent);
+            _swatches[4] = AddSwatch(_swatchStrip, sw.Light);
 
             var titleRow = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
             _col.AddChild(titleRow);
@@ -980,7 +1238,6 @@ public sealed partial class EditorDecorStylePanel : Control
             _titleLabel = new Label
             {
                 Text = pack.DisplayName,
-                SizeFlagsHorizontal = SizeFlags.ExpandFill,
                 MouseFilter = MouseFilterEnum.Ignore,
             };
             titleRow.AddChild(_titleLabel);
@@ -989,6 +1246,8 @@ public sealed partial class EditorDecorStylePanel : Control
             {
                 Text = $"{pack.Category} · {varLabel}",
                 HorizontalAlignment = HorizontalAlignment.Right,
+                SizeFlagsHorizontal = SizeFlags.ExpandFill,
+                TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis, // the style's name is never the one that gives way
                 MouseFilter = MouseFilterEnum.Ignore,
             };
             titleRow.AddChild(_badgeLabel);
@@ -996,7 +1255,7 @@ public sealed partial class EditorDecorStylePanel : Control
             _descLabel = new Label
             {
                 Text = string.IsNullOrWhiteSpace(pack.Description)
-                    ? $"{pack.Variants.Count} variants · {pack.KitRules.Count} kit rules"
+                    ? $"{pack.Variants.Count} color schemes · {pack.KitRules.Count} kit rules"
                     : pack.Description,
                 AutowrapMode = TextServer.AutowrapMode.WordSmart,
                 MaxLinesVisible = 2,
@@ -1010,6 +1269,33 @@ public sealed partial class EditorDecorStylePanel : Control
             ApplyScale(scale);
         }
 
+        public void UpdateState(bool selected, DecorVariantSpec? previewVariant)
+        {
+            bool variantChanged = !string.Equals(_previewVariant?.Id, previewVariant?.Id, StringComparison.OrdinalIgnoreCase);
+            bool selectionChanged = _selected != selected;
+            if (!variantChanged && !selectionChanged)
+                return;
+
+            _selected = selected;
+            _previewVariant = previewVariant;
+
+            if (variantChanged)
+            {
+                string varLabel = previewVariant?.DisplayName ?? "Default";
+                TooltipText = $"{Pack.DisplayName} ({Pack.Category}) — Variant: {varLabel}\nScroll wheel over card to preview variants; click to apply.";
+                _badgeLabel.Text = $"{Pack.Category} · {varLabel}";
+                DecorThemePaletteSwatches sw = DecorWorkspaceModel.GetPaletteSwatches(Pack, previewVariant);
+                _swatches[0].Color = ToSwatchColor(sw.Floor);
+                _swatches[1].Color = ToSwatchColor(sw.Wall);
+                _swatches[2].Color = ToSwatchColor(sw.Trim);
+                _swatches[3].Color = ToSwatchColor(sw.Accent);
+                _swatches[4].Color = ToSwatchColor(sw.Light);
+            }
+
+            if (selectionChanged)
+                ApplyVisuals();
+        }
+
         public override void _GuiInput(InputEvent @event)
         {
             if (@event is InputEventMouseButton { Pressed: true } mb)
@@ -1017,7 +1303,7 @@ public sealed partial class EditorDecorStylePanel : Control
                 if (mb.ButtonIndex == MouseButton.Left)
                 {
                     AcceptEvent();
-                    _onClick();
+                    _onClick(_previewVariant?.Id);
                 }
                 else if (mb.ButtonIndex == MouseButton.WheelUp)
                 {
@@ -1038,20 +1324,29 @@ public sealed partial class EditorDecorStylePanel : Control
             ApplyVisuals();
         }
 
+        private static readonly Dictionary<int, (StyleBoxFlat Normal, StyleBoxFlat Hovered, StyleBoxFlat Selected)> s_cardBoxes = new();
+
+        private static StyleBoxFlat GetCardBox(float scale, bool selected, bool hovered)
+        {
+            int key = (int)MathF.Round(scale * 100f);
+            if (!s_cardBoxes.TryGetValue(key, out var set))
+            {
+                StyleBoxFlat normal = EditorHudStyle.MakePanelBox(scale, raised: false, padH: 7f, padV: 5f);
+                StyleBoxFlat hov = EditorHudStyle.MakePanelBox(scale, raised: true, padH: 7f, padV: 5f);
+                hov.BorderColor = EditorHudPalette.BorderBright;
+                StyleBoxFlat sel = EditorHudStyle.MakePanelBox(scale, raised: true, padH: 7f, padV: 5f);
+                sel.BorderColor = EditorHudPalette.Accent;
+                sel.BorderWidthLeft = EditorHudStyle.Px(3, scale);
+                sel.BgColor = EditorHudPalette.SurfaceRaised.Lerp(EditorHudPalette.Accent, 0.14f);
+                set = (normal, hov, sel);
+                s_cardBoxes[key] = set;
+            }
+            return selected ? set.Selected : hovered ? set.Hovered : set.Normal;
+        }
+
         private void ApplyVisuals()
         {
-            StyleBoxFlat box = EditorHudStyle.MakePanelBox(_scale, raised: _selected || _hovered, padH: 7f, padV: 5f);
-            if (_selected)
-            {
-                box.BorderColor = EditorHudPalette.Accent;
-                box.BorderWidthLeft = EditorHudStyle.Px(3, _scale);
-                box.BgColor = EditorHudPalette.SurfaceRaised.Lerp(EditorHudPalette.Accent, 0.14f);
-            }
-            else if (_hovered)
-            {
-                box.BorderColor = EditorHudPalette.BorderBright;
-            }
-            AddThemeStyleboxOverride(EditorHudStyle.PropPanel, box);
+            AddThemeStyleboxOverride(EditorHudStyle.PropPanel, GetCardBox(_scale, _selected, _hovered));
 
             _col.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(3, _scale));
             _swatchStrip.CustomMinimumSize = new Vector2(0f, EditorHudStyle.Px(10, _scale));
@@ -1060,24 +1355,14 @@ public sealed partial class EditorDecorStylePanel : Control
             _titleLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _selected ? EditorHudPalette.Bright : EditorHudPalette.Text);
             if (_selected && EditorHudStyle.BoldFont is { } bold)
                 _titleLabel.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
+            else
+                _titleLabel.RemoveThemeFontOverride(EditorHudStyle.PropFont);
 
             _badgeLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseKeyFontSize, _scale));
             _badgeLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _selected ? EditorHudPalette.Accent : EditorHudPalette.DimText);
 
             _descLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseKeyFontSize, _scale));
             _descLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.FaintText);
-        }
-
-        private static void AddSwatch(HBoxContainer strip, NVec3 rgb)
-        {
-            var rect = new ColorRect
-            {
-                Color = new Color(Math.Clamp(rgb.X, 0f, 1f), Math.Clamp(rgb.Y, 0f, 1f), Math.Clamp(rgb.Z, 0f, 1f), 1f),
-                SizeFlagsHorizontal = SizeFlags.ExpandFill,
-                SizeFlagsVertical = SizeFlags.ExpandFill,
-                MouseFilter = MouseFilterEnum.Ignore,
-            };
-            strip.AddChild(rect);
         }
     }
 
@@ -1131,11 +1416,19 @@ public sealed partial class EditorDecorStylePanel : Control
                 FocusMode = FocusModeEnum.None,
                 SizeFlagsHorizontal = SizeFlags.ExpandFill,
             };
+            // Keep the readout live but do a single solve and undo entry for a drag.
+            bool dragging = false;
+            _slider.DragStarted += () => dragging = true;
+            _slider.DragEnded += changed =>
+            {
+                dragging = false;
+                if (changed && !_suppress) _onChanged((float)_slider.Value);
+            };
             _slider.ValueChanged += val =>
             {
                 float fv = (float)val;
                 _valueLabel.Text = _formatter(fv);
-                if (!_suppress)
+                if (!_suppress && !dragging)
                     _onChanged(fv);
             };
             Root.AddChild(_slider);

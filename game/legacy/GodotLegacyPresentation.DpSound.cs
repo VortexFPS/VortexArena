@@ -47,13 +47,14 @@ public sealed partial class GodotLegacyPresentation
                 if (P._host is not { } host || entnum == DpSoundSystem.MaxEdicts) return DpEntityOrigin.Keep;
                 return ProgramEntity(host, entnum - DpSoundSystem.MaxEdicts, ref origin);
             }
-            if (P._state?.NetworkEntities is { } table && entnum < table.Count)
+            if (P._state is { NetworkEntities: { } table } state && entnum > 0 && entnum < table.Count)
             {
                 ref readonly EntityState entity = ref table.Current(entnum);
                 if (entity.IsActive)
                 {
-                    if (!Finite(entity.Origin)) return DpEntityOrigin.Keep;
-                    origin = new NVec3(entity.Origin.X, entity.Origin.Y, entity.Origin.Z);
+                    state.GetNetworkEntityPose(entnum, out NVec3 interpOrigin, out _);
+                    if (!Finite(interpOrigin)) return DpEntityOrigin.Keep;
+                    origin = interpOrigin;
                     return DpEntityOrigin.Moved;
                 }
             }

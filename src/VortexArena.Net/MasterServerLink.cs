@@ -11,9 +11,8 @@ namespace VortexArena.Net;
 /// <see cref="UdpClient"/> and uses the tested byte codec in <see cref="MasterServerProtocol"/>; the parsing is
 /// pure, so this layer is just send + non-blocking receive + dispatch.
 ///
-/// Godot-free (BCL sockets), so both the dedicated server (heartbeat + answer getinfo) and the client browser
-/// (query masters, ping servers) share it. Drive it by calling <see cref="Poll"/> each frame to dispatch
-/// received datagrams to the events.
+/// Drive the dedicated server's heartbeats and getinfo responses by calling <see cref="Poll"/> each frame.
+/// For browser ping measurements use <see cref="ServerBrowserLink"/>, which timestamps arrivals between frames.
 /// </summary>
 public sealed class MasterServerLink : IDisposable
 {
@@ -45,12 +44,6 @@ public sealed class MasterServerLink : IDisposable
     /// How many datagrams one <see cref="Poll"/> will drain. BUDGETED: an unauthenticated UDP flood (rcon
     /// getchallenge spam, master noise) would otherwise pin the calling thread inside the drain and stop the
     /// sim from ticking at all. Anything left over is read next frame — the socket buffer is the queue.
-    ///
-    /// <para>A CLIENT-side browser link raises this a long way, because there the leftovers are not a backlog
-    /// to work through later but measurement error: the browser times a server's ping from when it sent the
-    /// probe to when it reads the reply, so a reply that waits several frames for a drain slot reports the
-    /// queue depth rather than the round trip. A browser link only ever receives answers to probes it sent,
-    /// so there is no flood for the low budget to protect it from.</para>
     /// </summary>
     public int MaxPacketsPerPoll { get; set; } = 64;
 
@@ -111,6 +104,10 @@ public sealed class MasterServerLink : IDisposable
     /// <summary>Drain pending datagrams (non-blocking) and raise the matching event for each recognised message.</summary>
     public void Poll()
     {
+        // A host tearing down mid-frame (map change) can still reach Poll once after Dispose: UdpClient then
+        // throws a NullReferenceException from Available (its socket is gone), not an ObjectDisposedException.
+        if (_disposed)
+            return;
         for (int i = 0; i < MaxPacketsPerPoll; i++)
         {
             byte[] data;
@@ -126,6 +123,10 @@ public sealed class MasterServerLink : IDisposable
             catch (SocketException)
             {
                 return; // would-block / transient — done for this frame
+            }
+            catch (ObjectDisposedException)
+            {
+                return; // closed under us
             }
 
             // Dispatch runs handler code (rcon auth + command execution + the reply send). A throw here used
@@ -173,5 +174,12 @@ public sealed class MasterServerLink : IDisposable
     /// The bytes already include the OOB header (<see cref="RconProtocol"/> builds them).</summary>
     public void SendRaw(IPEndPoint to, byte[] packet) => _udp.Send(packet, packet.Length, to);
 
-    public void Dispose() => _udp.Dispose();
+    /// <summary>Set by <see cref="Dispose"/>; <see cref="Poll"/> becomes a no-op afterwards.</summary>
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        _disposed = true;
+        _udp.Dispose();
+    }
 }

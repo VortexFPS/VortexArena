@@ -56,6 +56,39 @@ public class VmapFaceCullingTests
     }
 
     [Fact]
+    public void CuttingOnEveryCoreGivesTheSurfacesOfASerialBuild()
+    {
+        var random = new Random(7);
+        var doc = new VmapDocument();
+        for (int i = 0; i < 400; i++)
+        {
+            var min = new Vector3(random.Next(0, 40), random.Next(0, 40), random.Next(0, 12)) * 16;
+            var size = new Vector3(random.Next(1, 8), random.Next(1, 8), random.Next(1, 8)) * 16;
+            doc.Brushes.Add(Box(min, min + size, "textures/test/wall" + i % 5));
+        }
+
+        // One culler that cuts face after face is the serial build.
+        var expected = new Dictionary<string, List<Vector3>>();
+        var culling = new VmapFaceCulling(doc);
+        foreach (VmapBrush brush in doc.Brushes)
+        {
+            Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+            for (int i = 0; i < windings.Length; i++)
+                foreach (List<Vector3> piece in culling.Subtract(brush, brush.Faces[i].Plane, windings[i]))
+                {
+                    string material = brush.Faces[i].Material;
+                    if (!expected.TryGetValue(material, out var points)) expected[material] = points = [];
+                    points.AddRange(piece);
+                }
+        }
+
+        var built = VmapGeometryBuilder.BuildSurfaces(doc, new VmapSurfaceOptions { CullOccludedFaces = true });
+        Assert.Equal(expected.Count, built.Count);
+        foreach (VmapSurface surface in built)
+            Assert.Equal(expected[surface.Material], surface.Positions);
+    }
+
+    [Fact]
     public void BrushInsideAnotherBrushDrawsNothing()
     {
         var doc = new VmapDocument();
@@ -167,5 +200,41 @@ public class VmapFaceCullingTests
         doc.Brushes.Add(Box(new Vector3(0, 0, -32), new Vector3(192, 192, 8)));
 
         Assert.True(DrawnArea(doc, cull: true) <= DrawnArea(doc, cull: false) + 1e-3);
+    }
+
+    /// <summary>
+    /// A solid that a face only comes near must not leave its cuts in the face. A compiled-in model has a collision
+    /// brush for each of its triangles, and such cuts multiplied until four crates were a million slivers.
+    /// </summary>
+    [Theory]
+    [InlineData(0.5f, 1)]   // a gap above the floor: nothing is hidden, so nothing is cut
+    [InlineData(0f, 5)]     // standing on it: the patch below it goes, and what is left needs its cuts
+    public void OnlyAFaceThatLosesAPartIsCut(float gap, int pieces)
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(new Vector3(-128, -128, -16), new Vector3(128, 128, 0), "textures/test/floor"));
+        doc.Brushes.Add(Box(new Vector3(-32, -32, gap), new Vector3(32, 32, 64)));
+
+        VmapSurface floor = VmapGeometryBuilder.BuildSurfaces(doc, new VmapSurfaceOptions { CullOccludedFaces = true })
+            .Single(s => s.Material.EndsWith("floor", StringComparison.Ordinal));
+        int top = 0;
+        for (int i = 0; i < floor.Indices.Count; i += 3)
+            if (floor.Normals[floor.Indices[i]].Z > .9f) top++;
+        Assert.InRange(top, pieces == 1 ? 2 : 6, pieces == 1 ? 2 : 10);
+    }
+
+    /// <summary>Two solids that touch overlap by the rounding of their planes. That sliver is not worth a cut.</summary>
+    [Fact]
+    public void AHairOfOverlapLeavesTheFaceWhole()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(new Vector3(-128, -128, -16), new Vector3(128, 128, 0), "textures/test/floor"));
+        doc.Brushes.Add(Box(new Vector3(127.95f, -64, -32), new Vector3(160, 64, 64)));
+
+        VmapSurface floor = VmapGeometryBuilder.BuildSurfaces(doc, new VmapSurfaceOptions { CullOccludedFaces = true })
+            .Single(s => s.Material.EndsWith("floor", StringComparison.Ordinal));
+        var up = Enumerable.Range(0, floor.VertexCount).Where(i => floor.Normals[i].Z > .9f).Select(i => floor.Positions[i]).ToList();
+        Assert.Equal(4, up.Count);
+        Assert.Equal(128, up.Max(p => p.X));
     }
 }

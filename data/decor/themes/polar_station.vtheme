@@ -1,0 +1,1103 @@
+// vtheme 1
+theme "polar_station" {
+  display_name "Polar Station"
+  version 1
+  category SciFi
+  asset_source ShippedOnly
+  description "Insulated white panels, safety orange and frost, with airlocks between the warm rooms."
+  tags "arctic" "research" "ice" "orange" "white" "frost"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/facility114x/floor/floor00"
+      tex_scale 1
+      grade {
+        tint 0.956 1.007 1.058
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.896
+      }
+      layer {
+        texture "textures/exx/floor/floor_clang01"
+        channel Wear
+        blend Vertex
+        strength 0.34
+        contrast 1.2
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.88 0.92 0.98
+          hue_shift 0
+          saturation 0.8
+          contrast 1.1
+          brightness 0.94
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.22
+        contrast 1.35
+        scale 1.8
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.68 0.7 0.74
+          hue_shift 0
+          saturation 0.55
+          contrast 1.05
+          brightness 0.82
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/techpanelx/trim/trim_section1b"
+      tex_scale 1
+      grade {
+        tint 0.95 1.008 1.066
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.821
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Wear
+        blend Vertex
+        strength 0.18
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.76 0.78 0.82
+          hue_shift 0
+          saturation 0.5
+          contrast 1.1
+          brightness 0.88
+        }
+      }
+    }
+    role WallLower {
+      base_texture "textures/facility114x/wall/corridor03"
+      tex_scale 1
+      grade {
+        tint 1.4 0.834 0.501
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.874
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Grime
+        blend Vertex
+        strength 0.32
+        contrast 1.35
+        scale 1.6
+        height_min 0
+        height_max 44
+        grade {
+          tint 0.64 0.68 0.72
+          hue_shift 0
+          saturation 0.55
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/facility114x/wall/corridor00b"
+      tex_scale 1
+      grade {
+        tint 0.986 1.003 1.012
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.173
+      }
+      layer {
+        texture "textures/trak6x/base/base_base1b_dirty"
+        channel Grime
+        blend Vertex
+        strength 0.24
+        contrast 1.25
+        scale 1.4
+        height_min 0
+        height_max 64
+        grade {
+          tint 0.78 0.82 0.88
+          hue_shift 0
+          saturation 0.65
+          contrast 1.08
+          brightness 0.9
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/facility114x/wall/corridor04"
+      tex_scale 1
+      grade {
+        tint 0.986 1.003 1.012
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.173
+      }
+    }
+    role Ceiling {
+      base_texture "textures/facility114x/ceiling/ceiling00b"
+      tex_scale 1
+      grade {
+        tint 0.986 1.003 1.012
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.173
+      }
+      layer {
+        texture "textures/trak6x/base/base_base1b_dirty"
+        channel Grime
+        blend Vertex
+        strength 0.18
+        contrast 1.2
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.74 0.78 0.84
+          hue_shift 0
+          saturation 0.6
+          contrast 1.05
+          brightness 0.88
+        }
+      }
+    }
+    role Pillar {
+      base_texture "textures/exx/wall/wall_metalrib01"
+      tex_scale 1
+      grade {
+        tint 0.937 1.01 1.083
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.904
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Wear
+        blend Vertex
+        strength 0.22
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 96
+        grade {
+          tint 0.74 0.78 0.82
+          hue_shift 0
+          saturation 0.55
+          contrast 1.1
+          brightness 0.86
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/techpanelx/panel/panel_tech3"
+      tex_scale 1
+      grade {
+        tint 0.937 1.01 1.083
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.904
+      }
+    }
+    role StairTread {
+      base_texture "textures/techpanelx/base/base_diamondplate"
+      tex_scale 1.25
+      grade {
+        tint 0.956 1.007 1.058
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.896
+      }
+      layer {
+        texture "textures/exx/floor/floor_clang01"
+        channel Wear
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.96 1 1.05
+          hue_shift 0
+          saturation 0.6
+          contrast 1.12
+          brightness 1.04
+        }
+      }
+    }
+    role StairRiser {
+      base_texture "textures/facility114x/trim/trim01b"
+      tex_scale 1
+      grade {
+        tint 0.95 1.008 1.066
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.821
+      }
+    }
+    role Ramp {
+      base_texture "textures/facility114x/floor/floor01"
+      tex_scale 1
+      grade {
+        tint 0.956 1.007 1.058
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.896
+      }
+      layer {
+        texture "textures/exx/floor/floor_tread01"
+        channel Wear
+        blend Vertex
+        strength 0.3
+        contrast 1.2
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.88 0.92 0.98
+          hue_shift 0
+          saturation 0.7
+          contrast 1.1
+          brightness 0.94
+        }
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/facility114x/misc/door01"
+      tex_scale 1
+      grade {
+        tint 0.937 1.01 1.083
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.904
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Wear
+        blend Vertex
+        strength 0.2
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 64
+        grade {
+          tint 0.76 0.8 0.84
+          hue_shift 0
+          saturation 0.55
+          contrast 1.1
+          brightness 0.88
+        }
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/techpanelx/trim/trim_section1b"
+      tex_scale 1
+      grade {
+        tint 0.937 1.01 1.083
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.904
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.99 1.001 1.018
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/facility114x/trim/trim00"
+      tex_scale 1
+      grade {
+        tint 0.937 1.01 1.083
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.904
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/techpanelx/panel/panel_tech1b"
+      tex_scale 1
+      grade {
+        tint 0.968 1.005 1.042
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.068
+      }
+    }
+    role Detail {
+      base_texture "textures/phillipk2x/computer/pk02_computer01a"
+      tex_scale 1
+      grade {
+        tint 1.4 0.839 0.482
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.995
+      }
+    }
+  }
+
+  variant "midday_sun" {
+    display_name "Midday Sun"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.5
+    greenery_bias 0.05
+    light_warmth -0.25
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "moonlit" {
+    display_name "Moonlit"
+    grade {
+      tint 0.84 0.9 1.06
+      hue_shift 0
+      saturation 0.92
+      contrast 1.05
+      brightness 0.96
+    }
+    dirt_bias 0.9
+    wear_bias 0.9
+    greenery_bias 1
+    light_warmth -0.4
+    brightness 0.92
+    sun_color 0.58 0.68 0.92
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.195 0.24
+    fog_color 0.05 0.07 0.12
+    fog_density 0.0005
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "mist" {
+    display_name "Mist"
+    grade {
+      tint 0.96 1 1.02
+      hue_shift 0
+      saturation 0.85
+      contrast 0.98
+      brightness 1.02
+    }
+    dirt_bias 1.1
+    wear_bias 1
+    greenery_bias 1.3
+    light_warmth -0.25
+    brightness 1
+    sun_color 0.9 0.96 1
+    sun_direction 0.44 0.34 0.83
+    ambient_color 0.27 0.29 0.3
+    fog_color 0.2 0.22 0.24
+    fog_density 0.0008
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "ice_slate" {
+    display_name "Ice and Slate"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.5
+    greenery_bias 0.05
+    light_warmth -0.25
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "habitat" {
+      wall 0.5 0.55 0.58
+      dado 0.05 0.085 0.13
+      frame 0.2 0.24 0.28
+      metal 0.42 0.46 0.5
+      accent 0.03 0.3 0.5
+      light 0.88 1 1.14
+      floor 0.2 0.23 0.26
+      tile 0.12 0.15 0.185
+    }
+    paint "ice_lab" {
+      wall 0.2 0.32 0.4
+      dado 0.03 0.055 0.085
+      frame 0.52 0.56 0.58
+      metal 0.4 0.45 0.5
+      accent 0.1 0.5 0.58
+      light 0.82 1 1.18
+      floor 0.3 0.34 0.37
+      tile 0.1 0.15 0.19
+    }
+    paint "vehicle_bay" {
+      wall 0.34 0.38 0.41
+      dado 0.045 0.055 0.07
+      frame 0.14 0.165 0.19
+      metal 0.46 0.48 0.5
+      accent 0.62 0.2 0.03
+      light 0.93 1 1.08
+      floor 0.14 0.155 0.175
+      tile 0.085 0.1 0.12
+    }
+  }
+
+  variant "signal" {
+    display_name "Signal Orange"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.5
+    greenery_bias 0.05
+    light_warmth -0.25
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "habitat" {
+      wall 0.6 0.61 0.61
+      dado 0.42 0.12 0.015
+      frame 0.11 0.12 0.135
+      metal 0.42 0.44 0.46
+      accent 0.8 0.24 0.015
+      light 0.97 1 1.05
+      floor 0.16 0.17 0.185
+      tile 0.09 0.097 0.11
+    }
+    paint "ice_lab" {
+      wall 0.55 0.56 0.54
+      dado 0.06 0.066 0.075
+      frame 0.14 0.145 0.155
+      metal 0.42 0.44 0.46
+      accent 0.78 0.5 0.02
+      light 0.98 1 1.02
+      floor 0.14 0.145 0.15
+      tile 0.2 0.2 0.195
+    }
+    paint "vehicle_bay" {
+      wall 0.2 0.225 0.25
+      dado 0.03 0.07 0.16
+      frame 0.5 0.51 0.52
+      metal 0.42 0.44 0.46
+      accent 0.03 0.26 0.62
+      light 0.88 0.98 1.16
+      floor 0.1 0.108 0.12
+      tile 0.06 0.07 0.095
+    }
+  }
+
+  variant "graphite" {
+    display_name "Graphite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.5
+    greenery_bias 0.05
+    light_warmth -0.25
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "habitat" {
+      wall 0.095 0.1 0.108
+      dado 0.028 0.03 0.034
+      frame 0.5 0.51 0.52
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.95 0.98 1.04
+      floor 0.085 0.09 0.098
+      tile 0.13 0.135 0.143
+    }
+    paint "ice_lab" {
+      wall 0.44 0.45 0.46
+      dado 0.045 0.048 0.054
+      frame 0.07 0.074 0.08
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.97 0.99 1.02
+      floor 0.16 0.165 0.172
+      tile 0.06 0.062 0.067
+    }
+    paint "vehicle_bay" {
+      wall 0.2 0.208 0.22
+      dado 0.03 0.032 0.036
+      frame 0.42 0.43 0.44
+      metal 0.5 0.51 0.53
+      accent 0.62 0.62 0.6
+      light 0.9 0.97 1.1
+      floor 0.06 0.063 0.07
+      tile 0.1 0.104 0.112
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.5
+    greenery_bias 0.05
+    light_warmth -0.25
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "habitat" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "ice_lab" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "vehicle_bay" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+  }
+
+  variant "patina" {
+    display_name "Patina"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.4
+    wear_bias 0.5
+    greenery_bias 0.05
+    light_warmth -0.25
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "habitat" {
+      wall 0.42 0.42 0.36
+      dado 0.04 0.14 0.115
+      frame 0.12 0.2 0.17
+      metal 0.1 0.3 0.24
+      accent 0.5 0.25 0.05
+      light 0.98 1.02 0.92
+      floor 0.22 0.215 0.19
+      tile 0.1 0.135 0.12
+    }
+    paint "ice_lab" {
+      wall 0.13 0.29 0.24
+      dado 0.03 0.06 0.052
+      frame 0.46 0.44 0.37
+      metal 0.48 0.26 0.08
+      accent 0.6 0.3 0.05
+      light 0.95 1.04 0.92
+      floor 0.2 0.2 0.18
+      tile 0.07 0.12 0.1
+    }
+    paint "vehicle_bay" {
+      wall 0.3 0.23 0.155
+      dado 0.045 0.05 0.042
+      frame 0.1 0.17 0.145
+      metal 0.44 0.24 0.08
+      accent 0.05 0.42 0.32
+      light 1.03 0.95 0.8
+      floor 0.15 0.14 0.12
+      tile 0.085 0.09 0.078
+    }
+  }
+
+  ground {
+    rock 0.2 0.235 0.275
+    soil 0.68 0.74 0.8
+    cover 0.8
+    grain 0.05
+  }
+
+  water {
+    body 0.03 0.13 0.19
+    clarity 1.7
+  }
+
+  craft {
+    like "installation"
+    lamps "installation"
+    crest "airlock"
+    walls Alloy
+    floors Alloy
+  }
+
+  district "habitat" {
+    display_name "Habitat"
+    wall 0.61 0.63 0.64
+    dado 0.45 0.135 0.018
+    frame 0.2 0.23 0.26
+    metal 0.42 0.45 0.48
+    accent 0.78 0.24 0.02
+    light 0.98 1 1.03
+    bays 1
+    motif 0
+    paving Plate
+    floor 0.2 0.22 0.24
+    tile 0.13 0.145 0.16
+    soffit Panel
+  }
+
+  district "ice_lab" {
+    display_name "Ice Lab"
+    wall 0.42 0.54 0.6
+    dado 0.05 0.1 0.16
+    frame 0.55 0.58 0.6
+    metal 0.42 0.45 0.48
+    accent 0.04 0.44 0.6
+    light 0.9 1.01 1.12
+    bays 0.9
+    motif 1
+    paving Hex
+    floor 0.26 0.29 0.32
+    tile 0.15 0.19 0.225
+    soffit Panel
+  }
+
+  district "vehicle_bay" {
+    display_name "Vehicle Bay"
+    wall 0.31 0.33 0.34
+    dado 0.045 0.052 0.06
+    frame 0.42 0.14 0.02
+    metal 0.4 0.42 0.44
+    accent 0.75 0.5 0.03
+    light 1 0.99 0.95
+    bays 1.1
+    motif 2
+    paving Checker
+    floor 0.13 0.137 0.147
+    tile 0.09 0.096 0.105
+    soffit Panel
+  }
+
+  kit {
+    rule "polar_station_order_module" {
+      kind Module
+      target WallField
+      profile "order_module"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 200
+      height 42
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pressed ribs hold every wall to one module."
+    }
+    rule "polar_station_conduit" {
+      kind Module
+      target Panel
+      profile "conduit"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 7.5
+      width 156
+      height 172
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.4 0.89 1
+      reason "Folded service lines, valve covers and inset indicator slots."
+    }
+    rule "polar_station_service_bay" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
+    rule "polar_station_skirting_bevel" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_bevel"
+      material_role FloorTrim
+      secondary_role Trim
+      relief_depth 6
+      width 14
+      height 14
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A bevelled base closes the joint between wall and floor."
+    }
+    rule "polar_station_cornice_stepped" {
+      kind Sweep
+      target WallHead
+      profile "cornice_stepped"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 12
+      width 18
+      height 18
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A stepped cornice finishes the wall below the ceiling."
+    }
+    rule "polar_station_cable_bundle" {
+      kind Sweep
+      target WallHead
+      profile "cable_bundle"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 14
+      height 12
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 112
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Clipped cables follow the walls."
+    }
+    rule "polar_station_rail_bar" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "A plain rail guards the open edges."
+    }
+    rule "polar_station_tech_bulkhead_frame" {
+      kind Module
+      target Doorway
+      profile "tech_bulkhead_frame"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light false
+      reason "Pressure-door frames mark the passages."
+    }
+    rule "polar_station_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "polar_station_pillar_tech_brace" {
+      kind Module
+      target Pillar
+      profile "pillar_tech_brace"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 7
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Clamped braces dress the free-standing columns."
+    }
+    rule "polar_station_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role MetalAccent
+      secondary_role Ceiling
+      relief_depth 16
+      width 192
+      height 24
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Girders carry the ceilings."
+    }
+    rule "polar_station_wall_lamp_tech" {
+      kind LightFixture
+      target WallBay
+      profile "wall_lamp_tech"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 6
+      width 14
+      height 28
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.7
+      soft false
+      emits_light true
+      light_color 1.019 1 0.968
+      light_intensity 1.45
+      light_radius 320
+      reason "Wall lamps light the corridors."
+    }
+    rule "polar_station_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.019 1 0.968
+      light_intensity 1.28
+      light_radius 330
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "polar_station_console_panel" {
+      kind Prop
+      target Alcove
+      profile "console_panel"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 16
+      width 36
+      height 44
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.75
+      dial Clutter
+      dial_sensitivity 1.1
+      soft false
+      emits_light true
+      light_color 1.019 1 0.968
+      light_intensity 0.55
+      light_radius 140
+      reason "Working consoles stand along the walls."
+    }
+    rule "polar_station_vent_grate" {
+      kind Prop
+      target WallBay
+      profile "vent_grate"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 4
+      width 32
+      height 24
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 24
+      density_weight 0.75
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Vents break up the lower walls."
+    }
+    rule "polar_station_crate_box" {
+      kind Prop
+      target FloorMargin
+      profile "crate_box"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 28
+      width 32
+      height 32
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 0.55
+      dial Clutter
+      dial_sensitivity 1.2
+      soft false
+      emits_light false
+      reason "Crates stand in the corners."
+    }
+  }
+}

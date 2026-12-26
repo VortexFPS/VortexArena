@@ -116,6 +116,21 @@ public partial class ClientWorld : Node3D
 
     /// <summary>Per-player skeletal models (IQM + CPU upper/lower split + view-pitch aim), driven each frame.</summary>
     private readonly Dictionary<int, PlayerModel> _playerModels = new();
+    private readonly PlayerGround _playerGround = new();
+    private readonly RagdollStage _ragdolls = new() { Platform = PlayerGround.Under };
+    private readonly List<PlayerModel> _poseBatch = new(16);
+    private Action<int>? _poseWorker;
+    private static readonly System.Threading.Tasks.ParallelOptions s_poseParallelOptions = new()
+    {
+        MaxDegreeOfParallelism = Math.Min(4, Math.Max(1, System.Environment.ProcessorCount)),
+    };
+    private static readonly bool s_parallelPoseEnabled =
+        System.Environment.GetEnvironmentVariable("VORTEX_PARALLEL_POSE") == "1";
+    private Node3D? _playerPoolRoot;
+    private readonly Dictionary<string, Stack<PlayerModel>> _playerPool = new(StringComparer.Ordinal);
+    private int _pooledPlayerCount;
+    private const int MaxPooledPlayersTotal = 32;
+    private const int MaxPooledPlayersPerKey = 4;
 
     private int _chaseBodyId;
     private float _chaseBodyAlpha = 1f;
@@ -170,6 +185,7 @@ public partial class ClientWorld : Node3D
         public ItemTintSpec ItemTintSpecApplied;
         public bool ItemTintSpecValid;
         public int ItemTintSpecMeshCount;
+        public int ItemTintModelGen;
         public MeshInstance3D? ItemTintSpecFirstMesh;
         /// <summary>PER-ENTITY dark-ghost flat (whole-mesh MaterialOverride). Never shared across entities:
         /// CsqcModelEffects' render-flag setters mutate any BaseMaterial3D MaterialOverride in place (additive/
@@ -190,6 +206,21 @@ public partial class ClientWorld : Node3D
         public bool KindItemClass;    // classname is item / item_* / weapon_* / ammo_*
         public bool KindWeaponClass;  // classname starts with weapon_
         public bool KindCtfFlag;      // model path contains ctf/flag
+        // Static MultiMesh batch cache (ClientWorld.Batch.cs)
+        public bool StaticBatchChecked;
+        public bool StaticBatchEligible;
+        public MeshInstance3D? StaticBatchFirstMesh;
+        public int StaticBatchMeshCount;
+        public int StaticBatchModelGen;
+        public int StaticBatchMatVersion;
+        public StaticBatchPartRef[]? StaticBatchParts;
+        // Lazy ModelAnimator promotion for networked multi-frame MD3 props sitting on a static integer frame
+        // (e.g. space-elevator's 22 xonotic_launchpad01.md3 jump pads at frame=2): shares one cached static
+        // ArrayMesh and MultiMesh-batches until/unless Entity.Frame ever moves.
+        public Md3Data? DeferredMorphMd3;
+        public VortexArena.Formats.Sidecars.SkinFile? DeferredMorphSkin;
+        public int DeferredMorphFrame;
+        public MeshInstance3D? DeferredMorphMesh;
     }
     private readonly Dictionary<int, CsqcState> _csqc = new();
 
@@ -416,11 +447,10 @@ public partial class ClientWorld : Node3D
     /// model/colors (overrides inert). NetGame wires it; a pure demo leaves it null.</summary>
     public Func<AppearanceContext?>? AppearanceProvider { get; set; }
 
-    /// <summary>[W14b LI3] Host-set accessor for the current SERVER clock time (<see cref="ClientNet.LatestServerTime"/>)
+    /// <summary>[W14b LI3] Host-set accessor for the player render time (<see cref="ClientNet.PlayerRenderTime"/>)
     /// — the clock the networked <c>Entity.AnimActionTime</c> (the upper-body action start) is stamped on, so the
     /// torso-action overlay computes the right play phase (<c>now − start</c>). NetGame wires it; null (a pure demo /
-    /// the --skeleton-smoke harness) disables the action overlay (PlayerModel.Pose falls back to the static aim pose),
-    /// keeping those paths bit-identical to before this wave.</summary>
+    /// the smoke harness) uses the local locomotion and death clocks.</summary>
     public Func<float>? ServerTimeProvider { get; set; }
 
     /// <summary>
@@ -445,9 +475,18 @@ public partial class ClientWorld : Node3D
     //  Setup
     // =================================================================================================
 
+    private LightBudget _lightBudget = null!;
+    private CoronaRenderer _coronas = null!;
+    private WaterRenderer _water = null!;
+    public WaterRenderer Water => _water;
+    private FrustumProbe _frustumProbe = null!;
+    private SpawnPointParticles _spawnPointFx = null!;
+
     public override void _Ready()
     {
-        Effects = new EffectSystem { Name = "Effects" };
+        var weapons = new NativeWeaponFx { Name = "NativeWeaponFx" };
+        AddChild(weapons);
+        Effects = new EffectSystem { Name = "Effects", WeaponsFx = weapons };
         AddChild(Effects);
         // The host set Assets before AddChild (so before this _Ready), when Effects was still null; now that it
         // exists, push the particlefont/effectinfo loaders into it so the real sprites/decals are used.
@@ -501,7 +540,8 @@ public partial class ClientWorld : Node3D
         // dynlight realtime light — the consumer DarkPlaces drives from the engine reading light_lev/color.
         // (N6) The light arbiter goes in FIRST: every light-owning system below registers with it on
         // creation, and Register() is a no-op until Instance exists.
-        AddChild(new LightBudget { Name = "LightBudget" });
+        _lightBudget = new LightBudget { Name = "LightBudget" };
+        AddChild(_lightBudget);
 
         DynamicLights = new DynamicLightRenderer { Name = "DynamicLights" };
         AddChild(DynamicLights);
@@ -512,10 +552,17 @@ public partial class ClientWorld : Node3D
         FakeShadows = new FakeShadowRenderer { Name = "FakeShadows" };
         AddChild(FakeShadows);
 
+        // Hidden live-tree parking root for pooled PlayerModel instances so deaths/respawns/corpses reuse
+        // already-warmed skeletal meshes + Vulkan skinning buffers without mid-match stalls.
+        _playerPoolRoot = new Node3D { Name = "PlayerModelPool", Visible = false };
+        AddChild(_playerPoolRoot);
+
         // (F2) r_coronas - flares on lights that author one. On in every Xonotic preset, so this is
         // default-look parity rather than an extra; it stays inert until a light asks for a corona.
-        AddChild(new CoronaRenderer { Name = "Coronas" });
-        AddChild(new WaterRenderer { Name = "Water" });   // r_water: reflective and refractive water
+        _coronas = new CoronaRenderer { Name = "Coronas" };
+        AddChild(_coronas);
+        _water = new WaterRenderer { Name = "Water" };   // r_water: reflective and refractive water
+        AddChild(_water);
 
         // (F9) r_motionblur - camera motion blur. A CanvasLayer, so it lives here beside the other client
         // render systems rather than in the HUD tree; NetGame hands it the camera.
@@ -536,7 +583,8 @@ public partial class ClientWorld : Node3D
         AddChild(MapEmitters);
 
         // Spawn-point idle glow (CSQC Spawn_Draw, gated by cl_spawn_point_particles).
-        AddChild(new SpawnPointParticles { Name = "SpawnPointFx", Effects = Effects });
+        _spawnPointFx = new SpawnPointParticles { Name = "SpawnPointFx", Effects = Effects };
+        AddChild(_spawnPointFx);
         Weather = new WeatherSystem { Name = "Weather", ViewOriginProvider = () => ViewOrigin() };
         AddChild(Weather);
 
@@ -552,6 +600,29 @@ public partial class ClientWorld : Node3D
         if (_assets is not null)
             HookRope.TextureLoader = _assets.LoadTexture;
         AddChild(HookRope);
+
+        // r_debug_frustum_probe: logs any camera whose frustum Godot's light culler rejects. Inert at 0.
+        _frustumProbe = new FrustumProbe { Name = "FrustumProbe" };
+        AddChild(_frustumProbe);
+
+        // Central C# frame pump for all 17 child renderers (exact tree order, zero per-child Godot _Process
+        // native->managed crossings, and ticked AFTER cw.process closes so FrameProfiler stays non-overlapping).
+        Effects.SetProcess(false);
+        Projectiles.SetProcess(false);
+        Lasers.SetProcess(false);
+        _lightBudget.SetProcess(false);
+        DynamicLights.SetProcess(false);
+        FakeShadows.SetProcess(false);
+        _coronas.SetProcess(false);
+        _water.SetProcess(false);
+        MotionBlur.SetProcess(false);
+        WorldLights.SetProcess(false);
+        MapEmitters.SetProcess(false);
+        _spawnPointFx.SetProcess(false);
+        Weather.SetProcess(false);
+        PortoPreview.SetProcess(false);
+        HookRope.SetProcess(false);
+        _frustumProbe.SetProcess(false);
 
         // Mirror in-process effect emissions (server/local gameplay calling EffectEmitter.Emit) onto the
         // renderer. This is what makes a single-process demo show effects with no network layer present.
@@ -593,8 +664,68 @@ public partial class ClientWorld : Node3D
 
         // Same deterministic-disposal rule for any live per-entity ghost flat (see ReleaseItemFlat): on teardown
         // the entities are not individually removed, so sweep whatever CsqcState is still held.
+        _playerPool.Clear();
+        _pooledPlayerCount = 0;
+        ReleaseNativeStaticBatches();
         foreach (CsqcState cs in _csqc.Values)
             ReleaseItemFlat(cs);
+    }
+
+    /// <summary>Park a freshly built &amp; GPU-warmed <see cref="PlayerModel"/> in the live pool during map load
+    /// so initial spawns and corpses pop a ready node with zero placeholder flash or Vulkan buffer stall.</summary>
+    internal void SeedPooledPlayerModel(PlayerModel pm)
+    {
+        if (!TryReturnPlayerModelToPool(pm) && GodotObject.IsInstanceValid(pm))
+        {
+            pm.ReleaseSkeleton();
+            pm.QueueFree();
+        }
+    }
+
+    /// <summary>Rent a pre-built, already-warmed <see cref="PlayerModel"/> matching <c>(model, skin)</c>, or null
+    /// on pool miss.</summary>
+    internal PlayerModel? TryRentPooledPlayerModel(string model, int skin, string shellName)
+    {
+        if (_playerPoolRoot is null || !GodotObject.IsInstanceValid(_playerPoolRoot) || _pooledPlayerCount <= 0)
+            return null;
+        string key = PlayerModel.MakePoolKey(model, skin);
+        if (!_playerPool.TryGetValue(key, out Stack<PlayerModel>? stack))
+            return null;
+        while (stack.Count > 0)
+        {
+            PlayerModel pm = stack.Pop();
+            _pooledPlayerCount--;
+            if (!GodotObject.IsInstanceValid(pm) || !pm.CanPool)
+                continue;
+            pm.PreserveOnExitTree = true;
+            if (pm.GetParent() is { } parent)
+                parent.RemoveChild(pm);
+            pm.PreserveOnExitTree = false;
+            pm.PrepareForReuse(shellName);
+            return pm;
+        }
+        return null;
+    }
+
+    private bool TryReturnPlayerModelToPool(PlayerModel pm)
+    {
+        if (_playerPoolRoot is null || !GodotObject.IsInstanceValid(_playerPoolRoot)
+            || !pm.CanPool || _pooledPlayerCount >= MaxPooledPlayersTotal)
+            return false;
+        string key = pm.PoolKey!;
+        if (!_playerPool.TryGetValue(key, out Stack<PlayerModel>? stack))
+            _playerPool[key] = stack = new Stack<PlayerModel>(4);
+        if (stack.Count >= MaxPooledPlayersPerKey)
+            return false;
+        pm.PrepareForPool(this);
+        pm.PreserveOnExitTree = true;
+        if (pm.GetParent() is { } parent)
+            parent.RemoveChild(pm);
+        _playerPoolRoot.AddChild(pm);
+        pm.PreserveOnExitTree = false;
+        stack.Push(pm);
+        _pooledPlayerCount++;
+        return true;
     }
 
     // =================================================================================================
@@ -602,9 +733,9 @@ public partial class ClientWorld : Node3D
     // =================================================================================================
 
     /// <summary>A networked particle effect fired at a point (Send_Effect). Names are EFFECT_* or effectinfo.</summary>
-    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null)
+    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null, ArcPath? path = null)
     {
-        Effects.Spawn(name, origin, velocity, count, color);
+        Effects.Spawn(name, origin, velocity, count, color, path);
     }
 
     /// <summary>Effect fired from a decoded <see cref="EffectRequest"/> (the wire form).</summary>
@@ -738,8 +869,11 @@ public partial class ClientWorld : Node3D
 
         if (_playerModels.Remove(index, out PlayerModel? pm) && GodotObject.IsInstanceValid(pm))
         {
-            pm.ReleaseSkeleton(); // skel_delete on the CPU poser
-            pm.QueueFree();
+            if (!TryReturnPlayerModelToPool(pm))
+            {
+                pm.ReleaseSkeleton(); // skel_delete on the CPU poser
+                pm.QueueFree();
+            }
         }
 
         if (_vehicles.Remove(index, out VehicleVisuals? veh) && GodotObject.IsInstanceValid(veh))
@@ -811,16 +945,24 @@ public partial class ClientWorld : Node3D
         return null;
     }
 
+    internal bool DrivesWeaponSwitch(int ownerIndex) =>
+        _playerModels.TryGetValue(ownerIndex, out var player) && GodotObject.IsInstanceValid(player)
+        && player.DrivesWeaponSwitch;
+
     /// <summary>Invalidate the cached mesh list for <paramref name="entityIndex"/> so newly attached or swapped
     /// child models (such as a third-person held weapon under <c>tag_weapon</c>) join the lighting, tint, and
     /// warpzone-split mesh passes on the next frame.</summary>
     public void InvalidateEntityMeshCache(int entityIndex)
     {
+        if (_entityNodes.TryGetValue(entityIndex, out EntityNode? en))
+            en.BumpModelGeneration();
         if (_csqc.TryGetValue(entityIndex, out CsqcState? st))
         {
             CsqcModelEffects.InvalidateMeshCache(st.Effects);
             st.LightProbe.Valid = false;
             st.Rim.Valid = false;
+            st.ItemTintSpecValid = false;
+            st.StaticBatchChecked = false;
         }
     }
 
@@ -860,7 +1002,10 @@ public partial class ClientWorld : Node3D
         }
         _animators.Remove(entity.Index);
         if (_playerModels.Remove(entity.Index, out PlayerModel? pm) && GodotObject.IsInstanceValid(pm))
-            pm.ReleaseSkeleton(); // the node itself is swept below
+        {
+            if (!TryReturnPlayerModelToPool(pm))
+                pm.ReleaseSkeleton(); // the node itself is swept below
+        }
 
         foreach (Node child in node.GetChildren())
         {
@@ -1297,9 +1442,17 @@ public partial class ClientWorld : Node3D
     internal Func<string, int, string?>? DamageModelSpecies { get; set; }
     internal Func<int, bool?>? DamageSpawnParity { get; set; }
 
-    internal void OnAttachedDamage(VortexArena.Net.AttachedDamageWire hit) => _attachedDamage.Queue(hit);
+    internal void OnAttachedDamage(VortexArena.Net.AttachedDamageWire hit)
+    {
+        _attachedDamage.Queue(hit);
+        _ragdolls.Hit(hit.TargetId, hit.HitOffset); // where a player who dies of it was struck
+    }
     internal bool HasAttachedDamage(int id) => _attachedDamage.HasTarget(id);
-    internal void ClearAttachedDamage() => _attachedDamage.Clear();
+    internal void ClearAttachedDamage()
+    {
+        _attachedDamage.Clear();
+        _ragdolls.Clear();
+    }
 
     internal bool TryGetDamageTarget(int id, out Entity owner, out Node3D root)
     {
@@ -1327,84 +1480,192 @@ public partial class ClientWorld : Node3D
     public void SetOnslaughtDestruction(OnslaughtDestruction? destruction, float serverTime) =>
         _generatorEffects.Set(destruction, serverTime);
 
-    public override void _Process(double delta)
+    // Cached per-frame cvars refreshed only when MenuState.Cvars.ChangeVersion bumps (0 dictionary lookups steady-state).
+    private int _cwCvarVer = int.MinValue;
+    private bool _cvPoseCull, _cvPvsCullEntities = true, _cvWeaponItemColors = true, _cvProjectilePredict = true;
+    private float _cvPoseCullDist = 1500f, _cvPvsMargin = 64f;
+    private float _cvPlayerBlendTime = 0.05f, _cvPlayerMoveBlend = 0.11f;
+    private bool _cvPlayerProcedural = true;
+    private float _cvPlayerWeaponScale = 0.75f;
+    private int _cvRagdolls = 8;
+
+    // cl_simple_items: items as flat icons. The icon set is the file-name ending in cl_simpleitems_postfix.
+    private bool _cvSimpleItems;
+    private string _cvSimplePostfix = "";
+
+    private void RefreshSimpleItems()
     {
-        using var _cwScope = FrameProfiler.Scope("cw.process"); // [profiling] whole ClientWorld._Process
+        bool on = CvarF("cl_simple_items", 0f) != 0f;
+        string postfix = VortexArena.Game.Menu.MenuState.Cvars.GetString("cl_simpleitems_postfix");
+        if (on == _cvSimpleItems && (!on || postfix == _cvSimplePostfix)) return;
+        (_cvSimpleItems, _cvSimplePostfix) = (on, postfix);
+        foreach (EntityNode node in new List<EntityNode>(_entityNodes.Values))
+            if (GodotObject.IsInstanceValid(node) && node.Entity is { IsFreed: false } e && IsPickup(e))
+                RebuildEntityModel(e);
+    }
+
+    private static bool IsPickup(Entity e) => e.ItemAnimate != 0
+        || e.ClassName.Equals("item", StringComparison.OrdinalIgnoreCase)
+        || e.ClassName.StartsWith("item_", StringComparison.OrdinalIgnoreCase)
+        || e.ClassName.StartsWith("ammo_", StringComparison.OrdinalIgnoreCase)
+        || e.ClassName.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The icon model an item is drawn with now, or null when it is drawn as its 3D model.</summary>
+    public string? SimpleItemModel(string? model)
+    {
+        if (!_cvSimpleItems || Assets is not { } assets) return null;
+        foreach (string path in SimpleItems.Candidates(model, _cvSimplePostfix))
+            if (assets.Vfs.Exists(path)) return path;
+        return null;
+    }
+
+    private void RefreshCwCvars()
+    {
+        int ver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _cwCvarVer)
+            return;
+        _cwCvarVer = ver;
+        _cvPoseCull = CvarF("cl_pose_cull", 0f) != 0f;
+        _cvPoseCullDist = CvarF("cl_pose_cull_distance", 1500f);
+        _cvPvsCullEntities = CvarF("r_pvs_cull_entities", 1f) != 0f;
+        _cvPvsMargin = Mathf.Max(CvarF("r_pvs_cull_entities_margin", 64f), 0f);
+        _cvWeaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
+        _cvProjectilePredict = CvarF("cl_projectile_prediction", 1f) != 0f;
+        _cvPlayerBlendTime = CvarF("cl_nolerp", 0f) != 0f ? 0f : CvarF("cl_lerpanim_maxdelta_framegroups", 0.05f);
+        _cvPlayerMoveBlend = Mathf.Clamp(CvarF("cl_player_locomotion_blend", 0.11f), 0f, 0.3f);
+        _cvPlayerProcedural = CvarF("cl_player_procedural_motion", 1f) != 0f;
+        _cvPlayerWeaponScale = Mathf.Clamp(CvarF("cl_player_weapon_scale", 0.75f), 0.4f, 1.5f);
+        _cvRagdolls = CvarF("cl_ragdoll", 1f) != 0f ? Mathf.Clamp((int)CvarF("cl_ragdoll_max", 8f), 0, 32) : 0;
+        RefreshSimpleItems();
+        _ghostColorThisFrame = CvarColormodCached("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f), ref _ghostColorRaw, ref _ghostColorCached);
+        _stayColorThisFrame = CvarColormodCached("cl_weapon_stay_color", new Godot.Vector3(2f, 0.5f, 0.5f), ref _stayColorRaw, ref _stayColorCached);
+        _ghostAlphaThisFrame = Mathf.Clamp(CvarF("cl_ghost_items", 0.45f), 0f, 1f);
+        _stayAlphaThisFrame = Mathf.Clamp(CvarF("cl_weapon_stay_alpha", 0.75f), 0f, 1f);
+        _itemsMaxDistThisFrame = CvarF("g_items_maxdist", 4500f);
+        _itemsFadeDistThisFrame = CvarF("cl_items_fadedist", 500f);
+        _sndRadius = CvarF("snd_soundradius", 2400f);
+        _sndExponent = CvarF("snd_attenuation_exponent", 4f);
+        _sndDecibel = CvarF("snd_attenuation_decibel", 0f);
+    }
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
+    {
+        // Run WaterRenderer BEFORE cw.process (and outside cw.process scope so TopLevelNodeScopes never
+        // double-counts "water") so active water reflection frustums are registered in CameraFrustumCache
+        // for THIS frame before cw.players and cw.batch frustum-cull.
+        _water.TickFrame(delta);
+
+        using (FrameProfiler.Scope("cw.process")) // [profiling] whole ClientWorld._Process
+        {
+        RefreshCwCvars();
         // #30 slowmo/pause: every VISUAL animation in this drive advances by the slowmo-scaled delta (the port
         // of DP's cl.time — all CSQC animation freezes/slows with the sim). Audio spatialization below stays on
         // the raw delta (DP doesn't timescale sound envelopes).
         float dtAnim = ClientRenderTime.ScaleDelta((float)delta);
         using (FrameProfiler.Scope("cw.onslaught"))
             _generatorEffects.Advance(this, dtAnim);
-        // The EffectSystem nodes and projectile trails advance themselves (they're Godot particle nodes);
-        // ProjectileRenderer and the ModelAnimators also self-advance via their own _Process. We still poll
-        // here for entity-bound animators that need their clip re-selected from movement each frame.
+        // Skeletal player models: synthesize the four-pose split + aim each frame and push the CPU bones.
+        bool poseCull = _cvPoseCull && VortexArena.Game.Client.PortalRenderer.ActiveExitViewsQuake.Count == 0;
+        float cullDistSq = poseCull ? _cvPoseCullDist * _cvPoseCullDist : 0f;
+        int localId = AppearanceProvider?.Invoke()?.LocalNetId ?? -1;
+        // (R1/R2) central entity-node drive runs BEFORE cw.anim and cw.players so each entity's PVS visibility
+        // (EffectiveVisible) is already up to date — PVS-culled players and animated MD3 props/flags skip
+        // pose/morph uploads (clocks still advance cleanly).
+        using (FrameProfiler.Scope("entitynode")) DriveEntityNodes(localId);
+
+        // Zero-lag same-frame multi-frustum culling for off-screen remote player skeletons & animated MD3s
+        // (unions main camera + any active portal and water reflection cameras registered this frame).
+        bool playerFrustumCull = !ShadowSettings.ModelShadowsActive && CameraFrustumCache.Ensure(FrameCamera());
+
         using (FrameProfiler.Scope("cw.anim"))
         foreach (var kv in _animators)
         {
             ModelAnimator anim = kv.Value;
             Entity? e = anim.Entity;
-            // Movement-derived clip pick is only for non-networked (demo/local) animators; networked entities
-            // play their server frame directly (CSQCMODEL_AUTOUPDATE).
             if (!anim.FollowEntityFrame && e is not null && !e.IsFreed)
                 SelectClipFromMovement(e, anim);
-            // R1: Advance() relocated here from the (now-disabled) ModelAnimator._Process so the morph still
-            // rebuilds once per frame without paying a per-node native->managed callback.
-            anim.Advance(dtAnim);
+            bool animVisible = true;
+            if (_entityNodes.TryGetValue(kv.Key, out EntityNode? animEn))
+            {
+                if (!animEn.EffectiveVisible)
+                    animVisible = false;
+                else if (playerFrustumCull && CameraFrustumCache.SphereOutsideAllActiveGodot(animEn.CachedTransform.Origin, 128f))
+                    animVisible = false;
+            }
+            anim.Advance(dtAnim, animVisible);
         }
 
-        // Skeletal player models: synthesize the four-pose split + aim each frame and push the CPU bones.
-        // 3.3 pose-cull (cl_pose_cull, default OFF): read the gate once per frame, plus the local-player id and
-        // the camera position, so off-screen / distant REMOTE models can skip the interop bone push. Coords is
-        // 1:1 (no meter scale) so Godot-space distance == Quake-unit distance; cl_pose_cull_distance is squared
-        // once here. ListenerPos() never returns null (it falls back to _lastListener), so distSq is NRE-safe.
-        // The pose-cull's on-screen test (VisibleOnScreenNotifier3D) only reflects the MAIN camera — a player
-        // visible ONLY through a warpzone portal would keep an unpushed (rest/degenerate-AABB) skeleton and
-        // never render in the portal view. While any portal is actively rendering, pose everyone (portals are
-        // occasional; the cost reverts to the pre-cull baseline only while one is on screen).
-        bool poseCull = CvarF("cl_pose_cull", 0f) != 0f
-            && VortexArena.Game.Client.PortalRenderer.ActiveExitViewsQuake.Count == 0;
-        float cullDist = CvarF("cl_pose_cull_distance", 1500f);
-        float cullDistSq = poseCull ? cullDist * cullDist : 0f;
-        int localId = AppearanceProvider?.Invoke()?.LocalNetId ?? -1;
         // [W14b LI3] the server clock the networked anim-action start is stamped on; NaN (no provider) disables the
-        // torso-action overlay so a pure demo / the smoke harness keeps the static aim pose unchanged.
+        // live action overlay in a demo without snapshots.
         float serverNow = ServerTimeProvider?.Invoke() ?? float.NaN;
+        float blendTime = _cvPlayerBlendTime;
+        float moveBlend = _cvPlayerMoveBlend;
+        bool proceduralLegs = _cvPlayerProcedural;
+        PlayerAnimation.HeldWeaponScale = _cvPlayerWeaponScale;
+        _playerGround.NextFrame(dtAnim);
+        _ragdolls.Trace ??= TraceRagdoll;
+        _ragdolls.Submerged ??= at => Effects.WorldTrace is { } water && (water.PointContents(at) & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
+        _ragdolls.Most = Effects.WorldTrace != null ? _cvRagdolls : 0;
+        _ragdolls.ServerTime = serverNow;
+        _ragdolls.NextFrame(dtAnim);
         Godot.Vector3 viewG = ListenerPos();
         using (FrameProfiler.Scope("cw.players"))
-        foreach (PlayerModel pm in _playerModels.Values)
         {
-            Entity? e = pm.Bound;
-            if (e is not null && !e.IsFreed && GodotObject.IsInstanceValid(pm))
+            _poseBatch.Clear();
+            foreach (PlayerModel pm in _playerModels.Values)
             {
-                bool isLocal = e.Index == localId;
-                // QC CSQC's "don't draw the view entity": the camera renders from inside this player (a
-                // followed spectatee in first person — one's OWN entity never reaches the client's stream,
-                // ServerNet skips the recipient, so only the spectatee case exists). Instant both ways: a
-                // fade here would leave body polygons across the eye for several frames on every re-glue.
-                bool viewedFp = e.Index == _viewedFirstPersonNetId;
-                // A grace-hidden model (PVS flicker window, SetEntityHidden) must STAY hidden — this
-                // toggle only reconciles the first-person state for models the grace window isn't holding.
-                bool wantVisible = !viewedFp && !_graceHidden.Contains(e.Index);
-                if (pm.Visible != wantVisible)
-                    pm.Visible = wantVisible;
-                float distSq = poseCull ? (pm.GlobalPosition - viewG).LengthSquared() : 0f;
-                // QC ENT_CLIENT_STATUSEFFECTS frozen: hold the skeletal pose static while encased (the ice block
-                // freezes the animation, not just the tint). Set from the networked StatusEffects bitmap before posing.
-                pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
-                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden: !wantVisible);
-                // Cosmetic add-on layer also attaches to the skeletal player node (it follows origin/yaw like the
-                // EntityNode path) so the ice block / held buff glow ride the posed body too.
-                _cosmetics.Drive(e, pm);
+                Entity? e = pm.Bound;
+                if (e is not null && !e.IsFreed && GodotObject.IsInstanceValid(pm))
+                {
+                    bool isLocal = e.Index == localId;
+                    bool viewedFp = e.Index == _viewedFirstPersonNetId;
+                    bool wantVisible = !viewedFp && !_graceHidden.Contains(e.Index);
+                    if (pm.Visible != wantVisible)
+                        pm.Visible = wantVisible;
+                    EntityNode? en = null;
+                    bool pvsVisible = isLocal || !_entityNodes.TryGetValue(e.Index, out en) || en.EffectiveVisible;
+                    bool frustumHidden = !isLocal && playerFrustumCull && en is not null
+                        && CameraFrustumCache.SphereOutsideAllActiveGodot(en.CachedTransform.Origin + new Godot.Vector3(0f, 24f, 0f), pm.Limp ? 144f : 96f);
+                    float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
+                    pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
+                    bool hidden = !wantVisible || !pvsVisible || frustumHidden;
+                    if (pm.PreparePose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden, blendTime, moveBlend,
+                        proceduralLegs, _playerGround.Probe, proceduralLegs && !hidden && _playerGround.Rides(e), _ragdolls))
+                    {
+                        _poseBatch.Add(pm);
+                    }
+                    _cosmetics.Drive(e, pm);
+                }
+            }
+
+            int poseCount = _poseBatch.Count;
+            if (poseCount > 0)
+            {
+                using (FrameProfiler.Scope("cw.player.pose"))
+                {
+                    if (s_parallelPoseEnabled && poseCount >= 4)
+                    {
+                        _poseWorker ??= i => _poseBatch[i].ComputePoseCpu();
+                        System.Threading.Tasks.Parallel.For(0, poseCount, s_poseParallelOptions, _poseWorker);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < poseCount; i++)
+                            _poseBatch[i].ComputePoseCpu();
+                    }
+                }
+                for (int i = 0; i < poseCount; i++)
+                    _poseBatch[i].FlushBones();
+                _poseBatch.Clear();
             }
         }
 
         DriveChaseBodyAlpha(dtAnim);
 
-        // (R1/R2) central entity-node drive — folds the DP-faithful entity PVS cull into the same pass, so this
-        // one call replaces the old separate ApplyEntityPvsCull. See DriveEntityNodes.
-        using (FrameProfiler.Scope("entitynode")) DriveEntityNodes(localId);
         using (FrameProfiler.Scope("cw.csqc")) DriveCsqcModelHooks(dtAnim);
+        using (FrameProfiler.Scope("cw.batch")) DriveStaticEntityBatches();
         var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
         Projectiles.MapWarpzones = zones;
         if (zones is { Zones.Count: > 0 } || _warpModels.Active)
@@ -1417,7 +1678,7 @@ public partial class ClientWorld : Node3D
                     if (e.Index == _viewedFirstPersonNetId || _graceHidden.Contains(e.Index)
                         || !_csqc.TryGetValue(e.Index, out var state) || !state.IsPlayerModel) continue;
                     // Include the head, extended limbs and the held model in the broad phase.
-                    var zone = WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), new NVec3(48, 48, 52));
+                    var zone = WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), PlayerReach(e));
                     if (zone is null) continue;
                     var halves = _warpModels.Draw(this, CsqcModelEffects.GetCachedMeshes(state.Effects, node), zone.Transform);
                     if (halves.Count == 0) continue;
@@ -1436,32 +1697,53 @@ public partial class ClientWorld : Node3D
         }
         using (FrameProfiler.Scope("cw.vehicles")) DriveVehicles(dtAnim);
         _attachedDamage.Advance(this, dtAnim, serverNow, localId, _viewedFirstPersonNetId);
-        // Live-poll the dynamic map/scene tint cvars so a console `set r_map_tint*` re-tints instantly (the
-        // testing path); when the strength cvars are 0 this is a couple of cheap reads and leaves the map/code
-        // baseline in place. See VortexArena.Game.WorldTint.
         WorldTint.PollCvars();
-        NativeColour.Frame(delta, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
-        // F1-B: r_model_lightgrid / r_model_light_scale, live like the tint cvars next door.
+        NativeColour.Frame(dtAnim, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
         ModelLighting.PollCvars();
-        // (N3/N9) r_volumetricfog* / r_gi*, live like the tint cvars next door.
         SceneLightingSettings.Poll();
-        // Live-poll the projectile client-side prediction toggle so a console `set cl_projectile_prediction 0`
-        // flips back to the old ease (A/B feel-testing) at once. Default on = CSQC-style snap+extrapolate.
-        Projectiles.Predict = CvarF("cl_projectile_prediction", 1f) != 0f;
-        // Re-spatialize active sounds against the current listener (camera) — DP distance attenuation +
-        // emitter-follow — so volume tracks how near/far you are even while you move past a fixed-point impact.
-        // Refresh the attenuation cvars live so a runtime `set snd_attenuation_exponent N` takes effect at once.
-        _sndRadius = CvarF("snd_soundradius", 2400f);
-        _sndExponent = CvarF("snd_attenuation_exponent", 4f);
-        _sndDecibel = CvarF("snd_attenuation_decibel", 0f);
-        if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
-        else DpSceneStep((float)delta);
+        Projectiles.Predict = _cvProjectilePredict;
+        if (!VortexArena.Game.Audio.DpNative.Active) DpSceneStep((float)delta);
         Godot.Vector3 listener = ListenerPos();
         using (FrameProfiler.Scope("cw.audio"))
         {
             DriveLoopingSounds((float)delta, listener);
             DriveOneShots(listener);
         }
+        } // cw.process
+
+        // Pump DpFrame + ClientWorld's 17 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
+        // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
+        DrainDeferredEffects();
+        if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
+        Effects.TickFrame(delta);
+        Effects.TickChildren(delta);
+        Projectiles.TickFrame(delta);
+        Effects.WeaponsFx?.TickFrame(delta);
+        Lasers.TickFrame(delta);
+        _lightBudget.TickFrame(delta);
+        DynamicLights.TickFrame(delta);
+        FakeShadows.TickFrame(delta);
+        _coronas.TickFrame(delta);
+        MotionBlur.TickFrame(delta);
+        WorldLights.TickFrame(delta);
+        MapEmitters.TickFrame(delta);
+        _spawnPointFx.TickFrame(delta);
+        Weather.TickFrame(delta);
+        PortoPreview.TickFrame(delta);
+        HookRope.TickFrame(delta);
+        _frustumProbe.TickFrame(delta);
+    }
+
+    // Head, stretched limbs and the held gun included. A ragdoll may lie some way from where the player died.
+    private NVec3 PlayerReach(Entity e)
+        => _playerModels.TryGetValue(e.Index, out PlayerModel? pm) && pm.Limp ? new NVec3(96, 96, 72) : new NVec3(48, 48, 52);
+
+    // Ragdolls fall on the static map alone. Its tracer sees no players and takes no lock, so a pile of bodies stays cheap.
+    private RagdollHit TraceRagdoll(NVec3 from, NVec3 to, out NVec3 point, out NVec3 normal)
+    {
+        TraceResult hit = Effects.WorldTrace!.Trace(from, NVec3.Zero, NVec3.Zero, to, MoveFilter.WorldOnly, null);
+        (point, normal) = (hit.EndPos, hit.PlaneNormal);
+        return hit.StartSolid ? RagdollHit.Inside : hit.Fraction < 1f ? RagdollHit.Surface : RagdollHit.Clear;
     }
 
     private void DriveChaseBodyAlpha(float delta)
@@ -1500,18 +1782,17 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private void DriveEntityNodes(int localId)
     {
-        bool pvsEnabled = CvarF("r_pvs_cull_entities", 1f) != 0f && Pvs is { HasVis: true };
+        bool pvsEnabled = _cvPvsCullEntities && Pvs is { HasVis: true };
 
         int viewerCluster = -1;
         bool showAll = true;
-        NVec3 margin = default;
+        float baseMargin = 0f;
         if (pvsEnabled)
         {
             NVec3? view = ViewOrigin();
             viewerCluster = view is { } v ? Pvs!.LeafCluster(Pvs.FindLeaf(v)) : -1;
             showAll = viewerCluster < 0; // camera in solid / outside the tree → show everything
-            float m = Mathf.Max(CvarF("r_pvs_cull_entities_margin", 64f), 0f);
-            margin = new NVec3(m, m, m);
+            baseMargin = _cvPvsMargin;
         }
 
         // ACTIVE portal exit viewpoints (PortalRenderer.ActiveExitViewsQuake): SetPvsVisible(false) hides the
@@ -1537,16 +1818,15 @@ public partial class ClientWorld : Node3D
             _pvsStamp++;
         }
         // Re-test an entity only once it could have left the leaf its last test covered. The test box is
-        // ±margin, so drifting less than the margin keeps the SAME box overlap conservative-safe: PVS is a
-        // superset, and a box that still contains the tested point can only gain clusters, never lose the
-        // ones that made it visible. Half the margin is the safe, cheap threshold.
-        float pvsMoveTol = Mathf.Max(margin.X * 0.5f, 1f);
+        // ±halfExtent, so drifting less than half the base margin keeps the SAME box overlap conservative-safe.
+        float pvsMoveTol = Mathf.Max(baseMargin * 0.5f, 1f);
 
         // ONE walk of _entityNodes now feeds BOTH per-entity passes (this one and the csqc hooks below) —
         // the live set is collected here and reused, instead of re-enumerating the dictionary and re-running
         // the validity checks a second time in DriveCsqcModelHooks.
         _liveEntityScratch.Clear();
 
+        const float MaxEntityPvsCullRadius = 1024f;
         foreach (var kv in _entityNodes)
         {
             EntityNode node = kv.Value;
@@ -1554,32 +1834,40 @@ public partial class ClientWorld : Node3D
             if (e is null || e.IsFreed || !GodotObject.IsInstanceValid(node))
                 continue;
             _liveEntityScratch.Add((node, e));
-            // DP-faithful PVS visibility. Local player + unvised map / camera-in-solid stay visible (wrongly
-            // culling a visible enemy is far worse than under-culling one solidly behind a wall). Bounds are a
-            // generous symmetric box around the networked origin; an active warpzone exit unions its extra
-            // clusters in (main) so an entity standing at a portal's exit isn't hidden from the portal view.
+            // DP-faithful PVS visibility. Local player, unvised map / camera-in-solid, BSP brush submodels
+            // (*N — whose geometry can be far from e.Origin), and very large map models (> 1024 qu) stay visible
+            // (wrongly culling a visible entity is far worse than under-culling one behind a wall).
             bool pvsVis = true;
-            if (pvsEnabled && !showAll && e.Index != localId)
+            bool isSubmodel = !string.IsNullOrEmpty(e.Model) && e.Model[0] == '*';
+            if (pvsEnabled && !showAll && e.Index != localId && !isSubmodel)
             {
-                NVec3 o = e.Origin;
-                if (!node.TryGetCachedPvs(_pvsStamp, o, pvsMoveTol, out pvsVis))
+                float scale = e.ScaleFactor > 1f ? e.ScaleFactor : 1f;
+                float half = MathF.Max(baseMargin, node.GetPvsMeshRadius()) * scale;
+                if (half <= MaxEntityPvsCullRadius)
                 {
-                    _pvsTestsRun++;
-                    pvsVis = Pvs!.BoxAnyClusterVisibleFrom(viewerCluster, o - margin, o + margin);
-                    for (int i = 0; i < _entityPvsExtraClusters.Count && !pvsVis; i++)
-                        pvsVis = Pvs!.BoxAnyClusterVisibleFrom(_entityPvsExtraClusters[i], o - margin, o + margin);
-                    node.CachePvs(_pvsStamp, o, pvsVis);
-                }
-                else
-                {
-                    _pvsTestsSaved++;
+                    NVec3 o = e.Origin;
+                    if (!node.TryGetCachedPvs(_pvsStamp, o, half, pvsMoveTol, out pvsVis))
+                    {
+                        _pvsTestsRun++;
+                        var halfVec = new NVec3(half, half, half);
+                        NVec3 bMin = NVec3.Min(o - halfVec, o + e.Mins);
+                        NVec3 bMax = NVec3.Max(o + halfVec, o + e.Maxs);
+                        pvsVis = Pvs!.BoxAnyClusterVisibleFrom(viewerCluster, bMin, bMax);
+                        for (int i = 0; i < _entityPvsExtraClusters.Count && !pvsVis; i++)
+                            pvsVis = Pvs!.BoxAnyClusterVisibleFrom(_entityPvsExtraClusters[i], bMin, bMax);
+                        node.CachePvs(_pvsStamp, o, half, pvsVis);
+                    }
+                    else
+                    {
+                        _pvsTestsSaved++;
+                    }
                 }
             }
             bool firstPerson = e.Index == _viewedFirstPersonNetId;
             // A straddling player's other half can be visible even if their origin is outside the PVS.
             if (!pvsVis && _csqc.TryGetValue(e.Index, out var state) && state.IsPlayerModel
                 && (MapWarpzones ?? WarpzoneTrace.AmbientManager) is { } zones
-                && WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), new NVec3(48, 48, 52)) != null)
+                && WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), PlayerReach(e)) != null)
                 pvsVis = true;
             node.SetPvsVisible(pvsVis && !firstPerson);
 
@@ -1625,6 +1913,19 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private float _ghostAlphaThisFrame = 0.45f, _stayAlphaThisFrame = 0.75f;
     private float _itemsMaxDistThisFrame = 4500f, _itemsFadeDistThisFrame = 500f;
+    private string? _ghostColorRaw, _stayColorRaw;
+    private Godot.Vector3 _ghostColorCached = new(-1f, -1f, -1f);
+    private Godot.Vector3 _stayColorCached = new(2f, 0.5f, 0.5f);
+
+    private Godot.Vector3 CvarColormodCached(string name, Godot.Vector3 fallback, ref string? lastRaw, ref Godot.Vector3 cached)
+    {
+        string raw = VortexArena.Game.Menu.MenuState.Cvars.GetString(name);
+        if (string.Equals(raw, lastRaw, StringComparison.Ordinal))
+            return cached;
+        lastRaw = raw;
+        cached = CvarColormod(name, fallback);
+        return cached;
+    }
 
     private void DriveCsqcModelHooks(float delta)
     {
@@ -1634,19 +1935,8 @@ public partial class ClientWorld : Node3D
         float frameTime = Mathf.Clamp(delta, 0f, 0.1f); // QC bound(0, frametime, 0.1) used for the particle bursts
         NVec3? viewOrigin = ViewOrigin();
 
-        // Weapon-item duotone toggle — frame-invariant, read ONCE (the resting-tint pass runs per item).
-        bool weaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
-        // Ghost / weapon-stay colormods, same story: CvarColormod does a GetString + a token split + a float[]
-        // per call, and DriveItemGhostFx/DriveItemStayFx run per ITEM per FRAME — ~100-150 gen0 allocations a
-        // frame with 20-30 items awaiting respawn, almost all of it discarded by ApplyItemTint's change gate.
-        _ghostColorThisFrame = CvarColormod("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f));
-        _stayColorThisFrame = CvarColormod("cl_weapon_stay_color", new Godot.Vector3(2f, 0.5f, 0.5f));
-        // (perf 2026-11-19) The rest of what the per-entity passes below read from the cvar store, read once:
-        // each was two string-keyed lookups per item (or per entity) per frame for a frame-invariant value.
-        _ghostAlphaThisFrame = Mathf.Clamp(CvarF("cl_ghost_items", 0.45f), 0f, 1f);       // QC autocvar_cl_ghost_items
-        _stayAlphaThisFrame = Mathf.Clamp(CvarF("cl_weapon_stay_alpha", 0.75f), 0f, 1f);  // xonotic-client.cfg 0.75
-        _itemsMaxDistThisFrame = CvarF("g_items_maxdist", 4500f);
-        _itemsFadeDistThisFrame = CvarF("cl_items_fadedist", 500f);
+        // Weapon-item duotone toggle — cached on CvarService.ChangeVersion in RefreshCwCvars().
+        bool weaponItemColors = _cvWeaponItemColors;
         // Whether the dynamic-light probe can do anything this frame. When it cannot (no light grid bound, or
         // the DarkPlaces colour pipeline lights models per pixel) the loop skips it without first fetching
         // the node's global position from the engine - which is what it used to do for every entity.
@@ -1660,13 +1950,23 @@ public partial class ClientWorld : Node3D
             CsqcState st = CsqcStateFor(e);
             RefreshKind(e, st);
 
+            // Promote a lazily-static multi-frame MD3 prop to a full ModelAnimator the first time its networked
+            // frame actually moves (100% animation fidelity while keeping frozen map props MultiMesh-batched).
+            if (st.DeferredMorphMd3 is not null && e.Frame != st.DeferredMorphFrame)
+                PromoteDeferredMorphAnimator(e, node, st);
+
+            // Skip purely visual tint/cosmetic/lightprobe passes for PVS-culled non-player entities that have no
+            // active effects (no trails/lights to emit or clear). When they re-enter PVS, they refresh on the spot.
+            if (!node.EffectiveVisible && !st.IsPlayerModel && e.Effects == 0 && st.Effects.LastEffects == 0 && st.Effects.LoopChannel == 0 && !e.UsingJetpack)
+                continue;
+
             // (N2) Dynamic lights on grid-lit models. The baked grid knows where the map lamps are and
             // nothing else, so without this an explosion lights the wall behind a player and leaves the
             // player exactly as dim as before. Feeds the skin shader lobe 2, which the per-pixel grid leaves
             // free; no-op when no grid is bound (lobe 2 then belongs to the CPU sample).
             if (lightProbe)
                 ModelLightProbe.Apply(CsqcModelEffects.GetCachedMeshes(st.Effects, node),
-                    node.GlobalPosition, ref st.LightProbe);
+                    node.CachedTransform.Origin, ref st.LightProbe);
 
             // (1) APPEARANCE (player models only): the FORCECOLORS reassignment + glowmod from the colormap +
             //     the cl_deathglow death fade. MUST run before LOD in QC; here LOD is a no-op swap so order is
@@ -1711,19 +2011,17 @@ public partial class ClientWorld : Node3D
             {
                 // playtest-bugs #8: the CTF flag banner (banner.tga + banner_shirt.tga) auto-compiles to the
                 // team-colorable PlayerSkinShader with shirt_color defaulting to black (→ the flag reads gray).
-                // Drive the team colormap onto it exactly like a player so the banner shirt-tints red/blue/yellow/
-                // pink (and the glow picks up the team glowmod). Base: flag.colormap |= RENDER_COLORMAPPED
-                // (sv_ctf.qc:1387-1389); the networked team rides Entity.Team (ClientEntityView). NOTE: Entity.Team
-                // is the NUM_TEAM_* color CODE (Red=4/Blue=13/…), but ModelTint.TeamColor wants the colormap low
-                // nibble (1=red..4=pink) — passing the raw code rendered a red flag PINK (TeamColor(4)=pink).
-                ModelTint.ApplyColormap(node, NormalizeTeamColormap((int)e.Team));
+                // Drive the team colormap onto it via the cached mesh list + change-gate so steady CTF frames
+                // do zero tree walks and zero shader-parameter allocations.
+                List<MeshInstance3D> flagMeshes = CsqcModelEffects.GetCachedMeshes(st.Effects, node);
+                ModelTint.ApplyColormap(flagMeshes, NormalizeTeamColormap((int)e.Team), ref st.Effects.Tint);
             }
 
             // Cosmetic add-on layer (csqcmodel_hooks.qc add-ons): the Frozen ice block, the held buff_* glow, and
             // the nade spawn-loc marker. Attach off the EntityNode — it already syncs origin/yaw each frame, so the
-            // ice/glow inherit the model's pose for free. The blue freeze tint + the ice block both render in Base,
-            // so the SetColormod above stays; this only adds the ice geometry.
-            _cosmetics.Drive(e, node);
+            // ice/glow inherit the model's pose for free. Skip skeletal players already driven in cw.players above.
+            if (!st.IsPlayerModel || !_playerModels.ContainsKey(e.Index))
+                _cosmetics.Drive(e, node);
 
             // (2) LOD: QC picks a level of detail here. The port has no alternate models to swap to, so the
             //     pick was computed (a distance and a few branches per entity per frame) and discarded; it is
@@ -1847,7 +2145,7 @@ public partial class ClientWorld : Node3D
         float stay = _stayAlphaThisFrame; // cl_weapon_stay_alpha, read once a frame in DriveCsqcModelHooks
         float alpha = stay * Mathf.Clamp(distAlpha, 0f, 1f); // QC: alpha = distFade; then alpha *= cl_weapon_stay_alpha
         SetTreeTransparency(node, st, 1f - alpha);
-        ApplyItemTint(node, st, ItemTintSpec.ForColormod(_stayColorThisFrame));
+        if (!node.HoldStill) ApplyItemTint(node, st, ItemTintSpec.ForColormod(_stayColorThisFrame));
         node.SetGameplayVisible(alpha > 0.001f);
     }
 
@@ -1866,7 +2164,8 @@ public partial class ClientWorld : Node3D
         float ghost = _ghostAlphaThisFrame; // cl_ghost_items, read once a frame in DriveCsqcModelHooks
         float alpha = ghost * Mathf.Clamp(distAlpha, 0f, 1f); // QC: alpha = distFade; then alpha *= cl_ghost_items
         SetTreeTransparency(node, st, 1f - alpha);
-        ApplyItemTint(node, st, ItemTintSpec.ForColormod(_ghostColorThisFrame));
+        // The dark silhouette is a plain fill, which would turn an icon into a black square: it only fades.
+        if (!node.HoldStill) ApplyItemTint(node, st, ItemTintSpec.ForColormod(_ghostColorThisFrame));
         node.SetGameplayVisible(alpha > 0.001f);
     }
 
@@ -1915,9 +2214,9 @@ public partial class ClientWorld : Node3D
         if (fadeEnd <= 0f || viewOrigin is not { } org)
             return 1f;
 
-        // QC vdist(org - this.origin, >, fade_end): a cheap reject on the raw origin distance.
-        float originDist = (org - e.Origin).Length();
-        if (originDist > fadeEnd)
+        // QC vdist(org - this.origin, >, fade_end): a cheap squared-distance reject (0 Sqrt on 99% of items).
+        float originDistSq = (org - e.Origin).LengthSquared();
+        if (originDistSq > fadeEnd * fadeEnd)
             return 0f; // fully past the draw distance → hidden (QC alpha = 0)
 
         float fadeDist = _itemsFadeDistThisFrame; // cl_items_fadedist (default 500; 0 disables fading), read once a frame
@@ -1925,7 +2224,7 @@ public partial class ClientWorld : Node3D
             return 1f;
 
         float fadeStart = Mathf.Max(500f, fadeEnd - fadeDist); // QC: max(500, fade_end - cl_items_fadedist)
-        if (originDist <= fadeStart)
+        if (originDistSq <= fadeStart * fadeStart)
             return 1f; // inside the solid-draw radius
 
         // QC: bound(0, (fade_end - vlen(org - origin - 0.5*(mins+maxs))) / (fade_end - fade_start), 1).
@@ -1956,6 +2255,7 @@ public partial class ClientWorld : Node3D
             meshes[i].Transparency = transparency;
         st.ItemFadeApplied = transparency;
         st.ItemFadeMeshCount = meshes.Count;
+        st.StaticBatchMatVersion++;
     }
 
     /// <summary>The kind of paint an item wants this frame — the single input to <see cref="ApplyItemTint"/>.</summary>
@@ -1999,6 +2299,13 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private static void ApplyItemTint(EntityNode node, CsqcState st, in ItemTintSpec spec)
     {
+        // Fast pure-C# path for unchanged resting items (0 Godot interop calls): when the entity's model
+        // generation and desired tint spec match and no dark-flat override needs shading re-assertion, return
+        // immediately without touching GetCachedMeshes or Godot objects.
+        if (st.ItemTintSpecValid && st.ItemTintModelGen == node.ModelGeneration
+            && st.ItemTintSpecApplied == spec && st.ItemFlatMat is null)
+            return;
+
         List<MeshInstance3D> meshes = CsqcModelEffects.GetCachedMeshes(st.Effects, node);
 
         // The flat's SHADING must be re-asserted on EVERY push, before the change gate — not just when the spec
@@ -2008,10 +2315,12 @@ public partial class ClientWorld : Node3D
         // (SetFullbright(false) → PerPixel) with no path back. Two property writes on one material; the gate
         // below still guards all the per-surface work. NoDepthTest is deliberately NOT re-asserted: that channel
         // reflects the server's g_nodepthtestitems and belongs to CsqcModelEffects, not to the tint.
-        if (st.ItemFlatMat is { } liveFlat)
+        if (st.ItemFlatMat is { } liveFlat && st.ItemTintSpecApplied.Kind == ItemTintKind.Colormod)
         {
-            liveFlat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
-            liveFlat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
+            if (liveFlat.ShadingMode != BaseMaterial3D.ShadingModeEnum.Unshaded)
+                liveFlat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
+            if (liveFlat.BlendMode != BaseMaterial3D.BlendModeEnum.Mix)
+                liveFlat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
         }
 
         if (st.ItemTintSpecValid && st.ItemTintSpecMeshCount == meshes.Count
@@ -2071,7 +2380,9 @@ public partial class ClientWorld : Node3D
         st.ItemTintSpecApplied = spec;
         st.ItemTintSpecValid = true;
         st.ItemTintSpecMeshCount = meshes.Count;
+        st.ItemTintModelGen = node.ModelGeneration;
         st.ItemTintSpecFirstMesh = FirstMesh(meshes);
+        st.StaticBatchMatVersion++;
     }
 
     /// <summary>Mesh-list identity fingerprint for the item tint change gate: the first mesh (null = empty).
@@ -2090,6 +2401,7 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private static void ApplyRestingItemTint(Entity e, EntityNode node, CsqcState st, bool colorsOn)
     {
+        if (node.HoldStill) return; // a flat icon carries its own colours
         if (string.Equals(e.Model, "models/relics/relic.md3", StringComparison.OrdinalIgnoreCase))
         {
             var buffs = StatusEffectsCatalog.All;
@@ -2693,6 +3005,7 @@ public partial class ClientWorld : Node3D
         node.AddChild(forcedNode);
         if (forcedNode is PlayerModel pm)
         {
+            pm.RebindDirectSkinning();
             pm.Bound = entity;
             _playerModels[entity.Index] = pm;
         }
@@ -2703,6 +3016,7 @@ public partial class ClientWorld : Node3D
     private void TryAttachModel(Entity entity, EntityNode node)
     {
         TryAttachModelCore(entity, node);
+        node.BumpModelGeneration();
         // F1-B: every model this port draws is lit from the map's baked light grid, the way DarkPlaces lights
         // every model. Done HERE, once, after whichever of the attach paths below ran, rather than in each of
         // them - the method has five separate returns and a per-path call would rot the first time a sixth is
@@ -2725,12 +3039,23 @@ public partial class ClientWorld : Node3D
         {
             playerModel.Bound = entity;
             node.AddChild(playerModel);
+            playerModel.RebindDirectSkinning();
             _playerModels[entity.Index] = playerModel;
             // Mark this entity for the per-frame CSQC appearance/deathglow pass (DriveCsqcModelHooks). The
             // networked colormap rides on Entity.Team (ClientEntityView); FFA/unknown stays untinted, native glow.
             CsqcStateFor(entity).IsPlayerModel = true;
             // Seed the tint immediately so the model isn't a frame untinted (the per-frame pass refreshes it).
             ModelTint.ApplyAppearance(node, ResolveForcedColormap(entity), isDead: false, deathTime: 0f, isRespawnGhost: false);
+            return;
+        }
+
+        node.HoldStill = false;
+        if (_cvSimpleItems && !entity.ItemNoSimple && IsPickup(entity)
+            && SimpleItemModel(entity.Model) is { } iconPath && CosmeticModelLoader?.Invoke(iconPath, 0) is { } icon)
+        {
+            node.AddChild(icon);
+            node.HoldStill = true;
+            node.ForceSync();
             return;
         }
 
@@ -2768,15 +3093,33 @@ public partial class ClientWorld : Node3D
         var skin = Assets?.LoadModelSkin(entity.Model, skinIndex: 0);
         if (md3.FrameCount > 1)
         {
+            bool followEntityFrame = _frameDriven.Contains(entity.Index);
+            bool isPlayer = entity.ClassName.Equals("player", StringComparison.OrdinalIgnoreCase)
+                || entity.ClassName == PlayerBody.ClassName;
+            // Static multi-frame MD3 props on a fixed integer frame (e.g. map jump pads with frame="2") start
+            // as a shared cached static MeshInstance3D so they MultiMesh-batch with 0 morph overhead; if their
+            // networked Frame ever changes, PromoteDeferredMorphAnimator swaps in a live ModelAnimator on the spot.
+            if (followEntityFrame && !isPlayer && !IsCtfFlagModel(entity)
+                && float.IsFinite(entity.Frame) && MathF.Floor(entity.Frame) == entity.Frame)
+            {
+                int frameInt = Math.Clamp((int)entity.Frame, 0, md3.FrameCount - 1);
+                MeshInstance3D staticModel = ModelLoader.BuildModel(md3, frameInt, Assets, skin);
+                node.AddChild(staticModel);
+                CsqcState st = CsqcStateFor(entity);
+                st.DeferredMorphMd3 = md3;
+                st.DeferredMorphSkin = skin;
+                st.DeferredMorphFrame = frameInt;
+                st.DeferredMorphMesh = staticModel;
+                return;
+            }
+
             var anim = ModelAnimator.Create(md3, $"anim#{entity.Index}", Assets, skin);
             anim.Entity = entity;
             // Networked entities play their server-computed frame directly (CSQCMODEL_AUTOUPDATE); local
             // (demo) entities fall to the movement-derived clip heuristic in SelectClipFromMovement.
-            anim.FollowEntityFrame = _frameDriven.Contains(entity.Index);
+            anim.FollowEntityFrame = followEntityFrame;
             // Non-local player MD3 models: route the raw frame through the CSQC fallback-frame remap so a model
             // missing the melee/duckwalk anims falls back to a present frame (csqcmodel_hooks.qc:702).
-            bool isPlayer = entity.ClassName.Equals("player", StringComparison.OrdinalIgnoreCase)
-                || entity.ClassName == PlayerBody.ClassName;
             anim.UseFallbackFrame = isPlayer && anim.FollowEntityFrame;
             if (isPlayer)
                 CsqcStateFor(entity).IsPlayerModel = true;
@@ -2800,6 +3143,51 @@ public partial class ClientWorld : Node3D
             }
             node.AddChild(model);
         }
+    }
+
+    private void PromoteDeferredMorphAnimator(Entity entity, EntityNode node, CsqcState st)
+    {
+        Md3Data? md3 = st.DeferredMorphMd3;
+        var skin = st.DeferredMorphSkin;
+        MeshInstance3D? oldMesh = st.DeferredMorphMesh;
+        st.DeferredMorphMd3 = null;
+        st.DeferredMorphSkin = null;
+        st.DeferredMorphMesh = null;
+        if (md3 is null) return;
+
+        // Release any MultiMesh batch ownership before swapping the child mesh out.
+        if (st.StaticBatchParts is { } oldParts)
+        {
+            for (int i = 0; i < oldParts.Length; i++)
+            {
+                if (oldParts[i].HiddenByBatch)
+                {
+                    oldParts[i].HiddenByBatch = false;
+                    oldParts[i].OwnerNode.SetBatchedByMultiMesh(false);
+                }
+            }
+        }
+        st.StaticBatchChecked = false;
+        st.StaticBatchEligible = false;
+        st.StaticBatchParts = null;
+        CsqcModelEffects.InvalidateMeshCache(st.Effects);
+
+        if (oldMesh is not null && GodotObject.IsInstanceValid(oldMesh))
+        {
+            if (oldMesh.GetParent() == node)
+                node.RemoveChild(oldMesh);
+            oldMesh.QueueFree();
+        }
+
+        var anim = ModelAnimator.Create(md3, $"anim#{entity.Index}", Assets, skin);
+        anim.Entity = entity;
+        anim.FollowEntityFrame = true;
+        node.AddChild(anim);
+        anim.SetProcess(false);
+        _animators[entity.Index] = anim;
+        node.BumpModelGeneration();
+        ModelTint.EnableGridLight(anim, true);
+        anim.Advance(0f);
     }
 
     /// <summary>
@@ -2932,6 +3320,17 @@ public partial class ClientWorld : Node3D
     /// exactly the demo path; in a real client the network sink stays primary and the decoded effect comes
     /// in via <see cref="OnEffect(in EffectRequest)"/> instead.
     /// </summary>
+    private readonly record struct DeferredEffect(
+        string Name, NVec3 Origin, NVec3 Velocity, int Count, Color? Tint, ArcPath? Path);
+
+    private readonly System.Collections.Concurrent.ConcurrentQueue<DeferredEffect> _deferredEffects = new();
+
+    private void DrainDeferredEffects()
+    {
+        while (_deferredEffects.TryDequeue(out DeferredEffect ef))
+            Effects.Spawn(ef.Name, ef.Origin, ef.Velocity, ef.Count, ef.Tint, ef.Path);
+    }
+
     private sealed class RenderSink : IEffectSink
     {
         private readonly ClientWorld _world;
@@ -2952,6 +3351,12 @@ public partial class ClientWorld : Node3D
             if (!GodotObject.IsInstanceValid(_world))
                 return;
 
+            // A listen host receives other players' model flashes in its loopback bundle,
+            // including the particles. Mirroring those here would also light the muzzle twice.
+            if (request.FlashWeapon is not null && _world.LocalHostPlayer is { } host
+                && !ReferenceEquals(request.Except, host))
+                return;
+
             // Drop the local host player's OWN excepted effect (their muzzle flash) — it's predicted locally on the
             // refire clock (cl_predictfire), so rendering the in-process copy here would double it. The networked
             // path already excludes the shooter (Send_Effect_Except → ServerNet's per-peer pass), so remote players
@@ -2965,6 +3370,7 @@ public partial class ClientWorld : Node3D
             string name = request.Effect?.Name ?? request.EffectName;
             NVec3 origin = request.Origin;
             NVec3 velocity = request.Velocity;
+            ArcPath? path = request.ArcPath;
             int count = request.Count;
             Color? tint = null;
             if (request.ColorMin != default || request.ColorMax != default)
@@ -2973,12 +3379,8 @@ public partial class ClientWorld : Node3D
                 tint = new Color(mid.X, mid.Y, mid.Z);
             }
 
-            ClientWorld world = _world;
-            Callable.From(() =>
-            {
-                if (GodotObject.IsInstanceValid(world))
-                    world.Effects.Spawn(name, origin, velocity, count, tint);
-            }).CallDeferred();
+            // Enqueue onto lock-free struct queue drained on the main thread each frame (0 closure/Callable allocs).
+            _world._deferredEffects.Enqueue(new DeferredEffect(name, origin, velocity, count, tint, path));
         }
     }
 }

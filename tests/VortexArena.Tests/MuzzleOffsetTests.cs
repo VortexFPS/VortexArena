@@ -282,6 +282,27 @@ public class MuzzleOffsetTests
 
     private static readonly string Pk3Dir = TestPaths.CorePk3Dir;
 
+    [Theory]
+    [InlineData("uzi")]
+    [InlineData("shotgun")]
+    [InlineData("rl")]
+    [InlineData("minelayer")]
+    [InlineData("ok_rl")]
+    [InlineData("ok_mg")]
+    [InlineData("ok_hmg")]
+    public void ExteriorFlashUsesWeaponLocalSocket(string name)
+    {
+        string root = Path.Combine(Pk3Dir, "models", "weapons");
+        if (!Directory.Exists(root)) return;
+        var visual = LoadModelFromFile(Path.Combine(root, $"v_{name}.md3"));
+        var rig = LoadModelFromFile(Path.Combine(root, $"h_{name}.iqm"));
+        var muzzle = MuzzleTag.ExteriorShotOrigin(visual, rig);
+        Assert.NotNull(muzzle);
+        Assert.True(muzzle.Value.X > 0);
+        if (name == "uzi")
+            Assert.Equal(26.196f, muzzle.Value.X, 2);
+    }
+
     /// <summary>
     /// The real shipped weapon HAND RIGS (h_*.iqm) carry the <c>shot</c>/<c>tag_shot</c> tag and yield a sensible
     /// forward muzzle offset; the v_ VISUAL models do NOT (they're attached to the rig). This is the regression

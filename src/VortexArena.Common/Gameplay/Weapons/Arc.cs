@@ -17,10 +17,8 @@ namespace VortexArena.Common.Gameplay;
 /// This port covers the per-frame beam DPS, the curving beam direction (beam_dir blended toward the aim,
 /// limited by beam_maxangle/returnspeed), the heat / overheat-jam / cooldown model, exponential distance
 /// falloff, teammate healing (health + armor), the burst-beam variant, the bouncing bolt secondary with
-/// shoot-down, and the splash damage. The curving beam body is traced as the same quadratic-bezier multi-segment
-/// sweep the Base server runs (control point pulled toward wantdir by beam_tightness, segment count from
-/// beam_degreespersegment/distancepersegment, capped at ARC_MAX_SEGMENTS); only the CSQC beam *rendering* (the
-/// Draw_ArcBeam networked entity) and the warpzone re-projection half of the antilag trace are left out.
+/// shoot-down, and the splash damage. The native beam keeps the stock quadratic sweep's reach, then
+/// traces a delayed aim wave with a small electrical ripple. The renderer receives its actual collision points.
 /// </summary>
 [Weapon]
 public sealed class Arc : Weapon
@@ -219,7 +217,7 @@ public sealed class Arc : Weapon
             // self-reschedules every bolt_refire for each remaining bolt.
             if (PrepareAttack(actor, slot, fire, attackTime: 0f))
             {
-                bool unlimited = actor.UnlimitedAmmo || (actor.Items & (1 << 0)) != 0; // IT_UNLIMITED_AMMO
+                bool unlimited = HasUnlimitedAmmo(actor);
                 // QC arc.qc:603-609: re-check ammo at the gate; bail (switch away) if dry and not unlimited.
                 if (!CheckAmmoSecondary(actor) && !unlimited)
                 {
@@ -393,7 +391,7 @@ public sealed class Arc : Weapon
         // coefficient = frametime, clamped by remaining ammo (rootammo per second).
         float coefficient = Api.Clock.FrameTime;
         float rootAmmo = burst ? Beam.BurstAmmo : Beam.Ammo;
-        if (rootAmmo > 0f)
+        if (rootAmmo > 0f && !HasUnlimitedAmmo(actor))
         {
             float cur = actor.GetResource(AmmoType);
             coefficient = MathF.Min(coefficient, cur / rootAmmo);
@@ -409,6 +407,8 @@ public sealed class Arc : Weapon
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, Beam.Range);
         Vector3 wantDir = shot.Dir;
 
+        ArcMotion motion = st.ArcMotion ??= new();
+        motion.Push(wantDir, Api.Clock.Time, !st.BeamInitialized);
         // Curving beam: beam_dir lags wantDir, blending toward it but turning no faster than beam_maxangle
         // per the returnspeed rate (so whipping the aim drags the beam around smoothly).
         if (!st.BeamInitialized)
@@ -436,7 +436,7 @@ public sealed class Arc : Weapon
                 // ARC_MAX_SEGMENTS (20); beam_distancepersegment lowers the cap by path length, beam_degreespersegment
                 // sets the count from the turn angle (clamped to beam_maxangle). At stock degrees/distance defaults
                 // (1 / 0) a curving beam segments by its angle, smoothing the swept body around a corner.
-                const float ArcMaxSegments = 20f;
+                const float ArcMaxSegments = ArcMotion.MaxSegments;
                 float maxAllowedSegments = ArcMaxSegments;
                 if (Beam.DistancePerSegment != 0f)
                 {
@@ -452,59 +452,55 @@ public sealed class Arc : Weapon
             }
         }
 
-        // QC arc.qc:352-354: a quadratic bezier from w_shotorg through a control point pulled toward wantdir by
-        // beam_tightness, ending at w_shotorg + beam_dir*range. With segments==1 this collapses to the endpoint
-        // (a straight trace along beam_dir); a curving beam traces the bowed body segment-by-segment so it can clip
-        // geometry near a swept corner the straight endpoint would miss.
-        Vector3 beamEndPos = shot.Origin + st.BeamDir * Beam.Range;
-        float controlPointDist = Beam.Range * QMath.Clamp(1f - Beam.Tightness, 0.001f, 1f);
-        Vector3 controlPoint = shot.Origin + wantDir * controlPointDist;
+        float reach = ArcMotion.Reach(wantDir, st.BeamDir, Beam.Range, Beam.Tightness, segments);
+        int steps = System.Math.Clamp((int)MathF.Ceiling(reach / 75f), 1, ArcMotion.MaxSegments);
+        Span<Vector3> samples = stackalloc Vector3[ArcMotion.MaxSegments];
+        for (int i = 0; i < steps; i++)
+            samples[i] = shot.Origin + motion.Offset(reach * ((i + 1f) / steps), Beam);
 
-        // QC arc.qc:360-460: trace the bezier segment-by-segment from w_shotorg; the first segment that hits
+        // QC arc.qc:360-460: trace the beam segment-by-segment from w_shotorg; the first segment that hits
         // terminates the beam. last_origin_prev feeds the damage force direction (normalize(new_origin - prev)).
         Vector3 beamStart = shot.Origin;
         Vector3 beamDirInFrame = st.BeamDir;
         Vector3 lastOrigin = shot.Origin;
         Vector3 lastOriginPrev = Vector3.Zero;
-        Vector3 end = beamEndPos; // straight-beam fallback for the force dir + trail endpoint
+        Vector3 end = samples[steps - 1]; // straight-beam fallback for the force dir + trail endpoint
         TraceResult tr = default;
         bool hitSomething = false;
-        var beamSegments = new List<(Vector3 From, Vector3 To)>();
+        Span<Vector3> section = stackalloc Vector3[ArcMotion.MaxSegments + 1];
+        section[0] = beamStart;
+        int vertices = 1;
+        List<Vector3[]>? portalSections = null;
         // QC arc.qc:375 traces through WarpZone_traceline_antilag at ANTILAG_LATENCY: rewind other players to the
         // shooter's view-time so a high-ping player's beam connects on a strafing target. Bracket the whole swept
         // trace (no-op on a client / bot-only server / test where no lag-comp provider is installed).
         LagComp.Begin(actor);
         try
         {
-            // QC arc.qc:360 loops `for (i = 1; i <= segments; ++i)` with a FLOAT segments and t = i/segments — so
-            // the iteration count is floor(segments) and, when segments is fractional, the last t is < 1 (the trace
-            // intentionally stops just shy of the full endpoint). Reproduce both: floor for the count, the float
-            // divisor for t.
-            int segCount = (int)MathF.Floor(segments);
-            if (segCount < 1) segCount = 1;
-            Vector3 segAnchor = shot.Origin;
-            for (int i = 1; i <= segCount; ++i)
+            for (int i = 0; i < steps; ++i)
             {
-                Vector3 newOrigin = BezierQuadratic(beamStart, controlPoint, beamEndPos, i / segments);
+                Vector3 newOrigin = samples[i];
                 WarpzoneTraceResult wzr = Api.Trace.TraceLineWarpzone(lastOrigin, newOrigin, MoveFilter.Normal, actor);
                 tr = wzr.Trace;
                 lastOriginPrev = lastOrigin;
                 if (wzr.ZonesCrossed > 0)
                 {
-                    beamSegments.Add((segAnchor, wzr.FirstCrossPoint));
-                    segAnchor = wzr.FirstExitPoint;
+                    section[vertices++] = wzr.FirstCrossPoint;
+                    (portalSections ??= new()).Add(section[..vertices].ToArray());
+                    section[0] = wzr.FirstExitPoint;
+                    vertices = 1;
                     beamStart = wzr.Transform.TransformPoint(beamStart);
-                    controlPoint = wzr.Transform.TransformPoint(controlPoint);
-                    beamEndPos = wzr.Transform.TransformPoint(beamEndPos);
+                    for (int j = i + 1; j < steps; j++)
+                        samples[j] = wzr.Transform.TransformPoint(samples[j]);
                     lastOriginPrev = wzr.Transform.TransformPoint(lastOriginPrev);
                     newOrigin = wzr.Transform.TransformPoint(newOrigin);
                     beamDirInFrame = QMath.Normalize(wzr.Transform.TransformDirection(beamDirInFrame));
                 }
                 lastOrigin = tr.EndPos;
+                section[vertices++] = lastOrigin;
                 end = newOrigin; // the swept direction for this segment (matches QC's per-segment new_origin)
                 if (tr.Fraction < 1f) { hitSomething = true; break; }
             }
-            beamSegments.Add((segAnchor, tr.EndPos));
         }
         finally { LagComp.End(); }
 
@@ -571,17 +567,19 @@ public sealed class Arc : Weapon
             }
         }
 
-        // Sweep the beam trail origin->endpos (split across warpzones so each segment lives in one room).
-        // QC nets beam_type (MISS/WALL/HIT use the normal beam; HEAL uses the heal-beam variant) — emit
-        // ARC_BEAM_HEAL on the heal branch, ARC_BEAM otherwise.
-        string trailEffectName = healed ? "ARC_BEAM_HEAL" : "ARC_BEAM";
-        Effect? lineEffect = Effects.ByName(healed ? "ARC_BEAM_LINE_HEAL" : (burst ? "ARC_BEAM_LINE_BURST" : "ARC_BEAM_LINE"));
+        // Each room gets its own line with the exact trace endpoints, including the first collision.
+        Effect? line = Effects.ByName(healed ? "ARC_BEAM_LINE_HEAL" : (burst ? "ARC_BEAM_LINE_BURST" : "ARC_BEAM_LINE"));
         Vector3 beamColor = healed ? new Vector3(0.125f, 1f, 0.125f) : Color;
-        for (int s = 0; s < beamSegments.Count; s++)
+        int sectionId = 0;
+        if (portalSections is not null)
+            foreach (Vector3[] points in portalSections)
+                SendSection(points);
+        SendSection(section[..vertices].ToArray());
+
+        void SendSection(Vector3[] points)
         {
-            var (segFrom, segTo) = beamSegments[s];
-            EffectEmitter.Emit(trailEffectName, segFrom, segTo, 0);
-            EffectEmitter.Emit(lineEffect, segFrom, segTo, 0, beamColor, beamColor);
+            var path = new ArcPath(actor.Index, slot.Index, sectionId++, points);
+            EffectEmitter.Emit(line, points[0], points[^1], 0, beamColor, beamColor, arcPath: path);
         }
 
         st.ArcBeam = actor; // mark the beam as live this frame
@@ -772,9 +770,4 @@ public sealed class Arc : Weapon
     // beam_botaimspeed>0 lead-tuning branch is dormant at stock and not separately modeled (it would need a
     // per-weapon bot-aim-speed seam the brain doesn't expose for a hitscan weapon).
     public override bool BotWantsSecondary(float enemyDistance, float skill, ref BotAimState ctx) => false;
-
-    // lib/math.qh bezier_quadratic_getpoint(a, b, c, t) = (c - 2b + a)*t^2 + (b - a)*2t + a. Used to walk the
-    // curving beam body in BeamTick (arc.qc:368).
-    private static Vector3 BezierQuadratic(Vector3 a, Vector3 b, Vector3 c, float t)
-        => (c - 2f * b + a) * (t * t) + (b - a) * (2f * t) + a;
 }

@@ -25,6 +25,11 @@ public struct Snapshot
     /// <summary>Entity velocity at <see cref="Time"/>, if sent. When not sent it can be derived from the
     /// origin delta (see <see cref="InterpolationBuffer.AutoVelocity"/>).</summary>
     public Vector3 Velocity;
+
+    /// <summary>[lean] Playermodel lean offset at <see cref="Time"/> (a makevectors-space angle triple;
+    /// Zero = none). Blended between snapshots like <see cref="Angles"/> so the 8-bit-quantized lean
+    /// eases instead of stepping.</summary>
+    public Vector3 Lean;
 }
 
 /// <summary>
@@ -185,6 +190,8 @@ public sealed class InterpolationBuffer
         result.Time = now;
         result.Origin = f1 * _prev.Origin + f * _cur.Origin;
         result.Velocity = f1 * _prev.Velocity + f * _cur.Velocity;
+        // Body-local lean stays in the same frame through a warp.
+        result.Lean = BlendAngles(_prev.Lean, _cur.Lean, f);
         result.Angles = BlendAngles(_prev.Angles, _cur.Angles, f);
         if (_crossing.Valid && Vector3.Dot(result.Origin - _crossing.OutOrigin, _crossing.OutForward) < 0f)
         {

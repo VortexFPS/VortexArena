@@ -24,7 +24,7 @@ namespace VortexArena.Game.Client;
 public partial class DpmFrameDriver : Node3D
 {
     private AnimationPlayer? _player;
-    private string[] _clipsByGroup = Array.Empty<string>();
+    private StringName[] _clipsByGroup = Array.Empty<StringName>();
     private int _lastGroup = int.MinValue;
 
     /// <summary>The entity whose networked <see cref="Entity.Frame"/> (frame-group ordinal) drives playback.</summary>
@@ -47,12 +47,17 @@ public partial class DpmFrameDriver : Node3D
             return null;
 
         var meta = built.GetMeta(DpmBuilder.FrameGroupClipsMeta).AsGodotArray();
-        var names = new string[meta.Count];
+        var names = new StringName[meta.Count];
         for (int i = 0; i < meta.Count; i++)
-            names[i] = meta[i].AsString();
+        {
+            string s = meta[i].AsString();
+            names[i] = string.IsNullOrEmpty(s) ? new StringName() : new StringName(s);
+        }
         if (names.Length == 0)
             return null;
 
+        // A clip must follow game time even while its networked group stays unchanged.
+        player.CallbackModeProcess = AnimationMixer.AnimationCallbackModeProcess.Manual;
         var driver = new DpmFrameDriver
         {
             Name = "DpmFrameDriver",
@@ -69,16 +74,19 @@ public partial class DpmFrameDriver : Node3D
         if (_player is null || Entity is null || Entity.IsFreed || _clipsByGroup.Length == 0)
             return;
 
+        float dt = ClientRenderTime.ScaleDelta((float)delta);
+        if (dt <= 0f) return;
+
         // Entity.Frame is the frame-GROUP ordinal (Mod_FrameGroupify). Clamp into range; a server that networks
         // an out-of-table frame just holds the nearest valid group rather than throwing.
         int group = Math.Clamp((int)MathF.Floor(Entity.Frame), 0, _clipsByGroup.Length - 1);
-        if (group == _lastGroup)
-            return; // same group → let the clip keep playing (PlayIfChanged semantics; no restart per frame)
-        _lastGroup = group;
-
-        string clip = _clipsByGroup[group];
-        // Clips live in the default ('') library, so the play name is just the clip name (no "lib/" prefix).
-        if (!string.IsNullOrEmpty(clip) && _player.HasAnimation(clip))
-            _player.Play(clip);
+        if (group != _lastGroup)
+        {
+            _lastGroup = group;
+            StringName clip = _clipsByGroup[group];
+            if (!clip.IsEmpty && _player.HasAnimation(clip))
+                _player.Play(clip);
+        }
+        _player.Advance(dt);
     }
 }

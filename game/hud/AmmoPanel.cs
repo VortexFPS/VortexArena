@@ -221,14 +221,16 @@ public partial class AmmoPanel : HudPanel
             cell.Y = newSize;
         }
 
+        _queuedTexts.Clear();
         if (onlyCurrent)
         {
             DrawAmmoItem(pos, cell, current, true, infinite, current);
+            FlushQueuedTexts();
             return;
         }
 
-        // QC: IL_EACH(default_order_resources, it.instanceOfAmmoResource && !it.m_hidden, …) — iterate the
-        // non-hidden ammo pools in order, filling cells row-major (down a column, then across).
+        // Pass 1: all panel art (current highlights, progress bars, pool icons, bonus-nade art) on HudIconAtlas.
+        // Pass 2: all count texts on LegacyGlyphAtlas (avoids alternating textures between every ammo pool).
         int row = 0, column = 0;
         for (int i = 0; i < Pools.Length; i++)
         {
@@ -252,6 +254,20 @@ public partial class AmmoPanel : HudPanel
                 pos.Y + row * (cell.Y + offset.Y));
             DrawAmmoNades(nadePos, cell);
         }
+
+        FlushQueuedTexts();
+    }
+
+    private readonly System.Collections.Generic.List<(Vector2 Pos, float Width, string Text, Color Color, int FontPx)> _queuedTexts = new(6);
+
+    private void FlushQueuedTexts()
+    {
+        for (int i = 0; i < _queuedTexts.Count; i++)
+        {
+            var t = _queuedTexts[i];
+            DrawTextCentered(t.Pos, t.Width, t.Text, t.Color, t.FontPx);
+        }
+        _queuedTexts.Clear();
     }
 
     /// <summary>
@@ -330,7 +346,7 @@ public partial class AmmoPanel : HudPanel
         {
             var bgRect = new Rect2(pos, size);
             if (!DrawSkinPic("ammo_current_bg", bgRect, new Color(1f, 1f, 1f, LiveFgAlpha)))
-                DrawRect(bgRect, new Color(1f, 1f, 1f, LiveFgAlpha * 0.14f)); // primitive fallback
+                HudIconAtlas.DrawSolidRect(this, bgRect, new Color(1f, 1f, 1f, LiveFgAlpha * 0.14f)); // primitive fallback
         }
 
         // --- optional progressbar (QC hud_panel_ammo_progressbar) ---
@@ -350,21 +366,18 @@ public partial class AmmoPanel : HudPanel
             DrawProgressBar(new Rect2(barPos, barSize), frac, barColor);
         }
 
-        // --- count text (QC hud_panel_ammo_text), tinted 0.6*textBase + 0.4*m_color ---
+        // --- count text (QC hud_panel_ammo_text), tinted 0.6*textBase + 0.4*m_color (deferred to Pass 2) ---
         if (CvarF("text", 1f) != 0f)
         {
             string text = isInfinite ? "∞" : ammo.ToString(System.Globalization.CultureInfo.InvariantCulture);
             Color textColor = Mix(textBase, 0.6f, poolColor, 0.4f);
             textColor.A = alpha;
-            // QC drawstring_aspect: draw as large as possible (height = sz.y = cell height) inside the box,
-            // scaling DOWN only when the text is wider than the box (DRAWSTRING_ASPECT_SCALE), centered.
-            // drawstring_aspect draws at '1 1 0' * sz.y: the CELL height (DrawQ_String's size), not an em size.
             int fontPx = Mathf.Max(8, Mathf.RoundToInt(textRect.Size.Y));
             float textW = MeasureText(text, fontPx);
             if (textW > textRect.Size.X && textW > 0.001f) // shrink to fit width (QC aspect downscale)
                 fontPx = Mathf.Max(8, Mathf.RoundToInt(fontPx * textRect.Size.X / textW));
             float topY = textRect.Position.Y + (textRect.Size.Y - fontPx) * 0.5f;
-            DrawTextCentered(new Vector2(textRect.Position.X, topY), textRect.Size.X, text, textColor, fontPx);
+            _queuedTexts.Add((new Vector2(textRect.Position.X, topY), textRect.Size.X, text, textColor, fontPx));
         }
 
         // --- pool icon (QC drawpic_aspect_skin ammoType.m_icon, square = cell height) ---
@@ -374,7 +387,7 @@ public partial class AmmoPanel : HudPanel
         {
             // Art missing — draw a small tinted box so the pool is never invisible.
             var c = poolColor; c.A = alpha * 0.6f;
-            DrawRect(iconRect, c);
+            HudIconAtlas.DrawSolidRect(this, iconRect, c);
         }
     }
 
@@ -445,19 +458,17 @@ public partial class AmmoPanel : HudPanel
             DrawProgressBar(new Rect2(barPos, barSize), frac, barColor);
         }
 
-        // QC count text: drawn plain white '1 1 1' at panel_fg_alpha (NOT the low-ammo / pool-tint scheme).
+        // QC count text: drawn plain white '1 1 1' at panel_fg_alpha (deferred to Pass 2).
         if (CvarF("text", 1f) != 0f)
         {
             string text = NadeBonusCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
             var textColor = new Color(1f, 1f, 1f, LiveFgAlpha);
-            // drawstring_aspect: height = cell height, shrink to fit width (same as DrawAmmoItem).
-            // drawstring_aspect draws at '1 1 0' * sz.y: the CELL height (DrawQ_String's size), not an em size.
             int fontPx = Mathf.Max(8, Mathf.RoundToInt(textRect.Size.Y));
             float textW = MeasureText(text, fontPx);
             if (textW > textRect.Size.X && textW > 0.001f)
                 fontPx = Mathf.Max(8, Mathf.RoundToInt(fontPx * textRect.Size.X / textW));
             float topY = textRect.Position.Y + (textRect.Size.Y - fontPx) * 0.5f;
-            DrawTextCentered(new Vector2(textRect.Position.X, topY), textRect.Size.X, text, textColor, fontPx);
+            _queuedTexts.Add((new Vector2(textRect.Position.X, topY), textRect.Size.X, text, textColor, fontPx));
         }
 
         // QC icon: drawpic_aspect_skin(nadeIcon, '1 1 1' when typed else nadeColor) at panel_fg_alpha.
@@ -467,7 +478,7 @@ public partial class AmmoPanel : HudPanel
         {
             // Art missing — draw a small tinted box so the bonus-nade cell is never invisible.
             var c = nadeColor; c.A = LiveFgAlpha * 0.6f;
-            DrawRect(iconRect, c);
+            HudIconAtlas.DrawSolidRect(this, iconRect, c);
         }
     }
 

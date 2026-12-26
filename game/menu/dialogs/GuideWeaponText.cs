@@ -3,6 +3,8 @@ using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Input;
+using VortexArena.Engine.Console;
 using VortexArena.Game.Console;
 
 namespace VortexArena.Game.Menu;
@@ -282,11 +284,9 @@ internal static partial class GuideCatalogText
 
     private static string WeaponBindings(Weapon weapon)
     {
-        bool showJoystick = MenuState.Cvars.GetFloat("joy_active") != 0;
         var keys = QcKeyBinder.KeysFor($"weapon_group_{weapon.Impulse}").Concat(QcKeyBinder.KeysFor("weapon_" + weapon.NetName))
-            .Select(BindInput.EngineKeyName)
-            .Where(key => showJoystick || !key.StartsWith("JOY", StringComparison.OrdinalIgnoreCase))
-            .Select(key => "^3" + LocalizedKeyName(key) + "^7")
+            .Where(key => !GamepadKeys.IsPad(key) || BindHints.For == InputDevice.Gamepad)
+            .Select(key => "^3" + (GamepadKeys.IsPad(key) ? BindHints.Label(key) : LocalizedKeyName(BindInput.EngineKeyName(key))) + "^7")
             .ToArray();
         return keys.Length == 0
             ? Localization.Tr("This weapon has not been bound directly.")

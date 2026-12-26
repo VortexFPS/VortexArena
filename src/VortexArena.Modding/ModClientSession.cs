@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using VortexArena.Formats.Vfs;
 
 namespace VortexArena.Modding;
 
@@ -27,6 +28,7 @@ public sealed class ModClientSession : IDisposable
     private readonly Action<string> _log;
     private readonly GatedHost _gate;
     private ModLoadPlan? _loadedPlan;
+    private ModLoadPlan? _packsPlan;    // whose packs are mounted; set before _loadedPlan, while the module starts
     private PendingLoad? _pending;
     private double _now;
 
@@ -46,11 +48,26 @@ public sealed class ModClientSession : IDisposable
     /// <summary>The plan whose module (and packs) the host currently has in use, or null.</summary>
     public ModLoadPlan? LoadedPlan => _loadedPlan;
 
+    /// <summary>
+    /// The files of the mod's own asset packs, or null when no mod is in use or it has no packs. Set before
+    /// the guest's <c>mod_init</c> runs, so the host can already answer asset look-ups from it, and gone when
+    /// the mod stops for any reason.
+    /// </summary>
+    public ModPackScope? MountedPacks { get; private set; }
+
+    /// <summary>
+    /// Cache paths in mount order, for diagnostics. Mount the verified files via <see cref="ModPackScope.MountOverlay"/>.
+    /// </summary>
+    public IReadOnlyList<string> MountedPackPaths { get; private set; } = Array.Empty<string>();
+
+    /// <summary>What a mod's packs may contain. The client's own ceiling; a manifest cannot change it.</summary>
+    public ModPackLimits PackLimits { get; init; } = ModPackLimits.Default;
+
     /// <summary>Where compiled modules are kept between sessions, or null to compile every time.</summary>
     public ModCompileCache? CompileCache { get; init; }
 
     /// <summary>
-    /// True to read, re-hash and compile a verified module on a worker thread, so the thread that calls
+    /// True to check the asset packs and read, re-hash and compile a verified module on a worker thread, so the thread that calls
     /// <see cref="Update"/> (the game's main thread) does not stall for the compiler. The mod then starts
     /// a few calls to <see cref="Update"/> later instead of inside the one that finished the download;
     /// until then <see cref="IsPreparing"/> is true and the offer stays in
@@ -60,7 +77,7 @@ public sealed class ModClientSession : IDisposable
     /// </summary>
     public bool CompileOffThread { get; init; }
 
-    /// <summary>True while a worker thread is compiling the module of the current offer.</summary>
+    /// <summary>True while a worker thread is checking the packs or compiling the module of the current offer.</summary>
     public bool IsPreparing => _pending is not null;
 
     /// <summary>How long the last module took to compile (or to read back from the compile cache), in milliseconds.</summary>
@@ -70,9 +87,21 @@ public sealed class ModClientSession : IDisposable
     /// <summary>How long the last module took to instantiate and start on the calling thread, in milliseconds.</summary>
     public double LastStartMs { get; private set; }
 
-    /// <summary>Raised after a plan's module started (or, for an assets-only mod, was accepted). The host mounts the packs here.</summary>
+    /// <summary>
+    /// Raised when <see cref="MountedPacks"/> has just been set, before any of the mod's code runs. A host
+    /// that also mounts the packs elsewhere does it here. If it throws a <see cref="ModPackException"/>, the
+    /// mod is not started. Not raised for a mod without packs.
+    /// </summary>
+    public event Action<ModLoadPlan>? PacksMounted;
+    /// <summary>Raised once for every <see cref="PacksMounted"/>, also when the mod then failed to start. No mod code runs after it.</summary>
+    public event Action<ModLoadPlan>? PacksUnmounted;
+
+    /// <summary>Before mounting or running any guest code, including the module start function.</summary>
+    public event Action? Starting;
+
+    /// <summary>Raised after a plan's module started (or, for an assets-only mod, was accepted).</summary>
     public event Action<ModLoadPlan>? Loaded;
-    /// <summary>Raised when the loaded plan stops being in use, for any reason. The host unmounts and clears what it drew.</summary>
+    /// <summary>Raised on unload or a failed load attempt. The host clears what it drew.</summary>
     public event Action<ModLoadPlan>? Unloaded;
 
     public void HandleFrame(ReadOnlySpan<byte> frame, double now)
@@ -119,6 +148,14 @@ public sealed class ModClientSession : IDisposable
         }
         return true;
     }
+
+    /// <summary>
+    /// Gives the running mod one of the client's own events (<see cref="WasmModSandbox.DeliverClientEvent"/>);
+    /// call it before <see cref="Frame"/>. Returns false when it was dropped. A mod that faults on one is
+    /// unloaded, and the server told, by the next <see cref="Frame"/>.
+    /// </summary>
+    public bool DeliverClientEvent(int eventId, ReadOnlySpan<byte> payload) =>
+        Offer.State == ModClientState.Active && Sandbox is { } sandbox && sandbox.DeliverClientEvent(eventId, payload);
 
     public void ResolveConsent(ModConsentDecision decision)
     {
@@ -182,61 +219,117 @@ public sealed class ModClientSession : IDisposable
             _pending = null;
             Finish(plan, pending.Work.Result);
         }
-        else if (CompileOffThread && plan.ModulePath is not null)
+        else if (CompileOffThread && (plan.ModulePath is not null || plan.Packs.Count > 0))
         {
             ModCompileCache? compileCache = CompileCache;
-            _pending = new PendingLoad(plan, Task.Run(() => Prepare(plan, compileCache)));
+            ModPackLimits packLimits = PackLimits;
+            _pending = new PendingLoad(plan, Task.Run(() => Prepare(plan, packLimits, compileCache)));
         }
         else
         {
-            Finish(plan, Prepare(plan, CompileCache));
+            Finish(plan, Prepare(plan, PackLimits, CompileCache));
         }
     }
 
     private sealed record PendingLoad(ModLoadPlan Plan, Task<Prepared> Work);
 
-    /// <summary>What the slow half of loading produced: a compiled module, nothing (an assets-only mod), or a reason it failed.</summary>
-    private readonly record struct Prepared(ModCompiledModule? Module, string? Error, bool RemoveCachedFile);
+    /// <summary>
+    /// What the slow half of loading produced: the opened packs and a compiled module, either of which a mod
+    /// may lack, or a reason it failed and the cached files that turned out to be damaged.
+    /// </summary>
+    private sealed record Prepared(ModPackScope? Packs, ModCompiledModule? Module, string? Error = null, params ModArtifact[] Damaged) : IDisposable
+    {
+        public void Dispose()
+        {
+            Module?.Dispose();
+            Packs?.Dispose();
+        }
+    }
 
     /// <summary>
-    /// Reads the plan's module back from the download cache, hashes it again and compiles it. Touches
-    /// nothing but the two caches and its arguments, and never throws, so it can run on any thread.
+    /// Opens and checks the plan's asset packs, then reads its module back from the download cache, hashes it
+    /// again and compiles it. Touches nothing but the two caches and its arguments, and never throws, so it
+    /// can run on any thread.
     /// </summary>
-    private static Prepared Prepare(ModLoadPlan plan, ModCompileCache? compileCache)
+    private static Prepared Prepare(ModLoadPlan plan, ModPackLimits packLimits, ModCompileCache? compileCache)
     {
-        if (plan.ModulePath is null) return default;
+        ModPackScope? packs = null;
+        ModArtifact? damaged = null;
         try
         {
-            if (!TryReadVerified(plan.ModulePath, plan.Manifest.ClientModule!, out byte[] module))
-                return new Prepared(null, "the cached module no longer matches its SHA-256", RemoveCachedFile: true);
-            return new Prepared(WasmModSandbox.Compile(plan.Manifest.ModId, module, plan.Limits, compileCache), null, false);
+            if (plan.Packs.Count > 0)
+                packs = ModPackScope.Open(plan.Packs.Select(p => p.Path).ToArray(), packLimits, (index, stream) =>
+                {
+                    ModArtifact artifact = plan.Packs[index].Artifact;
+                    if (stream.Length == artifact.SizeBytes && Convert.ToHexStringLower(SHA256.HashData(stream)) == artifact.Sha256)
+                        return true;
+                    damaged = artifact;
+                    return false;
+                });
+            if (plan.ModulePath is null) return new Prepared(packs, null);
+            if (TryReadVerified(plan.ModulePath, plan.Manifest.ClientModule!, out byte[] module))
+                return new Prepared(packs, WasmModSandbox.Compile(plan.Manifest.ModId, module, plan.Limits, compileCache));
+            packs?.Dispose();
+            return new Prepared(null, null, "the cached module no longer matches its SHA-256", plan.Manifest.ClientModule!);
+        }
+        catch (ModPackException e)
+        {
+            packs?.Dispose();
+            if (damaged is not null)
+                return new Prepared(null, null, $"asset pack '{damaged.Name}' no longer matches its SHA-256", damaged);
+            return new Prepared(null, null, PackError(plan, e));
         }
         catch (ModLoadException e)
         {
-            return new Prepared(null, e.Message, false);
+            packs?.Dispose();
+            return new Prepared(null, null, e.Message);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            return new Prepared(null, "the module could not be compiled", false);
+            packs?.Dispose();
+            return new Prepared(null, null, "the mod's files could not be prepared");
         }
+    }
+
+    private static string PackError(ModLoadPlan plan, ModPackException e)
+    {
+        string? name = plan.Packs.FirstOrDefault(p => p.Path == e.PackPath).Artifact?.Name;
+        return name is null ? $"asset packs refused: {e.Message}" : $"asset pack '{name}' refused: {e.Message}";
     }
 
     /// <summary>The fast half, on the caller's thread: bind the host, instantiate, run the guest's start-up.</summary>
     private void Finish(ModLoadPlan plan, Prepared prepared)
     {
         string name = plan.Manifest.ModId;
+        // The cache held the right bytes when they were stored; if it does not now, someone else changed
+        // the file. Drop it so the next offer downloads it again.
+        foreach (ModArtifact damaged in prepared.Damaged) Cache.Remove(damaged);
+        if (prepared.Error is { } error)
+        {
+            Fail(ModDeclineReason.LoadFailed, error);
+            return;
+        }
+
+        Starting?.Invoke();
+        if (prepared.Packs is { } packs)
+        {
+            MountedPacks = packs;
+            MountedPackPaths = plan.Packs.Select(p => p.Path).ToArray();
+            _packsPlan = plan;
+            _log($"mod '{name}': {packs.MountedPackCount} asset pack(s) mounted, {packs.EntryCount} files, {packs.TotalUncompressedBytes / 1024} KiB uncompressed");
+            try { PacksMounted?.Invoke(plan); }
+            catch (ModPackException e)
+            {
+                prepared.Module?.Dispose();
+                Fail(ModDeclineReason.LoadFailed, PackError(plan, e));
+                return;
+            }
+        }
+
         WasmModSandbox? sandbox = null;
         if (plan.ModulePath is not null)
         {
-            if (prepared.Module is not { } compiled)
-            {
-                // The cache held the right bytes when they were stored; if it does not now, someone
-                // else changed the file. Drop it so the next offer downloads it again.
-                if (prepared.RemoveCachedFile) Cache.Remove(plan.Manifest.ClientModule!);
-                Fail(ModDeclineReason.LoadFailed, prepared.Error ?? "the module could not be loaded");
-                return;
-            }
-
+            ModCompiledModule compiled = prepared.Module!;
             LastCompileMs = compiled.Milliseconds;
             LastCompileFromCache = compiled.FromCache;
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -266,6 +359,8 @@ public sealed class ModClientSession : IDisposable
 
         void Fail(ModDeclineReason reason, string text)
         {
+            UnmountPacks();
+            Unloaded?.Invoke(plan);
             _log($"mod '{name}' not started: {text}");
             Offer.ReportFailure(reason, text);
         }
@@ -276,7 +371,7 @@ public sealed class ModClientSession : IDisposable
     {
         if (_pending is not { } pending) return;
         _pending = null;
-        pending.Work.ContinueWith(static done => done.Result.Module?.Dispose(), TaskScheduler.Default);
+        pending.Work.ContinueWith(static done => done.Result.Dispose(), TaskScheduler.Default);
     }
 
     private void Unload()
@@ -290,7 +385,19 @@ public sealed class ModClientSession : IDisposable
             sandbox.Shutdown();
             sandbox.Dispose();
         }
+        UnmountPacks();
         if (plan is not null) Unloaded?.Invoke(plan);
+    }
+
+    private void UnmountPacks()
+    {
+        if (_packsPlan is not { } plan) return;
+        ModPackScope? packs = MountedPacks;
+        _packsPlan = null;
+        MountedPacks = null;
+        MountedPackPaths = Array.Empty<string>();
+        try { PacksUnmounted?.Invoke(plan); }
+        finally { packs?.Dispose(); }
     }
 
     /// <summary>
@@ -336,6 +443,33 @@ public sealed class ModClientSession : IDisposable
         public void PlaySound(int assetId, int channel, float volume, float pitch)
         {
             if (Manifest is { } manifest && manifest.HasCapability(ModCapabilities.Sound)) Host.PlaySound(assetId, channel, volume, pitch);
+        }
+
+        public int CreateDynamicTexture(int width, int height) => Host.CreateDynamicTexture(width, height);
+        public bool UpdateDynamicTexture(int id, ReadOnlySpan<byte> pixels) => Host.UpdateDynamicTexture(id, pixels);
+        public void DestroyDynamicTexture(int id) => Host.DestroyDynamicTexture(id);
+        public void BindViewmodelScreenTexture(int id, int slot) => Host.BindViewmodelScreenTexture(id, slot);
+        public void SetInputCapture(int flags) => Host.SetInputCapture(flags);
+        public bool PushAudioPcm(int channel, int rate, ReadOnlySpan<byte> pcm) =>
+            Manifest?.HasCapability(ModCapabilities.Sound) == true && Host.PushAudioPcm(channel, rate, pcm);
+        public void DrawDynamicTex(int id, float x, float y, float w, float h, uint rgba) =>
+            Host.DrawDynamicTex(id, x, y, w, h, rgba);
+        public void DrawSubPic(int id, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint rgba) =>
+            Host.DrawSubPic(id, x, y, w, h, u0, v0, u1, v1, rgba);
+        public void DrawLine(float x0, float y0, float x1, float y1, float thickness, uint rgba) =>
+            Host.DrawLine(x0, y0, x1, y1, thickness, rgba);
+
+        public int ReadModData(string path, Span<byte> destination)
+        {
+            if (_session.MountedPacks is not { } packs) return -1;
+            return packs.TryReadInto(path, destination, out int size) ? size : -1;
+        }
+
+        public int ListModData(string prefix, Span<byte> destination)
+        {
+            if (prefix.Length != 0 && !AssetPaths.IsSafePath(prefix.Replace('\\', '/'))) return -1;
+            if (_session.MountedPacks is not { } packs) return 0;
+            return ModPackScope.CopyListing(packs.ListFiles(prefix), destination);
         }
 
         public void Log(ModLogLevel level, string message) => Host.Log(level, message);

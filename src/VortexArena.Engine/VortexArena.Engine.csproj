@@ -11,4 +11,9 @@
          Assets is Godot-free, so the sim stays headless-testable and server-portable. -->
     <ProjectReference Include="..\VortexArena.Formats\VortexArena.Formats.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="VortexArena.Tests" />
+    <InternalsVisibleTo Include="VortexArena.Server" />
+  </ItemGroup>
+
 </Project>

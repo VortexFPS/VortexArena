@@ -242,7 +242,7 @@ elif kind == "native":
         ("                foreach (float stamp in net.RadarPingTimes(wp.Id))", '''
                 int before = _pingDraws.Count;
                 foreach (float stamp in net.RadarPingTimes(wp.Id))'''),
-        ("            }\n        }\n\n        // ---- maximized clickable", '''
+        ("            }\n        }\n\n        // Draw players over the objectives", '''
                 if (wp.Origin.X == -300 && wp.Origin.Y == 100)
                 {
                     var times = net.RadarPingTimes(wp.Id);
@@ -257,7 +257,7 @@ elif kind == "native":
             }
         }
 
-        // ---- maximized clickable'''),
+        // Draw players over the objectives'''),
     ])
     edit(source / "src/VortexArena.Server/Commands.cs", [
         ("        string? msg = ons.HandleOnsSpawnCommand(p, pos);", '''

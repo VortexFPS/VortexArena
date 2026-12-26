@@ -31,25 +31,74 @@ public static class BspSurfaceBuilder
         if (bsp.Models.Length == 0)
             return;
 
+        AttachPrebuilt(bsp, models, BuildAll(bsp));
+    }
+
+    /// <summary>
+    /// OFF-THREAD-SAFE: build the per-model <see cref="ModelSurface"/> lists from <paramref name="bsp"/>
+    /// (parallelizing large models such as worldspawn <c>*0</c> across CPU cores) so <see cref="AttachPrebuilt"/>
+    /// can bind them in &lt;0.1 ms during <c>GameWorld.Boot</c>.
+    /// </summary>
+    public static List<ModelSurface>[] BuildAll(BspData bsp, int maxDop = -1)
+    {
+        ArgumentNullException.ThrowIfNull(bsp);
+        var result = new List<ModelSurface>[bsp.Models.Length];
         for (int mi = 0; mi < bsp.Models.Length; mi++)
         {
             BspModel m = bsp.Models[mi];
-            var surfaces = new List<ModelSurface>(m.FaceCount);
-            int end = m.FirstFace + m.FaceCount;
-            for (int fi = m.FirstFace; fi < end; fi++)
+            int start = Math.Max(0, m.FirstFace);
+            int end = Math.Min(m.FirstFace + m.FaceCount, bsp.Faces.Length);
+            int count = Math.Max(0, end - start);
+            if (count == 0)
             {
-                if (fi < 0 || fi >= bsp.Faces.Length) continue;
-                if (BuildSurface(bsp, bsp.Faces[fi]) is { } s)
-                    surfaces.Add(s);
+                result[mi] = new List<ModelSurface>(0);
+                continue;
             }
+            if (count >= 256 && maxDop != 1)
+            {
+                var tmp = new ModelSurface?[count];
+                var opts = maxDop > 0
+                    ? new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = maxDop }
+                    : new System.Threading.Tasks.ParallelOptions();
+                System.Threading.Tasks.Parallel.For(0, count, opts, i =>
+                {
+                    tmp[i] = BuildSurface(bsp, bsp.Faces[start + i]);
+                });
+                var surfaces = new List<ModelSurface>(count);
+                for (int i = 0; i < count; i++)
+                    if (tmp[i] is { } s)
+                        surfaces.Add(s);
+                result[mi] = surfaces;
+            }
+            else
+            {
+                var surfaces = new List<ModelSurface>(count);
+                for (int fi = start; fi < end; fi++)
+                    if (BuildSurface(bsp, bsp.Faces[fi]) is { } s)
+                        surfaces.Add(s);
+                result[mi] = surfaces;
+            }
+        }
+        return result;
+    }
 
+    /// <summary>Attach surfaces previously produced by <see cref="BuildAll"/> to <paramref name="models"/>.</summary>
+    public static void AttachPrebuilt(BspData bsp, ModelService models, List<ModelSurface>[] prebuilt)
+    {
+        ArgumentNullException.ThrowIfNull(bsp);
+        ArgumentNullException.ThrowIfNull(models);
+        ArgumentNullException.ThrowIfNull(prebuilt);
+        int len = Math.Min(bsp.Models.Length, prebuilt.Length);
+        for (int mi = 0; mi < len; mi++)
+        {
+            BspModel m = bsp.Models[mi];
             string name = $"*{mi}";
             if (!models.TryGetModel(name, out ModelService.ModelDef def))
             {
                 models.Register(name, m.Mins, m.Maxs, isBrushModel: true);
                 models.TryGetModel(name, out def);
             }
-            def.Surfaces = surfaces;
+            def.Surfaces = prebuilt[mi];
         }
     }
 

@@ -36,6 +36,10 @@ namespace VortexArena.Tests;
 ///   4 players:    0.622 ms/tick, ~59 KB/tick (≈0.126 ms + ~6.8 KB marginal per player-tick;
 ///                 4.5% of the 13.9 ms budget at 72 Hz — CPU headroom for 16+ players, but the
 ///                 ~2.5 MB/s steady allocation rate (gen0 churn) is worth a dotnet-counters pass)
+///
+/// This run is short enough that JIT warm-up dominates it, so do not compare .NET versions with it as is.
+/// Measured 2026-12-22 (Release, 4 players): .NET 10 reads about 1.6x slower than .NET 8 here, but over 15
+/// times as many ticks a ReadyToRun build, which is what we ship, settles at 0.116 ms/tick on both.
 /// </summary>
 [Collection("GlobalState")]
 public class ServerTickPerfBench

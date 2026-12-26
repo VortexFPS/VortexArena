@@ -146,7 +146,7 @@ public partial class RaceTimerPanel : HudPanel
         c.Register("hud_panel_racetimer_dynamichud", "1", save);
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _localClock += delta;
         // Redraw every frame WHILE something is animating (the running lap time ticks at millisecond precision;

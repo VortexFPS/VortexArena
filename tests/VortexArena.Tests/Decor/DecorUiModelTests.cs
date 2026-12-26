@@ -1,3 +1,4 @@
+using System.Threading.Tasks;
 using System.Numerics;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
@@ -132,7 +133,7 @@ public sealed class DecorUiModelTests
         return doc;
     }
 
-    private static (VmapDocument Doc, VmapEditSession Session, InterpretedMap Map, DecorThemeCatalog Catalog, DecorThemePack Cathedral)
+    internal static (VmapDocument Doc, VmapEditSession Session, InterpretedMap Map, DecorThemeCatalog Catalog, DecorThemePack Cathedral)
         CreateSolvedFixture()
     {
         VmapDocument doc = BuildTwoRoomArena();
@@ -141,6 +142,7 @@ public sealed class DecorUiModelTests
         Assert.True(catalog.TryGetById("cathedral", out DecorThemePack cathedral));
 
         Assert.True(session.Apply(DecorWorkspaceModel.BuildSelectThemeOp(doc, cathedral.Id, cathedral.DefaultVariant?.Id, cathedral)));
+        Assert.True(session.LastTransitionWasDecorOnly);
         Assert.True(session.Apply(DecorWorkspaceModel.BuildSetDialsOp(doc, detail: 0.9f, wear: 0.45f, clutter: 0.8f, greenery: 0.65f)));
 
         InterpretedMap map = MapInterpreter.Interpret(doc);
@@ -149,23 +151,20 @@ public sealed class DecorUiModelTests
     }
 
     // =============================================================================================
-    //  1. Four-Step Transitions & Workspace State
+    //  1. Page Transitions & Workspace State
     // =============================================================================================
 
     [Fact]
-    public void FourStepTransitions_NavigateCleanlyAndResetRefineBrush()
+    public void Pages_StartAtStyle_AndDetectionIsOnlyVisitedOnRequest()
     {
         var state = new DecorWorkspaceState();
-        Assert.Equal(DecorateStep.Understand, state.ActiveStep);
-        Assert.False(state.PreviousStep());
-
-        Assert.True(state.NextStep());
         Assert.Equal(DecorateStep.Style, state.ActiveStep);
+        Assert.False(state.PreviousStep());
 
         Assert.True(state.NextStep());
         Assert.Equal(DecorateStep.Refine, state.ActiveStep);
 
-        // Engage mask paint brush in Step 3, then leave Step 3 -> brush clears automatically.
+        // A brush does not stay on when its page closes.
         state.SetMaskBrush(DecorMaskBrushKind.Moss, radius: 96f, strength: 0.8f);
         Assert.Equal(DecorMaskBrushKind.Moss, state.ActiveMaskBrush);
         Assert.Equal(96f, state.MaskBrushRadius);
@@ -176,15 +175,17 @@ public sealed class DecorUiModelTests
         Assert.Equal(DecorMaskBrushKind.None, state.ActiveMaskBrush);
         Assert.False(state.NextStep());
 
-        // Token parsing works with digits and step names.
-        Assert.True(state.TrySetStepFromToken("1"));
-        Assert.Equal(DecorateStep.Understand, state.ActiveStep);
-        Assert.True(state.TrySetStepFromToken("style"));
-        Assert.Equal(DecorateStep.Style, state.ActiveStep);
-        Assert.True(state.TrySetStepFromToken("REFINE"));
-        Assert.Equal(DecorateStep.Refine, state.ActiveStep);
-        Assert.True(state.TrySetStepFromToken("4"));
-        Assert.Equal(DecorateStep.Finish, state.ActiveStep);
+        foreach (var (token, step) in new[]
+        {
+            ("1", DecorateStep.Style), ("2", DecorateStep.Refine), ("3", DecorateStep.Finish),
+            ("style", DecorateStep.Style), ("edit", DecorateStep.Refine), ("REFINE", DecorateStep.Refine),
+            ("finish", DecorateStep.Finish), ("understand", DecorateStep.Understand),
+        })
+        {
+            Assert.True(state.TrySetStepFromToken(token), token);
+            Assert.Equal(step, state.ActiveStep);
+        }
+        Assert.False(state.TrySetStepFromToken("4"));
         Assert.False(state.TrySetStepFromToken("unknown_step"));
 
         // Compare mode precedence: HoldOriginal > SplitWipe > Decorated
@@ -205,13 +206,13 @@ public sealed class DecorUiModelTests
     // =============================================================================================
 
     [Fact]
-    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll18ShippedThemes()
+    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll41ShippedThemes()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
 
         IReadOnlyList<DecorThemePack> all = DecorWorkspaceModel.FilterThemes(catalog);
-        Assert.Equal(18, all.Count);
+        Assert.Equal(41, all.Count);
 
         // Plain-word search
         IReadOnlyList<DecorThemePack> gothicMatches = DecorWorkspaceModel.FilterThemes(catalog, search: "gothic");
@@ -386,7 +387,7 @@ public sealed class DecorUiModelTests
         Assert.False(string.IsNullOrWhiteSpace(exp.AnchorSummary));
         Assert.Contains(exp.RoomName, exp.AnchorSummary);
         Assert.False(string.IsNullOrWhiteSpace(exp.DialSummary));
-        Assert.Contains("collision", exp.FairnessStatement, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("render-only", exp.FairnessStatement, StringComparison.OrdinalIgnoreCase);
         Assert.NotEmpty(exp.CompatibleSwapIds);
         Assert.Equal(1, exp.ScopeThisOneCount);
         Assert.True(exp.ScopeLikeItHereCount >= 1);
@@ -422,9 +423,9 @@ public sealed class DecorUiModelTests
     {
         (VmapDocument doc, VmapEditSession session, InterpretedMap map, DecorThemeCatalog catalog, DecorThemePack cathedral) = CreateSolvedFixture();
         DecorSolution initial = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog);
-        DecorSolvedPiece target = FindMultiRoomRulePiece(initial);
+        DecorSolvedPiece target = FindMultiRoomRulePiece(initial, swappable: true);
 
-        IReadOnlyList<string> compatible = DecorWorkspaceModel.GetCompatibleSwapIds(target.LayerKind, target.ProfileOrModuleId);
+        IReadOnlyList<string> compatible = DecorWorkspaceModel.GetCompatibleSwapIds(target.LayerKind, target.ProfileOrModuleId, target.TargetClass);
         string altId = compatible.First(id => !string.Equals(id, target.ProfileOrModuleId, StringComparison.OrdinalIgnoreCase));
 
         // 1. Scope: ThisOne
@@ -455,6 +456,62 @@ public sealed class DecorUiModelTests
         Assert.Equal(allPeers.Count, solAll.Pieces.Count(p => p.IsUserSwapped && p.ProfileOrModuleId == altId));
         Assert.True(session.Undo());
         Assert.Empty(doc.Decor.Recipe.PieceOverrides);
+    }
+
+    /// <summary>Both rooms keep the frame of the doorway between them, and no kind on offer stands in the opening.</summary>
+    [Fact]
+    public void SwappingDoorFramesKeepsBothSidesAndTheOpeningFree()
+    {
+        var (doc, _, map, catalog, cathedral) = CreateSolvedFixture();
+        var initial = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog);
+        var frames = initial.Pieces.Where(p => p.TargetClass == DecorTargetClass.Doorway).ToArray();
+        Assert.True(frames.Select(p => p.RoomId).Distinct().Count() > 1);
+        var kinds = DecorWorkspaceModel.GetCompatibleSwapIds(DecorKitRuleKind.Module, "pointed_arch", DecorTargetClass.Doorway);
+        Assert.Equal(["flat_lintel", "industrial_frame", "pointed_arch", "round_arch", "tech_bulkhead_frame"], kinds);
+
+        // "bio_rib" is a column. A map saved with it keeps the frame of its style.
+        foreach (string kind in kinds.Append("bio_rib"))
+        {
+            var recipe = doc.Decor.Recipe.Clone();
+            Assert.True(DecorWorkspaceModel.BuildSwapPieceOp(doc, initial, frames[0].PieceId, kind, DecorRefineScope.All).Apply(doc));
+            var now = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog).Pieces.Where(p => p.TargetClass == DecorTargetClass.Doorway).ToArray();
+            Assert.Equal(frames.Select(p => p.PieceId), now.Select(p => p.PieceId));
+            Assert.All(now, p => Assert.Equal(kind == "bio_rib" ? "pointed_arch" : kind, p.ProfileOrModuleId));
+            var door = Assert.Single(map.Features, f => f.Kind == InterpretedFeatureKind.Doorway && frames[0].AnchorKey.Contains($":{f.Id}:"));
+            foreach (var v in now.SelectMany(p => p.Mesh.Vertices))
+                Assert.False(MathF.Abs(Vector3.Dot(v - door.Center, door.TangentRight)) < door.Width / 2 - .1f && v.Z > door.ClearMin.Z + .1f && v.Z < door.ClearMax.Z - .1f);
+            doc.Decor.Recipe.CopyFrom(recipe);
+        }
+    }
+
+    [Fact]
+    public void FixedShapePortalArch_OffersNoFrameSwapOptions()
+    {
+        var portalArch = new DecorSolvedPiece
+        {
+            PieceId = "room:1:wallrun:4:portal:pointed_arch:0",
+            AnchorKey = "room:1:wallrun:4:portal:module:0",
+            RoomId = 1,
+            LayerKind = DecorKitRuleKind.Module,
+            TargetClass = DecorTargetClass.Doorway,
+            ProfileOrModuleId = "pointed_arch",
+        };
+        var regularDoor = new DecorSolvedPiece
+        {
+            PieceId = "room:1:doorway:2:pointed_arch",
+            AnchorKey = "room:1:doorway:2:module",
+            RoomId = 1,
+            LayerKind = DecorKitRuleKind.Module,
+            TargetClass = DecorTargetClass.Doorway,
+            ProfileOrModuleId = "pointed_arch",
+        };
+
+        Assert.True(DecorWorkspaceModel.IsFixedShapePortalArch(portalArch));
+        Assert.Empty(DecorWorkspaceModel.GetCompatibleSwapIds(portalArch));
+        Assert.Empty(DecorWorkspaceModel.BuildPieceExplanation(portalArch, theme: null, map: null).CompatibleSwapIds);
+
+        Assert.False(DecorWorkspaceModel.IsFixedShapePortalArch(regularDoor));
+        Assert.True(DecorWorkspaceModel.GetCompatibleSwapIds(regularDoor).Count > 1);
     }
 
     [Fact]
@@ -501,6 +558,8 @@ public sealed class DecorUiModelTests
         FreezeDecorPieceOp freezeOp = DecorWorkspaceModel.BuildMakeItMineOp(doc, piece);
         Assert.True(session.Apply(freezeOp));
         Assert.True(doc.Brushes.Count > brushesBefore);
+        // It made real brushes, so the editor must still rebuild the map for it.
+        Assert.False(session.LastTransitionWasDecorOnly);
         Assert.NotEmpty(freezeOp.CreatedBrushIds);
 
         // Piece is suppressed from subsequent solves so it never duplicates.
@@ -525,7 +584,7 @@ public sealed class DecorUiModelTests
         InterpretedRoom room1 = map.Rooms[0];
         InterpretedRoom room2 = map.Rooms[1];
 
-        DecorSolution baseSol = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog);
+        DecorSolution baseSol = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog, keepEditable: true);
         DecorRoomCardModel cardInitial = DecorWorkspaceModel.BuildRoomCardModel(doc, room1, baseSol);
         Assert.False(cardInitial.HasAnyOverride);
         Assert.False(cardInitial.DetailOverridden);
@@ -544,7 +603,7 @@ public sealed class DecorUiModelTests
 
         // Toggle Sweep layer hidden in Room 1 ONLY and run incremental SolveRoom
         Assert.True(session.Apply(DecorWorkspaceModel.BuildToggleRoomLayerVisibilityOp(doc, room1.Id, DecorKitRuleKind.Sweep, visible: false)));
-        DecorSolution hiddenSweepSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution hiddenSweepSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.Equal(0, hiddenSweepSol.Pieces.Count(p => p.RoomId == room1.Id && p.LayerKind == DecorKitRuleKind.Sweep));
         Assert.True(hiddenSweepSol.Pieces.Any(p => p.RoomId == room2.Id && p.LayerKind == DecorKitRuleKind.Sweep),
             "Hiding Sweeps in Room 1 must not hide Sweeps in Room 2.");
@@ -599,7 +658,7 @@ public sealed class DecorUiModelTests
     {
         (VmapDocument doc, VmapEditSession session, InterpretedMap map, DecorThemeCatalog catalog, DecorThemePack cathedral) = CreateSolvedFixture();
         InterpretedRoom room1 = map.Rooms[0];
-        DecorSolution baseSol = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog);
+        DecorSolution baseSol = DecorSolver.Solve(doc, map, cathedral, themeCatalog: catalog, keepEditable: true);
 
         // Pick a real solved surface run in Room 1 and a real piece in Room 1.
         DecorSolvedSurface? targetSurf = baseSol.Surfaces.FirstOrDefault(s => s.RoomId == room1.Id && s.BlendMaskRgba is { Length: > 0 });
@@ -612,7 +671,7 @@ public sealed class DecorUiModelTests
             doc, DecorMaskBrushKind.Wear, surfCenter, radius: 128f, strength: 0.9f, roomId: room1.Id)));
         Assert.Single(doc.Decor.Recipe.PaintedMasks);
         Assert.Equal("wear", doc.Decor.Recipe.PaintedMasks[0].Channel);
-        DecorSolution wearSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution wearSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.NotEqual(baseSol.SolutionFingerprint, wearSol.SolutionFingerprint);
 
         // 2. Paint Moss
@@ -633,18 +692,18 @@ public sealed class DecorUiModelTests
         Assert.True(session.Apply(DecorWorkspaceModel.BuildPaintDecorMaskOp(
             doc, DecorMaskBrushKind.NoDecoration, victimCenter, radius: 128f, strength: 1.0f, roomId: room1.Id)));
         Assert.Equal("no_decoration", doc.Decor.Recipe.PaintedMasks[^1].Channel);
-        DecorSolution noDecorSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution noDecorSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.Null(DecorWorkspaceModel.FindPieceById(noDecorSol, victim.PieceId));
 
         // 5. Paint Erase right over the NoDecoration stamp -> stamp removed, piece comes back!
         Assert.True(session.Apply(DecorWorkspaceModel.BuildPaintDecorMaskOp(
             doc, DecorMaskBrushKind.Erase, victimCenter, radius: 128f, strength: 1.0f, roomId: room1.Id)));
-        DecorSolution erasedSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution erasedSol = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.NotNull(DecorWorkspaceModel.FindPieceById(erasedSol, victim.PieceId));
 
         // Undo Erase -> piece suppressed again!
         Assert.True(session.Undo());
-        DecorSolution afterUndoErase = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog);
+        DecorSolution afterUndoErase = DecorSolver.SolveRoom(doc, map, room1.Id, cathedral, existing: baseSol, themeCatalog: catalog, keepEditable: true);
         Assert.Null(DecorWorkspaceModel.FindPieceById(afterUndoErase, victim.PieceId));
 
         // Clear all painted masks in 1 undoable step, then undo!
@@ -732,7 +791,8 @@ public sealed class DecorUiModelTests
         string[] panelFiles =
         {
             Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorStylePanel.cs"),
-            Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorRefinePanel.cs"),
+            Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorRoomPanel.cs"),
+            Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorEditPanel.cs"),
             Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorFinishPanel.cs"),
             Path.Combine(TestPaths.RepoRoot, "game", "decor", "EditorDecorateWorkspace.cs"),
         };
@@ -761,14 +821,145 @@ public sealed class DecorUiModelTests
         Assert.True(float.IsFinite(c.Z) && c.Z is >= 0f and <= 1f, $"Invalid B: {c.Z}");
     }
 
-    private static DecorSolvedPiece FindMultiRoomRulePiece(DecorSolution sol)
+    private static DecorSolvedPiece FindMultiRoomRulePiece(DecorSolution sol, bool swappable = false)
     {
         var byRule = sol.Pieces
             .Where(static p => !string.IsNullOrWhiteSpace(p.RuleId))
+            .Where(p => !swappable || DecorWorkspaceModel.GetCompatibleSwapIds(p.LayerKind, p.ProfileOrModuleId, p.TargetClass).Count > 1)
             .GroupBy(static p => p.RuleId, StringComparer.OrdinalIgnoreCase)
             .FirstOrDefault(g => g.Select(static p => p.RoomId).Distinct().Count() >= 2);
 
         Assert.NotNull(byRule);
         return byRule!.OrderBy(static p => p.RoomId).ThenBy(static p => p.PieceId, StringComparer.Ordinal).First();
+    }
+
+    [Fact]
+    public void StyleGeneratorsAreRepeatableUndoableAndPreserveHandEdits()
+    {
+        var (doc, session, _, _, theme) = CreateSolvedFixture();
+        doc.Decor.Recipe.KeepCustomTextures = true;
+        var original = doc.Decor.Recipe.Clone();
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, true)));
+        var aged = doc.Decor.Recipe.Clone();
+        Assert.True(aged.KeepCustomTextures);
+        Assert.Equal(-451, aged.Seed);
+        Assert.True(aged.Greenery > 0.7f && aged.Wear > 0.6f);
+        Assert.Contains(theme.Variants, v => v.Id == aged.VariantId);
+        Assert.True(session.Undo());
+        Assert.Equal(original.Seed, doc.Decor.Recipe.Seed);
+        Assert.Equal(original.Wear, doc.Decor.Recipe.Wear);
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, false)));
+        Assert.True(doc.Decor.Recipe.Greenery < 0.15f && doc.Decor.Recipe.Wear < 0.33f);
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, true)));
+        var r = doc.Decor.Recipe;
+        Assert.Equal((aged.VariantId, aged.Greenery, aged.Detail, aged.Clutter, aged.Wear, aged.LightWarmth, aged.Brightness),
+            (r.VariantId, r.Greenery, r.Detail, r.Clutter, r.Wear, r.LightWarmth, r.Brightness));
+    }
+
+    [Fact]
+    public async Task PreviewQueueCoalescesEditsAndNeverReadsTheMutableDocument()
+    {
+        var (doc, _, map, catalog, theme) = CreateSolvedFixture();
+        var queue = new DecorPreviewQueue(doc, map);
+        var settings = new DecorFairnessSettings();
+        foreach (int seed in new[] { 1, 2, 3 })
+        {
+            doc.Decor.Recipe.Seed = seed;
+            queue.Submit(doc.Decor.Recipe, theme, catalog, settings);
+        }
+        var expected = DecorSolver.Solve(doc, map, theme, themeCatalog: catalog, fairnessSettings: settings);
+        doc.Decor.Recipe.Seed = 4;
+        doc.Brushes.Clear();
+        DecorPreviewQueue.Result? result;
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while ((result = queue.TryTake()) == null) await Task.Delay(5, timeout.Token);
+        Assert.Null(result.Error);
+        Assert.Equal(expected.SolutionFingerprint, result.Solution!.SolutionFingerprint);
+        Assert.False(queue.Pending);
+    }
+
+    private static async Task<DecorPreviewQueue.Result> Finished(DecorPreviewQueue queue)
+    {
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
+        DecorPreviewQueue.Result? result;
+        while ((result = queue.TryTake()) == null) await Task.Delay(5, timeout.Token);
+        return result;
+    }
+
+    [Fact]
+    public async Task BackgroundInterpretationMatchesADirectOneAndIgnoresLaterEdits()
+    {
+        var (doc, _, _, catalog, theme) = CreateSolvedFixture();
+        var direct = MapInterpreter.Interpret(doc);
+        var settings = new DecorFairnessSettings();
+        var expected = DecorSolver.Solve(doc, direct, theme, themeCatalog: catalog, fairnessSettings: settings);
+        var recipe = doc.Decor.Recipe.Clone();
+
+        var job = new DecorInterpretJob(doc);
+        doc.Brushes.Clear();
+        doc.Entities.Clear();
+        var read = job.Take();
+
+        Assert.Null(read.Error);
+        Assert.NotEmpty(read.Map.Surfaces);
+        Assert.Equal(direct.ComputeFingerprint(), read.Fingerprint);
+
+        // The queue solves against the copy the job made, not the emptied document.
+        var queue = new DecorPreviewQueue(read);
+        queue.Submit(recipe, theme, catalog, settings);
+        var result = await Finished(queue);
+        Assert.Null(result.Error);
+        Assert.Equal(expected.SolutionFingerprint, result.Solution!.SolutionFingerprint);
+    }
+
+    [Fact]
+    public async Task PreviewQueuePreparesOnlyTheRequestThatWillBeShown()
+    {
+        var (doc, _, map, catalog, theme) = CreateSolvedFixture();
+        var queue = new DecorPreviewQueue(doc, map);
+        var settings = new DecorFairnessSettings();
+        using var started = new System.Threading.ManualResetEventSlim();
+        using var release = new System.Threading.ManualResetEventSlim();
+        int caller = Environment.CurrentManagedThreadId, worker = caller, skipped = 0;
+
+        queue.Submit(doc.Decor.Recipe, theme, catalog, settings, prepare: (_, _) =>
+        {
+            started.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return "outdated";
+        });
+        Assert.True(started.Wait(TimeSpan.FromSeconds(30)));
+        Assert.Equal("Building materials", queue.Stage);
+        queue.Submit(doc.Decor.Recipe, theme, catalog, settings, prepare: (_, _) => { skipped++; return null; });
+        queue.Submit(doc.Decor.Recipe, theme, catalog, settings, prepare: (copy, solution) =>
+        {
+            worker = Environment.CurrentManagedThreadId;
+            Assert.NotSame(doc, copy);
+            Assert.Equal(doc.Brushes.Count, copy.Brushes.Count);
+            return solution;
+        });
+        Assert.Equal("Waiting for previous edit", queue.Stage);
+        release.Set();
+
+        var result = await Finished(queue);
+        Assert.Null(queue.Stage);
+        Assert.Null(result.PrepareError);
+        Assert.Same(result.Solution, result.Prepared);
+        Assert.NotEqual(caller, worker);
+        Assert.Equal(0, skipped);
+    }
+
+    [Fact]
+    public async Task PreviewQueueKeepsTheSolutionWhenPreparationFails()
+    {
+        var (doc, _, map, catalog, theme) = CreateSolvedFixture();
+        var queue = new DecorPreviewQueue(doc, map);
+        queue.Submit(doc.Decor.Recipe, theme, catalog, new DecorFairnessSettings(),
+            prepare: (_, _) => throw new InvalidOperationException("no"));
+        var result = await Finished(queue);
+        Assert.NotNull(result.Solution);
+        Assert.Null(result.Error);
+        Assert.Null(result.Prepared);
+        Assert.IsType<InvalidOperationException>(result.PrepareError);
     }
 }

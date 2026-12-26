@@ -11,7 +11,7 @@ If you are looking for something to work on or want to discuss a larger change f
 You only need two tools installed manually before `./vx` can handle the rest:
 
 - **Git**
-- **[.NET 8.0 SDK or newer](https://dotnet.microsoft.com/download)** (`global.json` pins `8.0.0` with `rollForward: latestMajor`, so .NET 8, 9, and 10 SDKs all work)
+- **[.NET 10.0 SDK or newer](https://dotnet.microsoft.com/download)** (`global.json` pins `10.0.100` with `rollForward: latestMajor`, so any .NET 10 or newer SDK works)
 
 Python 3, `curl`, and `unzip` are also used by several tooling scripts. `./vx doctor` detects what is missing and prints the exact install command for your system's package manager (or `./vx setup --install-deps` can install them after showing you the command and asking for confirmation).
 
@@ -79,11 +79,11 @@ Understanding a few core invariants up front prevents the most common PR review 
 
 ### Keep `src/` Libraries Godot-Free
 
-Gameplay, physics, collision, netcode, file formats, procedural decoration, modding, and legacy compatibility live under `src/` as plain .NET 8 class libraries. **`VortexArena.Common` and its sibling libraries must never reference Godot.** All Godot nodes, materials, audio playback, menus, HUD, and editor UI live under `game/`.
+Gameplay, physics, collision, netcode, file formats, procedural decoration, modding, and legacy compatibility live under `src/` as plain .NET 10 class libraries. **`VortexArena.Common` and its sibling libraries must never reference Godot.** All Godot nodes, materials, audio playback, menus, HUD, and editor UI live under `game/`.
 
-### Target .NET 8 and C# 12
+### Target .NET 10 and C# 13
 
-`Directory.Build.props` pins `<LangVersion>12.0</LangVersion>` to match `global.json`'s `8.0.0` floor. Do not use C# 13+ language features—CI includes an `oldest-sdk` job that builds on .NET 8 to ensure contributors on Linux distros shipping SDK 8 can always compile from source.
+`Directory.Build.props` pins `<LangVersion>13.0</LangVersion>`. Do not use C# 14 language features. `global.json`'s floor is `10.0.100`, the first .NET 10 SDK feature band, because that is what Linux distros package; CI includes an `oldest-sdk` job that builds on exactly that SDK so they can always compile from source.
 
 ### Keep Globalization Invariant
 

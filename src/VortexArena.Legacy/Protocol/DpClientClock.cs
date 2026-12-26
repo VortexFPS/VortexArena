@@ -42,6 +42,8 @@ public sealed class DpClientClock
     public double TimeScale { get; set; } = 1;
     /// <summary>cl.movevars_ticrate, or 0 if unknown (mode 7 aims one tick behind the newest stamp).</summary>
     public double TicRate { get; set; }
+    /// <summary>cl_lerpexcess: how far past 1.0 interpolation may extrapolate (cl_main.c CL_LerpPoint).</summary>
+    public float LerpExcess { get; set; }
 
     /// <summary>cls.demoplayback: the clock runs free between the recording's time stamps and is only
     /// pulled forward over a gap. <see cref="TimeDemo"/> (cls.timedemo): the clock IS the newest stamp.</summary>
@@ -140,6 +142,27 @@ public sealed class DpClientClock
                 break;
             }
         }
+    }
+
+    /// <summary>
+    /// CL_LerpPoint (cl_main.c:763-779): fraction between <see cref="ServerPrevTime"/> and
+    /// <see cref="ServerTime"/> at which interpolated client state is evaluated for the current frame.
+    /// </summary>
+    public float LerpPoint()
+    {
+        if (BoundMode == 1)
+            Time = Bound(ServerPrevTime, Time, ServerTime);
+
+        // LadyHavoc: lerp in listen games as the server is being capped below the client (usually)
+        if (ServerTime <= ServerPrevTime)
+        {
+            Time = ServerTime;
+            return 1f;
+        }
+
+        double excess = float.IsFinite(LerpExcess) ? Math.Max(0.0, LerpExcess) : 0.0;
+        double f = (Time - ServerPrevTime) / (ServerTime - ServerPrevTime);
+        return (float)Bound(0.0, f, 1.0 + excess);
     }
 
     // mathlib.h bound(): min is tested first, which is what decides a reversed interval.

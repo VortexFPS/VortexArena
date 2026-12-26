@@ -426,11 +426,21 @@ public sealed class VmapBlockChunk
 
     private readonly BlockCell[] _cells = new BlockCell[CellCount];
 
-    public VmapBlockChunk(ChunkCoord coord)
-        => Coord = coord;
+    public VmapBlockChunk(ChunkCoord coord, uint incarnation = 1)
+    {
+        Coord = coord;
+        Incarnation = incarnation;
+    }
 
     /// <summary>Chunk grid coordinate.</summary>
     public ChunkCoord Coord { get; }
+
+    /// <summary>Unique per-layer incarnation assigned when this chunk was created (distinguishes a chunk that
+    /// was emptied/pruned and later recreated at the same coordinate from an earlier chunk with version 1).</summary>
+    public uint Incarnation { get; }
+
+    /// <summary>Combined monotonic identity + mutation stamp for incremental collision synchronization.</summary>
+    public ulong ChunkStamp => ((ulong)Incarnation << 32) | ChunkVersion;
 
     /// <summary>Number of non-empty cells currently stored in this chunk.</summary>
     public int NonEmptyCount { get; private set; }
@@ -501,7 +511,7 @@ public sealed class VmapBlockChunk
     /// <summary>Deep copy of this chunk's cells and counters.</summary>
     public VmapBlockChunk Clone()
     {
-        var copy = new VmapBlockChunk(Coord)
+        var copy = new VmapBlockChunk(Coord, Incarnation)
         {
             NonEmptyCount = NonEmptyCount,
             ChunkVersion = ChunkVersion,
@@ -684,7 +694,8 @@ public sealed class VmapBlockLayer
         {
             if (cell.IsEmpty)
                 return false;
-            chunk = new VmapBlockChunk(cc);
+            chunk = new VmapBlockChunk(cc, _nextChunkIncarnation++);
+            if (_nextChunkIncarnation == 0) _nextChunkIncarnation = 1;
             _chunks[cc] = chunk;
         }
 
@@ -1058,6 +1069,8 @@ public sealed class VmapBlockLayer
         return new BlockCoord(0, 0, dir.Z >= 0f ? -1 : 1);
     }
 
+    private uint _nextChunkIncarnation = 1;
+
     /// <summary>Deep copy of the block layer (chunks, palette, block size, and version).</summary>
     public VmapBlockLayer Clone()
     {
@@ -1066,6 +1079,7 @@ public sealed class VmapBlockLayer
             BlockSize = BlockSize,
             TotalBlockCount = TotalBlockCount,
             BlockVersion = BlockVersion,
+            _nextChunkIncarnation = _nextChunkIncarnation,
         };
         copy._palette.Clear();
         copy._palette.AddRange(_palette);

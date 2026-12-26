@@ -30,7 +30,7 @@ menu-dialogs unit (this unit owns the two tab containers and the embedded list w
 ### VM lifecycle (`menu/menu.qc:m_init 61, m_draw 753, m_toggle 981, m_display 954, m_hide 969, m_goto 1056`)
 - **Entry:** engine calls `m_init` once, `m_draw(width,height)` every frame while the menu is up.
 - `m_draw`: first call finishes init (fonts, skin, `MainWindow` build), fades `menuAlpha` in at 5/s
-  (out 2/s on hide; intro logo `menuLogoAlpha` 2/s), exports `_menu_alpha` for engine dimming, plays
+  (out 5/s on hide; intro logo `menuLogoAlpha` from -0.8 at 2/s, the menu fading in once it reaches 2), exports `_menu_alpha` for engine dimming, plays
   menu music once per reload via `cd loop $menu_cdtrack` (suppressed by
   `menu_no_music_nor_welcome`), and on disconnect (debounced `MIN_DISCONNECTION_TIME` = 1 s)
   reopens the menu and runs `menu_cmd directmenu Welcome RESET`.

@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
-using System.Security.Cryptography;
 using System.Text;
+using VortexArena.Formats;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Decor;
@@ -42,6 +42,8 @@ public enum InterpretedFeatureKind
     CeilingVault = 7,
     Cover = 8,
     LightFixture = 9,
+    Passage = 10,
+    BlockedOpening = 11,
 }
 
 /// <summary>Gameplay entity category tracked for clearance protection and traffic wear (backlog D9 / D2 / D14).</summary>
@@ -57,7 +59,7 @@ public enum GameplayEntityKind
     Other = 7,
 }
 
-/// <summary>Discrete integer coordinate on the 16-unit playable-air voxel grid.</summary>
+/// <summary>Discrete integer coordinate on the adaptive playable-air voxel grid.</summary>
 public readonly record struct VoxelCoord(int X, int Y, int Z) : IComparable<VoxelCoord>
 {
     public int CompareTo(VoxelCoord other)
@@ -82,7 +84,7 @@ public readonly record struct PlayableAirCell(
     bool InLiquid);
 
 /// <summary>
-/// Sparse 16-unit playable-air voxel flood produced by <see cref="MapInterpreter"/>.
+/// Sparse adaptive playable-air voxel flood produced by <see cref="MapInterpreter"/>.
 /// Shared by D9 room segmentation, D2 spatial fields, and D14 fairness clearance checks.
 /// </summary>
 public sealed class PlayableAirVoxelGrid
@@ -229,8 +231,16 @@ public sealed class InterpretedSurfaceRun
     public Vector3 HeadEnd { get; init; }
 
     public string DominantMaterial { get; init; } = string.Empty;
+    /// <summary>Rock or soil on a surface nobody built, else <see cref="DecorMaterialSet.None"/>. See <see cref="DecorGround.Survey"/>.</summary>
+    internal DecorMaterialSet Ground { get; set; }
+    /// <summary>A cliff, a dune or a bank. It takes no paving, panels, mouldings or fittings.</summary>
+    internal bool IsNatural => Ground != DecorMaterialSet.None;
     public IReadOnlyList<int> SourceBrushIds { get; init; } = Array.Empty<int>();
     public IReadOnlyList<(int BrushId, int FaceIndex)> SourceFaces { get; init; } = Array.Empty<(int, int)>();
+    // Exact convex polygons for strip clipping. Source face (0, patchId) denotes a curved patch,
+    // negative brush ids refer to synthetic block geometry.
+    public IReadOnlyList<Vector3[]> Polygons { get; init; } = Array.Empty<Vector3[]>();
+    public bool IsPatch => SourceFaces.Count == 1 && SourceFaces[0].BrushId == 0;
     public bool FromBlockLayer { get; init; }
     public bool Ignored { get; set; }
 
@@ -268,7 +278,7 @@ public sealed class InterpretedFeature
     public float Width { get; init; }
     public float Height { get; init; }
     public float Depth { get; init; }
-    public float Confidence { get; init; } = 1f;
+    public float Confidence { get; set; } = 1f;
 
     /// <summary>Number of steps for <see cref="InterpretedFeatureKind.Stairs"/>.</summary>
     public int StepCount { get; init; }
@@ -342,6 +352,9 @@ public sealed class InterpretedMap
     public IReadOnlyList<MapInterpretationQuestion> Questions { get; init; } = Array.Empty<MapInterpretationQuestion>();
     public IReadOnlyList<BlockSemanticRegion> BlockRegions { get; init; } = Array.Empty<BlockSemanticRegion>();
 
+    /// <summary>Where the warpzones of the map lead.</summary>
+    public IReadOnlyList<DecorPassage> Passages { get; init; } = Array.Empty<DecorPassage>();
+
     /// <summary>True when playable air was seeded from actual player spawn points; false when fallback seeding ran.</summary>
     public bool UsedSpawnSeeds { get; init; }
 
@@ -385,7 +398,7 @@ public sealed class InterpretedMap
     /// </summary>
     public string ComputeFingerprint()
     {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
 
         void WriteInt(int v)
         {
@@ -467,6 +480,12 @@ public sealed class InterpretedMap
             WriteVec3(f.BoundsMax);
             WriteVec3(f.ClearMin);
             WriteVec3(f.ClearMax);
+            WriteVec3(f.TangentRight);
+            WriteVec3(f.FacingNormal);
+            WriteFloat(f.Width);
+            WriteFloat(f.Depth);
+            WriteFloat(f.Height);
+            WriteFloat(f.Confidence);
             WriteInt(f.StepCount);
             WriteInt(f.Ignored ? 1 : 0);
         }

@@ -133,6 +133,86 @@ public partial class WeaponsPanel : HudPanel
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta) => _localClock += delta;
 
+    private bool _nrHas;
+    private bool _nrNull;
+    private WepSet _nrOwned;
+    private string? _nrSelected;
+    private float _nrBgA, _nrFgA;
+    private float _nrFadeBg = -1f, _nrFadeFg = -1f;
+    private int _nrAmmoHash;
+    private int _nrComplainHash;
+    private bool _selSliding;
+    private Vector2 _nrSize;
+    private bool _nrInfAmmo;
+
+    public override bool HasVisibleContent => Player is not null;
+
+    public override bool NeedsRedraw()
+    {
+        if (Player is not { } player)
+        {
+            if (!_nrHas || !_nrNull)
+            {
+                _nrHas = true; _nrNull = true;
+                return true;
+            }
+            return false;
+        }
+        // First live draw seeds _lastActivity inside DrawPanel.
+        if (!_activitySeeded)
+            return true;
+        // Keep animating while selection highlight is actively sliding toward its target cell.
+        if (_selSliding)
+            return true;
+
+        // Exact timeout-fade value: flat hold plateau returns (1,1) identically every frame (0 redraws),
+        // while fade-in and fade-out ramps vary each frame and trigger smooth updates.
+        (float fadeBg, float fadeFg) = ComputeTimeoutFade();
+        bool fadeChanged = Mathf.Abs(fadeBg - _nrFadeBg) > 0.0005f || Mathf.Abs(fadeFg - _nrFadeFg) > 0.0005f;
+
+        // Exact complain-bubble visual state (quantized alpha while active/fading, 0 once expired).
+        int complainHash = 0;
+        if (_complainNetName is not null && CvarF("complainbubble", 1f) != 0f)
+        {
+            float now = NowTime();
+            float when = Mathf.Max(1f, CvarF("complainbubble_time", 0f));
+            float fade = Mathf.Max(0f, CvarF("complainbubble_fadetime", 1f));
+            if (now - _complainTime < when + fade)
+            {
+                float a = fade > 0f
+                    ? (_complainTime + when > now ? 1f : (float)Mathf.Clamp((_complainTime + when + fade - now) / fade, 0f, 1f))
+                    : (_complainTime + when > now ? 1f : 0f);
+                complainHash = HashCode.Combine(_complainNetName, (int)_complainKind, (int)(a * 255f + 0.5f));
+            }
+        }
+
+        WepSet owned = player.OwnedWeaponSet;
+        string? sel = SelectedNetName();
+        bool infinite = InfiniteAmmo || player.UnlimitedAmmo;
+        int ammoHash = 0;
+        if (!infinite && CvarF("ammo", 0f) != 0f)
+        {
+            var weapons = Weapons.All;
+            for (int i = 0; i < weapons.Count; i++)
+            {
+                Weapon w = weapons[i];
+                if (w is not null && w.Impulse >= 0 && owned.Has(w) && w.AmmoType != ResourceType.None)
+                    ammoHash = (ammoHash * 31) ^ (int)player.GetResource(w.AmmoType);
+            }
+        }
+
+        if (!_nrHas || _nrNull || fadeChanged || complainHash != _nrComplainHash || ammoHash != _nrAmmoHash
+            || !owned.Equals(_nrOwned) || sel != _nrSelected || infinite != _nrInfAmmo
+            || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        {
+            _nrHas = true; _nrNull = false; _nrOwned = owned; _nrSelected = sel; _nrInfAmmo = infinite;
+            _nrBgA = LiveBgAlpha; _nrFgA = LiveFgAlpha; _nrSize = Size2;
+            _nrFadeBg = fadeBg; _nrFadeFg = fadeFg; _nrComplainHash = complainHash; _nrAmmoHash = ammoHash;
+            return true;
+        }
+        return false;
+    }
+
     /// <summary><see cref="_localClock"/> when the selection highlight last slid (its own frame time).</summary>
     private double _selSlidAt;
 
@@ -210,7 +290,7 @@ public partial class WeaponsPanel : HudPanel
 
         // ---- which weapons to draw + table layout ----
         string selected = SelectedNetName() ?? "";
-        WepSet owned = Player.OwnedWeaponSet;
+        WepSet owned = Player?.OwnedWeaponSet ?? default;
 
         // Build the ordered cell list (QC weaponorder: impulse>=0, skip hidden when ghosting, honor onlyowned).
         _cells.Clear();
@@ -279,6 +359,7 @@ public partial class WeaponsPanel : HudPanel
         }
 
         if (_selPos.X < 0f) _selPos = new Vector2(originX, originY);
+        _selSliding = false;
         if (selIndex >= 0)
         {
             Vector2 target = CellPos(selIndex);
@@ -290,14 +371,18 @@ public partial class WeaponsPanel : HudPanel
             _selSlidAt = _localClock;
             float step = (selectionSpeed <= 0f) ? 999f : (float)sinceDraw * selectionSpeed;
             _selPos = SlideToward(_selPos, target, step);
+            _selSliding = (_selPos - target).LengthSquared() > 0.25f;
 
             // draw the highlight bg behind everything (QC draws it before the icons, while it slides)
             var selRect = new Rect2(_selPos, new Vector2(cellW, cellH));
-            if (!DrawSkinPicMod("weapon_current_bg", selRect, new Color(1f, 1f, 1f, fgAlpha)))
-                DrawRect(selRect, new Color(1f, 1f, 1f, fgAlpha * 0.18f));
+            if (!DrawSkinPic("weapon_current_bg", selRect, new Color(1f, 1f, 1f, fgAlpha)))
+                HudIconAtlas.DrawSolidRect(this, selRect, new Color(1f, 1f, 1f, fgAlpha * 0.18f));
         }
 
-        // ---- draw each weapon cell ----
+        // ---- draw each weapon cell in 2 batch-friendly passes (icons/bars on HudIconAtlas, then labels on DpText) ----
+        // Pass 1: accuracy overlays, weapon icons, per-weapon ammo bars, and complain-bubble backdrops (all HudIconAtlas).
+        _fallbackCells.Clear();
+        _complainTexts.Clear();
         for (int i = 0; i < count; i++)
         {
             Weapon w = _cells[i];
@@ -310,8 +395,8 @@ public partial class WeaponsPanel : HudPanel
             if (accuracyOn && isOwned && _accuracy.TryGetValue(w.NetName, out float acc) && acc >= 0f)
             {
                 Color accCol = AccuracyColor(acc, fgAlpha);
-                if (!DrawSkinPicMod("weapon_accuracy", cell, accCol))
-                    DrawRect(cell, new Color(accCol.R, accCol.G, accCol.B, fgAlpha * 0.35f));
+                if (!DrawSkinPic("weapon_accuracy", cell, accCol))
+                    HudIconAtlas.DrawSolidRect(this, cell, new Color(accCol.R, accCol.G, accCol.B, fgAlpha * 0.35f));
             }
 
             // size/alpha by proximity to the selection (QC noncurrent scaling; here a simple current vs not).
@@ -319,23 +404,48 @@ public partial class WeaponsPanel : HudPanel
             float scale = isCurrent ? 1f : noncurrentScale;
             Rect2 drawCell = Inset(cell, scale);
 
-            DrawWeapon(w, drawCell, isOwned, cellAlpha);
-
-            // label (QC switch over hud_panel_weapons_label) — owned weapons only, like QC.
-            if (isOwned && labelMode != 0)
-                DrawLabel(w, cellPos, cell.Size, labelMode, labelScale, fgAlpha);
+            if (!DrawWeaponIcon(w, drawCell, isOwned, cellAlpha))
+                _fallbackCells.Add((w, drawCell, isOwned, cellAlpha));
 
             // per-weapon ammo bar (QC weapon_ammo clipped to a/ammo_full) — owned + has an ammo type.
             if (ammoOn && isOwned && !infinite && w.AmmoType != ResourceType.None)
                 DrawAmmoBar(w, cell, aspect, fgAlpha);
 
-            // complaint bubble over the flagged weapon (QC weapon_complainbubble).
+            // complaint bubble backdrop over the flagged weapon (QC weapon_complainbubble).
             if (complainActive && w.NetName == _complainNetName)
-                DrawComplain(cell, now, complainTimeC, complainFadeC, fgAlpha);
+                DrawComplainBackdrop(cell, now, complainTimeC, complainFadeC, fgAlpha);
+        }
+
+        // Pass 2: all text (weapon labels, missing-art fallback names, complain text) on LegacyGlyphAtlas.
+        for (int i = 0; i < _fallbackCells.Count; i++)
+        {
+            var (w, drawCell, isOwned, cellAlpha) = _fallbackCells[i];
+            int fs = Mathf.Max(8, (int)(Mathf.Min(drawCell.Size.X, drawCell.Size.Y) * 0.35f));
+            string name = ShortName(w.DisplayName, w.NetName);
+            DrawTextCentered(new Vector2(drawCell.Position.X, drawCell.Position.Y + (drawCell.Size.Y - fs) * 0.5f),
+                drawCell.Size.X, name, new Color(1f, 1f, 1f, isOwned ? cellAlpha : cellAlpha * 0.5f), fs);
+        }
+        if (labelMode != 0)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                Weapon w = _cells[i];
+                if (!owned.Has(w)) continue;
+                DrawLabel(w, CellPos(i), new Vector2(cellW, cellH), labelMode, labelScale, fgAlpha);
+            }
+        }
+        for (int i = 0; i < _complainTexts.Count; i++)
+        {
+            var (bubble, text, bubbleAlpha) = _complainTexts[i];
+            int fs = Mathf.Max(8, (int)(Mathf.Min(bubble.Size.X, bubble.Size.Y) * 0.45f));
+            DrawTextCentered(new Vector2(bubble.Position.X, bubble.Position.Y + (bubble.Size.Y - fs) * 0.5f),
+                bubble.Size.X, text, new Color(1f, 1f, 1f, bubbleAlpha), fs);
         }
     }
 
     private readonly List<Weapon> _cells = new();
+    private readonly List<(Weapon W, Rect2 Cell, bool Owned, float Alpha)> _fallbackCells = new();
+    private readonly List<(Rect2 Bubble, string Text, float Alpha)> _complainTexts = new();
 
     // ---------------------------------------------------------------------------------------------
     //  Layout (QC HUD_GetTableSize_BestItemAR + the onlyowned aspect refinement)
@@ -412,8 +522,9 @@ public partial class WeaponsPanel : HudPanel
     // ---------------------------------------------------------------------------------------------
 
     /// <summary>Draw the weapon icon (QC <c>it.model2</c>) aspect-fit into the cell; ghost-dim when unowned.
-    /// Falls back to a color-tinted box + short name so the cell is never invisible.</summary>
-    private void DrawWeapon(Weapon w, Rect2 cell, bool owned, float alpha)
+    /// Returns true if the icon drew; on miss draws the colored fallback box and returns false so Pass 2 draws
+    /// its text label without breaking icon batching.</summary>
+    private bool DrawWeaponIcon(Weapon w, Rect2 cell, bool owned, float alpha)
     {
         Texture2D? icon = WeaponHud.Icon(w);
         if (icon is not null)
@@ -428,18 +539,15 @@ public partial class WeaponsPanel : HudPanel
                     cell.Position.Y + (cell.Size.Y - draw.Y) * 0.5f);
                 // QC ghost-weapon icon: '0.2 0.2 0.2' tint at half alpha when not owned.
                 Color mod = owned ? new Color(1f, 1f, 1f, alpha) : new Color(0.2f, 0.2f, 0.2f, alpha * 0.5f);
-                DrawTextureRect(icon, new Rect2(at, draw), false, mod);
-                return;
+                HudIconAtlas.DrawPic(this, icon, new Rect2(at, draw), mod);
+                return true;
             }
         }
 
-        // Fallback: colored box (weapon color) + short name.
+        // Fallback: colored box (weapon color); short name drawn in Pass 2.
         float boxAlpha = owned ? alpha * 0.4f : alpha * 0.12f;
-        DrawRect(cell, WeaponHud.ColorOf(w, boxAlpha));
-        int fs = Mathf.Max(8, (int)(Mathf.Min(cell.Size.X, cell.Size.Y) * 0.35f));
-        string name = ShortName(w.DisplayName, w.NetName);
-        DrawTextCentered(new Vector2(cell.Position.X, cell.Position.Y + (cell.Size.Y - fs) * 0.5f),
-            cell.Size.X, name, new Color(1f, 1f, 1f, owned ? alpha : alpha * 0.5f), fs);
+        HudIconAtlas.DrawSolidRect(this, cell, WeaponHud.ColorOf(w, boxAlpha));
+        return false;
     }
 
     /// <summary>Draw the weapon label per QC <c>hud_panel_weapons_label</c> (1 = number, 2 = bind, 3 = name),
@@ -488,25 +596,22 @@ public partial class WeaponsPanel : HudPanel
         // `barsize.x * frac` width via drawsetcliparea — i.e. the icon is revealed left-to-right, NOT stretched
         // into a fraction-width rect (which distorts the art). Emulate the clip with a source-UV region blit:
         // dest = the frac-width left slice of the cell, src = the same frac-portion of the texture's width.
-        var tex = TextureCache.GetFirst(
-            $"gfx/hud/{HudSkin.SkinName}/weapon_ammo", "gfx/hud/default/weapon_ammo");
+        Texture2D? tex = HudSkin.ResolveSkinPicTex("weapon_ammo");
         if (tex is null)
         {
-            DrawRect(new Rect2(cell.Position, new Vector2(cell.Size.X * frac, cell.Size.Y)),
+            HudIconAtlas.DrawSolidRect(this, new Rect2(cell.Position, new Vector2(cell.Size.X * frac, cell.Size.Y)),
                 new Color(ammoCol.R, ammoCol.G, ammoCol.B, ammoAlpha * 0.5f));
             return;
         }
-        Vector2 ts = tex.GetSize();
         var dst = new Rect2(cell.Position, new Vector2(cell.Size.X * frac, cell.Size.Y));
-        var src = new Rect2(0f, 0f, ts.X * frac, ts.Y);
-        DrawTextureRectRegion(tex, dst, src, ammoCol);
+        HudIconAtlas.DrawSubPic(this, tex, dst, new Rect2(0f, 0f, frac, 1f), ammoCol);
     }
 
     /// <summary>
-    /// Draw the complaint bubble + message over a cell (QC the <c>complain_weapon</c> block), fading per
-    /// <paramref name="when"/> (full-display) + <paramref name="fadetime"/>. Three colors from cvars.
+    /// Draw the complaint bubble backdrop over a cell (QC the <c>complain_weapon</c> block) and enqueue its
+    /// centered text for Pass 2 so icon batching is never broken.
     /// </summary>
-    private void DrawComplain(Rect2 cell, float now, float when, float fadetime, float fgAlpha)
+    private void DrawComplainBackdrop(Rect2 cell, float now, float when, float fadetime, float fgAlpha)
     {
         float a = fadetime > 0f
             ? (_complainTime + when > now ? 1f : (float)Mathf.Clamp((_complainTime + when + fadetime - now) / fadetime, 0f, 1f))
@@ -525,12 +630,9 @@ public partial class WeaponsPanel : HudPanel
         };
 
         float bubbleAlpha = fgAlpha * a;
-        if (!DrawSkinPicMod("weapon_complainbubble", bubble, new Color(col.R, col.G, col.B, bubbleAlpha)))
-            DrawRect(bubble, new Color(col.R, col.G, col.B, bubbleAlpha * 0.6f));
-
-        int fs = Mathf.Max(8, (int)(Mathf.Min(bubble.Size.X, bubble.Size.Y) * 0.45f));
-        DrawTextCentered(new Vector2(bubble.Position.X, bubble.Position.Y + (bubble.Size.Y - fs) * 0.5f),
-            bubble.Size.X, s, new Color(1f, 1f, 1f, bubbleAlpha), fs);
+        if (!DrawSkinPic("weapon_complainbubble", bubble, new Color(col.R, col.G, col.B, bubbleAlpha)))
+            HudIconAtlas.DrawSolidRect(this, bubble, new Color(col.R, col.G, col.B, bubbleAlpha * 0.6f));
+        _complainTexts.Add((bubble, s, bubbleAlpha));
     }
 
     // ---------------------------------------------------------------------------------------------

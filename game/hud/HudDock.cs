@@ -43,20 +43,75 @@ public partial class HudDock : Control
         MouseFilter = MouseFilterEnum.Ignore; // the dock never eats input
         // Always cover the full viewport (QC draws at '0 0 0' for vid_conwidth × vid_conheight).
         SetAnchorsPreset(LayoutPreset.FullRect);
+        SetProcess(false); // Driven directly by HudManager.TickFrame
     }
 
+    internal SubViewport? CacheViewport;
+    private int _dockCvarVer = int.MinValue;
     private bool _wasOn;
+    private bool _visibleMirrored = true;
+    private string _cvDock = "";
+    private string _cvDockColor = "";
+    private float _cvDockAlpha;
+    private float _cvTeamFactor;
+    private string _lastDock = "";
+    private string _lastDockColor = "";
+    private float _lastDockAlpha = float.NaN;
+    private float _lastTeamFactor = float.NaN;
+    private float _lastHudFade = float.NaN;
+    private Color? _lastTeamColor;
 
-    public override void _Process(double delta)
+    public new void QueueRedraw()
     {
-        // The dock is cvar-driven; redraw every frame WHILE enabled so a live console/menu edit (or the team
-        // color changing) takes effect. When off, skip the per-frame re-record entirely (one final redraw on the
-        // on→off edge clears the last frame), so the disabled default costs nothing.
-        string dock = MenuState.Cvars.GetString("hud_dock");
-        bool on = !string.IsNullOrWhiteSpace(dock) && dock != "0";
-        if (on || _wasOn)
+        base.QueueRedraw();
+        HudPanel.NotifyHudDirty();
+        if (CacheViewport is { } vp && GodotObject.IsInstanceValid(vp))
+            vp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+    }
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
+    {
+        // Refresh dock cvars ONLY when ChangeVersion advances (0 dictionary lookups per frame even when dock is on).
+        int cver = MenuState.Cvars.ChangeVersion;
+        if (cver == 0 || cver != _dockCvarVer)
+        {
+            _dockCvarVer = cver;
+            _cvDock = MenuState.Cvars.GetString("hud_dock");
+            _cvDockColor = MenuState.Cvars.GetString("hud_dock_color");
+            _cvDockAlpha = MenuState.Cvars.GetFloat("hud_dock_alpha");
+            _cvTeamFactor = MenuState.Cvars.GetFloat("hud_dock_color_team");
+        }
+
+        bool on = !string.IsNullOrWhiteSpace(_cvDock) && _cvDock != "0";
+        if (_visibleMirrored != on)
+        {
+            _visibleMirrored = on;
+            Visible = on;
+        }
+        if (!on)
+        {
+            if (_wasOn)
+            {
+                _wasOn = false;
+                QueueRedraw();
+            }
+            return;
+        }
+        if (!_wasOn || _cvDock != _lastDock || _cvDockColor != _lastDockColor
+            || _cvDockAlpha != _lastDockAlpha || _cvTeamFactor != _lastTeamFactor
+            || HudFadeAlpha != _lastHudFade || TeamColor != _lastTeamColor)
+        {
+            _wasOn = true;
+            _lastDock = _cvDock;
+            _lastDockColor = _cvDockColor;
+            _lastDockAlpha = _cvDockAlpha;
+            _lastTeamFactor = _cvTeamFactor;
+            _lastHudFade = HudFadeAlpha;
+            _lastTeamColor = TeamColor;
             QueueRedraw();
-        _wasOn = on;
+        }
     }
 
     public override void _Draw()

@@ -7,8 +7,8 @@
 #
 #   the EDITOR    was downloaded, prebuilt, from godotengine's releases (tools/godot.lock.json,
 #                 installed by `vx setup` into .godot-bin/).
-#   the TEMPLATE  was built from source, but ONLY by .github/workflows/build-engine-template.yml on a
-#                 GitHub runner, plus a prose recipe in tools/engine-patches/README.md that one person
+#   the TEMPLATE  was built from source, but ONLY by a GitHub workflow (now build-templates.yml in
+#                 VortexFPS/VortexEngine), plus a prose recipe in tools/engine-patches/README.md that one person
 #                 had run by hand.
 #
 # That is fine while every target architecture has an upstream binary and a GitHub runner. It stops
@@ -38,6 +38,8 @@
 # Usage:
 #   tools/build-engine.sh                            # host platform + host arch, editor and template
 #   tools/build-engine.sh --target editor            # just the editor (steps 1-7)
+#   tools/build-engine.sh --target web --install     # static LibGodot archive and web shell
+#   tools/build-engine.sh --web-base                # build native artifacts from the same pinned Web engine source
 #   tools/build-engine.sh --arch ppc64 --install     # POWER, and put the results where the tree looks
 #   tools/build-engine.sh --src ../godot-4.6.3-src   # reuse an existing clone instead of making one
 #   tools/build-engine.sh --dry-run                  # print every command, run none of them
@@ -45,11 +47,12 @@
 # Options:
 #   --platform P   linuxbsd | windows | macos          (default: detected from uname)
 #   --arch A       x86_64 | arm64 | ppc64 | rv64 | ...  (default: detected from uname -m)
-#   --target T     editor | template | both             (default: both)
+#   --target T     editor | template | both | web       (default: both)
 #   --src DIR      where the Godot source lives/goes    (default: ../godot-<version>-vortex,
-#                                                        or $GODOT_SRC)
+#                                                        or $GODOT_SRC; web defaults to _scratch/godot-web-src)
 #   -j N           parallel jobs                        (default: detected core count)
 #   --install      copy the results into .godot-bin/ (editor) and tools/engine-templates/ (template)
+#   --web-base     build native artifacts from the Web source without installing them over release inputs
 #   --no-patches   build STOCK — no Vortex patches. For A/B measurement only; never for a release.
 #   --dry-run      print the plan and the exact commands, change nothing
 #
@@ -128,6 +131,7 @@ jobs=""
 install=false
 apply_patches=true
 dry_run=false
+web_base=false
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -144,6 +148,7 @@ while [ $# -gt 0 ]; do
         --jobs)       shift; jobs="${1:-}" ;;
         --jobs=*)     jobs="${1#--jobs=}" ;;
         --install)    install=true ;;
+        --web-base)   web_base=true ;;
         --no-patches) apply_patches=false ;;
         --dry-run)    dry_run=true ;;
         --help|-h)    grep '^#' "$0" | grep -v '^#!' | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -154,7 +159,20 @@ done
 
 case "$target" in
     editor|template|both) ;;
-    *) die "--target must be editor, template or both (got '$target')" ;;
+    web)
+        ! $web_base || die "the web target already uses the pinned Web engine source"
+        [ -z "$platform" ] || [ "$platform" = web ] || die "the web target uses --platform web"
+        [ -z "$arch" ] || [ "$arch" = wasm32 ] || die "the web target uses --arch wasm32"
+        $apply_patches || die "the web target requires the pinned LibGodot patch set"
+        VX_PY="$(find_python)" || die "no Python 3 on PATH (see tools/lib/find-python.sh)"
+        web_args=()
+        if [ -n "$src" ]; then web_args+=(--src "$src"); fi
+        if [ -n "$jobs" ]; then web_args+=(--jobs "$jobs"); fi
+        if $install; then web_args+=(--install); fi
+        if $dry_run; then web_args+=(--dry-run); fi
+        exec "$VX_PY" "$ROOT/tools/build-web-engine.py" ${web_args[@]+"${web_args[@]}"}
+        ;;
+    *) die "--target must be editor, template, both or web (got '$target')" ;;
 esac
 
 [ -n "$platform" ] || platform="$(detect_platform)"
@@ -192,6 +210,13 @@ printf '%s' "$jobs" | grep -qE '^[1-9][0-9]*$' \
 
 # ── the pinned engine version, read from the lockfile rather than typed here ──────────────────────
 VX_PY="$(find_python)" || die "no Python 3 on PATH (see tools/lib/find-python.sh; \$PYTHON overrides)"
+if $web_base; then
+    ! $install || die "--web-base cannot install over the current native engine"
+    $apply_patches || die "--web-base requires the pinned LibGodot patches"
+    PATCH_DIR="$PATCH_DIR/web"
+    LOCKFILE="$PATCH_DIR/web-engine.lock.json"
+    [ -n "$src" ] || src="$ROOT/_scratch/godot-4.7.2-native"
+fi
 [ -f "$LOCKFILE" ] || die "missing $LOCKFILE — this script builds what that file pins, so it cannot proceed."
 
 read_lock() { "$VX_PY" -c "
@@ -215,7 +240,7 @@ if [ "$platform" = "windows" ]; then exe=".exe"; fi
 EDITOR_BIN="bin/godot.${platform}.editor.${arch}.mono${exe}"
 TEMPLATE_BIN="bin/godot.${platform}.template_release.${arch}.mono${exe}"
 
-# Matches build-engine-template.yml's SCONS_COMMON exactly. Do not drift: the whole point of pinning a
+# Matches SCONS_COMMON in VortexEngine's build-templates.yml exactly. Do not drift: the whole point of pinning a
 # template is that the CI artifact and a locally built one are the same CONFIGURATION, not merely both
 # "patched". cvtt_export_templates=yes builds the BPTC/BC7 encoder into templates (upstream excludes
 # the cvtt module from template builds), which together with the etcpak patch is what makes
@@ -432,7 +457,7 @@ cat <<EOF
   target      ${target}
   source      ${src}
   jobs        -j${jobs}
-  patches     $($apply_patches && echo "tools/engine-patches/*.patch" || echo "NONE (--no-patches: stock build, not shippable)")
+  patches     $($apply_patches && echo "${PATCH_DIR#"$ROOT"/}/*.patch" || echo "NONE (--no-patches: stock build, not shippable)")
   install     $($install && echo "yes — .godot-bin/ and tools/engine-templates/" || echo "no (pass --install)")
 EOF
 
@@ -457,14 +482,18 @@ info "git $(git --version | awk '{print $3}')  |  scons ${SCONS[*]}  |  dotnet $
 # produce a binary nobody can account for.
 if $apply_patches; then
     step "verifying the patch set against engine.lock.json"
-    run "$VX_PY" "$ROOT/tools/verify-engine-template.py" --patches
+    run "$VX_PY" "$ROOT/tools/verify-engine-template.py" --patches --lockfile "$LOCKFILE"
 else
     warn "--no-patches: building STOCK. Do not ship this, and do not pin it in engine.lock.json."
 fi
 
 # ── 2. the source tree ───────────────────────────────────────────────────────────────────────────
 step "godot source at $ENGINE_TAG"
-if [ -d "$src/.git" ]; then
+if $web_base; then
+    prepare_args=(--src "$src" --prepare-only)
+    if $dry_run; then prepare_args+=(--dry-run); fi
+    "$VX_PY" "$ROOT/tools/build-web-engine.py" "${prepare_args[@]}"
+elif [ -d "$src/.git" ]; then
     info "reusing the existing clone at $src"
     have="$(git -C "$src" describe --tags --always 2>/dev/null || echo unknown)"
     # A clone at the WRONG tag is the failure that wastes the most time: it builds fine and produces a
@@ -489,7 +518,7 @@ fi
 # `git apply --reverse --check` succeeding means the patch is ALREADY in the tree, so a re-run is a
 # no-op instead of a confusing "patch does not apply". That matters because this script is expected to
 # be re-run — a template build after an editor build, a resumed build after a failure.
-if $apply_patches; then
+if $apply_patches && ! $web_base; then
     step "applying the Vortex patches"
     shopt -s nullglob
     patches=("$PATCH_DIR"/*.patch)
@@ -625,10 +654,11 @@ if [ -f "$built_template" ]; then
     t_size="$(size_of "$built_template")"
     printf '  template  %s\n            %s bytes  sha256 %s\n' "$built_template" "$t_size" "$t_sha"
 
-    # The same snippet the workflow writes to its run summary. A template is only usable by this tree
-    # once it is PINNED, and a pin needs these three values; printing them here is what stops the last
-    # step being "now go and work out the hash yourself".
-    cat <<EOF
+    if $web_base; then
+        info "$ENGINE_VERSION qualification artifacts are in $src/bin."
+    else
+        # Print the fields the workflow writes to its run summary.
+        cat <<EOF
 
   To pin this template, add to engine.lock.json → template.platforms:
 
@@ -647,6 +677,7 @@ if [ -f "$built_template" ]; then
   the installed copy under tools/engine-templates/ and declare the preset in unpinned_presets with
   that as the reason — see tools/engine-patches/README.md.
 EOF
+    fi
 fi
 
 # ── install ──────────────────────────────────────────────────────────────────────────────────────
@@ -697,6 +728,9 @@ if $install; then
 fi
 
 step "done"
+if $web_base; then
+    exit 0
+fi
 cat <<EOF
   Next:  ./vx doctor        confirm the tree now sees an engine
          ./vx build         build the game's C#

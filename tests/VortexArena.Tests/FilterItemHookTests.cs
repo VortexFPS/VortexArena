@@ -90,6 +90,39 @@ public class FilterItemHookTests : IDisposable
     }
 
     [Fact]
+    public void PredictionAndServerResolveBuffsConcurrently()
+    {
+        Boot(("g_buffs", "1"), ("g_buffs_jump_velocity", "617"));
+        var prediction = Api.Entities.Spawn();
+        var server = Api.Entities.Spawn();
+        prediction.Flags = server.Flags = EntFlags.Client;
+        server.Gravity = 1;
+        server.ButtonCrouch = true;
+        StatusEffectsCatalog.Apply(prediction, StatusEffectsCatalog.ByName("buff_jump")!, 30);
+        StatusEffectsCatalog.Apply(server, StatusEffectsCatalog.ByName("buff_flight")!, 30);
+
+        // Two distinct players, just as prediction and the host simulation
+        // operate on separate entity stores while sharing the registered defs.
+        Parallel.Invoke(
+            () =>
+            {
+                var move = new MutatorHooks.PlayerPhysicsArgs(prediction, 1f / 60);
+                for (int i = 0; i < 2048; i++)
+                    MutatorHooks.PlayerPhysics.Call(ref move);
+            },
+            () =>
+            {
+                var tick = new MutatorHooks.PlayerPreThinkArgs(server);
+                for (int i = 0; i < 2048; i++)
+                    MutatorHooks.PlayerPreThink.Call(ref tick);
+            });
+
+        Assert.Equal(617f, prediction.JumpVelocityOverride);
+        Assert.Equal(-1f, server.Gravity);
+        Assert.True(server.BuffFlightCrouchHeld);
+    }
+
+    [Fact]
     public void BuffAutoSeed_UsesTheCompletedMapItemSet()
     {
         var facade = Boot(("g_buffs", "1"), ("g_buffs_spawn_count", "2"), ("g_buffs_resistance", "1"),

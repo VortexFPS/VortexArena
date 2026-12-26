@@ -96,9 +96,8 @@ uniform float viewmodel_depth_range = 1.0;
 // Strength is folded in on the C# side; default (1,1,1) is identity.
 global uniform vec3 entity_tint;
 
-// Zero plane disables clipping for ordinary draws. Evaluate after skinning/morphing.
-instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);
-varying float warp_distance;
+// Default shader has NO warp_plane discard so hardware Early-Z rejection stays active on every normal draw.
+// Models straddling a warpzone temporarily use WarpClipShader via WarpzoneModels.
 
 void vertex() {
     // ARRAY_VERTEX / ARRAY_NORMAL hold frameA; CUSTOM0.xyz / CUSTOM1.xyz hold frameB — both already converted
@@ -109,13 +108,11 @@ void vertex() {
     // DP SHORTDEPTHRANGE viewmodel remap (see viewmodel_depth_range above), from the MORPHED vertex. Godot
     // 4.3+ reversed-Z: GL's [0, frac] window slice mirrors to [1-frac, 1] => z' = (1-frac)*w + frac*z. At the
     // default 1.0 this is mix(z, w, 0.0) == z — bit-identical to the fixed-function transform.
-    warp_distance = dot(warp_plane, MODEL_MATRIX * vec4(VERTEX, 1.0));
     POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
     POSITION.z = mix(POSITION.z, POSITION.w, 1.0 - viewmodel_depth_range);
 }
 
 void fragment() {
-    if (warp_distance < 0.0) { discard; }
     vec4 base = texture(albedo_tex, UV);
     ALBEDO = base.rgb * entity_tint;
     // NOTE: deliberately NOT writing ALPHA — see the opaque note in the render_mode header.
@@ -141,6 +138,7 @@ void fragment() {
 ";
 
     private static Shader? _shared;
+    private static Shader? _warpClip;
 
     /// <summary>The shared <see cref="Shader"/> instance compiled from <see cref="Code"/>.</summary>
     private static readonly object _sharedGate = new();
@@ -154,4 +152,22 @@ void fragment() {
                 return _shared ??= new Shader { Code = Code };
         }
     }
+
+    /// <summary>Warpzone-clipping variant used ONLY on meshes actively straddling a warpzone portal.</summary>
+    public static Shader WarpClipShader
+    {
+        get
+        {
+            lock (_sharedGate)
+                return _warpClip ??= new Shader { Code = InjectWarpClip(Code) };
+        }
+    }
+
+    private static string InjectWarpClip(string code) => code
+        .Replace("void vertex() {",
+            "instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);\nvarying float warp_distance;\nvoid vertex() {")
+        .Replace("    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);",
+            "    warp_distance = dot(warp_plane, MODEL_MATRIX * vec4(VERTEX, 1.0));\n    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);")
+        .Replace("void fragment() {",
+            "void fragment() {\n    if (warp_distance < 0.0) { discard; }");
 }

@@ -119,4 +119,137 @@ public static class ConfigLoader
     /// </remarks>
     public static ConfigInterpreter LoadServerConfig(ICvarService cvars, Func<string, string?> readFile)
         => Load(cvars, readFile, ServerEntry, NotificationsEntry, VortexCommonEntry);
+
+    /// <summary>
+    /// Immutable pre-parsed snapshot of <see cref="LoadServerConfig"/> produced off-thread (or cached across
+    /// matches for the same VFS mount set) without mutating global <see cref="ServerSlots"/> state.
+    /// Applying it to a fresh private server store replays every cvar assignment, private marker, alias, and
+    /// <c>maxplayers</c> command in ~1-2 ms instead of re-reading and re-interpreting 32 <c>.cfg</c> files.
+    /// </summary>
+    public sealed class ServerConfigSnapshot
+    {
+        private readonly KeyValuePair<string, string>[] _cvars;
+        private readonly string[] _privateCvars;
+        private readonly KeyValuePair<string, string>[] _aliases;
+        private readonly string[][] _maxPlayersCommands;
+        private readonly int _cvarsAssigned;
+        private readonly int _aliasesDefined;
+        private readonly int _filesExecuted;
+        private readonly int _filesMissing;
+
+        private ServerConfigSnapshot(
+            KeyValuePair<string, string>[] cvars,
+            string[] privateCvars,
+            KeyValuePair<string, string>[] aliases,
+            string[][] maxPlayersCommands,
+            int cvarsAssigned,
+            int aliasesDefined,
+            int filesExecuted,
+            int filesMissing)
+        {
+            _cvars = cvars;
+            _privateCvars = privateCvars;
+            _aliases = aliases;
+            _maxPlayersCommands = maxPlayersCommands;
+            _cvarsAssigned = cvarsAssigned;
+            _aliasesDefined = aliasesDefined;
+            _filesExecuted = filesExecuted;
+            _filesMissing = filesMissing;
+        }
+
+        /// <summary>Thread-safe: parse the full server cfg chain into an isolated snapshot without touching
+        /// static <see cref="ServerSlots"/> state.</summary>
+        public static ServerConfigSnapshot Build(Func<string, string?> readFile, Action<ICvarService>? seedDefaults = null)
+        {
+            var store = new SnapshotCvarStore();
+            seedDefaults?.Invoke(store);
+
+            var maxPlayersCmds = new List<string[]>(4);
+            var interp = new ConfigInterpreter(store, readFile);
+            interp.DefineAlias("if_client", "${* asis}");
+            interp.DefineAlias("if_dedicated", "${* asis}");
+            interp.RegisterCommand("maxplayers", argv =>
+            {
+                var copy = new string[argv.Count];
+                for (int i = 0; i < argv.Count; i++)
+                    copy[i] = argv[i];
+                maxPlayersCmds.Add(copy);
+            });
+
+            interp.ExecuteFile(ServerEntry);
+            interp.ExecuteFile(NotificationsEntry);
+            interp.ExecuteFile(VortexCommonEntry);
+
+            var cvars = new KeyValuePair<string, string>[store.Assigned.Count];
+            int ci = 0;
+            foreach (var kv in store.Assigned)
+                cvars[ci++] = kv;
+
+            var priv = new string[store.Private.Count];
+            store.Private.CopyTo(priv);
+
+            var aliases = new KeyValuePair<string, string>[interp.Aliases.Count];
+            int ai = 0;
+            foreach (var kv in interp.Aliases)
+                aliases[ai++] = kv;
+
+            return new ServerConfigSnapshot(
+                cvars,
+                priv,
+                aliases,
+                maxPlayersCmds.ToArray(),
+                interp.CvarsAssigned,
+                interp.AliasesDefined,
+                interp.FilesExecuted,
+                interp.FilesMissing);
+        }
+
+        /// <summary>Replay this snapshot onto <paramref name="cvars"/> and return an equivalent
+        /// <see cref="ConfigInterpreter"/> with aliases and <c>maxplayers</c> registered.</summary>
+        public ConfigInterpreter ApplyTo(ICvarService cvars, Func<string, string?> readFile)
+        {
+            for (int i = 0; i < _cvars.Length; i++)
+                cvars.Set(_cvars[i].Key, _cvars[i].Value);
+            for (int i = 0; i < _privateCvars.Length; i++)
+                cvars.MarkPrivate(_privateCvars[i]);
+
+            var interp = new ConfigInterpreter(cvars, readFile);
+            for (int i = 0; i < _aliases.Length; i++)
+                interp.DefineAlias(_aliases[i].Key, _aliases[i].Value);
+            ServerSlots.RegisterCommand(interp);
+            for (int i = 0; i < _maxPlayersCommands.Length; i++)
+                interp.TryRunRegisteredCommand(_maxPlayersCommands[i]);
+            interp.ApplySnapshotCounters(_cvarsAssigned, _aliasesDefined, _filesExecuted, _filesMissing);
+            return interp;
+        }
+
+        private sealed class SnapshotCvarStore : ICvarService
+        {
+            private readonly Dictionary<string, string> _all = new(StringComparer.Ordinal);
+            public readonly Dictionary<string, string> Assigned = new(StringComparer.Ordinal);
+            public readonly HashSet<string> Private = new(StringComparer.Ordinal);
+
+            public float GetFloat(string name)
+                => _all.TryGetValue(name, out string? s) && float.TryParse(s, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out float f) ? f : 0f;
+
+            public string GetString(string name)
+                => _all.TryGetValue(name, out string? s) ? s : "";
+
+            public void Set(string name, string value)
+            {
+                _all[name] = value;
+                Assigned[name] = value;
+            }
+
+            public void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None)
+            {
+                if (!_all.ContainsKey(name))
+                    _all[name] = defaultValue;
+            }
+
+            public void MarkPrivate(string name) => Private.Add(name);
+            public bool Has(string name) => _all.ContainsKey(name);
+        }
+    }
 }

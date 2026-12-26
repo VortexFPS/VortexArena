@@ -2,7 +2,7 @@
 //
 // This file is part of the netstandard2.0 analyzer assembly `VortexArena.SourceGen`. It deliberately
 // references ONLY Microsoft.CodeAnalysis types and cannot project-reference VortexArena.Common
-// (net8.0 lib vs netstandard2.0 analyzer). Marker attributes are therefore matched BY NAME via the
+// (net10.0 lib vs netstandard2.0 analyzer). Marker attributes are therefore matched BY NAME via the
 // semantic model rather than by symbol identity. ImplicitUsings is OFF, so every using is explicit.
 
 using System;

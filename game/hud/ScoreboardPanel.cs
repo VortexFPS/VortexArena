@@ -48,6 +48,7 @@ public partial class ScoreboardPanel : HudPanel
     /// </summary>
     public Rect2 BaseGeometry(Vector2 viewport)
     {
+        if (VortexStyle) return VortexGeometry(viewport);
         int fs = Mathf.Max(6, Cfg.FontSize);
         float minWidth = Mathf.Clamp(CvarF("minwidth", 0.6f), 0.05f, 0.93f);
 
@@ -276,6 +277,13 @@ public partial class ScoreboardPanel : HudPanel
     /// non-scoreboard panel cross-fade if it wants. Read-only.</summary>
     public float FadeAlpha => _fadeAlpha;
 
+    /// <summary>
+    /// Live screen-space bounding box of the rendered scoreboard (QC <c>scoreboard_left/top/right/bottom</c>,
+    /// <c>scoreboard.qc:2481-2496, 2799-2800</c>), updated each draw. Consumed by <see cref="NotifyPanel"/> to
+    /// dim to 0.5 alpha when overlapping the scoreboard.
+    /// </summary>
+    public Rect2 DrawnRect { get; private set; }
+
     // =================================================================================================
     //  Interactive scoreboard UI — QC scoreboard_ui_enabled / Scoreboard_UI_Enable /
     //  HUD_Scoreboard_InputEvent (scoreboard.qc:182-505). Two modes:
@@ -448,10 +456,18 @@ public partial class ScoreboardPanel : HudPanel
                 if (SelectedPanel == PanelRankings)
                     RankingsStartColumn = Mathf.Min(RankingsStartColumn + 1,
                         Mathf.Max(0, Mathf.CeilToInt(_rankings.Count / (float)Mathf.Max(1, _rankingsRows)) - _rankingsColumns));
+                else if (VortexStyle) StepAcross(+1);
+                QueueRedraw();
                 return true;
             case Key.Left:
                 if (SelectedPanel == PanelRankings)
                     RankingsStartColumn = Mathf.Max(RankingsStartColumn - 1, 0);
+                else if (VortexStyle) StepAcross(-1);
+                QueueRedraw();
+                return true;
+
+            case Key.S when !ctrl && VortexStyle:
+                ToggleDetails();
                 return true;
 
             case Key.Enter:
@@ -511,10 +527,11 @@ public partial class ScoreboardPanel : HudPanel
     private void MoveSelection(int dir)
     {
         if (SelectedPanel != PanelScoreboard) return;
+        if (VortexStyle && UiMode == 1) { MoveVortexSelection(dir); return; }
 
         if (UiMode == 2)
         {
-            var teams = SortedTeams();
+            var teams = VortexStyle ? VortexTeams() : SortedTeams();
             if (teams.Count == 0) return;
             int i = teams.IndexOf(SelectedTeam);
             // QC: from "nothing selected" a step forward lands on the first entry, back on the last.
@@ -752,7 +769,7 @@ public partial class ScoreboardPanel : HudPanel
         }
         TeamPlay = GameScores.Teamplay || _teamScores.Count > 0;
         SortRows();
-        QueueRedraw();
+        DataChanged();
     }
 
     /// <summary>
@@ -764,7 +781,7 @@ public partial class ScoreboardPanel : HudPanel
         _rows.Clear();
         if (rows is not null) _rows.AddRange(rows);
         SortRows();
-        QueueRedraw();
+        DataChanged();
     }
 
     /// <summary>
@@ -785,7 +802,7 @@ public partial class ScoreboardPanel : HudPanel
                     deaths: -1, ping: -1, isLocal: ReferenceEquals(p, LocalPlayer)));
             }
         SortRows();
-        QueueRedraw();
+        DataChanged();
     }
 
     /// <summary>
@@ -798,7 +815,7 @@ public partial class ScoreboardPanel : HudPanel
         if (teamScores is not null)
             foreach (var kv in teamScores) _teamScores[kv.Key] = kv.Value;
         TeamPlay = _teamScores.Count > 0;
-        QueueRedraw();
+        DataChanged();
     }
 
     /// <summary>QC <c>weapon_accuracy[]</c>: set the local player's per-weapon hit % (0..100; -1 = never fired)
@@ -814,7 +831,7 @@ public partial class ScoreboardPanel : HudPanel
         if (counts is null) return;
         foreach (var kv in counts)
             if (kv.Value > 0 && !string.IsNullOrEmpty(kv.Key)) _itemStats[kv.Key] = kv.Value;
-        QueueRedraw();
+        DataChanged();
     }
 
     private readonly Dictionary<string, int> _itemStats = new();
@@ -823,7 +840,7 @@ public partial class ScoreboardPanel : HudPanel
     {
         _accuracy.Clear();
         if (accuracy is not null) foreach (var kv in accuracy) _accuracy[kv.Key] = kv.Value;
-        QueueRedraw();
+        DataChanged();
     }
 
     /// <summary>QC <c>Scoreboard_Spectators_Draw</c> source: replace the spectator list (NUM_SPECTATOR players —
@@ -832,7 +849,7 @@ public partial class ScoreboardPanel : HudPanel
     {
         _spectators.Clear();
         if (spectators is not null) _spectators.AddRange(spectators);
-        QueueRedraw();
+        DataChanged();
     }
 
     /// <summary>Convenience overload: feed spectator names only (ping unknown). Kept for simple callers.</summary>
@@ -840,7 +857,7 @@ public partial class ScoreboardPanel : HudPanel
     {
         _spectators.Clear();
         if (names is not null) foreach (string n in names) _spectators.Add(new SpectatorRow(n));
-        QueueRedraw();
+        DataChanged();
     }
 
     /// <summary>QC the race/CTS rankings (Scoreboard_Rankings_Draw): an ordered best-time list (encoded
@@ -849,7 +866,7 @@ public partial class ScoreboardPanel : HudPanel
     {
         _rankings.Clear();
         if (rankings is not null) _rankings.AddRange(rankings);
-        QueueRedraw();
+        DataChanged();
     }
 
     // ---- race/CTS speed award (QC scoreboard.qc:2731 race_speedaward / _alltimebest) ----
@@ -867,7 +884,7 @@ public partial class ScoreboardPanel : HudPanel
         _speedAwardHolder = holder ?? "";
         _speedAwardBest = best;
         _speedAwardBestHolder = bestHolder ?? "";
-        QueueRedraw();
+        DataChanged();
     }
 
     // =====================================================================================
@@ -1268,7 +1285,7 @@ public partial class ScoreboardPanel : HudPanel
     /// <summary>QC <c>scoreboard_fade_alpha</c> step: ramp the fade toward <see cref="Active"/> using the
     /// fadein/fadeout speeds (per second), self-driving via <see cref="_Process"/> so the cross-fade animates
     /// even though the panel is not <see cref="IsDynamic"/>. Hides the panel once fully faded out.</summary>
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // QC: fade in at fadeinspeed when active, out at fadeoutspeed when not (0 speed => instant).
         float target = _active ? 1f : 0f;
@@ -1281,7 +1298,11 @@ public partial class ScoreboardPanel : HudPanel
             else if (_active) _fadeAlpha = Mathf.Min(1f, _fadeAlpha + dt * speed);
             else _fadeAlpha = Mathf.Max(0f, _fadeAlpha - dt * speed);
 
-            if (_fadeAlpha <= 0f && !_active) Visible = false;
+            if (_fadeAlpha <= 0f && !_active)
+            {
+                Visible = false;
+                DrawnRect = default;
+            }
             QueueRedraw();
         }
         else if (_active)
@@ -1292,8 +1313,11 @@ public partial class ScoreboardPanel : HudPanel
             // score-version changes; RespawnStat/RespawnServerTime are fed every frame but their setters don't
             // QueueRedraw). Cheap — only while the local player is dead with the board up.
             if (!Visible) { Visible = true; QueueRedraw(); }
+            else if (VortexStyle) RedrawForRespawn();
             else if (RespawnStat != 0f) QueueRedraw();
         }
+
+        if (VortexStyle) return;   // its statistics come up with the board, and only a change redraws it
 
         float statTarget = PanelFade();
         float step = (float)delta * 10f;
@@ -1426,8 +1450,18 @@ public partial class ScoreboardPanel : HudPanel
     {
         if (_active) _everActive = true;
         float fade = PanelFade();
-        if (fade <= 0f) return; // QC: scoreboard_fade_alpha <= 0 → draw nothing
+        if (fade <= 0f)
+        {
+            DrawnRect = default;
+            return; // QC: scoreboard_fade_alpha <= 0 → draw nothing
+        }
+        if (VortexStyle)
+        {
+            DrawVortex(fade);
+            return;
+        }
 
+        SelfModulate = Colors.White;
         _waitingForStatDelay = false;
         EnsureColumns();
         CacheMetrics();
@@ -1480,7 +1514,9 @@ public partial class ScoreboardPanel : HudPanel
         if (specPos == 2) y = DrawSpectators(x, w, y, fade);
         y = DrawMapStats(x, w, y, fade);
         if (specPos == 3) y = DrawSpectators(x, w, y, fade);
-        DrawRespawn(x, w, y, fade);
+        y = DrawRespawn(x, w, y, fade);
+        float drawnH = fade < 1f ? y * fade : y;
+        DrawnRect = new Rect2(PanelRect.Position.X, PanelRect.Position.Y, w, Mathf.Max(0f, drawnH));
     }
 
     /// <summary>QC the Game Info Section (scoreboard.qc:2502-2581): "Next map: …", the big gametype banner
@@ -2067,8 +2103,18 @@ public partial class ScoreboardPanel : HudPanel
         float respawnTime = RespawnStat;
         if (MatchIntermission || respawnTime == 0f) return y;
         if (y > Size2.Y - 24f) return y;
-        float now = RespawnServerTime;
+        string s = RespawnText(respawnTime);
 
+        // QC scoreboard.qc:2795-2796: pos.y += 1.2 * hud_fontsize.y, then the line is CENTERED across the panel.
+        y += 1.2f * _fs;
+        if (s.Length == 0) return y; // keep the height stable (QC draws an empty string for one frame)
+        DrawTextCentered2(new Vector2(x, y), w, s, new Color(1f, 1f, 1f, Cfg.FgAlpha * fade), _fs);
+        return y + _rowH;
+    }
+
+    private string RespawnText(float respawnTime)
+    {
+        float now = RespawnServerTime;
         string s;
         if (respawnTime < 0f)
         {
@@ -2089,12 +2135,7 @@ public partial class ScoreboardPanel : HudPanel
             // QC: time >= respawn_time → "You are dead, press JUMP to respawn".
             s = $"^7You are dead, press ^2{RespawnJumpKey}^7 to respawn";
         }
-
-        // QC scoreboard.qc:2795-2796: pos.y += 1.2 * hud_fontsize.y, then the line is CENTERED across the panel.
-        y += 1.2f * _fs;
-        if (s.Length == 0) return y; // keep the height stable (QC draws an empty string for one frame)
-        DrawTextCentered2(new Vector2(x, y), w, s, new Color(1f, 1f, 1f, Cfg.FgAlpha * fade), _fs);
-        return y + _rowH;
+        return s;
     }
 
     /// <summary>QC <c>count_seconds_decs(s, respawntime_decimals)</c> vs <c>count_seconds(ceil(s))</c>: the
@@ -2119,12 +2160,11 @@ public partial class ScoreboardPanel : HudPanel
         return false;
     }
 
-    private float DrawAccuracy(float x, float w, float y, float fade)
+    /// <summary>Fills <see cref="_accCells"/> with the weapons to show and their hit percentage (-1: never fired).
+    /// Returns how many weapons the game has to show.</summary>
+    private int FindAccuracy(out bool haveStats, out int average)
     {
-        _drewAccuracy = false;
-        if (GameScores.Gametype is "rc" or "cts" or "nb" || !StatBlockWouldDraw(y, "accuracy", 2f))
-            return y;
-        bool haveStats = false;
+        haveStats = false;
         int visibleRegistryCount = 0;
         _accCells.Clear();
         foreach (Weapon wep in Weapons.All)
@@ -2139,6 +2179,19 @@ public partial class ScoreboardPanel : HudPanel
             visibleRegistryCount++;
             if (available) _accCells.Add((wep, pct));
         }
+        // QC scoreboard.qc:1948: average = floor(sum * 100 / weapons_with_stats + 0.5) over the FIRED weapons.
+        int sum = 0, n = 0;
+        foreach ((Weapon _, int pct) in _accCells) if (pct >= 0) { sum += pct; n++; }
+        average = n > 0 ? Mathf.FloorToInt((float)sum / n + 0.5f) : 0;
+        return visibleRegistryCount;
+    }
+
+    private float DrawAccuracy(float x, float w, float y, float fade)
+    {
+        _drewAccuracy = false;
+        if (GameScores.Gametype is "rc" or "cts" or "nb" || !StatBlockWouldDraw(y, "accuracy", 2f))
+            return y;
+        int visibleRegistryCount = FindAccuracy(out bool haveStats, out int avg);
         int weaponCnt = _accCells.Count;
         if (!haveStats || weaponCnt == 0) return y;
 
@@ -2153,11 +2206,6 @@ public partial class ScoreboardPanel : HudPanel
         float cellH = weaponH + _fs;
 
         if (y > Size2.Y - (cellH * rows + _rowH * 2f)) return y;
-
-        // QC scoreboard.qc:1948: average = floor(sum * 100 / weapons_with_stats + 0.5) over the FIRED weapons.
-        int sum = 0, n = 0;
-        foreach ((Weapon _, int pct) in _accCells) if (pct >= 0) { sum += pct; n++; }
-        int avg = n > 0 ? Mathf.FloorToInt((float)sum / n + 0.5f) : 0;
 
         _drewAccuracy = true;
         float a = Mathf.Min(fade, _accFade);
@@ -2196,7 +2244,7 @@ public partial class ScoreboardPanel : HudPanel
     {
         if (_availableAccuracyWeapons.Bits == bits) return;
         _availableAccuracyWeapons.Bits = bits;
-        QueueRedraw();
+        DataChanged();
     }
 
     private float _accFade;
@@ -2213,11 +2261,7 @@ public partial class ScoreboardPanel : HudPanel
         if (GameScores.Gametype is "rc" or "cts" or "nb" or "inv" || _itemStats.Count == 0
             || !StatBlockWouldDraw(y, "itemstats", 2.2f)) return y;
 
-        int mask = CvarF("itemstats_filter", 1f) != 0f ? (int)CvarF("itemstats_filter_mask", 12f) : 0;
-        _itemCells.Clear();
-        foreach ((string icon, int tier) in ItemStatsOrder)
-            if (!IsItemFiltered(tier, mask) && _itemStats.TryGetValue(icon, out int count) && count > 0)
-                _itemCells.Add((icon, count));
+        FindItems();
         int n = _itemCells.Count;
         if (n == 0) return y;
 
@@ -2250,6 +2294,16 @@ public partial class ScoreboardPanel : HudPanel
             DrawText(new Vector2(cellRect.Position.X + padX, textY), s, white, _fs);
         });
         return endY;
+    }
+
+    /// <summary>Fills <see cref="_itemCells"/> with the picked-up items the filter lets through.</summary>
+    private void FindItems()
+    {
+        int mask = CvarF("itemstats_filter", 1f) != 0f ? (int)CvarF("itemstats_filter_mask", 12f) : 0;
+        _itemCells.Clear();
+        foreach ((string icon, int tier) in ItemStatsOrder)
+            if (!IsItemFiltered(tier, mask) && _itemStats.TryGetValue(icon, out int count) && count > 0)
+                _itemCells.Add((icon, count));
     }
 
     private readonly List<(string Icon, int Count)> _itemCells = new();
@@ -2767,6 +2821,7 @@ public partial class ScoreboardPanel : HudPanel
         c.Register("hud_panel_scoreboard_fadeoutspeed", "5", CvarFlags.Save);
         // respawn timer decimals (scoreboard.qc:68)
         c.Register("hud_panel_scoreboard_respawntime_decimals", "1", CvarFlags.Save);
+        RegisterVortexDefaults(c);
         // table look (scoreboard.qc:69-77)
         c.Register("hud_panel_scoreboard_table_bg_alpha", "0", CvarFlags.Save);
         // QC scoreboard.qc:70 + the Scoreboard_Draw_Export skin-cvar list (scoreboard.qc:29): the table bg

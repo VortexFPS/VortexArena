@@ -196,7 +196,7 @@ public sealed class Seeker : Weapon
     // W_Seeker_Fire_Missile — a homing missile that steers toward its tagged target. seeker.qc
     private void FireMissile(Entity actor, WeaponSlot slot, Vector3 offset, Entity? target)
     {
-        actor.TakeResource(AmmoType, Missile.Ammo);
+        TakeReserveAmmo(actor, Missile.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out Vector3 up);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-4, -4, -4), new Vector3(4, 4, 4), recoil: 2f);
@@ -335,7 +335,7 @@ public sealed class Seeker : Weapon
     // W_Seeker_Fire_Flac — a single short-lived scattered explosive (the burst comes from rapid refire). seeker.qc
     private void FireFlac(Entity actor, WeaponSlot slot)
     {
-        actor.TakeResource(AmmoType, Flac.Ammo);
+        TakeReserveAmmo(actor, Flac.Ammo);
         var st = actor.WeaponState(slot);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out Vector3 right, out Vector3 up);
@@ -422,7 +422,7 @@ public sealed class Seeker : Weapon
     // W_Seeker_Fire_Tag — fire a tag dart that marks the player it hits for a homing-missile volley. seeker.qc
     private void FireTag(Entity actor, WeaponSlot slot)
     {
-        actor.TakeResource(AmmoType, Tag.Ammo);
+        TakeReserveAmmo(actor, Tag.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-2, -2, -2), new Vector3(2, 2, 2), recoil: 2f);

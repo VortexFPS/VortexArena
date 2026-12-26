@@ -320,4 +320,112 @@ public sealed class TeleportersTests
         Assert.Same(dest, tele.Enemy);
         Assert.NotNull(tele.Touch);
     }
+
+    // =====================================================================================
+    //  g_telefrags=0 / g_telefrags_teamplay=0 explicit zero respect vs unset default 1
+    // =====================================================================================
+
+    [Fact]
+    public void Teleport_UnsetGTelefrags_DefaultsToEnabledAndTelefragsOccupant()
+    {
+        Boot();
+        var destPos = new Vector3(400, 0, 24);
+        Entity dest = Destination(new Vector3(0, 90, 0), "tf_default");
+        dest.Origin = destPos;
+
+        Entity tele = Api.Entities.Spawn();
+        tele.ClassName = "trigger_teleport";
+        tele.Enemy = dest;
+
+        Entity occupant = Player(Vector3.Zero);
+        occupant.TakeDamage = DamageMode.Aim;
+        occupant.SetResource(ResourceType.Health, 100f);
+        Api.Entities.SetOrigin(occupant, destPos + new Vector3(0, 0, Teleporters.DestZNudge));
+
+        Entity entrant = Player(new Vector3(300, 0, 0));
+        entrant.TakeDamage = DamageMode.Aim;
+        entrant.SetResource(ResourceType.Health, 100f);
+
+        // g_telefrags is unset (empty string in bare Boot()) -> must default to 1 (telefrag active).
+        Assert.Equal("", Api.Cvars.GetString("g_telefrags"));
+        Teleporters.SimpleTeleportPlayer(tele, entrant);
+
+        Assert.True(occupant.GetResource(ResourceType.Health) <= 0f || MapMover.IsDead(occupant),
+            $"unset g_telefrags must default to 1 and telefrag occupant (health={occupant.GetResource(ResourceType.Health)})");
+    }
+
+    [Fact]
+    public void Teleport_ExplicitGTelefragsZero_SparesOccupantUnlessForceTdeath()
+    {
+        Boot();
+        Api.Cvars.Set("g_telefrags", "0");
+
+        var destPos = new Vector3(400, 0, 24);
+        Entity dest = Destination(new Vector3(0, 90, 0), "tf_off");
+        dest.Origin = destPos;
+
+        Entity tele = Api.Entities.Spawn();
+        tele.ClassName = "trigger_teleport";
+        tele.Enemy = dest;
+
+        Entity occupant = Player(Vector3.Zero);
+        occupant.TakeDamage = DamageMode.Aim;
+        occupant.SetResource(ResourceType.Health, 100f);
+        Api.Entities.SetOrigin(occupant, destPos + new Vector3(0, 0, Teleporters.DestZNudge));
+
+        Entity entrant = Player(new Vector3(300, 0, 0));
+        entrant.TakeDamage = DamageMode.Aim;
+        entrant.SetResource(ResourceType.Health, 100f);
+
+        // Standard map teleporter must honor explicit g_telefrags=0.
+        Teleporters.SimpleTeleportPlayer(tele, entrant);
+        Assert.Equal(100f, occupant.GetResource(ResourceType.Health));
+        Assert.False(MapMover.IsDead(occupant));
+
+        // Porto portal (FlagForceTdeath) still telefrags even with g_telefrags=0.
+        Teleporters.TeleportPlayer(tele, entrant, destPos + new Vector3(0, 0, Teleporters.DestZNudge),
+            dest.MAngle, Vector3.Zero, Teleporters.FlagsPortal);
+        Assert.True(occupant.GetResource(ResourceType.Health) <= 0f || MapMover.IsDead(occupant),
+            "FlagForceTdeath must still telefrag even when g_telefrags=0");
+    }
+
+    [Fact]
+    public void Teleport_ExplicitGTelefragsTeamplayZero_AllowsTeammateTelefrag()
+    {
+        Boot();
+        bool prevTeamplay = VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay;
+        try
+        {
+            VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay = true;
+            Api.Cvars.Set("g_telefrags", "1");
+            Api.Cvars.Set("g_telefrags_teamplay", "0");
+
+            var destPos = new Vector3(400, 0, 24);
+            Entity dest = Destination(new Vector3(0, 90, 0), "tf_tp0");
+            dest.Origin = destPos;
+
+            Entity tele = Api.Entities.Spawn();
+            tele.ClassName = "trigger_teleport";
+            tele.Enemy = dest;
+
+            Entity teammate = Player(Vector3.Zero);
+            teammate.Team = 5;
+            teammate.TakeDamage = DamageMode.Aim;
+            teammate.SetResource(ResourceType.Health, 100f);
+            Api.Entities.SetOrigin(teammate, destPos + new Vector3(0, 0, Teleporters.DestZNudge));
+
+            Entity entrant = Player(new Vector3(300, 0, 0));
+            entrant.Team = 5;
+            entrant.TakeDamage = DamageMode.Aim;
+            entrant.SetResource(ResourceType.Health, 100f);
+
+            Teleporters.SimpleTeleportPlayer(tele, entrant);
+            Assert.True(teammate.GetResource(ResourceType.Health) <= 0f || MapMover.IsDead(teammate),
+                "explicit g_telefrags_teamplay=0 must disable teammate telefrag sparing");
+        }
+        finally
+        {
+            VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay = prevTeamplay;
+        }
+    }
 }

@@ -286,9 +286,9 @@ theme "orbital_station" {
     greenery_bias 0.05
     light_warmth -0.2
     brightness 1.12
-    sun_color 1 1.02 1.08
+    sun_color 1.001 1.02 1.076
     sun_direction 0.55 -0.28 0.79
-    ambient_color 0.16 0.19 0.24
+    ambient_color 0.138 0.149 0.167
     fog_color 0.06 0.09 0.14
     fog_density 0.00018
     sky "textures/skies/extragalactic_planets"
@@ -308,9 +308,9 @@ theme "orbital_station" {
     greenery_bias 0
     light_warmth -0.65
     brightness 0.84
-    sun_color 0.76 0.9 1.14
+    sun_color 0.798 0.896 1.064
     sun_direction -0.48 0.36 0.8
-    ambient_color 0.06 0.09 0.14
+    ambient_color 0.091 0.102 0.119
     fog_color 0.05 0.08 0.14
     fog_density 0.00045
     sky "textures/skies/extragalactic_asteroids"
@@ -377,9 +377,9 @@ theme "orbital_station" {
     greenery_bias 0
     light_warmth 0.75
     brightness 0.96
-    sun_color 1.26 0.42 0.32
+    sun_color 0.85 0.525 0.487
     sun_direction 0.5 -0.3 0.81
-    ambient_color 0.16 0.06 0.06
+    ambient_color 0.108 0.082 0.082
     fog_color 0.14 0.04 0.04
     fog_density 0.0005
     sky "textures/skies/exosystem2"
@@ -409,7 +409,368 @@ theme "orbital_station" {
     }
   }
 
+  variant "signal" {
+    display_name "Signal Orange"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.2 0.225 0.25
+      dado 0.03 0.07 0.16
+      frame 0.5 0.51 0.52
+      metal 0.42 0.44 0.46
+      accent 0.03 0.26 0.62
+      light 0.88 0.98 1.16
+      floor 0.1 0.108 0.12
+      tile 0.06 0.07 0.095
+    }
+    paint "reactor" {
+      wall 0.55 0.56 0.54
+      dado 0.06 0.066 0.075
+      frame 0.14 0.145 0.155
+      metal 0.42 0.44 0.46
+      accent 0.78 0.5 0.02
+      light 0.98 1 1.02
+      floor 0.14 0.145 0.15
+      tile 0.2 0.2 0.195
+    }
+    paint "ring" {
+      wall 0.6 0.61 0.61
+      dado 0.42 0.12 0.015
+      frame 0.11 0.12 0.135
+      metal 0.42 0.44 0.46
+      accent 0.8 0.24 0.015
+      light 0.97 1 1.05
+      floor 0.16 0.17 0.185
+      tile 0.09 0.097 0.11
+    }
+  }
+
+  variant "graphite" {
+    display_name "Graphite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.2 0.208 0.22
+      dado 0.03 0.032 0.036
+      frame 0.42 0.43 0.44
+      metal 0.5 0.51 0.53
+      accent 0.62 0.62 0.6
+      light 0.9 0.97 1.1
+      floor 0.06 0.063 0.07
+      tile 0.1 0.104 0.112
+    }
+    paint "reactor" {
+      wall 0.44 0.45 0.46
+      dado 0.045 0.048 0.054
+      frame 0.07 0.074 0.08
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.97 0.99 1.02
+      floor 0.16 0.165 0.172
+      tile 0.06 0.062 0.067
+    }
+    paint "ring" {
+      wall 0.095 0.1 0.108
+      dado 0.028 0.03 0.034
+      frame 0.5 0.51 0.52
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.95 0.98 1.04
+      floor 0.085 0.09 0.098
+      tile 0.13 0.135 0.143
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+    paint "reactor" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "ring" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+  }
+
+  variant "ink" {
+    display_name "Alabaster and Ink"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.36 0.355 0.345
+      dado 0.05 0.05 0.052
+      frame 0.62 0.61 0.59
+      metal 0.4 0.4 0.41
+      accent 0.46 0.03 0.02
+      light 1 1 1
+      floor 0.2 0.198 0.195
+      tile 0.09 0.09 0.092
+    }
+    paint "reactor" {
+      wall 0.05 0.051 0.055
+      dado 0.018 0.018 0.02
+      frame 0.6 0.59 0.57
+      metal 0.5 0.5 0.51
+      accent 0.6 0.59 0.56
+      light 1 1 1.02
+      floor 0.34 0.335 0.325
+      tile 0.04 0.04 0.043
+    }
+    paint "ring" {
+      wall 0.66 0.65 0.63
+      dado 0.03 0.03 0.032
+      frame 0.56 0.55 0.53
+      metal 0.4 0.4 0.41
+      accent 0.5 0.02 0.015
+      light 1 1 1
+      floor 0.44 0.43 0.415
+      tile 0.03 0.03 0.033
+    }
+  }
+
+  variant "lagoon_sand" {
+    display_name "Lagoon and Sand"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.06 0.16 0.24
+      dado 0.02 0.036 0.056
+      frame 0.5 0.52 0.5
+      metal 0.42 0.3 0.16
+      accent 0.2 0.6 0.52
+      light 0.8 0.98 1.16
+      floor 0.14 0.16 0.18
+      tile 0.05 0.075 0.1
+    }
+    paint "reactor" {
+      wall 0.6 0.55 0.43
+      dado 0.03 0.15 0.18
+      frame 0.5 0.5 0.45
+      metal 0.5 0.3 0.1
+      accent 0.04 0.32 0.36
+      light 1 1.02 0.98
+      floor 0.36 0.34 0.28
+      tile 0.13 0.22 0.23
+    }
+    paint "ring" {
+      wall 0.16 0.42 0.42
+      dado 0.02 0.1 0.125
+      frame 0.6 0.58 0.5
+      metal 0.5 0.3 0.1
+      accent 0.66 0.3 0.1
+      light 0.94 1.03 1.04
+      floor 0.4 0.37 0.3
+      tile 0.1 0.2 0.21
+    }
+  }
+
+  ground {
+    rock 0.215 0.205 0.215
+    soil 0.3 0.285 0.285
+    cover 0.55
+    grain 0.22
+  }
+
+  water {
+    body 0.014 0.09 0.17
+    clarity 1.6
+  }
+
+  district "ring" {
+    display_name "Main Ring"
+    wall 0.58 0.59 0.6
+    dado 0.034 0.058 0.13
+    frame 0.15 0.176 0.222
+    metal 0.4 0.42 0.45
+    accent 0.8 0.26 0.02
+    light 0.9 0.98 1.12
+    bays 1
+    motif 0
+    paving Checker
+    floor 0.17 0.184 0.205
+    tile 0.115 0.13 0.155
+    soffit Panel
+  }
+
+  district "reactor" {
+    display_name "Reactor"
+    wall 0.145 0.155 0.17
+    dado 0.02 0.074 0.22
+    frame 0.5 0.51 0.52
+    metal 0.4 0.42 0.45
+    accent 0.05 0.5 0.75
+    light 0.7 0.95 1.25
+    bays 1.1
+    motif 1
+    paving Plate
+    floor 0.085 0.092 0.1
+    tile 0.12 0.128 0.138
+    soffit Panel
+  }
+
+  district "habitat" {
+    display_name "Habitat"
+    wall 0.55 0.49 0.39
+    dado 0.14 0.075 0.04
+    frame 0.4 0.39 0.37
+    metal 0.42 0.38 0.31
+    accent 0.03 0.28 0.24
+    light 1.082 0.973 0.822
+    bays 0.88
+    motif 2
+    paving Hex
+    floor 0.26 0.225 0.175
+    tile 0.19 0.17 0.14
+    soffit Panel
+  }
+
   kit {
+    rule "orbital_station_panels" {
+      kind Module
+      target Panel
+      profile "conduit"
+      material_role MetalAccent
+      secondary_role WallUpper
+      relief_depth 7.5
+      width 182
+      height 136
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.32 0.68 1
+      reason "Folded service lines, valve covers and inset indicator slots."
+    }
+    rule "orbital_station_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "orb_skirting" {
       kind Sweep
       target WallFoot
@@ -678,6 +1039,46 @@ theme "orbital_station" {
       soft false
       emits_light false
       reason "Pressurized cargo container sits out of traffic along deck edges."
+    }
+    rule "orbital_station_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "workshop_spill"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 95
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.86
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dropped fasteners, washers and grit collect outside the traffic lanes."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_module"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 204
+      height 42
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pressed ribs and recessed hull panels keep the station on one module."
     }
   }
 }

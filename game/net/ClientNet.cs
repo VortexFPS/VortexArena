@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
@@ -61,10 +62,11 @@ public sealed class ClientNet : IDisposable
 
     // remote entities, keyed by their server net id.
     private readonly Dictionary<int, RemoteEntity> _remotes = new();
-    private readonly Dictionary<int, NetEntityState> _brushColliders = new();
-    internal IReadOnlyDictionary<int, NetEntityState> BrushColliders => _brushColliders;
+    private readonly Dictionary<int, NetEntityState> _brushModels = new();
+    internal IReadOnlyDictionary<int, NetEntityState> BrushModels => _brushModels;
+    internal event Action<IReadOnlyDictionary<int, NetEntityState>>? BrushesChanged;
 
-    private sealed class RemoteEntity
+    internal sealed class RemoteEntity
     {
         public readonly InterpolationBuffer Interp = new();
         public float LastServerTime;     // serverprevtime for the next Note()
@@ -82,6 +84,10 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The latest server time carried by a snapshot (the clock we interpolate remote entities at).</summary>
     public float LatestServerTime { get; private set; }
+    /// <summary>Monotonic revision bumped whenever a snapshot updates remote entities or disconnects clear them.</summary>
+    public uint SnapshotRevision { get; private set; }
+    /// <summary>True after a complete entity set has been decoded for the current connection, even if empty.</summary>
+    public bool HasEntitySnapshot { get; private set; }
     private bool _hasSnapshot;
     private float _lastMoveVarsTime = -1f;
     private float _lastResolvedMoveVarsTime = -1f;
@@ -107,6 +113,9 @@ public sealed class ClientNet : IDisposable
     public WarpFrame ViewFrame => UseClientMovement ? _reconciler.Predicted.WarpFrame : _serverState.WarpFrame;
     public bool NoLerp;
     public float RenderNow;
+    // Positions, body angles, lean and action clips share one presentation time.
+    // Sampling at LatestServerTime always returns the newest endpoint.
+    public float PlayerRenderTime => NoLerp ? LatestServerTime : RenderNow;
     private NVec3 _ownerOrigin, _ownerVelocity;
     private float _ownerTime = -1f;
 
@@ -319,11 +328,13 @@ public sealed class ClientNet : IDisposable
         public readonly NVec3 ColorMin;
         public readonly NVec3 ColorMax;
         public readonly bool FirstPersonCasing;
+        public readonly ArcPath? ArcPath;
+        public readonly MuzzleFlashSource Flash;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
 
         public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
-            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false)
+            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default, ArcPath? arcPath = null)
         {
             Effect = effect;
             EffectName = effectName;
@@ -333,6 +344,8 @@ public sealed class ClientNet : IDisposable
             ColorMin = colorMin;
             ColorMax = colorMax;
             FirstPersonCasing = firstPersonCasing;
+            ArcPath = arcPath;
+            Flash = flash;
         }
     }
 
@@ -385,14 +398,24 @@ public sealed class ClientNet : IDisposable
             TickRate = 72f,
         };
 
-        _transport.PacketReceived += OnPacket;
+        _transport.PacketSpanReceived += OnPacket;
     }
 
     /// <summary>Convenience: connect to <paramref name="host"/>:<paramref name="port"/> and build the driver.</summary>
     public static ClientNet? Connect(string host, int port, IMovementStep movement, Func<InputCommand> sampleInput)
     {
         NetTransport.Client? t = NetTransport.Client.Connect(host, port);
-        if (t is null) return null;
+        return t is null ? null : CreateWithTransport(t, host, port, movement, sampleInput);
+    }
+
+    /// <summary>Connect via an in-process listen-server loopback transport (zero UDP syscalls).</summary>
+    public static ClientNet ConnectLocal(NetTransport.Client localTransport, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput)
+        => CreateWithTransport(localTransport, host, port, movement, sampleInput);
+
+    private static ClientNet CreateWithTransport(NetTransport.Client t, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput)
+    {
         PlayerIdentity? identity = null;
         try
         {
@@ -403,8 +426,7 @@ public sealed class ClientNet : IDisposable
         {
             GD.PushWarning($"[ClientNet] Could not load the profile identity. This connection uses a temporary identity: {ex.Message}");
         }
-        var cn = new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
-        return cn;
+        return new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
     }
 
     /// <summary>Minimum seconds between input-frame transmits (0 = every tick). DP <c>cl_netfps</c>-style pacing.</summary>
@@ -475,10 +497,10 @@ public sealed class ClientNet : IDisposable
         if (t is null)
             return false;
 
-        _transport.PacketReceived -= OnPacket;
+        _transport.PacketSpanReceived -= OnPacket;
         _transport.Dispose();
         _transport = t;
-        _transport.PacketReceived += OnPacket;
+        _transport.PacketSpanReceived += OnPacket;
 
         _handshakeSent = false;
         _wasConnected = false;
@@ -495,7 +517,10 @@ public sealed class ClientNet : IDisposable
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
         MapTransitionReceivedAt = 0;
         _remotes.Clear();
-        _brushColliders.Clear();
+        HasEntitySnapshot = false;
+        SnapshotRevision++;
+        _brushModels.Clear();
+        BrushesChanged?.Invoke(_brushModels);
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
         // session-scoped replication state: a fresh session re-sends all cvars and starts override-free.
         MovementParameters.PredictionOverride = null;
@@ -768,7 +793,7 @@ public sealed class ClientNet : IDisposable
     //  Receive
     // =====================================================================================
 
-    private void OnPacket(int from, int channel, byte[] data)
+    private void OnPacket(int from, int channel, ReadOnlySpan<byte> data)
     {
         var r = new BitReader(data);
         var control = (NetControl)r.ReadByte();
@@ -809,8 +834,14 @@ public sealed class ClientNet : IDisposable
             case NetControl.RadarLinks: HandleRadarLinks(ref r); break;
             case NetControl.ClientInit: HandleClientInit(ref r); break;
             case NetControl.MapVote: HandleMapVote(ref r); break;
+            case NetControl.Weather:
+                if (Accepted && WeatherWire.Read(ref r) is { } weather)
+                    Weather = weather;
+                break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
-            case NetControl.ModFrame: HandleModFrame(data); break;
+            case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
+            case NetControl.EditorUndoState: HandleEditorUndoState(ref r); break;
+            case NetControl.ModFrame: HandleModFrame(data.ToArray()); break;
             case NetControl.JoinNotice:
                 if (Accepted && JoinNotice.Read(ref r) is { } notice)
                     JoinNoticeReceived?.Invoke(notice);
@@ -1004,6 +1035,9 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>Effective server map fog, with explicit "none" distinguished from an absent value.</summary>
     public string ServerFog { get; private set; } = "";
+
+    /// <summary>The server's weather. Null until it sent one; the map's own keys count until then.</summary>
+    public WeatherOrder? Weather { get; private set; }
 
     /// <summary>QC <c>g_nexball_meter_period</c> — the nexball powershot meter cycle period.</summary>
     public float NexballMeterPeriod { get; private set; }
@@ -1207,12 +1241,12 @@ public sealed class ClientNet : IDisposable
             float cr = r.ReadByte() / 255f, cg = r.ReadByte() / 255f, cb = r.ReadByte() / 255f;
             float health = r.ReadFloat();
             float fade = r.ReadFloat();
-            float helpme = r.ReadByte();
+            int extra = r.ReadByte();
             float maxDist = r.ReadFloat();
-            bool hideable = r.ReadBool();
+            var display = (VortexArena.Common.Gameplay.Waypoints.WaypointDisplay)r.ReadByte();
             tmp.Add(new VortexArena.Common.Gameplay.Waypoints.WaypointNet(
                 id, new NVec3(x, y, z), team, sprite, radarIcon, new NVec3(cr, cg, cb),
-                health, fade, helpme, maxDist, hideable));
+                health, fade, maxDist, display, extra == 255 ? -1 : extra));
         }
         if (r.BadRead)
             return;
@@ -1311,6 +1345,76 @@ public sealed class ClientNet : IDisposable
     /// validated it, so a line arriving here is an edit that HAPPENED, not one being proposed.
     /// </summary>
     public event Action<string>? EditorOpReceived;
+
+    /// <summary>
+    /// Raised with a complete compressed <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/> document
+    /// snapshot sent by an editor host when joining a co-editing session.
+    /// </summary>
+    public event Action<byte[]>? EditorSnapshotReceived;
+
+    private readonly VortexArena.Formats.Vmap.VmapSnapshotWire.Reassembler _editorSnapshot = new();
+    private byte[]? _pendingEditorSnapshot;
+
+    /// <summary>True while a multi-chunk <see cref="NetControl.EditorSnapshot"/> transfer is in flight.</summary>
+    public bool IsReceivingEditorSnapshot => _editorSnapshot.IsReceiving;
+
+    /// <summary>Take any snapshot that arrived before <see cref="EditorSnapshotReceived"/> was wired.</summary>
+    public byte[]? TakePendingEditorSnapshot()
+    {
+        byte[]? snap = _pendingEditorSnapshot;
+        _pendingEditorSnapshot = null;
+        return snap;
+    }
+
+    private void HandleEditorSnapshot(ref BitReader r)
+    {
+        byte flags = (byte)r.ReadByte();
+        int totalBytes = (flags & VortexArena.Formats.Vmap.VmapSnapshotWire.FlagFirst) != 0 ? r.ReadLong() : 0;
+        int chunkLen = r.ReadUShort();
+        ReadOnlySpan<byte> chunk = r.ReadBytes(chunkLen);
+        if (r.BadRead)
+        {
+            _editorSnapshot.Reset();
+            return;
+        }
+
+        if (!_editorSnapshot.Feed(flags, totalBytes, chunk, out byte[]? completed, out string? error))
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: dropped malformed host snapshot chunk ({error})");
+            return;
+        }
+
+        if (completed is null)
+            return;
+
+        if (EditorSnapshotReceived is { } handler)
+            handler(completed);
+        else
+            _pendingEditorSnapshot = completed;
+    }
+
+    /// <summary>Raised when the server updates this co-editor guest's personal undo/redo stack state.</summary>
+    public event Action<bool, bool, string?, string?>? EditorUndoStateReceived;
+
+    public bool GuestCanUndo { get; private set; }
+    public bool GuestCanRedo { get; private set; }
+    public string? GuestUndoLabel { get; private set; }
+    public string? GuestRedoLabel { get; private set; }
+
+    private void HandleEditorUndoState(ref BitReader r)
+    {
+        byte flags = (byte)r.ReadByte();
+        string undoLabel = r.ReadString();
+        string redoLabel = r.ReadString();
+        if (r.BadRead)
+            return;
+
+        GuestCanUndo = (flags & 1) != 0;
+        GuestCanRedo = (flags & 2) != 0;
+        GuestUndoLabel = string.IsNullOrEmpty(undoLabel) ? null : undoLabel;
+        GuestRedoLabel = string.IsNullOrEmpty(redoLabel) ? null : redoLabel;
+        EditorUndoStateReceived?.Invoke(GuestCanUndo, GuestCanRedo, GuestUndoLabel, GuestRedoLabel);
+    }
 
     /// <summary>
     /// Longest op line we will reassemble. An op that large is not something a mapper produced, and without a
@@ -1423,25 +1527,27 @@ public sealed class ClientNet : IDisposable
         "cl_physics",
     };
 
-    /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:884 ReplicateVars): one per
-    /// registered MSG_CHOICE notification (team variants collapse to a single shared cvar). Built LAZILY from the
-    /// notification registry (Notifications.RegisterAll runs at GameInit, before the first replicate pump) so the
-    /// watcher pushes exactly the choice cvars the server's gate accepts. Without this the client's verbose/terse
-    /// kill-message preference never reaches the server.</summary>
+    /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:889 ReplicateVars): one per
+    /// distinct MSG_CHOICE family (MULTITEAM_CHOICE team variants collapse to a single shared cvar via
+    /// <see cref="Notification.CvarName"/>). Built LAZILY from the notification registry (Notifications.RegisterAll
+    /// runs at GameInit, before the first replicate pump) so the watcher pushes the exact 18 choice cvars the
+    /// server's gate accepts and the Game Settings menu writes.</summary>
     private string[]? _replicatedChoiceCvars;
+    private int _replicatedChoiceNotifCount;
     private string[] ReplicatedChoiceCvars
     {
         get
         {
-            if (_replicatedChoiceCvars is null)
+            if (_replicatedChoiceCvars is null || _replicatedChoiceNotifCount != Notifications.Count)
             {
                 var s = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var n in Notifications.All)
                     if (n.Type == MsgType.Choice)
-                        s.Add("notification_" + NotificationChoiceState.ChoiceCvarName(n));
+                        s.Add(n.CvarName);
                 var arr = new string[s.Count];
                 s.CopyTo(arr);
                 _replicatedChoiceCvars = arr;
+                _replicatedChoiceNotifCount = Notifications.Count;
             }
             return _replicatedChoiceCvars;
         }
@@ -1595,7 +1701,8 @@ public sealed class ClientNet : IDisposable
             _ownerTime = serverTime;
             Health = health;
             Armor = armor;
-            ActiveWeaponId = activeWeaponId;
+            // A server mod may add weapons this client has never heard of; to it, such a one is no weapon.
+            ActiveWeaponId = activeWeaponId < Registry<Weapon>.Count ? activeWeaponId : -1;
             RespawnTimeStat = respawnTimeStat;
             OwnerPressedKeys = ownerPressedKeys;
             PunchAngle = punchAngle;
@@ -1692,6 +1799,20 @@ public sealed class ClientNet : IDisposable
         _hasSnapshot = true;
         LatestServerTime = serverTime;
 
+        // Reconstruct brush poses before replaying input. A missing baseline must not
+        // erase the last good scene. Never feed inline models to the alias-model renderer.
+        Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
+        if (entities is not null)
+        {
+            bool hadBrushes = _brushModels.Count > 0;
+            _brushModels.Clear();
+            foreach (var (id, state) in entities)
+                if (state.Kind == NetEntityKind.BrushCollider)
+                    _brushModels.Add(id, state);
+            if (hadBrushes || _brushModels.Count > 0)
+                BrushesChanged?.Invoke(_brushModels);
+        }
+
         // Fix B — POST-HITCH STALL HOLD (defense-in-depth for the spawn-rubberband; Fix A removes the pre-match-freeze
         // case, this covers any other shared-thread stall: mid-match GC, a heavier map). After a frame hitch the
         // listen server is transiently BEHIND — it hasn't simulated our queued input yet — so this snapshot's
@@ -1753,19 +1874,14 @@ public sealed class ClientNet : IDisposable
         if ((!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime) || MatchIntermission)
             _reconciler.ResetError();
 
-        // delta-decompress the entity section against the baseline the server named.
-        IReadOnlyDictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
         if (entities is null)
             return; // bad read or missing baseline — wait for a full snapshot
 
-        // Collider poses belong to the accepted snapshot, independently of render interpolation.
-        _brushColliders.Clear();
         foreach (KeyValuePair<int, NetEntityState> kv in entities)
         {
             int netId = kv.Key;
             if (kv.Value.Kind == NetEntityKind.BrushCollider)
             {
-                _brushColliders.Add(netId, kv.Value);
                 _remotes.Remove(netId);
                 continue;
             }
@@ -1781,7 +1897,7 @@ public sealed class ClientNet : IDisposable
             RemoteEntity re = GetOrCreateRemote(netId);
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
-            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles };
+            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles, Lean = s.Lean };
             re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager);
             re.LastServerTime = serverTime;
         }
@@ -1799,6 +1915,9 @@ public sealed class ClientNet : IDisposable
         // (e.g. a fire viewmodel frame latched at the moment of death).
         if (LocalNetId != 0 && !entities.ContainsKey(LocalNetId))
             LocalState = null;
+
+        HasEntitySnapshot = true;
+        SnapshotRevision++;
     }
 
     private RemoteEntity GetOrCreateRemote(int netId)
@@ -1814,6 +1933,9 @@ public sealed class ClientNet : IDisposable
     /// <summary>The net ids of all known remote entities (the renderer iterates these to place nodes).</summary>
     public IReadOnlyCollection<int> RemoteIds => _remotes.Keys;
 
+    /// <summary>Concrete non-boxing key collection for hot-path snapshot iteration.</summary>
+    internal Dictionary<int, RemoteEntity>.KeyCollection RemoteIdKeys => _remotes.Keys;
+
     /// <summary>Replaces <paramref name="into"/> with the remote entity ids in ascending order - a stable
     /// numbering for a consumer that indexes entities 0..N-1 (the mod sandbox's entity records).</summary>
     public void CopyRemoteIds(List<int> into)
@@ -1828,15 +1950,20 @@ public sealed class ClientNet : IDisposable
     /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false when interpolation is disabled
     /// or there is no sample.
     /// Interpolate slightly behind the latest server time for smoothness; here <paramref name="now"/> is
-    /// typically <see cref="LatestServerTime"/> (a one-snapshot delay falls out of the two-snapshot lerp).
+    /// typically <see cref="RenderNow"/>. Passing <see cref="LatestServerTime"/> selects the newest pose.
     /// </summary>
     public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles)
+        => SampleRemote(netId, now, out origin, out angles, out _);
+
+    /// <inheritdoc cref="SampleRemote(int, float, out NVec3, out NVec3)"/>
+    public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles, out NVec3 lean)
     {
         if (NoLerp)
         {
             // DP cl_nolerp 1: no two-snapshot interpolation — callers fall back to the raw newest state.
             origin = default;
             angles = default;
+            lean = default;
             return false;
         }
         if (_remotes.TryGetValue(netId, out RemoteEntity? re) && re.Interp.HasData)
@@ -1844,20 +1971,24 @@ public sealed class ClientNet : IDisposable
             Snapshot s = re.Interp.Sample(now);
             origin = s.Origin;
             angles = s.Angles;
+            lean = s.Lean;
             return true;
         }
         origin = default;
         angles = default;
+        lean = default;
         return false;
     }
 
-    /// <summary>Resolve the followed player's view pose, using the latest snapshot if interpolation is unavailable.</summary>
+    /// <summary>Resolve the followed player's view pose on <see cref="PlayerRenderTime"/> (interpolated across
+    /// snapshots, matching <see cref="ClientEntityView"/>), falling back to the latest snapshot when interpolation
+    /// is disabled or unavailable.</summary>
     internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles)
     {
         int followId = SpectatingNetId;
         if (followId != 0)
         {
-            if (SampleRemote(followId, LatestServerTime, out origin, out angles))
+            if (SampleRemote(followId, PlayerRenderTime, out origin, out angles))
                 return true;
             if (TryGetViewedState(followId, out var state))
             {
@@ -1948,10 +2079,11 @@ public sealed class ClientNet : IDisposable
             colorMax = ReadColor(ref br);
 
         int count = br.ReadByte(); // __pointparticles is always a point effect → count present
+        var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead || string.IsNullOrEmpty(name))
             return;
 
-        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax));
+        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax, flash: flash));
     }
 
     /// <summary>
@@ -1981,12 +2113,15 @@ public sealed class ClientNet : IDisposable
 
         bool trail = effect is { IsTrail: true };
         int count = trail ? 0 : br.ReadByte();
+        var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead)
             return;
 
+        ArcPath? path = (flags & ArcPathWire.Flag) != 0 && trail
+            ? ArcPathWire.Read(ref br, origin, velocity) : null;
         bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
         EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
-            colorMin, colorMax, firstPersonCasing));
+            colorMin, colorMax, firstPersonCasing, flash, path));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.

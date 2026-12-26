@@ -54,6 +54,7 @@ public sealed class DpSoundSystem
     private readonly object _lock = new();
     private Channel[] _channels = new Channel[MaxDynamicChannels];
     private int _totalChannels = MaxDynamicChannels;
+    private int _activeDynamicHigh; // 1 + highest active dynamic channel index in [0, MaxDynamicChannels]
     private readonly float[] _paint = new float[PaintBufferSize * 2];
     private readonly float[] _fetch = new float[FetchBufferSize * 2 + 4];
     private DpListener _listener = DpListener.Identity;
@@ -98,12 +99,13 @@ public sealed class DpSoundSystem
     private int PickChannel(int entnum, int entchannel)
     {
         int firstToDie = -1, firstLifeLeft = 0x7fffffff;
+        int dynHigh = _activeDynamicHigh;
         // "entity channels try to replace the existing sound on the channel"
         if (IsChanSingle(entchannel))
-            for (int i = 0; i < MaxDynamicChannels; i++)
+            for (int i = 0; i < dynHigh; i++)
             {
                 Channel ch = _channels[i];
-                if (ch.EntNum == entnum && ch.EntChannel == entchannel)
+                if (ch.Sfx is not null && ch.EntNum == entnum && ch.EntChannel == entchannel)
                 {
                     ch.Sfx = null;   // "always override sound from same entity"
                     return i;
@@ -169,10 +171,11 @@ public sealed class DpSoundSystem
             if (ReferenceEquals(sfx, ChangeVolume))
             {
                 if (!IsChanSingle(entchannel)) return -1;
-                for (int i = 0; i < MaxDynamicChannels; i++)
+                int dynHigh = _activeDynamicHigh;
+                for (int i = 0; i < dynHigh; i++)
                 {
                     Channel ch = _channels[i];
-                    if (ch.EntNum == entnum && ch.EntChannel == entchannel)
+                    if (ch.Sfx is not null && ch.EntNum == entnum && ch.EntChannel == entchannel)
                     {
                         ch.BaseVolume = volume;
                         ch.BaseSpeed = speed;
@@ -198,7 +201,9 @@ public sealed class DpSoundSystem
             // from just making the first one louder"
             int startPos = (int)(startPosition * sfx.Rate);
             if (startPos == 0)
-                for (int i = 0; i < MaxDynamicChannels; i++)
+            {
+                int dynHigh = _activeDynamicHigh;
+                for (int i = 0; i < dynHigh; i++)
                 {
                     Channel check = _channels[i];
                     if (ReferenceEquals(check, target)) continue;
@@ -214,8 +219,10 @@ public sealed class DpSoundSystem
                         break;
                     }
                 }
+            }
 
             if (!PlaySfxOnChannel(sfx, target, flags, origin, volume, attenuation, false, entnum, entchannel, startPos, speed)) return -1;
+            if (index + 1 > _activeDynamicHigh) _activeDynamicHigh = index + 1;
             System.Threading.Interlocked.Exchange(ref _lastStartTicks, System.Diagnostics.Stopwatch.GetTimestamp());
             return index;
         }
@@ -267,8 +274,8 @@ public sealed class DpSoundSystem
     public void StopSound(int entnum, int entchannel)
     {
         lock (_lock)
-            for (int i = 0; i < MaxDynamicChannels; i++)
-                if (_channels[i].EntNum == entnum && _channels[i].EntChannel == entchannel)
+            for (int i = 0; i < _activeDynamicHigh; i++)
+                if (_channels[i].Sfx is not null && _channels[i].EntNum == entnum && _channels[i].EntChannel == entchannel)
                 {
                     _channels[i].Sfx = null;
                     return;
@@ -282,6 +289,7 @@ public sealed class DpSoundSystem
         {
             for (int i = 0; i < _totalChannels; i++) _channels[i].Clear();
             _totalChannels = MaxDynamicChannels;
+            _activeDynamicHigh = 0;
         }
     }
 
@@ -554,13 +562,25 @@ public sealed class DpSoundSystem
             _underwaterAlpha = _underwaterIntensity != 0 ? MathF.Exp(-_underwaterIntensity * MathF.Log(12f)) : 1f;
 
             int total = 0, mixed = 0;
+            int newDynHigh = 0;
+            for (int i = 0; i < _activeDynamicHigh; i++)
+            {
+                Channel ch = _channels[i];
+                if (ch.Sfx is null) continue;
+                newDynHigh = i + 1;
+                total++;
+                Spatialize(ch, false, ch.Sfx);
+                if (ch.VolumeLeft != 0 || ch.VolumeRight != 0) mixed++;
+            }
+            _activeDynamicHigh = newDynHigh;
+
             Channel? combine = null;
-            for (int i = 0; i < _totalChannels; i++)
+            for (int i = MaxDynamicChannels; i < _totalChannels; i++)
             {
                 Channel ch = _channels[i];
                 if (ch.Sfx is null) continue;
                 total++;
-                Spatialize(ch, i >= MaxDynamicChannels, ch.Sfx);
+                Spatialize(ch, true, ch.Sfx);
                 if (i > MaxDynamicChannels)
                 {
                     if (ch.VolumeLeft == 0 && ch.VolumeRight == 0) continue;
@@ -621,6 +641,11 @@ public sealed class DpSoundSystem
 
         for (int channelIndex = 0; channelIndex < _totalChannels; channelIndex++)
         {
+            if (channelIndex == _activeDynamicHigh && channelIndex < MaxDynamicChannels)
+            {
+                channelIndex = MaxDynamicChannels;
+                if (channelIndex >= _totalChannels) break;
+            }
             Channel ch = _channels[channelIndex];
             DpSfx? sfx = ch.Sfx;
             if (sfx is null) continue;

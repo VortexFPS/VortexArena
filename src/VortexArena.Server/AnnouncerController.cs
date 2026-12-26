@@ -59,10 +59,13 @@ public sealed class AnnouncerController
 
     /// <summary>
     /// QC <c>autocvar_cl_announcer_maptime</c> (shipped 3): 0 = off, 1 = 1-minute only, 2 = 5-minute only,
-    /// 3 = both. Per-client in QC; here it is the server's config value (the broadcast is global). Defaults to
-    /// 3 (both) when the cvar is unset.
+    /// 3 = both. The match announces both to everyone; each player's client drops the ones its own setting
+    /// leaves out (HudNotifications).
     /// </summary>
     public System.Func<int> AnnouncerMapTime { get; set; } = static () => 3;
+
+    /// <summary>Whether <c>cl_announcer_maptime</c> asks for the announcement at 5 or at 1 minute.</summary>
+    public static bool Wanted(int mode, int minute) => minute == 5 ? mode >= 2 : mode is 1 or 3;
 
     /// <summary>
     /// Fires a remaining-minutes announcement to everyone (QC <c>Local_Notification(MSG_ANNCE,
@@ -119,12 +122,10 @@ public sealed class AnnouncerController
 
         int mode = AnnouncerMapTime();
 
-        // QC: cl_announcer_maptime >= 2 enables the 5-minute announcement.
-        if (mode >= 2)
+        if (Wanted(mode, 5))
             CheckMinute(5, timeLeft, ref _announced5Min);
 
-        // QC: cl_announcer_maptime == 1 || == 3 enables the 1-minute announcement.
-        if (mode == 1 || mode == 3)
+        if (Wanted(mode, 1))
             CheckMinute(1, timeLeft, ref _announced1Min);
     }
 

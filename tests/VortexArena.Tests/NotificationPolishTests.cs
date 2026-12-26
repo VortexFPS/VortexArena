@@ -102,17 +102,27 @@ public class NotificationPolishTests : IDisposable
     public void Choice_Indices_Are_Unique_And_Within_The_Max()
     {
         int count = NotificationChoiceIndexer.AssignChoiceIndices();
-        Assert.True(count > 0);
+        Assert.Equal(18, count); // 5 MULTITEAM_CHOICE families + 13 non-team choices (QC all.inc:1053-1070)
 
-        var seen = new HashSet<int>();
+        var idxToCvar = new Dictionary<int, string>();
+        var cvarToIdx = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var n in Notifications.All)
         {
             if (n.Type != MsgType.Choice) continue;
             Assert.InRange(n.ChoiceIdx, 0, NotificationChoiceState.NotifChoiceMax - 1);
-            // Each non-team choice owns its own index in this port (no MULTITEAM index sharing).
-            Assert.DoesNotContain(n.ChoiceIdx, seen);
-            seen.Add(n.ChoiceIdx);
+            // MULTITEAM_CHOICE families share ONE ChoiceIdx + ONE collapsed CvarName across RED/BLUE/YELLOW/PINK;
+            // distinct choice families must never collide on ChoiceIdx.
+            if (idxToCvar.TryGetValue(n.ChoiceIdx, out string? existingCvar))
+                Assert.Equal(existingCvar, n.CvarName);
+            else
+                idxToCvar[n.ChoiceIdx] = n.CvarName;
+
+            if (cvarToIdx.TryGetValue(n.CvarName, out int existingIdx))
+                Assert.Equal(existingIdx, n.ChoiceIdx);
+            else
+                cvarToIdx[n.CvarName] = n.ChoiceIdx;
         }
+        Assert.Equal(count, idxToCvar.Count);
     }
 
     [Fact]
@@ -123,8 +133,8 @@ public class NotificationPolishTests : IDisposable
         Assert.NotNull(frag);
 
         var state = new NotificationChoiceState();
-        // the client requests the verbose phrasing for FRAG via its notification_FRAG cvar = 2.
-        var cvars = new Dictionary<string, int> { ["notification_FRAG"] = NotificationChoiceState.OptionB };
+        // the client requests the verbose phrasing for FRAG via its notification_CHOICE_FRAG cvar = 2.
+        var cvars = new Dictionary<string, int> { ["notification_CHOICE_FRAG"] = NotificationChoiceState.OptionB };
         state.ReplicateFromCvars(name => cvars.TryGetValue(name, out int v) ? v : (int?)null,
             defaultValue: NotificationChoiceState.OptionA);
 

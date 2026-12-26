@@ -190,6 +190,12 @@ internal static class QcSprintfNumbers
         return new string(' ', fill) + sign + body;
     }
 
+    private static readonly double[] s_pow10 =
+    {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    };
+
     /// <summary>
     /// C's atof (strtod): skips leading white space, converts the longest prefix that is a number -
     /// decimal, hexadecimal ("0x1.8p3"), "inf" or "nan" - and ignores the rest. No number is 0.
@@ -197,45 +203,95 @@ internal static class QcSprintfNumbers
     public static double Atof(ReadOnlySpan<char> s)
     {
         int i = 0;
-        while (i < s.Length && (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r'))) i++;
+        int len = s.Length;
+        while (i < len && (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r'))) i++;
+        if (i >= len) return 0;
         int start = i;
         bool negative = false;
-        if (i < s.Length && (s[i] == '+' || s[i] == '-')) negative = s[i++] == '-';
+        char c0 = s[i];
+        if (c0 == '+' || c0 == '-')
+        {
+            negative = c0 == '-';
+            i++;
+            if (i >= len) return 0;
+            c0 = s[i];
+        }
+
+        // Fast path for the common case: ASCII integer or simple decimal <= 15 significant digits.
+        // Both <= 15-digit integers and 10^0..10^15 are exact in IEEE-754 double, so a single double
+        // division produces the exact correctly-rounded result identical to strtod / double.TryParse.
+        if ((uint)(c0 - '0') <= 9 || c0 == '.')
+        {
+            if (c0 == '0' && i + 1 < len && (s[i + 1] | 0x20) == 'x')
+            {
+                double hex = HexFloat(s[(i + 2)..], out bool any);
+                if (!any) return negative ? -0.0 : 0.0;
+                return negative ? -hex : hex;
+            }
+            ulong mantissa = 0;
+            int sigDigits = 0;
+            int fracDigits = 0;
+            bool hasDigits = false;
+            int j = i;
+            while (j < len && (uint)(s[j] - '0') <= 9)
+            {
+                int d = s[j] - '0';
+                hasDigits = true;
+                if (sigDigits != 0 || d != 0)
+                {
+                    if (++sigDigits <= 15) mantissa = mantissa * 10 + (uint)d;
+                }
+                j++;
+            }
+            if (j < len && s[j] == '.')
+            {
+                int k = j + 1;
+                bool fracAny = false;
+                while (k < len && (uint)(s[k] - '0') <= 9)
+                {
+                    int d = s[k] - '0';
+                    fracAny = true;
+                    fracDigits++;
+                    if (sigDigits != 0 || d != 0)
+                    {
+                        if (++sigDigits <= 15) mantissa = mantissa * 10 + (uint)d;
+                    }
+                    k++;
+                }
+                if (hasDigits || fracAny)
+                {
+                    j = k;
+                    hasDigits = true;
+                }
+            }
+            if (!hasDigits) return 0;
+            bool hasExp = j < len && (s[j] | 0x20) == 'e';
+            if (!hasExp && sigDigits <= 15 && fracDigits <= 15)
+            {
+                if (mantissa == 0) return negative ? -0.0 : 0.0;
+                // Count exact decimal places from the decimal point (if any) to j when sigDigits <= 15.
+                double v = fracDigits == 0 ? (double)mantissa : (double)mantissa / s_pow10[fracDigits];
+                return negative ? -v : v;
+            }
+            // Fallback for >15 digits or exponent notation.
+            i = j;
+            if (hasExp)
+            {
+                int k = i + 1;
+                if (k < len && (s[k] == '+' || s[k] == '-')) k++;
+                if (k < len && (uint)(s[k] - '0') <= 9)
+                {
+                    while (k < len && (uint)(s[k] - '0') <= 9) k++;
+                    i = k;
+                }
+            }
+            return double.TryParse(s[start..i], NumberStyles.Float, Invariant, out double value) ? value : 0;
+        }
 
         ReadOnlySpan<char> rest = s[i..];
         if (rest.StartsWith("inf", StringComparison.OrdinalIgnoreCase)) return negative ? double.NegativeInfinity : double.PositiveInfinity;
         if (rest.StartsWith("nan", StringComparison.OrdinalIgnoreCase)) return double.NaN;
-
-        if (rest.Length >= 2 && rest[0] == '0' && (rest[1] | 0x20) == 'x')
-        {
-            double hex = HexFloat(rest[2..], out bool any);
-            // "0x" with nothing after it is just the zero before the x.
-            if (!any) return negative ? -0.0 : 0.0;
-            return negative ? -hex : hex;
-        }
-
-        bool digits = false;
-        while (i < s.Length && char.IsAsciiDigit(s[i])) { i++; digits = true; }
-        if (i < s.Length && s[i] == '.')
-        {
-            int j = i + 1;
-            bool fraction = false;
-            while (j < s.Length && char.IsAsciiDigit(s[j])) { j++; fraction = true; }
-            if (digits || fraction) { i = j; digits = true; }
-        }
-        if (!digits) return 0;
-        if (i < s.Length && (s[i] | 0x20) == 'e')
-        {
-            // An exponent only counts if it has digits; "1e" and "1e+" are 1.
-            int j = i + 1;
-            if (j < s.Length && (s[j] == '+' || s[j] == '-')) j++;
-            if (j < s.Length && char.IsAsciiDigit(s[j]))
-            {
-                while (j < s.Length && char.IsAsciiDigit(s[j])) j++;
-                i = j;
-            }
-        }
-        return double.TryParse(s[start..i], NumberStyles.Float, Invariant, out double value) ? value : 0;
+        return 0;
     }
 
     private static double HexFloat(ReadOnlySpan<char> s, out bool any)

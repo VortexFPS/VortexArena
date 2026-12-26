@@ -45,6 +45,17 @@ public partial class Shell : Node
     /// <summary>If set at boot (CLI <c>--model &lt;name&gt;</c>), skip the menu and open the no-net player-model
     /// viewer on that hero model (windowed visual-QA capture; <c>tools/visual-qa.sh</c> drives the sweep).</summary>
     public string? BootModel { get; set; }
+    /// <summary><c>--anim-lab &lt;routine&gt;</c>: run <see cref="BootModel"/> through a scripted movement routine.</summary>
+    public string? BootAnimLab { get; set; }
+    public string? AnimLabCsv { get; set; }
+
+    /// <summary>CLI <c>--check-models</c>: build every shipped .md3, report any that draw nothing, and exit.</summary>
+    public bool CheckModels { get; set; }
+
+    /// <summary>If set at boot (CLI <c>--menu-stage [shot]</c>), open the prototype menu battle scene on that shot.</summary>
+    public string? BootMenuStage { get; set; }
+    public string? MenuStageCaptureDir { get; set; }
+    public string? MenuStageDefFile { get; set; }
 
     /// <summary>The gametype short code to boot <see cref="BootMap"/> with (drives the per-gametype map-entity
     /// filter — which conditional walls appear). Defaults to Deathmatch.</summary>
@@ -88,6 +99,9 @@ public partial class Shell : Node
     /// would make this flag inert here, so it follows the port's <c>--cvar</c> convention (CLI is the last word)
     /// instead. Deliberate divergence — see docs/RUNNING.md.</summary>
     public int BootMaxPlayers { get; set; }
+    /// <summary>[T63] <c>--playdemo &lt;path&gt;</c>: boot straight into a demo replay (a ReplayMode listen server +
+    /// free-fly observer), bypassing the menu. Path is a <c>.xgd</c> (OS path, or <c>user://[demos/]</c> relative).</summary>
+    public string? PlayDemoPath { get; set; }
 
 #if VA_BOTPLAYER
     /// <summary>Bot-player harness (CLI <c>--bot-player</c>): drive the LOCAL player from a bot brain so an
@@ -131,6 +145,7 @@ public partial class Shell : Node
     private CanvasLayer _menuLayer = null!;
     private MenuRoot _menu = null!;
     private ModelViewer? _viewer;
+    private Menu.Stage.MenuStage? _menuStage;
     private VortexArena.Game.Net.NetGame? _netGame;
     // A session on a stock Xonotic server (legacy compatibility mode): the sibling of _netGame. At most one
     // of the two exists at a time; TeardownGame clears both.
@@ -272,6 +287,7 @@ public partial class Shell : Node
 
         // --- one-time client bootstrap: mount assets, load the cvar config tree + user prefs, publish Api ---
         MenuState.Boot(DataPath);
+        Game.Legacy.LegacyData.DefaultDataDir = DataPaths.Resolve(DataPath);
         // DS-5: on a server-host boot (--host / --map / --dedicated), exec the operator's server.cfg AFTER the
         // stock tree + config.cfg, and BEFORE the --cvar pins below (so a CLI
         // override is still the last word). Absent by default (the install ships only server.cfg.example), so a
@@ -351,23 +367,25 @@ public partial class Shell : Node
         {
             if (a.Count < 2) _console.Print("usage: legacy_connect <host[:port]>   (join a stock Xonotic server)");
             else ConnectToLegacyServer(a[1]);
-        }, "join a stock Xonotic (DarkPlaces) server in legacy compatibility mode; needs legacy_xonotic_data");
+        }, "join a stock Xonotic (DarkPlaces) server in legacy compatibility mode");
         MenuState.Interp!.RegisterCommand("legacy_menu", a =>
         {
             if (a.Count >= 2 && a[1] == "0") StopLegacyMenu(null);
             else StartLegacyMenu();
-        }, "start Xonotic's own menu program (menu.dat) in place of this menu; \"legacy_menu 0\" returns to it. Needs legacy_xonotic_data");
+        }, "start Xonotic's own menu program (menu.dat) in place of this menu; \"legacy_menu 0\" returns to it. Needs Xonotic's menu.dat (auto-detected or via legacy_xonotic_data)");
         MenuState.Interp!.RegisterCommand("legacy_map", a =>
         {
             if (a.Count < 2 || !VortexArena.Legacy.Local.LegacyLocalCommands.IsMapName(a[1]))
                 _console.Print("usage: legacy_map <map> [gametype] [bots]   (start a local Xonotic game: its own server and client programs)");
             else
                 StartLegacyLocalGame(a[1], a.Count > 2 ? a[2] : null, a.Count > 3 && int.TryParse(a[3], out int bots) ? bots : null);
-        }, "start a local Xonotic game (Xonotic's own server program in this process) on a map; needs legacy_xonotic_data");
+        }, "start a local Xonotic game (Xonotic's own server program in this process) on a map; needs Xonotic's progs.dat (auto-detected or via legacy_xonotic_data)");
 
         var modCanvas = new CanvasLayer { Name = "ModLayer", Layer = 6 };
         AddChild(modCanvas);
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(modCanvas, false);
         var modLayer = new Game.Modding.ModLayer { Name = "Mods" };
+        modLayer.SharedAssets = MenuState.SharedAssets;
         modCanvas.AddChild(modLayer);
         modLayer.Initialize(MenuState.Interp!, MenuState.Cvars, _console.Print);
         // The server's half: the sv_mod_* cvars a host sets to offer a mod. Registered here, on the shared
@@ -388,7 +406,10 @@ public partial class Shell : Node
         // print a hint), so a bind fired outside a match never lands in the void.
         var chatLayer = new CanvasLayer { Name = "ChatPromptLayer", Layer = 90 };
         AddChild(chatLayer);
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, false);
         _chatPrompt = new Game.Hud.ChatPrompt { Name = "ChatPrompt" };
+        _chatPrompt.AnchorProvider = vp => _netGame?.GetChatPromptAnchor(vp) ?? Game.Hud.ChatPanel.ComputeFallbackPromptRect(vp);
+        _chatPrompt.PlayerNamesProvider = () => _netGame?.GetChatPlayerNames() ?? Array.Empty<string>();
         _chatPrompt.Submit = line =>
         {
             if (LocalRouteCommand(line) is null)
@@ -451,6 +472,7 @@ public partial class Shell : Node
 
         // Editor view aids: the world-space alignment grid's cvars + its `editor_grid` / `editor_grid_size`
         // commands. Client-side and bindable; the grid node itself lives in the match scene (NetGame).
+        Atmosphere.AtmosphereHost.RegisterDefaults(MenuState.Cvars);
         Vmap.EditorGrid.RegisterDefaults(MenuState.Cvars);
         Vmap.EditorGrid.RegisterCommands(MenuState.Interp!, MenuState.Cvars);
         Vmap.EditorController.RegisterDefaults(MenuState.Cvars);
@@ -465,14 +487,40 @@ public partial class Shell : Node
             MainMenu.AutoOpen = ds["nexposee:".Length..];
             DebugScreen = null;
         }
+        // `--menu-screen vortex:<tab>[/<page>]` opens the Vortex menu on that page ("vortex:settings/audio").
+        if (DebugScreen is { } vs && vs.StartsWith("vortex:"))
+        {
+            Menu.Vortex.VortexMenu.OpenAt = vs["vortex:".Length..];
+            DebugScreen = null;
+            BootQuietMenu = true;
+        }
 
         // --- the front-end menu, on a CanvasLayer above any 3D match ---
         _menuLayer = new CanvasLayer { Name = "MenuLayer", Layer = 10 };
         AddChild(_menuLayer);
-        _menu = new MenuRoot();
+        _menu = new MenuRoot { Enabled = !VortexArena.Game.Net.NetGame.DedicatedRequested };
         _menu.ResumeRequested += Resume;
+        if (!s_isHeadless && _menu.Enabled)
+            AddChild(new Menu.Vortex.VxMusic(() => _menu.IsOpen && !MatchRunning && _legacyMenu is null
+                && (_windowFocused || MenuState.Cvars.GetFloat("snd_mutewhenidle") == 0f)));
         _menu.DisconnectRequested += ReturnToMainMenu;
+        _menu.VisibilityChanged += () =>
+        {
+            // The layer stays live (drawing, processing) for as long as the menu is drawn, a fade-out included;
+            // _menuVisible is the logical open state that hands the cursor and input back to the game.
+            _menuVisible = _menu.IsOpen;
+            bool drawn = _menu.Visible;
+            if (GodotObject.IsInstanceValid(_menuLayer))
+            {
+                VortexArena.Game.Client.CanvasLayerDetach.SetActive(_menuLayer, drawn);
+                _menuLayer.ProcessMode = drawn ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
+            }
+        };
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu
+        // Last, whatever is added later: it must see an event before the menu, the console and the match do.
+        if (!s_isHeadless)
+            AddChild(new PadInput { Name = "Gamepad" }, false, InternalMode.Back);
+        _menuVisible = _menu.IsOpen;
 
         MouseCapture.SetWantCapture(false); // at the menu the cursor is free
 
@@ -486,7 +534,9 @@ public partial class Shell : Node
             GD.Print("[bot-player] --bot-player: the local player will be driven by a bot brain.");
 #endif
 
-        if (!string.IsNullOrWhiteSpace(ConnectAddress))
+        if (!string.IsNullOrWhiteSpace(PlayDemoPath))
+            StartReplay(PlayDemoPath!);                     // --playdemo <path>: demo replay (ReplayMode + free-fly)
+        else if (!string.IsNullOrWhiteSpace(ConnectAddress))
             ConnectToServer(ConnectAddress!);               // --connect <addr>: join a real server
         else if (!string.IsNullOrWhiteSpace(LegacyConnectAddress))
         {
@@ -509,15 +559,22 @@ public partial class Shell : Node
             // Game / --host use, just unattended + bot-free). The old no-net GameDemo path is gone; one entry
             // path now, so a test/capture run exercises exactly what real play does.
             StartListenServer(new MatchConfig { Map = BootMap!, Gametype = BootGametype, BotCount = 0 });
+        else if (!string.IsNullOrWhiteSpace(BootAnimLab))
+            StartAnimLab(BootAnimLab!);                     // --anim-lab: scripted movement on a grid (animation QA)
         else if (!string.IsNullOrWhiteSpace(BootModel))
             StartModelViewer(BootModel!);                   // --model: no-net player-model viewer (visual QA)
+        else if (CheckModels)
+            GetTree().Quit(Loaders.Models.ModelMeshCheck.Run(MenuState.Vfs));
+        else if (!string.IsNullOrWhiteSpace(BootMenuStage))
+            StartMenuStage(BootMenuStage!);                 // --menu-stage: the menu's frozen battle scene (prototype)
         else if (!string.IsNullOrWhiteSpace(DebugScreen))
             OpenDebugScreen(DebugScreen!);
-        else
+        else if (!BootQuietMenu)
         {
             // Plain menu boot (the real launch path): warm the map-independent eager asset set into the shared
             // cache in the background NOW, so the first match's precache is a cache hit and the map loads fast.
-            // Skipped above for a direct --map/--host/--connect boot — that match runs its own precache.
+            // Skipped above for a direct --map/--host/--connect/--menu-screen boot (including `--menu-screen
+            // vortex:...`, which clears DebugScreen and sets BootQuietMenu).
             StartMenuAssetWarm();
             // …and, on this path only, the development-release disclaimer over the main menu. Deliberately NOT
             // on the boot-into-match / --menu-screen branches: automation and CI must never have a modal to
@@ -530,6 +587,9 @@ public partial class Shell : Node
         RunBootCommands();
     }
 
+    // Set by `--menu-screen vortex:...`: a capture run must not have a notice over the page it asked for.
+    private bool BootQuietMenu;
+
     /// <summary>
     /// Push the development-release disclaimer (<see cref="Menu.DialogDisclaimer"/>) over the freshly-shown main
     /// menu, unless the player has turned it off. Gated on <c>cl_startup_disclaimer</c> (default 1); the dialog's
@@ -540,7 +600,10 @@ public partial class Shell : Node
     {
         if (MenuState.Cvars.GetFloat("cl_startup_disclaimer") == 0f)
             return;
-        _menu.Push(new DialogDisclaimer());
+        if (_menu.Current is Game.Menu.Vortex.VortexMenu vortex)
+            vortex.ShowNotice();        // in its own look, and only once the player is past the title screen
+        else
+            _menu.Push(new DialogDisclaimer());
     }
 
     /// <summary>
@@ -581,7 +644,7 @@ public partial class Shell : Node
             "create" => new CreateGameScreen(),
             "credits" => new CreditsScreen(),
             "quit" => new QuitDialog(),
-            "pause" => new PauseMenu(),
+            "pause" => Menu.Vortex.VxPauseMenu.Create(),
             "profile" => new DialogMultiplayerProfile(),
             "mutators" => new DialogMutators(),
             "serverinfo" => new DialogServerInfo(),
@@ -612,9 +675,18 @@ public partial class Shell : Node
             "bindingsreset" => new DialogBindingsReset(),
             "disclaimer" => new DialogDisclaimer(),
             "sandbox" => new DialogSandboxTools(),
-            // Anything else by its QC dialog name (HUDammo, GameMenu, Uid2Name, ...), as `menu_cmd directmenu` finds it.
-            _ => MenuDialogRegistry.Create(baseId),
+            // Anything else by its QC dialog name (HUDammo, GameMenu, Uid2Name, BotPolicies, ...).
+            _ => null,
         };
+        if (screen is null)
+        {
+            if (_menu.Current is Menu.Vortex.VortexMenu open && Menu.Vortex.VortexMenu.PageFor(baseId) is { } pageAt)
+            {
+                open.Go(pageAt, instant: true);
+                return;
+            }
+            screen = MenuDialogRegistry.Create(baseId);
+        }
         if (screen is not null)
         {
             _menu.Push(screen);
@@ -648,6 +720,8 @@ public partial class Shell : Node
         // like DP — no vid_restart needed for the non-window-mode video cvars. Wired after boot-config load so
         // the bulk cfg exec doesn't re-apply per line.
         ClientSettings.InstallLiveVideoCvars(MenuState.Cvars);
+        // ...and brightness, contrast, gamma, saturation, render resolution and texture filtering.
+        Client.PictureSettings.Install(GetTree().Root, MenuState.Cvars);
         // ...and the volumes (playtest #60): DP reads them every frame, so a slider is heard as it moves.
         ClientSettings.InstallLiveAudioCvars(MenuState.Cvars);
         // QC `map`/`devmap`: in a running match this is a changelevel (keep mode + bots); at the menu it starts a
@@ -663,6 +737,7 @@ public partial class Shell : Node
         MenuCommand.Connect = OnConnect;
         MenuCommand.PlayDemo = (path, timedemo) =>
         {
+            if (path.EndsWith(Net.DemoFiles.Extension, StringComparison.OrdinalIgnoreCase)) { StartReplay(path); return; }
             if (MenuState.Vfs is { } files)
                 StartLegacySession(path, null, path, files, timedemo);
         };
@@ -684,6 +759,9 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
+        MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
+        MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
 
         // QC m_goto(name, false): open OVER the menu, keep the menu open on close (nexposee/servers/profile/…).
         MenuCommand.OpenDialogOverlay = name => OpenMenuDialog(name, [], resumeOnClose: false);
@@ -737,9 +815,23 @@ public partial class Shell : Node
         {
             // QC keeps the match connected and shows the nexposee over it; ShowScreen replaces the stack with the
             // fan (Push'd dialogs from here layer on top, and Back collapses the fan — never tears the match down).
-            _menu.ShowScreen(new MainMenu());
+            _menu.ShowScreen(Menu.Vortex.VortexMenu.CreateMain());
             ShowInteractiveMenu();
             return;
+        }
+
+        // The Vortex menu, already open, turns to the page itself; a second one would lie on top of the first.
+        bool menuUp = !MatchRunning || _paused;
+        if (menuUp && _menu.Current is Menu.Vortex.VortexMenu open && Menu.Vortex.VortexMenu.PageFor(name) is { } at)
+        {
+            open.Go(at);
+            return;
+        }
+        if (name.Equals("quitdialog", StringComparison.OrdinalIgnoreCase) && Menu.Vortex.Vx.Enabled)
+        {
+            if (!menuUp) OpenPauseMenu();
+            if (_menu.Current is Menu.Vortex.VortexMenu main) { main.AskQuit(); return; }
+            if (_menu.Current is Menu.Vortex.VxPauseMenu pause) { pause.AskQuit(); return; }
         }
 
         Control? screen = MenuDialogRegistry.Create(name);
@@ -760,14 +852,14 @@ public partial class Shell : Node
             return;
         }
         if (MatchRunning && !_paused)
-            _menu.ShowScreen(new PauseMenu());
+            _menu.ShowScreen(Menu.Vortex.VxPauseMenu.Create());
         if (resumeOnClose) _menu.PushResumeOnClose(screen, name);
         else _menu.Push(screen, name);
         ShowInteractiveMenu();
     }
 
     private bool IsNamedDialogOpen(string name) =>
-        _menu.Visible && string.Equals(_menu.CurrentRouteName, name, StringComparison.OrdinalIgnoreCase);
+        _menu.IsOpen && string.Equals(_menu.CurrentRouteName, name, StringComparison.OrdinalIgnoreCase);
 
     private bool ReadWelcomeArguments(IReadOnlyList<string> args)
     {
@@ -800,6 +892,17 @@ public partial class Shell : Node
         CreateGameScreen.StartGameRequested -= OnStartGame;
         MultiplayerScreen.Browser.ConnectRequested -= OnConnect;
         MultiplayerScreen.LegacyConnectRequested = null;
+        MenuCommand.BotStatus = null;
+        MenuCommand.RefreshBotPolicy = null;
+
+        // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
+        Client.DpDynamicLightBuffer.ReleaseStaticResources();
+        Client.PlayerModel.DrainSkeletonPool();
+        Loaders.WorldMegaBatch.ReleaseStaticResources();
+        Vmap.EditorWorldMegaBatch.ReleaseStaticResources();
+        Client.DisplayFramebuffer.ReleaseStaticResources();
+        Vmap.VmapLiquids.ReleaseStaticResources();
+        Atmosphere.AtmoShaders.Release();
     }
 
     /// <summary>
@@ -821,12 +924,14 @@ public partial class Shell : Node
         {
             _windowFocused = false;
             MouseCapture.SetFocused(false);
+            ClientSettings.SetIdle(MenuState.Cvars, true);
             SyncAutoPause();   // #19: freeze a solo local game when the window loses focus / is minimized
         }
         else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
         {
             _windowFocused = true;
             MouseCapture.SetFocused(true);
+            ClientSettings.SetIdle(MenuState.Cvars, false);
             SyncAutoPause();   // ...and resume it on regaining focus
         }
     }
@@ -971,7 +1076,44 @@ public partial class Shell : Node
         // gameplay to capture the pointer for).
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
+        MouseCapture.SetWantCapture(false);
+    }
+
+    /// <summary>Open the no-net <see cref="AnimLab"/> (CLI <c>--model &lt;name&gt; --anim-lab &lt;routine&gt;</c>).</summary>
+    private void StartAnimLab(string routine)
+    {
+        TeardownGame();
+        AddChild(new AnimLab
+        {
+            Name = "AnimLab",
+            ModelName = string.IsNullOrWhiteSpace(BootModel) ? "erebus" : BootModel!,
+            Routine = routine,
+            CsvPath = AnimLabCsv,
+            SharedVfs = MenuState.Vfs,
+        });
+        _menu.Visible = false;
+        _paused = false;
+        SetTreePaused(false);
+        MouseCapture.SetWantCapture(false);
+    }
+
+    /// <summary>Open the prototype menu battle scene on its own, with no menu over it (CLI <c>--menu-stage</c>).</summary>
+    public void StartMenuStage(string shot)
+    {
+        TeardownGame();
+        _menuStage = new Menu.Stage.MenuStage
+        {
+            Name = "MenuStage",
+            SharedVfs = MenuState.Vfs,
+            StartShot = shot,
+            CaptureDir = MenuStageCaptureDir,
+            DefFile = MenuStageDefFile,
+        };
+        AddChild(_menuStage);
+        _menu.Visible = false;
+        _paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 
@@ -979,12 +1121,14 @@ public partial class Shell : Node
     /// solo local game (see <see cref="SyncAutoPause"/>); with remote clients connected it keeps running.</summary>
     private void OpenPauseMenu()
     {
-        _menu.ShowScreen(new PauseMenu());
+        _menu.ShowScreen(Menu.Vortex.VxPauseMenu.Create());
         ShowInteractiveMenu();
     }
 
     private void ShowInteractiveMenu()
     {
+        if (!_menu.Enabled)
+            return;
         _menu.Visible = true;
         if (!MatchRunning)
             return;
@@ -999,7 +1143,9 @@ public partial class Shell : Node
     {
         if (!MatchRunning)
             return;
-        _menu.Visible = false;
+        // menu.qc m_hide: the game has input from now on; the menu fades out over the next 0.2 s.
+        _menu.CloseAnimated();
+        _menuVisible = false;
         _paused = false;
         MouseCapture.MenuWantsCursor = false; // clear BEFORE SetWantCapture so recapture lands this frame
         MouseCapture.SetWantCapture(true);
@@ -1014,18 +1160,44 @@ public partial class Shell : Node
     /// <see cref="AutoPauseEnabled"/>. The Shell owns <c>GetTree().Paused</c>: the match is
     /// <see cref="Node.ProcessModeEnum.Pausable"/> while the Shell is <see cref="Node.ProcessModeEnum.Always"/>, so
     /// this keeps running to RELEASE the pause.</summary>
+    internal static bool IsTreePaused => s_treePaused;
+    private static bool s_treePaused;
+    private bool _menuVisible = true;
+    private int _autoPauseCvarVer = int.MinValue;
+    private bool _autoPauseEnabledCached = true;
+
+    private void SetTreePaused(bool paused)
+    {
+        if (s_treePaused != paused)
+        {
+            s_treePaused = paused;
+            GetTree().Paused = paused;
+        }
+    }
+
+    private bool AutoPauseEnabledCached()
+    {
+        var cv = MenuState.Cvars;
+        int ver = cv.ChangeVersion;
+        if (ver != 0 && ver == _autoPauseCvarVer)
+            return _autoPauseEnabledCached;
+        _autoPauseCvarVer = ver;
+        return _autoPauseEnabledCached = AutoPauseEnabled(cv);
+    }
+
     private void SyncAutoPause()
     {
+        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen || !_windowFocused;
+        if (!cantAct && !s_treePaused)
+            return;
         bool eligible = MatchRunning
             && _loadingScreen is null                        // not mid-load: pausing then would stall the handshake
             && (_netGame?.IsListenServer ?? false)
             && !(_netGame?.HasRemoteClients ?? false)
             && !(_netGame?.InIntermission ?? false)            // QC: sv_autopause && !intermission_running
-            && AutoPauseEnabled(MenuState.Cvars);
-        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen || !_windowFocused;
+            && AutoPauseEnabledCached();
         bool want = eligible && cantAct;
-        if (GetTree().Paused != want)
-            GetTree().Paused = want;
+        SetTreePaused(want);
     }
 
     /// <summary>
@@ -1040,30 +1212,29 @@ public partial class Shell : Node
     private static bool IsExplicitZero(VortexArena.Engine.Simulation.CvarService cv, string name) =>
         !string.IsNullOrEmpty(cv.GetString(name)) && cv.GetFloat(name) == 0f;
 
+    private static readonly bool s_isHeadless = DisplayServer.GetName() == "headless";
+    private double _focusPollAccum;
+
     public override void _Process(double delta)
     {
-        // #28: derive window focus from OS TRUTH every frame (not just the notification edges). A window LAUNCHED
-        // into the background misses its focus edges entirely — Godot's flag sits stale-TRUE, the spawn-frame
-        // capture then set the system-wide ClipCursor confine, and the pointer stayed trapped in the game's window
-        // border while ANOTHER app was foreground, with no edge ever arriving to release it. Polling
-        // WindowReallyFocused (Godot flag AND Win32 GetForegroundWindow) both releases such a confine within a
-        // frame (SetFocused → Apply) and lets the #19 auto-pause treat a never-focused background launch as
-        // unfocused (paused until the player actually clicks in). Skipped headless: no cursor to manage, and the
-        // headless DisplayServer's focus answer must never pause an automated smoke/CI run.
-        if (DisplayServer.GetName() != "headless")
+        // #28: derive window focus from OS TRUTH (throttled to 10 Hz so Win32 GetForegroundWindow isn't polled
+        // hundreds of times per second). Skipped headless.
+        if (!s_isHeadless)
         {
-            bool osFocused = MouseCapture.WindowReallyFocused();
-            if (osFocused != _windowFocused)
+            _focusPollAccum += delta;
+            if (_focusPollAccum >= 0.1)
             {
-                _windowFocused = osFocused;
-                MouseCapture.SetFocused(osFocused);
+                _focusPollAccum = 0.0;
+                bool osFocused = MouseCapture.WindowReallyFocused();
+                if (osFocused != _windowFocused)
+                {
+                    _windowFocused = osFocused;
+                    MouseCapture.SetFocused(osFocused);
+                }
             }
         }
 
-        // The menu layer (main or pause) always owns the pointer: re-sync the MouseCapture menu override off
-        // menu visibility every frame (not just the Open/Resume edges) so any other path that shows/hides the
-        // menu keeps the cursor state consistent — same reassert-not-edge-latch reasoning as NetGame's cursor block.
-        MouseCapture.MenuWantsCursor = _menu.Visible;
+        MouseCapture.MenuWantsCursor = _menuVisible;
 
         // Per-frame so console open/close and a remote client joining/leaving (which changes eligibility) are
         // picked up even without a discrete edge — e.g. a remote joins while the host sits in the menu → release
@@ -1095,12 +1266,27 @@ public partial class Shell : Node
         if (IsUnattended)
         {
             Log.Severe($"[Shell] connection to '{target}' failed: {reason}; exiting (nothing here can prompt).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
         Log.Warn($"[Shell] connection to '{target}' failed: {reason}");
         ReturnToMainMenu();
+        ShowConnectionFailed(target, reason);
+    }
+
+    private void ShowConnectionFailed(string target, string reason)
+    {
+        if (_menu.Current is Menu.Vortex.VortexMenu vortex)
+        {
+            string who = Menu.MenuColorCodes.Strip(target ?? "").Trim();
+            string why = Menu.MenuColorCodes.Strip(reason ?? "").Trim();
+            string body = who.Length > 0
+                ? $"{who}\n{(why.Length > 0 ? why : "The connection could not be completed.")}"
+                : (why.Length > 0 ? why : "The connection could not be completed.");
+            vortex.Ask("Connection failed", body, ("OK", () => { }));
+            return;
+        }
         _menu.Push(new DialogConnectionFailed(target, reason));
     }
 
@@ -1115,7 +1301,7 @@ public partial class Shell : Node
             // its main menu again. The native menu stays hidden and its configuration is not involved.
             _menu.Visible = false;
             _paused = false;
-            GetTree().Paused = false;
+            SetTreePaused(false);
             MouseCapture.SetWantCapture(false);
             return;
         }
@@ -1125,10 +1311,10 @@ public partial class Shell : Node
         // the shared cvar store is preserved so settings persist across the round-trip.
         Api.Services = new EngineServices(new CollisionWorld(), MenuState.Cvars);
 
-        _menu.ShowScreen(new MainMenu());
+        _menu.ShowScreen(Menu.Vortex.VortexMenu.CreateMain());
         _menu.Visible = true;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 
@@ -1144,6 +1330,11 @@ public partial class Shell : Node
         {
             _viewer.QueueFree();
             _viewer = null;
+        }
+        if (_menuStage is not null)
+        {
+            _menuStage.QueueFree();
+            _menuStage = null;
         }
         if (_netGame is not null)
         {
@@ -1190,8 +1381,9 @@ public partial class Shell : Node
             return;
         }
         Log.Info($"[Shell] connecting to {address}.");
+        Game.Menu.Vortex.VxServers.Remember(address);
         TeardownGame();
-        ShowLoadingScreen(address);
+        ShowLoadingScreenFor(address);
 
         // Hide the menu (and unfreeze the tree) NOW so the loading screen is the only thing on screen during the
         // blocking connect — not the menu frozen behind the overlay. The cursor stays free until the player spawns.
@@ -1224,6 +1416,46 @@ public partial class Shell : Node
     }
 
     /// <summary>
+    /// [T63] Boot a DEMO REPLAY: a <see cref="VortexArena.Server.GameWorld.ReplayMode"/> listen server playing back
+    /// <paramref name="demoPath"/>, with the local client self-connected as a free-flying observer
+    /// (demo-replay-and-spectator.md §10). The <c>--playdemo</c> entry; the Demos-menu Play button routes here too.
+    /// Map/gametype are read from the demo header inside <c>NetGame.ConfigureReplay</c>.
+    /// </summary>
+    public async void StartReplay(string demoPath)
+    {
+        Log.Info($"[Shell] replaying demo: {demoPath}");
+        TeardownGame();
+        ShowLoadingScreen("", "", Localization.Tr("Recording"));
+
+        // Hide the menu (unfreeze + capture mouse) so the loading screen owns the screen during the blocking load.
+        EnterMatchView();
+
+        var net = new VortexArena.Game.Net.NetGame
+        {
+            Name = "Replay",
+            ProcessMode = ProcessModeEnum.Always, // the hosted replay server keeps ticking under the pause menu
+        };
+        // ConfigureReplay reads the demo header (map/gametype) up front and refuses an unreadable file —
+        // return to the menu instead of booting a broken session.
+        if (!net.ConfigureReplay(VortexArena.Game.Net.NetGame.ResolveDemoPath(demoPath),
+                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars))
+        {
+            net.QueueFree();
+            ReturnToMainMenu();
+            return;
+        }
+        net.LoadingScreen = _loadingScreen;
+        net.DismissLoadingScreen = DismissLoadingScreen;
+        WireConsoleToNet(net);
+        _netGame = net;
+
+        await WaitForFramePainted();
+        if (_netGame != net) return; // abandoned: TeardownGame was called while we awaited
+
+        AddChild(net);
+    }
+
+    /// <summary>
     /// Join a stock Xonotic server in legacy compatibility mode (planning/specs/legacy-compat.md): the
     /// legacy-mode counterpart of <see cref="ConnectToServer"/>, with the same lifecycle - tear down what is
     /// running, show the loading screen, hide the menu, build the match node, and add it to the tree once
@@ -1235,7 +1467,11 @@ public partial class Shell : Node
     /// <c>--legacy-data</c>). Without it the join fails here, immediately, with a message that names the
     /// setting - the same failure path a refused connection takes.</para>
     /// </summary>
-    public void ConnectToLegacyServer(string address) => StartLegacySession(address, null);
+    public void ConnectToLegacyServer(string address)
+    {
+        Game.Menu.Vortex.VxServers.Remember(address);
+        StartLegacySession(address, null);
+    }
 
     /// <summary>
     /// Start a LOCAL Xonotic game (planning/specs/legacy-compat.md LC-12): Xonotic's server program
@@ -1280,7 +1516,8 @@ public partial class Shell : Node
         string dataDir;
         if (demoFiles is not null)
             dataDir = DataPaths.Resolve(DataPath);
-        else if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out dataDir, out string problem))
+        else if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out dataDir, out string problem,
+            requiredFile: local is not null ? "progs.dat" : null))
         {
             HandleLegacyConnectionFailed(null, problem, address);
             return;
@@ -1290,7 +1527,9 @@ public partial class Shell : Node
             : local is null ? $"connecting to {address}" : $"starting a {address}";
         Log.Info($"[Shell] {action} (legacy compatibility mode; data {dataDir}).");
         TeardownGame();
-        ShowLoadingScreen(local?.Map ?? address);
+        if (local is not null) ShowLoadingScreen(local.Map, local.GameType ?? "");
+        else if (demo is not null) ShowLoadingScreen("", "", Localization.Tr("Recording"));
+        else ShowLoadingScreenFor(address);
         EnterMatchView();
 
         var legacy = new Game.Legacy.LegacyGame
@@ -1300,12 +1539,12 @@ public partial class Shell : Node
             ProcessMode = ProcessModeEnum.Always,
             Address = address,
             DataDirectory = dataDir,
-            // Read-only: the session copies the player's name, colours, sensitivity and fov out of it and
-            // keeps its own store for everything the server and its program set.
+            // Read-only: the session copies the player's own settings out of it (LegacyPlayerCvars), follows them
+            // while it runs, and keeps its own store for everything the server and its program set.
             PlayerCvars = MenuState.Cvars,
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,
-            UiHasFocus = () => _paused || _menu.Visible || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
+            UiHasFocus = () => _paused || _menu.IsOpen || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
             ToggleMenu = HandleToggleMenu,
             // Started from Xonotic's own menu: the session runs on that menu's console (null otherwise).
             Menu = _legacyMenu,
@@ -1356,7 +1595,7 @@ public partial class Shell : Node
             Log.Severe($"[Shell] legacy connection to '{target}' failed: {reason}; exiting (nothing here can prompt).");
             // Close the socket before the tree goes down, so the server sees a disconnect rather than a timeout.
             TeardownGame();
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
@@ -1365,7 +1604,7 @@ public partial class Shell : Node
         if (_legacyMenu is not null)
             _legacyMenu.ShowNotice($"The connection to {target} failed: {reason}");
         else
-            _menu.Push(new DialogConnectionFailed(target, reason));
+            ShowConnectionFailed(target, reason);
     }
 
     /// <summary>
@@ -1378,12 +1617,13 @@ public partial class Shell : Node
     {
         if (_legacyMenu is not null)
             return;
-        if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out string dataDir, out string problem))
+        if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out string dataDir, out string problem,
+            requiredFile: "menu.dat"))
         {
             Log.Warn($"[Shell] legacy_menu: {problem}");
             _console.Print(problem);
             if (IsUnattended && BootLegacyMenu)
-                GetTree().Quit(1);
+                VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
         Log.Info($"[Shell] starting the Xonotic menu program (data {dataDir}).");
@@ -1391,7 +1631,7 @@ public partial class Shell : Node
         DismissLoadingScreen();
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
 
         var menu = new Game.Legacy.LegacyMenu
@@ -1424,12 +1664,12 @@ public partial class Shell : Node
         if (reason is not null && IsUnattended)
         {
             Log.Severe($"[Shell] the Xonotic menu stopped: {reason}; exiting (nothing here can prompt).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
         ReturnToMainMenu();
         if (reason is not null)
-            _menu.Push(new DialogConnectionFailed("Xonotic menu", reason));
+            ShowConnectionFailed("Xonotic menu", reason);
     }
 
     /// <summary>
@@ -1502,20 +1742,20 @@ public partial class Shell : Node
             if (IsUnattended)
             {
                 Log.Severe("[Shell] cannot host without a port; exiting (DS-4 exit 2 = UDP port in use).");
-                GetTree().Quit(HostPortInUseExit);
+                VortexArena.Main.Quit(GetTree(), HostPortInUseExit);
                 return;
             }
 
             // Interactive: surface it the same way a failed connect does — back to the menu with a visible
             // reason, not a silent no-op.
             ReturnToMainMenu();
-            _menu.Push(new DialogConnectionFailed(config.Map ?? "",
+            ShowConnectionFailed(config.Map ?? "",
                 BootPortExplicit
                     ? $"UDP port {BootPort} is already in use. Close the other program, or host on a different --port."
-                    : $"No free network port ({BootPort}–{HostPortScanLimit}) was available to host on."));
+                    : $"No free network port ({BootPort}–{HostPortScanLimit}) was available to host on.");
             return;
         }
-        ShowLoadingScreen(config.Map ?? "");
+        ShowLoadingScreen(config.Map ?? "", string.IsNullOrWhiteSpace(config.Gametype) ? "dm" : config.Gametype);
 
         // Hide the menu (and unfreeze) NOW so the loading screen is the only thing on screen during the blocking
         // load, not the menu frozen behind it. The cursor stays free until the player spawns.
@@ -1559,7 +1799,8 @@ public partial class Shell : Node
             campaignName: config.CampaignId ?? "",   // non-empty → the server boots this as a campaign level
             campaignIndex: config.CampaignIndex,
             sharedAssets: MenuState.SharedAssets,   // persist the model/sound/material caches across maps & servers
-            matchLimitOverrides: matchOverrides);
+            matchLimitOverrides: matchOverrides,
+            portMayMove: !BootPortExplicit);
         net.LoadingScreen = _loadingScreen;
         net.DismissLoadingScreen = DismissLoadingScreen;
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, config.Map ?? "");
@@ -1620,7 +1861,7 @@ public partial class Shell : Node
     {
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 
@@ -1628,21 +1869,27 @@ public partial class Shell : Node
     //  Loading screen (DP SCR_DrawLoadingScreen)
     // -------------------------------------------------------------------------------------------------
 
-    /// <summary>Show the Darkplaces-style loading screen (gfx/loading.tga + progress bar + status text)
-    /// on a high CanvasLayer above the HUD, before a match enters the tree.</summary>
-    private void ShowLoadingScreen(string mapName)
+    /// <summary>The loading screen for joining a server: what the server list knows about it, until it speaks for itself.</summary>
+    private void ShowLoadingScreenFor(string address)
+    {
+        ServerEntry? s = Game.Menu.Vortex.VxServers.Known().FirstOrDefault(e => e.Address == address && e.Queried);
+        if (s is null) ShowLoadingScreen("", "", address);
+        else ShowLoadingScreen(s.Map, s.Gametype, Game.Menu.Vortex.VxServers.Name(s));
+    }
+
+    /// <summary>Show the loading screen on a high CanvasLayer above the HUD, before a match enters the tree.</summary>
+    private void ShowLoadingScreen(string map, string gametype = "", string server = "")
     {
         DismissLoadingScreen();
 
         _loadingScreen = new LoadingScreen();
-        _loadingScreen.UpdateProgress(0f, "Loading...");
+        _loadingScreen.UpdateProgress(0f, "Loading");
+        _loadingScreen.Describe(map, gametype, server);
 
         // CanvasLayer above everything (same layer 100 the old black connect overlay used)
         _loadingLayer = new CanvasLayer { Name = "LoadingLayer", Layer = 100 };
         _loadingLayer.AddChild(_loadingScreen);
         AddChild(_loadingLayer);
-
-        _loadingScreen.SetMapName(mapName);
     }
 
     /// <summary>Tear down the loading screen layer (idempotent).</summary>

@@ -207,6 +207,18 @@ def check_toolchain() -> list[str]:
     return missing
 
 
+def runtime_models(lock: dict, names) -> dict:
+    """Loose models omitted from the published packs, pinned to the maps-src revision."""
+    models = {}
+    for name in names:
+        for path, entry in lock.get("runtime_models", {}).get(name, {}).items():
+            if (not path.startswith("models/") or not path.endswith(".obj")
+                    or "\\" in path or ":" in path or ".." in path.split("/")):
+                die(f"invalid map model path: {path}")
+            models[path] = entry
+    return models
+
+
 def rebuild(lock: dict, only: list[str] | None, dry_run: bool, install: bool) -> int:
     """Recompile the pinned map set from the maps-src submodule.
 
@@ -319,6 +331,10 @@ def rebuild(lock: dict, only: list[str] | None, dry_run: bool, install: bool) ->
     DEST.mkdir(parents=True, exist_ok=True)
     for p in built:
         shutil.copy2(p, DEST / p.name)
+    for path in runtime_models(lock, targets):
+        target = DEST / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(SUBMODULE / "sources" / path, target)
     print(f"\ninstalled {len(built)} rebuilt pack(s) into {DEST.relative_to(ROOT)}")
     print("data/maps/ now DIVERGES from the lockfile -- --verify-only will report drift, correctly.")
     print("Restore the pinned set with: python tools/data/fetch-maps.py --force")
@@ -377,9 +393,11 @@ def main() -> int:
         if stale_dirs:
             print(f"removed {stale_dirs} extracted .pk3dir left by the previous fetch scheme")
 
+    files = {f"{name}.pk3": entry for name, entry in packs.items()}
+    files.update(runtime_models(lock, packs))
     stale = []
-    for name, entry in sorted(packs.items()):
-        target = DEST / f"{name}.pk3"
+    for name, entry in sorted(files.items()):
+        target = DEST / name
         current = None if args.force else installed_digest(target, entry["size"])
         if current != entry["sha256"]:
             stale.append((name, entry, current))
@@ -389,7 +407,7 @@ def main() -> int:
         return 0
 
     if args.verify_only:
-        print(f"\n{len(stale)} pack(s) missing or mismatched:")
+        print(f"\n{len(stale)} file(s) missing or mismatched:")
         for name, entry, current in stale:
             state = "missing" if current is None else f"has {current[:12]}"
             print(f"  {name:24s} {state}, want {entry['sha256'][:12]}")
@@ -398,11 +416,12 @@ def main() -> int:
 
     DEST.mkdir(parents=True, exist_ok=True)
     total = sum(e["size"] for _, e, _ in stale)
-    print(f"fetching {len(stale)} pack(s), {total / 2**20:.1f} MB\n")
+    print(f"fetching {len(stale)} file(s), {total / 2**20:.1f} MB\n")
 
     for i, (name, entry, _) in enumerate(stale, 1):
-        target = DEST / f"{name}.pk3"
-        partial = DEST / f"{name}.pk3.part"
+        target = DEST / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = DEST / f"{name}.part"
         print(f"  [{i}/{len(stale)}] {name} ({entry['size'] / 2**20:.1f} MB)")
         download(entry["urls"], partial, entry["size"])
 
@@ -417,7 +436,7 @@ def main() -> int:
         # Verified, so the rename is the whole install. No window where a bad pack is mounted.
         partial.replace(target)
 
-    print(f"\ndone - {len(stale)} pack(s) installed under {DEST.relative_to(ROOT)}")
+    print(f"\ndone - {len(stale)} file(s) installed under {DEST.relative_to(ROOT)}")
     return 0
 
 

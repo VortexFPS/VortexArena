@@ -69,6 +69,7 @@ public static class NativeColour
     }
 
     private static double s_clock;
+    internal static float AnimationTime => (float)s_clock;
     private static bool s_sunChecked;
 
     /// <summary>Set by the model-shadow pass (r_shadows): it reuses the scene's sun as its shadow-casting light.</summary>
@@ -106,7 +107,7 @@ public static class NativeColour
         s_sunChecked = false;
         ShadowSettings.ResetLevel();
         if (env is null || !DisplayFramebuffer.Active) return;
-        if (DisplayFramebuffer.RendererUsesLinearFramebuffer)
+        if (DisplayFramebuffer.NeedsInverseOutputTable)
         {
             env.AdjustmentEnabled = true;
             env.AdjustmentBrightness = 1f;
@@ -114,8 +115,14 @@ public static class NativeColour
             env.AdjustmentSaturation = 1f;
             env.AdjustmentColorCorrection = DisplayFramebuffer.InverseOutputTable();
         }
+        else
+        {
+            env.AdjustmentEnabled = false;
+            env.AdjustmentColorCorrection = null;
+        }
         env.AmbientLightSource = Godot.Environment.AmbientSource.Disabled;
         env.AmbientLightEnergy = 0f;
+        env.ReflectedLightSource = Godot.Environment.ReflectionSource.Disabled;
         if (env.FogEnabled) env.FogLightColor = DisplayFramebuffer.ForEngine(env.FogLightColor);
     }
 }

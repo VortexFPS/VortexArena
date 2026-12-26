@@ -3,7 +3,10 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Game.Text;   // DpText: DarkPlaces-accurate text (font slots, baked outline, colour lift)
 using VortexArena.Common.Gameplay.Waypoints;
-using VortexArena.Common.Services;
+using VortexArena.Common.Gameplay;
+using VortexArena.Game.Menu;
+using NVec2 = System.Numerics.Vector2;
+using NVec4 = System.Numerics.Vector4;
 using VortexArena.Game.Hud;   // HudSkin, TextureCache, HudPanel.HudFont
 using NVec3 = System.Numerics.Vector3;
 
@@ -32,118 +35,234 @@ public partial class WaypointSpriteLayer : Control
     /// the host from the map bounds. Scales the distance-fade ramp distance. 0 (unset/headless) disables distance-fade.</summary>
     public float MapSize { get; set; }
 
-    // QC autocvar defaults (xonotic-client.cfg:502-560) — the fallbacks used when the cvar store isn't wired
-    // (headless tests). The port keeps its 'gently smaller than QC' icon/font defaults only as the fallback;
-    // the live g_waypointsprite_iconsize/fontsize values (32/12) take over when the store is present.
-    private const float DefEdgeInset = 0.06f; // g_waypointsprite_edgeoffset_*
-    private const float DefIconSize = 24f;    // g_waypointsprite_iconsize fallback (QC default is 32)
-    private const int DefFontSize = 13;       // g_waypointsprite_fontsize fallback (QC default is 12)
+    public bool Spectator { get; set; }
+    public float ServerTime { get; set; }
 
-    // ---- live g_waypointsprite_* / cl_hidewaypoints reads (QC WaypointSprite_Load + Draw_WaypointSprite) ----
-    private static bool HasCvars => VortexArena.Common.Services.Api.Services is not null;
+    // Read the same client store as the HUD editor, even on a listen server.
     private static float CvarF(string name, float fallback)
-        => HasCvars ? VortexArena.Common.Services.Api.Cvars.GetFloat(name) : fallback;
-    private static bool CvarOn(string name) => HasCvars && VortexArena.Common.Services.Api.Cvars.GetFloat(name) != 0f;
+    {
+        var c = MenuState.Cvars;
+        float value = string.IsNullOrWhiteSpace(c.GetString(name)) ? fallback : c.GetFloat(name);
+        return float.IsFinite(value) ? value : fallback;
+    }
 
     public override void _Ready() => MouseFilter = MouseFilterEnum.Ignore; // QC hud_cursormode off
 
-    public override void _Process(double delta) => QueueRedraw();
+    private bool _hadWaypoints;
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
+    {
+        bool hasAny = Camera is not null && Source is not null && Source().Count > 0;
+        if (!hasAny)
+        {
+            if (_hadWaypoints)
+            {
+                _hadWaypoints = false;
+                QueueRedraw();
+            }
+            return;
+        }
+        _hadWaypoints = true;
+        QueueRedraw();
+    }
+
+    // Cached cvars refreshed only on MenuState.Cvars.ChangeVersion (eliminates 27 dictionary/parse lookups/frame).
+    private int _wpCvarVer = int.MinValue;
+    private int _cvHideWaypoints;
+    private float _cvVidConHeight = 600f;
+    private float _cvPanelAlpha = 1f;
+    private float _cvGlobalAlpha = 1f;
+    private float _cvScale = 1f;
+    private float _cvIconSize = 32f;
+    private float _cvFontSize = 12f;
+    private float _cvSaturation;
+    private bool _cvForceText;
+    private bool _cvUppercase = true;
+    private bool _cvFlipped;
+    private int _cvItemTimes = 2;
+    private float _cvNormalDist = 512f;
+    private float _cvDistExp = 2f;
+    private float _cvTimeExp = 1f;
+    private float _cvEdgeL = 0.06f, _cvEdgeT = 0.06f, _cvEdgeR = 0.06f, _cvEdgeB = 0.06f;
+    private float _cvDistFadeAlpha = 1f, _cvDistFadeScale = 0.7f, _cvDistFadeMult = 0.5f;
+    private float _cvEdgeFadeAlpha = 0.5f, _cvEdgeFadeScale = 1f, _cvEdgeFadeDist = 50f;
+    private float _cvXhairFadeAlpha = 0.25f, _cvXhairFadeScale = 1f, _cvXhairFadeDist = 150f;
+
+    // Reusable batched arrow geometry + per-frame draw item list (collapses 2*N DrawColoredPolygon + interleaved
+    // icon/text/bar draws into 4 flat passes: 1 arrow triangle batch + 1 atlas draw + 1 bar draw + 1 text draw).
+    private readonly record struct WaypointDrawItem(
+        Vector2 Tip, Vector2 Inward, Color Col, float Scale,
+        Texture2D? Icon, Color IconTint, string Text,
+        Vector2 TopLeft, float Width, float Height,
+        float Health, bool Building, Vector2 BarPos);
+    private readonly List<WaypointDrawItem> _drawItems = new(16);
+    private readonly List<Vector2> _arrowVerts = new(128);
+    private readonly List<Color> _arrowCols = new(128);
+    private readonly List<int> _arrowIdx = new(192);
+    private string? _cachedIconSkin;
+    private readonly Dictionary<string, Texture2D?> _iconCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Text, bool Helpme, bool Upper), string> _labelCache = new();
+
+    private void RefreshCvars()
+    {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _wpCvarVer)
+            return;
+        _wpCvarVer = ver;
+        _cvHideWaypoints = (int)CvarF("cl_hidewaypoints", 0f);
+        _cvVidConHeight = CvarF("vid_conheight", 600f);
+        _cvPanelAlpha = CvarF("hud_panel_fg_alpha", 1f);
+        _cvGlobalAlpha = CvarF("g_waypointsprite_alpha", 1f) * (1f - CvarF("_menu_alpha", 0f));
+        _cvScale = CvarF("g_waypointsprite_scale", 1f);
+        _cvIconSize = CvarF("g_waypointsprite_iconsize", 32f);
+        _cvFontSize = CvarF("g_waypointsprite_fontsize", 12f);
+        _cvSaturation = CvarF("g_waypointsprite_iconcolor", 0f);
+        _cvForceText = CvarF("g_waypointsprite_text", 0f) != 0f;
+        _cvUppercase = CvarF("g_waypointsprite_uppercase", 1f) != 0f;
+        _cvFlipped = CvarF("v_flipped", 0f) != 0f;
+        _cvItemTimes = (int)CvarF("g_waypointsprite_itemstime", 2f);
+        _cvNormalDist = CvarF("g_waypointsprite_normdistance", 512f);
+        _cvDistExp = CvarF("g_waypointsprite_distancealphaexponent", 2f);
+        _cvTimeExp = CvarF("g_waypointsprite_timealphaexponent", 1f);
+        _cvEdgeL = Math.Clamp(CvarF("g_waypointsprite_edgeoffset_left", 0.06f), 0f, 0.49f);
+        _cvEdgeT = Math.Clamp(CvarF("g_waypointsprite_edgeoffset_top", 0.06f), 0f, 0.49f);
+        _cvEdgeR = Math.Clamp(CvarF("g_waypointsprite_edgeoffset_right", 0.06f), 0f, 0.49f);
+        _cvEdgeB = Math.Clamp(CvarF("g_waypointsprite_edgeoffset_bottom", 0.06f), 0f, 0.49f);
+        _cvDistFadeAlpha = CvarF("g_waypointsprite_distancefadealpha", 1f);
+        _cvDistFadeScale = CvarF("g_waypointsprite_distancefadescale", 0.7f);
+        _cvDistFadeMult = CvarF("g_waypointsprite_distancefadedistancemultiplier", 0.5f);
+        _cvEdgeFadeAlpha = CvarF("g_waypointsprite_edgefadealpha", 0.5f);
+        _cvEdgeFadeScale = CvarF("g_waypointsprite_edgefadescale", 1f);
+        _cvEdgeFadeDist = CvarF("g_waypointsprite_edgefadedistance", 50f);
+        _cvXhairFadeAlpha = CvarF("g_waypointsprite_crosshairfadealpha", 0.25f);
+        _cvXhairFadeScale = CvarF("g_waypointsprite_crosshairfadescale", 1f);
+        _cvXhairFadeDist = CvarF("g_waypointsprite_crosshairfadedistance", 150f);
+    }
+
+    private Texture2D? ResolveCachedIcon(string iconName)
+    {
+        string skin = HudSkin.SkinName;
+        if (!string.Equals(_cachedIconSkin, skin, StringComparison.Ordinal))
+        {
+            _cachedIconSkin = skin;
+            _iconCache.Clear();
+        }
+        if (_iconCache.TryGetValue(iconName, out Texture2D? cached) && (cached is null || GodotObject.IsInstanceValid(cached)))
+            return cached;
+        Texture2D? tex = TextureCache.GetFirst($"gfx/hud/{skin}/{iconName}", $"gfx/hud/default/{iconName}");
+        _iconCache[iconName] = tex;
+        return tex;
+    }
+
+    private string FormatLabel(string raw, bool helpme, bool uppercase)
+    {
+        if (!helpme && !uppercase)
+            return raw;
+        var key = (raw, helpme, uppercase);
+        if (_labelCache.TryGetValue(key, out string? cached))
+            return cached;
+        string s = helpme ? raw + " needing help!" : raw;
+        if (uppercase) s = s.ToUpperInvariant();
+        if (_labelCache.Count < 256)
+            _labelCache[key] = s;
+        return s;
+    }
+
+    private int[] _arrowIdxBuf = System.Array.Empty<int>();
+    private Vector2[] _arrowVertsBuf = System.Array.Empty<Vector2>();
+    private Color[] _arrowColsBuf = System.Array.Empty<Color>();
 
     public override void _Draw()
     {
+        using var scope = FrameProfiler.Scope("hud.waypoints");
         if (Camera is null || Source is null)
             return;
         IReadOnlyList<WaypointNet> list = Source();
         if (list.Count == 0)
             return;
 
+        RefreshCvars();
+
         // QC autocvar_cl_hidewaypoints >= 2 hides ALL in-world waypoints (radar only); == 1 hides only the
         // hideflag&1 "fixed/static" waypoints (Hideable here), keeping team/objective markers.
-        int hideWaypoints = (int)CvarF("cl_hidewaypoints", 0f);
+        int hideWaypoints = _cvHideWaypoints;
         if (hideWaypoints >= 2)
             return;
 
-        // QC WaypointSprite_Load: g_waypointsprite_alpha/scale/iconsize/fontsize/edgeoffset_* + g_waypointsprite_text/uppercase.
-        float globalAlpha = HasCvars ? Math.Clamp(CvarF("g_waypointsprite_alpha", 1f), 0f, 1f) : 1f;
-        // QC: t = waypointsprite_scale is the BASE per-sprite scale; it's faded per-sprite (ws below) and applied
-        // to the icon/font/arrow/healthbar there, so the base iconSize/fontSize here stay UNSCALED.
-        float scale = HasCvars ? MathF.Max(0f, CvarF("g_waypointsprite_scale", 1f)) : 1f;
-        float iconSize = HasCvars ? CvarF("g_waypointsprite_iconsize", DefIconSize) : DefIconSize;
-        float fontSize = HasCvars ? CvarF("g_waypointsprite_fontsize", DefFontSize) : DefFontSize;
-        bool forceText = CvarOn("g_waypointsprite_text");        // always show text instead of icons
-        bool uppercase = HasCvars ? CvarOn("g_waypointsprite_uppercase") : true; // QC default 1
-        float edgeL = HasCvars ? CvarF("g_waypointsprite_edgeoffset_left", DefEdgeInset) : DefEdgeInset;
-        float edgeT = HasCvars ? CvarF("g_waypointsprite_edgeoffset_top", DefEdgeInset) : DefEdgeInset;
-        float edgeR = HasCvars ? CvarF("g_waypointsprite_edgeoffset_right", DefEdgeInset) : DefEdgeInset;
-        float edgeB = HasCvars ? CvarF("g_waypointsprite_edgeoffset_bottom", DefEdgeInset) : DefEdgeInset;
+        Vector2 vp = GetViewportRect().Size;
+        if (vp.X <= 0 || vp.Y <= 0) return;
+        float unit = ShowNamesLayer.PixelsPerVirtualUnit(vp.Y, _cvVidConHeight);
+        float panelAlpha = _cvPanelAlpha;
+        float globalAlpha = _cvGlobalAlpha;
+        float scale = unit * _cvScale;
+        if (globalAlpha <= 0 || scale <= 0) return;
+        float iconSize = unit * _cvIconSize;
+        float fontSize = unit * _cvFontSize;
+        float saturation = _cvSaturation;
+        bool forceText = _cvForceText;
+        bool uppercase = _cvUppercase;
+        bool flipped = _cvFlipped;
+        int itemTimes = _cvItemTimes;
+        float normal = _cvNormalDist;
+        float distanceExponent = _cvDistExp;
+        float timeExponent = _cvTimeExp;
+        float l = vp.X * _cvEdgeL;
+        float t = vp.Y * _cvEdgeT;
+        float r = vp.X * (1f - _cvEdgeR);
+        float b = vp.Y * (1f - _cvEdgeB);
 
         // QC WaypointSprite_Load distance/edge/crosshair-fade cvars (xonotic-client.cfg defaults).
-        float distFadeAlpha = HasCvars ? CvarF("g_waypointsprite_distancefadealpha", 1f) : 1f;
-        float distFadeScale = HasCvars ? CvarF("g_waypointsprite_distancefadescale", 0.7f) : 0.7f;
-        // distancefadedistance = mapsize * g_waypointsprite_distancefadedistancemultiplier (default 0.5).
-        float distFadeDist = MapSize * (HasCvars ? CvarF("g_waypointsprite_distancefadedistancemultiplier", 0.5f) : 0.5f);
-        float edgeFadeAlpha = HasCvars ? CvarF("g_waypointsprite_edgefadealpha", 0.5f) : 0.5f;
-        float edgeFadeScale = HasCvars ? CvarF("g_waypointsprite_edgefadescale", 1f) : 1f;
-        float edgeFadeDist = HasCvars ? CvarF("g_waypointsprite_edgefadedistance", 50f) : 50f;
-        float xhairFadeAlpha = HasCvars ? CvarF("g_waypointsprite_crosshairfadealpha", 0.25f) : 0.25f;
-        float xhairFadeScale = HasCvars ? CvarF("g_waypointsprite_crosshairfadescale", 1f) : 1f;
-        float xhairFadeDist = HasCvars ? CvarF("g_waypointsprite_crosshairfadedistance", 150f) : 150f;
+        float distFadeAlpha = _cvDistFadeAlpha;
+        float distFadeScale = _cvDistFadeScale;
+        float distFadeDist = MapSize * _cvDistFadeMult;
+        float edgeFadeAlpha = _cvEdgeFadeAlpha;
+        float edgeFadeScale = _cvEdgeFadeScale;
+        float edgeFadeDist = unit * _cvEdgeFadeDist;
+        float xhairFadeAlpha = _cvXhairFadeAlpha;
+        float xhairFadeScale = _cvXhairFadeScale;
+        float xhairFadeDist = unit * _cvXhairFadeDist;
 
-        Vector2 vp = GetViewportRect().Size;
         Vector2 ctr = vp * 0.5f;
-        float l = vp.X * edgeL, t = vp.Y * edgeT, r = vp.X - vp.X * edgeR, b = vp.Y - vp.Y * edgeB;
-        NVec3 camQ = Coords.ToQuake(Camera.GlobalPosition);
-        float now = NowSec();
+        NVec2 screen = new(vp.X, vp.Y);
+        Projection projection = CameraFrustumCache.GetViewProjection(Camera);
+        Transform3D cameraTransform = CameraFrustumCache.Valid ? CameraFrustumCache.CameraTransform : Camera.GetCameraTransform();
+        NVec3 camQ = Coords.ToQuake(cameraTransform.Origin);
         // QC waypointsprites.qc Draw_WaypointSprite: "draw_beginBoldFont();" around the sprite's name.
         const int bold = DpText.HudBold;
 
-        foreach (WaypointNet wp in list)
+        _drawItems.Clear();
+        for (int wi = 0; wi < list.Count; wi++)
         {
+            WaypointNet wp = list[wi];
             if (!float.IsFinite(wp.Origin.X) || !float.IsFinite(wp.Origin.Y) || !float.IsFinite(wp.Origin.Z))
                 continue;
-            // QC: (hideflags & 1) && autocvar_cl_hidewaypoints → hide the fixed/static (Hideable) waypoints.
-            if (hideWaypoints >= 1 && wp.Hideable)
+            if (!wp.ShowInWorld(hideWaypoints, itemTimes, Spectator) || wp.SpriteName.Length == 0)
                 continue;
-            WaypointDef def = WaypointRegistry.Get(wp.SpriteName);
-
-            // ---- alpha: lifetime fade × max-distance fade × blink/helpme × g_waypointsprite_alpha (QC Draw_WaypointSprite) ----
-            float dx = wp.Origin.X - camQ.X, dy = wp.Origin.Y - camQ.Y, dz = wp.Origin.Z - camQ.Z;
-            float dist = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
-            float a = Math.Clamp(wp.Fade, 0f, 1f);
-            if (wp.MaxDistance > 0f)
-            {
-                if (dist >= wp.MaxDistance) continue;                       // QC max-distance cull
-                float norm = MathF.Min(512f, wp.MaxDistance - 1f);
-                a *= MathF.Pow(Math.Clamp((wp.MaxDistance - dist) / MathF.Max(1f, wp.MaxDistance - norm), 0f, 1f), 2f);
-            }
-
-            // QC blink: blink_time = (health>=0) ? health*10 : time. In the BRIGHT half-cycle multiply alpha — by
-            // SPRITE_HELPME_BLINK (2) for a helpme flash, else (for non-fading waypoints) by the def's own blink.
-            float blinkTime = wp.Health >= 0f ? wp.Health * 10f : now;
+            WaypointDef def = WaypointRegistry.Resolve(wp.SpriteName, wp.Extra);
+            float dist = NVec3.Distance(wp.Origin, camQ);
+            float a = panelAlpha * MathF.Pow(Math.Clamp(wp.Fade, 0f, 1f), timeExponent)
+                * WaypointLayout.DistanceAlpha(dist, wp.MaxDistance, normal, distanceExponent);
+            float blinkTime = wp.Health >= 0f ? wp.Health * 10f : ServerTime;
             if (blinkTime - MathF.Floor(blinkTime) > 0.5f)
-            {
-                if (wp.Helpme > 0f)
-                    a *= 2f;                                                 // SPRITE_HELPME_BLINK
-                else if (wp.Fade >= 1f)                                     // QC: fading-out waypoints don't blink (!lifetime proxy)
-                    a *= def.Blink;
-            }
-            if (a > 1f) a = 1f;                                             // QC: a>1 over-bright clamps to 1 (port keeps def color)
-            if (a <= 0.003f)
-                continue;
+                a *= wp.Helpme ? 2f : wp.Fading ? 1f : def.Blink;
+            if (!float.IsFinite(a) || a <= 0.003f) continue;
 
-            // ---- project to screen; edge-clamp + arrow when off-screen / behind (QC the edgeoffset block) ----
-            Vector3 g = Coords.ToGodot(wp.Origin + new NVec3(0f, 0f, 8f)); // tiny lift so it floats above the marker
-            bool behind = Camera.IsPositionBehind(g);
-            Vector2 sp = behind ? ctr : Camera.UnprojectPosition(g);
-            bool edge = behind || sp.X < l || sp.Y < t || sp.X > r || sp.Y > b;
-            float ang = 0f;
-            if (edge)
+            NVec3 rgb = wp.Extra >= 0 ? def.Color : wp.Color;
+            if (rgb == NVec3.Zero) rgb = new(1f, 0f, 1f);
+            if (a > 1f)
             {
-                Vector2 d = behind ? ctr - sp : sp - ctr;
-                if (d.LengthSquared() < 1e-4f) d = new Vector2(0f, -1f);
-                ang = MathF.Atan2(d.Y, d.X);
-                sp = ClampToRect(ctr, d, l, t, r, b);
+                rgb = Brighten(rgb * a);
+                a = 1f;
             }
+
+            Vector3 g = Coords.ToGodot(wp.Origin);
+            Vector4 clip = projection * new Vector4(g.X, g.Y, g.Z, 1f);
+            if (!clip.IsFinite()) continue;
+            var layout = WaypointLayout.Project(new NVec4(clip.X, clip.Y, clip.Z, clip.W),
+                screen, new(l, t), new(r, b), flipped);
+            Vector2 sp = new(layout.Tip.X, layout.Tip.Y);
 
             // ---- scale (t) + distance / edge / crosshair fades (QC Draw_WaypointSprite lines 629-643) ----
             float ws = scale;                       // QC: t = waypointsprite_scale (per-sprite scale, faded below)
@@ -173,78 +292,134 @@ public partial class WaypointSpriteLayer : Control
             }
             if (a <= 0.003f)
                 continue;
-            ws = MathF.Max(0f, ws);
-            float iconSz = iconSize * ws;
-            int fontSz = Math.Max(1, (int)MathF.Round(fontSize * ws));
+            if (ws <= 0f) continue;
 
-            Color col = new(def.Color.X, def.Color.Y, def.Color.Z, a);
+            Color col = new(rgb.X, rgb.Y, rgb.Z, a);
 
-            if (edge)
-                DrawArrow(sp, ang, col, ws);
+            // In QC the faded scale applies to the arrow and bar. Text and icons keep their configured size.
+            Texture2D? icon = null;
+            if (!forceText && wp.SpriteName == "Weapon" && (uint)wp.Extra < Weapons.Count)
+                icon = WeaponHud.Icon(Weapons.ById(wp.Extra));
+            else if (!forceText && !string.IsNullOrEmpty(def.Icon))
+                icon = ResolveCachedIcon(def.Icon);
+            string txt = icon is null ? FormatLabel(def.Text, wp.Helpme, uppercase) : def.Text;
+            float width = icon is null ? DpText.Measure(bold, txt, fontSize) : iconSize;
+            float height = icon is null ? fontSize : iconSize;
+            float boxWidth = wp.Health >= 0f ? MathF.Max(width, 108f * ws) : width;
+            NVec2 center = layout.LabelCenter(screen, new(boxWidth, height), ws);
+            Vector2 topLeft = new(center.X - width * 0.5f, center.Y - height * 0.5f);
+            Color tint = icon is null
+                ? col
+                : (saturation == 0f ? new Color(1f, 1f, 1f, a) : Color.FromHsv(col.H, col.S * saturation, col.V, a));
+            float barY = layout.Inward.Y > 0f ? topLeft.Y + height + 6f * ws : topLeft.Y - 17f * ws;
+            _drawItems.Add(new WaypointDrawItem(
+                sp, new Vector2(layout.Inward.X, layout.Inward.Y), col, ws,
+                icon, tint, txt, topLeft, width, height,
+                wp.Health, wp.Building, new Vector2(center.X, barY)));
+        }
 
-            // ---- icon or text (QC: icon if the def has one AND !g_waypointsprite_text, else the localized text) ----
-            Texture2D? icon = (forceText || string.IsNullOrEmpty(def.Icon))
-                ? null
-                : TextureCache.GetFirst($"gfx/hud/{HudSkin.SkinName}/{def.Icon}", $"gfx/hud/default/{def.Icon}");
+        if (_drawItems.Count == 0)
+            return;
 
-            float barY;
-            if (icon is not null)
-            {
-                var ir = new Rect2(sp - new Vector2(iconSz, iconSz) * 0.5f, new Vector2(iconSz, iconSz));
-                DrawTextureRect(icon, ir, false, new Color(1f, 1f, 1f, a)); // QC iconcolor 0 → white icon
-                barY = ir.Position.Y - 6f;
-            }
-            else
-            {
-                string txt = def.Text;
-                if (uppercase) txt = txt.ToUpperInvariant(); // QC g_waypointsprite_uppercase
-                if (wp.Helpme > 0f) txt = txt + "!";
-                DrawCenteredText(bold, sp, txt, col, fontSz);
-                barY = sp.Y - fontSz - 6f;
-            }
+        // Pass 1: all waypoint arrows merged into ONE CanvasItemAddTriangleArray draw call.
+        _arrowVerts.Clear();
+        _arrowCols.Clear();
+        _arrowIdx.Clear();
+        for (int i = 0; i < _drawItems.Count; i++)
+        {
+            WaypointDrawItem it = _drawItems[i];
+            AppendArrow(it.Tip, it.Inward, it.Col, it.Scale);
+        }
+        int aic = _arrowIdx.Count;
+        int avc = _arrowVerts.Count;
+        if (aic > 0 && avc > 0)
+        {
+            if (_arrowIdxBuf.Length != aic) _arrowIdxBuf = new int[aic];
+            if (_arrowVertsBuf.Length != avc) _arrowVertsBuf = new Vector2[avc];
+            if (_arrowColsBuf.Length != avc) _arrowColsBuf = new Color[avc];
+            _arrowIdx.CopyTo(_arrowIdxBuf);
+            _arrowVerts.CopyTo(_arrowVertsBuf);
+            _arrowCols.CopyTo(_arrowColsBuf);
+            RenderingServer.CanvasItemAddTriangleArray(GetCanvasItem(), _arrowIdxBuf, _arrowVertsBuf, _arrowColsBuf);
+        }
 
-            // ---- health bar (objectives with health: Assault / FreezeTag revival / generators) ----
-            if (wp.Health >= 0f)
-                DrawHealthBar(new Vector2(sp.X, barY), wp.Health, col, a, ws);
+        // Pass 2: all waypoint icons on HudIconAtlas (1 batched draw call).
+        for (int i = 0; i < _drawItems.Count; i++)
+        {
+            WaypointDrawItem it = _drawItems[i];
+            if (it.Icon is not null)
+                HudIconAtlas.DrawPic(this, it.Icon, new Rect2(it.TopLeft, new Vector2(it.Width, it.Height)), it.IconTint);
+        }
+
+        // Pass 3: all waypoint health bars (batched rect draw).
+        for (int i = 0; i < _drawItems.Count; i++)
+        {
+            WaypointDrawItem it = _drawItems[i];
+            if (it.Health >= 0f)
+                DrawHealthBar(it.BarPos, it.Health, it.Col, it.Scale, it.Building);
+        }
+
+        // Pass 4: all waypoint text labels on LegacyGlyphAtlas (1 batched draw call).
+        for (int i = 0; i < _drawItems.Count; i++)
+        {
+            WaypointDrawItem it = _drawItems[i];
+            if (it.Icon is null)
+                DpText.Draw(this, bold, it.TopLeft, it.Text, fontSize, it.Col);
         }
     }
 
-    private static Vector2 ClampToRect(Vector2 c, Vector2 dir, float l, float t, float r, float b)
+    // Redistribute excess brightness during a help flash using the reference luminance weights.
+    private static NVec3 Brighten(NVec3 rgb)
     {
-        dir = dir.Normalized();
-        float tx = dir.X > 0f ? (r - c.X) / dir.X : dir.X < 0f ? (l - c.X) / dir.X : float.MaxValue;
-        float ty = dir.Y > 0f ? (b - c.Y) / dir.Y : dir.Y < 0f ? (t - c.Y) / dir.Y : float.MaxValue;
-        float tt = MathF.Min(tx, ty);
-        if (!float.IsFinite(tt) || tt < 0f) tt = 0f;
-        return c + dir * tt;
+        NVec3 weights = new(0.299f, 0.587f, 0.114f);
+        for (int i = 0; i < 3; ++i)
+        {
+            var excess = NVec3.Max(rgb - NVec3.One, NVec3.Zero);
+            var room = new NVec3(rgb.X < 1 ? 1 : 0, rgb.Y < 1 ? 1 : 0, rgb.Z < 1 ? 1 : 0);
+            rgb = NVec3.Min(rgb, NVec3.One);
+            if (excess == NVec3.Zero || room == NVec3.Zero) break;
+            rgb += room * (NVec3.Dot(excess, weights) / NVec3.Dot(room, weights));
+        }
+        return NVec3.Min(rgb, NVec3.One);
     }
 
-    private void DrawArrow(Vector2 p, float ang, Color col, float scale = 1f)
+    private void AppendArrow(Vector2 tip, Vector2 inward, Color col, float scale)
     {
-        float s = 9f * MathF.Max(0.01f, scale); // QC SPRITE_ARROW_SCALE (1) * t (the faded per-sprite scale)
-        Vector2 f = new(MathF.Cos(ang), MathF.Sin(ang));
-        Vector2 side = new(-f.Y, f.X);
-        var pts = new[] { p + f * s, p - f * (s * 0.6f) + side * (s * 0.6f), p - f * (s * 0.6f) - side * (s * 0.6f) };
-        DrawColoredPolygon(pts, col);
+        Vector2 axis = inward * scale;
+        Vector2 side = new(-axis.Y, axis.X);
+        const float border = 1.5f;
+        const float diagonal = border * 1.41421356f;
+        Vector2 line = tip + axis * (9f + diagonal);
+        Vector2 wing = side * (9f + diagonal);
+        Color borderCol = new(0, 0, 0, col.A);
+
+        int b0 = _arrowVerts.Count;
+        _arrowVerts.Add(tip);
+        _arrowVerts.Add(line - wing);
+        _arrowVerts.Add(line + axis * border - wing);
+        _arrowVerts.Add(line + axis * border + wing);
+        _arrowVerts.Add(line + wing);
+        for (int k = 0; k < 5; k++) _arrowCols.Add(borderCol);
+        // Convex pentagon fan (0,1,2), (0,2,3), (0,3,4).
+        _arrowIdx.Add(b0); _arrowIdx.Add(b0 + 1); _arrowIdx.Add(b0 + 2);
+        _arrowIdx.Add(b0); _arrowIdx.Add(b0 + 2); _arrowIdx.Add(b0 + 3);
+        _arrowIdx.Add(b0); _arrowIdx.Add(b0 + 3); _arrowIdx.Add(b0 + 4);
+
+        int f0 = _arrowVerts.Count;
+        _arrowVerts.Add(tip + axis * diagonal);
+        _arrowVerts.Add(line - side * 9f);
+        _arrowVerts.Add(line + side * 9f);
+        _arrowCols.Add(col); _arrowCols.Add(col); _arrowCols.Add(col);
+        _arrowIdx.Add(f0); _arrowIdx.Add(f0 + 1); _arrowIdx.Add(f0 + 2);
     }
 
-    private void DrawCenteredText(int fnt, Vector2 p, string txt, Color col, int size)
+    private void DrawHealthBar(Vector2 top, float fraction, Color col, float scale, bool building)
     {
-        if (string.IsNullOrEmpty(txt)) return;
-        float w = DpText.Measure(fnt, txt, size);
-        // p.Y was the BASELINE of the old DrawString; DrawQ_String's y is the top of the cell (4.5/6 above it).
-        DpText.Draw(this, fnt, new Vector2(p.X - w * 0.5f, p.Y - size * 0.75f), txt, size, col);
+        float width = 104f * scale, height = 7f * scale, border = 2f * scale;
+        float fill = width * Math.Clamp(fraction, 0f, 1f);
+        DrawRect(new Rect2(top.X - (width + border) * 0.5f, top.Y + border * 0.5f,
+            width + border, height + border), col, filled: false, width: border);
+        float left = top.X - (building ? fill : width) * 0.5f;
+        HudIconAtlas.DrawSolidRect(this, new Rect2(left, top.Y + border, fill, height), new Color(col, col.A * 0.5f));
     }
-
-    private void DrawHealthBar(Vector2 p, float frac, Color col, float a, float scale = 1f)
-    {
-        float w = 52f * MathF.Max(0.01f, scale), h = 5f * MathF.Max(0.01f, scale);
-        var bg = new Rect2(p.X - w * 0.5f, p.Y, w, h);
-        DrawRect(bg, new Color(0f, 0f, 0f, 0.5f * a));
-        DrawRect(new Rect2(bg.Position, new Vector2(w * Math.Clamp(frac, 0f, 1f), h)), new Color(col.R, col.G, col.B, a));
-        DrawRect(bg, new Color(col.R, col.G, col.B, a), filled: false, width: 1f);
-    }
-
-    private static float NowSec()
-        => Api.Services is not null ? Api.Clock.Time : Time.GetTicksMsec() / 1000f;
 }

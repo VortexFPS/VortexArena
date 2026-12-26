@@ -158,7 +158,7 @@ public sealed class OkMachinegun : Weapon
         ++st.MiscBulletCounter;
 
         // W_MuzzleFlash(thiswep, ...) — okmachinegun.qh m_muzzleeffect = EFFECT_MACHINEGUN_MUZZLEFLASH (okmachinegun.qc:52).
-        EffectEmitter.Emit("MACHINEGUN_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
         // casing (okmachinegun.qc:54-58): eject a brass casing at g_casings >= 2 (gate inside).
         WeaponFiring.EjectCasing(actor, shot.Origin, WeaponFiring.CasingType.Bullet);
 

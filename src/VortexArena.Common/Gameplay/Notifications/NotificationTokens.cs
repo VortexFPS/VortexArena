@@ -66,6 +66,25 @@ public static class NotifTokens
         return result;
     }
 
+    /// <summary>
+    /// Resolve one HUD Notify argument token (QC <c>ARG_CS_SV_HA</c> in <c>all.qh:424-470</c>, evaluated by
+    /// <c>Local_Notification_HUD_Notify_Push</c> in <c>all.qc:1022-1067</c>). Matching is case-insensitive
+    /// (QC <c>strtolower(selected)</c>). Unknown tokens resolve to an empty string.
+    /// </summary>
+    public static string ResolveHudArg(string token, string[] strs, float[] flts) => token.ToLowerInvariant() switch
+    {
+        "s1" => S(strs, 0),
+        "s2" => S(strs, 1),
+        "s3" => S(strs, 2),
+        "s4" => S(strs, 3),
+        "f1race_time" => RaceTime((int)F(flts, 0)),
+        "f2race_time" => RaceTime((int)F(flts, 1)),
+        "f3race_time" => RaceTime((int)F(flts, 2)),
+        "minigame1_name" => MinigameDisplayName(S(strs, 0)),
+        "minigame1_d" => MinigameDescriptorName(S(strs, 0)),
+        _ => "",
+    };
+
     private static string S(string[] s, int idx) => idx >= 0 && idx < s.Length ? s[idx] : "";
     private static float F(float[] f, int idx) => idx >= 0 && idx < f.Length ? f[idx] : 0f;
 
@@ -119,11 +138,16 @@ public static class NotifTokens
         // team names: SVQC uses f1 directly (1..4), CSQC uses f1-1; we take the server convention (f1 = team idx 1..4).
         "death_team" => TeamColoredFullName((int)F(f, 0)),
 
-        // hash-replace tokens: the port formats server-side, so we take the ARG_SV variants (all.qh:465-466):
-        // "s3#s2" -> s3, "#s2" -> s2 (the CSQC HASH_REPLACE in-template attacker-name splice is a client-only
-        // path the port doesn't take). The "#" in the template is consumed verbatim alongside the %s.
-        "s3#s2" => S(s, 2),
-        "#s2" => S(s, 1),
+        // hash-replace tokens (QC CSQC all.qh:394-409, 467-468): splice attacker name (s2) into ent_msg (s3)
+        // at '#', or append " ^BG<s2><last_color>" when no '#' is present; "#s2" expands to "" so attacker is
+        // not duplicated (nor glued directly to s3 without a space).
+        "s3#s2" => HashReplace(input, 3, S(s, 2), S(s, 1)),
+        "#s2" => "",
+
+        // minigame descriptors (QC ARG_CS_SV_HA all.qh:469-470): resolve session netname (s1, e.g. "ttt_3")
+        // to the minigame display name / descriptor netname via the Minigames registry.
+        "minigame1_name" => MinigameDisplayName(S(s, 0)),
+        "minigame1_d" => MinigameDescriptorName(S(s, 0)),
 
         // key-bind hints (QC ARG_CS pass_key/nade_key/join_key, getcommandkey lookups): resolved CLIENT-side
         // (only the client knows its binds) — emit a sentinel the client swaps for the local key (see
@@ -221,10 +245,126 @@ public static class NotifTokens
         return "";
     }
 
+    /// <summary>
+    /// Port of QC CSQC <c>hash_replace(full_msg, ent_msg_num, ent_msg, attacker_name)</c> (<c>all.qh:394-407</c>):
+    /// finds the last color code before the <paramref name="entMsgNum"/>-th <c>%s</c> in <paramref name="fullMsg"/>,
+    /// then replaces <c>#</c> in <paramref name="entMsg"/> with <c>^BG&lt;attacker&gt;&lt;col&gt;</c>, or appends
+    /// <c>" ^BG&lt;attacker&gt;&lt;col&gt;"</c> when <paramref name="entMsg"/> has no <c>#</c>.
+    /// </summary>
+    public static string HashReplace(string fullMsg, int entMsgNum, string entMsg, string attackerName)
+    {
+        string col = FindLastColorCodeBeforeSlot(fullMsg, entMsgNum);
+        string insert = $"^BG{attackerName}{col}";
+        if (entMsg.IndexOf('#') < 0)
+            return $"{entMsg} {insert}";
+        return entMsg.Replace("#", insert, System.StringComparison.Ordinal);
+    }
+
+    private static string FindLastColorCodeBeforeSlot(string fullMsg, int entMsgNum)
+    {
+        if (string.IsNullOrEmpty(fullMsg) || entMsgNum <= 0)
+            return "";
+        int pos = 0;
+        int slotStart = fullMsg.Length;
+        for (int n = 0; n < entMsgNum; n++)
+        {
+            int found = fullMsg.IndexOf("%s", pos, System.StringComparison.Ordinal);
+            if (found < 0)
+                break;
+            slotStart = found;
+            pos = found + 2;
+        }
+        return FindLastColorCode(fullMsg.AsSpan(0, slotStart));
+    }
+
+    /// <summary>
+    /// Return the trailing color code in <paramref name="s"/> (supporting both engine <c>^0</c>..<c>^9</c> /
+    /// <c>^xRGB</c> and unexpanded CCR tags <c>^BG</c>/<c>^F1</c>..<c>^F4</c>/<c>^K1</c>..<c>^K3</c>/<c>^N</c>),
+    /// honoring escaped <c>^^</c> runs (QC <c>find_last_color_code</c>, <c>common/util.qc:966-1003</c>).
+    /// </summary>
+    public static string FindLastColorCode(System.ReadOnlySpan<char> s)
+    {
+        for (int i = s.Length - 1; i >= 0; i--)
+        {
+            if (s[i] != '^')
+                continue;
+
+            int carets = 1;
+            while (i - carets >= 0 && s[i - carets] == '^')
+                carets++;
+            if ((carets & 1) == 0)
+            {
+                i -= carets - 1;
+                continue;
+            }
+
+            // Unexpanded CCR 3-char named tags (^BG, ^F1..^F4, ^K1..^K3)
+            if (i + 2 < s.Length)
+            {
+                char a = s[i + 1], b = s[i + 2];
+                if ((a == 'B' && b == 'G')
+                    || (a == 'F' && b is >= '1' and <= '4')
+                    || (a == 'K' && b is >= '1' and <= '3'))
+                    return s.Slice(i, 3).ToString();
+            }
+
+            // Hex ^xRGB / ^XRGB
+            if (i + 4 < s.Length && (s[i + 1] == 'x' || s[i + 1] == 'X')
+                && IsHexDigit(s[i + 2]) && IsHexDigit(s[i + 3]) && IsHexDigit(s[i + 4]))
+                return s.Slice(i, 5).ToString();
+
+            // Palette digit ^0..^9 or CCR reset ^N
+            if (i + 1 < s.Length && ((s[i + 1] is >= '0' and <= '9') || s[i + 1] == 'N'))
+                return s.Slice(i, 2).ToString();
+        }
+        return "";
+    }
+
+    private static bool IsHexDigit(char c) =>
+        (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+
+    private static Minigame? ResolveMinigameDescriptor(string sessionNetName)
+    {
+        if (string.IsNullOrWhiteSpace(sessionNetName))
+            return null;
+        var direct = Minigames.ByName(sessionNetName);
+        if (direct is not null)
+            return direct;
+        int sep = sessionNetName.LastIndexOf('_');
+        if (sep > 0)
+            return Minigames.ByName(sessionNetName[..sep]);
+        return null;
+    }
+
+    private static string MinigameDescriptorName(string sessionNetName)
+    {
+        if (string.IsNullOrWhiteSpace(sessionNetName))
+            return "";
+        var mg = ResolveMinigameDescriptor(sessionNetName);
+        if (mg is not null)
+            return mg.NetName;
+        int sep = sessionNetName.LastIndexOf('_');
+        string candidate = sep > 0 ? sessionNetName[..sep] : sessionNetName;
+        if (string.IsNullOrEmpty(candidate))
+            return "";
+        // Reject path separators or traversal characters before feeding into "minigames/%s/icon_notif".
+        foreach (char c in candidate)
+            if (!char.IsLetterOrDigit(c) && c != '_' && c != '-')
+                return "";
+        return candidate;
+    }
+
+    private static string MinigameDisplayName(string sessionNetName)
+    {
+        var mg = ResolveMinigameDescriptor(sessionNetName);
+        return mg is not null ? mg.DisplayName : sessionNetName;
+    }
+
     // QC notif_arg_spree_inf: info-line spree phrasing. type 1 = attacker spree (prefix, uses player name),
-    // -1 = "ending their N frag spree", -2 = "ending it with N frags" (the victim-lost suffix).
+    // -1 = "ending their N frag spree", -2 = "losing their N frag spree" (the victim-lost suffix).
     private static string SpreeInf(int type, string input, string player, int spree)
     {
+        bool gentle = NotificationSystem.GentleMode;
         switch (type)
         {
             case 1:
@@ -235,21 +375,33 @@ public static class NotifTokens
                 {
                     foreach (var item in SpreeList)
                         if (item.Count == spree)
-                            return $"{player}{nl} ";
+                        {
+                            string phrase = gentle ? item.Gentle : item.Normal;
+                            return phrase.Replace("%s", player, System.StringComparison.Ordinal) + $" {nl}^BG";
+                        }
                     if (!CvarBool("notification_show_sprees_info_specialonly", true))
-                        return $"{player}^K1 has {spree} frags in a row! {nl}";
+                        return gentle
+                            ? $"{player}^K1 made {spree} scores in a row! {nl}^BG"
+                            : $"{player}^K1 has {spree} frags in a row! {nl}^BG";
                     return "";
                 }
-                if (spree == -1) return $"{player}^K1 drew first blood! {nl}";
+                if (spree == -1)
+                    return gentle
+                        ? $"{player}^K1 got the first score! {nl}^BG"
+                        : $"{player}^K1 drew first blood! {nl}^BG";
                 return "";
             }
             case -1:
                 if (spree > 1 && (ShowSpreesInfo() & 1) != 0)
-                    return $", ending their {spree} frag spree";
+                    return gentle
+                        ? $", ending their {spree} score spree"
+                        : $", ending their {spree} frag spree";
                 return "";
             case -2:
                 if (spree > 1 && (ShowSpreesInfo() & 1) != 0)
-                    return $", losing their {spree} frag spree";
+                    return gentle
+                        ? $", losing their {spree} score spree"
+                        : $", losing their {spree} frag spree";
                 return "";
         }
         return "";

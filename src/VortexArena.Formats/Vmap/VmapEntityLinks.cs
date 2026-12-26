@@ -179,6 +179,102 @@ public static class VmapEntityLinks
         return ComputeJumpPadArcBetween(doc, pad, padEntityId, 0, startPos, targetPos, height, gravity, sampleCount);
     }
 
+    /// <summary>
+    /// Compute ballistic trajectories for every jump pad in <paramref name="doc"/> that has a resolvable target,
+    /// filtering <see cref="VmapDocument.Brushes"/> in a single AABB-bounded pass without copying face planes.
+    /// </summary>
+    public static List<JumpPadArc> ComputeAllJumpPadArcs(
+        VmapDocument doc,
+        float gravity = DefaultGravity,
+        int sampleCount = DefaultSampleCount)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        var results = new List<JumpPadArc>();
+        if (doc.Entities.Count == 0)
+            return results;
+
+        // Index targetname -> first two matching entities once so resolving all pads is O(E) while
+        // preserving single-pad parity when the first entity matching a targetname is the jump pad itself.
+        Dictionary<string, (VmapEntity First, VmapEntity? Second)>? byTargetName = null;
+        List<(VmapEntity Pad, VmapEntity Target, Vector3 Start, Vector3 TargetPos, float Height,
+            Vector3 LaunchVel, float FlightTime, Vector3 ArcMin, Vector3 ArcMax)>? plans = null;
+        var unionMin = new Vector3(float.MaxValue);
+        var unionMax = new Vector3(float.MinValue);
+        float grav = gravity > 0f && float.IsFinite(gravity) ? gravity : DefaultGravity;
+        int segments = Math.Clamp(sampleCount, 8, 128);
+
+        for (int i = 0; i < doc.Entities.Count; i++)
+        {
+            VmapEntity e = doc.Entities[i];
+            if (!IsJumpPad(e))
+                continue;
+            if (!e.Fields.TryGetValue("target", out string? targetName) || string.IsNullOrWhiteSpace(targetName))
+                continue;
+
+            if (byTargetName is null)
+            {
+                byTargetName = new Dictionary<string, (VmapEntity First, VmapEntity? Second)>(StringComparer.OrdinalIgnoreCase);
+                for (int j = 0; j < doc.Entities.Count; j++)
+                {
+                    VmapEntity te = doc.Entities[j];
+                    if (te.Fields.TryGetValue("targetname", out string? tn) && !string.IsNullOrWhiteSpace(tn))
+                    {
+                        string key = tn.Trim();
+                        if (!byTargetName.TryGetValue(key, out var pair))
+                            byTargetName[key] = (te, null);
+                        else if (pair.Second is null && pair.First.Id != te.Id)
+                            byTargetName[key] = (pair.First, te);
+                    }
+                }
+            }
+
+            if (!byTargetName.TryGetValue(targetName.Trim(), out var match))
+                continue;
+            VmapEntity? target = match.First.Id != e.Id ? match.First : match.Second;
+            if (target is null || target.Id == e.Id)
+                continue;
+
+            Vector3 startPos = GetEntityPosition(doc, e);
+            Vector3 targetPos = GetEntityPosition(doc, target);
+            float height = ReadFloatKey(e, "height", 0f);
+            (Vector3 launchVel, float flightTime) = CalculateJumpPadVelocity(startPos, targetPos, height, grav);
+
+            Vector3 arcMin = Vector3.Min(startPos, targetPos);
+            Vector3 arcMax = Vector3.Max(startPos, targetPos);
+            if (flightTime > 1e-5f && float.IsFinite(flightTime))
+            {
+                float tApex = Math.Clamp(launchVel.Z / grav, 0f, flightTime);
+                Vector3 apex = EvalBallistic(startPos, launchVel, grav, tApex);
+                arcMin = Vector3.Min(arcMin, apex);
+                arcMax = Vector3.Max(arcMax, apex);
+            }
+            var padVec = new Vector3(1f);
+            arcMin -= padVec;
+            arcMax += padVec;
+
+            unionMin = Vector3.Min(unionMin, arcMin);
+            unionMax = Vector3.Max(unionMax, arcMax);
+            plans ??= new();
+            plans.Add((e, target, startPos, targetPos, height, launchVel, flightTime, arcMin, arcMax));
+        }
+
+        if (plans is null || plans.Count == 0)
+            return results;
+
+        HashSet<int>? triggerBrushes = CollectTriggerBrushIds(doc);
+        List<BrushObstacle> sharedObstacles = CollectObstaclesInBox(doc, triggerBrushes, unionMin, unionMax);
+
+        for (int i = 0; i < plans.Count; i++)
+        {
+            var p = plans[i];
+            results.Add(ComputeJumpPadArcCore(
+                doc, p.Pad, p.Pad.Id, p.Target.Id, p.Start, p.TargetPos, p.LaunchVel, p.FlightTime,
+                grav, segments, p.ArcMin, p.ArcMax, sharedObstacles));
+        }
+
+        return results;
+    }
+
     private static JumpPadArc ComputeJumpPadArcBetween(
         VmapDocument doc,
         VmapEntity? pad,
@@ -191,9 +287,46 @@ public static class VmapEntityLinks
         int sampleCount)
     {
         float grav = gravity > 0f && float.IsFinite(gravity) ? gravity : DefaultGravity;
-
         (Vector3 launchVel, float flightTime) = CalculateJumpPadVelocity(startPos, targetPos, height, grav);
+        int segments = Math.Clamp(sampleCount, 8, 128);
 
+        Vector3 arcMin = Vector3.Min(startPos, targetPos);
+        Vector3 arcMax = Vector3.Max(startPos, targetPos);
+        if (flightTime > 1e-5f && float.IsFinite(flightTime))
+        {
+            float tApex = Math.Clamp(launchVel.Z / grav, 0f, flightTime);
+            Vector3 apex = EvalBallistic(startPos, launchVel, grav, tApex);
+            arcMin = Vector3.Min(arcMin, apex);
+            arcMax = Vector3.Max(arcMax, apex);
+        }
+        var padVec = new Vector3(1f);
+        arcMin -= padVec;
+        arcMax += padVec;
+
+        List<BrushObstacle> obstacles = flightTime > 1e-5f && float.IsFinite(flightTime)
+            ? CollectObstaclesInBox(doc, CollectTriggerBrushIds(doc), arcMin, arcMax)
+            : new List<BrushObstacle>(0);
+
+        return ComputeJumpPadArcCore(
+            doc, pad, padEntityId, targetEntityId, startPos, targetPos, launchVel, flightTime,
+            grav, segments, arcMin, arcMax, obstacles);
+    }
+
+    private static JumpPadArc ComputeJumpPadArcCore(
+        VmapDocument doc,
+        VmapEntity? pad,
+        int padEntityId,
+        int targetEntityId,
+        Vector3 startPos,
+        Vector3 targetPos,
+        Vector3 launchVel,
+        float flightTime,
+        float grav,
+        int segments,
+        Vector3 arcMin,
+        Vector3 arcMax,
+        List<BrushObstacle> candidateObstacles)
+    {
         if (flightTime <= 1e-5f || !float.IsFinite(flightTime))
         {
             bool misses = (targetPos - startPos).LengthSquared() > 1f;
@@ -211,15 +344,27 @@ public static class VmapEntityLinks
                 MissesTarget: misses);
         }
 
-        int segments = Math.Clamp(sampleCount, 8, 128);
         var points = new List<Vector3>(segments + 1) { startPos };
 
         // Exact analytical apex within [0, flightTime].
         float tApex = Math.Clamp(launchVel.Z / grav, 0f, flightTime);
         Vector3 apex = EvalBallistic(startPos, launchVel, grav, tApex);
 
-        // Gather solid obstacle brushes once (exclude tool brushes, trigger volumes, and the pad's own brushes).
-        List<SolidObstacle> obstacles = CollectObstacles(doc, pad);
+        HashSet<int>? padBrushIds = pad is { BrushIds.Count: > 0 } ? new HashSet<int>(pad.BrushIds) : null;
+        // Narrow to obstacles overlapping this specific pad's AABB (and excluding the pad's own brushes).
+        var localObstacles = new List<BrushObstacle>(Math.Min(candidateObstacles.Count, 64));
+        for (int i = 0; i < candidateObstacles.Count; i++)
+        {
+            BrushObstacle obs = candidateObstacles[i];
+            if (padBrushIds is not null && padBrushIds.Contains(obs.Brush.Id))
+                continue;
+            if (obs.Maxs.X < arcMin.X || obs.Mins.X > arcMax.X
+                || obs.Maxs.Y < arcMin.Y || obs.Mins.Y > arcMax.Y
+                || obs.Maxs.Z < arcMin.Z || obs.Mins.Z > arcMax.Z)
+                continue;
+            localObstacles.Add(obs);
+        }
+
         bool hasBlocks = doc.Blocks.TotalBlockCount > 0;
 
         bool hitsCeiling = false;
@@ -240,8 +385,8 @@ public static class VmapEntityLinks
             Vector3 hitPos = next;
             Vector3 hitNormal = Vector3.UnitZ;
 
-            if (obstacles.Count > 0
-                && TryTraceObstacles(obstacles, prev, next, out float brushFrac, out Vector3 brushPos, out Vector3 brushNormal))
+            if (localObstacles.Count > 0
+                && TryTraceObstacles(localObstacles, prev, next, out float brushFrac, out Vector3 brushPos, out Vector3 brushNormal))
             {
                 hitAny = true;
                 hitFrac = brushFrac;
@@ -449,7 +594,7 @@ public static class VmapEntityLinks
     //  Internals
     // =============================================================================================
 
-    private sealed record SolidObstacle(Vector3 Mins, Vector3 Maxs, VmapPlane[] Planes);
+    private readonly record struct BrushObstacle(VmapBrush Brush, Vector3 Mins, Vector3 Maxs);
 
     private static Vector3 EvalBallistic(Vector3 start, Vector3 vel, float gravity, float t)
         => start + vel * t + new Vector3(0f, 0f, -0.5f * gravity * t * t);
@@ -480,29 +625,62 @@ public static class VmapEntityLinks
         return EntityLinkKind.Generic;
     }
 
-    private static List<SolidObstacle> CollectObstacles(VmapDocument doc, VmapEntity? pad)
+    private static HashSet<int>? CollectTriggerBrushIds(VmapDocument doc)
     {
-        var ignoredBrushes = pad is not null ? new HashSet<int>(pad.BrushIds) : new HashSet<int>();
-        foreach (VmapEntity e in doc.Entities)
+        HashSet<int>? triggerBrushes = null;
+        for (int i = 0; i < doc.Entities.Count; i++)
         {
-            if (e.IsBrushEntity && VmapVisibility.IsTriggerEntity(e))
-                foreach (int bid in e.BrushIds)
-                    ignoredBrushes.Add(bid);
+            VmapEntity e = doc.Entities[i];
+            if (!e.IsBrushEntity || !VmapVisibility.IsTriggerEntity(e))
+                continue;
+            triggerBrushes ??= new HashSet<int>();
+            for (int j = 0; j < e.BrushIds.Count; j++)
+                triggerBrushes.Add(e.BrushIds[j]);
         }
+        return triggerBrushes;
+    }
 
-        var list = new List<SolidObstacle>();
-        foreach (VmapBrush b in doc.Brushes)
+    private static List<BrushObstacle> CollectObstaclesInBox(
+        VmapDocument doc,
+        HashSet<int>? triggerBrushes,
+        Vector3 boxMin,
+        Vector3 boxMax)
+    {
+        Vector3 boxCenter = (boxMin + boxMax) * 0.5f;
+        Vector3 boxExtent = (boxMax - boxMin) * 0.5f;
+        var list = new List<BrushObstacle>(64);
+
+        for (int i = 0; i < doc.Brushes.Count; i++)
         {
-            if (b.IsToolBrush || ignoredBrushes.Contains(b.Id))
+            VmapBrush b = doc.Brushes[i];
+            if (b.IsToolBrush)
+                continue;
+            if (triggerBrushes is not null && triggerBrushes.Contains(b.Id))
+                continue;
+
+            VmapBrush.BoundsCacheEntry? cb = System.Threading.Volatile.Read(ref b.CachedBounds);
+            if (cb is not null && cb.PlaneHash == b.ComputePlaneHash())
+            {
+                if (!cb.Ok)
+                    continue;
+                if (cb.Maxs.X < boxMin.X || cb.Mins.X > boxMax.X
+                    || cb.Maxs.Y < boxMin.Y || cb.Mins.Y > boxMax.Y
+                    || cb.Maxs.Z < boxMin.Z || cb.Mins.Z > boxMax.Z)
+                    continue;
+                list.Add(new BrushObstacle(b, cb.Mins, cb.Maxs));
+                continue;
+            }
+
+            if (VmapIncrementalTracker.BoxIsOutsideBrush(b, boxCenter, boxExtent, tolerance: 0.5f))
                 continue;
             if (!VmapWinding.TryGetBounds(b, out Vector3 lo, out Vector3 hi))
                 continue;
+            if (hi.X < boxMin.X || lo.X > boxMax.X
+                || hi.Y < boxMin.Y || lo.Y > boxMax.Y
+                || hi.Z < boxMin.Z || lo.Z > boxMax.Z)
+                continue;
 
-            var planes = new VmapPlane[b.Faces.Count];
-            for (int i = 0; i < b.Faces.Count; i++)
-                planes[i] = b.Faces[i].Plane;
-
-            list.Add(new SolidObstacle(lo, hi, planes));
+            list.Add(new BrushObstacle(b, lo, hi));
         }
 
         return list;
@@ -510,7 +688,7 @@ public static class VmapEntityLinks
 
     /// <summary>Exact ray-segment intersection against convex brush half-spaces (Quake brush clip).</summary>
     private static bool TryTraceObstacles(
-        List<SolidObstacle> obstacles,
+        List<BrushObstacle> obstacles,
         Vector3 a,
         Vector3 b,
         out float bestFrac,
@@ -525,8 +703,9 @@ public static class VmapEntityLinks
         Vector3 segMin = Vector3.Min(a, b);
         Vector3 segMax = Vector3.Max(a, b);
 
-        foreach (SolidObstacle obs in obstacles)
+        for (int oi = 0; oi < obstacles.Count; oi++)
         {
+            BrushObstacle obs = obstacles[oi];
             if (obs.Maxs.X < segMin.X || obs.Mins.X > segMax.X
                 || obs.Maxs.Y < segMin.Y || obs.Mins.Y > segMax.Y
                 || obs.Maxs.Z < segMin.Z || obs.Mins.Z > segMax.Z)
@@ -534,7 +713,7 @@ public static class VmapEntityLinks
                 continue;
             }
 
-            if (TryIntersectBrush(obs.Planes, a, b, out float frac, out Vector3 normal)
+            if (TryIntersectBrush(obs.Brush.Faces, a, b, out float frac, out Vector3 normal)
                 && frac < bestFrac)
             {
                 bestFrac = frac;
@@ -548,7 +727,7 @@ public static class VmapEntityLinks
     }
 
     private static bool TryIntersectBrush(
-        VmapPlane[] planes,
+        List<VmapFace> faces,
         Vector3 a,
         Vector3 b,
         out float enterFrac,
@@ -559,9 +738,9 @@ public static class VmapEntityLinks
         enterNormal = Vector3.UnitZ;
         bool entered = false;
 
-        for (int i = 0; i < planes.Length; i++)
+        for (int i = 0; i < faces.Count; i++)
         {
-            VmapPlane p = planes[i];
+            VmapPlane p = faces[i].Plane;
             float d1 = p.Distance(a);
             float d2 = p.Distance(b);
 

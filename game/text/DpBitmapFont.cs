@@ -123,8 +123,7 @@ public static class DpBitmapFont
         FontFile font = entry.Font;
         // Controls can still hold shaped runs referring to this font RID during a
         // resize. ClearCache frees the RID before notifying them (null fd in
-        // TextServerAdvanced). Rebuild the size data on the existing RID instead,
-        // then emit Changed once the new atlas is populated.
+        // TextServerAdvanced). Rebuild the size data on the existing RID instead.
         if (font.GetCacheCount() > 0)
             font.ClearSizeCache(0);
         font.FixedSize = entry.Key;
@@ -252,6 +251,7 @@ public static class DpBitmapFont
         Godot.Collections.Array<Font> fallbacks = new();
         foreach (FontFile face in faces) fallbacks.Add(face);
         font.Fallbacks = fallbacks;
+        GC.KeepAlive(fallbacks);   // see EngineCollections
         font.EmitChanged();
     }
 }

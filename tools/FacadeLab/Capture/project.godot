@@ -1,0 +1,18 @@
+; Standalone offscreen geometry review. Copy this directory into the study output.
+config_version=5
+
+[application]
+config/name="Facade Lab Capture"
+config/features=PackedStringArray("4.6", "Forward Plus")
+
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/vsync/vsync_mode=0
+
+[rendering]
+anti_aliasing/quality/msaa_3d=1
+lights_and_shadows/directional_shadow/size=2048
+lights_and_shadows/directional_shadow/soft_shadow_filter_quality=2
+environment/ssao/quality=2
+environment/ssao/half_size=false

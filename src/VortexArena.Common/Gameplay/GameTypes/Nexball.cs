@@ -1300,7 +1300,7 @@ public sealed class Nexball : GameType
                 into.Add(new Waypoints.WaypointSprite
                 {
                     SpriteName = "NbBall",
-                    Owner = carrier,
+                    Owner = carrier, Offset = new Vector3(0f, 0f, 64f),
                     Team = 0,                       // shown to everyone (carrier marker)
                     Color = NbBallColor,
                     RadarIcon = 1,                  // RADARICON_FLAGCARRIER
@@ -1331,7 +1331,7 @@ public sealed class Nexball : GameType
             int gt = goalTeam; // capture for the closure
             into.Add(new Waypoints.WaypointSprite
             {
-                SpriteName = "NbGoal",
+                Hideable = true, SpriteName = "NbGoal",
                 // QC WaypointSprite_SpawnFixed((absmin+absmax)*0.5) — the goal volume's center. The port spawns the
                 // goal at its center origin (SpawnObjective), so g.Origin is already the midpoint.
                 FixedOrigin = g.Origin,

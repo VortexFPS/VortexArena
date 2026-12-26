@@ -58,11 +58,18 @@ public static class ShadowSettings
 
     private static bool s_seeded;
     private static int s_filter = -99;
-    private static int s_atlas;
+    private static int s_atlas = -1;
+    private static int s_pollCvarVer = int.MinValue;
+    private static bool s_pollLastWanted;
 
     /// <summary>Once per frame from <see cref="LightBudget"/> (inside its profiler scope).</summary>
     public static void Poll(Node any, bool lightShadowsWanted)
     {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (s_seeded && ver != 0 && ver == s_pollCvarVer && lightShadowsWanted == s_pollLastWanted)
+            return;
+        s_pollCvarVer = ver;
+        s_pollLastWanted = lightShadowsWanted;
         if (!s_seeded || lightShadowsWanted != WorldCasts)
         {
             s_seeded = true;
@@ -96,8 +103,11 @@ public static class ShadowSettings
 
         // r_shadow_shadowmapping_texturesize is DarkPlaces' atlas (8192: 2x3 blocks of at most 512 a light). The
         // engine's atlas gives a light a quadrant slot instead; 4096 holds the same number of lights at the same
-        // 512 a face, so that is the ceiling here.
-        int atlas = Math.Clamp(Mathf.NearestPo2((int)Cvar("r_shadow_shadowmapping_texturesize", 8192f)), 1024, 4096);
+        // 512 a face, so that is the ceiling here. When no positional light casts shadows, size 0 skips
+        // allocating and clearing the 4096×4096 depth atlas altogether.
+        int atlas = lightShadowsWanted
+            ? Math.Clamp(Mathf.NearestPo2((int)Cvar("r_shadow_shadowmapping_texturesize", 8192f)), 1024, 4096)
+            : 0;
         if (atlas != s_atlas && any.IsInsideTree() && any.GetViewport() is { } viewport)
         {
             s_atlas = atlas;
@@ -112,11 +122,18 @@ public static class ShadowSettings
     private static bool s_modelShadowsOn;
     private static Vector3 s_directionApplied;
 
+    /// <summary>True while DarkPlaces' model shadows (<c>r_shadows</c>) are active on the directional light.</summary>
+    public static bool ModelShadowsActive => s_modelShadowsOn;
+
+    private static int s_modelShadowCvarVer = int.MinValue;
+    private static bool s_modelShadowSeeded;
+
     /// <summary>Forget the previous level's sun (called when a level's environment is attached).</summary>
     public static void ResetLevel()
     {
         s_sun = null;
         s_modelShadowsOn = false;
+        s_modelShadowSeeded = false;
         if (s_darkenApplied != 0f)
         {
             s_darkenApplied = 0f;
@@ -128,6 +145,11 @@ public static class ShadowSettings
     public static void PollModelShadows(Node? world)
     {
         if (world is null || !world.IsInsideTree()) return;
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (s_modelShadowSeeded && ver != 0 && ver == s_modelShadowCvarVer)
+            return;
+        s_modelShadowCvarVer = ver;
+        s_modelShadowSeeded = true;
         // r_shadow.c R_Shadow_PrepareModelShadows: r_shadows above 0, with the shadow-map mode on.
         bool on = Cvar("r_shadows", 0f) > 0f && Cvar("r_shadow_shadowmapping", 1f) != 0f;
         float darken = on ? Math.Clamp(Cvar("r_shadows_darken", 0.5f), 0f, 1f) : 0f;
@@ -136,7 +158,8 @@ public static class ShadowSettings
             s_darkenApplied = darken;
             RenderingServer.GlobalShaderParameterSet("dp_model_shadow", darken);
         }
-        Vector3 direction = ThrowDirection();
+        if (!on && !s_modelShadowsOn) return;
+        Vector3 direction = on ? ThrowDirection() : s_directionApplied;
         if (on == s_modelShadowsOn && (!on || direction == s_directionApplied)) return;
 
         DirectionalLight3D? sun = null;

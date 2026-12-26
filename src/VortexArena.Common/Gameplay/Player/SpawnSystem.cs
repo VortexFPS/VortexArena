@@ -104,6 +104,25 @@ public static class SpawnSystem
 
     // player model (QC FixPlayermodel → setplayermodel; server/client.qc). sv_defaultplayermodel is the universal
     // default; sv_defaultplayerskin the skin. DefaultPlayerModel is the hardcoded fallback (xonotic-server.cfg:105).
+    public const string ForgePrefix = "models/player/forge_";
+
+    public static bool IsForgeModel(string? model)
+        => model is not null && model.Length == ForgePrefix.Length + 18
+            && model.StartsWith(ForgePrefix, StringComparison.Ordinal)
+            && model.EndsWith(".iqm", StringComparison.Ordinal)
+            && !model.AsSpan(ForgePrefix.Length, 14).ContainsAnyExcept("0123456789abcdef");
+
+    /// <summary>Only a validated model name crosses the wire. ServerEntities.SetModel keeps the player hull.</summary>
+    public static void ApplyPlayerModel(Player p)
+    {
+        bool custom = IsForgeModel(p.ForgeModel) && !CvarBool("sv_defaultcharacter", false);
+        string model = custom ? p.ForgeModel : CvarStr(CvarDefaultPlayerModel);
+        if (string.IsNullOrEmpty(model)) model = DefaultPlayerModel;
+        if (Api.Services is not null) Api.Entities.SetModel(p, model);
+        else p.Model = model;
+        p.Skin = custom ? 0 : Cvar(CvarDefaultPlayerSkin, 0f);
+    }
+
     private const string CvarDefaultPlayerModel = "sv_defaultplayermodel";
     private const string CvarDefaultPlayerSkin  = "sv_defaultplayerskin";
     public  const string DefaultPlayerModel     = "models/player/erebus.iqm";
@@ -1179,19 +1198,7 @@ public static class SpawnSystem
 
         // --- player model (QC PutPlayerInServer: this.model = ""; FixPlayermodel(this) → setplayermodel;
         //     server/client.qc:720-721 / :241-248) ---
-        // sv_defaultplayermodel is the universal default ("models/player/erebus.iqm"). With sv_defaultcharacter 0
-        // (stock) the model is really the client's own `playermodel` cvar, which isn't plumbed client→server yet —
-        // so every player AND bot resolves to the same default for now (a faithful stand-in; QC also falls back to
-        // erebus.iqm for an empty/invalid choice). The model is networked by NAME (NetEntityState.Model) so the
-        // client loads the skeletal IQM. The hull set by SetSize above is unchanged (a Player keeps its mins/maxs).
-        string playerModel = CvarStr(CvarDefaultPlayerModel);
-        if (string.IsNullOrEmpty(playerModel))
-            playerModel = DefaultPlayerModel;
-        if (Api.Services is not null)
-            Api.Entities.SetModel(p, playerModel);
-        else
-            p.Model = playerModel;
-        p.Skin = Cvar(CvarDefaultPlayerSkin, 0f);
+        ApplyPlayerModel(p);
 
         // NOTE (client/networking): weapon view entities (CL_SpawnWeaponentity), SpawnEvent networking, the bot
         // aim reset and fixangle/v_angle are client-render / bot-AI concerns handled by the renderer and bot

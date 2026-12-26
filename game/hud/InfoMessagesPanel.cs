@@ -322,13 +322,14 @@ public partial class InfoMessagesPanel : HudPanel
         }
         float now = ResolveNow();
         // While spectating with rotating group0 hints, redraw continuously ONLY during the short 0.4s fade window.
-        if (spectating && CvarBool("group0") && (now > _imgTime || _imgFade < 0.999f))
-            return true;
+        // Record even the first fading observer frame. A player can spawn before the
+        // fade finishes, in which case the empty frame above must clear the join prompt.
+        bool fading = spectating && CvarBool("group0") && (now > _imgTime || _imgFade < 0.999f);
         int blinkHalf = (int)Mathf.Floor(now * 2f);
         int cdSec = CountdownSeconds > 0f ? Mathf.CeilToInt(CountdownSeconds) : 0;
         int rspSec = RespawnStat != 0f ? Mathf.CeilToInt(Mathf.Abs(RespawnStat) - NetServerTime)
             : (dead && Now >= 0.0 && Player!.RespawnTime > 0f ? Mathf.CeilToInt((float)(Player.RespawnTime - Now)) : 0);
-        if (!_nrHas || blinkHalf != _nrBlinkHalfSec || spectating != _nrSpec || SpectateeStatus != _nrSpecStatus
+        if (fading || !_nrHas || blinkHalf != _nrBlinkHalfSec || spectating != _nrSpec || SpectateeStatus != _nrSpecStatus
             || WantsJoinTeam != _nrWantsJoin || PlayersNeeded != _nrPlayersNeeded || MissingTeamsMask != _nrMissingMask
             || cdSec != _nrCountdownSec || rspSec != _nrRespawnSec || WarmupStage != _nrWarmup
             || ReadyWaiting != _nrReadyW || ReadyWaitingForMe != _nrReadyMe || TeamsUnbalanced != _nrUnbal

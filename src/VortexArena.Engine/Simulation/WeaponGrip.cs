@@ -6,13 +6,18 @@ namespace VortexArena.Engine.Simulation;
 
 /// <summary>Contact points in the exterior weapon mesh's local space (forward, left, up).
 /// Rear is the outside of the handle under the middle knuckles. Front is the underside of
-/// the fore-end. Width controls how tightly the support fingers can wrap around it.</summary>
+/// the fore-end. Width controls how tightly the support fingers can wrap around it.
+/// Hands with five fingers use Grasp instead, where every joint has been fitted to the mesh.</summary>
 internal readonly record struct WeaponGrip(Vector3 Rear, Vector3 Front, float Width, bool Trigger = true)
 {
+    public WeaponGrasp? Grasp { get; private init; }
+
     public static WeaponGrip For(Entity e)
     {
         int id = e.DisplayWeaponId;
-        return (uint)id < Weapons.Count ? ForModel(Weapons.ById(id).WorldModel) : default;
+        if ((uint)id >= Weapons.Count) return default;
+        string? model = Weapons.ById(id).WorldModel;
+        return ForModel(model) with { Grasp = WeaponGrasp.For(model) };
     }
 
     // Match the exterior mesh independently of registry order. The Tuba
@@ -46,3 +51,21 @@ internal readonly record struct WeaponGrip(Vector3 Rear, Vector3 Front, float Wi
         _ => default
     };
 }
+
+/// <summary>Both hands closed round one weapon. The table is computed offline, see WeaponGrasp.g.cs.</summary>
+/// <param name="press">The index finger's four angles while it pulls the trigger; null if there is none.</param>
+internal sealed partial class WeaponGrasp(HandGrasp right, HandGrasp left, float[]? press)
+{
+    public HandGrasp Right => right;
+    public HandGrasp Left => left;
+    public float[]? Press => press;
+
+    public static WeaponGrasp? For(string? model) => model != null && All.TryGetValue(model, out var g) ? g : null;
+    public static IReadOnlyDictionary<string, WeaponGrasp> Table => All;
+}
+
+/// <summary>One hand on a weapon, in terms that suit a hand of any size: the middle of the knuckles in weapon
+/// space, the ways from the wrist to them and from the little finger to the index finger, and angles in degrees.
+/// Fingers from the index finger on have a splay and three bends, each added to the one before. The thumb has
+/// the turn of its first bone as a rotation vector and two bends.</summary>
+internal sealed record HandGrasp(Vector3 Knuckles, Vector3 Ahead, Vector3 Across, float[] Angles);

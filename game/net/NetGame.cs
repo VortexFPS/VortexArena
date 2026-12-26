@@ -1546,6 +1546,7 @@ public sealed partial class NetGame : Node3D
         if (_vfs is not null)
         {
             _serverWorld.Services.EntityTable.MeshModels = new ModelCollisionCache(_vfs);
+            _serverWorld.PlayerAssetExists = path => _vfs.Exists(path);
             _serverWorld.ConfigReader = path => _vfs.Exists(path) ? _vfs.ReadText(path) : null;
             if (bspPath is not null)
                 _serverWorld.HasQ3MapCompanion = VortexArena.Formats.Bsp.MapInfoCatalog.HasQ3Companion(_vfs, bspPath);
@@ -4534,6 +4535,25 @@ public sealed partial class NetGame : Node3D
         // Neither ready yet (connecting) → try again next frame.
     }
 
+    public string ForgeTrialModel { get; init; } = "";
+    private string _lastForgeModel = "";
+
+    private void PushForgeModel()
+    {
+        string model = ForgeTrialModel.Length > 0 ? ForgeTrialModel : MenuState.Cvars.GetString("_cl_playermodel");
+        if (!SpawnSystem.IsForgeModel(model)) model = "";
+        if (model == _lastForgeModel) return;
+        string command = "forge_model " + (model == "" ? "off" : model[SpawnSystem.ForgePrefix.Length..^4]);
+        if (_serverWorld is not null)
+        {
+            if (LocalServerPlayer is null) return;
+            ExecuteHostConsoleCommand(command);
+        }
+        else if (_client is { Accepted: true } client) client.SendStringCommand(command);
+        else return;
+        _lastForgeModel = model;
+    }
+
     private int _lastPushedClColor = int.MinValue;
 
     /// <summary>
@@ -6258,6 +6278,9 @@ public sealed partial class NetGame : Node3D
                     LoadClientMapFromServer(_client.ServerMapName, _client.ServerGametype);
             }
 
+            // Send the chosen character as soon as the host has a caller, even in third person
+            // when a view weapon may never be equipped.
+            PushForgeModel();
             ApplyServerMapVisualSuggestions();
             ApplyServerMapFog();
 
@@ -8545,7 +8568,7 @@ public sealed partial class NetGame : Node3D
         int ver = cv.ChangeVersion;
         if (ver != 0 && ver == _clientViewCvarVer) return;
         _clientViewCvarVer = ver;
-        _cvChaseActive = CvarOr(cv, "chase_active", 0f);
+        _cvChaseActive = ForgeTrialModel.Length > 0 ? 1f : CvarOr(cv, "chase_active", 0f);
         _cvLockView = CvarOr(cv, "cl_lockview", 0f);
         _cvChaseFront = CvarOr(cv, "chase_front", 0f);
         _cvCrosshairChase = CvarOr(cv, "crosshair_chase", 1f);
@@ -16995,8 +17018,7 @@ public sealed partial class NetGame : Node3D
             ? new Color((e.ColorMin.X + e.ColorMax.X) * 0.5f, (e.ColorMin.Y + e.ColorMax.Y) * 0.5f, (e.ColorMin.Z + e.ColorMax.Z) * 0.5f)
             : (Color?)null;
         NVec3 origin = e.Origin;
-        if (e.FirstPersonCasing && _camera is not null && _viewModel is not null
-            && CvarOr(Menu.MenuState.Cvars, "chase_active", 0f) == 0f)
+        if (e.FirstPersonCasing && _camera is not null && _viewModel is not null && _cvChaseActive == 0f)
         {
             Vector3 offset = _viewModel.GunOffset;
             Basis basis = _camera.GlobalBasis;
@@ -17133,6 +17155,11 @@ public sealed partial class NetGame : Node3D
         if (_assets is null || string.IsNullOrEmpty(e.Model)
             || e.Model.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
             return null;
+        // A Forge character whose pack is not installed here appears as the default player.
+        if (SpawnSystem.IsForgeModel(e.Model) && (_vfs?.Exists(e.Model) != true || _nonSkeletalPlayerModels.Contains(e.Model)))
+            return _unresolvableForcedModels.Contains(ForcedKey(SpawnSystem.DefaultPlayerModel, 0))
+                ? null
+                : StreamSkeletalInto(e, SpawnSystem.DefaultPlayerModel, 0, $"player#{e.Index}", forced: true);
         // A model the async resolve already settled as non-skeletal: behave like the old sync path's null
         // return so ClientWorld falls through to the MD3/static-prop attach.
         if (_nonSkeletalPlayerModels.Contains(e.Model))

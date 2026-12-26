@@ -936,6 +936,7 @@ public sealed partial class Commands
         // QC the engine `color` command → SV_ChangeTeam (server/teamplay.qc:1340): in DP `color`/`topcolor`/
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
         // game. The port routes it through the command bus so the clientcolors recolor is reachable.
+        Register("forge_model", "forge_model <pack id|off> — wear an installed character", CmdForgeModel);
         Register("color", "color <pants> [shirt] — set your player color (FFA only)", CmdColor);
         Register("kill", "kill — suicide (respawn)", CmdKill);
         Register("ready_up", "ready_up — alias of ready", CmdReady);
@@ -2075,6 +2076,28 @@ public sealed partial class Commands
         else { ctx.Print("usage: color <pants> [shirt]"); return true; }
 
         _world.Teamplay.ChangeTeam(ctx.Caller, packed);
+        return true;
+    }
+
+    private bool CmdForgeModel(CommandContext ctx)
+    {
+        if (ctx.Caller is not { } player || ctx.ArgCount != 2)
+        {
+            ctx.Print("usage: forge_model <pack id|off>");
+            return true;
+        }
+        string id = ctx.Arg(1);
+        string model = id == "off" ? "" : SpawnSystem.ForgePrefix + id + ".iqm";
+        if (model.Length > 0 && (!SpawnSystem.IsForgeModel(model)
+            || _world.PlayerAssetExists is not { } exists || !exists(model)
+            || !exists(model + "_0.txt") || !exists(model + ".framegroups")))
+        {
+            ctx.Print("Player Forge pack unavailable on this server.");
+            return true;
+        }
+        player.ForgeModel = model;
+        if (!player.IsDead && !player.IsObserver && player.FragsStatus != Player.FragsSpectator)
+            SpawnSystem.ApplyPlayerModel(player);
         return true;
     }
 

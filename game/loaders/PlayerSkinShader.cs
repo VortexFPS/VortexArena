@@ -917,10 +917,16 @@ void light() {
     }
 
     /// <summary>Warpzone-clipping variant matching the active unshaded/lit tier, used ONLY on meshes straddling a warpzone.</summary>
-    public static Shader GetWarpClipShader(bool unshaded)
+    public static Shader GetWarpClipShader(bool unshaded, Shader? of = null)
     {
         lock (_sharedGate)
         {
+            if (ForgeSkinShader.IsForge(of, out var cover))
+                return Forge(unshaded, cover, clip: true);
+            if (of != null && (of == _cutoutLit || of == _cutoutFast || of == _cutoutClipLit || of == _cutoutClipFast))
+                return unshaded
+                    ? _cutoutClipFast ??= WithCoverage(InjectWarpClip(UnshadedCode))
+                    : _cutoutClipLit ??= WithCoverage(InjectWarpClip(ActiveCode));
             if (unshaded)
                 return _warpClipUnshaded ??= TrackLocked(new Shader { Code = InjectWarpClip(UnshadedCode) });
             return _warpClipLit ??= TrackLocked(new Shader
@@ -929,6 +935,9 @@ void light() {
             });
         }
     }
+
+    private static Shader Forge(bool unshaded, ForgeSkinShader.Cover cover, bool clip = false) =>
+        ForgeSkinShader.Get(unshaded, clip, cover, code => TrackLocked(new Shader { Code = code }), InjectWarpClip);
 
     private static string InjectWarpClip(string code) => code
         .Replace("void vertex() {",
@@ -961,12 +970,43 @@ void light() {
         return mat;
     }
 
+    // Only Forge cutout materials carry coverage in diffuse alpha. Keep the regular opaque
+    // shaders and their early depth tests unchanged for every other model.
+    private static Shader? _cutoutLit, _cutoutFast, _cutoutClipLit, _cutoutClipFast;
+    private static Shader WithCoverage(string code) => TrackLocked(new Shader
+    {
+        Code = code.Replace("cull_back", "cull_disabled").Replace("void fragment() {",
+            "void fragment() {\n    if (texture(albedo_tex, UV).a < 0.4) discard;")
+    });
+
     /// <summary>Upgrade a configured skin material to compile-time specialized Tier 0/1 shaders matching its
     /// static feature flags (<c>has_shirt</c>, <c>has_pants</c>, <c>has_normal</c>, <c>norm_rg</c>,
     /// <c>has_gloss</c>, <c>has_glow</c>, <c>has_reflect_cube</c>, <c>viewmodel_depth_range</c>).</summary>
     public static void FinalizeMaterial(ShaderMaterial material)
     {
         if (material is null) return;
+        if (material.ResourceName.StartsWith("models/player/vfcut_", System.StringComparison.Ordinal))
+        {
+            lock (_sharedGate)
+            {
+                var cutLit = _cutoutLit ??= WithCoverage(ActiveCode);
+                var cutFast = _cutoutFast ??= WithCoverage(UnshadedCode);
+                material.Shader = VortexArena.Game.Client.DpDynamicLightBuffer.SelectShader(cutFast, cutFast, cutLit);
+                VortexArena.Game.Client.DpDynamicLightBuffer.Replace(material, cutFast, cutFast, cutLit);
+            }
+            return;
+        }
+        if (ForgeSkinShader.Owns(material.ResourceName))
+        {
+            lock (_sharedGate)
+            {
+                var cover = ForgeSkinShader.Covers(material.ResourceName);
+                Shader forgeFast = Forge(unshaded: true, cover), forgeLit = Forge(unshaded: false, cover);
+                material.Shader = VortexArena.Game.Client.DpDynamicLightBuffer.SelectShader(forgeFast, forgeFast, forgeLit);
+                VortexArena.Game.Client.DpDynamicLightBuffer.Replace(material, forgeFast, forgeFast, forgeLit);
+            }
+            return;
+        }
         uint mask = 0;
         if (material.GetShaderParameter("has_shirt").AsBool()) mask |= SkinHasShirt;
         if (material.GetShaderParameter("has_pants").AsBool()) mask |= SkinHasPants;

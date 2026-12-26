@@ -2930,6 +2930,19 @@ public partial class ClientWorld : Node3D
         string forceMyModel = Api.Services is null ? "" : Api.Cvars.GetString("cl_forcemyplayermodel");
         bool hasForceMy = !string.IsNullOrEmpty(forceMyModel);
         bool forceAll = CvarF("cl_forceplayermodels", 0f) != 0f;
+        // The native server can still assign a stock model. Resolve a locally installed Forge
+        // look for our own third-person body only, behind explicit friend and global overrides.
+        if (!forceAll && !hasForceMy && entity.Index == ctx.LocalNetId && Api.Services is not null
+            && CvarF("sv_defaultcharacter", 0f) == 0f)
+        {
+            string custom = Api.Cvars.GetString("_cl_playermodel");
+            if (SpawnSystem.IsForgeModel(custom) && !SpawnSystem.IsForgeModel(entity.Model)
+                && ForcedModelResolver(entity, custom, 0) is { } own)
+            {
+                AttachForcedNode(entity, node, own);
+                return true;
+            }
+        }
         if (!hasForceMy && !forceAll)
             return false; // no force-model cvar set → keep own (the common case)
 

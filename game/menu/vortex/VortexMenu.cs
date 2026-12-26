@@ -81,7 +81,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public Vector2 Window => _window;
     public bool OnTitle => _page is TitlePage;
     /// <summary>The page has the screen to itself, without the bars and their shortcuts.</summary>
-    private static bool Alone(VxPage? page) => page is TitlePage or WelcomePage;
+    private static bool Alone(VxPage? page) => page is TitlePage or WelcomePage or ForgePage;
     public VxPage? CurrentPage => _page;
 
     protected override void BuildUi()
@@ -315,11 +315,27 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             Show(new TitlePage(), instant);
             return;
         }
+        if (part[0].Equals("forge", StringComparison.OrdinalIgnoreCase))
+        {
+            if (MenuState.Vfs is not { } assets || !assets.Exists("forge/wardrobe.json")
+                || !assets.Exists("forge/kits.json") || !assets.Exists("forge/meridian_m.vfk")
+                || !assets.Exists(Formats.Forge.ForgeMesh.Donor))
+            {
+                Go("profile", instant);
+                Ask("Player Forge unavailable", "Install the Vortex Arena character data and Erebus player rig.", ("OK", () => { }));
+                return;
+            }
+            var forge = new ForgePage(part.Length > 1 ? part[1] : "");
+            (_titleSeen, _tab, _sub) = (true, -1, 3);
+            Show(forge, instant);
+            return;
+        }
         if (part[0].Equals("profile", StringComparison.OrdinalIgnoreCase))
         {
             if (_page is ProfilePage) return;
             (_titleSeen, _tab, _sub) = (true, -1, 0);
             if (!_pages.TryGetValue((-1, 0), out VxPage? profile)) _pages[(-1, 0)] = profile = new ProfilePage();
+            if (_page is ForgePage) profile.Stale = true;
             Show(profile, instant);
             return;
         }
@@ -369,6 +385,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             if (Alone(old)) old.QueueFree();
         }
         _page = page;
+        SyncStage();
         page.Host = this;
         page.At(0f, 0f, 0f, 0f);
         _pageHost.AddChild(page);
@@ -650,7 +667,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     /// <summary>The battle scene lives exactly as long as this menu is on screen with no match behind it.</summary>
     private void SyncStage()
     {
-        bool want = Menu is { Visible: true, IsOpen: true } && !InMatch && MenuState.Vfs is not null && IsInsideTree() && !Replaced();
+        bool want = _page is not ForgePage && Menu is { Visible: true, IsOpen: true } && !InMatch && MenuState.Vfs is not null && IsInsideTree() && !Replaced();
         if (want == (_stage is not null))
             return;
         if (!want) { DropStage(); return; }

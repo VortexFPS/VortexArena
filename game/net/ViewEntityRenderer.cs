@@ -156,6 +156,7 @@ public sealed class ViewEntityRenderer
                         h.Holder.Reparent(marker!, keepGlobalTransform: false);
                         h.Holder.Transform = Transform3D.Identity; // the bone pose IS the gun pose
                     }
+                    h.Holder.Visible = true; // a body returned to the pool hides what it was carrying
                     h.AttachedTo = marker;
                     h.RestOffset = Vector3.Zero;
                     if (h.Model is not null && GodotObject.IsInstanceValid(h.Model))

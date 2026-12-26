@@ -110,6 +110,7 @@ public sealed class ServerEntry
 /// </summary>
 public sealed class MatchConfig
 {
+    public string ForgeTrialModel = ""; // A one-match third-person preview, independent of the saved profile.
     public string Gametype = "";   // GameType.NetName from the registry (e.g. "dm")
     public string Map = "";
     public int BotCount;

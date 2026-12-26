@@ -1,0 +1,11 @@
+# Tested with CPython 3.13 on Linux, CUDA 13 and a 10 GB card.
+bpy==5.3.1
+cupy-cuda13x==14.3.0
+fast-simplification==0.2.0
+meshoptimizer==0.2.30a0
+numba==0.68.1
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+Pillow==13.0.0
+scipy==1.18.1
+xatlas==0.0.11

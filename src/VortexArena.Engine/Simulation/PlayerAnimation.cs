@@ -282,6 +282,9 @@ public sealed class PlayerAnimation
         }
     }
 
+    /// <summary>Set the clock of the movement clip on show, for a timeline.</summary>
+    public void Seek(float time) => _legsTime = MathF.Max(0f, time);
+
     /// <summary>Reset all playback clocks, transition blends, and motion springs so a pooled
     /// <see cref="PlayerAnimation"/> starts a fresh life / entity cleanly with zero state leakage.</summary>
     public void Reset()

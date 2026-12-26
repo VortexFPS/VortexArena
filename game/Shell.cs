@@ -1729,6 +1729,7 @@ public partial class Shell : Node
         var net = new VortexArena.Game.Net.NetGame
         {
             Name = "ListenServer",
+            ForgeTrialModel = config.ForgeTrialModel,
             ProcessMode = ProcessModeEnum.Always, // the hosted server must keep ticking under the pause menu
         };
         net.ConfigureListenServer(

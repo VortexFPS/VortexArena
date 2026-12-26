@@ -198,6 +198,13 @@ public partial class PlayerModel : Node3D
     /// </summary>
     public bool FrozenHold { get; set; }
 
+    /// <summary>Pose the visible Skeleton3D rather than the renderer's own copy, for an owner that edits the
+    /// pose afterwards (the Forge studio). Set before <see cref="Setup"/>.</summary>
+    public bool KeepSkeleton { get; init; }
+
+    /// <summary>Go to a moment of the current movement clip; the next pose shows it.</summary>
+    public void Seek(float time) => _animation.Seek(time);
+
     // --- streaming placeholder (perf §9.4 Wave 1) ---------------------------------------------------------
     // While the skeletal model parses on the thread pool, the player renders as this shared gray box (the
     // same one ClientWorld drops for an unresolvable model). Shared mesh+material: a per-shell
@@ -285,11 +292,9 @@ public partial class PlayerModel : Node3D
         // unconditionally re-enables set_process_internal(true).
         SetupDirectSkinning(iqmRoot, skel);
         AddChild(iqmRoot);
-        if (_directSkinningActive)
-        {
-            skel.SetProcessInternal(false);
-            skel.SetProcess(false);
-        }
+        // A model that streamed in joins a shell that is already in the tree: entering it made every mesh drop the
+        // skeleton attached above, and nothing else would attach it again.
+        RebindDirectSkinning();
         (GetParent() as EntityNode)?.BumpModelGeneration();
         var model = new IqmSkeletalModel(iqm);
         _mgr = new SkeletonManager();
@@ -778,7 +783,7 @@ public partial class PlayerModel : Node3D
 
     private void SetupDirectSkinning(Node3D iqmRoot, Skeleton3D skel)
     {
-        if (s_disableDirectSkinning || DisplayServer.GetName() == "headless")
+        if (KeepSkeleton || s_disableDirectSkinning || DisplayServer.GetName() == "headless")
             return;
 
         Skin? firstSkin = null;
@@ -991,6 +996,8 @@ public partial class PlayerModel : Node3D
             first = _bonePushed is null || _bonePushed.Length != n;
             if (first)
                 _bonePushed = new Transform3D[n];
+            // A kept skeleton belongs to an owner that may pose it further, so the last pushed pose proves nothing.
+            first |= KeepSkeleton;
             Transform3D[] pushed = _bonePushed!;
             Span<Transform3D> worldInv = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
             Span<bool> hasInv = n <= 256 ? stackalloc bool[n] : new bool[n];

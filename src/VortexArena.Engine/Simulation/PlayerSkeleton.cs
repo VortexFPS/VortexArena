@@ -108,6 +108,103 @@ public sealed class PlayerSkeleton
             _left = PlayerLegIk.Resolve(_mgr, _skel, _model, _pelvis, "_L");
             _right = PlayerLegIk.Resolve(_mgr, _skel, _model, _pelvis, "_R");
         }
+        FindHalves();
+    }
+
+    // Joints that turn half as far as the limb beside them, so that caps and cloth sit in the middle of a bend.
+    // Player Forge outfits have them; clips hold their poses too, but aim, contacts and lag move the limbs since.
+    private readonly record struct Half(int Bone, int Before, int After, Quaternion Straight, float Share);
+    private Half[] _halves = Array.Empty<Half>();
+
+    private void FindHalves()
+    {
+        var found = new List<Half>();
+        for (int i = 0; i < _numBones; i++)
+        {
+            string name = _model.BoneName(i);
+            // Plate hinges use the same rule as a knee cap. Follow the live
+            // spine after aim and lean, even between two baked animation poses.
+            var hinge = Formats.Forge.ForgeMesh.PlateHinge(name);
+            string target = name switch
+            {
+                "mid_knee_L" or "mid_knee_R" => "lowerleg" + name[^2..],
+                "mid_elbow_L" or "mid_elbow_R" => "forearm" + name[^2..],
+                "mid_hip_L" or "mid_hip_R" => "upperleg" + name[^2..],
+                "mid_arm_L" or "mid_arm_R" => "upperarm" + name[^2..],
+                _ => hinge?.Next ?? ""
+            };
+            int parent = _model.BoneParent(i);
+            if (target == "" || parent < 0) continue;
+            int after = _mgr.FindBone(_skel, target) - 1;
+            // The limb's place in the bind pose, seen from the joint before it.
+            var straight = BoneMatrix.Identity;
+            int b = after;
+            for (; b >= 0 && b != parent; b = _model.BoneParent(b))
+                straight = BoneMatrix.Concat(_model.BindRelative(b), straight);
+            if (after >= 0 && b == parent)
+                found.Add(new(i + 1, parent + 1, after + 1, Rotation(straight), hinge?.Share ?? .5f));
+        }
+        _halves = found.ToArray();
+        if (found.Count == 0) return;
+        var wrists = new List<Wrist>();
+        foreach (string side in new[] { "_L", "_R" })
+        {
+            int fore = _mgr.FindBone(_skel, "forearm" + side), hand = _mgr.FindBone(_skel, "hand" + side);
+            if (fore == 0 || hand == 0 || _model.BoneParent(hand - 1) != fore - 1) continue;
+            var others = new List<int>();
+            for (int i = 0; i < _numBones; i++)
+                if (_model.BoneParent(i) == fore - 1 && i != hand - 1)
+                    others.Add(i + 1);
+            wrists.Add(new(fore, hand, Rotation(_model.BindRelative(hand - 1)), side == "_L" ? -1 : 1, others.ToArray()));
+        }
+        _wrists = wrists.ToArray();
+    }
+
+    // The clips turn the hands about the forearm by up to 155 degrees and leave the forearm where it was, which
+    // wrings the cuff like a cloth. A real forearm takes part in that turn.
+    private readonly record struct Wrist(int Forearm, int Hand, Quaternion Straight, float Side, int[] Others);
+    private Wrist[] _wrists = Array.Empty<Wrist>();
+    private const float ForearmShare = 0.3f;
+
+    private void TurnForearms()
+    {
+        foreach (var wrist in _wrists)
+        {
+            var hand = GetBoneRel(wrist.Hand);
+            var axis = Vector3.Normalize(hand.Origin);
+            var turn = Rotation(hand) * Quaternion.Inverse(wrist.Straight);
+            float twist = 2f * MathF.Atan2(turn.X * axis.X + turn.Y * axis.Y + turn.Z * axis.Z, turn.W);
+            // Inward the hands reach 155 degrees and outward hardly any, so a full turn is cut at 100 outward.
+            float inward = wrist.Side * 80f * MathF.PI / 180f;
+            twist = inward + MathF.IEEERemainder(twist - inward, MathF.Tau);
+            var roll = Quaternion.CreateFromAxisAngle(axis, twist * ForearmShare);
+            var back = BoneMatrix.FromTRS(Vector3.Zero, Quaternion.Inverse(roll), Vector3.One);
+            _mgr.SetBone(_skel, wrist.Forearm, BoneMatrix.Concat(GetBoneRel(wrist.Forearm),
+                BoneMatrix.FromTRS(Vector3.Zero, roll, Vector3.One)));
+            _mgr.SetBone(_skel, wrist.Hand, BoneMatrix.Concat(back, hand));
+            foreach (int bone in wrist.Others)
+                _mgr.SetBone(_skel, bone, BoneMatrix.Concat(back, GetBoneRel(bone)));
+        }
+    }
+
+    private void FollowHalves()
+    {
+        foreach (var half in _halves)
+        {
+            var local = GetBoneRel(half.After);
+            for (int b = _mgr.GetBoneParent(_skel, half.After); b != half.Before; b = _mgr.GetBoneParent(_skel, b))
+                local = BoneMatrix.Concat(GetBoneRel(b), local);
+            var turn = Quaternion.Slerp(half.Straight, Rotation(local), half.Share);
+            _mgr.SetBone(_skel, half.Bone, BoneMatrix.FromTRS(local.Origin, turn, Vector3.One));
+        }
+        TurnForearms();
+    }
+
+    private static Quaternion Rotation(BoneMatrix m)
+    {
+        m = m.ToRigid();
+        return Quaternion.Normalize(Quaternion.CreateFromRotationMatrix(new Matrix4x4(
+            m.Fwd.X, m.Fwd.Y, m.Fwd.Z, 0, m.Left.X, m.Left.Y, m.Left.Z, 0, m.Up.X, m.Up.Y, m.Up.Z, 0, 0, 0, 0, 1)));
     }
 
     /// <summary>QC <c>skeleton_markbones</c>: a bone is UPPER iff it is (a descendant of) the split bone.</summary>
@@ -247,6 +344,7 @@ public sealed class PlayerSkeleton
                     _arms.Apply(this, motion.Support, grip);
             }
         }
+        FollowHalves();
     }
 
     private void SeatWeapon(PlayerFingers grip)

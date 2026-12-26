@@ -62,6 +62,7 @@ public sealed partial class ClientEntityView : Node
     }
     private readonly List<int> _stale = new();
     private readonly Dictionary<int, ControlPointIconAnimation> _controlPointIcons = new();
+    private readonly Dictionary<int, string> _playerLooks = new();
     private float _iconTime;
 
     // The render cache keeps some departed entries for PVS flicker. Diagnostics see this frame's set.
@@ -442,6 +443,7 @@ public sealed partial class ClientEntityView : Node
         // (and any consumer of Entity.StatusEffects) reads to draw the burning particles / frozen tint.
         ApplyStatusEffects(e, s.StatusEffects);
         string oldModel = e.Model;
+        bool newLook = false;
         if (e.ClassName == OnslaughtControlPoint.IconClassName)
             e.ClassName = "";
         ApplyIdentity(e, s);
@@ -459,9 +461,17 @@ public sealed partial class ClientEntityView : Node
             _controlPointIcons.Remove(id);
         }
 
+        // A player may change character in the middle of a match.
+        if (s.Kind == NetEntityKind.Player && e.Model.Length > 0)
+        {
+            newLook = _playerLooks.TryGetValue(id, out string? look) && look != e.Model;
+            _playerLooks[id] = e.Model;
+        }
+
         // OnEntityUpdate reuses the existing mesh. Rebind it when the server changes the
         // objective model (pad capture/reset, damage/healing, or generator destruction).
-        if ((oldModel != e.Model && (onslaughtModel || oldModel.StartsWith("models/onslaught/", StringComparison.Ordinal)))
+        if (newLook
+            || (oldModel != e.Model && (onslaughtModel || oldModel.StartsWith("models/onslaught/", StringComparison.Ordinal)))
             || (CosmeticModelLayer.IsBuffRelic(e.Model) && (oldModel != e.Model || oldSkin != e.Skin)))
             _render.RebuildEntityModel(e);
 
@@ -703,6 +713,7 @@ public sealed partial class ClientEntityView : Node
             _render.OnEntityRemove(id, e.Origin);
             _proxies.Remove(id);
             _staticItemCache.Remove(id);
+            _playerLooks.Remove(id);
         }
     }
 

@@ -18,6 +18,9 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public sealed class Player : Entity
 {
+    /// <summary>Server-validated, locally mounted Forge pack. Survives respawn.</summary>
+    public string ForgeModel { get; set; } = "";
+
     /// <summary>QC FRAGS_PLAYER (common/constants.qh): a live player's <c>.frags</c> STATUS baseline (0).</summary>
     public const int FragsPlayer = 0;
 

@@ -25,7 +25,7 @@ internal sealed class WarpzoneModels
             return null;
         Shader? warpShader = null;
         if (PlayerSkinShader.IsPlayerSkinShader(sm.Shader))
-            warpShader = PlayerSkinShader.GetWarpClipShader(DpDynamicLightBuffer.UnshadedActive);
+            warpShader = PlayerSkinShader.GetWarpClipShader(DpDynamicLightBuffer.UnshadedActive, sm.Shader);
         else if (ReferenceEquals(sm.Shader, Md3MorphShader.Shader))
             warpShader = Md3MorphShader.WarpClipShader;
         if (warpShader is null)

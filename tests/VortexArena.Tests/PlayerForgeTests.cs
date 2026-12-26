@@ -1,0 +1,650 @@
+using System.Numerics;
+using VortexArena.Common.Gameplay;
+using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
+using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Forge;
+using VortexArena.Formats.Iqm;
+using VortexArena.Formats.Sidecars;
+using VortexArena.Formats.Vfs;
+using VortexArena.Server;
+using Xunit;
+
+namespace VortexArena.Tests;
+
+[Collection("GlobalState")]
+public class PlayerForgeTests
+{
+    private static VirtualFileSystem Files()
+    {
+        var vfs = new VirtualFileSystem();
+        Assert.True(vfs.Mount(Path.Combine(TestPaths.Data, "core.pk3dir")));
+        return vfs;
+    }
+
+    [Fact]
+    public void AllPresetsAndWardrobeEntriesAreBoundToTheCombatRig()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var forge = new ForgeMesh(files);
+        foreach (var d in catalog.Presets.Values)
+        {
+            if (catalog.Roster.ContainsKey(d.Name))
+                Assert.True(
+                    files.Exists(
+                        "forge/portraits/" + d.Name.ToLowerInvariant().Replace(' ', '_') + ".webp"
+                    ),
+                    d.Name
+                );
+            var copy = catalog.Decode(d.Encode());
+            var layers = forge.Dress(copy);
+            var mesh = forge.Assemble(layers, l => l.Texture);
+            Assert.All(mesh.Positions, p =>
+                Assert.True(float.IsFinite(p.LengthSquared()) && p.Length() < 100, d.Name + " " + p)
+            );
+            Assert.All(mesh.Normals!, p => Assert.InRange(p.Length(), .999f, 1.001f));
+            Assert.All(mesh.Tangents!, p => Assert.True(float.IsFinite(p.Length())));
+            foreach (string side in new[] { "_L", "_R" })
+            foreach (string joint in new[] { "foot", "lowerleg", "toe" })
+                Assert.Contains(
+                    (byte)Array.FindIndex(mesh.Joints, b => b.Name == joint + side),
+                    mesh.BlendIndexes!
+                );
+        }
+        var assets = System.Text.Json.JsonSerializer.Deserialize<
+            Dictionary<string, List<string[]>>
+        >(files.ReadBytes("forge/wardrobe.json"))!;
+        foreach (var (slot, items) in assets)
+        foreach (var item in items)
+        {
+            string id = item[0];
+            if (slot != "Body")
+                Assert.True(files.Exists($"forge/{id.Split("__")[0]}.webp"), id);
+            if (slot is "Skin" or "Iris")
+                continue;
+            var p = ForgePart.Read(files.ReadBytes($"forge/{id}.vxp"), forge.Rig.Joints.Length);
+            Assert.NotEmpty(p.Faces);
+            Assert.All(p.Weights.Chunk(4), w => Assert.Equal(255, w.Sum(b => (int)b)));
+        }
+    }
+
+    [Fact]
+    public void ArmourPiecesComeOffOneByOneAndGiveTheClothBack()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var forge = new ForgeMesh(files);
+        Assert.Contains("meridian", catalog.Kits.Keys);
+        foreach (var d in catalog.Presets.Values.Where(d => !d.Human))
+        {
+            var full = forge.Dress(d);
+            Assert.Equal(
+                ForgeKit.Slots.Where(slot => d.Pick(slot) != "").Append("Undersuit").Order(),
+                full.Select(l => l.Slot).Except(ForgeKit.Extras).Distinct().Order()
+            );
+            int cloth = Cloth(full);
+            foreach (string slot in ForgeKit.Slots)
+            {
+                var bare = d.Copy();
+                bare.Parts.Remove(slot);
+                var layers = forge.Dress(bare);
+                Assert.DoesNotContain(layers, l => l.Slot == slot);
+                Assert.True(Cloth(layers) >= cloth, d.Name + " " + slot);
+            }
+            var none = d.Copy();
+            foreach (string slot in ForgeKit.Slots)
+                none.Parts.Remove(slot);
+            Assert.True(Cloth(forge.Dress(none)) > cloth, d.Name);
+        }
+
+        static int Cloth(List<ForgeLayer> layers) =>
+            layers.Where(l => l.Slot == "Undersuit").Sum(l => l.Part.Faces.Length);
+    }
+
+    [Fact]
+    public void OutfitFilesHoldWhatTheShaderAndTheRigNeed()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        int joints = new ForgeMesh(files).Rig.Joints.Length;
+        foreach (var (id, info) in catalog.Kits)
+        {
+            Assert.All(info.Look.Keys, m => Assert.Contains(m, ForgeLook.Materials));
+            if (info.Class == ForgeCatalog.Gear)
+            {
+                // Gear has a page of its own, one file for both bodies and a place where it rests on an outfit.
+                Assert.Equal(["male", "female"], info.Frames);
+                Assert.NotEmpty(info.Seats!);
+                var gear = ForgeKit.Read(Open(id), joints, Open);
+                Assert.NotEmpty(gear.Pieces);
+                Assert.All(ForgeMaps.Tags, tag => Assert.Contains(tag, gear.Pictures.Keys));
+                Assert.All(gear.Pieces, p => Assert.Equal(info.Slot, ForgeKit.Extras[p.Slot]));
+                Assert.All(gear.Pieces, p => InTile(p, ForgeKit.ExtraTiles[p.Slot]));
+                continue;
+            }
+            foreach (string frame in info.Frames)
+            {
+                string name = $"forge/{id}_{frame[0]}";
+                var armour = ForgeKit.Read(files.ReadBytes(name + ".vfk"), joints, Open);
+                // A bare head is worn over another kit's suit and brings the colours of its skin and hair.
+                bool head = info.Class == ForgeCatalog.Head;
+                if (head)
+                {
+                    Assert.Contains("TINT", armour.Pictures.Keys);
+                    Assert.All(armour.Pieces, p => Assert.Equal("Helmet", ForgeKit.Slots[p.Slot]));
+                }
+                var suit = ForgeKit.Read(
+                    files.ReadBytes((head ? $"forge/meridian_{frame[0]}" : name) + "_suit.vfk"),
+                    joints,
+                    Open
+                );
+                Assert.All(ForgeMaps.Tags, tag => Assert.Contains(tag, armour.Pictures.Keys));
+                Assert.All(ForgeMaps.Tags, tag => Assert.Contains(tag, suit.Pictures.Keys));
+                Assert.Equal(joints, suit.Pose.Length);
+                int vertices = suit.Pieces.Sum(p => p.Part.Points.Length);
+                Assert.Equal(vertices, armour.Cover.Length);
+                Assert.All(armour.Grip.SelectMany(g => g), h => Assert.True(h.Vertex < vertices));
+                // Every plate paints only its own slot's rectangle, so that kits can be mixed.
+                Assert.All(armour.Pieces, p => InTile(p, ForgeKit.Tiles[p.Slot]));
+            }
+        }
+
+        static void InTile(ForgePiece piece, (int X, int Y, int Width, int Height) tile)
+        {
+            Assert.All(piece.Part.Uv, uv =>
+            {
+                Assert.InRange(uv.X * 2048, tile.X, tile.X + tile.Width);
+                Assert.InRange(uv.Y * 2048, tile.Y, tile.Y + tile.Height);
+            });
+            Assert.All(piece.Part.Weights.Chunk(4), v => Assert.Equal(255, v.Sum(b => (int)b)));
+            Assert.Equal(2, piece.Part.Coarse.Length);
+        }
+        byte[] Open(string name) => files.ReadBytes($"forge/{name}.vfk");
+        byte[] damaged = files.ReadBytes("forge/meridian_m.vfk")[..5000];
+        Assert.Throws<InvalidDataException>(() => ForgeKit.Read(damaged, joints));
+        Assert.Throws<InvalidDataException>(() => ForgeKit.Read("no outfit"u8.ToArray(), joints));
+    }
+
+    [Fact]
+    public void ArmourMountsKeepTheirShapeThroughClipsBlendsAndAim()
+    {
+        using var files = Files();
+        var rig = new ForgeMesh(files).Rig;
+        byte[] Open(string name) => files.ReadBytes($"forge/{name}.vfk");
+        var mounts = new HashSet<int>();
+        foreach (string id in new[] { "meridian_m", "meridian_f", "ranger_m", "ranger_f", "relay_m", "zenith_m", "vesper_f", "vesper_m" })
+        {
+            var kit = ForgeKit.Read(Open(id), rig.Joints.Length, Open);
+            var plates = kit.Pieces.Where(p => p.Name.StartsWith("abdomen") &&
+                !p.Name.StartsWith("abdomen_rib1") && p.Name != "abdomen_placket").ToArray();
+            Assert.NotEmpty(plates);
+            foreach (var plate in plates)
+            {
+                var part = plate.Part;
+                bool blade = id.StartsWith("vesper");
+                int bone = blade ? Array.FindIndex(rig.Joints, j => j.Name == "spine_blade") : part.Bones[0];
+                if (plate.Name == "abdomen_rib0")
+                    Assert.Equal("spine4", rig.Joints[bone].Name);
+                else
+                    Assert.StartsWith("spine_", rig.Joints[bone].Name);
+                mounts.Add(bone + 1);
+                int locked = 0;
+                for (int i = 0; i < part.Points.Length; i++)
+                    if (part.Bones[4 * i] == bone && part.Weights[4 * i] == 255)
+                        locked++;
+                if (blade)
+                    Assert.InRange(locked, 100, part.Points.Length - 100); // keep the flexible flanks
+                else
+                    Assert.Equal(part.Points.Length, locked);
+            }
+        }
+        Assert.Equal(9, mounts.Count); // eight mounts and the rib fixed directly to the breastplate
+        var model = new IqmSkeletalModel(rig);
+        var mgr = new SkeletonManager();
+        var info = ModelInfoParser.Parse(files.ReadText(ForgeMesh.Donor + "_0.txt"));
+        var cfg = PlayerSkeletonConfig.FromModelInfo(info, mgr, mgr.Create(model));
+        var player = new PlayerSkeleton(mgr, model, cfg);
+        for (int i = 0; i < rig.Frames.Length; i++)
+        {
+            var clip = new SkeletonAnim(i);
+            player.FromLayers(clip, clip, 0, i < 56);
+            Check();
+            var upper = new SkeletonAnim(i, (i + 1) % rig.Frames.Length, lerp: .5f);
+            player.FromLayers(new SkeletonAnim(400 + i % 20), upper, i % 2 == 0 ? 90 : -90, false, new Vector3(6, 0, -8));
+            Check();
+        }
+        void Check()
+        {
+            foreach (int bone in mounts)
+            {
+                var m = player.GetBoneAbs(bone);
+                Assert.InRange(m.Fwd.LengthSquared(), .999f, 1.001f);
+                Assert.InRange(m.Left.LengthSquared(), .999f, 1.001f);
+                Assert.InRange(m.Up.LengthSquared(), .999f, 1.001f);
+                Assert.InRange(Vector3.Dot(Vector3.Cross(m.Fwd, m.Left), m.Up), .999f, 1.001f);
+                Assert.True(float.IsFinite(m.Origin.LengthSquared()));
+            }
+        }
+    }
+
+    [Fact]
+    public void RefittedOutfitsKeepTheLayoutOfThePicturesTheyBorrow()
+    {
+        // An outfit made for the other body has no pictures of its own (kit/refit.py). When the first one is baked
+        // again without a new refit, the colours land in the wrong places and the armour looks like torn camouflage.
+        using var files = Files();
+        int joints = new ForgeMesh(files).Rig.Joints.Length;
+        var kits = new ForgeCatalog(files)
+            .Kits.Where(k => k.Value.Frames.Length == 2 && k.Value.Class != ForgeCatalog.Gear)
+            .Select(k => k.Key).ToArray();
+        Assert.NotEmpty(kits);
+        foreach (string id in kits)
+        foreach (string part in new[] { "", "_suit" })
+        {
+            var man = Layout($"{id}_m{part}");
+            var woman = Layout($"{id}_f{part}");
+            Assert.Equal(man.Keys.Order(), woman.Keys.Order());
+            Assert.All(man, p => Assert.True(p.Value.SequenceEqual(woman[p.Key]), $"{id}{part}: refit {p.Key}"));
+        }
+
+        Dictionary<string, System.Numerics.Vector2[]> Layout(string name) =>
+            ForgeKit.Read(Open(name), joints, Open).Pieces.ToDictionary(p => p.Name, p => p.Part.Uv);
+        byte[] Open(string name) => files.ReadBytes($"forge/{name}.vfk");
+    }
+
+    [Fact]
+    public void NoOutfitGoesWithoutHandsFeetOrThePlatesItsGarmentNeeds()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var forge = new ForgeMesh(files);
+        foreach (string suit in catalog.Items["Undersuit"].Select(i => i[0]))
+        foreach (string frame in catalog.Kits[suit].Frames)
+        {
+            var d = catalog.Presets["Meridian"].Copy();
+            d.Parts["Body"] = frame;
+            foreach (string slot in ForgeKit.Slots.Append("Undersuit"))
+                d.Parts[slot] = suit;
+            foreach (string slot in ForgeKit.Slots.Where(s => !ForgeCatalog.Required(s)))
+                catalog.Select(d, slot, "");
+            var worn = ForgeKit.Slots.Where(s => d.Pick(s) != "").ToArray();
+            Assert.Equal(ForgeKit.Slots.Where(s => catalog.Needs(d, s)), worn);
+            Assert.Contains("Boots", worn);
+            Assert.Contains("Gauntlets", worn);
+            Assert.Equal(worn.Append("Undersuit").Order(), forge.Dress(d).Select(l => l.Slot).Distinct().Order());
+            // A recipe from elsewhere gets back what it lacks.
+            d.Parts.Remove("Boots");
+            d.Hidden.Add("Gauntlets");
+            var copy = catalog.Decode(d.Encode());
+            Assert.Equal(suit, copy.Pick("Boots"));
+            Assert.Equal(suit, copy.Pick("Gauntlets"));
+        }
+    }
+
+    [Fact]
+    public void BareHeadsFitOneBodyAndComeWithColoursToChoose()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var heads = catalog.Kits.Where(k => k.Value.Class == ForgeCatalog.Head).Select(k => k.Key).ToArray();
+        Assert.NotEmpty(heads);
+        foreach (string slot in ForgeKit.Slots.Where(s => s != "Helmet"))
+            Assert.DoesNotContain(catalog.Items[slot], i => heads.Contains(i[0]));
+        foreach (string id in heads)
+        {
+            var d = catalog.Presets.Values.First(p => p.Pick("Helmet") == id);
+            Assert.True(catalog.Bare(d), d.Name);
+            Assert.True(catalog.Fits(d, "Helmet", id), d.Name);
+            Assert.Equal(id, catalog.Decode(d.Encode()).Pick("Helmet"));
+            // The same head on the other body is refused, in the list and in a recipe.
+            var other = d.Copy();
+            other.Parts["Body"] = d.Parts.GetValueOrDefault("Body") == "female" ? "" : "female";
+            Assert.False(catalog.Fits(other, "Helmet", id), d.Name);
+        }
+        Assert.False(catalog.Bare(catalog.Presets["Meridian"]));
+    }
+
+    [Fact]
+    public void GearRestsOnEveryOutfitAndMakesRoomForItself()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var forge = new ForgeMesh(files);
+        var gear = catalog.Kits.Where(k => k.Value.Class == ForgeCatalog.Gear).ToArray();
+        Assert.NotEmpty(gear);
+        foreach (var (id, info) in gear)
+        foreach (var preset in catalog.Presets.Values.Where(d => !d.Human && catalog.Fits(d, info.Slot, id)))
+        {
+            var d = preset.Copy();
+            catalog.Select(d, info.Slot, id);
+            Assert.Equal(id, catalog.Decode(d.Encode()).Pick(info.Slot));
+            var worn = forge.Dress(d).Where(l => l.Slot == info.Slot).ToArray();
+            Assert.NotEmpty(worn);
+            // It may move from where it was sculpted to where the outfit's surface is, and no further than it says.
+            var loose = ForgeKit.Read(files.ReadBytes($"forge/{id}.vfk"), forge.Rig.Joints.Length);
+            float most = info.Seats!.Max(s => s.Most) + .01f;
+            foreach (var layer in worn)
+            {
+                float moved = loose
+                    .Pieces.Where(p => p.Part.Points.Length == layer.Part.Points.Length)
+                    .Min(p => Vector3.Distance(p.Part.Points[0], layer.Part.Points[0]));
+                Assert.True(moved <= most, $"{d.Name} {id} {moved}");
+            }
+        }
+        var bag = catalog.Presets["Meridian"].Copy();
+        foreach (var (first, second) in new[] { ("Back", "Wings"), ("Belt kit", "Tail") })
+        {
+            catalog.Select(bag, first, "x");
+            catalog.Select(bag, second, "y");
+            Assert.Equal(("", "y"), (bag.Pick(first), bag.Pick(second)));
+            catalog.Select(bag, first, "x");
+            Assert.Equal(("x", ""), (bag.Pick(first), bag.Pick(second)));
+        }
+    }
+
+    [Fact]
+    public void AChosenColourReplacesThePresetsColoursForSinglePartsItCovers()
+    {
+        var d = new ForgeDesign
+        {
+            Colors = new()
+            {
+                ["Coat"] = "111111",
+                ["Arms Coat"] = "222222",
+                ["Helmet mark"] = "333333",
+                ["coat3"] = "444444",
+                ["Arms Accent"] = "555555",
+                ["Helmet leather"] = "666666",
+            },
+        };
+        d.Dye("Coat", "abcdef");
+        Assert.Equal(["Arms Accent", "Coat", "Helmet leather"], d.Colors.Keys.Order());
+        Assert.Equal("abcdef", d.Colors["Coat"]);
+        d.Dye("Coat", null);
+        Assert.Equal(["Arms Accent", "Helmet leather"], d.Colors.Keys.Order());
+        // Every material belongs to one colour of the player, except those that nobody may repaint.
+        Assert.Equal(
+            ForgeLook.Materials.Except(["rubber", "void", "eye"]).Order(),
+            ForgeLook.Covers.Values.SelectMany(m => m).Order()
+        );
+    }
+
+    [Fact]
+    public void PeopleWearAnOutfitOfTheRosterInTheirOwnColours()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var people = catalog.Roster.Where(r => r.Value.Group == "Without a helmet").Select(r => catalog.Presets[r.Key]).ToArray();
+        Assert.Equal(catalog.Kits.Values.Count(k => k.Class == ForgeCatalog.Head), people.Length);
+        Assert.Equal(people.Length, people.Select(d => d.Pick("Chest") + d.Pick("Body") + d.Colors["Coat"]).Distinct().Count());
+        foreach (var d in people)
+        foreach (string slot in ForgeKit.Slots.Where(s => s != "Helmet"))
+        {
+            var inks = ForgeLook.Inks(catalog.Kits[d.Pick(slot)], d, slot);
+            Assert.Equal(ForgeLook.Linear(d.Colors["Coat"]), Ink(inks, "coat").Color);
+            Assert.Equal(ForgeLook.Linear(d.Colors["Accent"]), Ink(inks, "accent").Color);
+        }
+    }
+
+    [Fact]
+    public void TeamColoursReachThePanelsAndLeaveTheRestAlone()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var d = catalog.Presets["Meridian"].Copy();
+        Assert.Equal((4, 4, 3, 2, 1), Teams("Chest"));
+        d.Team.Remove("Panels");
+        Assert.Equal((0, 0, 0, 2, 1), Teams("Chest"));
+        d.Team = ["Chest"];
+        Assert.Equal((2, 0, 2, 0, 0), Teams("Chest"));
+        Assert.Equal((0, 0, 0, 0, 0), Teams("Arms"));
+        d.Team = ["Whole outfit", "Panels"];
+        Assert.Equal((2, 4, 2, 0, 0), Teams("Arms"));
+
+        (int, int, int, int, int) Teams(string slot)
+        {
+            var inks = ForgeLook.Inks(catalog.Kits["meridian"], d, slot);
+            // Cloth, metal and skin always keep their own colours.
+            foreach (string m in new[] { "suit", "metal", "steel", "rubber", "skin", "hair", "visor", "print" })
+                Assert.Equal(0, Ink(inks, m).Team);
+            return (
+                Ink(inks, "coat").Team,
+                Ink(inks, "coat3").Team,
+                Ink(inks, "mark").Team,
+                Ink(inks, "accent").Team,
+                Ink(inks, "glow").Team
+            );
+        }
+    }
+
+    private static ForgeInk Ink(ForgeInk[] inks, string material) =>
+        inks[Array.IndexOf(ForgeLook.Materials, material)];
+
+    [Fact]
+    public void SeparateOutfitsMorphWithoutChangingCachedGeometry()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var forge = new ForgeMesh(files);
+        var d = catalog.Presets[ForgeCatalog.Civilian].Copy();
+        catalog.Select(d, "Bottom", "female_casualsuit01__bottom");
+        catalog.Select(d, "Top", "male_casualsuit02__top");
+        Assert.Empty(d.Pick("Suit"));
+        var original = forge.Dress(d);
+        var shirt = original.Single(l => l.Slot == "Top");
+        Assert.Equal("male_casualsuit02", shirt.Texture);
+        d.Shape["Weight"] = 80;
+        var fitted = forge.Dress(d);
+        Assert.NotEqual(shirt.Part.Points, fitted.Single(l => l.Slot == "Top").Part.Points);
+        d.Shape["Weight"] = 0;
+        Assert.Equal(shirt.Part.Points, forge.Dress(d).Single(l => l.Slot == "Top").Part.Points);
+        d.Hidden.Add("Top");
+        var visible = forge.Dress(d);
+        Assert.DoesNotContain(visible, l => l.Slot == "Top");
+        Assert.Contains(visible, l => l.Slot == "Under top");
+        catalog.Select(d, "Suit", "male_worksuit01");
+        Assert.False(d.Parts.ContainsKey("Top"));
+        Assert.False(d.Parts.ContainsKey("Bottom"));
+    }
+
+    [Fact]
+    public void EveryPresetComesBackFromItsRecipeWithTheSameParts()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        foreach (var d in catalog.Presets.Values)
+        {
+            Assert.All(d.Parts, p => Assert.True(p.Value.Length > 0, d.Name + " " + p.Key));
+            var copy = catalog.Decode(d.Encode());
+            Assert.Equal(d.Parts.OrderBy(p => p.Key), copy.Parts.OrderBy(p => p.Key));
+            Assert.Equal(d.Colors.OrderBy(p => p.Key), copy.Colors.OrderBy(p => p.Key));
+            Assert.Equal(d.Encode(), copy.Encode());
+        }
+        // Each emblem in the list is one that can be painted, the first of them under its own name.
+        Assert.Equal(ForgeDecal.Emblems, catalog.Items["Badge"].Select(i => i[0]));
+        Assert.Equal("Delta", catalog.Items["Badge"][0][1]);
+    }
+
+    [Fact]
+    public void RecipeCannotNameAFileOrInjectAModelDirective()
+    {
+        using var files = Files();
+        var c = new ForgeCatalog(files);
+        var d = c.Presets[ForgeCatalog.Civilian];
+        d.Parts["Hair"] = "../../config";
+        Assert.Throws<FormatException>(() => c.Decode(d.Encode()));
+        d.Name = "test\nhidden";
+        Assert.Throws<InvalidDataException>(() => ForgeExport.Description(files, d));
+    }
+
+    [Theory]
+    [InlineData("Meridian")]
+    [InlineData(ForgeCatalog.Civilian)]
+    public void MountedPackReplaysStockRigAndSidecars(string preset)
+    {
+        using var files = Files();
+        var c = new ForgeCatalog(files);
+        var forge = new ForgeMesh(files);
+        var design = c.Presets[preset];
+        design.Parts["Moves"] = "Quick"; // the armoured ones stand as the rig does
+        var layers = forge.Dress(design);
+        var levels = Enumerable
+            .Range(0, 3)
+            .Select(i => forge.Assemble(layers, l => l.Texture, design.Pick("Moves"), i))
+            .ToArray();
+        var mesh = levels[0];
+        string temp = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".pk3");
+        const string stem = "models/player/forge_test";
+        try
+        {
+            using (var file = File.Create(temp))
+                ForgeExport.Pack(file, files, forge, levels, design, stem, [], []);
+            using var mounted = new VirtualFileSystem();
+            Assert.True(mounted.Mount(temp));
+            Assert.Equal(preset, c.Decode(mounted.ReadText(stem + ".forge")).Name);
+            var groups = FrameGroups.Parse(mounted.ReadText(stem + ".iqm.framegroups"));
+            Assert.Equal(143, groups[7].FirstFrame);
+            Assert.Contains("bone_weapon bip01 r hand", mounted.ReadText(stem + ".iqm_0.txt"));
+            int last = int.MaxValue;
+            foreach (string suffix in new[] { "", "_lod1", "_lod2" })
+            {
+                var result = IqmReader.Read(mounted.ReadBytes(stem + suffix + ".iqm"));
+                Assert.Equal(forge.Rig.Joints, result.Joints);
+                Assert.Equal(740, result.Frames.Length);
+                Assert.Equal(forge.Rig.Frames[403].Bones, result.Frames[403].Bones);
+                Assert.NotEqual(forge.Rig.Frames[386].Bones, result.Frames[386].Bones);
+                int head = Array.FindIndex(result.Joints, b => b.Name == "head");
+                Assert.True(
+                    Math.Abs(
+                        Quaternion.Dot(
+                            mesh.Frames[160].Bones[head].Rotate,
+                            result.Frames[160].Bones[head].Rotate
+                        )
+                    ) > .999f
+                );
+                Assert.True(result.Triangles.Length < last);
+                last = result.Triangles.Length;
+                Assert.Equal(740, result.Bounds!.Length);
+                Assert.Equal(ForgeMesh.Signature, result.Comment);
+            }
+        }
+        finally
+        {
+            File.Delete(temp);
+        }
+    }
+
+    [Fact]
+    public void ServerOnlyAcceptsInstalledCharactersAndHonorsForceModel()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        world.Boot("dm");
+        const string id = "0123456789abcd";
+        const string path = "models/player/forge_" + id + ".iqm";
+        var player = new Player { PlayerId = 1, NetName = "Test" };
+        void Send(string arg) =>
+            world.Commands.Execute("forge_model " + arg, isServerConsole: false, caller: player);
+        Send(id);
+        Assert.Empty(player.ForgeModel);
+        world.PlayerAssetExists = name => name.StartsWith(path, StringComparison.Ordinal);
+        Send("../../autoexec");
+        Send(id + "0");
+        Send("fedcba98765432");
+        Assert.Empty(player.ForgeModel);
+        Send(id);
+        Assert.Equal(path, player.ForgeModel);
+        SpawnSystem.ApplyPlayerModel(player);
+        Assert.Equal(path, player.Model);
+        string previous = Api.Cvars.GetString("sv_defaultcharacter");
+        try
+        {
+            Api.Cvars.Set("sv_defaultcharacter", "1");
+            SpawnSystem.ApplyPlayerModel(player);
+            Assert.Equal(SpawnSystem.DefaultPlayerModel, player.Model);
+        }
+        finally
+        {
+            Api.Cvars.Set("sv_defaultcharacter", previous);
+        }
+        Send("off");
+        Assert.Empty(player.ForgeModel);
+    }
+
+    [Fact]
+    public void ImportedSkinAlignsTheArmsAndFoldsFingerWeightsIntoTheHand()
+    {
+        using var files = Files();
+        var rig = new ForgeMesh(files).Rig;
+        ForgeJoint[] joints =
+        [
+            new("mixamorig:Hips", -1, new(0, 1, 0)),
+            new("head", 0, new(0, 1.7f, 0)),
+            new("leftUpperLeg", 0, new(.1f, 1, 0)),
+            new("leftLowerLeg", 2, new(.1f, .5f, 0)),
+            new("leftFoot", 3, new(.1f, .1f, 0)),
+            new("rightUpperLeg", 0, new(-.1f, 1, 0)),
+            new("rightLowerLeg", 5, new(-.1f, .5f, 0)),
+            new("rightFoot", 6, new(-.1f, .1f, 0)),
+            new("leftUpperArm", 0, new(.2f, 1.5f, 0)),
+            new("leftLowerArm", 8, new(.42f, 1.28f, 0)),
+            new("leftHand", 9, new(.64f, 1.06f, 0)),
+            new("rightUpperArm", 0, new(-.2f, 1.5f, 0)),
+            new("rightLowerArm", 11, new(-.42f, 1.28f, 0)),
+            new("rightHand", 12, new(-.64f, 1.06f, 0)),
+            new("unmapped finger", 10, new(.7f, 1.02f, 0)),
+        ];
+        var skin = new ForgeBinding(
+            joints,
+            [10, 14, 9, 0, 13, 0, 0, 0],
+            [.35f, .4f, .25f, 0, 1, 0, 0, 0]
+        );
+        var part = new ForgePart(
+            [joints[10].Position, joints[13].Position],
+            new Vector2[2],
+            new byte[8],
+            new byte[8],
+            []
+        );
+        Assert.True(skin.TryBind(part, rig));
+        Assert.Equal("hand_L", rig.Joints[part.Bones[0]].Name);
+        Assert.Equal("forearm_L", rig.Joints[part.Bones[1]].Name);
+        Assert.Equal("hand_R", rig.Joints[part.Bones[4]].Name);
+        Assert.Equal(new byte[] { 191, 64, 0, 0, 255, 0, 0, 0 }, part.Weights);
+        Assert.InRange(part.Points[0].X, 22, 32);
+        Assert.InRange(part.Points[1].X, -32, -22);
+        var before = part.Points.ToArray();
+        joints[4] = joints[4] with { Name = "unknown" };
+        Assert.False(skin.TryBind(part, rig));
+        Assert.Equal(before, part.Points);
+    }
+
+    [Fact]
+    public void AutoFitRejectsInvalidInputAndWeightsTheLimbs()
+    {
+        using var files = Files();
+        var rig = new ForgeMesh(files).Rig;
+        Vector3[] pts =
+        [
+            new(-32, 50, 0),
+            new(32, 50, 0),
+            new(0, 66, 0),
+            new(-3, 0, 4),
+            new(3, 0, 4),
+        ];
+        var part = new ForgePart(
+            pts,
+            new Vector2[5],
+            new byte[20],
+            new byte[20],
+            [0, 1, 2, 3, 4, 2]
+        );
+        List<ForgeLayer> layers = [new("Surface 1", "cloth", part)];
+        ForgeFit.Bind(layers, rig);
+        Assert.All(part.Weights.Chunk(4), v => Assert.Equal(255, v.Sum(x => (int)x)));
+        Assert.Equal("hand_L", rig.Joints[part.Bones[5]].Name);
+        Assert.Equal("toe_R", rig.Joints[part.Bones[13]].Name);
+        pts[0] = new(float.NaN, 0, 0);
+        Assert.Throws<InvalidDataException>(() => ForgeFit.Bind(layers, rig));
+    }
+}

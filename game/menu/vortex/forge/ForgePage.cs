@@ -13,7 +13,7 @@ internal sealed partial class ForgePage : VxPage
     private readonly ForgeCatalog _catalog = new(Files);
     private readonly ForgeMesh _forge = new(Files);
     private ForgePaint _paint = new(Files);
-    private readonly Stack<ForgeDesign> _past = [],
+    private Stack<ForgeDesign> _past = [],
         _future = [];
     private ForgeDesign _d;
     private List<ForgeLayer>? _import;
@@ -36,6 +36,10 @@ internal sealed partial class ForgePage : VxPage
     private (Task<long> Task, Action<long> Done)? _saving;
     private Action? _next;
     private bool _leaving;
+
+    // What was being made when the page closed, and the model worn then: the page opens where the player left it.
+    private static (string Model, ForgeDesign Design, Stack<ForgeDesign> Past, Stack<ForgeDesign> Future)? _kept;
+    private static string WornModel => MenuState.Cvars.GetString("_cl_playermodel");
     private string _lastExport = "",
         _source = "";
     private int _vertices;
@@ -143,13 +147,18 @@ internal sealed partial class ForgePage : VxPage
 
     public ForgePage(string preset = "")
     {
+        if (preset == "" && _kept is { } kept && kept.Model == WornModel)
+        {
+            (_, _d, _past, _future) = kept;
+            return;
+        }
         if (preset.StartsWith('@'))
             LoadShots(preset[1..]);
         _d = _catalog
             .Presets.FirstOrDefault(k => k.Key.Equals(preset, StringComparison.OrdinalIgnoreCase))
             .Value?.Copy()
             ?? _catalog.Presets["Meridian"].Copy();
-        string current = MenuState.Cvars.GetString("_cl_playermodel");
+        string current = WornModel;
         if (
             preset == ""
             && current.StartsWith("models/player/forge_")
@@ -324,6 +333,7 @@ internal sealed partial class ForgePage : VxPage
                 _stage.Relaxed = i == 0;
                 _stage.Action = Groups[i];
                 _stage.Frame = 0;
+                _timeline.SetValueNoSignal(0); // a shorter range would move it, which counts as dragging it
                 _timeline.MaxValue = _stage.Frames - 1;
             }), _timeline, _counter, Picker(WeaponsText, 0, i => _stage.Arm(Weapons[i])));
         AddChild(timeline.At(left + 20, null, right + 20, 78, h: 48));
@@ -341,11 +351,25 @@ internal sealed partial class ForgePage : VxPage
 
     public override void _ExitTree()
     {
+        if (_import == null && _shots == null)
+            _kept = (WornModel, _d, _past, _future);
+    }
+
+    // The menu takes the page out and puts it back when the window changes size, so only the end of the page counts.
+    public override void _Notification(int what)
+    {
+        if (what != NotificationPredelete || _leaving)
+            return;
         _leaving = true;
-        Halt();
+        // A pack has to be finished to be worn; a picture nobody will see does not.
+        Quiet(_saving?.Task);
         Finish();
-        ExitImport();
-        _paint.Dispose();
+        _paint.Interrupt();
+        var paint = _paint;
+        if (_work is { IsCompleted: false } work)
+            work.ContinueWith(_ => Callable.From(paint.Dispose).CallDeferred());
+        else
+            paint.Dispose();
     }
 
     /// <summary>Wait for the jobs that read the paint and the design, before either is replaced.</summary>
@@ -467,6 +491,8 @@ internal sealed partial class ForgePage : VxPage
         if (_work is { IsCompleted: true })
             Present();
         Finish();
+        if (!IsVisibleInTree()) // that closed the page, or started a match
+            return;
         if (_pending && _work == null && _saving == null)
             Refresh();
         // Once the player has left the controls alone for a moment, the close-up quality follows.
@@ -475,6 +501,8 @@ internal sealed partial class ForgePage : VxPage
         {
             _next = null;
             act();
+            if (!IsVisibleInTree())
+                return;
         }
         if (_still > .6)
             _paint.Sharpen();
@@ -532,8 +560,14 @@ internal sealed partial class ForgePage : VxPage
 
     private void ErrorMessage(Exception e)
     {
-        _status.Text = e.Message;
+        Say(e.Message);
         GD.PushWarning(e.ToString());
+    }
+
+    private void Say(string text)
+    {
+        if (!_leaving)
+            _status.Text = text;
     }
 
     private void Edit(Action change, bool rebuild = true)
@@ -733,7 +767,7 @@ internal sealed partial class ForgePage : VxPage
                         long length;
                         using (var file = new FileStream(part, FileMode.CreateNew, System.IO.FileAccess.ReadWrite))
                         {
-                            ForgeExport.Pack(file, Files, _forge, levels, d, stem, paint.Encode(), face, import == null);
+                            ForgeExport.Pack(file, Files, _forge, levels, d, stem, paint.Encode(), face, import == null, trial);
                             length = file.Length;
                         }
                         File.Move(part, target);
@@ -768,7 +802,7 @@ internal sealed partial class ForgePage : VxPage
         if (!Files.Mount(target))
             throw new IOException("Could not mount the player pack.");
         _lastExport = $"{length / 1048576f:F1} MB    /    {target}";
-        _status.Text = "Saved " + _lastExport;
+        Say("Saved " + _lastExport);
         if (map != null)
         {
             if (_leaving)

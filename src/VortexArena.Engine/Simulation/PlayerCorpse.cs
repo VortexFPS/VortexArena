@@ -246,7 +246,7 @@ public sealed class PlayerCorpse
         // Whoever was handed the body has never been posed.
         if (_pose.Length != _rig!.BodyOf.Length) _pose = new BoneMatrix[_rig.BodyOf.Length];
         _fall!.Body.Write(_pose, _from = e.Origin, _facing = e.Angles);
-        PlayerMounts.Follow(_rig.Mounts, _pose);
+        _rig.Mounts.Follow(_pose);
         _written = true;
         return _pose;
     }

@@ -105,6 +105,26 @@ internal sealed partial class ForgePage
 
     private void RenderPanel()
     {
+        // The control in use is replaced by its like: a keyboard or gamepad has to stay where it was.
+        var used = Vx.KeyNav ? GetViewport()?.GuiGetFocusOwner() : null;
+        Control? column =
+            used == null ? null
+            : _rail.IsAncestorOf(used) ? _rail
+            : _panel.IsAncestorOf(used) ? _panel
+            : null;
+        var steps = new List<int>();
+        for (Node? n = column == null ? null : used; n != null && n != column; n = n.GetParent())
+            steps.Insert(0, n.GetIndex());
+        FillPanel();
+        Node? at = column;
+        foreach (int step in steps)
+            at = at != null && at.GetChildCount() is > 0 and var count ? at.GetChild(Math.Min(step, count - 1)) : null;
+        if (at is Control { FocusMode: FocusModeEnum.All } same)
+            same.GrabFocus();
+    }
+
+    private void FillPanel()
+    {
         Clear(_rail);
         Clear(_panel);
         _name.Text = _d.Name;

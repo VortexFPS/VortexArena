@@ -662,36 +662,90 @@ FRONT_HALF = [(25.5, 0.5), (24.8, 0.72), (23.6, 1.02), (22.2, 1.24), (20.6, 1.26
 BACK_HALF = [(23.0, 0.62), (21.6, 1.0), (20.2, 1.12), (19, 1.1), (17.8, 1.0), (16.4, 0.9), (15.4, 0.94), (14.7, 1.12), (14.35, 1.1), (13.9, 0.82), (13.15, 0.7)]
 
 
+# Lower ends of the plates of that line, down from the breastbone: in front, behind. Each shows a hand's breadth and runs on
+# up behind the one above, far enough that a deep bend never uncovers its top.
+ENDS = ((18.5, 17.3, 15.95), (18.5, 17.4, 16.25))
+FEET = (15.1, 15.3)
+LIFTS = ((0.38, 0.24, 0.1), (0.34, 0.22, 0.1))
+
+
+def marks(l, back_):
+    """The line's own drawing, which goes on from plate to plate: a joint down the middle, a hair each side, white behind."""
+    half_, see = (BACK_HALF, rear(0)) if back_ else (FRONT_HALF, front(0))
+    seam(l, see.line([(0, half_[0][0] - 0.45), (0, half_[-4][0] - 0.05)], 0.035))
+    gap(l, see.line([(w - 0.34, z) for z, w in half_[2:-3]], 0.022).sym(), depth=0.13)
+    if back_:
+        pipe(l, TORSO.strip(W((0.86, 20.6), (0.84, 19.2), (0.72, 17.9), (0.56, 16.6)), (0.03, 0.08, 0.07, 0.03)).sym())
+
+
+def wide(back_, z):
+    z_, w_ = np.array(BACK_HALF if back_ else FRONT_HALF).T
+    return float(np.interp(-z, -z_, w_))
+
+
 def abdomen(back_):
-    """The line of the whole kit: one long plate from the breastbone (or the spine plate) down to a block in the girdle's
-    notch. It lies on the breastplate's tongue; its top goes with the chest and its foot with the hips."""
+    """The line of the whole kit: a plate from the breastbone (or the spine plate), three lames that slide behind it and
+    each other, and a block in the girdle's notch. This is the plate; it lies on the breastplate's tongue."""
     half_, at_, k = (BACK_HALF, W, 180) if back_ else (FRONT_HALF, V, 0)
 
     def make(side):
-        top_, end = half_[0][0], half_[-1][0]
-        p = Part("abdomen_tail" if back_ else "abdomen_plate", (-2.0, 2.4 if back_ else -7, end - 0.6), (2.0, 7.6 if back_ else -2.6, top_ + 0.5), 0.03,
-                 ["run", (0, 0, 18.7), (0, 0, -1), 0.0, 18.7 - end, {"spine4": 1}, {"spine1": 1}])
-        z_, w_ = np.array(half_).T
-        wide = lambda z: float(np.interp(-z, -z_, w_))
-        run = curve([(w, z) for z, w in half_[:-4]], 4)
-        side_ = [tuple(q) for q in run] + [(w, z) for z, w in half_[-4:]]
-        o = TORSO.poly(at_(*side_, *[(-x, z) for x, z in side_[::-1]]), 0.05, mid=k)
+        end = ENDS[back_][0]
+        p = Part("abdomen_tail" if back_ else "abdomen_plate", (-2.0, 2.4 if back_ else -7, end - 0.6), (2.0, 7.6 if back_ else -2.6, half_[0][0] + 0.5), 0.03, {"spine4": 1})
+        run = curve([(w, z) for z, w in half_[:-4] if z > end + 0.3], 4)
+        side_ = [tuple(q) for q in run] + [(wide(back_, end), end + 0.25)]
+        o = TORSO.poly(at_(*side_, (0, end), *[(-x, z) for x, z in side_[::-1]]), 0.05, mid=k)
         on_, t = (0.48 if back_ else 0.56), 30 - 18.85
-        p.layer(between(TORSO, o.grow(-0.14) & below(18.6), -0.6, 0.06), "rubber", 0.03)
-        l = shellac(p, TORSO, o, [(t, on_ - 0.32), (t + 0.5, -0.1), (30 - end, 0.02)], [(t - 0.6, on_), (t + 1.6, 0.4), (30 - 15, 0.38), (30 - end, 0.42)], "coat", edge=(0.13, 0.11), bevel=0.03, pad=None)
-        see = rear(0) if back_ else front(0)
-        foot = half_[-4][0]
-        seam(l, see.line([(0, top_ - 0.45), (0, foot - 0.05)], 0.035))
-        gap(l, see.line([(w - 0.34, z) for z, w in half_[2:-3]], 0.022).sym(), depth=0.13)
-        # the block at its foot
-        z0, z1 = half_[-3][0] - 0.12, end + 0.2
-        f = see.poly([(-wide(z0) + 0.25, z0), (wide(z0) - 0.25, z0), (0.44, z1), (-0.44, z1)])
-        l.press(f, -0.09, 0.09)
-        l.press(f.grow(0.05).ring(0.025), 0.1, 0.04, paint="void")
-        if back_:
-            pipe(l, TORSO.strip(W((0.86, 20.6), (0.84, 19.2), (0.72, 17.9), (0.56, 16.6)), (0.03, 0.08, 0.07, 0.03)).sym())
+        l = shellac(p, TORSO, o, [(t, on_ - 0.32), (t + 0.3, 0.1)], on_, "coat", edge=(0.13, 0.11), bevel=0.03, pad=None)
+        marks(l, back_)
         return p
     return make
+
+
+def block(p, back_):
+    half_, at_, k = (BACK_HALF, W, 180) if back_ else (FRONT_HALF, V, 0)
+    top_, end = FEET[back_], half_[-1][0]
+    side_ = [(wide(back_, top_) - 0.05, top_ - 0.2)] + [(w, z) for z, w in half_[-4:]]
+    o = TORSO.poly(at_((0, top_), *side_, *[(-x, z) for x, z in side_[::-1]]), 0.05, mid=k)
+    l = shellac(p, TORSO, o, [(30 - top_, -0.1), (30 - end, 0.02)], [(30 - top_, 0.36), (30 - end, 0.42)], "coat", edge=(0.13, 0.11), bevel=0.03, pad=None)
+    marks(l, back_)
+    see = rear(0) if back_ else front(0)
+    z0, z1 = half_[-3][0] - 0.12, end + 0.2
+    f = see.poly([(-wide(back_, z0) + 0.25, z0), (wide(back_, z0) - 0.25, z0), (0.44, z1), (-0.44, z1)])
+    l.press(f, -0.09, 0.09)
+    l.press(f.grow(0.05).ring(0.025), 0.1, 0.04, paint="void")
+
+
+def feet(side):
+    p = Part("abdomen_foot", (-1.6, -7, 11.8), (1.6, 7.0, 15.8), 0.03, {"spine1": 1})
+    for back_ in (False, True):
+        block(p, back_)
+    return p
+
+
+def lame_line(i):
+    """One lame of the line in front and its fellow behind. They lie on rubber and get narrower where they are hidden."""
+    def make(side):
+        p = Part(f"abdomen_lame{i}", (-1.9, -7, 13.0), (1.9, 7.4, 20.9), 0.03, {"spine3": 1})
+        for back_ in (False, True):
+            at_, k = (W, 180) if back_ else (V, 0)
+            over = ENDS[back_][i]  # where the plate above ends
+            low = ENDS[back_][i + 1] if i < 2 else FEET[back_] - 1.45
+            top_, hi = over + (2.3 if back_ else 1.85), LIFTS[back_][i]
+            slim = [(wide(back_, over) - 0.02, over - 0.02), (wide(back_, over) - 0.12, over + 0.5), (wide(back_, over) - 0.3, top_)]
+            tail = [(wide(back_, low), low + 0.25), (0, low)] if i < 2 else [(0.85, low + 0.6), (0.6, low), (0, low)]
+            side_ = [*slim[::-1], *[(wide(back_, z), z) for z in np.arange(over - 0.35, low + 0.5, -0.35)], *tail]
+            o = TORSO.poly(at_(*side_, *[(-x, z) for x, z in side_[-2::-1]]), 0.05, mid=k)
+            l = shellac(p, TORSO, o, hi - 0.45, [(30 - top_, hi - 0.24), (30 - over - 0.5, hi), (30 - low, hi)], "coat", edge=(0.13, 0.11), bevel=0.03, pad=0.12, deep=0.55)
+            marks(l, back_)
+        if i == 1:  # straps that run out from it behind
+            dart(p)
+        return p
+    return make
+
+
+def dart(p):
+    o = TORSO.poly(W((0.62, 18.2), (1.1, 18.0), (1.62, 16.6), (1.55, 15.9), (0.95, 14.75), (0.62, 14.7)), 0.05)
+    shellac(p, TORSO, o, -0.22, 0.03, "accent", edge=(0.1, 0.09), sym=True)
 
 
 def rib(name, outline, weights, mat="accent", trim=None, bolt_=None, lift=0.24, low=-0.12, one=False):
@@ -715,7 +769,6 @@ LONG = V((0.8, 15.9), (2.05, 17.3), (3.3, 18.65), (4.5, 19.9)) + TORSO.az((80, 2
 RIBS = {
     "abdomen_rib0": rib("abdomen_rib0", TORSO.strip(SHORT, (0.36, 0.36, 0.31, 0.2)), {"spine4": 0.65, "spine3": 0.35}, trim=TORSO.strip(SHORT, (0.08, 0.08, 0.07, 0.03), shift=0.2), lift=0.34),
     "abdomen_tie": rib("abdomen_tie", TORSO.strip(W((4.7, 19.4), (3.0, 17.9), (0.6, 15.8)), (0.3, 0.3, 0.3)), {"spine3": 0.75, "spine2": 0.25}, mat="coat3", lift=0.12),
-    "abdomen_dart": rib("abdomen_dart", TORSO.poly(W((0.5, 18.2), (1.1, 18.0), (1.62, 16.6), (1.55, 15.9), (0.95, 14.75), (0.5, 14.7)), 0.05), ["run", (0, 0, 18.7), (0, 0, -1), 0.0, 5.55, {"spine4": 1}, {"spine1": 1}], lift=0.14),
 }
 WRAP = rib("abdomen_rib1", TORSO.strip(LONG, (0.3, 0.42, 0.52, 0.55, 0.55, 0.55, 0.55, 0.52, 0.5)), ["run", (0, 0, 20.4), (0, 0, -1), 0.0, 4.4, {"spine4": 1}, {"spine4": 0.4, "spine3": 0.6}], bolt_=[*V((3.95, 19.15)), *W((4.4, 20.55))], lift=0.1, low=-0.24, one=True)
 
@@ -1464,7 +1517,7 @@ def suit():
     return dye_hands(c, F)
 
 
-PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "chest": chest, "back": back, "abdomen_plate": abdomen(False), "abdomen_tail": abdomen(True), **RIBS, "belt_band": waistband, "belt": belt}
+PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "chest": chest, "back": back, "abdomen_plate": abdomen(False), "abdomen_tail": abdomen(True), **{f"abdomen_lame{i}": lame_line(i) for i in range(3)}, "abdomen_foot": feet, **RIBS, "belt_band": waistband, "belt": belt}
 YIELDS = {"Back": ("back_fin",), "Wings": ("back_fin",), "Head": ("collar_neck",)}
 SIDED = {"back_fin": fin, "harness_yoke": yoke, "abdomen_rib1": WRAP, "pauldron": pauldron, "armband": armband, "elbow": elbow, "bracer": bracer, "hanger": hanger, "thigh": thigh, "poleyn": poleyn, "lame_upper": lame(True), "lame_lower": lame(False),
          "knee": knee, "greave": greave, "calf": calf, "ankle": ankle, "boot": boot(False), "toe": boot(True), "gaiter": gaiter}

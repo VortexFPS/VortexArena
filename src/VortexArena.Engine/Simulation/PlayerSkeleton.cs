@@ -111,12 +111,12 @@ public sealed class PlayerSkeleton
         FindMounts();
     }
 
-    private PlayerMounts.Mount[] _mounts = Array.Empty<PlayerMounts.Mount>();
+    private PlayerMounts _mounts = PlayerMounts.None;
 
     private void FindMounts()
     {
         _mounts = PlayerMounts.Of(_model);
-        if (_mounts.Length == 0) return;
+        if (_mounts == PlayerMounts.None) return;
         var wrists = new List<Wrist>();
         foreach (string side in new[] { "_L", "_R" })
         {
@@ -160,13 +160,19 @@ public sealed class PlayerSkeleton
 
     private void FollowMounts()
     {
-        foreach (var mount in _mounts)
+        foreach (var mount in _mounts.Hinges)
         {
             var local = GetBoneRel(mount.After + 1);
             for (int b = _model.BoneParent(mount.After); b != mount.Before; b = _model.BoneParent(b))
                 local = BoneMatrix.Concat(GetBoneRel(b + 1), local);
             _mgr.SetBone(_skel, mount.Bone + 1,
                 BoneMatrix.FromTRS(local.Origin, mount.Turn(Rotation(local)), Vector3.One));
+        }
+        foreach (var strut in _mounts.Struts)
+        {
+            var up = GetBoneAbs(_model.BoneParent(strut.Bone) + 1).ToRigid();
+            var at = strut.Between(GetBoneAbs(strut.Low + 1), GetBoneAbs(strut.High + 1));
+            _mgr.SetBone(_skel, strut.Bone + 1, BoneMatrix.Concat(up.InverseOrthonormal(), at));
         }
         TurnForearms();
     }
@@ -607,7 +613,7 @@ public sealed class PlayerSkeleton
             Quaternion now = Turn(GetBoneAbs(bone));
             var off = Quaternion.Slerp(low * below, high * above, (i + 1f) / (_spine.Length + 1)) * Quaternion.Inverse(now);
             float yaw = PlayerGait.Wrap(2f * MathF.Atan2(off.Z, off.W)); // only this; how far they bend is up to the clip
-            SetJointOrientation(bone, Turn(Quaternion.CreateFromAxisAngle(Vector3.UnitZ, yaw * Math.Clamp(gait.Move, 0f, 1f)) * now));
+            SetJointOrientation(bone, Turn(Quaternion.CreateFromAxisAngle(Vector3.UnitZ, yaw) * now));
         }
         SetJointOrientation(_chest, chest);
         Set(_arms.LeftShoulder, _trunk[1], 0.55f * whole);

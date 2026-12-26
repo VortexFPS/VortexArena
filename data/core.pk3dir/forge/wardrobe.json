@@ -1,0 +1,1024 @@
+{
+ "Body": [
+  [
+   "human",
+   "Human"
+  ]
+ ],
+ "Skin": [
+  [
+   "skin0",
+   "Mature African Female"
+  ],
+  [
+   "skin1",
+   "Mature African Male"
+  ],
+  [
+   "skin2",
+   "Mature Asian Female"
+  ],
+  [
+   "skin3",
+   "Mature Asian Male"
+  ],
+  [
+   "skin4",
+   "Mature Caucasian Female"
+  ],
+  [
+   "skin5",
+   "Mature Caucasian Male"
+  ],
+  [
+   "skin6",
+   "Old African Female"
+  ],
+  [
+   "skin7",
+   "Old African Male"
+  ],
+  [
+   "skin8",
+   "Old Asian Female"
+  ],
+  [
+   "skin9",
+   "Old Asian Male"
+  ],
+  [
+   "skin10",
+   "Old Caucasian Female"
+  ],
+  [
+   "skin11",
+   "Old Caucasian Male"
+  ],
+  [
+   "skin13",
+   "Young African Female"
+  ],
+  [
+   "skin14",
+   "Young African Male"
+  ],
+  [
+   "skin15",
+   "Young Asian Female"
+  ],
+  [
+   "skin16",
+   "Young Asian Male"
+  ],
+  [
+   "skin17",
+   "Young Caucasian Female"
+  ],
+  [
+   "skin20",
+   "Young Caucasian Male"
+  ]
+ ],
+ "Iris": [
+  [
+   "eye_blue",
+   "Blue"
+  ],
+  [
+   "eye_bluegreen",
+   "Bluegreen"
+  ],
+  [
+   "eye_brown",
+   "Brown"
+  ],
+  [
+   "eye_brownlight",
+   "Brownlight"
+  ],
+  [
+   "eye_deepblue",
+   "Deepblue"
+  ],
+  [
+   "eye_green",
+   "Green"
+  ],
+  [
+   "eye_grey",
+   "Grey"
+  ],
+  [
+   "eye_ice",
+   "Ice"
+  ],
+  [
+   "eye_lightblue",
+   "Lightblue"
+  ]
+ ],
+ "Hat": [
+  [
+   "fedora01",
+   "Fedora",
+   "spare"
+  ],
+  [
+   "fedora_cocked",
+   "Fedora Cocked",
+   "spare"
+  ],
+  [
+   "aethelraed_unraed_cloche_hat",
+   "Cloche Hat"
+  ],
+  [
+   "grinsegold_uncle_joshis_hat",
+   "Uncle Joshi'S Hat",
+   "spare"
+  ],
+  [
+   "joepal_xmas_cap",
+   "Xmascap",
+   "spare"
+  ],
+  [
+   "jujube_newsboy_cap",
+   "Newsboy Cap"
+  ]
+ ],
+ "Suit": [
+  [
+   "female_casualsuit01",
+   "Female Casualsuit01"
+  ],
+  [
+   "female_casualsuit02",
+   "Female Casualsuit02",
+   "spare"
+  ],
+  [
+   "female_elegantsuit01",
+   "Female Elegantsuit01"
+  ],
+  [
+   "female_sportsuit01",
+   "Female Sportsuit01"
+  ],
+  [
+   "male_casualsuit01",
+   "Male Casualsuit01"
+  ],
+  [
+   "male_casualsuit02",
+   "Male Casualsuit02",
+   "spare"
+  ],
+  [
+   "male_casualsuit03",
+   "Male Casualsuit03"
+  ],
+  [
+   "male_casualsuit04",
+   "Male Casualsuit04",
+   "spare"
+  ],
+  [
+   "male_casualsuit05",
+   "Male Casualsuit05"
+  ],
+  [
+   "male_casualsuit06",
+   "Male Casualsuit06"
+  ],
+  [
+   "male_elegantsuit01",
+   "Male Elegantsuit01"
+  ],
+  [
+   "male_worksuit01",
+   "Male Worksuit01"
+  ],
+  [
+   "aethelraed_flapper_dress",
+   "Flapper Dress 1",
+   "spare"
+  ],
+  [
+   "mindfront_kimono",
+   "F Kimono",
+   "spare"
+  ],
+  [
+   "toigo_bodice_dress_with_lace_ruffle_skirt",
+   "Dress Bodice Ruffle Skirt",
+   "spare"
+  ],
+  [
+   "toigo_camisole_dress_with_full_skirt",
+   "Dress Camisole Full Skirt",
+   "spare"
+  ],
+  [
+   "toigo_cut_out_dress",
+   "Dress Cut Outs",
+   "spare"
+  ],
+  [
+   "toigo_halter_dress_knee_length",
+   "Dress Knee Halter",
+   "spare"
+  ],
+  [
+   "toigo_halter_dress_midi",
+   "Dress Midi Halter",
+   "spare"
+  ],
+  [
+   "toigo_halter_dress_with_fluted_skirt",
+   "Dress Long Fluted Skirt",
+   "spare"
+  ],
+  [
+   "toigo_keyhole_neck_dress",
+   "Dress Keyhole Neck",
+   "spare"
+  ],
+  [
+   "toigo_shift_dress",
+   "Dress Shift"
+  ],
+  [
+   "toigo_strapless_ruffle_top_dress",
+   "Dress Strapless Ruffle Top",
+   "spare"
+  ],
+  [
+   "wdg_mycenaean_tunic",
+   "Mycenaean Tunic",
+   "spare"
+  ],
+  [
+   "toigo_female_double_breasted_suit",
+   "Fem Suit Double Breasted"
+  ],
+  [
+   "toigo_female_suit_2",
+   "Fem Suit2",
+   "spare"
+  ],
+  [
+   "toigo_male_double_breasted_suit",
+   "Suit Double Breasted"
+  ],
+  [
+   "toigo_male_suit_3",
+   "Suit3"
+  ],
+  [
+   "toigo_suit_with_dinner_jacket",
+   "Suit Dinner Jacket",
+   "spare"
+  ]
+ ],
+ "Shoes": [
+  [
+   "shoes01",
+   "Shoes01"
+  ],
+  [
+   "shoes02",
+   "Shoes02"
+  ],
+  [
+   "shoes03",
+   "Shoes03"
+  ],
+  [
+   "shoes04",
+   "Shoes04"
+  ],
+  [
+   "shoes05",
+   "Shoes05"
+  ],
+  [
+   "shoes06",
+   "Shoes06"
+  ],
+  [
+   "cortu_floppy_overknee_shoes",
+   "Floppy Overknee Shoe",
+   "spare"
+  ],
+  [
+   "cortu_t_bar",
+   "Tbar"
+  ],
+  [
+   "culturalibre_hero_boots_1",
+   "Hero Boots 1",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_boots_2",
+   "Hero Boots 2",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_boots_3",
+   "Hero Boots 3",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_boots_4",
+   "Hero Boots 4",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_boots_5",
+   "Hero Boots 5",
+   "spare"
+  ],
+  [
+   "culturalibre_heroine_boots_1",
+   "Heroine Boots 1",
+   "spare"
+  ],
+  [
+   "culturalibre_heroine_boots_2",
+   "Heroine Boots 2",
+   "spare"
+  ],
+  [
+   "culturalibre_heroine_boots_3",
+   "Heroine Boots 3",
+   "spare"
+  ],
+  [
+   "scailman_gogo_platform_boots",
+   "Gogo Boots",
+   "spare"
+  ],
+  [
+   "scailman_semitransparent_water_boots",
+   "Botas 102",
+   "spare"
+  ],
+  [
+   "toigo_ankle_boots_female",
+   "Boots Ankle"
+  ],
+  [
+   "toigo_ankle_boots_male",
+   "Boots Ankle Male"
+  ],
+  [
+   "toigo_ballet_flats",
+   "Flats Ballet"
+  ],
+  [
+   "toigo_ballet_flats_with_bows",
+   "Flats Ballet Bow"
+  ],
+  [
+   "toigo_ballet_flats_with_flowers",
+   "Flats Ballet Flower"
+  ],
+  [
+   "toigo_mj_cloth_shoes",
+   "Mj-Shoes",
+   "spare"
+  ]
+ ],
+ "Brows": [
+  [
+   "eyebrow001",
+   "Eyebrow001"
+  ],
+  [
+   "eyebrow002",
+   "Eyebrow002"
+  ],
+  [
+   "eyebrow003",
+   "Eyebrow003"
+  ],
+  [
+   "eyebrow004",
+   "Eyebrow004"
+  ],
+  [
+   "eyebrow005",
+   "Eyebrow005"
+  ],
+  [
+   "eyebrow006",
+   "Eyebrow006",
+   "spare"
+  ],
+  [
+   "eyebrow007",
+   "Eyebrow007",
+   "spare"
+  ],
+  [
+   "eyebrow008",
+   "Eyebrow008"
+  ],
+  [
+   "eyebrow009",
+   "Eyebrow009"
+  ],
+  [
+   "eyebrow010",
+   "Eyebrow010"
+  ],
+  [
+   "eyebrow011",
+   "Eyebrow011"
+  ],
+  [
+   "eyebrow012",
+   "Eyebrow012"
+  ]
+ ],
+ "Lashes": [
+  [
+   "eyelashes01",
+   "Eyelashes01"
+  ],
+  [
+   "eyelashes02",
+   "Eyelashes02"
+  ],
+  [
+   "eyelashes03",
+   "Eyelashes03"
+  ],
+  [
+   "eyelashes04",
+   "Eyelashes04"
+  ]
+ ],
+ "Eyes": [
+  [
+   "low_poly",
+   "Low-Poly"
+  ]
+ ],
+ "Hair": [
+  [
+   "afro01",
+   "Afro01"
+  ],
+  [
+   "bob01",
+   "Bob01",
+   "spare"
+  ],
+  [
+   "bob02",
+   "Bob02",
+   "spare"
+  ],
+  [
+   "braid01",
+   "Braid01"
+  ],
+  [
+   "long01",
+   "Long01"
+  ],
+  [
+   "ponytail01",
+   "Ponytail01"
+  ],
+  [
+   "short01",
+   "Short01"
+  ],
+  [
+   "short02",
+   "Short02"
+  ],
+  [
+   "short03",
+   "Short03"
+  ],
+  [
+   "short04",
+   "Short04"
+  ],
+  [
+   "cortu_shaggy_green_hair",
+   "Shaggy Green",
+   "spare"
+  ],
+  [
+   "cortu_short_messy_hair",
+   "Short Messy",
+   "spare"
+  ],
+  [
+   "cortu_straight_bangs",
+   "Straight Bangs"
+  ],
+  [
+   "cortu_strawberry_cloud_hair",
+   "Strawberry Cloud",
+   "spare"
+  ],
+  [
+   "culturalibre_hair_01",
+   "Fhair01"
+  ],
+  [
+   "culturalibre_hair_02",
+   "Mhair02"
+  ],
+  [
+   "culturalibre_hair_05",
+   "Hair 05"
+  ],
+  [
+   "culturalibre_hair_06",
+   "Hair 06",
+   "spare"
+  ],
+  [
+   "elvs_double_mh_braid",
+   "Double Mhbraid"
+  ],
+  [
+   "elvs_french_braid_variation",
+   "Frenchbraid1Mh01"
+  ],
+  [
+   "elvs_reverse_french_braid_bun",
+   "Rev Fr Braidbun1",
+   "spare"
+  ],
+  [
+   "elvs_unkempt_french_braid",
+   "Unkempt Mhbraidfr"
+  ],
+  [
+   "faydaen_hair_1",
+   "Hair1",
+   "spare"
+  ],
+  [
+   "littleright_bobcut_hair",
+   "Littleright Hair Bobcut",
+   "spare"
+  ],
+  [
+   "o4saken_long01",
+   "O4Saken Long01",
+   "spare"
+  ],
+  [
+   "rehmanpolanski_hair_bun_brown",
+   "Hair Bun Brown"
+  ],
+  [
+   "sonntag78_blond_with_headband",
+   "Blondwithheadband",
+   "spare"
+  ],
+  [
+   "toigo_blunt_bob",
+   "Bob Blunt",
+   "spare"
+  ],
+  [
+   "toigo_blunt_bob_with_bangs",
+   "Bob Blunt Bangs",
+   "spare"
+  ],
+  [
+   "toigo_curled_under_bob",
+   "Bob Curled Under",
+   "spare"
+  ],
+  [
+   "toigo_curled_under_bob_with_bangs",
+   "Bob Curled Under Bangs",
+   "spare"
+  ],
+  [
+   "toigo_inverted_bob",
+   "Bob Inverted",
+   "spare"
+  ],
+  [
+   "toigo_inverted_bob_with_bangs",
+   "Bob Inverted Bangs",
+   "spare"
+  ]
+ ],
+ "Teeth": [
+  [
+   "teeth_base",
+   "Teeth Base"
+  ],
+  [
+   "teeth_shape01",
+   "Teeth Shape01"
+  ],
+  [
+   "teeth_shape02",
+   "Teeth Shape02"
+  ],
+  [
+   "teeth_shape03",
+   "Teeth Shape03"
+  ],
+  [
+   "teeth_shape04",
+   "Teeth Shape04"
+  ],
+  [
+   "teeth_shape05",
+   "Teeth Shape05"
+  ]
+ ],
+ "Horns": [
+  [
+   "culturalibre_faun_horns",
+   "Faun Horns",
+   "spare"
+  ],
+  [
+   "culturalibre_minotaur_horns",
+   "Minotaur Horns",
+   "spare"
+  ]
+ ],
+ "Beard": [
+  [
+   "culturalibre_faun_beard",
+   "Faun Beard"
+  ],
+  [
+   "grinsegold_beard_sigmund_wip",
+   "Beard Sigmund"
+  ],
+  [
+   "rehmanpolanski_beard_viking",
+   "Beardviking"
+  ],
+  [
+   "rehmanpolanski_moustache_viking",
+   "Moustacheviking"
+  ],
+  [
+   "wdg_scruffy_beard",
+   "Scruffy Beard",
+   "spare"
+  ]
+ ],
+ "Glasses": [
+  [
+   "ews_3d_glasses",
+   "3Dglasses",
+   "spare"
+  ],
+  [
+   "frankyaye_glasses_library_male",
+   "Glasses Library Male"
+  ],
+  [
+   "kwnet_at_optical_glasses",
+   "M Opticals01"
+  ],
+  [
+   "spamrakuen_sagerfrogs_glasses_01",
+   "Sagerfrog'S Glasses 01"
+  ],
+  [
+   "spamrakuen_sagerfrogs_glasses_02",
+   "Sagerfrog'S Glasses 02"
+  ],
+  [
+   "spamrakuen_sagerfrogs_glasses_03",
+   "Sagerfrog'S Glasses 03"
+  ],
+  [
+   "spamrakuen_sagerfrogs_glasses_04",
+   "Sagerfrog'S Glasses 04"
+  ],
+  [
+   "spamrakuen_tbm_glasses_frames_01",
+   "Tbm Glasses Frames 01"
+  ],
+  [
+   "toigo_round_glasses_leopard",
+   "Roundglasses Leopard"
+  ]
+ ],
+ "Gloves": [
+  [
+   "culturalibre_hero_heroine_gloves_1",
+   "Hero-Heroine Gloves 1",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_heroine_gloves_2",
+   "Hero-Heroine Gloves 2",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_heroine_gloves_3",
+   "Hero-Heroine Gloves 3",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_heroine_gloves_4",
+   "Hero-Heroine Gloves 4",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_heroine_gloves_5",
+   "Hero-Heroine Gloves 5",
+   "spare"
+  ],
+  [
+   "learning_mma_fighting_gloves",
+   "Mma Gloves"
+  ],
+  [
+   "toigo_gloves_long",
+   "Gloves Long",
+   "spare"
+  ],
+  [
+   "toigo_gloves_medium",
+   "Gloves Medium"
+  ],
+  [
+   "toigo_gloves_short",
+   "Gloves Hand"
+  ]
+ ],
+ "Mask": [
+  [
+   "culturalibre_hero_heroine_hood_1",
+   "Hero-Heroine Hood 1",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_heroine_hood_2",
+   "Hero-Heroine Hood 2",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_mask_1",
+   "Hero Mask 1",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_mask_3",
+   "Hero Mask 3",
+   "spare"
+  ],
+  [
+   "culturalibre_hero_mask_4",
+   "Hero Mask 4",
+   "spare"
+  ],
+  [
+   "culturalibre_heroine_mask_1",
+   "Heroine Mask 1",
+   "spare"
+  ],
+  [
+   "joepal_medical_mouth_protection",
+   "Munskydd",
+   "spare"
+  ]
+ ],
+ "Bottom": [
+  [
+   "cortu_cargo_pants",
+   "Cargo Pants"
+  ],
+  [
+   "cortu_jeans_shorts",
+   "Jean Shorts",
+   "spare"
+  ],
+  [
+   "toigo_harem_pants",
+   "Pants Harem",
+   "spare"
+  ],
+  [
+   "toigo_wool_pants",
+   "Pants Wool"
+  ],
+  [
+   "frankyaye_mini_skirt_01",
+   "Mini Skirt 01",
+   "spare"
+  ],
+  [
+   "frankyaye_mini_skirt_02",
+   "Mini Skirt 02",
+   "spare"
+  ],
+  [
+   "toigo_long_full_skirt",
+   "Skirt Full Long",
+   "spare"
+  ],
+  [
+   "toigo_skirt_with_lace_ruffle",
+   "Skirt Full Lace Ruffle",
+   "spare"
+  ],
+  [
+   "toigo_tiered_mini_skirt",
+   "Tier Skirt Mini"
+  ],
+  [
+   "toigo_tiered_skirt",
+   "Tier Skirt",
+   "spare"
+  ],
+  [
+   "female_casualsuit01__bottom",
+   "Classic jeans"
+  ],
+  [
+   "female_casualsuit02__bottom",
+   "Belted skirt",
+   "spare"
+  ],
+  [
+   "female_elegantsuit01__bottom",
+   "Dress skirt"
+  ],
+  [
+   "female_sportsuit01__bottom",
+   "Track tights"
+  ],
+  [
+   "male_casualsuit02__bottom",
+   "Street jeans"
+  ],
+  [
+   "male_casualsuit03__bottom",
+   "Denim 03"
+  ],
+  [
+   "male_casualsuit04__bottom",
+   "Denim 04"
+  ],
+  [
+   "male_casualsuit05__bottom",
+   "Denim 05"
+  ],
+  [
+   "male_casualsuit06__bottom",
+   "Denim 06"
+  ],
+  [
+   "male_elegantsuit01__bottom",
+   "Dress trousers"
+  ],
+  [
+   "toigo_female_double_breasted_suit__bottom",
+   "Tailored pants"
+  ],
+  [
+   "toigo_female_suit_2__bottom",
+   "Office skirt",
+   "spare"
+  ],
+  [
+   "toigo_male_double_breasted_suit__bottom",
+   "Pleated trousers"
+  ],
+  [
+   "toigo_male_suit_3__bottom",
+   "Formal pants"
+  ],
+  [
+   "toigo_suit_with_dinner_jacket__bottom",
+   "Evening trousers"
+  ]
+ ],
+ "Top": [
+  [
+   "elvs_crude_t_shirt_male",
+   "Crude Male Shirt",
+   "spare"
+  ],
+  [
+   "joepal_crude_t_shirt_female",
+   "Crudefemaletshirt",
+   "spare"
+  ],
+  [
+   "namuhekam_male_polo_shirt",
+   "Polo T-Shirt"
+  ],
+  [
+   "skalldyrssuppe_tube_top_funky_colors",
+   "Tube Top",
+   "spare"
+  ],
+  [
+   "toigo_basic_tucked_t_shirt",
+   "T-Shirt Basic Tucked"
+  ],
+  [
+   "toigo_bodice_style_top",
+   "Bodice Style Top",
+   "spare"
+  ],
+  [
+   "toigo_camisole_top",
+   "Camisole Top"
+  ],
+  [
+   "toigo_fisherman_sweater",
+   "Sweater Fisherman"
+  ],
+  [
+   "toigo_keyhole_tank_top",
+   "Tank Keyhole Neck"
+  ],
+  [
+   "toigo_turtleneck_halter_top",
+   "Turtleneck Halter",
+   "spare"
+  ],
+  [
+   "female_casualsuit01__top",
+   "Casual tee"
+  ],
+  [
+   "female_casualsuit02__top",
+   "Fitted tee",
+   "spare"
+  ],
+  [
+   "female_elegantsuit01__top",
+   "Tailored blouse"
+  ],
+  [
+   "female_sportsuit01__top",
+   "Running tee"
+  ],
+  [
+   "male_casualsuit02__top",
+   "Weekend tee",
+   "spare"
+  ],
+  [
+   "male_casualsuit03__top",
+   "Street shirt"
+  ],
+  [
+   "male_casualsuit04__top",
+   "Crew tee",
+   "spare"
+  ],
+  [
+   "male_casualsuit05__top",
+   "Field jacket"
+  ],
+  [
+   "male_casualsuit06__top",
+   "Casual shirt"
+  ],
+  [
+   "male_elegantsuit01__top",
+   "Dinner jacket"
+  ],
+  [
+   "toigo_female_double_breasted_suit__top",
+   "Double breasted blazer"
+  ],
+  [
+   "toigo_female_suit_2__top",
+   "Fitted jacket"
+  ],
+  [
+   "toigo_male_double_breasted_suit__top",
+   "Double breasted coat"
+  ],
+  [
+   "toigo_male_suit_3__top",
+   "Suit jacket"
+  ],
+  [
+   "toigo_suit_with_dinner_jacket__top",
+   "Black tie jacket",
+   "spare"
+  ]
+ ]
+}

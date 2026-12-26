@@ -21,12 +21,12 @@ public static class ForgeExport
             }
             : 1;
 
-    public static string Description(VirtualFileSystem files, ForgeDesign design)
+    public static string Description(VirtualFileSystem files, ForgeDesign design, bool hidden = false)
     {
         string name = design.Name.Trim();
         if (name.Length is < 1 or > 24 || name.Any(char.IsControl))
             throw new InvalidDataException("Use a name of 1 to 24 characters.");
-        return $"name {name}\nspecies human\n"
+        return $"name {name}\nspecies human\n{(hidden ? "hidden 1\n" : "")}"
             + string.Join(
                 '\n',
                 files
@@ -256,7 +256,8 @@ public static class ForgeExport
         string path,
         Dictionary<string, byte[]> textures,
         byte[] portrait,
-        bool includeRecipe = true
+        bool includeRecipe = true,
+        bool hidden = false // not offered in the list of player models
     )
     {
         using var zip = new ZipArchive(destination, ZipArchiveMode.Create, true);
@@ -274,7 +275,7 @@ public static class ForgeExport
             File(model, Model(forge, levels[i]));
             File(model + ".framegroups", groups);
         }
-        File(path + ".iqm_0.txt", Encoding.UTF8.GetBytes(Description(vfs, design)));
+        File(path + ".iqm_0.txt", Encoding.UTF8.GetBytes(Description(vfs, design, hidden)));
         File(path + ".iqm_0.sounds", vfs.ReadBytes(ForgeMesh.Donor + "_0.sounds"));
         File(path + ".iqm_0.png", portrait);
         if (includeRecipe)

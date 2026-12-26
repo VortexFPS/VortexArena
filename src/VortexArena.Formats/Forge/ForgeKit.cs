@@ -162,6 +162,8 @@ public sealed class ForgeKit
         var blocks = new Dictionary<string, byte[]>();
         for (int at = 4; at < data.Length; )
         {
+            if (data.Length - at < 8)
+                throw new InvalidDataException("Damaged outfit file.");
             string tag = Encoding.ASCII.GetString(data, at, 4);
             int length = BitConverter.ToInt32(data, at + 4);
             if (length < 0 || length > data.Length - at - 8)
@@ -176,7 +178,10 @@ public sealed class ForgeKit
     {
         using var gzip = new GZipStream(new MemoryStream(data), CompressionMode.Decompress);
         using var all = new MemoryStream();
-        gzip.CopyTo(all);
+        var part = new byte[81920];
+        for (int n; (n = gzip.Read(part)) > 0; all.Write(part, 0, n))
+            if (all.Length > 64 << 20)
+                throw new InvalidDataException("The outfit is too large.");
         return all.ToArray();
     }
 
@@ -200,6 +205,8 @@ public sealed class ForgeKit
             var tangents = new Vector4[n];
             for (int i = 0; i < n; i++)
                 points[i] = new(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+            if (points.Any(p => !float.IsFinite(p.LengthSquared())))
+                throw new InvalidDataException("Bad vertex.");
             for (int i = 0; i < n; i++)
                 uv[i] = new Vector2(r.ReadUInt16(), r.ReadUInt16()) / 65535;
             for (int i = 0; i < n; i++)

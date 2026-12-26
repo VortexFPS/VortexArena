@@ -76,6 +76,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         "cvarlist" => "cvarlist",
         "editorsettings" => "editorsettings",
         "profile" => "profile",
+        "playerforge" => "forge",
         "settings" => "settings",
         "inputsettings" => "settings/keys",
         "videosettings" or "skinselector" => "settings/video",
@@ -332,15 +333,30 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         }
         if (part[0].Equals("forge", StringComparison.OrdinalIgnoreCase))
         {
+            if (part.Length < 2 && _page is ForgePage) return;
+            void Missing(string text)
+            {
+                Go("profile", instant);
+                Ask("Player Forge unavailable", text, ("OK", () => { }));
+            }
             if (MenuState.Vfs is not { } assets || !assets.Exists("forge/wardrobe.json")
                 || !assets.Exists("forge/kits.json") || !assets.Exists("forge/meridian_m.vfk")
                 || !assets.Exists(Formats.Forge.ForgeMesh.Donor))
             {
-                Go("profile", instant);
-                Ask("Player Forge unavailable", "Install the Vortex Arena character data and Erebus player rig.", ("OK", () => { }));
+                Missing("Install the Vortex Arena character data and Erebus player rig.");
                 return;
             }
-            var forge = new ForgePage(part.Length > 1 ? part[1] : "");
+            ForgePage forge;
+            try
+            {
+                forge = new ForgePage(part.Length > 1 ? part[1] : "");
+            }
+            catch (Exception e)
+            {
+                GD.PushWarning(e.ToString());
+                Missing("The character data is damaged. Install it again.");
+                return;
+            }
             (_titleSeen, _tab, _sub) = (true, -1, 3);
             Show(forge, instant);
             return;

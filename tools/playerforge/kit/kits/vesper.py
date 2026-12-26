@@ -769,7 +769,7 @@ def neck(side):
 
 
 def abdomen(side):
-    """The waist: a ribbed core, three slanting bands over each flank, purple lames down the middle in front and behind."""
+    """The waist: a ribbed core and three slanting bands over each flank. They bend; the lames down the middle slide."""
     p = Part("abdomen", (-6.6, -6.6, 9.4), (6.6, 5.4, 19.8), 0.034, ["run", (0, 0, 19.0), (0, 0, -1), 0.0, 6.4, {"spine4": 0.6, "spine3": 0.4}, {"spine2": 0.6, "spine1": 0.4}])
     s = trunk()
     core = Field(lambda x, y, z: cp.abs(s.dist(x, y, z) + 0.78 + 0.36 * cp.clip((16.4 - z) / 1.8, 0, 1)) - 0.28)
@@ -785,23 +785,62 @@ def abdomen(side):
             l.press(near(polyseg(face().path(on_trunk([(40, z0 + 0.15 + 1.6 * k), (62, z0 + 0.45 + 1.6 * k), (100, z1 - 0.3 + 1.6 * k), (132, z1 + 0.3 + 1.6 * k)]), lift), 0.035), (-6.4, -6, 9), (6.4, 6, 20)).sym(), 0.12, 0.08)
         if z0 == 15.0:  # dives under the ribs, which turn against it
             l.press(near(above(17.55), (-6.4, -6, 17), (6.4, 6, 20)), 0.3, 1.1, detail=False)
-    # lilac blades beside the middle
-    q = front_([(1.25, 17.3), (2.35, 17.4), (3.05, 17.0, 1), (2.85, 15.2), (2.4, 13.0), (1.95, 11.2), (1.7, 10.3, 1), (0.9, 10.3, 1), (0.95, 12.6), (0.9, 15.0)], full=False)
-    l = shell(p, q, "coat3", -0.14, 0.4, (0.16, 0.11), sym=True, pad=0.3)
-    l.press(near(above(15.9), (-3.4, -7, 15), (3.4, -2, 19)), 0.42, 1.0, detail=False)  # under the ribs' lower corner
-    inlay(l, fline([(2.55, 17.3), (2.35, 15.0), (1.95, 13.0), (1.75, 11.9)], -0.14), 0.04, sym=True)
-    # one long spear from under the breastplate down to the point of the belt, with a raised middle
-    q = front_([(0, 16.5), (1.22, 16.5), (1.2, 15.0), (1.02, 13.0), (0.72, 11.0), (0.36, 9.4), (0, 8.4, 1)])
-    l = shell(p, q, "coat2", 0.1, 0.42, (0.18, 0.12), trim=(0.05, 0.1, "accent"), pad=0.3)
-    e = front_([(0, 15.4), (0.74, 15.3, 1), (0.62, 13.2), (0.4, 11.4), (0, 9.9, 1)])
-    l.press(near(e.rim(0.05, 0.1), e.lo - 0.4, e.hi + 0.5), 0.1, 0.06, detail=False)
-    inlay(l, fline([(0, 14.6), (0, 11.0)], 0.1), 0.045)
-    # vertebrae
-    for z, lift, w in ((13.3, -0.3, 0.6), (14.25, -0.16, 0.66)):
-        q = rear_([(0, z + 1.95), (w * 0.8, z + 2.0), (w * 1.1, z + 1.2), (w * 0.72, z + 0.25), (0, z - 0.05)])
-        l = shell(p, q, "coat2" if z > 14 else "metal", lift, 0.42, (0.16, 0.12), pad=0.3)
-        l.press(rear(0).rect((0, z + 0.62), 0.22, 0.05, 0.045), 0.14, 0.04, paint="void")
     return p
+
+
+# The lames down the middle: where each ends below and where it runs out behind the one above, and how proud it lies.
+LAMES = {"abdomen_lame0": (15.35, 18.0, 0.0), "abdomen_lame1": (13.6, 16.9, -0.12), "abdomen_spear": (8.4, 15.3, -0.26)}
+
+
+def vertebra(p, z, lift, w, mat):
+    q = rear_([(0, z + 2.3), (w * 0.8, z + 2.3), (w * 1.1, z + 1.2), (w * 0.72, z + 0.25), (0, z - 0.05)])
+    l = shell(p, q, mat, lift, 0.42, (0.16, 0.12), pad=0.3)
+    l.press(rear(0).rect((0, z + 0.62), 0.22, 0.05, 0.045), 0.14, 0.04, paint="void")
+
+
+def bone(side):
+    """The lower vertebra; the upper one is part of the lame in front of it."""
+    p = Part("abdomen_bone", (-1.6, 0.0, 12.6), (1.6, 5.6, 16.2), 0.034, {"spine2": 1})
+    vertebra(p, 13.3, -0.3, 0.6, "metal")
+    return p
+
+
+def lame(name):
+    """A lame of the waist: lilac blades beside a purple one with a raised middle, edged with gold."""
+    low, high, lift = LAMES[name]
+    last = name == "abdomen_spear"
+
+    def edge(points, z0, z1):
+        """What a line of (half width, z), from the top down, does between two heights."""
+        x, z = np.array(points).T
+        inside = [(float(a), float(b)) for a, b in points if z0 < b < z1]
+        at = lambda q: (float(np.interp(-q, -z, x)), q)
+        return [at(z1), *inside, at(z0)]
+
+    def make(side):
+        p = Part(name, (-3.9, -7.0, low - 0.8), (3.9, 5.6, high + 0.6), 0.034, {"spine2": 1})
+        z0 = 10.3 if last else low
+        top_ = min(high, 17.4)
+        inner, outer = [(1.25, 17.4), (0.9, 15.0), (0.95, 12.6), (0.9, 10.3)], [(2.35, 17.4), (3.05, 17.0), (2.85, 15.2), (2.4, 13.0), (1.95, 11.2), (1.7, 10.3)]
+        q = front_(edge(outer, z0 + (0 if last else 0.4), top_) + edge(inner, z0, top_)[::-1], full=False)
+        low_ = 1.3 * lift - 0.34  # under the ribs' lower corner, which turns with the chest
+        l = shell(p, q, "coat3", low_, 0.4, (0.16, 0.11), sym=True, pad=0.3)
+        inlay(l, fline([(2.55, 17.3), (2.35, 15.0), (1.95, 13.0), (1.75, 11.9)], low_), 0.04, sym=True)
+        # the middle: the lowest is a spear that ends in the point of the belt
+        middle = [(1.22, 18.0), (1.2, 15.0), (1.02, 13.0), (0.72, 11.0), (0.36, 9.4), (0, 8.4)]
+        if last:
+            pts = [(0, high)] + edge(middle, 8.41, high)[:-1] + [(0, 8.4, 1)]
+        else:
+            pts = [(0, high)] + edge(middle, low + 0.1, high) + [(0, low - 0.35, 1)]
+        q = front_(pts)
+        l = shell(p, q, "coat2", lift + 0.1, 0.42, (0.18, 0.12), trim=(0.05, 0.1, "accent"), pad=0.3)
+        e = front_([(0, 17.4), (0.74, 17.2, 1), (0.74, 15.3), (0.62, 13.2), (0.4, 11.4), (0, 9.9, 1)])
+        l.press(near(e.rim(0.05, 0.1), e.lo - 0.4, e.hi + 0.5), 0.1, 0.06, detail=False)
+        inlay(l, fline([(0, 16.6), (0, 11.0)], lift + 0.1), 0.045)
+        if name == "abdomen_lame1":
+            vertebra(p, 14.25, -0.12, 0.66, "coat2")
+        return p
+    return make
 
 
 def belt(side):
@@ -1377,7 +1416,7 @@ def suit():
     return dye_hands(c, F)
 
 
-PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "chest": chest, "back": back, "abdomen": abdomen, "belt": belt}
+PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "chest": chest, "back": back, "abdomen": abdomen, **{name: lame(name) for name in LAMES}, "abdomen_bone": bone, "belt": belt}
 GLOVES = gloves(B, F, "leather", "coat", "accent", "rubber", trim="accent", fine=True)
 
 

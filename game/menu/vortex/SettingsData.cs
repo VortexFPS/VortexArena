@@ -547,6 +547,7 @@ public sealed partial class SettingsPage
         {
             S.Group("You"),
             S.Button("Name, model and colors", "How other players see you.", () => Host.Go("profile")),
+            S.Button("Player Forge", "Design your own character.", () => Host.Go("forge")),
             new() { Type = S.Kind.Do, Label = "Language", Help = "The menu closes for a moment to change it.", Get = () => Now() is >= 0 and var at ? spoken[at].Localized : "English",
                 Open = row => Host.Pick(row, spoken.Select(x => x.Percentage is "100%" or "" or null ? x.Localized : $"{x.Localized}  {x.Percentage}").ToArray(), Now(), i =>
                 {

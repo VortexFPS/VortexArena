@@ -1217,6 +1217,8 @@ public sealed partial class NetGame : Node3D
         string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
         if (!string.IsNullOrEmpty(local))
             models.Add(local);
+        if (ForgeTrialModel.Length > 0)
+            models.Add(ForgeTrialModel);
         if (_isListenServer && _vfs is not null)
         {
             string botFile = _sharedCvars?.GetString("bot_config_file") ?? string.Empty;
@@ -4915,6 +4917,8 @@ public sealed partial class NetGame : Node3D
         string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
         if (!string.IsNullOrEmpty(local))
             models.Add(local);
+        if (ForgeTrialModel.Length > 0)
+            models.Add(ForgeTrialModel);
         if (_isListenServer && _serverWorld is not null)
             foreach (string bm in _serverWorld.Bots.CandidateModelPaths())
                 models.Add(bm);

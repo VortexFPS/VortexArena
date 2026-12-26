@@ -260,6 +260,7 @@ public static class MenuState
 
         // The default F11 bind reaches the shared console interpreter directly. This is a Vortex menu command.
         _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"));
+        _interp.RegisterCommand("menu_showplayerforge", _ => MenuCommand.Run("menu_showplayerforge"));
         _interp.RegisterCommand("keybind_preset", argv =>
         {
             if (argv.Count < 2)

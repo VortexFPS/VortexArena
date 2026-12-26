@@ -301,13 +301,9 @@ def gap_():
 
 
 def chest(side):
-    """One breastplate: a keel, a swept ridge to each shoulder, bone inlays along them. Under its lip two cyan slats with a light between them."""
+    """One breastplate: a keel, a swept ridge to each shoulder, bone inlays along them. Under its lip a cyan slat and a light."""
     p = Part("chest", (-6.4, -7.4, 14.0), (6.4, 2.6, 29.9), 0.032, {"spine4": 1})
-    # slats
-    low = front_([(96, 19.7, 1), (97, 18.6, 1), (66, 18.4), (3.55, 17.4), (2.5, 16.1), (1.75, 14.6, 1), (1.55, 16.0), (2.0, 17.3), (3.2, 18.75), (66, 19.6)], full=False)
-    l = shell(p, low, "accent", -0.08, 0.5, (0.17, 0.12), sym=True, pad=0.3)
-    slot(l, fspot(80, 19.1, -0.2), 0.05, 0.2, sym=True)
-    hair(l, fline([(64, 19.7), (66, 18.3)], -0.2), sym=True)
+    # the upper slat
     top_ = front_([(90, 21.05, 1), (92, 20.3, 1), (66, 20.35), (3.6, 19.95), (2.4, 19.0), (1.5, 17.4, 1), (1.0, 18.0), (1.0, 20.2, 1), (3.0, 21.4), (66, 21.8)], full=False)
     l = shell(p, top_, "accent", 0.14, 0.6, (0.17, 0.12), sym=True, pad=0.3)
     pin(p, l, fspot(85, 20.7, 0.14), 0.13, sym=True)
@@ -431,14 +427,13 @@ def collar(side):
 
 
 def neck(side):
-    """The neck: a ribbed column, two rams that meet over the throat, cables behind the ears, vertebrae at the back."""
+    """The neck: a ribbed column, cables behind the ears, vertebrae at the back."""
     p = Part("collar_neck", (-3.4, -3.6, 26.0), (3.4, 4.4, 33.0), 0.034, ["run", (0, 1.0, 27.8), (0, 0, 1), 0.0, 3.2, {"spine4": 1}, {"head": 0.8, "neck": 0.2}])
     mid = lambda z: 0.95 - 0.08 * (z - 30)
     col = lambda x, y, z: (cp.sqrt((x / 1.5) ** 2 + ((y - mid(z)) / 1.7) ** 2) - 1) * 1.6
     l = p.layer(Field(col, (-2, -2, 26.4), (2, 4, 32.9)) & below(32.8) & above(26.5), "rubber", 0.05)
     for z in np.arange(26.9, 32.6, 0.5):
         l.press(Field(lambda x, y, w, z=z: cp.abs(w - z - 0.1 * (y - 0.5)) - 0.08), 0.13, 0.14)
-    piston(p, (0.42, -1.15, 26.9), (1.3, -0.65, 32.5), 0.36, 0.5, "coat3", "metal", False, sym=True)
     for s in (1, -1):
         for a, r, m in (([(1.95, -1.0, 27.2), (2.05, -0.45, 28.6), (2.1, 0.2, 30.4), (1.45, 0.6, 33.0)], 0.24, "leather"), ([(2.45, 0.1, 27.4), (2.3, 0.65, 28.8), (2.05, 1.05, 30.6), (1.35, 1.2, 33.2)], 0.27, "nylon"),
                         ([(2.3, 1.5, 27.8), (1.95, 2.0, 29.2), (1.55, 2.0, 30.9), (1.1, 1.7, 33.3)], 0.24, "leather"), ([(1.0, -1.75, 26.6), (1.35, -1.35, 28.0), (1.55, -0.6, 29.6), (1.3, 0.0, 31.4)], 0.17, "steel")):
@@ -454,31 +449,55 @@ def neck(side):
     return p
 
 
+def rams(side):
+    """Two rams that meet over the throat."""
+    p = Part("collar_neck_ram", (-2.6, -2.8, 26.0), (2.6, 0.6, 33.2), 0.034, {"neck": 1})
+    piston(p, (0.42, -1.15, 26.9), (1.3, -0.65, 32.5), 0.36, 0.5, "coat3", "metal", False, sym=True)
+    return p
+
+
 def abdomen(side):
-    """The waist: a bellows of deep folds, a red tabard in two lames in front, four gunmetal vertebrae behind."""
+    """The waist: a bellows of deep folds."""
     p = Part("abdomen", (-6.6, -6.6, 10.4), (6.6, 5.6, 20.2), 0.034, ["run", (0, 0, 19.0), (0, 0, -1), 0.0, 6.4, {"spine4": 0.6, "spine3": 0.4}, {"spine2": 0.6, "spine1": 0.4}])
     s = trunk()
     fold = lambda x, y, z: cp.abs(((z - 0.06 * cp.abs(x) - 0.1) / 1.56) % 1 - 0.5) * 2  # 1 in the valley
     core = Field(lambda x, y, z: s.dist(x, y, z) + 0.26 + 0.4 * cp.clip((z - 16.4) / 1.2, 0, 1) + 0.6 * cp.clip((14.7 - z) / 0.9, 0, 1) + 0.5 * fold(x, y, z) ** 3, (-6.4, -5.8, 11.2), (6.4, 5.0, 19.8))
     l = p.layer(core & Field(lambda x, y, z: cp.maximum(12.7 - z, z - 18.9) + 0.01 * (x * x + y * y)), "rubber", 0.05)
     l.press(Field(lambda *q: 0.12 - fold(*q)), 0.05, 0.1)
-    # tabard
-    for pts, lift in (([(0, 15.9), (1.2, 15.9), (1.3, 14.6), (1.42, 13.2), (1.5, 12.3, 1), (0, 12.1)], -0.02), ([(0, 19.6), (1.25, 19.6), (1.32, 17.6), (1.24, 16.2), (1.0, 15.35, 1), (0, 15.1)], 0.12)):
-        q = front_(pts)
-        l = shell(p, q, "coat", lift, 0.46, (0.2, 0.14), pad=0.3)
-        z = [i[1] for i in pts]
-        hair(l, fline([(0, max(z)), (0, min(z))], lift), 0.028)
-        if lift > 0:
-            slot(l, fspot(0.62, 15.95, lift), 0.05, 0.2, sym=True)
-    # vertebrae, each lying on the one below
-    for i, z in enumerate((13.0, 15.05, 17.1)):
-        w = (1.5, 1.35, 1.35)[i]
-        lift = -0.18 + 0.1 * i
-        q = rear_([(0, z + 2.3), (0.6, z + 2.3), (w, z + 2.55, 1), (w + 0.4, z + 1.45), (w * 0.95, z + 0.6), (0.65, z + 0.3, 1), (0.45, z - 0.12), (0, z - 0.2)])
-        l = shell(p, q, "coat3", lift, 0.5, (0.18, 0.13), pad=0.3 if i == 0 else None)
+    return p
+
+
+def claws(side):
+    """The lower cyan slats, below the light. They turn half as far as the breastplate, or they would run into the belt."""
+    p = Part("abdomen_claw", (-6.4, -7.4, 14.0), (6.4, 2.6, 20.4), 0.032, {"spine3": 1})
+    low = front_([(96, 19.7, 1), (97, 18.6, 1), (66, 18.4), (3.55, 17.4), (2.5, 16.1), (1.75, 14.6, 1), (1.55, 16.0), (2.0, 17.3), (3.2, 18.75), (66, 19.6)], full=False)
+    l = shell(p, low, "accent", -0.08, 0.5, (0.17, 0.12), sym=True, pad=0.3)
+    slot(l, fspot(80, 19.1, -0.2), 0.05, 0.2, sym=True)
+    hair(l, fline([(64, 19.7), (66, 18.3)], -0.2), sym=True)
+    return p
+
+
+def lame(i):
+    """The plates over the bellows: a red tabard in two lames in front, gunmetal vertebrae behind, each lying on the
+    one below and long enough to slide on it. 0 is the highest."""
+    def make(side):
+        p = Part(f"abdomen_lame{i}", (-2.6, -7.0, 11.4), (2.6, 5.8, 20.6), 0.034, {"spine2": 1})
+        if i != 1:
+            pts, lift = ([(0, 19.6), (1.25, 19.6), (1.32, 17.6), (1.24, 16.2), (1.0, 15.35, 1), (0, 15.1)], 0.12) if i == 0 else ([(0, 17.4), (0.95, 17.4), (1.1, 15.9), (1.3, 14.6), (1.42, 13.2), (1.5, 12.3, 1), (0, 12.1)], -0.12)
+            l = shell(p, front_(pts), "coat", lift, 0.46, (0.2, 0.14), pad=0.3)
+            z = [q[1] for q in pts]
+            hair(l, fline([(0, max(z)), (0, min(z))], lift), 0.028)
+            if i == 0:
+                slot(l, fspot(0.62, 15.95, lift), 0.05, 0.2, sym=True)
+        k = 2 - i
+        z, w, lift = (13.0, 15.05, 17.1)[k], (1.5, 1.35, 1.35)[k], -0.18 + 0.1 * k
+        root = [(0, z + 3.3), (0.6, z + 3.3), (0.75, z + 2.6)] if i else [(0, z + 2.3), (0.6, z + 2.3)]
+        q = rear_([*root, (w, z + 2.55, 1), (w + 0.4, z + 1.45), (w * 0.95, z + 0.6), (0.65, z + 0.3, 1), (0.45, z - 0.12), (0, z - 0.2)])
+        l = shell(p, q, "coat3", lift, 0.5, (0.18, 0.13), pad=0.3)
         l.press(rear(0).rect((0, z + 1.1), 0.26, 0.5, 0.12), 0.12, 0.05, paint="void")
         pin(p, l, rspot(w - 0.1, z + 1.55, lift), 0.13, sym=True)
-    return p
+        return p
+    return make
 
 
 def belt(side):
@@ -1013,7 +1032,7 @@ def suit():
     return dye_hands(c, F, "nylon", "rubber")
 
 
-PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "chest": chest, "back": back, "abdomen": abdomen, "belt": belt}
+PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "collar_neck_ram": rams, "chest": chest, "back": back, "abdomen": abdomen, **{f"abdomen_lame{i}": lame(i) for i in range(3)}, "abdomen_claw": claws, "belt": belt}
 GLOVES = gloves(B, F, "rubber", "steel", "metal", "rubber", trim="accent", fine=True)
 
 
@@ -1039,7 +1058,7 @@ def hand(side):
     return p
 
 
-YIELDS = {"Back": ("back_fin",), "Wings": ("back_fin",), "Head": ("collar_neck",)}
+YIELDS = {"Back": ("back_fin",), "Wings": ("back_fin",), "Head": ("collar_neck", "collar_neck_ram")}
 SIDED = {"back_fin": fin, "hanger": hanger, "pauldron": pauldron, "armband": armband, "elbow": elbow, "bracer": bracer, "thigh": thigh, "poleyn": poleyn, "knee": knee, "greave": greave, "calf": calf,
          "ankle": ankle, "gaiter": gaiter, "boot": sabaton(False), "toe": sabaton(True), **GLOVES, "hand": hand, "cuff": cuff}
 VIEWS = {

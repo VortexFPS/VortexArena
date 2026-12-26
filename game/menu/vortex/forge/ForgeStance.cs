@@ -336,6 +336,19 @@ internal sealed class ForgeStance
             var half = new Basis(Quaternion.Identity.Slerp((_turn[a].Transposed() * _turn[b]).GetRotationQuaternion(), .5f));
             Set(m, _turn[a] * half, _pose[b].Origin);
         }
+        for (int i = 0; i < _rest.Length; i++)
+        {
+            if (Formats.Forge.ForgeMesh.Strut(_skeleton.GetBoneName(i)) is not { } strut)
+                continue;
+            int low = Find(strut.Low), high = Find(strut.High);
+            if (low < 0 || high < 0)
+                continue;
+            Vector3 end = Facing * new Vector3(strut.End.X, strut.End.Z, -strut.End.Y), from = _rest[i].Origin;
+            Vector3 at = _pose[low].Origin + _turn[low] * (from - _rest[low].Origin),
+                to = _pose[high].Origin + _turn[high] * (end - _rest[high].Origin);
+            var swing = new Basis(new Quaternion((_turn[low] * (end - from)).Normalized(), (to - at).Normalized()));
+            Set(i, swing * _turn[low], at);
+        }
         for (int i = 0; i < _pose.Length; i++)
         {
             int up = _parent[i];

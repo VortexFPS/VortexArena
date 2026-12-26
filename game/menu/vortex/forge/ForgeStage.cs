@@ -135,13 +135,30 @@ internal sealed partial class ForgeStage : SubViewportContainer
     }
 
     // One figure in a small view can afford the best shadow filter and a large map; both are shared with the game.
-    public override void _EnterTree()
+    private bool _own;
+
+    private void Shadows(bool own)
     {
+        if (_own == own)
+            return;
+        _own = own;
+        if (!own)
+        {
+            ShadowSettings.Reapply();
+            return;
+        }
         RenderingServer.DirectionalSoftShadowFilterSetQuality(RenderingServer.ShadowQuality.SoftUltra);
         RenderingServer.DirectionalShadowAtlasSetSize(8192, true); // half of it for each lamp that throws one
     }
 
-    public override void _ExitTree() => ShadowSettings.Reapply();
+    // A test match hides the studio behind it and wants its own.
+    public override void _Notification(int what)
+    {
+        if (what == NotificationVisibilityChanged || what == NotificationEnterTree)
+            Shadows(IsVisibleInTree());
+        else if (what == NotificationExitTree)
+            Shadows(false);
+    }
 
     // Where the soles rest in the animations.
     private const float Floor = -24.6f;
@@ -303,6 +320,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
                 _who.ActiveWeaponId = i;
         if (_gun != null)
         {
+            _gun.Scale = Vector3.One * MenuState.Cvars.GetFloat("cl_player_weapon_scale");
             _player?.TagWeaponMarker?.AddChild(_gun);
             Relight(_gun);
         }

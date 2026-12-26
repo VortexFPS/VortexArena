@@ -27,21 +27,20 @@ CLIPS = {"idle": 6, "run": 10, "runbackwards": 6, "strafeleft": 5, "straferight"
 
 def moments(rig):
     """Skin matrices of the poses to try: the stance first, then moments of the clips."""
-    rows = np.array([line.split()[-15:] for line in STANCE.read_text().splitlines()], float)  # in the rig's order
+    lines = [line.rsplit(maxsplit=15) for line in STANCE.read_text().splitlines()]
+    rows = {name: np.array(row, float) for name, *row in lines}
     turn = np.array([[1, 0, 0], [0, 0, -1.0], [0, 1, 0]])  # the engine's axes to the rig's
     stance = np.tile(np.eye(4), (len(rig.names), 1, 1))
-    assert len(rows) in (len(rig.names), len(rig.names) - len(torso.MOUNTS))
-    assert np.abs(rows[:, :3] @ turn.T - rig.bind[:len(rows), :3, 3]).max() < 0.01
-    for i, m in enumerate(rows[:, 3:].reshape(-1, 3, 4)):
+    for i, name in enumerate(rig.names):
+        if name in torso.MOUNTS:
+            continue
+        row = rows[name.replace(".", "_")]  # as Godot spells it
+        m = row[3:].reshape(3, 4)
+        assert np.abs(turn @ row[:3] - rig.bind[i, :3, 3]).max() < 0.01
         stance[i, :3, :3], stance[i, :3, 3] = turn @ m[:, :3] @ turn.T, turn @ m[:, 3]
-    if len(rows) < len(stance):
-        # The studio stance carries each bridge on its parent, with no clip track.
-        fitted = torso.mounts(stance @ rig.bind, rig.bind, rig.index)
-        for i, mount in enumerate(fitted, len(rows)):
-            if rig.names[i] in torso.HINGES:
-                stance[i] = mount @ rig.inverse[i]
-            else:
-                stance[i] = stance[rig.parents[i]]
+    fitted = torso.mounts(stance @ rig.bind, rig.bind, rig.index)
+    for name, mount in zip(torso.MOUNTS, fitted):
+        stance[rig.index[name]] = mount @ rig.inverse[rig.index[name]]
     out = [stance]
     for name, first, count, _ in rig.groups:
         for k in range(CLIPS.get(name.lower(), 0)):

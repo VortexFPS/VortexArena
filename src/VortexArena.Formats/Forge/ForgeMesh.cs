@@ -109,6 +109,18 @@ public sealed class ForgeMesh
         "spine_upper" => ("spine3", .8f),
         "spine_middle" => ("spine3", .5f),
         "spine_low" => ("spine3", .2f),
+        "spine_base" => ("spine2", .5f),
+        _ => null,
+    };
+
+    /// <summary>Live counterparts of kit/torso.py struts: the plate a piston is held by, the one it points at, and the
+    /// point of that one in the bind pose.</summary>
+    public static (string Low, string High, System.Numerics.Vector3 End)? Strut(string name) => name switch
+    {
+        "strut_front_L" => ("spine_low", "spine_upper", new(2.02f, -5.155f, 18.25f)),
+        "strut_front_R" => ("spine_low", "spine_upper", new(-2.02f, -5.155f, 18.25f)),
+        "strut_back_L" => ("spine_low", "spine_upper", new(2.02f, 3.295f, 18.25f)),
+        "strut_back_R" => ("spine_low", "spine_upper", new(-2.02f, 3.295f, 18.25f)),
         _ => null,
     };
 

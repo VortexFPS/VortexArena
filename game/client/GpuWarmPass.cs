@@ -281,6 +281,17 @@ public partial class GpuWarmPass : Node
         AddSkinnedWarm("WarmSkinnedOpaque", skelMeshNoTan, skinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedAlpha", skelMeshNoTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
         AddSkinnedWarm("WarmSkinnedAlphaShadow", skelMeshNoTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
+        // Player Forge characters have shaders of their own: three kinds of cover.
+        bool forge = Loaders.ForgeSkinShader.Installed();
+        if (forge)
+            foreach (Shader shader in Loaders.PlayerSkinShader.ForgeShaders(clip: false))
+            {
+                var forgeMat = new ShaderMaterial { Shader = shader };
+                AddSkinnedWarm("WarmForge", skelMeshTan, forgeMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+                AddSkinnedWarm("WarmForgeNoShad", skelMeshTan, forgeMat, 0f, GeometryInstance3D.ShadowCastingSetting.Off);
+                AddSkinnedWarm("WarmForgeAlpha", skelMeshTan, forgeMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
+                AddSkinnedWarm("WarmForgeAlphaShadow", skelMeshTan, forgeMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
+            }
         AddSkinnedWarm("WarmSkinnedHairOpaque", skelMeshNoTan, skelHairMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedHairAlpha", skelMeshNoTan, skelHairMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedHairAlphaNoShad", skelMeshNoTan, skelHairMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
@@ -292,6 +303,9 @@ public partial class GpuWarmPass : Node
             AddSkinnedWarm("WarmWarpSkinnedTan", skelMeshTan, warpSkinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
             AddSkinnedWarm("WarmWarpSkinnedTanNoShad", skelMeshTan, warpSkinMat, 0f, GeometryInstance3D.ShadowCastingSetting.Off);
             AddSkinnedWarm("WarmWarpSkinnedTanAlpha", skelMeshTan, warpSkinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
+            if (forge)
+                foreach (Shader shader in Loaders.PlayerSkinShader.ForgeShaders(clip: true))
+                    AddSkinnedWarm("WarmWarpForge", skelMeshTan, new ShaderMaterial { Shader = shader }, 0f, GeometryInstance3D.ShadowCastingSetting.On);
             AddSkinnedWarm("WarmWarpSkinnedNoTan", skelMeshNoTan, warpSkinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         }
         list.Add(skel);

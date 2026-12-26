@@ -171,19 +171,12 @@ def cache_order(faces, count):
     return ordered
 
 
-def pieces_block(items, kit=None):
+def pieces_block(items):
     """Every piece: name, slot, vertices, three lists of triangles."""
     out = io.BytesIO()
     out.write(struct.pack("<I", len(items)))
     small = lambda a: np.clip(np.round(a * 32767), -32767, 32767).astype("<i2")
     for name, slot, v, n, t, uv, b, q, lods in items:
-        if kit == "zenith" and name in ("abdomen_plate", "abdomen_tail"):
-            # The long plates lift clear of the cloth on deep bends. Give just
-            # these two shells an inward face without disabling culling for the kit.
-            lods = [np.vstack((f, f[:, ::-1].astype(int) + len(v))) for f in lods]
-            v, uv, b, q = (np.vstack((x, x)) for x in (v, uv, b, q))
-            n = np.vstack((n, -n))
-            t = np.vstack((t, t * (1, 1, 1, -1)))
         assert len(v) < 65536 and len(name) < 32
         # Keep vertex numbers stable: the cover and grip tables reference suit vertices.
         out.write(struct.pack("<32sBI", name.encode(), slot, len(v)))
@@ -290,7 +283,7 @@ def armour(kit, name=None):
     if gear:
         return save(name or kit, {"MESH": pieces_block(items), **pictures(m)})
     hold = b"".join(struct.pack("<I", len(g)) + g.tobytes() for g in grip)
-    save(name or kit, {"MESH": pieces_block(items, kit), "HIDE": gzip.compress(cover.astype("<u2").tobytes(), 9, mtime=0),
+    save(name or kit, {"MESH": pieces_block(items), "HIDE": gzip.compress(cover.astype("<u2").tobytes(), 9, mtime=0),
                        "GRIP": gzip.compress(hold, 9, mtime=0),
                        **pictures(m), "OVER": grey(byte(shade, 0, 1), 88)})
 
@@ -555,7 +548,9 @@ def suit(kit, name=None):
 
     module = importlib.import_module(kit)
     rig, body = module.R, module.B
-    s, m = sewn(kit), np.load(OUT / kit / "suit_maps.npz")
+    s, maps, name = sewn(kit), OUT / kit / "suit_maps.npz", name or kit + "_suit"
+    # Without the bake's maps, which are large, the cloth keeps the pictures of its last packing.
+    images = pictures(np.load(maps)) if maps.exists() else {k: b for k, b in blocks_of(DATA / f"{name}.vfk").items() if k not in ("MESH", "POSE")}
     left = s["w"].astype(float)
     names = [str(a) for a in s["names"]]
     swap = across(names)
@@ -568,7 +563,7 @@ def suit(kit, name=None):
         p, n, t = rest(v.astype(float), n.astype(float), t.astype(float), b, q, body, rig)
         items.append((f"suit_{side}", 255, p, n, t, s["uv"], b, q, [s[f"f{i}"][:, ::k] for i in range(3)]))
     pose = (body.pose @ np.linalg.inv(rig.bind)).transpose(0, 2, 1).astype("<f4")  # row vectors, as System.Numerics has them
-    save(name or kit + "_suit", {"MESH": pieces_block(items), "POSE": pose.tobytes(), **pictures(m)})
+    save(name, {"MESH": pieces_block(items), "POSE": pose.tobytes(), **images})
 
 
 # ---- the list of outfits -----------------------------------------------------------------------------------

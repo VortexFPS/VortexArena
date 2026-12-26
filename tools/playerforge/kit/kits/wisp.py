@@ -375,7 +375,7 @@ def collar(side):
 
 
 def neck(side):
-    """Ribbed bellows with two pistons and a hose on each side, from the collar up into the hood."""
+    """Ribbed bellows with a hose on each side, from the collar up into the hood."""
     p = Part("collar_neck", (-3.2, -3.6, 26.8), (3.2, 4.2, 31.9), 0.034, ["run", (0, 1.0, 27.8), (0, 0, 1), 0.0, 3.2, {"spine4": 1}, {"head": 0.8, "neck": 0.2}])
     ax = lambda z: 0.55 + 0.02 * (z - 28)
     def egg(x, y, z):
@@ -384,16 +384,23 @@ def neck(side):
     for z in np.arange(27.5, 31.8, 0.46):
         l.press(Field(lambda x, y, w, z=z: cp.abs(w - z - 0.1 * (y - 0.5)) - 0.09), 0.16, 0.2)
     for s in (1, -1):
-        a, b = np.array((1.75 * s, -1.75, 27.4)), np.array((1.5 * s, -1.65, 31.2))
-        p.layer(capsule(a, a * 0.45 + b * 0.55, 0.36), "coat3", 0.0)
-        e = a * 0.18 + b * 0.82
-        p.layer(capsule(a, e, 0.2), "steel", 0.0)
-        p.layer(capsule(e, e + (-0.12 * s, 0.3, 0.05), 0.34), "metal", 0.03)
         h = tube(curve([(2.35 * s, 0.2, 27.2), (2.55 * s, 0.4, 28.6), (2.3 * s, 0.5, 30.2), (2.0 * s, 0.6, 31.6)], 8), 0.3)
         k = p.layer(h, "leather", 0.0)
         k.press(Field(lambda x, y, z: cp.abs((z / 0.24) % 1 - 0.5) * 0.24 - 0.045), 0.07, 0.05)
         b2 = Frame((1.42 * s, 2.12, 29.2), (0.5 * s, 1, 0))
         p.layer(box(b2, 0.45, 2.2, 0.25, 0.1), "metal", 0.04)
+    return p
+
+
+def rams(side):
+    """The two pistons beside the bellows of the neck."""
+    p = Part("collar_neck_ram", (-2.6, -2.6, 26.6), (2.6, -0.6, 31.6), 0.034, {"neck": 1})
+    for s in (1, -1):
+        a, b = np.array((1.75 * s, -1.75, 27.4)), np.array((1.5 * s, -1.65, 31.2))
+        p.layer(capsule(a, a * 0.45 + b * 0.55, 0.36), "coat3", 0.0)
+        e = a * 0.18 + b * 0.82
+        p.layer(capsule(a, e, 0.2), "steel", 0.0)
+        p.layer(capsule(e, e + (-0.12 * s, 0.3, 0.05), 0.34), "metal", 0.03)
     return p
 
 
@@ -474,47 +481,78 @@ def straps(side):
     return p
 
 
+# How far forward or back (y) the mechanics of the waist lie at a height, in front (k = -1) and behind; d is outwards.
+def waist(k, z, d=0.0):
+    return (np.interp(z, (14, 19), (-4.75, -4.85)) if k < 0 else np.interp(z, (13.5, 15, 17, 19.5), (2.75, 2.35, 2.75, 3.2))) + k * d
+
+
+def anchors(k, s):
+    """The two ends of a piston, torso.STRUTS: the eye it hangs in above and the one that holds it below."""
+    return np.array((2.02 * s, waist(k, 18.25, 0.32), 18.25)), np.array((2.05 * s, waist(k, 14.75, 0.32), 14.75))
+
+
 def abdomen(side):
-    """The waist: two pistons, a hose and a stack of blocks in front and behind, ribbed blocks at the sides."""
-    p = Part("abdomen", (-6.2, -6.2, 13.2), (6.2, 4.6, 20.4), 0.036, ["run", (0, 0, 19.4), (0, 0, -1), 0.0, 5.6, {"spine4": 0.35, "spine3": 0.65}, {"spine2": 0.75, "spine1": 0.25}])
-    T = F.torso
+    """The soft part of the waist: bellows in front and behind, and the hoses beside them."""
+    p = Part("abdomen", (-6.2, -6.2, 13.0), (6.2, 4.6, 20.4), 0.036, {"spine2": 1})
     for k in (-1, 1):
-        y = lambda z, d=0.0: (np.interp(z, (14, 19), (-4.75, -4.85)) if k < 0 else np.interp(z, (13.5, 15, 17, 19.5), (2.75, 2.35, 2.75, 3.2))) + k * d
-        see = front(-2) if k < 0 else rear(1)
-        A = (0, k, 0)
-        # Bellows behind it all. Short folds, because one long flat face would count as hidden: hose, piston and chest cover most of it.
+        # Short folds, because one long flat face would count as hidden: hose, piston and chest cover most of it.
         folds = [(z, -0.05 if i % 2 else 0.05) for i, z in enumerate(np.linspace(13.4, 19.8, 7 if k < 0 else 4))]
-        core = union(*[hull([(s * x, y(z, d + o), z) for s in (1, -1) for z, o in two for x, d in ((3.4, -0.5), (1.0, 0.0))]) for two in zip(folds, folds[1:])])
+        core = union(*[hull([(s * x, waist(k, z, d + o), z) for s in (1, -1) for z, o in two for x, d in ((3.4, -0.5), (1.0, 0.0))]) for two in zip(folds, folds[1:])])
         p.layer(core, "rubber", 0.04)
         for s in (1, -1):
-            u, w = np.array((2.02 * s, y(18.25, 0.32), 18.25)), np.array((2.05 * s, y(14.75, 0.32), 14.75))
-            p.layer(capsule(u, w, 0.29), "steel", 0.0)
-            l = p.layer(tube([w, w + (u - w) * 0.36], 0.43) | drum(Frame(w + (u - w) * 0.36, u - w), 0.5, -0.12, 0.06), "coat3", 0.03)
-            for q, r in ((u, 0.74), (w, 0.7)):
+            h = p.layer(tube(curve([(3.2 * s, waist(k, 19.6, -0.35), 19.8), (3.3 * s, waist(k, 18, 0.12), 18.2), (3.15 * s, waist(k, 16.4, 0.12), 16.4), (3.25 * s, waist(k, 14.8, 0.1), 14.8), (2.9 * s, waist(k, 13.4), 13.3)], 8), 0.3), "leather", 0.0)
+            h.press(Field(lambda x, y_, z: cp.abs((z / 0.25) % 1 - 0.5) * 0.25 - 0.05), 0.08, 0.05)
+    return p
+
+
+def ram(k):
+    """A piston, one stiff piece. It is held below and points at the eye above, through which its rod slides up behind the
+    chest: the ends come within half its length of each other and move half as far again apart."""
+    def make(side):
+        u, w = anchors(k, 1)
+        d = (u - w) / np.linalg.norm(u - w)
+        p = Part(f"abdomen_ram{int(k > 0)}", (1.2, min(u[1], w[1]) - 0.8, 14.0), (2.9, max(u[1], w[1]) + 0.8, 20.4), 0.034, {"spine2": 1})
+        p.layer(capsule(w, w + d * 4.9, 0.29), "steel", 0.0)
+        e = w + (u - w) * 0.36
+        p.layer(tube([w, e], 0.43) | drum(Frame(e, d), 0.5, -0.12, 0.06), "coat3", 0.03)
+        return p
+    return make
+
+
+def blocks(i):
+    """What is bolted to each level of the waist, 0 the highest: the eyes of the pistons, a stack of blocks down the middle
+    in front and behind, ribbed blocks at the sides."""
+    def make(side):
+        p = Part(f"abdomen_lame{i}", (-6.2, -6.2, 12.4), (6.2, 4.8, 20.0), 0.036, {"spine2": 1})
+        for k in (-1, 1):
+            see = front(-2) if k < 0 else rear(1)
+            A = (0, k, 0)
+            y = lambda z, d=0.0: waist(k, z, d)
+            for s in (1, -1) if i != 1 else ():
+                u, w = anchors(k, s)
+                q, r, reach = (u, 0.74, (w - u) * 0.24) if i == 0 else (w, 0.7, (w - u) * -0.1)
                 e = Frame(q, A)
-                body_ = capsule(q, q + (w - u) * (0.24 if q is u else -0.1), r, 0.44) & Field(lambda *c, e=e: cp.abs(e.local(*c)[2] - 0.05) - 0.4)
-                l = p.layer(body_, "coat3", 0.06)
+                l = p.layer(capsule(q, q + reach, r, 0.44) & Field(lambda *c, e=e: cp.abs(e.local(*c)[2] - 0.05) - 0.4), "coat3", 0.06)
                 l.press(plane(e, 2).disc((0, 0), r * 0.62).ring(0.04), 0.12)
                 p.bolt(l, l.on(q + np.array(A) * 4, -np.array(A)), 0.22, mat="metal")
-            h = p.layer(tube(curve([(3.2 * s, y(19.6, -0.35), 19.8), (3.3 * s, y(18, 0.12), 18.2), (3.15 * s, y(16.4, 0.12), 16.4), (3.25 * s, y(14.8, 0.1), 14.8), (2.9 * s, y(13.4, 0.0), 13.3)], 8), 0.3), "leather", 0.0)
-            h.press(Field(lambda x, y_, z: cp.abs((z / 0.25) % 1 - 0.5) * 0.25 - 0.05), 0.08, 0.05)
-        # middle stack
-        for z1, z0, w_, d, m in ((19.0, 16.95, 0.95, 0.5, "coat3"), (16.8, 15.3, 0.86, 0.62 if k > 0 else 0.46, "metal")):
-            l = p.layer(hull([(s * x, y_, z) for s in (1, -1) for x, y_, z in ((w_ - 0.2, y(z1, d), z1 - 0.3), (w_ - 0.2, y(z0, d), z0 + 0.35), (w_, y(z1, d - 0.35), z1), (w_, y(z0, d - 0.35), z0 + 0.1), (w_ - 0.15, y(z0, 0), z0), (w_, y(z1, -0.4), z1), (w_, y(z0, -0.4), z0))]), m, 0.04)
-            l.press(see.rect((0, (z0 + z1) / 2 + 0.05), w_ - 0.42, (z1 - z0) / 2 - 0.55, 0.06), 0.14, 0.05)
-        x = Frame((0, y(14.4, 0.22), 14.4), (1, 0, 0))
-        p.layer(drum(x, 0.46, -1.35, 1.35), "steel", 0.03)
-        for s in (1, -1):
-            p.layer(drum(Frame((0.98 * s, y(14.4, 0.22), 14.4), (1, 0, 0)), 0.55, -0.2, 0.2), "coat3", 0.03)
-        p.layer(box(Frame((0, y(14.0, 0.3), 14.0), A), 0.5, 0.35, 0.3, 0.06), "coat3", 0.03)
-    # side blocks
-    for t0, t1, g, m in ((11.45, 13.05, 0.55, "coat3"), (12.85, 14.55, 0.3, "leather"), (14.4, 16.4, 0.6, "coat3")):
-        an = [50, 64, 82, 98, 116, 132]
-        f = rows(T, [t0, t0 + 0.25, t1 - 0.25, t1], an, np.array([g - 0.22, g, g, g - 0.22]), 0.45, 0.9)
+            if i < 2:  # the lower block runs up behind the higher one
+                z1, z0, w_, d, m = ((19.0, 16.95, 0.95, 0.5, "coat3"), (17.7, 15.3, 0.86, 0.38, "metal"))[i]
+                l = p.layer(hull([(s * x, y_, z) for s in (1, -1) for x, y_, z in ((w_ - 0.2, y(z1, d), z1 - 0.3), (w_ - 0.2, y(z0, d), z0 + 0.35), (w_, y(z1, d - 0.35), z1), (w_, y(z0, d - 0.35), z0 + 0.1), (w_ - 0.15, y(z0, 0), z0), (w_, y(z1, -0.4), z1), (w_, y(z0, -0.4), z0))]), m, 0.04)
+                seen = min(z1, 16.8) if i else z1
+                l.press(see.rect((0, (z0 + seen) / 2 + 0.05), w_ - 0.42, (seen - z0) / 2 - 0.55, 0.06), 0.14, 0.05)
+            else:
+                p.layer(drum(Frame((0, y(14.4, 0.22), 14.4), (1, 0, 0)), 0.46, -1.35, 1.35), "steel", 0.03)
+                for s in (1, -1):
+                    p.layer(drum(Frame((0.98 * s, y(14.4, 0.22), 14.4), (1, 0, 0)), 0.55, -0.2, 0.2), "coat3", 0.03)
+                p.layer(box(Frame((0, y(14.0, 0.3), 14.0), A), 0.5, 0.35, 0.3, 0.06), "coat3", 0.03)
+        # side blocks; the one of leather lies lower and runs on behind both others
+        t0, t1, g, m = ((11.45, 13.05, 0.55, "coat3"), (12.3, 15.2, 0.3, "leather"), (14.4, 16.4, 0.6, "coat3"))[i]
+        f = rows(F.torso, [t0, t0 + 0.25, t1 - 0.25, t1], [50, 64, 82, 98, 116, 132], np.array([g - 0.22, g, g, g - 0.22]), 0.45, 0.9)
         l = p.layer(f.sym(), m, 0.05)
         for j in (1, 3, 4):
             l.press(f.cage.line([f"0,{j}", f"3,{j}"], 0.045).sym(), 0.12, 0.06)
-    return p
+        return p
+    return make
 
 
 # ---- arms --------------------------------------------------------------------------------------------------
@@ -1496,8 +1534,8 @@ def suit():
     return dye_hands(c, F, "leather", "rubber")
 
 
-PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "chest": chest, "back": back, "harness": harness, "straps": straps, "abdomen": abdomen, "belt": belt, "pelvis": pelvis, "hanger_rear": rear_pouch}
+PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "collar_neck_ram": rams, "chest": chest, "back": back, "harness": harness, "straps": straps, "abdomen": abdomen, **{f"abdomen_lame{i}": blocks(i) for i in range(3)}, "belt": belt, "pelvis": pelvis, "hanger_rear": rear_pouch}
 # A bare head brings its own neck.
-YIELDS = {"Head": ("collar_neck",)}
+YIELDS = {"Head": ("collar_neck", "collar_neck_ram")}
 
-SIDED = {"helmet_aerial": aerial, "pauldron": pauldron, "pauldron_hem": hem, "armband": armband, "elbow": elbow, "bracer": bracer, "hanger": hanger, "hanger_loops": loops, "thigh": thigh, "thigh_strap": girdle, "poleyn": poleyn, "knee": knee, "greave": greave, "calf": calf, "calf_strap": sling, "ankle": ankle, "gaiter": gaiter, "boot": trainer(False), "toe": trainer(True), **gloves(B, F, "leather", "coat3", "metal", "rubber", trim="coat2")}
+SIDED = {"helmet_aerial": aerial, "abdomen_ram0": ram(-1), "abdomen_ram1": ram(1), "pauldron": pauldron, "pauldron_hem": hem, "armband": armband, "elbow": elbow, "bracer": bracer, "hanger": hanger, "hanger_loops": loops, "thigh": thigh, "thigh_strap": girdle, "poleyn": poleyn, "knee": knee, "greave": greave, "calf": calf, "calf_strap": sling, "ankle": ankle, "gaiter": gaiter, "boot": trainer(False), "toe": trainer(True), **gloves(B, F, "leather", "coat3", "metal", "rubber", trim="coat2")}

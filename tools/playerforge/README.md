@@ -40,6 +40,7 @@ python tools/playerforge/kit/suit.py meridian 2048       # undersuit
 python tools/playerforge/kit/pack.py armour meridian meridian_m
 python tools/playerforge/kit/pack.py suit meridian meridian_m_suit
 python tools/playerforge/kit/refit.py meridian           # the same outfit on the other body
+python tools/playerforge/kit/lining.py meridian_m meridian_f   # close the backs that show in falls, a minute each
 python tools/playerforge/kit/pack.py kits <every kit>    # outfits, then heads, then gear, in the roster's order
 ```
 

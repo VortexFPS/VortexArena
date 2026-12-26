@@ -787,6 +787,13 @@ public sealed class ForgeCatalog
             foreach (string extra in ForgeKit.Extras)
                 if (d.Parts.TryGetValue(extra, out string? worn) && !Fits(d, extra, worn))
                     d.Parts.Remove(extra);
+        if (slot == "Body")
+            foreach (string print in new[] { "Badge", "Markings" })
+                if (d.Parts.TryGetValue(print, out string? worn) && !Fits(d, print, worn))
+                {
+                    d.Parts.Remove(print);
+                    d.Team.Remove(print);
+                }
         if (Signals.Contains(slot))
         {
             if (id == "")

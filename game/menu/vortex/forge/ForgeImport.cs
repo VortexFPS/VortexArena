@@ -156,6 +156,75 @@ internal sealed class ForgeImport(string path)
         return file;
     }
 
+    private static Image Picture(string file)
+    {
+        CheckPicture(File.ReadAllBytes(file));
+        return Image.LoadFromFile(file);
+    }
+
+    /// <summary>A small file can hold an enormous picture, so its size is read before any of it is unpacked.</summary>
+    private static void CheckPicture(ReadOnlySpan<byte> file)
+    {
+        var (width, height) = Measure(file);
+        if (width is < 1 or > 8192 || height is < 1 or > 8192)
+            throw new InvalidDataException("Use PNG, JPEG or WebP textures of at most 8192 x 8192.");
+    }
+
+    private static (int Width, int Height) Measure(ReadOnlySpan<byte> f)
+    {
+        if (f.Length >= 24 && f[..4].SequenceEqual((ReadOnlySpan<byte>)[0x89, (byte)'P', (byte)'N', (byte)'G']))
+            return (BinaryPrimitives.ReadInt32BigEndian(f[16..]), BinaryPrimitives.ReadInt32BigEndian(f[20..]));
+        if (f.Length >= 30 && f[..4].SequenceEqual("RIFF"u8) && f[8..12].SequenceEqual("WEBP"u8))
+            return f[15] switch
+            {
+                (byte)'X' => (1 + (f[24] | f[25] << 8 | f[26] << 16), 1 + (f[27] | f[28] << 8 | f[29] << 16)),
+                (byte)'L' => (1 + (f[21] | (f[22] & 63) << 8), 1 + (f[22] >> 6 | f[23] << 2 | (f[24] & 15) << 10)),
+                _ => ((f[26] | f[27] << 8) & 16383, (f[28] | f[29] << 8) & 16383),
+            };
+        if (f.Length < 4 || f[0] != 0xff || f[1] != 0xd8)
+            return default;
+        for (int at = 2; at + 9 <= f.Length && f[at] == 0xff; )
+        {
+            int mark = f[at + 1];
+            if (mark == 0xff) // padding
+                at++;
+            else if (mark is >= 0xc0 and <= 0xcf and not (0xc4 or 0xc8 or 0xcc))
+                return (f[at + 7] << 8 | f[at + 8], f[at + 5] << 8 | f[at + 6]);
+            else
+                at += 2 + (f[at + 2] << 8 | f[at + 3]);
+        }
+        return default;
+    }
+
+    /// <summary>The same for the pictures of a glTF file, wherever it keeps them.</summary>
+    private void CheckPictures(JsonElement file, ReadOnlySpan<byte> chunk)
+    {
+        if (!file.TryGetProperty("images", out var images))
+            return;
+        foreach (var image in images.EnumerateArray())
+            if (image.TryGetProperty("uri", out var uri) && uri.GetString() is string at)
+                CheckPicture(
+                    at.StartsWith("data:", StringComparison.Ordinal)
+                        ? Convert.FromBase64String(at[(at.IndexOf(',') + 1)..])
+                        : File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(path)!, at))
+                );
+            else
+            {
+                var view = file.GetProperty("bufferViews")[image.GetProperty("bufferView").GetInt32()];
+                ReadOnlySpan<byte> all = chunk;
+                if (
+                    file.GetProperty("buffers")[view.GetProperty("buffer").GetInt32()]
+                        .TryGetProperty("uri", out var source)
+                    && source.GetString() is string from
+                )
+                    all = from.StartsWith("data:", StringComparison.Ordinal)
+                        ? Convert.FromBase64String(from[(from.IndexOf(',') + 1)..])
+                        : File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(path)!, from));
+                int start = view.TryGetProperty("byteOffset", out var offset) ? offset.GetInt32() : 0;
+                CheckPicture(all.Slice(start, view.GetProperty("byteLength").GetInt32()));
+            }
+    }
+
     private void Surface(Vec[] points, Uv[] uv, int[] indices, Image? image, Color color)
     {
         using var source = image;
@@ -244,7 +313,7 @@ internal sealed class ForgeImport(string path)
         foreach (var s in ObjReader.Read(bytes).Surfaces)
         {
             var image = textures.TryGetValue(s.Name, out var file)
-                ? Image.LoadFromFile(Sibling(file, ".png", ".jpg", ".jpeg", ".webp"))
+                ? Picture(Sibling(file, ".png", ".jpg", ".jpeg", ".webp"))
                 : null;
             Surface(
                 s.FrameVertices[0].Select(v => v.Position).ToArray(),
@@ -362,6 +431,11 @@ internal sealed class ForgeImport(string path)
                             name,
                             field == "buffers" ? [".bin"] : [".jpg", ".jpeg", ".png", ".webp"]
                         );
+        // The binary part of a GLB follows its text, after a header of eight bytes.
+        CheckPictures(
+            document.RootElement,
+            binary && bytes.Length > 28 + json.Length ? bytes.AsSpan(28 + json.Length) : []
+        );
         using var gltf = new GltfDocument();
         using var state = new GltfState();
         if (gltf.AppendFromBuffer(bytes, path, state) != Error.Ok)

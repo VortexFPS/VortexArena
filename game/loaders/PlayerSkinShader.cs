@@ -939,6 +939,13 @@ void light() {
     private static Shader Forge(bool unshaded, ForgeSkinShader.Cover cover, bool clip = false) =>
         ForgeSkinShader.Get(unshaded, clip, cover, code => TrackLocked(new Shader { Code = code }), InjectWarpClip);
 
+    /// <summary>The unshaded in-game shaders of Player Forge characters, to compile while a map loads.</summary>
+    internal static Shader[] ForgeShaders(bool clip)
+    {
+        lock (_sharedGate)
+            return Array.ConvertAll(Enum.GetValues<ForgeSkinShader.Cover>(), cover => Forge(unshaded: true, cover, clip));
+    }
+
     private static string InjectWarpClip(string code) => code
         .Replace("void vertex() {",
             "instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);\nvarying float warp_distance;\nvoid vertex() {")

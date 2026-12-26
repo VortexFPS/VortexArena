@@ -57,6 +57,7 @@ VIEWS = {
     "body": dict(angles=(0, 90, 180), center=(0, 0, 5.7), height=70, width=50, px=1000),
     "hero": dict(angles=((35, 5), (-35, 5), (145, 5)), center=(0, 0, 5.7), height=70, width=50, px=1000),
     "torso": dict(angles=(0, (40, 5), 90, 180), center=(0, 0, 20.5), height=22, width=24, px=700),
+    "waist": dict(angles=(0, (50, 10), (130, 10), 180), center=(0, 0, 16.5), height=13, width=13, px=700),
     "head": dict(angles=(0, (40, 5), 90, 180), center=(0, -0.3, 34), height=12, width=12, px=700),
     "arm": dict(angles=(0, 90, 180, -90), center=(14, 0, 17), height=26, width=18, px=800),
     "leg": dict(angles=(0, 90, 180, -90), center=(6.2, 0, -9), height=40, width=18, px=1000),

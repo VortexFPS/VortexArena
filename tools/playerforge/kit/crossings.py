@@ -33,7 +33,7 @@ CLIPS = {
 }  # fmt: skip
 
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True, fastmath=True, nogil=True)
 def draw(p, tri, part, depth, seen, back):
     """Nearest surface for every pixel: its depth, its part, and whether its back is what one sees. The figure is looked at along +y."""
     depth[:] = 1e9
@@ -140,7 +140,16 @@ def load(name):
     return np.concatenate(v), np.concatenate(b), np.concatenate(q), np.concatenate(f), np.concatenate(part), names
 
 
-def sweep(name, rig, clips=CLIPS):
+def moments(rig, clips=CLIPS):
+    """Everything that a match shows: what the shot list calls it, the frame, and the skin matrices."""
+    for clip, first, number, _ in rig.groups:
+        if clip in clips:
+            step, title = clips[clip]
+            for k in range(0, number, step):
+                yield title, k, rig.skin(first + k)
+
+
+def sweep(name, rig, shown=None):
     v, b, q, f, part, names = load(name)
     eyes = [eye(*s) for s in SIDES]
     depth, seen, back = np.empty((HIGH, WIDE)), np.empty((HIGH, WIDE), int), np.empty((HIGH, WIDE), bool)
@@ -161,25 +170,21 @@ def sweep(name, rig, clips=CLIPS):
     rest, _ = look(np.tile(np.eye(4), (len(rig.names), 1, 1)))
     calm = np.max([line for line, _ in rest], 0)
     worst, often, frames = {}, {}, 0
-    for clip, first, number, _ in rig.groups:
-        if clip not in clips:
-            continue
-        step, title = clips[clip]
-        for k in range(0, number, step):
-            frames += 1
-            views, mid = look(rig.skin(first + k))
-            found = set()
-            for (yaw, _), (line, place) in zip(SIDES, views):
-                more = line - calm
-                for i, j in np.argwhere(more > 6):
-                    size = more[i, j] * (PIXEL**2 if i == j else PIXEL)
-                    if size < (0.35 if i == j else 0.7):
-                        continue
-                    found.add((i, j))
-                    if size > worst.get((i, j), (0,))[0]:
-                        worst[i, j] = size, title, k, yaw, place[i, j]
-            for x in found:
-                often[x] = often.get(x, 0) + 1
+    for title, k, M in shown or moments(rig):
+        frames += 1
+        views, mid = look(M)
+        found = set()
+        for (yaw, _), (line, place) in zip(SIDES, views):
+            more = line - calm
+            for i, j in np.argwhere(more > 6):
+                size = more[i, j] * (PIXEL**2 if i == j else PIXEL)
+                if size < (0.35 if i == j else 0.7):
+                    continue
+                found.add((i, j))
+                if size > worst.get((i, j), (0,))[0]:
+                    worst[i, j] = size, title, k, yaw, place[i, j]
+        for x in found:
+            often[x] = often.get(x, 0) + 1
     rows = []
     for (i, j), (size, title, k, yaw, at) in worst.items():
         share = often[i, j] / frames

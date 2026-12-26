@@ -210,6 +210,7 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
             if (!all && (coat == _plates.Coat || coat == _cloth.Coat || coat == _gear.Coat))
                 continue;
             coat.Material!.Dispose();
+            coat.Material = null;
             _shown.RemoveAt(i);
         }
     }

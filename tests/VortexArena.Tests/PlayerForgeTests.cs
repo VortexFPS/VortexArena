@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Common.Math;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
@@ -172,34 +173,50 @@ public class PlayerForgeTests
         using var files = Files();
         var rig = new ForgeMesh(files).Rig;
         byte[] Open(string name) => files.ReadBytes($"forge/{name}.vfk");
-        var mounts = new HashSet<int>();
-        foreach (string id in new[] { "meridian_m", "meridian_f", "ranger_m", "ranger_f", "relay_m", "zenith_m", "vesper_f", "vesper_m" })
+        int Bone(string name) => Array.FindIndex(rig.Joints, j => j.Name == name);
+        // Every plate over the waist hangs on one joint, and each on the one that its place between hips and chest asks for.
+        var plates = new Dictionary<string, string[]>
         {
-            var kit = ForgeKit.Read(Open(id), rig.Joints.Length, Open);
-            var plates = kit.Pieces.Where(p => p.Name.StartsWith("abdomen") &&
-                !p.Name.StartsWith("abdomen_rib1") && p.Name != "abdomen_placket").ToArray();
-            Assert.NotEmpty(plates);
-            foreach (var plate in plates)
+            ["meridian"] = ["abdomen_0", "abdomen_1", "abdomen_2", "abdomen_3"],
+            ["ranger"] = ["abdomen_plate"],
+            ["relay"] = ["abdomen_0", "abdomen_1", "abdomen_2"],
+            ["zenith"] = ["abdomen_plate", "abdomen_tail", "abdomen_lame0", "abdomen_lame1", "abdomen_lame2", "abdomen_foot", "abdomen_rib0", "abdomen_tie"],
+            ["vesper"] = ["abdomen_lame0", "abdomen_lame1", "abdomen_spear", "abdomen_bone"],
+            ["cipher"] = ["abdomen_lame0", "abdomen_lame1", "abdomen_lame2", "abdomen_claw"],
+            ["wisp"] = ["abdomen_lame0", "abdomen_lame1", "abdomen_lame2", "abdomen_ram0_L", "abdomen_ram0_R", "abdomen_ram1_L", "abdomen_ram1_R"],
+        };
+        var mounts = new HashSet<int>();
+        int cores = 0;
+        foreach (var (outfit, names) in plates)
+        {
+            string[] bodies = [.. new[] { outfit + "_m", outfit + "_f" }.Where(id => files.Exists($"forge/{id}.vfk"))];
+            Assert.NotEmpty(bodies);
+            foreach (string id in bodies)
             {
-                var part = plate.Part;
-                bool blade = id.StartsWith("vesper");
-                int bone = blade ? Array.FindIndex(rig.Joints, j => j.Name == "spine_blade") : part.Bones[0];
-                if (plate.Name == "abdomen_rib0")
-                    Assert.Equal("spine4", rig.Joints[bone].Name);
-                else
-                    Assert.StartsWith("spine_", rig.Joints[bone].Name);
-                mounts.Add(bone + 1);
-                int locked = 0;
-                for (int i = 0; i < part.Points.Length; i++)
-                    if (part.Bones[4 * i] == bone && part.Weights[4 * i] == 255)
-                        locked++;
-                if (blade)
-                    Assert.InRange(locked, 100, part.Points.Length - 100); // keep the flexible flanks
-                else
-                    Assert.Equal(part.Points.Length, locked);
+                var pieces = ForgeKit.Read(Open(id), rig.Joints.Length, Open).Pieces;
+                foreach (string name in names)
+                {
+                    var part = Assert.Single(pieces, p => p.Name == name).Part;
+                    int bone = part.Bones[0];
+                    Assert.Matches("^(spine|strut)", rig.Joints[bone].Name);
+                    mounts.Add(bone + 1);
+                    for (int i = 0; i < part.Points.Length; i++)
+                        Assert.True(part.Bones[4 * i] == bone && part.Weights[4 * i] == 255, $"{id}: {name} bends");
+                }
+                // What is left of the middle is rubber and leather, which bends all the way from the hips to the chest.
+                foreach (var soft in pieces.Where(p => p.Name == "abdomen"))
+                {
+                    cores++;
+                    Assert.True(soft.Part.Bones.Where((_, i) => soft.Part.Weights[i] > 0).Distinct().Count() > 4, id);
+                }
             }
         }
-        Assert.Equal(9, mounts.Count); // eight mounts and the rib fixed directly to the breastplate
+        Assert.True(cores > 0);
+        foreach (string name in new[] { "spine_high", "spine_chest", "spine_upper", "spine_middle", "spine_low", "spine_base", "strut_front_L", "strut_front_R", "strut_back_L", "strut_back_R" })
+        {
+            Assert.True(Bone(name) >= 0, name);
+            mounts.Add(Bone(name) + 1);
+        }
         var model = new IqmSkeletalModel(rig);
         var mgr = new SkeletonManager();
         var info = ModelInfoParser.Parse(files.ReadText(ForgeMesh.Donor + "_0.txt"));
@@ -229,6 +246,37 @@ public class PlayerForgeTests
     }
 
     [Fact]
+    public void TheGamePlacesMountsWhereTheClipsHaveThem()
+    {
+        // Clips carry the mounts as kit/torso.py worked them out. In poses made in code PlayerMounts does it, from the
+        // same table; if one of the two changes alone, plates jump when a character starts to fall.
+        using var files = Files();
+        var rig = new ForgeMesh(files).Rig;
+        var model = new IqmSkeletalModel(rig);
+        var mounts = PlayerMounts.Of(model);
+        Assert.Equal(4, mounts.Struts.Length);
+        Assert.True(mounts.Hinges.Length >= 6);
+        var bones = mounts.Hinges.Select(m => m.Bone).Concat(mounts.Struts.Select(s => s.Bone)).ToArray();
+        var pose = new BoneMatrix[model.BoneCount];
+        for (int f = 0; f < rig.Frames.Length; f += 3)
+        {
+            for (int b = 0; b < pose.Length; b++)
+            {
+                var local = model.FrameRelative(f, b);
+                pose[b] = model.BoneParent(b) < 0 ? local : BoneMatrix.Concat(pose[model.BoneParent(b)], local);
+            }
+            var baked = pose.ToArray();
+            mounts.Follow(pose);
+            foreach (int b in bones)
+            {
+                string where = $"frame {f}, {model.BoneName(b)}";
+                Assert.True((pose[b].Origin - baked[b].Origin).Length() < .05f, where);
+                Assert.True(Vector3.Dot(pose[b].Up, baked[b].Up) > .999f && Vector3.Dot(pose[b].Fwd, baked[b].Fwd) > .999f, where);
+            }
+        }
+    }
+
+    [Fact]
     public void RefittedOutfitsKeepTheLayoutOfThePicturesTheyBorrow()
     {
         // An outfit made for the other body has no pictures of its own (kit/refit.py). When the first one is baked
@@ -249,7 +297,18 @@ public class PlayerForgeTests
         }
 
         Dictionary<string, System.Numerics.Vector2[]> Layout(string name) =>
-            ForgeKit.Read(Open(name), joints, Open).Pieces.ToDictionary(p => p.Name, p => p.Part.Uv);
+            ForgeKit.Read(Open(name), joints, Open).Pieces.ToDictionary(p => p.Name, p => p.Part.Uv[..Outer(p.Part)]);
+        // Each body has its own lining (kit/lining.py): vertices at the end that repeat earlier ones facing the other way.
+        static int Outer(ForgePart part)
+        {
+            var first = new Dictionary<(Vector3, System.Numerics.Vector2, Vector3), int>();
+            for (int i = 0; i < part.Points.Length; i++)
+                first.TryAdd((part.Points[i], part.Uv[i], Vector3.Zero - part.Normals[i]), i);
+            int n = part.Points.Length;
+            while (n > 0 && first.TryGetValue((part.Points[n - 1], part.Uv[n - 1], part.Normals[n - 1]), out int twin) && twin < n - 1)
+                n--;
+            return n;
+        }
         byte[] Open(string name) => files.ReadBytes($"forge/{name}.vfk");
     }
 
@@ -313,6 +372,8 @@ public class PlayerForgeTests
         var forge = new ForgeMesh(files);
         var gear = catalog.Kits.Where(k => k.Value.Class == ForgeCatalog.Gear).ToArray();
         Assert.NotEmpty(gear);
+        foreach (var (id, info) in gear)
+            Assert.Contains(catalog.Presets.Values, d => !d.Human && catalog.Fits(d, info.Slot, id));
         foreach (var (id, info) in gear)
         foreach (var preset in catalog.Presets.Values.Where(d => !d.Human && catalog.Fits(d, info.Slot, id)))
         {
@@ -467,6 +528,34 @@ public class PlayerForgeTests
     }
 
     [Fact]
+    public void AnotherBodyLeavesNothingInTheRecipeThatItCannotWear()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        foreach (var preset in catalog.Presets.Values)
+        foreach (string body in catalog.Items["Body"].Select(i => i[0]))
+        foreach (string print in catalog.Items["Badge"].Select(i => i[0]))
+        {
+            var d = preset.Copy();
+            if (catalog.Fits(d, "Badge", print))
+                catalog.Select(d, "Badge", print);
+            catalog.Select(d, "Body", body);
+            Assert.Equal(body, catalog.Decode(d.Encode()).Pick("Body"));
+        }
+    }
+
+    [Fact]
+    public void PartsThatShareTexelsAlwaysPlaceThemTheSameWay()
+    {
+        // The left and the right part of a tile lie on one another; the later of the two says where a texel is.
+        static ForgePart Flat(float x) =>
+            new([new(x, 0, 0), new(x, 1, 0), new(x, 0, 1)], [new(0, 0), new(1, 0), new(0, 1)], new byte[12], new byte[12], [0, 1, 2]);
+        var tile = Enumerable.Range(1, 40).Select(i => Flat(i)).ToArray();
+        for (int i = 0; i < 20; i++)
+            Assert.Equal([40f], ForgeLook.Places(64, [tile]).Select(p => p.X).Where(x => x != 0).Distinct());
+    }
+
+    [Fact]
     public void RecipeCannotNameAFileOrInjectAModelDirective()
     {
         using var files = Files();
@@ -613,6 +702,15 @@ public class PlayerForgeTests
         Assert.Equal(new byte[] { 191, 64, 0, 0, 255, 0, 0, 0 }, part.Weights);
         Assert.InRange(part.Points[0].X, 22, 32);
         Assert.InRange(part.Points[1].X, -32, -22);
+        // Other tools put the side at the end: "lowerleg_l" is not a "leg" that starts with an l.
+        for (int i = 0; i < joints.Length; i++)
+            foreach (string side in new[] { "left", "right" })
+                if (joints[i].Name.StartsWith(side))
+                    joints[i] = joints[i] with { Name = $"{joints[i].Name[side.Length..].ToLowerInvariant()}_{side[0]}" };
+        var again = part with { Points = [joints[10].Position, joints[13].Position], Bones = new byte[8], Weights = new byte[8] };
+        Assert.True(skin.TryBind(again, rig));
+        Assert.Equal(part.Bones, again.Bones);
+        Assert.Equal(part.Points, again.Points);
         var before = part.Points.ToArray();
         joints[4] = joints[4] with { Name = "unknown" };
         Assert.False(skin.TryBind(part, rig));

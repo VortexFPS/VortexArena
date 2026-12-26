@@ -182,7 +182,7 @@ def run(kit, name=None):
         ids, q = pack.skinned(dense, rig.names)
         P, N, T = pack.rest(v2, n, t, ids, q, b, rig)
         items.append((k, order.index(group(base)), P, N, T, uv, ids, q, [z[f"{k}.f{i}"] for i in range(3)]))
-    pack.save(name, {"BASE": was.encode(), "MESH": pack.pieces_block(items, kit)})
+    pack.save(name, {"BASE": was.encode(), "MESH": pack.pieces_block(items)})
     print("clearance lost (2 % of a plate loses more):", ", ".join(f"{k} {x:.2f}" for k, x in worst.items() if x > 0.08))
 
 

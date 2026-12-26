@@ -29,30 +29,25 @@ public record ForgeBinding(ForgeJoint[] Joints, int[] Indices, float[] Weights)
             return "spine4";
         if (key is "chead" or "cneck")
             return key[1..];
-        string side;
         if (key.StartsWith("left"))
+            return Limb(key[4..], "_L");
+        if (key.StartsWith("right"))
+            return Limb(key[5..], "_R");
+        // "lowerarm_l" starts with an l as well, so the end goes first; what is left has to be a limb.
+        foreach (bool last in new[] { true, false })
         {
-            side = "_L";
-            key = key[4..];
+            char side = key.Length < 2 ? ' ' : last ? key[^1] : key[0];
+            string limb = side is 'l' or 'r'
+                ? Limb(last ? key[..^1] : key[1..], side == 'l' ? "_L" : "_R")
+                : "";
+            if (limb != "")
+                return limb;
         }
-        else if (key.StartsWith("right"))
-        {
-            side = "_R";
-            key = key[5..];
-        }
-        else if (key.StartsWith('l') || key.StartsWith('r'))
-        {
-            side = key[0] == 'l' ? "_L" : "_R";
-            key = key[1..];
-        }
-        else if (key.EndsWith('l') || key.EndsWith('r'))
-        {
-            side = key[^1] == 'l' ? "_L" : "_R";
-            key = key[..^1];
-        }
-        else
-            return "";
-        return key switch
+        return "";
+    }
+
+    private static string Limb(string key, string side) =>
+        key switch
         {
             "shoulder" or "clavicle" => "shoulder" + side,
             "arm" or "upperarm" => "upperarm" + side,
@@ -64,7 +59,6 @@ public record ForgeBinding(ForgeJoint[] Joints, int[] Indices, float[] Weights)
             "toe" or "toes" or "toebase" => "toe" + side,
             _ => "",
         };
-    }
 
     public bool TryBind(ForgePart part, IqmData rig)
     {

@@ -162,19 +162,30 @@ A single weight of 255 keeps a plate rigid. Even constant shares of two joints c
 two joints twist. Use `torso.py` to assign a piece its mount by kit and piece name. Both `pack.py` and `refit.py`
 apply this rule after fitting, so the studio and each exported level of detail use the same bindings.
 
-- A short plate uses a hinge. `HINGES` gives the two adjacent spine joints and the fraction of their relative
-  turn. Keep `ForgeMesh.PlateHinge` in sync for the studio stance and live aim and lean.
-- A long plate uses pairs of attachment points. `BRIDGES` fits one rigid transform to them for each animation
-  frame. The front plate tips under the belt on compression. Zenith's two long shells have inward faces for
-  views through the gap when they lift. Their extra triangles share the existing material.
-- Keep bellows, webbing and garment panels flexible. Where a raised plate shares a mesh with the flexible
-  backing, as on Vesper, keep the central metal on a single mount and fade its influence across the backing.
-  Do not split the weights at a texture seam.
+- A plate rides a mount: a joint of its own that the rig places between two bones. `HINGES` gives two adjacent
+  spine joints and the fraction of their relative turn. Keep `ForgeMesh.PlateHinge` in sync, for the studio stance
+  and for live aim, lean and falls.
+- No plate reaches from the belt to the chest: the trunk shortens there by several units in a crouch or a fall, and a
+  single long shell must then cut into one of them. Build a stack of short lames instead, each on its own hinge and
+  each lying a little higher than the one it slides under. Give neighbours at least 1.5
+  units of overlap in the rest pose; look at a deep crouch and a full stretch.
+- A piston has two ends. `STRUTS` gives a point on the lower mount, where the piston is held, and one on the upper,
+  which it always points at and slides through. The block at the upper end hides the rod's tip, so leave it room to
+  travel. Keep `ForgeMesh.Strut` in sync.
+- `PLATES` names the mount of every rigid piece of a kit. A piece is rigid as a whole: when a plate and the bellows
+  behind it share a mesh, make them two pieces. `FLEXIBLE` lists the bellows, webbing
+  and hoses that bend: they go smoothly from the hips to the chest along `LADDER`.
 
 Run `pack.py rig` after changing mount transforms. Adding joints also changes the pose tables in the suit files
 and `human.pose`. Repack those and the affected armour and refits together. Preserve joint order for cached suits.
 The packer reorders triangles independently at each detail level for vertex reuse. Vertex numbers must stay
 fixed because the cloth masks and grip tables use them.
+
+## Line what shows its back
+
+`lining.py <kit>_m` is the last step after `pack.py armour` and after `refit.py`. The oven drops the inner wall of a plate
+where no clip shows it, but a body that falls folds further. The tool draws the packed outfit in falls and live poses
+(`falls.npz`) and gives a second face to the few hundred triangles whose back came into view, at every level of detail.
 
 ## Check it in motion
 
@@ -182,8 +193,9 @@ fixed because the cloth masks and grip tables use them.
 two parts run into each other (`cross`, in units of length) and where one sees the inside of a surface (`inside`, in square
 units), with the share of the frames. Most `cross` lines are harmless: a flexible part that slides under a plate, or a thigh
 that rests on a calf in a crouch. Act on `inside` lines of 1 or more, and on `cross` lines between two rigid plates of more
-than 3 units in more than half of the frames. Look at the moment before you change a shape. The clips move the arms and the
-legs as they are stored; a match adds the weapon hold and runs the legs from a clip of their own, so a picture from
+than 3 units in more than half of the frames. Look at the moment before you change a shape. `sweep` also takes poses of
+your own, for moments that no clip holds, such as falls. The clips move the arms and
+the legs as they are stored; a match adds the weapon hold and runs the legs from a clip of their own, so a picture from
 `ForgeShoot.cs` can show the limb somewhere else than the line says.
 
 ## Take the shapes from the sheet

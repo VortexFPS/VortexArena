@@ -416,14 +416,17 @@ public static class ForgeLook
     private static byte Show(float c) => Display[(int)(MathF.Sqrt(Math.Clamp(c, 0, 1)) * 4096)];
 
     /// <summary>Where on the resting body each texel lies. Texels outside every island hold the nearest one.</summary>
-    public static Vector3[] Places(int size, IEnumerable<ForgePart> parts, bool[]? covered = null)
+    /// <param name="tiles">The parts by their tile of the picture. Left and right parts share texels, so those of one
+    /// tile take turns: the last one says where a texel lies, every time.</param>
+    public static Vector3[] Places(int size, IEnumerable<IEnumerable<ForgePart>> tiles, bool[]? covered = null)
     {
         var places = new Vector3[size * size];
         var known = covered ?? new bool[size * size];
         Parallel.ForEach(
-            parts,
-            p =>
+            tiles,
+            tile =>
             {
+                foreach (var p in tile)
                 for (int f = 0; f < p.Faces.Length; f += 3)
                 {
                     int i = p.Faces[f],
@@ -539,7 +542,7 @@ public static class ForgeLook
             maps,
             Places(
                 size,
-                outfit.Kits.SelectMany(
+                outfit.Kits.Select(
                     (kit, slot) => kit?.Pieces.Where(p => p.Slot == slot).Select(p => Standing(p.Part)) ?? []
                 ),
                 maps.Covered = new bool[size * size]
@@ -589,7 +592,7 @@ public static class ForgeLook
             );
         }
         // Both halves of the body share the texture; the left one says where each texel lies.
-        return (maps, Places(size, [Standing(outfit.Suit.Pieces[0].Part)]));
+        return (maps, Places(size, [[Standing(outfit.Suit.Pieces[0].Part)]]));
     }
 
     // What one material looks like at one texel, in linear light.

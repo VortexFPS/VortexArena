@@ -1565,12 +1565,18 @@ public sealed partial class BotBrain
     /// weapons are owned (the caller then falls back to any owned weapon).
     /// </summary>
     private static readonly Dictionary<string, (string Raw, Weapon[] Weapons)> _priorityListCache = new(StringComparer.Ordinal);
+    private static int _priorityListGeneration = -1;
     private static string? _cachedDistRaw;
     private static float _cachedDistClose, _cachedDistFar;
     private static bool _cachedDistValid;
 
     private Weapon? PickFromPriority(string cvarName, bool combo = false)
     {
+        if (_priorityListGeneration != GameRegistries.ResetGeneration)
+        {
+            _priorityListCache.Clear();
+            _priorityListGeneration = GameRegistries.ResetGeneration;
+        }
         string list = Api.Cvars.GetString(cvarName);
         if (string.IsNullOrWhiteSpace(list)) return null;
         if (!_priorityListCache.TryGetValue(cvarName, out var cached) || !string.Equals(cached.Raw, list, StringComparison.Ordinal))

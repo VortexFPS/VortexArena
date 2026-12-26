@@ -108,9 +108,16 @@ public class BotLiveLoopTests
     {
         var world = new GameWorld(FlatFloor(), SpawnDicts(
             new(-1940, -1120, 32), new(-1350, -1120, 32), new(-1680, -900, 32)));
-        world.Boot("dm");
+        SpawnSystem.Reseed(0x5EED);
+        world.Boot("dm", applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("bot_neural_bake", "0");
+        });
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "2");
+        Cvars.Set("bot_nofire", "0");
+        Cvars.Set("_independent_players", "0");
         var observer = new CombatTrace(world);
         Api.Services = observer;
         try
@@ -469,22 +476,31 @@ public class BotLiveLoopTests
     {
         var world = new GameWorld(FlatFloor(), SpawnDicts(
             new Vector3(-256f, 0f, 32f), new Vector3(256f, 0f, 32f), new Vector3(0f, 320f, 32f)));
-        // Pin classic HavocBot steering here (same as CombatMoveMagnitudes): this test covers the T39
-        // HavocBot live-loop wiring, not the neural locomotor (which defaults on via bot_neural=1).
-        world.Boot("dm", applyStartupOverrides: cv => cv.Set("bot_neural", "0"));
+        // Pin classic HavocBot steering and deterministic RNG here (same as CombatMoveMagnitudes): this test
+        // covers the T39 HavocBot live-loop wiring, not the neural locomotor (which defaults on via
+        // bot_neural=1), so neither earlier tests' SpawnSystem RNG draws nor an async navfield bake can race it.
+        SpawnSystem.Reseed(0x5EED);
+        world.Boot("dm", applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("bot_neural_bake", "0");
+        });
+        world.Bots.SetBotSeed(1);
         // QC: with zero real clients bots only stay when bot_join_empty is set (bot.qc:644).
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "2");
         Cvars.Set("skill", "8");
-        Cvars.Set("bot_nofire", "0");
-        Cvars.Set("_independent_players", "0");
         // Stated rather than inherited. Cvars is global and this assembly runs with
         // DisableTestParallelization, so an earlier test's leftovers are this test's starting state — and
         // xunit does not promise an order. A leaked `bot_wander_enable 0` (BotUnstuckTests, since fixed to
         // restore it) disabled the unstuck mechanism here and wedged a bot that found no goal, which read as
-        // a flaky "bot N did not move". Pinning what this scenario DEPENDS on is what makes it order-proof;
-        // the other test's restore is the fix, this is the belt.
+        // a flaky "bot N did not move". Pinning every combat/navigation cvar this scenario DEPENDS on is what
+        // makes it order-proof; the other test's restore is the fix, this is the belt.
         Cvars.Set("bot_wander_enable", "1");
+        Cvars.Set("bot_nofire", "0");
+        Cvars.Set("_independent_players", "0");
+        Cvars.Set("bot_ai_aimskill_firetolerance", "1");
+        Cvars.Set("g_spawnshieldtime", "1");
 
         // (c) the time<2.5 sentinel: nothing fills early (QC bot.qc:712-716).
         RunTo(world, 2.0f);
@@ -546,6 +562,41 @@ public class BotLiveLoopTests
         RunTo(world, world.Time + 1f);
         Assert.Equal(0, world.Clients.BotCount);
         Assert.Empty(world.Bots.Brains);
+    }
+
+    [Fact]
+    public void PriorityWeaponCache_RefreshesAfterRegistryReset()
+    {
+        static Weapon? RunOnceAndCaptureChosenWeapon()
+        {
+            var world = new GameWorld(FlatFloor(), SpawnDicts(
+                new Vector3(-192f, 0f, 32f), new Vector3(192f, 0f, 32f)));
+            SpawnSystem.Reseed(0x5EED);
+            world.Boot("dm", applyStartupOverrides: cv =>
+            {
+                cv.Set("bot_neural", "0");
+                cv.Set("bot_neural_bake", "0");
+            });
+            Cvars.Set("bot_join_empty", "1");
+            Cvars.Set("bot_number", "2");
+            Cvars.Set("skill", "8");
+            Cvars.Set("bot_nofire", "0");
+            Cvars.Set("_independent_players", "0");
+            RunTo(world, 6.0f);
+            return world.Bots.Brains.Count > 0 ? world.Bots.Brains[0].ChosenWeapon : null;
+        }
+
+        Weapon? beforeReset = RunOnceAndCaptureChosenWeapon();
+        Assert.NotNull(beforeReset);
+        Assert.Same(Weapons.ByName(beforeReset!.NetName), beforeReset);
+
+        GameRegistries.Reset();
+
+        Weapon? afterReset = RunOnceAndCaptureChosenWeapon();
+        Assert.NotNull(afterReset);
+        // Must resolve against the post-reset weapon registry, never a stale cached Weapon instance.
+        Assert.Same(Weapons.ByName(afterReset!.NetName), afterReset);
+        Assert.NotSame(beforeReset, afterReset);
     }
 
     [Theory]

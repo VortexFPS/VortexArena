@@ -114,6 +114,11 @@ public partial class FpsPanel : HudPanel
     private static int s_showModeCached;
     private static readonly bool s_isDebugBuild = OS.IsDebugBuild();
 
+    /// <summary>True when the FPS readout is active under the current <c>showfps</c>/<c>cl_showfps</c> settings
+    /// (including Debug's untouched default). Shared with the Vortex menu's bottom hint bar so status text reserves
+    /// the lower-right corner whenever this panel draws.</summary>
+    public static bool IsVisibleBySettings => ShowMode() != 0;
+
     private static int ShowMode()
     {
         int ver = Menu.MenuState.Cvars.ChangeVersion;

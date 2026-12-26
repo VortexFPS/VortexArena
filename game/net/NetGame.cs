@@ -65,10 +65,16 @@ public sealed partial class NetGame : Node3D
     /// <summary>The default VortexArena/Xonotic game port (DP <c>port</c> 26000).</summary>
     public const int DefaultPort = 26000;
 
+    /// <summary>How many ports above the chosen one a listen server tries when its bind loses a race.</summary>
+    private const int ListenPortRetrySpan = 100;
+
     // --- configuration (set via the factory helpers before the node enters the tree) ---
     private bool _isListenServer;
     private string _host = "127.0.0.1";
     private int _port = DefaultPort;
+    /// <summary>True when the host port was chosen automatically (no <c>--port</c>), so a windowed listen server
+    /// may move to the next free port if another program binds this one while the map loads. See StartListenServer.</summary>
+    private bool _portMayMove;
     private string _map = "";
     private string _gametype = "dm";
     private int _botCount;
@@ -644,11 +650,12 @@ public sealed partial class NetGame : Node3D
         int port = DefaultPort, string playerName = "player", string serverName = "Vortex Arena Listen Server",
         VirtualFileSystem? vfs = null, VortexArena.Engine.Simulation.CvarService? cvars = null,
         string campaignName = "", int campaignIndex = 0, AssetLoader? sharedAssets = null,
-        IReadOnlyDictionary<string, string>? matchLimitOverrides = null)
+        IReadOnlyDictionary<string, string>? matchLimitOverrides = null, bool portMayMove = false)
     {
         _isListenServer = true;
         _host = "127.0.0.1";
         _port = port;
+        _portMayMove = portMayMove;
         _map = map ?? "";
         _gametype = string.IsNullOrWhiteSpace(gametype) ? "dm" : gametype;
         _botCount = Math.Max(0, botCount);
@@ -982,7 +989,7 @@ public sealed partial class NetGame : Node3D
         // Dedicated-slim: never — the idle warmer would decode the ENTIRE registered sound set + 5 player models
         // into a server that plays/renders none of it.
         if (!_dedicatedSlim)
-            GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsInsideTree()) StartIdleWarmup(); };
+            GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsInstanceValid(this) && IsInsideTree()) StartIdleWarmup(); };
 
         LoadingScreen?.BeginStage("Connecting", 0.90f, 0.5f);
 
@@ -1738,6 +1745,26 @@ public sealed partial class NetGame : Node3D
         using (LoadTimeline.Phase("server.net"))
         {
             server = ServerNet.Start(_serverWorld, _port, maxClients: slots, serverName: _serverName);
+            // Shell probes the port before the load starts, but the bind happens here, seconds later (after the
+            // BSP, collision and bot navigation are built). Another instance that probed at the same moment can
+            // take the port in between: on 2026-12-24 a second game's listen server grabbed 26000 during this
+            // load, our bind failed, the self-connect went to the OTHER game and the match never started. A
+            // windowed listen server on an automatic port moves to the next free one instead; a dedicated
+            // server or a --port pin never moves (see Shell.ResolveHostPort for why).
+            if (server is null && _portMayMove && !_dedicatedNoClient && !_isHeadless)
+            {
+                for (int candidate = _port + 1; candidate <= _port + ListenPortRetrySpan && server is null; candidate++)
+                {
+                    if (!NetTransport.Server.IsPortFree(candidate))
+                        continue;
+                    server = ServerNet.Start(_serverWorld, candidate, maxClients: slots, serverName: _serverName);
+                    if (server is not null)
+                    {
+                        GD.PushWarning($"[NetGame] UDP {_port} was taken during the map load — hosting on {candidate} instead.");
+                        _port = candidate;
+                    }
+                }
+            }
             if (server is null)
             {
                 string hostType = _dedicatedNoClient ? "dedicated" : "listen";
@@ -4993,7 +5020,7 @@ public sealed partial class NetGame : Node3D
 
         void PumpNextSound()
         {
-            if (!IsInsideTree() || _streamer is null)
+            if (!IsInstanceValid(this) || !IsInsideTree() || _streamer is null)
                 return;
             // Skip sounds already precached during map load so IdleWarmer never posts hundreds of
             // redundant streamer jobs or fires mid-combat GC/CommandQueueMT bursts.
@@ -5020,7 +5047,7 @@ public sealed partial class NetGame : Node3D
                 },
                 _ =>
                 {
-                    if (!IsInsideTree()) return;
+                    if (!IsInstanceValid(this) || !IsInsideTree()) return;
                     // Pace idle sound warmups (1 every 500 ms) so background Vorbis decodes never trigger GC bursts mid-fight.
                     GetTree().CreateTimer(0.50).Timeout += PumpNextSound;
                 },
@@ -5029,7 +5056,7 @@ public sealed partial class NetGame : Node3D
 
         void PumpNextModel()
         {
-            if (!IsInsideTree() || _streamer is null)
+            if (!IsInstanceValid(this) || !IsInsideTree() || _streamer is null)
                 return;
             if (modelQueue.Count == 0)
             {
@@ -5052,7 +5079,7 @@ public sealed partial class NetGame : Node3D
                 },
                 mats =>
                 {
-                    if (mats is null || mats.Count == 0 || !IsInsideTree() || _streamer is null)
+                    if (mats is null || mats.Count == 0 || !IsInstanceValid(this) || !IsInsideTree() || _streamer is null)
                     {
                         PumpNextModel();
                         return;
@@ -5060,7 +5087,7 @@ public sealed partial class NetGame : Node3D
                     int mi = 0;
                     void PumpNextMaterial()
                     {
-                        if (!IsInsideTree() || _streamer is null)
+                        if (!IsInstanceValid(this) || !IsInsideTree() || _streamer is null)
                             return;
                         if (mi >= mats.Count)
                         {

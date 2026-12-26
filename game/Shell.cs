@@ -1767,7 +1767,8 @@ public partial class Shell : Node
             campaignName: config.CampaignId ?? "",   // non-empty → the server boots this as a campaign level
             campaignIndex: config.CampaignIndex,
             sharedAssets: MenuState.SharedAssets,   // persist the model/sound/material caches across maps & servers
-            matchLimitOverrides: matchOverrides);
+            matchLimitOverrides: matchOverrides,
+            portMayMove: !BootPortExplicit);
         net.LoadingScreen = _loadingScreen;
         net.DismissLoadingScreen = DismissLoadingScreen;
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, config.Map ?? "");

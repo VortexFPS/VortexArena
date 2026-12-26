@@ -712,10 +712,13 @@ public sealed class ServerModHostTests : IDisposable
         // Several process-wide seams (PlayerPhysics.SpecialCommandGiveAll, Teleporters.OnPlayerFixAngle, ...) point
         // at the last world until the next one takes them over, and that world still knows its gametype.
         Join(Boot(Array.Empty<IVortexServerMod>()));
-        for (int i = 0; i < 20 && context.IsAlive; i++)
+        for (int i = 0; i < 40 && context.IsAlive; i++)
         {
-            GC.Collect();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
             GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            if (context.IsAlive && i >= 3)
+                System.Threading.Thread.Sleep(10);
         }
         Assert.False(context.IsAlive, "something still refers to the mod's assembly");
     }

@@ -47,14 +47,27 @@ public static class NavFieldBaker
     /// background work). Produces the same field as <see cref="Bake"/>; columns are independent.
     /// </summary>
     public static NavField BakeParallel(CollisionWorld world, string mapName, ulong geometryHash,
-        IReadOnlyList<Entity>? mapEntities = null, Progress? progress = null, int threads = 0)
+        IReadOnlyList<Entity>? mapEntities = null, Progress? progress = null, int threads = 0,
+        CancellationToken cancel = default)
     {
         if (threads <= 0) threads = Math.Max(1, Environment.ProcessorCount - 2);
-        return BakeInternal(world, mapName, geometryHash, mapEntities, progress, threads);
+        return BakeInternal(world, mapName, geometryHash, GatherEntityVolumes(mapEntities), progress, threads, cancel);
+    }
+
+    internal static NavField BakeParallel(CollisionWorld world, string mapName, ulong geometryHash,
+        EntityVolumes volumes, Progress? progress = null, int threads = 0, CancellationToken cancel = default)
+    {
+        if (threads <= 0) threads = Math.Max(1, Environment.ProcessorCount - 2);
+        return BakeInternal(world, mapName, geometryHash, volumes, progress, threads, cancel);
     }
 
     private static NavField BakeInternal(CollisionWorld world, string mapName, ulong geometryHash,
-        IReadOnlyList<Entity>? mapEntities, Progress? progress, int maxDegreeOfParallelism)
+        IReadOnlyList<Entity>? mapEntities, Progress? progress, int maxDegreeOfParallelism,
+        CancellationToken cancel = default)
+        => BakeInternal(world, mapName, geometryHash, GatherEntityVolumes(mapEntities), progress, maxDegreeOfParallelism, cancel);
+
+    private static NavField BakeInternal(CollisionWorld world, string mapName, ulong geometryHash,
+        EntityVolumes volumes, Progress? progress, int maxDegreeOfParallelism, CancellationToken cancel)
     {
         Vector3 lo = world.WorldMins, hi = world.WorldMaxs;
 
@@ -78,8 +91,8 @@ public static class NavFieldBaker
 
         // Hazard volumes (trigger_hurt and friends) are entities, not brush contents, so the content bits
         // for them come from an AABB list gathered once rather than from a trace per probe.
-        HazardVolume[] hazards = GatherHazards(mapEntities);
-        MoverVolume[] movers = GatherMovers(mapEntities);
+        HazardVolume[] hazards = volumes.Hazards;
+        MoverVolume[] movers = volumes.Movers;
 
         var columns = new FloorSpan[width * height][];
         int done = 0;
@@ -89,6 +102,7 @@ public static class NavFieldBaker
             Span<FloorSpan> scratch = stackalloc FloorSpan[NavField.MaxSpansPerColumn];
             for (int y = yStart; y < yEnd; y++)
             {
+                if (cancel.IsCancellationRequested) return;
                 for (int x = 0; x < width; x++)
                 {
                     float wx = origin.X + x * cell;
@@ -151,6 +165,9 @@ public static class NavFieldBaker
                 if (error is not null) failures.Add(error);
             if (failures.Count > 0) throw new AggregateException(failures);
         }
+
+        if (cancel.IsCancellationRequested)
+            return Empty(mapName, geometryHash, origin, width, height);
 
         // Flatten. Doing this after the fan-out keeps the workers writing to disjoint slots with no shared
         // counter, at the cost of one jagged array that dies immediately after.
@@ -359,7 +376,22 @@ public static class NavFieldBaker
 
     // ---- entity-derived hazard / mover volumes ----
 
-    private readonly struct HazardVolume
+    /// <summary>
+    /// Plain value-type snapshot of the entity volumes <see cref="BakeParallel"/> reads, gathered synchronously
+    /// before launching background bake threads so the bake never retains live <see cref="Entity"/> references
+    /// (which may belong to an unloadable server mod assembly).
+    /// </summary>
+    internal readonly struct EntityVolumes
+    {
+        internal readonly HazardVolume[] Hazards;
+        internal readonly MoverVolume[] Movers;
+        internal EntityVolumes(HazardVolume[] hazards, MoverVolume[] movers) { Hazards = hazards; Movers = movers; }
+    }
+
+    internal static EntityVolumes GatherEntityVolumes(IReadOnlyList<Entity>? entities)
+        => new(GatherHazards(entities), GatherMovers(entities));
+
+    internal readonly struct HazardVolume
     {
         public readonly Vector3 Mins, Maxs;
         public readonly bool Lethal;
@@ -368,7 +400,7 @@ public static class NavFieldBaker
             => x >= Mins.X && x <= Maxs.X && y >= Mins.Y && y <= Maxs.Y && z >= Mins.Z && z <= Maxs.Z;
     }
 
-    private readonly struct MoverVolume
+    internal readonly struct MoverVolume
     {
         public readonly Vector3 Mins, Maxs;
         public MoverVolume(Vector3 mins, Vector3 maxs) { Mins = mins; Maxs = maxs; }

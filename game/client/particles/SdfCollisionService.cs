@@ -101,7 +101,7 @@ public sealed partial class SdfCollisionService : Node3D
     private float _voxelSize = 8f;                 // qu, cl_particles_sdf_voxel; set in ResolveParams.
     private ulong _frame;                          // monotonic stamp for the resident LRU
 
-    private CancellationTokenSource? _genCts;      // cancels in-flight async generation on Clear()
+    private readonly SdfGenerationGate _genGate = new(); // synchronizes async generation cancellation/disposal and rejects stale callbacks
 
     // Completion accounting for the [ParticleSDF] log line (§A.3).
     private int _generatedChunks;
@@ -257,10 +257,7 @@ public sealed partial class SdfCollisionService : Node3D
     /// <summary>Remove every collider node and cancel any in-flight generation (map change).</summary>
     public void Clear()
     {
-        // Cancel only; the worker thread owns cts.Dispose() in its finally block so Parallel.For
-        // cannot race with Dispose() and throw ObjectDisposedException while registering the token.
-        _genCts?.Cancel();
-        _genCts = null;
+        _genGate.CancelAll();
 
         lock (_chunksLock)
         {
@@ -344,56 +341,55 @@ public sealed partial class SdfCollisionService : Node3D
     private void StartAsyncGeneration(CollisionWorld collision, SdfGenParams prms, byte[] bspHash,
         uint paramsHash, string cacheVpath)
     {
-        var cts = new CancellationTokenSource();
-        _genCts = cts;
-        CancellationToken token = cts.Token;
+        SdfGenerationGate.GenerationHandle handle = _genGate.Begin();
+        long gen = handle.Generation;
+        CancellationToken token = handle.Token;
 
         // Run on a dedicated low-priority background thread with bounded worker concurrency so gameplay
         // and rendering frames are never starved (issue #46).
         string mapLabel = _mapName;
         var worker = new Thread(() =>
         {
-            try
+            using (handle)
             {
-                var gen = new SdfGenerator(prms);
-                SdfField generatedField = gen.Generate(
-                    collision,
-                    chunk =>
-                    {
-                        if (token.IsCancellationRequested)
-                            return;
+                try
+                {
+                    var genWorker = new SdfGenerator(prms);
+                    SdfField generatedField = genWorker.Generate(
+                        collision,
+                        chunk =>
+                        {
+                            if (token.IsCancellationRequested || !_genGate.IsCurrent(gen))
+                                return;
 
-                        // Marshal node creation onto the main thread — Godot scene-tree mutation is main-thread only.
-                        SdfChunk captured = chunk;
-                        Callable.From(() => OnChunkReady(captured, token)).CallDeferred();
-                    },
-                    token,
-                    SdfGenerator.RuntimeMaxDegreeOfParallelism);
+                            // Marshal node creation onto the main thread — Godot scene-tree mutation is main-thread only.
+                            SdfChunk captured = chunk;
+                            Callable.From(() => OnChunkReady(captured, gen)).CallDeferred();
+                        },
+                        token,
+                        SdfGenerator.RuntimeMaxDegreeOfParallelism);
 
-                if (token.IsCancellationRequested)
-                    return;
+                    if (token.IsCancellationRequested || !_genGate.IsCurrent(gen))
+                        return;
 
-                // Stamp cache identity onto the returned field (preserves GridMins/GridDims* for cache reload).
-                generatedField.BspHash = bspHash;
-                generatedField.ParamsHash = paramsHash;
+                    // Stamp cache identity onto the returned field (preserves GridMins/GridDims* for cache reload).
+                    generatedField.BspHash = bspHash;
+                    generatedField.ParamsHash = paramsHash;
 
-                // Persist the freshly generated field to the user cache for the warm path next load.
-                WriteUserCache(cacheVpath, generatedField);
+                    // Persist the freshly generated field to the user cache for the warm path next load.
+                    WriteUserCache(cacheVpath, generatedField);
 
-                Callable.From(() => { if (!token.IsCancellationRequested) FinishBuild(); }).CallDeferred();
-            }
-            catch (OperationCanceledException)
-            {
-                // Map changed mid-generation; nothing to install.
-            }
-            catch (Exception ex)
-            {
-                GD.PushWarning($"[ParticleSDF] generation failed for '{mapLabel}': {ex.Message}");
-                Callable.From(() => { if (!token.IsCancellationRequested) FinishBuild(); }).CallDeferred();
-            }
-            finally
-            {
-                cts.Dispose();
+                    Callable.From(() => FinishBuildForGeneration(gen)).CallDeferred();
+                }
+                catch (OperationCanceledException)
+                {
+                    // Map changed mid-generation; nothing to install.
+                }
+                catch (Exception ex)
+                {
+                    GD.PushWarning($"[ParticleSDF] generation failed for '{mapLabel}': {ex.Message}");
+                    Callable.From(() => FinishBuildForGeneration(gen)).CallDeferred();
+                }
             }
         })
         {
@@ -401,15 +397,30 @@ public sealed partial class SdfCollisionService : Node3D
             IsBackground = true,
             Priority = ThreadPriority.BelowNormal,
         };
-        worker.Start();
+        try
+        {
+            worker.Start();
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Main-thread: turn one generated chunk into a collider node. (CallDeferred marshal target.)</summary>
-    private void OnChunkReady(SdfChunk chunk, CancellationToken token)
+    private void OnChunkReady(SdfChunk chunk, long generation)
     {
-        if (token.IsCancellationRequested || !IsInsideTree())
+        if (!_genGate.IsCurrent(generation) || !IsInsideTree())
             return;
         AddChunkNode(chunk, ref _generatedChunks);
+    }
+
+    private void FinishBuildForGeneration(long generation)
+    {
+        if (!_genGate.IsCurrent(generation))
+            return;
+        FinishBuild();
     }
 
     private void WriteUserCache(string cacheVpath, SdfField field)

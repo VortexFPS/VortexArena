@@ -326,5 +326,76 @@ public class SdfGeneratorTests
         Assert.Contains("SdfGenerator.RuntimeMaxDegreeOfParallelism", src);
         Assert.Contains("ThreadPriority.BelowNormal", src);
         Assert.Contains("WriteUserCache(cacheVpath, generatedField);", src);
+        Assert.Contains("_genGate.CancelAll();", src);
+        Assert.Contains("_genGate.Begin();", src);
+    }
+
+    [Fact]
+    public void GenerationGate_CancelAll_After_NormalCompletion_DoesNotThrow_ObjectDisposed()
+    {
+        var gate = new SdfGenerationGate();
+        long gen;
+        using (var handle = gate.Begin())
+        {
+            gen = handle.Generation;
+            Assert.True(gate.IsCurrent(gen));
+            Assert.False(handle.Token.IsCancellationRequested);
+        }
+
+        // Regression test for Clear() / _ExitTree() after async worker completed and disposed its CTS.
+        gate.CancelAll();
+        Assert.False(gate.IsCurrent(gen));
+        // Repeated Clear() / _ExitTree() stays safe.
+        gate.CancelAll();
+    }
+
+    [Fact]
+    public void GenerationGate_CancelAll_WhileRunning_CancelsToken_And_RejectsDeferredCallbacks()
+    {
+        var gate = new SdfGenerationGate();
+        var handle = gate.Begin();
+        long gen = handle.Generation;
+
+        gate.CancelAll();
+        Assert.True(handle.Token.IsCancellationRequested);
+        Assert.False(gate.IsCurrent(gen));
+
+        // Worker teardown after cancellation disposes cleanly.
+        handle.Dispose();
+        gate.CancelAll();
+    }
+
+    [Fact]
+    public void GenerationGate_SecondBegin_SupersedesFirst_And_NeverRacesWithCompletion()
+    {
+        var gate = new SdfGenerationGate();
+        using var first = gate.Begin();
+        long gen1 = first.Generation;
+
+        using var second = gate.Begin();
+        long gen2 = second.Generation;
+
+        Assert.True(first.Token.IsCancellationRequested);
+        Assert.False(gate.IsCurrent(gen1));
+        Assert.True(gate.IsCurrent(gen2));
+        Assert.False(second.Token.IsCancellationRequested);
+
+        // First worker completing late must not disturb second generation.
+        first.Dispose();
+        Assert.True(gate.IsCurrent(gen2));
+        Assert.False(second.Token.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task GenerationGate_ConcurrentCancelAndComplete_NeverThrows()
+    {
+        var gate = new SdfGenerationGate();
+        for (int i = 0; i < 200; i++)
+        {
+            var handle = gate.Begin();
+            var t1 = System.Threading.Tasks.Task.Run(() => gate.CancelAll());
+            var t2 = System.Threading.Tasks.Task.Run(() => handle.Dispose());
+            await System.Threading.Tasks.Task.WhenAll(t1, t2);
+        }
     }
 }

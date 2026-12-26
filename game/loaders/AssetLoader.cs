@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Formats.Bsp;
@@ -162,7 +163,7 @@ public sealed class AssetLoader
         public readonly ConcurrentDictionary<string, bool?> RigBuckets = new(StringComparer.Ordinal);
         // Per-(model, skinIndex) prepared surface + sidecar cache so main-thread LoadSkeletalModel never re-reads
         // .skin/.txt files or re-runs IqmBuilder.PrepareMesh after LoadPrewarmer already parsed them off-thread.
-        public readonly ConcurrentDictionary<string, (SkinFile? Skin, ModelInfo? Info, IqmBuilder.PreparedSurface[]? Prepared)>
+        public readonly ConcurrentDictionary<string, (SkinFile? Skin, ModelInfo? Info, IqmBuilder.PreparedSurface[]? Prepared, IqmBuilder.PreparedSurface[][]? Coarser)>
             Skins = new(StringComparer.Ordinal);
         public VortexArena.Formats.Images.QuakePalette? Palette;
         public readonly Dictionary<string, MdlShared> MdlSharedModels = new(StringComparer.Ordinal);
@@ -192,7 +193,7 @@ public sealed class AssetLoader
     internal void ReleaseResources(ICollection<Resource> into)
     {
         foreach (IqmBuilder.SharedSkinnedGeometry g in _skeletalGeometryCache.Values)
-            foreach (Resource? r in new Resource?[] { g.Mesh, g.Skin })
+            foreach (Resource? r in new Resource?[] { g.Mesh, g.Skin }.Concat(IqmBuilder.Coarser(g.Mesh) ?? []))
             {
                 if (r is null || !GodotObject.IsInstanceValid(r)) continue;
                 IqmBuilder.UnmarkShared(r);
@@ -794,7 +795,8 @@ public sealed class AssetLoader
     public sealed record SkeletalModelParse(
         IqmData Iqm, IReadOnlyList<FrameGroup>? Groups, ModelInfo? Info, SkinFile? Skin,
         AnimationLibrary? Anims = null, string? DefaultClip = null, string GeometryKey = "",
-        IqmBuilder.PreparedSurface[]? PreparedSurfaces = null);
+        IqmBuilder.PreparedSurface[]? PreparedSurfaces = null,
+        IqmBuilder.PreparedSurface[][]? PreparedCoarser = null);
 
     /// <summary>
     /// OFF-THREAD phase of a skeletal-model load (S1): read + parse the IQM and its <c>_N.txt</c>/skin/frame-group
@@ -820,10 +822,10 @@ public sealed class AssetLoader
                 var skinData = generation.Skins.GetOrAdd(geomKey, _ =>
                 {
                     SkinFile? s = _assets.LoadModelSkin(key, skinIndex);
-                    return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(hit.Iqm, s));
+                    return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(hit.Iqm, s), PrepareCoarser(key, hit.Iqm, s));
                 });
                 return new SkeletalModelParse(hit.Iqm, hit.Groups, skinData.Info,
-                    skinData.Skin, hit.Anims, hit.DefaultClip, geomKey, skinData.Prepared);
+                    skinData.Skin, hit.Anims, hit.DefaultClip, geomKey, skinData.Prepared, skinData.Coarser);
             }
         }
 
@@ -862,12 +864,44 @@ public sealed class AssetLoader
             var loadedSkinData = generation.Skins.GetOrAdd(geomKey, _ =>
             {
                 SkinFile? s = _assets.LoadModelSkin(key, skinIndex);
-                return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(iqm, s));
+                return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(iqm, s), PrepareCoarser(key, iqm, s));
             });
             return new SkeletalModelParse(iqm, groups, loadedSkinData.Info, loadedSkinData.Skin,
-                anims, defaultClip, geomKey, loadedSkinData.Prepared);
+                anims, defaultClip, geomKey, loadedSkinData.Prepared, loadedSkinData.Coarser);
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model '{key}' parse failed: {ex.Message}"); return null; }
+    }
+
+    /// <summary>
+    /// Off-thread-safe: the simpler versions a Player Forge pack carries of its character (<c>_lod1</c>, <c>_lod2</c>),
+    /// which <see cref="PlayerModel.SetDetail"/> shows from further away. One that does not match the character's own
+    /// materials and skeleton is ignored, with everything after it. Stock models are always drawn in full, as before.
+    /// </summary>
+    private IqmBuilder.PreparedSurface[][]? PrepareCoarser(string key, IqmData full, SkinFile? skin)
+    {
+        if (!Common.Gameplay.SpawnSystem.IsForgeModel(key))
+            return null;
+        var all = new List<IqmBuilder.PreparedSurface[]>(2);
+        for (int lod = 1; lod <= 2; lod++)
+        {
+            string name = Engine.Simulation.CsqcModelLod.LodModelName(key, lod);
+            if (!_vfs.Exists(name))
+                break;
+            try
+            {
+                IqmData iqm = IqmReader.Read(ReadModelBytes(name));
+                if (!iqm.Joints.Select(j => j.Name).SequenceEqual(full.Joints.Select(j => j.Name))
+                    || !iqm.Meshes.Select(m => m.Material).SequenceEqual(full.Meshes.Select(m => m.Material)))
+                    break;
+                all.Add(IqmBuilder.PrepareMesh(iqm, skin));
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr($"[AssetLoader] '{name}' unusable, the full model is drawn instead: {ex.Message}");
+                break;
+            }
+        }
+        return all.Count > 0 ? all.ToArray() : null;
     }
 
     /// <summary>Debug: identify this loader instance + the skeletal parse cache's current contents, for the
@@ -920,12 +954,17 @@ public sealed class AssetLoader
             {
                 if (!_skeletalGeometryCache.TryGetValue(parse.GeometryKey, out shared))
                 {
-                    shared = new IqmBuilder.SharedSkinnedGeometry { PreparedSurfaces = parse.PreparedSurfaces };
+                    shared = new IqmBuilder.SharedSkinnedGeometry
+                    {
+                        PreparedSurfaces = parse.PreparedSurfaces,
+                        PreparedCoarser = parse.PreparedCoarser,
+                    };
                     _skeletalGeometryCache[parse.GeometryKey] = shared;
                 }
                 else if (shared.Mesh is null && shared.PreparedSurfaces is null)
                 {
                     shared.PreparedSurfaces = parse.PreparedSurfaces;
+                    shared.PreparedCoarser = parse.PreparedCoarser;
                 }
             }
 
@@ -938,7 +977,7 @@ public sealed class AssetLoader
                 && skinCache.TryGetValue(parse.GeometryKey, out var cachedSkin)
                 && cachedSkin.Prepared is not null)
             {
-                skinCache[parse.GeometryKey] = (cachedSkin.Skin, cachedSkin.Info, null);
+                skinCache[parse.GeometryKey] = (cachedSkin.Skin, cachedSkin.Info, null, null);
             }
             return new SkeletalModelParts(parse.Iqm, root, parse.Groups, parse.Info);
         }

@@ -596,10 +596,13 @@ public class PlayerForgeTests
             Assert.Equal(143, groups[7].FirstFrame);
             Assert.Contains("bone_weapon bip01 r hand", mounted.ReadText(stem + ".iqm_0.txt"));
             int last = int.MaxValue;
+            string[]? surfaces = null; // the game swaps the versions in place, so all have the same
             foreach (string suffix in new[] { "", "_lod1", "_lod2" })
             {
                 var result = IqmReader.Read(mounted.ReadBytes(stem + suffix + ".iqm"));
                 Assert.Equal(forge.Rig.Joints, result.Joints);
+                string[] own = Array.ConvertAll(result.Meshes, m => m.Material);
+                Assert.Equal(surfaces ??= own, own);
                 Assert.Equal(740, result.Frames.Length);
                 Assert.Equal(forge.Rig.Frames[403].Bones, result.Frames[403].Bones);
                 Assert.NotEqual(forge.Rig.Frames[386].Bones, result.Frames[386].Bones);

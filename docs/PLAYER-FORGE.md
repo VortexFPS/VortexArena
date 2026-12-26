@@ -39,6 +39,8 @@ Drag to turn, right-drag to pan and scroll to zoom. Double-click to return to th
 
 For multiplayer, install the same PK3 on the server and the other clients before starting. The native server checks the requested pack ID and its model sidecars. Only the model name travels with the player. Clients without a matching pack fall back to Erebus. The server's forced-character rule takes precedence. A local third-person preview can still show the player's own installed character when the server has no copy.
 
+Each package holds the character at three levels of detail. In a match the game draws the simpler ones for players further away: closer in on a small screen, further out when you zoom. The Ultra and Ultimate effects presets always draw the full one; `cl_playerdetailreduction 0` does the same.
+
 ## Bring a model
 
 Import GLB, glTF, VRM or OBJ. Embed the textures or put local buffers, images and the OBJ material file beside the model. The importer accepts up to 64 MiB in total, 32 surfaces and 250,000 vertices.

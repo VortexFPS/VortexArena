@@ -122,6 +122,8 @@ public static class IqmBuilder
     public sealed class SharedSkinnedGeometry
     {
         public PreparedSurface[]? PreparedSurfaces;
+        /// <summary>The same model with fewer triangles, finest first: see <see cref="Coarser"/>.</summary>
+        public PreparedSurface[][]? PreparedCoarser;
         public ArrayMesh? Mesh;
         public Skin? Skin;
     }
@@ -206,6 +208,13 @@ public static class IqmBuilder
     /// CPU (zero Vulkan readback), or null if the mesh is unskinned or was not built by <see cref="IqmBuilder"/>.</summary>
     public static bool[]? GetUsedBindSlots(Mesh? mesh)
         => mesh is not null && _meshUsedBones.TryGetValue(mesh, out bool[]? used) ? used : null;
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mesh, ArrayMesh[]> _coarser = new();
+
+    /// <summary>The simpler versions of a shared mesh, finest first, for drawing it from further away. They have its
+    /// surfaces, materials and bones, so a mesh instance can switch between them. Null when it has none.</summary>
+    internal static ArrayMesh[]? Coarser(Mesh? mesh)
+        => mesh is not null && _coarser.TryGetValue(mesh, out ArrayMesh[]? all) ? all : null;
 
     private static void AccumulateUsedBones(int[]? bones, float[]? weights, bool[]? used, ref bool anyWeighted)
     {
@@ -293,6 +302,16 @@ public static class IqmBuilder
                 shared.Mesh = (ArrayMesh)meshInstance.Mesh;
                 MarkShared(shared.Mesh);
                 shared.PreparedSurfaces = null; // GPU mesh now cached; drop CPU staging arrays
+                if (shared.PreparedCoarser is { } coarser)
+                {
+                    ArrayMesh[] built;
+                    using (Prof.Sample("iqm.mesh"))
+                        built = Array.ConvertAll(coarser, c => BuildMeshFromPrepared(c, assets, iqm.Joints.Length));
+                    foreach (ArrayMesh m in built)
+                        MarkShared(m);
+                    _coarser.AddOrUpdate(shared.Mesh, built);
+                    shared.PreparedCoarser = null;
+                }
             }
         }
 

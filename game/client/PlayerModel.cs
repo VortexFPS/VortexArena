@@ -108,6 +108,49 @@ public partial class PlayerModel : Node3D
         }
     }
 
+    // The meshes of the full model and its simpler versions, finest first; null when there is only the one.
+    private Mesh[]? _details;
+    private MeshInstance3D? _detailed;
+
+    /// <summary>Which version is drawn: 0 is the full model.</summary>
+    internal int Detail { get; private set; }
+
+    internal bool HasDetails => _details is not null;
+
+    /// <summary>
+    /// Draw a simpler version of the model, or the full one again. Every visible player's vertices are moved with
+    /// the skeleton each frame, so far away this saves most of a character's cost. The versions share materials,
+    /// surfaces and bones: tints, light and pose carry on as they were.
+    /// </summary>
+    internal void SetDetail(int level)
+    {
+        if (_details is not { } all || !GodotObject.IsInstanceValid(_detailed))
+            return;
+        level = Math.Clamp(level, 0, all.Length - 1);
+        if (level == Detail || !GodotObject.IsInstanceValid(all[level]))
+            return;
+        Detail = level;
+        _detailed!.Mesh = all[level];
+        if (_directSkinningActive && _rsSkelRid.IsValid)
+            RenderingServer.InstanceAttachSkeleton(_detailed.GetInstance(), _rsSkelRid);
+    }
+
+    private void FindDetails(Node3D body)
+    {
+        _details = null;
+        _detailed = null;
+        Detail = 0;
+        if (IqmBuilder.FindSkeleton(body) is not { } skeleton)
+            return;
+        foreach (Node child in skeleton.GetChildren())
+            if (child is MeshInstance3D { Mesh: { } full } mi && IqmBuilder.Coarser(full) is { } coarser)
+            {
+                _detailed = mi;
+                _details = [full, .. coarser];
+                return;
+            }
+    }
+
     internal void PrepareForPool(Node3D detachTarget)
     {
         // Detach any third-person held weapon still hanging off tag_weapon so it neither leaks into
@@ -281,6 +324,7 @@ public partial class PlayerModel : Node3D
         _bodyRoot = iqmRoot;
         _alphaMeshesDirty = true;
         RecordBaselineMeshShadows(iqmRoot);
+        FindDetails(iqmRoot);
         Skeleton3D? skel = IqmBuilder.FindSkeleton(iqmRoot);
         if (skel is null || iqm.Joints.Length == 0)
         {
@@ -913,9 +957,16 @@ public partial class PlayerModel : Node3D
     private static int[]? BuildActiveBindSlots(List<MeshInstance3D> meshes, int bindCount)
     {
         bool[]? combined = null;
-        for (int i = 0; i < meshes.Count; i++)
+        var all = new List<Mesh>(3);
+        foreach (MeshInstance3D mi in meshes)
         {
-            bool[]? used = IqmBuilder.GetUsedBindSlots(meshes[i].Mesh);
+            all.Add(mi.Mesh);
+            if (IqmBuilder.Coarser(mi.Mesh) is { } coarser)
+                all.AddRange(coarser);
+        }
+        for (int i = 0; i < all.Count; i++)
+        {
+            bool[]? used = IqmBuilder.GetUsedBindSlots(all[i]);
             if (used is null || used.Length < bindCount)
                 return null;
             if (combined is null)

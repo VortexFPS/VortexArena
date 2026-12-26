@@ -569,16 +569,17 @@ public partial class Shell : Node
             StartMenuStage(BootMenuStage!);                 // --menu-stage: the menu's frozen battle scene (prototype)
         else if (!string.IsNullOrWhiteSpace(DebugScreen))
             OpenDebugScreen(DebugScreen!);
-        else
+        else if (!BootQuietMenu)
         {
             // Plain menu boot (the real launch path): warm the map-independent eager asset set into the shared
             // cache in the background NOW, so the first match's precache is a cache hit and the map loads fast.
-            // Skipped above for a direct --map/--host/--connect boot — that match runs its own precache.
+            // Skipped above for a direct --map/--host/--connect/--menu-screen boot (including `--menu-screen
+            // vortex:...`, which clears DebugScreen and sets BootQuietMenu).
             StartMenuAssetWarm();
             // …and, on this path only, the development-release disclaimer over the main menu. Deliberately NOT
             // on the boot-into-match / --menu-screen branches: automation and CI must never have a modal to
             // dismiss (see MaybeShowStartupDisclaimer).
-            if (!BootQuietMenu) MaybeShowStartupDisclaimer();
+            MaybeShowStartupDisclaimer();
         }
 
         // DP's `+command` command line, last: after every config, pin and registration above, so a launch-time

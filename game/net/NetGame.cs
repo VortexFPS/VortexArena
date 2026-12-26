@@ -5573,6 +5573,7 @@ public sealed partial class NetGame : Node3D
         // On by default: unset GetString reads "" → treat anything but "0" as on.
         _predictWeaponsCv = (_sharedCvars?.GetString("cl_predict_weapons") ?? "") != "0";
         _predictHitsCv = (_sharedCvars?.GetString("cl_predict_hits") ?? "") != "0";
+        _predictProjectileHitsCv = CvOr("cl_predict_projectile_hits", 0f) != 0f;
         _predictKillsCv = CvOr("cl_predict_kills", 0f) != 0f;
         _predictProjectilesCv = (int)CvOr("cl_predict_projectiles", 1f);
         _predictPushCv = CvOr("cl_predict_push", 1f) != 0f;

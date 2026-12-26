@@ -38,7 +38,7 @@ internal struct MuzzleLaunch
 
     /// <summary>One drawn frame. Moves <paramref name="position"/> from where the projectile flies to where it is
     /// drawn, and the end of the trail so far along with the muzzle.</summary>
-    public void Advance(MuzzleAnchors? guns, ref NVec3 position, NVec3 velocity, ref NVec3 trailEnd, float dt)
+    public void Advance(MuzzleAnchors? guns, ref NVec3 position, NVec3 velocity, ref NVec3 trailEnd, float dt, bool anchorAtLaunch)
     {
         if (guns is null)
         {
@@ -48,8 +48,17 @@ internal struct MuzzleLaunch
         if (!_started)
         {
             _started = true;
-            if (WasJustFired(guns, position, velocity)) position = trailEnd = _muzzle;
-            else LetGo();
+            if (!WasJustFired(guns, position, velocity))
+                LetGo();
+            else if (anchorAtLaunch)
+            {
+                // Plasma marks where the shot went. Join the first segment to the barrel once, then
+                // leave the bolt on its simulated path and all emitted particles in world space.
+                trailEnd = _muzzle;
+                LetGo();
+            }
+            else
+                position = trailEnd = _muzzle;
             return;
         }
         float follows = Weight(guns, Age);

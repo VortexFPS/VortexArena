@@ -72,9 +72,9 @@ public static class PredictedWeaponSettings
                 return weapons;
             case "cl_predict_projectiles" or "cl_predict_push":
                 return weapons == 0 ? 0 : 1;
-            case "cl_predict_hits" or "cl_predict_kills":
+            case "cl_predict_hits" or "cl_predict_projectile_hits" or "cl_predict_kills":
                 int hits = weapons == 0 ? 0 : Rule("sv_predict_hits");
-                return playerSetting == "cl_predict_hits" || hits == 0 ? hits : Rule("sv_predict_kills");
+                return playerSetting != "cl_predict_kills" || hits == 0 ? hits : Rule("sv_predict_kills");
             default:
                 return 1;
         }

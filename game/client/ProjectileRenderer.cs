@@ -529,7 +529,8 @@ public partial class ProjectileRenderer : Node3D
                     || WarpzoneView.TryUnfold(zones, Coords.ToQuake(v.LastPos), curPosQ, out _))
                     v.Launch.LetGo();
                 else
-                    v.Launch.Advance(Effects?.Muzzles, ref curPosQ, velocity, ref v.TrailPos, delta);
+                    v.Launch.Advance(Effects?.Muzzles, ref curPosQ, velocity, ref v.TrailPos, delta,
+                        anchorAtLaunch: v.Type is PType.ElectroBeam or PType.Electro);
             }
             curPosG = Coords.ToGodot(curPosQ);
             v.Root.Position = curPosG;

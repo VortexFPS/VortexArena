@@ -55,6 +55,8 @@ public partial class DialogSettingsMisc : QcTab
             TD(1, 1.5f, Predict("cl_predict_hits", "Hits", "Hit sounds and damage numbers come with the shot"));
             TD(1, 1.5f, Predict("cl_predict_kills", "Kills", "The server has to allow it, because the game then knows the health of enemies in view"));
         TR();
+            TD(1, 3, Predict("cl_predict_projectile_hits", "Projectile hits", "With Hits enabled, predict close projectile hits even though moving targets may dodge"));
+        TR();
             TD(1, 1, Qc.Label("Projectiles:"));
             TD(1, 2, Qc.Mixed("cl_predict_projectiles", "Whether your own projectiles ease back to where the server has them or stay ahead")
                 .Add("From the server", 0).Add("At once, eased", 1).Add("At once, kept ahead", 2).Done());

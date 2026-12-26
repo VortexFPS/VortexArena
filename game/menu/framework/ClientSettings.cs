@@ -454,6 +454,9 @@ public static class ClientSettings
         // at once (sv_predict_hits), and also announce the kill (sv_predict_kills). The server alone decides
         // whether anyone was hurt: a wrong guess is taken back quietly.
         c.Register("cl_predict_hits", "1");
+        // Flying projectiles can miss a moving target even when the local impact looks direct.
+        c.Register("cl_predict_projectile_hits", "0", CvarFlags.None,
+            "predict hit feedback for close projectile impacts when cl_predict_hits is on (0 waits for server confirmation)");
         c.Register("cl_predict_kills", "0");
         // Fly the projectiles of those weapons from the click on: 1 = and let them ease back to the server's time,
         // 2 = keep them ahead for the whole flight, 0 = show the server's only. And let the player's own explosions

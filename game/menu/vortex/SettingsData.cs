@@ -273,6 +273,7 @@ public sealed partial class SettingsPage
             S.Choice("Your projectiles", "cl_predict_projectiles", "Eased, they slow down slightly until they are where the server has them. Kept ahead, they fly evenly but can pass through somebody before the hit is known.", ("From the server", "0"), ("At once, eased", "1"), ("At once, kept ahead", "2")).If(Ahead),
             S.Toggle("Push from your own shots", "cl_predict_push", "Blaster and rocket jumps lift you at once.").If(Ahead),
             S.Toggle("Hits", "cl_predict_hits", "Hit sound, crosshair flash and damage numbers come with the shot. A wrong guess is taken back quietly.").If(Ahead),
+            S.Toggle("Projectile hits", "cl_predict_projectile_hits", "Also predict close projectile hits. Moving targets can dodge after you hear the hit. Off waits for confirmation and still shows the explosion immediately.").If(() => Ahead() && Allowed("cl_predict_hits")),
             S.Toggle("Kills", "cl_predict_kills", "The sound and message of a kill too. A server has to allow it, because your game then knows the health of enemies you see.").If(() => Ahead() && Allowed("cl_predict_hits")),
         };
     }

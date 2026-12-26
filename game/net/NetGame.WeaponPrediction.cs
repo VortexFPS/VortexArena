@@ -30,6 +30,7 @@ public sealed partial class NetGame
     private PredictedProjectileView? _weaponsProjectiles;
     private bool _predictWeaponsCv = true;
     private bool _predictHitsCv = true;
+    private bool _predictProjectileHitsCv;
     private bool _predictKillsCv;
     private int _predictProjectilesCv = 1;
     private bool _predictPushCv = true;
@@ -58,7 +59,9 @@ public sealed partial class NetGame
         weapons.Enabled = (client.SharesServerSettings || client.HasWeaponBalance)
             && PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_weapons"), _predictWeaponsCv);
         PredictedHits hits = _weaponsHits!;
-        hits.Enabled = PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_hits"), _predictHitsCv);
+        float hitRule = server.GetFloat("sv_predict_hits");
+        hits.Enabled = PredictedWeaponSettings.Allows(hitRule, _predictHitsCv);
+        hits.ProjectileHits = PredictedWeaponSettings.Allows(hitRule, _predictProjectileHitsCv);
         hits.PushSelf = _predictPushCv;
         hits.Kills = hits.Enabled && PredictedWeaponSettings.Allows(server.GetFloat("sv_predict_kills"), _predictKillsCv);
         weapons.Context.GunAlign = (int)CvOr("cl_gunalign", 3f);

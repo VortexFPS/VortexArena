@@ -34,6 +34,9 @@ public sealed class PredictedHits : IDamageSystem
     /// <summary>Show hits before the server confirms them (<c>cl_predict_hits</c> and <c>sv_predict_hits</c>).</summary>
     public bool Enabled { get; set; }
 
+    /// <summary>Include hits during projectile flight before server acknowledgement (cl_predict_projectile_hits).</summary>
+    public bool ProjectileHits { get; set; }
+
     /// <summary>Also announce kills ahead (<c>cl_predict_kills</c> and <c>sv_predict_kills</c>).</summary>
     public bool Kills { get; set; }
 

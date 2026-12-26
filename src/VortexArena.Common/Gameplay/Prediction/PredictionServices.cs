@@ -100,10 +100,12 @@ public sealed class PredictionServices : IEngineServices, IGameClock, ISoundServ
 
         private bool Hides => Kept.Count != 0 && PredictionContext.Current is { Silent: true };
 
+        private Predicate<Entity>? _isKept;
+
         private void Hide(List<Entity> found)
         {
             if (Hides)
-                found.RemoveAll(Kept.Contains);
+                found.RemoveAll(_isKept ??= Kept.Contains);
         }
 
         public Entity Spawn()

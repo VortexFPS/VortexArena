@@ -275,6 +275,12 @@ public class WeaponPredictorTests
     [MemberData(nameof(CoreWeapons))]
     public void Holding_A_Weapon_Takes_No_Memory(string weapon) => Assert.Equal(0, BytesTaken(weapon, 0));
 
+    [Theory]
+    [InlineData("devastator")]
+    [InlineData("blaster")]
+    public void Holding_Secondary_Without_A_Target_Takes_No_Memory(string weapon)
+        => Assert.Equal(0, BytesTaken(weapon, InputButtons.Attack2));
+
     /// <summary>Projectiles are new entities and cost memory, bullets are not.</summary>
     [Theory]
     [InlineData("machinegun")]
@@ -312,7 +318,7 @@ public class WeaponPredictorTests
             rig.Frame(buttons);
             bytes += rig.BytesPerCommand + rig.BytesPerAnswer;
         }
-        Assert.Equal(buttons != 0, Ammo(rig.Client.Player) < ammo);
+        Assert.Equal(buttons == InputButtons.Attack, Ammo(rig.Client.Player) < ammo);
         return bytes;
     }
 

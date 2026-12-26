@@ -1,9 +1,9 @@
 # Weapon prediction and weapon effects
 
-When you fire online, your own game shows the shot at once: the flash, the sound, the ammo, the beam or projectile,
-the impact, the hit sound and the damage number. It does not wait for the server. The server runs the same shot
-itself and alone decides who is hurt, who dies, and how fast and with how much ammo a weapon fires. When it disagrees,
-your game takes over the server's answer.
+When you fire online, you see the muzzle flash, ammo change and beam or projectile immediately. You hear
+the shot right away. By default, bullets give immediate hit feedback. Flying projectiles show their impact
+locally, but the hit sound and damage number wait for the server. The server decides who is hurt, who dies,
+how fast a weapon fires and how much ammo it uses.
 
 Predicted so far: Blaster, Shotgun, Machine Gun, Mortar, Electro, Crylink, Vortex, Hagar, Devastator and Vaporizer.
 Every other weapon still shows its shots when the server reports them.
@@ -20,18 +20,19 @@ classic menu: **Misc**, **Weapon prediction**). A setting that the server decide
 | `cl_predict_weapons` | `1` | Shots, ammo, reloading and weapon changes show the moment you press. Everything below needs it. |
 | `cl_predict_projectiles` | `1` | Your own projectiles leave at once. `1` eases them back to where the server has them, `2` keeps them ahead for the whole flight, `0` waits for the server. |
 | `cl_predict_push` | `1` | Your own explosions push you at once, as in a blaster or rocket jump. |
-| `cl_predict_hits` | `1` | Hit sound, crosshair flash, blood and damage number come with the shot. |
+| `cl_predict_hits` | `1` | Predict hit sounds, crosshair flashes, blood and damage numbers. |
+| `cl_predict_projectile_hits` | `0` | With Hits enabled, set this to `1` to predict close projectile hits before the server acknowledges the shot. Flight, explosions and your own jump still work with this off. |
 | `cl_predict_kills` | `0` | The sound and message of a kill come with the shot too. The server has to allow it. |
 | `cl_weaponfx_attach` | `1` | Flash, smoke, beams and trails stay with the gun while it moves. `0` leaves them where the shot was fired. |
 | `cl_weaponfx_inherit_velocity` | `1` | How much of the shooter's speed smoke and shells take along, from `0` to `2`. |
-| `cl_weaponfx_trail_attach` | `0.1` | Seconds for which a projectile's trail stays joined to the gun. |
+| `cl_weaponfx_trail_attach` | `0.1` | Seconds a projectile trail follows the gun. Electro plasma starts at the muzzle and immediately detaches so turning cannot bend the trail. |
 
 What you may notice:
 
 - **A hit that did not happen.** You shot at where you saw somebody, and the server did not agree. The damage number
   fades out and nothing else happens. This is rare for bullets and beams, because the server looks at the moment you
-  saw. It is common for a projectile fired at somebody close who is moving, because the server does not do that for
-  projectiles.
+  saw. If you enable **Projectile hits**, close shots at moving targets can give false hit sounds because the
+  server does not rewind players for flying projectiles.
 - **A kill that is not announced early** although `cl_predict_kills` is on. Your game knows the health of others only
   as of the last update, so it misses kills that somebody else helped with.
 
@@ -40,7 +41,7 @@ What you may notice:
 | Setting | Default | What it does |
 |---|---|---|
 | `sv_predict_weapons` | `1` | `0` turns prediction off for everyone, `1` leaves it to each player, `2` turns it on for everyone. Covers projectiles and pushes. |
-| `sv_predict_hits` | `1` | The same for hit sounds and damage numbers. |
+| `sv_predict_hits` | `1` | The same for Hits and Projectile hits. Setting `2` forces both on. |
 | `sv_predict_kills` | `0` | The same for kills. |
 | `sv_predict_spread` | `1` | Tells each player the random spread of their own shots, so that pellets land where they are drawn. |
 | `sv_projectile_forward_max` | `0` | Longest head start of a new projectile in seconds. The server moves it ahead by half the player's measured ping, up to this. |

@@ -343,7 +343,7 @@ public sealed class PredictedProjectiles
             _services.Time = effect.TriggerAt;
             _services.FrameTime = TickLength;
             if (Hits is not null)
-                Hits.OnlySelf = acknowledged;
+                Hits.OnlySelf = !Hits.ProjectileHits || acknowledged;
             effect.Entity.Think?.Invoke(effect.Entity);
             if (Hits is not null)
                 Hits.OnlySelf = false;
@@ -399,7 +399,7 @@ public sealed class PredictedProjectiles
         // Spikes that are drawn together get their new course from the weapon, between two steps.
         Vector3 push = e.Velocity - flight.Velocities[flight.Steps % HistoryLength];
         if (Hits is not null)
-            Hits.OnlySelf = flight.Acknowledged;
+            Hits.OnlySelf = !Hits.ProjectileHits || flight.Acknowledged;
         push += _stepper.Step(e, time, TickLength);
         if (Hits is not null)
             Hits.OnlySelf = false;

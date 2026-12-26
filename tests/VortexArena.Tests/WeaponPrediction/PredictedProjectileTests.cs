@@ -114,6 +114,32 @@ public sealed class PredictedProjectileTests : IDisposable
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(0.05)]
+    [InlineData(0.1)]
+    public void Turning_After_Firing_Does_Not_Steer_The_Electro_Bolt(double latency)
+    {
+        PredictedWeaponsRig rig = Rig("electro", latency);
+        rig.Frame(InputButtons.Attack);
+        var bolt = Assert.Single(rig.Flights.Flights);
+        Vector3 start = bolt.Origin, direction = Vector3.Normalize(bolt.Velocity);
+        bool sawServer = false;
+        for (double end = rig.Now + 0.4; rig.Now < end;)
+        {
+            rig.Yaw += 3f;
+            rig.Frame();
+            Assert.False(bolt.IsGone);
+            Assert.InRange(Vector3.Cross(bolt.Origin - start, direction).Length(), 0f, 0.1f);
+            if (rig.ServerFlights.TryGetValue(bolt.ServerId, out var server))
+            {
+                sawServer = true;
+                Assert.InRange(Vector3.Distance(bolt.Velocity, server.Velocity), 0f, 0.1f);
+            }
+        }
+        Assert.True(sawServer);
+    }
+
+    [Theory]
     [InlineData(1, "blaster", true)]
     [InlineData(2, "blaster", false)]
     [InlineData(1, "devastator", false)] // it is still guided while the button is held
@@ -343,22 +369,54 @@ public sealed class PredictedProjectileTests : IDisposable
         Assert.Equal(0, rig.Flights.WrongEndCount);
     }
 
-    [Fact]
-    public void Within_The_Round_Trip_The_Hit_Is_Predicted()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Close_Projectile_Hits_Wait_For_The_Server_Unless_Enabled(bool predict)
     {
         PredictedWeaponsRig rig = Rig("blaster", 0.1);
         rig.Hits.Enabled = true;
+        if (predict)
+            rig.Hits.ProjectileHits = true;
         Player other = rig.AddOther("other", new Vector3(-1700f, 0f, 25f));
         rig.Run(0.3);
         rig.ShowToClient(other);
 
         rig.Run(0.02, InputButtons.Attack);
         rig.Run(0.1);
-        Assert.Equal(1, rig.Client.Hits.PredictedCount);
+        Assert.Equal(predict ? 1 : 0, rig.Client.Hits.PredictedCount);
+        Assert.Empty(rig.Confirmed);
         rig.Run(0.6);
 
-        Assert.Equal(1, rig.Client.Hits.ConfirmedCount);
+        Assert.Equal(predict, Assert.Single(rig.Confirmed).Predicted != 0);
+        Assert.Equal(predict ? 1 : 0, rig.Client.Hits.ConfirmedCount);
         Assert.Equal(0, rig.Client.Hits.TakenBackCount);
+    }
+
+    [Fact]
+    public void Dodged_Electro_Bolt_Shows_The_Explosion_Without_A_False_Hit()
+    {
+        PredictedWeaponsRig rig = Rig("electro", 0.05, 0);
+        rig.Hits.Enabled = rig.Hits.Kills = true;
+        Player other = rig.AddOther("other", new Vector3(-1860f, 0f, 25f));
+        rig.Run(0.3);
+        rig.ShowToClient(other);
+        rig.World.Services.Entities.SetOrigin(other, other.Origin + new Vector3(0f, 900f, 0f));
+        var output = new PredictedShotOutput(rig.Client.Shots, rig.Client.Player, rig.Flights.Events) { Others = rig.Others };
+        rig.Client.Context.Effects = output;
+        rig.Client.Services.SoundOutput = output;
+
+        rig.Run(0.02, InputButtons.Attack);
+        rig.Run(0.065);
+        Assert.Contains(output.Sounds, sound => sound.Sample == "weapons/electro_impact.wav");
+        Assert.Empty(output.Marks);
+        Assert.Equal(0, rig.Client.Hits.PredictedCount);
+        Assert.Equal(0f, rig.Client.Hits.DamageTotal);
+
+        rig.Run(0.6);
+        Assert.Empty(rig.Confirmed);
+        Assert.Equal(0, rig.Client.Hits.TakenBackCount);
+        Assert.Equal(0f, rig.Client.Hits.DamageTotal);
     }
 
     [Fact]

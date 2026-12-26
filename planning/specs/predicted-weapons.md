@@ -12,10 +12,10 @@ Section 12 lists the ten owner decisions (Q1 to Q10) that this design follows.
 
 ## 1. What this is for
 
-When you click, your gun should fire at once: flash, sound, beam or projectile, ammo, impact and hit
-sound, as if the server were on your machine. The server still decides everything that counts. It runs
-the shot itself, does the lag compensation, and alone removes health, awards kills and enforces ammo and
-fire rate.
+When you click, the gun should fire as if the server were on your machine. The flash, sound, beam or
+projectile, ammo and hitscan feedback appear at once. Flying projectile hits wait for confirmation by
+default. The server runs the shot, compensates for lag, removes health, awards kills and enforces ammo
+and fire rate.
 
 The second goal is visual. Smoke, flash, sparks and trails should come from the gun you see, follow it
 while it moves, and carry some of the player's motion.
@@ -160,9 +160,10 @@ A running total survives lost packets, so this needs no new reliable message.
 
 ### 5.3 Which hits
 
-Hitscan, melee and beam hits are predicted. Projectile hits are predicted only when the flight is shorter
-than the round trip. For longer flights the projectile is already on the server's timeline (section 6), and
-the server's answer arrives as it reaches the target.
+Hitscan, melee and beam hits are predicted. For flying projectiles the impact still appears immediately,
+but feedback about damage to other players waits for the server by default. With projectile hits enabled,
+the client predicts those hits only until the server acknowledges the shot. For longer flights the server
+already tracks the projectile (section 6).
 
 ### 5.4 Settings
 
@@ -172,6 +173,7 @@ the server's answer arrives as it reaches the target.
 | `cl_predict_projectiles` | 1 | Show your own projectiles at once. 1 = ease back to the server's position, 2 = stay ahead for the whole flight, 0 = off (section 6). |
 | `cl_predict_push` | 1 | Predict the push from your own explosions. |
 | `cl_predict_hits` | 1 | Predict hit sound, crosshair flash, blood and damage number. |
+| `cl_predict_projectile_hits` | 0 | Include close projectile hits when hit prediction is enabled. Follows the same server rule as `cl_predict_hits`. |
 | `cl_predict_kills` | 0 | Also predict the kill sound and message. |
 
 | Server setting | Default | Meaning |
@@ -273,8 +275,9 @@ depth. Effects then line up with the gun through sway, bob and recoil.
 | Smoke | Emitted from the moving muzzle over about 0.1 s. Each puff starts with the player's velocity, then air drag slows it until it drifts freely. |
 | Tracers and rail beams | Start at the drawn muzzle, then stay fixed in the world, because they mark where the shot went. |
 | Arc beam | Attached to the muzzle for as long as it fires. |
-| Plasma, rocket and energy trails | Start at the drawn muzzle and stay joined to it for about 0.1 s while the projectile leaves, then let go. |
-| Your own projectile | Appears at the drawn muzzle and eases onto its true path within about 0.15 s. |
+| Electro primary and secondary | The first segment joins the muzzle to the simulated projectile. Later mouse movement cannot drag that trail or shift the projectile. |
+| Other rocket and energy trails | Start at the drawn muzzle and stay joined to it for about 0.1 s while the projectile leaves, then let go. |
+| Your other projectiles | Appear at the drawn muzzle and ease onto its true path within about 0.15 s. |
 | Shell casings | Leave the drawn ejection side and carry the player's velocity. |
 
 ### 9.3 Particle engine
@@ -348,8 +351,9 @@ command and re-runs only after a mismatch. It must not allocate memory in steady
 - Server, stormkeep with 8 players: 0.34 to 0.45 ms per tick with this work, 0.35 to 0.43 ms before it, idle or
   firing. The runs overlap, so no slowdown is visible.
 - Client, 5 bots at 60 ms round trip: weapon prediction takes at most 0.1 ms per frame.
-- A command that fires bullets allocates nothing. Holding the secondary button allocates 104 bytes per command with
-  the Blaster and 64 with the Devastator. Every fired projectile costs one new entity, about 3.6 KB.
+- A command that fires bullets allocates nothing. Holding secondary with the Blaster or Devastator now allocates
+  zero bytes per command after warmup (previously 104 and 64 bytes respectively). Each projectile costs
+  one new entity, about 3.6 KB.
 - Machine Gun at 5 bots, 100 ms round trip, three runs: 93 predicted hits, 85 confirmed, 8 taken back. One correction
   in total. It concerned the bullet count only, so the shots themselves agreed.
 - Electro at moving bots, 100 ms, close range: 3 of 6 predicted projectile hits were taken back (section 7 does not cover

@@ -570,13 +570,18 @@ public sealed class Devastator : Weapon
         return tr.Fraction >= 1f;
     }
 
+    // Reuse the query buffer per thread. A listen server and its predictor share the weapon registry.
+    [ThreadStatic] private static List<Entity>? _remoteRockets;
+
     // wr_think secondary — flag every live rocket this actor owns to remote-detonate (rl_detonate_later).
     // The rocket's own think then blasts it once its spawnshield/proximity safety gate allows (so you can't
     // instantly detonate a rocket that's still inside your own blast radius). devastator.qc
     private void RemoteDetonate(Entity actor)
     {
         bool any = false;
-        foreach (Entity e in Api.Entities.FindByClass("rocket"))
+        var rockets = _remoteRockets ??= new List<Entity>();
+        Api.Entities.FindByClass("rocket", rockets);
+        foreach (Entity e in rockets)
         {
             if (!ReferenceEquals(e.Owner, actor) || e.IsFreed) continue;
             if (e.NetName != NetName) continue;
@@ -586,6 +591,7 @@ public sealed class Devastator : Weapon
                 any = true;
             }
         }
+        rockets.Clear();
         if (any)
             Api.Sound.Play(actor, SoundChannel.Body, "weapons/rocket_det.wav");
     }

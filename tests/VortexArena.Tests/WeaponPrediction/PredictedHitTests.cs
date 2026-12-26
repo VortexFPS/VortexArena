@@ -426,6 +426,7 @@ public sealed class PredictedHitTests(ITestOutputHelper output)
         Assert.Equal(projectiles, PredictedWeaponSettings.RuleFor("cl_predict_projectiles", Server));
         Assert.Equal(projectiles, PredictedWeaponSettings.RuleFor("cl_predict_push", Server));
         Assert.Equal(hit, PredictedWeaponSettings.RuleFor("cl_predict_hits", Server));
+        Assert.Equal(hit, PredictedWeaponSettings.RuleFor("cl_predict_projectile_hits", Server));
         Assert.Equal(kill, PredictedWeaponSettings.RuleFor("cl_predict_kills", Server));
         Assert.Equal(1, PredictedWeaponSettings.RuleFor("cl_hitsound", Server));
     }

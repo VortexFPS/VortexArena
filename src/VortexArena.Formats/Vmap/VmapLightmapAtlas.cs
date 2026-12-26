@@ -614,6 +614,30 @@ public sealed class VmapLightmapAtlas
         return data;
     }
 
+    /// <summary>True when this atlas has at least one chart AND baked lightmap pages ready for GPU upload.</summary>
+    public bool IsUsable => !IsEmpty && HasLightmapPages && _charts.Count > 0;
+
+    /// <summary>
+    /// Safe wrapper around <see cref="Deserialize"/> that rejects null, empty, truncated, corrupt, or
+    /// incompatible blobs without throwing.
+    /// </summary>
+    public static bool TryDeserialize(byte[]? data, out VmapLightmapAtlas? atlas)
+    {
+        atlas = null;
+        if (data is null || data.Length < HeaderSizeBytes)
+            return false;
+        try
+        {
+            atlas = Deserialize(data);
+            return true;
+        }
+        catch (InvalidDataException)
+        {
+            atlas = null;
+            return false;
+        }
+    }
+
     /// <summary>
     /// Deserialize a binary blob written by <see cref="Serialize"/>, rejecting corrupt headers, unsupported
     /// versions, truncated payloads, trailing bytes, or invalid slot/projection metadata with
@@ -694,7 +718,8 @@ public sealed class VmapLightmapAtlas
             float offsetU = ReadSingle(span, ref offset);
             float offsetV = ReadSingle(span, ref offset);
 
-            if (faceIndex < 0 || page < 0 || page >= pageCount || x < 0 || y < 0 || width <= 0 || height <= 0)
+            if (faceIndex < 0 || page < 0 || page >= pageCount || x < 0 || y < 0 || width <= 0 || height <= 0
+                || (long)x + width > pageSize || (long)y + height > pageSize)
                 throw new InvalidDataException($"Invalid lightmap chart slot for brush {brushId} face {faceIndex}.");
             if (!IsFinite(origin) || !IsFinite(axisU) || !IsFinite(axisV) || !IsFinite(normal)
                 || !IsFinite(projU) || !IsFinite(projV) || !float.IsFinite(offsetU) || !float.IsFinite(offsetV))

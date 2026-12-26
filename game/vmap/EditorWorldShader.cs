@@ -57,6 +57,7 @@ public static class EditorWorldShader
     private static Shader? _atlasOverlayAdd;
     private static Shader? _atlasOverlayMul;
     private static Shader? _unbakedFallbackShader;
+    private static Shader? _unbakedFallbackMaskedShader;
     private static Shader? _unbakedFallbackOverlayMix;
     private static Shader? _unbakedFallbackOverlayAdd;
     private static Shader? _unbakedFallbackOverlayMul;
@@ -541,6 +542,9 @@ void fragment() {
     /// </summary>
     public static Shader UnbakedFallbackInstance => _unbakedFallbackShader ??= new Shader { Code = UnbakedFallbackCode };
 
+    /// <summary>Two-sided (<c>cull_disabled</c>) variant of <see cref="UnbakedFallbackInstance"/> for alpha-cutout materials.</summary>
+    public static Shader UnbakedFallbackMaskedInstance => _unbakedFallbackMaskedShader ??= new Shader { Code = UnbakedFallbackMaskedCode };
+
     /// <summary>
     /// Cached unbaked-fallback overlay shader for an extra unweighted face layer blended over an unbaked
     /// hemisphere-lit base pass.
@@ -557,17 +561,31 @@ void fragment() {
     {
         VmapBlend.Add =>
             UnbakedFallbackHeader
-            + "render_mode cull_back, depth_draw_never, blend_add;\n"
+            + "render_mode cull_back, depth_draw_never, blend_add, ambient_light_disabled;\n"
             + UnbakedFallbackBody
             + "}\n",
         VmapBlend.Multiply =>
             UnbakedFallbackHeader
-            + "render_mode cull_back, depth_draw_never, blend_mul;\n"
-            + UnbakedFallbackBody
-            + "}\n",
+            + "render_mode cull_back, depth_draw_never, blend_mul, unshaded;\n"
+            + @"
+uniform sampler2D albedo_tex : source_color, hint_default_white, filter_linear_mipmap_anisotropic;
+uniform vec3 albedo_tint = vec3(1.0);
+uniform vec2 uv_scale = vec2(1.0, 1.0);
+uniform float alpha_cutoff = 0.0;
+uniform float ambient_floor = 0.85;
+
+void fragment() {
+    vec4 t = texture(albedo_tex, UV * uv_scale);
+    if (alpha_cutoff > 0.0 && t.a < alpha_cutoff) {
+        discard;
+    }
+    ALBEDO = t.rgb * albedo_tint;
+    ALPHA = 1.0;
+}
+",
         _ =>
             UnbakedFallbackHeader
-            + "render_mode cull_back, depth_draw_never, blend_mix;\n"
+            + "render_mode cull_back, depth_draw_never, blend_mix, ambient_light_disabled;\n"
             + UnbakedFallbackBody
             + "    ALPHA = t.a;\n"
             + "}\n",
@@ -621,7 +639,13 @@ void fragment() {
 
     public const string UnbakedFallbackCode =
         UnbakedFallbackHeader
-        + "render_mode cull_back, depth_draw_opaque;\n"
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + UnbakedFallbackBody
+        + "}\n";
+
+    public const string UnbakedFallbackMaskedCode =
+        UnbakedFallbackHeader
+        + "render_mode cull_disabled, depth_draw_opaque, ambient_light_disabled;\n"
         + UnbakedFallbackBody
         + "}\n";
 }

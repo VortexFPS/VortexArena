@@ -607,7 +607,7 @@ public static partial class EditorDecorShader
         float u_key = 0.86 + 0.18 * clamp(dot(wn, normalize(vec3(0.42, 0.78, 0.46))), -1.0, 1.0);
         glow += final_albedo * clamp(unlit_ambient_floor, 0.0, 1.5) * u_hemi * u_key;
     }
-    if (decor_map_lighting && overlay_mode == 0 && dp_framebuffer > 0.5 && !OUTPUT_IS_SRGB) {
+    if ((decor_map_lighting || unlit_ambient_floor > 0.0) && overlay_mode == 0 && dp_framebuffer > 0.5 && !OUTPUT_IS_SRGB) {
         ALBEDO = dp_display(ALBEDO);
         glow = dp_display(glow);
     }

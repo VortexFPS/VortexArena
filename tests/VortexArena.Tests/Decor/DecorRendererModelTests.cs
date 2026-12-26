@@ -1086,38 +1086,64 @@ public sealed class DecorRendererModelTests
     {
         string repoRoot = TestPaths.RepoRoot;
         string worldShaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "EditorWorldShader.cs"));
+        string blendShaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "EditorBlendShader.cs"));
         string decorShaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "EditorDecorShader.cs"));
         string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
         string vmapSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "VmapMapBuilder.cs"));
+        string vmapBgSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "VmapMapBuilder.Background.cs"));
         string blockWorldSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "EditorBlockWorld.cs"));
         string netGameSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.cs"));
         string netDecorSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.Decor.cs"));
         string netLightingSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.MapLighting.cs"));
 
-        // L1-A world shader uses OriginalLightFunctions for dp_framebuffer parity and exposes ambient_floor + overlays.
+        // L1-A world & blend shaders disable scene ambient (preventing Legacy BindSceneAtmosphere double-lighting),
+        // support two-sided alpha cutouts, and use OriginalLightFunctions for dp_framebuffer parity.
         Assert.Contains("AmbientFloorParam = \"ambient_floor\";", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("UnbakedFallbackMaskedInstance", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("cull_disabled, depth_draw_opaque, ambient_light_disabled;", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("cull_back, depth_draw_opaque, ambient_light_disabled;", worldShaderSrc, StringComparison.Ordinal);
         Assert.Contains("UnbakedFallbackOverlayInstance(VmapBlend blend)", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("UnbakedFallbackInstance(VmapBlend blend)", blendShaderSrc, StringComparison.Ordinal);
         Assert.Contains("EMISSION = original_light(base, vec3(clamp(ambient_floor, 0.0, 1.5) * hemi * key_fill), glow);", worldShaderSrc, StringComparison.Ordinal);
 
-        // Decor shader declares unlit_ambient_floor and folds it into glow inside LitOutput (zero TIME usage).
+        // Decor shader declares unlit_ambient_floor, folds it into glow inside LitOutput (zero TIME usage),
+        // and runs dp_display when unlit_ambient_floor > 0 even on Legacy (decor_map_lighting == false).
         Assert.Contains("UnlitAmbientFloorParam = \"unlit_ambient_floor\";", decorShaderSrc, StringComparison.Ordinal);
         Assert.Contains("uniform float unlit_ambient_floor = 0.0;", decorShaderSrc, StringComparison.Ordinal);
         Assert.Contains("if (unlit_ambient_floor > 0.0 && overlay_mode == 0)", decorShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("(decor_map_lighting || unlit_ambient_floor > 0.0) && overlay_mode == 0 && dp_framebuffer > 0.5", decorShaderSrc, StringComparison.Ordinal);
 
         // DecorRenderer stores UnlitAmbientFloor per Picture and applies it to both non-glass pieces and surfaces.
         Assert.Contains("UnlitAmbientFloor = clampedUnlitFloor,", rendererSrc, StringComparison.Ordinal);
         Assert.Contains("mat.SetShaderParameter(EditorDecorShader.UnlitAmbientFloorParam, _unlitAmbientFloor);", rendererSrc, StringComparison.Ordinal);
 
-        // VmapMapBuilder and EditorBlockWorld pass fallback explicitly (no static leak into editor sessions).
+        // VmapMapBuilder and EditorBlockWorld pass fallback explicitly and reset static flags on clear/background build.
         Assert.Contains("UnbakedAmbientFallback = !lit && unbakedAmbientFallback;", vmapSrc, StringComparison.Ordinal);
         Assert.Contains("sm.SetShaderParameter(EditorWorldShader.AmbientFloorParam, UnbakedAmbientFloor);", vmapSrc, StringComparison.Ordinal);
+        Assert.Contains("UnbakedAmbientFallback = false;", vmapBgSrc, StringComparison.Ordinal);
         Assert.Contains("VmapMapBuilder.ResolveBlockMaterial(", blockWorldSrc, StringComparison.Ordinal);
         Assert.Contains("unbakedAmbientFallback, unbakedAmbientFloor", blockWorldSrc, StringComparison.Ordinal);
 
-        // NetGame registers r_vmap_unlit_ambient, wires world/blocks/decor, and binds legacy decor atmosphere.
+        // NetGame validates legacy baked lightmaps via TryDeserialize + IsUsable before disabling fallback.
+        Assert.Contains("VmapLightmapAtlas.TryDeserialize(legacyLmBlob", netGameSrc, StringComparison.Ordinal);
         Assert.Contains("Register(\"r_vmap_unlit_ambient\"", netGameSrc, StringComparison.Ordinal);
         Assert.Contains("unlitAmbientFloor: useUnbakedFallback ? unlitAmbient * 0.80f : 0f", netGameSrc, StringComparison.Ordinal);
         Assert.Contains("unlitAmbientFloor: unlitAmbientFloor", netDecorSrc, StringComparison.Ordinal);
         Assert.Contains("if (MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy)", netLightingSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VmapLightmapAtlas_TryDeserialize_RejectsCorruptEmptyAndOverflowBlobs()
+    {
+        Assert.False(VmapLightmapAtlas.TryDeserialize(null, out _));
+        Assert.False(VmapLightmapAtlas.TryDeserialize(Array.Empty<byte>(), out _));
+        Assert.False(VmapLightmapAtlas.TryDeserialize(new byte[] { 1, 2, 3, 4, 5, 6 }, out _));
+
+        // Empty serialized atlas (0 pages / 0 charts) deserializes safely but is NOT usable.
+        var empty = VmapLightmapAtlas.BuildCharts(new VmapDocument());
+        byte[] emptyBytes = empty.Serialize();
+        Assert.True(VmapLightmapAtlas.TryDeserialize(emptyBytes, out VmapLightmapAtlas? parsedEmpty));
+        Assert.NotNull(parsedEmpty);
+        Assert.False(parsedEmpty!.IsUsable);
     }
 }

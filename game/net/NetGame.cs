@@ -3522,13 +3522,22 @@ public sealed partial class NetGame : Node3D
         };
         var settings = IsEditorGametype ? default : MapLighting.Read(_vmapDoc);
         bool authored = settings.Path != LightingPath.Legacy;
-        bool hasBakedLegacyLightmap = !authored && baked is not null
-            && baked.TryGetBlob(VortexArena.Formats.Vmap.VmapBakedCache.LightmapsBlob, out byte[]? legacyLmBlob)
-            && legacyLmBlob is { Length: > 0 };
         var atlas = RuntimeAtlas(_vmapDoc, baked, docHash, settings);
-        _hasRuntimeAtlas = atlas is { HasLightmapPages: true };
-        bool mapLit = authored || hasBakedLegacyLightmap;
-        bool useUnbakedFallback = !IsEditorGametype && !mapLit && !_hasRuntimeAtlas;
+        // Legacy maps can also ship a pre-baked P3 lightmap atlas in baked.vcache; deserialize and validate
+        // it once here so corrupt/empty blobs degrade cleanly to the unbaked fallback and valid atlases flow
+        // to both world brushes and brush submodels.
+        if (!IsEditorGametype && !authored && atlas is null
+            && baked is not null
+            && baked.TryGetBlob(VortexArena.Formats.Vmap.VmapBakedCache.LightmapsBlob, out byte[]? legacyLmBlob)
+            && legacyLmBlob is { Length: > 0 }
+            && VmapLightmapAtlas.TryDeserialize(legacyLmBlob, out VmapLightmapAtlas? bakedLegacyAtlas)
+            && bakedLegacyAtlas is { IsUsable: true })
+        {
+            atlas = bakedLegacyAtlas;
+        }
+        _hasRuntimeAtlas = atlas is { IsUsable: true };
+        bool mapLit = authored || _hasRuntimeAtlas;
+        bool useUnbakedFallback = !IsEditorGametype && !mapLit;
 
         Menu.MenuState.Cvars?.Register("r_vmap_unlit_ambient",
             Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
@@ -3567,9 +3576,12 @@ public sealed partial class NetGame : Node3D
         AddLiveLights(_mapRoot, _vmapDoc, settings);
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {
+            // Block chunks carry no P3 lightmap UVs; on Legacy maps (even when world brushes have baked P3
+            // lightmaps) there are no live authored lights, so blocks use the unbaked ambient fallback.
+            bool blockFallback = !IsEditorGametype && !authored;
             var blockWorld = new Vmap.EditorBlockWorld { Name = "VmapBlockWorld" };
-            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: mapLit,
-                unbakedAmbientFallback: useUnbakedFallback, unbakedAmbientFloor: unlitAmbient);
+            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: authored,
+                unbakedAmbientFallback: blockFallback, unbakedAmbientFloor: unlitAmbient);
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);

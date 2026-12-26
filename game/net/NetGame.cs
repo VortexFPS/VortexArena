@@ -5752,6 +5752,8 @@ public sealed partial class NetGame : Node3D
         if (_shutDown)
             return;
         _shutDown = true;
+        Hud.HudPanel.EditorSession = false;
+        Hud.HudPanel.EditorFreeFly = false;
         DetachAtmosphere();
         if (_worldEnv is not null)
             Client.SceneLightingSettings.Detach(_worldEnv);

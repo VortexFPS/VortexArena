@@ -1255,7 +1255,17 @@ public static partial class VmapMapBuilder
             return false;
 
         SurfaceFlags.SurfaceInfo info = assets.GetSurfaceInfo(material);
-        return !info.NoDraw && !info.Sky && !info.NonSolid && !info.Translucent && !info.Liquid;
+        if (info.NoDraw || info.Sky || info.NonSolid || info.Translucent || info.Liquid)
+            return false;
+
+        // Inspect parsed shader stages as well: shaders like electro_plasma_hull declare alphaFunc GE128
+        // or blendFunc blend without surfaceparm trans, so SurfaceInfo alone would treat them as opaque.
+        if (assets.GetShader(material.Replace('\\', '/')) is { } shaderDef
+            && !VmapOccluderBaker.IsShaderOpaqueOccluder(shaderDef))
+        {
+            return false;
+        }
+        return true;
     }
 
     private static bool IsPortalCameraShader(AssetSystem assets, string shaderName)

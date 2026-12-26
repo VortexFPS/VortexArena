@@ -96,7 +96,7 @@ public static class VmapBuildCache
 
     public const int DerivedFormatVersion = 3;
     public const int BakedFormatVersion = 1;
-    public const int OccluderBlobVersion = 1;
+    public const int OccluderBlobVersion = 2;
 
     private static readonly byte[] DerivedMagic = "VDER"u8.ToArray();
     private static readonly byte[] BakedMagic = "VBAK"u8.ToArray();
@@ -874,6 +874,32 @@ public static class VmapBuildCache
 
         SaveBaked(cacheDir, docHash, merged);
         return merged;
+    }
+
+    /// <summary>
+    /// Atomically remove a single named blob (and its version entry) from <c>&lt;cacheDir&gt;/baked.vcache</c>
+    /// when a matching cache for <paramref name="docHash"/> exists, preserving every sibling blob. Returns
+    /// <c>true</c> if the blob was present and removed.
+    /// </summary>
+    public static bool RemoveBakedBlob(string cacheDir, string docHash, string blobName)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(cacheDir);
+        ArgumentException.ThrowIfNullOrEmpty(docHash);
+        ArgumentException.ThrowIfNullOrEmpty(blobName);
+
+        if (!TryLoadBaked(cacheDir, docHash, expectedRecipeHash: null, out VmapBakedCache? existing, out _)
+            || existing is null)
+        {
+            return false;
+        }
+
+        bool removedBlob = existing.Blobs.Remove(blobName);
+        bool removedVer = existing.BlobVersions.Remove(blobName);
+        if (!removedBlob && !removedVer)
+            return false;
+
+        SaveBaked(cacheDir, docHash, existing);
+        return true;
     }
 
     // =============================================================================================

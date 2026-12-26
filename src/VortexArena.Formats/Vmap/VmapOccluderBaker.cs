@@ -165,6 +165,20 @@ public static class VmapOccluderBaker
         "alpha",
         "trans",
         "translucent",
+        "cutout",
+        "plasma",
+        "hull",
+        "glow",
+        "spark",
+        "rail",
+        "laser",
+        "shield",
+        "energy",
+        "holo",
+        "hologram",
+        "wire",
+        "chain",
+        "effects",
         "beam",
         "flare",
         "corona",
@@ -412,7 +426,45 @@ public static class VmapOccluderBaker
                 result.EncodeBlob(),
                 VmapBuildCache.OccluderBlobVersion);
         }
+        else
+        {
+            // Clear any stale same-hash occluder blob when an enabled bake yields zero geometry,
+            // while preserving sibling blobs ("lightmaps", "decor").
+            VmapBuildCache.RemoveBakedBlob(cacheDir, docHash, VmapBakedCache.OccludersBlob);
+        }
         return result;
+    }
+
+    /// <summary>
+    /// Authoritative shader-definition opacity check (backlog P4): rejects sky, nodraw, nonsolid, liquid,
+    /// portal camera, polygon-offset decal, alpha-tested (<c>alphaFunc</c>, e.g. <c>electro_plasma_hull</c>),
+    /// vertex-alpha, and blended (<c>blendFunc blend/add/filter</c>) shaders even when they omit
+    /// <c>surfaceparm trans</c>.
+    /// </summary>
+    public static bool IsShaderOpaqueOccluder(Materials.ShaderDef def)
+    {
+        ArgumentNullException.ThrowIfNull(def);
+        if (def.IsSky || def.IsNoDraw || def.PolygonOffset || def.Dp.Camera)
+            return false;
+        if (def.SurfaceParms.Contains("trans")
+            || def.SurfaceParms.Contains("alphashadow")
+            || def.SurfaceParms.Contains("nonsolid")
+            || def.SurfaceParms.Contains("water")
+            || def.SurfaceParms.Contains("slime")
+            || def.SurfaceParms.Contains("lava")
+            || def.SurfaceParms.Contains("fog"))
+        {
+            return false;
+        }
+        Materials.DpMaterialPlan plan = Materials.DpMaterialRules.Plan(def);
+        if (plan.Sky || plan.NoDraw || plan.AlphaTest || plan.Blended || plan.VertexAlpha)
+            return false;
+        for (int i = 0; i < def.Stages.Count; i++)
+        {
+            if (def.Stages[i].AlphaFunc is not null)
+                return false;
+        }
+        return true;
     }
 
     /// <summary>

@@ -62,7 +62,6 @@ public sealed partial class EditorSettingsDialog : Control
     private readonly Label _autoSaveHint;
     private readonly EditorHudButton _exportBtn;
     private readonly EditorHudButton _importBtn;
-    private readonly EditorHudButton _resetPageBtn;
     private readonly EditorHudButton _closeBtn;
 
     // Body (3 columns)
@@ -240,14 +239,6 @@ public sealed partial class EditorSettingsDialog : Control
             TooltipText = "Import an exported JSON editor setup",
         };
         _importBtn.Pressed += OpenImportDrawer;
-
-        _resetPageBtn = new EditorHudButton("Reset page", EditorIconId.ActionUndo, compact: true, scale: _hudScale)
-        {
-            Name = "ResetPageButton",
-            Visible = false,
-            TooltipText = "Restore every setting on the current page to its shipped default",
-        };
-        _resetPageBtn.Pressed += ResetCurrentPage;
 
         _closeBtn = new EditorHudButton("Close", EditorIconId.Close, keyHint: "Esc", compact: true, scale: _hudScale)
         {
@@ -795,7 +786,6 @@ public sealed partial class EditorSettingsDialog : Control
 
         _exportBtn.HudScale = s;
         _importBtn.HudScale = s;
-        _resetPageBtn.HudScale = s;
         _closeBtn.HudScale = s;
 
         _navScroll.CustomMinimumSize = new Vector2(EditorHudStyle.Px(216, s), 0f);

@@ -104,6 +104,10 @@ internal static class Bake
                 totalBakedBlobs = saved.Blobs.Count;
                 bakedPath = VmapBuildCache.BakedPath(cacheDir);
             }
+            else
+            {
+                VmapBuildCache.RemoveBakedBlob(cacheDir, docHash, VmapBakedCache.OccludersBlob);
+            }
         }
 
         sw.Stop();

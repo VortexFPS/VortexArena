@@ -23,7 +23,6 @@ public sealed partial class EditorRadiantWorkspace
 
     private EditorRadiantChrome _radiantChrome = null!;
     private VBoxContainer _rightDockWrapper = null!;
-    private EditorSegmentedControl _rightDockTabs = null!;
     private EditorEntityPanel _entityPanel = null!;
     private EditorSurfacePanel _surfacePanel = null!;
     private EditorRadiantStatusBar _radiantStatusBar = null!;
@@ -141,12 +140,6 @@ public sealed partial class EditorRadiantWorkspace
         };
         _rightDockWrapper.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
 
-        _rightDockTabs = new EditorSegmentedControl
-        {
-            Name = "RightDockTabs",
-            Visible = false,
-        };
-
         _surfacePanel = new EditorSurfacePanel
         {
             ApplyOpSink = _commitOpSink,
@@ -210,8 +203,6 @@ public sealed partial class EditorRadiantWorkspace
         _entityPanel?.ApplyHudScale(scale);
         _surfacePanel?.ApplyHudScale(scale);
         _radiantStatusBar?.ApplyHudScale(scale);
-        if (_rightDockTabs is not null)
-            _rightDockTabs.HudScale = scale;
         if (_entityPanel is not null)
             _entityPanel.CustomMinimumSize = new Vector2(EditorHudStyle.Px(EditorEntityPanel.BaseWidthPx, scale), 0f);
         if (_rightDockWrapper is not null)

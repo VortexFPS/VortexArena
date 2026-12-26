@@ -364,9 +364,84 @@ public sealed class VmapOccluderBakerTests : IDisposable
     [InlineData("textures/metal/floor_grate01", false)]
     [InlineData("textures/effects_warpzone/portal", false)]
     [InlineData("textures/foliage/ivy_vines", false)]
+    [InlineData("electro_plasma_hull", false)]
     public void IsLikelyOpaqueMaterial_ClassifiesConservatively(string material, bool expectedOpaque)
     {
         Assert.Equal(expectedOpaque, VmapOccluderBaker.IsLikelyOpaqueMaterial(material));
+    }
+
+    [Fact]
+    public void IsShaderOpaqueOccluder_RejectsAlphaTestAndBlendedStagesWithoutSurfaceParmTrans()
+    {
+        // Regression test for shaders like electro_plasma_hull (alphaFunc GE128, no surfaceparm trans)
+        // and blended stages without surfaceparm trans.
+        var parsed = VortexArena.Formats.Materials.Q3ShaderParser.Parse("""
+            electro_plasma_hull
+            {
+                {
+                    map textures/electro_plasma_hull.tga
+                    alphaFunc GE128
+                    rgbGen Vertex
+                }
+            }
+            blended_glass_no_parm
+            {
+                {
+                    map textures/glass.tga
+                    blendFunc blend
+                }
+            }
+            solid_brick
+            {
+                {
+                    map $lightmap
+                    rgbGen identity
+                }
+                {
+                    map textures/stone/brick.tga
+                    blendFunc filter
+                }
+            }
+            """);
+
+        Assert.False(VmapOccluderBaker.IsShaderOpaqueOccluder(parsed["electro_plasma_hull"]));
+        Assert.False(VmapOccluderBaker.IsShaderOpaqueOccluder(parsed["blended_glass_no_parm"]));
+        Assert.True(VmapOccluderBaker.IsShaderOpaqueOccluder(parsed["solid_brick"]));
+    }
+
+    [Fact]
+    public void BakeAndSave_WhenEmpty_ClearsStaleOccluderBlobWhilePreservingSiblingBlobs()
+    {
+        var doc = new VmapDocument { Manifest = new VmapManifest { Name = "empty_rebake" } };
+        doc.Brushes.Add(MakeBox(1, new Vector3(0, 0, 0), new Vector3(2, 2, 2))); // all faces below MinTriangleArea=16
+        string docHash = VmapBuildCache.ComputeDocumentHash(doc);
+
+        byte[] fakeLightmaps = { 1, 2, 3 };
+        byte[] staleOcc = VmapBuildCache.EncodeOccluderBlob(
+            new[] { Vector3.Zero, Vector3.UnitX * 64, Vector3.UnitY * 64 }, new[] { 0, 1, 2 });
+        VmapBuildCache.SaveBaked(_tempDir, docHash, new VmapBakedCache
+        {
+            DocumentHash = docHash,
+            Blobs =
+            {
+                [VmapBakedCache.LightmapsBlob] = fakeLightmaps,
+                [VmapBakedCache.OccludersBlob] = staleOcc,
+            },
+            BlobVersions =
+            {
+                [VmapBakedCache.LightmapsBlob] = 1,
+                [VmapBakedCache.OccludersBlob] = VmapBuildCache.OccluderBlobVersion,
+            },
+        });
+
+        VmapOccluderBakeResult rebake = VmapOccluderBaker.BakeAndSave(doc, _tempDir, docHash);
+        Assert.True(rebake.IsEmpty);
+
+        Assert.True(VmapBuildCache.TryLoadBaked(_tempDir, docHash, out VmapBakedCache? loaded, out _));
+        Assert.NotNull(loaded);
+        Assert.Equal(fakeLightmaps, loaded!.Blobs[VmapBakedCache.LightmapsBlob]);
+        Assert.False(loaded.Blobs.ContainsKey(VmapBakedCache.OccludersBlob));
+        Assert.False(loaded.BlobVersions.ContainsKey(VmapBakedCache.OccludersBlob));
     }
 
     [Fact]

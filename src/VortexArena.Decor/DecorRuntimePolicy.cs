@@ -938,6 +938,11 @@ public static class DecorHeadlessRunner
                         occluderVertexCount = occ.VertexCount;
                         occluderTriangleCount = occ.TriangleCount;
                     }
+                    else
+                    {
+                        updatedBaked.Blobs.Remove(VmapBakedCache.OccludersBlob);
+                        updatedBaked.BlobVersions.Remove(VmapBakedCache.OccludersBlob);
+                    }
                 }
                 // The explicit offline bake has the document, recipe and CPU
                 // atlas. Avoid synthesizing every reflection ray on each launch.

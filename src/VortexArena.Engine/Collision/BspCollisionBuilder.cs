@@ -265,6 +265,10 @@ public static class BspCollisionBuilder
             def.Mins = sm.Mins;
             def.Maxs = sm.Maxs;
             def.CollisionBrushes = sm.Brushes ?? Array.Empty<Brush>();
+            // Precompute immutable submodel AABB SAT plane tables once at registration time instead of
+            // lazily allocating on the hot entity-trace path during gameplay / NeuralStagnantDetour.
+            for (int i = 0; i < def.CollisionBrushes.Length; i++)
+                def.CollisionBrushes[i]?.GetAabbSatPlanes();
         }
     }
 

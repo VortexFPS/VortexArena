@@ -1096,9 +1096,7 @@ public static class Program
         if (opts.Stage == 10)
             Console.WriteLine($"[bench] ctf: pickups={tel.CtfPickups} captures={tel.CtfCaptures}");
         if (opts.Stage == 11)
-            Console.WriteLine($"[bench] circuits: checkpoints={tel.CircuitCheckpoints} full_circuits={tel.CircuitCompletions} " +
-                              $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}% " +
-                              $"retention_samples={tel.CheckpointSpeedRetentionSamples}");
+            Console.WriteLine(FormatCircuitsBenchLine(in tel));
         if (opts.Stage == 12)
             Console.WriteLine($"[bench] hold: dwell_completions={tel.DwellCompletions} dwell_takeoffs={tel.DwellTakeoffs} " +
                               $"dwell_commanded_jumps={tel.DwellCommandedJumps} dwell_contact_losses={tel.DwellContactLosses} " +
@@ -1106,11 +1104,18 @@ public static class Program
                               $"guard_engaged_thinks={tel.GuardEngagedThinks} guard_early_brakes={tel.GuardEarlyBrakes}");
         if (env.CourseFilterStats is { } filters) Console.WriteLine(filters);
         if (opts.EpisodeJsonPath is not null)
-            WriteEpisodeJson(opts.EpisodeJsonPath, opts, env);
+            WriteEpisodeJson(opts.EpisodeJsonPath, opts, env, in tel);
         return 0;
     }
 
-    private static void WriteEpisodeJson(string path, Options opts, TrainingEnv env)
+    /// <summary>Format the Stage 11 <c>[bench] circuits:</c> summary line, preserving 1-decimal display retention alongside exact round-trip <c>retention_sum</c>.</summary>
+    public static string FormatCircuitsBenchLine(in TrainingEnv.TelemetrySnapshot tel)
+        => $"[bench] circuits: checkpoints={tel.CircuitCheckpoints} full_circuits={tel.CircuitCompletions} " +
+           $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}% " +
+           $"retention_samples={tel.CheckpointSpeedRetentionSamples} " +
+           $"retention_sum={tel.CheckpointSpeedRetentionSum.ToString("R", CultureInfo.InvariantCulture)}";
+
+    private static void WriteEpisodeJson(string path, Options opts, TrainingEnv env, in TrainingEnv.TelemetrySnapshot tel)
     {
         string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
         if (!string.IsNullOrEmpty(dir))
@@ -1165,6 +1170,9 @@ public static class Program
             ticks_per_step = opts.TicksPerStep,
             tick_seconds = env.TickSeconds,
             policy = opts.PolicyPath,
+            checkpoint_speed_retention = tel.CheckpointSpeedRetention,
+            checkpoint_speed_retention_samples = tel.CheckpointSpeedRetentionSamples,
+            checkpoint_speed_retention_sum = tel.CheckpointSpeedRetentionSum,
             episodes,
         };
 

@@ -97,7 +97,8 @@ public sealed partial class TrainingEnv
         long ExpertCombatCameraTicks,
         long MovementWeaponCameraTicks,
         long BrakingCameraTicks,
-        long SettledHoldCameraTicks)
+        long SettledHoldCameraTicks,
+        double CheckpointSpeedRetentionSum = 0.0)
     {
         /// <summary>Backward-compatible alias for <see cref="GuardSuppressedCount"/>.</summary>
         public long GuardInterventions => GuardSuppressedCount;
@@ -371,7 +372,8 @@ public sealed partial class TrainingEnv
             ExpertCombatCameraTicks: _cameraByOwner[(int)CameraOwnership.ExpertCombat].Ticks,
             MovementWeaponCameraTicks: _cameraByOwner[(int)CameraOwnership.MovementWeapon].Ticks,
             BrakingCameraTicks: _cameraByOwner[(int)CameraOwnership.Braking].Ticks,
-            SettledHoldCameraTicks: _cameraByOwner[(int)CameraOwnership.SettledHold].Ticks);
+            SettledHoldCameraTicks: _cameraByOwner[(int)CameraOwnership.SettledHold].Ticks,
+            CheckpointSpeedRetentionSum: _ckptSpeedRetentionSum);
     }
 
     /// <summary>True when Stage 12's training-only progressive calm ramp is enabled.</summary>

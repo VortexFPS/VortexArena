@@ -4,6 +4,7 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
 
@@ -67,11 +68,21 @@ public sealed class NeuralObservation
     public const int TraceFanRays = 6;
     public const int TraceFanFloats = TraceFanRays * 2;
 
+    /// <summary>Relative view yaw (sin/cos), normalized pitch, and velocity-vs-view slip angle (sin/cos).</summary>
+    public const int OrientationFloats = 5;
+
+    /// <summary>Horizontal floor normal (2), effective jump held, fire ready, switch pending, route valid, route age.</summary>
+    public const int PhysExtraFloats = 7;
+
+    /// <summary>Danger evasion dir (2), urgency, time-to-impact, goal velocity (2), stop-at-goal, weapon-commit.</summary>
+    public const int TacticalFloats = 8;
+
     /// <summary>Total observation length. The weight file carries the same number and load fails on a mismatch.</summary>
     public static int Size =>
         ProprioFloats + WeaponFloats + GoalFloats + AimFloats + HistoryFloats + PrevActionFloats
         + NavField.ProbeFloats + NavField.UpperProbeFloats + RouteFloats
-        + MapFeatures.ObservationFloats + TraceFanFloats;
+        + MapFeatures.ObservationFloats + TraceFanFloats
+        + OrientationFloats + PhysExtraFloats + TacticalFloats;
 
     // ---- section offsets, for the tests and the Python mirror ----
     public static int OffProprio => 0;
@@ -85,9 +96,38 @@ public sealed class NeuralObservation
     public static int OffRoute => OffNavFieldUp + NavField.UpperProbeFloats;
     public static int OffFeatures => OffRoute + RouteFloats;
     public static int OffTraceFan => OffFeatures + MapFeatures.ObservationFloats;
+    public static int OffOrientation => OffTraceFan + TraceFanFloats;
+    public static int OffPhysExtra => OffOrientation + OrientationFloats;
+    public static int OffTactical => OffPhysExtra + PhysExtraFloats;
 
     /// <summary>The movement weapons the policy may select, in action-head order.</summary>
     public static readonly string[] MovementWeapons = { "blaster", "crylink", "devastator" };
+
+    // Cached movement Weapon objects (O6): resolved lazily once the weapon registry is populated so the
+    // per-think observation and action-decode paths avoid repeated dictionary lookups by string.
+    private static Weapon?[]? _movementWeaponCache;
+    private static int _movementWeaponGeneration;
+
+    // Precomputed trace-fan trigonometry and ledge-ray normalization (O6).
+    private static readonly float[] TraceFanAngles = { 0f, 0.5f, -0.5f, 1.4f, -1.4f, 0f };
+    private static readonly float[] TraceFanCos = BuildTraceFanCos();
+    private static readonly float[] TraceFanSin = BuildTraceFanSin();
+    private static readonly float LedgeInvLen = 1f / MathF.Sqrt(1f + 1.2f * 1.2f);
+    private static readonly float LedgeZ = -1.2f * LedgeInvLen;
+
+    private static float[] BuildTraceFanCos()
+    {
+        var a = new float[TraceFanRays];
+        for (int i = 0; i < TraceFanRays; i++) a[i] = MathF.Cos(TraceFanAngles[i]);
+        return a;
+    }
+
+    private static float[] BuildTraceFanSin()
+    {
+        var a = new float[TraceFanRays];
+        for (int i = 0; i < TraceFanRays; i++) a[i] = MathF.Sin(TraceFanAngles[i]);
+        return a;
+    }
 
     // Per-bot history. One observation builder per bot.
     private Vector3 _velPrev1, _velPrev2;
@@ -193,11 +233,10 @@ public sealed class NeuralObservation
         // ---- weapon state ----
         w = OffWeapon;
         int weaponSlot = WeaponIndex(bot);
-        for (int i = 0; i < 8; i++) dest[w + i] = 0f;
         if (weaponSlot >= 0 && weaponSlot < 8) dest[w + weaponSlot] = 1f;
         w += 8;
         for (int i = 0; i < MovementWeapons.Length; i++)
-            dest[w++] = MovementWeaponReady(bot, MovementWeapons[i]) ? 1f : 0f;
+            dest[w++] = MovementWeaponReady(bot, i) ? 1f : 0f;
         dest[w++] = intent.WeaponMovementAllowed ? 1f : 0f;
 
         // ---- goal ----
@@ -238,30 +277,99 @@ public sealed class NeuralObservation
         // ---- previous action ----
         for (int i = 0; i < PrevActionFloats; i++) dest[OffPrevAction + i] = _prevAction[i];
 
-        // ---- baked geometry ----
+        // ---- baked geometry & surfaces overhead (fused single-pass 24-probe lookup) ----
+        bool routeValid;
+        float preDHere = intent.HasPrecomputedDistanceHere ? intent.PrecomputedDistanceHere : float.NaN;
         if (field is not null)
-            field.SampleRing(bot.Origin, new Vector3(fx, fy, 0f),
-                dest.Slice(OffNavField, NavField.ProbeFloats), intent.Route, intent.GoalPos);
+        {
+            field.SampleRingsPreNormalized(bot.Origin, fx, fy,
+                dest.Slice(OffNavField, NavField.ProbeFloats),
+                dest.Slice(OffNavFieldUp, NavField.UpperProbeFloats),
+                intent.Route, intent.GoalPos, preDHere, out routeValid);
+        }
         else
+        {
             FillNoField(dest.Slice(OffNavField, NavField.ProbeFloats));
-
-        // ---- surfaces overhead ----
-        if (field is not null)
-            field.SampleRingAbove(bot.Origin, new Vector3(fx, fy, 0f),
-                dest.Slice(OffNavFieldUp, NavField.UpperProbeFloats));
-        else
             FillNoFieldAbove(dest.Slice(OffNavFieldUp, NavField.UpperProbeFloats));
+            routeValid = intent.Route is not null
+                && (intent.HasPrecomputedDistanceHere ? preDHere : intent.Route.DistanceAt(bot.Origin)) < NavDistanceField.Unreachable;
+        }
 
         // ---- the route ribbon ----
-        WriteRouteRibbon(bot.Origin, in intent, field, fx, fy, dest.Slice(OffRoute, RouteFloats));
+        WriteRouteRibbon(bot.Origin, !bot.OnGround, in intent, field, fx, fy, dest.Slice(OffRoute, RouteFloats));
 
         // ---- map furniture ----
-        features?.WriteObservation(bot.Origin, new Vector3(fx, fy, 0f),
-            dest.Slice(OffFeatures, MapFeatures.ObservationFloats));
+        features?.WriteObservationNormalized(bot.Origin, fx, fy,
+            dest.Slice(OffFeatures, MapFeatures.ObservationFloats), alreadyCleared: true);
 
         // ---- the live trace fan ----
         if (traceFan)
             WriteTraceFan(bot, intent, fx, fy, dest.Slice(OffTraceFan, TraceFanFloats));
+
+        // ---- orientation (offsets 302..306) ----
+        w = OffOrientation;
+        float frameYaw = MathF.Atan2(fy, fx) * (180f / MathF.PI);
+        float relViewYaw = (viewAngles.Y - frameYaw) * (MathF.PI / 180f);
+        dest[w++] = MathF.Sin(relViewYaw);
+        dest[w++] = MathF.Cos(relViewYaw);
+        dest[w++] = Math.Clamp(viewAngles.X / 90f, -1f, 1f);
+        float horizSpeedSq = bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y;
+        if (horizSpeedSq >= 1f)
+        {
+            float velYaw = MathF.Atan2(bot.Velocity.Y, bot.Velocity.X);
+            float viewYaw = viewAngles.Y * (MathF.PI / 180f);
+            float slip = velYaw - viewYaw;
+            dest[w++] = MathF.Sin(slip);
+            dest[w++] = MathF.Cos(slip);
+        }
+        else
+        {
+            dest[w++] = 0f;
+            dest[w++] = 1f;
+        }
+
+        // ---- phys_extra (offsets 307..313) ----
+        w = OffPhysExtra;
+        if (onGround && bot.GroundNormal != Vector3.Zero)
+        {
+            Vector3 gnLocal = ToFrame(bot.GroundNormal, fx, fy);
+            dest[w++] = Math.Clamp(gnLocal.X, -1f, 1f);
+            dest[w++] = Math.Clamp(gnLocal.Y, -1f, 1f);
+        }
+        else
+        {
+            dest[w++] = 0f;
+            dest[w++] = 0f;
+        }
+        dest[w++] = intent.EffectiveJumpHeld ? 1f : 0f;
+        dest[w++] = intent.WeaponFireReady ? 1f : 0f;
+        dest[w++] = intent.WeaponSwitchPending ? 1f : 0f;
+        dest[w++] = routeValid ? 1f : 0f;
+        dest[w++] = Math.Clamp(intent.RouteAgeSeconds / 2f, 0f, 1f);
+
+        // ---- tactical (offsets 314..321) ----
+        w = OffTactical;
+        float dangerHorizSq = intent.DangerDir.X * intent.DangerDir.X + intent.DangerDir.Y * intent.DangerDir.Y;
+        if (dangerHorizSq > 1e-6f)
+        {
+            float invLen = 1f / MathF.Sqrt(dangerHorizSq);
+            Vector3 dLocal = ToFrame(new Vector3(intent.DangerDir.X * invLen, intent.DangerDir.Y * invLen, 0f), fx, fy);
+            dest[w++] = dLocal.X;
+            dest[w++] = dLocal.Y;
+        }
+        else
+        {
+            dest[w++] = 0f;
+            dest[w++] = 0f;
+        }
+        float dangerUrgency = Math.Clamp(intent.DangerUrgency, 0f, 1f);
+        dest[w++] = dangerUrgency;
+        dest[w++] = dangerUrgency > 0f ? Math.Clamp(1f - intent.DangerTimeToImpact / 2f, 0f, 1f) : 0f;
+        Vector3 goalVelLocal = ToFrame(intent.GoalVelocity, fx, fy);
+        dest[w++] = Math.Clamp(goalVelLocal.X * speedScale, -4f, 4f);
+        dest[w++] = Math.Clamp(goalVelLocal.Y * speedScale, -4f, 4f);
+        dest[w++] = intent.StopAtGoal ? 1f : 0f;
+        dest[w++] = intent.WeaponCommitActive ? 1f : 0f;
 
         // roll the history AFTER the observation is built, so this think sees the previous two ticks.
         _velPrev2 = _velPrev1; _groundPrev2 = _groundPrev1;
@@ -302,33 +410,60 @@ public sealed class NeuralObservation
     /// map -- including ones that ship without waypoints -- and it can see around corners the straight
     /// goal direction cannot.
     /// </summary>
-    private void WriteRouteRibbon(Vector3 origin, in MoveIntent intent, NavField? field,
+    private void WriteRouteRibbon(Vector3 origin, bool isAirborne, in MoveIntent intent, NavField? field,
         float fx, float fy, Span<float> dest)
     {
-        NavDistanceField? route = intent.Route;
-        Vector3 p = origin;
         int w = 0;
+        if (intent.PrecomputedRibbonPoints is { Length: >= RouteSamples } prePts
+            && intent.PrecomputedRibbonHazards is { Length: >= RouteSamples } preHaz)
+        {
+            for (int i = 0; i < RouteSamples; i++)
+            {
+                Vector3 p = prePts[i];
+                Vector3 rel = ToFrame(p - origin, fx, fy);
+                float norm = 1f / (RouteSpacing * (i + 1));
+                dest[w++] = Math.Clamp(rel.X * norm, -2f, 2f);
+                dest[w++] = Math.Clamp(rel.Y * norm, -2f, 2f);
+                dest[w++] = Math.Clamp((p.Z - origin.Z) / 128f, -4f, 4f);
+                dest[w++] = field is not null ? preHaz[i] : 0f;
+            }
+            return;
+        }
+
+        NavDistanceField? route = intent.Route;
+        if (route is not null)
+        {
+            Span<Vector3> pts = stackalloc Vector3[RouteSamples];
+            Span<float> haz = stackalloc float[RouteSamples];
+            route.SampleRouteRibbon(origin, RouteSpacing, pts, haz, isAirborne);
+            for (int i = 0; i < RouteSamples; i++)
+            {
+                Vector3 p = pts[i];
+                Vector3 rel = ToFrame(p - origin, fx, fy);
+                float norm = 1f / (RouteSpacing * (i + 1));
+                dest[w++] = Math.Clamp(rel.X * norm, -2f, 2f);
+                dest[w++] = Math.Clamp(rel.Y * norm, -2f, 2f);
+                dest[w++] = Math.Clamp((p.Z - origin.Z) / 128f, -4f, 4f);
+                dest[w++] = field is not null ? haz[i] : 0f;
+            }
+            return;
+        }
+
+        Vector3 cur = origin;
         for (int i = 0; i < RouteSamples; i++)
         {
-            if (route is not null)
-            {
-                p = route.PointAlongRoute(p, RouteSpacing);
-            }
-            else
-            {
-                // Degraded but truthful: march the straight line toward the goal and stop there. The same
-                // fallback the probe deltas use, so the two sections never disagree about the world.
-                Vector3 to = intent.GoalPos - p;
-                float len = to.Length();
-                p = len <= RouteSpacing ? intent.GoalPos : p + to * (RouteSpacing / len);
-            }
+            // Degraded but truthful: march the straight line toward the goal and stop there. The same
+            // fallback the probe deltas use, so the two sections never disagree about the world.
+            Vector3 to = intent.GoalPos - cur;
+            float len = to.Length();
+            cur = len <= RouteSpacing ? intent.GoalPos : cur + to * (RouteSpacing / len);
 
-            Vector3 rel = ToFrame(p - origin, fx, fy);
+            Vector3 rel = ToFrame(cur - origin, fx, fy);
             float norm = 1f / (RouteSpacing * (i + 1));
             dest[w++] = Math.Clamp(rel.X * norm, -2f, 2f);
             dest[w++] = Math.Clamp(rel.Y * norm, -2f, 2f);
-            dest[w++] = Math.Clamp((p.Z - origin.Z) / 128f, -4f, 4f);
-            dest[w++] = field is not null && field.TrySampleBelow(p, out FloorSpan s)
+            dest[w++] = Math.Clamp((cur.Z - origin.Z) / 128f, -4f, 4f);
+            dest[w++] = field is not null && field.TrySampleBelow(cur, out FloorSpan s)
                 ? NavField.HazardScore(s) : 0f;
         }
     }
@@ -341,9 +476,64 @@ public sealed class NeuralObservation
     /// sweep costs (<c>TracePerfBench</c>) that is 51 ms/s, about 5% of a core. It stays inside the existing
     /// 96-traces-per-tick discipline in <see cref="BotTracewalk"/>.</para>
     /// </summary>
+    /// <summary>
+    /// True when <paramref name="probe"/> along an unobstructed open-air path from <paramref name="origin"/>
+    /// lands over a genuine lethal hazard: open void/sky drop (&gt; 512 qu or <see cref="SuperContents.Sky"/>),
+    /// lava/slime liquid, a <c>trigger_hurt</c> volume, or a baked <see cref="NavContent.Lethal"/>/<see cref="NavContent.Void"/>
+    /// span. Never false-fires on solid walls or geometry blocking the path.
+    /// </summary>
+    internal static bool IsProjectedLandingHazardous(Vector3 origin, Vector3 probe, NavField? field, MapFeatures? features)
+    {
+        float floorZ = probe.Z;
+        if (Api.Services is not null)
+        {
+            Vector3 start = new(origin.X, origin.Y, origin.Z + 16f);
+            Vector3 horizEnd = new(probe.X, probe.Y, origin.Z + 16f);
+            TraceResult horiz = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, horizEnd, MoveFilter.NoMonsters, null);
+            if (horiz.StartSolid || horiz.AllSolid || horiz.Fraction < 0.99f)
+                return false;
+
+            if ((Api.Trace.PointContents(horizEnd) & SuperContents.Solid) != 0)
+                return false;
+
+            Vector3 downEnd = new(probe.X, probe.Y, origin.Z - 512f);
+            TraceResult down = Api.Trace.Trace(horizEnd, Vector3.Zero, Vector3.Zero, downEnd, MoveFilter.NoMonsters, null);
+            if (down.StartSolid || down.AllSolid)
+                return false;
+            if (down.Fraction >= 1f || (down.DpHitContents & SuperContents.Sky) != 0)
+                return true;
+
+            floorZ = down.EndPos.Z;
+            int pc = Api.Trace.PointContents(new Vector3(probe.X, probe.Y, floorZ + 8f));
+            if ((pc & SuperContents.Lava) != 0)
+                return true;
+            if ((pc & SuperContents.Slime) != 0 && origin.Z - floorZ > 16f)
+                return true;
+        }
+
+        if (features is not null)
+        {
+            if (features.TryFind(probe, MapFeatureKind.Hurt, out _)
+                || features.TryFind(new Vector3(probe.X, probe.Y, floorZ + 8f), MapFeatureKind.Hurt, out _))
+                return true;
+        }
+
+        float sampleZ = Api.Services is not null ? floorZ + 8f : MathF.Max(origin.Z, probe.Z);
+        if (field is not null
+            && field.TrySampleBelow(new Vector3(probe.X, probe.Y, sampleZ), out FloorSpan span)
+            && (Api.Services is null || MathF.Abs(span.FloorZ - floorZ) <= BotNavigation.JumpStepHeight))
+        {
+            if (span.Has(NavContent.Lethal | NavContent.Void))
+                return true;
+            if (span.Has(NavContent.Harmful) && origin.Z - span.FloorZ > 32f)
+                return true;
+        }
+
+        return false;
+    }
+
     private static void WriteTraceFan(Player bot, in MoveIntent intent, float fx, float fy, Span<float> dest)
     {
-        ReadOnlySpan<float> angles = stackalloc float[TraceFanRays] { 0f, 0.5f, -0.5f, 1.4f, -1.4f, 0f };
         const float reach = TraceFanReach;
 
         Vector3 mins = intent.HullMins, maxs = intent.HullMaxs;
@@ -353,21 +543,29 @@ public sealed class NeuralObservation
         maxs = new Vector3(maxs.X * 0.6f, maxs.Y * 0.6f, maxs.Z * 0.5f);
 
         Vector3 eye = bot.Origin + new Vector3(0f, 0f, 8f);
+        Span<Vector3> ends = stackalloc Vector3[TraceFanRays];
+        Span<float> fracs = stackalloc float[TraceFanRays];
+        Span<float> normalZs = stackalloc float[TraceFanRays];
+
         for (int i = 0; i < TraceFanRays; i++)
         {
-            float a = angles[i];
-            float cs = MathF.Cos(a), sn = MathF.Sin(a);
+            float cs = TraceFanCos[i], sn = TraceFanSin[i];
             float dx = fx * cs - fy * sn;
             float dy = fx * sn + fy * cs;
             // The last ray is the ledge probe: forward and down, to catch a drop the baked field smooths over
             // when a ledge falls between lattice columns.
             Vector3 dir = i == TraceFanRays - 1
-                ? Vector3.Normalize(new Vector3(dx, dy, -1.2f))
+                ? new Vector3(dx * LedgeInvLen, dy * LedgeInvLen, LedgeZ)
                 : new Vector3(dx, dy, 0f);
+            ends[i] = eye + dir * reach;
+        }
 
-            TraceResult tr = Api.Trace.Trace(eye, mins, maxs, eye + dir * reach, MoveFilter.Normal, bot);
-            dest[i * 2] = tr.Fraction;
-            dest[i * 2 + 1] = tr.Fraction >= 1f ? 0f : tr.PlaneNormal.Z;
+        Api.Trace.TraceBatchFromOrigin(eye, mins, maxs, ends, MoveFilter.Normal, bot, fracs, normalZs);
+
+        for (int i = 0; i < TraceFanRays; i++)
+        {
+            dest[i * 2] = fracs[i];
+            dest[i * 2 + 1] = normalZs[i];
         }
     }
 
@@ -419,6 +617,42 @@ public sealed class NeuralObservation
             _ => 7,
         };
     }
+
+    /// <summary>Cached <see cref="Weapon"/> descriptor for movement weapon index <paramref name="index"/>.</summary>
+    internal static Weapon? MovementWeaponAt(int index)
+    {
+        if ((uint)index >= (uint)MovementWeapons.Length) return null;
+        // Both switch commitment and movement-fire eligibility compare weapon objects by identity.
+        // Reusing a descriptor across a registry reset makes an equipped weapon look unequipped.
+        if (_movementWeaponGeneration != GameRegistries.ResetGeneration)
+        {
+            _movementWeaponCache = null;
+            _movementWeaponGeneration = GameRegistries.ResetGeneration;
+        }
+        Weapon?[]? cache = _movementWeaponCache;
+        if (cache is not null && cache[index] is { } cached) return cached;
+        Weapon? w = Weapons.ByName(MovementWeapons[index]);
+        if (w is not null)
+        {
+            cache ??= new Weapon?[MovementWeapons.Length];
+            cache[index] = w;
+            _movementWeaponCache = cache;
+        }
+        return w;
+    }
+
+    /// <summary>True when <paramref name="held"/> is one of the policy's movement weapons.</summary>
+    internal static bool IsMovementWeapon(Weapon? held)
+    {
+        if (held is null) return false;
+        for (int i = 0; i < MovementWeapons.Length; i++)
+            if (ReferenceEquals(held, MovementWeaponAt(i))) return true;
+        return false;
+    }
+
+    /// <summary>True when the bot owns the indexed movement weapon and has the ammo to fire it.</summary>
+    internal static bool MovementWeaponReady(Player bot, int index)
+        => Inventory.ClientHasWeapon(bot, MovementWeaponAt(index), andAmmo: true, complain: false);
 
     /// <summary>True when the bot owns the named movement weapon and has the ammo to fire it.</summary>
     internal static bool MovementWeaponReady(Player bot, string weaponName)

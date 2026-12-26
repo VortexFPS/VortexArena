@@ -681,12 +681,15 @@ public static class MapLoader
     /// unique surfaces without constructing Godot <see cref="Material"/> / <see cref="Shader"/> resources off-thread
     /// (which races on Godot 4.6's global MaterialStorage state under <c>thread_model=2</c>).
     /// </summary>
-    internal static void WarmWorldSurfaceTexturesOffThread(BspData bsp, AssetSystem assets, PreparedWorldGeometry geom)
+    internal static void WarmWorldSurfaceTexturesOffThread(BspData bsp, AssetSystem assets, PreparedWorldGeometry geom,
+        System.Threading.CancellationToken ct = default)
     {
         var textures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
         var cubes = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
         foreach (SurfaceKey key in CollectUniqueWorldMaterialKeys(bsp, assets, geom))
         {
+            if (ct.IsCancellationRequested)
+                return;
             if (key.TextureIndex < 0 || key.TextureIndex >= bsp.Textures.Length)
                 continue;
             string shaderName = bsp.Textures[key.TextureIndex].ShaderName ?? string.Empty;
@@ -695,9 +698,17 @@ public static class MapLoader
             assets.CollectWorldSurfaceReflectCube(shaderName, cubes);
         }
         foreach (string tex in textures)
+        {
+            if (ct.IsCancellationRequested)
+                return;
             assets.WarmTextureOffThread(tex);
+        }
         foreach (string cube in cubes)
+        {
+            if (ct.IsCancellationRequested)
+                return;
             assets.LoadReflectCubemap(cube);
+        }
     }
 
     /// <summary>

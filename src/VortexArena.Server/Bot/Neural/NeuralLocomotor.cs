@@ -27,11 +27,30 @@ public sealed class NeuralLocomotor
     private Vector3 _smoothedGoal;
     private bool _goalPrimed;
 
-    /// <summary>The last action, kept so a throttled think can repeat it and the emitter can smooth the view.</summary>
+    /// <summary>The last ownership-masked action emitted by the locomotor.</summary>
     public NeuralAction LastAction { get; private set; } = NeuralAction.Neutral;
+
+    /// <summary>
+    /// The raw policy action decoded BEFORE expert camera/weapon ownership masking or settle-guard overrides.
+    /// Used by diagnostics, smoothness telemetry, and deterministic ownership tests (Wave 7 C1/M1-M3).
+    /// </summary>
+    public NeuralAction RawRequestedAction { get; private set; } = NeuralAction.Neutral;
+
+    /// <summary>Total number of <see cref="Think"/> invocations performed by this locomotor (for cadence verification).</summary>
+    public long ThinkCount { get; private set; }
 
     /// <summary>The goal-frame forward used for the last decision, needed to project the wishmove.</summary>
     private Vector3 _lastFrame = Vector3.UnitX;
+
+    /// <summary>The goal-frame forward locked by <see cref="BuildObservationOnly"/> for deferred action decoding.</summary>
+    private Vector3 _deferredFrame = Vector3.UnitX;
+    private bool _hasDeferredFrame;
+
+    /// <summary>Reference frame used to project the most recently decoded action.</summary>
+    public Vector3 LastFrame => _lastFrame;
+
+    /// <summary>Reference frame that built the most recent observation.</summary>
+    public Vector3 LastObservationFrame => _hasDeferredFrame ? _deferredFrame : _lastFrame;
 
     /// <summary>
     /// TRAINING ONLY. When true, <see cref="Think"/> still builds the observation but takes its action from
@@ -68,6 +87,9 @@ public sealed class NeuralLocomotor
     /// </summary>
     public ReadOnlySpan<float> LastObservation => _observation;
 
+    /// <summary>Live GRU hidden state for recurrent v2 policies (empty for v1 feed-forward policies).</summary>
+    public ReadOnlySpan<float> HiddenState => _scratch.HiddenState;
+
     public NeuralLocomotor(PolicyNetwork net)
     {
         _net = net;
@@ -86,22 +108,48 @@ public sealed class NeuralLocomotor
     /// <summary>
     /// Build the observation for the current state without producing an action. The training environment
     /// calls this once per step, after the physics, so the observation it returns is exactly the state the
-    /// next action will be applied to. See <see cref="DeferObservationBuild"/>.
+    /// next action will be applied to. When <paramref name="dt"/> &gt; 0, advances <see cref="SlewGoal"/>
+    /// identically to <see cref="Think"/> and caches the resulting reference frame so the subsequent deferred
+    /// <see cref="Think"/> decodes the external action against the EXACT frame that built this observation.
+    /// See <see cref="DeferObservationBuild"/>.
     /// </summary>
     public void BuildObservationOnly(Player bot, in MoveIntent intent, NavField? field, MapFeatures? features,
-        Vector3 currentView, float now, bool traceFan)
+        Vector3 currentView, float now, bool traceFan, float dt = 0f)
     {
+        Vector3 goal;
+        if (dt > 0f)
+        {
+            goal = SlewGoal(intent.GoalPos, dt);
+        }
+        else if (!_goalPrimed)
+        {
+            _smoothedGoal = intent.GoalPos;
+            _goalPrimed = true;
+            goal = intent.GoalPos;
+        }
+        else
+        {
+            goal = _smoothedGoal;
+        }
+
         MoveIntent seen = intent;
-        seen.GoalPos = _goalPrimed ? _smoothedGoal : intent.GoalPos;
+        seen.GoalPos = goal;
+        _deferredFrame = ResolveFrame(bot, goal, currentView, intent.CorridorA);
+        _hasDeferredFrame = true;
         _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
     }
 
-    /// <summary>Clear the per-bot history at a spawn or teleport.</summary>
+    /// <summary>Clear the per-bot observation history and recurrent GRU hidden state on spawn, death, or new episode.</summary>
     public void Reset(Player bot, float now)
     {
         _obs.Reset(bot.Velocity, bot.OnGround, now);
+        _scratch.Reset();
         _goalPrimed = false;
+        _hasDeferredFrame = false;
+        _lastFrame = Vector3.UnitX;
+        _deferredFrame = Vector3.UnitX;
         LastAction = NeuralAction.Neutral;
+        RawRequestedAction = NeuralAction.Neutral;
     }
 
     /// <summary>Adopt an externally replaced destination immediately instead of slewing from the stale one.</summary>
@@ -109,6 +157,7 @@ public sealed class NeuralLocomotor
     {
         _smoothedGoal = goal;
         _goalPrimed = true;
+        _hasDeferredFrame = false;
     }
 
     /// <summary>
@@ -138,55 +187,96 @@ public sealed class NeuralLocomotor
     /// <summary>
     /// Run one think. <paramref name="dt"/> is the time since the previous think (not the tick length), so
     /// the slew limiter and the view delta scale correctly under the skill-varying think throttle.
+    /// When <paramref name="finalViewOverride"/> is supplied (Wave 7 F4/F5: expert combat tracking or settled
+    /// hold), neural view deltas are masked to zero and wishmove is projected into that final view yaw.
     /// </summary>
     public MovementInput Think(Player bot, in MoveIntent intent, NavField? field, MapFeatures? features,
-        Vector3 currentView, float now, float dt, float maxSpeed, bool traceFan = true)
+        Vector3 currentView, float now, float dt, float maxSpeed, bool traceFan = true,
+        Vector3? finalViewOverride = null)
     {
-        Vector3 goal = SlewGoal(intent.GoalPos, dt);
+        if (DeferObservationBuild && _hasDeferredFrame)
+        {
+            // Decode the external action against the EXACT reference frame that built the deferred
+            // observation at the step boundary (eliminating post-observation goal-slew mismatch).
+            _lastFrame = _deferredFrame;
+            _hasDeferredFrame = false;
+        }
+        else
+        {
+            Vector3 goal = SlewGoal(intent.GoalPos, dt);
 
-        MoveIntent seen = intent;
-        seen.GoalPos = goal;
+            MoveIntent seen = intent;
+            seen.GoalPos = goal;
 
-        // The frame everything is expressed in, recomputed here so the action projection at the end uses
-        // exactly the frame the observation was built in.
-        _lastFrame = ResolveFrame(bot, goal, currentView, intent.CorridorA);
+            // The frame everything is expressed in, recomputed here so the action projection at the end uses
+            // exactly the frame the observation was built in.
+            _lastFrame = ResolveFrame(bot, goal, currentView, intent.CorridorA);
 
-        // The environment builds the observation itself when it is driving the step boundary; see
-        // DeferObservationBuild.
-        if (!DeferObservationBuild)
-            _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
+            // The environment builds the observation itself when it is driving the step boundary; see
+            // DeferObservationBuild.
+            if (!DeferObservationBuild)
+                _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
+        }
 
-        NeuralAction action;
+        NeuralAction rawAction;
         if (UseExternalAction)
         {
-            // The permit is re-applied here even though the trainer already masked it, because the two
-            // enforcement points have to agree exactly or the policy learns against a rule the live game
-            // does not apply.
-            action = PendingExternalAction;
-            if (!intent.WeaponMovementAllowed)
-            {
-                action.Attack1 = false;
-                action.Attack2 = false;
-                action.WeaponSelect = -1;
-            }
+            rawAction = PendingExternalAction;
         }
         else
         {
             _net.Evaluate(_observation, _scratch, _output);
-            for (int i = 0; i < _weaponReady.Length; i++)
-                _weaponReady[i] = NeuralObservation.MovementWeaponReady(bot, NeuralObservation.MovementWeapons[i]);
-            action = ActionSpace.Decode(_output, intent.WeaponMovementAllowed, _weaponReady);
+            if (!DeferObservationBuild)
+            {
+                for (int i = 0; i < _weaponReady.Length; i++)
+                    _weaponReady[i] = _observation[NeuralObservation.OffWeapon + 8 + i] > 0.5f;
+            }
+            else
+            {
+                for (int i = 0; i < _weaponReady.Length; i++)
+                    _weaponReady[i] = NeuralObservation.MovementWeaponReady(bot, i);
+            }
+            // Capture raw policy decode before ownership masking for telemetry/diagnostics.
+            rawAction = ActionSpace.Decode(_output, weaponAllowed: true, _weaponReady);
         }
+
+        RawRequestedAction = rawAction;
+
+        // Apply hard ownership masks (Wave 7 F4/F10):
+        // - When WeaponMovementAllowed is false (combat tracking, low vitality, settled hold), mask attacks and weapon select.
+        // - When expert or guard owns the camera (finalViewOverride.HasValue), neutralize neural yaw/pitch deltas.
+        NeuralAction action = rawAction;
+        if (!intent.WeaponMovementAllowed)
+        {
+            action.Attack1 = false;
+            action.Attack2 = false;
+            action.WeaponSelect = -1;
+        }
+        if (finalViewOverride.HasValue)
+        {
+            action.YawDelta = 0f;
+            action.PitchDelta = 0f;
+        }
+
+        ThinkCount++;
         LastAction = action;
         _obs.NoteAction(action);
 
-        // Apply the view delta. The policy owns the mouse: combat supplied a target angle in the intent and
-        // the network decided the path to it, so nothing overrides the result here.
-        Vector3 view = currentView;
-        view.Y += action.YawDelta;
-        view.X = Math.Clamp(view.X + action.PitchDelta, -90f, 90f);
-        view.Z = 0f;
-        view.Y -= MathF.Floor(view.Y / 360f) * 360f;
+        // Resolve FINAL view angles BEFORE projecting wishmove (Wave 7 F5).
+        Vector3 view;
+        if (finalViewOverride is Vector3 expertView)
+        {
+            view = new Vector3(Math.Clamp(expertView.X, -90f, 90f), expertView.Y, 0f);
+            view.Y -= MathF.Floor(view.Y / 360f) * 360f;
+        }
+        else
+        {
+            view = currentView;
+            view.Y += action.YawDelta;
+            view.X = Math.Clamp(view.X + action.PitchDelta, -90f, 90f);
+            view.Z = 0f;
+            view.Y -= MathF.Floor(view.Y / 360f) * 360f;
+        }
 
         Vector3 move = ActionSpace.ToMoveValues(action, _lastFrame, view.Y, maxSpeed);
 
@@ -203,13 +293,17 @@ public sealed class NeuralLocomotor
     }
 
     /// <summary>
+    /// Reproject <see cref="LastAction"/>'s goal-frame wishmove into a refreshed view yaw (Wave 7 F7:
+    /// preserves movement continuity when incoming damage shakes <c>bot.ViewAngles</c> on a throttled tick).
+    /// </summary>
+    public Vector3 ProjectLastActionMove(float viewYaw, float maxSpeed)
+        => ActionSpace.ToMoveValues(LastAction, _lastFrame, viewYaw, maxSpeed);
+
+    /// <summary>
     /// The weapon the policy asked to hold this think, or null for "keep the current one". The caller
     /// performs the switch, because inventory changes belong to the brain rather than the locomotor.
     /// </summary>
-    public Weapon? RequestedWeapon()
-        => LastAction.WeaponSelect >= 0 && LastAction.WeaponSelect < NeuralObservation.MovementWeapons.Length
-            ? Weapons.ByName(NeuralObservation.MovementWeapons[LastAction.WeaponSelect])
-            : null;
+    public Weapon? RequestedWeapon() => NeuralObservation.MovementWeaponAt(LastAction.WeaponSelect);
 
     /// <summary>
     /// Move the observed goal toward the real one at a bounded rate. A goal further than one slew step away

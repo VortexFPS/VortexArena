@@ -365,13 +365,13 @@ Optional skill level: `--bot-player 5` (0–10, default 5). It prints a 5-second
 
 ### Neural bots
 
-Bots can optionally use a learned locomotion policy instead of classic waypoint steering (off by default until validated on unseen maps):
+Neural movement is enabled by default for playtesting. In **Multiplayer > Host a match**, **Singleplayer > Instant action**, or **Settings > Game > Bots**, set **Bot brain** to **Neural (Best)** or **Classic**. Open **Singleplayer > Bot brain**, select **Neural model**, or press **F11** to browse discovered models, verify weights, inspect live navigation field status, or adjust expert combat aiming, calm arrival, auto-bake, and obstacle vision. Double-click a row to apply it. **Refresh models** rescans model directories and reloads the selection on a local host.
 
-```bash
-./vx run -- --host stormkeep --bots 4 --cvar bot_neural 1 --cvar bot_neural_weights data/neural/policy.vxpw
-```
+The console switch `bot_neural 0` restores classic waypoint steering immediately. `bot_neural 1` uses the selected model. The default `bot_neural_weights auto` (also `best`) checks `data/neural/`, `runs/` and an optional `VORTEX_POLICY_ROOT`. It prefers compatible recurrent v2 models over feed-forward v1, then higher arrival rates, faster mean arrivals and newer files. Set `bot_neural_weights data/neural/policy.vxpw` to pin the bundled Wave 9 GRU-128.
 
-Run `bot_neural_status` in the console to verify policy readiness or see why it fell back to classic steering. Training lives in [VortexFPS/NeuralBotLab](https://github.com/VortexFPS/NeuralBotLab); see [`tools/neural/README.md`](../tools/neural/README.md) for the environment host contract.
+`bot_neural_status` reports the loaded policy and navigation field. Bots use local observations while the field bakes. A failed live reload retains the previous working policy. Without any usable model, bots use classic steering.
+
+Training lives in [VortexFPS/NeuralBotLab](https://github.com/VortexFPS/NeuralBotLab); see [`tools/neural/README.md`](../tools/neural/README.md) for the environment host contract.
 
 ---
 

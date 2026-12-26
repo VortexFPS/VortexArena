@@ -26,7 +26,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     {
         new("Home", ("Home", () => new HomePage())),
         new("Multiplayer", ("Quick play", () => new QuickPlayPage()), ("Servers", () => new ServersPage()), ("Host a match", () => new HostPage())),
-        new("Singleplayer", ("Campaign", () => new CampaignPage()), ("Instant action", () => new InstantActionPage())),
+        new("Singleplayer", ("Campaign", () => new CampaignPage()), ("Instant action", () => new InstantActionPage()), ("Bot brain", () => new BotBrainPage())),
         new("Media", ("Demos", () => new DemosPage()), ("Screenshots", () => new ScreenshotsPage()), ("Music", () => new MusicPage()),
             ("Guide", () => new GuidePage()), ("Credits", () => new CreditsPage())),
         new("Settings", SettingsPage.Tabs()),
@@ -64,10 +64,15 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public static string? PageFor(string dialog) => !Vx.Enabled ? null : dialog.ToLowerInvariant() switch
     {
         "servers" => "multiplayer/servers",
+        "create" or "host" => "multiplayer/hostamatch",
+        "campaign" => "singleplayer/campaign",
+        "instantaction" => "singleplayer/instantaction",
+        "botpolicies" or "botbrain" or "bots" => "singleplayer/botbrain",
         "profile" => "profile",
         "settings" => "settings",
         "inputsettings" => "settings/keys",
-        "videosettings" => "settings/video",
+        "videosettings" or "skinselector" => "settings/video",
+        "languageselector" => "settings/other",
         "guide" => "media/guide",
         _ => null,
     };
@@ -115,6 +120,9 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     {
         if (Menu is not null && IsInstanceValid(Menu)) Menu.VisibilityChanged -= SyncStage;
         DropStage();
+        foreach (VxPage p in _pages.Values)
+            if (IsInstanceValid(p) && !p.IsInsideTree()) p.Free();
+        _pages.Clear();
     }
 
     // ------------------------------------------------------------------------------------------------ layout
@@ -732,7 +740,9 @@ public sealed partial class VxHints : Control
     {
         if (_version != BindHints.Version) Refresh();
         string s = _menu.CurrentPage?.Status() ?? "";
-        bool fps = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_showfps") > 0f;
+        var cvars = VortexArena.Game.Menu.MenuState.Cvars;
+        bool fps = cvars.GetFloat("showfps") > 0f || cvars.GetFloat("cl_showfps") > 0f
+            || (OS.IsDebugBuild() && !cvars.Has("showfps") && !cvars.Has("cl_showfps"));
         if (s == _status && fps == _fps) return;
         (_status, _fps) = (s, fps);
         QueueRedraw();

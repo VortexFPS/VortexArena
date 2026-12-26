@@ -1524,6 +1524,10 @@ public sealed partial class NetGame : Node3D
             MatchLimitOverrides = _matchLimitOverrides,
             OperatorCvars = _sharedCvars, // names the server mods to load; Boot, below, loads them
         };
+        _serverWorld.NeuralLog = message => VortexArena.Common.Diagnostics.Log.Info(message);
+        // Nav fields are binary. Passing them through the text config reader corrupts cached geometry.
+        if (_vfs is not null)
+            _serverWorld.NavFieldReader = path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null;
         if (IsReplay) _serverWorld.ReplayMode = true; // [T63] match logic inert; entities injected from the demo
         else if (!_dedicatedNoClient && _sharedCvars is not null && _sharedCvars.GetFloat(DemoFiles.AutoCvar) != 0f)
         {
@@ -1583,6 +1587,16 @@ public sealed partial class NetGame : Node3D
                 startupCvarNames = new(store.Names, StringComparer.Ordinal);
                 startupCvarNames.UnionWith(BootAuthoredCvars);
                 VortexArena.Engine.Simulation.CvarService.BackfillModified(source, store, BootAuthoredCvars);
+            };
+        }
+        else if (!unifyStore && _sharedCvars is { } campaignSettings)
+        {
+            // Campaigns own match rules and skill, but the host still chooses the bot brain.
+            applyStartupOverrides = store =>
+            {
+                foreach (string name in campaignSettings.Names)
+                    if (name == "bot_neural" || name.StartsWith("bot_neural_", StringComparison.Ordinal))
+                        store.Set(name, campaignSettings.GetString(name));
             };
         }
 

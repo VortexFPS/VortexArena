@@ -69,6 +69,38 @@ public static class Resources
         return true;
     }
 
+    private struct ResourceLimitCache
+    {
+        public ICvarService? Store;
+        public int Version;
+        public float Health, Armor, Shells, Bullets, Rockets, Cells, Fuel;
+    }
+
+    [System.ThreadStatic]
+    private static ResourceLimitCache t_limitCache;
+
+    private static ref readonly ResourceLimitCache GetLimitCache()
+    {
+        ICvarService? cvars = Api.Services?.Cvars;
+        int version = cvars?.ChangeVersion ?? 0;
+        if (version != 0 && ReferenceEquals(t_limitCache.Store, cvars) && t_limitCache.Version == version)
+            return ref t_limitCache;
+
+        t_limitCache = new ResourceLimitCache
+        {
+            Store = cvars,
+            Version = version,
+            Health  = Cvar("g_balance_health_limit", 200f),
+            Armor   = Cvar("g_balance_armor_limit", 200f),
+            Shells  = Cvar("g_pickup_shells_max", 60f),
+            Bullets = Cvar("g_pickup_nails_max", 320f),
+            Rockets = Cvar("g_pickup_rockets_max", 160f),
+            Cells   = Cvar("g_pickup_cells_max", 180f),
+            Fuel    = Cvar("g_balance_fuel_limit", 100f),
+        };
+        return ref t_limitCache;
+    }
+
     /// <summary>
     /// GetResourceLimit(e, res_type) — common/resources/sv_resources.qc. Reads the Xonotic balance cvars
     /// through the facade so names stay identical (OPEN Q5). Non-player entities have no limit.
@@ -79,15 +111,16 @@ public static class Resources
         if ((e.Flags & EntFlags.Client) == 0)
             return LimitNone;
 
+        ref readonly ResourceLimitCache lc = ref GetLimitCache();
         float limit = res switch
         {
-            ResourceType.Health  => Cvar("g_balance_health_limit", 200f),
-            ResourceType.Armor   => Cvar("g_balance_armor_limit", 200f),
-            ResourceType.Shells  => Cvar("g_pickup_shells_max", 60f),
-            ResourceType.Bullets => Cvar("g_pickup_nails_max", 320f),
-            ResourceType.Rockets => Cvar("g_pickup_rockets_max", 160f),
-            ResourceType.Cells   => Cvar("g_pickup_cells_max", 180f),
-            ResourceType.Fuel    => Cvar("g_balance_fuel_limit", 100f),
+            ResourceType.Health  => lc.Health,
+            ResourceType.Armor   => lc.Armor,
+            ResourceType.Shells  => lc.Shells,
+            ResourceType.Bullets => lc.Bullets,
+            ResourceType.Rockets => lc.Rockets,
+            ResourceType.Cells   => lc.Cells,
+            ResourceType.Fuel    => lc.Fuel,
             _ => 0f,
         };
         // QC: MUTATOR_CALLHOOK(GetResourceLimit, e, res_type, limit) override.

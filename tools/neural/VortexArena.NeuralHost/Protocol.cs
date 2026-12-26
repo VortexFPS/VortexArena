@@ -6,12 +6,6 @@ namespace VortexArena.NeuralHost;
 /// <summary>
 /// The wire protocol between this host and the Python trainer.
 ///
-/// <para><b>Why a localhost socket and not shared memory.</b> At the measured throughput the traffic is
-/// roughly 120 MB/s of observations, which loopback TCP carries without noticing. Shared memory would be
-/// faster on paper and would cost a cross-platform synchronisation primitive shared between .NET and
-/// CPython, which is a category of bug that shows up as a training run that hangs after four hours. A
-/// socket is debuggable with tcpdump and works identically on all three platforms.</para>
-///
 /// <para>Every message is <c>[u8 opcode][u32 payload length][payload]</c>, little-endian throughout, which
 /// is the byte order of every platform this ships on and of numpy's default.</para>
 /// </summary>
@@ -48,7 +42,7 @@ public enum OpCode : byte
     Error = 10,
 }
 
-/// <summary>Length-prefixed framing over a <see cref="NetworkStream"/>.</summary>
+/// <summary>Length-prefixed framing over a <see cref="NetworkStream"/> using reusable flat send/receive buffers (O7).</summary>
 public sealed class Frames
 {
     /// <summary>
@@ -56,41 +50,65 @@ public sealed class Frames
     /// host try to allocate several gigabytes and die with an OOM that says nothing about the cause.
     /// </summary>
     public const int MaxFrame = 64 * 1024 * 1024;
+    private const int HeaderSize = 5;
+    // Place the 5-byte wire header at [3..8) so the payload starts at byte offset 8 (8-byte aligned for zero-copy float spans).
+    private const int HeaderOffset = 3;
+    private const int PayloadOffset = HeaderOffset + HeaderSize;
 
     private readonly Stream _stream;
-    private readonly byte[] _header = new byte[5];
-    private byte[] _buffer = new byte[64 * 1024];
+    private readonly byte[] _readHeader = new byte[HeaderSize];
+    private byte[] _readBuffer = new byte[64 * 1024];
+    private byte[] _sendBuffer = new byte[64 * 1024];
 
     public Frames(Stream stream) => _stream = stream;
 
+    /// <summary>
+    /// Reserve <paramref name="payloadLen"/> bytes inside the flat reusable send buffer directly after the
+    /// 5-byte frame header (at an 8-byte aligned offset) so callers can write payloads directly in place and
+    /// flush with one syscall via <see cref="CommitSend"/>.
+    /// </summary>
+    public Span<byte> ReserveSendPayload(int payloadLen)
+    {
+        int total = PayloadOffset + payloadLen;
+        if (_sendBuffer.Length < total)
+            _sendBuffer = new byte[Math.Max(total, _sendBuffer.Length * 2)];
+        return _sendBuffer.AsSpan(PayloadOffset, payloadLen);
+    }
+
+    /// <summary>Stamp the frame header and send header + payload in one single <see cref="Stream.Write"/> call.</summary>
+    public void CommitSend(OpCode op, int payloadLen)
+    {
+        _sendBuffer[HeaderOffset] = (byte)op;
+        BinaryPrimitives.WriteUInt32LittleEndian(_sendBuffer.AsSpan(HeaderOffset + 1, 4), (uint)payloadLen);
+        _stream.Write(_sendBuffer, HeaderOffset, HeaderSize + payloadLen);
+    }
+
     public void Write(OpCode op, ReadOnlySpan<byte> payload)
     {
-        _header[0] = (byte)op;
-        BinaryPrimitives.WriteUInt32LittleEndian(_header.AsSpan(1), (uint)payload.Length);
-        _stream.Write(_header);
-        if (payload.Length > 0) _stream.Write(payload);
-        _stream.Flush();
+        Span<byte> dst = ReserveSendPayload(payload.Length);
+        payload.CopyTo(dst);
+        CommitSend(op, payload.Length);
     }
 
     /// <summary>
     /// Read one frame. The returned span points into a reused buffer and is valid until the next read,
-    /// which keeps a 30 Hz message loop from allocating a fresh array per step.
+    /// which keeps the message loop from allocating a fresh array per step.
     /// </summary>
     public bool TryRead(out OpCode op, out ReadOnlySpan<byte> payload)
     {
         op = default;
         payload = default;
-        if (!ReadExact(_header, 5)) return false;
+        if (!ReadExact(_readHeader, HeaderSize)) return false;
 
-        op = (OpCode)_header[0];
-        int len = (int)BinaryPrimitives.ReadUInt32LittleEndian(_header.AsSpan(1));
+        op = (OpCode)_readHeader[0];
+        int len = (int)BinaryPrimitives.ReadUInt32LittleEndian(_readHeader.AsSpan(1));
         if (len < 0 || len > MaxFrame)
             throw new InvalidDataException($"frame length {len} is out of range");
 
-        if (len > _buffer.Length) _buffer = new byte[Math.Max(len, _buffer.Length * 2)];
-        if (len > 0 && !ReadExact(_buffer, len)) return false;
+        if (len > _readBuffer.Length) _readBuffer = new byte[Math.Max(len, _readBuffer.Length * 2)];
+        if (len > 0 && !ReadExact(_readBuffer, len)) return false;
 
-        payload = _buffer.AsSpan(0, len);
+        payload = _readBuffer.AsSpan(0, len);
         return true;
     }
 
@@ -100,7 +118,7 @@ public sealed class Frames
         while (read < count)
         {
             int n = _stream.Read(dest, read, count - read);
-            if (n <= 0) return false;   // peer closed
+            if (n <= 0) return false;
             read += n;
         }
         return true;

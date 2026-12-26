@@ -72,6 +72,7 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
         Line(col, "Controls", () => MenuCommand.Run("menu_cmd directmenu inputsettings"));
         Line(col, "Player profile", () => MenuCommand.Run("menu_cmd directmenu profile"));
         Line(col, "Servers", () => MenuCommand.Run("menu_cmd directmenu servers"));
+        Line(col, "Bot brain", () => MenuCommand.Run("menu_cmd directmenu BotPolicies"));
         Line(col, "Guide", () => MenuCommand.Run("menu_cmd directmenu guide"));
         Line(col, "Main menu", () => MenuCommand.Run("menu_cmd nexposee"));
         Rule(col);

@@ -162,6 +162,7 @@ public static class MenuState
             if (vfs.MountContentRoot(root))
             {
                 DataPaths.MountedRoot = root;
+                VortexArena.Server.Bot.Neural.PolicyCatalog.DataRoot = root;
                 // The player's own gamedir (~/XonData/data), mounted SECOND so its whole block outranks the
                 // shipped content — DP's FS_Init adds the basedir gamedir and then the userdir one. This is
                 // where a downloaded map .pk3 goes, and mounting it here is what puts that map in the

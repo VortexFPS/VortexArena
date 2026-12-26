@@ -76,6 +76,7 @@ public sealed class NavField
 {
     /// <summary>Horizontal lattice pitch in Quake units. One player footprint.</summary>
     public const int CellSize = 32;
+    private const float InvCellSize = 1f / CellSize; // exact IEEE-754 power of two (0.03125f)
 
     /// <summary>How far above a floor the baker looks for a ceiling before calling it open sky.</summary>
     public const int MaxClearance = 512;
@@ -127,6 +128,8 @@ public sealed class NavField
     /// <summary>Total spans stored (a size/coverage diagnostic, and what the bake test asserts on).</summary>
     public int SpanCount => _spans.Length;
 
+    internal ref readonly FloorSpan SpanAt(int flatIndex) => ref _spans[flatIndex];
+
     /// <summary>Columns that found at least one span. Low coverage means the bake missed the playable volume.</summary>
     public int OccupiedColumns
     {
@@ -144,9 +147,9 @@ public sealed class NavField
     /// <summary>World XY to lattice cell. Returns false when the point is outside the baked area.</summary>
     public bool TryCell(Vector3 world, out int cx, out int cy)
     {
-        cx = (int)MathF.Floor((world.X - Origin.X) / CellSize + 0.5f);
-        cy = (int)MathF.Floor((world.Y - Origin.Y) / CellSize + 0.5f);
-        return cx >= 0 && cy >= 0 && cx < Width && cy < Height;
+        cx = (int)MathF.Floor((world.X - Origin.X) * InvCellSize + 0.5f);
+        cy = (int)MathF.Floor((world.Y - Origin.Y) * InvCellSize + 0.5f);
+        return (uint)cx < (uint)Width && (uint)cy < (uint)Height;
     }
 
     /// <summary>Centre of a cell in world XY (Z zero).</summary>
@@ -256,6 +259,7 @@ public sealed class NavField
         bool useRoute = dHere < NavDistanceField.Unreachable;
         if (!useRoute) dHere = (origin - goal).Length();
 
+        float feetZ = NavDistanceField.FeetResolution ? origin.Z - NavDistanceField.OriginAboveFloor : origin.Z;
         int w = 0;
         for (int r = 0; r < ProbeRings; r++)
         {
@@ -273,7 +277,7 @@ public sealed class NavField
                     ? 1.5f
                     : Clamp((dProbe - dHere) / radius, -1.5f, 1.5f);
 
-                if (TrySampleBelow(probe, out FloorSpan s))
+                if (TrySampleBelow(new Vector3(probe.X, probe.Y, feetZ), out FloorSpan s))
                 {
                     // Floor height relative to the bot's own feet, in step-heights. Positive = a step up.
                     // Scaled by StepHeight rather than normalised over the map, so "one step" is always 1.0
@@ -292,6 +296,166 @@ public sealed class NavField
                     dest[w++] = 0f;
                     dest[w++] = 1f;
                     dest[w++] = delta;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fused single-pass counterpart to <see cref="SampleRing"/> + <see cref="SampleRingAbove"/>: computes each
+    /// probe coordinate, cell lookup and column scan once across all 24 probes, writing both the floor ring and
+    /// the outer overhead ring with bit-identical results. Also reports <paramref name="routeValid"/> (true
+    /// when <paramref name="route"/> is non-null and <paramref name="origin"/> is reachable in it).
+    /// </summary>
+    public void SampleRings(Vector3 origin, Vector3 forward, Span<float> floorDest, Span<float> upperDest,
+        NavDistanceField? route, Vector3 goal, out bool routeValid)
+    {
+        if (floorDest.Length < ProbeFloats) throw new ArgumentException($"need {ProbeFloats} floats", nameof(floorDest));
+        if (upperDest.Length < UpperProbeFloats) throw new ArgumentException($"need {UpperProbeFloats} floats", nameof(upperDest));
+
+        float fx = forward.X, fy = forward.Y;
+        float flen = MathF.Sqrt(fx * fx + fy * fy);
+        if (flen < 1e-4f) { fx = 1f; fy = 0f; }
+        else { fx /= flen; fy /= flen; }
+
+        SampleRingsPreNormalized(origin, fx, fy, floorDest, upperDest, route, goal, float.NaN, out routeValid);
+    }
+
+    internal void SampleRingsPreNormalized(Vector3 origin, float fx, float fy, Span<float> floorDest,
+        Span<float> upperDest, NavDistanceField? route, Vector3 goal, float precomputedDHere, out bool routeValid)
+    {
+        float dHere = !float.IsNaN(precomputedDHere)
+            ? precomputedDHere
+            : (route is not null ? route.DistanceAt(origin) : NavDistanceField.Unreachable);
+        bool useRoute = route is not null && dHere < NavDistanceField.Unreachable;
+        routeValid = useRoute;
+        if (!useRoute) dHere = (origin - goal).Length();
+
+        float feetZ = NavDistanceField.FeetResolution ? origin.Z - NavDistanceField.OriginAboveFloor : origin.Z;
+        float probeBelowZ = feetZ + BotNavigation.StepHeight;
+        float probeAboveZ = origin.Z + BotNavigation.StepHeight * 2f;
+
+        float originX = Origin.X, originY = Origin.Y;
+        int width = Width, height = Height;
+        int[] colStarts = _columnStart;
+        byte[] colCounts = _columnCount;
+        FloorSpan[] spans = _spans;
+        float[]? routeDist = useRoute ? route!.Buffer : null;
+        int[]? routeStarts = useRoute ? route!.ColumnStarts : null;
+
+        float[] radii = ProbeRadii;
+        float[] cosTable = RingCos;
+        float[] sinTable = RingSin;
+        const float inv128 = 1f / 128f; // exact IEEE-754 power of two
+
+        Span<float> dirX = stackalloc float[ProbeDirections];
+        Span<float> dirY = stackalloc float[ProbeDirections];
+        for (int d = 0; d < ProbeDirections; d++)
+        {
+            float cs = cosTable[d], sn = sinTable[d];
+            dirX[d] = fx * cs - fy * sn;
+            dirY[d] = fx * sn + fy * cs;
+        }
+
+        int wf = 0;
+        int wu = 0;
+        for (int r = 0; r < radii.Length; r++)
+        {
+            float radius = radii[r];
+            bool sampleUpper = r >= UpperProbeRingStart;
+            for (int d = 0; d < ProbeDirections; d++)
+            {
+                float px = origin.X + dirX[d] * radius;
+                float py = origin.Y + dirY[d] * radius;
+
+                int cx = (int)MathF.Floor((px - originX) * InvCellSize + 0.5f);
+                int cy = (int)MathF.Floor((py - originY) * InvCellSize + 0.5f);
+
+                if ((uint)cx < (uint)width && (uint)cy < (uint)height)
+                {
+                    int c = cy * width + cx;
+                    int colStart = colStarts[c];
+                    int colCount = colCounts[c];
+                    int routeStart = useRoute ? routeStarts![c] : 0;
+
+                    float dProbe = useRoute ? NavDistanceField.Unreachable : (new Vector3(px, py, origin.Z) - goal).Length();
+
+                    bool hasBelow = false;
+                    FloorSpan below = default;
+                    bool hasAbove = false;
+                    FloorSpan above = default;
+
+                    for (int i = 0; i < colCount; i++)
+                    {
+                        ref readonly FloorSpan sp = ref spans[colStart + i];
+                        short fz = sp.FloorZ;
+                        if (sampleUpper && fz > probeAboveZ)
+                        {
+                            above = sp;
+                            hasAbove = true;
+                        }
+                        else if (fz <= probeBelowZ)
+                        {
+                            below = sp;
+                            hasBelow = true;
+                            if (useRoute) dProbe = routeDist![routeStart + i];
+                            break;
+                        }
+                    }
+
+                    float delta = dProbe >= NavDistanceField.Unreachable
+                        ? 1.5f
+                        : Clamp((dProbe - dHere) / radius, -1.5f, 1.5f);
+
+                    if (hasBelow)
+                    {
+                        floorDest[wf++] = Clamp((below.FloorZ - origin.Z) / BotNavigation.StepHeight, -8f, 8f);
+                        floorDest[wf++] = Clamp(below.Clearance / (float)MinStandClearance, 0f, 4f);
+                        floorDest[wf++] = HazardScore(in below);
+                        floorDest[wf++] = delta;
+                    }
+                    else
+                    {
+                        floorDest[wf++] = -8f;
+                        floorDest[wf++] = 0f;
+                        floorDest[wf++] = 1f;
+                        floorDest[wf++] = delta;
+                    }
+
+                    if (sampleUpper)
+                    {
+                        if (hasAbove)
+                        {
+                            upperDest[wu++] = Clamp((above.FloorZ - origin.Z) * inv128, 0f, 4f);
+                            upperDest[wu++] = Clamp(above.Clearance / (float)MinStandClearance, 0f, 4f);
+                            upperDest[wu++] = HazardScore(in above);
+                        }
+                        else
+                        {
+                            upperDest[wu++] = 4f;
+                            upperDest[wu++] = 0f;
+                            upperDest[wu++] = 0f;
+                        }
+                    }
+                }
+                else
+                {
+                    float dProbe = useRoute ? NavDistanceField.Unreachable : (new Vector3(px, py, origin.Z) - goal).Length();
+                    float delta = dProbe >= NavDistanceField.Unreachable
+                        ? 1.5f
+                        : Clamp((dProbe - dHere) / radius, -1.5f, 1.5f);
+
+                    floorDest[wf++] = -8f;
+                    floorDest[wf++] = 0f;
+                    floorDest[wf++] = 1f;
+                    floorDest[wf++] = delta;
+
+                    if (sampleUpper)
+                    {
+                        upperDest[wu++] = 4f;
+                        upperDest[wu++] = 0f;
+                        upperDest[wu++] = 0f;
+                    }
                 }
             }
         }

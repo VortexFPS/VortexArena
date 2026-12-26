@@ -19,6 +19,9 @@ public static class TurretSpawn
     private static readonly Dictionary<Entity, Action<Entity>> _shootdown = new();
     private static bool _projDeathHooked;
 
+    /// <summary>Clear all shootable turret-projectile callbacks on world teardown.</summary>
+    public static void ClearShootdowns() => _shootdown.Clear();
+
     /// <summary>Detonate a shootable turret projectile that the damage pipeline destroys (FLAC vs plasma/mlrs balls).</summary>
     private static void EnsureProjectileDeathHook()
     {

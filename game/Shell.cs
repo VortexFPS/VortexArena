@@ -672,9 +672,18 @@ public partial class Shell : Node
             "bindingsreset" => new DialogBindingsReset(),
             "disclaimer" => new DialogDisclaimer(),
             "sandbox" => new DialogSandboxTools(),
-            // Anything else by its QC dialog name (HUDammo, GameMenu, Uid2Name, ...), as `menu_cmd directmenu` finds it.
-            _ => MenuDialogRegistry.Create(baseId),
+            // Anything else by its QC dialog name (HUDammo, GameMenu, Uid2Name, BotPolicies, ...).
+            _ => null,
         };
+        if (screen is null)
+        {
+            if (_menu.Current is Menu.Vortex.VortexMenu open && Menu.Vortex.VortexMenu.PageFor(baseId) is { } pageAt)
+            {
+                open.Go(pageAt, instant: true);
+                return;
+            }
+            screen = MenuDialogRegistry.Create(baseId);
+        }
         if (screen is not null)
         {
             _menu.Push(screen);
@@ -747,6 +756,8 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
+        MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
 
         // QC m_goto(name, false): open OVER the menu, keep the menu open on close (nexposee/servers/profile/…).
@@ -878,6 +889,8 @@ public partial class Shell : Node
         CreateGameScreen.StartGameRequested -= OnStartGame;
         MultiplayerScreen.Browser.ConnectRequested -= OnConnect;
         MultiplayerScreen.LegacyConnectRequested = null;
+        MenuCommand.BotStatus = null;
+        MenuCommand.RefreshBotPolicy = null;
 
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
@@ -1256,6 +1269,21 @@ public partial class Shell : Node
 
         Log.Warn($"[Shell] connection to '{target}' failed: {reason}");
         ReturnToMainMenu();
+        ShowConnectionFailed(target, reason);
+    }
+
+    private void ShowConnectionFailed(string target, string reason)
+    {
+        if (_menu.Current is Menu.Vortex.VortexMenu vortex)
+        {
+            string who = Menu.MenuColorCodes.Strip(target ?? "").Trim();
+            string why = Menu.MenuColorCodes.Strip(reason ?? "").Trim();
+            string body = who.Length > 0
+                ? $"{who}\n{(why.Length > 0 ? why : "The connection could not be completed.")}"
+                : (why.Length > 0 ? why : "The connection could not be completed.");
+            vortex.Ask("Connection failed", body, ("OK", () => { }));
+            return;
+        }
         _menu.Push(new DialogConnectionFailed(target, reason));
     }
 
@@ -1573,7 +1601,7 @@ public partial class Shell : Node
         if (_legacyMenu is not null)
             _legacyMenu.ShowNotice($"The connection to {target} failed: {reason}");
         else
-            _menu.Push(new DialogConnectionFailed(target, reason));
+            ShowConnectionFailed(target, reason);
     }
 
     /// <summary>
@@ -1638,7 +1666,7 @@ public partial class Shell : Node
         }
         ReturnToMainMenu();
         if (reason is not null)
-            _menu.Push(new DialogConnectionFailed("Xonotic menu", reason));
+            ShowConnectionFailed("Xonotic menu", reason);
     }
 
     /// <summary>
@@ -1718,10 +1746,10 @@ public partial class Shell : Node
             // Interactive: surface it the same way a failed connect does — back to the menu with a visible
             // reason, not a silent no-op.
             ReturnToMainMenu();
-            _menu.Push(new DialogConnectionFailed(config.Map ?? "",
+            ShowConnectionFailed(config.Map ?? "",
                 BootPortExplicit
                     ? $"UDP port {BootPort} is already in use. Close the other program, or host on a different --port."
-                    : $"No free network port ({BootPort}–{HostPortScanLimit}) was available to host on."));
+                    : $"No free network port ({BootPort}–{HostPortScanLimit}) was available to host on.");
             return;
         }
         ShowLoadingScreen(config.Map ?? "", string.IsNullOrWhiteSpace(config.Gametype) ? "dm" : config.Gametype);

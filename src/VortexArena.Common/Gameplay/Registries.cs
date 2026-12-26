@@ -46,9 +46,42 @@ public static class Weapons
         get { foreach (var w in Registry<Weapon>.All) if (w.IsSuperWeapon) yield return w; }
     }
 
+    private static string[]? _superweaponNames;
+    private static int _superweaponNamesGen = -1;
+    private static int _superweaponNamesCount = -1;
+
+    private static string[] GetSuperweaponNames()
+    {
+        int gen = GameRegistries.ResetGeneration;
+        int cnt = Registry<Weapon>.Count;
+        if (_superweaponNames is not null && _superweaponNamesGen == gen && _superweaponNamesCount == cnt)
+            return _superweaponNames;
+        var list = new List<string>(4);
+        IReadOnlyList<Weapon> all = Registry<Weapon>.All;
+        for (int i = 0; i < all.Count; i++)
+            if (all[i].IsSuperWeapon) list.Add(all[i].NetName);
+        string[] arr = list.ToArray();
+        _superweaponNames = arr;
+        _superweaponNamesGen = gen;
+        _superweaponNamesCount = cnt;
+        return arr;
+    }
+
+    /// <summary>Zero-allocation overload for <see cref="Player.OwnedWeapons"/> (avoids boxing <see cref="HashSet{T}.Enumerator"/>).</summary>
+    public static bool OwnsAnySuperWeapon(HashSet<string> ownedNetNames)
+    {
+        if (ownedNetNames.Count == 0) return false;
+        string[] supers = GetSuperweaponNames();
+        for (int i = 0; i < supers.Length; i++)
+            if (ownedNetNames.Contains(supers[i])) return true;
+        return false;
+    }
+
     /// <summary>QC <c>STAT(WEAPONS) &amp; WEPSET_SUPERWEAPONS</c>: does this owned-weapon set contain any superweapon?</summary>
     public static bool OwnsAnySuperWeapon(IEnumerable<string> ownedNetNames)
     {
+        if (ownedNetNames is HashSet<string> set)
+            return OwnsAnySuperWeapon(set);
         foreach (string n in ownedNetNames)
             if (IsSuperWeapon(n)) return true;
         return false;

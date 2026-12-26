@@ -209,9 +209,25 @@ public sealed class VmapEditSession
     /// rule: editing after undoing abandons the redone future). On failure the document is untouched and
     /// nothing is journalled — a rejected drag must not leave an empty step in the undo list.
     /// </summary>
-    public bool Apply(IVmapOp op)
+    public bool Apply(IVmapOp op) => Apply(op, recordInUndo: true);
+
+    /// <summary>
+    /// Apply an op, optionally skipping the local undo/redo journal (<paramref name="recordInUndo"/> = <c>false</c>
+    /// when mirroring replicated broadcasts on a co-editor guest so remote edits never clutter local history).
+    /// </summary>
+    public bool Apply(IVmapOp op, bool recordInUndo) => ApplyCore(op, recordInUndo, out _);
+
+    /// <summary>
+    /// Apply a guest-submitted op on the authoritative server without pushing it onto the host's local undo
+    /// stack, returning the captured journal entry so <see cref="VmapEditServer"/> can store it on the guest's
+    /// own per-client undo stack.
+    /// </summary>
+    internal bool ApplyForClient(IVmapOp op, out Entry entry) => ApplyCore(op, recordInUndo: false, out entry);
+
+    private bool ApplyCore(IVmapOp op, bool recordInUndo, out Entry entry)
     {
         ArgumentNullException.ThrowIfNull(op);
+        entry = default;
 
         // Snapshot BEFORE applying. An op that creates a brush reports no touched ids yet, so also capture the
         // brush-id set to detect additions.
@@ -360,7 +376,7 @@ public sealed class VmapEditSession
         LastTransitionTouchedBlocks = touchedBlocks;
         LastTransitionTouchedDecor = touchedDecor;
 
-        _undo.Add(new Entry(op.Describe(), before, after,
+        entry = new Entry(op.Describe(), before, after,
             patchBefore, patchAfter,
             entityBefore, entityAfter,
             blendBefore, blendAfter,
@@ -368,27 +384,41 @@ public sealed class VmapEditSession
             ++_timelineSeq,
             blockDelta,
             decorDelta,
-            meshBefore, meshAfter));
-        if (_undo.Count > UndoLimit)
-            _undo.RemoveAt(0);
+            meshBefore, meshAfter);
 
-        // Editing after undoing normally DISCARDS the redone future. Filing it as a branch instead costs the
-        // memory that was already allocated and removes the whole class of "I undid four steps, touched one
-        // thing, and lost the rest" — which the design doc calls out as strictly better than warning about it
-        // (§11.9), because a warning still ends with the work gone.
-        if (_redo.Count > 0)
+        if (recordInUndo)
         {
-            _branches.Add(new Branch(_redo[^1].Label, _redo.ToList()));
-            if (_branches.Count > BranchLimit)
-                _branches.RemoveAt(0);
-            _redo.Clear();
+            _undo.Add(entry);
+            if (_undo.Count > UndoLimit)
+                _undo.RemoveAt(0);
+
+            // Editing after undoing normally DISCARDS the redone future. Filing it as a branch instead costs the
+            // memory that was already allocated and removes the whole class of "I undid four steps, touched one
+            // thing, and lost the rest" — which the design doc calls out as strictly better than warning about it
+            // (§11.9), because a warning still ends with the work gone.
+            if (_redo.Count > 0)
+            {
+                _branches.Add(new Branch(_redo[^1].Label, _redo.ToList()));
+                if (_branches.Count > BranchLimit)
+                    _branches.RemoveAt(0);
+                _redo.Clear();
+            }
+            _selRedo.Clear();
         }
-        _selRedo.Clear();
 
         IsDirty = true;
+        if (recordInUndo)
+            HostMutated?.Invoke(entry);
         Applied?.Invoke(op);
         return true;
     }
+
+    /// <summary>
+    /// Raised whenever the local/host session mutates the document through its own <see cref="Apply(IVmapOp)"/>,
+    /// <see cref="Undo"/>, or <see cref="Redo"/> so <see cref="VmapEditServer"/> can advance per-object conflict
+    /// sequence numbers against guest-local undo stacks.
+    /// </summary>
+    internal event Action<Entry>? HostMutated;
 
     /// <summary>
     /// Raised after an op has successfully changed the document (phase E6).
@@ -527,49 +557,9 @@ public sealed class VmapEditSession
             return false;
         Entry e = _undo[^1];
         _undo.RemoveAt(_undo.Count - 1);
-        Restore(e.Before);
-        RestorePatches(e.PatchesBefore);
-        RestoreMeshes(e.MeshesBefore);
-        RestoreEntities(e.EntitiesBefore);
-        RestoreBlend(e.BlendBefore);
-        bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
-        if (touchedBlocks)
-            e.BlockDelta!.ApplyUndo(Document.Blocks);
-
-        bool touchedDecor = e.DecorDelta is { IsEmpty: false };
-        if (touchedDecor)
-            e.DecorDelta!.ApplyUndo(Document.Decor);
-
-        bool requiresFull = e.RequiresFullRebuild
-            || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
-            || EntitiesChangedMetadata(e.EntitiesAfter, e.EntitiesBefore);
-        bool touchedBrushes = requiresFull
-            || e.Before.Count > 0 || e.After.Count > 0
-            || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
-            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0 || e.MeshesBefore is { Count: > 0 };
-        if (IsAtmosphereOnly(e))
-            requiresFull = touchedBrushes = false;
-        if (touchedBrushes)
-        {
-            RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
-            RecordDirtyMeshes(e.MeshesAfter, e.MeshesBefore);
-            GeometryVersion++;
-            bool patchesOrEnts = e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
-                || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
-            GeometryDelta?.Invoke(e.Before.Keys, patchesOrEnts, requiresFull);
-        }
-
-        LastTransitionTouchedBrushes = touchedBrushes;
-        LastTransitionTouchedBlocks = touchedBlocks;
-        LastTransitionTouchedDecor = touchedDecor;
-
+        RestoreEntry(e, undo: true);
         _redo.Add(e);
-        IsDirty = true;
-        RaiseRestored(e);
-        if (touchedBlocks)
-            BlocksRestored?.Invoke(e.BlockDelta!);
-        if (touchedDecor)
-            DecorRestored?.Invoke(e.DecorDelta!);
+        HostMutated?.Invoke(e);
         return true;
     }
 
@@ -580,22 +570,55 @@ public sealed class VmapEditSession
             return false;
         Entry e = _redo[^1];
         _redo.RemoveAt(_redo.Count - 1);
-        Restore(e.After);
-        RestorePatches(e.PatchesAfter);
-        RestoreMeshes(e.MeshesAfter);
-        RestoreEntities(e.EntitiesAfter);
-        RestoreBlend(e.BlendAfter);
+        RestoreEntry(e, undo: false);
+        _undo.Add(e);
+        HostMutated?.Invoke(e);
+        return true;
+    }
+
+    /// <summary>
+    /// Apply a guest-local undo or redo entry captured earlier by <see cref="ApplyForClient"/> without mutating
+    /// the host's own undo/redo stacks. Still bumps versions, updates incremental dirty tracking, and raises
+    /// <see cref="Restored"/> / <see cref="BlocksRestored"/> / <see cref="DecorRestored"/> so every peer mirrors
+    /// the restored state.
+    /// </summary>
+    internal void RestoreExternal(Entry e, bool undo) => RestoreEntry(e, undo);
+
+    private void RestoreEntry(Entry e, bool undo)
+    {
+        Dictionary<int, VmapBrush?> fromBrushes = undo ? e.After : e.Before;
+        Dictionary<int, VmapBrush?> toBrushes = undo ? e.Before : e.After;
+        Dictionary<int, VmapPatch?> fromPatches = undo ? e.PatchesAfter : e.PatchesBefore;
+        Dictionary<int, VmapPatch?> toPatches = undo ? e.PatchesBefore : e.PatchesAfter;
+        Dictionary<int, VmapMesh?>? fromMeshes = undo ? e.MeshesAfter : e.MeshesBefore;
+        Dictionary<int, VmapMesh?>? toMeshes = undo ? e.MeshesBefore : e.MeshesAfter;
+        Dictionary<int, VmapEntity?> fromEntities = undo ? e.EntitiesAfter : e.EntitiesBefore;
+        Dictionary<int, VmapEntity?> toEntities = undo ? e.EntitiesBefore : e.EntitiesAfter;
+        List<BlendPatch> toBlend = undo ? e.BlendBefore : e.BlendAfter;
+
+        Restore(toBrushes);
+        RestorePatches(toPatches);
+        RestoreMeshes(toMeshes);
+        RestoreEntities(toEntities);
+        RestoreBlend(toBlend);
+
         bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
         if (touchedBlocks)
-            e.BlockDelta!.ApplyRedo(Document.Blocks);
+        {
+            if (undo) e.BlockDelta!.ApplyUndo(Document.Blocks);
+            else e.BlockDelta!.ApplyRedo(Document.Blocks);
+        }
 
         bool touchedDecor = e.DecorDelta is { IsEmpty: false };
         if (touchedDecor)
-            e.DecorDelta!.ApplyRedo(Document.Decor);
+        {
+            if (undo) e.DecorDelta!.ApplyUndo(Document.Decor);
+            else e.DecorDelta!.ApplyRedo(Document.Decor);
+        }
 
         bool requiresFull = e.RequiresFullRebuild
             || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
-            || EntitiesChangedMetadata(e.EntitiesBefore, e.EntitiesAfter);
+            || EntitiesChangedMetadata(fromEntities, toEntities);
         bool touchedBrushes = requiresFull
             || e.Before.Count > 0 || e.After.Count > 0
             || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
@@ -604,8 +627,8 @@ public sealed class VmapEditSession
             requiresFull = touchedBrushes = false;
         if (touchedBrushes)
         {
-            RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
-            RecordDirtyMeshes(e.MeshesBefore, e.MeshesAfter);
+            RecordDirtyTransition(fromBrushes, toBrushes, fromPatches, toPatches, requiresFull);
+            RecordDirtyMeshes(fromMeshes, toMeshes);
             GeometryVersion++;
             bool patchesOrEnts = e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
                 || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
@@ -616,14 +639,12 @@ public sealed class VmapEditSession
         LastTransitionTouchedBlocks = touchedBlocks;
         LastTransitionTouchedDecor = touchedDecor;
 
-        _undo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
         if (touchedBlocks)
             BlocksRestored?.Invoke(e.BlockDelta!);
         if (touchedDecor)
             DecorRestored?.Invoke(e.DecorDelta!);
-        return true;
     }
 
     /// <summary>The journal entry names every id it snapshotted, which is exactly the set a restore rewrote.</summary>
@@ -992,7 +1013,7 @@ public sealed class VmapEditSession
     // ---- snapshot plumbing -------------------------------------------------------------------
 
     /// <summary>A journal entry: the label plus the touched brushes, patches, entities, blends, block delta, and decor delta.</summary>
-    private readonly record struct Entry(
+    internal readonly record struct Entry(
         string Label,
         Dictionary<int, VmapBrush?> Before, Dictionary<int, VmapBrush?> After,
         Dictionary<int, VmapPatch?> PatchesBefore, Dictionary<int, VmapPatch?> PatchesAfter,
@@ -1262,7 +1283,7 @@ public sealed class VmapEditSession
     /// A RECTANGLE rather than the whole map, and that is not a nicety: the journal keeps 256 entries with a
     /// before and an after, so whole-map snapshots of one painted wall would cost 128 MB.
     /// </summary>
-    private readonly record struct BlendPatch(int MapId, int X, int Y, int W, int H, byte[]? Texels);
+    internal readonly record struct BlendPatch(int MapId, int X, int Y, int W, int H, byte[]? Texels);
 
     /// <summary>Copy the declared rectangles out of the live maps; a null block records "did not exist".</summary>
     private List<BlendPatch> SnapshotBlend(IReadOnlyList<VmapBlendRegion> regions)

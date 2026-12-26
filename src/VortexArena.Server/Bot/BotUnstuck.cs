@@ -142,9 +142,12 @@ public sealed class BotUnstuck
         }
 
         // ---- evaluate ONE waypoint this think (QC navigation.qc:1935-1950) ----
+        // Use strategy-budgeted tracewalk so an unstuck probe over a deep void (space-elevator) cannot burn
+        // 256 × 65,536u column sweeps and stall _simGate for 13+ ms in a single tick.
         Waypoint candidate = _queue[_cursor++];
         if (BotTracewalk.CanWalk(bot.Origin, candidate.ClosestPoint(bot.Origin), nav.Mins, nav.Maxs,
-                candidate.IsBox ? candidate.AbsMax.Z - candidate.ClosestPoint(bot.Origin).Z : 0f))
+                candidate.IsBox ? candidate.AbsMax.Z - candidate.ClosestPoint(bot.Origin).Z : 0f,
+                maxWalkDistance: WaypointNetwork.StrategyWalkMaxDist, consumeTickBudget: false))
         {
             // QC rates by SQUARED distance and keeps the FARTHEST reachable one — deliberately: the far
             // waypoint is the one most likely to be outside whatever pocket the bot is wedged in.

@@ -539,6 +539,8 @@ public sealed class Minelayer : Weapon
     // deliberately WIDE fire-deviation cone (f = 1.6), independent of whether it is hitscan.
     public override bool? BotAimAccurate() => false;
 
+    [ThreadStatic] private static System.Collections.Generic.List<Entity>? t_detonateMines;
+
     public override bool BotWantsDetonate(
         Entity actor, WeaponSlot slot, float skill,
         System.Collections.Generic.IEnumerable<Entity> targets,
@@ -547,11 +549,24 @@ public sealed class Minelayer : Weapon
         if (Api.Services is null) return false;
         if (skill < 2f) return false; // skill 0/1 bots won't detonate mines (QC wr_aim:387)
 
-        // Collect this actor's placed mines (QC IL_EACH(g_mines, it.realowner == actor)).
-        var mines = new System.Collections.Generic.List<Entity>();
-        foreach (Entity m in Api.Entities.FindByClass("mine"))
+        // Collect this actor's placed mines (QC IL_EACH(g_mines, it.realowner == actor)) without per-tick allocs.
+        var mines = t_detonateMines ??= new System.Collections.Generic.List<Entity>(4);
+        mines.Clear();
+        if (Api.Entities.All is { } allEnts)
         {
-            if (!m.IsFreed && ReferenceEquals(m.Owner, actor)) mines.Add(m);
+            for (int i = 0, n = allEnts.Count; i < n; i++)
+            {
+                Entity m = allEnts[i];
+                if (!m.IsFreed && ReferenceEquals(m.Owner, actor) && m.ClassName == "mine")
+                    mines.Add(m);
+            }
+        }
+        else
+        {
+            foreach (Entity m in Api.Entities.FindByClass("mine"))
+            {
+                if (!m.IsFreed && ReferenceEquals(m.Owner, actor)) mines.Add(m);
+            }
         }
         if (mines.Count == 0) return false;
 

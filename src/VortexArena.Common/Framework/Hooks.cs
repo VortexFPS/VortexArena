@@ -21,19 +21,30 @@ public delegate bool HookHandler<TArgs>(ref TArgs args) where TArgs : struct;
 /// </summary>
 public sealed class HookChain<TArgs> where TArgs : struct
 {
-    private readonly List<(HookOrder order, HookHandler<TArgs> cb)> _handlers = new();
+    private readonly object _writers = new();
+    private volatile (HookOrder order, HookHandler<TArgs> cb)[] _handlers = [];
 
     public void Add(HookHandler<TArgs> cb, HookOrder order = HookOrder.Any)
     {
-        _handlers.Add((order, cb));
-        // stable sort keeps registration order within a bucket
-        _handlers.Sort(static (a, b) => a.order.CompareTo(b.order));
+        lock (_writers)
+        {
+            // Insert after all peers and publish only the completed snapshot.
+            var current = _handlers;
+            int at = Array.FindIndex(current, h => h.order > order);
+            if (at < 0) at = current.Length;
+            _handlers = [.. current.AsSpan(0, at), (order, cb), .. current.AsSpan(at)];
+        }
     }
 
-    public void Remove(HookHandler<TArgs> cb) => _handlers.RemoveAll(h => h.cb == cb);
+    public void Remove(HookHandler<TArgs> cb)
+    {
+        lock (_writers) _handlers = Array.FindAll(_handlers, h => h.cb != cb);
+    }
 
-    /// <summary>Drop every handler. Used to reset global hook state between match re-inits / isolated tests.</summary>
-    public void Clear() => _handlers.Clear();
+    public void Clear()
+    {
+        lock (_writers) _handlers = [];
+    }
 
     /// <summary>Run every handler; returns true if any returned true. Earlier handlers' writes are visible to later ones.</summary>
     public bool Call(ref TArgs args)
@@ -47,13 +58,17 @@ public sealed class HookChain<TArgs> where TArgs : struct
     {
         var list = _handlers;
         // Handlers hold the server's state, so a client that runs weapon code ahead of the server skips them.
-        if (list.Count == 0 || Gameplay.PredictionContext.Active)
+        if (list.Length == 0 || Gameplay.PredictionContext.Active)
             return handled;
-        // index loop avoids allocating an enumerator on the hot path
-        for (int i = 0; i < list.Count; i++)
-            handled |= list[i].cb(ref args);
+        for (int i = 0; i < list.Length; i++)
+        {
+            // The callback can set the aliased field itself, or return true. Keep either sticky.
+            bool previous = handled;
+            bool result = list[i].cb(ref args);
+            handled |= previous | result;
+        }
         return handled;
     }
 
-    public int Count => _handlers.Count;
+    public int Count => _handlers.Length;
 }

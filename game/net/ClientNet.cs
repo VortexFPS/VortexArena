@@ -429,7 +429,7 @@ public sealed class ClientNet : IDisposable
             TickRate = 72f,
         };
 
-        _transport.PacketReceived += OnPacket;
+        _transport.PacketSpanReceived += OnPacket;
     }
 
     /// <summary>Convenience: connect to <paramref name="host"/>:<paramref name="port"/> and build the driver.</summary>
@@ -528,10 +528,10 @@ public sealed class ClientNet : IDisposable
         if (t is null)
             return false;
 
-        _transport.PacketReceived -= OnPacket;
+        _transport.PacketSpanReceived -= OnPacket;
         _transport.Dispose();
         _transport = t;
-        _transport.PacketReceived += OnPacket;
+        _transport.PacketSpanReceived += OnPacket;
 
         _handshakeSent = false;
         _wasConnected = false;
@@ -840,7 +840,7 @@ public sealed class ClientNet : IDisposable
     //  Receive
     // =====================================================================================
 
-    private void OnPacket(int from, int channel, byte[] data)
+    private void OnPacket(int from, int channel, ReadOnlySpan<byte> data)
     {
         var r = new BitReader(data);
         var control = (NetControl)r.ReadByte();
@@ -894,7 +894,7 @@ public sealed class ClientNet : IDisposable
                     HandleDamageNumbers(ref r);
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
-            case NetControl.ModFrame: HandleModFrame(data); break;
+            case NetControl.ModFrame: HandleModFrame(data.ToArray()); break;
             case NetControl.JoinNotice:
                 if (Accepted && JoinNotice.Read(ref r) is { } notice)
                     JoinNoticeReceived?.Invoke(notice);
@@ -1713,7 +1713,8 @@ public sealed class ClientNet : IDisposable
             _ownerTime = serverTime;
             Health = health;
             Armor = armor;
-            _serverActiveWeaponId = activeWeaponId;
+            // A server mod may add weapons this client has never heard of; to it, such a one is no weapon.
+            _serverActiveWeaponId = activeWeaponId < Registry<Weapon>.Count ? activeWeaponId : -1;
             RespawnTimeStat = respawnTimeStat;
             OwnerPressedKeys = ownerPressedKeys;
             PunchAngle = punchAngle;
@@ -1815,11 +1816,13 @@ public sealed class ClientNet : IDisposable
         Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
         if (entities is not null)
         {
+            bool hadBrushes = _brushModels.Count > 0;
             _brushModels.Clear();
             foreach (var (id, state) in entities)
                 if (state.Kind == NetEntityKind.BrushCollider)
                     _brushModels.Add(id, state);
-            BrushesChanged?.Invoke(_brushModels);
+            if (hadBrushes || _brushModels.Count > 0)
+                BrushesChanged?.Invoke(_brushModels);
         }
 
         // Fix B — POST-HITCH STALL HOLD (defense-in-depth for the spawn-rubberband; Fix A removes the pre-match-freeze
@@ -2006,13 +2009,15 @@ public sealed class ClientNet : IDisposable
         return false;
     }
 
-    /// <summary>Resolve the followed player's view pose, using the latest snapshot if interpolation is unavailable.</summary>
+    /// <summary>Resolve the followed player's view pose on <see cref="PlayerRenderTime"/> (interpolated across
+    /// snapshots, matching <see cref="ClientEntityView"/>), falling back to the latest snapshot when interpolation
+    /// is disabled or unavailable.</summary>
     internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles)
     {
         int followId = SpectatingNetId;
         if (followId != 0)
         {
-            if (SampleRemote(followId, LatestServerTime, out origin, out angles))
+            if (SampleRemote(followId, PlayerRenderTime, out origin, out angles))
                 return true;
             if (TryGetViewedState(followId, out var state))
             {

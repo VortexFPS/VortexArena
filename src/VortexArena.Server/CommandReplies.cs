@@ -97,17 +97,19 @@ public sealed class CommandReplies
     /// <summary>
     /// QC <c>getlsmaps()</c>: "^7Maps available (N): &lt;colorized catalog&gt;" over every installed map that
     /// supports the current gametype. A host without an installed catalog falls back to the rotation cvar.
+    /// The map editor opens any map and no map file names it as a gametype, so there the list is every map.
     /// </summary>
     internal string GetLsmaps()
     {
+        string mode = _world.GameType is EditorMode ? "" : _world.CatalogGametype;
         if (MapCatalogReply is { } catalog)
         {
             // The gametype the filter is against — QC MapInfo_CheckMap against MapInfo_CurrentGametype.
-            try { return catalog(_world.CatalogGametype); }
+            try { return catalog(mode); }
             catch (System.Exception) { /* a broken host seam must not take the command down; fall through */ }
         }
 
-        var maps = RecordMapCatalog?.Invoke(_world.CatalogGametype) ?? SplitWords(Cvars.String("g_maplist"));
+        var maps = RecordMapCatalog?.Invoke(mode) ?? SplitWords(Cvars.String("g_maplist"));
         return FormatMapCatalog(maps, Mode);
     }
 

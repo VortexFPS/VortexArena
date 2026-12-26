@@ -214,7 +214,7 @@ public static class WarpzoneTrace
             // only look up to the sweep's endpoint so a wall in front of the portal blocks the bullet (QC: the
             // tracebox stops at the wall; the warpzone is only "hit" if nothing solid is closer).
             Vector3 hitPoint = tr.EndPos;
-            Warpzone? wz = FindCrossedZone(manager, segStart, hitPoint, lastZone, out Vector3 crossPoint);
+            Warpzone? wz = FindCrossedZone(manager, segStart, hitPoint, lastZone, out Vector3 crossPoint, mins: mins, maxs: maxs);
             if (wz is null)
                 break; // no portal on this segment → the plain sweep result stands
 
@@ -225,13 +225,13 @@ public static class WarpzoneTrace
             crossed++;
             lastZone = wz;
 
-            Vector3 exitPoint = wz.Transform.TransformOrigin(crossPoint);
+            Vector3 exitPoint = PortalAperture.Exit(wz, crossPoint, mins, maxs);
             if (crossed == 1)
             {
                 firstCross = crossPoint;   // start-frame entry point (for two-segment beam/tracer draws)
                 firstExit = exitPoint;
             }
-            segEnd = wz.Transform.TransformOrigin(segEnd);
+            segEnd = exitPoint + wz.Transform.Rotate(segEnd - crossPoint);
             // Nudge just past the exit plane so the next sweep doesn't immediately re-detect the same crossing
             // (QC steps back a bit with a 32qu trace; the port nudges along the post-warp direction).
             Vector3 fwd = QNormalize(segEnd - exitPoint);
@@ -251,7 +251,8 @@ public static class WarpzoneTrace
     /// the segment crosses no portal; <paramref name="crossPoint"/> is the crossing point on the IN plane.
     /// </summary>
     public static Warpzone? FindCrossedZone(WarpzoneManager manager, Vector3 from, Vector3 to,
-        Warpzone? ignoreZone, out Vector3 crossPoint, bool mapMovement = false)
+        Warpzone? ignoreZone, out Vector3 crossPoint, bool mapMovement = false, bool includeGun = true,
+        Vector3 mins = default, Vector3 maxs = default)
     {
         crossPoint = to;
         Warpzone? best = null;
@@ -264,13 +265,15 @@ public static class WarpzoneTrace
             Warpzone wz = zones[z];
             if (!wz.Linked) continue;
             if (ReferenceEquals(wz, ignoreZone) || wz.Trigger is { IsFreed: true }) continue;
-            if (mapMovement && (wz.Owner is not null || wz.Trigger is null)) continue;
+            if (wz.IsGunPortal && !includeGun) continue;
+            if (mapMovement && ((!wz.IsGunPortal && wz.Owner is not null) || wz.Trigger is null)) continue;
 
             Vector3 n = wz.Transform.InForward;             // plane normal, faces the approaching side
             float denom = Vector3.Dot(n, seg);
             if (denom >= 0f) continue;                       // not moving INTO the plane (QC: must enter the front)
 
-            float t = Vector3.Dot(n, wz.InOrigin - from) / denom;
+            float support = wz.IsGunPortal ? PortalAperture.Support(n, mins, maxs) : 0;
+            float t = (Vector3.Dot(n, wz.InOrigin - from) + support) / denom;
             if (t < 0f || t > 1f || (mapMovement && t == 1f)) continue;                  // crossing is outside this segment
             if (t >= bestT) continue;                        // a nearer portal already wins
 
@@ -291,6 +294,8 @@ public static class WarpzoneTrace
     /// zone with no trigger entity (headless tests).</summary>
     public static bool WithinTriggerBounds(Warpzone wz, Vector3 p)
     {
+        if (wz.IsGunPortal)
+            return PortalAperture.Inside(p - wz.InOrigin, wz.Transform.InForward);
         if (wz.Trigger is { } t)
         {
             Vector3 lo, hi, q;

@@ -38,6 +38,11 @@ config/features=PackedStringArray("4.6", "C#", "Forward Plus")
 ; resamples by the same ratios and its output reaches the device without a second resampling.
 driver/mix_rate=48000
 
+[debug]
+
+; The default of 5 lost the log of a crashed session after a few more starts.
+file_logging/max_log_files=20
+
 [dotnet]
 
 project/assembly_name="VortexArena"

@@ -28,31 +28,37 @@ public sealed partial class EditorGizmos
 
     private VmapDocument? _cachedLinksDoc;
     private int _cachedLinksGeomVersion = -1;
+    private bool _cachedLinksBuilt;
+    private bool _cachedArcsBuilt;
     private List<VmapEntityLink> _cachedLinks = new();
     private List<JumpPadArc> _cachedJumpPadArcs = new();
 
-    private void EnsureLinksCache(VmapDocument doc, int geometryVersion)
+    private void EnsureLinksCache(VmapDocument doc, int geometryVersion, bool wantLinks, bool wantArcs)
     {
-        if (ReferenceEquals(doc, _cachedLinksDoc) && geometryVersion == _cachedLinksGeomVersion)
-            return;
-
-        _cachedLinksDoc = doc;
-        _cachedLinksGeomVersion = geometryVersion;
-        _cachedLinks = VmapEntityLinks.ResolveLinks(doc);
-        _cachedJumpPadArcs.Clear();
-
-        foreach (VmapEntity e in doc.Entities)
+        if (!ReferenceEquals(doc, _cachedLinksDoc) || geometryVersion != _cachedLinksGeomVersion)
         {
-            if (!VmapEntityLinks.IsJumpPad(e))
-                continue;
-            if (VmapEntityLinks.ComputeJumpPadArc(doc, e) is { } arc)
-                _cachedJumpPadArcs.Add(arc);
+            _cachedLinksDoc = doc;
+            _cachedLinksGeomVersion = geometryVersion;
+            _cachedLinksBuilt = false;
+            _cachedArcsBuilt = false;
+        }
+
+        if (wantLinks && !_cachedLinksBuilt)
+        {
+            _cachedLinks = VmapEntityLinks.ResolveLinks(doc);
+            _cachedLinksBuilt = true;
+        }
+
+        if (wantArcs && !_cachedArcsBuilt)
+        {
+            _cachedJumpPadArcs = VmapEntityLinks.ComputeAllJumpPadArcs(doc);
+            _cachedArcsBuilt = true;
         }
     }
 
     private bool DrawEntityLinksAndJumpPads(EditorController c, VmapDocument doc)
     {
-        EnsureLinksCache(doc, c.GeometryVersion);
+        EnsureLinksCache(doc, c.GeometryVersion, c.ShowEntityLinks, c.ShowJumpPadArcs);
 
         NVec3 eye = c.OverlayCenter;
         float range = MathF.Max(c.OverlayRange, 2048f);

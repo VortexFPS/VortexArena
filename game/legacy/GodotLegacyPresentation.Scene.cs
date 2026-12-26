@@ -468,23 +468,37 @@ public sealed partial class GodotLegacyPresentation
         }
     }
 
-    // CL_UpdateNetworkEntity, without the interpolation of the ORIGIN between the last two states: the entity
-    // is drawn where the newest frame put it. Its animation is blended, its model's effects are added, a model
-    // that asks for it spins and leaves a trail (UpdateNetworkEntity, GodotLegacyPresentation.Quake.cs).
+    // CL_UpdateNetworkEntity: interpolates networked entities' origin and angles between the last two
+    // server states (unless static or cl_nolerp), blends animation, adds model effects, and updates
+    // EF_ROTATE spin and particle trails (UpdateNetworkEntity, GodotLegacyPresentation.Quake.cs).
     private void SubmitNetworkState(int key, in EntityState entity, CsqcClientState state)
     {
         if (s_noEntities) return;
         if (state.ModelNameForIndex(entity.ModelIndex) is not { Length: > 0 } model) return;
         bool submodel = model[0] == '*';
+        bool isStatic = key >= StaticKeyBase && key < OneOffKeyBase;
         LegacyModel? info = submodel ? null : ModelData.Load(model);
 
-        QcVector origin = new(entity.Origin.X, entity.Origin.Y, entity.Origin.Z);
-        QcVector angles = new(entity.Angles.X, entity.Angles.Y, entity.Angles.Z);
+        QcVector origin, angles;
+        int snapGeneration = 0;
+        if (isStatic)
+        {
+            origin = new QcVector(entity.Origin.X, entity.Origin.Y, entity.Origin.Z);
+            angles = new QcVector(entity.Angles.X, entity.Angles.Y, entity.Angles.Z);
+        }
+        else
+        {
+            int entityNumber = key - NetworkKeyBase;
+            state.GetNetworkEntityPose(entityNumber, out NVec3 interpOrigin, out NVec3 interpAngles);
+            origin = new QcVector(interpOrigin.X, interpOrigin.Y, interpOrigin.Z);
+            angles = new QcVector(interpAngles.X, interpAngles.Y, interpAngles.Z);
+            snapGeneration = state.NetworkEntities?.SnapGeneration(entityNumber) ?? 0;
+        }
         float scale = entity.Scale / 16f;
         if (!(scale > 0)) scale = 1;
         if (info?.Kind == LegacyModelKind.Alias) angles.X = -angles.X;   // CL_GetPitchSign
         // The trail is left whether or not the entity is drawn (EF_NODRAW is tested after it, as in the C).
-        int effects = UpdateNetworkEntity(key, entity, info, key >= StaticKeyBase && key < OneOffKeyBase, ref origin, ref angles, out NetEntity net);
+        int effects = UpdateNetworkEntity(key, entity, info, isStatic, snapGeneration, ref origin, ref angles, out NetEntity net);
         if ((effects & EfNoDraw) != 0) return;
         _submittedThisFrame++;
         if (submodel) SubmodelSubmissions++;

@@ -382,6 +382,7 @@ public partial class Shell : Node
         AddChild(modCanvas);
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(modCanvas, false);
         var modLayer = new Game.Modding.ModLayer { Name = "Mods" };
+        modLayer.SharedAssets = MenuState.SharedAssets;
         modCanvas.AddChild(modLayer);
         modLayer.Initialize(MenuState.Interp!, MenuState.Cvars, _console.Print);
         // The server's half: the sv_mod_* cvars a host sets to offer a mod. Registered here, on the shared
@@ -881,7 +882,9 @@ public partial class Shell : Node
 
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
+        Client.PlayerModel.DrainSkeletonPool();
         Loaders.WorldMegaBatch.ReleaseStaticResources();
+        Vmap.EditorWorldMegaBatch.ReleaseStaticResources();
         Client.DisplayFramebuffer.ReleaseStaticResources();
         Vmap.VmapLiquids.ReleaseStaticResources();
         Atmosphere.AtmoShaders.Release();

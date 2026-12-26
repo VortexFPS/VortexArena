@@ -446,6 +446,7 @@ public static class MapLoader
         bool[]? dropFace = BuildDroppedFaceMask(bsp, excluded);
         bool deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
 
+        var waterPlanes = new Dictionary<(int Tex, int Nx, int Ny, int Nz, int Dist), int>();
         for (int fi = 0; fi < bsp.Faces.Length; fi++)
         {
             BspFace face = bsp.Faces[fi];
@@ -477,7 +478,10 @@ public static class MapLoader
             }
 
             int lm = LightmapKeyForFace(bsp, assets, face);
-            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm, IsWater(bsp, assets, face.TextureIndex) ? fi : -1);
+            int waterBucket = IsWater(bsp, assets, face.TextureIndex)
+                ? WaterPlaneBucket(bsp, face, fi, waterPlanes)
+                : -1;
+            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm, waterBucket);
             AppendPolygonFace(sb, bsp, face, fi);
         }
 
@@ -546,8 +550,11 @@ public static class MapLoader
                 depthOrderedCache[key] = ordered;
                 return ordered;
             }
+            bool IsPolygonOffsetOffThread(SurfaceKey key)
+                => key.WaterFace < 0 && key.TextureIndex >= 0 && key.TextureIndex < bsp.Textures.Length
+                   && assets.GetShader(bsp.Textures[key.TextureIndex].ShaderName)?.PolygonOffset == true;
             if (mergeBelow > 0)
-                coalescedCount = CoalesceSmallSurfaces(cells, cellClusters, mergeBelow, IsDepthOrderedOffThread);
+                coalescedCount = CoalesceSmallSurfaces(cells, cellClusters, mergeBelow, IsDepthOrderedOffThread, IsPolygonOffsetOffThread);
             precoalesced = true;
 
             var cellOrder = new List<(CellKey Cell, int StartJob, int JobCount)>(cells.Count);
@@ -725,19 +732,34 @@ public static class MapLoader
     /// off-thread before textures/materials are instantiated.</summary>
     private static bool IsDepthOrderedSurfaceKeyDp(BspData bsp, AssetSystem assets, SurfaceKey key)
     {
+        if (key.WaterFace >= 0)
+            return true;
         if (key.LightmapIndex == VertexLitKey)
             return true;
-        if (key.LightmapIndex != AtlasLitKey && key.LightmapIndex < 0)
-            return false; // plain/non-lightmapped DarkPlaces surfaces use DpSurfaceShader / PlayerSkinShader
 
         string shaderName = (key.TextureIndex >= 0 && key.TextureIndex < bsp.Textures.Length)
             ? bsp.Textures[key.TextureIndex].ShaderName
             : string.Empty;
         ShaderDef? def = assets.GetShader(shaderName);
+
+        if (key.LightmapIndex != AtlasLitKey && key.LightmapIndex < 0)
+        {
+            // Non-lightmapped DarkPlaces surfaces (DpSurfaceShader): commutative blend_add / blend_mul
+            // (e.g. scorch/splatter filter decals, animated filter screens, additive trims) are order-independent.
+            if (def is null)
+                return false;
+            DpMaterialPlan dpPlan = DpMaterialRules.Plan(def);
+            return !dpPlan.Sky && !dpPlan.NoDraw && dpPlan.MaterialStage >= 0
+                && DpMaterialRules.IsOrderIndependent(in dpPlan, def.Dp.Water is not null);
+        }
+
         if (def is null)
             return true; // plain lightmapped surface -> opaque LightmapShader
         if (DpSurfaceShader.UsesLightmappedDpShader(def))
-            return false; // routes to DpSurfaceShader, not LightmapShader
+        {
+            DpMaterialPlan dpPlan = DpMaterialRules.Plan(def);
+            return DpMaterialRules.IsOrderIndependent(in dpPlan, def.Dp.Water is not null);
+        }
         foreach (ShaderStage stage in def.Stages)
         {
             if (stage.Detail || stage.IsLightmap || stage.IsWhiteImage)
@@ -832,6 +854,7 @@ public static class MapLoader
         // EffectiveDeluxemapped). Computed once and threaded into the per-surface material build.
         deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
 
+        var waterPlanes = new Dictionary<(int Tex, int Nx, int Ny, int Nz, int Dist), int>();
         // --- bucket polygon/mesh faces ---
         using (LoadTimeline.Phase("map.faces"))
         for (int fi = 0; fi < bsp.Faces.Length; fi++)
@@ -866,7 +889,10 @@ public static class MapLoader
             }
 
             int lm = LightmapKeyForFace(bsp, assets, face);
-            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm, IsWater(bsp, assets, face.TextureIndex) ? fi : -1);
+            int waterBucket = IsWater(bsp, assets, face.TextureIndex)
+                ? WaterPlaneBucket(bsp, face, fi, waterPlanes)
+                : -1;
+            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm, waterBucket);
             AppendPolygonFace(sb, bsp, face, fi);
         }
 
@@ -1108,6 +1134,8 @@ public static class MapLoader
                 }
                 if (missingTextures.Count > 0)
                 {
+                    if (AssetSystem.WorldScope)
+                        assets.TagWorldTextures(missingTextures);
                     string[] texArr = System.Linq.Enumerable.ToArray(missingTextures);
                     System.Threading.Tasks.Parallel.For(0, texArr.Length, i => assets.WarmTextureForLoad(texArr[i]));
                 }
@@ -1149,7 +1177,10 @@ public static class MapLoader
         else if (mergeBelow > 0)
         {
             using (LoadTimeline.Phase("map.cell-coalesce"))
-                coalesced = CoalesceSmallSurfaces(cells, cellClusters, mergeBelow, key => DepthOrdered(MaterialFor(key)));
+                coalesced = CoalesceSmallSurfaces(cells, cellClusters, mergeBelow,
+                    key => key.WaterFace >= 0 || DepthOrdered(MaterialFor(key)),
+                    key => key.WaterFace < 0 && key.TextureIndex >= 0 && key.TextureIndex < bsp.Textures.Length
+                           && assets.GetShader(bsp.Textures[key.TextureIndex].ShaderName)?.PolygonOffset == true);
         }
         // O5: the mesh-pack + material-resolve loop — compute per-surface tangents and flat vertex arrays
         // in parallel across CPU cores first (or consume pre-packed arrays built off-thread), then submit
@@ -1268,6 +1299,23 @@ public static class MapLoader
         // (r_occlusion_cull 0). Present on every map (no vis dependency); WorldOcclusion self-gates on the cvar.
         if (worldOccluder is not null)
             root.AddChild(new WorldOcclusion(worldOccluder));
+
+        if (System.Environment.GetEnvironmentVariable("VORTEX_MEGABATCH_DIAG") == "1")
+        {
+            var wcCounts = new Dictionary<string, (int Cells, int Tris)>();
+            foreach (var cellKv in cells)
+                foreach (var kv in cellKv.Value)
+                {
+                    if (kv.Value.Indices.Count == 0) continue;
+                    int ti = kv.Key.TextureIndex;
+                    string sn = ti >= 0 && ti < bsp.Textures.Length ? bsp.Textures[ti].ShaderName : $"key({ti},{kv.Key.LightmapIndex})";
+                    string label = $"{sn} (lm={kv.Key.LightmapIndex},wf={kv.Key.WaterFace},mat={MaterialFor(kv.Key).GetType().Name})";
+                    wcCounts.TryGetValue(label, out var cur);
+                    wcCounts[label] = (cur.Cells + 1, cur.Tris + kv.Value.Indices.Count / 3);
+                }
+            foreach (var kv in wcCounts)
+                GD.Print($"[WorldCellDiag] {kv.Value.Cells} cells, {kv.Value.Tris} tris: {kv.Key}");
+        }
 
         // Surface-material summary — guards the external-lightmap wiring (lightmapped=0 or a non-zero
         // lightmapMissing on a stock map means lightmaps stopped binding; see LoadLightmap / the map-name thread).
@@ -2758,13 +2806,55 @@ public static class MapLoader
     /// matter which object they are drawn as part of: the opaque and alpha-tested lightmap shaders, opaque
     /// DarkPlaces surface shaders, and opaque/alpha-scissored standard materials. Everything blended is drawn
     /// back to front by the centre of its object, and stays in its grid cell.</summary>
+    /// <summary>Group coplanar <c>dp_water</c> faces sharing a texture onto one water-plane bucket (matching
+    /// <see cref="DpWaterModel.SamePlane"/>) so multi-face pools draw in 1 surface instead of N, while keeping
+    /// distinct water heights/normals separate for <see cref="VortexArena.Game.Client.WaterRenderer"/>.</summary>
+    private static int WaterPlaneBucket(
+        BspData bsp,
+        in BspFace face,
+        int fallbackFaceIndex,
+        Dictionary<(int Tex, int Nx, int Ny, int Nz, int Dist), int> buckets)
+    {
+        if (face.VertexCount <= 0 || face.FirstVertex < 0 || face.FirstVertex >= bsp.Vertices.Length)
+            return fallbackFaceIndex;
+        System.Numerics.Vector3 nSum = System.Numerics.Vector3.Zero;
+        System.Numerics.Vector3 pSum = System.Numerics.Vector3.Zero;
+        int end = System.Math.Min(face.FirstVertex + face.VertexCount, bsp.Vertices.Length);
+        int count = end - face.FirstVertex;
+        for (int i = face.FirstVertex; i < end; i++)
+        {
+            nSum += bsp.Vertices[i].Normal;
+            pSum += bsp.Vertices[i].Position;
+        }
+        float lenSq = nSum.LengthSquared();
+        if (lenSq < 1e-6f || count <= 0)
+            return fallbackFaceIndex;
+        System.Numerics.Vector3 n = nSum / MathF.Sqrt(lenSq);
+        System.Numerics.Vector3 center = pSum / count;
+        float dist = System.Numerics.Vector3.Dot(n, center);
+        var key = (
+            face.TextureIndex,
+            (int)MathF.Round(n.X * 64f),
+            (int)MathF.Round(n.Y * 64f),
+            (int)MathF.Round(n.Z * 64f),
+            (int)MathF.Round(dist * 0.5f));
+        if (!buckets.TryGetValue(key, out int id))
+        {
+            id = buckets.Count;
+            buckets[key] = id;
+        }
+        return id;
+    }
+
     private static bool DepthOrdered(Material material) => material switch
     {
         ShaderMaterial sm => WorldMegaBatch.IsMegaBatchShader(sm.Shader)
                              || (LightmapShader.IsLightmapShader(sm.Shader) && !LightmapShader.IsTranslucentShader(sm.Shader))
                              || DpSurfaceShader.IsDepthOrdered(sm.Shader),
-        BaseMaterial3D bm => bm.Transparency is BaseMaterial3D.TransparencyEnum.Disabled or BaseMaterial3D.TransparencyEnum.AlphaScissor
-                             && bm.BlendMode == BaseMaterial3D.BlendModeEnum.Mix && !bm.NoDepthTest,
+        BaseMaterial3D bm => !bm.NoDepthTest && (
+                             (bm.Transparency is BaseMaterial3D.TransparencyEnum.Disabled or BaseMaterial3D.TransparencyEnum.AlphaScissor
+                              && bm.BlendMode == BaseMaterial3D.BlendModeEnum.Mix)
+                             || bm.BlendMode == BaseMaterial3D.BlendModeEnum.Add),
         _ => false,
     };
 
@@ -2842,11 +2932,11 @@ public static class MapLoader
             List<float> c1 = dst.Custom1!;
             float lA = slot.AlbedoLayer, lN = slot.NormalLayer, lG = slot.GlossLayer, lGw = slot.GlowLayer;
             float expMod = slot.DpGlossExponentMod, intMod = slot.DpGlossIntensityMod;
-            float gwScale = slot.GlowScale, cutoff = slot.AlphaCutoff;
+            float lRm = slot.ReflectMaskLayer, cutoff = slot.AlphaCutoff;
             for (int i = 0; i < vCount; i++)
             {
                 c0.Add(lA); c0.Add(lN); c0.Add(lG); c0.Add(lGw);
-                c1.Add(expMod); c1.Add(intMod); c1.Add(gwScale); c1.Add(cutoff);
+                c1.Add(expMod); c1.Add(intMod); c1.Add(lRm); c1.Add(cutoff);
             }
             foreach (int idx in src.Indices)
                 dst.Indices.Add(vertexBase + idx);
@@ -3192,7 +3282,8 @@ public static class MapLoader
     /// </summary>
     private static int CoalesceSmallSurfaces(
         Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
-        Dictionary<CellKey, HashSet<int>> cellClusters, int minTriangles, Func<SurfaceKey, bool> depthOrdered)
+        Dictionary<CellKey, HashSet<int>> cellClusters, int minTriangles, Func<SurfaceKey, bool> depthOrdered,
+        Func<SurfaceKey, bool>? isPolygonOffset = null)
     {
         int moved = 0;
         var alwaysShown = new HashSet<CellKey>();   // coarse cells that inherited "no cluster set"
@@ -3210,6 +3301,14 @@ public static class MapLoader
         }
         if (minX == int.MaxValue) return 0;
 
+        // Pre-identify small single-plane translucent surfaces (e.g. a flat slime pool or flush wall decal
+        // split across a 1024u grid boundary) AND flush polygonOffset decals on opaque walls: coplanar triangles
+        // never overlap in depth from any angle, and flush decals on opaque walls are depth-tested against the
+        // opaque walls behind them so coalescing small fragments is visually identical while cutting draw calls
+        // across main + water/portal reflection viewports.
+        var coplanarTranslucent = FindCoplanarTranslucentKeys(cells, movable, depthOrdered, isPolygonOffset);
+        SplitMultiPlaneTranslucentKeys(cells, movable, depthOrdered, coplanarTranslucent);
+
         for (int level = 0; level < MaxCellLevel; level++)
         {
             var donors = new List<(CellKey Cell, SurfaceKey Key)>();
@@ -3219,12 +3318,15 @@ public static class MapLoader
                     continue;
                 foreach (var kv in cellKv.Value)
                 {
-                    int triLimit = kv.Key.TextureIndex <= MegaKeyBase ? Math.Max(minTriangles, 512) : minTriangles;
+                    // Coplanar water planes (WaterFace >= 0) never self-overlap and safely coalesce into 1 draw per plane.
+                    int triLimit = (kv.Key.TextureIndex <= MegaKeyBase || kv.Key.WaterFace >= 0)
+                        ? Math.Max(minTriangles, 512)
+                        : minTriangles;
                     if (kv.Value.Indices.Count >= triLimit * 3 || kv.Value.Indices.Count == 0)
                         continue;
                     if (!movable.TryGetValue(kv.Key, out bool ok))
                         movable[kv.Key] = ok = depthOrdered(kv.Key);
-                    if (ok)
+                    if (ok || coplanarTranslucent.Contains(kv.Key))
                         donors.Add((cellKv.Key, kv.Key));
                 }
             }
@@ -3277,6 +3379,314 @@ public static class MapLoader
         foreach (CellKey cell in alwaysShown)
             cellClusters.Remove(cell);
         return moved;
+    }
+
+    private static HashSet<SurfaceKey> FindCoplanarTranslucentKeys(
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
+        Dictionary<SurfaceKey, bool> movable,
+        Func<SurfaceKey, bool> depthOrdered,
+        Func<SurfaceKey, bool>? isPolygonOffset)
+    {
+        var result = new HashSet<SurfaceKey>();
+        var stats = new Dictionary<SurfaceKey, (int CellCount, int TriCount, bool Valid, Vector3 Origin, Vector3 Normal, Vector3 Min, Vector3 Max)>();
+        var polyOffStats = isPolygonOffset is not null ? new Dictionary<SurfaceKey, (int CellCount, int TriCount)>() : null;
+
+        foreach (var cellKv in cells)
+        {
+            foreach (var kv in cellKv.Value)
+            {
+                SurfaceKey key = kv.Key;
+                if (key.WaterFace >= 0 || key.TextureIndex <= MegaKeyBase)
+                    continue;
+                if (!movable.TryGetValue(key, out bool ok))
+                    movable[key] = ok = depthOrdered(key);
+                if (ok)
+                    continue;
+
+                SurfaceBuilder sb = kv.Value;
+                int tris = sb.Indices.Count / 3;
+                if (tris == 0 || sb.Positions.Count < 3)
+                    continue;
+
+                if (polyOffStats is not null && isPolygonOffset!(key))
+                {
+                    polyOffStats.TryGetValue(key, out var ps);
+                    polyOffStats[key] = (ps.CellCount + 1, ps.TriCount + tris);
+                    continue;
+                }
+
+                if (!stats.TryGetValue(key, out var st))
+                {
+                    Vector3 p0 = sb.Positions[sb.Indices[0]];
+                    Vector3 p1 = sb.Positions[sb.Indices[1]];
+                    Vector3 p2 = sb.Positions[sb.Indices[2]];
+                    Vector3 n = (p1 - p0).Cross(p2 - p0);
+                    float lenSq = n.LengthSquared();
+                    if (lenSq < 1e-6f)
+                    {
+                        stats[key] = (1, tris, false, Vector3.Zero, Vector3.Zero, Vector3.Zero, Vector3.Zero);
+                        continue;
+                    }
+                    n /= MathF.Sqrt(lenSq);
+                    st = (0, 0, true, p0, n, p0, p0);
+                }
+
+                if (!st.Valid)
+                    continue;
+
+                int totalTris = st.TriCount + tris;
+                if (totalTris > 256)
+                {
+                    stats[key] = st with { Valid = false };
+                    continue;
+                }
+
+                Vector3 mn = st.Min, mx = st.Max;
+                bool coplanar = true;
+                for (int i = 0; i < sb.Positions.Count; i++)
+                {
+                    Vector3 p = sb.Positions[i];
+                    if (MathF.Abs((p - st.Origin).Dot(st.Normal)) > 1.0f)
+                    {
+                        coplanar = false;
+                        break;
+                    }
+                    if (p.X < mn.X) mn.X = p.X;
+                    if (p.Y < mn.Y) mn.Y = p.Y;
+                    if (p.Z < mn.Z) mn.Z = p.Z;
+                    if (p.X > mx.X) mx.X = p.X;
+                    if (p.Y > mx.Y) mx.Y = p.Y;
+                    if (p.Z > mx.Z) mx.Z = p.Z;
+                }
+
+                if (!coplanar || (mx.X - mn.X) > 2048f || (mx.Y - mn.Y) > 2048f || (mx.Z - mn.Z) > 2048f)
+                    stats[key] = st with { Valid = false };
+                else
+                    stats[key] = (st.CellCount + 1, totalTris, true, st.Origin, st.Normal, mn, mx);
+            }
+        }
+
+        foreach (var kv in stats)
+            if (kv.Value.Valid && kv.Value.CellCount >= 2)
+                result.Add(kv.Key);
+        if (polyOffStats is not null)
+            foreach (var kv in polyOffStats)
+                if (kv.Value.CellCount >= 2 && kv.Value.TriCount <= 512)
+                    result.Add(kv.Key);
+        return result;
+    }
+
+    private readonly record struct QuantizedPlane(int Nx, int Ny, int Nz, int Dist);
+
+    private static bool TryQuantizeTrianglePlane(in Vector3 p0, in Vector3 p1, in Vector3 p2, out QuantizedPlane plane)
+    {
+        Vector3 n = (p1 - p0).Cross(p2 - p0);
+        float lenSq = n.LengthSquared();
+        if (lenSq < 1e-6f)
+        {
+            plane = default;
+            return false;
+        }
+        n /= MathF.Sqrt(lenSq);
+        // Canonicalize sign so opposing faces on the exact same geometric plane share one key (a single plane
+        // cannot self-overlap in depth from any camera angle regardless of winding).
+        if (n.X < -1e-4f || (MathF.Abs(n.X) <= 1e-4f && (n.Y < -1e-4f || (MathF.Abs(n.Y) <= 1e-4f && n.Z < 0f))))
+            n = -n;
+        float d = n.Dot(p0);
+        plane = new QuantizedPlane(
+            (int)MathF.Round(n.X * 100f),
+            (int)MathF.Round(n.Y * 100f),
+            (int)MathF.Round(n.Z * 100f),
+            (int)MathF.Round(d * 0.5f));
+        return true;
+    }
+
+    /// <summary>
+    /// Lossless per-plane grouping for multi-plane small translucent surfaces (e.g. <c>misc-glass</c> windows
+    /// spanning 12–16 cells across 2–4 distinct walls/skylights): splits triangles by exact geometric plane
+    /// whenever doing so strictly reduces the total draw count, then registers each multi-cell plane group
+    /// (<see cref="SurfaceKey.WaterFace"/> &lt;= -2) in <paramref name="coplanarTranslucent"/> so the hierarchical
+    /// coalescer merges each plane into a single draw across 1024u grid boundaries with zero depth-order change.
+    /// </summary>
+    private static void SplitMultiPlaneTranslucentKeys(
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
+        Dictionary<SurfaceKey, bool> movable,
+        Func<SurfaceKey, bool> depthOrdered,
+        HashSet<SurfaceKey> coplanarTranslucent)
+    {
+        var totals = new Dictionary<SurfaceKey, (int CellCount, int TriCount)>();
+        foreach (var cellKv in cells)
+        {
+            if (cellKv.Key.Level != 0) continue;
+            foreach (var kv in cellKv.Value)
+            {
+                SurfaceKey key = kv.Key;
+                if (key.WaterFace >= 0 || key.TextureIndex <= MegaKeyBase || coplanarTranslucent.Contains(key))
+                    continue;
+                if (!movable.TryGetValue(key, out bool ok))
+                    movable[key] = ok = depthOrdered(key);
+                if (ok)
+                    continue;
+                int tris = kv.Value.Indices.Count / 3;
+                if (tris == 0) continue;
+                totals.TryGetValue(key, out var cur);
+                totals[key] = (cur.CellCount + 1, cur.TriCount + tris);
+            }
+        }
+
+        int nextCoplanarId = -2;
+        foreach (var tkv in totals)
+        {
+            SurfaceKey key = tkv.Key;
+            if (tkv.Value.CellCount < 2 || tkv.Value.TriCount > 512)
+                continue;
+
+            var planeCells = new Dictionary<QuantizedPlane, HashSet<CellKey>>();
+            var planeExtents = new Dictionary<QuantizedPlane, (Vector3 Min, Vector3 Max)>();
+            bool allPlanar = true;
+
+            foreach (var cellKv in cells)
+            {
+                if (cellKv.Key.Level != 0 || !cellKv.Value.TryGetValue(key, out SurfaceBuilder? sb))
+                    continue;
+                for (int t = 0; t + 2 < sb.Indices.Count; t += 3)
+                {
+                    Vector3 p0 = sb.Positions[sb.Indices[t]];
+                    Vector3 p1 = sb.Positions[sb.Indices[t + 1]];
+                    Vector3 p2 = sb.Positions[sb.Indices[t + 2]];
+                    if (!TryQuantizeTrianglePlane(in p0, in p1, in p2, out QuantizedPlane pl))
+                    {
+                        allPlanar = false;
+                        break;
+                    }
+                    if (!planeCells.TryGetValue(pl, out HashSet<CellKey>? set))
+                        planeCells[pl] = set = new HashSet<CellKey>();
+                    set.Add(cellKv.Key);
+
+                    Vector3 tMin = new(MathF.Min(p0.X, MathF.Min(p1.X, p2.X)), MathF.Min(p0.Y, MathF.Min(p1.Y, p2.Y)), MathF.Min(p0.Z, MathF.Min(p1.Z, p2.Z)));
+                    Vector3 tMax = new(MathF.Max(p0.X, MathF.Max(p1.X, p2.X)), MathF.Max(p0.Y, MathF.Max(p1.Y, p2.Y)), MathF.Max(p0.Z, MathF.Max(p1.Z, p2.Z)));
+                    if (planeExtents.TryGetValue(pl, out var ext))
+                    {
+                        planeExtents[pl] = (
+                            new Vector3(MathF.Min(ext.Min.X, tMin.X), MathF.Min(ext.Min.Y, tMin.Y), MathF.Min(ext.Min.Z, tMin.Z)),
+                            new Vector3(MathF.Max(ext.Max.X, tMax.X), MathF.Max(ext.Max.Y, tMax.Y), MathF.Max(ext.Max.Z, tMax.Z)));
+                    }
+                    else
+                    {
+                        planeExtents[pl] = (tMin, tMax);
+                    }
+                }
+                if (!allPlanar) break;
+            }
+            if (!allPlanar) continue;
+
+            // Assign coalescable plane keys only to planes that span >= 2 cells and <= 3072u extent.
+            var planeKeys = new Dictionary<QuantizedPlane, SurfaceKey>();
+            int mergedCellDrawsSaved = 0;
+            foreach (var pkv in planeCells)
+            {
+                if (pkv.Value.Count < 2) continue;
+                var ext = planeExtents[pkv.Key];
+                if ((ext.Max.X - ext.Min.X) > 3072f || (ext.Max.Y - ext.Min.Y) > 3072f || (ext.Max.Z - ext.Min.Z) > 3072f)
+                    continue;
+                planeKeys[pkv.Key] = key with { WaterFace = nextCoplanarId-- };
+                mergedCellDrawsSaved += pkv.Value.Count - 1;
+            }
+            if (planeKeys.Count == 0) continue;
+
+            // Count how many original cells keep non-merged triangles so we strictly reduce total draw count.
+            int cellsWithRemainder = 0;
+            foreach (var cellKv in cells)
+            {
+                if (cellKv.Key.Level != 0 || !cellKv.Value.TryGetValue(key, out SurfaceBuilder? sb))
+                    continue;
+                bool hasRem = false;
+                for (int t = 0; t + 2 < sb.Indices.Count; t += 3)
+                {
+                    if (TryQuantizeTrianglePlane(sb.Positions[sb.Indices[t]], sb.Positions[sb.Indices[t + 1]], sb.Positions[sb.Indices[t + 2]], out QuantizedPlane pl)
+                        && !planeKeys.ContainsKey(pl))
+                    {
+                        hasRem = true;
+                        break;
+                    }
+                }
+                if (hasRem) cellsWithRemainder++;
+            }
+            int projectedDraws = planeKeys.Count + cellsWithRemainder;
+            if (projectedDraws >= tkv.Value.CellCount)
+                continue;
+
+            foreach (SurfaceKey pk in planeKeys.Values)
+            {
+                coplanarTranslucent.Add(pk);
+                movable[pk] = false;
+            }
+
+            foreach (var cellKv in cells)
+            {
+                if (cellKv.Key.Level != 0 || !cellKv.Value.TryGetValue(key, out SurfaceBuilder? sb))
+                    continue;
+                var splitBuckets = new Dictionary<SurfaceKey, SurfaceBuilder>();
+                var vertRemap = new Dictionary<(SurfaceKey Key, int SrcIdx), int>();
+                bool hasUv2 = sb.Uv2.Count == sb.Positions.Count;
+                bool hasColors = sb.Colors.Count == sb.Positions.Count;
+                bool hasTangents = sb.Tangents is not null && sb.Tangents.Count == sb.Positions.Count * 4;
+                bool hasC0 = sb.Custom0 is not null && sb.Custom0.Count == sb.Positions.Count * 4;
+                bool hasC1 = sb.Custom1 is not null && sb.Custom1.Count == sb.Positions.Count * 4;
+                bool hasFaces = sb.TriangleFaces.Count == sb.Indices.Count / 3;
+
+                for (int t = 0, triIdx = 0; t + 2 < sb.Indices.Count; t += 3, triIdx++)
+                {
+                    int i0 = sb.Indices[t], i1 = sb.Indices[t + 1], i2 = sb.Indices[t + 2];
+                    TryQuantizeTrianglePlane(sb.Positions[i0], sb.Positions[i1], sb.Positions[i2], out QuantizedPlane pl);
+                    SurfaceKey dstKey = planeKeys.TryGetValue(pl, out SurfaceKey pk) ? pk : key;
+                    if (!splitBuckets.TryGetValue(dstKey, out SurfaceBuilder? dst))
+                        splitBuckets[dstKey] = dst = new SurfaceBuilder();
+
+                    int RemapVert(int srcIdx)
+                    {
+                        var rk = (dstKey, srcIdx);
+                        if (vertRemap.TryGetValue(rk, out int mapped))
+                            return mapped;
+                        mapped = dst.Positions.Count;
+                        vertRemap[rk] = mapped;
+                        dst.Positions.Add(sb.Positions[srcIdx]);
+                        dst.Normals.Add(sb.Normals[srcIdx]);
+                        dst.Uvs.Add(sb.Uvs[srcIdx]);
+                        if (hasUv2) dst.Uv2.Add(sb.Uv2[srcIdx]);
+                        if (hasColors) dst.Colors.Add(sb.Colors[srcIdx]);
+                        if (hasTangents)
+                        {
+                            var dt = dst.Tangents ??= new List<float>();
+                            int b = srcIdx * 4;
+                            dt.Add(sb.Tangents![b]); dt.Add(sb.Tangents[b + 1]); dt.Add(sb.Tangents[b + 2]); dt.Add(sb.Tangents[b + 3]);
+                        }
+                        if (hasC0)
+                        {
+                            var dc0 = dst.Custom0 ??= new List<float>();
+                            int b = srcIdx * 4;
+                            dc0.Add(sb.Custom0![b]); dc0.Add(sb.Custom0[b + 1]); dc0.Add(sb.Custom0[b + 2]); dc0.Add(sb.Custom0[b + 3]);
+                        }
+                        if (hasC1)
+                        {
+                            var dc1 = dst.Custom1 ??= new List<float>();
+                            int b = srcIdx * 4;
+                            dc1.Add(sb.Custom1![b]); dc1.Add(sb.Custom1[b + 1]); dc1.Add(sb.Custom1[b + 2]); dc1.Add(sb.Custom1[b + 3]);
+                        }
+                        return mapped;
+                    }
+
+                    dst.Indices.Add(RemapVert(i0));
+                    dst.Indices.Add(RemapVert(i1));
+                    dst.Indices.Add(RemapVert(i2));
+                    if (hasFaces) dst.TriangleFaces.Add(sb.TriangleFaces[triIdx]);
+                }
+
+                cellKv.Value.Remove(key);
+                foreach (var skv in splitBuckets)
+                    cellKv.Value[skv.Key] = skv.Value;
+            }
+        }
     }
 
     /// <summary>A legacy session's gloss takes the shader's dpglossexponentmod and dpglossintensitymod, as
@@ -3428,10 +3838,11 @@ public static class MapLoader
 
     /// <summary>
     /// Forgets the lightmap and deluxe pages uploaded for <paramref name="bsp"/> and gives up this cache's
-    /// hold on them and on the parsed map itself. For an owner whose level is over (a legacy session leaving
-    /// its level): both caches are keyed by the map object and are otherwise kept for the life of the
-    /// process. Nothing is destroyed here: a page still bound to a material lives until that material is
-    /// freed, and the rest goes when the collector finds it unreferenced. Returns how many pages were let go. The native game does not call this; its map lifetime is unchanged.
+    /// hold on them and on the parsed map itself. For an owner whose level is over: both caches are keyed by the
+    /// map object, so nothing can ask for these pages again once that object is dropped, and they are otherwise
+    /// kept for the life of the process. Nothing is destroyed here: a page still bound to a material lives until that material is
+    /// freed, and the rest goes when the collector finds it unreferenced.
+    /// Returns how many pages were let go.
     /// </summary>
     public static int ReleaseLightmaps(BspData bsp)
     {
@@ -3449,6 +3860,36 @@ public static class MapLoader
                 foreach ((BspData, int) key in keys) cache.Remove(key);
         }
         return released;
+    }
+
+    /// <summary>
+    /// Adds every image, texture and material made for one map to <paramref name="into"/> and forgets the lightmap pages,
+    /// for an owner that is about to free them all. Meshes are the caller's: it has the nodes.
+    /// </summary>
+    internal static void CollectResources(BspData? bsp, PreparedLightmapPages? light, PreparedWorldGeometry? world, ICollection<Resource> into)
+    {
+        void Take(Resource? r) { if (r is not null) into.Add(r); }
+        if (light is not null)
+        {
+            foreach (Image i in light.Pages.Values) Take(i);
+            foreach (Image i in light.DeluxePages.Values) Take(i);
+            Take(light.PackedAtlasImage);
+            Take(light.PackedDeluxeImage);
+            Take(light.PackedAtlasTexture);
+            Take(light.PackedDeluxeTexture);
+        }
+        if (world is not null)
+        {
+            foreach (Material m in world.PrebuiltMaterials.Values) Take(m);
+            Take(world.Atlas?.Lightmap);
+            Take(world.Atlas?.Deluxe);
+            Take(world.Atlas?.DeluxeTangent);
+        }
+        if (bsp is null) return;
+        foreach (Dictionary<(BspData, int), Texture2D?> cache in new[] { _lightmapCache, _deluxemapCache })
+            foreach (KeyValuePair<(BspData, int), Texture2D?> entry in cache)
+                if (ReferenceEquals(entry.Key.Item1, bsp)) Take(entry.Value);
+        ReleaseLightmaps(bsp);
     }
 
     /// <summary>

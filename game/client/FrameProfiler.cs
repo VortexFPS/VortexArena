@@ -396,8 +396,13 @@ public partial class FrameProfiler : CanvasLayer
 
     private static readonly bool s_gpuPasses =
         System.Environment.GetEnvironmentVariable("VORTEX_GPU_PASSES") == "1";
+    private static readonly bool s_syncDiff =
+        System.Environment.GetEnvironmentVariable("VORTEX_SYNC_DIFF") == "1";
+    private readonly HashSet<ulong> _syncSeenGeo = new();
     private int _gpuPassFrames;
     private bool _gpuPassArmed;
+
+    private bool _gpuPassLiveDumped;
 
     private void PollGpuPassDump()
     {
@@ -411,9 +416,26 @@ public partial class FrameProfiler : CanvasLayer
             RenderingServer.ViewportSetUpdateMode(vpRid, RenderingServer.ViewportUpdateMode.Always);
         }
         _gpuPassFrames++;
-        if (_gpuPassFrames is not (50 or 120 or 240))
+        if (s_syncDiff && _gpuPassFrames == 50 && GetTree()?.Root is { } seedRoot)
+        {
+            var st = new Stack<Node>();
+            st.Push(seedRoot);
+            while (st.Count > 0)
+            {
+                Node n = st.Pop();
+                if (n is GeometryInstance3D gi && gi.IsVisibleInTree())
+                    _syncSeenGeo.Add(gi.GetInstanceId());
+                int cc = n.GetChildCount();
+                for (int i = 0; i < cc; i++) st.Push(n.GetChild(i));
+            }
+        }
+        bool liveTrigger = !_gpuPassLiveDumped && SessionSeconds >= 14.0;
+        if (_gpuPassFrames is not (50 or 120 or 240) && !liveTrigger)
             return;
+        if (liveTrigger)
+            _gpuPassLiveDumped = true;
         int f = _gpuPassFrames;
+        string tag = liveTrigger ? $"LIVE t={SessionSeconds:F1}s f={f}" : $"f={f}";
         double rcpu = RenderingServer.ViewportGetMeasuredRenderTimeCpu(vpRid);
         double rgpu = RenderingServer.ViewportGetMeasuredRenderTimeGpu(vpRid);
         int vDraws = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
@@ -423,8 +445,8 @@ public partial class FrameProfiler : CanvasLayer
         int cDraws = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
         int cPrims = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.PrimitivesInFrame);
         int cObjs = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.ObjectsInFrame);
-        GD.Print($"[GpuPasses f={f}] rcpu={rcpu:F2}ms rgpu={rgpu:F2}ms | 3D(draws={vDraws} objs={vObjs} prims={vPrims}) shadow(draws={sDraws}) 2D(draws={cDraws} objs={cObjs} prims={cPrims}) | dlights={DpDynamicLightBuffer.LastCount} unshaded={DpDynamicLightBuffer.UnshadedActive} portals={PortalRenderer.ActiveExitViewsQuake.Count} water={WaterRenderer.ActiveRenderedPlanes}");
-        if (f == 240 && GetTree()?.Root is { } treeRoot)
+        GD.Print($"[GpuPasses {tag}] rcpu={rcpu:F2}ms rgpu={rgpu:F2}ms | 3D(draws={vDraws} objs={vObjs} prims={vPrims}) shadow(draws={sDraws}) 2D(draws={cDraws} objs={cObjs} prims={cPrims}) | dlights={DpDynamicLightBuffer.LastCount} unshaded={DpDynamicLightBuffer.UnshadedActive} portals={PortalRenderer.ActiveExitViewsQuake.Count} water={WaterRenderer.ActiveRenderedPlanes}");
+        if ((f == 240 || liveTrigger) && GetTree()?.Root is { } treeRoot)
             DumpDrawCensus(treeRoot);
         RenderingServer.CallOnRenderThread(Callable.From(() =>
         {
@@ -433,7 +455,7 @@ public partial class FrameProfiler : CanvasLayer
             uint count = rd.GetCapturedTimestampsCount();
             if (count < 2) return;
             var sb = new System.Text.StringBuilder();
-            sb.Append($"[GpuPasses f={f}] RD timestamps ({count}):");
+            sb.Append($"[GpuPasses {tag}] RD timestamps ({count}):");
             ulong prevGpu = rd.GetCapturedTimestampGpuTime(0);
             ulong prevCpu = rd.GetCapturedTimestampCpuTime(0);
             ulong baseGpu = prevGpu, baseCpu = prevCpu;
@@ -445,14 +467,61 @@ public partial class FrameProfiler : CanvasLayer
                 double dg = (g >= prevGpu ? g - prevGpu : 0) / 1000.0;
                 double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0;
                 prevGpu = g; prevCpu = c;
-                if (dg >= 0.05 || dc >= 0.05)
-                    sb.Append($"\n  {name,-48} gpu={dg,7:F2}ms cpu={dc,7:F2}ms");
+                if (dg >= 0.01 || dc >= 0.01)
+                    sb.Append($"\n  {name,-48} gpu={dg,7:F3}ms cpu={dc,7:F3}ms");
             }
             ulong endGpu = rd.GetCapturedTimestampGpuTime(count - 1);
             ulong endCpu = rd.GetCapturedTimestampCpuTime(count - 1);
-            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1000.0,7:F2}ms cpu={(endCpu - baseCpu) / 1000.0,7:F2}ms");
+            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1000.0,7:F3}ms cpu={(endCpu - baseCpu) / 1000.0,7:F3}ms");
             GD.Print(sb.ToString());
         }));
+    }
+
+    private void DumpSyncSurfaceDiff(Node root)
+    {
+        var sb = new System.Text.StringBuilder();
+        int shown = 0;
+        var stack = new Stack<Node>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            Node n = stack.Pop();
+            if (n is GeometryInstance3D gi && gi.IsVisibleInTree())
+            {
+                bool active = gi is MeshInstance3D { Mesh: not null }
+                    || (gi is MultiMeshInstance3D { Multimesh: { } mm } && (mm.VisibleInstanceCount > 0 || (mm.VisibleInstanceCount < 0 && mm.InstanceCount > 0)));
+                if (active && _syncSeenGeo.Add(gi.GetInstanceId()) && shown < 20)
+                {
+                    string matDesc = DescribeGeoMat(gi);
+                    string par = gi.GetParent()?.Name.ToString() ?? "";
+                    sb.Append($"\n  [SyncNew] {par}/{gi.Name} ({gi.GetType().Name}) tr={gi.Transparency:F2} sh={gi.CastShadow} lay={gi.Layers} mat={matDesc}");
+                    shown++;
+                }
+            }
+            int cc = n.GetChildCount();
+            for (int i = 0; i < cc; i++) stack.Push(n.GetChild(i));
+        }
+        if (shown > 0)
+            Emit($"[SyncDiff] {shown} newly visible geometry nodes:{sb}", toConsole: true);
+    }
+
+    private static string DescribeGeoMat(GeometryInstance3D gi)
+    {
+        Material? m = gi.MaterialOverride;
+        if (m is null && gi is MeshInstance3D { Mesh: { } mesh } mi && mesh.GetSurfaceCount() > 0)
+            m = mi.GetSurfaceOverrideMaterial(0) ?? mesh.SurfaceGetMaterial(0);
+        else if (m is null && gi is MultiMeshInstance3D { Multimesh.Mesh: { } mmm } && mmm.GetSurfaceCount() > 0)
+            m = mmm.SurfaceGetMaterial(0);
+        if (m is null) return "null(default)";
+        if (m is ShaderMaterial sm)
+        {
+            string shName = sm.Shader?.ResourceName ?? "";
+            string codeHead = sm.Shader?.Code is { Length: > 0 } c ? c[..Math.Min(60, c.Length)].Replace('\n', ' ') : "";
+            return $"ShaderMat({m.ResourceName}|sh={shName}|{codeHead})";
+        }
+        if (m is BaseMaterial3D bm)
+            return $"StdMat({m.ResourceName}|tr={bm.Transparency}|bl={bm.BlendMode}|sh={bm.ShadingMode}|nd={bm.NoDepthTest}|em={bm.EmissionEnabled}|nm={bm.NormalEnabled})";
+        return m.GetType().Name;
     }
 
     private static void DumpDrawCensus(Node root)
@@ -507,9 +576,69 @@ public partial class FrameProfiler : CanvasLayer
         GD.Print(sb.ToString());
     }
 
+    private static readonly bool s_procAudit = System.Environment.GetEnvironmentVariable("VORTEX_PROC_AUDIT") == "1";
+    private bool _procAuditDone;
+
+    private void DumpProcAudit()
+    {
+        if (_procAuditDone || SessionSeconds < 12.0 || GetTree()?.Root is not { } root)
+            return;
+        _procAuditDone = true;
+        var procNodes = new List<string>(64);
+        var intProcNodes = new List<string>(64);
+        var physNodes = new List<string>(64);
+        int totalNodes = 0;
+        var stack = new Stack<(Node Node, bool Active)>();
+        stack.Push((root, true));
+        while (stack.Count > 0)
+        {
+            var (n, parentActive) = stack.Pop();
+            totalNodes++;
+            bool active = n.ProcessMode switch
+            {
+                ProcessModeEnum.Disabled => false,
+                ProcessModeEnum.Always => true,
+                _ => parentActive,
+            };
+            if (active)
+            {
+                if (n.IsProcessing()) procNodes.Add($"{n.GetType().Name}:{n.Name}");
+                if (n.IsProcessingInternal()) intProcNodes.Add($"{n.GetType().Name}:{n.Name}");
+                if (n.IsPhysicsProcessing()) physNodes.Add($"{n.GetType().Name}:{n.Name}");
+            }
+            int kids = n.GetChildCount();
+            for (int i = 0; i < kids; i++)
+                stack.Push((n.GetChild(i), active));
+        }
+        static string Summarize(List<string> list)
+        {
+            var counts = new Dictionary<string, int>();
+            foreach (string s in list) { counts.TryGetValue(s, out int c); counts[s] = c + 1; }
+            var sorted = new List<KeyValuePair<string, int>>(counts);
+            sorted.Sort((a, b) => b.Value.CompareTo(a.Value));
+            var sb = new StringBuilder();
+            for (int i = 0; i < sorted.Count && i < 40; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(sorted[i].Key);
+                if (sorted[i].Value > 1) sb.Append("×").Append(sorted[i].Value);
+            }
+            return sb.ToString();
+        }
+        GD.Print($"[ProcAudit t={SessionSeconds:F1}s] totalNodes={totalNodes} proc={procNodes.Count} intProc={intProcNodes.Count} phys={physNodes.Count}");
+        GD.Print($"[ProcAudit] _Process ({procNodes.Count}): {Summarize(procNodes)}");
+        GD.Print($"[ProcAudit] _InternalProcess ({intProcNodes.Count}): {Summarize(intProcNodes)}");
+        GD.Print($"[ProcAudit] _PhysicsProcess ({physNodes.Count}): {Summarize(physNodes)}");
+    }
+
     public override void _Process(double delta)
     {
+        // Stamp the game's true _Process span FIRST — before FrameProfiler's own RenderingServer sync reads
+        // (ViewportGetMeasuredRenderTime*, GetRenderingInfo, Performance.GetMonitor) and snapshot work — so
+        // profiler overhead never inflates proc:other.
+        double measuredProcMs = Prof.FrameProcessMs();
         if (s_gpuPasses) PollGpuPassDump();
+        if (s_procAudit) DumpProcAudit();
         TryRegisterDefaults();
         int mode = Mode();
         bool hadFrameStart = Prof.Enabled;
@@ -681,10 +810,10 @@ public partial class FrameProfiler : CanvasLayer
             return;
         }
 
-        // The true process span of THIS iteration (fence → here). NOT clamped against `ms` — that is the
-        // PREVIOUS iteration's time, and the old clamp destroyed exactly the evidence an isolated CPU spike
-        // leaves (a 119 ms process phase was clamped to the prior frame's 6.94 in the 2026-07-02 session).
-        _procMs = Prof.FrameProcessMs();
+        // The true process span of THIS iteration (fence → top of FrameProfiler._Process, excluding the
+        // profiler's own RenderingServer sync queries). NOT clamped against `ms` — that is the PREVIOUS
+        // iteration's time, and the old clamp destroyed isolated CPU spike evidence.
+        _procMs = measuredProcMs;
 
         // proc:other = the per-frame _Process span not attributed to a named WHOLE-NODE scope.
         double accounted = 0.0;
@@ -1029,9 +1158,13 @@ public partial class FrameProfiler : CanvasLayer
             Emit($"[hitch]   tree:\n{tree}", toConsole: false);
 
         if (rec.PipeCompiles > 0 || rec.DrawCalls > 0)
+        {
             Emit($"[hitch]   gpu: draws {rec.DrawCalls:0}, pipeline compiles +{rec.PipeCompiles}" +
                  (rec.PipeCompiles > 0 ? $" — SYNC[surface+{rec.PipeSurface} draw+{rec.PipeDraw}] async[mesh+{rec.PipeMesh} spec+{rec.PipeSpec}] canvas+{rec.PipeCanvas}" : "") +
                  $", vram {Performance.GetMonitor(Performance.Monitor.RenderVideoMemUsed) / (1024.0 * 1024.0):0}MB", toConsole: true);
+            if (s_syncDiff && (rec.PipeSurface > 0 || rec.PipeDraw > 0) && GetTree()?.Root is { } syncRoot)
+                DumpSyncSurfaceDiff(syncRoot);
+        }
 
         if (rec.G0 + rec.G1 + rec.G2 > 0 || rec.GcPauseMs > 0.1)
             Emit($"[hitch]   gc: g0+{rec.G0} g1+{rec.G1} g2+{rec.G2} pause {rec.GcPauseMs:0.0}ms alloc {Bytes(rec.AllocBytes)} " +

@@ -120,6 +120,11 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     /// MenuState.Cvars). Null falls back to Api.Cvars.</summary>
     public ICvarService? Cvars { get; set; }
 
+    /// <summary>True when any MultiMesh tier is currently visible or has queued instances to clear/upload.</summary>
+    public bool HasActiveVisuals
+        => (_premul is { ShownTier: >= 0 } or { Count: > 0 })
+        || (_invmod is { ShownTier: >= 0 } or { Count: > 0 });
+
     // Cached depth-sort state — the comparator reads these instead of capturing a closure, so Sync
     // allocates nothing per frame. Key: squared distance of the particle's SortOrg (the EFFECT center)
     // from the view origin, farthest first; ties by pool index ascending (DP queue-insertion order).
@@ -548,18 +553,25 @@ public sealed partial class FaithfulParticleRenderer : Node3D
         public readonly bool Display;
         public readonly int FrustumCount;
         public readonly FrustumPlane P0, P1, P2, P3, P4, P5;
+        public readonly int ExtraFrustumCount;
+        public readonly NVec3[]? ExtraN;
+        public readonly float[]? ExtraD;
 
         public SyncSettings(float sizeScale, float alphaScale, float nearMin, float nearMax, float drawDistance, bool display,
             int frustumCount = 0, FrustumPlane p0 = default, FrustumPlane p1 = default, FrustumPlane p2 = default,
-            FrustumPlane p3 = default, FrustumPlane p4 = default, FrustumPlane p5 = default)
+            FrustumPlane p3 = default, FrustumPlane p4 = default, FrustumPlane p5 = default,
+            int extraFrustumCount = 0, NVec3[]? extraN = null, float[]? extraD = null)
         {
             SizeScale = sizeScale; AlphaScale = alphaScale; NearMin = nearMin; NearMax = nearMax; DrawDistance = drawDistance; Display = display;
             FrustumCount = frustumCount; P0 = p0; P1 = p1; P2 = p2; P3 = p3; P4 = p4; P5 = p5;
+            ExtraFrustumCount = extraFrustumCount; ExtraN = extraN; ExtraD = extraD;
         }
     }
 
     private int _syncCvarVer = int.MinValue;
     private float _cvSize = 1f, _cvAlpha = 1f, _cvNearMin = 4f, _cvNearMax = 4f, _cvDrawDist = 2000f;
+    private readonly NVec3[] _extraFrustumN = new NVec3[8 * 6];
+    private readonly float[] _extraFrustumD = new float[8 * 6];
 
     /// <summary>Reads the cvars (and optional camera frustum planes) a pack needs. Main thread only.</summary>
     public SyncSettings ReadSyncSettings(Camera3D? cam = null)
@@ -577,21 +589,42 @@ public sealed partial class FaithfulParticleRenderer : Node3D
         }
 
         int fc = 0;
+        int extraFc = 0;
         FrustumPlane p0 = default, p1 = default, p2 = default, p3 = default, p4 = default, p5 = default;
-        if (cam is not null && PortalRenderer.ActiveExitViewsQuake.Count == 0 && WaterRenderer.ActiveRenderedPlanes == 0
-            && CameraFrustumCache.Ensure(cam))
+        // Multi-frustum union culling: main camera + every active portal/water reflection camera registered in
+        // CameraFrustumCache this frame. Keeps behind-camera particles culled on water and portal maps while
+        // preserving 100% of particles visible in reflections or through warpzones.
+        int expectedSecondary = PortalRenderer.ActiveExitViewsQuake.Count + WaterRenderer.ActiveRenderedPlanes;
+        if (cam is not null && CameraFrustumCache.Ensure(cam) && !CameraFrustumCache.SecondaryFrustumOverflow)
         {
-            CameraFrustumCache.GetQuakePlane(0, out NVec3 n0, out float d0); p0 = new FrustumPlane(n0, d0);
-            CameraFrustumCache.GetQuakePlane(1, out NVec3 n1, out float d1); p1 = new FrustumPlane(n1, d1);
-            CameraFrustumCache.GetQuakePlane(2, out NVec3 n2, out float d2); p2 = new FrustumPlane(n2, d2);
-            CameraFrustumCache.GetQuakePlane(3, out NVec3 n3, out float d3); p3 = new FrustumPlane(n3, d3);
-            CameraFrustumCache.GetQuakePlane(4, out NVec3 n4, out float d4); p4 = new FrustumPlane(n4, d4);
-            CameraFrustumCache.GetQuakePlane(5, out NVec3 n5, out float d5); p5 = new FrustumPlane(n5, d5);
-            fc = 6;
+            int actualSecondary = CameraFrustumCache.ActiveSecondaryFrustumCount;
+            if (expectedSecondary == 0 || actualSecondary >= expectedSecondary)
+            {
+                CameraFrustumCache.GetQuakePlane(0, out NVec3 n0, out float d0); p0 = new FrustumPlane(n0, d0);
+                CameraFrustumCache.GetQuakePlane(1, out NVec3 n1, out float d1); p1 = new FrustumPlane(n1, d1);
+                CameraFrustumCache.GetQuakePlane(2, out NVec3 n2, out float d2); p2 = new FrustumPlane(n2, d2);
+                CameraFrustumCache.GetQuakePlane(3, out NVec3 n3, out float d3); p3 = new FrustumPlane(n3, d3);
+                CameraFrustumCache.GetQuakePlane(4, out NVec3 n4, out float d4); p4 = new FrustumPlane(n4, d4);
+                CameraFrustumCache.GetQuakePlane(5, out NVec3 n5, out float d5); p5 = new FrustumPlane(n5, d5);
+                fc = 6;
+                if (actualSecondary > 0)
+                {
+                    int copied = CameraFrustumCache.CopySecondaryQuakeFrustums(_extraFrustumN, _extraFrustumD);
+                    if (copied < 0)
+                    {
+                        fc = 0;
+                        extraFc = 0;
+                    }
+                    else
+                    {
+                        extraFc = copied;
+                    }
+                }
+            }
         }
         return new SyncSettings(
             _cvSize, _cvAlpha, _cvNearMin, _cvNearMax, _cvDrawDist, DisplayFramebuffer.Active,
-            fc, p0, p1, p2, p3, p4, p5);
+            fc, p0, p1, p2, p3, p4, p5, extraFc, extraFc > 0 ? _extraFrustumN : null, extraFc > 0 ? _extraFrustumD : null);
     }
 
     /// <summary>
@@ -647,19 +680,42 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             if (!ParticleGeometry.IsVisible(p.Org, scaledSize, viewOrigin, fwd, planeStart, drawDistSq,
                     extraViews, nearMin))
                 continue;
-            if (extraViews.IsEmpty && settings.FrustumCount >= 6)
+            if (settings.FrustumCount >= 6)
             {
                 float rad = MathF.Max(p.Size * sizeScale * 2f, 32f);
                 if (p.Orientation == ParticleOrientation.Spark)
                     rad += p.Vel.Length() * 0.1f + 32f;
                 NVec3 org = p.Org;
-                if (NVec3.Dot(settings.P0.Normal, org) - settings.P0.D > rad
+                bool outsideMain = NVec3.Dot(settings.P0.Normal, org) - settings.P0.D > rad
                     || NVec3.Dot(settings.P1.Normal, org) - settings.P1.D > rad
                     || NVec3.Dot(settings.P2.Normal, org) - settings.P2.D > rad
                     || NVec3.Dot(settings.P3.Normal, org) - settings.P3.D > rad
                     || NVec3.Dot(settings.P4.Normal, org) - settings.P4.D > rad
-                    || NVec3.Dot(settings.P5.Normal, org) - settings.P5.D > rad)
-                    continue;
+                    || NVec3.Dot(settings.P5.Normal, org) - settings.P5.D > rad;
+                if (outsideMain)
+                {
+                    bool visibleInExtra = false;
+                    int extraFc = settings.ExtraFrustumCount;
+                    if (extraFc > 0 && settings.ExtraN is { } eN && settings.ExtraD is { } eD)
+                    {
+                        for (int f = 0; f < extraFc; f++)
+                        {
+                            int b = f * 6;
+                            if (NVec3.Dot(eN[b + 0], org) - eD[b + 0] <= rad
+                                && NVec3.Dot(eN[b + 1], org) - eD[b + 1] <= rad
+                                && NVec3.Dot(eN[b + 2], org) - eD[b + 2] <= rad
+                                && NVec3.Dot(eN[b + 3], org) - eD[b + 3] <= rad
+                                && NVec3.Dot(eN[b + 4], org) - eD[b + 4] <= rad
+                                && NVec3.Dot(eN[b + 5], org) - eD[b + 5] <= rad)
+                            {
+                                visibleInExtra = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!visibleInExtra)
+                        continue;
+                }
             }
 
             if (p.BlendMode == ParticleBlend.InvMod)

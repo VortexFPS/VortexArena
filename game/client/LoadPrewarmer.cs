@@ -722,6 +722,7 @@ internal sealed class LoadPrewarmer : IDisposable
                     if (hasWarpzone)
                         mapTextures.Add("textures/effects_warpzone/wavy_norm");
 
+                    _assets.TagWorldTextures(mapTextures);
                     foreach (string texName in mapTextures)
                         QueueTexture(texName, _mapTexSubLatch, PrioMap, stashForMegaBatch: stashMega);
                     foreach (string cubeName in reflectCubes)

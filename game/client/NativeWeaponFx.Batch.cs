@@ -14,6 +14,7 @@ public sealed partial class NativeWeaponFx
     private float[] _lines = new float[512 * Stride];
     private readonly float[] _surfaces = new float[MaxCaps * Stride];
     private MultiMesh? _lineMesh, _surfaceMesh;
+    private MultiMeshInstance3D? _lineNode, _surfaceNode;
     private ShaderMaterial? _lineMaterial, _capMaterial;
 
     private const string Ribbon = """
@@ -203,19 +204,22 @@ public sealed partial class NativeWeaponFx
 
     private void Flush()
     {
-        Upload(ref _lineMesh, _lines, _used, false);
-        Upload(ref _surfaceMesh, _surfaces, _caps, true);
+        Upload(ref _lineMesh, ref _lineNode, _lines, _used, false);
+        Upload(ref _surfaceMesh, ref _surfaceNode, _surfaces, _caps, true);
     }
 
-    private void Upload(ref MultiMesh? mesh, float[] buffer, int count, bool cap)
+    private void Upload(ref MultiMesh? mesh, ref MultiMeshInstance3D? node, float[] buffer, int count, bool cap)
     {
         if (mesh is null)
         {
             if (count == 0) return;
-            MultiMeshInstance3D node = Batch(cap, buffer.Length / Stride);
+            node = Batch(cap, buffer.Length / Stride);
             AddChild(node);
             mesh = node.Multimesh;
         }
+        bool vis = count > 0;
+        if (node is not null && node.Visible != vis)
+            node.Visible = vis;
         if (mesh.InstanceCount != buffer.Length / Stride)
             mesh.InstanceCount = buffer.Length / Stride;
         if (count > 0) RenderingServer.MultimeshSetBuffer(mesh.GetRid(), buffer);

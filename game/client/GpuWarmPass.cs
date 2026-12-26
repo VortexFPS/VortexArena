@@ -74,15 +74,38 @@ public partial class GpuWarmPass : Node
 
     /// <summary>Append per-item MultiMesh PSO warmups, Tier-1 packed-dlight/WorldMegaBatch/skinned/MultiMesh
     /// warmups, and the fake-shadow MultiMesh warmup into a caller-managed unified <see cref="WarmNodes"/> list.</summary>
-    internal static void AppendExtraMultiMeshAndTier1Warmups(IReadOnlyList<Node3D> itemInstances, List<Node3D> dst)
+    internal static void AppendExtraMultiMeshAndTier1Warmups(
+        IReadOnlyList<Node3D> itemInstances,
+        List<Node3D> dst,
+        bool portalGunExpected = false)
     {
         if (DisplayServer.GetName() == "headless")
             return;
         if (itemInstances is not null && itemInstances.Count > 0)
             AddExtraMultiMeshWarmups(itemInstances, dst);
         if (DisplayFramebuffer.Active)
-            dst.AddRange(BuildDlightTier1WarmupInstances());
+            dst.AddRange(BuildDlightTier1WarmupInstances(portalGunExpected));
+        else if (portalGunExpected)
+            dst.AddRange(BuildPortalGunWarmupInstances());
         dst.Add(FakeShadowRenderer.BuildWarmupInstance());
+    }
+
+    /// <summary>Build warmup meshes for the Portal Gun's waiting-disc shader and rimmed portal window shader.
+    /// Called only when the Portal Gun is expected to be usable in the match.</summary>
+    internal static List<Node3D> BuildPortalGunWarmupInstances()
+    {
+        WorldTint.EnsureRegistered();
+        var waiting = PortalDiscRenderer.BuildWarmupInstance();
+        var rimMat = new ShaderMaterial { Shader = PortalRenderer.SharedPortalShaderForWarmup };
+        rimMat.SetShaderParameter("gun_rim", new Vector3(1f, 0.045f, 0.012f));
+        var linked = new MeshInstance3D
+        {
+            Name = "WarmPortalGunRimWindow",
+            Mesh = new QuadMesh { Size = Vector2.One * (2 * Common.Gameplay.PortalAperture.Radius) },
+            MaterialOverride = rimMat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+        return new List<Node3D>(2) { waiting, linked };
     }
 
     private static void AddExtraMultiMeshWarmups(IReadOnlyList<Node3D> extra, List<Node3D> dst)
@@ -133,7 +156,7 @@ public partial class GpuWarmPass : Node
             Walk(extra[i]);
     }
 
-    private static List<Node3D> BuildDlightTier1WarmupInstances()
+    private static List<Node3D> BuildDlightTier1WarmupInstances(bool portalGunExpected = false)
     {
         var list = new List<Node3D>(16);
         var quad = new QuadMesh { Size = new Vector2(8f, 8f) };
@@ -167,19 +190,24 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmMd3MorphSkinShaded", Mesh = md3MorphTri, MaterialOverride = skinShadedMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
 
         // Warpzone-straddling clip shaders (WarpzoneModels.cs) + live portal window shader (PortalRenderer.cs):
-        // warming these during load eliminates the 100+ ms SYNC[surface] compile hitch the first time a bot or
-        // player straddles a warpzone mid-match on maps like space-elevator.
-        if (PortalRenderer.ActiveMapHasPortals)
+        // warming these during load eliminates the SYNC[surface] compile hitch the first time a player or bot
+        // straddles a warpzone or fires the Portal Gun mid-match.
+        bool warmPortals = PortalRenderer.ActiveMapHasPortals || portalGunExpected;
+        if (warmPortals)
         {
             var portalMat = new ShaderMaterial { Shader = PortalRenderer.SharedPortalShaderForWarmup };
+            var fixedCamMat = new ShaderMaterial { Shader = PortalRenderer.FixedCameraShaderForWarmup };
             var warpSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.GetWarpClipShader(unshaded: true) };
             var warpMorphMat = new ShaderMaterial { Shader = Loaders.Md3MorphShader.WarpClipShader };
             list.Add(new MeshInstance3D { Name = "WarmPortalShader", Mesh = quad, MaterialOverride = portalMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+            list.Add(new MeshInstance3D { Name = "WarmFixedCameraShader", Mesh = quad, MaterialOverride = fixedCamMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
             list.Add(new MeshInstance3D { Name = "WarmWarpSkinTan", Mesh = tangentTri, MaterialOverride = warpSkinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
             list.Add(new MeshInstance3D { Name = "WarmWarpSkinNoTan", Mesh = noTangentTri, MaterialOverride = warpSkinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
             list.Add(new MeshInstance3D { Name = "WarmWarpSkinNoShad", Mesh = tangentTri, MaterialOverride = warpSkinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
             list.Add(new MeshInstance3D { Name = "WarmWarpMd3Morph", Mesh = md3MorphTri, MaterialOverride = warpMorphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         }
+        if (portalGunExpected)
+            list.AddRange(BuildPortalGunWarmupInstances());
 
         // 1b. CsqcModelEffects + ghost-item flat material variants (including CastShadow=On and GPU Md3Morph
         //     layout used by 30-frame Strength/Invincible respawn ghosts) + ClientWorld.DuotoneVariant emission
@@ -258,7 +286,7 @@ public partial class GpuWarmPass : Node
         AddSkinnedWarm("WarmSkinnedHairAlphaNoShad", skelMeshNoTan, skelHairMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
         AddSkinnedWarm("WarmSkinnedHairBlend", skelMeshNoTan, skelHairBlendMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedHairBlendAlpha", skelMeshNoTan, skelHairBlendMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
-        if (PortalRenderer.ActiveMapHasPortals)
+        if (warmPortals)
         {
             var warpSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.GetWarpClipShader(unshaded: true) };
             AddSkinnedWarm("WarmWarpSkinnedTan", skelMeshTan, warpSkinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
@@ -353,6 +381,43 @@ public partial class GpuWarmPass : Node
                         Mesh = worldTri,
                         MaterialOverride = mat,
                         CastShadow = cellMi.CastShadow,
+                    });
+                }
+            }
+        }
+        // 5b. Consolidated BspPvsIndexWorld stream materials (removed from ShadowSettings.WorldCells during map load):
+        //     warm every unique ShaderMaterial and BaseMaterial3D so neither main nor WaterReflection compiles them mid-match.
+        if (VortexArena.Game.WorldPvsCuller.Instance is { } pvsCuller)
+        {
+            var streamMats = new List<(Material Mat, GeometryInstance3D.ShadowCastingSetting CastShadow)>(32);
+            pvsCuller.CollectIndexWorldMaterials(streamMats);
+            for (int si = 0; si < streamMats.Count; si++)
+            {
+                (Material mat, GeometryInstance3D.ShadowCastingSetting castShad) = streamMats[si];
+                if (mat is ShaderMaterial sm)
+                {
+                    Shader? sh = sm.Shader;
+                    if (sh is null || !warmedShaders.Add(sh)) continue;
+                    worldTri ??= BuildTinyWorldTriangle();
+                    megaWorldTri ??= BuildTinyMegaWorldTriangle();
+                    ArrayMesh tri = Loaders.WorldMegaBatch.IsMegaBatchShader(sh) ? megaWorldTri : worldTri;
+                    list.Add(new MeshInstance3D
+                    {
+                        Name = $"WarmWorldPvsSh_{cellWarmIdx++}",
+                        Mesh = tri,
+                        MaterialOverride = sm,
+                        CastShadow = castShad,
+                    });
+                }
+                else if (mat is BaseMaterial3D && seenStdMat.Add(mat.GetInstanceId()))
+                {
+                    worldTri ??= BuildTinyWorldTriangle();
+                    list.Add(new MeshInstance3D
+                    {
+                        Name = $"WarmWorldPvsStd_{cellWarmIdx++}",
+                        Mesh = worldTri,
+                        MaterialOverride = mat,
+                        CastShadow = castShad,
                     });
                 }
             }
@@ -508,9 +573,15 @@ public partial class GpuWarmPass : Node
     /// never rendered, so its material variants' pipelines never compiled — and the FIRST player wearing
     /// that model on screen paid the compile (`pipe +N` mid-fight). Headless: onDone runs immediately.
     /// </summary>
-    public static GpuWarmPass WarmNodes(Node parent, List<Node3D> nodes, Action onDone)
+    public static GpuWarmPass WarmNodes(Node parent, List<Node3D> nodes, Action onDone, bool warmEditorPostProcess = false)
     {
-        var pass = new GpuWarmPass { Name = "GpuWarmNodes", _onDone = onDone, _returnInstances = true };
+        var pass = new GpuWarmPass
+        {
+            Name = "GpuWarmNodes",
+            _onDone = onDone,
+            _returnInstances = true,
+            _warmEditorPostProcess = warmEditorPostProcess,
+        };
         if (DisplayServer.GetName() != "headless")
             pass._instances.AddRange(nodes);
         parent.AddChild(pass);
@@ -519,20 +590,41 @@ public partial class GpuWarmPass : Node
 
     private Action? _onDone;
     private bool _returnInstances;
+    private bool _warmEditorPostProcess;
     private bool _doneFired;
+    private SubViewport? _warmedLiveWaterVp;
 
     private void CompleteOnce(bool detachInstances)
     {
         if (_doneFired)
             return;
         _doneFired = true;
+        if (_warmedLiveWaterVp is not null)
+        {
+            if (GodotObject.IsInstanceValid(_warmedLiveWaterVp))
+                _warmedLiveWaterVp.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+            _warmedLiveWaterVp = null;
+        }
+        if (_silencedSceneSun is not null)
+        {
+            if (GodotObject.IsInstanceValid(_silencedSceneSun))
+            {
+                _silencedSceneSun.LightEnergy = _savedSceneSunEnergy;
+                _silencedSceneSun.ShadowEnabled = _savedSceneSunShadow;
+            }
+            _silencedSceneSun = null;
+        }
         if (_returnInstances)
         {
             if (detachInstances)
             {
                 foreach (Node3D n in _instances)
                     if (GodotObject.IsInstanceValid(n) && n.GetParent() is { } p)
+                    {
+                        if (n is PlayerModel pm) pm.PreserveOnExitTree = true;
                         p.RemoveChild(n);
+                        if (n is PlayerModel pm2) pm2.PreserveOnExitTree = false;
+                    }
             }
             _onDone?.Invoke();
         }
@@ -558,11 +650,15 @@ public partial class GpuWarmPass : Node
             return;
         }
 
+        Viewport? mainVp = GetViewport();
+        int mainPosShadowAtlas = mainVp?.PositionalShadowAtlasSize ?? 1024;
         var vp = new SubViewport
         {
             Name = "WarmViewport",
             Size = new Vector2I(64, 64),
-            PositionalShadowAtlasSize = ShadowSettings.WorldCasts ? 1024 : 0,
+            PositionalShadowAtlasSize = (ShadowSettings.WorldCasts || _warmEditorPostProcess)
+                ? (mainPosShadowAtlas > 0 ? mainPosShadowAtlas : 1024)
+                : 0,
             RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
         };
         // (engine-perf 2026-06-15) The Vulkan graphics-pipeline key includes the MULTISAMPLE state AND the enabled
@@ -573,7 +669,6 @@ public partial class GpuWarmPass : Node
         // the Sun's EXACT config (a hand-built generic light regressed before — wrong PSSM split variant; sharing the
         // live world makes the warmed variant byte-identical by construction), and match the main viewport's
         // MSAA/AA/scaling (also part of the key — docs: differing MSAA levels across viewports cause stutter).
-        Viewport? mainVp = GetViewport();
         if (mainVp is not null)
         {
             vp.World3D = mainVp.World3D;        // inherit the live WorldEnvironment + Sun → the SURFACE-variant fix
@@ -605,42 +700,209 @@ public partial class GpuWarmPass : Node
         // the one-shot particles (Explosiveness near 1) emit + draw within the first couple of frames.
         foreach (Node3D n in _instances)
             if (GodotObject.IsInstanceValid(n))
-                root.AddChild(n);
-
-        // When the main viewport uses MSAA and the map has non-MSAA WaterReflection SubViewports, run a tiny
-        // companion Msaa.Disabled warm camera looking at the same WarmRoot so reflection passes never compile
-        // a second non-MSAA Vulkan pipeline family mid-match.
-        if (mainVp is not null && mainVp.Msaa3D != Viewport.Msaa.Disabled && WaterRenderer.ActiveMapHasPlanes)
-        {
-            var vpNoMsaa = new SubViewport
             {
-                Name = "WarmViewportNoMsaa",
+                root.AddChild(n);
+                if (n is PlayerModel pm)
+                    pm.RebindDirectSkinning();
+            }
+
+        // When the map has WaterReflection SubViewports, warm through the ACTUAL pooled WaterReflection_0
+        // SubViewport (created by WaterRenderer.PrepareForGpuWarm) for the 3 warm frames so the compiled Vulkan
+        // renderpass/framebuffer/MSAA/color-format/shader pipeline key is 100% byte-identical to live water
+        // reflections (eliminating mid-match pipe=34/uber=17 hitches when water first enters view).
+        if (mainVp is not null && WaterRenderer.ActiveMapHasPlanes)
+        {
+            if (WaterRenderer.ActiveWarmRenderer is { } wr
+                && wr.TryGetPrimaryWarmViewport(out SubViewport waterVp, out Camera3D waterCam))
+            {
+                waterCam.CullMask = cam.CullMask & ~(VortexArena.Formats.Materials.DpSurfaceShaderGen.WaterRenderSkipBit | ViewModelRenderFx.RenderLayerBit);
+                waterCam.Position = root.Position + new Vector3(0f, 20f, 140f);
+                waterCam.LookAt(root.Position, Vector3.Up);
+                waterVp.RenderTargetUpdateMode = SubViewport.UpdateMode.Always;
+                _warmedLiveWaterVp = waterVp;
+            }
+            else
+            {
+                var vpNoMsaa = new SubViewport
+                {
+                    Name = "WarmViewportNoMsaa",
+                    Size = new Vector2I(32, 32),
+                    World3D = mainVp.World3D,
+                    Msaa3D = Viewport.Msaa.Disabled,
+                    ScreenSpaceAA = Viewport.ScreenSpaceAAEnum.Disabled,
+                    UseTaa = false,
+                    UseDebanding = false,
+                    Scaling3DMode = Viewport.Scaling3DModeEnum.Bilinear,
+                    AnisotropicFilteringLevel = mainVp.AnisotropicFilteringLevel,
+                    PositionalShadowAtlasSize = 0,
+                    UseOcclusionCulling = false,
+                    RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
+                };
+                AddChild(vpNoMsaa);
+                var cam2 = new Camera3D
+                {
+                    Name = "WarmCamNoMsaa",
+                    Position = root.Position + new Vector3(0f, 20f, 140f),
+                    Current = true,
+                };
+                vpNoMsaa.AddChild(cam2);
+                cam2.LookAt(root.Position, Vector3.Up);
+            }
+        }
+
+        // In editor sessions, switching to Enhanced lighting / Decorate themes toggles TonemapMode=Filmic,
+        // SsrEnabled=true, FogEnabled=true, GlowEnabled=true, Parallel4Splits+BlendSplits directional shadows,
+        // and soft-filtered shadowed OmniLight3Ds (EnhancedShadows.Local with LightSize > 0), which otherwise
+        // compiles 8+ Vulkan shadow/post-process specialization pipelines synchronously mid-session (~800 ms stall).
+        // Warm those exact light + shadow + post-process configurations behind the loading screen; both temporary
+        // lights live under WarmRoot and are freed automatically when GpuWarmPass finishes on frame 3.
+        if (mainVp is not null && _warmEditorPostProcess)
+        {
+            _framesLeft = 5;
+            _silencedSceneSun = GetParent()?.GetParent()?.GetNodeOrNull<DirectionalLight3D>("Sun");
+            if (_silencedSceneSun is not null && GodotObject.IsInstanceValid(_silencedSceneSun))
+            {
+                _savedSceneSunEnergy = _silencedSceneSun.LightEnergy;
+                _savedSceneSunShadow = _silencedSceneSun.ShadowEnabled;
+            }
+            else
+            {
+                _silencedSceneSun = null;
+            }
+            // Match EnhancedShadows.Local (LightSize > 0, ShadowBlur = 1.15, DistanceFadeEnabled) and
+            // EnhancedShadows.Sun (Parallel4Splits + BlendSplits). Warm all 3 Forward+ light states behind
+            // the loading screen: frame 1 (dir+omni), frame 2 (omni-only, Enhanced with shadowed omnis),
+            // and frame 3 (zero shadow lights, Enhanced with 0 shadowed omnis / C_nolights).
+            _warmEditorOmni = new OmniLight3D
+            {
+                Name = "WarmEditorEnhancedOmni",
+                Position = new Vector3(0f, 30f, 60f),
+                OmniRange = 512f,
+                LightEnergy = 0.5f,
+                ShadowEnabled = true,
+                ShadowBias = 0.07f,
+                ShadowNormalBias = 1.6f,
+                ShadowBlur = 1.15f,
+                LightSize = 4f,
+                DistanceFadeEnabled = true,
+                DistanceFadeBegin = 1800f,
+                DistanceFadeShadow = 1800f,
+                DistanceFadeLength = 384f,
+            };
+            root.AddChild(_warmEditorOmni);
+            _warmEditorSun = new DirectionalLight3D
+            {
+                Name = "WarmEditorEnhancedSun",
+                LightEnergy = 0.01f,
+                ShadowEnabled = true,
+                DirectionalShadowMode = DirectionalLight3D.ShadowMode.Parallel4Splits,
+                DirectionalShadowBlendSplits = true,
+                ShadowBlur = 1.18f,
+            };
+            root.AddChild(_warmEditorSun);
+
+            var vpPost = new SubViewport
+            {
+                Name = "WarmViewportEditorPostFx",
                 Size = new Vector2I(32, 32),
                 World3D = mainVp.World3D,
-                Msaa3D = Viewport.Msaa.Disabled,
+                Msaa3D = mainVp.Msaa3D,
                 ScreenSpaceAA = mainVp.ScreenSpaceAA,
                 UseTaa = mainVp.UseTaa,
                 UseDebanding = mainVp.UseDebanding,
                 Scaling3DMode = mainVp.Scaling3DMode,
-                PositionalShadowAtlasSize = 0,
+                PositionalShadowAtlasSize = mainPosShadowAtlas > 0 ? mainPosShadowAtlas : 1024,
+                UseOcclusionCulling = false,
                 RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
             };
-            AddChild(vpNoMsaa);
-            var cam2 = new Camera3D
+            AddChild(vpPost);
+            Godot.Environment? liveEnv = mainVp.World3D?.Environment;
+            var postEnv = new Godot.Environment
             {
-                Name = "WarmCamNoMsaa",
+                BackgroundMode = liveEnv?.Sky is not null ? Godot.Environment.BGMode.Sky : Godot.Environment.BGMode.ClearColor,
+                Sky = liveEnv?.Sky,
+                TonemapMode = Godot.Environment.ToneMapper.Filmic,
+                GlowEnabled = true,
+                SsrEnabled = true,
+                SsaoEnabled = false,
+                FogEnabled = true,
+                FogDensity = 0.0002f,
+            };
+            var postCam = new Camera3D
+            {
+                Name = "WarmCamEditorPostFx",
                 Position = root.Position + new Vector3(0f, 20f, 140f),
+                Environment = postEnv,
                 Current = true,
             };
-            vpNoMsaa.AddChild(cam2);
-            cam2.LookAt(root.Position, Vector3.Up);
+            vpPost.AddChild(postCam);
+            postCam.LookAt(root.Position, Vector3.Up);
+
+            // Also warm the PositionalShadowAtlasSize=0 viewport state used by PortalView_* SubViewports
+            // when live warpzone portals render the Enhanced world alongside mainVp.
+            if (PortalRenderer.ActiveMapHasPortals)
+            {
+                var vpPortal = new SubViewport
+                {
+                    Name = "WarmViewportEditorPortal",
+                    Size = new Vector2I(32, 32),
+                    World3D = mainVp.World3D,
+                    Msaa3D = mainVp.Msaa3D,
+                    ScreenSpaceAA = mainVp.ScreenSpaceAA,
+                    UseTaa = mainVp.UseTaa,
+                    UseDebanding = mainVp.UseDebanding,
+                    Scaling3DMode = mainVp.Scaling3DMode,
+                    PositionalShadowAtlasSize = 0,
+                    UseOcclusionCulling = false,
+                    RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
+                };
+                AddChild(vpPortal);
+                var portalCam = new Camera3D
+                {
+                    Name = "WarmCamEditorPortal",
+                    Position = root.Position + new Vector3(0f, 20f, 140f),
+                    Current = true,
+                };
+                vpPortal.AddChild(portalCam);
+                portalCam.LookAt(root.Position, Vector3.Up);
+            }
         }
     }
+
+    private DirectionalLight3D? _warmEditorSun;
+    private OmniLight3D? _warmEditorOmni;
+    private DirectionalLight3D? _silencedSceneSun;
+    private float _savedSceneSunEnergy;
+    private bool _savedSceneSunShadow;
 
     public override void _Process(double delta)
     {
         if (--_framesLeft > 0)
+        {
+            if (_framesLeft == 3 && _warmEditorPostProcess)
+            {
+                if (_warmEditorSun is not null && GodotObject.IsInstanceValid(_warmEditorSun))
+                {
+                    _warmEditorSun.ShadowEnabled = false;
+                    _warmEditorSun.LightEnergy = 0f;
+                }
+                if (_silencedSceneSun is not null && GodotObject.IsInstanceValid(_silencedSceneSun))
+                {
+                    _silencedSceneSun.ShadowEnabled = false;
+                    _silencedSceneSun.LightEnergy = 0f;
+                }
+            }
+            else if (_framesLeft == 2 && _warmEditorPostProcess)
+            {
+                if (_warmEditorOmni is not null && GodotObject.IsInstanceValid(_warmEditorOmni))
+                {
+                    _warmEditorOmni.ShadowEnabled = false;
+                    _warmEditorOmni.LightEnergy = 0f;
+                    _warmEditorOmni.Visible = false;
+                }
+            }
             return;
+        }
         VortexArena.Common.Diagnostics.Prof.Event($"warm: GPU warm pass done ({_instances.Count} instances)");
         CompleteOnce(detachInstances: true);
         QueueFree(); // frees the SubViewport + camera (and, in the classic mode, every warm instance)

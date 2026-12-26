@@ -1018,13 +1018,21 @@ public partial class EffectSystem : Node3D
         string name = ModelSpeciesEffects.Prefix(species) + "bloodshower";
         var cvars = VortexArena.Game.Menu.MenuState.Cvars;
         float quality = cvars.Has(ParticleCvars.Quality) ? cvars.GetFloat(ParticleCvars.Quality) : 1f;
-        if (!(quality > 0f) || !float.IsFinite(quality) || GetInfoBlocks(name) is not { Count: > 0 })
+        if (!(quality > 0f) || !float.IsFinite(quality) || GetInfoBlocks(name) is not { Count: > 0 } blocks)
             return;
         // new_te_bloodshower issues separate calls. Blocks with countabsolute depend on that count.
         // The stock settings slider spans 0–3 (0–150 calls). Bound extreme console values.
         int samples = (int)MathF.Ceiling(MathF.Min(50f * quality, 1024f));
+        float perCall = amount / 50f;
+        if (Router is { Faithful: { } faithful } router && router.IsFaithfulOnlyMode())
+        {
+            var rng = System.Random.Shared;
+            for (int i = 0; i < samples; i++)
+                faithful.Spawn(blocks, origin, PointParticleEmitter.RandomVec(rng) * 1200f, perCall, 0xFFFFFFFFu);
+            return;
+        }
         for (int i = 0; i < samples; i++)
-            Spawn(name, origin, PointParticleEmitter.RandomVec(System.Random.Shared) * 1200f, amount / 50f);
+            Spawn(name, origin, PointParticleEmitter.RandomVec(System.Random.Shared) * 1200f, perCall);
     }
 
     // --- decals / casings / model-gibs entry points (T20) -------------------------------------------

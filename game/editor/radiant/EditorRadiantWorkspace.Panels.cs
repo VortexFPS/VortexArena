@@ -255,6 +255,7 @@ public sealed partial class EditorRadiantWorkspace
             }
             if (seen.Count > 0)
                 _surfacePanel.SetMaterials(seen);
+            _materialsPopulated = true;
         }
 
         EditorEntityLabelStyle labelStyle = ParseEntityLabelStyle(

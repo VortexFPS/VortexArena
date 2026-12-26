@@ -404,7 +404,8 @@ public static class VmapGeometryBuilder
         VmapDocument doc,
         VmapSurfaceOptions options,
         IReadOnlySet<(int X, int Y, int Z)> targetCells,
-        float cellSize)
+        float cellSize,
+        int maxParallelism = -1)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(options);
@@ -481,9 +482,11 @@ public static class VmapGeometryBuilder
         }
 
         var builtCandidates = new (bool Ok, Vector3[][] Windings, Vector3 Min, Vector3 Max, VmapDirtyRegion FaceRegion)[passedBox.Count];
-        if (passedBox.Count >= 32)
+        bool useParallel = passedBox.Count >= 32 && maxParallelism != 1;
+        if (useParallel)
         {
-            Parallel.For(0, passedBox.Count, i =>
+            var pOpts = maxParallelism > 1 ? new ParallelOptions { MaxDegreeOfParallelism = maxParallelism } : new ParallelOptions();
+            Parallel.For(0, passedBox.Count, pOpts, i =>
             {
                 VmapBrush brush = passedBox[i];
                 Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
@@ -528,7 +531,7 @@ public static class VmapGeometryBuilder
         // 3. Build occlusion culler scoped to all solids overlapping the candidate brushes' bounds,
         // reusing already-computed candidate bounds so those brushes are not wound a second time.
         VmapFaceCulling? culling = options.CullOccludedFaces && candidateBrushes.Count > 0
-            ? new VmapFaceCulling(doc, Visible, occluderRegions, candidateBounds)
+            ? new VmapFaceCulling(doc, Visible, occluderRegions, candidateBounds, maxParallelism)
             : null;
 
         // 4. Build the full blend atlas so atlas pages and UV2 slots match BuildSurfaces verbatim.
@@ -551,10 +554,11 @@ public static class VmapGeometryBuilder
 
         // 5. Cut candidate brush faces in parallel (identical order to serial), skipping faces whose winding
         // AABB cannot reach targetCells, then emit those whose triangle centroids land in targetCells.
-        if (culling is not null && candidateBrushes.Count >= 32)
+        if (culling is not null && candidateBrushes.Count >= 32 && maxParallelism != 1)
         {
             var cutPieces = new List<(int Face, IReadOnlyList<Vector3> Polygon)>[candidateBrushes.Count];
-            Parallel.For(0, candidateBrushes.Count, () => culling.Fork(), (bIdx, _, own) =>
+            var pOpts = maxParallelism > 1 ? new ParallelOptions { MaxDegreeOfParallelism = maxParallelism } : new ParallelOptions();
+            Parallel.For(0, candidateBrushes.Count, pOpts, () => culling.Fork(), (bIdx, _, own) =>
             {
                 (VmapBrush brush, Vector3[][] windings) = candidateBrushes[bIdx];
                 cutPieces[bIdx] = CutBrushWindings(brush, windings, options.IncludeSky, own, targetCells, cellSize);
@@ -678,7 +682,7 @@ public static class VmapGeometryBuilder
     }
 
     /// <summary>Keep a compact set (at most 8) of merged AABB clusters covering every candidate brush.</summary>
-    private static void MergeOccluderRegion(List<VmapDirtyRegion> clusters, VmapDirtyRegion region)
+    internal static void MergeOccluderRegion(List<VmapDirtyRegion> clusters, VmapDirtyRegion region)
     {
         const float clusterSlack = 4f;
         VmapDirtyRegion expanded = region.Expanded(clusterSlack);
@@ -737,7 +741,7 @@ public static class VmapGeometryBuilder
         return true;
     }
 
-    private static bool TryGetTargetFacesBounds(
+    internal static bool TryGetTargetFacesBounds(
         VmapBrush brush,
         Vector3[][] windings,
         bool includeSky,

@@ -32,8 +32,12 @@ public sealed class ParticleSimRunner : IDisposable
 {
     private readonly ParticleSim _sim;
     private List<SpawnRequest> _pending = new(), _working = new();
+    private float _pendingParticleEstimate;
     private readonly List<Deferred> _events = new();
-    private readonly ManualResetEventSlim _go = new(false, spinCount: 2000), _done = new(true, spinCount: 2000);
+    // Worker waits between frames on _go (spinCount=0 -> straight to futex sleep, 0% idle CPU instead of
+    // burning ~60% of a core spinning 2000 rounds/frame); main thread waits briefly on _done when a heavy
+    // burst was dispatched to the worker.
+    private readonly ManualResetEventSlim _go = new(false, spinCount: 0), _done = new(true, spinCount: 20);
     private Thread? _thread;
     private volatile bool _inFlight, _stop;
     private volatile Exception? _failure;
@@ -97,6 +101,10 @@ public sealed class ParticleSimRunner : IDisposable
     /// <summary>Spawns recorded and not yet handed to the worker.</summary>
     public int PendingSpawns => _pending.Count;
 
+    /// <summary>Conservative estimate of particles about to be spawned by queued requests (sum of count × blocks)
+    /// so burst explosions offload to the worker even when queued as a single request.</summary>
+    public float PendingParticleEstimate => _pendingParticleEstimate;
+
     private void Stain(StainEvent e)
     {
         if (_inFlight && Thread.CurrentThread == _thread) _events.Add(new Deferred(e));
@@ -128,6 +136,22 @@ public sealed class ParticleSimRunner : IDisposable
             return;
         }
         _pending.Add(new SpawnRequest(blocks, count, originMins, originMaxs, velocityMins, velocityMaxs, tint, fade, wantTrail, settings, tie));
+        float quality = MathF.Max(0.1f, settings.Quality);
+        float trailLen = wantTrail ? Vector3.Distance(originMins, originMaxs) : 0f;
+        float absCount = MathF.Abs(count);
+        float absFade = MathF.Max(0f, fade);
+        float est = 0f;
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            ParticleEmitterInfo info = blocks[i];
+            float c = info.CountAbsolute + (absCount * info.CountMultiplier) * quality;
+            if (wantTrail && info.TrailSpacing > 1e-4f)
+                c += (trailLen / info.TrailSpacing) * quality;
+            c *= absFade;
+            if (c > 0f)
+                est += c;
+        }
+        _pendingParticleEstimate += MathF.Max(est, 1f);
     }
 
     /// <summary>
@@ -136,15 +160,18 @@ public sealed class ParticleSimRunner : IDisposable
     /// <paramref name="afterUpdate"/> (the owner's reading of the pool for drawing - it must touch nothing the
     /// owner's thread uses before Join). Joins a run still in flight first.
     /// </summary>
+    /// <remarks>Use runInline for light frames while threaded dispatch is enabled. This still installs the
+    /// current muzzle poses before applying queued spawns, then completes before the renderer reads the pool.</remarks>
     public void Begin(float time, in ParticleSim.UpdateSettings settings, Action? afterUpdate = null,
-        ReadOnlySpan<ParticleCarrier> carriers = default)
+        ReadOnlySpan<ParticleCarrier> carriers = default, bool runInline = false)
     {
         Join();
         if (_carriers.Length < carriers.Length) Array.Resize(ref _carriers, carriers.Length);
         carriers.CopyTo(_carriers);
         _carrierCount = carriers.Length;
-        if (!Threaded)
+        if (!Threaded || runInline)
         {
+            _pendingParticleEstimate = 0f;
             _sim.MoveCarriers(_carriers.AsSpan(0, _carrierCount), time);
             Apply(_pending);
             _sim.Update(time, settings);
@@ -153,10 +180,18 @@ public sealed class ParticleSimRunner : IDisposable
         }
         if (_thread is null)
         {
-            _thread = new Thread(Work) { IsBackground = true, Name = "particle-sim" };
+            _thread = new Thread(Work)
+            {
+                IsBackground = true,
+                Name = "particle-sim",
+                // Normal priority stays ahead of BelowNormal background tasks (editor light bake, texture
+                // compression) without preempting Godot's main thread or render thread.
+                Priority = ThreadPriority.Normal,
+            };
             _thread.Start();
         }
         (_pending, _working) = (_working, _pending);
+        _pendingParticleEstimate = 0f;
         _time = time;
         _settings = settings;
         _afterUpdate = afterUpdate;
@@ -200,6 +235,7 @@ public sealed class ParticleSimRunner : IDisposable
     public void Flush()
     {
         Join();
+        _pendingParticleEstimate = 0f;
         Apply(_pending);
     }
 

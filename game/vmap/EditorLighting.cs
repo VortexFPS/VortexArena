@@ -864,19 +864,26 @@ public sealed partial class EditorLighting : Node3D
         try
         {
             Texture2D? tex = assets.ResolveLightmapDiffuse(shaderName).Texture ?? assets.LoadTexture(shaderName);
-            if (tex?.GetImage() is { } img)
+            if (AssetSystem.TryGetAverageColor(tex, out Color cpuAvg))
             {
-                if (img.IsCompressed())
-                    img.Decompress();
-                img.Resize(4, 4, Image.Interpolation.Bilinear);
-                float r = 0f, g = 0f, b = 0f;
-                for (int y = 0; y < 4; y++)
-                for (int x = 0; x < 4; x++)
+                result = Normalize(new NVec3(cpuAvg.R, cpuAvg.G, cpuAvg.B));
+            }
+            else if (tex?.GetImage() is { } img)
+            {
+                using (img)
                 {
-                    Color px = img.GetPixel(x, y);
-                    r += px.R; g += px.G; b += px.B;
+                    if (img.IsCompressed())
+                        img.Decompress();
+                    img.Resize(4, 4, Image.Interpolation.Bilinear);
+                    float r = 0f, g = 0f, b = 0f;
+                    for (int y = 0; y < 4; y++)
+                    for (int x = 0; x < 4; x++)
+                    {
+                        Color px = img.GetPixel(x, y);
+                        r += px.R; g += px.G; b += px.B;
+                    }
+                    result = Normalize(new NVec3(r, g, b));
                 }
-                result = Normalize(new NVec3(r, g, b));
             }
         }
         catch (Exception)
@@ -1011,7 +1018,7 @@ public sealed partial class EditorLighting : Node3D
             // rather than passing it through, which would blow the exposure out entirely.
             LightEnergy = ReadFloat(cvars, CvarSunScale, 1f)
                 * (sun is not null ? Math.Clamp(sun.Intensity / 150f, 0.15f, 2f) : own is not null ? 0.15f : 0.6f),
-            ShadowEnabled = true,
+            ShadowEnabled = !Baking,
             // Baked world excluded: it already carries this sun in its vertex colours.
             LightCullMask = Baking ? WorldLayers ^ 0xFFFFF : 0xFFFFF,
             LightSpecular = 0.2f,
@@ -1019,12 +1026,17 @@ public sealed partial class EditorLighting : Node3D
             // Godot's directional shadow only covers DirectionalShadowMaxDistance around the camera, and its
             // default is 100 units. A Quake map is thousands of units across, so at the default the sun is
             // unshadowed almost everywhere — it shines straight through walls and floods a sealed interior
-            // with an even light that no geometry blocks. That is what makes a lit indoor map look like it is
-            // lit only by the sun, with nothing casting a shadow.
-            DirectionalShadowMaxDistance = ReadFloat(cvars, CvarSunShadowDistance, 6000f),
-            // Two splits, not four: the shadow cost scales with the number of cascades rendered, and a mapper
-            // needs "is this wall blocking the sun" answered, not film-quality cascade transitions.
-            DirectionalShadowMode = DirectionalLight3D.ShadowMode.Parallel2Splits,
+            // with an even light that no geometry blocks.
+            // When Baking is active the entire world is already shadow-baked into vertex/atlas colours and
+            // excluded from LightCullMask; EditorSun only lights nearby dynamic items/players, so one
+            // orthogonal cascade within 1536u gives crisp real shadows on dynamic models while cutting editor
+            // shadow-pass draw calls by ~4x (510 -> ~100 draws on stormkeep).
+            DirectionalShadowMaxDistance = Baking
+                ? MathF.Min(ReadFloat(cvars, CvarSunShadowDistance, 6000f), 1536f)
+                : ReadFloat(cvars, CvarSunShadowDistance, 6000f),
+            DirectionalShadowMode = Baking
+                ? DirectionalLight3D.ShadowMode.Orthogonal
+                : DirectionalLight3D.ShadowMode.Parallel2Splits,
         };
         Vector3 sunDir = Coords.ToGodot(fromSun).Normalized();
         light.LookAtFromPosition(Vector3.Zero, sunDir, Mathf.Abs(sunDir.Y) > 0.99f ? Vector3.Right : Vector3.Up);
@@ -1042,12 +1054,20 @@ public sealed partial class EditorLighting : Node3D
     /// second rather than every frame — the budget only has to follow the mapper around, and sorting 119
     /// lights per frame to change which eight cast shadows would cost more than the shadows.
     /// </summary>
-    public void Update(Vector3 cameraPosition, CvarService? cvars, float now)
+    public void Update(Vector3 cameraPosition, CvarService? cvars, float now, bool hasShadowReceivers = true)
     {
         int budget = (int)ReadFloat(cvars, CvarShadowBudget, 6f);
 
         if (_sun is not null)
-            _sun.ShadowEnabled = budget > 0;
+        {
+            // When Baking is active, VmapWorld lives on WorldLayerMask (excluded from EditorSun.LightCullMask)
+            // so the sun shadow map is only sampled by Layer-1 receivers (playtest entities, placed block chunks,
+            // or decor props). Disabling ShadowEnabled when none exist skips 250-500 wasted shadow-pass draw calls
+            // per frame in Edit mode with zero visual change.
+            bool wantSunShadow = budget > 0 && (!Baking || hasShadowReceivers);
+            if (_sun.ShadowEnabled != wantSunShadow)
+                _sun.ShadowEnabled = wantSunShadow;
+        }
 
         if (now < _nextShadowSort)
             return;
@@ -1203,7 +1223,17 @@ public sealed partial class EditorLighting : Node3D
     {
         if (sceneRoot is null)
             return;
-        if (sceneRoot.FindChild("Sun", true, false) is not DirectionalLight3D sun || !GodotObject.IsInstanceValid(sun))
+        if (!suppress && !_sunSuppressed)
+            return;
+
+        DirectionalLight3D? sun = _cachedSceneSun;
+        if (!ReferenceEquals(_cachedSceneSunRoot, sceneRoot) || sun is null || !GodotObject.IsInstanceValid(sun))
+        {
+            sun = sceneRoot.FindChild("Sun", true, false) as DirectionalLight3D;
+            _cachedSceneSunRoot = sceneRoot;
+            _cachedSceneSun = sun;
+        }
+        if (sun is null || !GodotObject.IsInstanceValid(sun))
             return;
 
         if (suppress)
@@ -1212,9 +1242,14 @@ public sealed partial class EditorLighting : Node3D
             {
                 _savedSceneSunEnergy = sun.LightEnergy;
                 _sunSuppressed = true;
+                sun.LightEnergy = 0f;
+                sun.ShadowEnabled = false;
             }
-            sun.LightEnergy = 0f;
-            sun.ShadowEnabled = false;
+            else if (sun.LightEnergy != 0f || sun.ShadowEnabled)
+            {
+                sun.LightEnergy = 0f;
+                sun.ShadowEnabled = false;
+            }
         }
         else if (_sunSuppressed)
         {
@@ -1228,6 +1263,8 @@ public sealed partial class EditorLighting : Node3D
 
     private static bool _sunSuppressed;
     private static float _savedSceneSunEnergy = 1f;
+    private static Node? _cachedSceneSunRoot;
+    private static DirectionalLight3D? _cachedSceneSun;
 
     /// <summary>How brightly a world without light of its own is shown. Quake textures are painted dark, for light brighter than white.</summary>
     public const float FullLight = 3f;

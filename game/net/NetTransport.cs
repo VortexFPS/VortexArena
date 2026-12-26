@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using Godot;
 
@@ -33,20 +34,44 @@ public abstract class NetTransport : IDisposable
     internal sealed class LoopbackLink
     {
         public readonly object Gate = new();
-        public readonly Queue<(int Channel, byte[] Data)> ClientToServer = new();
-        public readonly Queue<(int Channel, byte[] Data)> ServerToClient = new();
+        public readonly Queue<(int Channel, byte[] Buffer, int Length)> ClientToServer = new();
+        public readonly Queue<(int Channel, byte[] Buffer, int Length)> ServerToClient = new();
         public volatile bool Connected = true;
+
+        public void EnqueuePooled(Queue<(int Channel, byte[] Buffer, int Length)> queue, int channel, ReadOnlySpan<byte> payload)
+        {
+            int len = payload.Length;
+            byte[] buf = ArrayPool<byte>.Shared.Rent(len);
+            payload.CopyTo(buf);
+            lock (Gate) queue.Enqueue((channel, buf, len));
+        }
+
+        public void ClearAndReturn()
+        {
+            lock (Gate)
+            {
+                while (ClientToServer.Count > 0)
+                    ArrayPool<byte>.Shared.Return(ClientToServer.Dequeue().Buffer);
+                while (ServerToClient.Count > 0)
+                    ArrayPool<byte>.Shared.Return(ServerToClient.Dequeue().Buffer);
+            }
+        }
     }
 
     protected ENetMultiplayerPeer? Peer;
     internal LoopbackLink? Loopback;
-    private readonly List<(int Channel, byte[] Data)> _loopbackDrain = new(32);
+    private readonly List<(int Channel, byte[] Buffer, int Length)> _loopbackDrain = new(32);
 
     /// <summary>Raised (on <see cref="Poll"/>) when a peer connects. Arg is the Godot peer id.</summary>
     public event Action<int>? PeerConnected;
 
     /// <summary>Raised (on <see cref="Poll"/>) when a peer disconnects. Arg is the Godot peer id.</summary>
     public event Action<int>? PeerDisconnected;
+
+    /// <summary>Zero-allocation span callback for received packets: (sourcePeerId, channel, payload).
+    /// When subscribed, loopback packets invoke this directly over a pooled buffer without allocating a byte[].</summary>
+    public delegate void SpanPacketHandler(int sourcePeerId, int channel, ReadOnlySpan<byte> payload);
+    public event SpanPacketHandler? PacketSpanReceived;
 
     /// <summary>Raised for each received packet: (sourcePeerId, channel, payload). The payload span is only
     /// valid for the duration of the callback — copy out what you must retain.</summary>
@@ -56,14 +81,16 @@ public abstract class NetTransport : IDisposable
     public bool IsActive => (Loopback is { Connected: true })
         || (Peer is not null && Peer.GetConnectionStatus() != MultiplayerPeer.ConnectionStatus.Disconnected);
 
-    protected void RaisePacket(int from, int channel, byte[] data) => PacketReceived?.Invoke(from, channel, data);
-
-    /// <summary>Hand a packet that came off the link to the listeners. The client's network simulator holds it back here.</summary>
-    protected virtual void Deliver(int from, int channel, byte[] data) => PacketReceived?.Invoke(from, channel, data);
+    // ENet arrays are owned. Pooled loopback spans must be copied only if retained beyond this callback.
+    protected virtual void Deliver(int from, int channel, ReadOnlySpan<byte> data, byte[]? owned = null)
+    {
+        PacketSpanReceived?.Invoke(from, channel, data);
+        PacketReceived?.Invoke(from, channel, owned ?? data.ToArray());
+    }
     protected void EnqueuePendingConnect(int peerId) => _pendingConnects.Add(peerId);
     protected void EnqueuePendingDisconnect(int peerId) => _pendingDisconnects.Add(peerId);
 
-    protected void DrainLoopback(Queue<(int Channel, byte[] Data)> queue, int sourcePeerId)
+    protected void DrainLoopback(Queue<(int Channel, byte[] Buffer, int Length)> queue, int sourcePeerId)
     {
         if (Loopback is null) return;
         _loopbackDrain.Clear();
@@ -74,9 +101,16 @@ public abstract class NetTransport : IDisposable
         }
         for (int i = 0; i < _loopbackDrain.Count; i++)
         {
-            var (ch, data) = _loopbackDrain[i];
-            if (data.Length > 0)
-                Deliver(sourcePeerId, ch, data);
+            var (ch, buf, len) = _loopbackDrain[i];
+            try
+            {
+                if (len > 0)
+                    Deliver(sourcePeerId, ch, buf.AsSpan(0, len));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
         }
         _loopbackDrain.Clear();
     }
@@ -182,7 +216,7 @@ public abstract class NetTransport : IDisposable
             int channel = Peer.GetPacketChannel();
             byte[] data = Peer.GetPacket();
             if (data is { Length: > 0 })
-                Deliver(from, channel, data);
+                Deliver(from, channel, data, data);
         }
         }
         finally { ExitTransport(); }
@@ -409,19 +443,13 @@ public abstract class NetTransport : IDisposable
             if (targetPeerId == LocalLoopbackPeerId)
             {
                 if (Loopback is { Connected: true } lb)
-                {
-                    byte[] copy = payload.ToArray();
-                    lock (lb.Gate) lb.ServerToClient.Enqueue((ch, copy));
-                }
+                    lb.EnqueuePooled(lb.ServerToClient, ch, payload);
                 return;
             }
             if (targetPeerId == (int)MultiplayerPeer.TargetPeerBroadcast)
             {
                 if (Loopback is { Connected: true } lb)
-                {
-                    byte[] copy = payload.ToArray();
-                    lock (lb.Gate) lb.ServerToClient.Enqueue((ch, copy));
-                }
+                    lb.EnqueuePooled(lb.ServerToClient, ch, payload);
                 if (_enetPeerCount <= 0)
                     return;
             }
@@ -473,7 +501,7 @@ public abstract class NetTransport : IDisposable
                 s.Peer?.GetPeer(id)?.SetTimeout(32, LoadTimeoutMs, LoadTimeoutMs);
             };
             // The game runs again on the other end once its input arrives.
-            s.PacketReceived += (from, channel, _) =>
+            s.PacketSpanReceived += (from, channel, _) =>
             {
                 if (channel == NetProtocol.UnreliableChannel && s._loading.TryGetValue(from, out ulong due) && due == 0)
                     s._loading[from] = Godot.Time.GetTicksMsec() + SettleMs;
@@ -553,6 +581,7 @@ public abstract class NetTransport : IDisposable
             if (Loopback is { } lb)
             {
                 lb.Connected = false;
+                lb.ClearAndReturn();
                 Loopback = null;
             }
             base.Dispose();
@@ -616,10 +645,10 @@ public abstract class NetTransport : IDisposable
             _simIn.Configure(_simLatencyMs * 0.0005f, jitterMs * 0.0005f, loss);
         }
 
-        protected override void Deliver(int from, int channel, byte[] data)
+        protected override void Deliver(int from, int channel, ReadOnlySpan<byte> data, byte[]? owned = null)
         {
-            if (_simIn.Idle) base.Deliver(from, channel, data);
-            else _simIn.Push(SimNow(), channel, channel == NetProtocol.ReliableChannel, data);
+            if (_simIn.Idle) base.Deliver(from, channel, data, owned);
+            else _simIn.Push(SimNow(), channel, channel == NetProtocol.ReliableChannel, owned ?? data.ToArray());
         }
 
         private void ReleaseSimulated()
@@ -630,7 +659,7 @@ public abstract class NetTransport : IDisposable
                 SendNow(ServerPeerId, data, reliable);
             Flush();
             while (_simIn.TryPop(now, out int channel, out _, out byte[] data))
-                base.Deliver(ServerPeerId, channel, data);
+                base.Deliver(ServerPeerId, channel, data, data);
         }
 
         internal static Client CreateLoopback(LoopbackLink link)
@@ -673,8 +702,7 @@ public abstract class NetTransport : IDisposable
             {
                 if (!lb.Connected) return;
                 int ch = reliable ? NetProtocol.ReliableChannel : NetProtocol.UnreliableChannel;
-                byte[] copy = payload.ToArray();
-                lock (lb.Gate) lb.ClientToServer.Enqueue((ch, copy));
+                lb.EnqueuePooled(lb.ClientToServer, ch, payload);
                 return;
             }
             base.Send(targetPeerId, payload, reliable);
@@ -691,6 +719,7 @@ public abstract class NetTransport : IDisposable
             if (Loopback is { } lb)
             {
                 lb.Connected = false;
+                lb.ClearAndReturn();
                 Loopback = null;
             }
             base.Dispose();
@@ -720,7 +749,7 @@ public abstract class NetTransport : IDisposable
                 c.Peer?.GetPeer(id)?.SetTimeout(32, 5000, LoadTimeoutMs);
             };
             // The server sends the state of the game once this side has loaded and answers.
-            c.PacketReceived += (_, channel, _) =>
+            c.PacketSpanReceived += (_, channel, _) =>
             {
                 if (!c._loadingMap || channel != NetProtocol.UnreliableChannel) return;
                 c._loadingMap = false;

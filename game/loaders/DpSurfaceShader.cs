@@ -127,11 +127,11 @@ public static class DpSurfaceShader
         (string code, List<ShaderUniformParam> uniforms) = DpSurfaceShaderGen.GenerateParameterized(
             def, plan, stage, background, forModel, glow is not null, frames, lightmap is not null, reflect);
         Shader sharedShader = ShaderCompiler.SharedShader(code);
-        // Opaque surfaces are ordered by the depth buffer; non-water additive surfaces (beams, jumppad
-        // glow rings, cubemap_glass highlights, neon signs) are order-independent (addition is commutative
-        // and writes no depth), so consolidating them into BspPvsIndexWorld collapses dozens of cell draws
+        // Opaque surfaces are ordered by the depth buffer; non-water commutative blends (blend_add glow
+        // rings/beams and blend_mul filter/invmod decals/screens) write no depth and compose identically
+        // in any draw order, so consolidating them into BspPvsIndexWorld collapses dozens of cell draws
         // per viewport while preserving exact per-leaf PVS culling. dp_water stays in WorldCells for WaterRenderer.
-        if (!plan.Blended || (plan.Blend == DpBlend.Add && def.Dp.Water is null))
+        if (DpMaterialRules.IsOrderIndependent(in plan, def.Dp.Water is not null))
         {
             lock (s_depthGate) s_depthOrderedShaders.Add(sharedShader);
         }

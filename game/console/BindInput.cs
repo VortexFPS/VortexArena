@@ -303,6 +303,10 @@ public static class BindInput
 
     // ---- key encoding (canonical strings shared with KeyBindings; edge-independent) ----------------------
 
+    // Resolve the physical key against the current layout every time, but reuse its canonical
+    // name. Mod capture checks the binding on auto-repeat too, so this is a hot path.
+    private static readonly Dictionary<Key, string> KeyNames = new();
+
     private static string? KeyString(InputEventKey k)
     {
         Key code = k.PhysicalKeycode != Key.None
@@ -312,8 +316,9 @@ public static class BindInput
             code = k.Keycode;
         if (code == Key.None)
             return null;
+        if (KeyNames.TryGetValue(code, out string? cached)) return cached;
         string name = OS.GetKeycodeString(code);
-        return name.Length == 1 ? name.ToUpperInvariant() : name;
+        return KeyNames[code] = name.Length == 1 ? name.ToUpperInvariant() : name;
     }
 
     /// <summary>

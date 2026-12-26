@@ -13,6 +13,7 @@ using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
+using VortexArena.Server.Modding;
 using VmapDocument = VortexArena.Formats.Vmap.VmapDocument;
 using VmapEntity = VortexArena.Formats.Vmap.VmapEntity;
 using GameScores = VortexArena.Common.Gameplay.Scoring.GameScores;
@@ -346,6 +347,27 @@ public sealed class GameWorld
     /// <summary>QC <c>lockteams</c>: when set (team game), players can't join or switch teams (admin lock).</summary>
     public bool TeamsLocked { get => _teamsLocked; set { _teamsLocked = value; if (Clients != null) Clients.TeamsLocked = value; } }
     bool _teamsLocked;
+
+    /// <summary>
+    /// The server mods of this match (planning/specs/modding.md); null when none is loaded, which is the default.
+    /// <see cref="Boot"/> loads the assemblies named by <c>sv_mod_server_assembly</c> and <see cref="InProcessMods"/>.
+    /// </summary>
+    public ServerModManager? Mods { get; private set; }
+
+    /// <summary>Server mods that are part of the host program itself. Fill this before <see cref="Boot"/>.</summary>
+    public List<VortexArena.Common.Modding.IVortexServerMod> InProcessMods { get; } = new();
+
+    /// <summary>
+    /// The cvars of the operator's console, when the world does not run on that store itself (a threaded listen
+    /// server keeps its own). Set before <see cref="Boot"/>; names the server mods to load.
+    /// </summary>
+    public CvarService? OperatorCvars { get; set; }
+
+    /// <summary>The network's id for a player's connection, -1 for none. Set by the network layer.</summary>
+    public Func<Player, int>? PeerIdProvider { get; set; }
+
+    /// <summary>The id of a player's connection; -1 for a bot, or where no network is running.</summary>
+    public int PeerIdOf(Player player) => player.IsBot ? -1 : PeerIdProvider?.Invoke(player) ?? -1;
 
     /// <summary>The console-command registry (QC server/command/). Created at <see cref="Boot"/>.</summary>
     public Commands Commands { get; private set; } = null!;
@@ -797,6 +819,8 @@ public sealed class GameWorld
 
         // 1b) seed the server cvar defaults so the many GetFloat(...) reads return sane values (QC autocvars).
         Cvars.RegisterDefaults();
+        // Private: a map's own settings must not be able to name code to load.
+        Services.CvarsImpl.Register(ServerModManager.AssemblyCvar, "", CvarFlags.Private, ServerModManager.AssemblyCvarHelp);
 
         // 1c) if a config reader is wired (assets are mounted), load the REAL Xonotic cfg tree over the defaults
         //     (QC the engine exec'ing default.cfg → xonotic-server.cfg → balance/physics/gametypes/...). This
@@ -840,6 +864,11 @@ public sealed class GameWorld
         // and re-derive on the next tick (OnStartFrame), coalesced so a whole balance cfg — hundreds of sets —
         // costs one reconfigure, and so ConfigureAll runs with Api.Services pointing at THIS world's store.
         Services.CvarsImpl.Changed += OnServerCvarChanged;
+
+        // 1c') server mods: loaded before the gametype is chosen and the map's entities spawn, so that both can
+        //      come from a mod. After the stock balance is in place, since a mod may read or change it.
+        // A replay inherits the operator's settings, but live mod hooks could alter the spectator's movement.
+        if (!ReplayMode) LoadServerMods();
 
         // 1d) register the map's inline "*N" brush models BEFORE spawning entities, so a func_door/plat's
         //     setmodel("*N") resolves real bounds and the SOLID_BSP trace clips against its real moving brushes
@@ -1155,6 +1184,8 @@ public sealed class GameWorld
             Entity e = Api.Entities.Spawn();
             e.ClassName = dict.ClassName;
             ApplyDictFields(e, dict);
+            if (SpawnedByMod(dict, e, out _))
+                return;
 
             if (!SpawnFuncs.TrySpawn(dict.ClassName, e))
             {
@@ -1303,6 +1334,9 @@ public sealed class GameWorld
 
         Commands.Replies.BuildCvarChanges();
 
+        // 9) the map is complete and commands exist: tell the server mods.
+        Mods?.MapStart(MapName ?? "");
+
         // S5: the two-world prediction split wants the MAIN thread's ambient left untouched — restore the value
         // we captured before GameInit.Boot clobbered it. No-op for every current caller (installAmbient defaults
         // to true → priorAmbient is null → Api.Services stays this world's ServerServices, as today). The
@@ -1311,6 +1345,29 @@ public sealed class GameWorld
             Api.Services = priorAmbient!;
 
         Booted = true;
+    }
+
+    private void LoadServerMods()
+    {
+        string paths = (OperatorCvars ?? Services.CvarsImpl).GetString(ServerModManager.AssemblyCvar);
+        if (ServerModManager.SplitPaths(paths).Length == 0 && InProcessMods.Count == 0) return;
+        Mods = new ServerModManager(this, OperatorCvars);
+        foreach (VortexArena.Common.Modding.IVortexServerMod mod in InProcessMods) Mods.LoadInProcess(mod);
+        Mods.LoadAssemblies(paths);
+    }
+
+    /// <summary>
+    /// Offers a map entity to the server mods before its spawnfunc runs. True when a mod took it over;
+    /// <paramref name="result"/> is then the entity in its place, or null when the mod wants nothing there.
+    /// </summary>
+    private static bool SpawnedByMod(EntityDict dict, Entity e, out Entity? result)
+    {
+        result = e;
+        if (!GameHooks.FireMapEntitySpawn(dict.ClassName, e.Origin, e.Angles, dict.Fields, ref result)) return false;
+        if (!ReferenceEquals(result, e) && !e.IsFreed) Api.Entities.Remove(e);
+        if (result is { IsFreed: true }) result = null;
+        if (result is not null && !string.IsNullOrEmpty(result.TargetName)) MapMover.IndexRegister(result);
+        return true;
     }
 
     /// <summary>
@@ -2005,6 +2062,13 @@ public sealed class GameWorld
             if (!string.IsNullOrEmpty(masterIds) && masterIds.Contains(p.PersistentId, StringComparison.Ordinal))
                 Voting.GrantMaster(p);
         }
+
+        PlayerStates.Of(p).AnnouncedToMods = true;
+        if (GameHooks.ClientConnected.Count > 0)
+        {
+            var connected = new GameHooks.ClientArgs(PeerIdOf(p), p);
+            GameHooks.ClientConnected.Call(ref connected);
+        }
     }
 
     /// <summary>
@@ -2159,6 +2223,7 @@ public sealed class GameWorld
             Campaign.BotsMayStart = true;
 
         UpdatePlayerSpecies(p);
+        GameHooks.FirePlayerSpawn(p);
     }
 
     internal void UpdatePlayerSpecies(Player p)
@@ -2179,6 +2244,13 @@ public sealed class GameWorld
     /// <summary>QC the ClientDisconnect head: finalize stats, log :part:, and drop the client from the subsystems.</summary>
     private void InfraClientDisconnect(Player p)
     {
+        // A client turned away by a ban was never announced, so its leaving is not either.
+        if (GameHooks.ClientDisconnected.Count > 0 && PlayerStates.Of(p).AnnouncedToMods)
+        {
+            var disconnected = new GameHooks.ClientArgs(PeerIdOf(p), p);
+            GameHooks.ClientDisconnected.Call(ref disconnected);
+        }
+
         (GameType as Race)?.RemovePlayer(p);
         // QC ClientDisconnect: if (IS_PLAYER(this)) Send_Effect(EFFECT_SPAWN, this.origin, '0 0 0', 1) — the
         // teleport-out puff at the live player's position (server/client.qc:1292). Only a JOINED player (not an
@@ -2383,6 +2455,7 @@ public sealed class GameWorld
     /// </summary>
     public void Shutdown()
     {
+        UnloadServerMods();
         Commands?.ShutdownMatrix();
         _hitPlots?.Dispose();
         _hitPlots = null;
@@ -2433,6 +2506,20 @@ public sealed class GameWorld
         Scores.UnsubscribeFromDeaths();
         if (GameType is Race or KeyHunt)
             GameType.Deactivate();
+
+        // Pending network updates hold entities and their mod callbacks past the final match tick.
+        StatusEffectsCatalog.ResetNetworkState();
+    }
+
+    private void UnloadServerMods()
+    {
+        if (Mods is not { } mods) return;
+        Mods = null;
+        // The host may be back on the menu's services by now, but a mod's OnUnload expects those of its match.
+        bool borrow = !ReferenceEquals(Api.Services, ServerServices);
+        if (borrow) Api.SetThreadServices(ServerServices);
+        try { mods.Dispose(); }
+        finally { if (borrow) Api.ClearThreadServices(); }
     }
 
     private HitPlots? _hitPlots;
@@ -2579,6 +2666,7 @@ public sealed class GameWorld
             // The gameplay-layer (VortexArena.Common) mutators can't reach ServerHooks, so they subscribe to the
             // mirrored MutatorHooks.SvStartFrame chain (T19 random_gravity et al.) — pump it from the same loop.
             VortexArena.Common.Gameplay.MutatorHooks.FireStartFrame(Time);
+            GameHooks.FireServerTick(Simulation.FrameTime, Time);
         }
 
         // [T41] QC client/announcer.qc Announcer_Time: the "5/1 minutes remain" map-time announcements with the
@@ -2948,6 +3036,12 @@ public sealed class GameWorld
             for (int i = 0; i < all.Count; i++)
             {
                 Entity e = all[i];
+                // Monsters have no PlayerPostThink to expire their spawn shield or tick burns.
+                if (!e.IsFreed && (e.Flags & EntFlags.Monster) != 0 && e is not Player && e.HasStatusEffectStore)
+                {
+                    using (Prof.Sample("mp.fx"))
+                        StatusEffectsCatalog.Tick(e, Time);
+                }
                 if (e.IsFreed || !e.DamagedByContents) continue;
                 if (e.MoveType == MoveType.Noclip) continue;
                 PlayerFrameLogic.ProjectileContentsDamage(e);
@@ -3002,6 +3096,13 @@ public sealed class GameWorld
         if (e is not Player p)
             return; // only players are driven here (the Clients list holds Players)
 
+        ClientFrame(p);
+        // Here, so that a dead or seated player and an observer get it too.
+        GameHooks.FirePlayerPostThink(p, Simulation.FrameTime);
+    }
+
+    private void ClientFrame(Player p)
+    {
         // QC W_WeaponFrame dispatches the offhand_think (the grapple hook / offhand blaster / nade throw) from
         // the SAME frame it samples the +hook button, so the offhand reacts to this tick's press with no latency.
         // Publish OffhandFirePressed from THIS tick's input BEFORE the PlayerPreThink hook (where the offhand-
@@ -3061,6 +3162,7 @@ public sealed class GameWorld
         var pre = new MutatorHooks.PlayerPreThinkArgs(p);
         using (Prof.Sample("move.pre"))
             MutatorHooks.PlayerPreThink.Call(ref pre);
+        GameHooks.FirePlayerPreThink(p, Simulation.FrameTime);
 
         // Dead players skip command-driven movement. Their toss physics runs below. The
         // pre-match countdown freezes players (QC: time < game_starttime) — but WARMUP is freely playable, so
@@ -3254,9 +3356,7 @@ public sealed class GameWorld
                         }
                         p.ViewAngles = p.Angles = command.ViewAngles;
                     }
-                    var start = p.Origin;
-                    Movement.Move(p, command);
-                    Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
+                    Movement.Move(p, command, Warpzones);
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
                     AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
@@ -3283,9 +3383,7 @@ public sealed class GameWorld
                 // Legacy fixed-tick (or bot, or no net layer): one merged command at the sim FrameTime. sysFrametime
                 // mirrors frametime; slowmo arg carries the live time scale (1 = real time) so the speed detectors
                 // stay correct under slowmo.
-                var start = p.Origin;
-                Movement.Move(p, input);
-                Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
+                Movement.Move(p, input, Warpzones);
                 if (!p.IsBot)
                     AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
             }
@@ -4186,8 +4284,9 @@ public sealed class GameWorld
                 break;
 
             default:
-                // An unrecognized custom gametype: nothing to wire beyond the shared score table (already
-                // subscribed in Boot). Movement + frags still work via the obituary bus.
+                // A gametype of a server mod wires itself up. Beyond that there is only the shared score table
+                // (already subscribed in Boot); movement and frags work via the obituary bus.
+                GameType?.OnActivate();
                 break;
         }
     }
@@ -5482,6 +5581,8 @@ public sealed class GameWorld
             if (cls == "worldspawn")
             {
                 ApplyWorldspawn(dict);  // QC SVC worldspawn: gravity / fog / map cvar overrides
+                var args = new GameHooks.MapWorldspawnArgs(dict.Fields);
+                GameHooks.MapWorldspawn.Call(ref args);
                 continue;
             }
 
@@ -5502,6 +5603,14 @@ public sealed class GameWorld
             if (VortexArena.Common.Gameplay.MutatorHooks.FireOnEntityPreSpawn(e))
             {
                 Api.Entities.Remove(e);
+                continue;
+            }
+
+            if (SpawnedByMod(dict, e, out Entity? replacement))
+            {
+                if (replacement is not null)
+                    _spawnedMapEntities.Add(replacement);
+                SpawnedEntityCount++;
                 continue;
             }
 

@@ -19,8 +19,14 @@
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" />
   </ItemGroup>
   <ItemGroup>
+    <!-- The one file of game/ that has no Godot in it: tests drive the real bridge between server mods and clients. -->
+    <Compile Include="../../game/modding/ModServerBridge.cs" Link="Modding/ModServerBridge.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <None Include="../fixtures/record-migration/*.db" Link="RecordMigrationFixtures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../tools/race-record-migration/RaceRecordMigration.csproj" />
+    <ProjectReference Include="../../tools/web-spike/PredictionFixture/PredictionFixture.csproj" />
+    <ProjectReference Include="../../tools/web-spike/RelayBudgetProbe/RelayBudgetProbe.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.Common\VortexArena.Common.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.Engine\VortexArena.Engine.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.Net\VortexArena.Net.csproj" />

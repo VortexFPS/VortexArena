@@ -447,43 +447,45 @@ public partial class ScorePanel : HudPanel
         float y = pos.Y;
         int firstPl = 0;
 
-        // QC: in teamplay, the first line shows the team scores in team colours.
+        // Pass 1: all highlight fills (team local highlight + local player row highlight) -> 1 batched rect draw.
         bool teamplay = _mode == ScoreMode.Team && _teamScores.Count > 0;
         if (teamplay)
         {
-            // QC HUD_Score_Rankings (score.qc:86-95): the first line tiles each team's primary score in team
-            // colour; the highlight (drawfill) marks the LOCAL team's cell (tm.team == myteam), NOT the leader.
+            float cellW = size.X / _teamScores.Count;
+            for (int i = 0; i < _teamScores.Count; i++)
+            {
+                if (_teamScores[i].IsLocal)
+                    DrawHighlight(new Rect2(pos.X + cellW * i, y, cellW, lineH), HighlightAlpha);
+            }
+            firstPl = 1;
+        }
+
+        float rowY = y + firstPl * lineH;
+        for (int idx = 0, shown = firstPl; idx < _rankRows.Count && shown < entries; idx++, shown++, rowY += lineH)
+        {
+            if (_rankRows[idx].IsLocal)
+                DrawFill(new Rect2(pos.X, rowY, size.X, lineH), RankHighlightColor(), HighlightAlpha * LiveFgAlpha);
+        }
+
+        // Pass 2: all team score + player name + player score text -> 1 batched glyph-atlas draw.
+        if (teamplay)
+        {
             float cellW = size.X / _teamScores.Count;
             for (int i = 0; i < _teamScores.Count; i++)
             {
                 TeamScore t = _teamScores[i];
                 var cell = new Rect2(pos.X + cellW * i, y, cellW, lineH);
-                if (t.IsLocal)
-                    DrawHighlight(cell, HighlightAlpha);
                 DrawAspectString(cell, t.Score, TeamColor(t.Team));
             }
-            firstPl = 1;
             y += lineH;
         }
 
-        // QC: the player rows. The local row is highlighted by place colour (green/yellow/red).
-        int shown = firstPl;
-        for (int idx = 0; idx < _rankRows.Count && shown < entries; idx++, shown++)
+        for (int idx = 0, shown = firstPl; idx < _rankRows.Count && shown < entries; idx++, shown++)
         {
             RankRow r = _rankRows[idx];
-
-            if (r.IsLocal)
-            {
-                // QC: first = green, last = red, otherwise yellow (score.qc:108-127).
-                Color hl = RankHighlightColor();
-                DrawFill(new Rect2(pos.X, y, size.X, lineH), hl, HighlightAlpha * LiveFgAlpha);
-            }
-
-            // QC: the name is right-aligned within name_size; the score follows after the spacing.
             Color scoreCol = teamplay && r.Team != Teams.None ? TeamColor(r.Team) : White();
             DrawColoredRight(pos.X, y, nameSize, r.Name, White(), fontPx);
             DrawText(new Vector2(pos.X + nameSize + spacing, y), r.Score, scoreCol, fontPx);
-
             y += lineH;
         }
     }
@@ -525,11 +527,11 @@ public partial class ScorePanel : HudPanel
     private void DrawHighlight(Rect2 cell, float alpha = -1f)
     {
         float a = (alpha < 0f ? LiveFgAlpha : alpha * LiveFgAlpha);
-        DrawRect(cell, new Color(1f, 1f, 1f, Mathf.Clamp(a, 0f, 1f) * 0.18f));
+        HudIconAtlas.DrawSolidRect(this, cell, new Color(1f, 1f, 1f, Mathf.Clamp(a, 0f, 1f) * 0.18f));
     }
 
     private void DrawFill(Rect2 cell, Color color, float alpha)
-        => DrawRect(cell, new Color(color.R, color.G, color.B, Mathf.Clamp(alpha, 0f, 1f)));
+        => HudIconAtlas.DrawSolidRect(this, cell, new Color(color.R, color.G, color.B, Mathf.Clamp(alpha, 0f, 1f)));
 
     /// <summary>Draw a possibly <c>^N</c>-coloured string right-aligned to end at <paramref name="rightX"/>
     /// (QC: the rankings name is drawn at <c>name_size - stringwidth(name)</c>).</summary>

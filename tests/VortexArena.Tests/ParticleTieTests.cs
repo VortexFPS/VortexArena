@@ -90,6 +90,20 @@ public class ParticleTieTests
         Assert.True(Vector3.Distance(expected, actual) <= within, $"expected {expected}, got {actual}");
 
     [Fact]
+    public void A_light_frame_uses_the_current_muzzle_before_packing_inline()
+    {
+        using var rig = new Rig(threaded: true);
+        Vector3 at = new(30f, 5f, 12f);
+        rig.Spawn(Glow(), AtMuzzle);
+        rig.Runner.Begin(rig.Time += Frame, rig.Sim.ReadUpdateSettings(), carriers: [Muzzle(at)], runInline: true);
+        Assert.False(rig.Runner.InFlight);
+        Assert.Equal(0f, rig.Runner.PendingParticleEstimate);
+        Near(at, Assert.Single(rig.Live()).Org);
+        rig.Step(Muzzle(at + Vector3.UnitX));
+        Near(at + Vector3.UnitX, Assert.Single(rig.Live()).Org);
+    }
+
+    [Fact]
     public void A_glow_stays_on_the_muzzle_for_its_whole_life()
     {
         using var rig = new Rig();

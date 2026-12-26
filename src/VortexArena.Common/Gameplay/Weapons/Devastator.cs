@@ -630,6 +630,8 @@ public sealed class Devastator : Weapon
     // QC devastator.qc:356-357: bots needn't fire with high accuracy at long range when the rocket can be guided.
     public override bool? BotAimAccurate() => Cvars.GuideRate < 50f;
 
+    [ThreadStatic] private static System.Collections.Generic.List<Entity>? t_detonateRockets;
+
     // QC devastator.qc:341-348 + 360-450: decide whether to remote-detonate the bot's in-flight rockets.
     public override bool BotWantsDetonate(
         Entity actor, WeaponSlot slot, float skill,
@@ -640,13 +642,26 @@ public sealed class Devastator : Weapon
         // QC skill 0/1 bots won't detonate rockets at all.
         if (skill < 2f) return false;
 
-        // Gather this actor's live rockets once (QC IL_EACH(g_projectiles, realowner == actor && "rocket")).
-        // We must materialize because both the fire-again gate and the damage loop iterate them.
-        var rockets = new System.Collections.Generic.List<Entity>();
-        foreach (Entity r in Api.Entities.FindByClass("rocket"))
+        // Gather this actor's live rockets once (QC IL_EACH(g_projectiles, realowner == actor && "rocket"))
+        // without allocating a List or FindByClass iterator per bot per tick.
+        var rockets = t_detonateRockets ??= new System.Collections.Generic.List<Entity>(4);
+        rockets.Clear();
+        if (Api.Entities.All is { } allEnts)
         {
-            if (r.IsFreed || !ReferenceEquals(r.Owner, actor) || r.NetName != NetName) continue;
-            rockets.Add(r);
+            for (int i = 0, n = allEnts.Count; i < n; i++)
+            {
+                Entity r = allEnts[i];
+                if (!r.IsFreed && ReferenceEquals(r.Owner, actor) && r.ClassName == "rocket" && r.NetName == NetName)
+                    rockets.Add(r);
+            }
+        }
+        else
+        {
+            foreach (Entity r in Api.Entities.FindByClass("rocket"))
+            {
+                if (r.IsFreed || !ReferenceEquals(r.Owner, actor) || r.NetName != NetName) continue;
+                rockets.Add(r);
+            }
         }
         if (rockets.Count == 0) return false;
 
@@ -665,17 +680,18 @@ public sealed class Devastator : Weapon
         float strengthMul = Api.Cvars.GetFloat("g_balance_powerup_strength_damage");
         float invincibleMul = Api.Cvars.GetFloat("g_balance_powerup_invincible_takedamage");
 
+        System.Collections.Generic.IReadOnlyList<Entity>? targetList = targets as System.Collections.Generic.IReadOnlyList<Entity>;
         foreach (Entity rocket in rockets)
         {
-            foreach (Entity it in targets)
+            void EvaluateTarget(Entity it)
             {
-                if (it.IsFreed) continue;
+                if (it.IsFreed) return;
                 // QC g_bot_targets membership ~= a damageable bot target; the same-self / same-team / enemy
                 // classification below mirrors the QC branch order (self -> team -> bot_shouldattack enemy).
                 bool isSelf = ReferenceEquals(it, actor);
                 bool isTeam = !isSelf && Teams.SameTeam(it, actor);
                 bool isEnemy = !isSelf && !isTeam && shouldAttack(actor, it);
-                if (!isSelf && !isTeam && !isEnemy) continue;
+                if (!isSelf && !isTeam && !isEnemy) return;
 
                 // QC: target_pos = origin + (maxs - mins) * 0.5 (the box centre offset, NOT the true centre —
                 // faithful to the QC which adds the size, matching its bot damage estimate).
@@ -718,6 +734,17 @@ public sealed class Devastator : Weapon
                     enemydamage += dmg;
                     predEnemydamage += predDmg;
                 }
+            }
+
+            if (targetList is not null)
+            {
+                for (int ti = 0; ti < targetList.Count; ti++)
+                    EvaluateTarget(targetList[ti]);
+            }
+            else
+            {
+                foreach (Entity it in targets)
+                    EvaluateTarget(it);
             }
         }
 

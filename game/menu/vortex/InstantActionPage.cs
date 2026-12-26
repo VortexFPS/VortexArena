@@ -23,7 +23,9 @@ public sealed partial class InstantActionPage : VxPage
     private GridContainer _grid = null!;
     private Label _picked = null!, _mapNote = null!, _what = null!;
     private VxButton _go = null!;
-    private VxSettingRow _skill = null!;
+    private VxSettingRow _skill = null!, _brain = null!, _model = null!;
+    private int _policyRev = -1;
+    private double _since;
     private bool _reading;
 
     protected override void Build()
@@ -46,9 +48,14 @@ public sealed partial class InstantActionPage : VxPage
         col.AddChild(modes);
         col.AddChild(Vx.Gap(h: 16f));
         _skill = new VxSettingRow(Host, VxSetting.Choice("Bot skill", "skill", "How good the bots are.",
-            CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString())).ToArray()), _ => { }, () => _skill.Refresh(), 0f, 0f, 320f);
+            CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString())).ToArray()), _ => { }, RefreshBotRows, 0f, 0f, 320f);
+        _brain = new VxSettingRow(Host, BotBrainPage.BrainChoiceSetting(), _ => { }, RefreshBotRows, 0f, 0f, 320f);
+        _model = new VxSettingRow(Host, BotBrainPage.ModelPickerSetting(Host), _ => { }, RefreshBotRows, 0f, 0f, 360f);
+        BotBrainPage.EnsureCatalogLoaded();
+        _policyRev = BotBrainPage.CatalogRevision;
         col.AddChild(_skill);
-        col.AddChild(Vx.Gap(h: 20f));
+        col.AddChild(Vx.Row(28f, _brain, _model));
+        col.AddChild(Vx.Gap(h: 18f));
 
         _go = new VxButton("Play now", VxButton.Kind.Primary, 1, () => Play(null), 280f);
         First = _go;
@@ -67,7 +74,30 @@ public sealed partial class InstantActionPage : VxPage
         Fill();
     }
 
-    public override void Enter() { MenuState.ContentRescanned -= Fill; MenuState.ContentRescanned += Fill; _skill.Refresh(); }
+    public override void Enter()
+    {
+        MenuState.ContentRescanned -= Fill;
+        MenuState.ContentRescanned += Fill;
+        BotBrainPage.EnsureCatalogLoaded();
+        _policyRev = BotBrainPage.CatalogRevision;
+        RefreshBotRows();
+    }
+
+    public override void Tick(double delta)
+    {
+        if ((_since += delta) < 0.3) return;
+        _since = 0.0;
+        if (_policyRev == BotBrainPage.CatalogRevision) return;
+        _policyRev = BotBrainPage.CatalogRevision;
+        RefreshBotRows();
+    }
+
+    private void RefreshBotRows()
+    {
+        _skill.Refresh();
+        _brain.Refresh();
+        _model.Refresh();
+    }
     public override void Leave() => MenuState.ContentRescanned -= Fill;
     public override void _ExitTree() => MenuState.ContentRescanned -= Fill;
 

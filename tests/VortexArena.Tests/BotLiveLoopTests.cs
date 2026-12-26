@@ -938,7 +938,8 @@ public class BotLiveLoopTests
     {
         var world = new GameWorld(FlatFloor(), SpawnDicts(
             new Vector3(-192f, 0f, 32f), new Vector3(192f, 0f, 32f), new Vector3(0f, 256f, 32f)));
-        world.Boot("dm");
+        // This measures the classic havocbot_movetogoal jitter, which neural steering bypasses.
+        world.Boot("dm", applyStartupOverrides: cv => cv.Set("bot_neural", "0"));
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "2");
         Cvars.Set("skill", skill.ToString(System.Globalization.CultureInfo.InvariantCulture));

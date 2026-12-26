@@ -395,7 +395,8 @@ public partial class Main : Node
         _sigInt = null;
         TraceLifetime("shutdown handlers released");
 
-        // Stop asset producers before shutting down the decoder and flushing pending DDS writes.
+        // Stop background menu-scene preparation and asset producers before shutting down decoders and flushing DDS writes.
+        VortexArena.Game.Menu.Stage.MenuStage.BeginShutdown();
         VortexArena.Game.Client.BackgroundAssetStreamer.BeginShutdown();
         // Native and legacy playback share a separate Vorbis worker across matches.
         if (VortexArena.Game.Audio.DpSampleBank.EngineDecodes.StopAndJoin())

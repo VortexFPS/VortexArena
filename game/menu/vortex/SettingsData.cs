@@ -18,7 +18,7 @@ public sealed partial class SettingsPage
 {
     private static readonly (string Title, Func<SettingsPage, List<S>> Fill)[] Pages =
     {
-        ("Video", p => p.Video()), ("Effects", _ => Effects()), ("Audio", _ => Audio()), ("Game", _ => Game()), ("Weapons", p => p.Weapons()),
+        ("Video", p => p.Video()), ("Effects", _ => Effects()), ("Audio", _ => Audio()), ("Game", p => p.Game()), ("Weapons", p => p.Weapons()),
         ("Crosshair", p => p.Crosshair()), ("HUD", p => p.Hud()), ("Controls", _ => Mouse()), ("Keys", p => p.Keys()), ("Other", p => p.Other()),
     };
 
@@ -196,9 +196,10 @@ public sealed partial class SettingsPage
 
     // -------------------------------------------------------------------------------------------------- game
 
-    private static List<S> Game()
+    private List<S> Game()
     {
         bool Eyes() => S.Num("chase_active") == 0f;
+        BotBrainPage.EnsureCatalogLoaded();
         return new List<S>
         {
             S.Group("View"),
@@ -236,6 +237,15 @@ public sealed partial class SettingsPage
             S.Choice("Icon style", "cl_simpleitems_postfix", "How those signs look.", ("Glowing", "_luma"), ("Plain", "_simple")).If("cl_simple_items"),
             S.Slide("Taken items", "cl_ghost_items", 0f, 1f, 0.1f, "How clearly you still see where an item will come back.", Share),
             S.Choice("Color of taken items", "cl_ghost_items_color", "What tells them apart from items you can take.", ("Black", "-1 -1 -1"), ("Dark", "0.1 0.1 0.1"), ("Tinted", "0.6 0.6 0.6"), ("Normal", "1 1 1"), ("Blue", "-1 -1 3")).If("cl_ghost_items"),
+
+            S.Group("Bots"),
+            BotBrainPage.BrainChoiceSetting(),
+            BotBrainPage.ModelPickerSetting(Host),
+            S.Toggle("Expert combat aiming", "bot_neural_expert_aim_ownership", "Let the expert combat logic aim and fire while the neural model steers.").If("bot_neural"),
+            S.Toggle("Calm arrival settle guard", "bot_neural_settle_guard", "Stop small corrective movements once a bot reaches its destination.").If("bot_neural"),
+            S.Toggle("Auto-bake navigation field", "bot_neural_bake", "Build and cache map navigation data when a matching field is missing.").If("bot_neural"),
+            S.Toggle("Dynamic obstacle vision", "bot_neural_tracefan", "Spend per-think sweeps so neural bots react to doors, lifts and players.").If("bot_neural"),
+            S.Slide("Neural decision rate", "bot_neural_hz", 10f, 36f, 1f, "How many times per second neural bots choose movement. The bundled model trained at 16 Hz.", v => $"{v:0} Hz").If("bot_neural"),
 
             S.Group("After a match"),
             S.Choice("Picture of the scoreboard", "cl_autoscreenshot", "Saves a screenshot when a match ends. It appears under Media.", ("Never", "0"), ("If the server asks", "1"), ("Always", "2")),
@@ -379,7 +389,10 @@ public sealed partial class SettingsPage
             S.Group("Layout"),
             S.Button("Move and resize the panels", "Opens the editor over a match, where you drag each panel to where you want it.", () =>
             {
-                if (VortexMenu.InMatch) MenuCommand.Run("togglemenu 0; _hud_configure 1"); else MenuCommand.OpenDialogOverlay?.Invoke("hudconfirm");
+                if (VortexMenu.InMatch) MenuCommand.Run("togglemenu 0; _hud_configure 1");
+                else Host.Ask("Enter HUD editor?", "To move and resize panels, start a local match on the HUD setup map.",
+                    ("Start HUD editor", () => { MenuCommand.Run("map _hudsetup"); MenuCommand.Run("_hud_configure 1"); }),
+                    ("Cancel", () => { }));
             }),
             S.Toggle("Sways as you move", "hud_dynamic_follow", "The panels lag behind the view a little."),
             S.Toggle("Shakes when you are hit", "hud_dynamic_shake", "Harder hits shake more."),
@@ -506,7 +519,10 @@ public sealed partial class SettingsPage
                 },
                 Open = OpenKeybindProfiles },
             new() { Type = S.Kind.Do, Label = "Customize weapon wheel", Help = "Configure the radial weapon wheel slices, layers, and layout presets.", Open = OpenWeaponWheelEditor },
-            S.Button("Put every key back", "All of the keys below return to how they came.", () => Host.Menu?.Push(new DialogBindingsReset())),
+            S.Button("Put every key back", "All of the keys below return to how they came.", () =>
+                Host.Ask("Reset all key bindings?", "Every key binding returns to its default.",
+                    ("Reset keys", () => { MenuState.ReloadDefaultBinds(); MenuState.SaveUserConfig(); MenuCommand.Run("-zoom; set _hud_showbinds_reload 1"); Changed(); }),
+                    ("Keep mine", () => { }))),
             new() { Type = S.Kind.Do, Label = "Make your own command", Help = "Gives a key any console command, for example a line of team chat. Set its key at the end of this list.",
                 Open = row => Host.Pick(row, Enumerable.Range(1, 32).Select(i => MenuState.Cvars.GetString($"userbind{i}_description") is { Length: > 0 } d ? d : $"{Localization.Tr("Custom command")} {i}").ToArray(), -1,
                     i => Host.Menu?.Push(new DialogUserbindEdit($"userbind{i + 1}"))) },
@@ -552,7 +568,10 @@ public sealed partial class SettingsPage
             S.Button("Use the old menu", "Goes back to the classic menu.", () =>
                 Host.Ask("Switch to the old menu?", "To come back here, open Settings there, then Misc, and press Use the Vortex menu.",
                     ("Switch", () => { VxServers.Save(Vx.StyleCvar, "classic"); MenuState.SaveUserConfig(); MenuCommand.Run("menu_restart"); }), ("Stay here", () => { }))),
-            S.Button("Reset everything", "Puts all settings back to how they came. Yours are saved to a file first.", () => Host.Menu?.Push(new DialogSettingsReset())),
+            S.Button("Reset everything", "Puts all settings back to how they came. Yours are saved to a file first.", () =>
+                Host.Ask("Reset all settings?", "Every setting returns to how it came. Your current config is saved to backup.cfg first.",
+                    ("Reset everything", () => MenuState.FactoryReset()),
+                    ("Keep mine", () => { }))),
         };
     }
 }

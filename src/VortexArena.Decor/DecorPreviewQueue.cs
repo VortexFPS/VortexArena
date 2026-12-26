@@ -62,6 +62,11 @@ public sealed class DecorPreviewQueue
         else world.Fields[key] = value;
     }
 
+    private volatile string _stage = "";
+    public string? Stage => _latest != null ? "Waiting for previous edit" :
+        _active == null ? null : _active.IsCompleted ? "Ready to apply" : _stage;
+    private void Report(string stage) => _stage = stage;
+
     public bool Pending => _active != null;
 
     /// <param name="prepare">Optional last stage on the worker: work the display needs, from the map copy and its
@@ -92,6 +97,7 @@ public sealed class DecorPreviewQueue
 
     private void Start(Request request)
     {
+        Report("Reading surfaces");
         _active = Task.Run(() =>
         {
             try
@@ -100,14 +106,16 @@ public sealed class DecorPreviewQueue
                 _fields ??= new DecorFieldSampler(doc, _map);
                 Put(doc, AtmoKeys.Sky, request.Sky);
                 Put(doc, AtmoKeys.Light, request.SkyLight);
+                Report("Planning rooms");
                 var solution = request.Room is int room && request.Existing != null
                     ? DecorSolver.SolveRoom(doc, _map, room, request.Theme, request.Existing,
-                        _fields, request.Recipe, request.Catalog, request.Settings, keepEditable: true)
+                        _fields, request.Recipe, request.Catalog, request.Settings, keepEditable: true, progress: Report)
                     : DecorSolver.Solve(doc, _map, request.Theme, request.Recipe,
-                        _fields, request.Catalog, request.Settings, keepEditable: true);
+                        _fields, request.Catalog, request.Settings, keepEditable: true, progress: Report);
                 if (request.Prepare is null || _latest != null) return new Result(solution, null);
                 try
                 {
+                    Report("Building materials");
                     return new Result(solution, null, request.Prepare(_snapshot, solution));
                 }
                 catch (Exception error)

@@ -48,6 +48,9 @@ public partial class ViewEffects : CanvasLayer
     private readonly System.Random _gentleRng = new();
 
     // ---- HUD_Damage state (view.qc: myhealth / myhealth_flash / myhealth_prev) ----
+    public float DamageFlash => Mathf.Clamp(_myHealthFlash, 0f, 1f);
+    public float UnderwaterFraction => Mathf.Clamp(_contentAvgAlpha, 0f, 1f);
+
     private float _myHealthFlash;   // the decaying damage accumulator
     private float _myHealthPrev;    // last frame's health (to detect respawn / death edges)
     private float _time;            // frametime-accumulated clock — QC's `time` in the pain-threshold sin-pulse

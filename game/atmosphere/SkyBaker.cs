@@ -20,9 +20,9 @@ namespace VortexArena.Game.Atmosphere;
 /// <param name="LandWidth">Columns of the height map. It has half as many rows.</param>
 public readonly record struct SkyBakeSize(int Face, int CloudFace, int Samples, int LandWidth)
 {
-    public static readonly SkyBakeSize Low = new(768, 384, 2, 3072);
-    public static readonly SkyBakeSize Medium = new(1280, 640, 2, 4096);
-    public static readonly SkyBakeSize High = new(2048, 1024, 2, 8192);
+    public static readonly SkyBakeSize Low = new(768, 384, 2, 4096);
+    public static readonly SkyBakeSize Medium = new(2048, 1280, 2, 6144);
+    public static readonly SkyBakeSize High = new(3072, 1792, 2, 8192);
 }
 
 /// <summary>What the rest of the game needs to know about a sky. Colours of the pictures are sRGB, light is linear.</summary>
@@ -36,7 +36,7 @@ public sealed record SkyBake(Image[] Scene, Image[]? Clouds, SkyLight Light);
 public sealed class SkyBaker : IDisposable
 {
     private const int Tile = 256;
-    private static readonly string[] Parts = ["common", "setup", "air", "land", "space", "clouds", "scene", "main"];
+    private static readonly string[] Parts = ["common", "setup", "air", "land", "space", "clouds", "scene", "forest", "main"];
     private static readonly Dictionary<string, RDShaderSpirV> Compiled = [];
     private static readonly Lazy<Dictionary<string, string>> Sources = new(ReadSources);
 
@@ -47,7 +47,7 @@ public sealed class SkyBaker : IDisposable
     private readonly List<Rid> _scope = [];       // freed after each sky
     private readonly Dictionary<string, (Rid Shader, Rid Pipeline)> _pipelines = [];
 
-    private Rid _params, _air, _height, _kind;
+    private Rid _params, _air, _height, _kind, _forest;
     private AtmoValues? _current;
     private int _currentLand;
     private string _defines = "";
@@ -86,13 +86,18 @@ public sealed class SkyBaker : IDisposable
         Run("NOISE", [Storage(0, _noise)], 128, 128, 128, 128, default);
     }
 
+    // A zero total signals shader preparation. Otherwise report each completed tile.
+    internal Action<string, int, int>? Progress { get; set; }
+    private int _face;
+
     /// <summary>All pictures for the game.</summary>
     public SkyBake Bake(AtmoValues sky, SkyBakeSize size, CancellationToken cancel = default)
     {
         SkyLight light = Prepare(sky, size.LandWidth, cancel);
-        Image[] scene = Cube("SCENE", size.Face, size.Samples, cancel);
+        int samples = _height.IsValid && size.Face >= 1024 ? Math.Max(size.Samples, 3) : size.Samples;
+        Image[] scene = Cube("SCENE", size.Face, samples, cancel);
         bool clouds = sky.Get("cloud_cover") > 0f || sky.Get("cirrus") > 0f || sky.Get("aurora") > 0f;
-        Image[]? cover = clouds ? Cube("CLOUD", size.CloudFace, 1, cancel) : null;
+        Image[]? cover = clouds ? Cube("CLOUD", size.CloudFace, size.Samples, cancel) : null;
         return new SkyBake(scene, cover, light);
     }
 
@@ -119,13 +124,13 @@ public sealed class SkyBaker : IDisposable
             foreach (Rid r in _scope)
                 _rd.FreeRid(r);
             _scope.Clear();
-            _height = _kind = default;
+            _height = _kind = _forest = default;
             SetValues(sky);
             _current = null;
             _air = Texture(256, 64, 1, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
             _scope.Add(_air);
-            Run("AIR", [Storage(0, _air)], 256, 64, 256, 1, default);
-            if (sky.GetChoice("land") == 1)
+            Run("AIR", [Storage(0, _air)], 256, 64, 256, 1, default, cancel);
+            if (SkyKey.HasTerrain(sky))
             {
                 int w = landWidth, h = landWidth / 2;
                 _height = Texture(w, h, 1, RenderingDevice.DataFormat.R32Sfloat);
@@ -134,6 +139,14 @@ public sealed class SkyBaker : IDisposable
                 _scope.AddRange([_height, rough, _kind]);
                 Run("HEIGHT", [Storage(0, _height), Storage(1, rough)], w, h, 1024, 1, default, cancel);
                 Run("OCCLUDE", [Sampled(0, _heightSampler, _height), Sampled(1, _heightSampler, rough), Storage(2, _kind)], w, h, 2048, 1, default, cancel);
+                if (SkyKey.HasForest(sky))
+                {
+                    // Four independently scattered trees per 12 m search cell. Only needed while baking.
+                    const int width = 512, slots = 4;
+                    _forest = Texture(width * slots, width, 1, RenderingDevice.DataFormat.R32G32B32A32Sfloat);
+                    _scope.Add(_forest);
+                    Run("FOREST", [Storage(0, _forest), .. SceneInputs()], width * slots, width, 512, 1, default, cancel);
+                }
             }
             Run("AMBIENT", SceneInputs(), 8, 8, 8, 1, new View(default, default, default, 1, 0.02f, false), cancel);
             _current = sky.Clone();
@@ -153,7 +166,15 @@ public sealed class SkyBaker : IDisposable
     ];
 
     private Image[] Cube(string pass, int face, int samples, CancellationToken cancel)
-        => [.. Faces.Select(f => Render(pass, face, face, f.Right, f.Down, f.Fwd, samples, false, cancel))];
+    {
+        var images = new Image[Faces.Length];
+        for (_face = 0; _face < Faces.Length; _face++)
+        {
+            var f = Faces[_face];
+            images[_face] = Render(pass, face, face, f.Right, f.Down, f.Fwd, samples, false, cancel);
+        }
+        return images;
+    }
 
     private readonly record struct View(Vector3 Right, Vector3 Down, Vector3 Fwd, int Samples, float Texel, bool Finished);
 
@@ -163,7 +184,10 @@ public sealed class SkyBaker : IDisposable
         try
         {
             var view = new View(right, down, fwd, samples, 2f * right.Length() / w, finished);
-            Run(pass, [Storage(0, target), .. SceneInputs()], w, h, Tile, 1, view, cancel);
+            RDUniform[] inputs = pass == "SCENE" && _forest.IsValid
+                ? [Storage(0, target), .. SceneInputs(), Sampled(5, _heightSampler, _forest)]
+                : [Storage(0, target), .. SceneInputs()];
+            Run(pass, inputs, w, h, Tile, 1, view, cancel);
             return Image.CreateFromData(w, h, false, Image.Format.Rgba8, _rd.TextureGetData(target, 0));
         }
         finally
@@ -180,9 +204,11 @@ public sealed class SkyBaker : IDisposable
 
     private void Run(string pass, RDUniform[] uniforms, int w, int h, int tile, int deep, View view, CancellationToken cancel = default)
     {
+        cancel.ThrowIfCancellationRequested();
         string pipeKey = pass == "NOISE" ? pass : pass + _defines;
         if (!_pipelines.TryGetValue(pipeKey, out (Rid Shader, Rid Pipeline) cached))
         {
+            Progress?.Invoke(pass, 0, 0);
             Rid createdShader = _rd.ShaderCreateFromSpirV(Compile(pass), pass);
             if (!createdShader.IsValid)
                 throw new InvalidOperationException($"The {pass} shader was refused");
@@ -210,6 +236,10 @@ public sealed class SkyBaker : IDisposable
             Put(32, view.Fwd, view.Finished ? 1f : 0f);
             BitConverter.TryWriteBytes(push.AsSpan(56), w);
             BitConverter.TryWriteBytes(push.AsSpan(60), h);
+            int tiles = ((w + tile - 1) / tile) * ((h + tile - 1) / tile);
+            bool cube = pass is "SCENE" or "CLOUD";
+            int done = cube ? _face * tiles : 0;
+            int total = cube ? Faces.Length * tiles : tiles;
             for (int y = 0; y < h; y += tile)
                 for (int x = 0; x < w; x += tile)
                 {
@@ -226,6 +256,7 @@ public sealed class SkyBaker : IDisposable
                     _rd.ComputeListEnd();
                     _rd.Submit();
                     _rd.Sync();
+                    Progress?.Invoke(pass, ++done, total);
                 }
         }
         finally
@@ -266,6 +297,7 @@ public sealed class SkyBaker : IDisposable
         void Has(string name, string key, bool needs = true) => Flag("HAS_" + name, needs && sky.Get(key) > 0f);
         Flag("LAND_NONE", land == 0);
         Flag("LAND_TERRAIN", land == 1);
+        Flag("HAS_FOREST", SkyKey.HasForest(sky));
         Flag("LAND_CITY", land == 2);
         Flag("LAND_ISLES", land == 3);
         Flag("MOON", sky.GetChoice("sun_kind") == 1);
@@ -308,7 +340,7 @@ public sealed class SkyBaker : IDisposable
         {
             "NOISE" or "AIR" => ["common", "setup"],
             "HEIGHT" or "OCCLUDE" => ["common", "land"],
-            _ => ["common", "inputs", "air", "land", "space", "clouds", "scene", "main"],
+            _ => ["common", "inputs", "air", "land", "space", "clouds", "scene", "forest", "main"],
         };
         string key = pass == "NOISE" ? pass : pass + _defines;
         lock (Compiled)

@@ -8,7 +8,7 @@ using VortexArena.Common.Atmosphere;
 namespace VortexArena.Game.Atmosphere;
 
 /// <summary>A finished sky that still has to go to the graphics card.</summary>
-internal sealed record SkyPicture(AtmoValues Values, SkyCube.Load Scene, SkyCube.Load? Clouds, SkyLight Light)
+internal sealed record SkyPicture(AtmoValues Values, SkyCube.Load Scene, SkyCube.Load? Clouds, SkyLight Light, bool Final)
 {
     /// <summary>Call once per frame. True when all of it has arrived.</summary>
     public bool Step() => Scene.Step() is not null && (Clouds is null || Clouds.Step() is not null);
@@ -24,7 +24,60 @@ internal sealed class SkyWorker : IDisposable
 {
     private const int SettleMs = 700, IdleMs = 20000;
 
-    private sealed record Request(AtmoValues Values, SkyBakeSize Size, bool Settle);
+    private sealed record Request(AtmoValues Values, SkyBakeSize Size, bool Settle)
+    {
+        public readonly long Started = System.Environment.TickCount64;
+        public volatile string? Stage = "Loading sky";
+        public string? Warning;
+
+        public void Fail(string message)
+        {
+            Stage = null;
+            Interlocked.Exchange(ref Warning, message);
+        }
+
+        public SkyBake Bake(SkyBaker baker, CancellationToken cancel, bool preview)
+        {
+            string prefix = preview && Size != SkyBakeSize.Low ? "Preview · " : "";
+            void Report(string pass, int done, int total)
+            {
+                string name = pass switch
+                {
+                    "HEIGHT" => "Shaping terrain",
+                    "OCCLUDE" => "Shading terrain",
+                    "FOREST" => "Growing forest",
+                    "SCENE" => "Rendering landscape",
+                    "CLOUD" => "Rendering clouds",
+                    _ => "Calculating light"
+                };
+                Stage = prefix + (total == 0 ? "Preparing shaders" : total > 1 ? $"{name}  {100 * done / total}%" : name);
+            }
+            baker.Progress = Report;
+            try { return baker.Bake(Values, preview ? SkyBakeSize.Low : Size, cancel); }
+            finally { baker.Progress = null; }
+        }
+    }
+
+    public void Uploaded()
+    {
+        if (_current is { } job && job.Stage == "Uploading sky")
+            job.Stage = null;
+    }
+
+    private Request? _current;
+    public string? TakeWarning() => _current is { } job ? Interlocked.Exchange(ref job.Warning, null) : null;
+    public (string? Stage, long Started) Progress => (_current?.Stage, _current?.Started ?? 0);
+
+    public void Clear()
+    {
+        lock (_gate)
+        {
+            _cancel.Cancel();
+            _next = _current = null;
+            _done?.Drop();
+            _done = null;
+        }
+    }
 
     private readonly object _gate = new();
     private readonly Func<string, byte[]?> _read;
@@ -45,7 +98,7 @@ internal sealed class SkyWorker : IDisposable
         {
             _cancel.Cancel();
             _cancel = new CancellationTokenSource();
-            _next = new Request(values.Clone(), size, settle);
+            _next = _current = new Request(values.Clone(), size, settle);
             _done?.Drop();
             _done = null;
             if (_thread is null)
@@ -80,8 +133,10 @@ internal sealed class SkyWorker : IDisposable
             thread = _thread;
         }
         _wake.Set();
-        // A tile takes a few milliseconds, so this returns quickly. The device must be gone before the engine closes.
-        thread?.Join(3000);
+        // Tile work is cancellable, driver compilation isn't. The device must be gone before the engine closes.
+        thread?.Join();
+        _wake.Dispose();
+        _cancel.Dispose();
         _done?.Drop();
         _done = null;
     }
@@ -115,7 +170,7 @@ internal sealed class SkyWorker : IDisposable
                 }
                 try
                 {
-                    if (SkyStore.Cached(job.Values, job.Size) is { } kept)
+                    if (SkyStore.Cached(job.Values, job.Size, cancel) is { } kept)
                     {
                         Publish(job, kept, cancel);
                         continue;
@@ -124,31 +179,42 @@ internal sealed class SkyWorker : IDisposable
                     {
                         // The low setting takes the shipped picture as it is, so a weak computer does no work at all for a preset.
                         bool enough = job.Size == SkyBakeSize.Low || shipped.Scene[0].GetWidth() >= job.Size.Face;
-                        Publish(job, shipped, cancel);
+                        Publish(job, shipped, cancel, enough);
                         if (enough)
                             continue;
                     }
-                    else if (!refused && (baker ??= SkyBaker.TryCreate()) is not null)
-                        Publish(job, baker!.Bake(job.Values, SkyBakeSize.Low, cancel), cancel);
-                    if (refused || job.Size == SkyBakeSize.Low)
-                        continue;
+                    else
+                    {
+                        job.Stage = "Preparing preview";
+                        if (refused || (baker ??= SkyBaker.TryCreate()) is null)
+                        {
+                            job.Fail("Sky generation is unavailable on this renderer.");
+                            continue;
+                        }
+                        Publish(job, job.Bake(baker!, cancel, preview: true), cancel, job.Size == SkyBakeSize.Low);
+                        if (job.Size == SkyBakeSize.Low)
+                            continue;
+                    }
+                    job.Stage = "Preparing detailed sky";
                     if (job.Settle && cancel.WaitHandle.WaitOne(SettleMs))
                         continue;
-                    if ((baker ??= SkyBaker.TryCreate()) is null)
+                    if (refused || (baker ??= SkyBaker.TryCreate()) is null)
                     {
+                        job.Fail("Showing the sky preview. Full detail is unavailable on this renderer.");
                         refused = true;
                         continue;
                     }
-                    SkyBake fine = baker!.Bake(job.Values, job.Size, cancel);
+                    SkyBake fine = job.Bake(baker!, cancel, preview: false);
                     Publish(job, fine, cancel);
                     if (!job.Settle || !cancel.WaitHandle.WaitOne(SettleMs * 4))
-                        SkyStore.Keep(job.Values, job.Size, fine);
+                        SkyStore.Keep(job.Values, job.Size, fine, cancel);
                 }
                 catch (OperationCanceledException)
                 {
                 }
                 catch (Exception e)
                 {
+                    job.Fail("Sky generation failed. See the console for details.");
                     GD.PushWarning($"[Sky] Could not make the sky: {e.Message}");
                     baker?.Dispose();
                     baker = null;
@@ -162,8 +228,9 @@ internal sealed class SkyWorker : IDisposable
         }
     }
 
-    private void Publish(Request job, SkyBake bake, CancellationToken cancel)
+    private void Publish(Request job, SkyBake bake, CancellationToken cancel, bool final = true)
     {
+        job.Stage = final ? "Uploading sky" : "Uploading preview";
         // The slow part of the hand-over happens here rather than on the main thread.
         var scene = new SkyCube.Load(bake.Scene, cancel);
         SkyCube.Load? clouds = null;
@@ -176,7 +243,7 @@ internal sealed class SkyWorker : IDisposable
             scene.Drop();
             throw;
         }
-        var picture = new SkyPicture(job.Values, scene, clouds, bake.Light);
+        var picture = new SkyPicture(job.Values, scene, clouds, bake.Light, final);
         lock (_gate)
             if (!cancel.IsCancellationRequested)
             {

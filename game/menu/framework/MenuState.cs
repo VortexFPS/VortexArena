@@ -162,6 +162,7 @@ public static class MenuState
             if (vfs.MountContentRoot(root))
             {
                 DataPaths.MountedRoot = root;
+                VortexArena.Server.Bot.Neural.PolicyCatalog.DataRoot = root;
                 // The player's own gamedir (~/XonData/data), mounted SECOND so its whole block outranks the
                 // shipped content — DP's FS_Init adds the basedir gamedir and then the userdir one. This is
                 // where a downloaded map .pk3 goes, and mounting it here is what puts that map in the
@@ -601,7 +602,7 @@ public static class MenuState
     private static void LoadKeybindPresetBinds(VortexArena.Common.Input.KeybindPresets.Preset preset)
     {
         VortexArena.Engine.Console.BindTable.UnbindAll();
-        Func<string, string?> reader = p => _vfs is not null && _vfs.Exists(p) ? _vfs.ReadText(p) : null;
+        Func<string, string?> reader = p => _vfs?.ReadBaseText(p);
         if (_vfs is not null)
         {
             var scratch = new ConfigInterpreter(new CvarService(), reader);
@@ -721,7 +722,7 @@ public static class MenuState
         // The writable gamedir is the highest mount. Its startup index predates newly saved configs.
         string local = Path.Combine(UserPaths.BaseDir, UserPaths.GameDirFolderName, filename);
         if (File.Exists(local)) return File.ReadAllText(local);
-        return _vfs?.Exists(filename) == true ? _vfs.ReadText(filename) : null;
+        return _vfs?.ReadBaseText(filename);
     }
 
     private static bool WriteConfig(string relativePath, bool forExec)

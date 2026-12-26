@@ -929,6 +929,7 @@ public sealed class DecorUiModelTests
             return "outdated";
         });
         Assert.True(started.Wait(TimeSpan.FromSeconds(30)));
+        Assert.Equal("Building materials", queue.Stage);
         queue.Submit(doc.Decor.Recipe, theme, catalog, settings, prepare: (_, _) => { skipped++; return null; });
         queue.Submit(doc.Decor.Recipe, theme, catalog, settings, prepare: (copy, solution) =>
         {
@@ -937,9 +938,11 @@ public sealed class DecorUiModelTests
             Assert.Equal(doc.Brushes.Count, copy.Brushes.Count);
             return solution;
         });
+        Assert.Equal("Waiting for previous edit", queue.Stage);
         release.Set();
 
         var result = await Finished(queue);
+        Assert.Null(queue.Stage);
         Assert.Null(result.PrepareError);
         Assert.Same(result.Solution, result.Prepared);
         Assert.NotEqual(caller, worker);

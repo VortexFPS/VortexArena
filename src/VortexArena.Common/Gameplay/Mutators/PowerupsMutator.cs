@@ -179,10 +179,20 @@ public sealed class PowerupsMutator : MutatorBase
         if (_onBotForbidAttack is not null) MutatorHooks.BotForbidAttack.Remove(_onBotForbidAttack);
         if (_onMonsterValidTarget is not null) MutatorHooks.MonsterValidTarget.Remove(_onMonsterValidTarget);
         if (_onItemTouched is not null) MutatorHooks.ItemTouched.Remove(_onItemTouched);
+        ClearWorldState();
+    }
+
+    /// <summary>Clear per-player powerup tracking dictionaries on world teardown or map reset.</summary>
+    public void ClearWorldState()
+    {
         _prevActive.Clear();
         _prevStrengthSound.Clear();
         _prevStrengthSoundAttempt.Clear();
     }
+
+    /// <summary>Clear static-registry powerup mutator player tables after <c>GameWorld.Shutdown()</c>.</summary>
+    public static void ResetStaticState()
+        => (Mutators.ByName("powerups") as PowerupsMutator)?.ClearWorldState();
 
     // ---- server-browser mutator strings (sv_powerups.qc:196 BuildMutatorsPrettyString / :212 BuildMutatorsString) ----
     // QC appends ", No powerups"/":no_powerups" when g_powerups==0 and ", Powerups"/":powerups" when g_powerups>0.

@@ -1216,6 +1216,143 @@ public static class SpawnSystem
     }
 
     /// <summary>
+    /// Cached per-world parameters for <see cref="PutPlayerInServerFast"/> during headless neural training
+    /// auto-resets. Captures the exact same spawn/loadout cvars as <see cref="PutPlayerInServer"/> once per
+    /// world boot so frequent O5 respawns avoid repeated cvar scans, spawnpoint LOS searches, and cosmetic
+    /// audio/particle emissions while resetting every physics and combat field identically.
+    /// </summary>
+    public sealed class FastTrainingSpawnConfig
+    {
+        public StartLoadout Loadout = null!;
+        public Weapon[] StartWeapons = System.Array.Empty<Weapon>();
+        public string[] StartWeaponNames = System.Array.Empty<string>();
+        public int StartItemsBits;
+        public float DamageForceScale;
+        public float SpawnShieldTime;
+        public float PauseRegenSpawn;
+        public float PauseRotHealthSpawn;
+        public float PauseRotArmorSpawn;
+        public float PauseRotFuelSpawn;
+
+        public static FastTrainingSpawnConfig Capture()
+        {
+            StartLoadout l = ComputeStartItems();
+            var weps = new List<Weapon>(l.Weapons.Count);
+            var names = new List<string>(l.Weapons.Count);
+            foreach (string wn in l.Weapons)
+            {
+                names.Add(wn);
+                if (Weapons.ByName(wn) is { } w) weps.Add(w);
+            }
+            return new FastTrainingSpawnConfig
+            {
+                Loadout = l,
+                StartWeapons = weps.ToArray(),
+                StartWeaponNames = names.ToArray(),
+                StartItemsBits = (int)Cvar(CvarStartItems, 0f) | StartItemFlagBits(l),
+                DamageForceScale = Cvar("g_player_damageforcescale", 2f),
+                SpawnShieldTime = CvarOr(CvarSpawnShieldTime, DefSpawnShieldTime),
+                PauseRegenSpawn = CvarOr("g_balance_pause_health_regen_spawn", 0f),
+                PauseRotHealthSpawn = CvarOr("g_balance_pause_health_rot_spawn", 5f),
+                PauseRotArmorSpawn = CvarOr("g_balance_pause_armor_rot_spawn", 5f),
+                PauseRotFuelSpawn = CvarOr("g_balance_pause_fuel_rot_spawn", 10f),
+            };
+        }
+    }
+
+    /// <summary>
+    /// Fast parity-exact respawn for headless neural training auto-reset: resets every physics, damage,
+    /// resource, weapon, and timer field identically to <see cref="PutPlayerInServer"/> without spawnpoint
+    /// selection, cosmetic particle/sound emission, or repeated cvar dictionary scans.
+    /// </summary>
+    public static void PutPlayerInServerFast(Player p, Vector3 origin, FastTrainingSpawnConfig cfg)
+    {
+        p.MoveType = MoveType.Walk;
+        p.Solid = Solid.SlideBox;
+        p.TakeDamage = DamageMode.Aim;
+        p.Flags = EntFlags.Client;
+        p.DeadState = DeadFlag.No;
+
+        p.IsCorpse = false;
+        p.CorpseHullPending = false;
+        p.CorpseFadeStart = 0f;
+        p.TossSuspended = false;
+        p.AnimUpperAction = AnimDecide.AnimUpperAction.None;
+        p.AnimActionStart = 0f;
+        p.AntilagNeedsClear = true;
+        p.Alpha = MutatorHooks.DefaultPlayerAlpha;
+        p.BallisticsDensity = 0f;
+        p.RespawnFlags = RespawnFlag.None;
+        p.RespawnTime = 0f;
+        p.RespawnTimeMax = 0f;
+        p.RespawnCountdown = 0;
+        p.RespawnTimeStat = 0f;
+        p.DamageForceScale = cfg.DamageForceScale;
+        p.FragsStatus = Player.FragsPlayer;
+        p.SpawnPointTarg = null;
+        p.Think = null;
+        p.NextThink = 0f;
+
+        StartLoadout start = cfg.Loadout;
+        p.MaxHealth = start.Health;
+        p.SetResource(ResourceType.Health, start.Health);
+        p.SetResource(ResourceType.Armor, start.Armor);
+        p.SetResource(ResourceType.Shells, start.AmmoShells);
+        p.SetResource(ResourceType.Bullets, start.AmmoBullets);
+        p.SetResource(ResourceType.Rockets, start.AmmoRockets);
+        p.SetResource(ResourceType.Cells, start.AmmoCells);
+        p.SetResource(ResourceType.Fuel, start.AmmoFuel);
+
+        p.OwnedWeapons.Clear();
+        p.OwnedWeaponSet.Clear();
+        for (int i = 0; i < cfg.StartWeaponNames.Length; i++)
+            p.OwnedWeapons.Add(cfg.StartWeaponNames[i]);
+        for (int i = 0; i < cfg.StartWeapons.Length; i++)
+            p.OwnedWeaponSet.Add(cfg.StartWeapons[i]);
+        p.Items = cfg.StartItemsBits;
+        Inventory.SwitchToBest(p);
+
+        p.Velocity = Vector3.Zero;
+        p.AVelocity = Vector3.Zero;
+        p.PunchAngle = Vector3.Zero;
+        p.PunchVector = Vector3.Zero;
+        p.LeanAngles = Vector3.Zero;
+        p.LeanAvgVel = Vector3.Zero;
+        p.LeanDmgLoc = Vector3.Zero;
+        p.LeanDmgForce = Vector3.Zero;
+        p.WaterLevel = 0;
+        p.WaterType = (int)Contents.Empty;
+
+        p.IsDucked = false;
+        p.ViewOfs = VortexArena.Common.Physics.PlayerPhysics.StandViewOfs;
+        p.Mins = PlayerMins;
+        p.Maxs = PlayerMaxs;
+        p.Size = PlayerMaxs - PlayerMins;
+        p.Origin = origin;
+        p.OldOrigin = origin;
+
+        float now = Api.Services is not null ? Api.Clock.Time : 0f;
+        p.SpawnTime = now;
+        p.SpawnParity = !p.SpawnParity;
+        p.SpawnShieldExpire = now + cfg.SpawnShieldTime;
+        p.PauseRegenFinished = now + cfg.PauseRegenSpawn;
+        p.PauseRotHealthFinished = now + cfg.PauseRotHealthSpawn;
+        p.PauseRotArmorFinished = now + cfg.PauseRotArmorSpawn;
+        p.PauseRotFuelFinished = now + cfg.PauseRotFuelSpawn;
+        if (StatusEffectsCatalog.SpawnShield is { } shieldDef && p.SpawnShieldExpire > now)
+            StatusEffectsCatalog.Apply(p, shieldDef, p.SpawnShieldExpire - now);
+
+        p.CanPickupItems = true;
+        p.IsObserver = false;
+        p.Winning = false;
+
+        var allWeps = Registry<Weapon>.All;
+        var slot0 = new WeaponSlot(0);
+        for (int i = 0; i < allWeps.Count; i++)
+            allWeps[i].WrResetPlayer(p, slot0);
+    }
+
+    /// <summary>
     /// QC <c>readplayerstartcvars()</c> (server/world.qc:1983) — the SetWeaponArena/SetStartItems seam.
     /// Builds the start-of-life loadout globals (start_health / start_armorvalue / start_ammo_* /
     /// start_weapons / start_items), firing BOTH mutator hooks gametypes/arena mutators subscribe to:

@@ -85,7 +85,7 @@ public sealed partial class MenuStage : Node3D
     private void BuildScene()
     {
         ulong t = Time.GetTicksMsec();
-        Prepared set = Prepare();
+        Prepared set = Prepare(System.Threading.CancellationToken.None);
         _work = System.Threading.Tasks.Task.FromResult(set);
         foreach (Action step in BuildSteps(set)) step();
         _built = true;
@@ -96,42 +96,57 @@ public sealed partial class MenuStage : Node3D
     private sealed record Prepared(Godot.Collections.Array<Image> Noise, BspData? Bsp, MapLoader.PreparedLightmapPages? Light, MapLoader.PreparedWorldGeometry? World, float? Floor);
 
     /// <summary>Safe on any thread, as long as nothing else uses <see cref="_assets"/> meanwhile.</summary>
-    private Prepared Prepare()
+    private Prepared Prepare(System.Threading.CancellationToken ct)
     {
+        var emptyNoise = new Godot.Collections.Array<Image>();
+        if (ct.IsCancellationRequested) return new Prepared(emptyNoise, null, null, null, null);
         Godot.Collections.Array<Image> noise = NoiseSlices();
+        if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null, null);
         // Figures, weapons and rockets come out of the loader's caches afterwards.
         var figures = new List<StageDef.Figure> { _def.Hero };
         figures.AddRange(_def.Figures);
         foreach (StageDef.Figure f in figures)
         {
-            if (_assets.ParseSkeletalModel($"models/player/{f.Model}.iqm", f.Skin) is { } parse) Warm(AssetLoader.EffectiveMaterials(parse));
-            if (f.Weapon.Length > 0) Warm(_assets.PrepareModel($"models/weapons/{f.Weapon}.md3"));
+            if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null, null);
+            if (_assets.ParseSkeletalModel($"models/player/{f.Model}.iqm", f.Skin) is { } parse) Warm(AssetLoader.EffectiveMaterials(parse), ct);
+            if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null, null);
+            if (f.Weapon.Length > 0) Warm(_assets.PrepareModel($"models/weapons/{f.Weapon}.md3"), ct);
         }
-        if (_def.Rockets.Count > 0) Warm(_assets.PrepareModel("models/rocket.md3"));
+        if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null, null);
+        if (_def.Rockets.Count > 0) Warm(_assets.PrepareModel("models/rocket.md3"), ct);
+        if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null, null);
 
         string path = $"maps/{_def.Map}.bsp";
         BspData? bsp = _def.Map.Length == 0 ? null : _assets.ReadBsp(path);
-        if (bsp is null) return new Prepared(noise, null, null, null, null);
+        if (bsp is null || ct.IsCancellationRequested) return new Prepared(noise, bsp, null, null, null);
         AssetSystem assets = _assets.Assets;
         MapLoader.PreparedLightmapPages? light = MapLoader.PreloadExternalLightmaps(bsp, assets, path, maxDop: 2);
+        if (ct.IsCancellationRequested) return new Prepared(noise, bsp, light, null, null);
         MapLoader.PreparedWorldGeometry world = MapLoader.PrepareWorldGeometry(bsp, assets, path, null, false,
             MapLoader.ReadSubdivisionTolerance(), MapLoader.ReadCellSize(bsp), () => light, maxDop: 1, mergeBelow: MapLoader.ReadCellMergeTriangles());
         // One mesh per texture, not the match renderer's texture-array batches: the materials get swapped below.
         world.MegaBatchAttempted = true;
         // Warm world surface textures and cubemaps off-thread; Godot Material/Shader construction stays on the
         // main thread in BuildMap so worker threads never race on Godot 4.6's global MaterialStorage state.
-        if (assets.SupportsParallelTextureUploads)
-            MapLoader.WarmWorldSurfaceTexturesOffThread(bsp, assets, world);
+        if (!ct.IsCancellationRequested && assets.SupportsParallelTextureUploads)
+            MapLoader.WarmWorldSurfaceTexturesOffThread(bsp, assets, world, ct);
+        if (ct.IsCancellationRequested) return new Prepared(noise, bsp, light, world, null);
         return new Prepared(noise, bsp, light, world, FindFloor(bsp, StageDef_Origin()));
     }
 
-    private void Warm(IReadOnlyList<string> materials)
+    private void Warm(IReadOnlyList<string> materials, System.Threading.CancellationToken ct)
     {
         AssetSystem assets = _assets.Assets;
         if (!assets.SupportsParallelTextureUploads) return;
         foreach (string m in materials)
+        {
+            if (ct.IsCancellationRequested) return;
             foreach (string t in assets.EnumerateMaterialTextureNames(m))
+            {
+                if (ct.IsCancellationRequested) return;
                 assets.WarmTextureOffThread(t);
+            }
+        }
     }
 
     private void AddCamera()
@@ -200,7 +215,8 @@ public sealed partial class MenuStage : Node3D
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         if (!IsInstanceValid(this) || !IsInsideTree() || _released) return;
         ulong slowest = 0, total = 0, start = Time.GetTicksMsec();
-        System.Threading.Tasks.Task<Prepared> work = _work = System.Threading.Tasks.Task.Run(Prepare);
+        System.Threading.Tasks.Task<Prepared>? work = StartPrepare();
+        if (work is null) return;
         while (!work.IsCompleted)
         {
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);

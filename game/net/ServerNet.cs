@@ -3056,16 +3056,13 @@ public sealed class ServerNet : IDisposable
 
     /// <summary>
     /// The +use rising-edge dispatcher (QC PlayerUseKey, client.qc): the engine fires PlayerUseKey once per press
-    /// and every interested mutator/gametype hooks it. We run the vehicle board/exit hook first (matching the
-    /// shipped order), then — if no vehicle consumed the key — the active gametype's +use hook. CTF's hook
-    /// (Ctf.HandleUseKey) throws the carried flag (g_ctf_throw) or requests a pass from the nearest carrier
-    /// (g_ctf_pass_request); the roster is the live player list it scans to find a carrier to request from.
+    /// and every interested mutator/gametype hooks it. VehicleBoarding handles seated exit / vehicle boarding first;
+    /// if no vehicle consumed the key it fires <see cref="MutatorHooks.FirePlayerUseKey"/> which reaches CTF flag
+    /// passing/requesting/throwing, Keepaway/Nexball drops, and KeyHunt key drops without double-firing on exit.
     /// </summary>
     private void UseKeyEdge(Player p)
     {
         VehicleBoarding.UseKey(p);
-        if (_world.GameType is Ctf ctf)
-            ctf.HandleUseKey(p, _world.Clients.Players);
     }
 
     /// <summary>

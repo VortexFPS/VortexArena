@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Godot;
+using VortexArena.Common.Input;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
 using S = VortexArena.Game.Menu.Vortex.VxSetting;
@@ -262,6 +263,43 @@ public sealed partial class SettingsPage
         S.Toggle("Number keys go through a group", "cl_weaponimpulsemode", "Pressing a number again takes the next weapon with that number.", "0", "1"),
         S.Toggle("Stop firing when changing", "cl_unpress_attack_on_weapon_switch", "You press fire again for the new weapon, so it does not go off by surprise."),
 
+        S.Group("Weapon wheel"),
+        new() { Type = S.Kind.Do, Label = "Customize wheel layout", Help = "Opens the interactive wheel editor to assign weapons, drag-swap slices, adjust slice counts (4–12), and manage multiple layers for superweapons.",
+            Get = () =>
+            {
+                WeaponWheelConfig cfg = WeaponWheelConfig.Load(MenuState.Cvars);
+                string preset = cfg.DetectPreset() switch
+                {
+                    WeaponWheelConfig.PresetCore10 => "Core (10)",
+                    WeaponWheelConfig.PresetWide8 => "Wide (8)",
+                    _ => "Custom",
+                };
+                return $"{preset}  •  {cfg.Layers.Count} layers";
+            },
+            Open = OpenWeaponWheelEditor },
+        new() { Type = S.Kind.Choice, Label = "Wheel layout preset", Help = "Core Ring fits all 9 core weapons plus a layer switch on Layer 1. Wide Ring gives bigger 8-way slices while keeping Blaster on Layer 1. Both include extra layers for non-core and superweapons.",
+            Options = { ("Core ring (10 slices)", WeaponWheelConfig.PresetCore10), ("Wide ring (8 slices)", WeaponWheelConfig.PresetWide8) },
+            Get = () => WeaponWheelConfig.Load(MenuState.Cvars).DetectPreset(),
+            Set = v =>
+            {
+                VxServers.Save(WeaponWheelCvars.Preset, v);
+                VxServers.Save(WeaponWheelCvars.Layout, "");
+            } },
+        S.Choice("How the wheel opens", WeaponWheelCvars.Mode, "Hold keeps it open while you hold Q and selects on release. Toggle stays open until you click. Smart lets a quick tap toggle and a hold-and-flick select on release.",
+            ("Hold key", "0"), ("Press to toggle", "1"), ("Smart (tap or hold)", "2")),
+        S.Choice("Show on each slice", WeaponWheelCvars.Display, "Choose whether each slice shows only the weapon icon, its name, or both plus live ammo.",
+            ("Icon only", "0"), ("Icon and name", "1"), ("Name only", "2"), ("Icon, name and ammo", "3")),
+        S.Choice("Unowned weapons", WeaponWheelCvars.Unowned, "Fixed positions never shift. Hide leaves unowned slices blank; Dim shows a faint ghost.",
+            ("Hide (empty slice)", "0"), ("Dimmed", "1"), ("Full brightness", "2")),
+        S.Toggle("Ammo rim on slices", WeaponWheelCvars.AmmoBar, "Draws a colored ammo gauge arc along the outer edge of owned weapons."),
+        S.Choice("Wheel sound", WeaponWheelCvars.Sound, "Subtle audio cues when switching layers, selecting a weapon, or hovering slices.",
+            ("Off", "0"), ("Layer and select", "1"), ("Hover, layer and select", "2")),
+        S.Toggle("Remember last layer", WeaponWheelCvars.RememberLayer, "On reopens on whichever layer you used last; off always starts on Layer 1."),
+        S.Slide("Wheel size", WeaponWheelCvars.Scale, 0.7f, 1.5f, 0.05f, "How large the radial wheel appears on screen.", Share),
+        S.Slide("How solid", WeaponWheelCvars.Alpha, 0.4f, 1f, 0.05f, "Lower lets you see more of the arena behind the wheel.", Share),
+        S.Slide("Mouse speed on wheel", WeaponWheelCvars.Sensitivity, 0.4f, 2.5f, 0.1f, "How far mouse movement pushes the wheel pointer.", Times),
+        S.Slide("Center cancel zone", WeaponWheelCvars.Deadzone, 0.12f, 0.45f, 0.02f, "Releasing inside the center ring cancels without switching weapons.", Share),
+
         S.Group("In your hands"),
         S.Toggle("Show the weapon", "r_drawviewmodel", "Off leaves the view clear."),
         S.Choice("Held", "cl_gunalign", "Which hand the weapon is in.", ("On the left", "4"), ("In the middle", "1"), ("On the right", "3")).If("r_drawviewmodel").From("Next match"),
@@ -458,8 +496,29 @@ public sealed partial class SettingsPage
 
     private List<S> Keys()
     {
+        var presetOptions = new List<(string Label, string Value)>
+        {
+            ("Vortex Default", KeybindPresets.DefaultId),
+            ("Classic Xonotic", KeybindPresets.ClassicId),
+        };
+        foreach (KeybindProfiles.SavedProfile profile in MenuState.ListKeybindProfiles())
+            presetOptions.Add((profile.DisplayName, KeybindProfiles.ProfileOptionId(profile.Slug)));
+
         var l = new List<S>
         {
+            S.Group("Presets"),
+            new() { Type = S.Kind.Choice, Label = "Keybind preset", Help = "Switch between Vortex Default (Q radial wheel, E last weapon or offhand hook, Ctrl crouch, X best weapon), Classic Xonotic, or any of your saved personal keybind profiles.",
+                Options = presetOptions,
+                Get = () => MenuState.CurrentKeybindPreset(),
+                Set = v => { MenuState.ApplyKeybindPreset(v); MenuState.SaveUserConfig(); } },
+            new() { Type = S.Kind.Do, Label = "Saved keybind profiles", Help = "Save your current key bindings under a custom name, switch between personal profiles, or delete old ones. Saved under ~/XonData/keybinds/.",
+                Get = () =>
+                {
+                    int n = MenuState.ListKeybindProfiles().Count;
+                    return n == 0 ? "None saved" : n == 1 ? "1 saved" : $"{n} saved";
+                },
+                Open = OpenKeybindProfiles },
+            new() { Type = S.Kind.Do, Label = "Customize weapon wheel", Help = "Configure the radial weapon wheel slices, layers, and layout presets.", Open = OpenWeaponWheelEditor },
             S.Button("Put every key back", "All of the keys below return to how they came.", () =>
                 Host.Ask("Reset all key bindings?", "Every key binding returns to its default.",
                     ("Reset keys", () => { MenuState.ReloadDefaultBinds(); MenuState.SaveUserConfig(); MenuCommand.Run("-zoom; set _hud_showbinds_reload 1"); Changed(); }),

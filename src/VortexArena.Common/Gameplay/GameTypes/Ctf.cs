@@ -108,33 +108,48 @@ public sealed class Ctf : GameType
     private const int    SuperContentsWater = 0x00000010;
 
     // ----- passing / throwing cvars (g_ctf_pass / g_ctf_throw; gametypes-server.cfg defaults) -----
-    private const string CvarPass            = "g_ctf_pass";                    // 1 — allow passing to teammates
-    private const string CvarPassRequest     = "g_ctf_pass_request";            // 1 — allow +use to request a pass
-    private const string CvarPassRadius      = "g_ctf_pass_radius";             // 500 — max pass distance
-    private const string CvarPassVelocity    = "g_ctf_pass_velocity";           // 750 — pass flight speed
-    private const string CvarPassTimelimit   = "g_ctf_pass_timelimit";          // 2 — give-up time for an in-flight pass
-    private const string CvarPassWait        = "g_ctf_pass_wait";               // 2 — antispam between passes/throws
-    private const string CvarThrow           = "g_ctf_throw";                   // 1 — allow throwing the flag
-    private const string CvarThrowVelFwd     = "g_ctf_throw_velocity_forward";  // 500
-    private const string CvarThrowVelUp      = "g_ctf_throw_velocity_up";       // 200
-    private const string CvarThrowStrengthMul= "g_ctf_throw_strengthmultiplier";// 2 — multiply forward when Strength
-    private const string CvarThrowAngleMin   = "g_ctf_throw_angle_min";         // -90
-    private const string CvarThrowAngleMax   = "g_ctf_throw_angle_max";         // 90
-    private const string CvarThrowPunishCount= "g_ctf_throw_punish_count";      // 3 — throws before the punish cooldown
-    private const string CvarThrowPunishDelay= "g_ctf_throw_punish_delay";      // 30 — cooldown once punished
-    private const string CvarThrowPunishTime = "g_ctf_throw_punish_time";       // 10 — window the throw count resets after
-    private const float  DefaultPassRadius     = 500f;
-    private const float  DefaultPassVelocity   = 750f;
-    private const float  DefaultPassTimelimit  = 2f;
-    private const float  DefaultPassWait       = 2f;
-    private const float  DefaultThrowVelFwd    = 500f;
-    private const float  DefaultThrowVelUp     = 200f;
+    private const string CvarPass               = "g_ctf_pass";                    // 1 — allow passing to teammates
+    private const string CvarPassRequest        = "g_ctf_pass_request";            // 1 — allow +use to request a pass
+    private const string CvarPassRadius         = "g_ctf_pass_radius";             // 500 — max pass distance
+    private const string CvarPassVelocity       = "g_ctf_pass_velocity";           // 750 — pass flight speed
+    private const string CvarPassTimelimit      = "g_ctf_pass_timelimit";          // 2 — give-up time for an in-flight pass
+    private const string CvarPassWait           = "g_ctf_pass_wait";               // 2 — antispam between passes/throws
+    private const string CvarPassArc            = "g_ctf_pass_arc";                // 20 — arc curvature parameter
+    private const string CvarPassArcMax         = "g_ctf_pass_arc_max";            // 200 — max arc apex height (qu)
+    private const string CvarPassTurnrate       = "g_ctf_pass_turnrate";           // 50 — homing turn rate
+    private const string CvarPassDirectionalMin = "g_ctf_pass_directional_min";    // 50 — close-range aim spread (qu)
+    private const string CvarPassDirectionalMax = "g_ctf_pass_directional_max";    // 200 — max-range aim spread (qu)
+    private const string CvarThrow              = "g_ctf_throw";                   // 1 — allow throwing the flag
+    private const string CvarThrowVelFwd        = "g_ctf_throw_velocity_forward";  // 500
+    private const string CvarThrowVelUp         = "g_ctf_throw_velocity_up";       // 200
+    private const string CvarThrowStrengthMul   = "g_ctf_throw_strengthmultiplier";// 2 — multiply forward when Strength
+    private const string CvarThrowAngleMin      = "g_ctf_throw_angle_min";         // -90
+    private const string CvarThrowAngleMax      = "g_ctf_throw_angle_max";         // 90
+    private const string CvarThrowPunishCount   = "g_ctf_throw_punish_count";      // 3 — throws before the punish cooldown
+    private const string CvarThrowPunishDelay   = "g_ctf_throw_punish_delay";      // 30 — cooldown once punished
+    private const string CvarThrowPunishTime    = "g_ctf_throw_punish_time";       // 10 — window the throw count resets after
+    private const float  DefaultPassRadius      = 500f;
+    private const float  DefaultPassVelocity    = 750f;
+    private const float  DefaultPassTimelimit   = 2f;
+    private const float  DefaultPassWait        = 2f;
+    private const float  DefaultPassArc         = 20f;
+    private const float  DefaultPassArcMax      = 200f;
+    private const float  DefaultPassTurnrate    = 50f;
+    private const float  DefaultPassDirMin      = 50f;
+    private const float  DefaultPassDirMax      = 200f;
+    private const float  FlagPassArcOffsetZ     = -10f; // QC FLAG_PASS_ARC_OFFSET_Z
+    private const float  PassCatchRadius        = 56f;  // catch threshold for an in-flight pass reaching its receiver
+    private const float  DefaultThrowVelFwd     = 500f;
+    private const float  DefaultThrowVelUp      = 200f;
     private const float  DefaultThrowStrengthMul = 2f;
-    private const float  DefaultThrowAngleMin  = -90f;
-    private const float  DefaultThrowAngleMax  = 90f;
+    private const float  DefaultThrowAngleMin   = -90f;
+    private const float  DefaultThrowAngleMax   = 90f;
     private const int    DefaultThrowPunishCount = 3;
     private const float  DefaultThrowPunishDelay = 30f;
     private const float  DefaultThrowPunishTime  = 10f;
+
+    /// <summary>Live player roster provider wired by the host (<c>GameWorld</c>), used by the <c>+use</c> hook and pass notifications.</summary>
+    public Func<IReadOnlyList<Player>>? RosterProvider { get; set; }
 
     /// <summary>QC autocvar_g_ctf_pass — passing the flag to a teammate is enabled.</summary>
     public bool PassEnabled => Cvar(CvarPass, 1f) != 0f;
@@ -247,6 +262,7 @@ public sealed class Ctf : GameType
     /// gated by autocvar_g_ctf_portalteleport). Null when CTF is not active.</summary>
     private System.Action<Entity>? _portalTeleportHandler;
     private HookHandler<MutatorHooks.PlayerUseKeyArgs>? _dropSpecialItemsHandler;
+    private HookHandler<MutatorHooks.PlayerUseKeyArgs>? _playerUseKeyHandler;
 
     // ----- flagcarrier damage/force factors + auto-helpme (g_ctf_flagcarrier_*; gametypes-server.cfg, all 1) -----
     private const string CvarFcSelfDamage = "g_ctf_flagcarrier_selfdamagefactor"; // 1
@@ -411,6 +427,8 @@ public sealed class Ctf : GameType
         WarpzoneManager.OnPortalTeleport += _portalTeleportHandler;
         _dropSpecialItemsHandler = OnDropSpecialItems;
         MutatorHooks.DropSpecialItems.Add(_dropSpecialItemsHandler);
+        _playerUseKeyHandler = OnPlayerUseKey;
+        MutatorHooks.PlayerUseKey.Add(_playerUseKeyHandler);
     }
 
     /// <summary>
@@ -485,6 +503,11 @@ public sealed class Ctf : GameType
         {
             MutatorHooks.DropSpecialItems.Remove(_dropSpecialItemsHandler);
             _dropSpecialItemsHandler = null;
+        }
+        if (_playerUseKeyHandler is not null)
+        {
+            MutatorHooks.PlayerUseKey.Remove(_playerUseKeyHandler);
+            _playerUseKeyHandler = null;
         }
         if (_portalTeleportHandler is not null)
         {
@@ -1032,10 +1055,15 @@ public sealed class Ctf : GameType
         if (now < player.GtThrowAntispam)
             return false;
         // QC throw-punish ramp (sv_ctf.qc:2488): -1 means benched; otherwise count throws within the window.
+        float punishDelay = Cvar(CvarThrowPunishDelay, DefaultThrowPunishDelay);
         if (player.GtThrowCount == -1)
         {
-            if (now <= player.GtThrowPrevTime + Cvar(CvarThrowPunishDelay, DefaultThrowPunishDelay))
+            if (now <= player.GtThrowPrevTime + punishDelay)
+            {
+                float remain = MathF.Max(1f, MathF.Round((player.GtThrowPrevTime + punishDelay) - now));
+                NotificationSystem.Center(player, "CTF_FLAG_THROW_PUNISH", remain);
                 return false; // still benched
+            }
             player.GtThrowPrevTime = now;
             player.GtThrowCount = 1;
         }
@@ -1102,6 +1130,7 @@ public sealed class Ctf : GameType
         carried.PassSender = passer;
         carried.PassTarget = receiver;
         carried.DropTime = now;                  // QC ctf_droptime — the give-up timer baseline
+        carried.PassLastTickTime = now;
 
         if (carried.Entity is Entity fe)
         {
@@ -1109,7 +1138,7 @@ public sealed class Ctf : GameType
             fe.TakeDamage = DamageMode.No;       // QC: a passing flag can't be shot down
             fe.MoveType = MoveType.Fly;          // QC MOVETYPE_FLY
             fe.GtCapturer = passer;              // remember the sender (credited on retrieve)
-            fe.Velocity = CalculatePassVelocity(fe.Origin, receiver.Origin, carried.PassDistance, fe.Velocity, turnrate: false);
+            fe.Velocity = CalculatePassVelocity(fe.Origin, PlayerCenterOrView(receiver), carried.PassDistance, Vector3.Zero, turnrate: false);
         }
         passer.GtThrowAntispam = now + PassWait;
         return true;
@@ -1155,11 +1184,13 @@ public sealed class Ctf : GameType
     /// </summary>
     public void RetrieveFlag(FlagState flag, Player receiver)
     {
+        Player? sender = flag.PassSender;
         flag.Status = FlagStatus.Carried;
         flag.Carrier = receiver;
         flag.PassTarget = null;
         flag.PassSender = null;
         flag.PassDistance = 0f;
+        flag.PassLastTickTime = 0f;
         if (flag.Entity is Entity fe)
         {
             GametypeEntities.AttachToCarrier(fe, receiver, FlagCarryOffset);
@@ -1173,22 +1204,81 @@ public sealed class Ctf : GameType
         // "pass received" cue on the receiver as the in-flight pass completes.
         if (Api.Services is not null)
             SoundSystem.PlayOn(receiver, Sounds.ByName("CTF_PASS"));
+
+        // QC ctf_Handle_Retrieve (sv_ctf.qc:459-473): notify sender, receiver, and same-team teammates, then
+        // apply pass_wait antispam to both sender and receiver so they can't immediately ping-pong.
+        if (sender is not null)
+        {
+            string suffix = TeamSuffix(flag.HomeTeam);
+            NotificationSystem.Center(sender, $"CTF_PASS_SENT_{suffix}", receiver.NetName);
+            NotificationSystem.Center(receiver, $"CTF_PASS_RECEIVED_{suffix}", sender.NetName);
+
+            IReadOnlyList<Player>? roster = RosterProvider?.Invoke() ?? _lastRoster;
+            if (roster is not null)
+            {
+                for (int i = 0; i < roster.Count; i++)
+                {
+                    Player it = roster[i];
+                    if (ReferenceEquals(it, sender) || ReferenceEquals(it, receiver) || it.IsObserver)
+                        continue;
+                    if ((int)it.Team == (int)sender.Team)
+                        NotificationSystem.Center(it, $"CTF_PASS_OTHER_{suffix}", sender.NetName, receiver.NetName);
+                }
+            }
+
+            float antispam = Now + PassWait;
+            sender.GtThrowAntispam = antispam;
+            receiver.GtThrowAntispam = antispam;
+        }
     }
 
     /// <summary>
-    /// QC ctf_CalculatePassVelocity (sv_ctf.qc:202): the velocity for an in-flight passed flag — a straight
-    /// shot toward the target at g_ctf_pass_velocity, optionally blended with the current direction by
-    /// g_ctf_pass_turnrate while in flight (<paramref name="turnrate"/>). The arc-height trace fallback is a
-    /// presentation refinement (it only nudges the aim point when line-of-sight is blocked); headlessly we aim
-    /// straight at the target, which is the faithful flight outcome.
+    /// QC ctf_CalculatePassVelocity (sv_ctf.qc:202): compute the curved-arc homing velocity for an in-flight passed
+    /// flag toward <paramref name="to"/>, computing an upward arc height from <c>g_ctf_pass_arc</c> /
+    /// <c>g_ctf_pass_arc_max</c> with line-of-sight clearance checks, then steering at <c>g_ctf_pass_turnrate</c>
+    /// when <paramref name="turnrate"/> is true.
     /// </summary>
     public Vector3 CalculatePassVelocity(Vector3 from, Vector3 to, float passDistance, Vector3 currentVelocity, bool turnrate)
     {
-        _ = passDistance; // (QC uses it only for the arc-height trace fallback, deferred — see XML doc)
-        Vector3 desired = QNormalize(to - from);
-        if (turnrate)
+        float currentDist = new Vector2(to.X - from.X, to.Y - from.Y).Length();
+        float arc = Cvar(CvarPassArc, DefaultPassArc);
+        float arcMax = Cvar(CvarPassArcMax, DefaultPassArcMax);
+        float initialHeight = passDistance > 0f && arc > 0f
+            ? MathF.Min(arcMax, passDistance * MathF.Tanh(arc))
+            : 0f;
+        float currentHeight = passDistance > 0f
+            ? initialHeight * MathF.Min(1f, currentDist / passDistance)
+            : 0f;
+
+        Vector3 targPos = to;
+        if (currentHeight > 0.001f)
         {
-            float tr = Cvar("g_ctf_pass_turnrate", 50f);
+            Vector3 arcPos = to + new Vector3(0f, 0f, currentHeight);
+            if (Api.Services is not null)
+            {
+                TraceResult tr = Api.Trace.Trace(from, Vector3.Zero, Vector3.Zero, arcPos, MoveFilter.NoMonsters, null);
+                if (tr.Fraction < 1f)
+                {
+                    TraceResult tr2 = Api.Trace.Trace(to, Vector3.Zero, Vector3.Zero, arcPos, MoveFilter.NoMonsters, null);
+                    Vector3 altPos = tr2.EndPos + new Vector3(0f, 0f, FlagPassArcOffsetZ);
+                    TraceResult tr3 = Api.Trace.Trace(from, Vector3.Zero, Vector3.Zero, altPos, MoveFilter.NoMonsters, null);
+                    targPos = tr3.Fraction < 1f ? to : altPos;
+                }
+                else
+                {
+                    targPos = arcPos;
+                }
+            }
+            else
+            {
+                targPos = arcPos;
+            }
+        }
+
+        Vector3 desired = QNormalize(targPos - from);
+        if (turnrate && currentVelocity.LengthSquared() > 0.0001f)
+        {
+            float tr = Cvar(CvarPassTurnrate, DefaultPassTurnrate);
             Vector3 blended = QNormalize(QNormalize(currentVelocity) + desired * tr);
             return blended * PassVelocity;
         }
@@ -1196,15 +1286,38 @@ public sealed class Ctf : GameType
     }
 
     /// <summary>
-    /// QC the FLAG_PASSING case of ctf_FlagThink (sv_ctf.qc:1102), evaluated headlessly: each tick, give up the
-    /// pass (become a dropped flag) if the target is gone/dead/now-carrying, out of g_ctf_pass_radius, or past
-    /// the g_ctf_pass_timelimit (QC the give-up branch → ctf_Handle_Drop DROP_PASS); otherwise the pass is still
-    /// viable and the receiver collects it (QC ctf_FlagTouch FLAG_PASSING → ctf_Handle_Retrieve).
-    ///
-    /// NOTE (deferral, per spec): without a physics toss/fly integrator the flag entity doesn't actually travel,
-    /// so a viable pass completes as an instant transfer to the receiver here (the faithful OUTCOME) rather than
-    /// faking multi-tick projectile flight. The flight velocity is still computed (so the entity carries the
-    /// right initial velocity for any host that does integrate), and the give-up conditions are honored exactly.
+    /// QC <c>ctf_CheckPassDirection</c> (sv_ctf.qc:233): verify that a candidate teammate lies within the passer's
+    /// forward aim cone (<c>g_ctf_pass_directional_min</c>.. <c>g_ctf_pass_directional_max</c> interpolated over
+    /// <c>g_ctf_pass_radius</c>). Returns true immediately when both directional cvars are 0.
+    /// </summary>
+    public bool CheckPassDirection(Vector3 headCenter, Vector3 passerCenter, Vector3 passerAngles, Vector3 nearestToPasser)
+    {
+        float dirMin = Cvar(CvarPassDirectionalMin, DefaultPassDirMin);
+        float dirMax = Cvar(CvarPassDirectionalMax, DefaultPassDirMax);
+        if (dirMax == 0f && dirMin == 0f)
+            return true;
+
+        QMath.AngleVectors(passerAngles, out Vector3 forward, out _, out _);
+        Vector3 delta = headCenter - passerCenter;
+        float h = delta.Length();
+        Vector3 dirToHead = h > 0f ? delta / h : Vector3.Zero;
+        float a = h * Vector3.Dot(dirToHead, forward);
+
+        Vector3 nearestOnLine = passerCenter + a * forward;
+        float distanceFromLine = (nearestToPasser - nearestOnLine).Length();
+
+        float radius = PassRadius;
+        float frac = radius > 0f ? MathF.Min(1f, (passerCenter - nearestOnLine).Length() / radius) : 1f;
+        float spreadLimit = dirMin * (1f - frac) + dirMax * frac;
+        float coneDeg = (dirToHead - forward).Length() * (180f / MathF.PI);
+
+        return spreadLimit > 0f && distanceFromLine <= spreadLimit && coneDeg <= 90f;
+    }
+
+    /// <summary>
+    /// QC the FLAG_PASSING case of ctf_FlagThink (sv_ctf.qc:1102): advance the in-flight passed flag along its
+    /// homing arc velocity, give up (drop) if the target is lost/dead/already carrying/out of radius/blocked by
+    /// geometry/timed out, and retrieve the flag as soon as it enters catch range of the receiver.
     /// </summary>
     private void DrivePass(FlagState flag, float now)
     {
@@ -1213,40 +1326,124 @@ public sealed class Ctf : GameType
         Player? target = flag.PassTarget;
         Entity? fe = flag.Entity;
         Vector3 flagPos = fe?.Origin ?? flag.DropOrigin;
-        float dist = target is not null ? (flagPos - target.Origin).Length() : float.MaxValue;
+        Vector3 targPos = target is not null ? PlayerCenterOrView(target) : Vector3.Zero;
+        float dist = target is not null ? (flagPos - targPos).Length() : float.MaxValue;
 
-        // QC give-up conditions: no/dead/already-carrying target, out of radius, or past the time limit.
+        bool losBlocked = false;
+        if (target is not null && Api.Services is not null && dist > PassCatchRadius)
+        {
+            TraceResult los = Api.Trace.Trace(flagPos, Vector3.Zero, Vector3.Zero, targPos, MoveFilter.NoMonsters, fe);
+            losBlocked = los.Fraction < 1f && !ReferenceEquals(los.Ent, target);
+        }
+
+        // QC give-up conditions: no/dead/observer/already-carrying target, out of radius, blocked LOS, or timed out.
         bool giveUp = target is null
             || target.IsDead
+            || target.IsObserver
             || CarriedBy(target) is not null
             || dist > PassRadius
+            || losBlocked
             || now > flag.DropTime + PassTimelimit;
 
         if (giveUp)
         {
-            // QC: ctf_Handle_Drop(this, NULL, DROP_PASS) — the pass failed; the flag becomes a normal dropped flag.
-            flag.Status = FlagStatus.Dropped;
-            flag.Carrier = null;
-            flag.DropTime = now;
-            flag.DropOrigin = flagPos;
-            flag.Dropper = flag.PassSender;
-            flag.PassTarget = null;
-            flag.PassSender = null;
-            flag.PassDistance = 0f;
-            if (fe is not null)
-            {
-                fe.GtStatus = (int)FlagStatus.Dropped;
-                fe.MoveType = MoveType.Toss;
-                ArmDroppedFlag(fe, flag);
-                fe.GtDropTime = now;
-                fe.Velocity = Vector3.Zero;
-            }
+            DropFailedPass(flag, fe, flagPos, now);
             return;
         }
 
-        // Still viable → the receiver collects the pass (QC ctf_Handle_Retrieve). Degraded to an instant transfer
-        // (see the NOTE) since the entity doesn't physically travel headlessly.
-        RetrieveFlag(flag, target!);
+        // Within catch range right now → retrieve immediately.
+        if (dist <= PassCatchRadius)
+        {
+            RetrieveFlag(flag, target!);
+            return;
+        }
+
+        // Advance physical flight along the curved homing trajectory.
+        float dt = MathF.Max(0f, now - flag.PassLastTickTime);
+        flag.PassLastTickTime = now;
+        if (dt <= 0f)
+            return;
+
+        Vector3 curVel = fe?.Velocity ?? Vector3.Zero;
+        Vector3 newVel = CalculatePassVelocity(flagPos, targPos, flag.PassDistance, curVel, turnrate: true);
+        Vector3 nextPos = flagPos + newVel * dt;
+
+        // Swept catch check so high pass velocity never tunnels past the receiver between ticks.
+        if (SegmentPointDistance(flagPos, nextPos, targPos) <= PassCatchRadius)
+        {
+            RetrieveFlag(flag, target!);
+            return;
+        }
+
+        // World obstacle check along this flight step: hitting a wall turns the failed pass into a dropped flag.
+        if (Api.Services is not null)
+        {
+            TraceResult stepTrace = Api.Trace.Trace(flagPos, Vector3.Zero, Vector3.Zero, nextPos, MoveFilter.NoMonsters, fe);
+            if (stepTrace.Fraction < 1f && !ReferenceEquals(stepTrace.Ent, target))
+            {
+                DropFailedPass(flag, fe, stepTrace.EndPos, now);
+                return;
+            }
+        }
+
+        if (fe is not null)
+        {
+            fe.Velocity = newVel;
+            GametypeEntities.SetOrigin(fe, nextPos);
+        }
+        flag.DropOrigin = nextPos;
+    }
+
+    private void DropFailedPass(FlagState flag, Entity? fe, Vector3 dropPos, float now)
+    {
+        // QC: ctf_Handle_Drop(this, NULL, DROP_PASS) — the pass failed; the flag becomes a normal dropped flag.
+        flag.Status = FlagStatus.Dropped;
+        flag.Carrier = null;
+        flag.DropTime = now;
+        flag.DropOrigin = dropPos;
+        flag.Dropper = flag.PassSender;
+        flag.PassTarget = null;
+        flag.PassSender = null;
+        flag.PassDistance = 0f;
+        flag.PassLastTickTime = 0f;
+        if (fe is not null)
+        {
+            GametypeEntities.SetOrigin(fe, dropPos);
+            fe.GtStatus = (int)FlagStatus.Dropped;
+            fe.MoveType = MoveType.Toss;
+            ArmDroppedFlag(fe, flag);
+            fe.GtDropTime = now;
+            fe.Velocity = Vector3.Zero;
+        }
+    }
+
+    private static float SegmentPointDistance(Vector3 a, Vector3 b, Vector3 p)
+    {
+        Vector3 ab = b - a;
+        float lenSq = ab.LengthSquared();
+        if (lenSq <= 0.000001f)
+            return (p - a).Length();
+        float t = System.Math.Clamp(Vector3.Dot(p - a, ab) / lenSq, 0f, 1f);
+        return (p - (a + ab * t)).Length();
+    }
+
+    private static Vector3 PlayerCenterOrView(Player p)
+    {
+        if (p.ViewOfs.LengthSquared() > 0.0001f)
+            return p.Origin + p.ViewOfs;
+        if ((p.Maxs - p.Mins).LengthSquared() > 0.0001f)
+            return p.Origin + (p.Mins + p.Maxs) * 0.5f;
+        return p.Origin;
+    }
+
+    private static Vector3 NearestPointOnPlayerBox(Player target, Vector3 from)
+    {
+        Vector3 min = target.Origin + target.Mins;
+        Vector3 max = target.Origin + target.Maxs;
+        return new Vector3(
+            System.Math.Clamp(from.X, min.X, max.X),
+            System.Math.Clamp(from.Y, min.Y, max.Y),
+            System.Math.Clamp(from.Z, min.Z, max.Z));
     }
 
     /// <summary>
@@ -1262,6 +1459,10 @@ public sealed class Ctf : GameType
         flag.DropOrigin = carrier.Origin;
         flag.DropTime = now;
         flag.Dropper = carrier;
+        flag.PassTarget = null;
+        flag.PassSender = null;
+        flag.PassDistance = 0f;
+        flag.PassLastTickTime = 0f;
         // QC: the live carrier waypoint dies as the flag leaves the carrier (throw → dropped, pass → in-flight; a
         // PASSING flag has no carrier marker — the receiver gets a fresh one on RetrieveFlag).
         KillCarrierWaypoint(flag);
@@ -1876,6 +2077,11 @@ public sealed class Ctf : GameType
                         && (!ReferenceEquals(flag.Dropper, toucher) || GametypeEntities.Now > flag.DropTime + FlagCollectDelay))
                         Pickup(toucher, flag);
                     break;
+
+                case FlagStatus.Passing:
+                    if (ReferenceEquals(toucher, flag.PassTarget) && carried is null)
+                        RetrieveFlag(flag, toucher);
+                    break;
             }
             return;
         }
@@ -2300,6 +2506,14 @@ public sealed class Ctf : GameType
         return false;
     }
 
+    private bool OnPlayerUseKey(ref MutatorHooks.PlayerUseKeyArgs args)
+    {
+        if (args.Player is not Player player)
+            return false;
+        IReadOnlyList<Player> roster = RosterProvider?.Invoke() ?? _lastRoster ?? Array.Empty<Player>();
+        return HandleUseKey(player, roster);
+    }
+
     /// <summary>
     /// QC MUTATOR_HOOKFUNCTION(ctf, GiveFragsForKill) (sv_ctf.qc): when g_ctf_ignore_frags is set, a regular
     /// CTF kill awards no frag score (FragScore = 0); at the default (0) the +1 frag is left intact. Always
@@ -2397,20 +2611,82 @@ public sealed class Ctf : GameType
     }
 
     /// <summary>
-    /// QC MUTATOR_HOOKFUNCTION(ctf, PlayerUseKey) (sv_ctf.qc:2452): the +use key in a carrier's hands throws the
-    /// flag (g_ctf_throw); in an empty-handed teammate's hands it requests a pass from the nearest carrier
-    /// (g_ctf_pass_request). <paramref name="roster"/> is the live player list (needed to find a carrier to
-    /// request from). Returns true if the key was consumed (a throw or pass-request fired).
+    /// QC MUTATOR_HOOKFUNCTION(ctf, PlayerUseKey) (sv_ctf.qc:2428): full directional pass/request/throw on <c>+use</c>.
+    /// <list type="bullet">
+    ///   <item>Carrier aiming at an empty-handed teammate within <c>g_ctf_pass_radius</c> passes the flag to the closest aimed teammate.</item>
+    ///   <item>Empty-handed player aiming at a teammate carrier requests a pass: bot carriers auto-pass immediately; human carriers receive <c>CTF_PASS_REQUESTED</c> while the requester gets <c>CTF_PASS_REQUESTING</c>.</item>
+    ///   <item>Carrier with no aimed teammate falls back to throwing the flag forward (<c>g_ctf_throw</c>) with throw-punish notifications.</item>
+    /// </list>
     /// </summary>
     public bool HandleUseKey(Player player, IReadOnlyList<Player> roster)
     {
-        if (MatchEnded || player.IsDead)
+        if (MatchEnded || player.IsDead || player.IsObserver)
             return false;
-        // Carrier → throw (QC: carrier presses +use → ctf_Handle_Throw DROP_THROW).
-        if (CarriedBy(player) is not null)
+        float now = Now;
+        if (now < player.GtThrowAntispam)
+            return false;
+        if (player.Vehicle is not null && Cvar("g_ctf_allow_vehicle_touch", 0f) == 0f)
+            return false;
+
+        FlagState? carried = CarriedBy(player);
+
+        if (PassEnabled)
+        {
+            Vector3 passerCenter = PlayerCenterOrView(player);
+            float radius = PassRadius;
+            Player? closestTarget = null;
+            float closestDistSq = float.MaxValue;
+
+            for (int i = 0; i < roster.Count; i++)
+            {
+                Player head = roster[i];
+                if (ReferenceEquals(head, player) || head.IsDead || head.IsObserver || head.Vehicle is not null)
+                    continue;
+                if ((int)head.Team != (int)player.Team)
+                    continue;
+
+                Vector3 nearest = NearestPointOnPlayerBox(head, player.Origin);
+                if ((nearest - player.Origin).Length() > radius)
+                    continue;
+
+                Vector3 headCenter = PlayerCenterOrView(head);
+                if (!CheckPassDirection(headCenter, passerCenter, player.Angles, nearest))
+                    continue;
+
+                if (PassRequestEnabled && carried is null && CarriedBy(head) is not null)
+                {
+                    if (head.IsBot)
+                    {
+                        NotificationSystem.Center(player, "CTF_PASS_REQUESTING", head.NetName);
+                        PassFlag(head, player);
+                    }
+                    else
+                    {
+                        NotificationSystem.Center(head, "CTF_PASS_REQUESTED", player.NetName);
+                        NotificationSystem.Center(player, "CTF_PASS_REQUESTING", head.NetName);
+                    }
+                    player.GtThrowAntispam = now + PassWait;
+                    return true;
+                }
+                else if (carried is not null && CarriedBy(head) is null)
+                {
+                    float distSq = (passerCenter - headCenter).LengthSquared();
+                    if (distSq < closestDistSq)
+                    {
+                        closestDistSq = distSq;
+                        closestTarget = head;
+                    }
+                }
+            }
+
+            if (closestTarget is not null)
+                return PassFlag(player, closestTarget);
+        }
+
+        if (ThrowEnabled && carried is not null)
             return ThrowFlag(player);
-        // Empty-handed teammate → ask the nearest in-radius carrier to pass (QC g_ctf_pass_request).
-        return RequestPass(player, roster);
+
+        return false;
     }
 
     // ============================================================================================
@@ -2618,6 +2894,9 @@ public sealed class FlagState
     /// <summary>QC flag.pass_distance: the planar distance from the passer to the target when the pass began.</summary>
     public float PassDistance;
 
+    /// <summary>Sim time of the previous in-flight pass integration tick.</summary>
+    public float PassLastTickTime;
+
     /// <summary>
     /// QC <c>wps_flagcarrier</c> (sv_ctf.qc ctf_FlagcarrierWaypoints): the LIVE carrier waypoint sprite that rides
     /// the current carrier — owned by the <see cref="Waypoints.WaypointSprites"/> registry (not the per-tick
@@ -2642,6 +2921,7 @@ public sealed class FlagState
         PassTarget = null;
         PassSender = null;
         PassDistance = 0f;
+        PassLastTickTime = 0f;
         // The live carrier sprite is killed by the call site (Capture/Return/Drop/etc.) before/around ResetToBase;
         // null the back-link here too so a reset flag never holds a stale sprite reference (defensive).
         CarrierWaypoint = null;

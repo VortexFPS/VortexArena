@@ -177,6 +177,7 @@ public sealed class ViewEntityRenderer
                         h.Holder.Reparent(marker!, keepGlobalTransform: false);
                         SeatInHand(h);
                     }
+                    h.Holder.Visible = true; // a body returned to the pool hides what it was carrying
                     h.AttachedTo = marker;
                     h.RestOffset = Vector3.Zero;
                     h.HasLastModelPos = false;

@@ -1050,6 +1050,8 @@ public sealed class AssetSystem
             SetSkinParam(PlayerSkinShader.GlowUniform, glow);
             SetSkinParam(HasGlowUniform, true);
         }
+        if (ForgeSkinShader.Owns(baseName))
+            ForgeSkinShader.Bind(baseName, _vfs, LoadTexture(baseName + "_orm"), SetSkinParam);
         _skinMaterialParams.AddOrUpdate(mat, paramList.ToArray());
 
         // Shirt/pants/colormod/glowmod are per-entity *instance* uniforms (see PlayerSkinShader): the masks
@@ -2291,6 +2293,9 @@ public sealed class AssetSystem
             }
         }
 
+        if (ForgeSkinShader.Owns(baseNameNoExt) && !VortexArena.Common.Diagnostics.Prof.IsMainThread)
+            ForgeSkinShader.Prepare(_vfs);
+
         Image? img = LoadImageFromVpath(vpath, allowPremip: true);
         if (img is null)
             return;
@@ -2395,6 +2400,8 @@ public sealed class AssetSystem
         names.Add(baseName + "_reflect");
         names.Add(baseName + "_shirt");
         names.Add(baseName + "_pants");
+        if (ForgeSkinShader.Owns(baseName))
+            names.Add(baseName + "_orm");
     }
 
     /// <summary>

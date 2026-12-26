@@ -52,6 +52,7 @@ public static class MenuDialogRegistry
         // XonoticWinnerDialog has no QC .name (main.winnerDialog is opened by reference); "Winner" is the port's.
         ["Winner"]       = () => new DialogWinner(),
         ["BotPolicies"] = () => Vortex.VortexMenu.CreateFor("BotPolicies") ?? new DialogBotPolicies(), // Bot brain & neural models (F11)
+        ["PlayerForge"] = () => Vortex.VortexMenu.CreateFor("PlayerForge") ?? new DialogMultiplayerProfile(), // Character workshop; the classic menu has only the profile
         ["EditorSettings"] = () => Vortex.VortexMenu.CreateFor("EditorSettings") ?? new DialogEditorSettings(),      // Unified map editor settings (F10 / S1)
         // QC `menu_cmd skinselect`/`languageselect` remap to the skinselector/languageselector dialogs. Those QC
         // dialogs are the skin list / language list; the port folds both into the Settings dialog's User tab

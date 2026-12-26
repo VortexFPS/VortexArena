@@ -405,6 +405,9 @@ public sealed class GameWorld
     /// </summary>
     public Func<string, string?>? ConfigReader { get; set; }
 
+    /// <summary>Look up an installed character without opening or parsing its binary data on the sim thread.</summary>
+    public Func<string, bool>? PlayerAssetExists { get; set; }
+
     /// <summary>
     /// Optional reader for any game file, called from background threads. With it the server simulates the ragdolls of dead
     /// players (<see cref="PlayerRagdolls"/>), for which it needs their models.

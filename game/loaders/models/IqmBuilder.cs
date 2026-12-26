@@ -117,11 +117,13 @@ public static class IqmBuilder
         string MaterialName,
         string OriginalMaterial,
         bool Remapped,
-        string SurfaceName);
+        string SurfaceName, float[]? Tangents = null);
 
     public sealed class SharedSkinnedGeometry
     {
         public PreparedSurface[]? PreparedSurfaces;
+        /// <summary>The same model with fewer triangles, finest first: see <see cref="Coarser"/>.</summary>
+        public PreparedSurface[][]? PreparedCoarser;
         public ArrayMesh? Mesh;
         public Skin? Skin;
     }
@@ -189,7 +191,7 @@ public static class IqmBuilder
             list.Add(new PreparedSurface(
                 positions, normals, uvs, bones, weights, indices,
                 materialName, sub.Material, remapped,
-                string.IsNullOrEmpty(sub.Name) ? $"surface_{list.Count}" : sub.Name));
+                string.IsNullOrEmpty(sub.Name) ? $"surface_{list.Count}" : sub.Name, ForgeTangents(iqm, first, vcount)));
         }
 
         return list.ToArray();
@@ -206,6 +208,13 @@ public static class IqmBuilder
     /// CPU (zero Vulkan readback), or null if the mesh is unskinned or was not built by <see cref="IqmBuilder"/>.</summary>
     public static bool[]? GetUsedBindSlots(Mesh? mesh)
         => mesh is not null && _meshUsedBones.TryGetValue(mesh, out bool[]? used) ? used : null;
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mesh, ArrayMesh[]> _coarser = new();
+
+    /// <summary>The simpler versions of a shared mesh, finest first, for drawing it from further away. They have its
+    /// surfaces, materials and bones, so a mesh instance can switch between them. Null when it has none.</summary>
+    internal static ArrayMesh[]? Coarser(Mesh? mesh)
+        => mesh is not null && _coarser.TryGetValue(mesh, out ArrayMesh[]? all) ? all : null;
 
     private static void AccumulateUsedBones(int[]? bones, float[]? weights, bool[]? used, ref bool anyWeighted)
     {
@@ -255,7 +264,8 @@ public static class IqmBuilder
     /// </summary>
     public static Node3D Build(IqmData iqm, AssetSystem assets, IReadOnlyList<FrameGroup>? framegroups = null,
         SkinFile? skin = null, AnimationLibrary? prebuiltAnims = null, string? prebuiltDefaultClip = null,
-        SharedSkinnedGeometry? shared = null, bool skipAnimations = false)
+        SharedSkinnedGeometry? shared = null, bool skipAnimations = false,
+        Func<string, Material>? previewMaterial = null)
     {
         ArgumentNullException.ThrowIfNull(iqm);
 
@@ -286,12 +296,22 @@ public static class IqmBuilder
             using (Prof.Sample("iqm.mesh"))
                 meshInstance.Mesh = shared?.PreparedSurfaces is { } prepped
                     ? BuildMeshFromPrepared(prepped, assets, iqm.Joints.Length)
-                    : BuildMesh(iqm, assets, skin);
+                    : BuildMesh(iqm, assets, skin, previewMaterial);
             if (shared is not null)
             {
                 shared.Mesh = (ArrayMesh)meshInstance.Mesh;
                 MarkShared(shared.Mesh);
                 shared.PreparedSurfaces = null; // GPU mesh now cached; drop CPU staging arrays
+                if (shared.PreparedCoarser is { } coarser)
+                {
+                    ArrayMesh[] built;
+                    using (Prof.Sample("iqm.mesh"))
+                        built = Array.ConvertAll(coarser, c => BuildMeshFromPrepared(c, assets, iqm.Joints.Length));
+                    foreach (ArrayMesh m in built)
+                        MarkShared(m);
+                    _coarser.AddOrUpdate(shared.Mesh, built);
+                    shared.PreparedCoarser = null;
+                }
             }
         }
 
@@ -483,6 +503,7 @@ public static class IqmBuilder
             arrays[(int)Mesh.ArrayType.Vertex] = s.Positions;
             arrays[(int)Mesh.ArrayType.Normal] = s.Normals;
             arrays[(int)Mesh.ArrayType.TexUV] = s.Uvs;
+            if (s.Tangents != null) arrays[(int)Mesh.ArrayType.Tangent] = s.Tangents;
             if (s.Bones is not null && s.Weights is not null)
             {
                 arrays[(int)Mesh.ArrayType.Bones] = s.Bones;
@@ -509,7 +530,24 @@ public static class IqmBuilder
         return mesh;
     }
 
-    private static ArrayMesh BuildMesh(IqmData iqm, AssetSystem assets, SkinFile? skin)
+    private static float[]? ForgeTangents(IqmData iqm, int first, int count)
+    {
+        if (iqm.Comment != Formats.Forge.ForgeMesh.Signature || iqm.Tangents is not { } source)
+            return null;
+        var values = new float[count * 4];
+        for (int i = 0; i < count; i++)
+        {
+            var t = source[first + i];
+            Vector3 dir = Coords.ToGodot(new SN.Vector3(t.X, t.Y, t.Z));
+            values[4*i] = dir.X;
+            values[4*i+1] = dir.Y;
+            values[4*i+2] = dir.Z;
+            values[4*i+3] = t.W;
+        }
+        return values;
+    }
+
+    private static ArrayMesh BuildMesh(IqmData iqm, AssetSystem assets, SkinFile? skin, Func<string, Material>? previewMaterial)
     {
         var mesh = new ArrayMesh { ResourceName = "IqmMesh" };
         bool skinned = HasSkinning(iqm);
@@ -589,6 +627,8 @@ public static class IqmBuilder
             arrays[(int)Mesh.ArrayType.Vertex] = positions;
             arrays[(int)Mesh.ArrayType.Normal] = normals;
             arrays[(int)Mesh.ArrayType.TexUV] = uvs;
+            if (ForgeTangents(iqm, first, vcount) is { } tangents)
+                arrays[(int)Mesh.ArrayType.Tangent] = tangents;
             if (skinned && bones is not null && weights is not null)
             {
                 arrays[(int)Mesh.ArrayType.Bones] = bones;
@@ -605,7 +645,7 @@ public static class IqmBuilder
             Material? material;
             using (Prof.Sample("iqm.materials"))   // texture decode + upload live in here (skin/_norm/_gloss)
             {
-                material = ResolveMaterialSafe(assets, materialName);
+                material = previewMaterial?.Invoke(materialName) ?? ResolveMaterialSafe(assets, materialName);
                 if (remapped && material is not null && ReferenceEquals(material, assets.FallbackMaterial()))
                     material = ResolveMaterialSafe(assets, sub.Material);
             }

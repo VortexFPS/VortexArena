@@ -1525,6 +1525,8 @@ public partial class ClientWorld : Node3D
     }
 
     private int _cvItemsAnimate = 7;
+    private int _cvPlayerDetail = 4;
+    private float _cvLodDistance1 = 1024f, _cvLodDistance2 = 3072f;
 
     private void RefreshCwCvars()
     {
@@ -1534,6 +1536,9 @@ public partial class ClientWorld : Node3D
         _cwCvarVer = ver;
         _cvPoseCull = CvarF("cl_pose_cull", 0f) != 0f;
         _cvPoseCullDist = CvarF("cl_pose_cull_distance", 1500f);
+        _cvPlayerDetail = (int)CvarF("cl_playerdetailreduction", 4f);
+        _cvLodDistance1 = CvarF("cl_loddistance1", 1024f);
+        _cvLodDistance2 = CvarF("cl_loddistance2", 3072f);
         _cvPvsCullEntities = CvarF("r_pvs_cull_entities", 1f) != 0f;
         _cvPvsMargin = Mathf.Max(CvarF("r_pvs_cull_entities_margin", 64f), 0f);
         _cvWeaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
@@ -1619,6 +1624,7 @@ public partial class ClientWorld : Node3D
         _ragdolls.ServerTime = serverNow;
         _ragdolls.NextFrame(dtAnim);
         Godot.Vector3 viewG = ListenerPos();
+        float viewScale = DetailScale();
         using (FrameProfiler.Scope("cw.players"))
         {
             _poseBatch.Clear();
@@ -1639,6 +1645,8 @@ public partial class ClientWorld : Node3D
                     float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                     pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
                     bool hidden = !wantVisible || !pvsVisible || frustumHidden;
+                    if (!hidden && pm.HasDetails)
+                        pm.SetDetail(PlayerDetail(pm.Detail, (en?.CachedTransform.Origin ?? pm.GlobalPosition) - viewG, viewScale));
                     if (pm.PreparePose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden, blendTime, moveBlend,
                         proceduralLegs, _playerGround.Probe, proceduralLegs && !hidden && _playerGround.Rides(e), _ragdolls))
                     {
@@ -2032,9 +2040,7 @@ public partial class ClientWorld : Node3D
             if (!st.IsPlayerModel || !_playerModels.ContainsKey(e.Index))
                 _cosmetics.Drive(e, node);
 
-            // (2) LOD: QC picks a level of detail here. The port has no alternate models to swap to, so the
-            //     pick was computed (a distance and a few branches per entity per frame) and discarded; it is
-            //     not computed until there is something to do with it. ApplyLod is where that goes.
+            // (2) LOD: see PlayerDetail, called where the player models are posed.
 
             // (3) EFFECTS: EF_* lights/particles/render-flags from the networked Effects bitfield. MF_* model
             //     flags aren't networked, so 0 here for remote entities (EF_BRIGHTFIELD trail still applies) —
@@ -2664,23 +2670,23 @@ public partial class ClientWorld : Node3D
     }
 
     /// <summary>
-    /// QC <c>CSQCModel_LOD_Apply</c> index pick for an entity. The port renders a single resolved model node
-    /// (not an engine modelindex it can swap by integer), and stock Xonotic ships <c>_lodN</c> variants for only
-    /// some models; faithfully resolving + hot-swapping the alternate model file mid-render is out of this task's
-    /// in-scope wire/render budget. So this computes the faithful LOD INDEX (so the decision is correct and
-    /// testable) but, lacking a resolved alternate model, keeps lod0 — mirroring the QC fexists guard that keeps
-    /// the base model when no <c>_lodN</c> file exists. Documented as a known parity gap in the T58 report.
+    /// QC <c>CSQCModel_LOD_Apply</c> for a player whose model has simpler versions: which one to draw at this distance.
+    /// Stock models stay at full detail.
     /// </summary>
-    private void ApplyLod(Entity e, CsqcState st, NVec3? viewOrigin, int playerDetailReduction,
-        int modelDetailReduction, float dist1, float dist2)
+    private int PlayerDetail(int now, Godot.Vector3 away, float scale)
+        => CsqcModelLod.NextLodIndex(now, _cvPlayerDetail, away.Length() * scale, _cvLodDistance1, _cvLodDistance2);
+
+    /// <summary>How much smaller than on a 1080-line screen without zoom a distant player appears: the other half of
+    /// <see cref="PlayerDetail"/>. QC knows the zoom alone; a 4K screen shows twice the detail. An open portal may
+    /// show a player from close by, so everybody is drawn in full while one is in view.</summary>
+    private float DetailScale()
     {
-        if (viewOrigin is not { } vo)
-            return;
-        int detailReduction = st.IsPlayerModel ? playerDetailReduction : modelDetailReduction;
-        float distance = (e.Origin - vo).Length();
-        // view_quality has no port equivalent (renderer LOD-quality global) → 1; current_viewzoom → 1 here.
-        _ = CsqcModelLod.SelectLodIndex(detailReduction, distance, viewZoom: 1f, viewQuality: 1f, dist1, dist2);
-        // No alternate LOD model resolved → keep lod0 (the QC fexists-miss path). See doc comment.
+        if (PortalRenderer.ActiveExitViewsQuake.Count > 0)
+            return 0f;
+        if (FrameCamera() is not { } camera)
+            return 1f;
+        float lines = camera.GetViewport().GetVisibleRect().Size.Y;
+        return lines <= 0f ? 1f : camera.GetCameraProjection().Y.Y is > 0f and var close ? 1.333f / close * 1080f / lines : 1f;
     }
 
     /// <summary>
@@ -3006,6 +3012,19 @@ public partial class ClientWorld : Node3D
         string forceMyModel = Api.Services is null ? "" : Api.Cvars.GetString("cl_forcemyplayermodel");
         bool hasForceMy = !string.IsNullOrEmpty(forceMyModel);
         bool forceAll = CvarF("cl_forceplayermodels", 0f) != 0f;
+        // The native server can still assign a stock model. Resolve a locally installed Forge
+        // look for our own third-person body only, behind explicit friend and global overrides.
+        if (!forceAll && !hasForceMy && entity.Index == ctx.LocalNetId && Api.Services is not null
+            && CvarF("sv_defaultcharacter", 0f) == 0f)
+        {
+            string custom = Api.Cvars.GetString("_cl_playermodel");
+            if (SpawnSystem.IsForgeModel(custom) && !SpawnSystem.IsForgeModel(entity.Model)
+                && ForcedModelResolver(entity, custom, 0) is { } own)
+            {
+                AttachForcedNode(entity, node, own);
+                return true;
+            }
+        }
         if (!hasForceMy && !forceAll)
             return false; // no force-model cvar set → keep own (the common case)
 

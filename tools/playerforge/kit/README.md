@@ -183,6 +183,10 @@ fixed because the cloth masks and grip tables use them.
 
 ## Line what shows its back
 
+`tuck.py <kit>_m` draws the lames and the rubber core of a waist in under the parts that slide over them (Vesper and
+Wisp). It measures how far each one swells out in the poses of a match and moves its points in the packed file, up to a
+limit per part, so nothing has to be baked again. Run it once, on a freshly packed or refitted file, before `lining.py`.
+
 `lining.py <kit>_m` is the last step after `pack.py armour` and after `refit.py`. The oven drops the inner wall of a plate
 where no clip shows it, but a body that falls folds further. The tool draws the packed outfit in falls and live poses
 (`falls.npz`) and gives a second face to the few hundred triangles whose back came into view, at every level of detail.

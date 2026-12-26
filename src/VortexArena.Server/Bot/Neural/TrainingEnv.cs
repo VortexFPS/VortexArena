@@ -1433,7 +1433,8 @@ public sealed partial class TrainingEnv
                     || (a.Phase == HoldPhase.Approach && !inLocalStopZone)));
         if (updateDetour
             && allowStagnantDetour
-            && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt, _features))
+            && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt,
+                _features, plannedCorridor: a.CorridorNear, stopAtGoal: a.StopAtGoal))
         {
             a.DetourActive = true;
             a.DetourPoint = detourPt;
@@ -1608,7 +1609,7 @@ public sealed partial class TrainingEnv
         _service.RefreshFeatures(_world.Time);
         _totalSimSeconds += tickSec * _cfg.TicksPerStep;
 
-        bool checkStrictCadence = _evalPolicy is null && !_hasCustomTicksPerThink;
+        bool checkCadence = !_hasCustomTicksPerThink;
         bool atWorldBoundary = _autoReset && _worldStep >= _cfg.MaxSteps;
 
         // Astra #1/#6: in O5 auto-reset mode, perform terminal respawns for ALL agents first (pass 1) before
@@ -1629,10 +1630,11 @@ public sealed partial class TrainingEnv
                 continue;
             }
 
-            // A2: Verify every submitted external action was consumed exactly once by the neural locomotor
-            // on living bots. Bots that died mid-step (hazard/telefrag) take BotBrain's dead-bot early return
-            // before their think fires and are handled cleanly as terminal in Reward().
-            if (checkStrictCadence && !a.Player.IsDead && a.Player.Health > 0f && !a.Player.IsObserver)
+            // A2: Verify every active step executes the neural locomotor exactly once on living bots
+            // (both external-action training and in-locomotor --bench --policy evaluation). Bots that
+            // died mid-step (hazard/telefrag) take BotBrain's dead-bot early return before their think
+            // fires and are handled cleanly as terminal in Reward().
+            if (checkCadence && !a.Player.IsDead && a.Player.Health > 0f && !a.Player.IsObserver)
             {
                 long consumed = a.Loco.ThinkCount - a.ThinksBeforeStep;
                 if (consumed == 1)
@@ -1642,9 +1644,12 @@ public sealed partial class TrainingEnv
                 else
                 {
                     CadenceMismatches++;
-                    throw new InvalidOperationException(
-                        $"neural cadence mismatch on agent {i} at step {_worldStep}: " +
-                        $"expected 1 Think consumption across {_cfg.TicksPerStep} ticks, observed {consumed}");
+                    if (_evalPolicy is null)
+                    {
+                        throw new InvalidOperationException(
+                            $"neural cadence mismatch on agent {i} at step {_worldStep}: " +
+                            $"expected 1 Think consumption across {_cfg.TicksPerStep} ticks, observed {consumed}");
+                    }
                 }
             }
 

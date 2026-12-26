@@ -73,6 +73,7 @@ public sealed partial class TrainingEnv
         long CircuitCheckpoints,
         long CircuitCompletions,
         float CheckpointSpeedRetention,
+        long CheckpointSpeedRetentionSamples,
         double TotalSimSeconds,
         long DwellCommandedJumps,
         long DwellContactLosses,
@@ -281,6 +282,8 @@ public sealed partial class TrainingEnv
         _circuitCompletions = 0;
         _ckptSpeedRetentionSum = 0;
         _ckptSpeedRetentionCount = 0;
+        CadenceConsumptions = 0;
+        CadenceMismatches = 0;
         ClearTickTelemetry();
         for (int i = 0; i < _agents.Count; i++)
         {
@@ -344,6 +347,7 @@ public sealed partial class TrainingEnv
             CheckpointSpeedRetention: _ckptSpeedRetentionCount > 0
                 ? (float)(_ckptSpeedRetentionSum / _ckptSpeedRetentionCount)
                 : 0f,
+            CheckpointSpeedRetentionSamples: _ckptSpeedRetentionCount,
             TotalSimSeconds: _totalSimSeconds,
             DwellCommandedJumps: _dwellCommandedJumps,
             DwellContactLosses: _dwellContactLosses,
@@ -2231,38 +2235,14 @@ public sealed partial class TrainingEnv
                 continue;
             if (!HasLocalStopLos(settled, settledStop, field))
                 continue;
-            if (_features is not null
-                && (_features.TryFind(settled, MapFeatureKind.Hurt, out _)
-                    || _features.OverlapsHurtBox(settled + mins, settled + maxs)
-                    || _features.SweptHullOverlapsHurt(settled, settledStop, mins, maxs)))
+            float candLift = airborne
+                ? 24f + (float)_rng.NextDouble() * 24f // 24..48 qu above settled floor
+                : 0f;
+
+            // Verify unobstructed hull sweep, dense continuous standable floor support, and hurt-free
+            // ground + raised airborne hull envelopes along the entire approach runway to the stop post.
+            if (!IsS12ApproachRunwaySafe(field, _features, settled, settledStop, candLift, mins, maxs))
                 continue;
-
-            // Verify clear hull sweep and continuous safe floor along the approach runway to the stop post.
-            if (Api.Services is not null)
-            {
-                Vector3 sweepStart = settled + new Vector3(0f, 0f, 8f);
-                Vector3 sweepEnd = settledStop + new Vector3(0f, 0f, 8f);
-                TraceResult tr = Api.Trace.Trace(sweepStart, mins, maxs, sweepEnd, MoveFilter.NoMonsters, null);
-                if (tr.StartSolid || tr.AllSolid || tr.Fraction < 0.99f)
-                    continue;
-            }
-
-            float candLift = 0f;
-            if (airborne)
-            {
-                candLift = 24f + (float)_rng.NextDouble() * 24f; // 24..48 qu above settled floor
-                if (Api.Services is not null)
-                {
-                    Vector3 lifted = settled + new Vector3(0f, 0f, candLift);
-                    TraceResult upTr = Api.Trace.Trace(settled, mins, maxs, lifted, MoveFilter.NoMonsters, null);
-                    if (upTr.StartSolid || upTr.AllSolid || upTr.Fraction < 0.999f)
-                        continue;
-                    TraceResult airSweep = Api.Trace.Trace(lifted, mins, maxs,
-                        settledStop + new Vector3(0f, 0f, candLift), MoveFilter.NoMonsters, null);
-                    if (airSweep.StartSolid || airSweep.AllSolid || airSweep.Fraction < 0.95f)
-                        continue;
-                }
-            }
 
             Vector3 dirXY = new(toStop.X / hDist, toStop.Y / hDist, 0f);
             float speedXY = airborne
@@ -2276,6 +2256,155 @@ public sealed partial class TrainingEnv
             return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Validate an S12 high-speed approach runway from <paramref name="settled"/> to <paramref name="settledStop"/>:
+    /// requires unobstructed player-hull sweeps (including vertical lift and raised airborne corridor when
+    /// <paramref name="liftZ"/> &gt; 0), dense continuous standable/non-harmful floor support every &lt;= 32 qu
+    /// (hull + point-down + navfield + contents), and <c>!OverlapsHurtBox</c> across both ground and raised hulls.
+    /// </summary>
+    public static bool IsS12ApproachRunwaySafe(NavField field, MapFeatures? features,
+        Vector3 settled, Vector3 settledStop, float liftZ, Vector3 mins, Vector3 maxs)
+    {
+        Vector3 toStop = settledStop - settled;
+        float hDist = MathF.Sqrt(toStop.X * toStop.X + toStop.Y * toStop.Y);
+        int samples = Math.Max(2, (int)MathF.Ceiling(hDist / NeuralStagnantDetour.FloorSampleSpacing));
+
+        Vector3 sweepStart = settled + new Vector3(0f, 0f, 8f);
+        Vector3 sweepEnd = settledStop + new Vector3(0f, 0f, 8f);
+        Vector3 lifted = settled + new Vector3(0f, 0f, liftZ);
+        Vector3 liftedEnd = settledStop + new Vector3(0f, 0f, liftZ);
+
+        if (features is not null)
+        {
+            if (features.TryFind(settled, MapFeatureKind.Hurt, out _)
+                || features.OverlapsHurtBox(settled + mins, settled + maxs)
+                || features.SweptHullOverlapsHurt(settled, settledStop, mins, maxs)
+                || features.SweptHullOverlapsHurt(sweepStart, sweepEnd, mins, maxs))
+            {
+                return false;
+            }
+            if (liftZ > 0f
+                && (features.TryFind(lifted, MapFeatureKind.Hurt, out _)
+                    || features.OverlapsHurtBox(lifted + mins, lifted + maxs)
+                    || features.SweptHullOverlapsHurt(settled, lifted, mins, maxs)
+                    || features.SweptHullOverlapsHurt(lifted, liftedEnd, mins, maxs)
+                    || features.SweptHullOverlapsHurt(lifted, settledStop, mins, maxs)))
+            {
+                return false;
+            }
+        }
+
+        if (Api.Services is null)
+        {
+            for (int k = 1; k <= samples; k++)
+            {
+                float t = k / (float)samples;
+                Vector3 p = Vector3.Lerp(settled, settledStop, t);
+                if (!field.TrySampleBelow(p, out FloorSpan sp)
+                    || !sp.Has(NavContent.Standable)
+                    || sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                    || MathF.Abs(sp.FloorZ + NavDistanceField.OriginAboveFloor - settled.Z) > BotNavigation.JumpStepHeight)
+                {
+                    return false;
+                }
+                if (features is not null)
+                {
+                    if (features.TryFind(p, MapFeatureKind.Hurt, out _)
+                        || features.OverlapsHurtBox(p + mins, p + maxs))
+                        return false;
+                    if (liftZ > 0f)
+                    {
+                        Vector3 pr = p + new Vector3(0f, 0f, liftZ);
+                        if (features.TryFind(pr, MapFeatureKind.Hurt, out _)
+                            || features.OverlapsHurtBox(pr + mins, pr + maxs))
+                            return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        TraceResult tr = Api.Trace.Trace(sweepStart, mins, maxs, sweepEnd, MoveFilter.NoMonsters, null);
+        if (tr.StartSolid || tr.AllSolid || tr.Fraction < 0.99f)
+            return false;
+
+        if (liftZ > 0f)
+        {
+            TraceResult upTr = Api.Trace.Trace(settled, mins, maxs, lifted, MoveFilter.NoMonsters, null);
+            if (upTr.StartSolid || upTr.AllSolid || upTr.Fraction < 0.999f)
+                return false;
+            TraceResult airSweep = Api.Trace.Trace(lifted, mins, maxs, liftedEnd, MoveFilter.NoMonsters, null);
+            if (airSweep.StartSolid || airSweep.AllSolid || airSweep.Fraction < 0.95f)
+                return false;
+        }
+
+        // Dense continuous floor + hazard verification every <= 32 qu along the approach runway.
+        float prevFloorZ = settled.Z;
+        for (int k = 1; k <= samples; k++)
+        {
+            float t = k / (float)samples;
+            Vector3 c = Vector3.Lerp(sweepStart, sweepEnd, t);
+
+            TraceResult floorTr = Api.Trace.Trace(c, mins, maxs,
+                c - new Vector3(0f, 0f, 72f), MoveFilter.NoMonsters, null);
+            if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)
+                return false;
+            if ((floorTr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            float sampleZ = floorTr.EndPos.Z;
+            if (MathF.Abs(sampleZ - settled.Z) > BotNavigation.JumpStepHeight
+                || MathF.Abs(sampleZ - prevFloorZ) > BotNavigation.JumpStepHeight)
+                return false;
+
+            // Point-down probe catches narrow void pits, cracks, and lava trenches missed by full-hull width.
+            Vector3 ptStart = new(c.X, c.Y, sampleZ);
+            TraceResult ptDown = Api.Trace.Trace(ptStart, Vector3.Zero, Vector3.Zero,
+                ptStart - new Vector3(0f, 0f, 96f), MoveFilter.NoMonsters, null);
+            if (ptDown.StartSolid || ptDown.AllSolid || ptDown.Fraction >= 1f || ptDown.PlaneNormal.Z <= 0.7f)
+                return false;
+            if ((ptDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+            if (MathF.Abs(ptDown.EndPos.Z + NavDistanceField.OriginAboveFloor - settled.Z) > BotNavigation.JumpStepHeight)
+                return false;
+
+            int pc = Api.Trace.PointContents(new Vector3(c.X, c.Y, sampleZ + mins.Z + 4f))
+                | Api.Trace.PointContents(floorTr.EndPos)
+                | Api.Trace.PointContents(ptDown.EndPos + new Vector3(0f, 0f, 4f));
+            if (liftZ > 0f)
+                pc |= Api.Trace.PointContents(new Vector3(c.X, c.Y, sampleZ + liftZ));
+            if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            if (features is not null)
+            {
+                if (features.TryFind(c, MapFeatureKind.Hurt, out _)
+                    || features.TryFind(floorTr.EndPos, MapFeatureKind.Hurt, out _)
+                    || features.OverlapsHurtBox(floorTr.EndPos + mins, floorTr.EndPos + maxs))
+                    return false;
+                if (liftZ > 0f)
+                {
+                    Vector3 raisedPos = new(c.X, c.Y, sampleZ + liftZ);
+                    if (features.TryFind(raisedPos, MapFeatureKind.Hurt, out _)
+                        || features.OverlapsHurtBox(raisedPos + mins, raisedPos + maxs))
+                        return false;
+                }
+            }
+
+            if (!field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
+                || !under.Has(NavContent.Standable)
+                || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                || MathF.Abs(under.FloorZ + NavDistanceField.OriginAboveFloor - sampleZ) > BotNavigation.JumpStepHeight)
+            {
+                return false;
+            }
+
+            prevFloorZ = sampleZ;
+        }
+
+        return true;
     }
 
     private void ApplyStage12HighSpeedStartIfRequested(Agent a)

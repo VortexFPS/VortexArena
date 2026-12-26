@@ -169,8 +169,11 @@ public sealed partial class BotBrain
         _settleGoal = Vector3.Zero;
         _settleRingStallSince = -1f;
         _settleRecenterActive = false;
-        _liveStagnantDetour.ClearActive();
+        _liveStagnantDetour.Reset(Bot.Origin, float.MaxValue, Bot.LastTeleportTime, Bot.JumpPadCount);
         _liveDetourGoal = Vector3.Zero;
+        _hasLiveDetourGoal = false;
+        _liveDetourPlan = null;
+        _liveDetourPlanCursor = -1;
         InHostileTurretLos = false;
         LastControlMode = NeuralControlMode.FreeTraversal;
     }
@@ -194,9 +197,8 @@ public sealed partial class BotBrain
     private static float Vitality(Player p) => p.Health + p.GetResource(ResourceType.Armor);
 
     // ---- the live route: a Dijkstra flood over the baked field, per goal ----
-    private Vector3 _routeGoal;
-    private NavDistanceField? _routeField;
-    private float _routeBuiltTime;
+    private sealed record BuiltRoute(Vector3 Goal, float BuiltTime, NavDistanceField Field);
+    private volatile BuiltRoute? _builtRoute;
     private System.Threading.Tasks.Task? _routeBuild;
     private int _routeEpoch;
 
@@ -206,29 +208,48 @@ public sealed partial class BotBrain
     private float _neuralNoProgressSince;
     private readonly NeuralStagnantDetour _liveStagnantDetour = new();
     private Vector3 _liveDetourGoal;
+    private bool _hasLiveDetourGoal;
+    private RoutePlan? _liveDetourPlan;
+    private int _liveDetourPlanCursor = -1;
 
     /// <summary>Drop every neural routing artifact derived from a superseded directed destination.</summary>
     private void NeuralHardRetarget(Vector3 goal)
     {
         System.Threading.Interlocked.Increment(ref _routeEpoch);
-        _routeGoal = goal;
-        _routeField = null;
-        _routeBuiltTime = 0f;
+        _builtRoute = null;
         _routeBuild = null;
         _neuralBestRouteDist = float.MaxValue;
         _neuralNoProgressSince = 0f;
         _liveStagnantDetour.Reset(Bot.Origin, float.MaxValue, Bot.LastTeleportTime, Bot.JumpPadCount);
         _liveDetourGoal = goal;
+        _hasLiveDetourGoal = true;
+        _liveDetourPlan = null;
+        _liveDetourPlanCursor = -1;
         Locomotor?.SnapGoal(goal);
     }
 
     /// <summary>
     /// The distance field for <paramref name="goal"/>, rebuilt asynchronously when the goal moves.
+    /// Sets <paramref name="routeReadyForGoal"/> to true ONLY when the returned field actually matches
+    /// <paramref name="goal"/> (false while an async build is in flight or no field is built yet).
     /// </summary>
-    private NavDistanceField? RouteFor(NavField field, Vector3 goal, float now)
+    private NavDistanceField? RouteFor(NavField field, Vector3 goal, float now, out bool routeReadyForGoal,
+        out float builtTime)
     {
-        if (_routeField is not null && (goal - _routeGoal).LengthSquared() < 96f * 96f) return _routeField;
-        if (_routeBuild is { IsCompleted: false }) return _routeField;
+        BuiltRoute? current = _builtRoute;
+        if (current is not null && (goal - current.Goal).LengthSquared() < 96f * 96f)
+        {
+            routeReadyForGoal = true;
+            builtTime = current.BuiltTime;
+            return current.Field;
+        }
+
+        routeReadyForGoal = false;
+        builtTime = current?.BuiltTime ?? 0f;
+
+        if (_routeBuild is { IsCompleted: false })
+            return current?.Field;
+
         Vector3 target = goal;
         float requestTime = now;
         int epoch = System.Threading.Volatile.Read(ref _routeEpoch);
@@ -237,12 +258,9 @@ public sealed partial class BotBrain
             NavDistanceField built = NavDistanceField.Build(field, target);
             if (epoch != System.Threading.Volatile.Read(ref _routeEpoch))
                 return; // a HERE retarget superseded this in-flight build
-            // Goal + timestamp first, field second: a reader that sees the new field sees its goal and age too.
-            _routeGoal = target;
-            _routeBuiltTime = requestTime;
-            _routeField = built;
+            _builtRoute = new BuiltRoute(target, requestTime, built);
         });
-        return _routeField;
+        return current?.Field;
     }
 
     /// <summary>
@@ -733,10 +751,10 @@ public sealed partial class BotBrain
         }
 
         float dist = float.MaxValue;
-        NavDistanceField? rf = _routeField;
-        if (rf is not null && (_routeGoal - finalGoal).LengthSquared() < 96f * 96f)
+        BuiltRoute? br = _builtRoute;
+        if (br is not null && (br.Goal - finalGoal).LengthSquared() < 96f * 96f)
         {
-            float d = rf.DistanceAt(bot.Origin);
+            float d = br.Field.DistanceAt(bot.Origin);
             if (d < NavDistanceField.Unreachable)
                 dist = d;
         }
@@ -1544,12 +1562,27 @@ public sealed partial class BotBrain
             intent.ArrivalMode = curLeg.Arrival;
             intent.StopAtGoal = curLeg.Arrival != ArrivalSemantic.PassThrough;
 
-            NavDistanceField? route = plan.CurrentField
-                ?? (svc.Field is { } fieldForPlan ? RouteFor(fieldForPlan, curLeg.GoalPos, now) : null);
+            NavDistanceField? route;
+            bool routeReadyForGoal;
+            float routeBuiltTime = 0f;
+            if (plan.CurrentField is { } prebuiltField)
+            {
+                route = prebuiltField;
+                routeReadyForGoal = true;
+            }
+            else if (svc.Field is { } fieldForPlan)
+            {
+                route = RouteFor(fieldForPlan, curLeg.GoalPos, now, out routeReadyForGoal, out routeBuiltTime);
+            }
+            else
+            {
+                route = null;
+                routeReadyForGoal = false;
+            }
             NavDistanceField? nextRoute = plan.LookaheadNextField;
             intent.Route = route;
             intent.NextRoute = nextRoute;
-            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
+            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - routeBuiltTime) : 0f;
 
             if (intent.StopAtGoal)
             {
@@ -1571,7 +1604,8 @@ public sealed partial class BotBrain
             }
 
             PopulateLiveCorridor(bot.Origin, !bot.OnGround, curLeg.GoalPos, route, nextRoute, svc.Field, ref intent);
-            ApplyLiveStagnantDetour(bot, svc.Field, route, svc.Features, curLeg.GoalPos, ref intent);
+            ApplyLiveStagnantDetour(bot, svc.Field, routeReadyForGoal ? route : null, svc.Features,
+                curLeg.GoalPos, plan, plan.Cursor, ref intent);
         }
         else
         {
@@ -1579,9 +1613,13 @@ public sealed partial class BotBrain
             Vector3 goal = Nav.FinalGoal ?? (directedStop ? _directedGoal : bot.Origin);
             intent.GoalPos = goal;
             intent.GoalEntity = Nav.GoalEntity;
-            NavDistanceField? route = hasGoal && svc.Field is { } fieldForRoute ? RouteFor(fieldForRoute, goal, now) : null;
+            bool routeReadyForGoal = false;
+            float routeBuiltTime = 0f;
+            NavDistanceField? route = hasGoal && svc.Field is { } fieldForRoute
+                ? RouteFor(fieldForRoute, goal, now, out routeReadyForGoal, out routeBuiltTime)
+                : null;
             intent.Route = route;
-            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
+            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - routeBuiltTime) : 0f;
 
             if (!hasGoal)
             {
@@ -1619,7 +1657,10 @@ public sealed partial class BotBrain
 
             PopulateLiveCorridor(bot.Origin, !bot.OnGround, goal, route, nextRoute: null, svc.Field, ref intent);
             if (hasGoal)
-                ApplyLiveStagnantDetour(bot, svc.Field, route, svc.Features, goal, ref intent);
+                ApplyLiveStagnantDetour(bot, svc.Field, routeReadyForGoal ? route : null, svc.Features,
+                    goal, plan: null, planCursor: -1, ref intent);
+            else
+                _liveStagnantDetour.ClearActive();
         }
 
         // ---- 3b. live tactical danger perception (projectiles, hostile turrets, hurt/lava, projected landing hazards) ----
@@ -1651,9 +1692,36 @@ public sealed partial class BotBrain
     }
 
     private void ApplyLiveStagnantDetour(Player bot, NavField? field, NavDistanceField? route,
-        MapFeatures? features, Vector3 realGoal, ref MoveIntent intent)
+        MapFeatures? features, Vector3 realGoal, RoutePlan? plan, int planCursor, ref MoveIntent intent)
     {
         if (field is null)
+        {
+            _liveStagnantDetour.ClearActive();
+            return;
+        }
+
+        // Track actual RoutePlan leg/cursor advancement (exact parity with TrainingEnvWave7's
+        // TransitionLegPreservingRecurrentState) in addition to >96 qu goal displacement so short or
+        // returning-coordinate leg transitions always reset detour state cleanly.
+        bool planChanged = !ReferenceEquals(plan, _liveDetourPlan);
+        bool cursorChanged = plan is not null && planCursor != _liveDetourPlanCursor;
+        bool goalDisplaced = !_hasLiveDetourGoal || (realGoal - _liveDetourGoal).LengthSquared() > 96f * 96f;
+        if (planChanged || cursorChanged || goalDisplaced)
+        {
+            bool samePlanLegAdvance = !planChanged && cursorChanged;
+            _liveDetourPlan = plan;
+            _liveDetourPlanCursor = plan is not null ? planCursor : -1;
+            _liveDetourGoal = realGoal;
+            _hasLiveDetourGoal = true;
+            float initDist = route is not null ? route.DistanceAt(bot.Origin) : float.MaxValue;
+            _liveStagnantDetour.Reset(bot.Origin, initDist, bot.LastTeleportTime, bot.JumpPadCount,
+                resetDiagnostics: !samePlanLegAdvance);
+            if (samePlanLegAdvance)
+                Locomotor?.SnapGoal(realGoal);
+        }
+
+        // Avoid firing null-route recovery during async RouteFor builds: require a ready NavDistanceField.
+        if (route is null)
         {
             _liveStagnantDetour.ClearActive();
             return;
@@ -1672,13 +1740,8 @@ public sealed partial class BotBrain
             return;
         }
 
-        if ((realGoal - _liveDetourGoal).LengthSquared() > 96f * 96f)
-        {
-            _liveDetourGoal = realGoal;
-            float initDist = route is not null ? route.DistanceAt(bot.Origin) : float.MaxValue;
-            _liveStagnantDetour.Reset(bot.Origin, initDist, bot.LastTeleportTime, bot.JumpPadCount);
-        }
-        if (_liveStagnantDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 detourPt, features))
+        if (_liveStagnantDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 detourPt,
+                features, plannedCorridor: intent.CorridorA, stopAtGoal: intent.StopAtGoal))
         {
             intent.GoalPos = detourPt;
             NeuralStagnantDetour.ApplyToCorridorAndRibbon(

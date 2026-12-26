@@ -1035,10 +1035,12 @@ public static class Program
         }
 
         {
-            int tot = Math.Max(1, outArrived + outDied + outFell + outTimedOut);
+            int rawTot = outArrived + outDied + outFell + outTimedOut;
+            int tot = Math.Max(1, rawTot);
             Console.Error.WriteLine($"[bench] outcomes: arrived {100.0 * outArrived / tot:F1}%  " +
                                     $"died {100.0 * outDied / tot:F1}%  fell {100.0 * outFell / tot:F1}%  " +
-                                    $"timed out {100.0 * outTimedOut / tot:F1}%");
+                                    $"timed out {100.0 * outTimedOut / tot:F1}%  " +
+                                    $"(counts: arrived={outArrived} died={outDied} fell={outFell} timed_out={outTimedOut} total={rawTot})");
         }
         Console.Error.WriteLine("[bench] arrival by route length:");
         for (int b = 0; b < bucketAttempts.Length; b++)
@@ -1095,7 +1097,8 @@ public static class Program
             Console.WriteLine($"[bench] ctf: pickups={tel.CtfPickups} captures={tel.CtfCaptures}");
         if (opts.Stage == 11)
             Console.WriteLine($"[bench] circuits: checkpoints={tel.CircuitCheckpoints} full_circuits={tel.CircuitCompletions} " +
-                              $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}%");
+                              $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}% " +
+                              $"retention_samples={tel.CheckpointSpeedRetentionSamples}");
         if (opts.Stage == 12)
             Console.WriteLine($"[bench] hold: dwell_completions={tel.DwellCompletions} dwell_takeoffs={tel.DwellTakeoffs} " +
                               $"dwell_commanded_jumps={tel.DwellCommandedJumps} dwell_contact_losses={tel.DwellContactLosses} " +

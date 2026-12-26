@@ -124,6 +124,7 @@ public sealed class NeuralStagnantDetour
         public short ToFloorZ;
         public bool HasCell;
         public int ExpiresAtDecision;
+        public bool EnforceOnResume;
     }
 
     // Bearing offsets (radians) ordered to break out of corners sideways/backwards before trying straight ahead.
@@ -212,6 +213,11 @@ public sealed class NeuralStagnantDetour
     private int _spanLoopDetections;
     private int _edgeBanCount;
     private int _unreachableRecoveryTriggers;
+    private int _banGuardRedirections;
+    private int _banGuardLastEntryIdx = -1;
+    private Vector3 _banGuardCachedPoint;
+    private int _banGuardConsecutiveSteps;
+    private int _banGuardCooldown;
 
     /// <summary>True while a temporary escape, unreachable rescue, or backtrack detour waypoint is active.</summary>
     public bool IsActive => _active;
@@ -266,6 +272,7 @@ public sealed class NeuralStagnantDetour
     public int SpanLoopDetections => _spanLoopDetections;
     public int EdgeBanCount => _edgeBanCount;
     public int UnreachableRecoveryTriggers => _unreachableRecoveryTriggers;
+    public int BanGuardRedirections => _banGuardRedirections;
 
     /// <summary>Inspect a tracked safe grounded breadcrumb (0 = oldest, BreadcrumbCount - 1 = latest).</summary>
     public bool TryGetBreadcrumb(int indexFromOldest, out Vector3 position, out short floorZ)
@@ -343,6 +350,10 @@ public sealed class NeuralStagnantDetour
         _detourStartDist = float.MaxValue;
         _blockedCount = 0;
         _blockedWriteIdx = 0;
+        _banGuardLastEntryIdx = -1;
+        _banGuardCachedPoint = Vector3.Zero;
+        _banGuardConsecutiveSteps = 0;
+        _banGuardCooldown = 0;
         _breadcrumbCount = 0;
         _spanHistoryCount = 0;
         _spanHistoryWriteIdx = 0;
@@ -360,6 +371,7 @@ public sealed class NeuralStagnantDetour
             _spanLoopDetections = 0;
             _edgeBanCount = 0;
             _unreachableRecoveryTriggers = 0;
+            _banGuardRedirections = 0;
         }
     }
 
@@ -428,7 +440,7 @@ public sealed class NeuralStagnantDetour
         return found;
     }
 
-    private void RecordSafeGroundedSpan(Player bot, NavField field, NavDistanceField? route, MapFeatures? features)
+    private void RecordSafeGroundedSpan(Player bot, NavField field, NavDistanceField route, MapFeatures? features)
     {
         if (!bot.OnGround)
             return;
@@ -494,8 +506,8 @@ public sealed class NeuralStagnantDetour
         if (_active)
             return;
 
-        float rDist = route is not null ? route.DistanceAt(settledPos) : 0f;
-        if (route is not null && rDist >= NavDistanceField.Unreachable)
+        float rDist = route.DistanceAt(settledPos);
+        if (rDist >= NavDistanceField.Unreachable)
             return;
 
         Vector3 cellCenter = field.CellCentre(cx, cy);
@@ -548,7 +560,7 @@ public sealed class NeuralStagnantDetour
         }
     }
 
-    private void RecordBlocked(Vector3 fromOrigin, Vector3 failedTarget, NavField field)
+    private void RecordBlocked(Vector3 fromOrigin, Vector3 failedTarget, NavField field, bool enforceOnResume = false)
     {
         Vector3 delta = failedTarget - fromOrigin;
         delta.Z = 0f;
@@ -574,6 +586,7 @@ public sealed class NeuralStagnantDetour
             {
                 prev.ExpiresAtDecision = expiresAt;
                 prev.TargetPoint = failedTarget;
+                prev.EnforceOnResume |= enforceOnResume;
                 return;
             }
         }
@@ -592,6 +605,7 @@ public sealed class NeuralStagnantDetour
             ToFloorZ = tfz,
             HasCell = hasCell,
             ExpiresAtDecision = expiresAt,
+            EnforceOnResume = enforceOnResume,
         };
         _blockedWriteIdx = (_blockedWriteIdx + 1) % BlockedRingCapacity;
         if (_blockedCount < BlockedRingCapacity)
@@ -668,16 +682,117 @@ public sealed class NeuralStagnantDetour
         return false;
     }
 
+    private const int MaxBanGuardConsecutiveSteps = 16;
+
+    private static int FindBannedDirectedEdgeIndex(Vector3 fromOrigin, Vector3 toPoint, NavField field,
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision)
+    {
+        if (blocked.Length == 0)
+            return -1;
+
+        bool hasFrom = TryResolveSpanKey(field, fromOrigin, out int fcx, out int fcy, out short ffz);
+        bool hasTo = TryResolveSpanKey(field, toPoint, out int tcx, out int tcy, out short tfz);
+        if (!hasTo)
+            hasTo = field.TryCell(toPoint, out tcx, out tcy);
+
+        for (int i = 0; i < blocked.Length; i++)
+        {
+            ref readonly BlockedEntry b = ref blocked[i];
+            if (nowDecision >= b.ExpiresAtDecision || !b.EnforceOnResume)
+                continue;
+
+            if (hasFrom && b.HasFromSpan && hasTo && b.HasCell)
+            {
+                if (SameSpan(fcx, fcy, ffz, b.FromCellX, b.FromCellY, b.FromFloorZ)
+                    && SameSpan(tcx, tcy, tfz, b.CellX, b.CellY, b.ToFloorZ))
+                    return i;
+            }
+            else if ((fromOrigin - b.Origin).LengthSquared() <= 24f * 24f
+                && MathF.Abs(fromOrigin.Z - b.Origin.Z) <= BotNavigation.StepHeight
+                && (toPoint - b.TargetPoint).LengthSquared() <= 32f * 32f
+                && MathF.Abs(toPoint.Z - b.TargetPoint.Z) <= BotNavigation.StepHeight)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int FindBannedNormalRouteEdgeIndex(Vector3 origin, NavDistanceField route, NavField field,
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision, Vector3? plannedCorridor)
+    {
+        if (blocked.Length == 0)
+            return -1;
+
+        Vector3 probe = route.PointAlongRoute(origin, 160f);
+        Vector3 d = probe - origin;
+        if (d.X * d.X + d.Y * d.Y >= 32f * 32f)
+        {
+            int idx = FindBannedDirectedEdgeIndex(origin, probe, field, blocked, nowDecision);
+            if (idx >= 0) return idx;
+        }
+        if (plannedCorridor is Vector3 corr)
+        {
+            Vector3 dc = corr - origin;
+            float dcSq = dc.X * dc.X + dc.Y * dc.Y;
+            if (dcSq >= 32f * 32f && dcSq <= 224f * 224f)
+            {
+                int idx = FindBannedDirectedEdgeIndex(origin, corr, field, blocked, nowDecision);
+                if (idx >= 0) return idx;
+            }
+        }
+        return -1;
+    }
+
+    private bool TryRedirectOffBannedEdge(int bannedIdx, Player bot, NavField field, NavDistanceField route,
+        Vector3 realGoal, ReadOnlySpan<BlockedEntry> blocked, MapFeatures? features, out Vector3 detourPoint)
+    {
+        detourPoint = Vector3.Zero;
+        Vector3 origin = bot.Origin;
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+
+        Vector3 altSelected;
+        if (_banGuardLastEntryIdx == bannedIdx
+            && _banGuardCachedPoint != Vector3.Zero
+            && (origin - _banGuardCachedPoint).LengthSquared() > 48f * 48f
+            && route.DistanceAt(_banGuardCachedPoint) < NavDistanceField.Unreachable
+            && !IsDirectedEdgeBanned(origin, _banGuardCachedPoint, field, blocked, _decisionCounter)
+            && IsHullAndFloorSafe(bot, origin, _banGuardCachedPoint, mins, maxs, field, features))
+        {
+            altSelected = _banGuardCachedPoint;
+        }
+        else
+        {
+            int offset = bannedIdx + _banGuardRedirections;
+            if (!TrySelectEscapeWaypointCore(bot, field, route, realGoal, offset, blocked, _decisionCounter,
+                    backtrackMode: false, out altSelected, features)
+                && !TrySelectEscapeWaypointCore(bot, field, route, realGoal, offset, blocked, _decisionCounter,
+                    backtrackMode: true, out altSelected, features))
+            {
+                return false;
+            }
+            _banGuardLastEntryIdx = bannedIdx;
+            _banGuardCachedPoint = altSelected;
+        }
+
+        _banGuardRedirections++;
+        detourPoint = altSelected;
+        return true;
+    }
+
     /// <summary>
     /// Advance stagnation, loop, breadcrumb, and unreachable-span recovery tracking by one decision and return
     /// true with a hull-checked (&gt;= 0.999f), floor-checked, hurt-free, finite-route escape or backtrack waypoint
-    /// whenever a temporary recovery detour is active.
+    /// whenever a temporary recovery detour is active. Requires a non-null <see cref="NavDistanceField"/> so no
+    /// candidate is ever accepted without finite onward route proof.
     /// </summary>
     public bool Update(Player bot, NavField? field, NavDistanceField? route, Vector3 realGoal,
-        bool enabled, out Vector3 detourPoint, MapFeatures? features = null)
+        bool enabled, out Vector3 detourPoint, MapFeatures? features = null, Vector3? plannedCorridor = null,
+        bool stopAtGoal = false)
     {
         detourPoint = Vector3.Zero;
-        if (!enabled || bot.IsDead || bot.Health <= 0f || field is null)
+        if (!enabled || bot.IsDead || bot.Health <= 0f || field is null || route is null)
         {
             _active = false;
             _activeIsBacktrack = false;
@@ -693,7 +808,7 @@ public sealed class NeuralStagnantDetour
         _decisionCounter++;
 
         Vector3 origin = bot.Origin;
-        float rawDist = route is not null ? route.DistanceAt(origin) : NavDistanceField.Unreachable;
+        float rawDist = route.DistanceAt(origin);
         bool hasFiniteGeo = rawDist < NavDistanceField.Unreachable;
         float euclidDist = (origin - realGoal).Length() * 1.5f;
         float curDist = hasFiniteGeo ? rawDist : euclidDist;
@@ -795,7 +910,7 @@ public sealed class NeuralStagnantDetour
         else
         {
             float vXY2 = bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y;
-            if (route is not null && (bot.OnGround || vXY2 < 100f * 100f))
+            if ((!stopAtGoal || vXY2 < 280f * 280f) && (bot.OnGround || vXY2 < 100f * 100f))
                 _unreachableCount++;
             if (!_hasFiniteBestDist && euclidDist < _bestDist - ProgressEpsilon)
             {
@@ -829,6 +944,8 @@ public sealed class NeuralStagnantDetour
         // Track safe grounded navigation spans (last 8 distinct breadcrumbs + loop detection history).
         RecordSafeGroundedSpan(bot, field, route, features);
 
+        ReadOnlySpan<BlockedEntry> blocked = _blockedRing.AsSpan(0, _blockedCount);
+
         if (_active)
         {
             _totalDetourDecisions++;
@@ -847,8 +964,9 @@ public sealed class NeuralStagnantDetour
                 _hasPendingBreadcrumbOnward = false;
                 _activeIsBreadcrumbBacktrack = false;
 
-                if (IsHullAndFloorSafe(bot, origin, onward, mins, maxs, field, features)
-                    && (route is null || route.DistanceAt(onward) < NavDistanceField.Unreachable))
+                if (route.DistanceAt(onward) < NavDistanceField.Unreachable
+                    && !IsDirectedEdgeBanned(origin, onward, field, blocked, _decisionCounter)
+                    && IsHullAndFloorSafe(bot, origin, onward, mins, maxs, field, features))
                 {
                     _detourPoint = onward;
                     _detourStartOrigin = origin;
@@ -864,6 +982,15 @@ public sealed class NeuralStagnantDetour
                 _cooldown = DetourCooldownSteps;
                 _anchor = origin;
                 _stagnantCount = 0;
+                if (bot.OnGround && _banGuardCooldown <= 0 && hasFiniteGeo)
+                {
+                    int bIdx = FindBannedNormalRouteEdgeIndex(origin, route, field, blocked, _decisionCounter, plannedCorridor);
+                    if (bIdx >= 0 && TryRedirectOffBannedEdge(bIdx, bot, field, route, realGoal, blocked, features, out detourPoint))
+                    {
+                        _banGuardConsecutiveSteps = 1;
+                        return true;
+                    }
+                }
                 return false;
             }
 
@@ -873,7 +1000,8 @@ public sealed class NeuralStagnantDetour
                 bool improvedAfterDetour = hasFiniteGeo && rawDist < _detourStartDist - ProgressEpsilon;
                 if (!improvedAfterDetour)
                 {
-                    RecordBlocked(_detourStartOrigin, _detourPoint, field);
+                    RecordBlocked(_detourStartOrigin, _detourPoint, field, enforceOnResume: true);
+                    blocked = _blockedRing.AsSpan(0, _blockedCount);
                     if (!_activeIsBreadcrumbBacktrack)
                         _failedLocalEscapes++;
                 }
@@ -885,6 +1013,18 @@ public sealed class NeuralStagnantDetour
                 _cooldown = DetourCooldownSteps;
                 _anchor = origin;
                 _stagnantCount = 0;
+
+                // Enforce directed-edge bans immediately on detour completion so resuming normal corridor
+                // following cannot step straight back into a failed detour edge during its 256-decision window.
+                if (bot.OnGround && _banGuardCooldown <= 0 && hasFiniteGeo)
+                {
+                    int bIdx = FindBannedNormalRouteEdgeIndex(origin, route, field, blocked, _decisionCounter, plannedCorridor);
+                    if (bIdx >= 0 && TryRedirectOffBannedEdge(bIdx, bot, field, route, realGoal, blocked, features, out detourPoint))
+                    {
+                        _banGuardConsecutiveSteps = 1;
+                        return true;
+                    }
+                }
                 return false;
             }
 
@@ -897,6 +1037,8 @@ public sealed class NeuralStagnantDetour
 
         if (_cooldown > 0)
             _cooldown--;
+        if (_banGuardCooldown > 0)
+            _banGuardCooldown--;
 
         if ((origin - _anchor).LengthSquared() <= StagnantRadius * StagnantRadius)
         {
@@ -918,10 +1060,8 @@ public sealed class NeuralStagnantDetour
             _loopSteps = 0;
         }
 
-        ReadOnlySpan<BlockedEntry> blocked = _blockedRing.AsSpan(0, _blockedCount);
-
         // Priority 1 (Wave 11 R2): when the current span is unreachable, pick a nearby physically reachable safe span first.
-        if (_cooldown <= 0 && route is not null && !hasFiniteGeo && _unreachableCount >= UnreachableRecoveryThreshold)
+        if (_cooldown <= 0 && !hasFiniteGeo && _unreachableCount >= UnreachableRecoveryThreshold)
         {
             if (TrySelectNearbyReachableSafeSpan(bot, field, route, blocked, _decisionCounter, features,
                     out Vector3 rescuePt))
@@ -955,7 +1095,11 @@ public sealed class NeuralStagnantDetour
         // Priority 3 (Wave 10 F2 + Wave 11 R2): after 128 decisions without 24-qu genuine route improvement,
         // trigger on EITHER local confinement (>= 64 decisions inside 224 qu) OR repeated span loops
         // (>= SpanLoopRevisitThreshold genuine cycles, independently of the 224-qu confinement check!).
-        bool spanLoopTriggered = _spanLoopRevisits >= SpanLoopRevisitThreshold;
+        float dropAboveGoal = origin.Z - realGoal.Z;
+        bool verticalStopDrop = stopAtGoal && hasFiniteGeo
+            && dropAboveGoal > BotNavigation.JumpStepHeight * 2f
+            && rawDist < dropAboveGoal;
+        bool spanLoopTriggered = !verticalStopDrop && (!stopAtGoal || bot.OnGround) && _spanLoopRevisits >= SpanLoopRevisitThreshold;
         bool tier2Due = _cooldown <= 0
             && _noProgressCount >= NoProgressBacktrackThreshold
             && (_loopSteps >= LoopConfinementThreshold || spanLoopTriggered);
@@ -963,11 +1107,11 @@ public sealed class NeuralStagnantDetour
         if (breadcrumbDue || tier2Due)
         {
             // Ban the failing corridor directed edge from origin for 256 decisions.
-            Vector3 failingProbe = route is not null ? route.PointAlongRoute(origin, 160f) : realGoal;
+            Vector3 failingProbe = route.PointAlongRoute(origin, 160f);
             Vector3 failingDelta = failingProbe - origin;
             if (failingDelta.X * failingDelta.X + failingDelta.Y * failingDelta.Y < 16f * 16f)
                 failingProbe = realGoal;
-            RecordBlocked(origin, failingProbe, field);
+            RecordBlocked(origin, failingProbe, field, enforceOnResume: _failedLocalEscapes >= FailedLocalEscapesBeforeBreadcrumb);
             blocked = _blockedRing.AsSpan(0, _blockedCount);
 
             if (tier2Due && spanLoopTriggered)
@@ -1063,6 +1207,33 @@ public sealed class NeuralStagnantDetour
             _stagnantCount = StagnantThreshold / 2;
         }
 
+        // Directed-edge ban enforcement on normal corridor resumption (Finding #6b):
+        // prevent walking back onto an active banned directed edge during the 256-decision ban window
+        // without starving higher-priority Unreachable/Breadcrumb/Tier-2/Tier-1 recovery or livelocking.
+        if (bot.OnGround && !madeProgress && _banGuardCooldown <= 0 && _blockedCount > 0 && hasFiniteGeo)
+        {
+            int bIdx = FindBannedNormalRouteEdgeIndex(origin, route, field, blocked, _decisionCounter, plannedCorridor);
+            if (bIdx >= 0)
+            {
+                if (bIdx != _banGuardLastEntryIdx)
+                    _banGuardConsecutiveSteps = 0;
+                if (_banGuardConsecutiveSteps < MaxBanGuardConsecutiveSteps
+                    && TryRedirectOffBannedEdge(bIdx, bot, field, route, realGoal, blocked, features, out detourPoint))
+                {
+                    _banGuardConsecutiveSteps++;
+                    return true;
+                }
+                _banGuardCooldown = DetourCooldownSteps * 2;
+                _banGuardConsecutiveSteps = 0;
+                _banGuardLastEntryIdx = -1;
+            }
+            else
+            {
+                _banGuardConsecutiveSteps = 0;
+                _banGuardLastEntryIdx = -1;
+            }
+        }
+
         return false;
     }
 
@@ -1072,7 +1243,7 @@ public sealed class NeuralStagnantDetour
     {
         breadcrumbPos = Vector3.Zero;
         alternativeOnward = Vector3.Zero;
-        if (_breadcrumbCount == 0)
+        if (_breadcrumbCount == 0 || route is null)
             return false;
 
         Vector3 origin = bot.Origin;
@@ -1091,7 +1262,7 @@ public sealed class NeuralStagnantDetour
             if (horizSq > 640f * 640f)
                 continue;
 
-            if (route is not null && route.DistanceAt(bcPos) >= NavDistanceField.Unreachable)
+            if (route.DistanceAt(bcPos) >= NavDistanceField.Unreachable)
                 continue;
 
             if (IsBreadcrumbTargetBanned(origin, bcPos, field, blocked, nowDecision))
@@ -1116,17 +1287,19 @@ public sealed class NeuralStagnantDetour
         int nowDecision, MapFeatures? features, out Vector3 bestOnward)
     {
         bestOnward = Vector3.Zero;
+        if (route is null)
+            return false;
         Vector3 toStalled = stalledOrigin - fromBc;
         toStalled.Z = 0f;
         Vector3 stalledDir = toStalled.LengthSquared() > 1f ? Vector3.Normalize(toStalled) : Vector3.Zero;
 
-        Vector3 toGoal = route is not null ? route.PointAlongRoute(fromBc, 160f) - fromBc : realGoal - fromBc;
+        Vector3 toGoal = route.PointAlongRoute(fromBc, 160f) - fromBc;
         toGoal.Z = 0f;
         float baseYaw = toGoal.LengthSquared() > 1f ? MathF.Atan2(toGoal.Y, toGoal.X) : 0f;
 
         Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
         Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
-        float bcDist = route is not null ? route.DistanceAt(fromBc) : NavDistanceField.Unreachable;
+        float bcDist = route.DistanceAt(fromBc);
 
         bool found = false;
         float bestScore = float.NegativeInfinity;
@@ -1148,8 +1321,8 @@ public sealed class NeuralStagnantDetour
                 if (!TryFindSameLayerStandableSpan(field, candXY, out FloorSpan span, out Vector3 candPos))
                     continue;
 
-                float candDist = route is not null ? route.DistanceAt(candPos) : 0f;
-                if (route is not null && candDist >= NavDistanceField.Unreachable)
+                float candDist = route.DistanceAt(candPos);
+                if (candDist >= NavDistanceField.Unreachable)
                     continue;
 
                 if (IsDirectedEdgeBanned(fromBc, candPos, field, blocked, nowDecision))
@@ -1159,7 +1332,7 @@ public sealed class NeuralStagnantDetour
                     continue;
 
                 float score = 200f;
-                if (route is not null && bcDist < NavDistanceField.Unreachable)
+                if (bcDist < NavDistanceField.Unreachable)
                     score += Math.Clamp((bcDist - candDist) * 0.25f, -150f, 200f);
                 if (span.Has(NavContent.Water))
                     score -= 120f;
@@ -1259,8 +1432,10 @@ public sealed class NeuralStagnantDetour
         out Vector3 escapePoint, MapFeatures? features)
     {
         escapePoint = Vector3.Zero;
+        if (route is null)
+            return false;
         Vector3 origin = bot.Origin;
-        Vector3 toRef = route is not null ? route.PointAlongRoute(origin, 160f) - origin : realGoal - origin;
+        Vector3 toRef = route.PointAlongRoute(origin, 160f) - origin;
         toRef.Z = 0f;
         if (toRef.LengthSquared() < 16f * 16f)
         {
@@ -1272,7 +1447,7 @@ public sealed class NeuralStagnantDetour
 
         Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
         Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
-        float originDist = route is not null ? route.DistanceAt(origin) : NavDistanceField.Unreachable;
+        float originDist = route.DistanceAt(origin);
         bool inWater = bot.WaterLevel > 0;
 
         bool found = false;
@@ -1300,9 +1475,9 @@ public sealed class NeuralStagnantDetour
                 if (!TryFindSameLayerStandableSpan(field, candXY, out FloorSpan span, out Vector3 candPos))
                     continue;
 
-                // Wave 11 R2: require a finite onward route whenever a route field is present.
-                float candDist = route is not null ? route.DistanceAt(candPos) : NavDistanceField.Unreachable;
-                if (route is not null && candDist >= NavDistanceField.Unreachable)
+                // Wave 11 R2 + audit F6: unconditionally require finite onward NavDistanceField route proof.
+                float candDist = route.DistanceAt(candPos);
+                if (candDist >= NavDistanceField.Unreachable)
                     continue;
 
                 // Wave 11 R2: reject failed directed edges for 256 decisions.
@@ -1329,7 +1504,7 @@ public sealed class NeuralStagnantDetour
 
                     // In backtrack mode, reward stepping onto a cell whose outward route diverges from the
                     // stalled heading (an alternate open corridor around the obstacle).
-                    if (backtrackMode && route is not null)
+                    if (backtrackMode)
                     {
                         Vector3 nextDir = route.PointAlongRoute(candPos, 160f) - candPos;
                         nextDir.Z = 0f;

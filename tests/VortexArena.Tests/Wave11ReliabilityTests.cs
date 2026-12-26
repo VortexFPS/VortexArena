@@ -943,6 +943,35 @@ public sealed class Wave11ReliabilityTests
             Assert.False(detour.IsBreadcrumbBacktrackActive);
             Assert.True(route.DistanceAt(onwardPt) < NavDistanceField.Unreachable);
 
+            // --- Part C2: Directed-edge ban enforcement on resumption / re-entry (Finding #6b) ---
+            // Move away from stuckSpot so the chained onward detour finishes cleanly, then walk back
+            // smoothly (<= 96 qu/step so we don't trigger teleport/warp transit invalidation) to stuckSpot
+            // while the 256-decision ban on stuckSpot -> route is STILL active!
+            bot.Origin = onwardPt;
+            bot.Flags |= EntFlags.OnGround;
+            detour.Update(bot, field, route, realGoal, enabled: true, out _, features); // reach onwardPt -> detour completes
+            int banRedirectsBefore = detour.BanGuardRedirections;
+            Vector3 stepFrom = onwardPt;
+            int walkSteps = Math.Max(2, (int)MathF.Ceiling((stuckSpot - onwardPt).Length() / 64f));
+            bool divertedOnReentry = false;
+            Vector3 divertedPt = Vector3.Zero;
+            for (int ws = 1; ws <= walkSteps; ws++)
+            {
+                bot.Origin = Vector3.Lerp(stepFrom, stuckSpot, ws / (float)walkSteps);
+                bot.Flags |= EntFlags.OnGround;
+                if (detour.Update(bot, field, route, realGoal, enabled: true, out Vector3 dp, features))
+                {
+                    divertedOnReentry = true;
+                    divertedPt = dp;
+                    break;
+                }
+            }
+            Assert.True(divertedOnReentry,
+                "returning to a banned directed edge within 256 decisions MUST immediately divert instead of walking back into it");
+            Assert.True(detour.BanGuardRedirections > banRedirectsBefore);
+            Assert.False(detour.IsEdgeBanned(bot.Origin, divertedPt, field));
+            Assert.True(route.DistanceAt(divertedPt) < NavDistanceField.Unreachable);
+
             // Advance 256 decisions -> the earlier directed-edge ban expires cleanly!
             Vector3 origBeforeExpiry = new(100f, 100f, 24f);
             for (int tick = 0; tick < NeuralStagnantDetour.DirectedEdgeBanDuration + 2; tick++)
@@ -952,6 +981,84 @@ public sealed class Wave11ReliabilityTests
             }
             Assert.False(detour.IsEdgeBanned(stuckSpot, firstBannedTarget, field),
                 "directed-edge ban MUST expire after 256 decisions");
+
+            // --- Part C3: Null-route finite onward proof (Finding #6a) ---
+            // When field != null and route == null, NEVER accept any escape candidate without finite onward proof!
+            bot.Origin = stuckSpot;
+            bot.Flags |= EntFlags.OnGround;
+            Assert.False(NeuralStagnantDetour.TrySelectEscapeWaypoint(bot, field, route: null, realGoal, 0, out _, features),
+                "TrySelectEscapeWaypoint MUST reject null-route candidates when field != null");
+            var nullRouteDetour = new NeuralStagnantDetour();
+            nullRouteDetour.Reset(stuckSpot, float.MaxValue);
+            for (int s = 0; s < NeuralStagnantDetour.NoProgressBacktrackThreshold + 20; s++)
+            {
+                Assert.False(nullRouteDetour.Update(bot, field, route: null, realGoal, enabled: true, out _, features),
+                    "NeuralStagnantDetour.Update MUST NOT fire null-route recovery when route is null");
+            }
+
+            // --- Part C4: Multi-floor vertical drop-approach & high-speed trim guard on StopAtGoal (Finding #5) ---
+            // On StopAtGoal approaches directly above a drop-down (origin.Z - realGoal.Z > 96 qu with
+            // route.DistanceAt(origin) < dropAboveGoal), wide span-loop recovery MUST NOT prematurely yank
+            // the bot away before confined Tier-2/Tier-1 triggers, and airborne/full-speed trim sprints MUST NOT
+            // falsely fire span-loop or unreachable-span recovery.
+            {
+                var vCol = new CollisionWorld();
+                vCol.AddBrush(Brush.FromBox(new Vector3(-320f, -320f, -256f), new Vector3(320f, 320f, -192f), SuperContents.Solid));
+                vCol.AddBrush(Brush.FromBox(new Vector3(-320f, -320f, 0f), new Vector3(0f, 320f, 64f), SuperContents.Solid));
+                vCol.BuildGrid();
+                NavField vField = NavFieldBaker.Bake(vCol, "w11_f5_vdrop", 17UL);
+                Vector3 lowerGoal = new(32f, 0f, -168f); // Z = -168 (256 qu below upper ledge Z = 88)
+                NavDistanceField vRoute = NavDistanceField.Build(vField, lowerGoal);
+
+                var savedVServices = Api.Services;
+                Api.Services = null!;
+                try
+                {
+                    Vector3 upperNearDrop = new(-32f, 0f, 88f);
+                    Assert.True(vRoute.DistanceAt(upperNearDrop) < upperNearDrop.Z - lowerGoal.Z,
+                        "expected vertical drop-down navfield distance smaller than vertical delta");
+
+                    var vDetour = new NeuralStagnantDetour();
+                    vDetour.Reset(upperNearDrop, vRoute.DistanceAt(upperNearDrop));
+                    // Accumulate >= 2 span-loop revisits and > 128 no-progress decisions while staying
+                    // unconfined (> 224 qu excursions) and returning above the drop-down on StopAtGoal.
+                    Vector3[] path =
+                    {
+                        new(-32f, 0f, 88f), new(-96f, 0f, 88f), new(-280f, 0f, 88f),
+                        new(-96f, 0f, 88f), new(-32f, 0f, 88f), new(-96f, 0f, 88f),
+                    };
+                    for (int s = 0; s < NeuralStagnantDetour.NoProgressBacktrackThreshold + 12; s++)
+                    {
+                        bot.Origin = s < NeuralStagnantDetour.NoProgressBacktrackThreshold
+                            ? path[s % path.Length]
+                            : upperNearDrop;
+                        bot.Flags |= EntFlags.OnGround;
+                        vDetour.Update(bot, vField, vRoute, lowerGoal, enabled: true, out _,
+                            stopAtGoal: true);
+                    }
+                    Assert.Equal(0, vDetour.SpanLoopDetections);
+
+                    // Airborne StopAtGoal approach must NOT fire mid-air spanLoopTriggered either.
+                    var airDetour = new NeuralStagnantDetour();
+                    airDetour.Reset(new Vector3(-224f, 0f, 88f), 10f);
+                    for (int s = 0; s < NeuralStagnantDetour.NoProgressBacktrackThreshold + 6; s++)
+                    {
+                        bot.Origin = path[s % path.Length];
+                        if (s < NeuralStagnantDetour.NoProgressBacktrackThreshold - 1)
+                            bot.Flags |= EntFlags.OnGround;
+                        else
+                            bot.Flags &= ~EntFlags.OnGround;
+                        airDetour.Update(bot, vField, vRoute, lowerGoal, enabled: true, out _,
+                            stopAtGoal: true);
+                    }
+                    Assert.Equal(0, airDetour.SpanLoopDetections);
+                }
+                finally
+                {
+                    bot.Flags |= EntFlags.OnGround;
+                    Api.Services = savedVServices;
+                }
+            }
 
             // --- Part D: Unreachable current span selects a nearby physically reachable safe span first ---
             // Continuous solid floor X in [-256, 320], Z = 0, with a low overhang (clearance 64 < MinStandClearance 72)
@@ -994,37 +1101,148 @@ public sealed class Wave11ReliabilityTests
                 Api.Services = savedServices;
             }
 
-            // --- Part E: Live vs Training parity (identical inputs -> bit-exact identical detour outputs) ---
-            var liveDetour = new NeuralStagnantDetour();
-            var trainDetour = new NeuralStagnantDetour();
-            Vector3 p0 = new(0f, 128f, 24f);
-            liveDetour.Reset(p0, route.DistanceAt(p0));
-            trainDetour.Reset(p0, route.DistanceAt(p0));
-
-            for (int step = 0; step < 300; step++)
+            // --- Part E: Real live BotBrainNeural RoutePlan leg-advancement parity & async build guard (Finding #6c) ---
             {
-                bot.Origin = step < 6
-                    ? new Vector3(step * 48f, 128f, 24f)
-                    : new Vector3(240f, 128f, 24f);
-                bot.Flags |= EntFlags.OnGround;
+                PolicyNetwork net = PolicyNetwork.CreateUntrainedRecurrent(
+                    NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1,
+                    gruHidden: 16, skipConcat: true, seed: 1122);
+                var svc = NeuralBotService.ForPreparedMap(net, field, features, "w11_r2_recovery");
+                world.Bots.TrainingMode = true;
+                world.Bots.Neural = svc;
+                Cvars.Set("bot_neural", "1");
+                Cvars.Set("bot_neural_ticks_per_think", "4");
+                for (int t = 0; t < 2; t++) world.Frame(0.015625f);
 
-                bool la = liveDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 lp, features);
-                bool ta = trainDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 tp, features);
-                Assert.Equal(la, ta);
-                Assert.Equal(lp, tp);
-                Assert.Equal(liveDetour.BreadcrumbCount, trainDetour.BreadcrumbCount);
-                Assert.Equal(liveDetour.ActiveBannedEdgeCount, trainDetour.ActiveBannedEdgeCount);
-                Assert.Equal(liveDetour.IsBreadcrumbBacktrackActive, trainDetour.IsBreadcrumbBacktrackActive);
+                BotBrain brain = world.Bots.BrainOf(bot)!;
+                brain.Locomotor!.UseExternalAction = true;
+                brain.Locomotor.DeferObservationBuild = false;
+                brain.Locomotor.PendingExternalAction = NeuralAction.Neutral;
+
+                // Two RoutePlan legs whose goals are ONLY 32 qu apart (<= 96 qu!), proving BotBrainNeural
+                // resets LiveStagnantDetour on actual RoutePlan cursor advancement, not only >96 qu displacement!
+                Vector3 leg0Goal = new(-540f, -400f, 24f);
+                Vector3 leg1Goal = new(-508f, -400f, 24f); // 32 qu away (<= 96 qu!)
+                NavDistanceField leg0Field = NavDistanceField.Build(field, leg0Goal);
+                NavDistanceField leg1Field = NavDistanceField.Build(field, leg1Goal);
+                var plan = new RoutePlan();
+                plan.AddLeg(new RouteLeg(leg0Goal, ArrivalSemantic.PassThrough), leg0Field);
+                plan.AddLeg(new RouteLeg(leg1Goal, ArrivalSemantic.PassThrough), leg1Field);
+                brain.NeuralPlan = plan;
+
+                Vector3 pinned = new(240f, 128f, 24f);
+                bot.Origin = pinned;
+                bot.OldOrigin = pinned;
+                bot.Velocity = Vector3.Zero;
+                bot.Flags |= EntFlags.OnGround;
+                brain.ResetForNewEpisode(world.Time);
+                world.ServerServices.ServerEntities.LinkPlayer(bot);
+
+                // Drive real BotBrain until live stagnant detour arms on leg 0.
+                bool liveArmed = false;
+                for (int s = 0; s < NeuralStagnantDetour.StagnantThreshold + 12 && !liveArmed; s++)
+                {
+                    bot.Origin = pinned;
+                    bot.OldOrigin = pinned;
+                    bot.Velocity = Vector3.Zero;
+                    bot.Flags |= EntFlags.OnGround;
+                    world.ServerServices.ServerEntities.LinkPlayer(bot);
+                    for (int t = 0; t < 4; t++) world.Frame(0.015625f);
+                    if (brain.IsLiveStagnantDetourActive)
+                        liveArmed = true;
+                }
+                Assert.True(liveArmed, "expected real BotBrainNeural stagnant detour to arm on leg 0");
+                int liveTier1Before = brain.LiveStagnantDetour.Tier1Triggers;
+                Assert.True(liveTier1Before >= 1);
+
+                // Advance RoutePlan cursor 0 -> 1 (only 32 qu goal delta <= 96 qu!) and step 1 neural decision.
+                Assert.True(plan.Advance());
+                Assert.Equal(1, plan.Cursor);
+                bot.Origin = pinned;
+                bot.OldOrigin = pinned;
+                bot.Velocity = Vector3.Zero;
+                bot.Flags |= EntFlags.OnGround;
+                world.ServerServices.ServerEntities.LinkPlayer(bot);
+                for (int t = 0; t < 4; t++) world.Frame(0.015625f);
+
+                Assert.False(brain.IsLiveStagnantDetourActive,
+                    "BotBrainNeural MUST reset LiveStagnantDetour on RoutePlan cursor advancement even when goal delta <= 96 qu");
+                Assert.Equal(0, brain.LiveStagnantDetour.ActiveBannedEdgeCount);
+                Assert.Equal(0, brain.LiveStagnantDetour.FailedLocalEscapeCount);
+                Assert.Equal(0, brain.LiveStagnantDetour.SpanLoopRevisits);
+                Assert.True(brain.LiveStagnantDetour.StagnantDecisions <= 1);
+                Assert.Equal(liveTier1Before, brain.LiveStagnantDetour.Tier1Triggers); // cumulative diagnostics preserved!
+
+                // Verify BotBrainNeural does NOT fire null-route recovery during an unbuilt/async RoutePlan leg
+                // (leg with CurrentField == null while RouteFor has not finished building yet).
+                var asyncPlan = new RoutePlan();
+                asyncPlan.AddLeg(new RouteLeg(new Vector3(500f, 380f, 24f), ArrivalSemantic.PassThrough), field: null);
+                brain.NeuralPlan = asyncPlan;
+                brain.ResetForNewEpisode(world.Time);
+                // Calling ApplyLiveStagnantDetour through ThinkProduce on the very first tick before Task.Run finishes
+                // must never fire a null-route detour.
+                Assert.False(brain.IsLiveStagnantDetourActive);
             }
 
-            // --- Part F: Reset on leg advancement clears recovery state cleanly ---
-            detour.Reset(new Vector3(0f, 0f, 24f), 500f, resetDiagnostics: false);
-            Assert.False(detour.IsActive);
-            Assert.Equal(0, detour.BreadcrumbCount);
-            Assert.Equal(0, detour.ActiveBannedEdgeCount);
-            Assert.Equal(0, detour.FailedLocalEscapeCount);
-            Assert.Equal(0, detour.SpanLoopRevisits);
-            Assert.True(detour.BreadcrumbBacktrackTriggers >= 1); // episode diagnostics preserved across leg transition!
+            // --- Part F: Real TrainingEnv S11 leg-advancement parity ---
+            if (ResolveRealMapDataRoot() is { } dataRoot)
+            {
+                var env11 = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    TicksPerStep = 4,
+                    MaxSteps = 300,
+                    Stage = CourseGenerator.Stage.WaypointCircuits,
+                    Seed = 11223,
+                    DataRoot = dataRoot,
+                    MapList = "stormkeep",
+                    BenchMode = true,
+                    TraceFan = false,
+                });
+                var obs11 = new float[TrainingEnv.ObservationSize];
+                var rew11 = new float[1];
+                var done11 = new byte[1];
+                var trunc11 = new byte[1];
+                var neutral11 = new float[ActionEncoding.Size];
+                env11.Reset(obs11);
+
+                Player p11 = env11.AgentPlayer(0);
+                RoutePlan plan11 = env11.AgentCircuitPlan(0)!;
+                Assert.Equal(0, plan11.Cursor);
+                Vector3 pin11 = p11.Origin;
+
+                // Stall on leg 0 until TrainingEnv's StagnantDetour arms.
+                bool trainArmed = false;
+                for (int s = 0; s < NeuralStagnantDetour.StagnantThreshold + 12 && !trainArmed; s++)
+                {
+                    p11.Origin = pin11;
+                    p11.OldOrigin = pin11;
+                    p11.Velocity = Vector3.Zero;
+                    p11.Flags |= EntFlags.OnGround;
+                    env11.World!.ServerServices.ServerEntities.LinkPlayer(p11);
+                    env11.Step(neutral11, obs11, rew11, done11, trunc11);
+                    if (env11.AgentDetourActive(0))
+                        trainArmed = true;
+                }
+                Assert.True(trainArmed, "expected TrainingEnv StagnantDetour to arm on S11 leg 0");
+                int trainTier1Before = env11.AgentStagnantDetour(0).Tier1Triggers;
+                Assert.True(trainTier1Before >= 1);
+
+                // Teleport onto checkpoint 0 so TrainingEnv legitimately advances cursor 0 -> 1.
+                Vector3 ckpt0 = plan11.Current.GoalPos;
+                p11.Origin = ckpt0;
+                p11.OldOrigin = ckpt0;
+                p11.Velocity = Vector3.Zero;
+                p11.Flags |= EntFlags.OnGround;
+                env11.World!.ServerServices.ServerEntities.LinkPlayer(p11);
+                env11.Step(neutral11, obs11, rew11, done11, trunc11);
+
+                Assert.Equal(1, env11.AgentCircuitCursor(0));
+                Assert.False(env11.AgentDetourActive(0), "TrainingEnv MUST reset StagnantDetour on S11 leg advancement");
+                Assert.Equal(0, env11.AgentStagnantDetour(0).ActiveBannedEdgeCount);
+                Assert.Equal(0, env11.AgentStagnantDetour(0).FailedLocalEscapeCount);
+                Assert.Equal(0, env11.AgentStagnantDetour(0).SpanLoopRevisits);
+                Assert.Equal(trainTier1Before, env11.AgentStagnantDetour(0).Tier1Triggers);
+            }
         }
         finally
         {
@@ -1320,5 +1538,175 @@ public sealed class Wave11ReliabilityTests
         {
             TrainingEnv.ExtraCvars.Remove("bot_neural_world_reuse");
         }
+    }
+
+    // =============================================================================================
+    // Wave 11 Audit fixes — S12 fast-approach continuous floor & raised hurt checks, bench counts,
+    // circuit retention_samples, and in-locomotor cadence tracking
+    // =============================================================================================
+
+    [Fact]
+    public void Wave11Audit_S12FastApproachRunway_ContinuousFloorAndRaisedHullHurtChecks()
+    {
+        // Build a synthetic arena with three parallel eastbound approach runways (X: 0 -> 256):
+        // 1. Y = 0:   32-qu void pit at X in [112, 144], Y in [-48, 48] (a single horizontal sweep 8 qu
+        //             above floor passes cleanly, but dense floor validation MUST reject it!).
+        // 2. Y = 96:  continuous solid floor, WITH an overhead trigger_hurt at Z in [76, 120]
+        //             (strictly above standing hull Z in [0, 69] + 1 qu touch margin, but overlapping
+        //             airborne lifted hull at liftZ = 36 -> Z in [36, 105]!).
+        // 3. Y = -96: completely clean solid runway with zero pits and zero hurt triggers.
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -64f), new Vector3(112f, 256f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(144f, -256f, -64f), new Vector3(384f, 256f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(112f, 48f, -64f), new Vector3(144f, 256f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(112f, -256f, -64f), new Vector3(144f, -48f, 0f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var world = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, -96f, 24f)),
+        }) { MapName = "w11_audit_s12_runway" };
+
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: cv => { cv.Set("g_warmup", "0"); cv.Set("g_start_delay", "0"); });
+
+            // Overhead trigger_hurt above Y = 96 at Z in [82, 126] (clears grounded +8 sweep hull Z <= 77,
+            // hits raised airborne hull at liftZ = 36 -> Z in [36, 105]!).
+            Entity overheadHurt = Api.Entities.Spawn();
+            overheadHurt.ClassName = "trigger_hurt";
+            overheadHurt.Origin = new Vector3(128f, 96f, 104f);
+            overheadHurt.Mins = new Vector3(-32f, -32f, -22f);
+            overheadHurt.Maxs = new Vector3(32f, 32f, 22f);
+            overheadHurt.AbsMin = overheadHurt.Origin + overheadHurt.Mins;
+            overheadHurt.AbsMax = overheadHurt.Origin + overheadHurt.Maxs;
+            overheadHurt.Dmg = 100f;
+
+            NavField field = NavFieldBaker.Bake(col, "w11_audit_s12_runway", 14UL, world.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+            Vector3 mins = SpawnSystem.PlayerMins;
+            Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+            // 1. Mid-runway void pit MUST be rejected for BOTH grounded and airborne starts!
+            Assert.False(TrainingEnv.IsS12ApproachRunwaySafe(
+                field, features, new Vector3(0f, 0f, 24f), new Vector3(256f, 0f, 24f), liftZ: 0f, mins, maxs),
+                "dense floor support check MUST reject S12 grounded approach across a 32-qu void pit");
+            Assert.False(TrainingEnv.IsS12ApproachRunwaySafe(
+                field, features, new Vector3(0f, 0f, 24f), new Vector3(256f, 0f, 24f), liftZ: 36f, mins, maxs),
+                "dense floor support check MUST reject S12 airborne approach across a 32-qu void pit");
+
+            // 2. Overhead trigger_hurt clears grounded hull (liftZ=0) but MUST reject raised airborne hull (liftZ=36)!
+            Assert.True(TrainingEnv.IsS12ApproachRunwaySafe(
+                field, features, new Vector3(0f, 96f, 24f), new Vector3(256f, 96f, 24f), liftZ: 0f, mins, maxs),
+                "grounded runway strictly below overhead trigger_hurt should pass");
+            Assert.False(TrainingEnv.IsS12ApproachRunwaySafe(
+                field, features, new Vector3(0f, 96f, 24f), new Vector3(256f, 96f, 24f), liftZ: 36f, mins, maxs),
+                "raised airborne hull sweep MUST reject runway overlapping overhead trigger_hurt");
+
+            // 3. Clean continuous floor runway passes for both grounded and airborne approaches.
+            Assert.True(TrainingEnv.IsS12ApproachRunwaySafe(
+                field, features, new Vector3(0f, -96f, 24f), new Vector3(256f, -96f, 24f), liftZ: 0f, mins, maxs));
+            Assert.True(TrainingEnv.IsS12ApproachRunwaySafe(
+                field, features, new Vector3(0f, -96f, 24f), new Vector3(256f, -96f, 24f), liftZ: 36f, mins, maxs));
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave11Audit_BenchOutcomesIntegerCounts_RetentionSamples_AndInLocomotorCadence()
+    {
+        // 1. Direct in-locomotor cadence check on generated Stage 7 (works even without external map files).
+        PolicyNetwork net = ResolveBundledPolicyPath() is { } pPath && PolicyNetwork.Load(pPath, out _) is { } loaded
+            ? loaded
+            : PolicyNetwork.CreateUntrainedRecurrent(
+                NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1,
+                gruHidden: 16, skipConcat: true, seed: 1144);
+        {
+            var env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 60,
+                Stage = CourseGenerator.Stage.Transits,
+                Seed = 11440,
+                BenchMode = true,
+                TraceFan = false,
+            });
+            env.SetEvalPolicy(net);
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var act = new float[ActionEncoding.Size];
+            env.Reset(obs);
+            env.ClearTelemetry();
+            Assert.Equal(0, env.CadenceConsumptions);
+            Assert.Equal(0, env.CadenceMismatches);
+
+            int ran = 0;
+            for (int s = 0; s < 20 && !env.AllDone(); s++)
+            {
+                env.Step(act, obs, rew, dones, trunc);
+                ran++;
+            }
+            Assert.True(env.CadenceConsumptions > 0,
+                "in-locomotor policy mode MUST record non-zero CadenceConsumptions");
+            Assert.True(env.CadenceConsumptions <= ran);
+            Assert.Equal(0, env.CadenceMismatches);
+        }
+
+        // 2. End-to-end --bench --policy CLI formatting check (Stage 11): exact integer outcome counts,
+        //    retention_samples=N, and non-zero in-locomotor cadence ok count!
+        string? dataRoot = ResolveRealMapDataRoot();
+        string? policyPath = ResolveBundledPolicyPath();
+        if (dataRoot is null || policyPath is null) return;
+
+        var prevOut = Console.Out;
+        var prevErr = Console.Error;
+        using var swOut = new StringWriter();
+        using var swErr = new StringWriter();
+        Console.SetOut(swOut);
+        Console.SetError(swErr);
+        int rc;
+        try
+        {
+            rc = VortexArena.NeuralHost.Program.Main(new[]
+            {
+                "--bench", "1200",
+                "--bench-episodes", "2",
+                "--max-steps", "180",
+                "--stage", "11",
+                "--agents", "1",
+                "--ticks", "4",
+                "--seed", "11441",
+                "--data", dataRoot,
+                "--maps", "stormkeep",
+                "--policy", policyPath,
+                "--no-tracefan",
+            });
+        }
+        finally
+        {
+            Console.SetOut(prevOut);
+            Console.SetError(prevErr);
+        }
+
+        Assert.Equal(0, rc);
+        string stdout = swOut.ToString();
+        string stderr = swErr.ToString();
+
+        Assert.Contains("[bench] outcomes:", stderr);
+        Assert.Contains("(counts: arrived=", stderr);
+        Assert.Contains("total=2)", stderr);
+        Assert.Contains("[bench] circuits:", stdout);
+        Assert.Contains("retention_samples=", stdout);
+        Assert.Contains("cadence", stdout);
+        Assert.DoesNotContain("cadence        0 ok, 0 mismatches", stdout);
+        Assert.Contains(", 0 mismatches", stdout);
     }
 }

@@ -72,7 +72,7 @@ public sealed class PlayerSkeleton
     private Skeleton? _skelObj;
     private int _numBones;
     private int _pelvis;
-    private int _chest;
+    private int _chest, _neck, _head;
     private PlayerLegIk _left, _right;
     private PlayerArmIk _arms;
     private PlayerFingers? _fingers;
@@ -190,7 +190,9 @@ public sealed class PlayerSkeleton
 
         if (!isDead)
         {
-            if (_left.Thigh != 0 && _right.Thigh != 0)
+            if (motion?.Gait is { } gait)
+                PlaceLegs(gait);
+            else if (_left.Thigh != 0 && _right.Thigh != 0)
             {
                 // The root also owns the ankle controls. Lower only the pelvis on impact.
                 if (compression > 0)
@@ -201,7 +203,8 @@ public sealed class PlayerSkeleton
 
             // Lean about the waist in model space. Tilting the entity root would swing the
             // feet through the floor and apply the alias model's reversed pitch convention.
-            if (_cfg.BoneUpperBody > 0 && lean != Vector3.Zero)
+            // The procedural trunk leans by itself.
+            if (_cfg.BoneUpperBody > 0 && lean != Vector3.Zero && motion?.Gait == null)
             {
                 RotateAboutJoint(_cfg.BoneUpperBody, lean);
                 // Keep the lean at the waist. A smaller opposing turn at the
@@ -229,12 +232,14 @@ public sealed class PlayerSkeleton
                         RotateAboutJoint(aimBone, angle);
                 }
             }
+            if (motion?.Gait is { } legs && _chest != 0)
+                Carry(legs.Rig, motion, pitch * (MathF.PI / 180f));
             if (motion != null && _arms.Upper != 0)
             {
                 PlayerFingers? grip = motion.Grip != default ? _fingers : null;
                 if (grip != null)
                 {
-                    if (motion.LowerWeapon > 0)
+                    if (motion.LowerWeapon > 0 && motion.Gait == null)
                     {
                         float t = motion.LowerWeapon;
                         var dip = new Vector3(28f * t * t * (3f - 2f * t), 0, 0);
@@ -245,6 +250,8 @@ public sealed class PlayerSkeleton
                 }
                 if (motion.Support > 0.001f)
                     _arms.Apply(this, motion.Support, grip);
+                if (motion.Gait != null)
+                    Swivel(_arms.Upper, _arms.Wrist, motion.Carriage.SupportElbow);
             }
         }
     }
@@ -401,6 +408,8 @@ public sealed class PlayerSkeleton
             if (_arms.Upper != 0)
             {
                 _chest = _mgr.GetBoneParent(_skel, _arms.LeftShoulder);
+                _neck = _mgr.FindBone(_skel, "neck");
+                _head = _mgr.FindBone(_skel, "head");
                 _fingers = PlayerFingers.Resolve(model, _arms, BoneWeapon, motion.IdleFrame);
             }
         }
@@ -438,6 +447,284 @@ public sealed class PlayerSkeleton
             orientation = BoneMatrix.Concat(orientation, local);
         }
         SetJointOrientation(_cfg.BoneUpperBody, orientation);
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    //  Procedural legs
+    // ------------------------------------------------------------------------------------------------
+
+    // Put the pelvis where the gait wants it, then fit each leg between its hip and its boot. The chest keeps the
+    // direction the clips and the aim gave it, so hips that turn or roll under it never move the gun off target.
+    private void PlaceLegs(PlayerGait gait)
+    {
+        PlayerLegRig rig = gait.Rig;
+        var clip = GetBoneAbs(rig.Pelvis);
+        bool split = _cfg.BoneUpperBody > 0;
+        BoneMatrix waist = split ? GetBoneAbs(_cfg.BoneUpperBody) : default;
+        bool trunk = split && _chest != 0;
+        if (trunk) SaveTrunk();
+
+        float move = Math.Clamp(gait.Move, 0f, 1f);
+        BoneMatrix hips = PlayerLegRig.Yaw(gait.HipYaw);
+        var square = BoneMatrix.Concat(BoneMatrix.Concat(PlayerLegRig.Yaw(gait.HipYaw + gait.Twist),
+            BoneMatrix.Concat(PlayerLegRig.Pitch(-gait.Tilt), PlayerLegRig.Roll(gait.Roll))), rig.PelvisTurn);
+        // The clips stand side-on, hips turned right away from the target. Nobody can run from there.
+        float open = rig.IdleOpen * (1f - gait.Crouch);
+        var standing = BoneMatrix.Concat(hips, BoneMatrix.Concat(PlayerLegRig.Yaw(open), clip.ToRigid()));
+        Vector3 at = Vector3.Lerp(hips.Transform(clip.Origin),
+            hips.Rotate(new(gait.PelvisX, gait.Sway, gait.HipHeight - PlayerLegRig.FeetBelowOrigin)), move) + gait.PelvisShift;
+        // Leaning over, the hips go back to stay above the boots.
+        PlayerPosture posture = gait.Posture;
+        at += new Vector3(-posture.Lean.Y, posture.Lean.X, 0f) * (9f * rig.Scale);
+        SetJointOrientation(rig.Pelvis, BoneMatrix.Concat(Rotation(posture.Lean with { Z = 0f } * 0.5f),
+            Turn(Quaternion.Slerp(Turn(standing), Turn(square), move))));
+        MoveJoint(rig.Pelvis, at);
+
+        PlayerGait.Body body = gait.Current;
+        var left = new BootPose(rig.Left, gait.LeftBoot, body);
+        var right = new BootPose(rig.Right, gait.RightBoot, body);
+        float drop = gait.Drop(MathF.Max(left.Drop(GetBoneAbs(rig.Left.Thigh).Origin), right.Drop(GetBoneAbs(rig.Right.Thigh).Origin)));
+        if (drop > 0.01f)
+            MoveJoint(rig.Pelvis, at - new Vector3(0, 0, drop));
+        if (trunk)
+            CarryTrunk(gait, waist);
+        else if (split)
+            SetJointOrientation(_cfg.BoneUpperBody, waist);
+        PlaceLeg(rig.Left, left, gait);
+        PlaceLeg(rig.Right, right, gait);
+    }
+
+    private readonly BoneMatrix[] _trunk = new BoneMatrix[7];
+    private float _clearance; // how far the head stands above the elbow of the gun arm in the clip
+
+    private void SaveTrunk()
+    {
+        _trunk[0] = GetBoneAbs(_chest);
+        _trunk[1] = GetBoneAbs(_arms.LeftShoulder);
+        _trunk[2] = GetBoneAbs(_arms.RightShoulder);
+        _trunk[3] = GetBoneAbs(_arms.Upper);
+        _trunk[4] = GetBoneAbs(_arms.GunArm);
+        if (_neck != 0) _trunk[5] = GetBoneAbs(_neck);
+        if (_head != 0) _trunk[6] = GetBoneAbs(_head);
+        _clearance = _head != 0 ? _trunk[6].Origin.Z - GetBoneAbs(_arms.GunElbow).Origin.Z : 0f;
+    }
+
+    // Bend the spine more with every joint on the way up, then give most of it back at the neck and the arms:
+    // eyes and gun stay on the target while the body works under them.
+    private void CarryTrunk(PlayerGait gait, in BoneMatrix waist)
+    {
+        PlayerPosture posture = gait.Posture;
+        Vector3 lean = posture.Lean, whole = lean + posture.Stride;
+        void Set(int bone, in BoneMatrix from, Vector3 by) =>
+            SetJointOrientation(bone, BoneMatrix.Concat(Rotation(by), from.ToRigid()));
+        // The waist goes halfway with the hips, so that they swing the belly and not just the belt.
+        Vector3 swing = PlayerLegRig.Yaw(gait.HipYaw).Rotate(new(gait.Roll, gait.Tilt, gait.Twist));
+        Set(_cfg.BoneUpperBody, waist, 0.65f * lean + 0.2f * posture.Stride + 0.45f * swing);
+        Set(_chest, _trunk[0], whole);
+        Set(_arms.LeftShoulder, _trunk[1], 0.55f * whole);
+        Set(_arms.RightShoulder, _trunk[2], 0.55f * whole);
+        if (_neck != 0) Set(_neck, _trunk[5], 0.45f * whole);
+        if (_head != 0) Set(_head, _trunk[6], 0.14f * whole);
+
+        // The gun hand moves up and down with the lag of the arm, by the shoulder, and the elbow gives back the turn.
+        Vector3 hold = 0.16f * whole;
+        Set(_arms.Upper, _trunk[3], hold);
+        Set(_arms.GunArm, _trunk[4], hold);
+        var elbow = GetBoneAbs(_arms.GunElbow);
+        Vector3 along = elbow.Origin - GetBoneAbs(_arms.GunArm).Origin;
+        float level = MathF.Sqrt(along.X * along.X + along.Y * along.Y);
+        if (level < 0.05f * along.Length()) return;
+        Vector3 axis = Vector3.Normalize(Vector3.Cross(along, Vector3.UnitZ));
+        // Bending over brings the head down to the gun; the arm goes down with it, or the player would hide behind it.
+        float lost = _head != 0 ? _clearance - (GetBoneAbs(_head).Origin.Z - elbow.Origin.Z) : 0f;
+        lost = 0.5f * (lost + MathF.Sqrt(lost * lost + 9f)); // never raises the arm, and starts gently
+        // An arm that hangs straight down has no height to give; fade out towards that.
+        float grip = level / along.LengthSquared();
+        float raise = 0.6f * MathF.Tanh((posture.ArmLag * gait.Rig.Scale - lost) * grip / 0.6f);
+        SetJointOrientation(_arms.GunArm, BoneMatrix.Concat(Rotation(axis * raise), GetBoneAbs(_arms.GunArm).ToRigid()));
+        SetJointOrientation(_arms.GunElbow, elbow);
+    }
+
+    // Head and arms move by themselves on top of the trunk and the aim.
+    private void Carry(PlayerLegRig rig, PlayerAnimation motion, float aim)
+    {
+        PlayerCarriage carriage = motion.Carriage;
+        if (_head != 0)
+        {
+            var head = GetBoneAbs(_head).ToRigid();
+            if (_neck != 0) SetJointOrientation(_neck, BoneMatrix.Concat(Rotation(0.45f * carriage.Head), GetBoneAbs(_neck).ToRigid()));
+            SetJointOrientation(_head, BoneMatrix.Concat(Rotation(carriage.Head), head));
+        }
+        if (_arms.Upper == 0) return;
+
+        float down = carriage.Holster, size = rig.Scale;
+        var hand = GetBoneAbs(_arms.GunHand);
+        // About the gun's own axes, so that looking up or down changes nothing about it.
+        var turn = Rotation(Vector3.Transform(carriage.GunTurn, Quaternion.CreateFromAxisAngle(Vector3.UnitY, aim)));
+        Vector3 goal = hand.Origin + carriage.GunShift * size;
+        Vector3 hips = GetBoneAbs(rig.Pelvis).Origin;
+        if (motion.Support > 0f)
+        {
+            // Not out of reach of the other hand, which some models have only just enough arm for.
+            Vector3 shoulder = GetBoneAbs(_arms.Upper).Origin, hold = GetBoneAbs(BoneWeapon).Transform(_arms.Grip);
+            Vector3 there = goal + turn.Rotate(hold - hand.Origin) - shoulder;
+            float farther = there.Length() - (hold - shoulder).Length();
+            if (farther > 0f) goal -= Vector3.Normalize(there) * (farther * motion.Support);
+        }
+        if (down > 0f)
+        {
+            // Around the body to the right hip, the muzzle to the ground.
+            goal = Vector3.Lerp(goal, hips + new Vector3(-3f, -9f, 3f) * size, down) + new Vector3(0f, -3f * size * MathF.Sin(MathF.PI * down), 0f);
+            var gun = BoneMatrix.Concat(turn, GetBoneAbs(BoneWeapon).ToRigid());
+            var low = BoneMatrix.Concat(PlayerLegRig.Yaw(-0.2f), PlayerLegRig.Pitch(-0.9f));
+            turn = BoneMatrix.Concat(BoneMatrix.Concat(Turn(Quaternion.Slerp(Turn(gun), Turn(low), down)), gun.InverseOrthonormal()), turn);
+        }
+        var held = BoneMatrix.Concat(new BoneMatrix(turn.Fwd, turn.Left, turn.Up, Vector3.Zero), hand.ToRigid());
+        PlayerArmIk.Bend(this, _arms.GunArm, _arms.GunElbow, _arms.GunHand, GetBoneAbs(_arms.GunArm), GetBoneAbs(_arms.GunElbow), hand, goal, 1f);
+        SetJointOrientation(_arms.GunHand, held);
+        Swivel(_arms.GunArm, _arms.GunHand, carriage.GunElbow - 0.25f * down);
+
+        // A hand that has let go hangs beside the body and swings along.
+        float free = motion.FreeHand;
+        if (free <= 0.001f) return;
+        var wrist = GetBoneAbs(_arms.Wrist);
+        Vector3 socket = GetBoneAbs(_arms.Upper).Origin, elbow = GetBoneAbs(_arms.Elbow).Origin;
+        float length = (elbow - socket).Length() + (wrist.Origin - elbow).Length();
+        Vector3 rest = socket + Vector3.Normalize(new Vector3(0.28f + 0.3f * carriage.FreeSwing, 0.2f, -1f)) * (0.95f * length);
+        PlayerArmIk.Bend(this, _arms.Upper, _arms.Elbow, _arms.Wrist, GetBoneAbs(_arms.Upper), GetBoneAbs(_arms.Elbow),
+            BoneMatrix.Concat(Rotation(new Vector3(0f, 0.5f * free, 0f)), wrist.ToRigid()), Vector3.Lerp(wrist.Origin, rest, free), 1f);
+        // Its elbow points back, not out.
+        var end = GetBoneAbs(_arms.Wrist).Origin;
+        Vector3 line = Vector3.Normalize(end - socket), bent = GetBoneAbs(_arms.Elbow).Origin - socket, back = new(-1f, 0.35f, 0f);
+        bent -= line * Vector3.Dot(bent, line);
+        back -= line * Vector3.Dot(back, line);
+        Swivel(_arms.Upper, _arms.Wrist, free * MathF.Atan2(Vector3.Dot(Vector3.Cross(bent, back), line), Vector3.Dot(bent, back)));
+    }
+
+    // Turn an arm about the line from shoulder to hand, which moves only the elbow.
+    private void Swivel(int arm, int wrist, float angle)
+    {
+        var hand = GetBoneAbs(wrist);
+        var upper = GetBoneAbs(arm);
+        Vector3 line = hand.Origin - upper.Origin;
+        if (MathF.Abs(angle) < 1e-4f || line.LengthSquared() < 1e-3f) return;
+        SetJointOrientation(arm, BoneMatrix.Concat(Rotation(Vector3.Normalize(line) * angle), upper.ToRigid()));
+        SetJointOrientation(wrist, hand);
+    }
+
+    private static BoneMatrix Rotation(Vector3 by)
+    {
+        float angle = by.Length();
+        return angle < 1e-6f ? BoneMatrix.Identity : Turn(Quaternion.CreateFromAxisAngle(by / angle, angle));
+    }
+
+    // A planned boot in model space.
+    private readonly struct BootPose
+    {
+        public readonly Vector3 Ankle, Bone;
+        public readonly float Yaw, Pitch, Toe;
+        public readonly float Free;
+        private readonly float _load;
+        public readonly BoneMatrix Ground;          // heading and slope of the contact
+        private readonly float _reach;
+
+        public BootPose(in PlayerLegRig.Leg leg, in PlayerGait.Boot boot, in PlayerGait.Body body)
+        {
+            BoneMatrix toModel = PlayerLegRig.Yaw(-body.Yaw);
+            Yaw = boot.Yaw - body.Yaw;
+            Pitch = boot.Pitch;
+            Toe = boot.Toe;
+            Free = boot.Free;
+            _load = boot.Load;
+            Vector3 up = toModel.Rotate(boot.Normal), fwd = PlayerLegRig.Yaw(Yaw).Fwd;
+            fwd = Vector3.Normalize(fwd - up * Vector3.Dot(fwd, up));
+            Ground = new(fwd, Vector3.Cross(up, fwd), up, toModel.Rotate(boot.Position - body.Origin));
+            Vector3 pivot = Pitch > 0 ? leg.Heel : leg.Ball;
+            BoneMatrix roll = PlayerLegRig.Pitch(Pitch);
+            Ankle = Ground.Transform(pivot + roll.Rotate(leg.Ankle - pivot));
+            Bone = Ground.Transform(pivot + roll.Rotate(new Vector3(0, 0, leg.Sole) - pivot));
+            _reach = leg.Length * 0.985f;
+        }
+
+        /// <summary>How far the hip has to come down for the leg to reach a boot that is, or is about to be, on the ground.</summary>
+        public float Drop(Vector3 hip)
+        {
+            if (_load <= 0f) return 0f;
+            Vector3 d = Ankle - hip;
+            float flat = d.X * d.X + d.Y * d.Y;
+            // A boot too far out to be reached by a sane squat is about to be lifted anyway.
+            float most = 0.2f * _reach + MathF.Max(0f, -PlayerLegRig.FeetBelowOrigin - Ground.Origin.Z);
+            return _load * MathF.Min(most, -d.Z - MathF.Sqrt(MathF.Max(0f, _reach * _reach - flat)));
+        }
+    }
+
+    private void PlaceLeg(in PlayerLegRig.Leg leg, in BootPose boot, PlayerGait gait)
+    {
+        Vector3 hip = GetBoneAbs(leg.Thigh).Origin, reach = boot.Ankle - hip;
+        float distance = reach.Length(), full = leg.Length;
+        Vector3 axis = distance > 0.01f ? reach / distance : -Vector3.UnitZ;
+        // A leg that locks straight or folds right up snaps. Ease into both ends, except under a planted boot,
+        // which has to stay where it is.
+        float length = MathF.Min(distance, 0.998f * full);
+        if (distance > 0.95f * full)
+            length = float.Lerp(length, full * (0.95f + 0.045f * (1f - MathF.Exp((0.95f - distance / full) / 0.045f))), boot.Free);
+        if (length < 0.70f * full)
+        {
+            // Too close to the hip: pass below it, instead of being pushed whichever way it happens to be off.
+            length = full * (0.70f - 0.26f * (1f - MathF.Exp((length / full - 0.70f) / 0.26f)));
+            float aside = reach.X * reach.X + reach.Y * reach.Y;
+            axis = Vector3.Normalize(new(reach.X, reach.Y, -MathF.Sqrt(MathF.Max(0.01f, length * length - aside))));
+        }
+        Vector3 ankle = hip + axis * length;
+
+        // The knee points between the hips and the toes, a little outward in a crouch.
+        float hips = gait.HipYaw + gait.Twist * gait.Move;
+        float knee = hips + 0.65f * PlayerGait.Wrap(boot.Yaw - hips);
+        var limb = PlayerLegRig.Limb(axis, PlayerLegRig.Yaw(knee).Left);
+        float a = leg.ThighLength, b = leg.ShinLength;
+        float along = Math.Clamp((length * length + a * a - b * b) / (2f * length), -a, a);
+        Vector3 bend = axis * along + limb.Fwd * MathF.Sqrt(MathF.Max(0f, a * a - along * along));
+        var shin = PlayerLegRig.Limb(axis * length - bend, limb.Left);
+        SetJointOrientation(leg.Thigh, BoneMatrix.Concat(PlayerLegRig.Limb(bend, limb.Left), leg.ThighTurn));
+        SetJointOrientation(leg.Shin, BoneMatrix.Concat(shin, leg.ShinTurn));
+
+        var foot = BoneMatrix.Concat(boot.Ground, PlayerLegRig.Pitch(boot.Pitch));
+        Vector3 bone = boot.Bone + (ankle - boot.Ankle);
+        if (boot.Free > 0.001f)
+        {
+            // In the air an ankle only bends as far as an ankle does.
+            float flex = MathF.Asin(Math.Clamp(Vector3.Dot(foot.Fwd, shin.Up), -1f, 1f));
+            float fix = boot.Free * (Math.Clamp(flex, -0.95f, 0.42f) - flex);
+            if (fix != 0f)
+            {
+                foot = BoneMatrix.Concat(foot, PlayerLegRig.Pitch(fix));
+                bone = ankle + foot.Rotate(new Vector3(0, 0, leg.Sole) - leg.Ankle);
+            }
+        }
+        SetJointOrientation(leg.Foot, BoneMatrix.Concat(foot, leg.FootTurn));
+        MoveJoint(leg.Control, GetBoneAbs(leg.Control).Origin + bone - GetBoneAbs(leg.Foot).Origin);
+        MoveJoint(leg.Toe, bone + foot.Rotate(leg.ToeJoint - new Vector3(0, 0, leg.Sole)));
+        SetJointOrientation(leg.Toe, BoneMatrix.Concat(BoneMatrix.Concat(foot, PlayerLegRig.Pitch(boot.Toe)), leg.ToeTurn));
+    }
+
+    private static Quaternion Turn(in BoneMatrix m) => Quaternion.CreateFromRotationMatrix(new Matrix4x4(
+        m.Fwd.X, m.Fwd.Y, m.Fwd.Z, 0, m.Left.X, m.Left.Y, m.Left.Z, 0, m.Up.X, m.Up.Y, m.Up.Z, 0, 0, 0, 0, 1));
+
+    private static BoneMatrix Turn(Quaternion q) => BoneMatrix.FromTRS(Vector3.Zero, q, Vector3.One);
+
+    // Move a joint to a point of model space, leaving its axes alone.
+    private void MoveJoint(int bone, Vector3 to)
+    {
+        int parent = _mgr.GetBoneParent(_skel, bone);
+        var local = GetBoneRel(bone);
+        if (parent > 0)
+        {
+            var from = GetBoneAbs(parent);
+            float scale = from.Up.Length();
+            if (scale < 1e-5f) return;
+            to = from.ToRigid().InverseOrthonormal().Transform(to) / scale;
+        }
+        _mgr.SetBone(_skel, bone, new(local.Fwd, local.Left, local.Up, to));
     }
 
     private void LowerJoint(int bone, float distance)

@@ -184,6 +184,9 @@ public partial class EffectSystem : Node3D
     /// <summary>Faithful surface-splat decals (DP R_DecalSystem) — every particle mark draws here.</summary>
     public DecalSplats Splats { get; private set; } = null!;
 
+    /// <summary>Traces the static map on the main thread, without the server's entities or its lock. Null until a map is loaded.</summary>
+    internal TraceService? WorldTrace { get; private set; }
+
     /// <summary>
     /// Wire the map's static collision world so decal splats conform to the real brush faces (DP
     /// R_DecalSystem clips the mark against the surfaces around the impact). Call after map load with the
@@ -211,6 +214,7 @@ public partial class EffectSystem : Node3D
         // Local debris sweeps the same static world on the main thread. Casings and Raptor
         // fragments are points; ordinary model gibs pass their QC hull to the same tracer.
         var debrisTrace = new TraceService(world);
+        WorldTrace = debrisTrace;
         TraceResult TraceDebris(NVec3 from, NVec3 to, NVec3 halfSize)
             => debrisTrace.Trace(from, -halfSize, halfSize, to, MoveFilter.WorldOnly, null);
         DebrisTrace trace = TraceDebris;

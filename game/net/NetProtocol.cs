@@ -165,7 +165,8 @@ public static class NetProtocol
     /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
     /// v38: player snapshots append the render-only lean offset under delta bit 29.
     /// v39: the weather order.
-    public const uint ProtocolVersion = 39;
+    /// v40: snapshots append the ragdolls of dead players under delta bit 30.
+    public const uint ProtocolVersion = 40;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;

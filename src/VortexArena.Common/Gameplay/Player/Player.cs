@@ -290,7 +290,7 @@ public sealed class Player : Entity
     /// player's first death (which, with a zero <see cref="DeathOrigin"/>, disables the penalty anyway).
     /// </summary>
     public float DeathTime;
-    internal bool CorpseHullPending;
+    public bool CorpseHullPending;
     public float CorpseFadeStart;
 
     // ===== chat state (server/chat.qc Say + server/command/cmd.qc ignore-list CRUD — T46) =====

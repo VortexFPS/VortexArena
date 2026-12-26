@@ -838,6 +838,7 @@ public static class Program
             MapList = opts.MapList,
             AllowHeldOutForEvalOnly = opts.EvalHeldOut,
             BenchMode = true,
+            RecordEpisodes = opts.EpisodeJsonPath is not null,
             WeaponChance = opts.Stage <= 2 || focusedMovement ? 0f : 1f,
             PermitFlipChance = opts.Stage <= 3 || focusedMovement || opts.Stage >= 9 ? 0f : 0.35f,
             AimConstraintChance = opts.Stage <= 2 || focusedMovement || opts.Stage >= 9 ? 0f : 0.4f,
@@ -1070,10 +1071,24 @@ public static class Program
         TrainingEnv.TelemetrySnapshot tel = (opts.BenchEpisodes > 0 && completedTel.HasValue)
             ? completedTel.Value
             : env.GetTelemetry();
+        static string FmtOrNa(double val, string fmt)
+            => double.IsFinite(val) ? val.ToString(fmt, CultureInfo.InvariantCulture) : "NA";
         Console.WriteLine($"[bench] smoothness: dwell_takeoffs={tel.DwellTakeoffs} dwell_s={tel.DwellSeconds:F1} " +
                           $"dwell_p95_spd={tel.DwellSpeedP95:F1} ang_jerk_p95={tel.AngularJerkP95:F0} " +
                           $"move_rev_per_s={tel.MoveReversalsPerSec:F2} guard_suppressed={tel.GuardSuppressedCount} " +
                           $"guard_engaged_thinks={tel.GuardEngagedThinks}");
+        Console.WriteLine($"[bench] camera: pitch_up60_pct={FmtOrNa(tel.PitchUp60Pct, "F2")} " +
+                          $"pitch_down60_pct={FmtOrNa(tel.PitchDown60Pct, "F2")} " +
+                          $"gaze_slip_p50={FmtOrNa(tel.GazeSlipP50, "F1")} " +
+                          $"gaze_slip_p90={FmtOrNa(tel.GazeSlipP90, "F1")} " +
+                          $"spin360_per_min={FmtOrNa(tel.Spin360PerMin, "F2")} " +
+                          $"yaw_rate_p95={FmtOrNa(tel.YawRateP95, "F1")} " +
+                          $"ticks={tel.CameraTicks} gaze_ticks={tel.GazeTicks}");
+        Console.WriteLine($"[bench] speed: xy_speed_mean={FmtOrNa(tel.XySpeedMean, "F1")} " +
+                          $"xy_speed_p90={FmtOrNa(tel.XySpeedP90, "F1")} " +
+                          $"friction_ticks_per_hop={FmtOrNa(tel.FrictionTicksPerHop, "F2")} " +
+                          $"zero_loss_hop_pct={FmtOrNa(tel.ZeroLossHopPct, "F1")} " +
+                          $"hops={tel.HopCount}");
         if (opts.Stage == 9 || tel.CombatShotsFired > 0)
             Console.WriteLine($"[bench] combat: shots={tel.CombatShotsFired} hits={tel.CombatHits} dmg={tel.CombatDamageDealt:F1}");
         if (opts.Stage == 10)
@@ -1083,10 +1098,76 @@ public static class Program
                               $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}%");
         if (opts.Stage == 12)
             Console.WriteLine($"[bench] hold: dwell_completions={tel.DwellCompletions} dwell_takeoffs={tel.DwellTakeoffs} " +
+                              $"dwell_commanded_jumps={tel.DwellCommandedJumps} dwell_contact_losses={tel.DwellContactLosses} " +
                               $"dwell_p95_spd={tel.DwellSpeedP95:F1} guard_suppressed={tel.GuardSuppressedCount} " +
-                              $"guard_engaged_thinks={tel.GuardEngagedThinks}");
+                              $"guard_engaged_thinks={tel.GuardEngagedThinks} guard_early_brakes={tel.GuardEarlyBrakes}");
         if (env.CourseFilterStats is { } filters) Console.WriteLine(filters);
+        if (opts.EpisodeJsonPath is not null)
+            WriteEpisodeJson(opts.EpisodeJsonPath, opts, env);
         return 0;
+    }
+
+    private static void WriteEpisodeJson(string path, Options opts, TrainingEnv env)
+    {
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        IReadOnlyList<TrainingEnv.EpisodeTelemetryRecord> recs = env.CompletedEpisodes;
+        var episodes = new object[recs.Count];
+        for (int i = 0; i < recs.Count; i++)
+        {
+            TrainingEnv.EpisodeTelemetryRecord r = recs[i];
+            episodes[i] = new
+            {
+                episode_id = r.EpisodeId,
+                agent_id = r.AgentId,
+                map = r.Map,
+                stage = r.Stage,
+                outcome = r.Outcome,
+                outcome_code = r.OutcomeCode,
+                decisions = r.Decisions,
+                death_type = r.DeathType,
+                inflictor = r.Inflictor,
+                attacker = r.Attacker,
+                active_leg = r.ActiveLeg,
+                total_legs = r.TotalLegs,
+                phase = r.Phase,
+                closest_distance = r.ClosestDistance,
+                final_pos = new[] { r.FinalPosX, r.FinalPosY, r.FinalPosZ },
+                target = new[] { r.TargetX, r.TargetY, r.TargetZ },
+                dwell_takeoffs = r.DwellTakeoffs,
+                dwell_commanded_jumps = r.DwellCommandedJumps,
+                dwell_contact_losses = r.DwellContactLosses,
+                early_brakes = r.EarlyBrakes,
+                recovery = new
+                {
+                    detour_decisions = r.DetourDecisions,
+                    tier1_triggers = r.Tier1Triggers,
+                    tier2_triggers = r.Tier2Triggers,
+                    breadcrumb_backtracks = r.BreadcrumbBacktracks,
+                    span_loop_detections = r.SpanLoopDetections,
+                    edge_bans = r.EdgeBans,
+                    unreachable_recoveries = r.UnreachableRecoveries,
+                },
+            };
+        }
+
+        var payload = new
+        {
+            stage = ((CourseGenerator.Stage)opts.Stage).ToString(),
+            stage_id = opts.Stage,
+            seed = opts.Seed,
+            agents = opts.Agents,
+            ticks_per_step = opts.TicksPerStep,
+            tick_seconds = env.TickSeconds,
+            policy = opts.PolicyPath,
+            episodes,
+        };
+
+        var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
+        File.WriteAllText(path, JsonSerializer.Serialize(payload, jsonOpts) + "\n",
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
 
     private static void ResetAllScratches(PolicyNetwork.Scratch[] scratches)
@@ -1247,6 +1328,7 @@ public static class Program
         public string? PolicyPath;
         public bool PolicyExternal;
         public bool EvalHeldOut;
+        public string? EpisodeJsonPath;
         public string DataRoot = "";
         public string MapList = "";
         public bool ShowHelp;
@@ -1322,6 +1404,8 @@ public static class Program
               --scripted      bench with a hold-forward policy instead of random actions
               --policy PATH   score an exported weight file on this stage's courses, run through
                               the same locomotor the live server uses
+              --episode-json PATH
+                              write per-episode structured JSON diagnostics after --bench finishes
               --help
 
             The trainer normally launches these; it lives in github.com/VortexFPS/NeuralBotLab.
@@ -1371,6 +1455,7 @@ public static class Program
                     case "--policy": o.PolicyPath = Next(); break;
                     case "--policy-external": o.PolicyExternal = true; break;
                     case "--eval-held-out": o.EvalHeldOut = true; break;
+                    case "--episode-json": o.EpisodeJsonPath = Next(); break;
                     case "--help" or "-h": o.ShowHelp = true; break;
                 }
             }

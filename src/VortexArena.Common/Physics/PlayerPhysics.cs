@@ -447,7 +447,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         }
         else if (onground && (!player.OnSlick || !SlickApplyGravity))
         {
-            GroundBranch(player, mp, dt, viewAngles, move);
+            GroundBranch(player, mp, dt, viewAngles, move, input.Predicted);
             WalkMove(player, mp, dt, applyGravity: true, viewAngles);
         }
         else
@@ -642,8 +642,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
     // ===============================================================================================
     //  Ground branch — friction + simple Quake accelerate (QC sys_phys_simulate, com_phys_ground)
     // ===============================================================================================
-    private static void GroundBranch(Entity player, in MovementParameters mp, float dt, Vector3 viewAngles, Vector3 move)
+    private static void GroundBranch(Entity player, in MovementParameters mp, float dt, Vector3 viewAngles, Vector3 move, bool predicted)
     {
+        if (!predicted)
+            player.PhysicsGroundMoveTicks++;
         (Vector3 wishdir, float wishspeed) = WishDir2D(viewAngles, move);
         wishspeed = MathF.Min(wishspeed, mp.MaxSpeed);
         if (player.IsDucked)
@@ -1208,6 +1210,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         Vector3 vel = player.Velocity;
         vel.Z += mjumpheight;
         player.Velocity = vel;
+        if (!input.Predicted && !doublejump && player.WaterLevel < WaterLevelSwimming && player.LadderEntity is null)
+            player.PhysicsOrdinaryJumpCount++;
 
         // QC plays the jump grunt under #ifdef SVQC (common/physics/player.qc:491-495) — the authoritative
         // server tick only, GATED on autocvar_g_jump_grunt (stock 0 = SILENT). Suppress it on CLIENT-SIDE

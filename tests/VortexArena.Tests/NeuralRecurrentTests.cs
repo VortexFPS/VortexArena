@@ -4070,19 +4070,25 @@ public sealed class NeuralRecurrentTests
                     "backtrack waypoint MUST avoid overhead trigger_hurt via OverlapsHurtBox");
                 Assert.True(NeuralStagnantDetour.IsHullAndFloorSafe(bot, bot.Origin, backtrackPt, bot.Mins, bot.Maxs, field, features));
 
-                // Also verify a bot actively covering > LoopConfinementRadius across the open room (e.g. climbing
-                // back after a drop) does NOT falsely trigger Tier-2 backtrack while making broad movement.
+                // Also verify a bot actively covering > LoopConfinementRadius across NEW non-repeating spans
+                // (e.g. climbing back across the map after a drop, without looping over the same spans)
+                // does NOT falsely trigger Tier-2 backtrack while making broad non-looping movement.
+                // (Wide REPEATED span loops > 224 qu ARE intentionally caught by Wave 11 R2 span-loop detection.)
                 var movingDetour = new NeuralStagnantDetour();
-                bot.Origin = new Vector3(-300f, 0f, 24f);
+                bot.Origin = new Vector3(-360f, -240f, 24f);
                 movingDetour.Reset(bot.Origin, 200f, bot.LastTeleportTime, bot.JumpPadCount);
                 for (int s = 0; s < NeuralStagnantDetour.NoProgressBacktrackThreshold + 20; s++)
                 {
-                    float phase = (s % 40) / 40f;
-                    float x = phase < 0.5f ? (-300f + phase * 2f * 360f) : (60f - (phase - 0.5f) * 2f * 360f);
-                    bot.Origin = new Vector3(x, 0f, 24f);
+                    // Walk across distinct non-repeating cells in a wide boustrophedon sweep across [-360..40, -240..240].
+                    int row = s / 16;
+                    int colIdx = s % 16;
+                    float x = -360f + colIdx * 28f;
+                    float y = -240f + row * 48f;
+                    if (y > 240f) break;
+                    bot.Origin = new Vector3(x, y, 24f);
                     movingDetour.Update(bot, field, route, realGoal, true, out _, features);
                     Assert.False(movingDetour.IsBacktrackActive,
-                        "Tier-2 backtrack MUST NOT fire on a bot traversing > LoopConfinementRadius every 20 steps");
+                        "Tier-2 backtrack MUST NOT fire on a bot traversing non-repeating spans > LoopConfinementRadius");
                 }
             }
             finally

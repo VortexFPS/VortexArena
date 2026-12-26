@@ -39,6 +39,18 @@ public sealed class NeuralLocomotor
     /// <summary>Total number of <see cref="Think"/> invocations performed by this locomotor (for cadence verification).</summary>
     public long ThinkCount { get; private set; }
 
+    /// <summary>True when Wave 11 R4 immediate grounded braking engaged on the most recent <see cref="Think"/>.</summary>
+    public bool LastEarlyBrakeActive { get; private set; }
+
+    /// <summary>True when Wave 11 R4 immediate grounded braking neutralized a non-neutral move or jump on the most recent <see cref="Think"/>.</summary>
+    public bool LastEarlyBrakeSuppressed { get; private set; }
+
+    /// <summary>Cumulative thinks where Wave 11 R4 immediate grounded braking was active (strictly gated on SettleGuardEnabled).</summary>
+    public long EarlyBrakeThinks { get; private set; }
+
+    /// <summary>Cumulative thinks where Wave 11 R4 immediate grounded braking suppressed non-neutral move or jump.</summary>
+    public long EarlyBrakeSuppressions { get; private set; }
+
     /// <summary>The goal-frame forward used for the last decision, needed to project the wishmove.</summary>
     private Vector3 _lastFrame = Vector3.UnitX;
 
@@ -150,6 +162,8 @@ public sealed class NeuralLocomotor
         _deferredFrame = Vector3.UnitX;
         LastAction = NeuralAction.Neutral;
         RawRequestedAction = NeuralAction.Neutral;
+        LastEarlyBrakeActive = false;
+        LastEarlyBrakeSuppressed = false;
     }
 
     /// <summary>Adopt an externally replaced destination immediately instead of slewing from the stale one.</summary>
@@ -256,6 +270,35 @@ public sealed class NeuralLocomotor
         {
             action.YawDelta = 0f;
             action.PitchDelta = 0f;
+        }
+
+        // Wave 11 R4: immediate grounded braking inside the valid inner stop zone (strictly gated on
+        // BotBrain.SettleGuardEnabled so RAW guard=0 stays 100% unassisted). Preserves RawRequestedAction,
+        // neutralizes wishmove & jump BEFORE LastAction and _obs.NoteAction, and retains the 0.2 s stability
+        // requirement for the full settle latch.
+        bool earlyBrakeActive = BotBrain.SettleGuardEnabled
+            && intent.StopAtGoal
+            && bot.OnGround
+            && intent.DangerUrgency <= 0.25f
+            && MathF.Abs(bot.Origin.Z - intent.GoalPos.Z) <= 48f
+            && Vector2.Distance(
+                new(bot.Origin.X, bot.Origin.Y),
+                new(intent.GoalPos.X, intent.GoalPos.Y)) <= 32f
+            && TrainingEnv.HasLocalStopLos(bot.Origin, intent.GoalPos, field);
+
+        LastEarlyBrakeActive = earlyBrakeActive;
+        LastEarlyBrakeSuppressed = false;
+        if (earlyBrakeActive)
+        {
+            EarlyBrakeThinks++;
+            if (action.MoveForward != 0f || action.MoveRight != 0f || action.Jump)
+            {
+                LastEarlyBrakeSuppressed = true;
+                EarlyBrakeSuppressions++;
+            }
+            action.MoveForward = 0f;
+            action.MoveRight = 0f;
+            action.Jump = false;
         }
 
         ThinkCount++;

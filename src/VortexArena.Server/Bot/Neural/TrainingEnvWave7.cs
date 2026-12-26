@@ -6,6 +6,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
 
@@ -24,6 +25,23 @@ public sealed partial class TrainingEnv
         Brake = 1,
         Dwell = 2,
         Release = 3,
+    }
+
+    /// <summary>Wave 11 R1 S10 CTF training start category.</summary>
+    public enum CtfStartKind : byte
+    {
+        Ordinary = 0,
+        ReturnLeg = 1,
+        HazardApproach = 2,
+    }
+
+    /// <summary>Wave 11 R5 S12 ArrivalHold training start category.</summary>
+    public enum S12StartKind : byte
+    {
+        Ordinary = 0,
+        RingBrake = 1,
+        HighSpeedGrounded = 2,
+        HighSpeedAirborne = 3,
     }
 
     /// <summary>Sub-scenario of a Stage 9 <see cref="CourseGenerator.Stage.CombatTraversal"/> episode.</summary>
@@ -55,7 +73,30 @@ public sealed partial class TrainingEnv
         long CircuitCheckpoints,
         long CircuitCompletions,
         float CheckpointSpeedRetention,
-        double TotalSimSeconds)
+        double TotalSimSeconds,
+        long DwellCommandedJumps,
+        long DwellContactLosses,
+        long GuardEarlyBrakes,
+        double PitchUp60Pct,
+        double PitchDown60Pct,
+        double GazeSlipP50,
+        double GazeSlipP90,
+        double Spin360PerMin,
+        double YawRateP95,
+        long CameraTicks,
+        long GazeTicks,
+        long YawRateTicks,
+        double XySpeedMean,
+        double XySpeedP90,
+        double FrictionTicksPerHop,
+        double ZeroLossHopPct,
+        long SpeedTicks,
+        long HopCount,
+        long FreeTraversalCameraTicks,
+        long ExpertCombatCameraTicks,
+        long MovementWeaponCameraTicks,
+        long BrakingCameraTicks,
+        long SettledHoldCameraTicks)
     {
         /// <summary>Backward-compatible alias for <see cref="GuardSuppressedCount"/>.</summary>
         public long GuardInterventions => GuardSuppressedCount;
@@ -105,6 +146,7 @@ public sealed partial class TrainingEnv
 
         // S9 CombatTraversal.
         public CombatScenarioKind CombatKind;
+        public bool S9HardRoute;
 
         // S10 RealCtf.
         public int CtfTeam;
@@ -118,12 +160,14 @@ public sealed partial class TrainingEnv
         public bool CtfPickedUp;
         public bool CtfIsCarrying;
         public bool CtfStartCarrying;
+        public CtfStartKind CtfStart;
         public bool CtfPickupBonusAwarded;
         public int CtfStartTeamCaps;
         public int CtfStartPlayerCaps;
 
         // S11 WaypointCircuits (timestamped ±250 ms pre/post checkpoint speed median tracking).
         public RoutePlan? Plan;
+        public bool CircuitIsHardDraw;
         public readonly float[] RecentSpeedTimes = new float[32];
         public readonly float[] RecentSpeedValues = new float[32];
         public int RecentSpeedCount;
@@ -136,6 +180,9 @@ public sealed partial class TrainingEnv
 
         // S12 ArrivalHold.
         public HoldPhase Phase;
+        public S12StartKind S12Start;
+        public Vector3 S12InitialVelocity;
+        public float S12InitialLiftZ;
         public float ApproachUrgency = 0.85f;
         public Vector3 StopTarget;
         public NavDistanceField? StopDistance;
@@ -234,11 +281,13 @@ public sealed partial class TrainingEnv
         _circuitCompletions = 0;
         _ckptSpeedRetentionSum = 0;
         _ckptSpeedRetentionCount = 0;
+        ClearTickTelemetry();
         for (int i = 0; i < _agents.Count; i++)
         {
             if (_agents[i].Brain is null) continue;
             _agents[i].GuardInterventionsAtStart = _agents[i].Brain.SettleGuardInterventions;
             _agents[i].GuardEngagedThinksAtStart = _agents[i].Brain.SettleGuardEngagedThinks;
+            _agents[i].GuardEarlyBrakesAtStart = _agents[i].Brain.SettleGuardEarlyBrakes;
         }
     }
 
@@ -247,10 +296,13 @@ public sealed partial class TrainingEnv
         if (a.Brain is null) return;
         long supDelta = Math.Max(0, a.Brain.SettleGuardInterventions - a.GuardInterventionsAtStart);
         long engDelta = Math.Max(0, a.Brain.SettleGuardEngagedThinks - a.GuardEngagedThinksAtStart);
+        long earlyDelta = Math.Max(0, a.Brain.SettleGuardEarlyBrakes - a.GuardEarlyBrakesAtStart);
         _guardInterventions += supDelta;
         _guardEngagedThinks += engDelta;
+        _guardEarlyBrakes += earlyDelta;
         a.GuardInterventionsAtStart = a.Brain.SettleGuardInterventions;
         a.GuardEngagedThinksAtStart = a.Brain.SettleGuardEngagedThinks;
+        a.GuardEarlyBrakesAtStart = a.Brain.SettleGuardEarlyBrakes;
     }
 
     private void FlushAllAgentGuardCounters()
@@ -259,16 +311,18 @@ public sealed partial class TrainingEnv
             FlushAgentGuardCounters(_agents[i]);
     }
 
-    /// <summary>Snapshot cumulative smoothness, combat, CTF, and circuit telemetry.</summary>
+    /// <summary>Snapshot cumulative smoothness, combat, CTF, circuit, camera, and speed telemetry.</summary>
     public TelemetrySnapshot GetTelemetry()
     {
         long liveSupDelta = 0;
         long liveEngDelta = 0;
+        long liveEarlyDelta = 0;
         for (int i = 0; i < _agents.Count; i++)
         {
             if (_agents[i].Brain is null) continue;
             liveSupDelta += Math.Max(0, _agents[i].Brain.SettleGuardInterventions - _agents[i].GuardInterventionsAtStart);
             liveEngDelta += Math.Max(0, _agents[i].Brain.SettleGuardEngagedThinks - _agents[i].GuardEngagedThinksAtStart);
+            liveEarlyDelta += Math.Max(0, _agents[i].Brain.SettleGuardEarlyBrakes - _agents[i].GuardEarlyBrakesAtStart);
         }
 
         return new TelemetrySnapshot(
@@ -290,7 +344,30 @@ public sealed partial class TrainingEnv
             CheckpointSpeedRetention: _ckptSpeedRetentionCount > 0
                 ? (float)(_ckptSpeedRetentionSum / _ckptSpeedRetentionCount)
                 : 0f,
-            TotalSimSeconds: _totalSimSeconds);
+            TotalSimSeconds: _totalSimSeconds,
+            DwellCommandedJumps: _dwellCommandedJumps,
+            DwellContactLosses: _dwellContactLosses,
+            GuardEarlyBrakes: _guardEarlyBrakes + liveEarlyDelta,
+            PitchUp60Pct: _cameraAll.PitchUp60Pct,
+            PitchDown60Pct: _cameraAll.PitchDown60Pct,
+            GazeSlipP50: _cameraAll.GazeSlipPercentile(0.50),
+            GazeSlipP90: _cameraAll.GazeSlipPercentile(0.90),
+            Spin360PerMin: _cameraAll.Spin360PerMin,
+            YawRateP95: _cameraAll.YawRatePercentile(0.95),
+            CameraTicks: _cameraAll.Ticks,
+            GazeTicks: _cameraAll.GazeTicks,
+            YawRateTicks: _cameraAll.YawRateTicks,
+            XySpeedMean: _xySpeedTicks > 0 ? _xySpeedSum / _xySpeedTicks : double.NaN,
+            XySpeedP90: XySpeedPercentile(0.90),
+            FrictionTicksPerHop: _hopCount > 0 ? _hopFrictionTicksSum / (double)_hopCount : double.NaN,
+            ZeroLossHopPct: _hopCount > 0 ? 100.0 * _zeroLossHops / _hopCount : double.NaN,
+            SpeedTicks: _xySpeedTicks,
+            HopCount: _hopCount,
+            FreeTraversalCameraTicks: _cameraByOwner[(int)CameraOwnership.FreeTraversal].Ticks,
+            ExpertCombatCameraTicks: _cameraByOwner[(int)CameraOwnership.ExpertCombat].Ticks,
+            MovementWeaponCameraTicks: _cameraByOwner[(int)CameraOwnership.MovementWeapon].Ticks,
+            BrakingCameraTicks: _cameraByOwner[(int)CameraOwnership.Braking].Ticks,
+            SettledHoldCameraTicks: _cameraByOwner[(int)CameraOwnership.SettledHold].Ticks);
     }
 
     /// <summary>True when Stage 12's training-only progressive calm ramp is enabled.</summary>
@@ -388,6 +465,18 @@ public sealed partial class TrainingEnv
 
     /// <summary>Whether agent <paramref name="index"/> is currently carrying the enemy flag in S10 (for tests).</summary>
     public bool AgentCtfIsCarrying(int index) => _agents[index].CtfIsCarrying;
+
+    /// <summary>Wave 11 R1 S10 CTF start kind assigned to agent <paramref name="index"/> (for tests).</summary>
+    public CtfStartKind AgentCtfStartKind(int index) => _agents[index].CtfStart;
+
+    /// <summary>Wave 11 R3 whether agent <paramref name="index"/> received a difficult S11 training circuit (for tests).</summary>
+    public bool AgentCircuitIsHardDraw(int index) => _agents[index].CircuitIsHardDraw;
+
+    /// <summary>Wave 11 R5 S12 ArrivalHold start kind assigned to agent <paramref name="index"/> (for tests).</summary>
+    public S12StartKind AgentS12StartKind(int index) => _agents[index].S12Start;
+
+    /// <summary>Wave 11 R7 whether agent <paramref name="index"/> received a vertically separated/obstructed S9 training draw (for tests).</summary>
+    public bool AgentS9HardRoute(int index) => _agents[index].S9HardRoute;
 
     /// <summary>Total combat shots accepted by WeaponFiring across learners (for tests).</summary>
     internal long CombatShotsFired => _combatShotsFired;
@@ -513,10 +602,16 @@ public sealed partial class TrainingEnv
         a.CtfPickedUp = false;
         a.CtfIsCarrying = false;
         a.CtfStartCarrying = false;
+        a.CtfStart = CtfStartKind.Ordinary;
         a.CtfPickupBonusAwarded = false;
         a.CtfStartTeamCaps = 0;
         a.CtfStartPlayerCaps = 0;
+        a.S9HardRoute = false;
+        a.CircuitIsHardDraw = false;
         a.Phase = HoldPhase.Approach;
+        a.S12Start = S12StartKind.Ordinary;
+        a.S12InitialVelocity = Vector3.Zero;
+        a.S12InitialLiftZ = 0f;
         a.DwellCompleted = false;
         a.DwellAccumulated = 0f;
         a.DwellH = 0f;
@@ -588,8 +683,25 @@ public sealed partial class TrainingEnv
 
     private void SetupStage9CombatAgent(Agent a, bool useSharedEpisodeRoute)
     {
-        (Vector3 spawn, Vector3 target, NavDistanceField dist) = DrawAgentRoute(
-            a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
+        a.S9HardRoute = false;
+        Vector3 spawn, target;
+        NavDistanceField dist;
+
+        // Wave 11 R7 (training-only, strictly OFF in BenchMode & eval): allocate 25% of S9 training draws
+        // to combat encounters on vertically separated (>= 144 qu) or sightline-obstructed routes while
+        // keeping expert aim ownership, current damage credit, and route progress primary.
+        if (IsTrainingCurriculumActive && _currentMap is not null && _rng.NextDouble() < 0.25
+            && TryDrawVerticallySeparatedOrObstructedS9Route(_currentMap, a.DistBuffer, a.NextBuffer,
+                out spawn, out target, out dist))
+        {
+            a.S9HardRoute = true;
+        }
+        else
+        {
+            (spawn, target, dist) = DrawAgentRoute(
+                a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
+        }
+
         a.Spawn = spawn;
         a.Target = target;
         a.Distance = dist;
@@ -614,6 +726,67 @@ public sealed partial class TrainingEnv
             : roll < 0.80 ? CombatScenarioKind.Occlusion
             : roll < 0.90 ? CombatScenarioKind.ReturnFire
             : CombatScenarioKind.WeaponHandoff;
+    }
+
+    private bool TryDrawVerticallySeparatedOrObstructedS9Route(MapCourseSource.PreparedMap map,
+        float[]? distBuf, int[]? nextBuf, out Vector3 spawn, out Vector3 target, out NavDistanceField dist)
+    {
+        spawn = Vector3.Zero;
+        target = Vector3.Zero;
+        dist = null!;
+
+        int n = map.Anchors.Count;
+        if (n < 2 || _mapSource is null)
+            return false;
+
+        Vector3 eyeOffset = new(0f, 0f, 24f);
+        for (int attempt = 0; attempt < 16; attempt++)
+        {
+            Vector3 tCand = map.Anchors[_rng.Next(n)];
+            if (!MapCourseSource.TargetIsTouchable(map.Field, tCand)) continue;
+            NavDistanceField df = _mapSource.GetOrBuildCachedDistanceField(map.Field, tCand);
+            if (df.ReachedSpans < 32) continue;
+
+            for (int pick = 0; pick < 20; pick++)
+            {
+                Vector3 sCand = map.Anchors[_rng.Next(n)];
+                float d = df.DistanceAt(sCand);
+                if (d >= NavDistanceField.Unreachable || d < 700f || d > 3000f) continue;
+
+                bool verticallySeparated = MathF.Abs(tCand.Z - sCand.Z) >= 144f;
+                if (!verticallySeparated)
+                {
+                    float minZ = sCand.Z, maxZ = sCand.Z;
+                    Vector3 cur = sCand;
+                    for (int step = 0; step < 32; step++)
+                    {
+                        Vector3 nxt = df.PointAlongRoute(cur, 80f);
+                        if ((nxt - cur).LengthSquared() < 1f) break;
+                        if (nxt.Z < minZ) minZ = nxt.Z;
+                        if (nxt.Z > maxZ) maxZ = nxt.Z;
+                        if (maxZ - minZ >= 144f) { verticallySeparated = true; break; }
+                        cur = nxt;
+                    }
+                }
+
+                bool obstructed = false;
+                if (!verticallySeparated && Api.Services is not null)
+                {
+                    TraceResult los = Api.Trace.Trace(sCand + eyeOffset, Vector3.Zero, Vector3.Zero,
+                        tCand + eyeOffset, MoveFilter.NoMonsters, null);
+                    obstructed = los.StartSolid || los.AllSolid || los.Fraction < 0.95f;
+                }
+
+                if (!verticallySeparated && !obstructed)
+                    continue;
+
+                spawn = sCand;
+                target = tCand;
+                dist = df.IsSharedImmutable ? df : df.DetachCopy(distBuf, nextBuf);
+                return true;
+            }
+        }
+        return false;
     }
 
     // ---- S10 RealCtf ----
@@ -866,6 +1039,7 @@ public sealed partial class TrainingEnv
             };
             BootTrainingWorld(_world, "ctf");
             ApplyTrainingCvars();
+            AttachDeathTelemetry();
 
             _field = map.Field;
             _features = new MapFeatures();
@@ -992,21 +1166,38 @@ public sealed partial class TrainingEnv
 
         Vector3 spawn = validSpawns[_rng.Next(validSpawns.Count)];
         a.CtfStartCarrying = false;
+        a.CtfStart = CtfStartKind.Ordinary;
 
-        // Wave 10 F4 training-only S10 return-leg hard starts (default 0.0f; NEVER active in BenchMode or
-        // policy eval so evaluation stays 100% standard full outbound + return CTF):
-        // spawn at a validated reachable point near the enemy flag and arm real CTF carry state via
-        // ctf.Pickup after placement so the return leg receives dense training coverage.
-        float returnStartChance = (!_cfg.BenchMode && _evalPolicy is null)
-            ? ReadTrainingCvar("bot_neural_ctf_return_start_chance", 0f)
-            : 0f;
-        if (returnStartChance > 0f && _rng.NextDouble() < returnStartChance)
+        // Wave 10 F4 + Wave 11 R1 training-only S10 start mix (STRICTLY OFF in BenchMode & eval):
+        // With Wave 11's bot_neural_ctf_return_start_chance=0.15 and default hazard_start_chance=0.25:
+        // 60% ordinary starts, 15% return-leg hard starts, 25% validated hazard-approach starts
+        // (320-700 qu upstream of void/lava/hostile-turret route segments; real flag state & capture rules).
+        if (IsTrainingCurriculumActive)
         {
-            if (TryFindCtfReturnApproachSpawn(_currentMap!, enemyFlag.HomeOrigin, enemyNavPos, homeFlag.HomeOrigin,
-                    enemyField, homeField, out Vector3 nearEnemy))
+            float returnStartChance = Math.Clamp(ReadTrainingCvar("bot_neural_ctf_return_start_chance", 0f), 0f, 1f);
+            float hazardStartChance = Math.Clamp(
+                ReadTrainingCvar("bot_neural_ctf_hazard_start_chance", 0.25f), 0f, 1f - returnStartChance);
+            double startRoll = _rng.NextDouble();
+            if (startRoll < returnStartChance)
             {
-                spawn = nearEnemy;
-                a.CtfStartCarrying = true;
+                if (TryFindCtfReturnApproachSpawn(_currentMap!, enemyFlag.HomeOrigin, enemyNavPos, homeFlag.HomeOrigin,
+                        enemyField, homeField, out Vector3 nearEnemy))
+                {
+                    spawn = nearEnemy;
+                    a.CtfStartCarrying = true;
+                    a.CtfStart = CtfStartKind.ReturnLeg;
+                }
+            }
+            else if (startRoll < returnStartChance + hazardStartChance)
+            {
+                bool allowCarryHazard = returnStartChance > 0f;
+                if (TryFindCtfHazardApproachSpawn(_currentMap!, learnerTeam, homeFlag.HomeOrigin, enemyFlag.HomeOrigin,
+                        enemyField, homeField, allowCarryHazard, out Vector3 hazardSpawn, out bool carryOnReturn))
+                {
+                    spawn = hazardSpawn;
+                    a.CtfStartCarrying = carryOnReturn;
+                    a.CtfStart = CtfStartKind.HazardApproach;
+                }
             }
         }
 
@@ -1129,6 +1320,202 @@ public sealed partial class TrainingEnv
         return IsValidReturnSpawn(enemyNavPos, out settled);
     }
 
+    private bool IsRouteSegmentHazardousCtf(Vector3 pt, int learnerTeam)
+    {
+        // 1. Direct or adjacent hurt trigger / void drop / lava / slime.
+        if (_features is not null)
+        {
+            if (_features.TryFind(pt, MapFeatureKind.Hurt, out _)
+                || _features.OverlapsHurtBox(pt + SpawnSystem.PlayerMins, pt + SpawnSystem.PlayerMaxs))
+                return true;
+
+            IReadOnlyList<MapFeature> allFeat = _features.All;
+            for (int i = 0; i < allFeat.Count; i++)
+            {
+                MapFeature f = allFeat[i];
+                if (f.Kind != MapFeatureKind.Hurt) continue;
+                if (f.DistanceSquared(pt) <= 160f * 160f)
+                    return true;
+            }
+        }
+
+        float curFloor = _field.GroundHeight(pt, pt.Z);
+        if (_field.TrySampleBelow(pt, out FloorSpan centerSpan)
+            && centerSpan.Has(NavContent.Lethal | NavContent.Harmful | NavContent.Void))
+            return true;
+
+        ReadOnlySpan<float> dxs = stackalloc float[] { 1f, 0f, -1f, 0f };
+        ReadOnlySpan<float> dys = stackalloc float[] { 0f, 1f, 0f, -1f };
+        for (int d = 0; d < 4; d++)
+        {
+            for (int r = 0; r < 2; r++)
+            {
+                float lat = r == 0 ? 64f : 128f;
+                var probe = new Vector3(pt.X + dxs[d] * lat, pt.Y + dys[d] * lat, pt.Z);
+                if (!_field.TrySampleBelow(probe, out FloorSpan sp))
+                    return true; // missing floor / void edge
+                if (sp.Has(NavContent.Lethal | NavContent.Harmful | NavContent.Void))
+                    return true;
+                if (curFloor - sp.FloorZ >= 192f)
+                    return true; // sheer drop-off into pit/void
+            }
+        }
+
+        if (Api.Services is not null)
+        {
+            int pc = Api.Trace.PointContents(pt)
+                | Api.Trace.PointContents(new Vector3(pt.X, pt.Y, pt.Z + SpawnSystem.PlayerMins.Z + 4f));
+            if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return true;
+
+            // 2. Hostile team-relative turret sightline (e.g. courtfun turret_plasma).
+            Vector3 eye = pt + new Vector3(0f, 0f, 24f);
+            IReadOnlyList<Entity>? allEnts = Api.Entities.All;
+            if (allEnts is not null)
+            for (int i = 0; i < allEnts.Count; i++)
+            {
+                Entity head = allEnts[i];
+                if (head.IsFreed || head.DeadState != DeadFlag.No || head.Health <= 0f) continue;
+                if (head.ClassName.Length <= 7 || head.ClassName[0] != 't'
+                    || !head.ClassName.StartsWith("turret_", StringComparison.Ordinal))
+                    continue;
+                if (learnerTeam > 0 && head.Team > 0f && (int)head.Team == learnerTeam)
+                    continue;
+                if (!TurretAI.TryGetState(head, out TurretState ts) || !ts.Active)
+                    continue;
+
+                Vector3 shotOrg = ts.ShotOrg != Vector3.Zero ? ts.ShotOrg : TurretAI.ShotOrigin(head);
+                if ((eye - shotOrg).LengthSquared() > 2000f * 2000f)
+                    continue;
+                TraceResult los = Api.Trace.Trace(shotOrg, Vector3.Zero, Vector3.Zero, eye,
+                    MoveFilter.NoMonsters, head);
+                if (!los.StartSolid && !los.AllSolid && los.Fraction >= 0.99f)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Wave 11 R1 training-only S10 hazard-approach sampler: locates a hull/floor-validated safe spawn
+    /// 320–700 qu upstream of a void, lava/slime, or hostile-turret route segment on eligible training maps.
+    /// </summary>
+    private bool TryFindCtfHazardApproachSpawn(MapCourseSource.PreparedMap map, int learnerTeam,
+        Vector3 homeFlagOrigin, Vector3 enemyFlagOrigin,
+        NavDistanceField enemyField, NavDistanceField homeField, bool allowCarryHazard,
+        out Vector3 settled, out bool carryOnReturn)
+    {
+        settled = Vector3.Zero;
+        carryOnReturn = false;
+
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+        bool TryValidateCandidate(Vector3 raw, bool carrying, out Vector3 s)
+        {
+            s = Vector3.Zero;
+            NavDistanceField activeField = carrying ? homeField : enemyField;
+            Vector3 activeGoal = carrying ? homeFlagOrigin : enemyFlagOrigin;
+
+            if (!TryValidatePlayerHullAndFloor(raw, mins, maxs, null, out s))
+                return false;
+            if (!carrying
+                && (s - homeFlagOrigin).LengthSquared() >= (s - enemyFlagOrigin).LengthSquared())
+                return false;
+            if ((s - activeGoal).LengthSquared() < 384f * 384f)
+                return false;
+            if (_features is not null
+                && (_features.TryFind(s, MapFeatureKind.Hurt, out _)
+                    || _features.OverlapsHurtBox(s + mins, s + maxs)))
+                return false;
+            if (_field.TrySampleBelow(s, out FloorSpan under)
+                && (!under.Has(NavContent.Standable)
+                    || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)))
+                return false;
+
+            float routeDist = activeField.DistanceAt(s);
+            if (routeDist >= NavDistanceField.Unreachable || routeDist < 400f || routeDist > 3600f)
+                return false;
+
+            // Walk forward along the route: reject spawns that start directly inside a lethal/hurt tile,
+            // and require a validated hazard segment at 320..700 qu downstream of the spawn.
+            Vector3 cur = s;
+            float walked = 0f;
+            bool sawHazardInWindow = false;
+            for (int step = 1; step <= 12; step++)
+            {
+                Vector3 next = activeField.PointAlongRoute(cur, 64f);
+                float seg = (next - cur).Length();
+                if (seg < 1f) break;
+                walked += seg;
+                cur = next;
+
+                if (walked < 220f)
+                {
+                    if (_field.TrySampleBelow(cur, out FloorSpan earlySpan)
+                        && earlySpan.Has(NavContent.Lethal | NavContent.Void))
+                        return false;
+                    continue;
+                }
+
+                if (walked >= 320f && walked <= 700f)
+                {
+                    if (IsRouteSegmentHazardousCtf(cur, learnerTeam))
+                    {
+                        sawHazardInWindow = true;
+                        break;
+                    }
+                }
+                else if (walked > 700f)
+                {
+                    break;
+                }
+            }
+
+            return sawHazardInWindow;
+        }
+
+        // Choose whether to test carrying or outbound first (carrying only permitted when returnStartChance > 0).
+        bool preferCarry = allowCarryHazard && _rng.NextDouble() < 0.30;
+        for (int legPass = 0; legPass < (allowCarryHazard ? 2 : 1); legPass++)
+        {
+            bool carrying = legPass == 0 ? preferCarry : !preferCarry;
+            int n = map.Anchors.Count;
+            if (n > 0)
+            {
+                int off = _rng.Next(n);
+                for (int i = 0; i < n; i++)
+                {
+                    if (TryValidateCandidate(map.Anchors[(off + i) % n], carrying, out settled))
+                    {
+                        carryOnReturn = carrying;
+                        return true;
+                    }
+                }
+            }
+
+            // Secondary scan over reachable route spans if map anchors didn't sit in the 320..700 qu upstream band.
+            NavDistanceField activeField = carrying ? homeField : enemyField;
+            List<Vector3> spans = activeField.SpansInRange(450f, 2400f, limit: 256);
+            if (spans.Count > 0)
+            {
+                int off = _rng.Next(spans.Count);
+                int maxChecks = Math.Min(spans.Count, 64);
+                for (int i = 0; i < maxChecks; i++)
+                {
+                    if (TryValidateCandidate(spans[(off + i) % spans.Count], carrying, out settled))
+                    {
+                        carryOnReturn = carrying;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
     private NavDistanceField ResolveLiveCtfField(Vector3 goalPos, NavDistanceField? homeFallback)
     {
         if (TryResolveReachableFlagNavPoint(_field, goalPos, out _, out NavDistanceField df))
@@ -1157,15 +1544,33 @@ public sealed partial class TrainingEnv
         MapCourseSource.PreparedMap map = _currentMap!;
         var plan = new RoutePlan();
         Vector3 spawn = _course.Spawn;
+        a.CircuitIsHardDraw = false;
 
-        // Try Astra's verified stormkeep high-value item circuit on half of stormkeep episodes.
-        bool builtStormkeep = false;
-        if (map.Name.Equals("stormkeep", StringComparison.OrdinalIgnoreCase) && (_episodeIndex & 1) == 0)
+        // Wave 11 R3 (training-only, strictly OFF in BenchMode & eval): allocate 30% of training circuits
+        // to validated routes containing >= 160 qu elevation changes, water exits, or tight constrained turns,
+        // including approach and departure legs while keeping the 96-qu swept checkpoint gate unchanged.
+        bool built = false;
+        if (IsTrainingCurriculumActive)
         {
-            builtStormkeep = TryBuildFixedCircuit(map, StormkeepCircuitPoints, plan, out spawn);
+            float hardCircuitChance = Math.Clamp(ReadTrainingCvar("bot_neural_s11_hard_circuit_chance", 0.30f), 0f, 1f);
+            if (hardCircuitChance > 0f && _rng.NextDouble() < hardCircuitChance)
+            {
+                int hardLegs = 3 + _rng.Next(3);
+                if (BuildDifficultCircuit(map, hardLegs, plan, out spawn))
+                {
+                    built = true;
+                    a.CircuitIsHardDraw = true;
+                }
+            }
         }
 
-        if (!builtStormkeep)
+        // Try Astra's verified stormkeep high-value item circuit on half of stormkeep episodes.
+        if (!built && map.Name.Equals("stormkeep", StringComparison.OrdinalIgnoreCase) && (_episodeIndex & 1) == 0)
+        {
+            built = TryBuildFixedCircuit(map, StormkeepCircuitPoints, plan, out spawn);
+        }
+
+        if (!built)
         {
             int legs = 3 + _rng.Next(3); // 3..5 ordered legs
             if (!BuildRandomCircuit(map, legs, useSharedEpisodeRoute, plan, out spawn))
@@ -1183,6 +1588,166 @@ public sealed partial class TrainingEnv
         a.Urgency = _evalPolicy is null ? 0.7f + (float)_rng.NextDouble() * 0.3f : 1f;
         a.ArrivalMode = ArrivalSemantic.PassThrough;
         a.StopAtGoal = false;
+    }
+
+    private static bool IsDifficultCircuitLeg(NavField field, NavDistanceField destField, Vector3 from, Vector3 to)
+    {
+        if (MathF.Abs(to.Z - from.Z) >= 160f)
+            return true;
+
+        float minZ = from.Z, maxZ = from.Z;
+        bool sawWater = false;
+        bool sawWaterExit = false;
+        bool sawConstrainedTurn = false;
+        Vector3 prevDir = Vector3.Zero;
+        Vector3 cur = from;
+
+        for (int step = 0; step < 48; step++)
+        {
+            if (field.TrySampleBelow(cur, out FloorSpan sp))
+            {
+                float z = sp.FloorZ + NavDistanceField.OriginAboveFloor;
+                if (z < minZ) minZ = z;
+                if (z > maxZ) maxZ = z;
+                if (maxZ - minZ >= 160f)
+                    return true;
+
+                if (sp.Has(NavContent.Water))
+                    sawWater = true;
+                else if (sawWater && sp.Has(NavContent.Standable))
+                    sawWaterExit = true;
+            }
+
+            Vector3 next = destField.PointAlongRoute(cur, 64f);
+            Vector3 seg = next - cur;
+            seg.Z = 0f;
+            float segLenSq = seg.LengthSquared();
+            if (segLenSq < 16f)
+                break;
+
+            Vector3 dir = seg / MathF.Sqrt(segLenSq);
+            if (prevDir != Vector3.Zero && (dir.X * prevDir.X + dir.Y * prevDir.Y) < 0.25f)
+            {
+                // Sharp turn (> 75 deg): verify tight/constrained geometry beside the turn.
+                Vector3 lat = new(-dir.Y, dir.X, 0f);
+                int blockedSides = 0;
+                for (int s = -1; s <= 1; s += 2)
+                {
+                    Vector3 sideProbe = cur + lat * (s * 64f);
+                    if (!field.TrySampleBelow(sideProbe, out FloorSpan sideSp)
+                        || !sideSp.Has(NavContent.Standable)
+                        || sideSp.Clearance < 96
+                        || MathF.Abs(sideSp.FloorZ + NavDistanceField.OriginAboveFloor - cur.Z) > BotNavigation.JumpStepHeight)
+                    {
+                        blockedSides++;
+                    }
+                }
+                if (blockedSides > 0)
+                    sawConstrainedTurn = true;
+            }
+
+            if (sawWaterExit || sawConstrainedTurn)
+                return true;
+
+            prevDir = dir;
+            cur = next;
+        }
+
+        return sawWaterExit || sawConstrainedTurn || (maxZ - minZ >= 160f);
+    }
+
+    private bool BuildDifficultCircuit(MapCourseSource.PreparedMap map, int targetLegs,
+        RoutePlan plan, out Vector3 spawn)
+    {
+        plan.Clear();
+        spawn = Vector3.Zero;
+        targetLegs = Math.Max(3, targetLegs);
+        int anchorCount = map.Anchors.Count;
+        if (anchorCount < 4)
+            return false;
+
+        int bOff = _rng.Next(anchorCount);
+        int maxCoreChecks = Math.Min(anchorCount, 32);
+
+        for (int bi = 0; bi < maxCoreChecks; bi++)
+        {
+            Vector3 rawB = map.Anchors[(bOff + bi) % anchorCount];
+            if (!TryValidateCircuitPoint(map.Field, rawB, out Vector3 coreB)) continue;
+            NavDistanceField dfB = _mapSource!.GetOrBuildCachedDistanceField(map.Field, coreB);
+            if (dfB.ReachedSpans < 32) continue;
+
+            int aOff = _rng.Next(anchorCount);
+            int maxAChecks = Math.Min(anchorCount, 24);
+            for (int ai = 0; ai < maxAChecks; ai++)
+            {
+                Vector3 rawA = map.Anchors[(aOff + ai) % anchorCount];
+                if ((rawA - coreB).LengthSquared() < 320f * 320f) continue;
+                if (!TryValidateCircuitPoint(map.Field, rawA, out Vector3 coreA)) continue;
+                float dAB = dfB.DistanceAt(coreA);
+                if (dAB < 400f || dAB > 2800f || dAB >= NavDistanceField.Unreachable) continue;
+                if (!IsDifficultCircuitLeg(map.Field, dfB, coreA, coreB)) continue;
+
+                NavDistanceField dfA = _mapSource.GetOrBuildCachedDistanceField(map.Field, coreA);
+                if (dfA.ReachedSpans < 32) continue;
+
+                // Find validated approach spawn -> coreA (leg 0 = approach leg).
+                Vector3 approachSpawn = Vector3.Zero;
+                bool foundSpawn = false;
+                int sOff = _rng.Next(anchorCount);
+                for (int si = 0; si < anchorCount; si++)
+                {
+                    Vector3 rawS = map.Anchors[(sOff + si) % anchorCount];
+                    if ((rawS - coreA).LengthSquared() < 256f * 256f) continue;
+                    if (!TryValidateCircuitPoint(map.Field, rawS, out Vector3 sCand)) continue;
+                    float dSA = dfA.DistanceAt(sCand);
+                    if (dSA >= 300f && dSA <= 2000f && dSA < NavDistanceField.Unreachable)
+                    {
+                        approachSpawn = sCand;
+                        foundSpawn = true;
+                        break;
+                    }
+                }
+                if (!foundSpawn) continue;
+
+                // Build circuit: Spawn -> coreA (approach) -> coreB (difficult transition) -> departure legs!
+                plan.Clear();
+                plan.AddLeg(new RouteLeg(coreA, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), dfA);
+                plan.AddLeg(new RouteLeg(coreB, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), dfB);
+                Vector3 cursor = coreB;
+
+                for (int leg = 2; leg < targetLegs; leg++)
+                {
+                    bool foundNext = false;
+                    int cOff = _rng.Next(anchorCount);
+                    for (int ci = 0; ci < anchorCount; ci++)
+                    {
+                        Vector3 rawC = map.Anchors[(cOff + ci) % anchorCount];
+                        if ((rawC - cursor).LengthSquared() < 320f * 320f) continue;
+                        if (!TryValidateCircuitPoint(map.Field, rawC, out Vector3 candC)) continue;
+                        NavDistanceField dfC = _mapSource.GetOrBuildCachedDistanceField(map.Field, candC);
+                        if (dfC.ReachedSpans < 32) continue;
+                        float dNext = dfC.DistanceAt(cursor);
+                        if (dNext >= 350f && dNext <= 2600f && dNext < NavDistanceField.Unreachable)
+                        {
+                            plan.AddLeg(new RouteLeg(candC, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), dfC);
+                            cursor = candC;
+                            foundNext = true;
+                            break;
+                        }
+                    }
+                    if (!foundNext) break;
+                }
+
+                if (plan.Count >= 3)
+                {
+                    spawn = approachSpawn;
+                    return true;
+                }
+            }
+        }
+
+        plan.Clear();
+        return false;
     }
 
     private bool TryBuildFixedCircuit(MapCourseSource.PreparedMap map, Vector3[] rawPoints,
@@ -1536,20 +2101,55 @@ public sealed partial class TrainingEnv
         a.StopAtGoal = true;
         a.ArrivalMode = ArrivalSemantic.Stop;
 
-        // Wave 9 training-only hard-start ring recovery (~25% of non-bench training resets):
-        // spawn on a hull/floor/LOS-validated outer-ring point in (34, 140] qu so the policy receives
-        // dense gradient signal on creeping cleanly into <= 32 qu and holding calm without overshooting.
-        if (!_cfg.BenchMode && _evalPolicy is null && _rng.NextDouble() < 0.25)
+        // Wave 9 + Wave 11 R5 training-only S12 hard-start mix (STRICTLY OFF in BenchMode & eval):
+        // - 25% outer-ring stall recovery in (34, 140] qu (Phase = Brake)
+        // - 20% high-speed grounded approaches toward validated stops (380-620 qu/s)
+        // - 15% high-speed airborne approaches toward validated stops (320-520 qu/s, lifted +24..48 qu)
+        // - 40% ordinary zero-velocity approaches
+        // Preserves 32-qu inner radius, 3 s continuous dwell, 12 qu/s strict threshold, and bounded rewards.
+        a.S12Start = S12StartKind.Ordinary;
+        a.S12InitialVelocity = Vector3.Zero;
+        a.S12InitialLiftZ = 0f;
+        if (IsTrainingCurriculumActive)
         {
-            if (TryFindValidatedS12RingSpawn(map.Field, bestStop, bestStopDist, out Vector3 ringSpawn))
+            double s12Roll = _rng.NextDouble();
+            if (s12Roll < 0.25)
             {
-                a.Spawn = ringSpawn;
-                Vector3 toStopRing = bestStop - ringSpawn;
-                float ringH = MathF.Sqrt(toStopRing.X * toStopRing.X + toStopRing.Y * toStopRing.Y);
-                float ringDz = MathF.Abs(toStopRing.Z);
-                a.Phase = HoldPhase.Brake;
-                a.Urgency = BotBrain.ComputeStopLocalUrgency(ringH, ringDz, validLocalLos: true,
-                    a.ApproachUrgency, onGround: true, horizSpeed: 0f);
+                if (TryFindValidatedS12RingSpawn(map.Field, bestStop, bestStopDist, out Vector3 ringSpawn))
+                {
+                    a.Spawn = ringSpawn;
+                    a.S12Start = S12StartKind.RingBrake;
+                    Vector3 toStopRing = bestStop - ringSpawn;
+                    float ringH = MathF.Sqrt(toStopRing.X * toStopRing.X + toStopRing.Y * toStopRing.Y);
+                    float ringDz = MathF.Abs(toStopRing.Z);
+                    a.Phase = HoldPhase.Brake;
+                    a.Urgency = BotBrain.ComputeStopLocalUrgency(ringH, ringDz, validLocalLos: true,
+                        a.ApproachUrgency, onGround: true, horizSpeed: 0f);
+                }
+            }
+            else if (s12Roll < 0.45)
+            {
+                if (TryFindValidatedS12HighSpeedApproachSpawn(map.Field, bestStop, bestStopDist, airborne: false,
+                        out Vector3 fastSpawn, out Vector3 initVel, out float liftZ))
+                {
+                    a.Spawn = fastSpawn;
+                    a.S12Start = S12StartKind.HighSpeedGrounded;
+                    a.S12InitialVelocity = initVel;
+                    a.S12InitialLiftZ = liftZ;
+                    a.Phase = HoldPhase.Approach;
+                }
+            }
+            else if (s12Roll < 0.60)
+            {
+                if (TryFindValidatedS12HighSpeedApproachSpawn(map.Field, bestStop, bestStopDist, airborne: true,
+                        out Vector3 fastSpawn, out Vector3 initVel, out float liftZ))
+                {
+                    a.Spawn = fastSpawn;
+                    a.S12Start = S12StartKind.HighSpeedAirborne;
+                    a.S12InitialVelocity = initVel;
+                    a.S12InitialLiftZ = liftZ;
+                    a.Phase = HoldPhase.Approach;
+                }
             }
         }
 
@@ -1597,6 +2197,104 @@ public sealed partial class TrainingEnv
             return true;
         }
         return false;
+    }
+
+    private bool TryFindValidatedS12HighSpeedApproachSpawn(NavField field, Vector3 settledStop,
+        NavDistanceField stopDist, bool airborne, out Vector3 approachSpawn, out Vector3 initialVelocity, out float liftZ)
+    {
+        approachSpawn = Vector3.Zero;
+        initialVelocity = Vector3.Zero;
+        liftZ = 0f;
+
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+        const int bearings = 16;
+        int startOff = _rng.Next(bearings);
+
+        for (int i = 0; i < bearings; i++)
+        {
+            float ang = ((startOff + i) % bearings) * (MathF.Tau / bearings)
+                + (float)(_rng.NextDouble() * 0.2 - 0.1);
+            float rad = airborne
+                ? 140f + (float)_rng.NextDouble() * 220f   // 140..360 qu
+                : 160f + (float)_rng.NextDouble() * 260f;  // 160..420 qu
+            Vector3 cand = settledStop + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 0f);
+            if (!TryValidateS12Anchor(field, cand, out Vector3 settled))
+                continue;
+
+            Vector3 toStop = settledStop - settled;
+            float hDist = MathF.Sqrt(toStop.X * toStop.X + toStop.Y * toStop.Y);
+            float dz = MathF.Abs(toStop.Z);
+            if (hDist < 128f || hDist > 440f || dz > 32f)
+                continue;
+            if (stopDist.DistanceAt(settled) >= NavDistanceField.Unreachable)
+                continue;
+            if (!HasLocalStopLos(settled, settledStop, field))
+                continue;
+            if (_features is not null
+                && (_features.TryFind(settled, MapFeatureKind.Hurt, out _)
+                    || _features.OverlapsHurtBox(settled + mins, settled + maxs)
+                    || _features.SweptHullOverlapsHurt(settled, settledStop, mins, maxs)))
+                continue;
+
+            // Verify clear hull sweep and continuous safe floor along the approach runway to the stop post.
+            if (Api.Services is not null)
+            {
+                Vector3 sweepStart = settled + new Vector3(0f, 0f, 8f);
+                Vector3 sweepEnd = settledStop + new Vector3(0f, 0f, 8f);
+                TraceResult tr = Api.Trace.Trace(sweepStart, mins, maxs, sweepEnd, MoveFilter.NoMonsters, null);
+                if (tr.StartSolid || tr.AllSolid || tr.Fraction < 0.99f)
+                    continue;
+            }
+
+            float candLift = 0f;
+            if (airborne)
+            {
+                candLift = 24f + (float)_rng.NextDouble() * 24f; // 24..48 qu above settled floor
+                if (Api.Services is not null)
+                {
+                    Vector3 lifted = settled + new Vector3(0f, 0f, candLift);
+                    TraceResult upTr = Api.Trace.Trace(settled, mins, maxs, lifted, MoveFilter.NoMonsters, null);
+                    if (upTr.StartSolid || upTr.AllSolid || upTr.Fraction < 0.999f)
+                        continue;
+                    TraceResult airSweep = Api.Trace.Trace(lifted, mins, maxs,
+                        settledStop + new Vector3(0f, 0f, candLift), MoveFilter.NoMonsters, null);
+                    if (airSweep.StartSolid || airSweep.AllSolid || airSweep.Fraction < 0.95f)
+                        continue;
+                }
+            }
+
+            Vector3 dirXY = new(toStop.X / hDist, toStop.Y / hDist, 0f);
+            float speedXY = airborne
+                ? 320f + (float)_rng.NextDouble() * 200f   // 320..520 qu/s
+                : 380f + (float)_rng.NextDouble() * 240f;  // 380..620 qu/s
+            float velZ = airborne ? -40f + (float)_rng.NextDouble() * 180f : 0f;
+
+            approachSpawn = settled;
+            initialVelocity = new Vector3(dirXY.X * speedXY, dirXY.Y * speedXY, velZ);
+            liftZ = candLift;
+            return true;
+        }
+        return false;
+    }
+
+    private void ApplyStage12HighSpeedStartIfRequested(Agent a)
+    {
+        if (_cfg.Stage != CourseGenerator.Stage.ArrivalHold
+            || a.S12Start is not (S12StartKind.HighSpeedGrounded or S12StartKind.HighSpeedAirborne))
+            return;
+
+        if (a.S12Start == S12StartKind.HighSpeedAirborne && a.S12InitialLiftZ > 0f)
+        {
+            a.Player.Origin += new Vector3(0f, 0f, a.S12InitialLiftZ);
+            a.Player.OldOrigin = a.Player.Origin;
+            a.Player.Flags &= ~EntFlags.OnGround;
+            a.Player.GroundEntity = null;
+            a.Player.GroundNormal = Vector3.Zero;
+            _world.ServerServices.ServerEntities.LinkPlayer(a.Player);
+        }
+
+        a.Player.Velocity = a.S12InitialVelocity;
     }
 
     /// <summary>
@@ -2820,7 +3518,7 @@ public sealed partial class TrainingEnv
         return false;
     }
 
-    private void UpdateStage12DwellTick(Agent a, float tickDt, bool wasInGrace, bool prevGround)
+    private void UpdateStage12DwellTick(Agent a, float tickDt, bool wasInGrace, bool prevGround, bool ordinaryJumpThisTick)
     {
         if (wasInGrace)
         {
@@ -2846,7 +3544,20 @@ public sealed partial class TrainingEnv
         {
             _dwellSeconds += tickDt;
             if (prevGround && !p.OnGround)
+            {
                 _dwellTakeoffs++;
+                a.EpisodeDwellTakeoffs++;
+                if (ordinaryJumpThisTick)
+                {
+                    _dwellCommandedJumps++;
+                    a.EpisodeDwellCommandedJumps++;
+                }
+                else
+                {
+                    _dwellContactLosses++;
+                    a.EpisodeDwellContactLosses++;
+                }
+            }
             a.HadMeasuredDwellTickThisStep = true;
         }
 
@@ -3142,13 +3853,15 @@ public sealed partial class TrainingEnv
         a.NextDistance = nextLookahead;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
-        a.StagnantDetour.Reset(a.Player.Origin, a.Distance.DistanceAt(a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
+        a.StagnantDetour.Reset(a.Player.Origin, a.Distance.DistanceAt(a.Player.Origin),
+            a.Player.LastTeleportTime, a.Player.JumpPadCount, resetDiagnostics: false);
         a.Loco.SnapGoal(nextGoal);
         RefreshCorridor(a, updateDetour: false);
         a.PrevPotential = Potential(a, a.Player.Origin);
         a.RouteStartTime = _world.Time;
         a.BestPotential = a.PrevPotential;
         a.BestStep = a.Step;
+        a.ClosestTargetDist = (a.Player.Origin - a.Target).Length();
     }
 
     // ---- helpers ----

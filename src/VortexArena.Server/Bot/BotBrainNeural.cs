@@ -137,6 +137,9 @@ public sealed partial class BotBrain
     /// <summary>Current live stagnant escape detour waypoint (valid when <see cref="IsLiveStagnantDetourActive"/> is true).</summary>
     public Vector3 LiveStagnantDetourPoint => _liveStagnantDetour.DetourPoint;
 
+    /// <summary>Shared live stagnant/recovery detour instance (for Wave 11 R2 live-vs-training parity tests).</summary>
+    public NeuralStagnantDetour LiveStagnantDetour => _liveStagnantDetour;
+
     /// <summary>True when a hostile team-relative turret has clear LOS to this bot on the latest decision.</summary>
     public bool InHostileTurretLos { get; private set; }
 
@@ -148,6 +151,12 @@ public sealed partial class BotBrain
 
     /// <summary>Count of thinks spent with the programmatic settle guard engaged.</summary>
     public long SettleGuardEngagedThinks { get; private set; }
+
+    /// <summary>
+    /// Count of pre-latch thinks where Wave 11 R4 immediate grounded braking neutralized wishmove/jump
+    /// inside the inner stop zone (counted separately from the full 0.2 s settle latch).
+    /// </summary>
+    public long SettleGuardEarlyBrakes { get; private set; }
 
     // Reusable per-brain ribbon buffers for live composite cross-leg sampling (zero per-think allocations).
     private readonly Vector3[] _liveRibbonPoints = new Vector3[NeuralObservation.RouteSamples];
@@ -170,6 +179,7 @@ public sealed partial class BotBrain
     {
         SettleGuardInterventions = 0;
         SettleGuardEngagedThinks = 0;
+        SettleGuardEarlyBrakes = 0;
     }
 
     /// <summary>
@@ -1180,9 +1190,19 @@ public sealed partial class BotBrain
                 ovAttack2 = false;
             }
 
-            bool ovJump = ovInput.ButtonJump || jumpHeld;
-            if (ovInput.ButtonJump)
-                _jumpTime = now;
+            bool ovJump;
+            if (loco.LastEarlyBrakeActive)
+            {
+                SettleGuardEarlyBrakes++;
+                _jumpTime = float.NegativeInfinity;
+                ovJump = false;
+            }
+            else
+            {
+                ovJump = ovInput.ButtonJump || jumpHeld;
+                if (ovInput.ButtonJump)
+                    _jumpTime = now;
+            }
             if (ovAttack1 || ovAttack2)
             {
                 _lastAttackTime = now;
@@ -1332,6 +1352,13 @@ public sealed partial class BotBrain
             finalCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
             wantAttack = false;
             wantAttack2 = false;
+        }
+        else if (loco.LastEarlyBrakeActive)
+        {
+            SettleGuardEarlyBrakes++;
+            _jumpTime = float.NegativeInfinity;
+            finalJump = false;
+            finalCrouch = input.ButtonCrouch;
         }
         else
         {

@@ -8,19 +8,25 @@ using VortexArena.Engine.Collision;
 namespace VortexArena.Server.Bot.Neural;
 
 /// <summary>
-/// Shared live + training hull-safe same-layer stagnant escape detour and blocked-edge backtrack recovery
-/// (Wave 9 + Wave 10 F2).
+/// Shared live + training hull-safe same-layer stagnant escape detour, blocked-edge backtrack, and Wave 11 R2
+/// breadcrumb/loop/unreachable-span recovery (Wave 9 + Wave 10 F2 + Wave 11 R2).
 ///
-/// <para>Operates in two tiers without ever rebasing objective <c>Target</c>, <c>Distance</c>,
-/// <c>PrevPotential</c>, or episode <c>BestPotential</c>:</para>
+/// <para>Operates without ever mutating recurrent GRU hidden state, active objective <c>Target</c>,
+/// <c>Distance</c>, <c>PrevPotential</c>, <c>BestPotential</c>, or circuit checkpoint cursor:</para>
 /// <list type="bullet">
+///   <item><b>Unreachable-span rescue:</b> when the current span is unreachable in <c>route</c> for
+///     <see cref="UnreachableRecoveryThreshold"/> decisions, selects a nearby hull-safe, floor-validated,
+///     hurt-free span with a finite onward route before resuming route following.</item>
 ///   <item><b>Tier 1 (tight-corner unstick, &gt;= <see cref="StagnantThreshold"/> decisions):</b> when a bot
-///     remains within <see cref="StagnantRadius"/> without geodesic best-distance progress, selects a
-///     hull-checked, floor-checked, <c>OverlapsHurtBox</c>-checked same-layer escape waypoint.</item>
-///   <item><b>Tier 2 (blocked-edge backtrack &amp; repath, &gt;= <see cref="NoProgressBacktrackThreshold"/> decisions):</b>
-///     when a bot spends &gt;= 128 decisions without reducing geodesic best distance (including wider corridor
-///     or jump-pad loops), records the failing edge/cell in a fixed ring buffer and selects a hull/floor/hurt-verified
-///     backtracking / alternate open-corridor escape waypoint that avoids previously blocked directions.</item>
+///     remains within <see cref="StagnantRadius"/> without 24-qu geodesic progress, selects a hull-checked
+///     (&gt;= 0.999f), floor-checked, <c>OverlapsHurtBox</c>-checked, finite-route escape waypoint avoiding
+///     currently banned directed edges.</item>
+///   <item><b>Tier 2 (blocked-edge backtrack, span-loop &amp; breadcrumb recovery, &gt;= <see cref="NoProgressBacktrackThreshold"/> decisions):</b>
+///     tracks the last <see cref="BreadcrumbCapacity"/> (8) distinct safe grounded navigation spans including floor Z.
+///     After 128 decisions without 24-qu genuine route improvement, detects repeated span loops independently of
+///     the 224-qu confinement check. After <see cref="FailedLocalEscapesBeforeBreadcrumb"/> (2) failed local escapes,
+///     backtracks to the latest hull-reachable breadcrumb that has an alternative onward route, and bans failed
+///     directed edges for <see cref="DirectedEdgeBanDuration"/> (256) decisions.</item>
 /// </list>
 /// </summary>
 public sealed class NeuralStagnantDetour
@@ -31,30 +37,50 @@ public sealed class NeuralStagnantDetour
     /// <summary>Consecutive no-best-distance-progress decisions (~8.0 s at 16 Hz) before triggering blocked-edge backtrack recovery.</summary>
     public const int NoProgressBacktrackThreshold = 128;
 
+    /// <summary>Consecutive decisions stranded on an unreachable span (~1.0 s at 16 Hz) before rescuing to a nearby reachable safe span.</summary>
+    public const int UnreachableRecoveryThreshold = 16;
+
     /// <summary>Net displacement radius (qu) considered tight-radius stagnant when best distance has not improved.</summary>
     public const float StagnantRadius = 32f;
 
     /// <summary>
-    /// Local loop confinement radius (qu) and minimum confined decisions required before Tier-2 backtrack fires,
-    /// ensuring bots genuinely trapped in a corner/alcove/corridor loop backtrack while healthy bots sprinting
-    /// across the map to recover from a drop are never sabotaged mid-climb.
+    /// Local loop confinement radius (qu) and minimum confined decisions required for confined Tier-2 backtrack.
+    /// Wide repeated span loops also trigger Tier-2 independently of this 224-qu confinement check (Wave 11 R2).
     /// </summary>
     public const float LoopConfinementRadius = 224f;
     public const int LoopConfinementThreshold = 64;
 
-    /// <summary>Minimum geodesic best-distance improvement (qu) that resets stagnation and no-progress counters.</summary>
+    /// <summary>Minimum repeated distinct-span visits in the current no-progress window to flag a wide span loop.</summary>
+    public const int SpanLoopRevisitThreshold = 2;
+
+    /// <summary>Minimum intervening distinct spans before revisiting a span counts as a loop revisit (A-&gt;B-&gt;A).</summary>
+    private const int SpanLoopMinCycleSteps = 1;
+
+    /// <summary>Minimum geodesic best-distance improvement (qu) that resets stagnation, loop, and no-progress counters.</summary>
     public const float ProgressEpsilon = 24f;
 
-    /// <summary>Maximum decisions a Tier-1 corner escape detour remains active (~1.75 s at 16 Hz).</summary>
+    /// <summary>Maximum decisions a Tier-1 corner escape or unreachable rescue detour remains active (~1.75 s at 16 Hz).</summary>
     public const int DetourMaxSteps = 28;
 
-    /// <summary>Maximum decisions a Tier-2 blocked-edge backtrack detour remains active (~2.75 s at 16 Hz).</summary>
+    /// <summary>Maximum decisions a Tier-2 blocked-edge or breadcrumb backtrack detour remains active (~2.75 s at 16 Hz).</summary>
     public const int BacktrackDetourMaxSteps = 44;
 
     /// <summary>Cooldown decisions after a detour completes before another may trigger.</summary>
     public const int DetourCooldownSteps = 16;
 
-    /// <summary>Fixed capacity of the zero-allocation blocked cell/heading ring buffer.</summary>
+    /// <summary>Fixed capacity of the zero-allocation distinct safe grounded navigation span breadcrumb trail.</summary>
+    public const int BreadcrumbCapacity = 8;
+
+    /// <summary>Fixed capacity of the zero-allocation span-visit history ring used for wide span-loop detection.</summary>
+    public const int SpanHistoryCapacity = 64;
+
+    /// <summary>Number of failed local escapes before backtracking to the latest reachable breadcrumb with an alternative onward route.</summary>
+    public const int FailedLocalEscapesBeforeBreadcrumb = 2;
+
+    /// <summary>Duration (in decisions) for which a failed directed edge is rejected (Wave 11 R2).</summary>
+    public const int DirectedEdgeBanDuration = 256;
+
+    /// <summary>Fixed capacity of the zero-allocation banned directed-edge ring buffer.</summary>
     public const int BlockedRingCapacity = 16;
 
     /// <summary>Single-decision displacement (qu) treated as a warp/pad/teleport transit that clears active detours.</summary>
@@ -66,14 +92,38 @@ public sealed class NeuralStagnantDetour
     /// <summary>Minimum unobstructed hull sweep fraction required to accept a candidate escape detour.</summary>
     public const float HullSweepMinFraction = 0.999f;
 
+    private struct SpanVisit
+    {
+        public int CellX;
+        public int CellY;
+        public short FloorZ;
+        public int Decision;
+    }
+
+    private struct BreadcrumbEntry
+    {
+        public int CellX;
+        public int CellY;
+        public short FloorZ;
+        public Vector3 Position;
+        public float RouteDist;
+        public int LastVisitDecision;
+    }
+
     private struct BlockedEntry
     {
         public Vector3 Origin;
         public Vector3 TargetPoint;
         public Vector3 Heading;
+        public int FromCellX;
+        public int FromCellY;
+        public short FromFloorZ;
+        public bool HasFromSpan;
         public int CellX;
         public int CellY;
+        public short ToFloorZ;
         public bool HasCell;
+        public int ExpiresAtDecision;
     }
 
     // Bearing offsets (radians) ordered to break out of corners sideways/backwards before trying straight ahead.
@@ -106,6 +156,8 @@ public sealed class NeuralStagnantDetour
 
     private static readonly float[] BacktrackDistances = { 320f, 256f, 192f, 128f, 96f };
 
+    private static readonly float[] UnreachableRescueDistances = { 48f, 64f, 96f, 128f, 160f, 224f, 288f };
+
     private Vector3 _anchor;
     private bool _anchorPrimed;
     private Vector3 _loopAnchor;
@@ -118,15 +170,22 @@ public sealed class NeuralStagnantDetour
     private bool _jumpPadCountPrimed;
     private float _bestDist = float.MaxValue;
     private bool _hasFiniteBestDist;
+    private int _decisionCounter;
     private int _stagnantCount;
     private int _noProgressCount;
+    private int _unreachableCount;
+    private int _failedLocalEscapes;
+    private int _spanLoopRevisits;
     private int _cooldown;
     private int _attempts;
 
     private bool _active;
     private bool _activeIsBacktrack;
+    private bool _activeIsBreadcrumbBacktrack;
     private Vector3 _detourPoint;
     private Vector3 _detourStartOrigin;
+    private Vector3 _pendingBreadcrumbOnward;
+    private bool _hasPendingBreadcrumbOnward;
     private int _stepsRemaining;
     private float _detourStartDist;
 
@@ -134,11 +193,34 @@ public sealed class NeuralStagnantDetour
     private int _blockedCount;
     private int _blockedWriteIdx;
 
-    /// <summary>True while a temporary escape or backtrack detour waypoint is active.</summary>
+    private readonly BreadcrumbEntry[] _breadcrumbs = new BreadcrumbEntry[BreadcrumbCapacity];
+    private int _breadcrumbCount;
+
+    private readonly SpanVisit[] _spanHistory = new SpanVisit[SpanHistoryCapacity];
+    private int _spanHistoryCount;
+    private int _spanHistoryWriteIdx;
+    private bool _hasLastSpan;
+    private int _lastSpanCx;
+    private int _lastSpanCy;
+    private short _lastSpanFloorZ;
+
+    // Episode-level recovery diagnostics (for --episode-json & deterministic tests).
+    private int _totalDetourDecisions;
+    private int _tier1Triggers;
+    private int _tier2Triggers;
+    private int _breadcrumbBacktrackTriggers;
+    private int _spanLoopDetections;
+    private int _edgeBanCount;
+    private int _unreachableRecoveryTriggers;
+
+    /// <summary>True while a temporary escape, unreachable rescue, or backtrack detour waypoint is active.</summary>
     public bool IsActive => _active;
 
-    /// <summary>True while the active detour is a Tier-2 blocked-edge backtrack escape.</summary>
+    /// <summary>True while the active detour is a Tier-2 blocked-edge or breadcrumb backtrack escape.</summary>
     public bool IsBacktrackActive => _active && _activeIsBacktrack;
+
+    /// <summary>True while the active detour is navigating back to a safe grounded breadcrumb.</summary>
+    public bool IsBreadcrumbBacktrackActive => _active && _activeIsBreadcrumbBacktrack;
 
     /// <summary>Active temporary escape waypoint (valid when <see cref="IsActive"/> is true).</summary>
     public Vector3 DetourPoint => _detourPoint;
@@ -149,12 +231,68 @@ public sealed class NeuralStagnantDetour
     /// <summary>Current consecutive decisions without best-distance progress (for tests).</summary>
     public int NoProgressDecisions => _noProgressCount;
 
-    /// <summary>Number of blocked/failed edge entries recorded in the ring buffer (for tests).</summary>
+    /// <summary>Current consecutive decisions stranded on an unreachable span (for tests).</summary>
+    public int UnreachableDecisions => _unreachableCount;
+
+    /// <summary>Number of failed local escape attempts since last genuine progress (for tests).</summary>
+    public int FailedLocalEscapeCount => _failedLocalEscapes;
+
+    /// <summary>Number of repeated distinct-span loop revisits since last genuine progress (for tests).</summary>
+    public int SpanLoopRevisits => _spanLoopRevisits;
+
+    /// <summary>Number of distinct safe grounded navigation spans currently held in the breadcrumb trail (0..8).</summary>
+    public int BreadcrumbCount => _breadcrumbCount;
+
+    /// <summary>Number of blocked/failed directed-edge entries currently stored in the ring buffer.</summary>
     public int BlockedEntryCount => _blockedCount;
 
-    /// <summary>Reset all stagnation, blocked-edge memory, and detour state on episode start or legitimate leg advance.</summary>
+    /// <summary>Number of currently active (non-expired within 256 decisions) banned directed edges.</summary>
+    public int ActiveBannedEdgeCount
+    {
+        get
+        {
+            int active = 0;
+            for (int i = 0; i < _blockedCount; i++)
+                if (_decisionCounter < _blockedRing[i].ExpiresAtDecision)
+                    active++;
+            return active;
+        }
+    }
+
+    public int TotalDetourDecisions => _totalDetourDecisions;
+    public int Tier1Triggers => _tier1Triggers;
+    public int Tier2Triggers => _tier2Triggers;
+    public int BreadcrumbBacktrackTriggers => _breadcrumbBacktrackTriggers;
+    public int SpanLoopDetections => _spanLoopDetections;
+    public int EdgeBanCount => _edgeBanCount;
+    public int UnreachableRecoveryTriggers => _unreachableRecoveryTriggers;
+
+    /// <summary>Inspect a tracked safe grounded breadcrumb (0 = oldest, BreadcrumbCount - 1 = latest).</summary>
+    public bool TryGetBreadcrumb(int indexFromOldest, out Vector3 position, out short floorZ)
+    {
+        if ((uint)indexFromOldest >= (uint)_breadcrumbCount)
+        {
+            position = Vector3.Zero;
+            floorZ = 0;
+            return false;
+        }
+        ref readonly BreadcrumbEntry b = ref _breadcrumbs[indexFromOldest];
+        position = b.Position;
+        floorZ = b.FloorZ;
+        return true;
+    }
+
+    /// <summary>True when the directed edge <paramref name="fromOrigin"/> -&gt; <paramref name="toPoint"/> is currently banned.</summary>
+    public bool IsEdgeBanned(Vector3 fromOrigin, Vector3 toPoint, NavField field)
+        => IsDirectedEdgeBanned(fromOrigin, toPoint, field, _blockedRing.AsSpan(0, _blockedCount), _decisionCounter);
+
+    /// <summary>
+    /// Reset all stagnation, breadcrumb, span-loop, blocked-edge memory, and active detour state on episode start
+    /// or legitimate leg advancement. Pass <paramref name="resetDiagnostics"/> = false on intra-episode leg transitions
+    /// so episode-wide recovery tallies remain intact.
+    /// </summary>
     public void Reset(Vector3 origin, float initialDist = float.MaxValue, float? lastTeleportTime = null,
-        int? jumpPadCount = null)
+        int? jumpPadCount = null, bool resetDiagnostics = true)
     {
         _anchor = origin;
         _anchorPrimed = true;
@@ -186,18 +324,43 @@ public sealed class NeuralStagnantDetour
             ? initialDist
             : float.MaxValue;
         _hasFiniteBestDist = _bestDist < NavDistanceField.Unreachable;
+        _decisionCounter = 0;
         _stagnantCount = 0;
         _noProgressCount = 0;
+        _unreachableCount = 0;
+        _failedLocalEscapes = 0;
+        _spanLoopRevisits = 0;
         _cooldown = 0;
         _attempts = 0;
         _active = false;
         _activeIsBacktrack = false;
+        _activeIsBreadcrumbBacktrack = false;
         _detourPoint = Vector3.Zero;
         _detourStartOrigin = origin;
+        _pendingBreadcrumbOnward = Vector3.Zero;
+        _hasPendingBreadcrumbOnward = false;
         _stepsRemaining = 0;
         _detourStartDist = float.MaxValue;
         _blockedCount = 0;
         _blockedWriteIdx = 0;
+        _breadcrumbCount = 0;
+        _spanHistoryCount = 0;
+        _spanHistoryWriteIdx = 0;
+        _hasLastSpan = false;
+        _lastSpanCx = 0;
+        _lastSpanCy = 0;
+        _lastSpanFloorZ = 0;
+
+        if (resetDiagnostics)
+        {
+            _totalDetourDecisions = 0;
+            _tier1Triggers = 0;
+            _tier2Triggers = 0;
+            _breadcrumbBacktrackTriggers = 0;
+            _spanLoopDetections = 0;
+            _edgeBanCount = 0;
+            _unreachableRecoveryTriggers = 0;
+        }
     }
 
     /// <summary>Clear only active detour state without rebasing best distance.</summary>
@@ -205,6 +368,8 @@ public sealed class NeuralStagnantDetour
     {
         _active = false;
         _activeIsBacktrack = false;
+        _activeIsBreadcrumbBacktrack = false;
+        _hasPendingBreadcrumbOnward = false;
         _stepsRemaining = 0;
     }
 
@@ -238,25 +403,179 @@ public sealed class NeuralStagnantDetour
         }
     }
 
+    private static bool SameSpan(int cx1, int cy1, short z1, int cx2, int cy2, short z2)
+        => cx1 == cx2 && cy1 == cy2 && Math.Abs(z1 - z2) <= (int)BotNavigation.StepHeight;
+
+    private static bool TryResolveSpanKey(NavField field, Vector3 pos, out int cx, out int cy, out short floorZ)
+    {
+        cx = 0;
+        cy = 0;
+        floorZ = 0;
+        if (!field.TryCell(pos, out cx, out cy))
+            return false;
+        ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+        float bestDz = float.MaxValue;
+        bool found = false;
+        for (int i = 0; i < col.Length; i++)
+        {
+            float posZ = col[i].FloorZ + NavDistanceField.OriginAboveFloor;
+            float dz = MathF.Abs(posZ - pos.Z);
+            if (dz > BotNavigation.JumpStepHeight || dz >= bestDz) continue;
+            bestDz = dz;
+            floorZ = col[i].FloorZ;
+            found = true;
+        }
+        return found;
+    }
+
+    private void RecordSafeGroundedSpan(Player bot, NavField field, NavDistanceField? route, MapFeatures? features)
+    {
+        if (!bot.OnGround)
+            return;
+
+        Vector3 origin = bot.Origin;
+        if (!field.TryCell(origin, out int cx, out int cy))
+            return;
+        if (!TryFindSameLayerStandableSpan(field, origin, out FloorSpan span, out Vector3 settledPos))
+            return;
+
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+        if (features is not null
+            && (features.TryFind(settledPos, MapFeatureKind.Hurt, out _)
+                || features.OverlapsHurtBox(settledPos + mins, settledPos + maxs)))
+            return;
+
+        short floorZ = span.FloorZ;
+
+        // 1. Track distinct span transitions and detect repeated span cycles independently of 224-qu confinement.
+        bool isNewTransition = !_hasLastSpan || !SameSpan(cx, cy, floorZ, _lastSpanCx, _lastSpanCy, _lastSpanFloorZ);
+        if (isNewTransition)
+        {
+            // Check whether (cx, cy, floorZ) was already visited earlier in the current no-progress window
+            // (skipping immediate adjacent entry so A->B->A with >= 1 intervening distinct span counts as a cycle).
+            // Span-loop triggers remain gated behind NoProgressBacktrackThreshold (128 decisions without 24-qu
+            // genuine route improvement), so normal short strafing never fires a premature detour.
+            if (_spanHistoryCount > SpanLoopMinCycleSteps)
+            {
+                int checkCount = _spanHistoryCount - SpanLoopMinCycleSteps;
+                int oldestIdx = (_spanHistoryWriteIdx - _spanHistoryCount + SpanHistoryCapacity) % SpanHistoryCapacity;
+                for (int k = 0; k < checkCount; k++)
+                {
+                    int idx = (oldestIdx + k) % SpanHistoryCapacity;
+                    ref readonly SpanVisit v = ref _spanHistory[idx];
+                    if (SameSpan(cx, cy, floorZ, v.CellX, v.CellY, v.FloorZ))
+                    {
+                        _spanLoopRevisits++;
+                        break;
+                    }
+                }
+            }
+
+            _spanHistory[_spanHistoryWriteIdx] = new SpanVisit
+            {
+                CellX = cx,
+                CellY = cy,
+                FloorZ = floorZ,
+                Decision = _decisionCounter,
+            };
+            _spanHistoryWriteIdx = (_spanHistoryWriteIdx + 1) % SpanHistoryCapacity;
+            if (_spanHistoryCount < SpanHistoryCapacity)
+                _spanHistoryCount++;
+
+            _hasLastSpan = true;
+            _lastSpanCx = cx;
+            _lastSpanCy = cy;
+            _lastSpanFloorZ = floorZ;
+        }
+
+        // 2. Maintain last 8 distinct safe grounded navigation spans (including floor Z) as backtrack breadcrumbs.
+        //    Do not overwrite pre-stall breadcrumbs while a recovery detour is actively steering.
+        if (_active)
+            return;
+
+        float rDist = route is not null ? route.DistanceAt(settledPos) : 0f;
+        if (route is not null && rDist >= NavDistanceField.Unreachable)
+            return;
+
+        Vector3 cellCenter = field.CellCentre(cx, cy);
+        var bcPos = new Vector3(cellCenter.X, cellCenter.Y, floorZ + NavDistanceField.OriginAboveFloor);
+        if (features is not null && features.OverlapsHurtBox(bcPos + mins, bcPos + maxs))
+            bcPos = settledPos;
+
+        int existingIdx = -1;
+        for (int i = 0; i < _breadcrumbCount; i++)
+        {
+            if (SameSpan(cx, cy, floorZ, _breadcrumbs[i].CellX, _breadcrumbs[i].CellY, _breadcrumbs[i].FloorZ))
+            {
+                existingIdx = i;
+                break;
+            }
+        }
+
+        if (existingIdx >= 0)
+        {
+            // Move existing span to most-recent slot while keeping all other distinct spans intact.
+            BreadcrumbEntry updated = _breadcrumbs[existingIdx];
+            updated.Position = bcPos;
+            updated.RouteDist = rDist;
+            updated.LastVisitDecision = _decisionCounter;
+            for (int i = existingIdx; i < _breadcrumbCount - 1; i++)
+                _breadcrumbs[i] = _breadcrumbs[i + 1];
+            _breadcrumbs[_breadcrumbCount - 1] = updated;
+            return;
+        }
+
+        var entry = new BreadcrumbEntry
+        {
+            CellX = cx,
+            CellY = cy,
+            FloorZ = floorZ,
+            Position = bcPos,
+            RouteDist = rDist,
+            LastVisitDecision = _decisionCounter,
+        };
+
+        if (_breadcrumbCount < BreadcrumbCapacity)
+        {
+            _breadcrumbs[_breadcrumbCount++] = entry;
+        }
+        else
+        {
+            for (int i = 0; i < BreadcrumbCapacity - 1; i++)
+                _breadcrumbs[i] = _breadcrumbs[i + 1];
+            _breadcrumbs[BreadcrumbCapacity - 1] = entry;
+        }
+    }
+
     private void RecordBlocked(Vector3 fromOrigin, Vector3 failedTarget, NavField field)
     {
         Vector3 delta = failedTarget - fromOrigin;
         delta.Z = 0f;
         float lenSq = delta.LengthSquared();
         Vector3 heading = lenSq > 1f ? delta / MathF.Sqrt(lenSq) : Vector3.Zero;
-        bool hasCell = field.TryCell(failedTarget, out int cx, out int cy);
+        bool hasFrom = TryResolveSpanKey(field, fromOrigin, out int fcx, out int fcy, out short ffz);
+        bool hasCell = TryResolveSpanKey(field, failedTarget, out int cx, out int cy, out short tfz);
+        if (!hasCell)
+            hasCell = field.TryCell(failedTarget, out cx, out cy);
+        int expiresAt = _decisionCounter + DirectedEdgeBanDuration;
 
-        // Deduplicate against the most recent entry so one stuck spot never floods the ring buffer.
-        if (_blockedCount > 0)
+        // Refresh expiry in-place if the same directed edge is already banned so one stuck spot never floods the ring.
+        for (int i = 0; i < _blockedCount; i++)
         {
-            int lastIdx = (_blockedWriteIdx - 1 + BlockedRingCapacity) % BlockedRingCapacity;
-            ref readonly BlockedEntry prev = ref _blockedRing[lastIdx];
-            bool sameArea = (fromOrigin - prev.Origin).LengthSquared() <= 48f * 48f;
-            bool sameCell = hasCell && prev.HasCell && cx == prev.CellX && cy == prev.CellY;
+            ref BlockedEntry prev = ref _blockedRing[i];
+            bool sameArea = (fromOrigin - prev.Origin).LengthSquared() <= 48f * 48f
+                && MathF.Abs(fromOrigin.Z - prev.Origin.Z) <= BotNavigation.JumpStepHeight;
+            bool sameCell = hasCell && prev.HasCell && cx == prev.CellX && cy == prev.CellY
+                && Math.Abs(tfz - prev.ToFloorZ) <= (int)BotNavigation.StepHeight;
             bool sameHeading = heading != Vector3.Zero && prev.Heading != Vector3.Zero
                 && (heading.X * prev.Heading.X + heading.Y * prev.Heading.Y) > 0.92f;
             if (sameArea && (sameCell || sameHeading))
+            {
+                prev.ExpiresAtDecision = expiresAt;
+                prev.TargetPoint = failedTarget;
                 return;
+            }
         }
 
         _blockedRing[_blockedWriteIdx] = new BlockedEntry
@@ -264,18 +583,95 @@ public sealed class NeuralStagnantDetour
             Origin = fromOrigin,
             TargetPoint = failedTarget,
             Heading = heading,
+            FromCellX = fcx,
+            FromCellY = fcy,
+            FromFloorZ = ffz,
+            HasFromSpan = hasFrom,
             CellX = cx,
             CellY = cy,
+            ToFloorZ = tfz,
             HasCell = hasCell,
+            ExpiresAtDecision = expiresAt,
         };
         _blockedWriteIdx = (_blockedWriteIdx + 1) % BlockedRingCapacity;
         if (_blockedCount < BlockedRingCapacity)
             _blockedCount++;
+        _edgeBanCount++;
+    }
+
+    private static bool IsDirectedEdgeBanned(Vector3 fromOrigin, Vector3 toPoint, NavField field,
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision)
+    {
+        if (blocked.Length == 0)
+            return false;
+
+        Vector3 delta = toPoint - fromOrigin;
+        delta.Z = 0f;
+        float lenSq = delta.LengthSquared();
+        Vector3 dir = lenSq > 1f ? delta / MathF.Sqrt(lenSq) : Vector3.Zero;
+        bool hasFrom = TryResolveSpanKey(field, fromOrigin, out int fcx, out int fcy, out short ffz);
+        bool hasTo = TryResolveSpanKey(field, toPoint, out int tcx, out int tcy, out short tfz);
+        if (!hasTo)
+            hasTo = field.TryCell(toPoint, out tcx, out tcy);
+
+        for (int i = 0; i < blocked.Length; i++)
+        {
+            ref readonly BlockedEntry b = ref blocked[i];
+            if (nowDecision >= b.ExpiresAtDecision)
+                continue;
+
+            if (hasFrom && b.HasFromSpan && hasTo && b.HasCell
+                && SameSpan(fcx, fcy, ffz, b.FromCellX, b.FromCellY, b.FromFloorZ)
+                && SameSpan(tcx, tcy, tfz, b.CellX, b.CellY, b.ToFloorZ))
+            {
+                return true;
+            }
+
+            if ((fromOrigin - b.Origin).LengthSquared() <= 96f * 96f
+                && MathF.Abs(fromOrigin.Z - b.Origin.Z) <= BotNavigation.JumpStepHeight)
+            {
+                if ((toPoint - b.TargetPoint).LengthSquared() <= 96f * 96f
+                    && MathF.Abs(toPoint.Z - b.TargetPoint.Z) <= BotNavigation.JumpStepHeight)
+                    return true;
+                if (dir != Vector3.Zero && b.Heading != Vector3.Zero
+                    && (dir.X * b.Heading.X + dir.Y * b.Heading.Y) > 0.90f)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsBreadcrumbTargetBanned(Vector3 fromOrigin, Vector3 bcPos, NavField field,
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision)
+    {
+        if (blocked.Length == 0)
+            return false;
+
+        bool hasFrom = TryResolveSpanKey(field, fromOrigin, out int fcx, out int fcy, out short ffz);
+        bool hasTo = TryResolveSpanKey(field, bcPos, out int tcx, out int tcy, out short tfz);
+        for (int i = 0; i < blocked.Length; i++)
+        {
+            ref readonly BlockedEntry b = ref blocked[i];
+            if (nowDecision >= b.ExpiresAtDecision)
+                continue;
+
+            if (hasFrom && b.HasFromSpan && hasTo && b.HasCell
+                && SameSpan(fcx, fcy, ffz, b.FromCellX, b.FromCellY, b.FromFloorZ)
+                && SameSpan(tcx, tcy, tfz, b.CellX, b.CellY, b.ToFloorZ))
+                return true;
+
+            if ((fromOrigin - b.Origin).LengthSquared() <= 96f * 96f
+                && (bcPos - b.TargetPoint).LengthSquared() <= 64f * 64f
+                && MathF.Abs(bcPos.Z - b.TargetPoint.Z) <= BotNavigation.JumpStepHeight)
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
-    /// Advance stagnation tracking by one decision and return true with a hull-checked, floor-checked,
-    /// same-layer escape or blocked-edge backtrack waypoint whenever a temporary detour is active.
+    /// Advance stagnation, loop, breadcrumb, and unreachable-span recovery tracking by one decision and return
+    /// true with a hull-checked (&gt;= 0.999f), floor-checked, hurt-free, finite-route escape or backtrack waypoint
+    /// whenever a temporary recovery detour is active.
     /// </summary>
     public bool Update(Player bot, NavField? field, NavDistanceField? route, Vector3 realGoal,
         bool enabled, out Vector3 detourPoint, MapFeatures? features = null)
@@ -285,12 +681,16 @@ public sealed class NeuralStagnantDetour
         {
             _active = false;
             _activeIsBacktrack = false;
+            _activeIsBreadcrumbBacktrack = false;
+            _hasPendingBreadcrumbOnward = false;
             _stepsRemaining = 0;
             _hasPrevOrigin = false;
             _teleportTimePrimed = false;
             _jumpPadCountPrimed = false;
             return false;
         }
+
+        _decisionCounter++;
 
         Vector3 origin = bot.Origin;
         float rawDist = route is not null ? route.DistanceAt(origin) : NavDistanceField.Unreachable;
@@ -312,6 +712,7 @@ public sealed class NeuralStagnantDetour
             _jumpPadCountPrimed = true;
             _bestDist = hasFiniteGeo ? rawDist : euclidDist;
             _hasFiniteBestDist = hasFiniteGeo;
+            RecordSafeGroundedSpan(bot, field, route, features);
             return false;
         }
 
@@ -336,6 +737,8 @@ public sealed class NeuralStagnantDetour
                 _cooldown = Math.Max(_cooldown, DetourCooldownSteps);
             _active = false;
             _activeIsBacktrack = false;
+            _activeIsBreadcrumbBacktrack = false;
+            _hasPendingBreadcrumbOnward = false;
             _stepsRemaining = 0;
             _anchor = origin;
             _stagnantCount = 0;
@@ -346,11 +749,16 @@ public sealed class NeuralStagnantDetour
             }
             if (hasFiniteGeo)
             {
+                _unreachableCount = 0;
                 if (!_hasFiniteBestDist || rawDist < _bestDist - ProgressEpsilon)
                 {
                     _bestDist = rawDist;
                     _hasFiniteBestDist = true;
                     _noProgressCount = 0;
+                    _failedLocalEscapes = 0;
+                    _spanLoopRevisits = 0;
+                    _spanHistoryCount = 0;
+                    _spanHistoryWriteIdx = 0;
                 }
                 else if (rawDist < _bestDist)
                 {
@@ -361,15 +769,16 @@ public sealed class NeuralStagnantDetour
             {
                 _bestDist = euclidDist;
             }
+            RecordSafeGroundedSpan(bot, field, route, features);
             return false;
         }
 
-        // Real best-distance progress resets both tight-radius stagnation and long no-progress tracking.
-        // CRITICAL: Never let a transient unreachable Euclidean fallback (e.g. mid-jump over a wall)
-        // poison _bestDist below the real geodesic route length!
+        // Real best-distance progress resets tight-radius stagnation, long no-progress, loop, and local-escape counters.
+        // CRITICAL: Never let a transient unreachable Euclidean fallback poison _bestDist below the real geodesic length!
         bool madeProgress = false;
         if (hasFiniteGeo)
         {
+            _unreachableCount = 0;
             if (!_hasFiniteBestDist)
             {
                 _bestDist = rawDist;
@@ -383,10 +792,16 @@ public sealed class NeuralStagnantDetour
                 madeProgress = true;
             }
         }
-        else if (!_hasFiniteBestDist && euclidDist < _bestDist - ProgressEpsilon)
+        else
         {
-            _bestDist = euclidDist;
-            madeProgress = true;
+            float vXY2 = bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y;
+            if (route is not null && (bot.OnGround || vXY2 < 100f * 100f))
+                _unreachableCount++;
+            if (!_hasFiniteBestDist && euclidDist < _bestDist - ProgressEpsilon)
+            {
+                _bestDist = euclidDist;
+                madeProgress = true;
+            }
         }
 
         if (madeProgress)
@@ -396,28 +811,76 @@ public sealed class NeuralStagnantDetour
             _stagnantCount = 0;
             _loopSteps = 0;
             _noProgressCount = 0;
+            _failedLocalEscapes = 0;
+            _spanLoopRevisits = 0;
+            _spanHistoryCount = 0;
+            _spanHistoryWriteIdx = 0;
             if (_active && hasFiniteGeo && rawDist < _detourStartDist - 48f)
             {
                 _active = false;
                 _activeIsBacktrack = false;
+                _activeIsBreadcrumbBacktrack = false;
+                _hasPendingBreadcrumbOnward = false;
                 _stepsRemaining = 0;
                 _cooldown = DetourCooldownSteps;
             }
         }
 
+        // Track safe grounded navigation spans (last 8 distinct breadcrumbs + loop detection history).
+        RecordSafeGroundedSpan(bot, field, route, features);
+
         if (_active)
         {
+            _totalDetourDecisions++;
             _stepsRemaining--;
             float toDetourSq = (origin - _detourPoint).LengthSquared();
             float dzDetour = MathF.Abs(origin.Z - _detourPoint.Z);
-            if (_stepsRemaining <= 0 || toDetourSq <= 48f * 48f || dzDetour > BotNavigation.JumpStepHeight * 1.5f)
+            bool reachedDetour = toDetourSq <= 48f * 48f && dzDetour <= BotNavigation.JumpStepHeight;
+
+            if (reachedDetour && _activeIsBreadcrumbBacktrack && _hasPendingBreadcrumbOnward)
             {
-                // If this detour failed to produce meaningful distance reduction, remember its cell/heading as blocked.
-                bool improvedAfterDetour = hasFiniteGeo && rawDist < _detourStartDist - ProgressEpsilon;
-                if (!improvedAfterDetour)
-                    RecordBlocked(_detourStartOrigin, _detourPoint, field);
+                // Arrived at the safe breadcrumb: immediately transition onto its verified alternative onward route
+                // so the bot does not walk straight back into the banned directed edge!
+                Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+                Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+                Vector3 onward = _pendingBreadcrumbOnward;
+                _hasPendingBreadcrumbOnward = false;
+                _activeIsBreadcrumbBacktrack = false;
+
+                if (IsHullAndFloorSafe(bot, origin, onward, mins, maxs, field, features)
+                    && (route is null || route.DistanceAt(onward) < NavDistanceField.Unreachable))
+                {
+                    _detourPoint = onward;
+                    _detourStartOrigin = origin;
+                    _stepsRemaining = DetourMaxSteps;
+                    _detourStartDist = hasFiniteGeo ? rawDist : curDist;
+                    detourPoint = onward;
+                    return true;
+                }
+
                 _active = false;
                 _activeIsBacktrack = false;
+                _stepsRemaining = 0;
+                _cooldown = DetourCooldownSteps;
+                _anchor = origin;
+                _stagnantCount = 0;
+                return false;
+            }
+
+            if (_stepsRemaining <= 0 || reachedDetour || dzDetour > BotNavigation.JumpStepHeight * 1.5f)
+            {
+                // If this detour failed to produce meaningful distance reduction, ban its directed edge for 256 decisions.
+                bool improvedAfterDetour = hasFiniteGeo && rawDist < _detourStartDist - ProgressEpsilon;
+                if (!improvedAfterDetour)
+                {
+                    RecordBlocked(_detourStartOrigin, _detourPoint, field);
+                    if (!_activeIsBreadcrumbBacktrack)
+                        _failedLocalEscapes++;
+                }
+                _active = false;
+                _activeIsBacktrack = false;
+                _activeIsBreadcrumbBacktrack = false;
+                _hasPendingBreadcrumbOnward = false;
                 _stepsRemaining = 0;
                 _cooldown = DetourCooldownSteps;
                 _anchor = origin;
@@ -455,25 +918,100 @@ public sealed class NeuralStagnantDetour
             _loopSteps = 0;
         }
 
-        if (_cooldown <= 0 && _noProgressCount >= NoProgressBacktrackThreshold
-            && _loopSteps >= LoopConfinementThreshold)
+        ReadOnlySpan<BlockedEntry> blocked = _blockedRing.AsSpan(0, _blockedCount);
+
+        // Priority 1 (Wave 11 R2): when the current span is unreachable, pick a nearby physically reachable safe span first.
+        if (_cooldown <= 0 && route is not null && !hasFiniteGeo && _unreachableCount >= UnreachableRecoveryThreshold)
         {
-            // Record the failing corridor direction from origin so backtrack recovery steers away from it.
+            if (TrySelectNearbyReachableSafeSpan(bot, field, route, blocked, _decisionCounter, features,
+                    out Vector3 rescuePt))
+            {
+                _attempts++;
+                _active = true;
+                _activeIsBacktrack = false;
+                _activeIsBreadcrumbBacktrack = false;
+                _hasPendingBreadcrumbOnward = false;
+                _detourPoint = rescuePt;
+                _detourStartOrigin = origin;
+                _stepsRemaining = DetourMaxSteps;
+                _detourStartDist = curDist;
+                _unreachableCount = 0;
+                _stagnantCount = 0;
+                _anchor = origin;
+                _unreachableRecoveryTriggers++;
+                detourPoint = rescuePt;
+                return true;
+            }
+            _unreachableCount = UnreachableRecoveryThreshold / 2;
+        }
+
+        // Priority 2 (Wave 11 R2): after 2 failed local escapes, navigate back to the latest reachable breadcrumb
+        // that has an alternative onward route once genuinely stagnant (>= StagnantThreshold) or on Tier-2 trigger,
+        // giving the bot a full recovery window after each backtrack instead of thrashing every cooldown.
+        bool breadcrumbDue = _cooldown <= 0
+            && _failedLocalEscapes >= FailedLocalEscapesBeforeBreadcrumb
+            && _stagnantCount >= StagnantThreshold;
+
+        // Priority 3 (Wave 10 F2 + Wave 11 R2): after 128 decisions without 24-qu genuine route improvement,
+        // trigger on EITHER local confinement (>= 64 decisions inside 224 qu) OR repeated span loops
+        // (>= SpanLoopRevisitThreshold genuine cycles, independently of the 224-qu confinement check!).
+        bool spanLoopTriggered = _spanLoopRevisits >= SpanLoopRevisitThreshold;
+        bool tier2Due = _cooldown <= 0
+            && _noProgressCount >= NoProgressBacktrackThreshold
+            && (_loopSteps >= LoopConfinementThreshold || spanLoopTriggered);
+
+        if (breadcrumbDue || tier2Due)
+        {
+            // Ban the failing corridor directed edge from origin for 256 decisions.
             Vector3 failingProbe = route is not null ? route.PointAlongRoute(origin, 160f) : realGoal;
             Vector3 failingDelta = failingProbe - origin;
             if (failingDelta.X * failingDelta.X + failingDelta.Y * failingDelta.Y < 16f * 16f)
                 failingProbe = realGoal;
             RecordBlocked(origin, failingProbe, field);
+            blocked = _blockedRing.AsSpan(0, _blockedCount);
 
-            ReadOnlySpan<BlockedEntry> blocked = _blockedRing.AsSpan(0, _blockedCount);
-            if (TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts, blocked, backtrackMode: true,
-                    out Vector3 backSelected, features)
-                || TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts, blocked, backtrackMode: false,
-                    out backSelected, features))
+            if (tier2Due && spanLoopTriggered)
+                _spanLoopDetections++;
+
+            // After 2 failed local escapes, try latest reachable breadcrumb with an alternative onward route first!
+            if (_failedLocalEscapes >= FailedLocalEscapesBeforeBreadcrumb
+                && TrySelectBreadcrumbBacktrack(bot, field, route, realGoal, blocked, _decisionCounter, features,
+                    out Vector3 bcPos, out Vector3 onwardPos))
             {
                 _attempts++;
                 _active = true;
                 _activeIsBacktrack = true;
+                _activeIsBreadcrumbBacktrack = true;
+                _detourPoint = bcPos;
+                _detourStartOrigin = origin;
+                _pendingBreadcrumbOnward = onwardPos;
+                _hasPendingBreadcrumbOnward = true;
+                _stepsRemaining = BacktrackDetourMaxSteps;
+                _detourStartDist = hasFiniteGeo ? rawDist : curDist;
+                _stagnantCount = 0;
+                _loopSteps = 0;
+                _loopAnchor = origin;
+                _noProgressCount = 0;
+                _spanLoopRevisits = 0;
+                _spanHistoryCount = 0;
+                _spanHistoryWriteIdx = 0;
+                _anchor = origin;
+                _tier2Triggers++;
+                _breadcrumbBacktrackTriggers++;
+                detourPoint = bcPos;
+                return true;
+            }
+
+            if (TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts, blocked, _decisionCounter,
+                    backtrackMode: true, out Vector3 backSelected, features)
+                || TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts, blocked, _decisionCounter,
+                    backtrackMode: false, out backSelected, features))
+            {
+                _attempts++;
+                _active = true;
+                _activeIsBacktrack = true;
+                _activeIsBreadcrumbBacktrack = false;
+                _hasPendingBreadcrumbOnward = false;
                 _detourPoint = backSelected;
                 _detourStartOrigin = origin;
                 _stepsRemaining = BacktrackDetourMaxSteps;
@@ -481,34 +1019,42 @@ public sealed class NeuralStagnantDetour
                 _stagnantCount = 0;
                 _loopSteps = 0;
                 _loopAnchor = origin;
-                // Give a full fresh window after backtracking so the bot has time to traverse the
-                // alternate corridor and overtake its prior geodesic _bestDist without premature re-triggers.
                 _noProgressCount = 0;
+                _spanLoopRevisits = 0;
+                _spanHistoryCount = 0;
+                _spanHistoryWriteIdx = 0;
                 _anchor = origin;
+                _tier2Triggers++;
                 detourPoint = backSelected;
                 return true;
             }
 
             _attempts++;
-            _noProgressCount = NoProgressBacktrackThreshold - 32;
+            if (tier2Due)
+                _noProgressCount = NoProgressBacktrackThreshold - 32;
+            else
+                _stagnantCount = StagnantThreshold / 2;
             return false;
         }
 
+        // Priority 4: Tier-1 tight-corner local escape.
         if (_cooldown <= 0 && _stagnantCount >= StagnantThreshold)
         {
-            ReadOnlySpan<BlockedEntry> blocked = _blockedRing.AsSpan(0, _blockedCount);
-            if (TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts, blocked, backtrackMode: false,
-                    out Vector3 selected, features))
+            if (TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts, blocked, _decisionCounter,
+                    backtrackMode: false, out Vector3 selected, features))
             {
                 _attempts++;
                 _active = true;
                 _activeIsBacktrack = false;
+                _activeIsBreadcrumbBacktrack = false;
+                _hasPendingBreadcrumbOnward = false;
                 _detourPoint = selected;
                 _detourStartOrigin = origin;
                 _stepsRemaining = DetourMaxSteps;
                 _detourStartDist = curDist;
                 _stagnantCount = 0;
                 _anchor = origin;
+                _tier1Triggers++;
                 detourPoint = selected;
                 return true;
             }
@@ -520,6 +1066,185 @@ public sealed class NeuralStagnantDetour
         return false;
     }
 
+    private bool TrySelectBreadcrumbBacktrack(Player bot, NavField field, NavDistanceField? route,
+        Vector3 realGoal, ReadOnlySpan<BlockedEntry> blocked, int nowDecision, MapFeatures? features,
+        out Vector3 breadcrumbPos, out Vector3 alternativeOnward)
+    {
+        breadcrumbPos = Vector3.Zero;
+        alternativeOnward = Vector3.Zero;
+        if (_breadcrumbCount == 0)
+            return false;
+
+        Vector3 origin = bot.Origin;
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+
+        // Scan latest -> oldest distinct safe grounded navigation spans.
+        for (int i = _breadcrumbCount - 1; i >= 0; i--)
+        {
+            ref readonly BreadcrumbEntry bc = ref _breadcrumbs[i];
+            Vector3 bcPos = bc.Position;
+            Vector3 toBc = bcPos - origin;
+            float horizSq = toBc.X * toBc.X + toBc.Y * toBc.Y;
+            if (horizSq < 48f * 48f && MathF.Abs(toBc.Z) <= BotNavigation.StepHeight)
+                continue;
+            if (horizSq > 640f * 640f)
+                continue;
+
+            if (route is not null && route.DistanceAt(bcPos) >= NavDistanceField.Unreachable)
+                continue;
+
+            if (IsBreadcrumbTargetBanned(origin, bcPos, field, blocked, nowDecision))
+                continue;
+
+            if (!IsHullAndFloorSafe(bot, origin, bcPos, mins, maxs, field, features))
+                continue;
+
+            if (TryFindAlternativeOnwardFrom(bot, bcPos, origin, field, route, realGoal, blocked, nowDecision,
+                    features, out Vector3 onward))
+            {
+                breadcrumbPos = bcPos;
+                alternativeOnward = onward;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryFindAlternativeOnwardFrom(Player bot, Vector3 fromBc, Vector3 stalledOrigin,
+        NavField field, NavDistanceField? route, Vector3 realGoal, ReadOnlySpan<BlockedEntry> blocked,
+        int nowDecision, MapFeatures? features, out Vector3 bestOnward)
+    {
+        bestOnward = Vector3.Zero;
+        Vector3 toStalled = stalledOrigin - fromBc;
+        toStalled.Z = 0f;
+        Vector3 stalledDir = toStalled.LengthSquared() > 1f ? Vector3.Normalize(toStalled) : Vector3.Zero;
+
+        Vector3 toGoal = route is not null ? route.PointAlongRoute(fromBc, 160f) - fromBc : realGoal - fromBc;
+        toGoal.Z = 0f;
+        float baseYaw = toGoal.LengthSquared() > 1f ? MathF.Atan2(toGoal.Y, toGoal.X) : 0f;
+
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+        float bcDist = route is not null ? route.DistanceAt(fromBc) : NavDistanceField.Unreachable;
+
+        bool found = false;
+        float bestScore = float.NegativeInfinity;
+        ReadOnlySpan<float> probeDists = stackalloc float[] { 192f, 128f, 256f, 96f };
+
+        for (int bi = 0; bi < BacktrackBearings.Length; bi++)
+        {
+            float ang = baseYaw + BacktrackBearings[bi];
+            var dir = new Vector3(MathF.Cos(ang), MathF.Sin(ang), 0f);
+
+            // Must diverge away from the stalled dead-end we just backtracked from.
+            if (stalledDir != Vector3.Zero && (dir.X * stalledDir.X + dir.Y * stalledDir.Y) > 0.65f)
+                continue;
+
+            for (int di = 0; di < probeDists.Length; di++)
+            {
+                float dist = probeDists[di];
+                Vector3 candXY = new(fromBc.X + dir.X * dist, fromBc.Y + dir.Y * dist, fromBc.Z);
+                if (!TryFindSameLayerStandableSpan(field, candXY, out FloorSpan span, out Vector3 candPos))
+                    continue;
+
+                float candDist = route is not null ? route.DistanceAt(candPos) : 0f;
+                if (route is not null && candDist >= NavDistanceField.Unreachable)
+                    continue;
+
+                if (IsDirectedEdgeBanned(fromBc, candPos, field, blocked, nowDecision))
+                    continue;
+
+                if (!IsHullAndFloorSafe(bot, fromBc, candPos, mins, maxs, field, features))
+                    continue;
+
+                float score = 200f;
+                if (route is not null && bcDist < NavDistanceField.Unreachable)
+                    score += Math.Clamp((bcDist - candDist) * 0.25f, -150f, 200f);
+                if (span.Has(NavContent.Water))
+                    score -= 120f;
+                score += MathF.Min(span.Clearance, 128) * 0.25f;
+                score += dist * 0.25f;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestOnward = candPos;
+                    found = true;
+                }
+            }
+        }
+        return found;
+    }
+
+    private bool TrySelectNearbyReachableSafeSpan(Player bot, NavField field, NavDistanceField route,
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision, MapFeatures? features, out Vector3 rescuePos)
+    {
+        rescuePos = Vector3.Zero;
+        Vector3 origin = bot.Origin;
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+
+        // 1. Check latest-to-oldest safe breadcrumbs first (guaranteed previously visited safe grounded spans).
+        for (int i = _breadcrumbCount - 1; i >= 0; i--)
+        {
+            Vector3 bcPos = _breadcrumbs[i].Position;
+            float horizSq = (bcPos.X - origin.X) * (bcPos.X - origin.X) + (bcPos.Y - origin.Y) * (bcPos.Y - origin.Y);
+            if (horizSq < 32f * 32f || horizSq > 384f * 384f) continue;
+            if (route.DistanceAt(bcPos) >= NavDistanceField.Unreachable) continue;
+            if (IsDirectedEdgeBanned(origin, bcPos, field, blocked, nowDecision)) continue;
+            if (IsHullAndFloorSafe(bot, origin, bcPos, mins, maxs, field, features))
+            {
+                rescuePos = bcPos;
+                return true;
+            }
+        }
+
+        // 2. Search nearby concentric rings for the closest physically reachable safe span with a finite onward route.
+        bool found = false;
+        float bestScore = float.NegativeInfinity;
+        Vector3 bestPos = Vector3.Zero;
+        const int bearings = 16;
+
+        for (int di = 0; di < UnreachableRescueDistances.Length; di++)
+        {
+            float dist = UnreachableRescueDistances[di];
+            for (int bi = 0; bi < bearings; bi++)
+            {
+                float ang = bi * (MathF.Tau / bearings);
+                Vector3 candXY = new(origin.X + MathF.Cos(ang) * dist, origin.Y + MathF.Sin(ang) * dist, origin.Z);
+                if (!TryFindSameLayerStandableSpan(field, candXY, out FloorSpan span, out Vector3 candPos))
+                    continue;
+                float candDist = route.DistanceAt(candPos);
+                if (candDist >= NavDistanceField.Unreachable)
+                    continue;
+                if (IsDirectedEdgeBanned(origin, candPos, field, blocked, nowDecision))
+                    continue;
+                if (!IsHullAndFloorSafe(bot, origin, candPos, mins, maxs, field, features))
+                    continue;
+
+                float score = 600f - dist * 1.2f - MathF.Min(candDist, 4000f) * 0.05f;
+                if (span.Has(NavContent.Water))
+                    score -= 120f;
+                score += MathF.Min(span.Clearance, 128) * 0.25f;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestPos = candPos;
+                    found = true;
+                }
+            }
+            if (found)
+                break; // accept closest safe reachable ring
+        }
+
+        if (!found)
+            return false;
+        rescuePos = bestPos;
+        return true;
+    }
+
     /// <summary>
     /// Select a hull-checked, floor-checked, same-layer standable non-harmful escape waypoint around
     /// <paramref name="bot"/>. Prefers reachable, dry, lower-geodesic-distance cells on the same floor.
@@ -527,10 +1252,10 @@ public sealed class NeuralStagnantDetour
     public static bool TrySelectEscapeWaypoint(Player bot, NavField field, NavDistanceField? route,
         Vector3 realGoal, int attemptOffset, out Vector3 escapePoint, MapFeatures? features = null)
         => TrySelectEscapeWaypointCore(bot, field, route, realGoal, attemptOffset,
-            ReadOnlySpan<BlockedEntry>.Empty, backtrackMode: false, out escapePoint, features);
+            ReadOnlySpan<BlockedEntry>.Empty, nowDecision: 0, backtrackMode: false, out escapePoint, features);
 
     private static bool TrySelectEscapeWaypointCore(Player bot, NavField field, NavDistanceField? route,
-        Vector3 realGoal, int attemptOffset, ReadOnlySpan<BlockedEntry> blocked, bool backtrackMode,
+        Vector3 realGoal, int attemptOffset, ReadOnlySpan<BlockedEntry> blocked, int nowDecision, bool backtrackMode,
         out Vector3 escapePoint, MapFeatures? features)
     {
         escapePoint = Vector3.Zero;
@@ -575,11 +1300,19 @@ public sealed class NeuralStagnantDetour
                 if (!TryFindSameLayerStandableSpan(field, candXY, out FloorSpan span, out Vector3 candPos))
                     continue;
 
+                // Wave 11 R2: require a finite onward route whenever a route field is present.
+                float candDist = route is not null ? route.DistanceAt(candPos) : NavDistanceField.Unreachable;
+                if (route is not null && candDist >= NavDistanceField.Unreachable)
+                    continue;
+
+                // Wave 11 R2: reject failed directed edges for 256 decisions.
+                if (IsDirectedEdgeBanned(origin, candPos, field, blocked, nowDecision))
+                    continue;
+
                 if (!IsHullAndFloorSafe(bot, origin, candPos, mins, maxs, field, features))
                     continue;
 
                 float score = 0f;
-                float candDist = route is not null ? route.DistanceAt(candPos) : NavDistanceField.Unreachable;
                 if (candDist < NavDistanceField.Unreachable)
                 {
                     score += backtrackMode ? 400f : 500f;
@@ -608,30 +1341,20 @@ public sealed class NeuralStagnantDetour
                         }
                     }
                 }
-                else
-                {
-                    score -= 100f;
-                }
 
-                // Penalize directions and cells that previously failed to reduce distance or hit a wall.
+                // Soft penalty for nearby (non-banned) historical failure neighborhoods.
                 if (blocked.Length > 0)
                 {
                     bool candHasCell = field.TryCell(candPos, out int candCx, out int candCy);
                     for (int k = 0; k < blocked.Length; k++)
                     {
                         ref readonly BlockedEntry b = ref blocked[k];
-                        if ((candPos - b.TargetPoint).LengthSquared() <= 96f * 96f)
-                            score -= 450f;
+                        if (nowDecision >= b.ExpiresAtDecision) continue;
+                        if ((candPos - b.TargetPoint).LengthSquared() <= 160f * 160f)
+                            score -= 200f;
                         if (candHasCell && b.HasCell
                             && Math.Abs(candCx - b.CellX) <= 1 && Math.Abs(candCy - b.CellY) <= 1)
-                            score -= 250f;
-                        if (b.Heading != Vector3.Zero
-                            && (origin - b.Origin).LengthSquared() <= 192f * 192f)
-                        {
-                            float align = dir.X * b.Heading.X + dir.Y * b.Heading.Y;
-                            if (align > 0.65f)
-                                score -= 500f * align;
-                        }
+                            score -= 150f;
                     }
                 }
 

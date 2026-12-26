@@ -85,6 +85,18 @@ public sealed partial class TrainingEnv
         /// even when evaluating via <c>--policy-external</c> or scripted/random actions.
         /// </summary>
         public bool BenchMode;
+
+        /// <summary>
+        /// Enable passive Wave 11 F1 tick-level camera and speed telemetry (strictly observational, zero per-tick allocs).
+        /// Can be toggled off in tests to prove byte-exact behavioral invariance.
+        /// </summary>
+        public bool TickTelemetryEnabled = true;
+
+        /// <summary>
+        /// Collect per-episode structured diagnostics for <c>--episode-json</c> (including <c>MutatorHooks.PlayerDies</c>
+        /// death cause / inflictor capture). Off by default in training for zero overhead.
+        /// </summary>
+        public bool RecordEpisodes;
     }
 
     private readonly Config _cfg;
@@ -144,6 +156,22 @@ public sealed partial class TrainingEnv
 
     /// <summary>Current configured curriculum stage.</summary>
     public CourseGenerator.Stage Stage => _cfg.Stage;
+
+    /// <summary>Wave 11 R6 S6 RealMaps training route category.</summary>
+    public enum S6RouteMixKind : byte
+    {
+        Ordinary = 0,
+        LongRoute = 1,
+        HazardOrMultiLevel = 2,
+    }
+
+    private S6RouteMixKind _episodeS6Mix;
+
+    /// <summary>
+    /// True ONLY during live RL training (strictly false in <c>--bench</c> and when an evaluation policy is active).
+    /// Gates all Wave 11 training-only curriculum mixes (R1, R3, R5, R6, R7).
+    /// </summary>
+    private bool IsTrainingCurriculumActive => !_cfg.BenchMode && _evalPolicy is null;
 
     /// <summary>True when the env is scoring its own policy and the trainer's actions are ignored.</summary>
     public bool IsEvaluating => _evalPolicy is not null;
@@ -238,6 +266,7 @@ public sealed partial class TrainingEnv
         public bool DetourActive;
         public Vector3 DetourPoint;
         public bool InHostileTurretLos;
+        public S6RouteMixKind S6RouteKind;
     }
 
     public const string SingleLearnerObjectiveStageError =
@@ -302,6 +331,12 @@ public sealed partial class TrainingEnv
     /// <summary>Active temporary stagnant escape detour point for agent <paramref name="index"/> (for tests).</summary>
     public Vector3 AgentDetourPoint(int index) => _agents[index].DetourPoint;
 
+    /// <summary>Shared stagnant/recovery detour instance for agent <paramref name="index"/> (for parity tests).</summary>
+    public NeuralStagnantDetour AgentStagnantDetour(int index) => _agents[index].StagnantDetour;
+
+    /// <summary>Wave 11 R6 S6 training route category assigned to agent <paramref name="index"/> (for tests).</summary>
+    public S6RouteMixKind AgentS6RouteKind(int index) => _agents[index].S6RouteKind;
+
     /// <summary>Best episode geodesic potential tracked for agent <paramref name="index"/> (for tests).</summary>
     public float AgentBestPotential(int index) => _agents[index].BestPotential;
 
@@ -353,6 +388,7 @@ public sealed partial class TrainingEnv
         while (b < RouteBuckets.Length - 1 && a.StartPotential > RouteBuckets[b]) b++;
         _cycleBucketAttempts[b]++;
         if (a.Arrived) _cycleBucketArrived[b]++;
+        RecordEpisodeDiagnostic(a);
     }
 
     /// <summary>Build a fresh course (or reuse the current real-map world in-place), spawn/reset the roster, and write opening observations.</summary>
@@ -409,8 +445,9 @@ public sealed partial class TrainingEnv
         RetireWorld();
 
         _world = new GameWorld(_course.World, BuildEntityDicts()) { MapName = $"nbcourse{_episodeIndex}" };
-        BootTrainingWorld(_world, "dm");
+        BootTrainingWorld(_world, "dm", isGeneratedWorld: true);
         ApplyTrainingCvars();
+        AttachDeathTelemetry();
 
         foreach (CourseGenerator.WarpzoneSpec wz in _course.Warpzones)
             _world.Warpzones.Spawn(wz.Origin, wz.Angles, wz.TargetName, wz.Target, wz.Mins, wz.Maxs);
@@ -433,12 +470,14 @@ public sealed partial class TrainingEnv
         SpawnRosterAndSettle(observations);
     }
 
-    private static void BootTrainingWorld(GameWorld world, string gameType = "dm")
+    private static void BootTrainingWorld(GameWorld world, string gameType = "dm", bool isGeneratedWorld = false)
     {
         world.TrainingMode = true;
         VortexArena.Common.Physics.PlayerPhysics.SuppressMovementSounds = true;
         world.Boot(gameType, applyStartupOverrides: cv =>
         {
+            if (isGeneratedWorld)
+                cv.Set("sys_ticrate", "0.015625");
             cv.Set("bot_neural", "0");
             cv.Set("g_warmup", "0");
             cv.Set("g_start_delay", "0");
@@ -655,28 +694,52 @@ public sealed partial class TrainingEnv
         else
         {
             // S12 ArrivalHold mixes short approaches (250..700 qu, ~35%) with standard routes (700..2200 qu).
-            // Wave 9 S6 long-route curriculum: bias 30% of S6 RealMaps training draws to >= 4000 qu
-            // (with clean fallback to >= 2500 qu -> normal draw when a map lacks >= 4000 qu routes).
+            // Wave 11 R6 training-only S6 RealMaps route mix (STRICTLY OFF in BenchMode & eval):
+            // 50% ordinary, 25% long-route (>= 4000 -> >= 2500 -> normal), 25% hazard-adjacent or multi-level
+            // training-map routes (strictly preserving held-out map exclusion).
             float effMin = minRoute;
             float effMax = maxRoute;
-            bool biasedLongS6 = _cfg.Stage == CourseGenerator.Stage.RealMaps
-                && !_cfg.BenchMode && _evalPolicy is null
-                && _rng.NextDouble() < 0.30;
+            _episodeS6Mix = S6RouteMixKind.Ordinary;
+            if (_cfg.Stage == CourseGenerator.Stage.RealMaps && IsTrainingCurriculumActive)
+            {
+                double s6Roll = _rng.NextDouble();
+                if (s6Roll >= 0.75)
+                    _episodeS6Mix = S6RouteMixKind.HazardOrMultiLevel;
+                else if (s6Roll >= 0.50)
+                    _episodeS6Mix = S6RouteMixKind.LongRoute;
+            }
+
+            (MapCourseSource.PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? draw = null;
             if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
             {
                 bool shortApproach = _rng.NextDouble() < 0.35;
                 effMin = shortApproach ? 250f : 700f;
                 effMax = shortApproach ? 700f : 2200f;
+                draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
             }
-            else if (biasedLongS6)
+            else if (_episodeS6Mix == S6RouteMixKind.HazardOrMultiLevel)
             {
-                effMin = MathF.Max(minRoute, 4000f);
+                draw = _mapSource.NextHazardOrMultiLevelEpisode(_rng, minRoute, maxRoute, maxStepUp);
+                if (draw is null)
+                {
+                    _episodeS6Mix = S6RouteMixKind.Ordinary;
+                    draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
+                }
             }
-            var draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
-            if (draw is null && biasedLongS6)
-                draw = _mapSource.NextEpisode(_rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp);
-            if (draw is null && biasedLongS6)
-                draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
+            else if (_episodeS6Mix == S6RouteMixKind.LongRoute)
+            {
+                draw = _mapSource.NextEpisode(_rng, MathF.Max(minRoute, 4000f), maxRoute, maxStepUp);
+                draw ??= _mapSource.NextEpisode(_rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp);
+                if (draw is null)
+                {
+                    _episodeS6Mix = S6RouteMixKind.Ordinary;
+                    draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
+                }
+            }
+            else
+            {
+                draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
+            }
             if (draw is null)
                 throw new InvalidOperationException(
                     "no map in the pool produced a reachable A/B pair — check the map list and the held-out set");
@@ -704,6 +767,7 @@ public sealed partial class TrainingEnv
         };
         BootTrainingWorld(_world, "dm");
         ApplyTrainingCvars();
+        AttachDeathTelemetry();
 
         _field = map.Field;
         _features = new MapFeatures();
@@ -797,6 +861,7 @@ public sealed partial class TrainingEnv
         // Flush per-agent settle-guard deltas BEFORE clearing/retiring agents on world switch.
         FlushAllAgentGuardCounters();
         DetachCombatTelemetry();
+        DetachDeathTelemetry();
         _combatTargets.Clear();
         _ctfRedField = null;
         _ctfBlueField = null;
@@ -827,6 +892,9 @@ public sealed partial class TrainingEnv
             a.Player = null!;
             a.Loco = null!;
             a.Distance = null!;
+            a.LastDeathType = null;
+            a.LastDeathInflictor = null;
+            a.LastDeathAttacker = null;
         }
         _agents.Clear();
         _service = null!;
@@ -933,8 +1001,10 @@ public sealed partial class TrainingEnv
     /// the generated course route.
     /// </summary>
     private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance) DrawAgentRoute(
-        int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf)
+        int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf,
+        out S6RouteMixKind s6Mix)
     {
+        s6Mix = S6RouteMixKind.Ordinary;
         if (_currentMap is null && _course.LaneSpawns.Count > agentIndex && agentIndex > 0)
         {
             Vector3 laneSpawn = _course.LaneSpawns[agentIndex];
@@ -943,25 +1013,47 @@ public sealed partial class TrainingEnv
             return (laneSpawn, laneTarget, laneDist);
         }
         if (useSharedEpisodeRoute || _currentMap is null || _mapSource is null)
+        {
+            s6Mix = _episodeS6Mix;
             return (_course.Spawn, _course.Target, _distance);
+        }
 
         (_, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
-        bool biasedLongS6 = _cfg.Stage == CourseGenerator.Stage.RealMaps
-            && !_cfg.BenchMode && _evalPolicy is null
-            && _rng.NextDouble() < 0.30;
-        var draw = biasedLongS6
-            ? _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 4000f), maxRoute, maxStepUp, distBuf, nextBuf)
-            : null;
-        if (draw is null && biasedLongS6)
-            draw = _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp, distBuf, nextBuf);
+        if (_cfg.Stage == CourseGenerator.Stage.RealMaps && IsTrainingCurriculumActive)
+        {
+            double s6Roll = _rng.NextDouble();
+            if (s6Roll >= 0.75) s6Mix = S6RouteMixKind.HazardOrMultiLevel;
+            else if (s6Roll >= 0.50) s6Mix = S6RouteMixKind.LongRoute;
+        }
+
+        (Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? draw = null;
+        if (s6Mix == S6RouteMixKind.HazardOrMultiLevel)
+        {
+            draw = _mapSource.NextHazardOrMultiLevelRouteOn(_currentMap, _rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf);
+            if (draw is null)
+                s6Mix = S6RouteMixKind.Ordinary;
+        }
+        else if (s6Mix == S6RouteMixKind.LongRoute)
+        {
+            draw = _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 4000f), maxRoute, maxStepUp, distBuf, nextBuf);
+            draw ??= _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp, distBuf, nextBuf);
+            if (draw is null)
+                s6Mix = S6RouteMixKind.Ordinary;
+        }
+
         draw ??= _mapSource.NextRouteOn(_currentMap, _rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf);
         if (draw is null)
         {
             _mapSource.RecordFallbackDraw();
+            s6Mix = _episodeS6Mix;
             return (_course.Spawn, _course.Target, _distance);
         }
         return (draw.Value.Spawn, draw.Value.Target, draw.Value.Distance);
     }
+
+    private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance) DrawAgentRoute(
+        int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf)
+        => DrawAgentRoute(agentIndex, useSharedEpisodeRoute, distBuf, nextBuf, out _);
 
     private Agent SpawnAgent(int index)
     {
@@ -1007,10 +1099,11 @@ public sealed partial class TrainingEnv
         }
 
         (Vector3 spawn, Vector3 target, NavDistanceField dist) = DrawAgentRoute(
-            a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
+            a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer, out S6RouteMixKind s6Mix);
         a.Spawn = spawn;
         a.Target = target;
         a.Distance = dist;
+        a.S6RouteKind = s6Mix;
         if (!ReferenceEquals(dist, _distance) && !dist.IsSharedImmutable)
         {
             a.DistBuffer = dist.Buffer;
@@ -1208,6 +1301,7 @@ public sealed partial class TrainingEnv
         }
 
         ArmStage10CtfReturnCarryIfRequested(a);
+        ApplyStage12HighSpeedStartIfRequested(a);
 
         a.Brain.Aim.ViewAngles = a.Player.ViewAngles;
         a.Brain.ResetForNewEpisode(_world.Time);
@@ -1233,6 +1327,15 @@ public sealed partial class TrainingEnv
         a.PrevViewPitch = a.Player.ViewAngles.X;
         a.GuardInterventionsAtStart = a.Brain.SettleGuardInterventions;
         a.GuardEngagedThinksAtStart = a.Brain.SettleGuardEngagedThinks;
+        a.GuardEarlyBrakesAtStart = a.Brain.SettleGuardEarlyBrakes;
+        a.LastDeathType = null;
+        a.LastDeathInflictor = null;
+        a.LastDeathAttacker = null;
+        a.ClosestTargetDist = (a.Player.Origin - a.Target).Length();
+        a.EpisodeDwellTakeoffs = 0;
+        a.EpisodeDwellCommandedJumps = 0;
+        a.EpisodeDwellContactLosses = 0;
+        ResetAgentTickTelemetryBaseline(a);
         if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
             InitializeS12InwardHighWater(a);
     }
@@ -1457,11 +1560,14 @@ public sealed partial class TrainingEnv
         }
 
         // Step using the world's actual sys_ticrate (A2), guaranteeing exact 1 tick per Frame() call.
-        // Record per-physics-tick player origins (Stage 11 sweeps) and per-tick Stage 12 strict continuous calm.
+        // Record per-physics-tick player origins (Stage 11 sweeps), per-tick Stage 12 strict continuous calm,
+        // and passive Wave 11 F1 tick-level camera & speed telemetry immediately after each physics tick.
         float tickSec = TickSeconds;
         bool trackS12Dwell = _cfg.Stage == CourseGenerator.Stage.ArrivalHold;
+        bool trackTickTel = _cfg.TickTelemetryEnabled;
         Span<bool> s12WasInGrace = trackS12Dwell ? stackalloc bool[_agents.Count] : default;
         Span<bool> s12PrevGround = trackS12Dwell ? stackalloc bool[_agents.Count] : default;
+        Span<long> s12PrevJumpCount = trackS12Dwell ? stackalloc long[_agents.Count] : default;
 
         for (int t = 0; t < _cfg.TicksPerStep; t++)
         {
@@ -1473,6 +1579,7 @@ public sealed partial class TrainingEnv
                     if (a.Done || a.Phase != HoldPhase.Dwell) continue;
                     s12WasInGrace[i] = a.DwellGraceRemaining > 0f;
                     s12PrevGround[i] = a.Player.OnGround;
+                    s12PrevJumpCount[i] = a.Player.PhysicsOrdinaryJumpCount;
                 }
             }
 
@@ -1484,8 +1591,16 @@ public sealed partial class TrainingEnv
                 if (a.Done) continue;
                 if (a.TickOriginCount < a.TickOrigins.Length)
                     a.TickOrigins[a.TickOriginCount++] = a.Player.Origin;
+                float distToTarget = (a.Player.Origin - a.Target).Length();
+                if (distToTarget < a.ClosestTargetDist)
+                    a.ClosestTargetDist = distToTarget;
                 if (trackS12Dwell && a.Phase == HoldPhase.Dwell)
-                    UpdateStage12DwellTick(a, tickSec, s12WasInGrace[i], s12PrevGround[i]);
+                {
+                    bool jumpedThisTick = a.Player.PhysicsOrdinaryJumpCount != s12PrevJumpCount[i];
+                    UpdateStage12DwellTick(a, tickSec, s12WasInGrace[i], s12PrevGround[i], jumpedThisTick);
+                }
+                if (trackTickTel)
+                    SampleTickTelemetry(a, tickSec);
             }
         }
 

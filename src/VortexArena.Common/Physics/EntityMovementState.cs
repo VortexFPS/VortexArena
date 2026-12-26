@@ -53,6 +53,17 @@ public partial class Entity
     /// <summary>Simulation time of the last footstep sound; used to debounce footstep playback.</summary>
     public float LastFootstepTime = float.NegativeInfinity;
 
+    // --- passive Wave 11 F1 telemetry counters (zero gameplay/physics effect; monotonic per entity) ---
+
+    /// <summary>Monotonic count of authoritative ticks that ran <c>PlayerPhysics.GroundBranch</c> (ground movement/friction).</summary>
+    public long PhysicsGroundMoveTicks;
+
+    /// <summary>Monotonic count of authoritative ordinary grounded jump applications in <c>PlayerPhysics.PlayerJump</c>.</summary>
+    public long PhysicsOrdinaryJumpCount;
+
+    /// <summary>Monotonic count of non-zero velocity knockback applications in <c>DamageSystem.ApplyKnockback</c>.</summary>
+    public long PhysicsKnockbackCount;
+
     // --- convenience accessors mirroring the player.qh macros (porter ergonomics) ---
 
     /// <summary>QC WAS_ONGROUND(s): was the player on the ground at the end of the previous tick.</summary>

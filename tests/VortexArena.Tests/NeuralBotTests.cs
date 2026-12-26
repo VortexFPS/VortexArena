@@ -676,6 +676,9 @@ public class NeuralBotTests
         world.Bots.Neural = NeuralBotService.ForPreparedMap(net, field, features, "neuraltest");
 
         Cvars.Set("bot_neural", "1");
+        // Empty flat box has no items/waypoints (goalless -> StopAtGoal=true); disable settle guard so
+        // Wave 11 R4 immediate grounded braking does not hold the goalless untrained bot stationary at spawn.
+        Cvars.Set("bot_neural_settle_guard", "0");
         Cvars.Set("bot_number", "1");
 
         // Fill, spawn, and run. The population's per-frame sync attaches the locomotor.

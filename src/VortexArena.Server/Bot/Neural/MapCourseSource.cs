@@ -672,6 +672,137 @@ public sealed class MapCourseSource
         return RouteShapeResult.Ok;
     }
 
+    /// <summary>
+    /// Wave 11 R6: true when the walked geodesic route from <paramref name="spawn"/> to <paramref name="target"/>
+    /// spans multi-level elevation (&gt;= 160 qu) or runs adjacent to void/missing-floor/lava/slime/sheer-drop
+    /// hazards. Used strictly for training-only S6 route mixing; never relaxes held-out map exclusion or filters.
+    /// </summary>
+    public static bool RouteIsHazardOrMultiLevel(NavField field, NavDistanceField dist, Vector3 spawn, Vector3 target)
+    {
+        if (MathF.Abs(target.Z - spawn.Z) >= 160f)
+            return true;
+
+        ReadOnlySpan<float> dxs = stackalloc float[] { 1f, 0f, -1f, 0f };
+        ReadOnlySpan<float> dys = stackalloc float[] { 0f, 1f, 0f, -1f };
+
+        Vector3 cur = spawn;
+        float startFloor = field.GroundHeight(cur, cur.Z);
+        float minFloor = startFloor;
+        float maxFloor = startFloor;
+
+        for (int i = 0; i < 48; i++)
+        {
+            float curFloor = field.GroundHeight(cur, cur.Z);
+            if (curFloor < minFloor) minFloor = curFloor;
+            if (curFloor > maxFloor) maxFloor = curFloor;
+            if (maxFloor - minFloor >= 160f)
+                return true;
+
+            for (int d = 0; d < 4; d++)
+            {
+                for (int r = 0; r < 2; r++)
+                {
+                    float distLat = r == 0 ? 64f : 96f;
+                    var probe = new Vector3(cur.X + dxs[d] * distLat, cur.Y + dys[d] * distLat, cur.Z);
+                    if (!field.TrySampleBelow(probe, out FloorSpan sp))
+                        return true; // missing floor / void edge
+                    if (sp.Has(NavContent.Lethal | NavContent.Harmful | NavContent.Void))
+                        return true;
+                    if (curFloor - sp.FloorZ >= 192f)
+                        return true; // sheer drop-off
+                }
+            }
+
+            Vector3 next = dist.PointAlongRoute(cur, 64f);
+            if ((next - cur).LengthSquared() < 1f) break;
+            cur = next;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Wave 11 R6 training-only draw: pick a validated training-map episode whose route is hazard-adjacent or
+    /// multi-level (&gt;= 160 qu vertical span), strictly preserving held-out map exclusion and course filters.
+    /// </summary>
+    public (PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? NextHazardOrMultiLevelEpisode(
+        Random rng, float minRouteLength = 700f, float maxRouteLength = float.PositiveInfinity,
+        float maxStepUp = float.PositiveInfinity)
+    {
+        int maxAttempts = Math.Max(12, Math.Min(32, Only.Length > 0 ? Only.Length * 2 : _pool.Count));
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            string? name = PickScheduledMap(rng);
+            if (name is null) break;
+            PreparedMap? map = Prepare(name);
+            if (map is null) continue;
+
+            Vector3 target = map.Anchors[rng.Next(map.Anchors.Count)];
+            if (FiltersEnabled && !TargetIsTouchable(map.Field, target))
+            { RejectedUntouchable++; continue; }
+            NavDistanceField probe = GetOrBuildDistanceField(map.Field, target, out bool cached);
+            if (probe.ReachedSpans < 32) continue;
+
+            for (int pick = 0; pick < 24; pick++)
+            {
+                Vector3 spawn = map.Anchors[rng.Next(map.Anchors.Count)];
+                float d = probe.DistanceAt(spawn);
+                if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength) continue;
+                if (FiltersEnabled)
+                {
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true);
+                    if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
+                    if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
+                }
+                if (!RouteIsHazardOrMultiLevel(map.Field, probe, spawn, target))
+                    continue;
+                AcceptedRoutes++;
+                RelaxedDraws[0]++;
+                LastDrawFilterTier = 0;
+                NextRouteId++;
+                MapDrawCounts.TryGetValue(map.Name, out int c);
+                MapDrawCounts[map.Name] = c + 1;
+                return (map, spawn, target, cached ? probe : probe.DetachCopy());
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Wave 11 R6 training-only draw on an already-prepared map for hazard-adjacent or multi-level routes.</summary>
+    public (Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? NextHazardOrMultiLevelRouteOn(
+        PreparedMap map, Random rng, float minRouteLength = 700f,
+        float maxRouteLength = float.PositiveInfinity,
+        float maxStepUp = float.PositiveInfinity,
+        float[]? destDistBuffer = null,
+        int[]? destNextBuffer = null)
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            Vector3 target = map.Anchors[rng.Next(map.Anchors.Count)];
+            if (FiltersEnabled && !TargetIsTouchable(map.Field, target)) { RejectedUntouchable++; continue; }
+            NavDistanceField probe = GetOrBuildDistanceField(map.Field, target, out bool cached);
+            if (probe.ReachedSpans < 32) continue;
+
+            for (int pick = 0; pick < 24; pick++)
+            {
+                Vector3 spawn = map.Anchors[rng.Next(map.Anchors.Count)];
+                float d = probe.DistanceAt(spawn);
+                if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength) continue;
+                if (FiltersEnabled)
+                {
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true);
+                    if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
+                    if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
+                }
+                if (!RouteIsHazardOrMultiLevel(map.Field, probe, spawn, target))
+                    continue;
+                AcceptedRoutes++;
+                return (spawn, target, cached ? probe : probe.DetachCopy(destDistBuffer, destNextBuffer));
+            }
+        }
+        return null;
+    }
+
     /// <summary>How many draws each relaxation tier had to serve. Tier 0 is the stage's real constraints.</summary>
     public readonly long[] RelaxedDraws = new long[RelaxTiers];
 

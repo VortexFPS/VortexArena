@@ -1023,6 +1023,9 @@ public sealed class DamageSystem : IDamageSystem
             targ.Velocity += farce;
         }
 
+        if (farce != Vector3.Zero && targ.MoveType != MoveType.Noclip)
+            targ.PhysicsKnockbackCount++;
+
         targ.Flags &= ~EntFlags.OnGround; // QC UNSET_ONGROUND
     }
 

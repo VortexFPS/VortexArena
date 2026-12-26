@@ -11,7 +11,7 @@ Vortex Arena is built in the open across three major release milestones—from a
 
 | Milestone | Status | Features | Checklist progress |
 |---|---|---|---|
-| [**Alpha**](#alpha) | In Progress | 7 (6 active, 0 complete) | 10/33 (30%) |
+| [**Alpha**](#alpha) | In Progress | 7 (6 active, 0 complete) | 11/33 (33%) |
 | [**Beta**](#beta) | Planned | 11 (2 active, 0 complete) | 4/46 (9%) |
 | [**1.0**](#10) | Planned | 7 planned | 0/29 (0%) |
 
@@ -55,7 +55,7 @@ Let mappers build, texture, light, validate, and playtest .vmap arenas directly 
 - [x] Visual editor HUD, multi-workspace workflow (Blocks, Fly, Radiant, Decorate), shape builders, live map checker, and editor settings menu
 - [ ] Merge the editor overhaul to main and complete live interactive usability and playtest passes
 - [ ] Bake rendering occluders for .vmap builds and finish .map interop export with layer flattening
-- [ ] Complete co-editing sync (host document handshake on join and guest-local undo)
+- [x] Complete co-editing sync (host document handshake on join and guest-local undo)
 
 *Related:* [Map editor backlog](https://github.com/VortexFPS/VortexArena/blob/main/planning/map-editor-backlog.md)
 

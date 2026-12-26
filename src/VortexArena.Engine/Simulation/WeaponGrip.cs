@@ -9,10 +9,11 @@ namespace VortexArena.Engine.Simulation;
 /// the fore-end. Width controls how tightly the support fingers can wrap around it.</summary>
 internal readonly record struct WeaponGrip(Vector3 Rear, Vector3 Front, float Width, bool Trigger = true)
 {
-    public static WeaponGrip For(Entity e)
+    public static WeaponGrip For(Entity e, float scale = 1f)
     {
         int id = e.DisplayWeaponId;
-        return (uint)id < Weapons.Count ? ForModel(Weapons.ById(id).WorldModel) : default;
+        WeaponGrip grip = (uint)id < Weapons.Count ? ForModel(Weapons.ById(id).WorldModel) : default;
+        return grip with { Rear = grip.Rear * scale, Front = grip.Front * scale, Width = grip.Width * scale };
     }
 
     // Match the exterior mesh independently of registry order. The Tuba

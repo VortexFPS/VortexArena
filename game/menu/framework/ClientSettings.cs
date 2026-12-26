@@ -540,6 +540,14 @@ public static class ClientSettings
         c.Register("cl_pose_cull", "1");
         c.Register("cl_player_locomotion_blend", "0.11", CvarFlags.None,
             "Seconds to blend player movement changes (0 to 0.3). Weapon actions keep their shorter transition.");
+        c.Register("cl_player_procedural_motion", "1", CvarFlags.None,
+            "Work out the steps and the body movement of players from how they move, with each boot planted on the ground under it. 0 plays the model's own walk, run and jump animations.");
+        c.Register("cl_ragdoll", "1", CvarFlags.Save,
+            "Dead players fall as jointed bodies that collide with the map (1), or play their death animation (0).");
+        c.Register("cl_ragdoll_max", "8", CvarFlags.Save,
+            "How many dead players may be falling at once. Whoever dies beyond that plays the death animation; bodies that lie still do not count.");
+        c.Register("cl_player_weapon_scale", "0.75", CvarFlags.None,
+            "Size of the weapons other players are seen holding (0.4 to 1.5). 1 is the size of the original models. Your own first-person weapon stays as it is.");
         // (perf 2026-11-19) The HUD's redraw cap - see HudManager.RedrawIntervalTicks.
         c.Register("hud_redraw_maxfps", "0", CvarFlags.None,
             "how often a HUD panel may be redrawn per second when the game renders faster than that: 0 follows the display's refresh rate, a negative value redraws every frame; the crosshair is never capped");

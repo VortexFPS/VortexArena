@@ -113,8 +113,9 @@ jobs:
     name: macOS (arm64) — local gate scripts + suite
     runs-on: macos-latest
     # Bound macOS runs so a platform-specific hang fails fast instead of holding all concurrent
-    # macOS runner slots for GitHub's 6-hour default (hit 2026-12-20 on run 50581575328).
-    timeout-minutes: 20
+    # macOS runner slots for GitHub's 6-hour default (hit 2026-12-20 on run 50581575328), while
+    # leaving headroom above 20 minutes for ci/ci.sh --no-smoke on busy macos-latest runners.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
 

@@ -129,6 +129,20 @@ public sealed class ModClientSession : IDisposable
         Reconcile();
     }
 
+    private bool _presentationBegun;
+
+    /// <summary>
+    /// [T75] Opens the presentation frame (gate check + trigger poll) before client-side events are delivered via
+    /// <see cref="DeliverClientEvent"/>, so camera poses requested in those handlers survive to <see cref="Frame"/>'s
+    /// <see cref="ModPresentationControl.EndFrame"/>. Calling <see cref="Frame"/> without this still opens it once.
+    /// </summary>
+    public void BeginPresentationFrame()
+    {
+        if (Sandbox is null || Offer.State != ModClientState.Active) return;
+        Presentation?.BeginFrame();
+        _presentationBegun = true;
+    }
+
     /// <summary>
     /// Runs one frame of the mod: pending server messages first, then <c>mod_frame</c>. Returns false
     /// when no mod code ran. A mod that faults here is unloaded and the server is told.
@@ -137,19 +151,23 @@ public sealed class ModClientSession : IDisposable
     {
         _now = now;
         Reconcile();
+        bool presentationBegun = _presentationBegun;
+        _presentationBegun = false;
         if (Sandbox is null || Offer.State != ModClientState.Active) return false;
+
+        if (Presentation is { } presentation && !presentationBegun)
+            presentation.BeginFrame();
 
         for (int i = 0; i < MaxEventsPerFrame && Offer.TryDequeueEvent(out int id, out byte[] payload); i++)
         {
             // False without being disabled only means the mod exports no mod_event: the message is dropped.
             if (!Sandbox.Event(id, payload) && Sandbox.State == ModSandboxState.Disabled) break;
         }
-        if (Presentation is { } presentation)
+        if (Presentation is { } presentationForTriggers)
         {
             // [T75] Client events (replay triggers) need no "net" capability: they come from this client, not a server.
-            presentation.BeginFrame();
             for (int i = 0; i < MaxEventsPerFrame && Sandbox.State == ModSandboxState.Running
-                            && presentation.TryDequeueEvent(out int id, out byte[] payload); i++)
+                            && presentationForTriggers.TryDequeueEvent(out int id, out byte[] payload); i++)
                 Sandbox.DeliverClientEvent(id, payload);
         }
         if (Sandbox.State == ModSandboxState.Running) Sandbox.Frame(deltaSeconds);
@@ -400,6 +418,7 @@ public sealed class ModClientSession : IDisposable
         WasmModSandbox? sandbox = Sandbox;
         _loadedPlan = null;
         Sandbox = null;
+        _presentationBegun = false;
         if (sandbox is not null)
         {
             sandbox.Shutdown();

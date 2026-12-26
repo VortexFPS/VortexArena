@@ -329,7 +329,7 @@ public abstract class NetTransport : IDisposable
             _hub.Drain(_inProcessEvents);
         else
             _pipe!.Drain(_inProcessEvents);
-        InProcessLink.Dispatch(_inProcessEvents, PeerConnected, PeerDisconnected, PacketReceived);
+        InProcessLink.Dispatch(_inProcessEvents, PeerConnected, PeerDisconnected, RaisePacket);
         _inProcessEvents.Clear();
     }
 
@@ -518,7 +518,7 @@ public abstract class NetTransport : IDisposable
             {
                 if (Loopback is { Connected: true } lb)
                     lb.EnqueuePooled(lb.ServerToClient, ch, payload);
-                if (_enetPeerCount <= 0)
+                if (_hub is null && _enetPeerCount <= 0)
                     return;
             }
             base.Send(targetPeerId, payload, reliable);
@@ -602,7 +602,6 @@ public abstract class NetTransport : IDisposable
         /// <summary>Forcibly drop a client (e.g. after a build-parity reject).</summary>
         public void Disconnect(int peerId, bool now = false)
         {
-            if (_hub is not null) { _hub.Disconnect(peerId); return; }
             if (peerId == LocalLoopbackPeerId)
             {
                 if (Loopback is { } lb)
@@ -613,6 +612,7 @@ public abstract class NetTransport : IDisposable
                 }
                 return;
             }
+            if (_hub is not null) { _hub.Disconnect(peerId); return; }
             if (Peer is null) return;
             EnterTransport(nameof(Disconnect));
             try { Peer.DisconnectPeer(peerId, now); }
@@ -630,8 +630,8 @@ public abstract class NetTransport : IDisposable
         /// <see cref="Client.RoundTripMs"/> so the server can network each human's ping on the score row.</summary>
         public int RoundTripMs(int peerId)
         {
-            if (_hub is not null) return _hub.Peers.Contains(peerId) ? 0 : -1; // [T65] in-process: no network, no ping
             if (peerId == LocalLoopbackPeerId) return Loopback is { Connected: true } ? 0 : -1;
+            if (_hub is not null) return _hub.Peers.Contains(peerId) ? 0 : -1; // [T65] in-process: no network, no ping
             if (Peer is null) return -1;
             EnterTransport(nameof(RoundTripMs));
             try

@@ -243,11 +243,15 @@ public sealed class ModPresentationControl
         if (_cameraHeld && !CameraAllowedIn(context))
             ReleaseCamera();
         if (_backend is null)
+        {
+            _events.Clear();
             return;
+        }
         if (!ReplayAllowedIn(context))
         {
             if (_backend.TriggerCount > 0)
                 _backend.ClearTriggers();
+            _events.Clear();
             return;
         }
         if (_backend.TriggerCount == 0)
@@ -302,6 +306,7 @@ public sealed class ModPresentationControl
     private void ReleaseAll()
     {
         _pendingPose = null;
+        _events.Clear();
         ReleaseCamera();
         if (_backend is { TriggerCount: > 0 } backend)
             backend.ClearTriggers();

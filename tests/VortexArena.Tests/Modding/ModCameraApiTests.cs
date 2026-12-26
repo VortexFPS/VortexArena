@@ -722,4 +722,68 @@ public class ModCameraApiTests
         Assert.Equal(32, Marshal.SizeOf<ModReplayState>());
         Assert.Equal(16, Marshal.SizeOf<ModReplayTriggerEvent>());
     }
+
+    [Fact]
+    public void QueuedReplayTriggers_AreClearedWhenReplayPermissionIsLostOrBackendChanges()
+    {
+        FakeBackend backend1 = new() { Context = ModViewContext.LocalReplay };
+        ModPresentationControl control = new(() => 0) { Backend = backend1 };
+        Assert.Equal(1, control.At(5.0, 1));
+        backend1.ToFire.Add((1, 5.0));
+        control.BeginFrame();
+
+        // Losing replay permission (e.g. another viewer joins -> SharedReplay) must drop already-queued trigger events.
+        backend1.Context = ModViewContext.SharedReplay;
+        control.BeginFrame();
+        Assert.False(control.TryDequeueEvent(out _, out _));
+
+        // Switching to a new backend must also clear queued trigger events from the previous session.
+        backend1.Context = ModViewContext.LocalReplay;
+        Assert.Equal(1, control.At(6.0, 2));
+        backend1.ToFire.Add((2, 6.0));
+        control.BeginFrame();
+        control.Backend = new FakeBackend { Context = ModViewContext.LocalReplay };
+        Assert.False(control.TryDequeueEvent(out _, out _));
+    }
+
+    [Fact]
+    public void PoseSetDuringServerOrKeyboardEvent_SurvivesToEndFrame()
+    {
+        if (!WasmModSandbox.IsAvailable) return;
+        // mod_event writes a camera pose (origin.x = 42 + eventId, fov = 90) and calls camera_set_pose; mod_frame does nothing.
+        byte[] wasm = Wat("""
+            (import "vortex_1" "camera_set_pose" (func $pose (param i32 i32) (result i32)))
+            (import "vortex_1" "input_capture" (func $capture (param i32)))
+            (memory (export "memory") 1)
+            (func (export "mod_init")
+              (call $capture (i32.const 1)))
+            (func (export "mod_alloc") (param i32) (result i32) (i32.const 4096))
+            (func (export "mod_event") (param i32 i32 i32)
+              (f32.store (i32.const 512) (f32.add (f32.const 42) (f32.convert_i32_s (local.get 0))))
+              (f32.store (i32.const 536) (f32.const 90))
+              (drop (call $pose (i32.const 512) (i32.const 0))))
+            (func (export "mod_frame") (param f32))
+            """);
+        using SessionRig rig = new(wasm, ModCapabilities.Net, ModCapabilities.Camera);
+        // 1. Server event: Session.Frame must call Presentation.BeginFrame() BEFORE Offer.TryDequeueEvent.
+        Assert.True(rig.Peer.TrySendToClient(5, "hi"u8));
+        rig.Pump();
+        Assert.True(rig.Frame());
+        Assert.NotNull(rig.Backend.Pose);
+        Assert.Equal(47f, rig.Backend.Pose!.Value.OriginX);
+
+        // 2. Keyboard client event delivered after BeginPresentationFrame() before Session.Frame().
+        rig.Backend.Pose = null;
+        rig.Now += 0.016;
+        rig.Host.Now = rig.Now;
+        rig.Session.Update(rig.Now);
+        rig.Session.BeginPresentationFrame();
+        byte[] keyPayload = new byte[8];
+        BitConverter.TryWriteBytes(keyPayload.AsSpan(0, 4), (int)'a');
+        BitConverter.TryWriteBytes(keyPayload.AsSpan(4, 4), 1);
+        Assert.True(rig.Session.DeliverClientEvent(ModAbi.ClientEventKey, keyPayload));
+        Assert.True(rig.Session.Frame(0.016f, rig.Now));
+        Assert.NotNull(rig.Backend.Pose);
+        Assert.Equal(41f, rig.Backend.Pose!.Value.OriginX); // 42 + (-1)
+    }
 }

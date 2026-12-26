@@ -1140,7 +1140,7 @@ public partial class LegacyGame : Node
         // threads have finished get their nodes built, a few milliseconds a frame.
         if (!_inGame && _presentation is { } waiting) waiting.PrebuildReady(0.008);
         // No transport yet: the local server is still starting, and the loading screen is all there is to draw.
-        if (_shutDown || _failed || _session is not { } session || _transport is not { } transport || _presentation is not { } presentation)
+        if (_shutDown || _failed || _session is null || _transport is null || _presentation is null)
             return;
         long began = System.Diagnostics.Stopwatch.GetTimestamp();
         if (_inGame) _frameMeter.Add(delta * 1000);
@@ -1151,6 +1151,9 @@ public partial class LegacyGame : Node
         try
         {
             DriveLegacyCapture();   // [T75] a .dem video capture's fixed step (LegacyGame.Capture.cs)
+            // Re-read after DriveLegacyCapture: a capture seek/restart may dispose and replace _session.
+            if (_shutDown || _failed || _session is not { } session || _transport is not { } transport || _presentation is not { } presentation)
+                return;
             Frame(session, transport, presentation, delta);
         }
         finally { _shared?.LeaveSession(); }

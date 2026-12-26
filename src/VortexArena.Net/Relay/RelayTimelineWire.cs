@@ -78,7 +78,7 @@ public readonly record struct RelayTimelineEvent(double Seconds, DemoMatchEvent 
 public static class RelayTimelineWire
 {
     /// <summary>The control byte. <c>NetControl.RelayTimeline</c> (game/net/NetProtocol.cs) is defined AS this
-    /// constant, so the two cannot drift apart. 43, not 42: 42 is <c>NetControl.ReplayFollow</c> (T78 recorder gaps),
+    /// constant, so the two cannot drift apart. 46, not 45: 45 is <c>NetControl.ReplayFollow</c> (T78 recorder gaps),
     /// which landed beside this message.</summary>
     public const byte Control = 46;
 

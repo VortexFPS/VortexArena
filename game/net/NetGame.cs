@@ -3815,8 +3815,6 @@ public sealed partial class NetGame : Node3D
             }; // [T76] keys/buttons run demo_* commands (NetGame.Replay.cs)
             ConfigureReplayEventStrip(_replayBar); // [match events] the icons above the bar (NetGame.ReplayEvents.cs)
             replayLayer.AddChild(_replayBar);
-            // Health, weapons and the rest belong to a player, and the viewer is not one.
-            if (_fullHud is not null) _fullHud.Visible = false;
         }
 
         // Screen-effects layer (damage red-flash + liquid tint) — the SAME reusable ViewEffects node T4 built for
@@ -5471,7 +5469,8 @@ public sealed partial class NetGame : Node3D
         _damageText?.TickFrame(delta);
         _hud?.TickFrame(delta);
         // Neither the scoreboard nor the live radar is in HudManager's panel list, so nobody else drives them.
-        _scoreboard?.DriveFrame(delta);
+        if (_scoreboard is not null && GodotObject.IsInstanceValid(_scoreboard))
+            _scoreboard.DriveFrame(delta);
         if (_radar is { Visible: true })
         {
             _radar.LoadConfig(_radar.GetViewportRect().Size, _fullHud?.HudFadeAlpha ?? 1f,
@@ -5479,10 +5478,6 @@ public sealed partial class NetGame : Node3D
                     ? 1f : 1f - (_scoreboard?.FadeAlpha ?? 0f));
             _radar.DriveFrame(delta);
         }
-        // The networked scoreboard is the other sibling outside HudManager's list: its cross-fade (and so whether it
-        // is drawn at all) runs in DriveFrame, which nothing else calls since panels stopped owning _Process.
-        if (_scoreboard is not null && GodotObject.IsInstanceValid(_scoreboard))
-            _scoreboard.DriveFrame(delta);
         if (_waypointLayer is not null && _client is not null)
         {
             _waypointLayer.Spectator = _client.SpectateeStatus != 0;
@@ -16227,9 +16222,7 @@ public sealed partial class NetGame : Node3D
     private bool ReplayPointing => _replayBar is { Visible: true } && BindTable.ShowScores && !VideoCaptureHook.Active;
 
     private bool UiOwnsCursor => UiOwnsInput
-                                 || (_editorHudShell?.PointerVisible ?? false)
-                                 || ReplayPointing // Tab in a replay: click a player, drag the seek bar
-                                 || CampathEditorPointing; // [T75] the camera-path editor panel (NetGame.CampathEditor.cs)
+                                 || (_editorHudShell?.PointerVisible ?? false);
 
     /// <summary>Whether an in-world HUD UI also takes the movement keys. The map editor's free pointer is told apart,
     /// because the Decorate workspace keeps flying under it (<see cref="FliesWithPointer"/>).</summary>
@@ -16238,7 +16231,9 @@ public sealed partial class NetGame : Node3D
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
-                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false);
+                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false)
+                                 || ReplayPointing // Tab in a replay: click a player, drag the seek bar
+                                 || CampathEditorPointing; // [T75] the camera-path editor panel (NetGame.CampathEditor.cs)
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
     private bool EditorSettingsOpen

@@ -297,7 +297,7 @@ the server, recorded in a demo, or seen by anyone else.
 | watching a replay other people are connected to | accepted (each viewer has their own camera) | refused: the timeline is shared |
 | rendering a video capture | refused: the capture owns both | refused |
 
-Read `state_read(5)` flag 8 and `state_read(6)` flag 4 to know whether a call would be accepted now. When the
+Read `state_read(7)` flag 8 and `state_read(8)` flag 4 to know whether a call would be accepted now. When the
 moment passes (the player joins the match, the session ends, a capture starts) the camera goes back to the player
 and your triggers are removed, without a call from you. The same happens when your mod stops for any reason.
 

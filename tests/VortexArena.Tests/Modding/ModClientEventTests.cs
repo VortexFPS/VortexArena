@@ -145,9 +145,14 @@ public class ModClientEventTests
         if (!WasmModSandbox.IsAvailable) return;
         Host host = new();
         using WasmModSandbox sandbox = Start(host, (int)ModInputCapture.All);
-        foreach (int id in new[] { -1, -2, -3, int.MinValue }) Assert.False(sandbox.Event(id, Key(A, Down)));
-        foreach (int id in new[] { 0, 1, 7, -3, int.MinValue }) Assert.False(sandbox.DeliverClientEvent(id, Key(A, Down)));
+        foreach (int id in new[] { -1, -2, -3, -4, int.MinValue }) Assert.False(sandbox.Event(id, Key(A, Down)));
+        foreach (int id in new[] { 0, 1, 7, -4, int.MinValue }) Assert.False(sandbox.DeliverClientEvent(id, Key(A, Down)));
+        // -3 (ClientEventReplayTrigger) requires a 16-byte ModReplayTriggerEvent payload, rejecting 8-byte key payloads.
+        Assert.False(sandbox.DeliverClientEvent(ModAbi.ClientEventReplayTrigger, Key(A, Down)));
         Assert.Empty(host.Events);
+        Assert.True(sandbox.DeliverClientEvent(ModAbi.ClientEventReplayTrigger, new byte[16]));
+        Assert.Single(host.Events);
+        Assert.Equal(ModAbi.ClientEventReplayTrigger, host.Events[0].Id);
         Assert.True(sandbox.Event(0, "x"u8));
     }
 

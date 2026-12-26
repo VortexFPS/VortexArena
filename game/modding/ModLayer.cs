@@ -343,6 +343,7 @@ public partial class ModLayer : Control, IModHost
         if (session.Sandbox is not null)
         {
             BeginModFrame();
+            session.BeginPresentationFrame();
             DeliverKeyboard();
             session.Frame((float)delta, now);
             Present();
@@ -585,9 +586,9 @@ public partial class ModLayer : Control, IModHost
         }
         BeginModFrame();
         _devGuestCalling = true;
-        DeliverKeyboard();
-        // [T75] Gate check and replay-trigger events before the frame; the frame's last camera pose after it.
+        // [T75] Gate check and replay-trigger poll before any guest event or frame so poses requested in mod_event survive.
         _presentation.BeginFrame();
+        DeliverKeyboard();
         for (int i = 0; i < ModClientSession.MaxEventsPerFrame && _presentation.TryDequeueEvent(out int id, out byte[] payload); i++)
             _sandbox.DeliverClientEvent(id, payload);
         bool ran = _sandbox.Frame((float)delta);

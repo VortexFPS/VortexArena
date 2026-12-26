@@ -1,94 +1,97 @@
+using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Console;
 using VortexArena.Engine.Simulation;
+using VortexArena.Game.Menu;
+using VortexArena.Game.Text;
 
 namespace VortexArena.Game.Hud;
 
 /// <summary>
-/// In-HUD chat history — port of Base/.../qcsrc/client/hud/panel/chat.qc (HUD panel #12).
-///
-/// The QC <c>HUD_Chat</c> did NOT render the lines itself: it sized/positioned the engine's built-in chat
-/// area by writing the engine cvars <c>con_chatrect</c>/<c>con_chatrect_x/_y</c>/<c>con_chatwidth</c>/
-/// <c>con_chat</c> from <c>panel_pos</c>/<c>panel_size</c> and let DarkPlaces draw the recent chat lines
-/// (faded after <c>con_chattime</c>, sized by <c>con_chatsize</c>, up to <c>con_chat</c> rows). The port has
-/// no engine chat area, so this panel keeps its own ring of recent chat lines and renders them itself with
-/// the Xolonium HUD font + Xonotic <c>^N</c> color codes (via <see cref="HudText"/>), faithfully reproducing
-/// the engine semantics that QC relied on:
+/// In-HUD chat history — faithful port of Base/.../qcsrc/client/hud/panel/chat.qc (HUD panel #12) and
+/// DarkPlaces <c>console.c</c> (<c>Con_DrawNotifyRect</c>):
 /// <list type="bullet">
-///   <item><b>con_chatsize</b> (default 8) — the per-line font size, in luma reference units. We scale it to
-///         pixels the same way <see cref="HudPanel"/> scales <c>hud_fontsize</c> (× viewport / hud_width).</item>
-///   <item><b>con_chat</b> = <c>floor(panelHeight / con_chatsize - 0.5)</c> — the max number of visible rows
-///         (QC computed this from the panel size; we derive the same cap from our pixel height).</item>
-///   <item><b>con_chattime</b> (default 30) — seconds a line stays before it fades out and is dropped. A
-///         value of 0 means "infinite" (the menu's "Infinite" entry), so lines never expire.</item>
-///   <item><b>con_chatsound</b> (default 1) — whether an incoming chat line beeps (the wiring of the actual
-///         sound is the net/notification layer's job; we only expose <see cref="ChatSoundEnabled"/>).</item>
+///   <item>Strips DarkPlaces chat control prefixes (<c>\x01</c>/<c>\x02</c>/<c>\x03</c>/<c>\r</c>) defensively so
+///         control bytes never draw as stray glyphs.</item>
+///   <item>Word-wraps long lines with <c>"^3 ... "</c> continuation while preserving active <c>^N</c>/<c>^xRGB</c>
+///         colors across wrapped rows.</item>
+///   <item>Retains up to <see cref="MaxStored"/> lines even after <c>con_chattime</c> expires so holding
+///         <c>+con_chat_maximize</c> (<c>U</c>) expands the chat area to full height with a readable backdrop
+///         and mouse-wheel / PgUp / PgDn scrollback.</item>
+///   <item>Renders sample lines in <c>_hud_configure 1</c> and clamps to the bottom 20% during MapVote.</item>
+///   <item>Exposes <see cref="GetPromptAnchorRect"/> so <see cref="ChatPrompt"/> anchors directly below the
+///         chat lines in the bottom-left corner, matching Xonotic.</item>
 /// </list>
-///
-/// Pipeline: the net/chat layer calls <see cref="AddLine"/> with one already-formatted chat line (it may
-/// carry <c>^N</c> color codes, e.g. a team-colored <c>name^7: message</c>, or the engine's team/spectator
-/// channel prefixes). The panel self-manages fade + expiry and draws nothing when empty.
 /// </summary>
 public partial class ChatPanel : HudPanel
 {
     /// <summary>Engine cvar default (QC <c>con_chattime</c>): seconds a line shows before fading. 0 = forever.</summary>
     public const float DefaultChatTime = 30f;
 
-    /// <summary>Engine cvar default (QC <c>con_chatsize</c>): per-line font size in luma reference units.</summary>
-    public const float DefaultChatSize = 8f;
+    /// <summary>Engine cvar default (<c>xonotic-client.cfg</c> <c>con_chatsize 10</c>): per-line font size in virtual units.</summary>
+    public const float DefaultChatSize = 10f;
 
     /// <summary>Tail of the display window spent fading the line out (engine-style soft expiry), in seconds.</summary>
     private const float FadeTime = 1f;
 
-    /// <summary>Hard cap on retained lines regardless of con_chat (matches the engine's chat scrollback bound).</summary>
-    private const int MaxStored = 64;
+    /// <summary>Retained chat scrollback capacity (kept even after <c>con_chattime</c> for <c>+con_chat_maximize</c>).</summary>
+    private const int MaxStored = 200;
 
-    /// <summary>Hard cap on a single stored line's character length. Chat lines arrive from the network
-    /// (<c>ServerPrint</c>, attacker-controllable) and feed <see cref="MeasureText"/>/<see cref="TruncateToWidth"/>
-    /// every frame in the draw path; <see cref="TruncateToWidth"/> is O(n²) in the overflowing run, so an
-    /// unbounded line would hang the HUD. The line is clipped to width anyway, so anything past this is unseeable.</summary>
+    /// <summary>Hard cap on a single stored line's character length.</summary>
     private const int MaxLineChars = 1024;
 
-    /// <summary>Hard cap on how many rows a single <see cref="AddLine"/> call may contribute (a hostile message
-    /// could embed thousands of <c>\n</c>). The ring is bounded by <see cref="MaxStored"/> regardless, but this
-    /// bounds the transient allocation/scan for one call.</summary>
+    /// <summary>Hard cap on how many rows a single <see cref="AddLine"/> call may contribute.</summary>
     private const int MaxLinesPerAdd = 128;
+
+    /// <summary>Seconds after leaving maximized chat before manual scroll offset resets to bottom (QC <c>chat.qc</c>).</summary>
+    private const double ScrollResetDelay = 3.0;
 
     private sealed class Line
     {
         public string Text = "";
-        public double Time; // _now when added
+        public double Time;
     }
 
-    // Oldest first, newest last (we render bottom-up so the newest sits at the panel's bottom edge).
     private readonly List<Line> _lines = new();
     private double _now;
 
-    /// <summary>QC <c>con_chattime</c> (engine cvar): seconds before a line fades; 0 = infinite. Read live.</summary>
-    private float ChatTime => GlobalF("con_chattime", DefaultChatTime);
+    // Maximized chat scrollback state (+con_chat_maximize / U key).
+    private float _scrollRows;
+    private double _maximizedClosedAt = double.NegativeInfinity;
+    private bool _wasMaximized;
+    private bool _wasMapVote;
 
-    /// <summary>QC <c>con_chatsize</c> (engine cvar): per-line font size in luma units. Read live.</summary>
+    /// <summary>Set by <see cref="Hud"/> each frame from <c>MapVote.Visible</c> so chat clamps cleanly below the ballot.</summary>
+    public bool MapVoteActive { get; set; }
+
+    /// <summary>True while <c>+con_chat_maximize</c> (<c>_con_chat_maximized 1</c>) is active.</summary>
+    public bool IsMaximized => GlobalF("_con_chat_maximized", 0f) != 0f;
+
+    private float ChatTime => GlobalF("con_chattime", DefaultChatTime);
     private float ChatSize => GlobalF("con_chatsize", DefaultChatSize);
 
-    /// <summary>QC <c>con_chatsound</c> (engine cvar): whether an incoming line should beep. Read live by the
-    /// chat/net layer (we don't own the sound device); exposed so the caller can honour it.</summary>
+    /// <summary>QC <c>con_chatsound</c>: whether incoming chat messages play the talk/talk2 sound.</summary>
     public static bool ChatSoundEnabled => GlobalF("con_chatsound", 1f) != 0f;
 
-    /// <summary>
-    /// Push one chat line into the history (QC the engine's chat ring, fed by <c>Cmd_AddCommand("chat")</c> /
-    /// the <c>chat</c> notification path). The text may carry Xonotic <c>^N</c> color codes (e.g. a
-    /// team-colored sender name, the spectator channel prefix). Empty input is ignored. The line fades out
-    /// after <c>con_chattime</c> and is dropped; the panel self-blanks once the ring is empty.
-    /// </summary>
+    /// <summary>Current font height in device pixels (shared with <see cref="ChatPrompt"/> for visual parity).</summary>
+    public int CurrentFontPx => ResolveFontPx();
+
+    /// <summary>Scroll maximized chat history upward (+delta) or downward (-delta) by visual rows.</summary>
+    public void ScrollMaximized(float deltaRows)
+    {
+        if (!IsMaximized) return;
+        _scrollRows = Mathf.Max(0f, _scrollRows + deltaRows);
+        QueueRedraw();
+    }
+
+    /// <summary>Push one chat line into the history (strips DarkPlaces control prefixes defensively).</summary>
     public void AddLine(string text)
     {
         if (string.IsNullOrEmpty(text)) return;
 
         bool added = false;
-
-        // Split on embedded newlines so a multi-line message occupies multiple rows (engine behavior).
-        // Bound the split count so a hostile message full of '\n' can't allocate/scan an unbounded array.
         if (text.IndexOf('\n') < 0)
         {
             added |= TryAddRow(text);
@@ -101,7 +104,7 @@ public partial class ChatPanel : HudPanel
                 added |= TryAddRow(rows[i]);
         }
 
-        if (!added) return; // every row was blank → nothing to show, don't redraw
+        if (!added) return;
 
         if (_lines.Count > MaxStored)
             _lines.RemoveRange(0, _lines.Count - MaxStored);
@@ -109,118 +112,323 @@ public partial class ChatPanel : HudPanel
         QueueRedraw();
     }
 
-    /// <summary>Normalize and store one row (strip the CR pair, drop blank rows so they don't eat a visible
-    /// row slot drawing nothing, and clamp the length so the per-frame text measure/truncate stays bounded).
-    /// Returns whether a row was actually added.</summary>
     private bool TryAddRow(string raw)
     {
         if (string.IsNullOrEmpty(raw)) return false;
-        string row = raw.TrimEnd('\r');
-        if (row.Length == 0) return false;          // blank line: skip (engine collapses these too)
-        if (row.Length > MaxLineChars)
-            row = row.Substring(0, MaxLineChars);    // clip unbounded network text out of the draw path
-        _lines.Add(new Line { Text = row, Time = _now });
+        string cleaned = ChatFormatting.ParseMessage(raw).Text;
+        if (cleaned.Length == 0) return false;
+        if (cleaned.Length > MaxLineChars)
+            cleaned = cleaned.Substring(0, MaxLineChars);
+        _lines.Add(new Line { Text = cleaned, Time = _now });
         return true;
     }
 
-    /// <summary>Drop every chat line (e.g. on disconnect / map change). The panel then draws nothing.</summary>
+    /// <summary>Drop every chat line (e.g. on disconnect / map change).</summary>
     public void ClearAll()
     {
+        _scrollRows = 0f;
         if (_lines.Count == 0) return;
         _lines.Clear();
         QueueRedraw();
     }
 
-    public override bool HasVisibleContent => _lines.Count > 0;
+    /// <summary>Holding <c>+con_chat_maximize</c> forces chat visible even if <c>hud_panel_chat</c> is 0 (QC <c>chat.qc</c>).</summary>
+    public override bool ResolveVisible(in HudShowContext ctx)
+    {
+        if (IsMaximized) return true;
+        return base.ResolveVisible(ctx);
+    }
+
+    public override bool HasVisibleContent =>
+        IsMaximized || IsConfiguring || HasUnexpiredLine();
+
+    private bool HasUnexpiredLine()
+    {
+        if (_lines.Count == 0) return false;
+        float life = ChatTime;
+        if (life <= 0f) return true;
+        double cutoff = _now - (life + FadeTime);
+        return _lines[^1].Time > cutoff;
+    }
 
     private float _nrFgA = -1f, _nrBgA = -1f;
     private Vector2 _nrSize;
+    private bool _nrMax, _nrVote, _nrCfg, _nrPrompt;
+    private float _nrScroll;
+    private int _nrCount;
 
     public override bool NeedsRedraw()
     {
-        if (_lines.Count == 0) return false;
-        if (LiveFgAlpha != _nrFgA || LiveBgAlpha != _nrBgA || Size2 != _nrSize)
+        bool max = IsMaximized;
+        bool vote = MapVoteActive;
+        bool cfg = IsConfiguring;
+        bool prompt = ChatPrompt.IsOpen;
+
+        if (max || vote)
+            SyncDynamicRect();
+
+        if (max != _nrMax || vote != _nrVote || cfg != _nrCfg || prompt != _nrPrompt
+            || !Mathf.IsEqualApprox(_scrollRows, _nrScroll) || _lines.Count != _nrCount
+            || LiveFgAlpha != _nrFgA || LiveBgAlpha != _nrBgA || Size2 != _nrSize)
         {
+            _nrMax = max;
+            _nrVote = vote;
+            _nrCfg = cfg;
+            _nrPrompt = prompt;
+            _nrScroll = _scrollRows;
+            _nrCount = _lines.Count;
             _nrFgA = LiveFgAlpha;
             _nrBgA = LiveBgAlpha;
             _nrSize = Size2;
             return true;
         }
+
+        if (max || cfg || _lines.Count == 0)
+            return false;
+
         float life = ChatTime;
         if (life > 0f)
         {
-            for (int i = 0; i < _lines.Count; i++)
-                if (_now - _lines[i].Time >= life) return true;
+            double fadeStart = _now - life;
+            double fadeEnd = _now - (life + FadeTime);
+            for (int i = _lines.Count - 1; i >= 0; i--)
+            {
+                double t = _lines[i].Time;
+                if (t <= fadeStart && t >= fadeEnd - 0.1)
+                    return true;
+                if (t < fadeEnd - 0.1)
+                    break;
+            }
         }
         return false;
     }
 
     public override void DriveFrame(double delta)
     {
-        _now += delta;
+        if (double.IsFinite(delta) && delta > 0)
+            _now += delta;
 
-        // Expire faded-out lines (skip entirely when con_chattime is 0 = infinite).
-        float life = ChatTime;
-        if (life > 0f && _lines.Count > 0)
+        bool max = IsMaximized;
+        bool vote = MapVoteActive;
+
+        // Track maximize exit so scroll offset resets 3s after releasing U (QC chat.qc).
+        if (_wasMaximized && !max)
+            _maximizedClosedAt = _now;
+        if (!max && _scrollRows > 0f && _now - _maximizedClosedAt >= ScrollResetDelay)
+            _scrollRows = 0f;
+
+        if (max != _wasMaximized || vote != _wasMapVote)
         {
-            double cutoff = _now - (life + FadeTime);
-            int drop = 0;
-            // Lines are time-ordered oldest-first, so we can drop a contiguous head.
-            while (drop < _lines.Count && _lines[drop].Time <= cutoff) drop++;
-            if (drop > 0)
-            {
-                _lines.RemoveRange(0, drop);
-                QueueRedraw();
-            }
+            _wasMaximized = max;
+            _wasMapVote = vote;
+            SyncDynamicRect();
+            QueueRedraw();
         }
     }
 
-    // console.c Con_DrawNotifyRect(CON_MASK_CHAT, ...): the engine draws chat in FONT_CHAT, not the HUD's font.
-    protected override int DefaultFont => VortexArena.Game.Text.DpText.Chat;
-
-    protected override void DrawPanel()
+    private void SyncDynamicRect()
     {
-        if (_lines.Count == 0) return; // self-blank when empty
+        Vector2 vp = GetViewportRect().Size;
+        if (vp.X <= 0f || vp.Y <= 0f) return;
 
-        DrawBackground(); // skin frame (luma chat default bg is "0" → this is a no-op there)
+        Rect2 eff = ComputeEffectiveRect(vp, IsMaximized, MapVoteActive);
+        Position = eff.Position;
+        Size = eff.Size;
+    }
 
-        float padding = Cfg.Padding;
-        float innerW = Size2.X - padding * 2f;
-        float innerH = Size2.Y - padding * 2f;
-        if (innerW <= 1f || innerH <= 1f) return;
+    private Rect2 ComputeEffectiveRect(Vector2 vp, bool maximized, bool mapVote)
+    {
+        Vector2 pos = Cfg.PosPx;
+        Vector2 sz = Cfg.SizePx;
 
-        int fontPx = ResolveFontPx();
-        float rowH = fontPx + 2f;
-
-        // QC con_chat: max visible rows = floor(panelHeight / con_chatsize - 0.5).
-        int maxRows = Mathf.Max(1, Mathf.FloorToInt(innerH / rowH - 0.5f));
-
-        float life = ChatTime;
-
-        // Render newest at the bottom and walk upward, so the latest message is always anchored to the
-        // panel's lower edge (engine chat behavior). Stop once we run out of vertical room or rows.
-        float baseY = padding + innerH;
-        int shown = 0;
-
-        for (int i = _lines.Count - 1; i >= 0 && shown < maxRows; i--)
+        if (maximized)
         {
-            Line ln = _lines[i];
-            float alpha = LineAlpha(ln, life);
-            if (alpha <= 0.01f) continue;
-
-            float y = baseY - rowH * (shown + 1);
-            if (y < padding - 0.5f) break; // would clip above the panel top
-
-            DrawChatLine(ln.Text, new Vector2(padding, y), innerW, fontPx, alpha);
-            shown++;
+            // Keep the bottom aligned with the chat panel's own bottom edge so maximized history never
+            // spills over the bottom-center Ammo/Health HUD, expanding upward toward the top of the screen.
+            float bottom = Mathf.Clamp(pos.Y + sz.Y, vp.Y * 0.45f, vp.Y - 40f);
+            float top = Mathf.Max(14f, vp.Y * 0.04f);
+            float width = Mathf.Clamp(Mathf.Max(sz.X, vp.X * 0.46f), 260f, vp.X - pos.X - 16f);
+            return new Rect2(pos.X, top, width, Mathf.Max(120f, bottom - top));
         }
+
+        if (mapVote && !IsConfiguring)
+        {
+            // QC chat.qc: during map vote, clamp chat near the bottom edge at <= 20% screen height.
+            float h = Mathf.Min(sz.Y, vp.Y * 0.20f);
+            int fontPx = ResolveFontPx();
+            float promptReserve = fontPx + 18f;
+            float y = Mathf.Max(8f, vp.Y - h - promptReserve);
+            return new Rect2(pos.X, y, sz.X, h);
+        }
+
+        return new Rect2(pos, sz);
     }
 
     /// <summary>
-    /// Per-line opacity: full while within <c>con_chattime</c>, then a linear fade over <see cref="FadeTime"/>
-    /// seconds, then gone. An infinite lifetime (<c>con_chattime</c> 0) keeps every line fully opaque.
-    /// The opacity is further scaled by the panel's live fg alpha (hud_panel_fg_alpha × HUD fade).
+    /// Compute the screen-space anchor rectangle for <see cref="ChatPrompt"/> so <c>say:</c> / <c>say_team:</c>
+    /// sits at the bottom edge of the bottom-left chat area (with chat lines shifting up above it while open),
+    /// matching DarkPlaces <c>Con_DrawNotifyRect</c> and never overlapping the bottom-center Ammo/Health HUD.
     /// </summary>
+    public Rect2 GetPromptAnchorRect(Vector2 viewport)
+    {
+        if (viewport.X <= 0f || viewport.Y <= 0f)
+            return ComputeFallbackPromptRect(new Vector2(1280f, 720f));
+
+        Rect2 chatRect = ComputeEffectiveRect(viewport, IsMaximized, MapVoteActive);
+        int fontPx = ResolveFontPx();
+        float boxH = fontPx + 10f;
+        float x = Mathf.Clamp(chatRect.Position.X, 4f, Mathf.Max(4f, viewport.X - 240f));
+        float w = Mathf.Clamp(chatRect.Size.X, 240f, viewport.X - x - 8f);
+        float y = chatRect.End.Y - boxH;
+        y = Mathf.Clamp(y, 6f, Mathf.Max(6f, viewport.Y - boxH - 6f));
+        return new Rect2(Mathf.Round(x), Mathf.Round(y), Mathf.Round(w), Mathf.Round(boxH));
+    }
+
+    /// <summary>Fallback anchor computed directly from <c>hud_panel_chat_pos/_size</c> cvars when no <see cref="ChatPanel"/> is mounted.</summary>
+    public static Rect2 ComputeFallbackPromptRect(Vector2 viewport)
+    {
+        HudLayoutDefaults.Entry def = HudLayoutDefaults.For("chat");
+        Vector2 posF = ParseVec2Static(MenuState.Cvars.GetString("hud_panel_chat_pos"), def.Pos);
+        Vector2 sizeF = ParseVec2Static(MenuState.Cvars.GetString("hud_panel_chat_size"), def.Size);
+
+        float chatSize = MenuState.Cvars.GetFloat("con_chatsize");
+        if (!(chatSize > 0f)) chatSize = DefaultChatSize;
+        int fontPx = Mathf.Clamp(Mathf.RoundToInt(chatSize * DpText.PixelsPerUnit), 8, 64);
+        float boxH = fontPx + 10f;
+
+        float x = Mathf.Clamp(posF.X * viewport.X, 4f, Mathf.Max(4f, viewport.X - 240f));
+        float w = Mathf.Clamp(sizeF.X * viewport.X, 240f, viewport.X - x - 8f);
+        float y = (posF.Y + sizeF.Y) * viewport.Y - boxH;
+        y = Mathf.Clamp(y, 6f, Mathf.Max(6f, viewport.Y - boxH - 6f));
+        return new Rect2(Mathf.Round(x), Mathf.Round(y), Mathf.Round(w), Mathf.Round(boxH));
+    }
+
+    private static Vector2 ParseVec2Static(string raw, Vector2 fallback)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        string[] parts = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2
+            && float.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float x)
+            && float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float y))
+            return new Vector2(x, y);
+        return fallback;
+    }
+
+    // console.c Con_DrawNotifyRect(CON_MASK_CHAT, ...): the engine draws chat in FONT_CHAT, not the HUD's font.
+    protected override int DefaultFont => DpText.Chat;
+
+    protected override void DrawPanel()
+    {
+        bool maximized = IsMaximized;
+        bool configuring = IsConfiguring;
+
+        Vector2 vp = GetViewportRect().Size;
+        if (vp.X > 0f && vp.Y > 0f)
+        {
+            Rect2 eff = ComputeEffectiveRect(vp, maximized, MapVoteActive);
+            if (!Position.IsEqualApprox(eff.Position) || !Size.IsEqualApprox(eff.Size))
+            {
+                Position = eff.Position;
+                Size = eff.Size;
+            }
+        }
+
+        Vector2 drawSize = Size;
+        if (drawSize.X <= 4f || drawSize.Y <= 4f)
+            return;
+
+        if (!maximized && !configuring && !HasUnexpiredLine())
+            return;
+
+        int fontPx = ResolveFontPx();
+        float rowH = fontPx + 2.5f;
+        float padding = maximized ? Mathf.Max(8f, Cfg.Padding) : Cfg.Padding;
+
+        if (maximized)
+        {
+            float bgA = Mathf.Clamp(0.80f * Mathf.Max(0.4f, LiveFgAlpha), 0.35f, 0.90f);
+            DrawRect(new Rect2(Vector2.Zero, drawSize), new Color(0.03f, 0.06f, 0.11f, bgA));
+            DrawRect(new Rect2(0.5f, 0.5f, drawSize.X - 1f, drawSize.Y - 1f),
+                new Color(0.28f, 0.72f, 0.98f, 0.55f * bgA), false, 1.25f);
+        }
+        else
+        {
+            DrawBackgroundRect(new Rect2(Vector2.Zero, drawSize), LiveBgAlpha);
+        }
+
+        float headerH = 0f;
+        if (maximized)
+        {
+            int hdrFs = Mathf.Clamp(fontPx - 1, 9, 15);
+            headerH = hdrFs + 10f;
+            DrawRect(new Rect2(1f, 1f, drawSize.X - 2f, headerH), new Color(0.07f, 0.14f, 0.24f, 0.72f));
+            string hdr = _scrollRows > 0.5f
+                ? $"Chat history  (scrolled +{Mathf.RoundToInt(_scrollRows)}  •  Wheel / PgUp / PgDn)"
+                : "Chat history  (Wheel / PgUp / PgDn to scroll)";
+            DrawText(new Vector2(padding, 4f), hdr, new Color(0.75f, 0.88f, 1f, 0.9f), hdrFs);
+        }
+
+        float innerW = drawSize.X - padding * 2f;
+        float topY = padding + headerH;
+        float promptReserve = (!configuring && ChatPrompt.IsOpen) ? (fontPx + 14f) : 0f;
+        float innerH = drawSize.Y - topY - padding - promptReserve;
+        if (innerW <= 8f || innerH <= rowH * 0.5f)
+            return;
+
+        int maxRows = Mathf.Max(1, Mathf.FloorToInt(innerH / rowH));
+
+        // HUD configure-mode preview (QC chat.qc): draw sample lines so sizing/placement is crystal clear.
+        if (configuring)
+        {
+            float sampleAlpha = Mathf.Max(0.35f, LiveFgAlpha);
+            float baseY = topY + innerH;
+            int rowsToDraw = Mathf.Min(maxRows, 6);
+            for (int r = 0; r < rowsToDraw; r++)
+            {
+                float y = baseY - rowH * (r + 1);
+                if (y < topY - 0.5f) break;
+                DrawChatRow("^3Player^7: This is the chat area.", new Vector2(padding, y), innerW, fontPx, sampleAlpha);
+            }
+            return;
+        }
+
+        // Build wrapped visual rows (oldest -> newest) for visible lines.
+        float life = maximized ? 0f : ChatTime;
+        var visualRows = new List<(string Text, float Alpha)>(Math.Min(MaxStored * 2, 256));
+        for (int i = 0; i < _lines.Count; i++)
+        {
+            Line ln = _lines[i];
+            float a = maximized ? Mathf.Max(0.85f, LiveFgAlpha) : LineAlpha(ln, life);
+            if (a <= 0.01f) continue;
+
+            List<string> wrapped = ChatFormatting.WrapColorCodedLines(ln.Text, innerW, s => MeasureText(s, fontPx));
+            for (int w = 0; w < wrapped.Count; w++)
+                visualRows.Add((wrapped[w], a));
+        }
+
+        if (visualRows.Count == 0)
+            return;
+
+        int maxScroll = Math.Max(0, visualRows.Count - maxRows);
+        int scroll = maximized ? Math.Clamp(Mathf.RoundToInt(_scrollRows), 0, maxScroll) : 0;
+        if (maximized && _scrollRows > maxScroll)
+            _scrollRows = maxScroll;
+
+        int endIdx = visualRows.Count - 1 - scroll;
+        float bottomY = topY + innerH;
+        int drawn = 0;
+
+        for (int idx = endIdx; idx >= 0 && drawn < maxRows; idx--)
+        {
+            float y = bottomY - rowH * (drawn + 1);
+            if (y < topY - 0.5f) break;
+
+            var (rowText, alpha) = visualRows[idx];
+            DrawChatRow(rowText, new Vector2(padding, y), innerW, fontPx, alpha);
+            drawn++;
+        }
+    }
+
     private float LineAlpha(Line ln, float life)
     {
         float a = 1f;
@@ -233,12 +441,7 @@ public partial class ChatPanel : HudPanel
         return a * LiveFgAlpha;
     }
 
-    /// <summary>
-    /// Draw one chat line left-aligned, honoring its <c>^N</c> color runs and clipping to width (the engine
-    /// shortened the line to <c>mySize.x</c> via <c>textShortenToWidth</c>; we trim the run that overflows so
-    /// text never bleeds past the panel's right edge instead of stopping the whole line at a run boundary).
-    /// </summary>
-    private void DrawChatLine(string text, Vector2 pos, float maxWidth, int fontPx, float alpha)
+    private void DrawChatRow(string text, Vector2 pos, float maxWidth, int fontPx, float alpha)
     {
         var baseColor = new Color(1f, 1f, 1f, alpha);
         List<HudText.Run> runs = HudText.Parse(text, baseColor);
@@ -249,15 +452,13 @@ public partial class ChatPanel : HudPanel
         foreach (HudText.Run r in runs)
         {
             if (x >= limit) break;
-
             Color c = r.Color;
-            c.A = alpha;
+            c.A = r.Color.A * alpha / Mathf.Max(0.0001f, baseColor.A);
 
             string piece = r.Text;
             float w = MeasureText(piece, fontPx);
             if (x + w > limit)
             {
-                // This run overflows: trim it character-by-character to what still fits, then stop the line.
                 piece = TruncateToWidth(piece, limit - x, fontPx);
                 if (piece.Length > 0)
                     DrawText(new Vector2(x, pos.Y), piece, c, fontPx);
@@ -269,50 +470,40 @@ public partial class ChatPanel : HudPanel
         }
     }
 
-    /// <summary>Longest leading substring of <paramref name="text"/> whose pixel width fits in
-    /// <paramref name="maxWidth"/> (the modernized <c>textShortenToWidth</c> for a single color run).</summary>
     private static string TruncateToWidth(string text, float maxWidth, int fontPx)
     {
         if (maxWidth <= 0f || string.IsNullOrEmpty(text)) return "";
-        for (int n = text.Length; n > 0; n--)
+        int lo = 0, hi = text.Length;
+        while (lo < hi)
         {
-            string sub = text.Substring(0, n);
-            if (MeasureText(sub, fontPx) <= maxWidth) return sub;
+            int mid = (lo + hi + 1) / 2;
+            if (MeasureText(text.Substring(0, mid), fontPx) <= maxWidth) lo = mid;
+            else hi = mid - 1;
         }
-        return "";
+        return lo > 0 ? text.Substring(0, lo) : "";
     }
 
-    /// <summary>
-    /// con_chatsize is authored in the same luma reference units as hud_fontsize, so scale it to device
-    /// pixels the same way <see cref="HudPanel"/> resolves the body font (× viewport.X / hud_width, ref 800).
-    /// </summary>
     private int ResolveFontPx()
     {
-        float refW = GlobalF("hud_width", 0f);
-        if (!(refW > 0f)) refW = 800f;            // also rejects NaN
-        float vpW = GetViewportRect().Size.X;
-        if (!(vpW > 0f)) vpW = 800f;
         float size = ChatSize;
-        if (!(size > 0f)) size = DefaultChatSize;  // guard con_chatsize 0 / negative / NaN before scaling
-        // console.c Con_DrawNotifyRect: chat lines are drawn at con_chatsize VIRTUAL units, i.e. times the
-        // window's pixels per unit (height / vid_conheight) - not times width / 800.
-        float scaled = size * VortexArena.Game.Text.DpText.PixelsPerUnit;
+        if (!(size > 0f)) size = DefaultChatSize;
+        float scaled = size * DpText.PixelsPerUnit;
         if (!float.IsFinite(scaled)) scaled = DefaultChatSize;
         int px = Mathf.RoundToInt(scaled);
         return Mathf.Clamp(px, 8, 64);
     }
 
-    /// <summary>
-    /// Register the engine chat cvars this panel reads (QC engine cvars, NOT <c>hud_panel_chat_*</c>).
-    /// HudConfig invokes this by reflection. Idempotent: <see cref="CvarService.Register"/> keeps an existing
-    /// value, so seeding the stock defaults here never clobbers a user/menu setting.
-    /// </summary>
+    /// <summary>Register engine chat cvars (invoked by <see cref="HudConfig"/> via reflection).</summary>
     public static void RegisterDefaults(CvarService c)
     {
         if (c is null) return;
         const CvarFlags save = CvarFlags.Save;
-        c.Register("con_chatsize", "8", save);
+        c.Register("con_chatsize", "10", save);
         c.Register("con_chattime", "30", save);
         c.Register("con_chatsound", "1", save);
+        c.Register("con_chatsound_file", "misc/talk.wav", save);
+        c.Register("con_chatsound_team_file", "misc/talk2.wav", save);
+        c.Register("con_chatsound_team_mask", "40", save);
+        c.Register("_con_chat_maximized", "0", CvarFlags.None);
     }
 }

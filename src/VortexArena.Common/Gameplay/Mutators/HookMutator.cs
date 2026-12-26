@@ -32,8 +32,11 @@ public sealed class HookMutator : MutatorBase
     public HookMutator() => NetName = "grappling_hook";
 
     // QC: REGISTER_MUTATOR(hook, expr_evaluate(cvar_string("g_grappling_hook"))) — g_grappling_hook is a string.
-    public override bool IsEnabled =>
-        Api.Services is not null && ExprEvaluate(Api.Cvars.GetString("g_grappling_hook"));
+    public override bool IsEnabled => IsHookEnabled(Api.Services?.Cvars);
+
+    /// <summary>Evaluate <c>g_grappling_hook</c> against <paramref name="cvars"/> using QC's <c>expr_evaluate</c> rules.</summary>
+    public static bool IsHookEnabled(ICvarService? cvars) =>
+        cvars is not null && ExprEvaluate(cvars.GetString("g_grappling_hook"), cvars);
 
     private static float Stof(string s)
     {
@@ -151,7 +154,7 @@ public sealed class HookMutator : MutatorBase
     /// For the realistic literal defaults "0"/"1" (and ruleset-instahook "g_grappling_hook 1") this matches the
     /// old truthiness check; the grammar covers expression-valued cvars.
     /// </summary>
-    private static bool ExprEvaluate(string s)
+    private static bool ExprEvaluate(string s, ICvarService cvars)
     {
         s ??= string.Empty;
         bool ret = false;
@@ -161,35 +164,35 @@ public sealed class HookMutator : MutatorBase
         bool exprFail = false;
         foreach (string tok in s.Split((char[]?)null, System.StringSplitOptions.RemoveEmptyEntries))
         {
-            if (!ExprToken(tok)) { exprFail = true; break; }
+            if (!ExprToken(tok, cvars)) { exprFail = true; break; }
         }
         if (!exprFail) ret = !ret;
         return ret;
     }
 
     // One whitespace token of expr_evaluate's AND chain — returns true if the predicate holds (QC: continue).
-    private static bool ExprToken(string s)
+    private static bool ExprToken(string s, ICvarService cvars)
     {
         int o;
         // Operators tested in EXACTLY QC's BINOP source order (>= <= == != === !==, then > <). strstrofs finds
         // the FIRST occurrence, so for a "var===x" token the leading "==" matches before "===" is ever tried —
         // a faithful quirk of expr_evaluate (lib/cvar.qh:69-80), not reordered here.
         if ((o = s.IndexOf(">=", System.StringComparison.Ordinal)) >= 0)
-            return CvarF(s.Substring(0, o)) >= Stof(s.Substring(o + 2));
+            return cvars.GetFloat(s.Substring(0, o)) >= Stof(s.Substring(o + 2));
         if ((o = s.IndexOf("<=", System.StringComparison.Ordinal)) >= 0)
-            return CvarF(s.Substring(0, o)) <= Stof(s.Substring(o + 2));
+            return cvars.GetFloat(s.Substring(0, o)) <= Stof(s.Substring(o + 2));
         if ((o = s.IndexOf("==", System.StringComparison.Ordinal)) >= 0)
-            return CvarF(s.Substring(0, o)) == Stof(s.Substring(o + 2));
+            return cvars.GetFloat(s.Substring(0, o)) == Stof(s.Substring(o + 2));
         if ((o = s.IndexOf("!=", System.StringComparison.Ordinal)) >= 0)
-            return CvarF(s.Substring(0, o)) != Stof(s.Substring(o + 2));
+            return cvars.GetFloat(s.Substring(0, o)) != Stof(s.Substring(o + 2));
         if ((o = s.IndexOf("===", System.StringComparison.Ordinal)) >= 0)
-            return Cvar(s.Substring(0, o)) == s.Substring(o + 3);
+            return cvars.GetString(s.Substring(0, o)) == s.Substring(o + 3);
         if ((o = s.IndexOf("!==", System.StringComparison.Ordinal)) >= 0)
-            return Cvar(s.Substring(0, o)) != s.Substring(o + 3);
+            return cvars.GetString(s.Substring(0, o)) != s.Substring(o + 3);
         if ((o = s.IndexOf('>')) >= 0)
-            return CvarF(s.Substring(0, o)) > Stof(s.Substring(o + 1));
+            return cvars.GetFloat(s.Substring(0, o)) > Stof(s.Substring(o + 1));
         if ((o = s.IndexOf('<')) >= 0)
-            return CvarF(s.Substring(0, o)) < Stof(s.Substring(o + 1));
+            return cvars.GetFloat(s.Substring(0, o)) < Stof(s.Substring(o + 1));
 
         // Bare token: literal number (its own value) or cvar name; optional leading '!' inverts.
         string k = s;
@@ -197,11 +200,7 @@ public sealed class HookMutator : MutatorBase
         if (k.Length > 0 && k[0] == '!') { k = k.Substring(1); b = false; }
         float f = Stof(k);
         // QC: boolean((ftos(f) == k) ? f : cvar(k)) — if k is a literal number use it, else read the cvar.
-        float val = (Ftos(f) == k) ? f : CvarF(k);
+        float val = (Ftos(f) == k) ? f : cvars.GetFloat(k);
         return (val != 0f) == b;
     }
-
-    // cvar(name) / cvar_string(name) analogues; "" when services aren't up (cvar of a missing name is 0/"").
-    private static float CvarF(string name) => Api.Services is null ? 0f : Api.Cvars.GetFloat(name);
-    private static string Cvar(string name) => Api.Services is null ? string.Empty : Api.Cvars.GetString(name);
 }

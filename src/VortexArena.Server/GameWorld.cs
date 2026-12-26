@@ -2307,7 +2307,7 @@ public sealed class GameWorld
             _weaponBalanceDirty = true;
         // QC: the engine doesn't clear serverflags on map change, but readlevelcvars re-derives the two
         // world-rules bits every level; re-publish them when an admin toggles either source cvar mid-session.
-        else if (name is "sv_allow_fullbright" or "sv_forbid_pickuptimer" or "sv_weather_fog_required")
+        else if (name is "sv_allow_fullbright" or "sv_forbid_pickuptimer" or "sv_weather_fog_required" or "g_grappling_hook")
             ReadLevelCvars();
     }
 
@@ -2334,6 +2334,9 @@ public sealed class GameWorld
         flags &= ~ServerFlags.RequireFog;
         if (Cvars.Bool("sv_weather_fog_required"))
             flags |= ServerFlags.RequireFog;
+        flags &= ~ServerFlags.OffhandHook;
+        if (HookMutator.IsHookEnabled(Services.Cvars))
+            flags |= ServerFlags.OffhandHook;
 
         ServerFlags.Value = flags;
         // Mirror onto the cvar so the (shared-store) client reads the engine-networked QC `serverflags` global.
@@ -3756,6 +3759,7 @@ public sealed class GameWorld
             // ---- the remaining team / objective modes ----
             case Ctf ctf:
                 ctf.Activate();
+                ctf.RosterProvider = () => Clients.Players;
                 ctf.ChoiceStateProvider = Commands is not null ? Commands.GetChoiceState : null;
                 Scores.TeamScoreSource = ctf.GetTeamCaps;     // capture count is the team score
                 break;

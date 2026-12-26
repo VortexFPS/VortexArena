@@ -54,6 +54,8 @@ public static class BindInput
         ["weapnext"] = "weapnext",
         ["weapprev"] = "weapprev",
         ["weaplast"] = "weapon_last",
+        ["weaplast_or_hook"] = "+weapon_last_or_hook",
+        ["weapon_wheel"] = "+weapon_wheel",
         ["weapbest"] = "weapon_best",
         ["reload"] = "weapon_reload",
         ["dropweapon"] = "weapon_drop",

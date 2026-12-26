@@ -3522,13 +3522,34 @@ public sealed partial class NetGame : Node3D
         };
         var settings = IsEditorGametype ? default : MapLighting.Read(_vmapDoc);
         bool authored = settings.Path != LightingPath.Legacy;
+        bool hasBakedLegacyLightmap = !authored && baked is not null
+            && baked.TryGetBlob(VortexArena.Formats.Vmap.VmapBakedCache.LightmapsBlob, out byte[]? legacyLmBlob)
+            && legacyLmBlob is { Length: > 0 };
         var atlas = RuntimeAtlas(_vmapDoc, baked, docHash, settings);
         _hasRuntimeAtlas = atlas is { HasLightmapPages: true };
+        bool mapLit = authored || hasBakedLegacyLightmap;
+        bool useUnbakedFallback = !IsEditorGametype && !mapLit && !_hasRuntimeAtlas;
+
+        Menu.MenuState.Cvars?.Register("r_vmap_unlit_ambient",
+            Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
+        float rawUnlitAmbient = Menu.MenuState.Cvars is { } acv
+            ? acv.GetFloat("r_vmap_unlit_ambient")
+            : Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor;
+        float unlitAmbient = float.IsFinite(rawUnlitAmbient)
+            ? Math.Clamp(rawUnlitAmbient, 0.15f, 1.5f)
+            : Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor;
+        if (useUnbakedFallback)
+        {
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"[VmapMapBuilder] '{_map}' no baked lightmaps — using readable unbaked ambient fallback (floor={unlitAmbient:0.00})");
+        }
+
         using (LoadTimeline.Phase("map.build"))
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
-                _vmapDoc, _assets.Assets, surfaceOptions, lit: authored,
+                _vmapDoc, _assets.Assets, surfaceOptions, lit: mapLit,
                 cacheDir: cacheDir, bakedCache: baked, documentHash: SurfaceHash(_vmapDoc, docHash), lightmapAtlas: atlas,
-                runtime: !IsEditorGametype);
+                runtime: !IsEditorGametype,
+                unbakedAmbientFallback: useUnbakedFallback, unbakedAmbientFloor: unlitAmbient);
         if (separate.Count > 0)
         {
             var brushes = new MapBrushModels
@@ -3547,13 +3568,15 @@ public sealed partial class NetGame : Node3D
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {
             var blockWorld = new Vmap.EditorBlockWorld { Name = "VmapBlockWorld" };
-            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: authored);
+            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: mapLit,
+                unbakedAmbientFallback: useUnbakedFallback, unbakedAmbientFloor: unlitAmbient);
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);
         var effects = sharedEffectsWorld is null
             ? Task.Run(() => VmapCollisionBuilder.Build(document, dropped).World) : Task.FromResult(sharedEffectsWorld);
-        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash);
+        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash,
+            unlitAmbientFloor: useUnbakedFallback ? unlitAmbient * 0.80f : 0f);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
             && GetViewport() is { } vp)

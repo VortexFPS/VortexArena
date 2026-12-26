@@ -26,6 +26,8 @@ public sealed partial class EditorBlockWorld : Node3D
     private readonly Dictionary<ChunkCoord, ChunkVisual> _chunks = new();
     private int _syncedBlockSize;
     private bool _syncedLit;
+    private bool _syncedUnbakedFallback;
+    private float _syncedUnbakedAmbientFloor = VmapMapBuilder.DefaultUnbakedAmbientFloor;
     private bool _initialized;
 
     /// <summary>Number of non-empty chunk <see cref="MeshInstance3D"/> nodes currently attached.</summary>
@@ -58,7 +60,12 @@ public sealed partial class EditorBlockWorld : Node3D
     /// Rebuild every occupied chunk in <paramref name="layer"/> from scratch (used for initial load,
     /// P5 normal <c>.vmap</c> boot, document swap, block-size change, or lighting mode toggle).
     /// </summary>
-    public int SyncAll(VmapBlockLayer layer, AssetSystem assets, bool lit)
+    public int SyncAll(
+        VmapBlockLayer layer,
+        AssetSystem assets,
+        bool lit,
+        bool unbakedAmbientFallback = false,
+        float unbakedAmbientFloor = VmapMapBuilder.DefaultUnbakedAmbientFloor)
     {
         ArgumentNullException.ThrowIfNull(layer);
         ArgumentNullException.ThrowIfNull(assets);
@@ -66,6 +73,10 @@ public sealed partial class EditorBlockWorld : Node3D
         Clear();
         _syncedBlockSize = layer.BlockSize;
         _syncedLit = lit;
+        _syncedUnbakedFallback = !lit && unbakedAmbientFallback;
+        _syncedUnbakedAmbientFloor = float.IsFinite(unbakedAmbientFloor)
+            ? Math.Clamp(unbakedAmbientFloor, 0.15f, 1.5f)
+            : VmapMapBuilder.DefaultUnbakedAmbientFloor;
         _initialized = true;
 
         if (layer.TotalBlockCount == 0 || layer.Chunks.Count == 0)
@@ -81,7 +92,7 @@ public sealed partial class EditorBlockWorld : Node3D
         for (int i = 0; i < sortedCoords.Count; i++)
         {
             ChunkCoord coord = sortedCoords[i];
-            if (RebuildChunkNode(layer, coord, assets, lit))
+            if (RebuildChunkNode(layer, coord, assets, lit, _syncedUnbakedFallback, _syncedUnbakedAmbientFloor))
                 rebuilt++;
         }
 
@@ -95,13 +106,24 @@ public sealed partial class EditorBlockWorld : Node3D
     /// microseconds, removing chunks that became empty and reusing existing <see cref="MeshInstance3D"/>
     /// nodes for mutated chunks (backlog K2).
     /// </summary>
-    public int SyncDirtyChunks(VmapBlockLayer layer, AssetSystem assets, bool lit)
+    public int SyncDirtyChunks(
+        VmapBlockLayer layer,
+        AssetSystem assets,
+        bool lit,
+        bool unbakedAmbientFallback = false,
+        float unbakedAmbientFloor = VmapMapBuilder.DefaultUnbakedAmbientFloor)
     {
         ArgumentNullException.ThrowIfNull(layer);
         ArgumentNullException.ThrowIfNull(assets);
 
-        if (!_initialized || _syncedBlockSize != layer.BlockSize || _syncedLit != lit)
-            return SyncAll(layer, assets, lit);
+        bool useFallback = !lit && unbakedAmbientFallback;
+        float floor = float.IsFinite(unbakedAmbientFloor)
+            ? Math.Clamp(unbakedAmbientFloor, 0.15f, 1.5f)
+            : VmapMapBuilder.DefaultUnbakedAmbientFloor;
+        if (!_initialized || _syncedBlockSize != layer.BlockSize || _syncedLit != lit
+            || _syncedUnbakedFallback != useFallback
+            || MathF.Abs(_syncedUnbakedAmbientFloor - floor) > 1e-4f)
+            return SyncAll(layer, assets, lit, useFallback, floor);
 
         int rebuilt = 0;
 
@@ -136,7 +158,7 @@ public sealed partial class EditorBlockWorld : Node3D
             ordered.Sort();
             for (int i = 0; i < ordered.Count; i++)
             {
-                if (RebuildChunkNode(layer, ordered[i], assets, lit))
+                if (RebuildChunkNode(layer, ordered[i], assets, lit, useFallback, floor))
                     rebuilt++;
             }
         }
@@ -146,7 +168,13 @@ public sealed partial class EditorBlockWorld : Node3D
         return rebuilt;
     }
 
-    private bool RebuildChunkNode(VmapBlockLayer layer, ChunkCoord coord, AssetSystem assets, bool lit)
+    private bool RebuildChunkNode(
+        VmapBlockLayer layer,
+        ChunkCoord coord,
+        AssetSystem assets,
+        bool lit,
+        bool unbakedAmbientFallback,
+        float unbakedAmbientFloor)
     {
         if (!layer.TryGetChunk(coord, out VmapBlockChunk? chunk) || chunk.IsEmpty)
             return RemoveChunkNode(coord);
@@ -165,7 +193,8 @@ public sealed partial class EditorBlockWorld : Node3D
                 continue;
 
             PackSurface(arrayMesh, surface);
-            materials.Add(VmapMapBuilder.ResolveBlockMaterial(assets, surface.Material, lit));
+            materials.Add(VmapMapBuilder.ResolveBlockMaterial(
+                assets, surface.Material, lit, unbakedAmbientFallback, unbakedAmbientFloor));
         }
 
         if (arrayMesh.GetSurfaceCount() == 0)

@@ -399,9 +399,13 @@ public partial class NetGame
 
     private void BindRuntimeLighting()
     {
-        if (_mapRoot == null || _vmapDoc == null || IsEditorGametype ||
-            MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy) return;
+        if (_mapRoot == null || _vmapDoc == null || IsEditorGametype) return;
         var sun = GetNodeOrNull<DirectionalLight3D>("Sun");
+        if (MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy)
+        {
+            _mapRoot.GetNodeOrNull<DecorRenderer>("VmapRuntimeDecorRenderer")?.BindSceneAtmosphere(_worldEnv, sun);
+            return;
+        }
         if (sun != null && _hasRuntimeAtlas)
             sun.LightCullMask &= ~EditorLighting.WorldLayers;
         // Players and items stand in the same sun as the lightmaps.

@@ -371,7 +371,12 @@ public partial class NetGame
     /// Runtime procedural decoration attachment on normal <c>.vmap</c> boot (P5 + D17 + D20).
     /// Strictly obeys Decision O5-B: the map's saved recipe decides, with zero player override.
     /// </summary>
-    private void AttachVmapRuntimeDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir, string documentHash)
+    private void AttachVmapRuntimeDecoration(
+        VmapDocument doc,
+        VmapBakedCache? baked,
+        string? cacheDir,
+        string documentHash,
+        float unlitAmbientFloor = 0f)
     {
         // The metal and the water of the map before this one: a map without decoration keeps its own colours.
         Vmap.VmapMapBuilder.StyleMetal(Vector3.Zero);
@@ -414,7 +419,8 @@ public partial class NetGame
             worldEnvironment: _worldEnv,
             sceneSun: null,
             keepCustomLights: doc.Decor.Recipe.KeepCustomLights,
-            baked: info.CacheHit ? baked : null);
+            baked: info.CacheHit ? baked : null,
+            unlitAmbientFloor: unlitAmbientFloor);
 
         Log.Info($"[DecorRuntime] '{_map}' decorated with '{solution.ThemeId}/{solution.VariantId}' " +
                  $"({solution.Pieces.Count} pieces, {solution.Lights.Count} lights, " +

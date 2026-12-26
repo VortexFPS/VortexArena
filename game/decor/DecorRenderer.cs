@@ -233,9 +233,11 @@ public sealed partial class DecorRenderer : Node3D
         int maxDynamicPreviewLights = DecorLightingPreviewConfig.DefaultMaxDynamicPreviewLights,
         IReadOnlySet<int>? authoredLightRoomIds = null,
         float previewBrightnessScale = 1f,
-        VmapBakedCache? baked = null)
+        VmapBakedCache? baked = null,
+        float unlitAmbientFloor = 0f)
         => ApplySolution(solution, null, doc, assets, worldEnvironment, sceneSun, keepCustomLights,
-            maxDynamicPreviewLights, authoredLightRoomIds, previewBrightnessScale, baked);
+            maxDynamicPreviewLights, authoredLightRoomIds, previewBrightnessScale, baked,
+            unlitAmbientFloor: unlitAmbientFloor);
 
     /// <param name="prepared">Work already done for this solution, or null to do it here and now.</param>
     /// <param name="overFrames">Keep the present picture and build this one out of sight, a little each time
@@ -253,7 +255,8 @@ public sealed partial class DecorRenderer : Node3D
         float previewBrightnessScale = 1f,
         VmapBakedCache? baked = null,
         bool overFrames = false,
-        bool editable = false)
+        bool editable = false,
+        float unlitAmbientFloor = 0f)
     {
         EnsureContainerNodes();
 
@@ -288,6 +291,9 @@ public sealed partial class DecorRenderer : Node3D
             surroundings && !prepared.HasSurroundings)
             prepared = Prepared.Build(solution, doc, lighting, surroundings, baked);
 
+        float clampedUnlitFloor = float.IsFinite(unlitAmbientFloor) && unlitAmbientFloor > 0f
+            ? Math.Clamp(unlitAmbientFloor, 0f, 1.5f)
+            : 0f;
         var next = new Picture
         {
             Solution = solution,
@@ -295,6 +301,7 @@ public sealed partial class DecorRenderer : Node3D
             Assets = assets,
             MapLighting = lighting,
             Editable = editable,
+            UnlitAmbientFloor = clampedUnlitFloor,
             LightingConfig = config,
             LightingFor = lightingFor,
             Prepared = prepared,
@@ -1218,6 +1225,8 @@ public sealed partial class DecorRenderer : Node3D
         }
         if (batch.IsGlass)
             mat.SetShaderParameter(EditorDecorShader.GlassAlphaParam, 0.62f);
+        else if (_unlitAmbientFloor > 0f)
+            mat.SetShaderParameter(EditorDecorShader.UnlitAmbientFloorParam, _unlitAmbientFloor);
 
         return mat;
     }
@@ -1460,6 +1469,8 @@ public sealed partial class DecorRenderer : Node3D
             useTriplanarOverlays: true,
             useWorldMask: blendMaskTex is null);
         SetIndirectLight(mat);
+        if (_unlitAmbientFloor > 0f)
+            mat.SetShaderParameter(EditorDecorShader.UnlitAmbientFloorParam, _unlitAmbientFloor);
         var finish = surface.Finish;
         int natural = finish.Detail <= 0 || alphaCutoff > 0 ? 0 : finish.Material switch
         {

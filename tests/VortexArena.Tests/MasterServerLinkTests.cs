@@ -113,6 +113,16 @@ public class MasterServerLinkTests
         Assert.Null(Probe(token, new Dictionary<string, string> { ["hostname"] = "h" }));
     }
 
+    [Theory]
+    [InlineData("tok\\injected\\1")]
+    [InlineData("tok\nline")]
+    [InlineData("tok\rline")]
+    [InlineData("tok\0null")]
+    public void A_Challenge_With_Delimiters_Or_Control_Chars_Gets_No_Reply(string token)
+    {
+        Assert.Null(Probe(token, new Dictionary<string, string> { ["hostname"] = "h" }));
+    }
+
     [Fact]
     public void Browser_Parses_A_Master_Server_List_RoundTrip()
     {

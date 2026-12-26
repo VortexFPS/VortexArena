@@ -115,6 +115,13 @@ public sealed class MasterServerLink : IDisposable
         }
         if (challenge.Length > MaxEchoedChallengeLength)
             return;
+        // Reject infostring delimiter or control characters in the probe token: echoing them would
+        // corrupt the reply framing or let an untrusted probe inject extra infostring fields.
+        foreach (char ch in challenge)
+        {
+            if (ch == '\\' || ch < 0x20 || ch == 0x7F)
+                return;
+        }
 
         // Last, and never shadowed by a key the server wrote: the parser takes the first occurrence.
         var withChallenge = new Dictionary<string, string>(info.Count + 1, StringComparer.Ordinal);

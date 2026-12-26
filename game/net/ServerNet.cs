@@ -1087,8 +1087,11 @@ public sealed class ServerNet : IDisposable
     {
         bool freshLink = _master is null;
         _master ??= new MasterServerLink();
-        _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(port), challenge);
-        if (freshLink) WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
+        if (freshLink)
+        {
+            _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(port), challenge);
+            WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
+        }
         foreach (string addr in masters)
         {
             if (TryResolve(addr, out IPEndPoint? ep))

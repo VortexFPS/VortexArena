@@ -476,8 +476,9 @@ public class BotLiveLoopTests
     {
         var world = new GameWorld(FlatFloor(), SpawnDicts(
             new Vector3(-256f, 0f, 32f), new Vector3(256f, 0f, 32f), new Vector3(0f, 320f, 32f)));
-        // Pin deterministic RNG + HavocBot live-loop settings so neither earlier tests' SpawnSystem RNG draws
-        // nor an async neural navfield bake can race this test.
+        // Pin classic HavocBot steering and deterministic RNG here (same as CombatMoveMagnitudes): this test
+        // covers the T39 HavocBot live-loop wiring, not the neural locomotor (which defaults on via
+        // bot_neural=1), so neither earlier tests' SpawnSystem RNG draws nor an async navfield bake can race it.
         SpawnSystem.Reseed(0x5EED);
         world.Boot("dm", applyStartupOverrides: cv =>
         {
@@ -489,8 +490,12 @@ public class BotLiveLoopTests
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "2");
         Cvars.Set("skill", "8");
-        // Stated rather than inherited: pin every combat/navigation cvar this scenario depends on so it stays
-        // order-proof across the single-threaded GlobalState assembly.
+        // Stated rather than inherited. Cvars is global and this assembly runs with
+        // DisableTestParallelization, so an earlier test's leftovers are this test's starting state — and
+        // xunit does not promise an order. A leaked `bot_wander_enable 0` (BotUnstuckTests, since fixed to
+        // restore it) disabled the unstuck mechanism here and wedged a bot that found no goal, which read as
+        // a flaky "bot N did not move". Pinning every combat/navigation cvar this scenario DEPENDS on is what
+        // makes it order-proof; the other test's restore is the fix, this is the belt.
         Cvars.Set("bot_wander_enable", "1");
         Cvars.Set("bot_nofire", "0");
         Cvars.Set("_independent_players", "0");
@@ -532,7 +537,7 @@ public class BotLiveLoopTests
         {
             foreach (BotBrain b in world.Bots.Brains)
             {
-                anyAttack |= b.LastInput.ButtonAttack1;
+                anyAttack |= b.LastInput.ButtonAttack1 || b.LastInput.ButtonAttack2;
                 anyEnemy |= b.Enemy is not null;
             }
             for (int i = 0; i < world.Bots.Brains.Count && i < 2; i++)

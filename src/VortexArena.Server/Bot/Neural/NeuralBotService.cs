@@ -136,13 +136,14 @@ public sealed class NeuralBotService
         // parity finding D1 for why this must not block the load.
         var cts = new CancellationTokenSource();
         _bakeCancel = cts;
-        // Snapshot the entity list: the bake threads must not walk a collection the sim is mutating.
-        var snapshot = new List<Entity>(entities);
+        // Extract plain value-type hazard/mover AABBs synchronously so background bake threads never
+        // retain live Entity references (or collectible server-mod assemblies) past GameWorld.Shutdown.
+        NavFieldBaker.EntityVolumes volumes = NavFieldBaker.GatherEntityVolumes(entities);
         MapFeatures bakeFeatures = _features;
         _bakeTask = Task.Run(() =>
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            NavField baked = NavFieldBaker.BakeParallel(world, mapName, hash, snapshot);
+            NavField baked = NavFieldBaker.BakeParallel(world, mapName, hash, volumes, cancel: cts.Token);
             sw.Stop();
             if (cts.IsCancellationRequested) return;
             NavDistanceField.RegisterWarps(baked, bakeFeatures);
@@ -161,6 +162,34 @@ public sealed class NeuralBotService
         _bakeCancel?.Cancel();
         _bakeCancel = null;
         _bakeTask = null;
+    }
+
+    /// <summary>
+    /// Tear down the service on <see cref="GameWorld.Shutdown"/>: cancel any in-flight bake, wait briefly
+    /// for its worker threads to observe cancellation so they stop referencing this service and its
+    /// <see cref="GameWorld"/> callbacks, and release map/world references.
+    /// </summary>
+    public void Shutdown()
+    {
+        CancellationTokenSource? cts = _bakeCancel;
+        Task? task = _bakeTask;
+        _bakeCancel = null;
+        _bakeTask = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+        if (task is not null)
+        {
+            try { task.Wait(TimeSpan.FromSeconds(5)); }
+            catch (AggregateException) { }
+        }
+        cts?.Dispose();
+        _features = null;
+        _field = null;
+        Log = null;
+        VfsReader = null;
     }
 
     /// <summary>Block until an in-flight bake completes. For tests and the offline baker, not the server.</summary>

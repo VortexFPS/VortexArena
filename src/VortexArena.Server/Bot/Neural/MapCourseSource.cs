@@ -560,7 +560,7 @@ public sealed class MapCourseSource
     /// works, and the downstream arrival rate cannot tell them apart: run-to-run spread on an 800
     /// agent-episode bench is about 2.5 points, which is larger than the effect any one of these should have.
     /// </remarks>
-    public long RejectedUntouchable, RejectedStepUp, RejectedExposed, AcceptedRoutes;
+    public long RejectedUntouchable, RejectedStepUp, RejectedExposed, RejectedLethalPlacement, AcceptedRoutes;
 
     /// <summary>
     /// Whether the acceptance tests run at all. Off restores the pre-filter course pool exactly, so the
@@ -572,12 +572,14 @@ public sealed class MapCourseSource
     public string FilterStats()
     {
         long seen = RejectedUntouchable + RejectedStepUp + RejectedExposed + AcceptedRoutes;
-        if (seen == 0 && FallbackDraws == 0) return "course filters: no candidates seen";
+        if (seen == 0 && FallbackDraws == 0 && RejectedLethalPlacement == 0)
+            return "course filters: no candidates seen";
         float Pct(long v) => seen > 0 ? v * 100f / seen : 0f;
         return $"course filters: accepted {AcceptedRoutes} ({Pct(AcceptedRoutes):F1}%), "
              + $"rejected untouchable-target {RejectedUntouchable} ({Pct(RejectedUntouchable):F1}%), "
              + $"step-up {RejectedStepUp} ({Pct(RejectedStepUp):F1}%), "
              + $"exposed-route {RejectedExposed} ({Pct(RejectedExposed):F1}%), "
+             + $"lethal-placement {RejectedLethalPlacement}, "
              + $"fallback {FallbackDraws}; "
              + $"draws by tier [strict {RelaxedDraws[0]}, no-step-bound {RelaxedDraws[1]}, "
              + $"no-exposure {RelaxedDraws[2]}, unfiltered {RelaxedDraws[3]}]; "

@@ -1529,7 +1529,83 @@ public sealed partial class TrainingEnv
 
     // ---- S11 WaypointCircuits ----
 
-    private bool TryValidateCircuitPoint(NavField field, Vector3 raw, out Vector3 settled)
+    /// <summary>
+    /// Returns true when the settled standing player hull [<paramref name="origin"/> + <paramref name="mins"/>,
+    /// <paramref name="origin"/> + <paramref name="maxs"/>] overlaps any active live <c>trigger_hurt</c> volume.
+    /// Mirrors <see cref="VortexArena.Engine.Simulation.TriggerTouch.Run"/>'s 1-qu areagrid expansion and
+    /// <see cref="Triggers"/>'s <see cref="Entity.Active"/> / <see cref="MapMover.ExactTriggerTouch(Entity, Vector3, Vector3)"/>
+    /// checks without per-call managed allocations.
+    /// </summary>
+    public static bool HullIntersectsActiveTriggerHurt(Vector3 origin, Vector3 mins, Vector3 maxs)
+    {
+        if (Api.Services is null)
+            return false;
+
+        Vector3 hullMin = origin + mins;
+        Vector3 hullMax = origin + maxs;
+        Vector3 areaMin = hullMin - Vector3.One;
+        Vector3 areaMax = hullMax + Vector3.One;
+
+        IReadOnlyList<Entity>? all = Api.Entities.All;
+        if (all is not null)
+        {
+            for (int i = 0; i < all.Count; i++)
+            {
+                Entity e = all[i];
+                if (e is null || e.IsFreed) continue;
+                if (e.Active != MapMover.ActiveActive) continue;
+                if (!e.ClassName.StartsWith("trigger_hurt", StringComparison.Ordinal)) continue;
+                if (IsActiveHurtVolumeOverlap(e, hullMin, hullMax, areaMin, areaMax))
+                    return true;
+            }
+            return false;
+        }
+
+        foreach (Entity e in Api.Entities.FindByClass("trigger_hurt"))
+        {
+            if (e is null || e.IsFreed) continue;
+            if (e.Active != MapMover.ActiveActive) continue;
+            if (IsActiveHurtVolumeOverlap(e, hullMin, hullMax, areaMin, areaMax))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsActiveHurtVolumeOverlap(Entity hurt, Vector3 hullMin, Vector3 hullMax,
+        Vector3 areaMin, Vector3 areaMax)
+    {
+        Vector3 hMin = hurt.AbsMin, hMax = hurt.AbsMax;
+        if (hMin == hMax)
+        {
+            hMin = hurt.Origin + hurt.Mins;
+            hMax = hurt.Origin + hurt.Maxs;
+        }
+        if (hMin == hMax)
+            return false;
+        if (!CollisionWorld.BoxesOverlap(areaMin, areaMax, hMin, hMax))
+            return false;
+        return MapMover.ExactTriggerTouch(hurt, hullMin, hullMax);
+    }
+
+    private void RecordCircuitLethalPlacementRejection()
+    {
+        RejectedCircuitLethalPlacements++;
+        if (_mapSource is not null)
+            _mapSource.RejectedLethalPlacement++;
+    }
+
+    private NavDistanceField GetCircuitDistanceField(NavField field, Vector3 target)
+        => _mapSource is not null
+            ? _mapSource.GetOrBuildCachedDistanceField(field, target)
+            : NavDistanceField.Build(field, target);
+
+    /// <summary>
+    /// Validate a candidate Stage 11 circuit spawn or checkpoint anchor: grounds and clears the standing
+    /// player hull, rejects harmful/lethal/void baked spans, rejects settled standing hulls intersecting any
+    /// active live <c>trigger_hurt</c> volume (recording invalid-placement rejections separately), and confirms
+    /// touchability on <paramref name="field"/>.
+    /// </summary>
+    public bool TryValidateCircuitPoint(NavField field, Vector3 raw, out Vector3 settled)
     {
         settled = raw;
         Vector3 probe = raw;
@@ -1538,10 +1614,25 @@ public sealed partial class TrainingEnv
         if (!TryValidatePlayerHullAndFloor(probe, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, null, out settled))
             return false;
         if (field.TrySampleBelow(settled, out FloorSpan under)
-            && ((NavContent)under.Content & NavContent.Harmful) != 0)
+            && ((NavContent)under.Content & (NavContent.Harmful | NavContent.Lethal | NavContent.Void)) != 0)
             return false;
+        if (HullIntersectsActiveTriggerHurt(settled, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs))
+        {
+            RecordCircuitLethalPlacementRejection();
+            return false;
+        }
         return MapCourseSource.TargetIsTouchable(field, settled);
     }
+
+    /// <summary>Construct a verified difficult &gt;=3-leg circuit (exposed for deterministic regression tests).</summary>
+    public bool TryBuildDifficultCircuit(MapCourseSource.PreparedMap map, int targetLegs,
+        RoutePlan plan, out Vector3 spawn)
+        => BuildDifficultCircuit(map, targetLegs, plan, out spawn);
+
+    /// <summary>Construct a verified random &gt;=3-leg circuit (exposed for deterministic regression tests).</summary>
+    public bool TryBuildRandomCircuit(MapCourseSource.PreparedMap map, int targetLegs,
+        RoutePlan plan, out Vector3 spawn)
+        => BuildRandomCircuit(map, targetLegs, useSharedEpisodeRoute: false, plan, out spawn);
 
     private void SetupStage11CircuitAgent(Agent a, bool useSharedEpisodeRoute)
     {
@@ -1677,7 +1768,7 @@ public sealed partial class TrainingEnv
         {
             Vector3 rawB = map.Anchors[(bOff + bi) % anchorCount];
             if (!TryValidateCircuitPoint(map.Field, rawB, out Vector3 coreB)) continue;
-            NavDistanceField dfB = _mapSource!.GetOrBuildCachedDistanceField(map.Field, coreB);
+            NavDistanceField dfB = GetCircuitDistanceField(map.Field, coreB);
             if (dfB.ReachedSpans < 32) continue;
 
             int aOff = _rng.Next(anchorCount);
@@ -1691,7 +1782,7 @@ public sealed partial class TrainingEnv
                 if (dAB < 400f || dAB > 2800f || dAB >= NavDistanceField.Unreachable) continue;
                 if (!IsDifficultCircuitLeg(map.Field, dfB, coreA, coreB)) continue;
 
-                NavDistanceField dfA = _mapSource.GetOrBuildCachedDistanceField(map.Field, coreA);
+                NavDistanceField dfA = GetCircuitDistanceField(map.Field, coreA);
                 if (dfA.ReachedSpans < 32) continue;
 
                 // Find validated approach spawn -> coreA (leg 0 = approach leg).
@@ -1728,7 +1819,7 @@ public sealed partial class TrainingEnv
                         Vector3 rawC = map.Anchors[(cOff + ci) % anchorCount];
                         if ((rawC - cursor).LengthSquared() < 320f * 320f) continue;
                         if (!TryValidateCircuitPoint(map.Field, rawC, out Vector3 candC)) continue;
-                        NavDistanceField dfC = _mapSource.GetOrBuildCachedDistanceField(map.Field, candC);
+                        NavDistanceField dfC = GetCircuitDistanceField(map.Field, candC);
                         if (dfC.ReachedSpans < 32) continue;
                         float dNext = dfC.DistanceAt(cursor);
                         if (dNext >= 350f && dNext <= 2600f && dNext < NavDistanceField.Unreachable)
@@ -1754,7 +1845,7 @@ public sealed partial class TrainingEnv
         return false;
     }
 
-    private bool TryBuildFixedCircuit(MapCourseSource.PreparedMap map, Vector3[] rawPoints,
+    public bool TryBuildFixedCircuit(MapCourseSource.PreparedMap map, Vector3[] rawPoints,
         RoutePlan plan, out Vector3 spawn)
     {
         plan.Clear();
@@ -1767,7 +1858,7 @@ public sealed partial class TrainingEnv
         {
             if (!TryValidateCircuitPoint(map.Field, rawPoints[i], out Vector3 p))
                 return false;
-            NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, p);
+            NavDistanceField df = GetCircuitDistanceField(map.Field, p);
             if (df.ReachedSpans < 32)
                 return false;
             snapped[i] = p;
@@ -1832,7 +1923,7 @@ public sealed partial class TrainingEnv
                 if (TryValidateCircuitPoint(map.Field, rawSpawn, out Vector3 s0)
                     && TryValidateCircuitPoint(map.Field, rawTarget, out Vector3 t0))
                 {
-                    NavDistanceField f0 = _mapSource!.GetOrBuildCachedDistanceField(map.Field, t0);
+                    NavDistanceField f0 = GetCircuitDistanceField(map.Field, t0);
                     float d0 = f0.DistanceAt(s0);
                     if (f0.ReachedSpans >= 32 && d0 >= 300f && d0 < NavDistanceField.Unreachable)
                     {
@@ -1857,7 +1948,7 @@ public sealed partial class TrainingEnv
                         Vector3 rawT = map.Anchors[(tOff + j) % anchorCount];
                         if ((rawT - sCand).LengthSquared() < 400f * 400f) continue;
                         if (!TryValidateCircuitPoint(map.Field, rawT, out Vector3 tCand)) continue;
-                        NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, tCand);
+                        NavDistanceField df = GetCircuitDistanceField(map.Field, tCand);
                         float d = df.DistanceAt(sCand);
                         if (df.ReachedSpans >= 32 && d >= 500f && d <= 2600f && d < NavDistanceField.Unreachable)
                         {
@@ -1895,7 +1986,7 @@ public sealed partial class TrainingEnv
                         if (!TryValidateCircuitPoint(map.Field, rawCand, out Vector3 cand)) continue;
                         if ((cand - cursor).LengthSquared() < minSep * minSep) continue;
 
-                        NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, cand);
+                        NavDistanceField df = GetCircuitDistanceField(map.Field, cand);
                         if (df.ReachedSpans < 32) continue;
                         float d = df.DistanceAt(cursor);
                         if (d >= minD && d <= maxD && d < NavDistanceField.Unreachable)

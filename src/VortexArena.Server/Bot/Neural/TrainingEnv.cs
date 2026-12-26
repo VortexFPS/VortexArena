@@ -109,8 +109,16 @@ public sealed partial class TrainingEnv
     private CourseGenerator.Course _course = null!;
     private MapCourseSource? _mapSource;
 
-    /// <summary>Course-filter accept/reject tallies, or null before any real-map episode has been drawn.</summary>
-    public string? CourseFilterStats => _mapSource?.FilterStats();
+    /// <summary>Total circuit spawn/checkpoint candidates rejected because the settled player hull overlapped an active hurt volume.</summary>
+    public long RejectedCircuitLethalPlacements { get; private set; }
+
+    /// <summary>Course-filter accept/reject tallies, or null before any real-map episode or circuit rejection has been recorded.</summary>
+    public string? CourseFilterStats =>
+        _mapSource is not null
+            ? _mapSource.FilterStats()
+            : (RejectedCircuitLethalPlacements > 0
+                ? $"course filters: rejected lethal-placement {RejectedCircuitLethalPlacements}"
+                : null);
     private MapCourseSource.PreparedMap? _currentMap;
     private PolicyNetwork _dummyNet = null!;
     private NeuralBotService _service = null!;

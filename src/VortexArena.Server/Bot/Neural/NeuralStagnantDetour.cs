@@ -462,6 +462,14 @@ public sealed class NeuralStagnantDetour
                 ribbonExtra[1] = Math.Clamp(dz / 128f, -2f, 2f);
                 ribbonExtra[2] = category;
                 ribbonExtra[3] = 1f;
+
+                // Recompute the following ribbon segment's height delta (slot 527) against the new
+                // ribbon[0] anchor so the extended ribbon (522..545) is never stale or contradictory.
+                if (ribbonPoints.Length > 1 && ribbonExtra.Length >= NeuralObservation.RibbonExtraChannels * 2)
+                {
+                    float nextDz = ribbonPoints[1].Z - detourPoint.Z;
+                    ribbonExtra[NeuralObservation.RibbonExtraChannels + 1] = Math.Clamp(nextDz / 128f, -2f, 2f);
+                }
             }
         }
     }

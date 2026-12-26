@@ -119,6 +119,7 @@ public sealed class NeuralBotService
         NavField? cached = TryReadCachedField(mapName);
         if (cached is not null && cached.GeometryHash == hash)
         {
+            cached.BindCollisionWorld(world);
             NavDistanceField.RegisterWarps(cached, _features);
             _field = cached;
             UpdateStatus();

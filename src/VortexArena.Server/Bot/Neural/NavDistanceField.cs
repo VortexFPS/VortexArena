@@ -258,19 +258,16 @@ public sealed class NavDistanceField
 
         /// <summary>
         /// Cached water-surface Z for a safe standable water floor span (probed once per span per <see cref="NavField"/>
-        /// lifetime using <see cref="Api.Trace"/>, then served from a primitive <c>float[]</c> with zero allocations).
+        /// lifetime using a verified matching <see cref="ITraceService"/>, then served from a primitive
+        /// <c>float[]</c> with zero allocations). Never reads from or caches against an unbound or mismatched world.
         /// </summary>
-        public float GetOrProbeWaterSurfaceZ(int spanIdx, in FloorSpan sp)
+        public float GetOrProbeWaterSurfaceZ(int spanIdx, in FloorSpan sp, ITraceService trace)
         {
             float[]? cache = _waterSurfaceZ;
             if (cache is null) return float.NegativeInfinity;
             float cached = System.Threading.Volatile.Read(ref cache[spanIdx]);
             if (!float.IsNaN(cached))
                 return cached;
-
-            // Geometry-only fallback when Api.Services is unbound (do not cache so live TraceService can refine).
-            if (Api.Services is null)
-                return sp.CeilZ;
 
             float wx = FlatWorldX[spanIdx];
             float wy = FlatWorldY[spanIdx];
@@ -283,7 +280,7 @@ public sealed class NavDistanceField
                 return float.NegativeInfinity;
             }
 
-            int pc = Api.Trace.PointContents(new Vector3(wx, wy, probeZ));
+            int pc = trace.PointContents(new Vector3(wx, wy, probeZ));
             if ((pc & SuperContents.Water) == 0
                 || (pc & (SuperContents.Solid | SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
             {
@@ -297,7 +294,7 @@ public sealed class NavDistanceField
             int steps = 0;
             while (nextZ <= ceilZ && steps++ < maxSteps)
             {
-                int npc = Api.Trace.PointContents(new Vector3(wx, wy, nextZ));
+                int npc = trace.PointContents(new Vector3(wx, wy, nextZ));
                 if ((npc & SuperContents.Water) != 0
                     && (npc & (SuperContents.Solid | SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) == 0)
                 {
@@ -311,7 +308,7 @@ public sealed class NavDistanceField
                     for (int b = 0; b < 4; b++)
                     {
                         float mid = 0.5f * (lo + hi);
-                        int mpc = Api.Trace.PointContents(new Vector3(wx, wy, mid));
+                        int mpc = trace.PointContents(new Vector3(wx, wy, mid));
                         if ((mpc & SuperContents.Water) != 0
                             && (mpc & (SuperContents.Solid | SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) == 0)
                             lo = mid;
@@ -677,6 +674,32 @@ public sealed class NavDistanceField
     /// </summary>
     public static bool WaterResolveEnabled => Cvars.FloatOr("bot_neural_water_resolve", 0f) != 0f;
 
+    /// <summary>
+    /// Resolve the active ambient <see cref="ITraceService"/> ONLY when it is bound to the exact collision
+    /// geometry that owns <see cref="_field"/>. Prevents cross-map probing and water-cache poisoning when
+    /// <see cref="MapCourseSource"/> queries a candidate next map before the previous map's world is retired.
+    /// </summary>
+    private bool TryGetMatchingTraceService(out ITraceService trace)
+    {
+        IEngineServices? services = Api.Services;
+        if (services is null)
+        {
+            trace = null!;
+            return false;
+        }
+        ITraceService candidate = services.Trace;
+        if (candidate is TraceService ts)
+        {
+            if (!_field.MatchesCollisionWorld(ts.World))
+            {
+                trace = null!;
+                return false;
+            }
+        }
+        trace = candidate;
+        return true;
+    }
+
     private bool TryResolveWaterSpanInColumn(int cell, ReadOnlySpan<FloorSpan> col, int colIdx,
         float wx, float wy, float z, float feet, out int waterIdx)
     {
@@ -692,8 +715,14 @@ public sealed class NavDistanceField
         if (z > sp.CeilZ)
             return false;
 
+        // F2: Never read from or cache against an unbound or mismatched collision world.
+        if (!TryGetMatchingTraceService(out ITraceService trace))
+            return false;
+        if (!trace.HasLiquidBrushes)
+            return false;
+
         int spanIdx = _index.Start[cell] + colIdx;
-        float surfZ = _index.GetOrProbeWaterSurfaceZ(spanIdx, in sp);
+        float surfZ = _index.GetOrProbeWaterSurfaceZ(spanIdx, in sp, trace);
         if (float.IsNegativeInfinity(surfZ))
             return false;
 
@@ -702,16 +731,11 @@ public sealed class NavDistanceField
         if (feet + 1f > surfZ)
             return false;
 
-        // When a live collision world is active, confirm the actual probe XY feet point is genuinely
-        // inside safe water (matching PlayerPhysics.CheckWater) so dry pool-rim ledges never false-trigger.
-        if (Api.Services is not null)
-        {
-            if (!Api.Trace.HasLiquidBrushes)
-                return false;
-            int pc = Api.Trace.PointLiquidContents(new Vector3(wx, wy, feet + 1f));
-            if ((pc & SuperContents.Water) == 0 || (pc & (SuperContents.Lava | SuperContents.Slime)) != 0)
-                return false;
-        }
+        // Confirm the actual probe XY feet point is genuinely inside safe water (matching
+        // PlayerPhysics.CheckWater) so dry pool-rim ledges never false-trigger.
+        int pc = trace.PointLiquidContents(new Vector3(wx, wy, feet + 1f));
+        if ((pc & SuperContents.Water) == 0 || (pc & (SuperContents.Lava | SuperContents.Slime)) != 0)
+            return false;
 
         waterIdx = spanIdx;
         return true;

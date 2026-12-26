@@ -637,6 +637,10 @@ public sealed class CollisionWorld
     private Brush[] _liquidBrushes = Array.Empty<Brush>();
     private Vector3 _liquidMins;
     private Vector3 _liquidMaxs;
+    private static long s_nextIdentityId;
+    private long _identityId;
+    private ulong _geometryHash;
+    private volatile bool _geometryHashComputed;
     [ThreadStatic] private static CollisionBih.Walker? t_bihWalker;
     [ThreadStatic] private static List<int>? t_bihLeaves;
 
@@ -672,10 +676,68 @@ public sealed class CollisionWorld
 
     internal bool DarkPlacesArithmetic { get; init; }
 
-    public CollisionWorld() { }
+    /// <summary>
+    /// Process-unique primitive identity for this static collision geometry (preserved across
+    /// <see cref="ShareForThread()"/> views, refreshed on <see cref="Clear"/> or <see cref="LoadPrebuilt"/>).
+    /// </summary>
+    public long IdentityId => _identityId;
+
+    /// <summary>
+    /// Order-stable FNV-1a 64-bit fingerprint of this collision world's static brushes and world bounds,
+    /// cached lazily and invalidated on geometry mutation. Matches <c>NavFieldIo.GeometryHash</c> bit-for-bit.
+    /// </summary>
+    public ulong GetGeometryHash()
+    {
+        if (_geometryHashComputed)
+            return _geometryHash;
+        ulong h = ComputeGeometryHash();
+        _geometryHash = h;
+        _geometryHashComputed = true;
+        return h;
+    }
+
+    private ulong ComputeGeometryHash()
+    {
+        const ulong offset = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        ulong h = offset;
+
+        void Mix(float f)
+        {
+            uint bits = (uint)BitConverter.SingleToInt32Bits(f);
+            for (int b = 0; b < 4; b++)
+            {
+                h ^= (byte)(bits >> (b * 8));
+                h *= prime;
+            }
+        }
+
+        h ^= (ulong)_brushes.Count;
+        h *= prime;
+        Mix(_worldMins.X); Mix(_worldMins.Y); Mix(_worldMins.Z);
+        Mix(_worldMaxs.X); Mix(_worldMaxs.Y); Mix(_worldMaxs.Z);
+
+        for (int i = 0; i < _brushes.Count; i += 37)
+        {
+            Brush b = _brushes[i];
+            Mix(b.Mins.X); Mix(b.Mins.Y); Mix(b.Mins.Z);
+            Mix(b.Maxs.X); Mix(b.Maxs.Y); Mix(b.Maxs.Z);
+            h ^= (ulong)b.Contents;
+            h *= prime;
+        }
+        return h;
+    }
+
+    public CollisionWorld()
+    {
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+    }
 
     private CollisionWorld(CollisionWorld source, bool followChunkUpdates)
     {
+        _identityId = source._identityId;
+        _geometryHash = source._geometryHash;
+        _geometryHashComputed = source._geometryHashComputed;
         _brushes = new List<Brush>(source._brushes);
         _cells = source._cells;
         _outside = new List<int>(source._outside);
@@ -744,6 +806,8 @@ public sealed class CollisionWorld
         _boundsComputed = true;
         _flagsComputed = false;
         _gridBuilt = false;
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        _geometryHashComputed = false;
         _bih = bih;
         _packedBih = null;
         _bihBrushes = bih is not null ? brushes : null;
@@ -782,6 +846,7 @@ public sealed class CollisionWorld
         _worldMins = lo;
         _worldMaxs = hi;
         _boundsComputed = true;
+        _geometryHashComputed = false;
     }
 
     /// <summary>
@@ -940,6 +1005,7 @@ public sealed class CollisionWorld
         _gridBuilt = false;
         _boundsComputed = false;
         _flagsComputed = false;
+        _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
         _bihBrushes = null;
@@ -951,6 +1017,7 @@ public sealed class CollisionWorld
         _gridBuilt = false;
         _boundsComputed = false;
         _flagsComputed = false;
+        _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
         _bihBrushes = null;
@@ -964,6 +1031,8 @@ public sealed class CollisionWorld
         _gridBuilt = false;
         _boundsComputed = false;
         _flagsComputed = false;
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
         _bihBrushes = null;
@@ -1016,6 +1085,7 @@ public sealed class CollisionWorld
             _worldMins = Vector3.Min(_worldMins, lo);
             _worldMaxs = Vector3.Max(_worldMaxs, hi);
         }
+        _geometryHashComputed = false;
     }
 
     /// <summary>Remove all per-chunk block collision brushes without disturbing static world brushes.</summary>

@@ -71,7 +71,11 @@ public static class NavFieldBaker
         // rather than throwing: the headless tests build exactly that, and a server that fails to boot
         // because a map has no geometry is worse than a server whose bots fall back to the classic steer.
         if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
-            return Empty(mapName, geometryHash, origin, Math.Clamp(width, 1, 4096), Math.Clamp(height, 1, 4096));
+        {
+            NavField empty = Empty(mapName, geometryHash, origin, Math.Clamp(width, 1, 4096), Math.Clamp(height, 1, 4096));
+            empty.BindCollisionWorld(world);
+            return empty;
+        }
 
         float zTop = hi.Z + 64f;
         float zBottom = lo.Z - 64f;
@@ -173,6 +177,7 @@ public static class NavFieldBaker
         }
 
         var field = new NavField(mapName, geometryHash, origin, width, height, columnStart, columnCount, spans);
+        field.BindCollisionWorld(world);
         LinkNeighbours(field, spans, columnStart, columnCount, width, height);
         return field;
     }

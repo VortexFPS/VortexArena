@@ -369,18 +369,56 @@ public sealed class MapCourseSource
                     : $"no trainable maps under {dataRoot} (held out: {string.Join(", ", HeldOut)})");
     }
 
-    /// <summary>Every map with a <c>.bsp</c> in the mounted content, by scanning the pack index.</summary>
+    /// <summary>Every map with a canonical <c>maps/&lt;name&gt;.bsp</c> entry in the mounted content.</summary>
     private IEnumerable<string> DiscoverInstalledMaps()
     {
-        // The VFS has no directory listing, so probe the shipped map names from data/maps/*.pk3, which is
-        // how the fetcher installs them (restructure D7). A pack is named for its map.
-        string mapsDir = System.IO.Path.Combine(_dataRoot, "maps");
-        if (!System.IO.Directory.Exists(mapsDir)) return Array.Empty<string>();
-        return System.IO.Directory.EnumerateFiles(mapsDir, "*.pk3")
-            .Select(System.IO.Path.GetFileNameWithoutExtension)
-            .Where(n => !string.IsNullOrEmpty(n) && !n!.StartsWith('_'))
-            .Select(n => n!)
-            .OrderBy(n => n, StringComparer.Ordinal);
+        // Discover canonical BSP map stems from maps/<name>.bsp inside installed .pk3 archives (rather than
+        // .pk3 filenames, which can differ such as vampy_TarxMini_v2.pk3 -> maps/TarxMini.bsp), plus any loose
+        // or .pk3dir maps mounted in the VFS, deduplicating case-insensitively in deterministic sorted order.
+        var discovered = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddBspPath(string rawPath, bool overwriteCase)
+        {
+            if (string.IsNullOrEmpty(rawPath)) return;
+            string norm = rawPath.Replace('\\', '/').TrimStart('/');
+            if (!norm.StartsWith("maps/", StringComparison.OrdinalIgnoreCase)
+                || !norm.EndsWith(".bsp", StringComparison.OrdinalIgnoreCase))
+                return;
+            string stem = norm.Substring(5, norm.Length - 9);
+            if (string.IsNullOrEmpty(stem) || stem[0] == '_' || !IsValidMapBasename(stem))
+                return;
+            if (overwriteCase || !discovered.ContainsKey(stem))
+                discovered[stem] = stem;
+        }
+
+        void ScanPk3Directory(string dir)
+        {
+            if (!System.IO.Directory.Exists(dir)) return;
+            // Ascending sort matches VirtualFileSystem.BuildGameDirMounts: later packs take precedence.
+            foreach (string pk3 in System.IO.Directory.EnumerateFiles(dir, "*.pk3")
+                .OrderBy(p => System.IO.Path.GetFileName(p), StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    using System.IO.Compression.ZipArchive zip = System.IO.Compression.ZipFile.OpenRead(pk3);
+                    foreach (System.IO.Compression.ZipArchiveEntry entry in zip.Entries)
+                        TryAddBspPath(entry.FullName, overwriteCase: true);
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    Log?.Invoke($"[maps] skipping unreadable pack '{System.IO.Path.GetFileName(pk3)}': {ex.Message}");
+                }
+            }
+        }
+
+        ScanPk3Directory(System.IO.Path.Combine(_dataRoot, "maps"));
+        ScanPk3Directory(_dataRoot);
+        foreach (string vpath in _vfs.Find("maps/", "bsp"))
+            TryAddBspPath(vpath, overwriteCase: false);
+
+        return discovered.Values
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(n => n, StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -468,6 +506,7 @@ public sealed class MapCourseSource
         bool fromCache = field is not null;
         if (field is null)
             field = ReadOrBakeField(name, hash, built.World);
+        field.BindCollisionWorld(built.World);
 
         var entities = new List<EntityDict>();
         foreach (Dictionary<string, string> e in bsp.Entities)

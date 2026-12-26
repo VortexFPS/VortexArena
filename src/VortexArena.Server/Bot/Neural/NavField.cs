@@ -1,5 +1,6 @@
 using System;
 using System.Numerics;
+using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
 
@@ -108,6 +109,27 @@ public sealed class NavField
 
     /// <summary>Hash of the collision geometry the bake ran against. See <see cref="NavFieldIo"/>.</summary>
     public ulong GeometryHash { get; }
+
+    /// <summary>
+    /// Primitive identity token of the <see cref="CollisionWorld"/> this field was baked or loaded for
+    /// (0 when deserialized standalone without explicit binding). Stores ONLY a primitive <c>long</c>
+    /// (zero world/entity references so retired worlds are never retained).
+    /// </summary>
+    internal long OwnerCollisionWorldId { get; private set; }
+
+    internal void BindCollisionWorld(CollisionWorld world)
+    {
+        OwnerCollisionWorldId = world.IdentityId;
+    }
+
+    internal bool MatchesCollisionWorld(CollisionWorld world)
+    {
+        long ownerId = OwnerCollisionWorldId;
+        if (ownerId != 0 && world.IdentityId == ownerId)
+            return true;
+        ulong hash = GeometryHash;
+        return hash != 0 && world.GetGeometryHash() == hash;
+    }
 
     // Column c = y * Width + x indexes into _spans at _columnStart[c], for _columnCount[c] entries.
     // A flat span array with per-column offsets rather than a jagged array: one allocation, and the sampler's

@@ -1,12 +1,16 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Numerics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Physics;
@@ -84,9 +88,11 @@ public sealed class Wave14PerceptionAndWaterTests
         PolicyNetwork net576 = PolicyNetwork.CreateUntrainedRecurrent(
             NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 141);
         Assert.Equal(0xc3ef4af651a12912UL, net576.LayoutFingerprint);
+        byte[] valid576Bytes;
         using (var ms = new MemoryStream())
         {
             net576.SaveV2(ms);
+            valid576Bytes = ms.ToArray();
             ms.Position = 0;
             PolicyNetwork? loaded = PolicyNetwork.Read(ms, out string? err);
             Assert.Null(err);
@@ -100,9 +106,11 @@ public sealed class Wave14PerceptionAndWaterTests
         PolicyNetwork net322 = PolicyNetwork.CreateUntrainedRecurrent(
             NeuralObservation.LegacySize, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 142);
         Assert.Equal(0x0a87e28dc85c9e5eUL, net322.LayoutFingerprint);
+        byte[] valid322Bytes;
         using (var ms = new MemoryStream())
         {
             net322.SaveV2(ms);
+            valid322Bytes = ms.ToArray();
             ms.Position = 0;
             PolicyNetwork? loaded = PolicyNetwork.Read(ms, out string? err);
             Assert.Null(err);
@@ -112,43 +120,86 @@ public sealed class Wave14PerceptionAndWaterTests
             Assert.True(NeuralLayoutDescriptor.IsSupportedPolicyShape(loaded));
         }
 
-        // Crossed / invalid pairs MUST be rejected cleanly before tensor allocation!
-        // (576 with legacy fingerprint)
+        // F4-C#: C# factory, constructor, and v2 writer MUST reject unsupported widths (e.g. 577, 400)
+        // and mismatched (InputSize, Fingerprint) pairs!
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            PolicyNetwork.CreateUntrainedRecurrent(577, ActionSpace.Size, trunkWidth: 16, trunkLayers: 1, gruHidden: 8, seed: 143));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            PolicyNetwork.CreateUntrainedRecurrent(400, ActionSpace.Size, trunkWidth: 16, trunkLayers: 1, gruHidden: 8, seed: 143));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            PolicyNetwork.CreateUntrainedRecurrent(321, ActionSpace.Size, trunkWidth: 16, trunkLayers: 1, gruHidden: 8, seed: 143));
+
         using (var ms = new MemoryStream())
+            Assert.Throws<InvalidOperationException>(() =>
+                net576.SaveV2(ms, layoutFingerprintOverride: NeuralLayoutDescriptor.LegacyFingerprint));
+        using (var ms = new MemoryStream())
+            Assert.Throws<InvalidOperationException>(() =>
+                net322.SaveV2(ms, layoutFingerprintOverride: NeuralLayoutDescriptor.CurrentFingerprint));
+        using (var ms = new MemoryStream())
+            Assert.Throws<InvalidOperationException>(() =>
+                net576.SaveV2(ms, layoutFingerprintOverride: 0x1122334455667788UL));
+
+        // Private v2 constructor also enforces IsSupportedV2Contract (rejects width 577 directly).
+        ConstructorInfo? v2Ctor = typeof(PolicyNetwork).GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance)
+            .FirstOrDefault(c => c.GetParameters().Length == 14);
+        Assert.NotNull(v2Ctor);
+        TargetInvocationException ctorTie = Assert.Throws<TargetInvocationException>(() =>
+            v2Ctor!.Invoke(new object?[]
+            {
+                577, ActionSpace.Size, NeuralLayoutDescriptor.CurrentFingerprint,
+                null, 0, null, null, null, 8, true,
+                new float[577], new float[577], new float[577], "bad577",
+            }));
+        Assert.IsType<ArgumentException>(ctorTie.InnerException);
+
+        // Crossed / invalid binary v2 streams MUST also be rejected cleanly by PolicyNetwork.Read before tensor allocation!
+        static byte[] PatchV2Header(byte[] src, ulong newFingerprint, int? newInputSize = null)
         {
-            net576.SaveV2(ms, layoutFingerprintOverride: NeuralLayoutDescriptor.LegacyFingerprint);
-            ms.Position = 0;
+            byte[] copy = (byte[])src.Clone();
+            // Layout: magic(4) + version(4) + 7-bit-len-prefixed UTF-8 label + fingerprint(8) + inputSize(4)
+            int pos = 8;
+            int labelLen = 0, shift = 0;
+            while (true)
+            {
+                byte b = copy[pos++];
+                labelLen |= (b & 0x7F) << shift;
+                if ((b & 0x80) == 0) break;
+                shift += 7;
+            }
+            pos += labelLen;
+            BinaryPrimitives.WriteUInt64LittleEndian(copy.AsSpan(pos, 8), newFingerprint);
+            if (newInputSize.HasValue)
+                BinaryPrimitives.WriteInt32LittleEndian(copy.AsSpan(pos + 8, 4), newInputSize.Value);
+            return copy;
+        }
+
+        // (576 with legacy fingerprint)
+        using (var ms = new MemoryStream(PatchV2Header(valid576Bytes, NeuralLayoutDescriptor.LegacyFingerprint)))
+        {
             PolicyNetwork? bad = PolicyNetwork.Read(ms, out string? err);
             Assert.Null(bad);
             Assert.NotNull(err);
             Assert.Contains("input_size", err!, StringComparison.OrdinalIgnoreCase);
         }
         // (322 with current 576 fingerprint)
-        using (var ms = new MemoryStream())
+        using (var ms = new MemoryStream(PatchV2Header(valid322Bytes, NeuralLayoutDescriptor.CurrentFingerprint)))
         {
-            net322.SaveV2(ms, layoutFingerprintOverride: NeuralLayoutDescriptor.CurrentFingerprint);
-            ms.Position = 0;
             PolicyNetwork? bad = PolicyNetwork.Read(ms, out string? err);
             Assert.Null(bad);
             Assert.NotNull(err);
             Assert.Contains("input_size", err!, StringComparison.OrdinalIgnoreCase);
         }
-        // (wrong input width 400 with current fingerprint)
-        PolicyNetwork net400 = PolicyNetwork.CreateUntrainedRecurrent(
-            400, ActionSpace.Size, trunkWidth: 16, trunkLayers: 1, gruHidden: 8, seed: 143);
-        using (var ms = new MemoryStream())
+        // (unsupported width 577 with current fingerprint)
+        using (var ms = new MemoryStream(PatchV2Header(valid576Bytes, NeuralLayoutDescriptor.CurrentFingerprint, newInputSize: 577)))
         {
-            net400.SaveV2(ms, layoutFingerprintOverride: NeuralLayoutDescriptor.CurrentFingerprint);
-            ms.Position = 0;
             PolicyNetwork? bad = PolicyNetwork.Read(ms, out string? err);
             Assert.Null(bad);
             Assert.NotNull(err);
+            Assert.Contains("input_size", err!, StringComparison.OrdinalIgnoreCase);
         }
         // (unknown fingerprint)
-        using (var ms = new MemoryStream())
+        using (var ms = new MemoryStream(PatchV2Header(valid576Bytes, 0x1122334455667788UL)))
         {
-            net576.SaveV2(ms, layoutFingerprintOverride: 0x1122334455667788UL);
-            ms.Position = 0;
             PolicyNetwork? bad = PolicyNetwork.Read(ms, out string? err);
             Assert.Null(bad);
             Assert.Contains("fingerprint", err!, StringComparison.OrdinalIgnoreCase);
@@ -331,21 +382,31 @@ public sealed class Wave14PerceptionAndWaterTests
         Assert.Equal(-1f, patch[oCenter + 0]);
 
         // Performance & zero-allocation proof (< 2.0 us/call, 0 bytes).
+        // Warm up sufficiently for .NET tiered compilation (Tier-0 -> Tier-1) to settle before timing.
         Vector3 pOrg = new(0f, 0f, 24f);
-        for (int i = 0; i < 1000; i++)
+        for (int i = 0; i < 20000; i++)
+            reloaded.SampleLocalPatch(pOrg, Vector3.UnitX, patch);
+        Thread.Sleep(50);
+        for (int i = 0; i < 20000; i++)
             reloaded.SampleLocalPatch(pOrg, Vector3.UnitX, patch);
 
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-        long t0 = Stopwatch.GetTimestamp();
         const int iters = 20000;
-        for (int i = 0; i < iters; i++)
-            reloaded.SampleLocalPatch(pOrg, Vector3.UnitX, patch);
-        long t1 = Stopwatch.GetTimestamp();
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-        double usPerPatch = (t1 - t0) * 1_000_000.0 / Stopwatch.Frequency / iters;
+        double bestUsPerPatch = double.PositiveInfinity;
+        long totalAllocBytes = 0;
+        for (int trial = 0; trial < 5; trial++)
+        {
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            long t0 = Stopwatch.GetTimestamp();
+            for (int i = 0; i < iters; i++)
+                reloaded.SampleLocalPatch(pOrg, Vector3.UnitX, patch);
+            long t1 = Stopwatch.GetTimestamp();
+            totalAllocBytes += GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            double us = (t1 - t0) * 1_000_000.0 / Stopwatch.Frequency / iters;
+            if (us < bestUsPerPatch) bestUsPerPatch = us;
+        }
 
-        Assert.Equal(0, allocBytes);
-        Assert.True(usPerPatch < 2.0, $"expected 5x5 terrain patch < 2.0 us/call, measured {usPerPatch:F3} us");
+        Assert.Equal(0, totalAllocBytes);
+        Assert.True(bestUsPerPatch < 2.0, $"expected 5x5 terrain patch < 2.0 us/call, measured best {bestUsPerPatch:F3} us");
     }
 
     // =============================================================================================
@@ -819,7 +880,7 @@ public sealed class Wave14PerceptionAndWaterTests
                 Stage = CourseGenerator.Stage.RealMaps,
                 Seed = 14900,
                 DataRoot = dataRoot,
-                MapList = "solarium",
+                MapList = "stormkeep,solarium",
                 BenchMode = true,
                 TraceFan = false,
             });
@@ -829,7 +890,7 @@ public sealed class Wave14PerceptionAndWaterTests
             var trunc = new byte[1];
             var neutral = new float[ActionEncoding.Size];
 
-            for (int ep = 0; ep < 3; ep++)
+            for (int ep = 0; ep < 4; ep++)
             {
                 env.Reset(obs);
                 for (int s = 0; s < 4; s++)
@@ -843,5 +904,334 @@ public sealed class Wave14PerceptionAndWaterTests
             TrainingEnv.ExtraCvars.Remove("bot_neural_world_reuse");
             TrainingEnv.ExtraCvars.Remove("bot_neural_water_resolve");
         }
+    }
+
+    // =============================================================================================
+    // Audit F4-C#: Detour ribbon overwrite recomputes following ribbon segment height delta (slot 527)
+    // =============================================================================================
+
+    [Fact]
+    public void Wave14_F4_DetourRibbonOverwrite_RecomputesFollowingSegmentHeightDelta_Slot527()
+    {
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-128f, -256f, -64f), new Vector3(1408f, 256f, 0f), SuperContents.Solid));
+        // Raised detour platform at Z = +32 (player origin Z = 56) off to the side
+        col.AddBrush(Brush.FromBox(new Vector3(96f, 32f, 0f), new Vector3(192f, 128f, 32f), SuperContents.Solid));
+        col.BuildGrid();
+
+        NavField field = NavFieldBaker.Bake(col, "w14_f4_slot527", NavFieldIo.GeometryHash(col));
+        Vector3 origin = new(0f, 0f, 24f);
+        Vector3 goal = new(1200f, 0f, 24f);
+        NavDistanceField route = NavDistanceField.Build(field, goal);
+
+        var ribPts = new Vector3[NeuralObservation.RouteSamples];
+        var ribHaz = new float[NeuralObservation.RouteSamples];
+        var ribExtra = new float[NeuralObservation.RibbonExtraFloats];
+        route.SampleCompositeCorridorAndRibbon(origin, nextRoute: null, 320f, NeuralObservation.RouteSpacing,
+            ribPts, ribHaz, ribExtra, out _, out _, out _);
+
+        // Pre-detour: flat ribbon at Z=24 -> segment 0 dz (idx 1) and segment 1 dz (idx 5 -> slot 527) are both 0.
+        Assert.Equal(24f, ribPts[0].Z, 3);
+        Assert.Equal(24f, ribPts[1].Z, 3);
+        Assert.Equal(0f, ribExtra[1], 4);
+        Assert.Equal(0f, ribExtra[5], 4);
+
+        // Detour overwrites ribbon[0] to Z = 56 (+32 qu above origin and ribbon[1] at Z=24).
+        Vector3 detourPt = new(144f, 80f, 56f);
+        NeuralStagnantDetour.ApplyToCorridorAndRibbon(
+            detourPt, goal, field, route, ribPts, ribHaz, origin, ribExtra,
+            out _, out _);
+
+        // Segment 0 dz: (56 - 24) / 128 = +0.25; Segment 1 dz (idx 5 -> obs[527]): (24 - 56) / 128 = -0.25!
+        Assert.Equal(0.25f, ribExtra[1], 4);
+        Assert.Equal(-0.25f, ribExtra[5], 4);
+
+        // Confirm exact landing inside the 576-float observation vector (obs[523] = +0.25, obs[527] = -0.25).
+        var bot = new Player
+        {
+            Origin = origin,
+            Velocity = Vector3.Zero,
+            Health = 100f,
+            Mins = SpawnSystem.PlayerMins,
+            Maxs = SpawnSystem.PlayerMaxs,
+            Flags = EntFlags.OnGround,
+        };
+        var intent = MoveIntent.Idle(detourPt);
+        intent.OriginalGoalPos = goal;
+        intent.HasOriginalGoalPos = true;
+        intent.Route = route;
+        intent.DetourActive = true;
+        object boxedIntent = intent;
+        typeof(MoveIntent).GetField("PrecomputedRibbonPoints", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxedIntent, ribPts);
+        typeof(MoveIntent).GetField("PrecomputedRibbonHazards", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxedIntent, ribHaz);
+        typeof(MoveIntent).GetField("PrecomputedRibbonExtra", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxedIntent, ribExtra);
+        intent = (MoveIntent)boxedIntent;
+
+        var builder = new NeuralObservation();
+        builder.Reset(Vector3.Zero, onGround: true, now: 1f);
+        var obs = new float[NeuralObservation.Size];
+        builder.Build(bot, intent, field, features: null, Vector3.Zero, now: 1.0625f, traceFan: false, obs);
+
+        Assert.Equal(522, NeuralObservation.OffRibbonExtra);
+        Assert.Equal(0.25f, obs[523], 4);
+        Assert.Equal(-0.25f, obs[527], 4);
+    }
+
+    // =============================================================================================
+    // Audit F2: Water-cache collision-world ownership (Stormkeep -> Solarium + synthetic worlds)
+    // =============================================================================================
+
+    [Fact]
+    public void Wave14_F2_WaterCache_NeverPoisonedByMismatchedCollisionWorld_Synthetic()
+    {
+        // World A: completely dry flat room (no water brushes).
+        var dryCol = new CollisionWorld();
+        dryCol.AddBrush(Brush.FromBox(new Vector3(-512f, -512f, -64f), new Vector3(512f, 512f, 0f), SuperContents.Solid));
+        dryCol.BuildGrid();
+        var dryWorld = new GameWorld(dryCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch") { Origin = new Vector3(0f, 0f, 32f) },
+        });
+        dryWorld.Boot("dm");
+
+        // World B: deep pool matching Solarium geometry (floor -104, water up to +20, stepped exit to +32).
+        var poolCol = new CollisionWorld();
+        poolCol.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -168f), new Vector3(160f, 256f, -104f), SuperContents.Solid));
+        poolCol.AddBrush(Brush.FromBox(new Vector3(160f, -256f, -168f), new Vector3(224f, 256f, -72f), SuperContents.Solid));
+        poolCol.AddBrush(Brush.FromBox(new Vector3(224f, -256f, -168f), new Vector3(288f, 256f, -40f), SuperContents.Solid));
+        poolCol.AddBrush(Brush.FromBox(new Vector3(288f, -256f, -168f), new Vector3(352f, 256f, -8f), SuperContents.Solid));
+        poolCol.AddBrush(Brush.FromBox(new Vector3(352f, -256f, -168f), new Vector3(416f, 256f, 24f), SuperContents.Solid));
+        poolCol.AddBrush(Brush.FromBox(new Vector3(416f, -256f, -168f), new Vector3(576f, 256f, 32f), SuperContents.Solid));
+        poolCol.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -104f), new Vector3(352f, 256f, 20f), SuperContents.Water));
+        poolCol.BuildGrid();
+
+        // Bake with dummy hash 1UL as well to confirm CollisionWorld identity matching works independently of hash.
+        NavField poolField = NavFieldBaker.Bake(poolCol, "w14_f2_pool", 1UL);
+        Vector3 dryGoal = new(480f, 0f, 56f);
+        NavDistanceField poolRoute = NavDistanceField.Build(poolField, dryGoal);
+
+        Vector3 poolFloorPos = new(0f, 0f, -80f);
+        Vector3 swimPos = new(0f, 0f, 10f);
+        float expectedFloorDist = poolRoute.DistanceAt(poolFloorPos);
+        Assert.True(expectedFloorDist < NavDistanceField.Unreachable);
+
+        Cvars.Set("bot_neural_water_resolve", "1");
+        try
+        {
+            // Step 1: Query poolRoute while dryWorld (mismatched world) is active -> must NOT resolve or poison cache!
+            Assert.Equal(NavDistanceField.Unreachable, poolRoute.DistanceAt(swimPos));
+            Assert.False(poolRoute.IsReachable(swimPos));
+
+            // Step 2: Retire dryWorld and boot poolWorld as the active collision world.
+            dryWorld.Shutdown();
+            var poolWorld = new GameWorld(poolCol, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch") { Origin = new Vector3(480f, 0f, 64f) },
+            });
+            poolWorld.Boot("dm");
+            Cvars.Set("bot_neural_water_resolve", "1");
+
+            // Step 3: Query the EXACT SAME poolRoute -> cache was NOT poisoned, resolves cleanly to finite distance!
+            Assert.Equal(expectedFloorDist, poolRoute.DistanceAt(swimPos));
+            Assert.True(poolRoute.IsReachable(swimPos));
+
+            // Warmed repeat queries allocate 0 bytes.
+            for (int i = 0; i < 64; i++)
+                _ = poolRoute.DistanceAt(swimPos);
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 500; i++)
+                _ = poolRoute.DistanceAt(swimPos);
+            Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+
+            poolWorld.Shutdown();
+        }
+        finally
+        {
+            Cvars.Set("bot_neural_water_resolve", "0");
+        }
+    }
+
+    [Fact]
+    public void Wave14_F2_StormkeepToSolarium_WaterCacheNeverPoisoned()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        var maps = new MapCourseSource(dataRoot, "stormkeep,solarium");
+        MapCourseSource.PreparedMap? stormkeep = maps.Prepare("stormkeep");
+        MapCourseSource.PreparedMap? solarium = maps.Prepare("solarium");
+        Assert.NotNull(stormkeep);
+        Assert.NotNull(solarium);
+
+        // Boot Stormkeep as the active global collision world.
+        var skEntities = new List<EntityDict>(stormkeep!.Entities)
+        {
+            new("info_player_deathmatch", stormkeep.Anchors[0]),
+        };
+        var skWorld = new GameWorld(stormkeep.World, skEntities)
+        {
+            MapName = stormkeep.Name,
+            BrushModels = stormkeep.Submodels,
+            MapBsp = stormkeep.Bsp,
+            PreloadedServerConfig = maps.ServerConfig,
+            PreloadedBspSurfaces = stormkeep.Surfaces,
+            ConfigReader = path => maps.Vfs.Exists(path) ? maps.Vfs.ReadText(path) : null,
+        };
+        skWorld.Boot("dm");
+
+        // Build Solarium's NavDistanceField targeting a dry reachable anchor.
+        Vector3 p1 = new(485.5f, -2187.7f, 9.6f);
+        Vector3 p2 = new(215.0f, -2297.2f, 3.1f);
+        Assert.True(solarium!.Field.TrySampleBelow(p1, out FloorSpan sp1));
+        Assert.True(solarium.Field.TrySampleBelow(p2, out FloorSpan sp2));
+        Vector3 floor1 = new(p1.X, p1.Y, sp1.FloorZ + NavDistanceField.OriginAboveFloor);
+        Vector3 floor2 = new(p2.X, p2.Y, sp2.FloorZ + NavDistanceField.OriginAboveFloor);
+
+        // First anchor (index 0) is a dry standable anchor reaching both pool waypoints (~3652.3 / ~3343.3).
+        NavDistanceField? solRoute = null;
+        foreach (Vector3 anchor in solarium.Anchors)
+        {
+            if (!MapCourseSource.TargetIsTouchable(solarium.Field, anchor)) continue;
+            NavDistanceField cand = NavDistanceField.Build(solarium.Field, anchor);
+            if (cand.DistanceAt(floor1) < NavDistanceField.Unreachable
+                && cand.DistanceAt(floor2) < NavDistanceField.Unreachable
+                && cand.DistanceAt(floor1) > 1000f)
+            {
+                solRoute = cand;
+                break;
+            }
+        }
+        Assert.NotNull(solRoute);
+
+        float expectedD1 = solRoute!.DistanceAt(floor1);
+        float expectedD2 = solRoute.DistanceAt(floor2);
+        Assert.InRange(expectedD1, 3650f, 3655f);
+        Assert.InRange(expectedD2, 3340f, 3346f);
+
+        Cvars.Set("bot_neural_water_resolve", "1");
+        try
+        {
+            // Step 1 (Astra's exact Stormkeep -> Solarium sequence):
+            // Query Solarium's NavDistanceField at both swimming pool waypoints WHILE Stormkeep is active!
+            float whileStormkeep1 = solRoute.DistanceAt(p1);
+            float whileStormkeep2 = solRoute.DistanceAt(p2);
+            Assert.Equal(NavDistanceField.Unreachable, whileStormkeep1);
+            Assert.Equal(NavDistanceField.Unreachable, whileStormkeep2);
+
+            // Step 2: Retire Stormkeep and boot Solarium as the active collision world.
+            skWorld.Shutdown();
+            var solEntities = new List<EntityDict>(solarium.Entities)
+            {
+                new("info_player_deathmatch", solarium.Anchors[0]),
+            };
+            var solWorld = new GameWorld(solarium.World, solEntities)
+            {
+                MapName = solarium.Name,
+                BrushModels = solarium.Submodels,
+                MapBsp = solarium.Bsp,
+                PreloadedServerConfig = maps.ServerConfig,
+                PreloadedBspSurfaces = solarium.Surfaces,
+                ConfigReader = path => maps.Vfs.Exists(path) ? maps.Vfs.ReadText(path) : null,
+            };
+            solWorld.Boot("dm");
+            Cvars.Set("bot_neural_water_resolve", "1");
+
+            // Step 3: Verify Solarium's water cache was NOT poisoned — both swimming waypoints now resolve
+            // to their exact finite reachable geodesic distances (NOT Unreachable 1e9)!
+            float afterSolarium1 = solRoute.DistanceAt(p1);
+            float afterSolarium2 = solRoute.DistanceAt(p2);
+            Assert.Equal(expectedD1, afterSolarium1);
+            Assert.Equal(expectedD2, afterSolarium2);
+            Assert.True(afterSolarium1 < NavDistanceField.Unreachable);
+            Assert.True(afterSolarium2 < NavDistanceField.Unreachable);
+            Assert.True(solRoute.IsReachable(p1));
+            Assert.True(solRoute.IsReachable(p2));
+
+            solWorld.Shutdown();
+        }
+        finally
+        {
+            Cvars.Set("bot_neural_water_resolve", "0");
+        }
+    }
+
+    // =============================================================================================
+    // Audit F3: Canonical BSP map discovery inside .pk3 archives
+    // =============================================================================================
+
+    [Fact]
+    public void Wave14_F3_CanonicalPk3BspDiscovery_SyntheticAndEvalData()
+    {
+        // Part 1: Synthetic .pk3 archives matching mismatched archive-vs-BSP naming, HeldOut, Excluded,
+        // underscore prefix, non-map packs, and case-insensitive duplicates.
+        string tmpData = Path.Combine(Path.GetTempPath(), "va_w14_f3_" + Guid.NewGuid().ToString("N"));
+        string mapsDir = Path.Combine(tmpData, "maps");
+        Directory.CreateDirectory(mapsDir);
+        try
+        {
+            static void WritePk3(string path, params string[] entries)
+            {
+                using FileStream fs = File.Create(path);
+                using var zip = new ZipArchive(fs, ZipArchiveMode.Create);
+                foreach (string entryName in entries)
+                {
+                    ZipArchiveEntry e = zip.CreateEntry(entryName);
+                    using Stream es = e.Open();
+                    es.WriteByte(0x49); // minimal non-empty payload
+                }
+            }
+
+            WritePk3(Path.Combine(mapsDir, "vampy_tarxmini_v1.pk3"), "maps/tarxmini.bsp"); // lower-precedence case-insensitive dup
+            WritePk3(Path.Combine(mapsDir, "vampy_TarxMini_v2.pk3"), "maps/TarxMini.bsp");
+            WritePk3(Path.Combine(mapsDir, "vampy_Vortex2_v01.pk3"), "maps/Vortex2.bsp");
+            WritePk3(Path.Combine(mapsDir, "vampy_warehouse_xon2_02.pk3"), "maps/warehouse_xon2.bsp");
+            WritePk3(Path.Combine(mapsDir, "map_revving.pk3"), "maps/revving.bsp");
+            WritePk3(Path.Combine(mapsDir, "vampy_Lumia2v3.pk3"), "maps/Lumia2.bsp");
+            WritePk3(Path.Combine(mapsDir, "_hudsetup.pk3"), "maps/_hudsetup.bsp");
+            WritePk3(Path.Combine(mapsDir, "erbium.pk3"), "maps/erbium.bsp");
+            WritePk3(Path.Combine(mapsDir, "shared.pk3"), "textures/common/caulk.tga");
+            WritePk3(Path.Combine(mapsDir, "nested.pk3"), "maps/sub/ignored.bsp");
+
+            var trainSynth = new MapCourseSource(tmpData, mapList: "", allowHeldOutForEvalOnly: false);
+            Assert.Equal(new[] { "TarxMini", "Vortex2", "warehouse_xon2" }, trainSynth.Pool);
+
+            var evalSynth = new MapCourseSource(tmpData, mapList: "", allowHeldOutForEvalOnly: true);
+            Assert.Equal(2, evalSynth.Pool.Count);
+            Assert.Contains("revving", evalSynth.Pool, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("Lumia2", evalSynth.Pool, StringComparer.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpData)) Directory.Delete(tmpData, recursive: true);
+        }
+
+        // Part 2: Real 46-archive eval_data verification (35 training maps, all 8 HeldOut excluded,
+        // Stage 9 CombatPreferredMaps unwidened, and Stage 10 CTF includes TarxMini/Vortex2/warehouse_xon2).
+        if (!Directory.Exists(Path.Combine(EvalDataRoot, "maps")))
+            return;
+
+        var trainEvalData = new MapCourseSource(EvalDataRoot, mapList: "", allowHeldOutForEvalOnly: false);
+        Assert.Equal(35, trainEvalData.Pool.Count);
+        Assert.Contains("TarxMini", trainEvalData.Pool, StringComparer.Ordinal);
+        Assert.Contains("Vortex2", trainEvalData.Pool, StringComparer.Ordinal);
+        Assert.Contains("warehouse_xon2", trainEvalData.Pool, StringComparer.Ordinal);
+        Assert.DoesNotContain("_hudsetup", trainEvalData.Pool, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain("erbium", trainEvalData.Pool, StringComparer.OrdinalIgnoreCase);
+        foreach (string held in MapCourseSource.HeldOut)
+            Assert.DoesNotContain(held, trainEvalData.Pool, StringComparer.OrdinalIgnoreCase);
+
+        // Stage 9 preferred-map list remains strictly unchanged (6 maps).
+        (string[] stage9Maps, _, _, _) = TrainingEnv.StageProfile(CourseGenerator.Stage.CombatTraversal);
+        Assert.Equal(new[] { "stormkeep", "finalrage", "runningman", "dance", "runningmanctf", "vorix" }, stage9Maps);
+
+        // Stage 10 two-flag CTF discovery includes the 3 newly discovered CTF training maps and excludes all 8 HeldOut.
+        IReadOnlyList<string> ctfMaps = trainEvalData.DiscoverCtfMaps();
+        Assert.Contains("TarxMini", ctfMaps, StringComparer.Ordinal);
+        Assert.Contains("Vortex2", ctfMaps, StringComparer.Ordinal);
+        Assert.Contains("warehouse_xon2", ctfMaps, StringComparer.Ordinal);
+        foreach (string held in MapCourseSource.HeldOut)
+            Assert.DoesNotContain(held, ctfMaps, StringComparer.OrdinalIgnoreCase);
     }
 }

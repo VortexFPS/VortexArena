@@ -136,37 +136,5 @@ public static class NavFieldIo
     /// <para>37 is coprime with any power of two, so the stride does not land on the same structural
     /// position in every map's brush ordering.</para>
     /// </summary>
-    public static ulong GeometryHash(CollisionWorld world)
-    {
-        // FNV-1a 64.
-        const ulong offset = 14695981039346656037UL;
-        const ulong prime = 1099511628211UL;
-        ulong h = offset;
-
-        void Mix(float f)
-        {
-            uint bits = (uint)BitConverter.SingleToInt32Bits(f);
-            for (int b = 0; b < 4; b++)
-            {
-                h ^= (byte)(bits >> (b * 8));
-                h *= prime;
-            }
-        }
-
-        var brushes = world.Brushes;
-        h ^= (ulong)brushes.Count;
-        h *= prime;
-        Mix(world.WorldMins.X); Mix(world.WorldMins.Y); Mix(world.WorldMins.Z);
-        Mix(world.WorldMaxs.X); Mix(world.WorldMaxs.Y); Mix(world.WorldMaxs.Z);
-
-        for (int i = 0; i < brushes.Count; i += 37)
-        {
-            Brush b = brushes[i];
-            Mix(b.Mins.X); Mix(b.Mins.Y); Mix(b.Mins.Z);
-            Mix(b.Maxs.X); Mix(b.Maxs.Y); Mix(b.Maxs.Z);
-            h ^= (ulong)b.Contents;
-            h *= prime;
-        }
-        return h;
-    }
+    public static ulong GeometryHash(CollisionWorld world) => world.GetGeometryHash();
 }

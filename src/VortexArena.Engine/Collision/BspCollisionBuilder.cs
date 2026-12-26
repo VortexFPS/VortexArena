@@ -264,11 +264,40 @@ public static class BspCollisionBuilder
             def.IsBrushModel = true;
             def.Mins = sm.Mins;
             def.Maxs = sm.Maxs;
-            def.CollisionBrushes = sm.Brushes ?? Array.Empty<Brush>();
+            Brush[] brushes = sm.Brushes ?? Array.Empty<Brush>();
             // Precompute immutable submodel AABB SAT plane tables once at registration time instead of
             // lazily allocating on the hot entity-trace path during gameplay / NeuralStagnantDetour.
-            for (int i = 0; i < def.CollisionBrushes.Length; i++)
-                def.CollisionBrushes[i]?.GetAabbSatPlanes();
+            // Strip any null elements (e.g. from hand-constructed Submodels) so downstream consumers
+            // such as ModelDef.GetBrushFlags never hit NullReferenceException, with zero extra
+            // allocations on the normal all-non-null path.
+            int nonNullCount = 0;
+            for (int i = 0; i < brushes.Length; i++)
+            {
+                if (brushes[i] is { } b)
+                {
+                    b.GetAabbSatPlanes();
+                    nonNullCount++;
+                }
+            }
+            if (nonNullCount == brushes.Length)
+            {
+                def.CollisionBrushes = brushes;
+            }
+            else if (nonNullCount == 0)
+            {
+                def.CollisionBrushes = Array.Empty<Brush>();
+            }
+            else
+            {
+                var compacted = new Brush[nonNullCount];
+                int dst = 0;
+                for (int i = 0; i < brushes.Length; i++)
+                {
+                    if (brushes[i] is { } b)
+                        compacted[dst++] = b;
+                }
+                def.CollisionBrushes = compacted;
+            }
         }
     }
 

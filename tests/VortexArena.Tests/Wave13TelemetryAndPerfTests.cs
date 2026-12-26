@@ -591,4 +591,134 @@ public sealed class Wave13TelemetryAndPerfTests
         Assert.Equal(trWarm.PlaneDist, trRepeat.PlaneDist);
         Assert.Equal(trWarm.DpHitContents, trRepeat.DpHitContents);
     }
+
+    private sealed class SingleSubmodelEnumerable : IEnumerable<BspCollisionBuilder.Submodel>, IEnumerator<BspCollisionBuilder.Submodel>
+    {
+        private BspCollisionBuilder.Submodel _value;
+        private int _state = -1;
+
+        public SingleSubmodelEnumerable(BspCollisionBuilder.Submodel value) => _value = value;
+
+        public BspCollisionBuilder.Submodel Current => _value;
+        object System.Collections.IEnumerator.Current => _value;
+
+        public IEnumerator<BspCollisionBuilder.Submodel> GetEnumerator()
+        {
+            _state = -1;
+            return this;
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+        public bool MoveNext()
+        {
+            if (_state < 0)
+            {
+                _state = 0;
+                return true;
+            }
+            _state = 1;
+            return false;
+        }
+
+        public void Reset() => _state = -1;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void Wave13F2_RegisterSubmodels_CompactsNullBrushes_AndPreservesNonNullArraysWithZeroExtraAllocation()
+    {
+        var services = new EngineServices(new CollisionWorld());
+
+        // 1. Mixed array with null entries: strips nulls into a compacted array, precomputes SAT planes,
+        // leaves the caller's array untouched, and prevents downstream NREs in GetBrushFlags / Trace.
+        Brush bSolid = Brush.FromBox(new Vector3(64, -32, 0), new Vector3(128, 32, 64), SuperContents.Solid);
+        Brush bWater = Brush.FromBox(new Vector3(140, -32, 0), new Vector3(204, 32, 64), SuperContents.Water);
+        Assert.Null(bSolid.AabbSatPlanes);
+        Assert.Null(bWater.AabbSatPlanes);
+
+        Brush[] mixedSource = new Brush[] { null!, bSolid, null!, bWater, null! };
+        var mixedSm = new BspCollisionBuilder.Submodel("*mixed", new Vector3(64, -32, 0), new Vector3(204, 32, 64), mixedSource);
+
+        // 2. All-null array: collapses to Array.Empty<Brush>() without allocating a new array.
+        Brush[] allNullSource = new Brush[] { null!, null! };
+        var allNullSm = new BspCollisionBuilder.Submodel("*allnull", Vector3.Zero, Vector3.Zero, allNullSource);
+
+        // 3. Null Brushes property: collapses to Array.Empty<Brush>().
+        var nullPropSm = new BspCollisionBuilder.Submodel("*nullprop", Vector3.Zero, Vector3.Zero, null!);
+
+        // 4. Normal all-non-null array: preserves the exact array reference (zero extra compaction allocation).
+        Brush bNorm1 = Brush.FromBox(new Vector3(-64, -16, 0), new Vector3(-32, 16, 32), SuperContents.Solid);
+        Brush bNorm2 = Brush.FromBox(new Vector3(-32, -16, 0), new Vector3(0, 16, 32), SuperContents.Solid);
+        Assert.Null(bNorm1.AabbSatPlanes);
+        Assert.Null(bNorm2.AabbSatPlanes);
+        Brush[] normalSource = new[] { bNorm1, bNorm2 };
+        var normalSm = new BspCollisionBuilder.Submodel("*normal", new Vector3(-64, -16, 0), new Vector3(0, 16, 32), normalSource);
+
+        BspCollisionBuilder.RegisterSubmodels(new[] { mixedSm, allNullSm, nullPropSm, normalSm }, services.ModelsImpl);
+
+        // Verify *mixed compaction + SAT precomputation + downstream safety.
+        Assert.True(services.ModelsImpl.TryGetModel("*mixed", out ModelService.ModelDef mixedDef));
+        Assert.NotNull(mixedDef.CollisionBrushes);
+        Assert.NotSame(mixedSource, mixedDef.CollisionBrushes);
+        Assert.Equal(2, mixedDef.CollisionBrushes!.Length);
+        Assert.Same(bSolid, mixedDef.CollisionBrushes[0]);
+        Assert.Same(bWater, mixedDef.CollisionBrushes[1]);
+        Assert.NotNull(bSolid.AabbSatPlanes);
+        Assert.NotEmpty(bSolid.AabbSatPlanes!);
+        Assert.NotNull(bWater.AabbSatPlanes);
+        Assert.NotEmpty(bWater.AabbSatPlanes!);
+        // Caller-owned array was not mutated.
+        Assert.Equal(5, mixedSource.Length);
+        Assert.Null(mixedSource[0]);
+        Assert.Null(mixedSource[2]);
+        Assert.Null(mixedSource[4]);
+
+        mixedDef.GetBrushFlags(out bool mixedSlick, out bool mixedLiquid);
+        Assert.False(mixedSlick);
+        Assert.True(mixedLiquid);
+
+        Entity mixedEnt = services.Entities.Spawn();
+        mixedEnt.Solid = Solid.Bsp;
+        services.Entities.SetModel(mixedEnt, "*mixed");
+        services.Entities.SetOrigin(mixedEnt, Vector3.Zero);
+        TraceResult trMixed = services.Trace.Trace(
+            new Vector3(0, 0, 32), new Vector3(-16, -16, -16), new Vector3(16, 16, 16),
+            new Vector3(120, 0, 32), MoveFilter.Normal, null);
+        Assert.True(trMixed.Fraction < 1f && ReferenceEquals(trMixed.Ent, mixedEnt),
+            "trace against compacted *mixed SOLID_BSP entity should hit bSolid without NRE");
+
+        // Verify *allnull and *nullprop resolve to Array.Empty<Brush>() and don't NRE in GetBrushFlags.
+        Assert.True(services.ModelsImpl.TryGetModel("*allnull", out ModelService.ModelDef allNullDef));
+        Assert.Same(Array.Empty<Brush>(), allNullDef.CollisionBrushes);
+        allNullDef.GetBrushFlags(out bool allNullSlick, out bool allNullLiquid);
+        Assert.False(allNullSlick);
+        Assert.False(allNullLiquid);
+
+        Assert.True(services.ModelsImpl.TryGetModel("*nullprop", out ModelService.ModelDef nullPropDef));
+        Assert.Same(Array.Empty<Brush>(), nullPropDef.CollisionBrushes);
+        nullPropDef.GetBrushFlags(out bool nullPropSlick, out bool nullPropLiquid);
+        Assert.False(nullPropSlick);
+        Assert.False(nullPropLiquid);
+
+        // Verify *normal preserves exact Brush[] reference, precomputes SAT planes, and allocates 0 bytes
+        // on the non-null registration path once the ModelDef and cached SAT planes exist.
+        Assert.True(services.ModelsImpl.TryGetModel("*normal", out ModelService.ModelDef normalDef));
+        Assert.Same(normalSource, normalDef.CollisionBrushes);
+        Assert.NotNull(bNorm1.AabbSatPlanes);
+        Assert.NotEmpty(bNorm1.AabbSatPlanes!);
+        Assert.NotNull(bNorm2.AabbSatPlanes);
+        Assert.NotEmpty(bNorm2.AabbSatPlanes!);
+
+        var reusableSeq = new SingleSubmodelEnumerable(normalSm);
+        // Warm up JIT for RegisterSubmodels on SingleSubmodelEnumerable before measuring allocations.
+        BspCollisionBuilder.RegisterSubmodels(reusableSeq, services.ModelsImpl);
+
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        BspCollisionBuilder.RegisterSubmodels(reusableSeq, services.ModelsImpl);
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        Assert.Equal(0, allocAfter - allocBefore);
+        Assert.Same(normalSource, normalDef.CollisionBrushes);
+    }
 }

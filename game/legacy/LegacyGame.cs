@@ -892,6 +892,9 @@ public partial class LegacyGame : Node
     //  The session's console: the engine commands a configuration file or the server may run
     // =====================================================================================================
 
+    /// <summary>Bitmask of joinable teams advertised by CSQC via <c>_teams_available</c> (1=red, 2=blue, 4=yellow, 8=pink).</summary>
+    public int TeamsAvailableMask => _cvars is not null ? (int)_cvars.GetFloat("_teams_available") : 0;
+
     private void RegisterEngineCommands(ConfigInterpreter interpreter)
     {
         // On the Xonotic menu's console the commands of this first group are the menu's: bind and its
@@ -906,18 +909,23 @@ public partial class LegacyGame : Node
             // NEVER Uid2Name, whose original HUD prompt must not be duplicated.
             _commands.Register(interpreter, "menu_cmd", argv =>
             {
-                if (Headless || !string.IsNullOrEmpty(DemoPath) || !_inGame || argv.Count < 3 || argv.Count > 24)
+                if (Headless || !string.IsNullOrEmpty(DemoPath) || argv.Count < 3 || argv.Count > 24)
                     return;
                 string verb = argv[1], name = argv[2];
                 if (verb is not ("directmenu" or "closemenu") ||
                     name is not ("Welcome" or "TeamSelect"))
+                    return;
+                bool isWelcomeReset = verb == "directmenu" && name == "Welcome"
+                    && argv.Count >= 4 && argv[3].Equals("RESET", StringComparison.OrdinalIgnoreCase);
+                bool requireInGame = verb == "directmenu" && !isWelcomeReset;
+                if (requireInGame && !_inGame)
                     return;
                 string[] args = new string[argv.Count - 3];
                 for (int i = 3; i < argv.Count; i++) args[i - 3] = argv[i];
                 // CSQC may request this from its draw callback; mutate Godot's menu tree later.
                 Callable.From(() =>
                 {
-                    if (!_shutDown && !_failed && _inGame)
+                    if (!_shutDown && !_failed && (!requireInGame || _inGame))
                         NativeMenuCommand?.Invoke(verb, name, args);
                 }).CallDeferred();
             }, "route supported Xonotic client menu requests to the native interface");
@@ -1848,6 +1856,17 @@ public partial class LegacyGame : Node
             ReleaseScriptButtons();
             _pendingImpulse = 0;
             _chatLines.Clear();
+            if (_shared is null && !Headless && string.IsNullOrEmpty(DemoPath))
+            {
+                Callable.From(() =>
+                {
+                    if (!_shutDown && !_failed)
+                    {
+                        NativeMenuCommand?.Invoke("closemenu", "Welcome", Array.Empty<string>());
+                        NativeMenuCommand?.Invoke("closemenu", "TeamSelect", Array.Empty<string>());
+                    }
+                }).CallDeferred();
+            }
             if (_textureBank is { } resting) resting.Playing = false;
             Log($"level change: now loading {session.State.WorldModel}");
             RaiseLoadingScreen(session.State.WorldNameNoExtension);

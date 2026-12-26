@@ -759,6 +759,9 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        MenuCommand.TeamsAvailable = () => _legacyGame is { } legacy
+            ? legacy.TeamsAvailableMask
+            : (int)MenuState.Cvars.GetFloat("_teams_available");
         MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
         MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
@@ -894,6 +897,7 @@ public partial class Shell : Node
         MultiplayerScreen.LegacyConnectRequested = null;
         MenuCommand.BotStatus = null;
         MenuCommand.RefreshBotPolicy = null;
+        MenuCommand.TeamsAvailable = null;
 
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();

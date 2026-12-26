@@ -44,7 +44,7 @@ public partial class DialogTeamSelect : MenuScreen, IQcDialog
             spectate.Pressed += GoBack;
 
         // XonoticTeamSelectDialog_showNotify.
-        int teams = (int)MenuState.Cvars.GetFloat("_teams_available");
+        int teams = MenuCommand.TeamsAvailable?.Invoke() ?? (int)MenuState.Cvars.GetFloat("_teams_available");
         team1.Disabled = (teams & 1) == 0;
         team2.Disabled = (teams & 2) == 0;
         team3.Disabled = (teams & 4) == 0;

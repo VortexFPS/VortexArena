@@ -1002,8 +1002,9 @@ public sealed class GameWorld
         Clients.OnBotConnected = Bots.RegisterBot;
 
         // Drop any previous map's field/bake before this one's boot reaches step 6c.
-        NeuralBots?.CancelBake();
+        NeuralBots?.Shutdown();
         NeuralBots = null;
+        Bots.Neural = null;
 
         // 4) subscribe the unified score table to the obituary bus. The bundled gametypes are the
         //    authoritative frag-scorers (they write Player.ScoreFrags + their own team totals), so the table
@@ -2450,7 +2451,9 @@ public sealed class GameWorld
         if (TrainingMode)
             PlayerPhysics.SuppressMovementSounds = false;
 
-        NeuralBots?.CancelBake();
+        NeuralBots?.Shutdown();
+        NeuralBots = null;
+        Bots.Neural = null;
         UnloadServerMods();
         Commands?.ShutdownMatrix();
         _hitPlots?.Dispose();
